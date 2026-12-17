@@ -827,8 +827,7 @@ fn handle_snapshot_restore(
     fresh_vm.catalogs = std::mem::take(&mut vm.catalogs);
     fresh_vm.compat = std::mem::take(&mut vm.compat);
     fresh_vm.overrides = std::mem::take(&mut vm.overrides);
-    fresh_vm.hot_procs = std::mem::take(&mut vm.hot_procs);
-    fresh_vm.hot_statics = std::mem::take(&mut vm.hot_statics);
+    fresh_vm.transfer_hot_state_from(vm);
     fresh_vm.log_sink = vm.log_sink.take();
     fresh_vm.ext.rsc_cache = vm.ext.rsc_cache.clone();
     fresh_vm.ext.native_resources = vm.ext.native_resources.clone();

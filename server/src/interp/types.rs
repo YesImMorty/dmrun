@@ -171,9 +171,32 @@ impl Vm {
         self.declared_type_uncached(ty, name)
     }
 
+    pub(crate) fn resolve_hot_type_path(&self, path: &[String]) -> Option<NodeIndex> {
+        if path.is_empty() {
+            return None;
+        }
+        if path[0] == "list" {
+            return self.find_type("/list");
+        }
+        if path[0] == "alist" {
+            return self.find_type("/alist");
+        }
+        self.find_type(&format!("/{}", path.join("/")))
+    }
+
     fn declared_type_uncached(&self, ty: NodeIndex, name: &str) -> Option<NodeIndex> {
+        let sym = (!self.hot_var_types.is_empty()).then(|| self.sym_opt(name)).flatten();
         let mut cur = Some(ty);
         while let Some(t) = cur {
+            if let Some(s) = sym {
+                if self.hot_var_types.contains(&t) {
+                    if let Some(entry) = self.hot_var_decls.get(&(t, s)) {
+                        if let Some(path) = entry.decl_type_path.as_deref() {
+                            return self.resolve_hot_type_path(path);
+                        }
+                    }
+                }
+            }
             if let Some(d) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
                 return self.tree_path_type(&d.var_type.type_path);
             }
@@ -190,7 +213,21 @@ impl Vm {
     pub fn proc_settings(&self, owner: NodeIndex, name: &str) -> Vec<(&'static str, Value)> {
         let tree: &'static ObjectTree = self.tree;
         let mut out = Vec::new();
-        let Some(code) = tree[owner].procs.get(name).and_then(|p| p.value.last()).and_then(|v| self.active_proc(v).code.as_ref()) else {
+        let pv = if !self.hot_proc_chains.is_empty() {
+            self.sym_opt(name)
+                .and_then(|s| self.hot_proc_chains.get(&(owner, s)))
+                .and_then(|(_, chain)| chain.last().copied())
+        } else {
+            None
+        }
+        .or_else(|| {
+            tree[owner]
+                .procs
+                .get(name)
+                .and_then(|p| p.value.last())
+                .map(|v| self.active_proc(v))
+        });
+        let Some(code) = pv.and_then(|v| v.code.as_ref()) else {
             return out;
         };
         for st in code.iter() {
@@ -214,9 +251,12 @@ impl Vm {
     pub(super) fn proc_var(&self, owner: Option<NodeIndex>, proc_name: &str, var: &str) -> Value {
         let owner = owner.unwrap_or_else(|| self.tree.root().index());
         // The proc may be declared on a parent type.
+        let sym = (!self.hot_proc_chains.is_empty()).then(|| self.sym_opt(proc_name)).flatten();
         let mut t = Some(owner);
         while let Some(ty) = t {
-            if self.ty(ty).procs.contains_key(proc_name) {
+            if sym.is_some_and(|s| self.hot_proc_chains.contains_key(&(ty, s)))
+                || self.ty(ty).procs.contains_key(proc_name)
+            {
                 break;
             }
             t = self.ty(ty).parent_type_index();
@@ -259,10 +299,18 @@ impl Vm {
 
     pub(super) fn find_proc_uncached(&self, ty: NodeIndex, name: &str) -> Option<(NodeIndex, usize)> {
         let root = self.tree.root().index();
+        let sym = (!self.hot_proc_chains.is_empty()).then(|| self.sym_opt(name)).flatten();
         let mut cur = Some(ty);
         while let Some(t) = cur {
             if t == root {
                 return None;
+            }
+            if let Some(s) = sym {
+                if let Some((_, chain)) = self.hot_proc_chains.get(&(t, s)) {
+                    if !chain.is_empty() {
+                        return Some((t, chain.len() - 1));
+                    }
+                }
             }
             if let Some(p) = self.ty(t).procs.get(name) {
                 if !p.value.is_empty() {

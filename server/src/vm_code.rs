@@ -149,6 +149,11 @@ impl CallIC {
     pub fn new(sym: Sym, name: &'static str) -> Self {
         Self { sym, name, entries: [CallICEntry::empty(); 4], next_slot: 0 }
     }
+
+    pub fn clear(&mut self) {
+        self.entries = [CallICEntry::empty(); 4];
+        self.next_slot = 0;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -788,9 +793,41 @@ impl<T> IcTable<T> {
         unsafe { f(&mut (&mut *self.0.get())[idx]) }
     }
 
+    #[inline]
+    pub fn len(&self) -> usize {
+        // SAFETY: Vm is single-threaded and slice length is immutable after construction.
+        unsafe { (&*self.0.get()).len() }
+    }
+
     pub fn approx_bytes(&self) -> usize {
         // SAFETY: Vm is single-threaded and read-only during stats collection.
         unsafe { (&*self.0.get()).len() * std::mem::size_of::<T>() }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ParentEntryCell(std::cell::UnsafeCell<Option<Option<u32>>>);
+
+impl ParentEntryCell {
+    #[inline]
+    pub fn get_or_init(&self, f: impl FnOnce() -> Option<u32>) -> &Option<u32> {
+        // SAFETY: Vm is single-threaded; `f()` runs without holding a `&mut`
+        // borrow on `self.0`, and `clear()` only runs during structural reload apply.
+        unsafe {
+            if (*self.0.get()).is_none() {
+                let val = f();
+                *self.0.get() = Some(val);
+            }
+            (*self.0.get()).as_ref().unwrap_unchecked()
+        }
+    }
+
+    #[inline]
+    pub fn clear(&self) {
+        // SAFETY: Vm is single-threaded and only called during structural reload apply.
+        unsafe {
+            *self.0.get() = None;
+        }
     }
 }
 
@@ -813,7 +850,7 @@ pub struct CProc {
     pub spawns: Box<[CBlock]>,
     pub consts: Box<[ConstVal]>,
     pub syms: Box<[(Sym, &'static str)]>,
-    pub parent_entry: std::cell::OnceCell<Option<u32>>,
+    pub parent_entry: ParentEntryCell,
     pub field_ics: IcTable<FieldIC>,
     pub call_ics: IcTable<CallIC>,
     pub static_vars: Box<[StaticVarSpec]>,
@@ -865,6 +902,16 @@ impl CProc {
             self.deopt_mask.set(self.deopt_mask.get() | (1u64 << pc));
         } else {
             self.deopt_count.set(self.deopt_count.get().saturating_add(1));
+        }
+    }
+
+    pub fn clear_call_ics_for(&self, names: &crate::fast::HashSet<&'static str>) {
+        for i in 0..self.call_ics.len() {
+            self.call_ics.update(i, |ic| {
+                if names.contains(ic.name) {
+                    ic.clear();
+                }
+            });
         }
     }
 

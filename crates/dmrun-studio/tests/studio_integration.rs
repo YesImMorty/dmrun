@@ -1900,3 +1900,316 @@ fn workspace_readonly_blocks_atelier_disk_writes_and_reports_flag() {
     assert!(!ws.join("new.dmm").exists());
     assert_eq!(fs::read_to_string(&map_path).unwrap(), orig);
 }
+
+#[test]
+fn external_managed_git_sync_webhook_preserves_config_and_triggers_hot_reload() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    let live = tmp.path().join("live-prod");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+
+    // 1. Seed upstream bare repo.
+    git_in(&bare, &["init", "--bare"]);
+    git_in(&seed, &["init"]);
+    fs::create_dir_all(seed.join("config")).unwrap();
+    fs::create_dir_all(seed.join("code")).unwrap();
+    fs::write(seed.join("tgstation.dme"), "/world/New()\n\t..()\n").unwrap();
+    fs::write(seed.join("config/config.txt"), "SERVERNAME Default\nMAX_POP 60\n").unwrap();
+    fs::write(seed.join("code/game.dm"), "// v1\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v1"]);
+    let c1 = git_in(&seed, &["rev-parse", "HEAD"]);
+    let bare_url = format!("file://{}", bare.display());
+    git_in(&seed, &["remote", "add", "origin", &bare_url]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    // Clone live external worktree and customize production config/config.txt.
+    git_in(tmp.path(), &["clone", &bare_url, live.to_str().unwrap()]);
+    let prod_cfg = "SERVERNAME TianGuan Prod\nMAX_POP 150\n";
+    fs::write(live.join("config/config.txt"), prod_cfg).unwrap();
+
+    // 2. Spin up mock loopback server recording POST /admin/hot-reload calls.
+    let mock_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mock_port = mock_server.server_addr().to_ip().unwrap().port();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_flag);
+    let hot_reload_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hot_reload_hits);
+    let mock_thread = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok(Some(mut req)) = mock_server.recv_timeout(Duration::from_millis(50)) else {
+                continue;
+            };
+            let url = req.url().to_string();
+            let method = req.method().as_str().to_string();
+            let auth = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Authorization"))
+                .map(|h| h.value.as_str().to_string());
+            let mut body_str = String::new();
+            let _ = req.as_reader().read_to_string(&mut body_str);
+            if method == "POST" && url == "/admin/hot-reload" {
+                assert_eq!(auth.as_deref(), Some("Bearer ext-admin-secret"));
+                let parsed: Value = serde_json::from_str(&body_str).unwrap();
+                assert_eq!(parsed, json!({}));
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(
+                    tiny_http::Response::from_string(r#"{"ok":true,"reloaded":1}"#)
+                        .with_status_code(200),
+                );
+            } else {
+                let _ = req.respond(tiny_http::Response::empty(404));
+            }
+        }
+    });
+
+    // 3. Spawn Studio without a local dmrun_bin (external systemd manages the game process).
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("studio-ext"),
+        workspace_root: workspace_root_dir(),
+        token: Some("ext-studio-tok".into()),
+        dmrun_bin: None,
+        ..Default::default()
+    })
+    .unwrap();
+    let base = handle.base_url();
+    let tok = Some("ext-studio-tok");
+
+    let (st, created) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances"),
+        tok,
+        &[],
+        Some(&json!({
+            "id": "ext-live",
+            "name": "External Production",
+            "repo_url": bare_url,
+            "branch": "master",
+            "worktree_dir": live.to_string_lossy(),
+            "http_port": mock_port,
+            "bind_addr": "127.0.0.1",
+            "admin_token": "ext-admin-secret",
+            "external_managed": true,
+            "systemd_unit": "dmrun-tianguan.service",
+            "hot_reload": true,
+            "auto_pull_interval_mins": 5,
+            "auto_deploy_mode": "round_end"
+        })),
+    );
+    assert_eq!(st, 201, "{created}");
+    let webhook_secret = created["instance"]["webhook_secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4. Push c2 touching code/game.dm and call POST /api/v1/instances/ext-live/git/sync.
+    fs::write(seed.join("code/game.dm"), "// v2\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v2"]);
+    let c2 = git_in(&seed, &["rev-parse", "HEAD"]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    let (st, sync1) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ext-live/git/sync"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{sync1}");
+    assert_eq!(sync1["ok"], true);
+    assert_eq!(sync1["commit"], c2);
+    assert_eq!(sync1["previous_commit"], c1);
+    assert_eq!(sync1["changed_files"], json!(["code/game.dm"]));
+    assert_eq!(fs::read_to_string(live.join("code/game.dm")).unwrap(), "// v2\n");
+    assert_eq!(fs::read_to_string(live.join("config/config.txt")).unwrap(), prod_cfg);
+    assert_eq!(hot_reload_hits.load(Ordering::SeqCst), 1);
+
+    // Instance metadata reflects synced state & logs show hot-reload trigger.
+    let (st, inst) = http_json("GET", &format!("{base}/api/v1/instances/ext-live"), tok, &[], None);
+    assert_eq!(st, 200, "{inst}");
+    assert_eq!(inst["instance"]["runtime"]["git_commit"], c2);
+    assert_eq!(inst["instance"]["runtime"]["previous_commit"], c1);
+    assert_eq!(inst["instance"]["runtime"]["git_branch"], "master");
+    assert_eq!(inst["instance"]["runtime"]["pull_failures"], 0);
+    assert_eq!(inst["instance"]["runtime"]["deployment"]["phase"], "synced");
+
+    let (st, logs) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances/ext-live/logs?tail=50"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{logs}");
+    assert!(
+        logs["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["text"].as_str().unwrap_or("").contains("live hot-reload triggered")),
+        "expected hot-reload log entry: {logs}"
+    );
+
+    // 5. Re-syncing when already up to date does NOT fire a redundant hot-reload.
+    let (st, sync_noop) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ext-live/git/sync"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{sync_noop}");
+    assert_eq!(sync_noop["commit"], c2);
+    assert_eq!(sync_noop["changed_files"], json!([]));
+    assert_eq!(sync_noop["message"], "already up to date");
+    assert_eq!(hot_reload_hits.load(Ordering::SeqCst), 1);
+
+    // 6. Push c3 and trigger signed GitHub push webhook -> fast-forwards live tree + hot-reload!
+    fs::write(seed.join("code/game.dm"), "// v3\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v3"]);
+    let c3 = git_in(&seed, &["rev-parse", "HEAD"]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    let push_payload = format!(r#"{{"ref":"refs/heads/master","after":"{c3}"}}"#);
+    let sig = sign_github_webhook(&webhook_secret, push_payload.as_bytes());
+    let (st, _, resp_txt) = http_raw(
+        "POST",
+        &format!("{base}/api/v1/webhooks/github/ext-live"),
+        &[
+            ("X-GitHub-Event", "push"),
+            ("X-Hub-Signature-256", &sig),
+            ("Content-Type", "application/json"),
+        ],
+        Some(push_payload.as_bytes()),
+    );
+    assert_eq!(st, 200, "{resp_txt}");
+    let wh_reply: Value = serde_json::from_str(&resp_txt).unwrap();
+    assert_eq!(wh_reply["action"], "deployed");
+    assert_eq!(wh_reply["deploy"]["ok"], true);
+    assert_eq!(wh_reply["deploy"]["sync"]["commit"], c3);
+    assert!(wh_reply["deploy"]["prewarm"].is_null());
+    assert!(wh_reply["deploy"]["arm_upgrade"].is_null());
+    assert!(wh_reply["deploy"]["restarted_pid"].is_null());
+    assert_eq!(fs::read_to_string(live.join("code/game.dm")).unwrap(), "// v3\n");
+    assert_eq!(fs::read_to_string(live.join("config/config.txt")).unwrap(), prod_cfg);
+    assert_eq!(hot_reload_hits.load(Ordering::SeqCst), 2);
+
+    // 7. Explicit POST /deploy on external_managed succeeds cleanly without prewarm/arm_upgrade.
+    fs::write(seed.join("code/game.dm"), "// v4\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v4"]);
+    let c4 = git_in(&seed, &["rev-parse", "HEAD"]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    let (st, dep) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ext-live/deploy"),
+        tok,
+        &[],
+        Some(&json!({"mode": "immediate"})),
+    );
+    assert_eq!(st, 200, "{dep}");
+    assert_eq!(dep["ok"], true);
+    assert_eq!(dep["sync"]["commit"], c4);
+    assert!(dep["prewarm"].is_null());
+    assert!(dep["arm_upgrade"].is_null());
+    assert!(dep["restarted_pid"].is_null());
+    assert_eq!(hot_reload_hits.load(Ordering::SeqCst), 3);
+
+    // 8. Dirty tracked file outside config/ is refused cleanly without clobbering local edits!
+    fs::write(live.join("code/game.dm"), "// dirty local edit\n").unwrap();
+    fs::write(seed.join("code/game.dm"), "// v5\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v5"]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    let (st, dirty_err) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ext-live/git/sync"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 400, "{dirty_err}");
+    assert!(
+        dirty_err["error"].as_str().unwrap_or("").contains("code/game.dm"),
+        "{dirty_err}"
+    );
+    assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), c4);
+    assert_eq!(
+        fs::read_to_string(live.join("code/game.dm")).unwrap(),
+        "// dirty local edit\n"
+    );
+    assert_eq!(hot_reload_hits.load(Ordering::SeqCst), 3);
+
+    // 9. Incoming commit conflicting with locally modified config/config.txt is refused cleanly!
+    git_in(&live, &["checkout", "--", "code/game.dm"]);
+    fs::write(seed.join("config/config.txt"), "SERVERNAME UpstreamConflict\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v6 config conflict"]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    let (st, cfg_err) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ext-live/git/sync"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 400, "{cfg_err}");
+    assert!(
+        cfg_err["error"].as_str().unwrap_or("").contains("config/config.txt"),
+        "{cfg_err}"
+    );
+    assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), c4);
+    assert_eq!(fs::read_to_string(live.join("config/config.txt")).unwrap(), prod_cfg);
+    assert_eq!(hot_reload_hits.load(Ordering::SeqCst), 3);
+
+    // 10. Shut down mock server (offline): clean fast-forward still succeeds non-fatally!
+    stop_flag.store(true, Ordering::Relaxed);
+    mock_thread.join().unwrap();
+
+    fs::write(seed.join("config/config.txt"), "SERVERNAME Default\nMAX_POP 60\n").unwrap();
+    fs::write(seed.join("code/game.dm"), "// v7\n").unwrap();
+    git_in(&seed, &["add", "."]);
+    git_in(&seed, &["commit", "-m", "v7 revert config and update code"]);
+    let c7 = git_in(&seed, &["rev-parse", "HEAD"]);
+    git_in(&seed, &["push", "origin", "master"]);
+
+    let (st, sync_offline) = http_json(
+        "POST",
+        &format!("{base}/api/v1/instances/ext-live/git/sync"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{sync_offline}");
+    assert_eq!(sync_offline["commit"], c7);
+    assert_eq!(fs::read_to_string(live.join("code/game.dm")).unwrap(), "// v7\n");
+    assert_eq!(fs::read_to_string(live.join("config/config.txt")).unwrap(), prod_cfg);
+
+    let (st, logs_after) = http_json(
+        "GET",
+        &format!("{base}/api/v1/instances/ext-live/logs?tail=50"),
+        tok,
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "{logs_after}");
+    assert!(
+        logs_after["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["text"].as_str().unwrap_or("").contains("non-fatal")),
+        "expected non-fatal offline hot-reload warning in logs: {logs_after}"
+    );
+}

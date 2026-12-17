@@ -26,7 +26,7 @@ pub(crate) struct Diagnostic {
     pub timestamp_ms: u64,
 }
 
-pub(super) fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
@@ -42,6 +42,7 @@ struct AuditState {
     last_changed_files: Vec<String>,
     recompiled_procs: Vec<String>,
     total_procs_reloaded: u64,
+    total_vars_reloaded: u64,
     total_assets_reloaded: u64,
     errors: Vec<Diagnostic>,
 }
@@ -166,6 +167,7 @@ impl Admin {
             "last_changed_files": audit.last_changed_files,
             "recompiled_procs": audit.recompiled_procs,
             "total_procs_reloaded": audit.total_procs_reloaded,
+            "total_vars_reloaded": audit.total_vars_reloaded,
             "total_assets_reloaded": audit.total_assets_reloaded,
             "rsc_rev": self.rsc_rev.load(Ordering::Relaxed),
             "skin_rev": self.skin_rev.load(Ordering::Relaxed),
@@ -189,6 +191,8 @@ impl Admin {
 struct Report {
     ok: bool,
     procs_reloaded: usize,
+    vars_reloaded: usize,
+    structural_reload: bool,
     assets_reloaded: usize,
     skin_reloaded: bool,
     i18n_reloaded: bool,
@@ -205,6 +209,9 @@ struct Report {
 struct Batch {
     report: Report,
     procs: Vec<sources::Patch>,
+    hot_chains: Vec<crate::interp::HotProcChainPatch>,
+    hot_vars: Vec<crate::interp::HotVarPatch>,
+    structural_commit: Option<Arc<std::sync::atomic::AtomicU8>>,
     assets: BTreeSet<String>,
     changed_files: BTreeSet<String>,
     catalogs: Vec<(String, Option<crate::i18n::Catalog>)>,
@@ -222,6 +229,8 @@ struct Batch {
 impl Batch {
     fn empty(&self) -> bool {
         self.procs.is_empty()
+            && self.hot_chains.is_empty()
+            && self.hot_vars.is_empty()
             && self.assets.is_empty()
             && self.catalogs.is_empty()
             && self.skin.is_none()
@@ -249,6 +258,7 @@ impl Runtime {
         dme: &Path,
         vm: &Vm,
         history: BootHistory,
+        defines: &[(String, String)],
         skins: Vec<PathBuf>,
         skin: Option<&Value>,
         interval: Option<Duration>,
@@ -262,6 +272,7 @@ impl Runtime {
             .map(|s| s["fonts"].clone())
             .unwrap_or_else(|| json!([]));
         let dme = dme.to_owned();
+        let defines = defines.to_vec();
         let mut initial_watched = 1 + skins.len();
         files.for_each(|p| {
             if p.extension().is_some_and(|ext| ext == "dm") {
@@ -295,6 +306,7 @@ impl Runtime {
                 dm::Context::from_files(files.clone()),
                 tree,
                 dme.clone(),
+                defines,
                 history,
             );
             watch::Watch::new(&dme, &files, skins, source, fonts, boot)
@@ -410,17 +422,74 @@ impl Runtime {
         let report = &mut batch.report;
         let apply_start = batch.started_at.unwrap_or_else(Instant::now);
         report.changed_files = batch.changed_files.into_iter().collect();
-        let mut changed_names = crate::fast::HashSet::default();
-        // Atomic rollback guarantee: if any compile/parse error occurred in this
-        // batch, leave the running world's bytecode completely untouched.
-        if report.errors.is_empty() {
+        let mut slot_changed_names = crate::fast::HashSet::default();
+        let mut structural_types = crate::fast::HashSet::default();
+        let mut structural_names = crate::fast::HashSet::default();
+
+        // Filter unchanged slot and chain patches, then atomically pre-validate
+        // every patch before mutating ANY VM state (even under `--lenient`).
+        let mut pending_procs = Vec::new();
+        let mut pending_chains = Vec::new();
+        if report.errors.is_empty() && report.needs_reboot.is_empty() {
             for (ty, idx, name, value) in batch.procs {
-                let old = vm.active_proc(&vm.tree[ty].procs[name].value[idx]);
-                if old.code == value.code && old.parameters == value.parameters {
+                if let Some(old) = vm.active_proc_at(ty, idx, name) {
+                    if sources::proc_value_eq_no_loc(old, &value) {
+                        continue;
+                    }
+                }
+                pending_procs.push((ty, idx, name, value));
+            }
+            for chain in batch.hot_chains {
+                let unchanged = (0..chain.values.len()).all(|idx| {
+                    vm.active_proc_at(chain.ty, idx, &chain.name)
+                        .is_some_and(|old| sources::proc_value_eq_no_loc(old, &chain.values[idx]))
+                }) && vm
+                    .active_proc_at(chain.ty, chain.values.len(), &chain.name)
+                    .is_none();
+                if unchanged {
                     continue;
                 }
+                pending_chains.push(chain);
+            }
+
+            // Phase 1: Atomic pre-validation (zero VM mutations).
+            for (ty, idx, name, value) in &pending_procs {
+                if !vm.can_install_proc(*ty, *idx, name, value) {
+                    report.needs_reboot.push(format!(
+                        "changed proc-static layout {}/{name}",
+                        vm.type_path(*ty).trim_end_matches('/')
+                    ));
+                }
+            }
+            for chain in &pending_chains {
+                if !vm.can_install_proc_chain(chain.ty, &chain.name, &chain.values) {
+                    report.needs_reboot.push(format!(
+                        "changed proc-static layout {}/{}",
+                        vm.type_path(chain.ty).trim_end_matches('/'),
+                        chain.name
+                    ));
+                }
+            }
+            for var in &batch.hot_vars {
+                if !vm.can_install_hot_var(var) {
+                    report.needs_reboot.push(format!(
+                        "incompatible hot var {}/var/{}",
+                        vm.type_path(var.ty).trim_end_matches('/'),
+                        var.name
+                    ));
+                }
+            }
+        }
+
+        // Phase 2: Atomic apply — only mutate VM when ZERO errors AND ZERO needs_reboot.
+        let can_apply = report.errors.is_empty() && report.needs_reboot.is_empty();
+        if can_apply {
+            if !batch.hot_vars.is_empty() {
+                report.vars_reloaded = vm.install_hot_vars(batch.hot_vars);
+            }
+            for (ty, idx, name, value) in pending_procs {
                 if vm.install_proc(ty, idx, name, value) {
-                    changed_names.insert(name);
+                    slot_changed_names.insert(name);
                     report.procs_reloaded += 1;
                     let owner = vm.type_path(ty).trim_end_matches('/');
                     let full = if owner.is_empty() {
@@ -432,13 +501,54 @@ impl Runtime {
                 } else {
                     report.needs_reboot.push(format!(
                         "changed proc-static layout {}/{name}",
-                        vm.type_path(ty)
+                        vm.type_path(ty).trim_end_matches('/')
                     ));
                 }
             }
+            for chain in pending_chains {
+                let ty = chain.ty;
+                let name_for_report = chain.name.clone();
+                if let Some(stable_name) = vm.install_proc_chain(chain) {
+                    structural_types.insert(ty);
+                    structural_names.insert(stable_name);
+                    report.procs_reloaded += 1;
+                    let owner = vm.type_path(ty).trim_end_matches('/');
+                    let full = if owner.is_empty() {
+                        format!("/proc/{name_for_report}")
+                    } else {
+                        format!("{owner}/{name_for_report}")
+                    };
+                    report.recompiled_procs.push(full);
+                } else {
+                    report.needs_reboot.push(format!(
+                        "incompatible proc chain {}/{name_for_report}",
+                        vm.type_path(ty).trim_end_matches('/')
+                    ));
+                }
+            }
+        } else {
+            report.structural_reload = false;
         }
-        if !changed_names.is_empty() {
-            vm.invalidate_proc_settings(&changed_names);
+
+        if let Some(commit) = batch.structural_commit {
+            let applied = can_apply && report.needs_reboot.is_empty();
+            commit.store(
+                if applied {
+                    sources::COMMIT_APPLIED
+                } else {
+                    sources::COMMIT_REJECTED
+                },
+                Ordering::Release,
+            );
+        }
+
+        if !structural_names.is_empty() {
+            vm.invalidate_structural_procs(&structural_types, &structural_names);
+        }
+        if !slot_changed_names.is_empty() {
+            vm.invalidate_proc_settings(&slot_changed_names);
+        }
+        if !structural_names.is_empty() || !slot_changed_names.is_empty() {
             for id in vm.clients.keys() {
                 vm.send_verbs(*id);
             }
@@ -534,6 +644,7 @@ impl Runtime {
         if batch.is_scan {
             let mut audit = self.admin.audit.write().unwrap();
             let applied_any = report.procs_reloaded > 0
+                || report.vars_reloaded > 0
                 || report.assets_reloaded > 0
                 || report.skin_reloaded
                 || report.i18n_reloaded
@@ -543,6 +654,7 @@ impl Runtime {
             } else if applied_any {
                 audit.reload_count += 1;
                 audit.total_procs_reloaded += report.procs_reloaded as u64;
+                audit.total_vars_reloaded += report.vars_reloaded as u64;
                 audit.total_assets_reloaded += report.assets_reloaded as u64;
             }
             if !report.ok || applied_any || !report.changed_files.is_empty() {
@@ -602,6 +714,7 @@ mod tests {
             &dme,
             &vm,
             history,
+            &[],
             vec![],
             None,
             None,
@@ -850,6 +963,358 @@ mod tests {
         assert_eq!(after["ok"], true, "{after}");
         assert!(after["needs_reboot"].as_array().unwrap().is_empty());
         assert_eq!(eval_val(&mut vm), "v3");
+        assert!(runtime.needs_reboot_pending());
+    }
+
+    fn eval_global(vm: &mut Vm, proc_name: &str) -> String {
+        let mut frame = crate::interp::Frame::new(crate::value::Value::Null, crate::value::Value::Null);
+        let res = vm.call_global_pub(&mut frame, proc_name, vec![]).unwrap();
+        vm.flat(&res).to_string()
+    }
+
+    #[test]
+    fn structural_hot_reload_new_file_define_and_global_proc() {
+        let base_game = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/helper
+    var/datum/untouched = new /datum()
+/proc/val()
+    return \"v1\"
+";
+        let (dir, dme, mut vm, mut runtime, _sockets) = setup_world(base_game);
+        assert_eq!(eval_val(&mut vm), "v1");
+
+        // 1. Add brand-new .dm file BEFORE game.dm in .dme (testing FileId shift +
+        // untouched complex var!), define a new #define macro, and add a new global proc.
+        let geom_path = dir.path().join("pixel_geometry.dm");
+        std::fs::write(
+            &geom_path,
+            "#define PIXEL_SCALE 32\n/proc/pixel_dist(x, y)\n    return (x + y) * PIXEL_SCALE\n",
+        )
+        .unwrap();
+        std::fs::write(&dme, "#include \"pixel_geometry.dm\"\n#include \"game.dm\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("game.dm"),
+            "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/helper
+    var/datum/untouched = new /datum()
+/proc/val()
+    return \"[pixel_dist(2, 3)]:[PIXEL_SCALE]\"
+",
+        )
+        .unwrap();
+
+        let report = run_action(&mut runtime, &mut vm, Action::Scan(None));
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["structural_reload"], true, "{report}");
+        assert!(
+            report["needs_reboot"].as_array().unwrap().is_empty(),
+            "unexpected needs_reboot: {report}"
+        );
+        assert!(!runtime.needs_reboot_pending());
+        assert_eq!(eval_val(&mut vm), "160:32");
+
+        // 2. Follow-up edit to the newly enrolled pixel_geometry.dm stays on the fast path.
+        std::fs::write(
+            &geom_path,
+            "#define PIXEL_SCALE 32\n/proc/pixel_dist(x, y)\n    return (x + y) * PIXEL_SCALE + 1\n",
+        )
+        .unwrap();
+        let fast = run_action(&mut runtime, &mut vm, Action::Scan(None));
+        assert_eq!(fast["ok"], true, "{fast}");
+        assert_eq!(fast["structural_reload"], false, "{fast}");
+        assert!(fast["needs_reboot"].as_array().unwrap().is_empty(), "{fast}");
+        assert_eq!(eval_val(&mut vm), "161:32");
+
+        // 3. Reverting the fast-patched proc during a subsequent structural reload
+        // (adding a new #define) must not be missed by baseline diffing.
+        std::fs::write(
+            &geom_path,
+            "#define PIXEL_SCALE 32\n#define PIXEL_BONUS 7\n/proc/pixel_dist(x, y)\n    return (x + y) * PIXEL_SCALE\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("game.dm"),
+            "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/helper
+    var/datum/untouched = new /datum()
+/proc/val()
+    return \"[pixel_dist(2, 3) + PIXEL_BONUS]\"
+",
+        )
+        .unwrap();
+        let revert_struct = run_action(&mut runtime, &mut vm, Action::Scan(None));
+        assert_eq!(revert_struct["ok"], true, "{revert_struct}");
+        assert_eq!(revert_struct["structural_reload"], true, "{revert_struct}");
+        assert!(revert_struct["needs_reboot"].as_array().unwrap().is_empty());
+        assert_eq!(eval_val(&mut vm), "167");
+        assert!(!runtime.needs_reboot_pending());
+    }
+
+    #[test]
+    fn structural_hot_reload_new_vars_on_live_heap_instances() {
+        let initial = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/timed_action
+    var/label = \"base\"
+var/datum/timed_action/live_inst
+/world/New()
+    ..()
+    live_inst = new /datum/timed_action()
+/proc/inspect_live()
+    return live_inst.label
+/proc/inspect_new()
+    var/datum/timed_action/fresh = new /datum/timed_action()
+    return fresh.label
+";
+        let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(initial);
+        assert_eq!(eval_global(&mut vm, "inspect_live"), "base");
+
+        // Add new scalar, string, empty list(), static, and global vars while
+        // `live_inst` is already allocated on the heap.
+        let updated = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/timed_action
+    var/label = \"base\"
+    var/duration = 25
+    var/tag_name = \"steady\"
+    var/list/callbacks = list()
+    var/static/active_count = 7
+var/datum/timed_action/live_inst
+var/global_bonus = 10
+/world/New()
+    ..()
+    live_inst = new /datum/timed_action()
+/proc/inspect_live()
+    var/before = live_inst.duration
+    live_inst.duration = 99
+    live_inst.callbacks += \"cb1\"
+    return \"[before]->[live_inst.duration]:[live_inst.tag_name]:[live_inst.callbacks.len]:[live_inst.active_count]:[global_bonus]\"
+/proc/check_live_persisted()
+    return \"[live_inst.duration]:[live_inst.callbacks.len]\"
+/proc/inspect_new()
+    var/datum/timed_action/fresh = new /datum/timed_action()
+    return \"[fresh.duration]:[fresh.tag_name]:[fresh.callbacks.len]\"
+";
+        std::fs::write(dir.path().join("game.dm"), updated).unwrap();
+        let report = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["structural_reload"], true, "{report}");
+        assert!(
+            report["vars_reloaded"].as_u64().unwrap() >= 5,
+            "expected >=5 vars reloaded: {report}"
+        );
+        assert!(
+            report["needs_reboot"].as_array().unwrap().is_empty(),
+            "unexpected needs_reboot: {report}"
+        );
+        assert!(!runtime.needs_reboot_pending());
+
+        // Existing heap instance reads defaults and mutates independently.
+        assert_eq!(eval_global(&mut vm, "inspect_live"), "25->99:steady:1:7:10");
+        assert_eq!(eval_global(&mut vm, "check_live_persisted"), "99:1");
+        // Newly allocated instance gets fresh defaults & its own empty list.
+        assert_eq!(eval_global(&mut vm, "inspect_new"), "25:steady:0");
+    }
+
+    #[test]
+    fn structural_hot_reload_new_member_proc_and_subclass_override_invalidates_call_ic() {
+        let initial = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/animal
+/datum/animal/proc/speak()
+    return \"base\"
+/datum/animal/dog
+var/datum/animal/base_pet
+var/datum/animal/dog/dog_pet
+/world/New()
+    ..()
+    base_pet = new /datum/animal()
+    dog_pet = new /datum/animal/dog()
+/proc/dispatch_loop()
+    var/out = \"\"
+    for(var/i = 1 to 4)
+        out = \"[base_pet.speak()]:[dog_pet.speak()]\"
+    return out
+/proc/call_greet()
+    return \"none\"
+";
+        let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(initial);
+        vm.vm_enabled = true;
+        // Warm compiled bytecode & CallIC inline caches before hot reload.
+        assert_eq!(eval_global(&mut vm, "dispatch_loop"), "base:base");
+        assert_eq!(eval_global(&mut vm, "dispatch_loop"), "base:base");
+
+        // Add a brand-new member proc AND a brand-new subclass override calling ..()
+        // WITHOUT modifying `dispatch_loop()` so its compiled CallIC must be invalidated.
+        let updated = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/animal
+/datum/animal/proc/speak()
+    return \"base\"
+/datum/animal/proc/greet(who)
+    return \"hi [who]\"
+/datum/animal/dog
+/datum/animal/dog/speak()
+    return \"[..()]-woof\"
+var/datum/animal/base_pet
+var/datum/animal/dog/dog_pet
+/world/New()
+    ..()
+    base_pet = new /datum/animal()
+    dog_pet = new /datum/animal/dog()
+/proc/dispatch_loop()
+    var/out = \"\"
+    for(var/i = 1 to 4)
+        out = \"[base_pet.speak()]:[dog_pet.speak()]\"
+    return out
+/proc/call_greet()
+    return dog_pet.greet(\"world\")
+";
+        std::fs::write(dir.path().join("game.dm"), updated).unwrap();
+        let report = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["structural_reload"], true, "{report}");
+        assert!(report["needs_reboot"].as_array().unwrap().is_empty(), "{report}");
+        assert!(!runtime.needs_reboot_pending());
+
+        // Unmodified dispatch_loop() must hit the new /datum/animal/dog/speak() override.
+        assert_eq!(eval_global(&mut vm, "dispatch_loop"), "base:base-woof");
+        assert_eq!(eval_global(&mut vm, "call_greet"), "hi world");
+    }
+
+    #[test]
+    fn lenient_mode_atomically_skips_all_installs_on_unreloadable_structural_change() {
+        let make_src = |ver: &str, child_parent: &str, extra: &str| {
+            format!(
+                "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/base
+/datum/other
+/datum/child
+    parent_type = {child_parent}
+/proc/val()
+    return \"{ver}\"
+{extra}
+"
+            )
+        };
+        let (dir, dme, mut vm, mut runtime, _sockets) =
+            setup_world(&make_src("v1", "/datum/base", ""));
+        vm.lenient = true;
+        assert_eq!(eval_val(&mut vm), "v1");
+
+        // 1. New /datum type + valid new var + edited proc -> MUST atomically skip ALL installs.
+        std::fs::write(
+            dir.path().join("game.dm"),
+            make_src(
+                "v2_should_not_apply",
+                "/datum/base",
+                "/datum/base/var/safe_var = 1\n/datum/unloaded\n    var/x = 1",
+            ),
+        )
+        .unwrap();
+        let r1 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+        assert_eq!(r1["ok"], true, "{r1}");
+        assert_eq!(r1["procs_reloaded"], 0, "{r1}");
+        assert_eq!(r1["vars_reloaded"], 0, "{r1}");
+        assert!(!r1["needs_reboot"].as_array().unwrap().is_empty(), "{r1}");
+        assert!(runtime.needs_reboot_pending());
+        assert_eq!(eval_val(&mut vm), "v1");
+
+        // 2. Changed parent_type + edited proc -> MUST atomically skip proc install.
+        std::fs::write(
+            dir.path().join("game.dm"),
+            make_src("v3_should_not_apply", "/datum/other", ""),
+        )
+        .unwrap();
+        let r2 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+        assert_eq!(r2["ok"], true, "{r2}");
+        assert_eq!(r2["procs_reloaded"], 0, "{r2}");
+        assert!(
+            r2["needs_reboot"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str().is_some_and(|s| s.contains("parent_type"))),
+            "{r2}"
+        );
+        assert_eq!(eval_val(&mut vm), "v1");
+
+        // 3. Impure non-constant new var initializer + edited proc -> MUST atomically skip ALL.
+        std::fs::write(
+            dir.path().join("game.dm"),
+            make_src(
+                "v4_should_not_apply",
+                "/datum/base",
+                "/datum/base/var/impure = new /datum/other()",
+            ),
+        )
+        .unwrap();
+        let r3 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+        assert_eq!(r3["ok"], true, "{r3}");
+        assert_eq!(r3["procs_reloaded"], 0, "{r3}");
+        assert_eq!(r3["vars_reloaded"], 0, "{r3}");
+        assert!(
+            r3["needs_reboot"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str().is_some_and(|s| s.contains("impure"))),
+            "{r3}"
+        );
+        assert_eq!(eval_val(&mut vm), "v1");
+
+        // 4. Missing #include in .dme under --lenient -> hard compile error, atomic skip.
+        std::fs::write(&dme, "#include \"does_not_exist.dm\"\n#include \"game.dm\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("game.dm"),
+            make_src("v5_should_not_apply", "/datum/base", ""),
+        )
+        .unwrap();
+        let r4 = run_action(&mut runtime, &mut vm, Action::Scan(None));
+        assert_eq!(r4["ok"], false, "{r4}");
+        assert_eq!(r4["procs_reloaded"], 0, "{r4}");
+        assert!(!r4["errors"].as_array().unwrap().is_empty(), "{r4}");
+        assert_eq!(eval_val(&mut vm), "v1");
+
+        // 5. Fix .dme and make a clean edit -> reloads cleanly while needs_reboot_pending stays latched.
+        std::fs::write(&dme, "#include \"game.dm\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("game.dm"),
+            make_src("v_clean", "/datum/base", ""),
+        )
+        .unwrap();
+        let r5 = run_action(&mut runtime, &mut vm, Action::Scan(None));
+        assert_eq!(r5["ok"], true, "{r5}");
+        assert!(r5["needs_reboot"].as_array().unwrap().is_empty(), "{r5}");
+        assert_eq!(eval_val(&mut vm), "v_clean");
         assert!(runtime.needs_reboot_pending());
     }
 }

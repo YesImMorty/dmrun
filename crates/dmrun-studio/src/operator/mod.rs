@@ -77,6 +77,57 @@ fn automatic_sync_blocker(d: &store::DeploymentStatus) -> Option<&'static str> {
     }
 }
 
+/// Send an HTTP request directly to a loopback DMRun listener, explicitly
+/// bypassing `HTTP_PROXY`/`HTTPS_PROXY` environment variables that may be
+/// configured on Studio for upstream Git remotes.
+fn loopback_proxy_request(
+    base: &str,
+    method: &str,
+    path: &str,
+    json_body: Option<&serde_json::Value>,
+    token: Option<&str>,
+) -> crate::StudioResponse {
+    use std::io::Read;
+    let url = format!("{base}{path}");
+    let agent = ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .redirects(0)
+        .timeout(Duration::from_secs(10))
+        .build();
+    let mut req = agent.request(method, &url);
+    if let Some(tok) = token {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    let result = if let Some(body) = json_body {
+        req.set("Content-Type", "application/json")
+            .send_string(&body.to_string())
+    } else {
+        req.call()
+    };
+    match result {
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => {
+            let status = resp.status();
+            let ctype = resp
+                .header("Content-Type")
+                .unwrap_or("application/json; charset=utf-8")
+                .to_string();
+            let mut bytes = Vec::new();
+            let limit = if method == "GET" && path.starts_with("/admin/incidents/") {
+                36 << 20
+            } else {
+                16 << 20
+            };
+            if resp.into_reader().take(limit + 1).read_to_end(&mut bytes).is_err()
+                || bytes.len() as u64 > limit
+            {
+                return crate::StudioResponse::error(502, "incomplete or oversized dmrun response");
+            }
+            crate::StudioResponse::bytes(status, ctype, bytes)
+        }
+        Err(e) => crate::StudioResponse::error(502, format!("failed to reach target {url}: {e}")),
+    }
+}
+
 /// High-level Operator coordinator wiring Store + Git + ConfigFiles + Supervisor + background loops.
 pub struct OperatorManager {
     pub store: Arc<Store>,
@@ -131,7 +182,7 @@ impl OperatorManager {
             return StudioResponse::error(400, "round controls require a loopback listener");
         };
         let token = rec.config.admin_token.trim();
-        let mut response = crate::developer::proxy_request(
+        let mut response = loopback_proxy_request(
             &base, method, endpoint, body, (!token.is_empty()).then_some(token),
         );
         match response.status {
@@ -337,6 +388,85 @@ impl OperatorManager {
             bail!("instance '{instance_id}' has no repo_url configured");
         }
         let live = self.store.resolve_worktree_dir(&rec.config);
+        if rec.config.external_managed {
+            self.supervisor.push_studio_log(
+                instance_id,
+                format!(
+                    "syncing externally managed live worktree {} (branch={})",
+                    live.display(),
+                    rec.config.branch
+                ),
+            );
+            let sync = lock_checkout(&live, true).and_then(|_checkout| {
+                git::fast_forward_live_worktree(&live, &rec.config.repo_url, &rec.config.branch)
+            });
+            let now = now_ms();
+            let res = match sync {
+                Ok(r) => r,
+                Err(e) => {
+                    let failures = rec.runtime.pull_failures.saturating_add(1);
+                    let retry = retry_delay_ms(failures, rand::random());
+                    self.store.mutate_record(instance_id, true, |r| {
+                        r.runtime.pull_failures = failures;
+                        r.runtime.next_pull_at_ms = Some(now.saturating_add(retry));
+                        r.runtime.deployment.candidate_commit = None;
+                        r.runtime.deployment.candidate_sha256 = None;
+                        r.runtime.deployment.base_commit = None;
+                        r.runtime.deployment.transition("failed", Some("sync_failed"));
+                    })?;
+                    return Err(e);
+                }
+            };
+            self.store.mutate_record(instance_id, true, |r| {
+                let runtime = &mut r.runtime;
+                if let Some(ref prev) = res.previous_commit {
+                    if prev != &res.commit {
+                        runtime.previous_commit = Some(prev.clone());
+                    }
+                }
+                runtime.git_commit = Some(res.commit.clone());
+                runtime.git_branch = Some(res.branch.clone());
+                runtime.git_dirty = false;
+                runtime.last_pull_at_ms = Some(now);
+                runtime.next_pull_at_ms = None;
+                runtime.pull_failures = 0;
+                runtime.deployment.candidate_commit = None;
+                runtime.deployment.base_commit = None;
+                runtime.deployment.candidate_sha256 = None;
+                runtime.deployment.transition("synced", None);
+            })?;
+            self.supervisor
+                .push_studio_log(instance_id, res.message.clone());
+
+            if !res.changed_files.is_empty() && rec.config.hot_reload {
+                let body = serde_json::json!({});
+                let hr = self.proxy_round(instance_id, "POST", "/admin/hot-reload", Some(&body));
+                let raw_body = String::from_utf8_lossy(&hr.body);
+                let snippet: String = raw_body.trim().chars().take(240).collect();
+                if (200..300).contains(&hr.status) {
+                    self.supervisor.push_studio_log(
+                        instance_id,
+                        format!(
+                            "live hot-reload triggered for {} changed file(s) (HTTP {}): {}",
+                            res.changed_files.len(),
+                            hr.status,
+                            snippet
+                        ),
+                    );
+                } else {
+                    self.supervisor.push_studio_log(
+                        instance_id,
+                        format!(
+                            "live hot-reload trigger skipped/failed (non-fatal, HTTP {}): {}",
+                            hr.status,
+                            snippet
+                        ),
+                    );
+                }
+            }
+            return Ok(res);
+        }
+
         let staged = intent != SyncIntent::Manual || self.supervisor.is_running(instance_id);
         let target = if staged { self.store.candidate_dir(&rec.config)? } else { live.clone() };
         self.supervisor.push_studio_log(instance_id, format!(
@@ -523,6 +653,33 @@ impl OperatorManager {
     ) -> anyhow::Result<DeployResult> {
         if sync_res.as_ref().is_some_and(|s| s.merge_results.iter().any(|m| m.enabled && m.status != "merged")) {
             bail!("deployment cancelled because an enabled test merge failed");
+        }
+        if let Some(rec) = self.store.get(instance_id) {
+            if rec.config.external_managed {
+                let message = match (&sync_res, rec.config.hot_reload) {
+                    (Some(s), true) if !s.changed_files.is_empty() => format!(
+                        "externally managed deploy complete: {} (live hot-reload triggered)",
+                        s.message
+                    ),
+                    (Some(s), false) if !s.changed_files.is_empty() => format!(
+                        "externally managed deploy complete: {} (hot-reload disabled)",
+                        s.message
+                    ),
+                    (Some(s), _) => format!("externally managed deploy complete: {}", s.message),
+                    (None, _) => {
+                        "externally managed instance has no repo_url configured".to_string()
+                    }
+                };
+                return Ok(DeployResult {
+                    ok: true,
+                    mode: mode.to_string(),
+                    sync: sync_res,
+                    prewarm: None,
+                    arm_upgrade: None,
+                    restarted_pid: None,
+                    message,
+                });
+            }
         }
         let prewarm = self.supervisor.prewarm_checked(instance_id)?;
         let running = self.supervisor.is_running(instance_id);
@@ -756,5 +913,155 @@ mod tests {
             d.transition(phase, reason);
             assert_eq!(automatic_sync_blocker(&d), None);
         }
+    }
+
+    #[test]
+    fn external_managed_auto_pull_fast_forwards_and_triggers_hot_reload() {
+        use std::process::Command;
+        use std::sync::atomic::AtomicUsize;
+
+        fn git_in(dir: &Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args([
+                    "-c", "user.name=Test",
+                    "-c", "user.email=test@example.com",
+                    "-c", "commit.gpgSign=false",
+                    "-c", "init.defaultBranch=master",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("origin.git");
+        let seed = dir.path().join("seed");
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        git_in(&bare, &["init", "--bare"]);
+        git_in(&seed, &["init"]);
+        std::fs::create_dir_all(seed.join("config")).unwrap();
+        std::fs::write(seed.join("config/config.txt"), "SERVERNAME Default\n").unwrap();
+        std::fs::write(seed.join("game.dm"), "// v1\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v1"]);
+        let c1 = git_in(&seed, &["rev-parse", "HEAD"]);
+        let bare_url = format!("file://{}", bare.display());
+        git_in(&seed, &["remote", "add", "origin", &bare_url]);
+        git_in(&seed, &["push", "origin", "master"]);
+        git_in(dir.path(), &["clone", &bare_url, live.to_str().unwrap()]);
+        std::fs::write(live.join("config/config.txt"), "SERVERNAME Prod\n").unwrap();
+
+        let mock = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = mock.server_addr().to_ip().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let worker = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok(Some(req)) = mock.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
+                };
+                if req.method().as_str() == "POST" && req.url() == "/admin/hot-reload" {
+                    let ok_auth = req.headers().iter().any(|h| {
+                        h.field.equiv("Authorization") && h.value.as_str() == "Bearer ext-adm"
+                    });
+                    assert!(ok_auth, "expected Bearer ext-adm");
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(r#"{"ok":true,"reloaded":1}"#)
+                            .with_status_code(200),
+                    );
+                } else {
+                    let _ = req.respond(tiny_http::Response::empty(404));
+                }
+            }
+        });
+
+        let mgr = OperatorManager::new(
+            dir.path().join("studio"),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+        .unwrap();
+        let id = "ext-prod";
+        mgr.store
+            .create(
+                serde_json::from_value(json!({
+                    "id": id,
+                    "name": "External Prod",
+                    "repo_url": bare_url,
+                    "branch": "master",
+                    "worktree_dir": live.to_string_lossy(),
+                    "http_port": port,
+                    "bind_addr": "127.0.0.1",
+                    "admin_token": "ext-adm",
+                    "external_managed": true,
+                    "hot_reload": true,
+                    "auto_pull_interval_mins": 1,
+                    "auto_deploy_mode": "round_end"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        // Push v2 and run due auto-pulls!
+        std::fs::write(seed.join("game.dm"), "// v2\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v2"]);
+        let c2 = git_in(&seed, &["rev-parse", "HEAD"]);
+        git_in(&seed, &["push", "origin", "master"]);
+
+        mgr.run_due_auto_pulls();
+
+        let rec = mgr.store.get(id).unwrap();
+        assert_eq!(rec.runtime.git_commit.as_deref(), Some(c2.as_str()));
+        assert_eq!(rec.runtime.previous_commit.as_deref(), Some(c1.as_str()));
+        assert_eq!(rec.runtime.git_branch.as_deref(), Some("master"));
+        assert!(!rec.runtime.git_dirty);
+        assert!(rec.runtime.last_pull_at_ms.is_some());
+        assert_eq!(rec.runtime.pull_failures, 0);
+        assert_eq!(rec.runtime.deployment.phase, "synced");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read_to_string(live.join("config/config.txt")).unwrap(),
+            "SERVERNAME Prod\n"
+        );
+
+        // Shut down mock server, push v3, and confirm deploy_instance still succeeds cleanly
+        // (hot-reload unreachable is non-fatal, logged to Studio log hub).
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+
+        std::fs::write(seed.join("game.dm"), "// v3\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v3"]);
+        let c3 = git_in(&seed, &["rev-parse", "HEAD"]);
+        git_in(&seed, &["push", "origin", "master"]);
+
+        let deploy = mgr.deploy_instance(id, Some("immediate")).unwrap();
+        assert!(deploy.ok);
+        assert!(deploy.prewarm.is_none());
+        assert!(deploy.arm_upgrade.is_none());
+        assert!(deploy.restarted_pid.is_none());
+        assert_eq!(deploy.sync.as_ref().unwrap().commit, c3);
+        let logs = mgr.supervisor.log_hub(id).snapshot(50, 0);
+        assert!(
+            logs.iter().any(|l| l.text.contains("non-fatal")),
+            "expected non-fatal hot-reload warning in studio logs: {logs:?}"
+        );
     }
 }

@@ -502,7 +502,9 @@ impl<'a> CompProc<'a> {
         let name_str = self.vm.sym_str(sym);
         let mut cur = Some(self.owner_ty);
         while let Some(t) = cur.filter(|t| *t != root) {
-            if self.vm.ty(t).vars.contains_key(name_str) {
+            if self.vm.ty(t).vars.contains_key(name_str)
+                || (!self.vm.hot_var_types.is_empty() && self.vm.hot_var_decls.contains_key(&(t, sym)))
+            {
                 return false;
             }
             cur = self.vm.ty(t).parent_type_index();
@@ -3996,7 +3998,7 @@ impl Vm {
         if let Some(cached) = self.compiled_procs.get(&(ty, idx, pname)) {
             return cached.clone();
         }
-        let pv = self.active_proc(&self.tree[ty].procs[pname].value[idx]);
+        let pv = self.active_proc_at(ty, idx, pname).expect("proc must exist");
         let compiled = match compile_proc(self, ty, idx, pname, pv) {
             Ok(cp) => {
                 self.vm_stats.compiled_ok += 1;
@@ -4014,6 +4016,7 @@ impl Vm {
                 // drop executable statements + hydrated BodyStore expression arenas.
                 if self.vm_enabled
                     && self.hot_procs.is_empty()
+                    && self.hot_proc_chains.is_empty()
                     && cp.static_vars.is_empty()
                     && cp.spawn_specs.is_empty()
                     && cp.exprs.is_empty()
@@ -4805,5 +4808,335 @@ var/OUT = ""
             vm.boot(&[]).unwrap();
             assert_eq!(get_global_str(&mut vm, "OUT"), expected, "OUT vm={vm_enabled}");
         }
+    }
+
+    #[test]
+    fn hot_proc_chains_invalidate_call_ics_method_layout_and_parent_calls() {
+        let v1_src = r#"
+/datum/base
+    proc/greet()
+        return "base"
+    proc/with_static()
+        var/static/counter = 0
+        counter++
+        return counter
+
+/datum/base/mid
+
+/datum/base/mid/leaf
+    greet()
+        return "leaf:" + ..()
+
+/proc/run_greet(datum/base/x)
+    return x.greet()
+
+/proc/call_helper()
+    return 1
+
+/world/New()
+    return
+"#;
+        let v2_src = r#"
+/datum/base
+    proc/greet()
+        return "base"
+    greet()
+        return ..() + "!"
+    proc/brand_new()
+        return new_global(7)
+    proc/bad_new_static()
+        var/static/illegal = 1
+        return illegal
+    proc/with_static()
+        var/static/counter = 0
+        counter += 10
+        return counter
+
+/datum/base/mid
+    greet()
+        return "mid:" + ..()
+
+/datum/base/mid/leaf
+    greet()
+        return "leaf:" + ..()
+
+/proc/new_global(n)
+    return n * 3
+
+/proc/call_helper()
+    return new_global(10)
+
+/proc/run_greet(datum/base/x)
+    return x.greet()
+
+/world/New()
+    return
+"#;
+        let dir1 = tempfile::tempdir().unwrap();
+        let dme1 = dir1.path().join("v1.dme");
+        std::fs::write(&dme1, v1_src).unwrap();
+        let (ctx1, tree1, _) = crate::load(&dme1, false, None).unwrap();
+        let mut vm = Vm::new(ctx1, tree1, dir1.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let dme2 = dir2.path().join("v2.dme");
+        std::fs::write(&dme2, v2_src).unwrap();
+        let (_ctx2, tree2, _) = crate::load(&dme2, false, None).unwrap();
+
+        let ty_base = vm.find_type("/datum/base").unwrap();
+        let ty_mid = vm.find_type("/datum/base/mid").unwrap();
+        let ty_leaf = vm.find_type("/datum/base/mid/leaf").unwrap();
+        let root = vm.tree.root().index();
+
+        let mid_id = vm.instantiate(ty_mid).unwrap();
+        let leaf_id = vm.instantiate(ty_leaf).unwrap();
+        vm.set_var(&Value::Global, "G_MID", Value::Ref(mid_id)).unwrap();
+        vm.set_var(&Value::Global, "G_LEAF", Value::Ref(leaf_id)).unwrap();
+
+        // Warm up CallIC, proc_dispatch, method_layout, and parent_entry on v1.
+        let mut frame = crate::interp::Frame::new(Value::Null, Value::Null);
+        let r_mid = vm.call_global_pub(&mut frame, "run_greet", vec![(None, Value::Ref(mid_id))]).unwrap();
+        let r_leaf = vm.call_global_pub(&mut frame, "run_greet", vec![(None, Value::Ref(leaf_id))]).unwrap();
+        let r_help = vm.call_global_pub(&mut frame, "call_helper", vec![]).unwrap();
+        let r_st1 = vm.call_proc(Value::Ref(mid_id), "with_static", vec![], Value::Null).unwrap();
+        assert_eq!(vm.flat(&r_mid).as_ref(), "base");
+        assert_eq!(vm.flat(&r_leaf).as_ref(), "leaf:base");
+        assert_eq!(r_help.as_num(), Some(1.0));
+        assert_eq!(r_st1.as_num(), Some(1.0));
+
+        // Validation checks before applying.
+        let v2_base = tree2.find("/datum/base").unwrap().index();
+        let v2_mid = tree2.find("/datum/base/mid").unwrap().index();
+        let v2_root = tree2.root().index();
+
+        assert!(!vm.can_install_proc_chain(ty_base, "greet", &[]));
+        assert!(!vm.can_install_proc_chain(
+            ty_base,
+            "bad_new_static",
+            &tree2[v2_base].procs["bad_new_static"].value,
+        ));
+        assert!(vm.can_install_proc_chain(
+            ty_base,
+            "greet",
+            &tree2[v2_base].procs["greet"].value,
+        ));
+        assert!(vm.can_install_proc_chain(
+            ty_mid,
+            "greet",
+            &tree2[v2_mid].procs["greet"].value,
+        ));
+        assert!(vm.can_install_proc_chain(
+            ty_base,
+            "brand_new",
+            &tree2[v2_base].procs["brand_new"].value,
+        ));
+        assert!(vm.can_install_proc_chain(
+            root,
+            "new_global",
+            &tree2[v2_root].procs["new_global"].value,
+        ));
+        assert!(vm.can_install_proc(
+            ty_base,
+            0,
+            "with_static",
+            &tree2[v2_base].procs["with_static"].value[0],
+        ));
+
+        // Install structural proc chains + in-place proc body patches.
+        let mut affected = crate::fast::HashSet::default();
+        let mut names = crate::fast::HashSet::default();
+
+        for (ty, name, values) in [
+            (ty_base, "greet", tree2[v2_base].procs["greet"].value.clone()),
+            (ty_mid, "greet", tree2[v2_mid].procs["greet"].value.clone()),
+            (ty_base, "brand_new", tree2[v2_base].procs["brand_new"].value.clone()),
+            (root, "new_global", tree2[v2_root].procs["new_global"].value.clone()),
+        ] {
+            let pname = vm
+                .install_proc_chain(crate::interp::HotProcChainPatch {
+                    ty,
+                    name: name.to_owned(),
+                    values,
+                })
+                .expect("chain install must succeed");
+            affected.insert(ty);
+            names.insert(pname);
+        }
+        assert!(vm.install_proc(
+            root,
+            0,
+            "call_helper",
+            tree2[v2_root].procs["call_helper"].value[0].clone(),
+        ));
+        names.insert("call_helper");
+        assert!(vm.install_proc(
+            ty_base,
+            0,
+            "with_static",
+            tree2[v2_base].procs["with_static"].value[0].clone(),
+        ));
+        names.insert("with_static");
+
+        vm.invalidate_structural_procs(&affected, &names);
+
+        // Verify CallIC invalidation, method_layout recomputation, extended chain `..()`,
+        // intermediate override insertion into `parent_entry`, brand-new global/method,
+        // and preserved proc-local static state!
+        let r_mid2 = vm.call_global_pub(&mut frame, "run_greet", vec![(None, Value::Ref(mid_id))]).unwrap();
+        let r_leaf2 = vm.call_global_pub(&mut frame, "run_greet", vec![(None, Value::Ref(leaf_id))]).unwrap();
+        let r_help2 = vm.call_global_pub(&mut frame, "call_helper", vec![]).unwrap();
+        let r_new = vm.call_proc(Value::Ref(mid_id), "brand_new", vec![], Value::Null).unwrap();
+        let r_st2 = vm.call_proc(Value::Ref(mid_id), "with_static", vec![], Value::Null).unwrap();
+        assert_eq!(vm.flat(&r_mid2).as_ref(), "mid:base!");
+        assert_eq!(vm.flat(&r_leaf2).as_ref(), "leaf:mid:base!");
+        assert_eq!(r_help2.as_num(), Some(30.0));
+        assert_eq!(r_new.as_num(), Some(21.0));
+        assert_eq!(r_st2.as_num(), Some(11.0));
+    }
+
+    #[test]
+    fn hot_vars_swap_live_defaults_and_reject_conflicts_or_impure_inits() {
+        let v1_src = r#"
+var/global/G_EXISTING = 1
+
+/datum/unit
+    var/hp = 100
+    var/static/total = 5
+
+/datum/unit/boss
+    hp = 500
+
+/proc/read_hp(datum/unit/u)
+    return u.hp
+
+/world/New()
+    return
+"#;
+        let v2_src = r#"
+var/global/G_EXISTING = 1
+var/global/G_HOT = 42
+
+/datum/unit
+    var/hp = 200
+    var/armor = 25
+    var/list/buffs = list()
+    var/datum/unit/target = null
+    var/static/total = 5
+    var/static/bonus = 12
+    var/list/bad_list = list(1, 2)
+    var/bad_new = new /datum/unit()
+
+/datum/unit/boss
+    hp = 500
+
+/world/New()
+    return
+"#;
+        let dir1 = tempfile::tempdir().unwrap();
+        let dme1 = dir1.path().join("v1_vars.dme");
+        std::fs::write(&dme1, v1_src).unwrap();
+        let (ctx1, tree1, _) = crate::load(&dme1, false, None).unwrap();
+        let mut vm = Vm::new(ctx1, tree1, dir1.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let dme2 = dir2.path().join("v2_vars.dme");
+        std::fs::write(&dme2, v2_src).unwrap();
+        let (_ctx2, tree2, _) = crate::load(&dme2, false, None).unwrap();
+
+        let ty_unit = vm.find_type("/datum/unit").unwrap();
+        let ty_boss = vm.find_type("/datum/unit/boss").unwrap();
+        let root = vm.tree.root().index();
+        let v2_unit = tree2.find("/datum/unit").unwrap().index();
+        let v2_root = tree2.root().index();
+
+        let u1 = vm.instantiate(ty_unit).unwrap();
+        let u2 = vm.instantiate(ty_unit).unwrap();
+        let b1 = vm.instantiate(ty_boss).unwrap();
+        vm.set_var(&Value::Global, "G_U1", Value::Ref(u1)).unwrap();
+        vm.set_var(&Value::Global, "G_U2", Value::Ref(u2)).unwrap();
+        vm.set_var(&Value::Global, "G_B1", Value::Ref(b1)).unwrap();
+
+        // Mutate u2.hp, live global G_EXISTING, and live static total.
+        vm.set_var(&Value::Ref(u2), "hp", Value::Num(77.0)).unwrap();
+        vm.set_var(&Value::Global, "G_EXISTING", Value::Num(999.0)).unwrap();
+        vm.set_var(&Value::Ref(u1), "total", Value::Num(888.0)).unwrap();
+
+        // Warm up FieldIC on read_hp.
+        let mut frame = crate::interp::Frame::new(Value::Null, Value::Null);
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u1))]).unwrap().as_num(), Some(100.0));
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u2))]).unwrap().as_num(), Some(77.0));
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(b1))]).unwrap().as_num(), Some(500.0));
+
+        let make_patch = |ty: NodeIndex, src_ty: NodeIndex, name: &str, is_static: bool| {
+            let tv = &tree2[src_ty].vars[name];
+            crate::interp::HotVarPatch {
+                ty,
+                name: name.to_owned(),
+                is_static,
+                value: tv.value.clone(),
+                decl_type_path: tv.declaration.as_ref().map(|d| d.var_type.type_path.to_vec()),
+            }
+        };
+
+        // Impure initializers and static/non-static conflicts must be rejected.
+        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "bad_list", false)));
+        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "bad_new", false)));
+        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "hp", true)));
+        assert!(!vm.can_install_hot_var(&make_patch(ty_unit, v2_unit, "total", false)));
+
+        let patches = vec![
+            make_patch(ty_unit, v2_unit, "hp", false),
+            make_patch(ty_unit, v2_unit, "armor", false),
+            make_patch(ty_unit, v2_unit, "buffs", false),
+            make_patch(ty_unit, v2_unit, "target", false),
+            make_patch(ty_unit, v2_unit, "total", true),
+            make_patch(ty_unit, v2_unit, "bonus", true),
+            make_patch(root, v2_root, "G_EXISTING", true),
+            make_patch(root, v2_root, "G_HOT", true),
+        ];
+        for p in &patches {
+            assert!(vm.can_install_hot_var(p), "patch {} must be valid", p.name);
+        }
+        assert_eq!(vm.install_hot_vars(patches), 8);
+
+        // Live heap defaults swap + FieldIC automatic invalidation.
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u1))]).unwrap().as_num(), Some(200.0));
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(u2))]).unwrap().as_num(), Some(77.0));
+        assert_eq!(vm.call_global_pub(&mut frame, "read_hp", vec![(None, Value::Ref(b1))]).unwrap().as_num(), Some(500.0));
+
+        // Newly added instance var on live objects, subclass, and freshly instantiated object.
+        let u3 = vm.instantiate(ty_unit).unwrap();
+        assert_eq!(vm.get_var(&Value::Ref(u1), "armor").unwrap().as_num(), Some(25.0));
+        assert_eq!(vm.get_var(&Value::Ref(b1), "armor").unwrap().as_num(), Some(25.0));
+        assert_eq!(vm.get_var(&Value::Ref(u3), "armor").unwrap().as_num(), Some(25.0));
+
+        // Lazy empty list materializes distinct lists per live instance.
+        let buffs1 = vm.get_var(&Value::Ref(u1), "buffs").unwrap();
+        let buffs2 = vm.get_var(&Value::Ref(u2), "buffs").unwrap();
+        if let (Value::List(l1), Value::List(l2)) = (&buffs1, &buffs2) {
+            assert!(!Rc::ptr_eq(l1, l2));
+            assert!(l1.borrow().items.is_empty());
+            l1.borrow_mut().items.push(Value::Num(1.0));
+            assert_eq!(l1.borrow().items.len(), 1);
+            assert_eq!(l2.borrow().items.len(), 0);
+        } else {
+            panic!("expected list values for buffs");
+        }
+
+        // Static and global vars preserve existing live state and initialize brand-new ones.
+        assert_eq!(vm.get_var(&Value::Ref(u1), "total").unwrap().as_num(), Some(888.0));
+        assert_eq!(vm.get_var(&Value::Global, "G_EXISTING").unwrap().as_num(), Some(999.0));
+        assert_eq!(vm.get_var(&Value::Global, "G_HOT").unwrap().as_num(), Some(42.0));
+        assert_eq!(vm.get_var(&Value::Ref(b1), "bonus").unwrap().as_num(), Some(12.0));
+        vm.set_var(&Value::Ref(u1), "bonus", Value::Num(99.0)).unwrap();
+        assert_eq!(vm.get_var(&Value::Ref(b1), "bonus").unwrap().as_num(), Some(99.0));
+
+        // Declared type, initial(), and vars lists reflect hot vars.
+        assert_eq!(vm.declared_type(ty_boss, "target"), Some(ty_unit));
+        assert_eq!(vm.initial_type_var(ty_unit, "hp").unwrap().as_num(), Some(200.0));
+        assert_eq!(vm.initial_type_var(ty_unit, "armor").unwrap().as_num(), Some(25.0));
+        assert_eq!(vm.type_var_default(ty_boss, "hp").unwrap().as_num(), Some(500.0));
     }
 }

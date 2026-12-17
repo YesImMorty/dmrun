@@ -166,9 +166,8 @@ impl Vm {
             return cached;
         }
         let res = if let Some((pt, idx)) = self.find_proc_sym(ty, sym) {
-            let tree: &'static ObjectTree = self.tree;
-            let (pname, _) = tree[pt].procs.get_key_value(name).unwrap();
-            Some(self.resolve_proc_entry(pt, idx, sym, pname.as_str()))
+            let pname = self.proc_static_name(pt, name).unwrap();
+            Some(self.resolve_proc_entry(pt, idx, sym, pname))
         } else {
             None
         };
@@ -200,26 +199,261 @@ impl Vm {
         self.invoke_args(ty, idx, name, src, usr, CallArgs::Pos(args))
     }
 
+    fn intern_static_name(&mut self, name: &str) -> &'static str {
+        if let Some(&s) = self.hot_static_names.get(name) {
+            return s;
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        self.hot_static_names.insert(name.to_owned(), leaked);
+        leaked
+    }
+
     pub(crate) fn active_proc(&self, original: &'static dm::objtree::ProcValue) -> &'static dm::objtree::ProcValue {
         if self.hot_procs.is_empty() { return original; }
         self.hot_procs.get(&(original as *const _ as usize)).copied().unwrap_or(original)
     }
 
-    pub(crate) fn install_proc(&mut self, ty: NodeIndex, idx: usize, name: &'static str, value: dm::objtree::ProcValue) -> bool {
-        let original = &self.tree[ty].procs[name].value[idx];
-        let boot = super::vars::static_sites(original);
-        let next = super::vars::static_sites(&value);
-        if boot.len() != next.len() || boot.iter().zip(&next).any(|(a,b)| a.name != b.name || a.var_type != b.var_type) {
+    #[inline]
+    pub(crate) fn active_proc_at(
+        &self,
+        ty: NodeIndex,
+        idx: usize,
+        name: &str,
+    ) -> Option<&'static dm::objtree::ProcValue> {
+        if !self.hot_proc_chains.is_empty() {
+            if let Some(sym) = self.sym_opt(name) {
+                if let Some((_, chain)) = self.hot_proc_chains.get(&(ty, sym)) {
+                    return chain.get(idx).copied();
+                }
+            }
+        }
+        self.tree[ty]
+            .procs
+            .get(name)
+            .and_then(|p| p.value.get(idx))
+            .map(|pv| self.active_proc(pv))
+    }
+
+    pub(crate) fn proc_static_name(&self, ty: NodeIndex, name: &str) -> Option<&'static str> {
+        if !self.hot_proc_chains.is_empty() {
+            if let Some(sym) = self.sym_opt(name) {
+                if let Some((pname, _)) = self.hot_proc_chains.get(&(ty, sym)) {
+                    return Some(*pname);
+                }
+            }
+        }
+        self.tree[ty].procs.get_key_value(name).map(|(k, _)| k.as_str())
+    }
+
+    pub(crate) fn can_install_proc(
+        &self,
+        ty: NodeIndex,
+        idx: usize,
+        name: &'static str,
+        value: &dm::objtree::ProcValue,
+    ) -> bool {
+        let Some(existing) = self.active_proc_at(ty, idx, name) else {
+            return false;
+        };
+        let boot = super::vars::static_sites(existing);
+        let next = super::vars::static_sites(value);
+        boot.len() == next.len()
+            && boot
+                .iter()
+                .zip(&next)
+                .all(|(a, b)| a.name == b.name && a.var_type == b.var_type)
+    }
+
+    pub(crate) fn can_install_proc_chain(
+        &self,
+        ty: NodeIndex,
+        name: &str,
+        values: &[dm::objtree::ProcValue],
+    ) -> bool {
+        if values.is_empty() {
             return false;
         }
-        for (a,b) in boot.into_iter().zip(next) {
-            self.hot_statics.insert(b as *const _ as usize,a as *const _ as usize);
+        let boot_vals = self.tree[ty]
+            .procs
+            .get(name)
+            .map(|p| p.value.as_slice())
+            .unwrap_or(&[]);
+        if values.len() < boot_vals.len() {
+            return false;
         }
-        // AST addresses are also cache keys and may be held by queued spawns.
-        // Keep accepted generations for this round, as for the boot tree.
-        self.hot_procs.insert(original as *const _ as usize, Box::leak(Box::new(value)));
-        self.compiled_procs.remove(&(ty, idx, name));
+        for (boot_pv, next_pv) in boot_vals.iter().zip(values.iter()) {
+            let boot = super::vars::static_sites(boot_pv);
+            let next = super::vars::static_sites(next_pv);
+            if boot.len() != next.len()
+                || boot
+                    .iter()
+                    .zip(&next)
+                    .any(|(a, b)| a.name != b.name || a.var_type != b.var_type)
+            {
+                return false;
+            }
+        }
+        for next_pv in &values[boot_vals.len()..] {
+            if !super::vars::static_sites(next_pv).is_empty() {
+                return false;
+            }
+        }
         true
+    }
+
+    pub(crate) fn install_proc(&mut self, ty: NodeIndex, idx: usize, name: &'static str, value: dm::objtree::ProcValue) -> bool {
+        let sym = self.intern(name);
+        if let Some(original) = self.tree[ty].procs.get(name).and_then(|p| p.value.get(idx)) {
+            let boot = super::vars::static_sites(original);
+            let next = super::vars::static_sites(&value);
+            if boot.len() != next.len() || boot.iter().zip(&next).any(|(a, b)| a.name != b.name || a.var_type != b.var_type) {
+                return false;
+            }
+            drop(next);
+            // AST addresses are also cache keys and may be held by queued spawns.
+            // Keep accepted generations for this round, as for the boot tree.
+            let leaked: &'static dm::objtree::ProcValue = Box::leak(Box::new(value));
+            for (a, b) in boot.into_iter().zip(super::vars::static_sites(leaked)) {
+                self.hot_statics.insert(b as *const _ as usize, a as *const _ as usize);
+            }
+            self.hot_procs.insert(original as *const _ as usize, leaked);
+            if let Some((_, chain)) = self.hot_proc_chains.get_mut(&(ty, sym)) {
+                if idx < chain.len() {
+                    chain[idx] = leaked;
+                }
+            }
+            self.compiled_procs.remove(&(ty, idx, name));
+            return true;
+        }
+        if let Some((_, chain)) = self.hot_proc_chains.get_mut(&(ty, sym)) {
+            if idx < chain.len() {
+                if !super::vars::static_sites(&value).is_empty() {
+                    return false;
+                }
+                let leaked: &'static dm::objtree::ProcValue = Box::leak(Box::new(value));
+                chain[idx] = leaked;
+                self.compiled_procs.remove(&(ty, idx, name));
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn install_proc_chain(&mut self, patch: HotProcChainPatch) -> Option<&'static str> {
+        if !self.can_install_proc_chain(patch.ty, &patch.name, &patch.values) {
+            return None;
+        }
+        let ty = patch.ty;
+        let sym = self.intern(&patch.name);
+        let pname = self
+            .proc_static_name(ty, &patch.name)
+            .unwrap_or_else(|| self.intern_static_name(&patch.name));
+        let boot_vals: &'static [dm::objtree::ProcValue] = self.tree[ty]
+            .procs
+            .get(&patch.name)
+            .map(|p| p.value.as_slice())
+            .unwrap_or(&[]);
+        let mut chain = Vec::with_capacity(patch.values.len());
+        for (idx, value) in patch.values.into_iter().enumerate() {
+            let leaked: &'static dm::objtree::ProcValue = Box::leak(Box::new(value));
+            if let Some(original) = boot_vals.get(idx) {
+                let boot = super::vars::static_sites(original);
+                let next = super::vars::static_sites(leaked);
+                for (a, b) in boot.into_iter().zip(next) {
+                    self.hot_statics.insert(b as *const _ as usize, a as *const _ as usize);
+                }
+                self.hot_procs.insert(original as *const _ as usize, leaked);
+            }
+            chain.push(leaked);
+        }
+        if let Some(new_top_idx) = chain
+            .iter()
+            .rposition(|v| v.code.is_some() || !v.location.is_builtins())
+        {
+            self.user_proc_names.insert(sym);
+            if ty == self.tree.root().index() {
+                self.root_user_procs.insert(sym, (new_top_idx, pname, u32::MAX));
+            }
+        }
+        self.hot_proc_chains.insert((ty, sym), (pname, chain));
+        self.hot_proc_types.insert(ty);
+        self.compiled_procs.retain(|&(t, _, n), _| !(t == ty && n == pname));
+        Some(pname)
+    }
+
+    pub(crate) fn recompute_method_layout(&mut self) {
+        let mut stack: Vec<NodeIndex> = self
+            .tree
+            .iter_types()
+            .filter(|ty| ty.parent_type_index().is_none())
+            .map(|ty| ty.index())
+            .collect();
+        while let Some(ty) = stack.pop() {
+            let i = ty.index();
+            let parent = self.tree[ty].parent_type_index();
+            let has_own = !self.tree[ty].procs.is_empty() || self.hot_proc_types.contains(&ty);
+            self.caches.method_layout[i] = parent
+                .filter(|_| !has_own)
+                .map_or(ty, |p| self.caches.method_layout[p.index()]);
+            stack.extend(self.caches.children[i].iter().copied());
+        }
+    }
+
+    pub(crate) fn invalidate_structural_procs(
+        &mut self,
+        affected_types: &crate::fast::HashSet<NodeIndex>,
+        names: &crate::fast::HashSet<&'static str>,
+    ) {
+        if !affected_types.is_empty() {
+            self.recompute_method_layout();
+        }
+        if names.is_empty() {
+            return;
+        }
+        let name_syms: HashSet<Sym> = names.iter().filter_map(|n| self.sym_opt(n)).collect();
+        self.caches.procs.borrow_mut().retain(|(_, s), _| !name_syms.contains(s));
+        self.proc_dispatch.retain(|(_, s), _| !name_syms.contains(s));
+        for cp in self.compiled_procs.values().flatten() {
+            cp.clear_call_ics_for(names);
+            if names.contains(cp.pname) {
+                cp.parent_entry.clear();
+            }
+        }
+        for entry in &self.proc_entries {
+            if let Some(cp) = &entry.compiled {
+                cp.clear_call_ics_for(names);
+                if names.contains(cp.pname) {
+                    cp.parent_entry.clear();
+                }
+            }
+        }
+        for s in &self.spawns {
+            if let Some((cp, _)) = &s.compiled {
+                cp.clear_call_ics_for(names);
+                if names.contains(cp.pname) {
+                    cp.parent_entry.clear();
+                }
+            }
+        }
+        let stale_compiled: Vec<(NodeIndex, usize, &'static str)> = self
+            .compiled_procs
+            .iter()
+            .filter_map(|(&(t, i, n), opt_cp)| {
+                if !names.contains(n) {
+                    return None;
+                }
+                let changed = affected_types.contains(&t)
+                    || match (opt_cp, self.active_proc_at(t, i, n)) {
+                        (Some(cp), Some(active)) => !std::ptr::eq(cp.version, active),
+                        _ => true,
+                    };
+                changed.then_some((t, i, n))
+            })
+            .collect();
+        for key in stale_compiled {
+            self.compiled_procs.remove(&key);
+        }
+        self.invalidate_proc_settings(names);
     }
 
     pub(crate) fn invalidate_proc_settings(&mut self, names: &HashSet<&'static str>) {
@@ -247,7 +481,15 @@ impl Vm {
     fn refresh_entry_slow(&mut self, id: u32) {
         let entry = &self.proc_entries[id as usize];
         let (ty, idx, name) = (entry.ty, entry.idx, entry.pname);
-        let pv = self.active_proc(&self.tree[ty].procs[name].value[idx]);
+        let Some(pv) = self.active_proc_at(ty, idx, name) else {
+            let entry = &mut self.proc_entries[id as usize];
+            entry.stale = false;
+            entry.has_code = false;
+            entry.is_user_empty = true;
+            entry.no_wait = false;
+            entry.compiled = None;
+            return;
+        };
         let has_code = pv.code.is_some();
         let no_wait = has_code && self.no_wait(ty, idx, name);
         let compiled = if has_code && self.vm_enabled { self.get_or_compile_proc(ty, idx, name) } else { None };
@@ -269,8 +511,7 @@ impl Vm {
         if let Some(&id) = self.proc_ids.get(&(ty, idx, sym)) {
             return id;
         }
-        let tree: &'static ObjectTree = self.tree;
-        let pv = self.active_proc(&tree[ty].procs[pname].value[idx]);
+        let pv = self.active_proc_at(ty, idx, pname).unwrap();
         let has_code = pv.code.is_some();
         let is_user_empty = !has_code && !pv.location.is_builtins();
         let is_mob_new = !has_code && !is_user_empty && pname == "New" && self.type_path(ty) == "/mob";
@@ -463,19 +704,18 @@ impl Vm {
         usr: Value,
         args: CallArgs<'_>,
     ) -> RtResult<Value> {
-        let tree: &'static ObjectTree = self.tree;
-        let (pname, _) = tree[ty].procs.get_key_value(name).unwrap();
+        let pname = self.proc_static_name(ty, name).unwrap();
         if !self.overrides.is_empty() {
-            let sym = self.intern(pname.as_str());
+            let sym = self.intern(pname);
             if let Some(native) = self.overrides.get(&(ty, sym)).copied() {
                 let named = args.into_named();
                 if let Some(v) = native(self, &named)? {
                     return Ok(v);
                 }
-                return self.invoke_untraced_after_override(ty, idx, pname.as_str(), src, usr, CallArgs::Named(named));
+                return self.invoke_untraced_after_override(ty, idx, pname, src, usr, CallArgs::Named(named));
             }
         }
-        self.invoke_untraced_after_override(ty, idx, pname.as_str(), src, usr, args)
+        self.invoke_untraced_after_override(ty, idx, pname, src, usr, args)
     }
 
     fn invoke_untraced_after_override(
@@ -487,8 +727,7 @@ impl Vm {
         usr: Value,
         args: CallArgs<'_>,
     ) -> RtResult<Value> {
-        let tree: &'static ObjectTree = self.tree;
-        let pv = self.active_proc(&tree[ty].procs[pname].value[idx]);
+        let pv = self.active_proc_at(ty, idx, pname).unwrap();
         if pv.code.is_none() {
             if !pv.location.is_builtins() {
                 return Ok(Value::Null);
@@ -526,11 +765,10 @@ impl Vm {
         if let Some(b) = self.no_wait_cache.get(&(ty, idx, name)) {
             return *b;
         }
-        let tree: &'static ObjectTree = self.tree;
         let mut body = Some((ty, idx));
         let mut found = false;
         while let Some((owner, index)) = body {
-            if let Some(value) = self.active_proc(&tree[owner].procs[name].value[index]).code.as_ref()
+            if let Some(value) = self.active_proc_at(owner, index, name).and_then(|pv| pv.code.as_ref())
                 .and_then(|code| code.iter().find_map(|st| match &st.elem {
                     Statement::Setting { name, value, .. } if name.as_str() == "waitfor" => {
                         Some(matches!(value.as_term(), Some(Term::Int(0)) | Some(Term::Null)))
@@ -865,9 +1103,8 @@ impl Vm {
         usr: Value,
         args: CallArgs<'_>,
     ) -> RtResult<Value> {
-        let tree: &'static ObjectTree = self.tree;
         let name = pname;
-        let pv = self.active_proc(&tree[ty].procs[name].value[idx]);
+        let pv = self.active_proc_at(ty, idx, name).unwrap();
         let code = pv.code.as_ref().unwrap();
         if self.depth >= MAX_DEPTH {
             return err("Maximum recursion level reached");

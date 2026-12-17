@@ -33,7 +33,482 @@ fn empty_list_initializer(
     matches!(&value.constant, Some(Constant::List(items)) if items.is_empty()).then_some(Literal)
 }
 
+enum HotVarKind<'a> {
+    Null,
+    Num(f32),
+    Text(&'a str),
+    Resource(&'a str),
+    Const(&'a Constant),
+    PrefabExpr(&'a dm::ast::Prefab),
+    EmptyList,
+}
+
+fn classify_const_expr(expr: &Expression) -> Option<HotVarKind<'_>> {
+    match expr {
+        Expression::Base { term, follow } => {
+            if follow.is_empty() {
+                return match &term.elem {
+                    Term::Null => Some(HotVarKind::Null),
+                    Term::Int(i) => Some(HotVarKind::Num(*i as f32)),
+                    Term::Float(f) => Some(HotVarKind::Num(*f)),
+                    Term::As(input) => Some(HotVarKind::Num(input.bits() as f32)),
+                    Term::String(s) => Some(HotVarKind::Text(s.as_str())),
+                    Term::Resource(r) => Some(HotVarKind::Resource(r.as_str())),
+                    Term::List(items) if items.is_empty() => Some(HotVarKind::EmptyList),
+                    Term::Prefab(p) if p.vars.is_empty() => Some(HotVarKind::PrefabExpr(p)),
+                    Term::Expr(inner) => classify_const_expr(inner),
+                    _ => None,
+                };
+            }
+            let base = match &term.elem {
+                Term::Int(i) => *i as f32,
+                Term::Float(f) => *f,
+                Term::As(input) => input.bits() as f32,
+                Term::Expr(inner) => match classify_const_expr(inner)? {
+                    HotVarKind::Num(n) => n,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let mut val = base;
+            for f in follow.iter() {
+                match &f.elem {
+                    Follow::Unary(UnaryOp::Neg) => val = -val,
+                    Follow::Unary(UnaryOp::Not) => val = if val == 0.0 { 1.0 } else { 0.0 },
+                    Follow::Unary(UnaryOp::BitNot) => {
+                        val = (!(val as u32 & 0x00FF_FFFF) & 0x00FF_FFFF) as f32;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(HotVarKind::Num(val))
+        }
+        Expression::BinaryOp { op, lhs, rhs } => {
+            let (HotVarKind::Num(a), HotVarKind::Num(b)) =
+                (classify_const_expr(lhs)?, classify_const_expr(rhs)?)
+            else {
+                return None;
+            };
+            let res = match op {
+                BinaryOp::Add => a + b,
+                BinaryOp::Sub => a - b,
+                BinaryOp::Mul => a * b,
+                BinaryOp::Div if b != 0.0 => a / b,
+                BinaryOp::BitOr => ((a as u32) | (b as u32)) as f32,
+                BinaryOp::BitAnd => ((a as u32) & (b as u32)) as f32,
+                BinaryOp::BitXor => ((a as u32) ^ (b as u32)) as f32,
+                BinaryOp::LShift => (((a as u32) << ((b as u32) & 31)) & 0x00FF_FFFF) as f32,
+                BinaryOp::RShift => ((a as u32) >> ((b as u32) & 31)) as f32,
+                _ => return None,
+            };
+            Some(HotVarKind::Num(res))
+        }
+        _ => None,
+    }
+}
+
+fn classify_hot_var_value(value: &dm::objtree::VarValue) -> Option<HotVarKind<'_>> {
+    match &value.constant {
+        Some(Constant::List(items)) => {
+            if items.is_empty() {
+                if let Some(mut expr) = value.expression.as_ref() {
+                    while let Some(Term::Expr(inner)) = expr.as_term() {
+                        expr = inner;
+                    }
+                    if !matches!(expr.as_term(), Some(Term::List(eitems)) if eitems.is_empty()) {
+                        return None;
+                    }
+                }
+                Some(HotVarKind::EmptyList)
+            } else {
+                None
+            }
+        }
+        Some(Constant::New { .. }) | Some(Constant::Call(..)) => None,
+        Some(Constant::Null(_)) => Some(HotVarKind::Null),
+        Some(
+            c @ (Constant::Float(_)
+            | Constant::String(_)
+            | Constant::Resource(_)
+            | Constant::Prefab(_)),
+        ) => Some(HotVarKind::Const(c)),
+        None => match value.expression.as_ref() {
+            None => Some(HotVarKind::Null),
+            Some(expr) => classify_const_expr(expr),
+        },
+    }
+}
+
 impl Vm {
+    pub(crate) fn hot_var_initial_value(
+        &mut self,
+        value: &'static dm::objtree::VarValue,
+        lazy_empty_list: bool,
+    ) -> Value {
+        match classify_hot_var_value(value) {
+            Some(HotVarKind::Null) | None => Value::Null,
+            Some(HotVarKind::Num(n)) => Value::Num(n),
+            Some(HotVarKind::Text(s)) => Value::str(&text::parse_plain(s)),
+            Some(HotVarKind::Resource(r)) => Value::cached_resource(r),
+            Some(HotVarKind::PrefabExpr(pf)) => {
+                if let Some(i) = pf.path.iter().position(|(_, n)| n == "proc" || n == "verb") {
+                    if i == 0 && pf.path.len() > 1 {
+                        Value::proc_ref(
+                            None,
+                            pf.path[1].1.as_str(),
+                            matches!(pf.path[0].0, PathOp::Slash),
+                        )
+                    } else if i + 1 < pf.path.len() {
+                        let ty = self.resolve_type_path_uncached(&pf.path[..i]).ok();
+                        ty.map(|t| Value::proc_ref(Some(t), pf.path[i + 1].1.as_str(), false))
+                            .unwrap_or(Value::Null)
+                    } else {
+                        self.resolve_type_path_uncached(&pf.path)
+                            .map(Value::Path)
+                            .unwrap_or(Value::Null)
+                    }
+                } else {
+                    self.resolve_type_path_uncached(&pf.path)
+                        .map(Value::Path)
+                        .unwrap_or(Value::Null)
+                }
+            }
+            Some(HotVarKind::Const(
+                c @ (Constant::String(_) | Constant::Resource(_) | Constant::Prefab(_)),
+            )) => {
+                let addr = c as *const Constant as usize;
+                if let Some(v) = self.caches.inherited_literals.get(&addr) {
+                    v.clone()
+                } else {
+                    let v = self.const_value(c);
+                    self.caches.inherited_literals.insert(addr, v.clone());
+                    v
+                }
+            }
+            Some(HotVarKind::Const(c)) => self.const_value(c),
+            Some(HotVarKind::EmptyList) => {
+                if lazy_empty_list {
+                    Value::LazyEmptyList
+                } else {
+                    Value::list(Vec::new())
+                }
+            }
+        }
+    }
+
+    pub(crate) fn can_install_hot_var(&self, patch: &HotVarPatch) -> bool {
+        let Some(kind) = classify_hot_var_value(&patch.value) else {
+            return false;
+        };
+        let root = self.tree.root().index();
+        if patch.ty == root {
+            return true;
+        }
+        let sym = self.sym_opt(&patch.name);
+        if !patch.is_static && matches!(kind, HotVarKind::EmptyList) {
+            if let Some(s) = sym {
+                if self.is_special_list_var_sym(self.kind_of_type(patch.ty), patch.ty, s) {
+                    return false;
+                }
+            }
+        }
+        let existing_static = self.static_owner_uncached(patch.ty, &patch.name);
+        if existing_static.is_some() && !patch.is_static {
+            return false;
+        }
+        if patch.is_static && existing_static.is_none() {
+            let mut cur = Some(patch.ty);
+            while let Some(t) = cur.filter(|&t| t != root) {
+                if let Some(s) = sym {
+                    if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t) {
+                        if let Some(entry) = self.hot_var_decls.get(&(t, s)) {
+                            if !entry.is_static {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if self.ty(t).vars.contains_key(&patch.name) {
+                    return false;
+                }
+                cur = self.ty(t).parent_type_index();
+            }
+        }
+        for &sub in self.subtypes_of(patch.ty).iter() {
+            if sub == patch.ty {
+                continue;
+            }
+            if let Some(s) = sym {
+                if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&sub) {
+                    if let Some(entry) = self.hot_var_decls.get(&(sub, s)) {
+                        if entry.is_static != patch.is_static {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if let Some(var) = self.ty(sub).vars.get(&patch.name) {
+                if let Some(decl) = &var.declaration {
+                    if decl.var_type.flags.is_static() != patch.is_static {
+                        return false;
+                    }
+                } else if patch.is_static && existing_static.is_none() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn recompute_declaration_layout(&mut self) {
+        let mut stack: Vec<NodeIndex> = self
+            .tree
+            .iter_types()
+            .filter(|ty| ty.parent_type_index().is_none())
+            .map(|ty| ty.index())
+            .collect();
+        while let Some(ty) = stack.pop() {
+            let i = ty.index();
+            let parent = self.tree[ty].parent_type_index();
+            let has_decl = self.tree[ty].vars.values().any(|v| v.declaration.is_some())
+                || self.hot_var_types.contains(&ty);
+            self.caches.declaration_layout[i] = parent
+                .filter(|_| !has_decl)
+                .map_or(ty, |p| self.caches.declaration_layout[p.index()]);
+            stack.extend(self.caches.children[i].iter().copied());
+        }
+    }
+
+    fn apply_hot_var_heap_swap(&mut self, affected_types: &HashSet<NodeIndex>) {
+        if affected_types.is_empty() {
+            return;
+        }
+        for &t in affected_types {
+            self.var_inits.remove(&t);
+            self.type_defaults.remove(&t);
+            self.caches.synthesized_name_types.remove(&t);
+        }
+        self.caches
+            .initial_literals
+            .retain(|&(t, _), _| !affected_types.contains(&t));
+
+        let mut live_types: HashSet<NodeIndex> = HashSet::default();
+        for o in self.objs.iter().flatten() {
+            if affected_types.contains(&o.ty) {
+                live_types.insert(o.ty);
+            }
+        }
+        let mut fresh_defaults: HashMap<NodeIndex, Rc<TypeDefaults>> = HashMap::default();
+        for lt in live_types {
+            let (_, defaults) = self.var_inits(lt);
+            fresh_defaults.insert(lt, defaults);
+        }
+        let type_flags = &self.type_flags;
+        let mut swapped_visual = false;
+        for slot in &mut self.objs {
+            if let Some(o) = slot.as_deref_mut() {
+                if let Some(new_defaults) = fresh_defaults.get(&o.ty) {
+                    o.vars.defaults = new_defaults.clone();
+                    if o.kind != Kind::Appearance {
+                        o.vars.bump_rev();
+                    }
+                    if o.kind.is_atom()
+                        || o.kind == Kind::Appearance
+                        || type_flags.get(o.ty.index()).is_some_and(|f| (*f & tflags::IMAGE) != 0)
+                    {
+                        swapped_visual = true;
+                    }
+                }
+            }
+        }
+        if swapped_visual {
+            self.atom_app_cache.clear();
+            self.appearance_json_cache.clear();
+            self.appearance_json_inherited_cache.clear();
+            self.opacity_rev = self.opacity_rev.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn install_hot_vars(&mut self, patches: Vec<HotVarPatch>) -> usize {
+        let root = self.tree.root().index();
+        let mut installed = 0usize;
+        let mut affected_types: HashSet<NodeIndex> = HashSet::default();
+        let mut stale_proc_types: HashSet<NodeIndex> = HashSet::default();
+        let mut recompute_decl_layout = false;
+        let mut cleared_statics_cache = false;
+
+        for patch in patches {
+            if !self.can_install_hot_var(&patch) {
+                continue;
+            }
+            let ty = patch.ty;
+            let sym = self.intern(&patch.name);
+            let is_static = patch.is_static;
+            let decl_type_path = patch.decl_type_path;
+            let leaked_val: &'static dm::objtree::VarValue = Box::leak(Box::new(patch.value));
+
+            if ty == root {
+                self.global_decl_names.insert(sym);
+                self.hot_var_decls.insert(
+                    (ty, sym),
+                    HotVarEntry {
+                        value: leaked_val,
+                        is_static,
+                        decl_type_path,
+                    },
+                );
+                self.hot_var_types.insert(ty);
+                if !self.globals.contains_key(&sym) {
+                    let v = self.hot_var_initial_value(leaked_val, false);
+                    self.gc_retain(&v);
+                    self.globals.insert(sym, v);
+                }
+                self.caches.initial_literals.remove(&(root, sym));
+                recompute_decl_layout = true;
+                installed += 1;
+                continue;
+            }
+
+            if is_static {
+                self.hot_var_decls.insert(
+                    (ty, sym),
+                    HotVarEntry {
+                        value: leaked_val,
+                        is_static: true,
+                        decl_type_path,
+                    },
+                );
+                self.hot_var_types.insert(ty);
+                self.static_member_names.insert(sym);
+                if !self.statics.contains_key(&(ty, sym)) {
+                    let v = self.hot_var_initial_value(leaked_val, false);
+                    self.gc_retain(&v);
+                    self.statics.insert((ty, sym), v);
+                }
+                cleared_statics_cache = true;
+                recompute_decl_layout = true;
+                let subs = self.subtypes_of(ty);
+                for &sub in subs.iter() {
+                    self.caches.initial_literals.remove(&(sub, sym));
+                    stale_proc_types.insert(sub);
+                }
+                installed += 1;
+                continue;
+            }
+
+            self.hot_var_decls.insert(
+                (ty, sym),
+                HotVarEntry {
+                    value: leaked_val,
+                    is_static: false,
+                    decl_type_path,
+                },
+            );
+            self.hot_var_types.insert(ty);
+            recompute_decl_layout = true;
+            let shadows_global = self.global_decl_names.contains(&sym);
+            let subs = self.subtypes_of(ty);
+            for &sub in subs.iter() {
+                affected_types.insert(sub);
+                if shadows_global {
+                    stale_proc_types.insert(sub);
+                }
+            }
+            installed += 1;
+        }
+
+        if recompute_decl_layout {
+            self.recompute_declaration_layout();
+            self.caches.decl_types.borrow_mut().clear();
+        }
+        if cleared_statics_cache {
+            self.caches.statics.borrow_mut().clear();
+        }
+        if !stale_proc_types.is_empty() && !crate::compiled_cache::ast_pruning_enabled() {
+            self.compiled_procs
+                .retain(|&(t, _, _), _| !stale_proc_types.contains(&t));
+            for entry in &mut self.proc_entries {
+                if stale_proc_types.contains(&entry.ty) {
+                    entry.stale = true;
+                }
+            }
+        }
+        self.apply_hot_var_heap_swap(&affected_types);
+        installed
+    }
+
+    pub(crate) fn transfer_hot_state_from(&mut self, prev: &mut Vm) {
+        self.hot_procs = std::mem::take(&mut prev.hot_procs);
+        self.hot_statics = std::mem::take(&mut prev.hot_statics);
+        self.hot_static_names = std::mem::take(&mut prev.hot_static_names);
+
+        let prev_proc_chains = std::mem::take(&mut prev.hot_proc_chains);
+        let _ = std::mem::take(&mut prev.hot_proc_types);
+        if !prev_proc_chains.is_empty() {
+            let root = self.tree.root().index();
+            let mut affected_types = HashSet::default();
+            let mut changed_names = HashSet::default();
+            for ((ty, _old_sym), (pname, chain)) in prev_proc_chains {
+                let sym = self.intern(pname);
+                if let Some(new_top_idx) = chain
+                    .iter()
+                    .rposition(|v| v.code.is_some() || !v.location.is_builtins())
+                {
+                    self.user_proc_names.insert(sym);
+                    if ty == root {
+                        self.root_user_procs.insert(sym, (new_top_idx, pname, u32::MAX));
+                    }
+                }
+                self.hot_proc_chains.insert((ty, sym), (pname, chain));
+                self.hot_proc_types.insert(ty);
+                affected_types.insert(ty);
+                changed_names.insert(pname);
+            }
+            self.invalidate_structural_procs(&affected_types, &changed_names);
+        }
+
+        let prev_var_decls = std::mem::take(&mut prev.hot_var_decls);
+        let _ = std::mem::take(&mut prev.hot_var_types);
+        if !prev_var_decls.is_empty() {
+            let root = self.tree.root().index();
+            let mut affected_types = HashSet::default();
+            let mut cleared_statics = false;
+            for ((ty, old_sym), entry) in prev_var_decls {
+                let name = prev.sym_str(old_sym).to_owned();
+                let sym = self.intern(&name);
+                let val_ref = entry.value;
+                let is_static = entry.is_static;
+                self.hot_var_decls.insert((ty, sym), entry);
+                self.hot_var_types.insert(ty);
+                if ty == root {
+                    self.global_decl_names.insert(sym);
+                    if !self.globals.contains_key(&sym) {
+                        let v = self.hot_var_initial_value(val_ref, false);
+                        self.gc_retain(&v);
+                        self.globals.insert(sym, v);
+                    }
+                } else if is_static {
+                    self.static_member_names.insert(sym);
+                    if !self.statics.contains_key(&(ty, sym)) {
+                        let v = self.hot_var_initial_value(val_ref, false);
+                        self.gc_retain(&v);
+                        self.statics.insert((ty, sym), v);
+                    }
+                    cleared_statics = true;
+                } else {
+                    for &sub in self.subtypes_of(ty).iter() {
+                        affected_types.insert(sub);
+                    }
+                }
+            }
+            self.recompute_declaration_layout();
+            self.caches.decl_types.borrow_mut().clear();
+            if cleared_statics {
+                self.caches.statics.borrow_mut().clear();
+            }
+            self.apply_hot_var_heap_swap(&affected_types);
+        }
+    }
     fn empty_list_field_initializer(
         &self,
         ty: NodeIndex,
@@ -205,7 +680,7 @@ impl Vm {
         }
         let root = self.tree.root().index();
         let is_atom = self.has_type_flag(ty, tflags::ATOM);
-        if ty != root && self.ty(ty).vars.is_empty() {
+        if ty != root && self.ty(ty).vars.is_empty() && !self.hot_var_types.contains(&ty) {
             if let Some(parent) = self.ty(ty).parent_type_index() {
                 if parent != root {
                     let res = self.var_inits(parent);
@@ -230,6 +705,13 @@ impl Vm {
         // Collect static declarations first (they live on the declaring type).
         let mut walk = Some(ty);
         while let Some(t) = walk.filter(|t| *t != root) {
+            if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t) {
+                for (&(ht, sym), entry) in &self.hot_var_decls {
+                    if ht == t && entry.is_static {
+                        statics.insert(sym);
+                    }
+                }
+            }
             for (name, var) in &self.ty(t).vars {
                 if let Some(decl) = &var.declaration {
                     if decl.var_type.flags.is_static() {
@@ -241,6 +723,22 @@ impl Vm {
         }
         // Root-level vars are globals, not instance vars of every type.
         while let Some(t) = cur.filter(|t| *t != root) {
+            if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t) {
+                let hot_entries: Vec<(Sym, &'static dm::objtree::VarValue)> = self
+                    .hot_var_decls
+                    .iter()
+                    .filter_map(|(&(ht, sym), entry)| {
+                        (ht == t && !entry.is_static).then_some((sym, entry.value))
+                    })
+                    .collect();
+                for (s, val) in hot_entries {
+                    if statics.contains(&s) || !seen.insert(s) {
+                        continue;
+                    }
+                    let v = self.hot_var_initial_value(val, true);
+                    defaults.insert(s, v);
+                }
+            }
             let tyv = self.ty(t);
             for (name, var) in &tyv.vars {
                 let s = self.intern(name.as_str());
@@ -307,10 +805,30 @@ impl Vm {
             let mut current = Some(ty);
             'types: while let Some(t) = current.filter(|t| *t != root) {
                 let vars = &self.ty(t).vars;
-                let alpha = vars.get("alpha");
-                if let Some(color) = vars.get("color") {
-                    if alpha.is_none_or(|a| color.value.source_order > a.value.source_order) {
-                        if let Some(Constant::String(text)) = &color.value.constant {
+                let hot_t = !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t);
+                let alpha = if hot_t {
+                    self.hot_var_decls.get(&(t, sym::ALPHA)).map(|e| e.value)
+                } else {
+                    None
+                }
+                .or_else(|| vars.get("alpha").map(|v| &v.value));
+                let color = if hot_t {
+                    self.hot_var_decls.get(&(t, sym::COLOR)).map(|e| e.value)
+                } else {
+                    None
+                }
+                .or_else(|| vars.get("color").map(|v| &v.value));
+                if let Some(color) = color {
+                    if alpha.is_none_or(|a| color.source_order > a.source_order) {
+                        let color_text = match &color.constant {
+                            Some(Constant::String(text)) => Some(text.as_str()),
+                            None => match classify_hot_var_value(color) {
+                                Some(HotVarKind::Text(text)) => Some(text),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(text) = color_text {
                             let (_, component) = crate::appearance::normalize_color(&Value::str(text));
                             if let Some(component) = component {
                                 defaults.insert(sym::ALPHA, Value::Num(component));
@@ -486,6 +1004,28 @@ impl Vm {
         }
         let mut cur = Some(ty);
         while let Some(t) = cur {
+            if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t) {
+                if let Some(entry) = self.hot_var_decls.get(&(t, sym)) {
+                    let val = entry.value;
+                    let is_static = entry.is_static;
+                    match classify_hot_var_value(val) {
+                        Some(HotVarKind::EmptyList) => {
+                            if initial && !is_static && !crate::vm_exec::is_special_field_sym(sym) {
+                                return Ok(Some(Value::EmptyListInitializer(
+                                    crate::value::EmptyListInitializer::Literal,
+                                )));
+                            }
+                            return Ok(Some(Value::list(Vec::new())));
+                        }
+                        Some(_) => {
+                            let value = self.hot_var_initial_value(val, false);
+                            self.caches.initial_literals.insert((ty, sym), Some(value.clone()));
+                            return Ok(Some(value));
+                        }
+                        None => {}
+                    }
+                }
+            }
             if let Some((name, var)) = self.ty(t).vars.get_key_value(self.sym_str(sym)) {
                 let decl_ty = self.declared_type(ty, name);
                 if initial {

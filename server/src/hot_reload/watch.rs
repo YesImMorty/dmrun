@@ -1,5 +1,5 @@
 //! All filesystem traversal and frontend work runs off the world thread.
-use super::sources::{ParseError, Sources};
+use super::sources::{ParseError, ParseOutcome, Sources};
 use super::{now_epoch_ms, Action, Admin, Batch, Command, Diagnostic, HotReloadConfig};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -21,6 +21,7 @@ type Stamp = dm::dependencies::FileStamp;
 
 pub(super) struct Watch {
     root: PathBuf,
+    dme: PathBuf,
     client: PathBuf,
     fixed: BTreeMap<PathBuf, Kind>,
     entries: HashMap<PathBuf, Option<Stamp>>,
@@ -57,6 +58,7 @@ impl Watch {
         }
         Self {
             root,
+            dme: dme.to_owned(),
             client: crate::net::client_dir(),
             fixed,
             entries: HashMap::new(),
@@ -134,6 +136,7 @@ impl Watch {
     }
 
     fn scan(&mut self, explicit: Option<Vec<String>>, automatic: bool, watch_client: bool) -> Batch {
+        self.sources.reconcile_pending_commit();
         let had_active_errors = !self.active_errors.is_empty();
         let mut batch = Batch {
             started_at: Some(Instant::now()),
@@ -165,6 +168,10 @@ impl Watch {
                 let kind = self.fixed.get(&p).copied().or_else(|| {
                     if self.catalog(&p) {
                         Some(Kind::Catalog)
+                    } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dm"))
+                        && p.is_file()
+                    {
+                        Some(Kind::Source)
                     } else if crate::net::is_media(&p)
                         && crate::net::safe_join(&self.root, &rel.to_string_lossy(), true).is_some()
                     {
@@ -216,6 +223,7 @@ impl Watch {
             }
         }
         let mut parse_sources = false;
+        let mut run_full_tree_diff = false;
         let mut changed_skins = Vec::new();
         for (p, kind) in paths {
             let stamp = p
@@ -277,12 +285,13 @@ impl Watch {
                     parse_sources = true;
                     Ok(())
                 }
-                Kind::Source | Kind::Environment => {
+                Kind::Source => {
                     self.pending_sources.remove(&p);
-                    batch
-                        .report
-                        .needs_reboot
-                        .push(format!("include graph changed: {}", rel.display()));
+                    run_full_tree_diff = true;
+                    Ok(())
+                }
+                Kind::Environment => {
+                    run_full_tree_diff = true;
                     Ok(())
                 }
                 Kind::Media => {
@@ -318,7 +327,7 @@ impl Watch {
                     .report
                     .errors
                     .push(format!("{}: {error}", rel.display()));
-            } else if !matches!(kind, Kind::Source | Kind::Skin) {
+            } else if !matches!(kind, Kind::Source | Kind::Skin | Kind::Environment) {
                 self.failed.remove(&p);
                 self.active_errors.remove(&rel_str);
             }
@@ -360,31 +369,35 @@ impl Watch {
                 }
             }
         }
-        if parse_sources {
-            let mut valid = true;
+        if parse_sources && !run_full_tree_diff {
+            let mut fast_slots = Vec::new();
+            let mut fast_chains = Vec::new();
+            let mut fast_cleared = Vec::new();
+            let mut fast_errors: Vec<(PathBuf, String, Vec<Diagnostic>, Vec<String>)> = Vec::new();
             for p in &self.pending_sources {
                 let rel = p.strip_prefix(&self.root).unwrap_or(p);
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                match self.sources.parse(rel, &mut batch.report.needs_reboot) {
-                    Ok(patches) => {
-                        self.active_errors.remove(&rel_str);
-                        batch.procs.extend(patches);
+                match self.sources.parse(rel) {
+                    Ok(ParseOutcome::Fast {
+                        slot_patches,
+                        chain_patches,
+                    }) => {
+                        fast_cleared.push(rel_str);
+                        fast_slots.extend(slot_patches);
+                        fast_chains.extend(chain_patches);
+                    }
+                    Ok(ParseOutcome::NeedsFullTreeDiff) => {
+                        run_full_tree_diff = true;
+                        break;
                     }
                     Err(ParseError::Diagnostics(diags)) => {
-                        valid = false;
-                        self.failed.insert(p.clone());
-                        for d in &diags {
-                            batch.report.errors.push(format!(
-                                "{}: line {}:{}: {}",
-                                d.file, d.line, d.column, d.message
-                            ));
-                        }
-                        self.active_errors.insert(rel_str, diags.clone());
-                        batch.report.diagnostics.extend(diags);
+                        let errs = diags
+                            .iter()
+                            .map(|d| format!("{}: line {}:{}: {}", d.file, d.line, d.column, d.message))
+                            .collect();
+                        fast_errors.push((p.clone(), rel_str, diags, errs));
                     }
                     Err(ParseError::Fatal(error)) => {
-                        valid = false;
-                        self.failed.insert(p.clone());
                         let diag = Diagnostic {
                             file: rel_str.clone(),
                             line: 0,
@@ -392,22 +405,149 @@ impl Watch {
                             message: error.to_string(),
                             timestamp_ms: now_epoch_ms(),
                         };
-                        self.active_errors.insert(rel_str, vec![diag.clone()]);
-                        batch.report.diagnostics.push(diag);
-                        batch
-                            .report
-                            .errors
-                            .push(format!("{}: {error}", rel.display()));
+                        let err_msg = format!("{}: {error}", rel.display());
+                        fast_errors.push((p.clone(), rel_str, vec![diag], vec![err_msg]));
                     }
                 }
             }
-            if valid {
-                for p in self.pending_sources.drain() {
-                    self.failed.remove(&p);
+            if !run_full_tree_diff {
+                if fast_errors.is_empty() {
+                    for rel_str in fast_cleared {
+                        self.active_errors.remove(&rel_str);
+                    }
+                    batch.procs = fast_slots;
+                    batch.hot_chains = fast_chains;
+                    for p in self.pending_sources.drain() {
+                        self.failed.remove(&p);
+                    }
+                } else {
+                    // Atomic rollback: discard every pending proc patch when any source fails to compile.
+                    for (p, rel_str, diags, errs) in fast_errors {
+                        self.failed.insert(p);
+                        self.active_errors.insert(rel_str, diags.clone());
+                        batch.report.diagnostics.extend(diags);
+                        batch.report.errors.extend(errs);
+                    }
                 }
-            } else {
-                // Atomic rollback: discard every pending proc patch when any source fails to compile.
-                batch.procs.clear();
+            }
+        }
+        if run_full_tree_diff {
+            let is_dm_file = |path: &str| {
+                Path::new(path)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dm") || e.eq_ignore_ascii_case("dme"))
+            };
+            match self.sources.full_tree_diff() {
+                Ok(result) => {
+                    self.active_errors.retain(|k, _| !is_dm_file(k));
+                    self.failed.retain(|p| {
+                        !p.extension().is_some_and(|e| {
+                            e.eq_ignore_ascii_case("dm") || e.eq_ignore_ascii_case("dme")
+                        })
+                    });
+                    self.pending_sources.clear();
+
+                    let new_abs: HashSet<PathBuf> = result
+                        .new_source_files
+                        .iter()
+                        .map(|rel| self.root.join(rel))
+                        .collect();
+                    let mut fixed_delta: isize = 0;
+                    if result.needs_reboot.is_empty() {
+                        let removed: Vec<PathBuf> = self
+                            .fixed
+                            .iter()
+                            .filter_map(|(p, k)| {
+                                (*k == Kind::Source && !new_abs.contains(p)).then(|| p.clone())
+                            })
+                            .collect();
+                        for p in removed {
+                            self.fixed.remove(&p);
+                            self.entries.remove(&p);
+                            self.failed.remove(&p);
+                            fixed_delta -= 1;
+                        }
+                    }
+                    for abs in new_abs {
+                        if !self.fixed.contains_key(&abs) {
+                            self.fixed.insert(abs.clone(), Kind::Source);
+                            let stamp = abs
+                                .metadata()
+                                .ok()
+                                .and_then(|m| Stamp::from_metadata(&m));
+                            self.entries.insert(abs, stamp);
+                            fixed_delta += 1;
+                        }
+                    }
+                    if fixed_delta != 0 {
+                        if let Some(count) = batch.watched_files.as_mut() {
+                            *count = count.saturating_add_signed(fixed_delta);
+                            if let Some(admin) = self.admin.as_ref() {
+                                admin.set_watched_files(*count);
+                            }
+                        } else if let Some(admin) = self.admin.as_ref() {
+                            admin.set_watched_files(self.fixed.len());
+                        }
+                    }
+
+                    batch.report.structural_reload = result.structural_reloaded;
+                    batch.structural_commit = result.commit_status;
+                    if result.needs_reboot.is_empty() {
+                        batch.procs = result.slot_patches;
+                        batch.hot_chains = result.chain_patches;
+                        batch.hot_vars = result.var_patches;
+                    } else {
+                        batch.report.needs_reboot.extend(result.needs_reboot);
+                    }
+                }
+                Err(ParseError::Diagnostics(diags)) => {
+                    self.active_errors.retain(|k, _| !is_dm_file(k));
+                    self.failed.insert(self.dme.clone());
+                    for d in &diags {
+                        batch.report.errors.push(format!(
+                            "{}: line {}:{}: {}",
+                            d.file, d.line, d.column, d.message
+                        ));
+                        self.active_errors
+                            .entry(d.file.clone())
+                            .or_default()
+                            .push(d.clone());
+                        let abs = self.root.join(&d.file);
+                        if abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("dm"))
+                            && abs.is_file()
+                        {
+                            self.failed.insert(abs.clone());
+                            if !self.fixed.contains_key(&abs) {
+                                self.fixed.insert(abs.clone(), Kind::Source);
+                                let stamp = abs
+                                    .metadata()
+                                    .ok()
+                                    .and_then(|m| Stamp::from_metadata(&m));
+                                self.entries.insert(abs, stamp);
+                            }
+                        }
+                    }
+                    batch.report.diagnostics.extend(diags);
+                }
+                Err(ParseError::Fatal(error)) => {
+                    self.active_errors.retain(|k, _| !is_dm_file(k));
+                    self.failed.insert(self.dme.clone());
+                    let rel = self.dme.strip_prefix(&self.root).unwrap_or(&self.dme);
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let diag = Diagnostic {
+                        file: rel_str.clone(),
+                        line: 0,
+                        column: 0,
+                        message: error.to_string(),
+                        timestamp_ms: now_epoch_ms(),
+                    };
+                    self.active_errors.insert(rel_str, vec![diag.clone()]);
+                    batch.report.diagnostics.push(diag);
+                    batch
+                        .report
+                        .errors
+                        .push(format!("{}: {error}", rel.display()));
+                }
             }
         }
         let current_diagnostics: Vec<Diagnostic> = self
@@ -506,7 +646,7 @@ mod tests {
             ).unwrap();
             let files = ctx.clone_file_list();
             let sources = Sources::new(dm::Context::from_files(files.clone()), tree, dme.clone(),
-                history.unwrap());
+                vec![], history.unwrap());
             let mut watch = Watch::new(&dme, &files, vec![], sources,
                 serde_json::Value::Null, SystemTime::UNIX_EPOCH);
             watch.client = root.join("no-client");
@@ -540,7 +680,7 @@ mod tests {
         let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
         let files = ctx.clone_file_list();
         let sources = Sources::new(dm::Context::from_files(files.clone()), tree, dme.clone(),
-            crate::compiled_cache::BootHistory::Ready(Default::default()));
+            vec![], crate::compiled_cache::BootHistory::Ready(Default::default()));
         let mut watch = Watch::new(&dme, &files, vec![], sources, serde_json::Value::Null, SystemTime::UNIX_EPOCH);
         watch.client = root.join("no-client");
         watch.scan(None, true, true);

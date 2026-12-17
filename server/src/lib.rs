@@ -798,6 +798,110 @@ fn load_with_history(
     Ok((ctx, Box::leak(Box::new(tree)), outputs))
 }
 
+pub(crate) fn parse_tree_for_hot_reload(
+    dme: &Path,
+    defines: &[(String, String)],
+) -> anyhow::Result<
+    Result<
+        (
+            dm::Context,
+            dm::objtree::ObjectTree,
+            dm::preprocessor::MacroHistory,
+        ),
+        Vec<hot_reload::Diagnostic>,
+    >,
+> {
+    let ctx = dm::Context::default();
+    let dme_dir = dme
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dme_rel = dme
+        .strip_prefix(dme_dir)
+        .unwrap_or(dme)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut pp = dm::preprocessor::Preprocessor::with_dependencies(&ctx, dme.to_path_buf(), true)
+        .with_context(|| format!("open {}", dme.display()))?;
+    pp.record_history();
+    for (k, v) in defines {
+        pp.define(k, v);
+    }
+    let tokens: Vec<_> = pp.by_ref().collect();
+    let journal = pp.take_history();
+    let outputs = pp.take_outputs();
+
+    let map_errors = |ctx: &dm::Context, ts: u64| -> Vec<hot_reload::Diagnostic> {
+        ctx.take_errors()
+            .into_iter()
+            .filter(|e| e.severity() == dm::Severity::Error)
+            .map(|e| {
+                let loc = e.location();
+                let file = if loc.file.is_valid_source() {
+                    let raw = ctx.file_path(loc.file);
+                    raw.strip_prefix(dme_dir)
+                        .unwrap_or(&raw)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                } else {
+                    dme_rel.clone()
+                };
+                hot_reload::Diagnostic {
+                    file,
+                    line: loc.line,
+                    column: loc.column,
+                    message: e.description().to_owned(),
+                    timestamp_ms: ts,
+                }
+            })
+            .collect()
+    };
+
+    if !outputs.missing_includes.is_empty() {
+        let ts = hot_reload::now_epoch_ms();
+        let mut diagnostics = map_errors(&ctx, ts);
+        if diagnostics.is_empty() {
+            for missing in &outputs.missing_includes {
+                diagnostics.push(hot_reload::Diagnostic {
+                    file: dme_rel.clone(),
+                    line: 0,
+                    column: 0,
+                    message: format!("failed to find #include {:?}", missing),
+                    timestamp_ms: ts,
+                });
+            }
+        }
+        return Ok(Err(diagnostics));
+    }
+
+    let (fatal, mut tree) = {
+        let indents = dm::indents::IndentProcessor::new(&ctx, tokens);
+        let mut parser = dm::parser::Parser::new(&ctx, indents);
+        parser.enable_procs();
+        parser.parse_object_tree_2()
+    };
+
+    let ts = hot_reload::now_epoch_ms();
+    let mut diagnostics = map_errors(&ctx, ts);
+    if fatal || !diagnostics.is_empty() {
+        if diagnostics.is_empty() {
+            diagnostics.push(hot_reload::Diagnostic {
+                file: dme_rel,
+                line: 0,
+                column: 0,
+                message: "fatal parse error".into(),
+                timestamp_ms: ts,
+            });
+        }
+        return Ok(Err(diagnostics));
+    }
+
+    tree.compact_runtime_initializers();
+    compiled_cache::strip_unused_tree_metadata(&mut tree);
+    let journal = journal.context("missing hot-reload directive journal")?;
+    Ok(Ok((ctx, tree, journal)))
+}
+
 fn require_includes(outputs: &dm::preprocessor::Outputs) -> anyhow::Result<()> {
     if let Some(path) = outputs.missing_includes.first() {
         anyhow::bail!("incomplete deployment: missing active #include {}", path.display());

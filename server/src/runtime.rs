@@ -295,6 +295,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             &dme,
             &vm,
             history.context("missing boot directive journal")?,
+            &defines,
             skins,
             skin_json.as_ref(),
             watch.then_some(Duration::from_millis(interval)),

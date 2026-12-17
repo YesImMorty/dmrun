@@ -1298,6 +1298,29 @@ pub struct VarInit {
     pub(crate) lazy_empty_list: bool,
 }
 
+/// Structural hot-reload patch adding or updating a variable declaration on an existing type.
+pub(crate) struct HotVarPatch {
+    pub ty: NodeIndex,
+    pub name: String,
+    pub is_static: bool,
+    pub value: dm::objtree::VarValue,
+    pub decl_type_path: Option<Vec<String>>,
+}
+
+/// Structural hot-reload patch installing a new or extended proc chain on an existing type.
+pub(crate) struct HotProcChainPatch {
+    pub ty: NodeIndex,
+    pub name: String,
+    pub values: Vec<dm::objtree::ProcValue>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HotVarEntry {
+    pub value: &'static dm::objtree::VarValue,
+    pub is_static: bool,
+    pub decl_type_path: Option<Vec<String>>,
+}
+
 pub(crate) struct PromptState {
     pub client: ObjId,
     pub choices: Vec<String>,
@@ -1504,6 +1527,11 @@ pub struct Vm {
     pub(crate) root_user_procs: HashMap<Sym, (usize, &'static str, u32)>,
     pub(crate) hot_statics: HashMap<usize,usize>,
     pub(crate) hot_procs: HashMap<usize, &'static dm::objtree::ProcValue>,
+    pub(crate) hot_proc_chains: HashMap<(NodeIndex, Sym), (&'static str, Vec<&'static dm::objtree::ProcValue>)>,
+    pub(crate) hot_proc_types: HashSet<NodeIndex>,
+    pub(crate) hot_var_decls: HashMap<(NodeIndex, Sym), HotVarEntry>,
+    pub(crate) hot_var_types: HashSet<NodeIndex>,
+    hot_static_names: HashMap<String, &'static str>,
     pub(crate) compiled_procs: HashMap<(NodeIndex, usize, &'static str), Option<Rc<crate::vm_code::CProc>>>,
     pub(crate) proc_ids: HashMap<(NodeIndex, usize, Sym), u32>,
     pub(crate) proc_dispatch: HashMap<(NodeIndex, Sym), Option<u32>>,

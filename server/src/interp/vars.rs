@@ -520,6 +520,16 @@ impl Vm {
         if let Some(v) = self.globals.get(&sym) {
             return Ok(Some(self.live(v.clone())));
         }
+        let root_idx = self.tree.root().index();
+        if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&root_idx) {
+            if let Some(entry) = self.hot_var_decls.get(&(root_idx, sym)) {
+                let val = entry.value;
+                let v = self.hot_var_initial_value(val, false);
+                self.gc_retain(&v);
+                self.globals.insert(sym, v.clone());
+                return Ok(Some(self.live(v)));
+            }
+        }
         let root = self.tree.root().get();
         let Some(var) = root.vars.get(self.sym_str(sym)) else { return Ok(None) };
         // A global initializer may read global.vars, including its own slot.
@@ -568,10 +578,20 @@ impl Vm {
     pub(super) fn static_owner_uncached(&self, ty: NodeIndex, name: &str) -> Option<NodeIndex> {
         // Root-level vars are globals, stored separately (`get_global`).
         let root = self.tree.root().index();
+        let sym = (!self.hot_var_types.is_empty()).then(|| self.sym_opt(name)).flatten();
         let mut cur = Some(ty);
         while let Some(t) = cur {
             if t == root {
                 return None;
+            }
+            if let Some(s) = sym {
+                if self.hot_var_types.contains(&t) {
+                    if let Some(entry) = self.hot_var_decls.get(&(t, s)) {
+                        if entry.is_static {
+                            return Some(t);
+                        }
+                    }
+                }
             }
             if let Some(var) = self.ty(t).vars.get(name) {
                 if let Some(decl) = &var.declaration {
@@ -587,6 +607,15 @@ impl Vm {
         let key = (owner, sym);
         if let Some(v) = self.statics.get(&key) {
             return Ok(v.clone());
+        }
+        if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&owner) {
+            if let Some(entry) = self.hot_var_decls.get(&(owner, sym)) {
+                let val = entry.value;
+                let v = self.hot_var_initial_value(val, false);
+                self.gc_retain(&v);
+                self.statics.insert(key, v.clone());
+                return Ok(v);
+            }
         }
         let var = &self.ty(owner).vars[self.sym_str(sym)];
         let mut f = Frame::new(Value::Null, Value::Null);
@@ -608,6 +637,16 @@ impl Vm {
         while let Some(t) = cur {
             if t == root {
                 break;
+            }
+            if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t) {
+                for &(ht, sym) in self.hot_var_decls.keys() {
+                    if ht == t {
+                        let name = self.sym_str(sym).to_owned();
+                        if seen.insert(name.clone()) {
+                            names.push(name);
+                        }
+                    }
+                }
             }
             for name in self.ty(t).vars.keys() {
                 if seen.insert(name.clone()) {
@@ -631,9 +670,23 @@ impl Vm {
 
     /// Like datum.vars, global.vars is a live keyed view with snapshot copies.
     pub(super) fn global_vars_list(&mut self) -> RtResult<Value> {
-        let names: Vec<String> = self.tree.root().get().vars.iter()
+        let mut names: Vec<String> = self.tree.root().get().vars.iter()
             .filter(|(_, var)| !var.value.location.is_builtins())
             .map(|(name, _)| name.clone()).collect();
+        let root = self.tree.root().index();
+        if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&root) {
+            let mut seen: HashSet<&str> = names.iter().map(String::as_str).collect();
+            let mut extra = Vec::new();
+            for &(ht, sym) in self.hot_var_decls.keys() {
+                if ht == root {
+                    let s = self.sym_str(sym);
+                    if seen.insert(s) {
+                        extra.push(s.to_owned());
+                    }
+                }
+            }
+            names.extend(extra);
+        }
         let list = Value::list(Vec::new());
         let Value::List(l) = &list else { unreachable!() };
         l.borrow_mut().global_vars = true;
@@ -1411,9 +1464,14 @@ impl Vm {
             }
             return items;
         }
-        let tree: &'static ObjectTree = self.tree;
         if let Some((ty, pi, pname)) = f.proc {
-            let pv = f.proc_version.or_else(|| f.cproc.as_ref().map(|cp| cp.version)).unwrap_or(&tree[ty].procs[pname].value[pi]);
+            let Some(pv) = f
+                .proc_version
+                .or_else(|| f.cproc.as_ref().map(|cp| cp.version))
+                .or_else(|| self.active_proc_at(ty, pi, pname))
+            else {
+                return items;
+            };
             for (i, p) in pv.parameters.iter().take_while(|p| p.name != "...").enumerate() {
                 if i >= items.len() {
                     break;
@@ -1771,15 +1829,19 @@ impl Vm {
     /// The declared parameter at `index`, if the 0-based slot is one.
     fn parameter_name(&self, f: &Frame, index: usize) -> Option<&'static str> {
         let (ty, idx, pname) = f.proc?;
-        let tree: &'static ObjectTree = self.tree;
-        let pv = f.proc_version.or_else(|| f.cproc.as_ref().map(|cp| cp.version)).unwrap_or(&tree[ty].procs[pname].value[idx]);
+        let pv = f
+            .proc_version
+            .or_else(|| f.cproc.as_ref().map(|cp| cp.version))
+            .or_else(|| self.active_proc_at(ty, idx, pname))?;
         pv.parameters.iter().take_while(|p| p.name != "...").nth(index).map(|p| p.name.as_str())
     }
 
     fn parameter_index(&self, f: &Frame, name: &str) -> Option<usize> {
         let (ty, idx, pname) = f.proc?;
-        let tree: &'static ObjectTree = self.tree;
-        let pv = f.proc_version.or_else(|| f.cproc.as_ref().map(|cp| cp.version)).unwrap_or(&tree[ty].procs[pname].value[idx]);
+        let pv = f
+            .proc_version
+            .or_else(|| f.cproc.as_ref().map(|cp| cp.version))
+            .or_else(|| self.active_proc_at(ty, idx, pname))?;
         pv.parameters.iter().take_while(|p| p.name != "...").position(|p| p.name == name)
     }
 
@@ -2064,7 +2126,9 @@ impl Vm {
         let name_str = self.sym_str(name);
         let mut cur = Some(owner);
         while let Some(t) = cur.filter(|t| *t != root) {
-            if self.ty(t).vars.contains_key(name_str) {
+            if self.ty(t).vars.contains_key(name_str)
+                || (!self.hot_var_types.is_empty() && self.hot_var_decls.contains_key(&(t, name)))
+            {
                 return false;
             }
             cur = self.ty(t).parent_type_index();
@@ -2083,11 +2147,19 @@ impl Vm {
         };
         let Some(obj) = self.obj(id) else { return false };
         let root = self.tree.root().index();
+        let sym = self.sym_opt(&name);
         let mut cur = Some(obj.ty);
         while let Some(ty) = cur.filter(|ty| *ty != root) {
             if let Some(decl) = self.ty(ty).vars.get(&name).and_then(|v| v.declaration.as_ref()) {
                 let flags = &decl.var_type.flags;
                 return !flags.is_tmp() && !flags.is_const() && !flags.is_static();
+            }
+            if let Some(s) = sym {
+                if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&ty) {
+                    if let Some(entry) = self.hot_var_decls.get(&(ty, s)) {
+                        return !entry.is_static;
+                    }
+                }
             }
             cur = self.ty(ty).parent_type_index();
         }

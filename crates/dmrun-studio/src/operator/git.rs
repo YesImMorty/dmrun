@@ -1,12 +1,18 @@
 //! Safe Git sync, PR test-merge, conflict auto-abort, and commit rollback engine.
 
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use serde::Serialize;
 
 use super::store::TestMerge;
+
+const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Result of attempting to apply one PR test-merge during a sync.
 #[derive(Clone, Debug, Serialize)]
@@ -115,14 +121,33 @@ struct GitOutput {
 }
 
 fn run_git(cwd: Option<&Path>, args: &[&str]) -> anyhow::Result<GitOutput> {
-    run_dated_git(cwd, args, None)
+    run_dated_git_with_timeout(cwd, args, None, None)
+}
+
+fn run_git_with_timeout(
+    cwd: Option<&Path>,
+    args: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<GitOutput> {
+    run_dated_git_with_timeout(cwd, args, None, Some(timeout))
 }
 
 fn run_dated_git(cwd: Option<&Path>, args: &[&str], date: Option<&str>) -> anyhow::Result<GitOutput> {
+    run_dated_git_with_timeout(cwd, args, date, None)
+}
+
+fn run_dated_git_with_timeout(
+    cwd: Option<&Path>,
+    args: &[&str],
+    date: Option<&str>,
+    timeout: Option<Duration>,
+) -> anyhow::Result<GitOutput> {
     let mut cmd = Command::new("git");
     if let Some(date) = date {
         cmd.env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date);
     }
+    // Preserve process proxy environment variables (HTTP_PROXY/HTTPS_PROXY/
+    // http_proxy/https_proxy/ALL_PROXY/NO_PROXY) by inheriting parent env.
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -135,18 +160,84 @@ fn run_dated_git(cwd: Option<&Path>, args: &[&str], date: Option<&str>) -> anyho
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let out = cmd
-        .output()
+    let Some(limit) = timeout else {
+        let out = cmd
+            .output()
+            .with_context(|| format!("failed to spawn git {:?}", args))?;
+        return Ok(GitOutput {
+            status: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    };
+
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("failed to spawn git {:?}", args))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Detach reader threads so a lingering helper holding pipe fds cannot stall timeout exit.
+                drop(out_reader);
+                drop(err_reader);
+                bail!(
+                    "git {} timed out after {}s",
+                    args.join(" "),
+                    limit.as_secs()
+                );
+            }
+            None => thread::sleep(Duration::from_millis(25)),
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
     Ok(GitOutput {
-        status: out.status.code().unwrap_or(1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        status: status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
 }
 
 fn run_git_checked(cwd: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
     let out = run_git(cwd, args)?;
+    if out.status != 0 {
+        let detail = if !out.stderr.trim().is_empty() {
+            out.stderr.trim().to_string()
+        } else {
+            out.stdout.trim().to_string()
+        };
+        bail!("git {} failed (exit {}): {detail}", args.join(" "), out.status);
+    }
+    Ok(out.stdout)
+}
+
+fn run_git_checked_with_timeout(
+    cwd: Option<&Path>,
+    args: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    let out = run_git_with_timeout(cwd, args, timeout)?;
     if out.status != 0 {
         let detail = if !out.stderr.trim().is_empty() {
             out.stderr.trim().to_string()
@@ -211,6 +302,187 @@ pub fn inspect_repo_status(worktree_dir: &Path) -> GitStatusInfo {
         dirty,
         worktree_dir: worktree_dir.to_string_lossy().into_owned(),
     }
+}
+
+fn is_protected_config_path(path: &str) -> bool {
+    path.starts_with("config/")
+}
+
+fn inspect_tracked_dirty_paths(worktree: &Path) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let status_out = run_git_checked(
+        Some(worktree),
+        &["status", "--porcelain", "--untracked-files=no", "-z"],
+    )?;
+    let mut dirty_config = Vec::new();
+    let mut dirty_other = Vec::new();
+    let mut parts = status_out.split('\0');
+    while let Some(entry) = parts.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.len() < 4 {
+            dirty_other.push(entry.to_string());
+            continue;
+        }
+        let bytes = entry.as_bytes();
+        let x = bytes[0];
+        let y = bytes[1];
+        let path = &entry[3..];
+        if is_protected_config_path(path) {
+            dirty_config.push(path.to_string());
+        } else {
+            dirty_other.push(path.to_string());
+        }
+        // Renames/copies in porcelain -z emit an additional NUL-terminated original path.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(orig) = parts.next() {
+                if !orig.is_empty() {
+                    if is_protected_config_path(orig) {
+                        dirty_config.push(orig.to_string());
+                    } else {
+                        dirty_other.push(orig.to_string());
+                    }
+                }
+            }
+        }
+    }
+    dirty_config.sort();
+    dirty_config.dedup();
+    dirty_other.sort();
+    dirty_other.dedup();
+    Ok((dirty_config, dirty_other))
+}
+
+/// Safely fast-forward an externally managed live worktree in place for live hot-reload sync.
+///
+/// Permits tracked modifications strictly under `config/` as long as the incoming commit range
+/// does not touch those paths. Refuses dirty files outside `config/`, unfinished merges, and
+/// diverged histories without clobbering local edits.
+pub fn fast_forward_live_worktree(
+    worktree: &Path,
+    repo_url: &str,
+    branch: &str,
+) -> anyhow::Result<GitSyncResult> {
+    let repo_url = repo_url.trim();
+    let branch = branch.trim();
+    validate_repo_url(repo_url)?;
+    validate_branch_name(branch)?;
+
+    if !worktree.join(".git").exists() {
+        bail!("git worktree not initialized at {}", worktree.display());
+    }
+    if run_git(Some(worktree), &["rev-parse", "--verify", "MERGE_HEAD"])?.status == 0 {
+        bail!("refusing to fast-forward live worktree during an unfinished merge");
+    }
+
+    let (dirty_config, dirty_other) = inspect_tracked_dirty_paths(worktree)?;
+    if !dirty_other.is_empty() {
+        bail!(
+            "refusing to fast-forward dirty live worktree outside config/: {}",
+            dirty_other.join(", ")
+        );
+    }
+
+    let prev_commit = rev_parse_head(worktree)
+        .with_context(|| format!("failed to resolve HEAD in {}", worktree.display()))?;
+
+    run_git_checked_with_timeout(
+        Some(worktree),
+        &["fetch", "--no-tags", "--", repo_url, branch],
+        GIT_FETCH_TIMEOUT,
+    )?;
+
+    let target_commit = run_git_checked(Some(worktree), &["rev-parse", "FETCH_HEAD"])?
+        .trim()
+        .to_string();
+    validate_commit_sha(&target_commit)?;
+
+    if prev_commit == target_commit {
+        return Ok(GitSyncResult {
+            ok: true,
+            commit: prev_commit.clone(),
+            previous_commit: Some(prev_commit),
+            branch: branch.to_string(),
+            changed_files: Vec::new(),
+            merge_results: Vec::new(),
+            has_conflicts: false,
+            message: "already up to date".to_string(),
+        });
+    }
+
+    let ff_check = run_git(
+        Some(worktree),
+        &["merge-base", "--is-ancestor", &prev_commit, "FETCH_HEAD"],
+    )?;
+    if ff_check.status != 0 {
+        let detail = ff_check.stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "cannot fast-forward {branch}: local HEAD {} has diverged from remote {}",
+                short_sha(&prev_commit),
+                short_sha(&target_commit)
+            );
+        } else {
+            bail!(
+                "cannot fast-forward {branch}: local HEAD {} is not an ancestor of {}: {detail}",
+                short_sha(&prev_commit),
+                short_sha(&target_commit)
+            );
+        }
+    }
+
+    let diff_raw = run_git_checked(
+        Some(worktree),
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &prev_commit,
+            "FETCH_HEAD",
+            "--",
+        ],
+    )?;
+    let changed_files: Vec<String> = diff_raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    if !dirty_config.is_empty() {
+        let dirty_set: HashSet<&str> = dirty_config.iter().map(String::as_str).collect();
+        let conflicts: Vec<&str> = changed_files
+            .iter()
+            .map(String::as_str)
+            .filter(|path| dirty_set.contains(path))
+            .collect();
+        if !conflicts.is_empty() {
+            bail!(
+                "refusing to fast-forward because incoming changes conflict with locally modified config path(s): {}",
+                conflicts.join(", ")
+            );
+        }
+    }
+
+    run_git_checked(Some(worktree), &["merge", "--ff-only", "FETCH_HEAD"])?;
+    let final_commit = rev_parse_head(worktree).unwrap_or(target_commit);
+    let message = format!(
+        "fast-forwarded {branch} {} -> {} ({} file(s) changed)",
+        short_sha(&prev_commit),
+        short_sha(&final_commit),
+        changed_files.len()
+    );
+
+    Ok(GitSyncResult {
+        ok: true,
+        commit: final_commit,
+        previous_commit: Some(prev_commit),
+        branch: branch.to_string(),
+        changed_files,
+        merge_results: Vec::new(),
+        has_conflicts: false,
+        message,
+    })
 }
 
 /// Clone (if missing) or fetch+reset `worktree_dir` to `origin/<branch>`,
@@ -784,5 +1056,102 @@ mod tests {
             fs::read_to_string(worktree.join("config/motd.txt")).unwrap(),
             "Welcome!\n"
         );
+    }
+
+    #[test]
+    fn fast_forward_live_worktree_preserves_config_and_guards_dirty_or_diverged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let live = tmp.path().join("live");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(&seed).unwrap();
+
+        git_in(&bare, &["init", "--bare"]);
+        git_in(&seed, &["init"]);
+        fs::create_dir_all(seed.join("config")).unwrap();
+        fs::create_dir_all(seed.join("code")).unwrap();
+        fs::write(seed.join("config/config.txt"), "SERVERNAME Default\n").unwrap();
+        fs::write(seed.join("code/game.dm"), "// v1\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v1"]);
+        let c1 = git_in(&seed, &["rev-parse", "HEAD"]);
+        let bare_url = format!("file://{}", bare.display());
+        git_in(&seed, &["remote", "add", "origin", &bare_url]);
+        git_in(&seed, &["push", "origin", "master"]);
+
+        // Uninitialized worktree fails cleanly.
+        let uninit = tmp.path().join("not-a-repo");
+        fs::create_dir_all(&uninit).unwrap();
+        assert!(fast_forward_live_worktree(&uninit, &bare_url, "master").is_err());
+
+        // Clone live worktree at c1 and make a local production config edit.
+        git_in(
+            tmp.path(),
+            &["clone", &bare_url, live.to_str().unwrap()],
+        );
+        fs::write(live.join("config/config.txt"), "SERVERNAME ProdLive\n").unwrap();
+
+        // Already up to date when remote matches HEAD.
+        let up_to_date = fast_forward_live_worktree(&live, &bare_url, "master").unwrap();
+        assert!(up_to_date.ok);
+        assert_eq!(up_to_date.commit, c1);
+        assert_eq!(up_to_date.previous_commit.as_deref(), Some(c1.as_str()));
+        assert!(up_to_date.changed_files.is_empty());
+        assert_eq!(up_to_date.message, "already up to date");
+
+        // Push c2 touching code/game.dm -> fast-forwards cleanly and keeps config/config.txt!
+        fs::write(seed.join("code/game.dm"), "// v2\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v2"]);
+        let c2 = git_in(&seed, &["rev-parse", "HEAD"]);
+        git_in(&seed, &["push", "origin", "master"]);
+
+        let ff = fast_forward_live_worktree(&live, &bare_url, "master").unwrap();
+        assert!(ff.ok);
+        assert_eq!(ff.commit, c2);
+        assert_eq!(ff.previous_commit.as_deref(), Some(c1.as_str()));
+        assert_eq!(ff.changed_files, vec!["code/game.dm".to_string()]);
+        assert_eq!(fs::read_to_string(live.join("code/game.dm")).unwrap(), "// v2\n");
+        assert_eq!(
+            fs::read_to_string(live.join("config/config.txt")).unwrap(),
+            "SERVERNAME ProdLive\n"
+        );
+
+        // Dirty file outside config/ refuses cleanly with exact dirty path list.
+        fs::write(live.join("code/game.dm"), "// local hotfix\n").unwrap();
+        let err = fast_forward_live_worktree(&live, &bare_url, "master").unwrap_err();
+        assert!(err.to_string().contains("code/game.dm"), "{err:#}");
+        assert_eq!(
+            fs::read_to_string(live.join("code/game.dm")).unwrap(),
+            "// local hotfix\n"
+        );
+        git_in(&live, &["checkout", "--", "code/game.dm"]);
+
+        // Upstream edit conflicting with locally modified config/config.txt refuses cleanly.
+        fs::write(seed.join("config/config.txt"), "SERVERNAME UpstreamV3\n").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "v3 config"]);
+        git_in(&seed, &["push", "origin", "master"]);
+        let err = fast_forward_live_worktree(&live, &bare_url, "master").unwrap_err();
+        assert!(err.to_string().contains("config/config.txt"), "{err:#}");
+        assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), c2);
+        assert_eq!(
+            fs::read_to_string(live.join("config/config.txt")).unwrap(),
+            "SERVERNAME ProdLive\n"
+        );
+
+        // Diverged local commit refuses cleanly.
+        git_in(&live, &["checkout", "--", "config/config.txt"]);
+        fs::write(live.join("code/local_only.dm"), "// local commit\n").unwrap();
+        git_in(&live, &["add", "code/local_only.dm"]);
+        git_in(&live, &["commit", "-m", "local diverge"]);
+        let diverged_head = git_in(&live, &["rev-parse", "HEAD"]);
+        let err = fast_forward_live_worktree(&live, &bare_url, "master").unwrap_err();
+        assert!(
+            err.to_string().contains("diverged") || err.to_string().contains("ancestor"),
+            "{err:#}"
+        );
+        assert_eq!(git_in(&live, &["rev-parse", "HEAD"]), diverged_head);
     }
 }

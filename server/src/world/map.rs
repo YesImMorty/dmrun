@@ -115,7 +115,7 @@ impl Vm {
             declarations.resize(i + 1, None);
         }
         *declarations[i].get_or_insert_with(|| self.empty_mapped_declaration(o.ty))
-            && self.overrides.is_empty() && self.hot_procs.is_empty()
+            && self.overrides.is_empty() && self.hot_procs.is_empty() && self.hot_proc_chains.is_empty()
             && !self.profile.enabled && !self.profile.maps_enabled
             && !trace_active() && !proc_stats_enabled() && !native_stats_enabled()
     }
@@ -130,7 +130,7 @@ impl Vm {
         match self.find_proc_sym(ty, new) {
             None => true,
             Some((owner, idx)) => {
-                let proc = &self.tree[owner].procs["New"].value[idx];
+                let Some(proc) = self.active_proc_at(owner, idx, "New") else { return false };
                 proc.location.is_builtins() && proc.code.is_none()
                     && matches!(self.type_path(owner), "/datum" | "/atom" | "/area" | "/turf")
             }
