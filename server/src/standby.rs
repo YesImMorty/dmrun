@@ -867,8 +867,11 @@ fn sql_allowed_in_round_end_with(sql: &str, allow_tables: &[String]) -> bool {
         return false;
     }
 
-    // Allow `INSERT INTO [prefix_]<allowed_table> (...) VALUES (...)`
-    if let Some(after_insert) = upper.strip_prefix("INSERT INTO ") {
+    // Allow `INSERT [IGNORE] INTO [prefix_]<allowed_table> (...) VALUES (...)`
+    if let Some(after_insert) = upper
+        .strip_prefix("INSERT INTO ")
+        .or_else(|| upper.strip_prefix("INSERT IGNORE INTO "))
+    {
         let table = after_insert
             .trim_start()
             .split(|c: char| c.is_ascii_whitespace() || c == '(')
@@ -890,6 +893,16 @@ fn sql_allowed_in_round_end_with(sql: &str, allow_tables: &[String]) -> bool {
             && upper.contains(" SET ")
             && upper.contains(" WHERE ")
         {
+            return true;
+        }
+    }
+
+    // Allow targeted `DELETE FROM [prefix_]<allowed_table> WHERE ...`
+    if let Some(after_delete) = upper.strip_prefix("DELETE FROM ") {
+        let mut parts = after_delete.split_whitespace();
+        let table = parts.next().unwrap_or("").trim_matches('`');
+        let bare = table.rsplit('.').next().unwrap_or(table);
+        if table_matches_allowlist(bare, allow_tables) && upper.contains(" WHERE ") {
             return true;
         }
     }
@@ -1813,9 +1826,13 @@ mod tests {
 
         // Explicit table allowlist (e.g. `sql_allow_tables = ["round"]`): permits single-statement
         // INSERT and targeted UPDATE ... WHERE on matching exact or `<prefix>_round` tables only.
-        let allow_round = vec!["ROUND".to_string()];
+        let allow_round = vec!["ROUND".to_string(), "DISCORD_LINKS".to_string()];
         assert!(sql_allowed_in_round_end_with(
             "INSERT INTO erro_round (initialize_datetime, server_name) VALUES (Now(), :s)",
+            &allow_round
+        ));
+        assert!(sql_allowed_in_round_end_with(
+            "INSERT IGNORE INTO erro_round (initialize_datetime) VALUES (Now())",
             &allow_round
         ));
         assert!(sql_allowed_in_round_end_with(
@@ -1826,7 +1843,16 @@ mod tests {
             "\n\tUPDATE erro_round\n\tSET map_name = :map\n\tWHERE id = :round_id\n",
             &allow_round
         ));
+        assert!(sql_allowed_in_round_end_with(
+            "DELETE FROM discord_links WHERE discord_id IS NULL",
+            &allow_round
+        ));
+        assert!(sql_allowed_in_round_end_with(
+            "DELETE FROM `erro_discord_links` WHERE discord_id IS NULL",
+            &allow_round
+        ));
         // Forbidden mutations must still be blocked.
+        assert!(!sql_allowed_in_round_end_with("DELETE FROM discord_links", &allow_round));
         assert!(!sql_allowed_in_round_end_with("DELETE FROM erro_ban WHERE id = 1", &allow_round));
         assert!(!sql_allowed_in_round_end_with("INSERT INTO erro_player (ckey) VALUES ('a')", &allow_round));
         assert!(!sql_allowed_in_round_end_with("UPDATE erro_player SET flags = 0 WHERE id = 1", &allow_round));
