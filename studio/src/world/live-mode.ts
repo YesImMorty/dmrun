@@ -582,6 +582,20 @@ export class LiveMappingController {
     }, { once: true });
 
     window.addEventListener(
+      "beforeunload",
+      (ev) => {
+        if (this.isAttachedExternal() && this.paused) {
+          ev.preventDefault();
+          ev.returnValue = liveText(
+            "当前挂载的在线服务器仍处于暂停状态，关闭页面不会自动恢复运行！",
+            "The attached live server is still PAUSED; closing this tab will NOT resume it!",
+          );
+        }
+      },
+      { signal },
+    );
+
+    window.addEventListener(
       "dmrun-studio-attach-instance",
       (ev) => {
         const detail = (ev as CustomEvent<{ instanceId?: string }>).detail;
@@ -1338,6 +1352,24 @@ export class LiveMappingController {
     const timed = this.createTimedSignal(STOP_REQUEST_TIMEOUT_MS);
     try {
       if (!api.demo) {
+        if (this.isAttachedExternal() && this.paused) {
+          try {
+            await api.request("atelier/live/resume", {
+              method: "POST",
+              body: {},
+              signal: timed.controller.signal,
+            });
+            this.paused = false;
+            toast(
+              liveText(
+                "断开挂载前已自动恢复在线服务器运行",
+                "Automatically resumed attached live server before detaching",
+              ),
+            );
+          } catch {
+            // best-effort resume before detach
+          }
+        }
         await api.request("atelier/live/stop", {
           method: "POST",
           body: {},
@@ -1412,6 +1444,63 @@ export class LiveMappingController {
     }
   }
 
+  private isAttachedExternal(): boolean {
+    return this.phase === "ready" && this.sessionMode === "attached";
+  }
+
+  private confirmExternalPauseAction(kind: "pause" | "step", ticks = 1): Promise<boolean> {
+    if (!this.isAttachedExternal() || this.paused) {
+      return Promise.resolve(true);
+    }
+    const targetLabel = this.instanceName || this.instanceId || this.httpUrl || liveText("在线服务器", "Live Server");
+    const onlineCount = this.liveClients.length;
+    const actionLabel = kind === "step"
+      ? liveText(`单步推进 (+${ticks} tick 并进入暂停)`, `Step (+${ticks} tick & pause)`)
+      : liveText("暂停世界仿真", "Pause world simulation");
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      const cancelBtn = el("button", "wb-live-btn", liveText("取消", "Cancel"));
+      cancelBtn.type = "button";
+      const confirmBtn = el("button", "wb-live-btn danger", liveText("确认暂停该服务器", "Confirm Pause Server"));
+      confirmBtn.type = "button";
+
+      const desc = el(
+        "p",
+        "",
+        liveText(
+          `即将对当前挂载的在线服务器「${targetLabel}」执行「${actionLabel}」。暂停后整个世界的 tick 会立即冻结，所有在线玩家（当前已知 ${onlineCount} 人）会停止响应，新玩家也无法进服，直到您手动点击「继续」恢复！`,
+          `You are about to run "${actionLabel}" on attached live server "${targetLabel}". Pausing immediately freezes all world ticks (${onlineCount} connected clients) and blocks new player logins until you click Resume!`,
+        ),
+      );
+      const hint = muted(
+        liveText(
+          "如果只是想推送地图修改、查看变量或拉取区块，无需暂停服务器，直接操作即可。",
+          "Tip: Pushing map patches, inspecting variables (VV), or pulling tiles does NOT require pausing the server.",
+        ),
+      );
+      const d = modal(
+        liveText("⚠ 确认暂停在线服务器？", "⚠ Pause Attached Live Server?"),
+        el("div", "stack", desc, hint, row(cancelBtn, confirmBtn)),
+      );
+      d.classList.add("wb-dialog");
+      cancelBtn.onclick = () => {
+        done(false);
+        d.close();
+      };
+      confirmBtn.onclick = () => {
+        done(true);
+        d.close();
+      };
+      d.addEventListener("close", () => done(false), { once: true });
+    });
+  }
+
   async togglePauseResume(): Promise<void> {
     if (this.paused) {
       const r = await this.runLivePost("atelier/live/resume", {});
@@ -1420,6 +1509,8 @@ export class LiveMappingController {
         this.renderBar();
       }
     } else {
+      const confirmed = await this.confirmExternalPauseAction("pause");
+      if (!confirmed) return;
       const r = await this.runLivePost("atelier/live/pause", {});
       if (r !== undefined) {
         this.paused = true;
@@ -1919,6 +2010,8 @@ export class LiveMappingController {
   }
 
   async stepTicks(ticks: number): Promise<void> {
+    const confirmed = await this.confirmExternalPauseAction("step", ticks);
+    if (!confirmed) return;
     const r = await this.runLivePost("atelier/live/step", { ticks });
     if (r !== undefined) {
       this.paused = true;
@@ -3166,15 +3259,19 @@ export class LiveMappingController {
       .replace("{tick}", String(this.tick));
     const statusPill = el(
       "span",
-      `wb-live-pill ${this.paused ? "is-paused" : "is-running"} mono`,
-      statusText,
+      `wb-live-pill ${this.paused ? (this.isAttachedExternal() ? "is-error" : "is-paused") : "is-running"} mono`,
+      this.paused && this.isAttachedExternal()
+        ? liveText(`⚠ 在线服已暂停 · ${statusText}`, `⚠ LIVE SERVER PAUSED · ${statusText}`)
+        : statusText,
     );
     this.statusPillEl = statusPill;
 
     const playPauseBtn = el(
       "button",
       `wb-live-btn ${this.paused ? "primary" : ""}`,
-      this.paused ? tr("liveResume") : tr("livePause"),
+      this.paused && this.isAttachedExternal()
+        ? liveText("立即恢复运行", "Resume Live Server")
+        : (this.paused ? tr("liveResume") : tr("livePause")),
     );
     playPauseBtn.type = "button";
     playPauseBtn.disabled = this.busyAction;

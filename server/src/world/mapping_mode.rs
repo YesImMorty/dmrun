@@ -303,8 +303,45 @@ pub(crate) fn handle_mapping_cmd(
 // ---------------------------------------------------------------------------
 // Status & Snapshot Time-Rewind
 
-fn snapshot_dir(dme_dir: &Path) -> PathBuf {
-    dme_dir.join(".dmrun-cache").join("mapping-snaps")
+fn snapshot_dir_candidates(dme_dir: &Path) -> Vec<PathBuf> {
+    vec![
+        dme_dir.join(".dmrun-cache").join("mapping-snaps"),
+        dme_dir.join("tmp").join("dmrun-mapping-snaps"),
+        dme_dir.join("data").join("dmrun-mapping-snaps"),
+        std::env::temp_dir().join("dmrun-mapping-snaps"),
+    ]
+}
+
+fn ensure_writable_snapshot_dir(dme_dir: &Path) -> Result<PathBuf, String> {
+    let mut last_err = String::new();
+    for dir in snapshot_dir_candidates(dme_dir) {
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            last_err = format!("{}: {err}", dir.display());
+            continue;
+        }
+        let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+        match std::fs::write(&probe, b"") {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe);
+                return Ok(dir);
+            }
+            Err(err) => {
+                last_err = format!("{}: {err}", dir.display());
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn find_snapshot_file(dme_dir: &Path, name: &str) -> PathBuf {
+    let filename = format!("{name}.dmsnap");
+    for dir in snapshot_dir_candidates(dme_dir) {
+        let candidate = dir.join(&filename);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    dme_dir.join(".dmrun-cache").join("mapping-snaps").join(filename)
 }
 
 /// Strictly validate snapshot checkpoint names: 1..=64 ASCII `[A-Za-z0-9_-]`.
@@ -322,13 +359,15 @@ fn live_obj_count(vm: &Vm) -> usize {
 
 fn list_snapshot_names(mapping: &MappingState, dme_dir: &Path) -> Vec<String> {
     let mut names: BTreeSet<String> = mapping.snapshots.keys().cloned().collect();
-    if let Ok(entries) = std::fs::read_dir(snapshot_dir(dme_dir)) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("dmsnap") {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    if valid_snapshot_name(stem) {
-                        names.insert(stem.to_owned());
+    for dir in snapshot_dir_candidates(dme_dir) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("dmsnap") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if valid_snapshot_name(stem) {
+                            names.insert(stem.to_owned());
+                        }
                     }
                 }
             }
@@ -707,16 +746,18 @@ fn handle_snapshot_save(
             }),
         );
     }
-    let dir = snapshot_dir(ctx.dme_dir);
-    if let Err(err) = std::fs::create_dir_all(&dir) {
-        return (
-            500,
-            json!({
-                "ok": false,
-                "error": format!("create snapshot directory {}: {err}", dir.display()),
-            }),
-        );
-    }
+    let dir = match ensure_writable_snapshot_dir(ctx.dme_dir) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return (
+                500,
+                json!({
+                    "ok": false,
+                    "error": format!("create writable snapshot directory failed: {err}"),
+                }),
+            );
+        }
+    };
     let path = dir.join(format!("{name}.dmsnap"));
     let dme_str = ctx.dme_path.to_string_lossy().into_owned();
 
@@ -777,7 +818,7 @@ fn handle_snapshot_restore(
         .snapshots
         .get(&name)
         .cloned()
-        .unwrap_or_else(|| snapshot_dir(ctx.dme_dir).join(format!("{name}.dmsnap")));
+        .unwrap_or_else(|| find_snapshot_file(ctx.dme_dir, &name));
 
     // Construct a completely fresh `Vm` first so a failed restore (missing,
     // corrupt, or stale snapshot) never mutates or corrupts the live world.

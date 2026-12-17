@@ -701,6 +701,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
         };
         let ws = state.workspace_root();
         let studio_targets = state.operator.live_mapping_targets(&principal);
+        let pre_target = state.live_mapping.active_audit_target();
         let resp = state.live_mapping.dispatch_http_with_targets(
             method_str(&method),
             &path,
@@ -710,6 +711,67 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
             state.dmrun_bin.as_deref(),
             &studio_targets,
         );
+        if !matches!(method, Method::Get | Method::Head) {
+            let sub = path
+                .trim_end_matches('/')
+                .strip_prefix("/api/v1/atelier/live/")
+                .unwrap_or("live");
+            let action = format!("atelier.live.{}", sub.replace('/', "."));
+            let parsed_body = serde_json::from_slice::<serde_json::Value>(&body).ok();
+            let req_target = parsed_body
+                .as_ref()
+                .and_then(|v| {
+                    v.get("instance_id")
+                        .or_else(|| v.get("target_url"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                });
+            let post_target = state.live_mapping.active_audit_target();
+            let audit_target = post_target.or(pre_target).or(req_target);
+            let detail = match sub {
+                "step" => {
+                    let ticks = parsed_body
+                        .as_ref()
+                        .and_then(|v| v.get("ticks").and_then(serde_json::Value::as_u64))
+                        .unwrap_or(1);
+                    format!("ticks={ticks}")
+                }
+                "snapshot/save" | "snapshot/restore" => {
+                    let name = parsed_body
+                        .as_ref()
+                        .and_then(|v| v.get("name").and_then(serde_json::Value::as_str))
+                        .unwrap_or("-");
+                    format!("snapshot={name}")
+                }
+                "patch" => {
+                    let tiles = parsed_body
+                        .as_ref()
+                        .and_then(|v| v.get("tiles").and_then(serde_json::Value::as_array).map(Vec::len))
+                        .unwrap_or(0);
+                    format!("tiles={tiles}")
+                }
+                "start" => {
+                    let mode = parsed_body
+                        .as_ref()
+                        .and_then(|v| v.get("mode").and_then(serde_json::Value::as_str))
+                        .unwrap_or("auto");
+                    format!("mode={mode}")
+                }
+                _ => String::new(),
+            };
+            state.access.record_audit(
+                Some(&principal),
+                &client_ip,
+                method_str(&method),
+                &path,
+                audit_target.as_deref(),
+                &action,
+                resp.status,
+                detail,
+            );
+        }
         respond_studio(req, resp);
         return;
     }

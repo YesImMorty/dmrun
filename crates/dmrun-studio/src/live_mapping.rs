@@ -259,6 +259,14 @@ impl LiveMappingManager {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
+    /// Return the currently attached Operator instance ID (or base URL) for audit logging.
+    pub fn active_audit_target(&self) -> Option<String> {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|s| s.instance_id.clone().unwrap_or_else(|| s.base_url.clone()))
+    }
+
     /// Cleanly stop any active session (kills+waits managed child, or detaches if attached).
     /// Returns `true` if a session was active.
     pub fn stop(&self) -> bool {
