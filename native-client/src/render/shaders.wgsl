@@ -231,37 +231,33 @@ fn fs_sprite_atlas(in: AtlasSpriteVertOut) -> @location(0) vec4<f32> {
     // Analytical subpixel sharp-bilinear pixel-art anti-aliasing:
     // Preserves razor-sharp texel interiors while smoothly box-filtering sub-pixel texel edges
     // ONLY when upscaling (`fw < 0.85`). At 1:1 or downscaled target densities (`fw >= 0.85`),
-    // standard sharp-bilinear degenerates to raw 50/50 bilinear blur during sub-pixel glides, so
-    // snap cleanly to `nearest_uv` there to keep walking/gliding pixel art razor-sharp!
-    let tex_dims = max(vec2<f32>(textureDimensions(mega_atlas_tex, 0)), vec2<f32>(1.0));
-    let p = in.uv * tex_dims;
-    let fw = max(fwidth(p), vec2<f32>(1e-4));
-    let fw_sharp = max(fw * 0.65, vec2<f32>(1e-4));
-    let edge = floor(p + vec2<f32>(0.5));
-    let aa_p = edge + clamp((p - edge) / fw_sharp, vec2<f32>(-0.5), vec2<f32>(0.5));
+    // snap cleanly to texel centers to keep walking/gliding pixel art razor-sharp!
+    // Branching on the dynamically uniform `vp_atlas.aa_params.x > 0.5` skips `textureDimensions`,
+    // `fwidth`, and sharp-bilinear math completely when AA is OFF.
     let bounds_min = min(in.uv_bounds.xy, in.uv_bounds.zw);
     let bounds_max = max(in.uv_bounds.xy, in.uv_bounds.zw);
-    let half_tex = vec2<f32>(0.5) / tex_dims;
-    let uv_lo = bounds_min + half_tex;
-    let uv_hi = bounds_max - half_tex;
-    let aa_uv = clamp(aa_p / tex_dims, uv_lo, max(uv_lo, uv_hi));
-    // Even in Nearest mode (`aa_params.x <= 0.5`), strictly clamp UV inside the DMI sub-frame
-    // with an epsilon inset (`0.01 / tex_dims`) so boundary rasterization ULP drift NEVER
-    // samples a 1-pixel row/column from an adjacent frame in the same DMI sheet (e.g. green tile seam).
-    let nearest_eps = vec2<f32>(0.01) / tex_dims;
-    let near_lo = bounds_min + nearest_eps;
-    let near_hi = bounds_max - nearest_eps;
-    let nearest_uv = clamp(in.uv, near_lo, max(near_lo, near_hi));
-    // When `mega_atlas_samp` uses Linear filtering (`aa_params.x > 0.5`) at 1:1 / downscaled
-    // target density (`fw >= 0.85`), snapping UV to exact texel centers yields crisp 1-texel
-    // nearest sampling with zero bilinear motion blur during sub-pixel glides.
-    let center_uv = clamp((floor(p) + vec2<f32>(0.5)) / tex_dims, uv_lo, max(uv_lo, uv_hi));
-    let upscaling = max(fw.x, fw.y) < 0.85;
-    let sample_uv = select(
-        nearest_uv,
-        select(center_uv, aa_uv, upscaling),
-        vp_atlas.aa_params.x > 0.5,
-    );
+    var sample_uv: vec2<f32>;
+    if (vp_atlas.aa_params.x > 0.5) {
+        let tex_dims = max(vec2<f32>(textureDimensions(mega_atlas_tex, 0)), vec2<f32>(1.0));
+        let p = in.uv * tex_dims;
+        let fw = max(fwidth(p), vec2<f32>(1e-4));
+        let fw_sharp = max(fw * 0.65, vec2<f32>(1e-4));
+        let edge = floor(p + vec2<f32>(0.5));
+        let aa_p = edge + clamp((p - edge) / fw_sharp, vec2<f32>(-0.5), vec2<f32>(0.5));
+        let half_tex = vec2<f32>(0.5) / tex_dims;
+        let uv_lo = bounds_min + half_tex;
+        let uv_hi = bounds_max - half_tex;
+        let aa_uv = clamp(aa_p / tex_dims, uv_lo, max(uv_lo, uv_hi));
+        let center_uv = clamp((floor(p) + vec2<f32>(0.5)) / tex_dims, uv_lo, max(uv_lo, uv_hi));
+        sample_uv = select(center_uv, aa_uv, max(fw.x, fw.y) < 0.85);
+    } else {
+        // Strictly clamp UV inside the DMI sub-frame with an epsilon inset (`0.01 / page_size`)
+        // so boundary rasterization ULP drift NEVER samples an adjacent frame in the same sheet.
+        let nearest_eps = vec2<f32>(select(4.8828125e-6, vp_atlas.aa_params.y, vp_atlas.aa_params.y > 0.0));
+        let near_lo = bounds_min + nearest_eps;
+        let near_hi = bounds_max - nearest_eps;
+        sample_uv = clamp(in.uv, near_lo, max(near_lo, near_hi));
+    }
 
     // Sample unconditionally first to satisfy WGSL uniform control-flow rules.
     var c = textureSample(mega_atlas_tex, mega_atlas_samp, sample_uv, i32(in.atlas_layer));
@@ -333,6 +329,12 @@ fn unpremul(c: vec4<f32>) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     return vec4<f32>(clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0)), c.a);
+}
+
+@fragment
+fn fs_clear_transparent(in: QuadOut) -> @location(0) vec4<f32> {
+    let _uv = in.uv;
+    return vec4<f32>(0.0);
 }
 
 @fragment
@@ -1687,16 +1689,13 @@ fn cs_extract_rc_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
             direct += max(contrast, light * colored * 0.7);
         }
         let bleed = (surface - min(surface.r, min(surface.g, surface.b))) * light * 0.06;
-        // B still holds the last frame until the cascade dispatches below.
+        // Resolved C0 holds the previous frame's angularly averaged irradiance until C0 resolves below.
         let prev_uv = world_uv + rc_ext_u.reproj.xy;
         if (rc_ext_u.reproj.z > 0. && occ <= 0.35 && all(prev_uv>=vec2<f32>(0.)) && all(prev_uv<vec2<f32>(1.))) {
-            let n = i32(textureDimensions(rc_history).x / 4u);
-            let pos = vec2<i32>(prev_uv*f32(n));
-            var irradiance = vec3<f32>(0.);
-            for(var i=0;i<16;i++){
-                irradiance += textureLoad(rc_history,pos+vec2<i32>(i%4,i/4)*n,0).rgb;
-            }
-            emit += saturate(irradiance/16.) * surface * 0.40;
+            let n = i32(textureDimensions(rc_history).x);
+            let pos = clamp(vec2<i32>(prev_uv*f32(n)), vec2<i32>(0), vec2<i32>(n - 1));
+            let irradiance = textureLoad(rc_history, pos, 0).rgb;
+            emit += saturate(irradiance) * surface * 0.40;
         }
         emit += (direct + bleed) * rc_ext_u.bounce_strength;
     }
@@ -1811,11 +1810,11 @@ fn cs_raytraced_shadows(@builtin(global_invocation_id) gid:vec3<u32>){
         let v=px-light.geometry.xy;
         let r=light.geometry.z;
         if(r<=0. || dot(v,v)>=r*r){continue;}
-        let cone=select(1.,smoothstep(light.beam.z-0.008,light.beam.z+0.005,dot(normalize(v),light.beam.xy)),length(v)>0.1);
+        let cone=select(1.,smoothstep(light.beam.z,mix(light.beam.z,1.0,0.45),dot(normalize(v),light.beam.xy)),length(v)>0.1);
         if(cone<=0.){continue;}
         let radial=pow(1.-length(v)/r,2.);
         let ray_vis=trace_bulb(vec2<i32>(gid.xy),light.geometry.xy*256./size,light.geometry.w*256./min(size.x,size.y));
-        beam_rgb+=light.color.rgb*(cone*radial*ray_vis*0.32);
+        beam_rgb+=light.color.rgb*(cone*radial*ray_vis*0.18);
     }
     // Largest binary16 below 0.35. Keep visibility neutral (1.0) so authored lighting & APCs stay intact.
     textureStore(shadows,vec2<i32>(gid.xy),vec4<f32>(1.,min(beam_rgb,vec3<f32>(0.349853515625))));
@@ -1944,6 +1943,27 @@ fn cs_radiance_cascade(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(rc_out_cascade, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(radiance, select(transmittance, wall_vis, c == 0u)));
 }
 
+// Collapse Cascade 0's 4x4 angular direction tiles into one 128x128 irradiance+AO probe map
+// once per frame (262K loads total), reducing `fs_radiance_composite` from 64+ loads/px to 4!
+@group(0) @binding(0) var rc_resolve_c0: texture_2d<f32>;
+@group(0) @binding(1) var rc_resolve_out: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8)
+fn cs_resolve_cascade0(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let probe_dim = i32(textureDimensions(rc_resolve_out).x);
+    let p = vec2<i32>(gid.xy);
+    if (p.x >= probe_dim || p.y >= probe_dim) {
+        return;
+    }
+    var accum = vec4<f32>(0.0);
+    for (var dy: i32 = 0; dy < 4; dy = dy + 1) {
+        for (var dx: i32 = 0; dx < 4; dx = dx + 1) {
+            accum += textureLoad(rc_resolve_c0, vec2<i32>(dx * probe_dim + p.x, dy * probe_dim + p.y), 0);
+        }
+    }
+    textureStore(rc_resolve_out, p, accum * (1.0 / 16.0));
+}
+
 struct RadianceCompositeUniform {
     logical_size: vec2<f32>,
     atlas_size: f32,
@@ -1966,26 +1986,19 @@ struct RadianceCompositeUniform {
 @group(0) @binding(6) var emissive_tex:texture_2d<f32>;
 
 fn sample_cascade0_gi_ao(world_uv: vec2<f32>) -> vec4<f32> {
-    let probe_dim = max(i32(rc_comp_u.atlas_size * 0.25), 1);
+    let probe_dim = max(i32(textureDimensions(rc_comp_c0).x), 1);
     let p_max = vec2<i32>(probe_dim - 1, probe_dim - 1);
     let pos = world_uv * f32(probe_dim) - vec2<f32>(0.5, 0.5);
     let p0 = clamp(vec2<i32>(floor(pos)), vec2<i32>(0), p_max);
     let p1 = clamp(vec2<i32>(floor(pos)) + 1, vec2<i32>(0), p_max);
     let frac = clamp(pos - floor(pos), vec2<f32>(0.0), vec2<f32>(1.0));
 
-    let weights=gated_weights(rc_occupancy,world_uv,f32(probe_dim),p0,p1,frac);
-    var accum = vec4<f32>(0.0);
-    for (var dy: i32 = 0; dy < 4; dy = dy + 1) {
-        for (var dx: i32 = 0; dx < 4; dx = dx + 1) {
-            let origin = vec2<i32>(dx * probe_dim, dy * probe_dim);
-            let s00 = textureLoad(rc_comp_c0, origin + vec2<i32>(p0.x, p0.y), 0);
-            let s10 = textureLoad(rc_comp_c0, origin + vec2<i32>(p1.x, p0.y), 0);
-            let s01 = textureLoad(rc_comp_c0, origin + vec2<i32>(p0.x, p1.y), 0);
-            let s11 = textureLoad(rc_comp_c0, origin + vec2<i32>(p1.x, p1.y), 0);
-            accum += (weights.x*s00+weights.y*s10+weights.z*s01+weights.w*s11)/16.;
-        }
-    }
-    return accum;
+    let weights = gated_weights(rc_occupancy, world_uv, f32(probe_dim), p0, p1, frac);
+    let s00 = textureLoad(rc_comp_c0, vec2<i32>(p0.x, p0.y), 0);
+    let s10 = textureLoad(rc_comp_c0, vec2<i32>(p1.x, p0.y), 0);
+    let s01 = textureLoad(rc_comp_c0, vec2<i32>(p0.x, p1.y), 0);
+    let s11 = textureLoad(rc_comp_c0, vec2<i32>(p1.x, p1.y), 0);
+    return weights.x * s00 + weights.y * s10 + weights.z * s01 + weights.w * s11;
 }
 
 // One drifting, softly edged mote per world-space cell.
@@ -2043,14 +2056,29 @@ fn fs_smooth_light(in: QuadOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(src_tex));
     let radius = max(round(5. * dims / post.logical_size), vec2<f32>(1.)) / dims;
     let c = textureSampleLevel(src_tex,post_samp,in.uv,0.);
-    if (post.p0.x > 0.5 && wall_at(in.uv)) { return c; }
+    let check_walls = post.p0.x > 0.5;
+    if (check_walls && wall_at(in.uv)) { return c; }
+    let wall_l = check_walls && wall_at(in.uv - vec2<f32>(radius.x, 0.0));
+    let wall_r = check_walls && wall_at(in.uv + vec2<f32>(radius.x, 0.0));
+    let wall_d = check_walls && wall_at(in.uv - vec2<f32>(0.0, radius.y));
+    let wall_u = check_walls && wall_at(in.uv + vec2<f32>(0.0, radius.y));
     var total = c * 4.;
     var weight = 4.;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             if (x == 0 && y == 0) {continue;}
             let q = in.uv + vec2<f32>(f32(x),f32(y))*radius;
-            if (post.p0.x > 0.5 && (wall_at(q) || wall_at(vec2<f32>(q.x,in.uv.y)) || wall_at(vec2<f32>(in.uv.x,q.y)))) {continue;}
+            if (check_walls) {
+                if (x == 0) {
+                    if (select(wall_d, wall_u, y > 0)) { continue; }
+                } else if (y == 0) {
+                    if (select(wall_l, wall_r, x > 0)) { continue; }
+                } else {
+                    if (select(wall_l, wall_r, x > 0) || select(wall_d, wall_u, y > 0) || wall_at(q)) {
+                        continue;
+                    }
+                }
+            }
             let tap = textureSampleLevel(src_tex,post_samp,q,0.);
             let delta = tap - c;
             let w = select(1.,2.,x*y==0)/(1.+12.*dot(delta,delta));

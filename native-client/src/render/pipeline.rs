@@ -1029,6 +1029,59 @@ impl GpuContext {
         ))
     }
 
+    /// Initialize a `GpuContext` + `wgpu::Surface<'static>` against an explicit raw native
+    /// surface target (`wgpu::SurfaceTargetUnsafe`) restricted strictly to `backends`.
+    ///
+    /// On Linux Wayland subsurfaces, callers MUST pass `wgpu::Backends::VULKAN` only (never
+    /// `wgpu::Backends::GL`, because `wgpu-hal`'s EGL backend opens a separate `wl_display`).
+    ///
+    /// # Safety
+    ///
+    /// The native display and window/surface handles inside `surface_target` must be valid and
+    /// must remain alive until after the returned `wgpu::Surface<'static>` is dropped.
+    pub unsafe fn initialize_for_raw_surface_with_preference(
+        backends: wgpu::Backends,
+        surface_target: wgpu::SurfaceTargetUnsafe,
+        gpu_preference: &str,
+    ) -> Result<(Self, wgpu::Surface<'static>), String> {
+        Self::ensure_linux_discrete_vulkan_icd(gpu_preference);
+        let effective = Self::configured_backends() & backends;
+        if effective.is_empty() {
+            return Err(format!(
+                "Requested backends ({backends:?}) are excluded by configured WGPU_BACKEND ({:?})",
+                Self::configured_backends()
+            ));
+        }
+
+        let instance = Self::create_instance_for_backends(effective);
+        // SAFETY: Caller upholds raw handle validity and lifetime requirements for the surface.
+        let surface = unsafe { instance.create_surface_unsafe(surface_target) }
+            .map_err(|e| format!("Raw surface creation failed ({effective:?}): {e}"))?;
+
+        let (adapter, tier) = Self::try_select_adapter_on_instance(
+            &instance,
+            effective,
+            Some(&surface),
+            false,
+            gpu_preference,
+        )
+        .or_else(|| {
+            Self::try_select_adapter_on_instance(
+                &instance,
+                effective,
+                Some(&surface),
+                true,
+                gpu_preference,
+            )
+        })
+        .ok_or_else(|| {
+            format!("No compatible GPU adapter found for raw surface on backends {effective:?}")
+        })?;
+
+        let ctx = Self::build_from_adapter(instance, adapter, tier)?;
+        Ok((ctx, surface))
+    }
+
     /// Convenience headless initializer (`compatible_surface = None`) with full multi-tier
     /// fallback: PRIMARY hardware (Discrete -> Integrated) -> GL hardware -> software fallback.
     pub fn initialize_headless() -> Result<Self, String> {

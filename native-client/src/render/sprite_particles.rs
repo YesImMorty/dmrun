@@ -447,7 +447,7 @@ fn world_delta_to_emitter_local(
 
 pub struct SpriteParticleEmitter {
     pub spec: ParticleSpecParsed,
-    source: Value,
+    source: Arc<Value>,
     pub particles: Vec<LiveParticle>,
     pub max_live: usize,
     remainder: f64,
@@ -460,7 +460,7 @@ impl SpriteParticleEmitter {
     pub fn new(spec: ParticleSpecParsed, now_ms: f64, seed: u64) -> Self {
         Self {
             spec,
-            source: Value::Null,
+            source: Arc::new(Value::Null),
             particles: Vec::new(),
             max_live: DEFAULT_MAX_LIVE_PARTICLES,
             remainder: 0.0,
@@ -719,16 +719,26 @@ impl SpriteParticleEmitter {
         p
     }
 
-    /// Emit smoothly interpolated, projected quads for all live particles in Z-sorted order
-    /// (far -> near) at sub-decisecond timestamp `now_ms`.
-    pub fn emit_quads(
+    /// Emit smoothly interpolated, projected quads for all live particles into `out` in
+    /// Z-sorted order (far -> near) at sub-decisecond timestamp `now_ms`.
+    ///
+    /// Reuses `out`'s allocation and skips `sort_by` when all emitted particles lie on `z == 0.0`.
+    pub fn emit_quads_into(
         &self,
         now_ms: f64,
         owner_transform: Option<Affine2D>,
-    ) -> Vec<EmittedParticleQuad> {
+        out: &mut Vec<EmittedParticleQuad>,
+    ) {
+        out.clear();
+        if self.particles.is_empty() {
+            return;
+        }
         let frac = self.interpolation_frac(now_ms);
-        let mut out = Vec::with_capacity(self.particles.len());
+        if out.capacity() < self.particles.len() {
+            out.reserve(self.particles.len() - out.len());
+        }
         let spec_tr = self.spec.transform.as_deref();
+        let mut has_nonzero_z = false;
         for p in &self.particles {
             let curr_alpha = p.alpha();
             let (interp_pos, interp_scale, interp_rot, alpha) = if p.just_spawned {
@@ -755,6 +765,9 @@ impl SpriteParticleEmitter {
             else {
                 continue;
             };
+            if proj_pos[2] != 0.0 {
+                has_nonzero_z = true;
+            }
             let rad = interp_rot.to_radians();
             let (sin_r, cos_r) = rad.sin_cos();
             let local: Affine2D = [
@@ -778,7 +791,20 @@ impl SpriteParticleEmitter {
                 z_depth: proj_pos[2],
             });
         }
-        out.sort_by(|a, b| a.z_depth.total_cmp(&b.z_depth));
+        if has_nonzero_z && out.len() > 1 {
+            out.sort_by(|a, b| a.z_depth.total_cmp(&b.z_depth));
+        }
+    }
+
+    /// Emit smoothly interpolated, projected quads for all live particles in Z-sorted order
+    /// (far -> near) at sub-decisecond timestamp `now_ms`.
+    pub fn emit_quads(
+        &self,
+        now_ms: f64,
+        owner_transform: Option<Affine2D>,
+    ) -> Vec<EmittedParticleQuad> {
+        let mut out = Vec::with_capacity(self.particles.len());
+        self.emit_quads_into(now_ms, owner_transform, &mut out);
         out
     }
 }
@@ -830,9 +856,9 @@ impl SpriteParticleManager {
         let emitter = match self.emitters.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let emitter = e.into_mut();
-                if emitter.source != *spec_json {
+                if *emitter.source != *spec_json {
                     emitter.update_spec(ParticleSpecParsed::from_json(spec_json)?);
-                    emitter.source.clone_from(spec_json);
+                    emitter.source = Arc::new(spec_json.clone());
                 }
                 emitter
             }
@@ -845,7 +871,7 @@ impl SpriteParticleManager {
                     now_ms - 100.,
                     seed,
                 );
-                emitter.source = spec_json.clone();
+                emitter.source = Arc::new(spec_json.clone());
                 e.insert(emitter)
             }
         };
@@ -857,6 +883,50 @@ impl SpriteParticleManager {
         Some((dims, quads))
     }
 
+    /// Zero-clone hot path: compares `Arc<Value>` by pointer equality first (`Arc::ptr_eq`)
+    /// and writes emitted quads into caller-provided scratch `out` without allocating per emitter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_and_emit_arc_into(
+        &mut self,
+        atom_id: u64,
+        spec_json: &Arc<Value>,
+        now_ms: f64,
+        owner_transform: Option<Affine2D>,
+        world_cam: Option<([f32; 2], Option<i32>)>,
+        out: &mut Vec<EmittedParticleQuad>,
+    ) -> Option<[f32; 2]> {
+        let id = spec_json.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let key = (atom_id, id);
+        let emitter = match self.emitters.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let emitter = e.into_mut();
+                if !Arc::ptr_eq(&emitter.source, spec_json) && *emitter.source != **spec_json {
+                    emitter.update_spec(ParticleSpecParsed::from_json(spec_json)?);
+                    emitter.source = Arc::clone(spec_json);
+                }
+                emitter
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let seed = atom_id
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(id ^ 0x517C_C1B7_2722_0A95);
+                let mut emitter = SpriteParticleEmitter::new(
+                    ParticleSpecParsed::from_json(spec_json)?,
+                    now_ms - 100.,
+                    seed,
+                );
+                emitter.source = Arc::clone(spec_json);
+                e.insert(emitter)
+            }
+        };
+        let dims = [emitter.spec.width, emitter.spec.height];
+        self.seen_this_frame.insert(key);
+        emitter.sync_world_camera(world_cam, owner_transform);
+        emitter.advance(now_ms);
+        emitter.emit_quads_into(now_ms, owner_transform, out);
+        Some(dims)
+    }
+
     pub fn end_frame_prune(&mut self) {
         let seen = &self.seen_this_frame;
         self.emitters.retain(|k, _| seen.contains(k));
@@ -864,6 +934,18 @@ impl SpriteParticleManager {
 
     pub fn has_live_particles(&self) -> bool {
         self.emitters.values().any(SpriteParticleEmitter::has_live_particles)
+    }
+
+    /// Returns `true` when any emitter currently has live particles OR is due to advance a 10 Hz
+    /// tick at `now_ms` with a non-zero spawn rate. Dormant/between-tick empty emitters return
+    /// `false` so idle frame skip can engage cleanly.
+    pub fn needs_step_or_live(&self, now_ms: f64) -> bool {
+        self.emitters.values().any(|e| {
+            !e.particles.is_empty()
+                || (e.effective_count() > 0
+                    && e.effective_spawning() > 0.0
+                    && ((now_ms - e.last_tick_ms) / 100.0).floor() as i64 > 0)
+        })
     }
 
     pub fn active_particle_count(&self) -> u32 {

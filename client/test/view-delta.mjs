@@ -27,6 +27,40 @@ assert.deepEqual(departingViewEdge(previous, { ...next, cy: 3 }, 32, 0).map(row 
 assert.equal(departingViewEdge(previous, { ...next, atoms: [turf(12, 4, 3)] }, 32, 32), null);
 const departed = { ...next, edgeForget: [[2, 2]] };
 assert.deepEqual(departingViewEdge(previous, departed, 32, 32).map(row => row[0]), [2, 3]);
+// Fast-East / fast-North pixel movement: sx=24, eyeX=-8 => gx=-16 while x=+8 (+dx*32).
+// Asymmetric spans retain left-1, bottom-1, and simultaneously right+1/top+1 margins.
+{
+  const dx = 1, dy = 1, sx = 24, sy = 24, eyeX = -8, eyeY = -8;
+  const gx = -sx - eyeX, gy = -sy - eyeY; // -16, -16
+  const followCameraOffset = [8, 8];
+  const x = followCameraOffset[0] + dx * 32, y = followCameraOffset[1] + dy * 32; // +40, +40
+  const leftPx = Math.max(0, x, gx, dx > 0 ? dx * 32 : 0);
+  const rightPx = Math.max(0, -x, -gx, dx < 0 ? -dx * 32 : 0);
+  const bottomPx = Math.max(0, y, gy, dy > 0 ? dy * 32 : 0);
+  const topPx = Math.max(0, -y, -gy, dy < 0 ? -dy * 32 : 0);
+  const prevFast = {
+    cx: 3, cy: 3, rx: 1, ry: 1, atoms: [
+      turf(1, 2, 2), turf(2, 2, 3), turf(3, 3, 2), turf(4, 3, 3), tile,
+      turf(20, 6, 4), // right + 1
+      turf(21, 4, 6), // top + 1
+    ],
+  };
+  const nextFast = { ...prevFast, cx: 4, cy: 4, atoms: [tile, turf(11, 5, 4)] };
+  // Old scalar selection (|gx| >= |x| when followCameraOffset=[-24,-24] => x=+8, gx=-16) dropped left-1 & bottom-1.
+  const xSmall = -24 + dx * 32, ySmall = -24 + dy * 32; // +8, +8
+  const leftSmall = Math.max(0, xSmall, gx, dx > 0 ? dx * 32 : 0);
+  const rightSmall = Math.max(0, -xSmall, -gx, 0);
+  const bottomSmall = Math.max(0, ySmall, gy, dy > 0 ? dy * 32 : 0);
+  const topSmall = Math.max(0, -ySmall, -gy, 0);
+  assert.deepEqual(
+    departingViewEdge(prevFast, nextFast, leftSmall, rightSmall, bottomSmall, topSmall).map(row => row[0]),
+    [1, 2, 3, 20, 21],
+  );
+  assert.deepEqual(
+    departingViewEdge(prevFast, nextFast, leftPx, rightPx, bottomPx, topPx).map(row => row[0]),
+    [1, 2, 3, 20, 21],
+  );
+}
 const sprites = [], hits = [];
 flatten([15, 0, 0, 3, '', { m: 2 }], sprites, { n: 0 }, [32, 32], hits);
 flatten([16, 0, 0, 3, '', { m: 1 }], sprites, { n: 0 }, [32, 32], hits);

@@ -5,6 +5,7 @@ export type Matrix = number[];
 
 const COLOR_IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0];
 const stringMatrixCache = new Map<string, Matrix | null>();
+const arrayMatrixCache = new WeakMap<readonly (number | string | null)[], Matrix | null>();
 
 function parseHexColor(value: string): number[] | null {
   let hex = value.startsWith('#') ? value.slice(1) : value;
@@ -29,26 +30,33 @@ export function colorMatrix(color: Color): Matrix | null {
     stringMatrixCache.set(color, m);
     return m;
   }
+  const cachedArr = arrayMatrixCache.get(color);
+  if (cachedArr !== undefined) return cachedArr;
+  let result: Matrix | null = null;
   const m = COLOR_IDENTITY.slice();
   if (color.every(v => typeof v === 'number')) {
     const n = color.length;
     if (n >= 9 && n <= 12) {
       for (let i = 0; i < n; i++) m[(i < 9 ? Math.floor(i / 3) : 4) * 4 + i % 3] = color[i] as number;
+      result = m;
     } else if (n >= 16 && n <= 20) {
       for (let i = 0; i < n; i++) m[i] = color[i] as number;
-    } else return null;
-    return m;
+      result = m;
+    }
+  } else if (color.length >= 3 && color.length <= 5) {
+    let valid = true;
+    for (let row = 0; row < color.length; row++) {
+      const v = color[row];
+      if (v === null) continue;
+      if (typeof v !== 'string') { valid = false; break; }
+      const rgba = parseHexColor(v);
+      if (!rgba) { valid = false; break; }
+      for (let col = 0; col < 4; col++) m[row * 4 + col] = rgba[col] ?? 0;
+    }
+    if (valid) result = m;
   }
-  if (color.length < 3 || color.length > 5) return null;
-  for (let row = 0; row < color.length; row++) {
-    const v = color[row];
-    if (v === null) continue;
-    if (typeof v !== 'string') return null;
-    const rgba = parseHexColor(v);
-    if (!rgba) return null;
-    for (let col = 0; col < 4; col++) m[row * 4 + col] = rgba[col] ?? 0;
-  }
-  return m;
+  arrayMatrixCache.set(color, result);
+  return result;
 }
 
 export function applyColorMatrix(data: Uint8ClampedArray, m: Matrix, space = 0, preserveTransparent = false): void {

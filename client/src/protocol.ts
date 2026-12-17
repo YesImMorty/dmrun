@@ -28,6 +28,8 @@ export interface AppearanceFilter {
   falloff?: number;
   density?: number;
   factor?: number;
+  /** Active `animate(filter, ...)` tracks for this filter. */
+  an?: AnimTrack[];
 }
 
 /** An appearance: icon/state plus overlays (o) and underlays (u). See server/src/appearance.rs. */

@@ -169,7 +169,7 @@ vec4 directLight(vec2 uv, int count) {
     vec4 a = loadAux(ivec2(0,i)) * 255.0;
     vec4 b = loadAux(ivec2(1,i)) * 255.0;
     vec4 c = loadAux(ivec2(2,i));
-    if (c.a >= 0.999) { continue; }
+    if (c.a <= 0.001 || c.a > 65.5 / 180.0) { continue; }
     vec2 pos = ((a.xz + a.yw * 256.0 - 8192.0) / 16.0) * srcSize() / wallTransform.xy;
     if (sdf(pos) <= 0.0) { continue; }
     float radius = (b.x + b.y * 256.0) * tile / 512.0;
@@ -182,7 +182,7 @@ vec4 directLight(vec2 uv, int count) {
     float bulb = b.z * tile / 128.0;
     float radial = 1.0 - smoothstep(0.45, 1.0, dist / radius);
     float rayVis = dist > 0.75 ? coneTrace(start, (pos - start) / dist, dist, bulb, tile) : 1.0;
-    vec3 scatter = srgbToLinear(c.rgb) * (0.24 * smoothstep(edge, mix(edge, 1.0, 0.35), facing));
+    vec3 scatter = srgbToLinear(c.rgb) * (0.15 * smoothstep(edge, mix(edge, 1.0, 0.45), facing));
     beamRgb += scatter * (radial * rayVis);
   }
   // 89/255 stays below 0.35 even after storage quantization. Keep R = 1.0 (no black carving).

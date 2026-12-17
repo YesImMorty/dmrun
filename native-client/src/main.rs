@@ -46,7 +46,7 @@ fn main() {
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn,naga=warn")
+                tracing_subscriber::EnvFilter::new("info,wgpu_core=warn,wgpu_hal=error,naga=warn")
             }),
         )
         .init();

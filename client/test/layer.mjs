@@ -373,4 +373,75 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
   );
 }
 
+{
+  // 7) HoS wooden table regression: hourglass on north wood table (ty=138, l=3.0, x=-4, y=-12)
+  //    visually overhangs south wood table (ty=137, l=2.8) and must draw AFTER both tables.
+  const woodN = [1201, 173, 138, 1, 'WoodTableN', { i: 't.dmi', s: 'wood_n', p: -4, l: 2.8 }];
+  const woodS = [1202, 173, 137, 1, 'WoodTableS', { i: 't.dmi', s: 'wood_s', p: -4, l: 2.8 }];
+  const hourglass = [1203, 173, 138, 1, 'Hourglass', { i: 'i.dmi', s: 'hourglass', p: -4, l: 3.0, x: -4, y: -12 }];
+  const paper = [1204, 173, 137, 1, 'Paper', { i: 'i.dmi', s: 'paper', p: -4, l: 3.0 }];
+  const ops = [];
+  const seq = { n: 1 };
+  for (const row of [woodN, woodS, hourglass, paper]) flatten(row, ops, seq, undefined, undefined, false, true);
+  const states = orderGroupedDrawOps(ops).map(o => o.state);
+  assert.ok(
+    states.indexOf('wood_n') < states.indexOf('hourglass') &&
+    states.indexOf('wood_s') < states.indexOf('hourglass'),
+    `hourglass(y=-12) must draw above both north and south wooden tables, got ${JSON.stringify(states)}`,
+  );
+  assert.ok(
+    states.indexOf('wood_s') < states.indexOf('paper'),
+    `paper on south wooden table must draw above south table, got ${JSON.stringify(states)}`,
+  );
+}
+
+{
+  // 8) Multi-tile KEEP_TOGETHER tram subfloor regression:
+  //    tram southwest root at (65, 130) has KEEP_TOGETHER | PIXEL_SCALE (544) with overlays at
+  //    pixel_y = 0, 32, 64, 96, 128 on layer 2.57 (no offscreen composite group).
+  //    Upper-row subfloor overlays must sort on their actual rows (131..134) BEHIND floors (2.58),
+  //    benches (3.0), and mobs (4.0) on those rows, while single-tile KEEP_TOGETHER overhangs
+  //    (e.g. y = -12) remain locked to their parent row.
+  const tramSubfloor = [1301, 65, 130, 1, 'TramSW', {
+    i: 'tram.dmi', s: 'subfloor_130', p: -4, l: 2.57, f: 544,
+    o: [
+      { i: 'tram.dmi', s: 'subfloor_131', y: 32 },
+      { i: 'tram.dmi', s: 'subfloor_132', y: 64 },
+      { i: 'tram.dmi', s: 'subfloor_133', y: 96 },
+      { i: 'tram.dmi', s: 'subfloor_134', y: 128 },
+    ],
+  }];
+  const floor131 = [1302, 65, 131, 1, 'Floor131', { i: 'tram.dmi', s: 'floor_131', p: -4, l: 2.58 }];
+  const bench132 = [1303, 65, 132, 1, 'Bench132', { i: 'tram.dmi', s: 'bench_132', p: -4, l: 3.0 }];
+  const cat132 = [1304, 65, 132, 2, 'Cat132', { i: 'mob.dmi', s: 'cat_132', p: -4, l: 4.0, f: 32 }];
+  const door134 = [1305, 65, 134, 1, 'Door134', { i: 'tram.dmi', s: 'door_134', p: -4, l: 2.59 }];
+  const ops = [];
+  const seq = { n: 1 };
+  for (const row of [tramSubfloor, floor131, bench132, cat132, door134]) {
+    flatten(row, ops, seq, undefined, undefined, false, true);
+  }
+  const states = orderGroupedDrawOps(ops).filter(o => !o.groupAnchor).map(o => o.state);
+  assert.ok(states.indexOf('subfloor_131') < states.indexOf('floor_131'),
+    `subfloor_131 must draw behind floor_131, got ${JSON.stringify(states)}`);
+  assert.ok(states.indexOf('subfloor_132') < states.indexOf('bench_132'),
+    `subfloor_132 must draw behind bench_132, got ${JSON.stringify(states)}`);
+  assert.ok(states.indexOf('subfloor_132') < states.indexOf('cat_132'),
+    `subfloor_132 must draw behind cat_132, got ${JSON.stringify(states)}`);
+  assert.ok(states.indexOf('subfloor_134') < states.indexOf('door_134'),
+    `subfloor_134 must draw behind door_134, got ${JSON.stringify(states)}`);
+
+  // Single-tile KEEP_TOGETHER overhang (|y| < 32) stays locked to parent's row.
+  const naga = [1306, 10, 11, 2, 'Naga', {
+    i: 'mob.dmi', s: 'naga_body', p: -4, l: 4.0, f: 32,
+    o: [{ i: 'mob.dmi', s: 'naga_tail', y: -12 }],
+  }];
+  const southWall = [1307, 10, 10, 1, 'SouthWall', { i: 'wall.dmi', s: 'south_wall', p: -4, l: 3.1 }];
+  const nagaOps = [];
+  const nagaSeq = { n: 1 };
+  for (const row of [naga, southWall]) flatten(row, nagaOps, nagaSeq, undefined, undefined, false, true);
+  const nagaStates = orderGroupedDrawOps(nagaOps).filter(o => !o.groupAnchor).map(o => o.state);
+  assert.deepEqual(nagaStates, ['naga_body', 'naga_tail', 'south_wall'],
+    'single-tile KEEP_TOGETHER child overhang must remain locked behind south_wall');
+}
+
 console.log('PASS background layer & SIDE_MAP ordering');

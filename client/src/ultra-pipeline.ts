@@ -20,7 +20,7 @@ interface MaterialCache {
 }
 
 export function hasBeams(q: GraphicsQuality, lights?: import('./protocol.js').VisibleLight[]): boolean {
-  return q.volumetric && !!lights?.some(l => l[8] > 0 && l[8] < 180);
+  return q.volumetric && !!lights?.some(l => l[8] > 0 && l[8] <= 65);
 }
 
 /** Scratch belongs to the graph and can be reused across different world plates in submission order. */

@@ -24,7 +24,7 @@ export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initial
   root.dataset.shellControl='';
   const style=doc.createElement('style');
   style.textContent=`
-#replay-hud{position:fixed;z-index:2147483600;bottom:14px;left:50%;transform:translateX(-50%);width:fit-content;max-width:min(94vw,980px);min-width:min(90vw,360px);box-sizing:border-box;padding:8px 12px 10px;border:1px solid #eab77852;border-radius:14px;background:#101720eb;color:#f6f0e5;font:13px/1.45 system-ui;box-shadow:0 12px 40px #0008;pointer-events:auto;backdrop-filter:blur(8px);user-select:none}
+#replay-hud{position:fixed;z-index:2147483600;bottom:14px;left:50%;transform:translateX(-50%);width:fit-content;max-width:min(94vw,980px);min-width:min(90vw,360px);box-sizing:border-box;padding:8px 12px 10px;border:1px solid #eab77852;border-radius:14px;background:rgb(11 14 20 / .92);color:#f6f0e5;font:13px/1.45 system-ui;box-shadow:0 12px 40px #0008;pointer-events:auto;user-select:none}
 #replay-hud.dragging{opacity:.92;cursor:grabbing}
 #replay-hud.collapsed{min-width:0;padding:4px 8px;border-radius:999px;background:#101720cc;opacity:.76;transition:opacity .15s}
 #replay-hud.collapsed:hover{opacity:1}

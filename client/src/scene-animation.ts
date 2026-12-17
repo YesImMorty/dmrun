@@ -35,17 +35,43 @@ function sameValue(a: unknown, b: unknown): boolean {
     a.every((value, i) => sameValue(value, b[i])));
 }
 
+function sameFilter(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const oa = a as Record<string, unknown>;
+  const ob = b as Record<string, unknown>;
+  const keysA = Object.keys(oa);
+  const keysB = Object.keys(ob);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (k === 'an') continue;
+    if (!sameValue(oa[k], ob[k])) return false;
+  }
+  return true;
+}
+
+function sameFilters(a: readonly unknown[] | undefined, b: readonly unknown[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (!sameFilter(a[i], b[i])) return false;
+  return true;
+}
+
 type Slot = DrawOp | MaptextOp;
 function copyValues(dest: Slot, src: Slot, dirty: Set<number>) {
   if ('hitOrigin' in dest && 'hitOrigin' in src) dest.hitOrigin = src.hitOrigin;
-  if (dest.px === src.px && dest.py === src.py && dest.alpha === src.alpha &&
+  const filtersChanged = !('html' in dest) && !('html' in src) && !sameFilters(dest.filters, src.filters);
+  if (!filtersChanged && dest.px === src.px && dest.py === src.py && dest.alpha === src.alpha &&
       sameValue(dest.colors, src.colors) && sameValue(dest.transform, src.transform)) return;
   dest.px = src.px;
   dest.py = src.py;
   dest.alpha = src.alpha;
   dest.transform = src.transform;
   if ('html' in dest) dest.colors = src.colors;
-  else dest.colors = src.colors ?? [];
+  else {
+    dest.colors = src.colors ?? [];
+    if (filtersChanged && !('html' in src)) dest.filters = src.filters;
+  }
   invalidateOpKey(dest);
   dirty.add(dest.plane);
 }
@@ -58,6 +84,7 @@ export function bindAnimation(row: Atom, end: number, time: number | null, seque
   // sorting for map atoms; fall back to structural re-layout so plane order stays accurate.
   if (!supported(app, row[11] ?? 0, sideMap && !pos)) return;
   const onlyRootOffsets = app.an && animatesOnly(app.an, offsets)
+    && !(app.filters?.some(f => f.an?.length))
     && !(app.o ?? []).some(child => appearanceEnd(child) > -Infinity)
     && !(app.u ?? []).some(child => appearanceEnd(child) > -Infinity);
   if (onlyRootOffsets) {

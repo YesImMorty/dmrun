@@ -143,6 +143,9 @@ impl Dependencies {
         if let Some(Value::List(l)) = o.vars.get_sym(sym::FILTERS) {
             self.list(l, lists)?;
             for fid in l.borrow().items.iter().filter_map(Value::as_ref) {
+                if vm.ext.animations.contains_key(&fid) {
+                    return None;
+                }
                 self.child(vm, fid)?;
                 let f = vm.obj(fid)?;
                 for key in FILTER_FIELDS.iter().copied().chain(["icon", "transform"]) {
@@ -462,7 +465,8 @@ fn filter(vm: &mut Vm, out: &mut Vec<Input>, id: ObjId) -> Option<()> {
     } else {
         value(out, tr)?;
     }
-    value(out, &vm.icon_var_value(icon))
+    value(out, &vm.icon_var_value(icon))?;
+    animation(vm, out, id)
 }
 
 fn animation(vm: &Vm, out: &mut Vec<Input>, id: ObjId) -> Option<()> {

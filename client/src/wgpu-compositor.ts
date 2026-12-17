@@ -328,7 +328,8 @@ export class WebGPUCompositor implements GPUBackend {
       device.destroy();
       throw new Error('WebGPU selection cancelled');
     }
-    return WebGPUCompositor.fromDevice(gpu, device, hardware ?? false, gpuInfo);
+    // Non-software redacted adapters (e.g. Brave privacy masking) remain hardware-capable.
+    return WebGPUCompositor.fromDevice(gpu, device, hardware !== false, gpuInfo);
   }
 
   private static isFallback(adapter: GPUAdapter): boolean | undefined {
@@ -566,6 +567,7 @@ export class WebGPUCompositor implements GPUBackend {
     ws.pendingClear = rgba;
     ws.contentBounds = rgba.every(v => v === 0) ? [0, 0, 0, 0] : undefined;
     ws.premultiplied = false;
+    ws.opaque = rgba[3] >= 1;
   }
 
   upload(surface: GPUSurface, pixels: Uint8Array, region?: readonly [number, number, number, number]): void {
@@ -584,24 +586,29 @@ export class WebGPUCompositor implements GPUBackend {
       [width, height, 1],
     );
     ws.premultiplied = false;
+    ws.opaque = false;
   }
 
-  uploadImage(surface: GPUSurface, image: HTMLCanvasElement | HTMLImageElement, premultiply = false): void {
+  uploadImage(surface: GPUSurface, image: HTMLCanvasElement | HTMLImageElement, premultiply = false, origin?: readonly [number, number]): void {
     const width = image instanceof HTMLImageElement ? image.naturalWidth : image.width;
     const height = image instanceof HTMLImageElement ? image.naturalHeight : image.height;
-    if (width !== surface.width || height !== surface.height) throw new Error('Invalid image size');
+    const [x, y] = origin ?? [0, 0];
+    if (origin ? x < 0 || y < 0 || x + width > surface.width || y + height > surface.height
+      : width !== surface.width || height !== surface.height) throw new Error('Invalid image size');
     const ws = surface as WGPUSurface;
     if (this.encoderSurfaces.has(ws)) this.flush();
     this.markWritten(ws);
     ws.pendingClear = null;
     ws.contentBounds = undefined;
+    const destOrigin: [number, number, number] | undefined = origin ? [x, y, 0] : undefined;
     try {
       this.device.queue.copyExternalImageToTexture(
         { source: image, flipY: true },
-        { texture: ws.tex, premultipliedAlpha: premultiply },
+        destOrigin ? { texture: ws.tex, origin: destOrigin, premultipliedAlpha: premultiply } : { texture: ws.tex, premultipliedAlpha: premultiply },
         [width, height, 1],
       );
       ws.premultiplied = premultiply;
+      ws.opaque = false;
       return;
     } catch {}
     if (!this.uploadCanvas || !this.uploadCtx) {
@@ -617,18 +624,19 @@ export class WebGPUCompositor implements GPUBackend {
     try {
       this.device.queue.copyExternalImageToTexture(
         { source: this.uploadCanvas, flipY: true },
-        { texture: ws.tex, premultipliedAlpha: premultiply },
+        destOrigin ? { texture: ws.tex, origin: destOrigin, premultipliedAlpha: premultiply } : { texture: ws.tex, premultipliedAlpha: premultiply },
         [width, height, 1],
       );
       ws.premultiplied = premultiply;
+      ws.opaque = false;
       return;
     } catch {}
     const rgba = this.uploadCtx.getImageData(0, 0, width, height).data;
     const flipped = new Uint8Array(width * height * 4);
     const row = width * 4;
-    for (let y = 0; y < height; y++) {
-      const from = (height - 1 - y) * row;
-      flipped.set(rgba.subarray(from, from + row), y * row);
+    for (let ry = 0; ry < height; ry++) {
+      const from = (height - 1 - ry) * row;
+      flipped.set(rgba.subarray(from, from + row), ry * row);
     }
     if (premultiply) {
       for (let i = 0; i < flipped.length; i += 4) {
@@ -636,7 +644,7 @@ export class WebGPUCompositor implements GPUBackend {
         for (let c = 0; c < 3; c++) flipped[i + c] = Math.round(flipped[i + c] * alpha);
       }
     }
-    this.upload(ws, flipped);
+    this.upload(ws, flipped, origin ? [x, y, width, height] : undefined);
     ws.premultiplied = premultiply;
   }
 
@@ -808,6 +816,7 @@ export class WebGPUCompositor implements GPUBackend {
     pass.end();
     this.vertexBytes = floatPos * 4;
     if (canTrackBounds) wt.contentBounds = finishSpriteBounds(paintedBounds, wt.width, wt.height);
+    if (clear) wt.opaque = false;
     wt.premultiplied = true;
   }
 
@@ -874,6 +883,7 @@ export class WebGPUCompositor implements GPUBackend {
     pass.draw(4);
     pass.end();
     target.premultiplied = op === 4;
+    target.opaque = op === 1 && !!destination.opaque && mode !== 6;
   }
 
   private setMatrix(values: readonly number[]): void {
@@ -1356,11 +1366,44 @@ export class WebGPUCompositor implements GPUBackend {
   }
 
   private cascadePipeline?: GPUComputePipeline;
+  private cascadeBgl?: GPUBindGroupLayout;
+  private cascadeGroups: SpriteBindings = {};
+  private getCascadeBindGroup(views: readonly GPUTextureView[]): GPUBindGroup {
+    let node = this.cascadeGroups;
+    for (const view of views) {
+      const next = node.next ??= new WeakMap<GPUTextureView, SpriteBindings>();
+      let child = next.get(view);
+      if (!child) next.set(view, child = {});
+      node = child;
+    }
+    return node.group ??= this.device.createBindGroup({
+      layout: this.cascadeBgl!,
+      entries: [
+        ...views.map((resource, binding) => ({ binding, resource })),
+        { binding: 6, resource: { buffer: this.uniformBuffer, offset: 0, size: 16 } },
+      ],
+    });
+  }
   cascades(target: GPUSurface, far: GPUSurface, plate: GPUSurface, distance: GPUSurface,
     history: GPUSurface, world: GPUSurface, tile: number, shift?: readonly number[]) {
-    const pipeline = this.cascadePipeline ??= this.device.createComputePipeline({
-      layout:'auto', compute:{module:this.device.createShaderModule({code:CASCADE_WGSL}),entryPoint:'cascade'},
-    });
+    if (!this.cascadePipeline) {
+      this.cascadeBgl = this.device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: 4, texture: { sampleType: 'float' } },
+          { binding: 1, visibility: 4, texture: { sampleType: 'float' } },
+          { binding: 2, visibility: 4, texture: { sampleType: 'float' } },
+          { binding: 3, visibility: 4, texture: { sampleType: 'float' } },
+          { binding: 4, visibility: 4, texture: { sampleType: 'float' } },
+          { binding: 5, visibility: 4, storageTexture: { access: 'write-only', format: 'rgba16float' } },
+          { binding: 6, visibility: 4, buffer: { type: 'uniform', hasDynamicOffset: true } },
+        ],
+      });
+      this.cascadePipeline = this.device.createComputePipeline({
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.cascadeBgl] }),
+        compute: { module: this.device.createShaderModule({ code: CASCADE_WGSL }), entryPoint: 'cascade' },
+      });
+    }
+    const pipeline = this.cascadePipeline;
     for (const coarse of [true,false]) {
       const dst = (coarse ? far : target) as WGPUSurface;
       const sources = [plate,distance,coarse ? plate : far,history,world] as WGPUSurface[];
@@ -1374,14 +1417,14 @@ export class WebGPUCompositor implements GPUBackend {
       dst.pendingClear = null;
       dst.contentBounds = undefined;
       dst.premultiplied = false;
+      dst.opaque = false;
       this.encoderSurfaces.add(dst);
-      const group = this.device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
-        ...sources.map(({view},binding)=>({binding,resource:view})),
-        {binding:5,resource:dst.view}, {binding:6,resource:{buffer:this.uniformBuffer,offset,size:16}},
-      ]});
+      const group = this.getCascadeBindGroup([
+        sources[0].view, sources[1].view, sources[2].view, sources[3].view, sources[4].view, dst.view,
+      ]);
       const pass = this.getEncoder().beginComputePass({timestampWrites:this.timestampWrites()});
       pass.setPipeline(pipeline);
-      pass.setBindGroup(0,group);
+      pass.setBindGroup(0, group, [offset]);
       pass.dispatchWorkgroups(Math.ceil(dst.width/8),Math.ceil(dst.height/8));
       pass.end();
     }
@@ -1421,16 +1464,16 @@ export class WebGPUCompositor implements GPUBackend {
     this.paramFloats[40] = fog.cols;
     this.paramFloats[41] = fog.rows;
     this.paramFloats[42] = fog.mode;
+    this.paramFloats[43] = this.gpuInfo.tier === 'discrete' ? 12 : 4;
     this.runFilter(this.fogVisSurface, source as WGPUSurface, fog.grid as WGPUSurface, 12, 0, 1);
     // Pass 2: bilinearly sample the half-res visibility mask over the full-res world plate.
     this.runFilter(target as WGPUSurface, source as WGPUSurface, this.fogVisSurface, 12, 1, 1);
   }
 
-  // Track whole maps only. Two submissions let CPU encoding overlap GPU work
-  // without building a long queue of camera poses the player has already left.
+  // Sliding window of up to 3 in-flight frames avoids both queue pileup and drain-to-zero stalls.
   canPresentFrame(): boolean {
     this.trackPresentations = true;
-    return this.pendingPresentations < 4;
+    return this.pendingPresentations < 3;
   }
 
   present(source: GPUSurface, size: MapSize = source, sharp = false, operation?: PostPass, flags = 0, auxiliary?: GPUSurface): void {
@@ -1444,7 +1487,7 @@ export class WebGPUCompositor implements GPUBackend {
       this.ctx.configure({
         device: this.device,
         format: this.format,
-        alphaMode: 'premultiplied',
+        alphaMode: 'opaque',
         usage: GPUTextureUsage.RENDER_ATTACHMENT, // Readbacks use offscreen textures.
       });
       this.configuredSize = sizeKey;
@@ -1498,11 +1541,11 @@ export class WebGPUCompositor implements GPUBackend {
       this.flush();
     }
     if (this.trackPresentations) {
-      // Check queue pressure once per batch. No promises on ordinary frames.
-      if (++this.pendingPresentations === 4) {
-        const completed = () => { this.pendingPresentations = 0; };
-        void this.device.queue.onSubmittedWorkDone().then(completed, completed);
-      }
+      this.pendingPresentations++;
+      const completed = () => {
+        if (this.pendingPresentations > 0) this.pendingPresentations--;
+      };
+      void this.device.queue.onSubmittedWorkDone().then(completed, completed);
     }
     if (this.localFilters) this.localFilters.frame++;
     this.measureFrame = undefined;

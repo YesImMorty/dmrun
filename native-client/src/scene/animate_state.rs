@@ -3,11 +3,14 @@
 //! Bridges wire `protocol::AnimTrack` / `FlickMsg` / `ServerPacket::Animate` into
 //! `dmrun_client_core::animate` with smooth server-clock interpolation.
 
-use crate::protocol::{AnimStep, AnimTrack, App, DecodedView, FlickMsg, WireColor, WireColorEntry};
+use crate::protocol::{
+    AnimStep, AnimTrack, App, AppearanceFilter, DecodedView, FlickMsg, ThresholdValue, WireColor,
+    WireColorEntry,
+};
 use crate::scene::assets::{AssetManager, DecodedSpriteSheet};
 use dmrun_client_core::animate::{
     AnimBaseOffsets, AnimColor, AnimTrackMode, AnimValue, CoreAnimSlice, CoreAnimStep,
-    CoreAnimTrack, SampledAnim, sample_tracks, tracks_end_time,
+    CoreAnimTrack, SampledAnim, parse_hex_color, sample_tracks, sample_tracks_raw, tracks_end_time,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -576,9 +579,92 @@ pub fn sampled_color_to_wire(c: &AnimColor) -> WireColor {
     }
 }
 
+/// Sample active `animate(filter, ...)` tracks for a single appearance filter at `world_time`.
+pub fn sample_filter_at(filter: &AppearanceFilter, world_time: f64) -> AppearanceFilter {
+    let Some(tracks) = filter.an.as_deref() else {
+        return filter.clone();
+    };
+    if tracks.is_empty() {
+        return filter.clone();
+    }
+    let core_tracks = protocol_tracks_to_core(tracks);
+    let Some(raw) = sample_tracks_raw(&core_tracks, world_time, None, None) else {
+        return filter.clone();
+    };
+    let mut out = filter.clone();
+    if let Some(AnimValue::Num(v)) = raw.get("x") {
+        out.x = Some(*v);
+    }
+    if let Some(AnimValue::Num(v)) = raw.get("y") {
+        out.y = Some(*v);
+    }
+    if let Some(AnimValue::Num(v)) = raw.get("size") {
+        out.size = Some(*v);
+    }
+    if let Some(AnimValue::Num(v)) = raw.get("offset") {
+        out.offset = Some(*v);
+    }
+    if let Some(AnimValue::Num(v)) = raw.get("radius") {
+        out.radius = Some(*v);
+    }
+    if let Some(AnimValue::Num(v)) = raw.get("falloff") {
+        out.falloff = Some(*v);
+    }
+    if let Some(AnimValue::Num(v)) = raw.get("factor") {
+        out.factor = Some(*v);
+    }
+    if let Some(AnimValue::Num(v)) = raw.get("density") {
+        out.density = Some(*v);
+    }
+    if let Some(AnimValue::Num(v)) = raw.get("repeat") {
+        out.repeat = Some(*v);
+    }
+    match raw.get("threshold") {
+        Some(AnimValue::Num(v)) => out.threshold = Some(ThresholdValue::Num(*v)),
+        Some(AnimValue::Str(s)) => out.threshold = Some(ThresholdValue::Color(WireColor::Hex(s.clone()))),
+        _ => {}
+    }
+    match raw.get("c") {
+        Some(AnimValue::Str(s)) => out.color = Some(WireColor::Hex(s.clone())),
+        Some(AnimValue::Vec(vals)) => {
+            out.color = Some(WireColor::Matrix(
+                vals.iter().copied().map(WireColorEntry::Num).collect(),
+            ));
+        }
+        _ => {}
+    }
+    if let Some(AnimValue::Vec(vals)) = raw.get("tr") {
+        if vals.len() == 6 {
+            out.transform = Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]);
+        }
+    }
+    if let Some(AnimValue::Num(a)) = raw.get("a") {
+        let a_byte = a.round().clamp(0.0, 255.0) as u8;
+        out.alpha = Some(f32::from(a_byte));
+        if matches!(out.filter_type.as_deref(), Some("outline" | "drop_shadow")) {
+            let base = match out.color.as_ref() {
+                Some(WireColor::Hex(s)) => parse_hex_color(s).unwrap_or([0, 0, 0, 255]),
+                _ => [0, 0, 0, 255],
+            };
+            out.color = Some(WireColor::Hex(format!(
+                "#{:02x}{:02x}{:02x}{:02x}",
+                base[0], base[1], base[2], a_byte
+            )));
+        }
+    }
+    out
+}
+
 /// Returns `true` if `app` or any recursive overlay/underlay declares an `an` track list.
 pub fn app_has_any_tracks(app: &App) -> bool {
     if app.an.as_ref().is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    if app
+        .filters
+        .as_ref()
+        .is_some_and(|fs| fs.iter().any(|f| f.an.as_ref().is_some_and(|v| !v.is_empty())))
+    {
         return true;
     }
     if app
@@ -598,6 +684,36 @@ pub fn app_has_any_tracks(app: &App) -> bool {
     false
 }
 
+fn track_list_active(tracks: &[AnimTrack], world_time: f64) -> bool {
+    if tracks.is_empty() {
+        return false;
+    }
+    let start_idx = if tracks[0].mode.is_some() {
+        tracks
+            .iter()
+            .enumerate()
+            .skip(1)
+            .rfind(|(_, t)| t.mode.as_deref() == Some("replace"))
+            .map_or(0, |(i, _)| i)
+    } else {
+        0
+    };
+    for tr in &tracks[start_idx..] {
+        let loops = match tr.l.unwrap_or(1) {
+            0 => 1,
+            l => l,
+        };
+        if loops < 0 {
+            return true;
+        }
+        let total: f64 = tr.st.iter().map(|s| f64::from(s.t)).sum();
+        if tr.s + total * f64::from(loops) > world_time {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` if `app` or any recursive overlay/underlay has a track still running at `world_time`.
 pub fn app_has_active_animation(app: &App, world_time: f64) -> bool {
     if let Some(tracks) = app.an.as_deref() {
@@ -613,30 +729,16 @@ pub fn app_has_active_animation(app: &App, world_time: f64) -> bool {
                 if end > world_time {
                     return true;
                 }
-            } else {
-                // Fast check without allocating Vec<CoreAnimTrack> when checking activity!
-                let start_idx = if tracks[0].mode.is_some() {
-                    tracks
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .rfind(|(_, t)| t.mode.as_deref() == Some("replace"))
-                        .map_or(0, |(i, _)| i)
-                } else {
-                    0
-                };
-                for tr in &tracks[start_idx..] {
-                    let loops = match tr.l.unwrap_or(1) {
-                        0 => 1,
-                        l => l,
-                    };
-                    if loops < 0 {
-                        return true;
-                    }
-                    let total: f64 = tr.st.iter().map(|s| f64::from(s.t)).sum();
-                    if tr.s + total * f64::from(loops) > world_time {
-                        return true;
-                    }
+            } else if track_list_active(tracks, world_time) {
+                return true;
+            }
+        }
+    }
+    if let Some(filters) = app.filters.as_deref() {
+        for f in filters {
+            if let Some(tracks) = f.an.as_deref() {
+                if track_list_active(tracks, world_time) {
+                    return true;
                 }
             }
         }
@@ -831,5 +933,61 @@ mod tests {
             (wt3 - 1022.5).abs() < 1e-4,
             "expected continuous projection to 1022.5, got {wt3}"
         );
+    }
+
+    #[test]
+    fn filter_animation_pulses_healthdoll_wound_outline_and_keeps_active() {
+        let wound_filter = AppearanceFilter {
+            filter_type: Some("outline".into()),
+            size: Some(1.2),
+            color: Some(WireColor::Hex("#ff003300".into())),
+            alpha: Some(0.0),
+            an: Some(vec![AnimTrack {
+                s: 0.0,
+                l: Some(-1),
+                st: vec![
+                    AnimStep {
+                        t: 15.0,
+                        e: 0,
+                        f: Some(0),
+                        v: vec![serde_json::json!(["a", 0, 200])],
+                    },
+                    AnimStep {
+                        t: 15.0,
+                        e: 0,
+                        f: Some(0),
+                        v: vec![serde_json::json!(["a", 200, 0])],
+                    },
+                ],
+                parallel: None,
+                mode: None,
+            }]),
+            ..Default::default()
+        };
+        let app = App {
+            i: Some("icons/hud/healthdoll.dmi".into()),
+            s: Some("chest".into()),
+            p: Some(40),
+            filters: Some(vec![wound_filter.clone()]),
+            ..Default::default()
+        };
+        assert!(app_has_any_tracks(&app));
+        assert!(app_has_active_animation(&app, 0.0));
+        assert!(app_has_active_animation(&app, 9999.0));
+
+        let check = |t: f64, expected_hex: &str, expected_alpha: f32| {
+            let sampled = sample_filter_at(&wound_filter, t);
+            assert_eq!(sampled.alpha, Some(expected_alpha), "t={t}");
+            assert_eq!(
+                sampled.color,
+                Some(WireColor::Hex(expected_hex.into())),
+                "t={t}"
+            );
+        };
+        check(0.0, "#ff003300", 0.0);
+        check(7.5, "#ff003364", 100.0);
+        check(15.0, "#ff0033c8", 200.0);
+        check(22.5, "#ff003364", 100.0);
+        check(30.0, "#ff003300", 0.0);
     }
 }

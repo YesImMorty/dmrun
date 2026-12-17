@@ -7,8 +7,31 @@ use bytemuck::{Pod, Zeroable};
 pub const RC_SCENE_SIZE: u32 = 256;
 /// 128² probes with 16 directions, halving spatial resolution per level.
 pub const RC_CASCADE_ATLAS_SIZE: u32 = 512;
+/// Angularly resolved Cascade-0 probe map (`128 × 128`), reducing `fs_radiance_composite`
+/// from 64+ Cascade-0 loads/px down to 4 loads/px.
+pub const RC_RESOLVED_C0_SIZE: u32 = RC_CASCADE_ATLAS_SIZE / 4;
 /// Number of hierarchical spatial-angular cascades merged top-down (`3 -> 2 -> 1 -> 0`).
 pub const RC_CASCADE_LEVELS: u32 = 4;
+/// Maximum light cone half-angle (degrees) that renders a volumetric directional beam
+/// (excludes wide 85°/170° room wall light tubes).
+pub const MAX_VOLUMETRIC_CONE_HALF_DEG: u16 = 65;
+
+/// True when a `VisibleLight` has a narrow directional cone eligible for volumetric beams.
+#[inline]
+pub fn is_volumetric_beam_cone(cone_half_deg: u16) -> bool {
+    (1..=MAX_VOLUMETRIC_CONE_HALF_DEG).contains(&cone_half_deg)
+}
+
+/// Convert sRGB 8-bit light RGB into linear HDR RGB for volumetric beam accumulation.
+#[inline]
+pub(super) fn encode_beam_color_linear(rgb: [u8; 3]) -> [f32; 4] {
+    [
+        dmrun_client_core::srgb_to_linear(rgb[0] as f32 / 255.0),
+        dmrun_client_core::srgb_to_linear(rgb[1] as f32 / 255.0),
+        dmrun_client_core::srgb_to_linear(rgb[2] as f32 / 255.0),
+        1.0,
+    ]
+}
 
 /// 2D point/area light injected into the Radiance Cascades emissive grid.
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +69,12 @@ pub struct RadianceSceneGrid {
     pub volumetric_beams: bool,
     pub dust_density: f32,
     pub(super) reuse_static_gi: bool,
+    /// Optional content key for `rgba` (explicit lights + wall occluders); when unchanged
+    /// across frames, GPU `scene_tex` upload is skipped.
+    pub(super) scene_key: Option<u64>,
+    /// Optional content key for wall occluders alone (`rgba.a`); when unchanged across frames,
+    /// all 8 JFA `cs_build_sdf` compute dispatches are skipped.
+    pub(super) sdf_key: Option<u64>,
     pub camera_px: [f32; 2],
     pub z: Option<i32>,
 }
@@ -124,6 +153,7 @@ pub fn build_radiance_scene_grid(
 pub(super) struct SceneGridScratch {
     accum: Vec<[f32; 4]>,
     pub cached: Option<RadianceSceneGrid>,
+    pub cached_cpu_key: Option<u64>,
 }
 
 impl SceneGridScratch {
@@ -479,6 +509,8 @@ impl SceneGridScratch {
             volumetric_beams: false,
             dust_density: 1.,
             reuse_static_gi: false,
+            scene_key: None,
+            sdf_key: None,
             camera_px: [
                 camera.cx as f32 * 32. + cam[0],
                 camera.cy as f32 * 32. + cam[1],
@@ -737,6 +769,7 @@ pub struct RadianceCascadesPass {
     extract_pipeline: wgpu::ComputePipeline,
     sdf_pipeline: wgpu::ComputePipeline,
     cascade_pipeline: wgpu::ComputePipeline,
+    resolve_c0_pipeline: wgpu::ComputePipeline,
     composite_pipeline: wgpu::RenderPipeline,
 
     extract_bgl: wgpu::BindGroupLayout,
@@ -751,11 +784,12 @@ pub struct RadianceCascadesPass {
     _sdf_tex: wgpu::Texture,
     _cascade_a: wgpu::Texture,
     _cascade_b: wgpu::Texture,
-    cascade_a_view: wgpu::TextureView,
-    cascade_b_view: wgpu::TextureView,
+    _resolved_c0_tex: wgpu::Texture,
+    resolved_c0_view: wgpu::TextureView,
     linear_sampler: wgpu::Sampler,
 
     sdf_bg: [wgpu::BindGroup; 8],
+    resolve_c0_bg: wgpu::BindGroup,
     shadow_pipeline: wgpu::ComputePipeline,
     peaks_pipeline: wgpu::ComputePipeline,
     sources: wgpu::Buffer,
@@ -763,6 +797,9 @@ pub struct RadianceCascadesPass {
     shadow_bg: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
     history: parking_lot::Mutex<Option<History>>,
+    cached_scene_key: parking_lot::Mutex<Option<u64>>,
+    cached_sdf_key: parking_lot::Mutex<Option<u64>>,
+    cached_cascade_logical: parking_lot::Mutex<Option<[u32; 2]>>,
     cascade_bgs: [wgpu::BindGroup; RC_CASCADE_LEVELS as usize],
     extract_uniform_buf: wgpu::Buffer,
     _cascade_uniform_bufs: [wgpu::Buffer; RC_CASCADE_LEVELS as usize],
@@ -772,6 +809,8 @@ pub struct RadianceCascadesPass {
 impl RadianceCascadesPass {
     pub(super) fn reset_history(&self) {
         *self.history.lock() = None;
+        *self.cached_scene_key.lock() = None;
+        *self.cached_sdf_key.lock() = None;
     }
 
     pub fn new(
@@ -880,6 +919,22 @@ impl RadianceCascadesPass {
         };
         let (cascade_a, cascade_a_view) = make_cascade_tex("rc_cascade_a");
         let (cascade_b, cascade_b_view) = make_cascade_tex("rc_cascade_b");
+
+        let resolved_c0_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rc_resolved_c0"),
+            size: wgpu::Extent3d {
+                width: RC_RESOLVED_C0_SIZE,
+                height: RC_RESOLVED_C0_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let resolved_c0_view = resolved_c0_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         // ── 0. GPU Scene / Lighting / Emissive Radiance Extraction Compute Pipeline ──
         let extract_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1008,6 +1063,12 @@ impl RadianceCascadesPass {
         });
         let shadow_pipeline = compute("cs_raytraced_shadows");
         let peaks_pipeline = compute("cs_light_peaks");
+        let resolve_c0_pipeline = compute("cs_resolve_cascade0");
+        let resolve_c0_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rc_resolve_c0_bg"),
+            layout: &resolve_c0_pipeline.get_bind_group_layout(0),
+            entries: &[bind(0, &cascade_b_view), bind(1, &resolved_c0_view)],
+        });
         let sources = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("visible lights"),
             size: 16 + 64 * 48,
@@ -1272,6 +1333,7 @@ impl RadianceCascadesPass {
             extract_pipeline,
             sdf_pipeline,
             cascade_pipeline,
+            resolve_c0_pipeline,
             composite_pipeline,
             cached_views: Default::default(),
             extract_bgl,
@@ -1285,10 +1347,11 @@ impl RadianceCascadesPass {
             _sdf_tex: sdf_tex,
             _cascade_a: cascade_a,
             _cascade_b: cascade_b,
-            cascade_a_view,
-            cascade_b_view,
+            _resolved_c0_tex: resolved_c0_tex,
+            resolved_c0_view,
             linear_sampler,
             sdf_bg,
+            resolve_c0_bg,
             shadow_pipeline,
             peaks_pipeline,
             shadow_bg,
@@ -1296,6 +1359,9 @@ impl RadianceCascadesPass {
             sources,
             peaks,
             history: Default::default(),
+            cached_scene_key: Default::default(),
+            cached_sdf_key: Default::default(),
+            cached_cascade_logical: Default::default(),
             cascade_bgs,
             extract_uniform_buf,
             _cascade_uniform_bufs: cascade_uniform_bufs,
@@ -1370,26 +1436,36 @@ impl RadianceCascadesPass {
                 return true;
             }
         }
-        // 1. Upload sub-pixel wall occluder + explicit light grid.
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.scene_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &grid.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(grid.width * 4),
-                rows_per_image: Some(grid.height),
-            },
-            wgpu::Extent3d {
-                width: grid.width,
-                height: grid.height,
-                depth_or_array_layers: 1,
-            },
-        );
+        // 1. Upload sub-pixel wall occluder + explicit light grid only when changed.
+        let need_scene_upload = {
+            let mut last = self.cached_scene_key.lock();
+            let hit = grid.scene_key.is_some() && *last == grid.scene_key;
+            if !hit {
+                *last = grid.scene_key;
+            }
+            !hit
+        };
+        if need_scene_upload {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.scene_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &grid.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(grid.width * 4),
+                    rows_per_image: Some(grid.height),
+                },
+                wgpu::Extent3d {
+                    width: grid.width,
+                    height: grid.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
 
         // 1b. Compute pass: combine wall occluders with GPU lighting/emissive/bounce radiance.
         let previous = self.history.lock().replace(History {
@@ -1419,7 +1495,10 @@ impl RadianceCascadesPass {
             && (lighting_view.is_some() || emissive_view.is_some());
         let lights = grid.lights.as_deref().unwrap_or_default();
         let has_active_beams = grid.volumetric_beams
-            && lights.iter().take(64).any(|l| (1..180).contains(&l.cone_half_deg));
+            && lights
+                .iter()
+                .take(64)
+                .any(|l| is_volumetric_beam_cone(l.cone_half_deg));
         if legacy || has_active_beams {
             let mut data = [[0f32; 4]; 1 + 3 * 64];
             data[0] = [
@@ -1434,14 +1513,9 @@ impl RadianceCascadesPass {
             ];
             for (i, l) in lights.iter().take(64).enumerate() {
                 data[1 + i * 3] = [l.x_px, l.y_px, l.radius_px, l.bulb_r];
-                data[2 + i * 3] = [
-                    l.rgb[0] as f32 / 255.,
-                    l.rgb[1] as f32 / 255.,
-                    l.rgb[2] as f32 / 255.,
-                    1.,
-                ];
+                data[2 + i * 3] = encode_beam_color_linear(l.rgb);
                 let angle = (l.dir_deg as f32).to_radians();
-                if (1..180).contains(&l.cone_half_deg) {
+                if is_volumetric_beam_cone(l.cone_half_deg) {
                     data[3 + i * 3] = [
                         angle.cos(),
                         angle.sin(),
@@ -1466,7 +1540,7 @@ impl RadianceCascadesPass {
                 label: Some("rc_extract_bg"),
                 layout: &self.extract_bgl,
                 entries: &[
-                    bind(7, &self.cascade_b_view),
+                    bind(7, &self.resolved_c0_view),
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: self.extract_uniform_buf.as_entire_binding(),
@@ -1514,7 +1588,7 @@ impl RadianceCascadesPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.cascade_b_view),
+                        resource: wgpu::BindingResource::TextureView(&self.resolved_c0_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1561,17 +1635,28 @@ impl RadianceCascadesPass {
             cpass.dispatch_workgroups(groups, groups, 1);
         }
 
-        // 2. Compute pass: jump-flood full distance field from wall opacity alone.
-        {
+        // 2. Compute pass: jump-flood full distance field from wall opacity alone
+        //    (skipped completely when wall occluders & camera offset are unchanged!).
+        let need_sdf = {
+            let mut last = self.cached_sdf_key.lock();
+            let hit = grid.sdf_key.is_some() && *last == grid.sdf_key;
+            if !hit {
+                *last = grid.sdf_key;
+            }
+            !hit
+        };
+        if need_sdf || legacy || has_active_beams {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rc_sdf_compute"),
                 timestamp_writes: None,
             });
-            cpass.set_pipeline(&self.sdf_pipeline);
             let groups = RC_SCENE_SIZE.div_ceil(8);
-            for bg in &self.sdf_bg {
-                cpass.set_bind_group(0, bg, &[]);
-                cpass.dispatch_workgroups(groups, groups, 1);
+            if need_sdf {
+                cpass.set_pipeline(&self.sdf_pipeline);
+                for bg in &self.sdf_bg {
+                    cpass.set_bind_group(0, bg, &[]);
+                    cpass.dispatch_workgroups(groups, groups, 1);
+                }
             }
             if legacy {
                 cpass.set_pipeline(&self.peaks_pipeline);
@@ -1586,14 +1671,24 @@ impl RadianceCascadesPass {
         }
 
         // 3. Compute passes: top-down Radiance Cascades raymarching + bilinear merge (3 -> 2 -> 1 -> 0).
+        let logical_bits = [logical_size[0].to_bits(), logical_size[1].to_bits()];
+        let need_cascade_uniforms = {
+            let mut last = self.cached_cascade_logical.lock();
+            if *last == Some(logical_bits) {
+                false
+            } else {
+                *last = Some(logical_bits);
+                true
+            }
+        };
+        if need_cascade_uniforms {
+            let tile_uv = logical_size.map(|v| TILE_LOGICAL.get() / v.max(1.));
+            for buf in &self._cascade_uniform_bufs {
+                queue.write_buffer(buf, 24, bytemuck::bytes_of(&tile_uv));
+            }
+        }
         let cascade_groups = RC_CASCADE_ATLAS_SIZE.div_ceil(8);
         for level in (0..RC_CASCADE_LEVELS as usize).rev() {
-            let tile_uv = logical_size.map(|v| TILE_LOGICAL.get() / v.max(1.));
-            queue.write_buffer(
-                &self._cascade_uniform_bufs[level],
-                24,
-                bytemuck::bytes_of(&tile_uv),
-            );
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rc_cascade_level_compute"),
                 timestamp_writes: None,
@@ -1601,6 +1696,19 @@ impl RadianceCascadesPass {
             cpass.set_pipeline(&self.cascade_pipeline);
             cpass.set_bind_group(0, &self.cascade_bgs[level], &[]);
             cpass.dispatch_workgroups(cascade_groups, cascade_groups, 1);
+        }
+
+        // 3b. Angularly resolve Cascade 0's 4×4 direction tiles into 128×128 Rgba16Float
+        //     once per frame so `fs_radiance_composite` only performs 4 textureLoads per pixel.
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rc_resolve_cascade0_compute"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.resolve_c0_pipeline);
+            cpass.set_bind_group(0, &self.resolve_c0_bg, &[]);
+            let resolve_groups = RC_RESOLVED_C0_SIZE.div_ceil(8);
+            cpass.dispatch_workgroups(resolve_groups, resolve_groups, 1);
         }
 
         self.resolve(
@@ -1628,10 +1736,11 @@ impl RadianceCascadesPass {
     ) {
         // 4. Final Radiance Resolve & GI Composite onto destination world plate.
         let has_active_beams = grid.volumetric_beams
-            && grid
-                .lights
-                .as_deref()
-                .is_some_and(|ls| ls.iter().take(64).any(|l| (1..180).contains(&l.cone_half_deg)));
+            && grid.lights.as_deref().is_some_and(|ls| {
+                ls.iter()
+                    .take(64)
+                    .any(|l| is_volumetric_beam_cone(l.cone_half_deg))
+            });
         let comp_u = RadianceCompositeUniform {
             logical_size,
             atlas_size: RC_CASCADE_ATLAS_SIZE as f32,
@@ -1663,8 +1772,6 @@ impl RadianceCascadesPass {
         rpass.set_pipeline(&self.composite_pipeline);
         rpass.set_bind_group(0, comp_bg, &[]);
         rpass.draw(0..4, 0..1);
-
-        let _ = &self.cascade_a_view;
     }
 }
 
@@ -1914,4 +2021,124 @@ fn carried_visible_light_inherits_gliding_mob_offset() {
         ..light
     };
     assert_eq!(match_moving_light_glide(&distant, &movers), [0.0, 0.0]);
+}
+
+#[cfg(test)]
+#[test]
+fn volumetric_beam_cone_threshold_excludes_wall_tubes_and_linearizes_srgb() {
+    assert!(!is_volumetric_beam_cone(0), "omnidirectional lights have no cone");
+    assert!(is_volumetric_beam_cone(25), "narrow flashlight cone renders beam");
+    assert!(is_volumetric_beam_cone(65), "65 deg half-angle boundary renders beam");
+    assert!(
+        !is_volumetric_beam_cone(66),
+        "cones wider than 65 deg half-angle must not render volumetric wash"
+    );
+    assert!(
+        !is_volumetric_beam_cone(85),
+        "85 deg (170 deg full) wall light tubes must NOT render volumetric beams"
+    );
+    assert!(!is_volumetric_beam_cone(180));
+
+    let lin = encode_beam_color_linear([128, 64, 255]);
+    assert!((lin[0] - 0.21586).abs() < 1e-3, "mid-sRGB red must linearize: {}", lin[0]);
+    assert!((lin[1] - 0.05127).abs() < 1e-3, "dark-sRGB green must linearize: {}", lin[1]);
+    assert!((lin[2] - 1.0).abs() < 1e-5);
+    assert_eq!(lin[3], 1.0);
+}
+
+#[cfg(test)]
+#[test]
+fn radiance_cascades_resolved_c0_and_sdf_cache_keys_execute_cleanly() {
+    let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+        return;
+    };
+    let shader = gpu
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(crate::render::SHADERS_WGSL.into()),
+        });
+    let rc = RadianceCascadesPass::new(&gpu.device, &shader, wgpu::TextureFormat::Rgba8Unorm);
+    let make_tex = || {
+        gpu.device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 128,
+                    height: 128,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    };
+    let src = make_tex();
+    let dst = make_tex();
+
+    let mut grid = build_radiance_scene_grid(
+        None,
+        &CameraFollow::new(false),
+        &[PointLight2D {
+            uv: [0.5, 0.5],
+            radius_uv: 0.05,
+            color: [1.0, 0.6, 0.2],
+            intensity: 1.0,
+        }],
+        &[OccluderRect2D {
+            x0: 0.2,
+            x1: 0.3,
+            y0: 0.2,
+            y1: 0.8,
+        }],
+        0.0,
+    );
+    grid.scene_key = Some(42);
+    grid.sdf_key = Some(99);
+
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    // Frame 1 populates cached_scene_key=42, cached_sdf_key=99, cached_cascade_logical=[480, 480].
+    assert!(!rc.execute_with_scene(
+        &gpu.device,
+        &gpu.queue,
+        &mut enc,
+        &grid,
+        &src,
+        &dst,
+        None,
+        None,
+        true,
+        [480.0, 480.0],
+        1.0,
+    ));
+    assert_eq!(*rc.cached_scene_key.lock(), Some(42));
+    assert_eq!(*rc.cached_sdf_key.lock(), Some(99));
+
+    // Frame 2 with identical keys skips scene upload, 8-pass JFA SDF, and cascade uniform writes.
+    grid.time_ms = 100.0;
+    assert!(!rc.execute_with_scene(
+        &gpu.device,
+        &gpu.queue,
+        &mut enc,
+        &grid,
+        &src,
+        &dst,
+        None,
+        None,
+        true,
+        [480.0, 480.0],
+        1.0,
+    ));
+    gpu.queue.submit(Some(enc.finish()));
+    gpu.device.poll(wgpu::Maintain::Wait);
+
+    // reset_history must invalidate scene & SDF keys so new rounds always rebuild fresh.
+    rc.reset_history();
+    assert_eq!(*rc.cached_scene_key.lock(), None);
+    assert_eq!(*rc.cached_sdf_key.lock(), None);
 }

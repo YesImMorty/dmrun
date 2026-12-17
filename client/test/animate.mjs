@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appearanceEnd, endTime, sample } from '../dist/animate.js';
+import { appearanceEnd, endTime, sample, sampleFilter } from '../dist/animate.js';
 import { bindAnimation } from '../dist/scene-animation.js';
 import { flatten, flattenState } from '../dist/sprites.js';
 
@@ -233,4 +233,65 @@ for (const time of [1, 4, 9, 10, 15]) {
   );
 
   console.log('PASS SIDE_MAP pixel_y structural fallback vs visual-only fast bindings');
+}
+
+// Healthdoll wound outline filter animation (`animate(filter, alpha=200, time=15, loop=-1); animate(alpha=0, time=15)`):
+// must keep appearanceEnd = Infinity, sample alpha into `#rrggbbAA` color on outline filters,
+// and update `op.filters` in-place via fast `bindAnimation` without structural rebuilds.
+{
+  const woundFilter = {
+    type: 'outline',
+    size: 1.2,
+    color: '#ff003300',
+    alpha: 0,
+    an: [{
+      s: 0,
+      l: -1,
+      st: [
+        step(15, 'a', 0, 200),
+        step(15, 'a', 200, 0),
+      ],
+    }],
+  };
+  const healthdollLimbRow = [90, 1, 1, 1, 'chest', {
+    i: 'hud.dmi',
+    s: 'chest',
+    p: 40,
+    filters: [woundFilter],
+  }];
+  assert.equal(appearanceEnd(healthdollLimbRow[5]), Infinity);
+  assert.equal(sampleFilter(woundFilter, 0).color, '#ff003300');
+  assert.equal(sampleFilter(woundFilter, 7.5).color, '#ff003364');
+  assert.equal(sampleFilter(woundFilter, 15).color, '#ff0033c8');
+  assert.equal(sampleFilter(woundFilter, 22.5).color, '#ff003364');
+  assert.equal(sampleFilter(woundFilter, 30).color, '#ff003300');
+
+  const flattenHud = (time) => {
+    const ops = [], hits = [], texts = [];
+    flattenState.maptext = texts;
+    flattenState.animTime = time;
+    try { flatten(healthdollLimbRow, ops, { n: 1 }, [16, 16], hits, false, true); }
+    finally { flattenState.maptext = flattenState.animTime = null; }
+    return { ops, hits, texts };
+  };
+  const snap0 = flattenHud(0);
+  const binding = bindAnimation(
+    healthdollLimbRow,
+    appearanceEnd(healthdollLimbRow[5]),
+    0,
+    1,
+    [16, 16],
+    snap0.ops,
+    snap0.hits,
+    snap0.texts,
+    true,
+  );
+  assert.ok(binding, 'HUD healthdoll wound_outline filter animation must use fast in-place binding');
+  for (const [time, expectedColor] of [[0, '#ff003300'], [7.5, '#ff003364'], [15, '#ff0033c8'], [22.5, '#ff003364'], [30, '#ff003300']]) {
+    const dirty = new Set();
+    binding.update(time, dirty);
+    assert.equal(snap0.ops[0].filters?.[0]?.color, expectedColor, `t=${time}`);
+    if (time > 0) assert.ok(dirty.has(40), `plane 40 should be dirtied at t=${time}`);
+  }
+  console.log('PASS healthdoll wound_outline filter animation');
 }

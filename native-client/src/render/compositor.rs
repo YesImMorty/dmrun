@@ -19,17 +19,21 @@ use crate::render::pipeline::{
 };
 use crate::render::radiance_cascades::{
     OccluderRect2D, PointLight2D, RadianceCascadesPass, build_radiance_scene_grid,
+    is_volumetric_beam_cone,
 };
 use crate::render::render_graph::{
     CompiledRenderGraph, PassKind, PlaneSpec, RenderGraphBuilder, TextureFormatDesc,
     TransientTexturePool,
 };
 use crate::render::sprite_particles::{
-    FALLBACK_PARTICLE_DOT_KEY, SpriteParticleManager, generate_fallback_particle_dot_rgba,
+    EmittedParticleQuad, FALLBACK_PARTICLE_DOT_KEY, SpriteParticleManager,
+    generate_fallback_particle_dot_rgba,
 };
+use crate::scene::animate_state::app_has_active_animation;
 use crate::scene::camera::{SEE_TURFS, is_full_xray};
 use crate::scene::dmi::{
-    DmiTimelineTracker, dir_to_slot, lookup_state, select_frame_index_with_loop,
+    DmiTimelineTracker, MOVEMENT_STATE_PREFIX, dir_to_slot, lookup_state,
+    select_frame_index_with_loop,
 };
 use crate::scene::layer::{SideMapOverlapKey, resolve_side_map_overlaps};
 use crate::scene::{
@@ -39,8 +43,8 @@ use crate::scene::{
     compare_depth, compare_draw_ops, compute_stage_present_rect, extract_submap_batches_from_view,
     flatten_atom_with_side_map, flatten_atom_with_side_map_glide, infer_side_map,
     is_game_color_plate, is_secondary_map_screen_loc, order_grouped_ops, parse_color,
-    parse_screen_positions, sample_app_at, sampled_color_to_wire, select_active_game_color_plate,
-    side_map_offset_row, side_map_step_row,
+    parse_screen_positions, sample_app_at, sample_filter_at, sampled_color_to_wire,
+    select_active_game_color_plate, side_map_offset_row, side_map_step_row,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -194,7 +198,7 @@ struct ParticleAnchorEntry {
     transform: Option<Affine2D>,
     blend: u8,
     alpha: f32,
-    spec: Value,
+    spec: Arc<Value>,
 }
 
 struct ReadyMaptextQuad {
@@ -516,6 +520,21 @@ struct MultiPlaneScratch {
     /// Reusable scratch buffers for unified static+dynamic `SIDE_MAP` overlap resolution.
     scratch_dyn_units: Vec<StaticUnitSpan>,
     scratch_merged_units: Vec<MergedUnit>,
+    /// When `false` (default), skip unused `RenderGraphBuilder` compilation on multi-plane frames.
+    render_graph_telemetry_enabled: bool,
+    /// Reusable scratch buffer for sliced mega-DMI atlas keys (`"{icon}#cell:{slot}"`).
+    cell_key_scratch: String,
+    /// Fast `(sheet_idx, slot) -> (AtlasRegion, layer_gen)` side-table avoiding per-frame key formatting.
+    sliced_cell_cache: HashMap<(usize, usize), (AtlasRegion, u64)>,
+    /// Reusable per-emitter scratch quad vector for BYOND sprite particles.
+    scratch_emitted_particles: Vec<EmittedParticleQuad>,
+    /// Per-slot dirty scissor region for the current frame:
+    /// - `None`: untouched this frame (requires `LoadOp::Clear`)
+    /// - `Some(None)`: written unscissored / full-viewport dirty (requires `LoadOp::Clear`)
+    /// - `Some(Some(rect))`: guaranteed transparent outside `rect` (can clear `rect` in-pass)
+    slot_dirty_rect: Vec<Option<Option<[u32; 4]>>>,
+    /// Batched visible plane composites targeting `scene_target_key` (`(src_slot, pipe_idx, uniform_off)`).
+    pending_scene_composites: Vec<(usize, usize, u32)>,
 }
 
 /// Lightweight per-sheet entry cached by `WgpuCompositor`.
@@ -532,6 +551,8 @@ struct ResolvedSheet {
     /// Mega-Atlas page generation when `region` was uploaded/verified (`0` for sliced sheets).
     region_gen: u64,
     sliced: bool,
+    /// Precomputed flag indicating whether any `movement = 1` state (`"\0move\0*"`) exists in `meta`.
+    has_movement_states: bool,
 }
 
 #[path = "planes.rs"]
@@ -802,11 +823,18 @@ impl WgpuCompositor {
         self.viewport_config
     }
 
+    /// Toggle `RenderGraphBuilder` compilation during multi-plane SS13 frames (needed only
+    /// when telemetry / inspector overlays or automated benchmarks inspect graph statistics).
+    pub fn set_render_graph_telemetry_enabled(&mut self, enabled: bool) {
+        self.mp_scratch.render_graph_telemetry_enabled = enabled;
+    }
+
     /// Clear cached GPU icon/filter textures (called on `ServerPacket::ReloadAssets`).
     pub fn invalidate_assets(&mut self) {
         self.mega_atlas.invalidate_all();
         self.icon_to_sheet.clear();
         self.resolved_sheets.clear();
+        self.mp_scratch.sliced_cell_cache.clear();
         self.prepared_used_layers.clear();
         self.last_frame_used_layers_mask = 0;
         self.filter_icon_textures.clear();
@@ -834,6 +862,7 @@ impl WgpuCompositor {
         self.filter_icon_map.clear();
         self.icon_to_sheet.clear();
         self.resolved_sheets.clear();
+        self.mp_scratch.sliced_cell_cache.clear();
         self.fog_tex = None;
         self.fog_vis_target = None;
         self.fog_uploaded_rev = 0;
@@ -852,6 +881,7 @@ impl WgpuCompositor {
         self.cached_view_rev = 0;
         self.fog_uploaded_rev = 0;
         self.rc_grid.cached = None;
+        self.rc_grid.cached_cpu_key = None;
         self.animate_dust = false;
         self.reuse_static_gi = false;
         if let Some(rc) = self.radiance_cascades.as_ref() {
@@ -1335,8 +1365,38 @@ impl WgpuCompositor {
         }
     }
 
-    /// Conservative preflight before acquiring the swapchain. Animated DMI frames
-    /// use the normal render path, which also advances finite-loop timelines.
+    /// Returns `true` when any dynamic atom, plane master, standalone animation, or flick still
+    /// has an active timeline at `world_time`. Completed `animate()` tracks settle cleanly so idle
+    /// frame skipping can engage once the final settled frame has been rendered.
+    #[inline]
+    fn has_active_dynamic_work(&self, world_time: f64) -> bool {
+        if self.anim.has_any_flicks() {
+            return true;
+        }
+        if !self.cached_anim_plane_masters.is_empty()
+            && self
+                .cached_anim_plane_masters
+                .iter()
+                .any(|(_, app)| app_has_active_animation(app, world_time))
+        {
+            return true;
+        }
+        self.cached_dynamic_atoms.iter().any(|e| {
+            !e.glide_only
+                && (app_has_active_animation(&e.atom.app, world_time)
+                    || self.anim.standalone_tracks(e.atom.id).is_some_and(|tracks| {
+                        dmrun_client_core::animate::tracks_end_time(tracks, None) > world_time
+                    }))
+        })
+    }
+
+    /// Side-effect-free preflight before acquiring the swapchain.
+    ///
+    /// Computes the DMI animation frame hash read-only (without mutating finite-loop timelines) so
+    /// static scenes with looping animated DMIs skip redundant swapchain presents between 10 Hz
+    /// animation ticks, while waking immediately on the tick a DMI frame changes or any particle /
+    /// `animate()` track is live.
+    #[allow(clippy::too_many_arguments)]
     pub fn can_skip_present(
         &self,
         camera: &CameraFollow,
@@ -1344,34 +1404,46 @@ impl WgpuCompositor {
         settings: &RenderSettings,
         extras: &SceneExtras,
         now_ms: f64,
+        time_ds: f64,
         dpi: DpiScale,
     ) -> bool {
         let wt = self.anim.world_time();
-        !self.animate_dust
-            && self.incoming_view_rev != 0
-            && !self.prepared_static_dirty
-            && self.prepared_dmi_anim_indices.is_empty()
-            && self.cached_dynamic_atoms.iter().all(|e| e.glide_only)
-            && self.cached_anim_plane_masters.is_empty()
-            && !self.anim.has_any_flicks()
-            && !self.cached_has_view_particles
-            && !self.sprite_particles.has_live_particles()
-            && extras.extra_planes.is_empty()
-            && extras.extra_emitters.is_empty()
-            && extras.extra_overlay_ops.is_empty()
-            && extras.extra_lights.is_empty()
-            && extras.extra_occluders.is_empty()
-            && !camera.has_active_glides(now_ms)
-            && !camera.has_active_client_anim(wt)
-            && self.last_frame_sig
-                == Some(self.frame_signature(
-                    camera,
-                    camera.camera_offset_at(now_ms, wt),
-                    assets.revision(),
-                    self.anim.flick_rev(),
-                    settings,
-                    dpi,
-                ))
+        if self.animate_dust
+            || self.incoming_view_rev == 0
+            || self.prepared_static_dirty
+            || self.has_active_dynamic_work(wt)
+            || self.sprite_particles.needs_step_or_live(now_ms)
+            || !extras.extra_planes.is_empty()
+            || !extras.extra_emitters.is_empty()
+            || !extras.extra_overlay_ops.is_empty()
+            || !extras.extra_lights.is_empty()
+            || !extras.extra_occluders.is_empty()
+            || camera.has_active_glides(now_ms)
+            || camera.has_active_client_anim(wt)
+        {
+            return false;
+        }
+        let sig_ok = self.last_frame_sig
+            == Some(self.frame_signature(
+                camera,
+                camera.camera_offset_at(now_ms, wt),
+                assets.revision(),
+                self.anim.flick_rev(),
+                settings,
+                dpi,
+            ));
+        if !sig_ok {
+            return false;
+        }
+        try_hash_prepared_dmi_frames_readonly(
+            &self.prepared_dmi_anim_indices,
+            &self.prepared_static_ops,
+            &self.icon_to_sheet,
+            &self.resolved_sheets,
+            camera,
+            now_ms,
+            time_ds,
+        ) == Some(self.last_dmi_frame_hash)
     }
 
     /// Full 3A render path with optional synthetic planes, emitters, and Radiance Cascades lights.
@@ -1444,9 +1516,7 @@ impl WgpuCompositor {
                 || !ex.extra_occluders.is_empty()
                 || !ex.extra_overlay_ops.is_empty()
         });
-        let has_dynamic_work = self.cached_dynamic_atoms.iter().any(|e| !e.glide_only)
-            || !self.cached_anim_plane_masters.is_empty()
-            || self.anim.has_any_flicks();
+        let has_dynamic_work = self.has_active_dynamic_work(world_time);
         let dmi_frame_hash = self.compute_dmi_frame_hash(camera, now_ms, time_ds);
 
         let cur_frame_sig = self.frame_signature(
@@ -1461,8 +1531,7 @@ impl WgpuCompositor {
         let static_frame = self.incoming_view_rev != 0
             && !self.prepared_static_dirty
             && !has_dynamic_work
-            && !self.cached_has_view_particles
-            && !self.sprite_particles.has_live_particles()
+            && !self.sprite_particles.needs_step_or_live(now_ms)
             && !extras_has_work
             && !camera.has_active_glides(now_ms)
             && !camera.has_active_client_anim(world_time)
@@ -1477,7 +1546,7 @@ impl WgpuCompositor {
                     lights
                         .iter()
                         .take(64)
-                        .any(|l| (1..180).contains(&l.cone_half_deg))
+                        .any(|l| is_volumetric_beam_cone(l.cone_half_deg))
                 });
         // Only the final world resolve needs a new clock. Reuse the shadow field
         // and cascades until the normal static scene signature changes.
@@ -1496,8 +1565,9 @@ impl WgpuCompositor {
             return;
         }
 
-        // 5. Upload viewport uniform (including analytical Pixel-Art AA switch for `fs_sprite_atlas`).
+        // 5. Upload viewport uniform (including analytical Pixel-Art AA switch & atlas inset epsilon).
         let use_pixel_aa = settings.anti_aliasing.enabled();
+        let nearest_eps = 0.01 / self.mega_atlas.page_size().max(1) as f32;
         self.last_logical_size = logical.raw();
         let q_cam = self.raster_motion(cam_off).camera;
         queue.write_buffer(
@@ -1506,7 +1576,7 @@ impl WgpuCompositor {
             bytemuck::bytes_of(&ViewportUniformRaw {
                 logical_size: logical.raw(),
                 camera_offset: q_cam,
-                aa_params: [if use_pixel_aa { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                aa_params: [if use_pixel_aa { 1.0 } else { 0.0 }, nearest_eps, 0.0, 0.0],
             }),
         );
 
@@ -1645,7 +1715,9 @@ impl WgpuCompositor {
                 || has_dynamic_groups_or_targets);
         let need_transient_pool = !needs_plane_pipeline && (gi_enabled || has_fog);
 
-        // 10. Compile Render Graph ONLY when graph topology / viewport / feature flags change!
+        // 10. Compile Render Graph ONLY when needed (single-pass fallback or explicit telemetry/inspector);
+        //     multi-plane SS13 executes directly via `planes.rs` without consulting `RenderGraphBuilder`.
+        let need_render_graph = !needs_plane_pipeline || self.mp_scratch.render_graph_telemetry_enabled;
         let extra_planes_len = extras.map_or(0, |ex| ex.extra_planes.len());
         let graph_key = GraphCacheKey {
             view_rev: self.incoming_view_rev,
@@ -1659,9 +1731,10 @@ impl WgpuCompositor {
             has_dynamic_atoms: !self.cached_dynamic_atoms.is_empty(),
             has_extra_overlays,
         };
-        let need_compile_graph = self.incoming_view_rev == 0
-            || self.cached_graph_key.as_ref() != Some(&graph_key)
-            || self.cached_compiled_graph.is_none();
+        let need_compile_graph = need_render_graph
+            && (self.incoming_view_rev == 0
+                || self.cached_graph_key.as_ref() != Some(&graph_key)
+                || self.cached_compiled_graph.is_none());
 
         if need_compile_graph {
             let mut plane_specs = self.cached_plane_specs.clone();
@@ -2104,10 +2177,10 @@ impl WgpuCompositor {
             && !frame_evicted
             && !self.prepared_static_dirty
             && !has_dynamic_work
-            && !self.cached_has_view_particles
-            && !self.sprite_particles.has_live_particles()
+            && !self.sprite_particles.needs_step_or_live(now_ms)
             && !extras_has_work
             && !camera.has_active_glides(now_ms)
+            && !camera.has_active_client_anim(world_time)
         {
             let mut updated_sig = cur_frame_sig;
             updated_sig.atlas_rev = self.mega_atlas.revision();
@@ -2123,10 +2196,7 @@ impl WgpuCompositor {
             .as_ref()
             .map(|g| g.stats.clone())
             .unwrap_or_default();
-        let total_planes = self
-            .scratch_planes_seen
-            .len()
-            .max(self.cached_plane_specs.len());
+        let total_planes = self.scratch_planes_seen.len();
         self.telemetry = RenderTelemetry {
             draw_calls,
             sprite_draw_calls,
@@ -2267,7 +2337,10 @@ impl WgpuCompositor {
                             filters,
                         }),
                     );
-                    if scr.app.an.as_ref().is_some_and(|t| !t.is_empty()) {
+                    let has_filter_anim = scr.app.filters.as_ref().is_some_and(|fs| {
+                        fs.iter().any(|f| f.an.as_ref().is_some_and(|t| !t.is_empty()))
+                    });
+                    if scr.app.an.as_ref().is_some_and(|t| !t.is_empty()) || has_filter_anim {
                         anim_masters.push((plane_id, Arc::clone(&scr.app)));
                     }
 
@@ -2500,7 +2573,13 @@ impl WgpuCompositor {
         self.cached_flick_rev = cur_flick_rev;
         self.cached_fog_setting = fog_of_war;
         self.prepared_static_dirty = true;
-        self.scratch_plane_items.clear();
+        if self.scratch_plane_items.len() > 256 {
+            self.scratch_plane_items.clear();
+        } else {
+            for items in self.scratch_plane_items.values_mut() {
+                items.clear();
+            }
+        }
         self.cached_graph_key = None;
         self.last_frame_sig = None;
     }
@@ -2642,6 +2721,11 @@ impl WgpuCompositor {
             (r, g)
         };
         let idx = self.resolved_sheets.len();
+        let has_movement_states = sheet
+            .meta
+            .states
+            .keys()
+            .any(|k| k.starts_with(MOVEMENT_STATE_PREFIX));
         self.resolved_sheets.push(ResolvedSheet {
             width: sheet.width,
             height: sheet.height,
@@ -2649,6 +2733,7 @@ impl WgpuCompositor {
             region,
             region_gen,
             sliced,
+            has_movement_states,
         });
         self.icon_to_sheet.insert(icon.to_string(), idx);
         Some(idx)
@@ -2727,11 +2812,30 @@ impl WgpuCompositor {
         let col = (slot % cols) as u32;
         let row = (slot / cols) as u32;
         if sliced {
-            let cell_key = format!("{icon}#cell:{slot}");
+            if let Some(&(cached_reg, cached_gen)) =
+                self.mp_scratch.sliced_cell_cache.get(&(sheet_idx, slot))
+            {
+                if self.mega_atlas.layer_generation(cached_reg.layer) == cached_gen {
+                    self.mega_atlas.touch_layer(cached_reg.layer, self.frame_id);
+                    return Some((
+                        [cached_reg.u0, cached_reg.v0, cached_reg.u1, cached_reg.v1],
+                        cached_reg.layer,
+                        cached_gen,
+                        [icon_w as f32, icon_h as f32],
+                    ));
+                }
+            }
+            use std::fmt::Write as _;
+            let mut cell_key = std::mem::take(&mut self.mp_scratch.cell_key_scratch);
+            cell_key.clear();
+            let _ = write!(&mut cell_key, "{icon}#cell:{slot}");
             let sub_reg = if let Some(hit) = self.mega_atlas.get_region(&cell_key, self.frame_id) {
                 hit
             } else {
-                let sheet = assets.get_or_request(icon)?;
+                let Some(sheet) = assets.get_or_request(icon) else {
+                    self.mp_scratch.cell_key_scratch = cell_key;
+                    return None;
+                };
                 self.mega_atlas.ensure_uploaded_subrect(
                     device,
                     queue,
@@ -2749,7 +2853,11 @@ impl WgpuCompositor {
                     self.frame_id,
                 )
             };
+            self.mp_scratch.cell_key_scratch = cell_key;
             let sub_gen = self.mega_atlas.layer_generation(sub_reg.layer);
+            self.mp_scratch
+                .sliced_cell_cache
+                .insert((sheet_idx, slot), (sub_reg, sub_gen));
             Some((
                 [sub_reg.u0, sub_reg.v0, sub_reg.u1, sub_reg.v1],
                 sub_reg.layer,
@@ -2803,33 +2911,42 @@ impl WgpuCompositor {
         let texel_sx = (self.output_target.width as f32) / self.last_logical_size[0].max(1.0);
         let texel_sy = (self.output_target.height as f32) / self.last_logical_size[1].max(1.0);
 
-        let all_mt: Vec<MaptextOp> = self
-            .cached_static_maptext
-            .iter()
-            .chain(self.scratch_dynamic_maptext.iter())
-            .cloned()
-            .collect();
+        let Self {
+            cached_static_maptext,
+            scratch_dynamic_maptext,
+            maptext,
+            mega_atlas,
+            atlas_tex_bgl,
+            nearest_sampler,
+            linear_sampler,
+            scratch_ready_maptext,
+            frame_id,
+            ..
+        } = self;
 
-        for mt in all_mt {
+        for mt in cached_static_maptext
+            .iter()
+            .chain(scratch_dynamic_maptext.iter())
+        {
             if mt.alpha <= 0.0 || mt.html.trim().is_empty() {
                 continue;
             }
-            let Some(raster) = self.maptext.rasterize(&mt.html, mt.w, mt.h, dpr) else {
+            let Some(raster) = maptext.rasterize(&mt.html, mt.w, mt.h, dpr) else {
                 continue;
             };
-            let region = self.mega_atlas.ensure_uploaded(
+            let region = mega_atlas.ensure_uploaded(
                 device,
                 queue,
-                &self.atlas_tex_bgl,
-                &self.nearest_sampler,
-                &self.linear_sampler,
+                atlas_tex_bgl,
+                nearest_sampler,
+                linear_sampler,
                 &raster.atlas_key,
                 raster.width,
                 raster.height,
                 &raster.rgba,
-                self.frame_id,
+                *frame_id,
             );
-            let atlas_gen = self.mega_atlas.layer_generation(region.layer);
+            let atlas_gen = mega_atlas.layer_generation(region.layer);
             let [sx, sy] = if let Some([ax, ay]) = mt.abs {
                 [ax + mt.px + mt.mx, ay + mt.py + mt.my]
             } else {
@@ -2863,7 +2980,7 @@ impl WgpuCompositor {
             let sort_seq = mt
                 .after_seq
                 .map_or(mt.before_seq, |s| s.saturating_add(1));
-            self.scratch_ready_maptext.push(ReadyMaptextQuad {
+            scratch_ready_maptext.push(ReadyMaptextQuad {
                 plane: mt.plane,
                 group: mt.group,
                 sort_key: OpSortKey {
@@ -2916,6 +3033,7 @@ impl WgpuCompositor {
         let origin_y = camera.cy - camera.ry;
 
         let anchor_count = self.cached_particle_anchors.len();
+        let mut emitted_quads = std::mem::take(&mut self.mp_scratch.scratch_emitted_particles);
         for idx in 0..anchor_count {
             let (
                 atom_id,
@@ -2956,7 +3074,7 @@ impl WgpuCompositor {
                     pa.transform,
                     pa.blend,
                     pa.alpha,
-                    pa.spec.clone(),
+                    Arc::clone(&pa.spec),
                 )
             };
             if alpha <= 0.0 {
@@ -2967,16 +3085,17 @@ impl WgpuCompositor {
             } else {
                 None
             };
-            let Some((dims, quads)) = self.sprite_particles.step_and_emit_with_camera(
+            let Some(dims) = self.sprite_particles.step_and_emit_arc_into(
                 atom_id,
                 &spec,
                 now_ms,
                 owner_tr,
                 anchor_world_cam,
+                &mut emitted_quads,
             ) else {
                 continue;
             };
-            if quads.is_empty() {
+            if emitted_quads.is_empty() {
                 continue;
             }
             let [base_x, base_y] = if let Some([ax, ay]) = abs {
@@ -3007,7 +3126,7 @@ impl WgpuCompositor {
                 seq: seq.saturating_add(2),
             };
 
-            for q in quads {
+            for q in emitted_quads.drain(..) {
                 let resolved = if q.icon.as_ref() == FALLBACK_PARTICLE_DOT_KEY {
                     if !self.fallback_particle_dot_uploaded
                         || self.mega_atlas.peek(FALLBACK_PARTICLE_DOT_KEY).is_none()
@@ -3078,6 +3197,7 @@ impl WgpuCompositor {
                 });
             }
         }
+        self.mp_scratch.scratch_emitted_particles = emitted_quads;
         self.sprite_particles.end_frame_prune();
         self.sprite_particles.active_particle_count()
     }
@@ -3125,6 +3245,7 @@ impl WgpuCompositor {
         if self.mega_atlas.evictions() != self.last_atlas_evictions {
             self.icon_to_sheet.clear();
             self.resolved_sheets.clear();
+            self.mp_scratch.sliced_cell_cache.clear();
             self.fallback_particle_dot_uploaded = false;
         }
 
@@ -3143,6 +3264,7 @@ impl WgpuCompositor {
         let mut static_keys = Vec::with_capacity(ops_len);
         compute_root_sort_keys(&self.cached_static_ops, &mut static_keys);
         let mut cell_key_buf = String::with_capacity(96);
+        let mut move_key_buf = String::with_capacity(64);
 
         let mut finalized_cleanly = false;
         let mut layers_seen: u64 = 0;
@@ -3312,7 +3434,17 @@ impl WgpuCompositor {
                     // painting an opaque placeholder square over live tiles.
                     continue;
                 };
-                let (sw, sh, region, region_gen, sliced_sheet, has_states, icon_w, icon_h, st_opt) = {
+                let (
+                    sw,
+                    sh,
+                    region,
+                    region_gen,
+                    sliced_sheet,
+                    has_states,
+                    icon_w,
+                    icon_h,
+                    st_info,
+                ) = {
                     let entry = &self.resolved_sheets[sheet_idx];
                     if entry.meta.states.is_empty() {
                         (
@@ -3327,13 +3459,20 @@ impl WgpuCompositor {
                             None,
                         )
                     } else {
-                        has_movement_state = entry
-                            .meta
-                            .states
-                            .contains_key(&format!("\0move\0{}", op.state));
+                        if entry.has_movement_states {
+                            move_key_buf.clear();
+                            move_key_buf.push_str(MOVEMENT_STATE_PREFIX);
+                            move_key_buf.push_str(&op.state);
+                            has_movement_state = entry.meta.states.contains_key(&move_key_buf);
+                        }
                         let Some(st) = lookup_state(&entry.meta, &op.state, false) else {
                             // BYOND missing icon_state on a DMI with declared states draws nothing!
                             continue;
+                        };
+                        let delays = if !entry.sliced && st.frames > 1 {
+                            Some(st.delays.clone())
+                        } else {
+                            None
                         };
                         (
                             entry.width.max(1),
@@ -3344,7 +3483,14 @@ impl WgpuCompositor {
                             true,
                             entry.meta.width.max(1),
                             entry.meta.height.max(1),
-                            Some(st.clone()),
+                            Some((
+                                st.dirs,
+                                st.frames,
+                                st.first_frame,
+                                st.rewind,
+                                st.loop_count,
+                                delays,
+                            )),
                         )
                     }
                 };
@@ -3358,15 +3504,16 @@ impl WgpuCompositor {
                         None,
                     )
                 } else {
-                    let st = st_opt.unwrap();
-                    has_finite_loop = st.loop_count > 0;
+                    let (st_dirs, st_frames, st_first_frame, st_rewind, st_loop_count, st_delays) =
+                        st_info.unwrap();
+                    has_finite_loop = st_loop_count > 0;
                     let cols = (sw / icon_w).max(1) as usize;
-                    let dir_slot = dir_to_slot(op.dir, st.dirs);
+                    let dir_slot = dir_to_slot(op.dir, st_dirs);
                     if sliced_sheet {
-                        if st.frames <= 1 && !has_movement_state && !has_finite_loop {
+                        if st_frames <= 1 && !has_movement_state && !has_finite_loop {
                             // Bake single-frame static cell from huge/sparse DMI sheet directly into
                             // Mega-Atlas once per view revision — zero per-frame lookup overhead!
-                            let slot = st.first_frame + dir_slot;
+                            let slot = st_first_frame + dir_slot;
                             let col = (slot % cols) as u32;
                             let row = (slot / cols) as u32;
                             cell_key_buf.clear();
@@ -3435,8 +3582,8 @@ impl WgpuCompositor {
                                 None,
                             )
                         }
-                    } else if st.frames <= 1 {
-                        let slot = st.first_frame + dir_slot;
+                    } else if st_frames <= 1 {
+                        let slot = st_first_frame + dir_slot;
                         let col = (slot % cols) as u32;
                         let row = (slot / cols) as u32;
                         let x0 = (col * icon_w) as f32;
@@ -3455,13 +3602,14 @@ impl WgpuCompositor {
                             None,
                         )
                     } else {
-                        let n = st.frames;
-                        let seq_len = if st.rewind && n > 2 { 2 * n - 2 } else { n };
+                        let delays = st_delays.unwrap_or_default();
+                        let n = st_frames;
+                        let seq_len = if st_rewind && n > 2 { 2 * n - 2 } else { n };
                         let mut total_delay = 0.0f64;
                         for k in 0..seq_len {
                             let fi = if k < n { k } else { 2 * n - 2 - k };
                             total_delay += f64::from(
-                                st.delays.get(fi).copied().unwrap_or(1.0).max(0.1),
+                                delays.get(fi).copied().unwrap_or(1.0).max(0.1),
                             );
                         }
                         let anim = PreparedDmiAnim {
@@ -3470,13 +3618,13 @@ impl WgpuCompositor {
                             icon_w,
                             icon_h,
                             cols,
-                            first_frame: st.first_frame,
-                            dirs: st.dirs,
+                            first_frame: st_first_frame,
+                            dirs: st_dirs,
                             dir_slot,
-                            frames: st.frames,
-                            rewind: st.rewind,
-                            loop_count: st.loop_count,
-                            delays: st.delays.clone(),
+                            frames: st_frames,
+                            rewind: st_rewind,
+                            loop_count: st_loop_count,
+                            delays,
                             total_delay,
                             region,
                         };
@@ -3558,6 +3706,7 @@ impl WgpuCompositor {
                     if attempt < 2 {
                         self.icon_to_sheet.clear();
                         self.resolved_sheets.clear();
+                        self.mp_scratch.sliced_cell_cache.clear();
                         self.fallback_particle_dot_uploaded = false;
                         continue;
                     }
@@ -3672,6 +3821,17 @@ impl WgpuCompositor {
                     let wc = sampled_color_to_wire(sc);
                     updated.color = parse_color(&wc);
                 }
+            }
+            if base
+                .filters
+                .iter()
+                .any(|f| f.an.as_ref().is_some_and(|t| !t.is_empty()))
+            {
+                updated.filters = base
+                    .filters
+                    .iter()
+                    .map(|f| sample_filter_at(f, world_time))
+                    .collect();
             }
             if let Some(plate) = self.mp_scratch.plate_masters.get_mut(plane_id) {
                 plate.alpha = updated.alpha;
@@ -4962,17 +5122,130 @@ impl WgpuCompositor {
         }
         // Match the snapped camera used for rasterization and wall-aware taps.
         let offset = self.raster_motion(camera.camera_offset_at(now_ms, self.anim.world_time()));
+        let extra_lights = extras.map_or(&[][..], |ex| ex.extra_lights.as_slice());
+        let extra_occluders = extras.map_or(&[][..], |ex| ex.extra_occluders.as_slice());
+        let has_glides = camera.has_active_glides(now_ms);
+        let logical = camera.logical_view_size();
+
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        };
+
+        let mut occ_hash = 0xcbf2_9ce4_8422_2325u64;
+        mix(&mut occ_hash, extra_occluders.len() as u64);
+        for occ in extra_occluders {
+            mix(&mut occ_hash, occ.x0.to_bits() as u64);
+            mix(&mut occ_hash, occ.y0.to_bits() as u64);
+            mix(&mut occ_hash, occ.x1.to_bits() as u64);
+            mix(&mut occ_hash, occ.y1.to_bits() as u64);
+        }
+
+        let has_solid_opaque = view.is_some_and(|v| v.sight_solid_opaque.is_some());
+        let can_cache_keys = self.incoming_view_rev != 0;
+
+        // SDF depends only on wall occluders (`fog_grid` + fallback wall atoms when
+        // `sight_solid_opaque.is_none()` + `extra_occluders`), camera offset, and viewport size.
+        let sdf_key = if can_cache_keys && (has_solid_opaque || !has_glides) {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            mix(&mut h, u64::from(view.is_some()));
+            mix(&mut h, self.fog_data_rev);
+            if let Some(fg) = self.cached_fog_grid.as_ref() {
+                mix(&mut h, 1);
+                mix(&mut h, ((fg.cols as u64) << 32) | fg.rows as u64);
+            } else {
+                mix(&mut h, 0);
+            }
+            mix(&mut h, u64::from(has_solid_opaque));
+            if !has_solid_opaque {
+                mix(&mut h, self.cached_view_rev);
+                mix(
+                    &mut h,
+                    ((camera.cx as u32 as u64) << 32) | (camera.cy as u32 as u64),
+                );
+                mix(
+                    &mut h,
+                    ((camera.rx as u32 as u64) << 32) | (camera.ry as u32 as u64),
+                );
+            }
+            mix(
+                &mut h,
+                ((offset.camera[0].to_bits() as u64) << 32) | offset.camera[1].to_bits() as u64,
+            );
+            mix(
+                &mut h,
+                ((logical.x.get().to_bits() as u64) << 32) | logical.y.get().to_bits() as u64,
+            );
+            mix(&mut h, occ_hash);
+            Some(h)
+        } else {
+            None
+        };
+
+        // Full CPU scene grid (`rgba` + `lights`) also depends on `cached_view_rev`,
+        // camera coordinates/z, `!has_glides`, and `extra_lights`.
+        let scene_key = if can_cache_keys && !has_glides {
+            let mut h = sdf_key.unwrap_or(0xcbf2_9ce4_8422_2325u64);
+            mix(&mut h, u64::from(view.is_some()));
+            mix(&mut h, self.cached_view_rev);
+            mix(
+                &mut h,
+                ((camera.cx as u32 as u64) << 32) | (camera.cy as u32 as u64),
+            );
+            mix(
+                &mut h,
+                ((camera.rx as u32 as u64) << 32) | (camera.ry as u32 as u64),
+            );
+            mix(&mut h, camera.cz.map_or(u64::MAX, |z| z as u32 as u64));
+            mix(&mut h, extra_lights.len() as u64);
+            for l in extra_lights {
+                mix(
+                    &mut h,
+                    ((l.uv[0].to_bits() as u64) << 32) | l.uv[1].to_bits() as u64,
+                );
+                mix(&mut h, l.radius_uv.to_bits() as u64);
+                mix(
+                    &mut h,
+                    ((l.color[0].to_bits() as u64) << 32) | l.color[1].to_bits() as u64,
+                );
+                mix(
+                    &mut h,
+                    ((l.color[2].to_bits() as u64) << 32) | l.intensity.to_bits() as u64,
+                );
+            }
+            Some(h)
+        } else {
+            None
+        };
+
+        if let Some(sk) = scene_key {
+            if self.rc_grid.cached_cpu_key == Some(sk) {
+                if let Some(mut cached) = self.rc_grid.cached.take() {
+                    cached.time_ms = now_ms;
+                    cached.volumetric_beams = settings.volumetric_beams;
+                    cached.dust_density = settings.dust_density;
+                    cached.reuse_static_gi = false;
+                    cached.scene_key = Some(sk);
+                    cached.sdf_key = sdf_key;
+                    return cached;
+                }
+            }
+        }
+
         let mut grid = self.rc_grid.build(
             view,
             camera,
-            extras.map_or(&[], |ex| ex.extra_lights.as_slice()),
-            extras.map_or(&[], |ex| ex.extra_occluders.as_slice()),
+            extra_lights,
+            extra_occluders,
             now_ms,
             self.cached_fog_grid.as_ref(),
             offset.camera,
         );
         grid.volumetric_beams = settings.volumetric_beams;
         grid.dust_density = settings.dust_density;
+        grid.scene_key = scene_key;
+        grid.sdf_key = sdf_key;
+        self.rc_grid.cached_cpu_key = scene_key;
         grid
     }
 
@@ -5356,10 +5629,13 @@ impl WgpuCompositor {
             if self.plane_targets_shrink_countdown >= PLANE_TARGET_SHRINK_FRAMES {
                 self.plane_targets.truncate(count);
                 self.plane_targets_shrink_countdown = 0;
-                self.cached_post_bgs.clear();
-                self.cached_post_linear_bgs.clear();
-                self.cached_plane_color_bgs.clear();
-                self.cached_color_filter_bgs.clear();
+                let is_shrunk = |k: &BgTexKey| matches!(*k, BgTexKey::PlaneTarget(slot) if slot >= count);
+                self.cached_post_bgs
+                    .retain(|(a, b), _| !is_shrunk(a) && !is_shrunk(b));
+                self.cached_post_linear_bgs
+                    .retain(|(a, b), _| !is_shrunk(a) && !is_shrunk(b));
+                self.cached_plane_color_bgs.retain(|k, _| !is_shrunk(k));
+                self.cached_color_filter_bgs.retain(|k, _| !is_shrunk(k));
                 device.poll(wgpu::Maintain::Poll);
             }
         } else {
@@ -6077,7 +6353,7 @@ fn collect_particle_anchors(
         transform: atom.app.tr,
         blend: atom.app.b.unwrap_or(0),
         alpha: (atom.app.a.unwrap_or(255.0) / 255.0).clamp(0.0, 1.0),
-        spec: spec.clone(),
+        spec: Arc::new(spec.clone()),
     });
 }
 
@@ -6172,7 +6448,7 @@ fn collect_nested_particle_anchors(
                         transform: c.tr,
                         blend: c.b.unwrap_or(0),
                         alpha: ca,
-                        spec: p.clone(),
+                        spec: Arc::new(p.clone()),
                     });
                 }
                 walk(
@@ -6347,23 +6623,135 @@ fn merge_plane_draw_items(dst: &mut Vec<PlaneDrawItem>, src: Vec<PlaneDrawItem>)
     }
 }
 
+/// Returns `true` when `cm` has no alpha-offset or RGB↔alpha cross-coupling, so multiplying
+/// sprite alpha before vs after applying `cm` produces an identical straight-RGBA result.
+#[inline]
+fn cm_commutes_with_alpha(cm: &ColorMatrixGpu) -> bool {
+    const EPS: f32 = 1e-5;
+    cm.cm_offset[3].abs() <= EPS
+        && cm.cm0[3].abs() <= EPS
+        && cm.cm1[3].abs() <= EPS
+        && cm.cm2[3].abs() <= EPS
+        && cm.cm3[0].abs() <= EPS
+        && cm.cm3[1].abs() <= EPS
+        && cm.cm3[2].abs() <= EPS
+}
+
+#[inline]
+fn tint_rgba_to_cm(tint_rgba: u32) -> ColorMatrixGpu {
+    let r = (tint_rgba & 0xFF) as f32 / 255.0;
+    let g = ((tint_rgba >> 8) & 0xFF) as f32 / 255.0;
+    let b = ((tint_rgba >> 16) & 0xFF) as f32 / 255.0;
+    let a = ((tint_rgba >> 24) & 0xFF) as f32 / 255.0;
+    ColorMatrixGpu {
+        cm0: [r, 0.0, 0.0, 0.0],
+        cm1: [0.0, g, 0.0, 0.0],
+        cm2: [0.0, 0.0, b, 0.0],
+        cm3: [0.0, 0.0, 0.0, a],
+        cm_offset: [0.0; 4],
+    }
+}
+
 /// Check if a `PlaneGroupItem` can be inlined directly into its parent/plane draw list without an
-/// offscreen render target (eliminating redundant full-screen clear+composite passes for blood
-/// footprints, human mobs, and blood overlays while staying mathematically bit-exact).
+/// offscreen render target:
+/// - 0-sprite groups with no target/filters are discarded immediately.
+/// - 1-sprite groups with no target/filters safely fold `alpha`, `transform`, `blend`, and
+///   `ColorRun::One` directly into the single child `SpriteInstanceCompact` (bit-exact because
+///   no sibling overlap/double-blending exists for a single sprite!).
+/// - Multi-sprite groups with `alpha == 1.0`, identity transform, src-over blend, and either
+///   no color matrix or a pure linear RGB tint matrix distribute into children bit-exactly.
 fn try_inline_trivial_group(
     group: &mut PlaneGroupItem,
     instances: &mut [SpriteInstanceCompact],
     cms: &mut Vec<ColorMatrixGpu>,
 ) -> bool {
-    if group.target.is_some()
-        || !group.filters.is_empty()
-        || group.transform.is_some()
-        || group.blend >= 2
-        || group.alpha < 0.999
-    {
+    if group.target.is_some() || !group.filters.is_empty() {
         return false;
     }
+    // Discard 0-sprite groups and fully transparent groups outright.
+    if group.items.is_empty() || group.alpha <= 0.0 {
+        group.items.clear();
+        return true;
+    }
+
     let is_std_src_over = |b: u8| b == 0 || b == BLEND_BUCKET_FORCE_NEAREST;
+
+    // 1-sprite group fast path: no child-to-child overlap exists, so `alpha`, `transform`,
+    // `blend`, and `ColorRun::One` can fold directly into the single `SpriteInstanceCompact`.
+    if group.items.len() == 1 {
+        if let PlaneDrawItem::Sprites {
+            blend_bucket,
+            range,
+        } = &group.items[0]
+        {
+            if range.end == range.start.saturating_add(1) && is_std_src_over(*blend_bucket) {
+                let idx = range.start as usize;
+                if let Some(inst) = instances.get(idx) {
+                    let has_clip = inst.clip_rect[2] > inst.clip_rect[0]
+                        && inst.clip_rect[3] > inst.clip_rect[1];
+                    let transform_ok = group.transform.is_none() || !has_clip;
+                    let child_alpha = f32::from_bits(inst.alpha_bits);
+                    let color_ok = match &group.composed_cm {
+                        None => true,
+                        Some(ColorRun::Many(_)) => false,
+                        Some(ColorRun::One(cm)) => {
+                            // Never inline non-zero alpha offset (which would paint empty pixels
+                            // across the group scissor rect), and only fold `cm` ahead of
+                            // `child_alpha` when `child_alpha == 1` or `cm` commutes with alpha.
+                            cm.cm_offset[3].abs() <= 1e-5
+                                && inst.cm_index == 0
+                                && (child_alpha >= 0.999 || cm_commutes_with_alpha(cm))
+                        }
+                    };
+                    if transform_ok && color_ok {
+                        let inst = &mut instances[idx];
+                        if let Some(ColorRun::One(cm)) = &group.composed_cm {
+                            if inst.tint_rgba == 0xFFFF_FFFF {
+                                let cm_idx = (cms.len() as u32) + 1;
+                                cms.push(*cm);
+                                inst.cm_index = cm_idx;
+                            } else {
+                                let start = (cms.len() as u32) + 1;
+                                cms.push(tint_rgba_to_cm(inst.tint_rgba));
+                                cms.push(*cm);
+                                inst.tint_rgba = 0xFFFF_FFFF;
+                                inst.cm_index = start | (1u32 << 20);
+                            }
+                        }
+                        if let Some([ga, gb, gc, gd, ge, gf]) = group.transform {
+                            let [sa, sb, sd, se] = inst.affine_abcd;
+                            let [x, y, w, h] = inst.pos_size;
+                            let cx = x + w * 0.5;
+                            let cy = y + h * 0.5;
+                            let dx = cx - group.pivot[0];
+                            let dy = cy - group.pivot[1];
+                            let new_cx = group.pivot[0] + (ga * dx + gb * dy) + gc;
+                            let new_cy = group.pivot[1] + (gd * dx + ge * dy) + gf;
+                            inst.pos_size[0] = new_cx - w * 0.5;
+                            inst.pos_size[1] = new_cy - h * 0.5;
+                            inst.affine_abcd = [
+                                ga * sa + gb * sd,
+                                ga * sb + gb * se,
+                                gd * sa + ge * sd,
+                                gd * sb + ge * se,
+                            ];
+                        }
+                        let combined_alpha = (child_alpha * group.alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                        inst.alpha_bits = combined_alpha.to_bits();
+                        let force_nearest = *blend_bucket & BLEND_BUCKET_FORCE_NEAREST;
+                        if let PlaneDrawItem::Sprites { blend_bucket: b, .. } = &mut group.items[0] {
+                            *b = blend_mode_pipeline_index(group.blend) | force_nearest;
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    if group.transform.is_some() || group.blend >= 2 || group.alpha < 0.999 {
+        return false;
+    }
     match &group.composed_cm {
         None => {
             // Only inline when every direct child uses standard src-over blending (so nested
@@ -7404,6 +7792,88 @@ fn find_specular_plane(
     None
 }
 
+/// Side-effect-free DMI frame hash matching [`hash_prepared_dmi_frames`] bit-for-bit when no
+/// finite-loop (`loop > 0`) DMI sprites are present. Returns `None` if any sprite requires
+/// advancing a finite-loop timeline in `DmiTimelineTracker`.
+fn try_hash_prepared_dmi_frames_readonly(
+    prepared_dmi_anim_indices: &[usize],
+    prepared_static_ops: &[PreparedStaticOp],
+    icon_to_sheet: &HashMap<String, usize>,
+    resolved_sheets: &[ResolvedSheet],
+    camera: &CameraFollow,
+    now_ms: f64,
+    time_ds: f64,
+) -> Option<u64> {
+    if prepared_dmi_anim_indices.is_empty() {
+        return Some(0);
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &idx in prepared_dmi_anim_indices {
+        let PreparedStaticKind::Sprite {
+            id,
+            icon,
+            state,
+            abs,
+            dmi_anim,
+            has_movement_state,
+            has_finite_loop,
+            oversized_sheet,
+            ..
+        } = &prepared_static_ops[idx].kind
+        else {
+            continue;
+        };
+        if *has_finite_loop {
+            return None;
+        }
+        let moving = *has_movement_state && abs.is_none() && camera.is_atom_moving(*id, now_ms);
+        let (state_slot_tag, frame_i) = if !*oversized_sheet && !moving {
+            if let Some(anim) = dmi_anim {
+                (
+                    anim.first_frame as u64,
+                    anim.frame_index(time_ds, None) as u64,
+                )
+            } else if *has_movement_state {
+                if let Some(&sheet_idx) = icon_to_sheet.get(icon) {
+                    if let Some(st) = lookup_state(&resolved_sheets[sheet_idx].meta, state, false) {
+                        (
+                            st.first_frame as u64,
+                            select_frame_index_with_loop(st, time_ds, None) as u64,
+                        )
+                    } else {
+                        (u64::MAX, 0)
+                    }
+                } else {
+                    (u64::MAX, 0)
+                }
+            } else {
+                continue;
+            }
+        } else if let Some(&sheet_idx) = icon_to_sheet.get(icon) {
+            let meta = &resolved_sheets[sheet_idx].meta;
+            if meta.states.is_empty() {
+                (0, 0)
+            } else if let Some(st) = lookup_state(meta, state, moving) {
+                (
+                    st.first_frame as u64,
+                    select_frame_index_with_loop(st, time_ds, None) as u64,
+                )
+            } else {
+                (u64::MAX, 0)
+            }
+        } else {
+            (u64::MAX - 1, time_ds.floor() as i64 as u64)
+        };
+        let mixed = frame_i
+            ^ state_slot_tag.rotate_left(20)
+            ^ (u64::from(moving) << 63)
+            ^ ((idx as u64).wrapping_shl(32));
+        h ^= mixed;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hash_prepared_dmi_frames(
     prepared_dmi_anim_indices: &[usize],
@@ -8089,7 +8559,7 @@ mod tests {
         assert_eq!(instances[0].cm_index, 1);
         assert_eq!(instances[1].cm_index, 1);
 
-        // 2. Semi-transparent ghost (`alpha < 1.0`) MUST stay offscreen to prevent double-blending!
+        // 2. Multi-sprite semi-transparent ghost (`alpha < 1.0`) MUST stay offscreen to prevent double-blending!
         let mut ghost_group = PlaneGroupItem {
             alpha: 0.5,
             blend: 0,
@@ -8101,10 +8571,70 @@ mod tests {
             target: None,
             items: vec![PlaneDrawItem::Sprites {
                 blend_bucket: 0,
-                range: 0..1,
+                range: 0..2,
             }],
         };
         assert!(!try_inline_trivial_group(&mut ghost_group, &mut instances, &mut cms));
+
+        // 2b. 0-sprite group discards cleanly and 1-sprite group folds alpha/transform/blend/ColorRun::One!
+        let mut empty_group = PlaneGroupItem {
+            alpha: 1.0,
+            blend: 2,
+            composed_cm: None,
+            transform: Some([0.0, -1.0, 4.0, 1.0, 0.0, 2.0]),
+            pivot: [16.0, 16.0],
+            origin_xy: [0.0, 0.0],
+            filters: Vec::new(),
+            target: None,
+            items: Vec::new(),
+        };
+        assert!(try_inline_trivial_group(&mut empty_group, &mut instances, &mut cms));
+        assert!(empty_group.items.is_empty());
+
+        let mut single_instances = vec![SpriteInstanceCompact {
+            pos_size: [32.0, 0.0, 32.0, 32.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            affine_abcd: [1.0, 0.0, 0.0, 1.0],
+            clip_rect: [0.0; 4],
+            tint_rgba: 0xFFFF_FFFF,
+            atlas_layer: 0,
+            cm_index: 0,
+            alpha_bits: 0.8f32.to_bits(),
+        }];
+        let mut single_cms = Vec::new();
+        let mut single_group = PlaneGroupItem {
+            alpha: 0.5,
+            blend: 2, // BLEND_ADD -> pipeline index 1
+            composed_cm: Some(ColorRun::One(blood_cm)),
+            transform: Some([0.0, -1.0, 10.0, 1.0, 0.0, -4.0]),
+            pivot: [16.0, 16.0],
+            origin_xy: [0.0, 0.0],
+            filters: Vec::new(),
+            target: None,
+            items: vec![PlaneDrawItem::Sprites {
+                blend_bucket: 0,
+                range: 0..1,
+            }],
+        };
+        assert!(try_inline_trivial_group(
+            &mut single_group,
+            &mut single_instances,
+            &mut single_cms
+        ));
+        assert_eq!(single_cms.len(), 1);
+        assert_eq!(single_instances[0].cm_index, 1);
+        assert!((f32::from_bits(single_instances[0].alpha_bits) - 0.4).abs() < 1e-5);
+        // Center (48,16) rotated 90° CCW around pivot (16,16) -> (16,48), translated +(10,-4) -> (26,44) -> pos=(10,28)
+        assert!((single_instances[0].pos_size[0] - 10.0).abs() < 1e-4);
+        assert!((single_instances[0].pos_size[1] - 28.0).abs() < 1e-4);
+        assert_eq!(single_instances[0].affine_abcd, [0.0, -1.0, 1.0, 0.0]);
+        assert!(matches!(
+            single_group.items[0],
+            PlaneDrawItem::Sprites {
+                blend_bucket: 1,
+                ..
+            }
+        ));
 
         // 3. Additive offset color matrix MUST stay offscreen!
         let mut offset_cm = blood_cm;
@@ -8333,6 +8863,7 @@ mod tests {
             region: dummy_region,
             region_gen: 0,
             sliced: true,
+            has_movement_states: false,
         };
         let mut icon_to_sheet = HashMap::new();
         icon_to_sheet.insert("icons/effects/96x96.dmi".to_string(), 0usize);
@@ -8435,6 +8966,7 @@ mod tests {
             region: dummy_region,
             region_gen: 1,
             sliced: false,
+            has_movement_states: true,
         });
         let mover = AtomRow {
             id: 77,
@@ -8528,6 +9060,7 @@ mod tests {
             region: dummy_region,
             region_gen: 1,
             sliced: false,
+            has_movement_states: false,
         });
         let finite_anim = PreparedDmiAnim {
             sheet_w: 96.0,
@@ -9801,6 +10334,184 @@ mod tests {
             px_at(70, 66),
             item122_col,
             "dynamic item_122(pixel_y=-6) overhang must render ABOVE table_121"
+        );
+    }
+
+    #[test]
+    fn can_skip_present_skips_between_dmi_animation_frames_and_wakes_on_frame_advance() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 160, 160);
+        let assets = AssetManager::new(16);
+
+        // 2-frame looping DMI (5 ds per frame = 2 Hz): frame 0 in [0, 5), frame 1 in [5, 10).
+        let mut rgba = vec![0u8; 64 * 32 * 4];
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let off0 = (y * 64 + x) * 4;
+                rgba[off0..off0 + 4].copy_from_slice(&[220, 40, 40, 255]);
+                let off1 = (y * 64 + (x + 32)) * 4;
+                rgba[off1..off1 + 4].copy_from_slice(&[40, 220, 40, 255]);
+            }
+        }
+        let mut states = HashMap::new();
+        states.insert(
+            "blink".to_string(),
+            crate::scene::DmiState {
+                name: "blink".to_string(),
+                dirs: 1,
+                frames: 2,
+                delays: vec![5.0, 5.0],
+                loop_count: 0,
+                rewind: false,
+                movement: false,
+                first_frame: 0,
+            },
+        );
+        assets.insert_sheet(crate::scene::DecodedSpriteSheet {
+            path: "icons/obj/blink.dmi".to_string(),
+            width: 64,
+            height: 32,
+            rgba,
+            meta: crate::scene::DmiMetadata {
+                version: "4.0".to_string(),
+                width: 32,
+                height: 32,
+                states,
+                total_frames: 2,
+            },
+        });
+
+        let view = make_test_view(
+            10,
+            10,
+            vec![AtomRow {
+                id: 1,
+                x: 10,
+                y: 10,
+                rank: 0,
+                name: "blinker".into(),
+                app: Arc::new(App {
+                    i: Some("icons/obj/blink.dmi".into()),
+                    s: Some("blink".into()),
+                    p: Some(0),
+                    l: Some(2.0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            }],
+            Vec::new(),
+        );
+        let mut cam = CameraFollow::new(false);
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        settings.smooth_camera = false;
+        let extras = SceneExtras::default();
+        let dpi = DpiScale::new(1.0);
+
+        // Render initial frame at time_ds = 1.0 (frame 0).
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 100.0, 1.0);
+        assert!(
+            !comp.prepared_dmi_anim_indices.is_empty(),
+            "looping animated DMI must be tracked in prepared_dmi_anim_indices"
+        );
+        // Same DMI frame (time_ds = 2.5 and 4.9 -> still frame 0): present MUST skip!
+        assert!(
+            comp.can_skip_present(&cam, &assets, &settings, &extras, 250.0, 2.5, dpi),
+            "static map with looping animated DMI must skip redundant presents within the same frame"
+        );
+        assert!(
+            comp.can_skip_present(&cam, &assets, &settings, &extras, 490.0, 4.9, dpi),
+            "must still skip right up to frame boundary"
+        );
+        // Frame advances to frame 1 at time_ds = 5.1: present MUST NOT skip!
+        assert!(
+            !comp.can_skip_present(&cam, &assets, &settings, &extras, 510.0, 5.1, dpi),
+            "must wake immediately when the animated DMI advances to its next frame"
+        );
+        // Render frame 1 at time_ds = 5.1, then verify skipping resumes at time_ds = 6.5.
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 510.0, 5.1);
+        assert!(
+            comp.can_skip_present(&cam, &assets, &settings, &extras, 650.0, 6.5, dpi),
+            "must resume skipping after rendering the new DMI frame"
+        );
+    }
+
+    #[test]
+    fn can_skip_present_engages_after_finite_animate_track_settles() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 160, 160);
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet("icons/obj/box.dmi", 32, 32, [180, 120, 60, 255]));
+
+        let track = Some(vec![crate::protocol::AnimTrack {
+            s: 10.0,
+            l: Some(1),
+            st: vec![crate::protocol::AnimStep {
+                t: 2.0,
+                e: 0,
+                f: None,
+                v: vec![json!(["x", 0.0, 8.0])],
+            }],
+            parallel: None,
+            mode: None,
+        }]);
+        let mut view = make_test_view(
+            10,
+            10,
+            vec![AtomRow {
+                id: 1,
+                x: 10,
+                y: 10,
+                rank: 1,
+                name: "sliding_box".into(),
+                app: Arc::new(App {
+                    i: Some("icons/obj/box.dmi".into()),
+                    p: Some(0),
+                    l: Some(2.0),
+                    an: track,
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            }],
+            Vec::new(),
+        );
+        view.wt = Some(10.5);
+        let mut cam = CameraFollow::new(false);
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        settings.smooth_camera = false;
+        let extras = SceneExtras::default();
+        let dpi = DpiScale::new(1.0);
+
+        // Mid-animation (wt = 10.5 < end 12.0): must NOT skip present.
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 1050.0, 10.5);
+        assert!(
+            !comp.can_skip_present(&cam, &assets, &settings, &extras, 1100.0, 11.0, dpi),
+            "active animate() track must prevent idle skipping"
+        );
+
+        // Advance past track end (wt = 13.0 > 12.0), render settled frame, then skip must engage!
+        view.wt = Some(13.0);
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view, 2, &mut cam, &assets, &settings, 1300.0, 13.0);
+        assert!(
+            comp.can_skip_present(&cam, &assets, &settings, &extras, 1350.0, 13.5, dpi),
+            "once finite animate() track settles and renders its final frame, idle skipping must engage"
         );
     }
 }

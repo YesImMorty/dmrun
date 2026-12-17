@@ -2046,14 +2046,23 @@ impl Vm {
                 };
                 let dir = n(args, 2, 0.0) as i32;
                 let frame = icon_frame(n(args, 3, 0.0));
-                self.icon_mut(id).insert(
-                    &new,
-                    &name,
-                    (dir > 0).then(|| dir_index(dir)),
-                    frame,
-                    a(args, 4).truthy(),
-                    n(args, 5, 0.0),
-                );
+                let has_states = {
+                    let me = self.icon_mut(id);
+                    me.insert(
+                        &new,
+                        &name,
+                        (dir > 0).then(|| dir_index(dir)),
+                        frame,
+                        a(args, 4).truthy(),
+                        n(args, 5, 0.0),
+                    );
+                    !me.states.is_empty()
+                };
+                if has_states {
+                    if let Some(icon) = self.ext.icons.get_mut(&id) {
+                        icon.unresolved_size = false;
+                    }
+                }
                 Value::Null
             }
             other => return err(format!("undefined proc /icon.{other}()")),
@@ -2363,6 +2372,58 @@ mod pixel_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lighting_color_matrix_alpha_and_icon_insert_width_for_camera_photos() {
+        for bytecode in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dme = root.path().join("camera_matrix.dme");
+            std::fs::write(
+                root.path().join("facings.dmi"),
+                include_bytes!("../../tests/diff/icons/facings_square.dmi"),
+            )
+            .unwrap();
+            std::fs::write(
+                &dme,
+                r##"
+/var/global/lo_alpha
+/var/global/written_alpha
+/var/global/empty_w
+/var/global/inserted_w
+/var/global/inserted_h
+/obj/lo
+/world/New()
+    var/obj/lo/L = new()
+    // TG lighting_object 5x4 color matrix: aa = 0, ca = 1 -> opaque alpha 255
+    L.color = list(1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  0, 0, 0, 1)
+    lo_alpha = L.alpha
+    L.alpha = 128
+    written_alpha = L.alpha
+    var/icon/src_icon = icon('facings.dmi', "facings", SOUTH, 1)
+    var/icon/cleaned = new /icon()
+    empty_w = cleaned.Width()
+    cleaned.Insert(src_icon, "", SOUTH, 1, 0)
+    inserted_w = cleaned.Width()
+    inserted_h = cleaned.Height()
+"##,
+            )
+            .unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+            vm.vm_enabled = bytecode;
+            vm.resource_ref_string(&"facings.dmi".into());
+            vm.boot(&[]).unwrap();
+            let mut num = |name: &str| {
+                let sym = vm.syms.get(name).unwrap();
+                vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
+            };
+            assert_eq!(num("lo_alpha"), 255.0, "bytecode={bytecode}");
+            assert_eq!(num("written_alpha"), 128.0, "bytecode={bytecode}");
+            assert_eq!(num("empty_w"), 0.0, "bytecode={bytecode}");
+            assert_eq!(num("inserted_w"), 3.0, "bytecode={bytecode}");
+            assert_eq!(num("inserted_h"), 3.0, "bytecode={bytecode}");
         }
     }
 }

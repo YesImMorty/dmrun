@@ -7,7 +7,7 @@ import { postFragmentGLSL, POST_SAMPLE_GLSL } from './ultra-glsl.js';
 import { sharpScale, type MapSize } from './graphics-quality.js';
 import { classifyGpuTier, type GpuInfo } from './gpu-info.js';
 import {
-  blurKernel, gaussianRatio, postEncoding, PostPass, ultraEntry, IDENTITY_COLOR, SPRITE_STRIDE, hardwareAdapter,
+  blurKernel, gaussianRatio, postEncoding, PostPass, ultraEntry, IDENTITY_COLOR, hardwareAdapter,
   displacementRegion, type GPUTextureRegion, packSpriteVertices, sameSpriteClip, spriteScissor, type GPUBackend,
   type GPUPlaneFilter, type GPUSprite, type GPUSurface,
 } from './gpu-types.js';
@@ -22,10 +22,11 @@ export interface GLSurface extends GPUSurface {
 
 export type GLSprite = GPUSprite;
 
-const GL_SPRITE_STRIDE = SPRITE_STRIDE + 1;
-const GL_SPRITE_FLOATS = 4 * GL_SPRITE_STRIDE;
-const SPRITE_INDICES = 6;
-const SPRITE_INDEX_BYTES = SPRITE_INDICES * Uint32Array.BYTES_PER_ELEMENT;
+const GL_INSTANCE_FLOATS = 20;
+const GL_INSTANCE_BYTES = GL_INSTANCE_FLOATS * Float32Array.BYTES_PER_ELEMENT;
+const RECORD_FLOATS = 20;
+const RECORD_ROW_RECORDS = 64;
+const RECORD_TEX_WIDTH = RECORD_ROW_RECORDS * 5;
 
 type Uniform = WebGLUniformLocation | null;
 
@@ -63,14 +64,15 @@ export class GLCompositor implements GPUBackend {
   private quadVao: WebGLVertexArrayObject;
   private spriteProgram: WebGLProgram;
   private spriteVao: WebGLVertexArrayObject;
-  private spriteIndexBuffer: WebGLBuffer;
   private fboChecked = false;
   private spriteBuffer: WebGLBuffer;
-  private spritePosition: number;
-  private spriteUV: number;
-  private spriteOpacity: number;
-  private spriteColored: number;
-  private spriteMatrix: number[];
+  private recordTexture: WebGLTexture;
+  private recordCap = 256;
+  private recordCount = 0;
+  private recordTexAllocated = false;
+  private records = new Float32Array(256 * RECORD_FLOATS);
+  private matrixIds = new Map<readonly number[], number>();
+  private boundSpriteBase = -1;
   private readonly textureSlots: number;
   private readonly samplerUnits: WebGLUniformLocation | null;
   private readonly samplerMaps: Int32Array[];
@@ -78,9 +80,9 @@ export class GLCompositor implements GPUBackend {
   private readonly batchTextures: WebGLTexture[] = [];
   private readonly batchSmooth: boolean[] = [];
   private readonly scissor: [number, number, number, number] = [0, 0, 0, 0];
-  private spriteCap = 4096;
+  private spriteCap = 8192;
   private spriteOffset = 0;
-  private spriteVertices = new Float32Array(4096 * GL_SPRITE_FLOATS);
+  private spriteVertices = new Float32Array(8192 * GL_INSTANCE_FLOATS);
   private uniforms: Record<string, Uniform> = {};
   private readonly tmpMat4 = new Float32Array(16);
   private readonly tmpVec4 = new Float32Array(4);
@@ -89,7 +91,10 @@ export class GLCompositor implements GPUBackend {
     preserveDrawingBuffer?: boolean; skipSoftware?: boolean;
   } = {}) {
     this.canvas = document.createElement('canvas');
-    const attributes: WebGLContextAttributes = { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer };
+    const attributes: WebGLContextAttributes = {
+      alpha: false, antialias: false, depth: false, stencil: false,
+      premultipliedAlpha: true, preserveDrawingBuffer,
+    };
     const preferred: WebGLContextAttributes = { ...attributes, powerPreference: 'high-performance', desynchronized: false };
     let gl = this.canvas.getContext('webgl2', preferred);
     if (!gl) gl = this.canvas.getContext('webgl2', attributes);
@@ -103,7 +108,8 @@ export class GLCompositor implements GPUBackend {
       gl.getExtension('WEBGL_lose_context')?.loseContext();
       throw new SoftwareWebGL('WebGL2 is running in software');
     }
-    this.hardwareDevice = hardwareAdapter(renderer) ?? false;
+    // Non-software redacted adapters (e.g. Brave / WebKit privacy masking) remain hardware-capable.
+    this.hardwareDevice = hardwareAdapter(renderer) !== false;
     const compile = (type: number, source: string) => {
       const shader = gl.createShader(type);
       if (!shader) throw new Error('Cannot allocate shader');
@@ -634,8 +640,9 @@ export class GLCompositor implements GPUBackend {
         float p3 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, vec2( 0.0, -apR), turfOnly), dest, fogDims, turfOnly, softMovable);
         if (p0 >= 0.999 && p1 >= 0.999 && p2 >= 0.999 && p3 >= 0.999) return 1.0;
         if (p0 <= 0.001 && p1 <= 0.001 && p2 <= 0.001 && p3 <= 0.001) return 0.0;
-        float visSum = 0.0;
-        float wSum = 0.0;
+        float outerW = 0.0527;
+        float visSum = (p0 + p1 + p2 + p3) * outerW;
+        float wSum = 4.0 * outerW;
         float fSamples = float(samples);
         for (int i = 0; i < 16; i++) {
           if (i >= samples) break;
@@ -666,6 +673,8 @@ export class GLCompositor implements GPUBackend {
             }
           } else {
             ivec2 fogDims = ivec2(int(filterParams1.x), int(filterParams1.y));
+            int penumbraSamples = max(4, int(filterParams1.w));
+            int wallSamples = min(penumbraSamples, 8);
             vec2 fdims = sourceBounds.x > 0.0 && sourceBounds.y > 0.0 ? sourceBounds.xy : vec2(textureSize(src, 0));
             vec2 gridPos = (uv * fdims - filterParams0.zw) / 32.0;
             ivec2 targetCell = clamp(ivec2(floor(gridPos)), ivec2(0), fogDims - ivec2(1));
@@ -690,26 +699,26 @@ export class GLCompositor implements GPUBackend {
               if (openX) {
                 float fx = float(targetCell.x) + (sx < 0 ? -0.02 : 1.02);
                 float fy = clamp(gridPos.y, float(targetCell.y) + 0.05, float(targetCell.y) + 0.95);
-                wVis = max(wVis, sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, angleOffset, 8, false, false));
+                wVis = sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, angleOffset, wallSamples, false, false);
               }
-              if (openY) {
+              if (openY && wVis < 0.999) {
                 float fx = clamp(gridPos.x, float(targetCell.x) + 0.05, float(targetCell.x) + 0.95);
                 float fy = float(targetCell.y) + (sy < 0 ? -0.02 : 1.02);
-                wVis = max(wVis, sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, angleOffset, 8, false, false));
+                wVis = max(wVis, sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, angleOffset, wallSamples, false, false));
               }
               if (!openX && !openY && sx != 0 && sy != 0) {
                 ivec2 dCell = targetCell + ivec2(sx, sy);
                 if (dCell.x >= 0 && dCell.x < fogDims.x && dCell.y >= 0 && dCell.y < fogDims.y && texelFetch(dst, dCell, 0).r <= 0.5) {
                   float fx = float(targetCell.x) + (sx < 0 ? -0.02 : 1.02);
                   float fy = float(targetCell.y) + (sy < 0 ? -0.02 : 1.02);
-                  wVis = sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, angleOffset, 8, false, false);
+                  wVis = sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, angleOffset, wallSamples, false, false);
                 }
               }
               rawVis = wVis;
             } else if (targetOpaque) {
-              rawVis = sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, angleOffset, 12, true, false);
+              rawVis = sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, angleOffset, penumbraSamples, true, false);
             } else {
-              rawVis = sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, angleOffset, 12, false, true);
+              rawVis = sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, angleOffset, penumbraSamples, false, true);
             }
             float vis = mix(rawVis, smoothstep(0.0, 1.0, rawVis), 0.35);
             result = vec4(vis, vis, vis, 1.0);
@@ -853,34 +862,64 @@ export class GLCompositor implements GPUBackend {
 
     gl.enableVertexAttribArray(position); gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
-    this.textureSlots = Math.min(16, gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS));
+    const maxTexUnits = Number(gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)) || 16;
+    this.textureSlots = Math.max(1, Math.min(16, maxTexUnits - 1));
     const spriteVertex = compile(gl.VERTEX_SHADER, `#version 300 es
-      in float a_texSlot; flat out highp int texSlot;
-      in vec3 position; in vec3 clipCoord; out vec3 clipUV; in vec2 texcoord; in float opacity; in float colored;
-      in vec4 matrix0; in vec4 matrix1; in vec4 matrix2; in vec4 matrix3; in vec4 matrixOffset;
-      out vec2 uv; out float alpha; flat out float hasColor;
-      flat out vec4 m0; flat out vec4 m1; flat out vec4 m2; flat out vec4 m3; flat out vec4 mo;
-      void main() { texSlot = int(a_texSlot); clipUV = clipCoord; uv = texcoord; alpha = opacity; hasColor = colored; m0=matrix0; m1=matrix1; m2=matrix2; m3=matrix3; mo=matrixOffset; gl_Position = vec4(position.xy, 0.0, position.z); }
+      layout(location = 0) in vec3 a_c0;
+      layout(location = 1) in vec3 a_c1;
+      layout(location = 2) in vec3 a_c2;
+      layout(location = 3) in vec3 a_c3;
+      layout(location = 4) in vec4 a_uv;
+      layout(location = 5) in vec4 a_params;
+      out vec2 uv;
+      flat out vec4 v_params;
+      void main() {
+        vec3 pos = gl_VertexID == 0 ? a_c0 : (gl_VertexID == 1 ? a_c1 : (gl_VertexID == 2 ? a_c2 : a_c3));
+        uv = vec2((gl_VertexID & 1) != 0 ? a_uv.z : a_uv.x, gl_VertexID >= 2 ? a_uv.w : a_uv.y);
+        v_params = a_params;
+        gl_Position = vec4(pos.xy, 0.0, pos.z);
+      }
     `);
     const spriteFragment = compile(gl.FRAGMENT_SHADER, `#version 300 es
-      precision highp float; in vec2 uv; in float alpha; flat in float hasColor;
-      flat in vec4 m0; flat in vec4 m1; flat in vec4 m2; flat in vec4 m3; flat in vec4 mo;
-      in vec3 clipUV; flat in highp int texSlot; uniform sampler2D u_tex[${this.textureSlots}]; out vec4 result;
-      vec4 sampleSprite() {
-        switch (texSlot) {
+      precision highp float;
+      precision highp sampler2D;
+      in vec2 uv;
+      flat in vec4 v_params;
+      uniform sampler2D u_tex[${this.textureSlots}];
+      uniform sampler2D u_records;
+      out vec4 result;
+      vec4 fetchRec(int idx, int col) {
+        return texelFetch(u_records, ivec2((idx & 63) * 5 + col, idx >> 6), 0);
+      }
+      vec4 sampleSprite(int slot) {
+        switch (slot) {
           ${Array.from({ length: this.textureSlots }, (_, i) => `case ${i}: return textureLod(u_tex[${i}], uv, 0.0);`).join('\n          ')}
         }
         return vec4(0.0);
       }
       void main() {
-        if (clipUV.z > 0.0 && (any(lessThan(clipUV.xy, vec2(0.0))) || any(greaterThan(clipUV.xy, clipUV.zz)))) discard;
-        vec4 c = sampleSprite();
-        bool premultiplied = hasColor >= 2.0;
-        bool colored = mod(hasColor, 2.0) >= 1.0;
-        if (premultiplied && !colored) { result = vec4(c.rgb * alpha, c.a * alpha); return; }
+        int clipIdx = int(v_params.w);
+        if (clipIdx >= 0) {
+          vec4 c0 = fetchRec(clipIdx, 0);
+          vec4 c1 = fetchRec(clipIdx, 1);
+          vec2 pt = gl_FragCoord.xy - c0.xy;
+          vec2 q = vec2(dot(pt, c1.xy), dot(pt, c1.zw));
+          if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) discard;
+        }
+        int flags = int(v_params.y);
+        vec4 c = sampleSprite(flags >> 2);
+        bool premultiplied = (flags & 2) != 0;
+        int matIdx = int(v_params.z);
+        float alpha = v_params.x;
+        if (premultiplied && matIdx < 0) { result = vec4(c.rgb * alpha, c.a * alpha); return; }
         if (premultiplied) c.rgb = c.a > 0.0 ? floor(clamp(c.rgb / c.a, 0.0, 1.0) * 255.0 + 0.5) / 255.0 : vec3(0.0);
-        if (colored) c = floor(clamp(mat4(m0,m1,m2,m3) * c + mo, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
-        c.a *= alpha; result = vec4(c.rgb * c.a, c.a);
+        if (matIdx >= 0) {
+          mat4 m = mat4(fetchRec(matIdx, 0), fetchRec(matIdx, 1), fetchRec(matIdx, 2), fetchRec(matIdx, 3));
+          vec4 mo = fetchRec(matIdx, 4);
+          c = floor(clamp(m * c + mo, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+        }
+        c.a *= alpha;
+        result = vec4(c.rgb * c.a, c.a);
       }
     `);
     const spriteProgram = gl.createProgram();
@@ -890,36 +929,34 @@ export class GLCompositor implements GPUBackend {
     if (!gl.getProgramParameter(spriteProgram, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(spriteProgram) ?? 'Sprite shader link failed');
     this.spriteProgram = spriteProgram;
     const spriteBuffer = gl.createBuffer();
-    const spriteIndexBuffer = gl.createBuffer();
-    if (!spriteBuffer || !spriteIndexBuffer) throw new Error('Cannot allocate sprite buffers');
+    if (!spriteBuffer) throw new Error('Cannot allocate sprite buffers');
     this.spriteBuffer = spriteBuffer;
-    this.spriteIndexBuffer = spriteIndexBuffer;
     const spriteVao = gl.createVertexArray();
     if (!spriteVao) throw new Error('Cannot allocate sprite VAO');
     this.spriteVao = spriteVao;
     gl.bindVertexArray(spriteVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, spriteBuffer); gl.bufferData(gl.ARRAY_BUFFER, this.spriteVertices.byteLength, gl.STREAM_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, spriteIndexBuffer);
-    this.uploadSpriteIndices();
-    this.spritePosition = gl.getAttribLocation(spriteProgram, 'position');
-    this.spriteUV = gl.getAttribLocation(spriteProgram, 'texcoord');
-    this.spriteOpacity = gl.getAttribLocation(spriteProgram, 'opacity');
-    this.spriteColored = gl.getAttribLocation(spriteProgram, 'colored');
-    this.spriteMatrix = ['matrix0', 'matrix1', 'matrix2', 'matrix3', 'matrixOffset'].map(name => gl.getAttribLocation(spriteProgram, name));
-    const spriteStride = GL_SPRITE_STRIDE * 4;
-    gl.enableVertexAttribArray(this.spritePosition); gl.vertexAttribPointer(this.spritePosition, 3, gl.FLOAT, false, spriteStride, 0);
-    gl.enableVertexAttribArray(this.spriteUV); gl.vertexAttribPointer(this.spriteUV, 2, gl.FLOAT, false, spriteStride, 12);
-    gl.enableVertexAttribArray(this.spriteOpacity); gl.vertexAttribPointer(this.spriteOpacity, 1, gl.FLOAT, false, spriteStride, 20);
-    gl.enableVertexAttribArray(this.spriteColored); gl.vertexAttribPointer(this.spriteColored, 1, gl.FLOAT, false, spriteStride, 24);
-    const slot = gl.getAttribLocation(spriteProgram, 'a_texSlot');
-    gl.enableVertexAttribArray(slot); gl.vertexAttribPointer(slot, 1, gl.FLOAT, false, spriteStride, SPRITE_STRIDE * 4);
-    const clipCoord = gl.getAttribLocation(spriteProgram, 'clipCoord');
-    gl.enableVertexAttribArray(clipCoord); gl.vertexAttribPointer(clipCoord, 3, gl.FLOAT, false, spriteStride, 27 * 4);
-    this.spriteMatrix.forEach((location, i) => {
-      gl.enableVertexAttribArray(location);
-      gl.vertexAttribPointer(location, 4, gl.FLOAT, false, spriteStride, (7 + i * 4) * 4);
-    });
+    gl.bindBuffer(gl.ARRAY_BUFFER, spriteBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, this.spriteVertices.byteLength, gl.STREAM_DRAW);
+    for (let loc = 0; loc < 6; loc++) {
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribDivisor(loc, 1);
+    }
+    this.bindSpriteInstanceBase(0);
     gl.bindVertexArray(null);
+    const recordTexture = gl.createTexture();
+    if (!recordTexture) throw new Error('Cannot allocate sprite record texture');
+    this.recordTexture = recordTexture;
+    gl.activeTexture(gl.TEXTURE0 + this.textureSlots);
+    gl.bindTexture(gl.TEXTURE_2D, recordTexture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, RECORD_TEX_WIDTH, this.recordCap / RECORD_ROW_RECORDS, 0, gl.RGBA, gl.FLOAT, null);
+    this.recordTexAllocated = true;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.useProgram(spriteProgram);
+    gl.uniform1i(gl.getUniformLocation(spriteProgram, 'u_records'), this.textureSlots);
     this.samplerUnits = gl.getUniformLocation(spriteProgram, 'u_tex[0]');
     // Unused sampler elements must never alias an attachment left bound by a previous pass.
     this.samplerMaps = Array.from({length: this.textureSlots + 1}, (_, count) =>
@@ -981,6 +1018,7 @@ export class GLCompositor implements GPUBackend {
     gl.bindFramebuffer(gl.FRAMEBUFFER, surface.framebuffer);
     gl.clearColor(...rgba); gl.clear(gl.COLOR_BUFFER_BIT);
     surface.premultiplied = false;
+    surface.opaque = rgba[3] >= 1;
     this.markWritten(surface);
     surface.contentBounds = rgba.every(v => v === 0) ? [0, 0, 0, 0] : undefined;
   }
@@ -1029,20 +1067,24 @@ export class GLCompositor implements GPUBackend {
     this.gl.deleteSampler(this.linearSampler);
     this.gl.deleteVertexArray(this.quadVao); this.gl.deleteBuffer(this.buffer); for (const pass of this.programs.values()) this.gl.deleteProgram(pass.program);
     this.gl.deleteVertexArray(this.spriteVao);
-    this.gl.deleteBuffer(this.spriteBuffer); this.gl.deleteBuffer(this.spriteIndexBuffer);
+    this.gl.deleteBuffer(this.spriteBuffer);
+    this.gl.deleteTexture(this.recordTexture);
     this.gl.deleteProgram(this.spriteProgram);
     this.gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
 
   /** Upload straight bytes, with rows ordered bottom to top as in WebGL. */
-  upload(surface: GLSurface, pixels: Uint8Array): void {
-    if (pixels.length !== surface.width * surface.height * 4) throw new Error('Invalid surface size');
+  upload(surface: GLSurface, pixels: Uint8Array, region?: readonly [number, number, number, number]): void {
+    const [x, y, width, height] = region ?? [0, 0, surface.width, surface.height];
+    if (x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > surface.width || y + height > surface.height
+      || pixels.length !== width * height * 4) throw new Error('Invalid surface size');
     this.markWritten(surface);
     surface.contentBounds = undefined;
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, surface.texture);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, surface.width, surface.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     surface.premultiplied = false;
+    surface.opaque = false;
   }
 
   /** Upload an image once when its decoded frame changes. */
@@ -1062,22 +1104,58 @@ export class GLCompositor implements GPUBackend {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     surface.premultiplied = premultiply;
+    surface.opaque = false;
   }
 
-  /** The sprite VAO owns an index buffer covering every vertex ring slot. */
-  private uploadSpriteIndices(): void {
-    const indices = new Uint32Array(this.spriteCap * SPRITE_INDICES);
-    for (let sprite = 0; sprite < this.spriteCap; sprite++) {
-      const index = sprite * SPRITE_INDICES, corner = sprite * 4;
-      indices[index] = corner;
-      indices[index + 1] = corner + 1;
-      indices[index + 2] = corner + 2;
-      indices[index + 3] = corner + 2;
-      indices[index + 4] = corner + 1;
-      indices[index + 5] = corner + 3;
-    }
+  private bindSpriteInstanceBase(baseInstance: number): void {
     const gl = this.gl;
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+    const byteOffset = baseInstance * GL_INSTANCE_BYTES;
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, GL_INSTANCE_BYTES, byteOffset);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, GL_INSTANCE_BYTES, byteOffset + 12);
+    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, GL_INSTANCE_BYTES, byteOffset + 24);
+    gl.vertexAttribPointer(3, 3, gl.FLOAT, false, GL_INSTANCE_BYTES, byteOffset + 36);
+    gl.vertexAttribPointer(4, 4, gl.FLOAT, false, GL_INSTANCE_BYTES, byteOffset + 48);
+    gl.vertexAttribPointer(5, 4, gl.FLOAT, false, GL_INSTANCE_BYTES, byteOffset + 64);
+    this.boundSpriteBase = baseInstance;
+  }
+
+  private allocRecord(): number {
+    const index = this.recordCount++;
+    if (this.recordCount > this.recordCap) {
+      let nextCap = this.recordCap;
+      while (nextCap < this.recordCount) nextCap *= 2;
+      const grown = new Float32Array(nextCap * RECORD_FLOATS);
+      grown.set(this.records);
+      this.records = grown;
+      this.recordCap = nextCap;
+      this.recordTexAllocated = false;
+    }
+    return index;
+  }
+
+  private matrixRecord(matrix: readonly number[]): number {
+    let index = this.matrixIds.get(matrix);
+    if (index === undefined) {
+      index = this.allocRecord();
+      this.records.set(matrix, index * RECORD_FLOATS);
+      this.matrixIds.set(matrix, index);
+    }
+    return index;
+  }
+
+  private clipRecord(clip: NonNullable<GPUSprite['clip']>, sx: number, sy: number): number {
+    if (clip.length !== 10) return -1;
+    const index = this.allocRecord();
+    const offset = index * RECORD_FLOATS;
+    const ux = clip[6] * sx, uy = clip[7] * sy, vx = clip[8] * sx, vy = clip[9] * sy;
+    const det = ux * vy - uy * vx;
+    this.records[offset] = (clip[0] + clip[4]) * sx;
+    this.records[offset + 1] = (clip[1] + clip[5]) * sy;
+    this.records[offset + 4] = vy / det;
+    this.records[offset + 5] = -vx / det;
+    this.records[offset + 6] = -uy / det;
+    this.records[offset + 7] = ux / det;
+    return index;
   }
 
   /** Draw ordered sprites into a transparent premultiplied surface. */
@@ -1114,14 +1192,17 @@ export class GLCompositor implements GPUBackend {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteBuffer);
     if (needed > this.spriteCap) {
       this.spriteCap = Math.max(needed, this.spriteCap * 2);
-      this.spriteVertices = new Float32Array(this.spriteCap * GL_SPRITE_FLOATS);
+      this.spriteVertices = new Float32Array(this.spriteCap * GL_INSTANCE_FLOATS);
       gl.bufferData(gl.ARRAY_BUFFER, this.spriteVertices.byteLength, gl.STREAM_DRAW);
-      this.uploadSpriteIndices();
       this.spriteOffset = 0;
+      this.boundSpriteBase = -1;
     } else if (this.spriteOffset + needed > this.spriteCap) {
-      gl.bufferData(gl.ARRAY_BUFFER, this.spriteCap * GL_SPRITE_FLOATS * 4, gl.STREAM_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, this.spriteCap * GL_INSTANCE_BYTES, gl.STREAM_DRAW);
       this.spriteOffset = 0;
+      this.boundSpriteBase = -1;
     }
+    this.recordCount = 0;
+    this.matrixIds.clear();
     let floatPos = 0;
     const invW2 = 2 / gt.width, invH2 = 2 / gt.height;
     const baseOffset = this.spriteOffset;
@@ -1206,14 +1287,27 @@ export class GLCompositor implements GPUBackend {
         usedSlots = Math.max(usedSlots, ++slots);
       }
       const coloredFlag = Number(!!sprite.matrix) + 2 * Number(simg.premultiplied);
-      floatPos = packSpriteVertices(this.spriteVertices, floatPos, sprite, coloredFlag, invW2, invH2, slot, sx, sy, true);
+      const matIdx = sprite.matrix ? this.matrixRecord(sprite.matrix) : -1;
+      const clipIdx = sprite.clip && sprite.clip.length === 10 ? this.clipRecord(sprite.clip, sx, sy) : -1;
+      floatPos = packSpriteVertices(this.spriteVertices, floatPos, sprite, coloredFlag, invW2, invH2, slot, sx, sy, false, matIdx, clipIdx);
       curClip = nextClip;
       hasClip = !!nextClip;
       blend = mode;
       drawn++;
     }
     flush(drawn);
-    if (floatPos) gl.bufferSubData(gl.ARRAY_BUFFER, baseOffset * GL_SPRITE_FLOATS * 4, this.spriteVertices, 0, floatPos);
+    if (floatPos) gl.bufferSubData(gl.ARRAY_BUFFER, baseOffset * GL_INSTANCE_BYTES, this.spriteVertices, 0, floatPos);
+    gl.activeTexture(gl.TEXTURE0 + this.textureSlots);
+    gl.bindTexture(gl.TEXTURE_2D, this.recordTexture);
+    gl.bindSampler(this.textureSlots, null);
+    if (this.recordCount > 0) {
+      const rows = (this.recordCount + RECORD_ROW_RECORDS - 1) >> 6;
+      if (!this.recordTexAllocated) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, RECORD_TEX_WIDTH, this.recordCap / RECORD_ROW_RECORDS, 0, gl.RGBA, gl.FLOAT, null);
+        this.recordTexAllocated = true;
+      }
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, RECORD_TEX_WIDTH, rows, gl.RGBA, gl.FLOAT, this.records, 0);
+    }
     for (let i=0; i<runCount; i++) {
       const run = this.runs[i];
       const slots = run.textures.length;
@@ -1248,14 +1342,18 @@ export class GLCompositor implements GPUBackend {
           gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         }
       }
-      gl.drawElements(gl.TRIANGLES, run.count * SPRITE_INDICES, gl.UNSIGNED_INT, (baseOffset + run.start) * SPRITE_INDEX_BYTES);
+      const runBase = baseOffset + run.start;
+      if (this.boundSpriteBase !== runBase) this.bindSpriteInstanceBase(runBase);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, run.count);
     }
+    gl.activeTexture(gl.TEXTURE0);
     for (let slot = 0; slot < usedSlots; slot++) gl.bindSampler(slot, null);
     textures.length = 0;
     gl.blendEquation(gl.FUNC_ADD);
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.BLEND);
     if (trackBounds) gt.contentBounds = finishSpriteBounds(content, gt.width, gt.height);
+    if (clear) target.opaque = false;
     target.premultiplied = true;
   }
 
@@ -1292,6 +1390,7 @@ export class GLCompositor implements GPUBackend {
     this.markWritten(target, damage);
     target.contentBounds = undefined;
     target.premultiplied = operation === 7;
+    target.opaque = operation === 1 && !!destination.opaque && mode !== 6;
   }
 
   /** Crop and transform straight source pixels. Preserve transparent RGB only
@@ -1516,6 +1615,7 @@ export class GLCompositor implements GPUBackend {
     this.markWritten(surface);
     surface.contentBounds = undefined;
     target.premultiplied = false;
+    target.opaque = false;
   }
 
   fogOfWar(target: GPUSurface, source: GPUSurface, fog: import('./gpu-types.js').GPUFogSpec): void {
@@ -1531,7 +1631,7 @@ export class GLCompositor implements GPUBackend {
     this.useComposite(2);
     gl.uniform4f(this.uniforms.sourceBounds, logicalW, logicalH, 0, 0);
     gl.uniform4f(this.uniforms.filterParams0, fog.eyeX, fog.eyeY, fog.padPx, fog.padY ?? fog.padPx);
-    gl.uniform4f(this.uniforms.filterParams1, fog.cols, fog.rows, fog.mode, 0);
+    gl.uniform4f(this.uniforms.filterParams1, fog.cols, fog.rows, fog.mode, 4);
     gl.uniform1i(this.uniforms.preserveTransparent, 1);
     // Pass 1: trace half-logical-res visibility mask.
     this.draw(this.fogVisSurface, source as GLSurface, fog.grid as GLSurface, 19, 0, 0, 0, 1, undefined);

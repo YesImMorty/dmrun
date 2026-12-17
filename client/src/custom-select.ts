@@ -1262,12 +1262,35 @@ export function enhanceSelect(selectEl: HTMLSelectElement): void {
   binding.mount();
 }
 
+const IGNORED_CONTAINER_IDS = new Set([
+  'out', 'maptext', 'view-feedback', 'telemetry', 'stat', 'stat-body',
+  'stat-pane', 'verbs', 'performance-hud', 'overlays', 'view-wrap',
+]);
+
+const LEAF_TAGS_NO_SELECT = new Set([
+  'SPAN', 'P', 'A', 'IMG', 'BR', 'HR', 'CANVAS', 'SVG', 'PATH',
+  'BUTTON', 'INPUT', 'OPTION', 'TEXTAREA', 'STYLE', 'SCRIPT', 'LINK', 'META', 'IFRAME',
+]);
+
+function isIgnoredContainer(node: Node | null): boolean {
+  let cur: Node | null = node;
+  while (cur && cur.nodeType === 1) {
+    const el = cur as Element;
+    if (el.id && IGNORED_CONTAINER_IDS.has(el.id)) return true;
+    cur = el.parentNode;
+  }
+  return false;
+}
+
 function collectSelects(node: Node, out: Set<HTMLSelectElement>) {
   if (!isElementNode(node)) return;
   if (isSelectElement(node)) {
     out.add(node);
     return;
   }
+  if (node.id && IGNORED_CONTAINER_IDS.has(node.id)) return;
+  if (LEAF_TAGS_NO_SELECT.has(node.tagName)) return;
+  if ('childElementCount' in node && node.childElementCount === 0) return;
   if (typeof node.querySelectorAll === 'function') {
     const list = node.querySelectorAll('select');
     for (let i = 0; i < list.length; i++) {
@@ -1311,26 +1334,46 @@ export function installCustomSelectObserver(
   let docObserver: MutationObserver | null = null;
   if (MutationObserverCtor) {
     docObserver = new MutationObserverCtor((records) => {
-      const added = new Set<HTMLSelectElement>();
-      const removed = new Set<HTMLSelectElement>();
+      let added: Set<HTMLSelectElement> | undefined;
+      let removed: Set<HTMLSelectElement> | undefined;
       for (let i = 0; i < records.length; i++) {
         const rec = records[i];
-        if (!rec) continue;
-        for (let j = 0; j < rec.addedNodes.length; j++) {
-          collectSelects(rec.addedNodes[j], added);
+        if (!rec || isIgnoredContainer(rec.target)) continue;
+        if (rec.addedNodes.length) {
+          for (let j = 0; j < rec.addedNodes.length; j++) {
+            const node = rec.addedNodes[j];
+            if (!isElementNode(node)) continue;
+            if (isSelectElement(node)) {
+              (added ??= new Set()).add(node);
+            } else if (!LEAF_TAGS_NO_SELECT.has(node.tagName) && !(node.id && IGNORED_CONTAINER_IDS.has(node.id)) && (!('childElementCount' in node) || node.childElementCount > 0)) {
+              collectSelects(node, added ??= new Set());
+            }
+          }
         }
-        for (let j = 0; j < rec.removedNodes.length; j++) {
-          collectSelects(rec.removedNodes[j], removed);
+        if (rec.removedNodes.length) {
+          for (let j = 0; j < rec.removedNodes.length; j++) {
+            const node = rec.removedNodes[j];
+            if (!isElementNode(node)) continue;
+            if (isSelectElement(node)) {
+              (removed ??= new Set()).add(node);
+            } else if (!LEAF_TAGS_NO_SELECT.has(node.tagName) && !(node.id && IGNORED_CONTAINER_IDS.has(node.id)) && (!('childElementCount' in node) || node.childElementCount > 0)) {
+              collectSelects(node, removed ??= new Set());
+            }
+          }
         }
       }
-      for (const sel of removed) {
-        if (!sel.isConnected) {
-          bindings.get(sel)?.unmount();
+      if (removed) {
+        for (const sel of removed) {
+          if (!sel.isConnected) {
+            bindings.get(sel)?.unmount();
+          }
         }
       }
-      for (const sel of added) {
-        if (sel.isConnected) {
-          enhanceSelect(sel);
+      if (added) {
+        for (const sel of added) {
+          if (sel.isConnected) {
+            enhanceSelect(sel);
+          }
         }
       }
     });

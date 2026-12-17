@@ -31,6 +31,95 @@ const MAX_EYE_PIXEL_TILE_SHIFT: i32 = 16;
 const EYE_PIXEL_SHIFT_DEADZONE_FRAC: f32 = 0.25;
 const MAX_CLIENT_ANIM_BYTES: usize = 65_536;
 
+fn byond_dir_to_deg(dir: i32) -> i16 {
+    match dir {
+        1 => 90,
+        2 => -90,
+        8 => 180,
+        5 => 45,
+        6 => -45,
+        9 => 135,
+        10 => -135,
+        _ => 0,
+    }
+}
+
+/// Parse DM `light_color` strings (`#RRGGBB`, `#RRGGBBAA`, `#RGB`, `#RGBA`, or common BYOND/CSS
+/// named colors) without letting alpha bytes shift RGB channels.
+fn parse_dm_light_color(raw: &str) -> (u8, u8, u8) {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix('#').or_else(|| {
+        (matches!(s.len(), 3 | 4 | 6 | 8) && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
+    }) {
+        let bytes = hex.as_bytes();
+        let nibble = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        if bytes.len() == 6 || bytes.len() == 8 {
+            if let (Some(r0), Some(r1), Some(g0), Some(g1), Some(b0), Some(b1)) = (
+                nibble(bytes[0]),
+                nibble(bytes[1]),
+                nibble(bytes[2]),
+                nibble(bytes[3]),
+                nibble(bytes[4]),
+                nibble(bytes[5]),
+            ) {
+                return ((r0 << 4) | r1, (g0 << 4) | g1, (b0 << 4) | b1);
+            }
+        } else if bytes.len() == 3 || bytes.len() == 4 {
+            if let (Some(r), Some(g), Some(b)) = (nibble(bytes[0]), nibble(bytes[1]), nibble(bytes[2])) {
+                return (r * 17, g * 17, b * 17);
+            }
+        }
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "black" => (0, 0, 0),
+        "red" => (255, 0, 0),
+        "green" => (0, 128, 0),
+        "lime" => (0, 255, 0),
+        "blue" => (0, 0, 255),
+        "yellow" => (255, 255, 0),
+        "cyan" | "aqua" => (0, 255, 255),
+        "magenta" | "fuchsia" => (255, 0, 255),
+        "orange" => (255, 165, 0),
+        "purple" => (128, 0, 128),
+        "pink" => (255, 192, 203),
+        "gold" => (255, 215, 0),
+        "teal" => (0, 128, 128),
+        "navy" => (0, 0, 128),
+        "maroon" => (128, 0, 0),
+        "olive" => (128, 128, 0),
+        "silver" => (192, 192, 192),
+        "gray" | "grey" => (128, 128, 128),
+        _ => (255, 255, 255),
+    }
+}
+
+/// Resolve volumetric cone half-angle in degrees (`180` = omnidirectional room light, no beam).
+///
+/// TGStation/NovaSector wall light tubes (`/obj/machinery/light`) and fireplaces set
+/// `light_angle = 170` for 170-degree room hemisphere fill, NOT narrow volumetric flashlight
+/// beams. Genuine flashlights/headlamps/spotlights either use `OVERLAY_LIGHT_DIRECTIONAL` (`3`) /
+/// `OVERLAY_LIGHT_BEAM` (`4`) or specify a narrow `light_angle <= 130`.
+fn resolve_light_cone_half_deg(light_system: i32, light_angle: f32) -> u16 {
+    if matches!(light_system, 3 | 4) {
+        if light_angle > 0. && light_angle <= 130. {
+            (light_angle / 2.).round().clamp(12., 65.) as u16
+        } else {
+            38
+        }
+    } else if light_angle > 0. && light_angle <= 130. {
+        (light_angle / 2.).round().clamp(12., 65.) as u16
+    } else {
+        180
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct InputObserverSteps {
     regular_view_cost: Duration,
@@ -1187,17 +1276,57 @@ impl Vm {
         };
         let (w, height) = (self.icon_size.0 as f32, self.icon_size.1 as f32);
         let mut lights: Vec<(f32, VisibleLight)> = Vec::new();
+        let mut push_light = |source: &crate::interp::Obj,
+                              anchor: &crate::interp::Obj,
+                              x: i32,
+                              y: i32,
+                              force_directional_only: bool| {
+            if source.vars.get(&self.syms, "light_on").is_some_and(|v| !v.truthy()) {
+                return;
+            }
+            let snum = |k: &str| source.vars.get(&self.syms, k).and_then(Value::as_num).unwrap_or_default();
+            let power = snum("light_power");
+            if power <= 0. {
+                return;
+            }
+            let radius = snum("light_range") * w;
+            if radius <= 0. {
+                return;
+            }
+            let light_system = snum("light_system") as i32;
+            let angle = snum("light_angle");
+            let cone_half_deg = resolve_light_cone_half_deg(light_system, angle);
+            if force_directional_only && cone_half_deg >= 180 {
+                return;
+            }
+            let (r, g, b) = match source.vars.get(&self.syms, "light_color") {
+                Some(Value::Text(t)) => parse_dm_light_color(&t.flat()),
+                _ => (255, 255, 255),
+            };
+            let anum = |k: &str| anchor.vars.get(&self.syms, k).and_then(Value::as_num).unwrap_or_default();
+            let dir_deg = byond_dir_to_deg(anum("dir") as i32);
+            // Keep wall-mounted fixtures (APCs, wall tubes, alarms with pixel_x/y = ±24..32)
+            // on their open turf so they never land inside an adjacent opaque wall cell.
+            let px = anum("pixel_x").clamp(-w * 0.35, w * 0.35);
+            let py = anum("pixel_y").clamp(-height * 0.35, height * 0.35);
+            lights.push((
+                power * radius,
+                VisibleLight {
+                    x_px: (x as f32 - 0.5) * w + px + anum("step_x"),
+                    y_px: (y as f32 - 0.5) * height + py + anum("step_y"),
+                    radius_px: radius,
+                    bulb_r: power,
+                    r,
+                    g,
+                    b,
+                    flags: 0,
+                    dir_deg,
+                    cone_half_deg,
+                },
+            ));
+        };
         for row in rows {
             let Some(o) = self.obj(row.id) else { continue };
-            let num = |k: &str| o.vars.get(&self.syms, k).and_then(Value::as_num).unwrap_or_default();
-            let power = num("light_power");
-            if power <= 0. {
-                continue;
-            }
-            let radius = num("light_range") * w;
-            if radius <= 0. {
-                continue;
-            }
             let Some((x, y, z)) = self.coords(row.id) else { continue };
             if z != eye.z || (x - h.cx).abs() > h.rx || (y - h.cy).abs() > h.ry {
                 continue;
@@ -1207,44 +1336,16 @@ impl Vm {
             if self.grid.opacity_at((x, y, z)) & super::grid::OPACITY_TURF_BIT != 0 {
                 continue;
             }
-            let color = match o.vars.get(&self.syms, "light_color") {
-                Some(Value::Text(t)) => u32::from_str_radix(t.flat().trim_start_matches('#'), 16).unwrap_or(0xffffff),
-                _ => 0xffffff,
-            };
-            let angle = num("light_angle");
-            let dir_deg = match num("dir") as i32 {
-                1 => 90,
-                2 => -90,
-                8 => 180,
-                5 => 45,
-                6 => -45,
-                9 => 135,
-                10 => -135,
-                _ => 0,
-            };
-            // Keep wall-mounted fixtures (APCs, wall tubes, alarms with pixel_x/y = ±24..32)
-            // on their open turf so they never land inside an adjacent opaque wall cell.
-            let px = num("pixel_x").clamp(-w * 0.35, w * 0.35);
-            let py = num("pixel_y").clamp(-height * 0.35, height * 0.35);
-            lights.push((
-                power * radius,
-                VisibleLight {
-                    x_px: (x as f32 - 0.5) * w + px + num("step_x"),
-                    y_px: (y as f32 - 0.5) * height + py + num("step_y"),
-                    radius_px: radius,
-                    bulb_r: power,
-                    r: (color >> 16) as u8,
-                    g: (color >> 8) as u8,
-                    b: color as u8,
-                    flags: 0,
-                    dir_deg,
-                    cone_half_deg: if angle > 0. {
-                        (angle.min(360.) / 2.).round() as u16
-                    } else {
-                        180
-                    },
-                },
-            ));
+            push_light(o, o, x, y, false);
+            // Handheld flashlights, headlamps, and worn suit lights live directly inside a visible
+            // mob's `contents` and follow the mob's position & facing direction (`dir`).
+            if o.kind == Kind::Mob {
+                for child_id in o.contents.iter() {
+                    if let Some(child) = self.obj(child_id) {
+                        push_light(child, o, x, y, true);
+                    }
+                }
+            }
         }
         lights.sort_by(|a, b| b.0.total_cmp(&a.0));
         lights.truncate(64);
@@ -5390,4 +5491,24 @@ fn perimeter_wallmount_shifted_onto_edge_tile_stays_visible() {
         states.iter().any(|s| s == "mob"),
         "viewer mob on center tile should remain visible, got {states:?}"
     );
+}
+
+#[test]
+fn visible_light_color_and_beam_cone_rules() {
+    assert_eq!(parse_dm_light_color("#ff8040"), (255, 128, 64));
+    assert_eq!(parse_dm_light_color("#ff8040aa"), (255, 128, 64));
+    assert_eq!(parse_dm_light_color("#f84"), (255, 136, 68));
+    assert_eq!(parse_dm_light_color("#f84a"), (255, 136, 68));
+    assert_eq!(parse_dm_light_color("orange"), (255, 165, 0));
+    assert_eq!(parse_dm_light_color("not-a-color"), (255, 255, 255));
+
+    // Wall light tubes (light_angle=170, STATIC_LIGHT=1) must NOT emit volumetric searchlight cones.
+    assert_eq!(resolve_light_cone_half_deg(1, 170.0), 180);
+    assert_eq!(resolve_light_cone_half_deg(0, 360.0), 180);
+    // Genuine TGStation directional flashlights (OVERLAY_LIGHT_DIRECTIONAL=3) get a focused beam.
+    assert_eq!(resolve_light_cone_half_deg(3, 360.0), 38);
+    assert_eq!(resolve_light_cone_half_deg(3, 60.0), 30);
+    assert_eq!(resolve_light_cone_half_deg(4, 0.0), 38);
+    // Explicit narrow spotlights also emit a focused beam.
+    assert_eq!(resolve_light_cone_half_deg(1, 90.0), 45);
 }

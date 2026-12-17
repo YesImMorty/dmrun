@@ -55,7 +55,7 @@ import {
   loadFonts, maptextDomPosition, maptextRasterPosition, maptextRevision, maptextSurfaceNodes, MaptextLayer,
   type MaptextItem,
 } from './maptext.js';
-import { appearanceEnd, sample } from './animate.js';
+import { appearanceEnd, sample, sampleFilter } from './animate.js';
 import { bindAnimation, type AnimationBinding } from './scene-animation.js';
 import { DevTools } from './devtools.js';
 import {
@@ -405,12 +405,18 @@ class Game extends InGameShellController {
   private hovered = 0;
   private hoverPoint?: Pick<MouseEvent, 'clientX' | 'clientY' | 'shiftKey' | 'ctrlKey' | 'altKey'>;
   private hoverGeometryChanged = false;
+  private hoverCoalesced = false;
+  private hoverPending = false;
+  private canvasRect: DOMRect | null = null;
+  private canvasRectGetter: (() => DOMRect) | null = null;
   private lastAutoHoverAt = -Infinity;
   private performanceMeterActive = false;
   private lastDustTick = -1;
   private webglSlowStreak = 0;
   private webglFastStreak = 0;
   private webglAdaptiveFast = false;
+  private lastWebglFrameAt = -Infinity;
+  private lastFrameRendered = false;
   lastPipelineAssets = -1;
   private frameIndices = new Int32Array(0);
   /** Unsupported sprite-filter types already reported to the console. */
@@ -684,7 +690,11 @@ class Game extends InGameShellController {
         const at = performance.now();
         const receipt: Arrival = { at, trace: movement && !document.hidden
           ? movement.socketCallback(at, typeof e.data !== 'string') : undefined };
-        const bytes = wireBytes(e.data);
+        const measureBytes = ((this.settings.display.performanceHud || gameSettingsOpen()) && !document.hidden)
+          || this.devtools.isTelemetryOpen;
+        const bytes = typeof e.data === 'string'
+          ? (measureBytes ? wireBytes(e.data) : e.data.length)
+          : (e.data as ArrayBuffer).byteLength;
         if ((this.settings.display.performanceHud || gameSettingsOpen()) && !document.hidden) this.performanceMeter.receive(bytes);
         if (typeof e.data === 'string') {
           const text = e.data;
@@ -777,7 +787,10 @@ class Game extends InGameShellController {
     (window as unknown as { dmrun: Game }).dmrun = this;
     $<HTMLSelectElement>('live-locale').value = locale;
     if (!replay) void this.loadSkin();
-    new ResizeObserver(() => this.fitCanvas()).observe($('stage'));
+    const observeStage = new ResizeObserver(() => this.fitCanvas());
+    observeStage.observe($('stage'));
+    observeStage.observe(this.canvas);
+    window.addEventListener('scroll', () => { this.canvasRect = null; }, { passive: true, capture: true });
     const observeToolbar = new ResizeObserver(() => this.fitWindows());
     observeToolbar.observe($('side-head'));
     observeToolbar.observe($('side-tabs'));
@@ -1521,7 +1534,10 @@ class Game extends InGameShellController {
     const { width, height } = mapDisplaySize(this.canvas.width, this.canvas.height,
       stage.clientWidth, stage.clientHeight, mode, window.devicePixelRatio || 1);
     this.presentationDpr = window.devicePixelRatio || 1;
-    const physical = backingSize(width, height, this.presentationDpr);
+    const capIntegratedBacking = this.gpu?.gpuInfo?.tier === 'integrated' && this.settings.quality.preset !== 'custom';
+    const physical = capIntegratedBacking
+      ? backingSize(width, height, this.presentationDpr, 1920 * 1080, 1920)
+      : backingSize(width, height, this.presentationDpr);
     if (physical.width !== this.presentationSize.width || physical.height !== this.presentationSize.height) {
       this.presentationSize = physical;
       this.gpuSize = '';
@@ -1550,12 +1566,24 @@ class Game extends InGameShellController {
     layer.style.zoom = String(Math.max(x, y));
     layer.style.transform = x === y ? '' : `scale(${x / Math.max(x, y)}, ${y / Math.max(x, y)})`;
     this.layoutOverlays();
+    this.canvasRect = null;
     this.hoverGeometryChanged = true;
+  }
+
+  private getCanvasRect(): DOMRect {
+    if (!this.canvasRect || this.canvas.getBoundingClientRect !== this.canvasRectGetter) {
+      const rect = this.canvas.getBoundingClientRect();
+      this.canvasRectGetter = this.canvas.getBoundingClientRect;
+      if (rect.width > 0 && rect.height > 0) this.canvasRect = rect;
+      else this.canvasRect = null;
+      return rect;
+    }
+    return this.canvasRect;
   }
 
   /** Canvas pixel under the mouse, y measured from the bottom. */
   canvasPoint(ev: Pick<MouseEvent, 'clientX' | 'clientY'>): [number, number] {
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = this.getCanvasRect();
     // DOM pixels include their top edge. In Y-up coordinates the top edge
     // belongs to the row immediately below it (including the first canvas row).
     const y = (rect.bottom - ev.clientY) / rect.height * this.canvas.height;
@@ -1807,10 +1835,16 @@ class Game extends InGameShellController {
       const [eyeX, eyeY] = glideAt(eyeId === undefined ? undefined : this.glides.get(eyeId), now);
       const gx = -sx - eyeX, gy = -sy - eyeY;
       const x = this.followCameraOffset[0] + dx * TILE, y = this.followCameraOffset[1] + dy * TILE;
-      if (x || y || gx || gy || this.departingAtoms.length) {
+      const [cpx, cpy] = this.clientCameraPixel(now);
+      const cx = x - cpx, cy = y - cpy;
+      const leftPx = Math.max(0, x, cx, gx, dx > 0 ? dx * TILE : 0);
+      const rightPx = Math.max(0, -x, -cx, -gx, dx < 0 ? -dx * TILE : 0);
+      const bottomPx = Math.max(0, y, cy, gy, dy > 0 ? dy * TILE : 0);
+      const topPx = Math.max(0, -y, -cy, -gy, dy < 0 ? -dy * TILE : 0);
+      if (leftPx || rightPx || bottomPx || topPx || this.cameraOffset[0] || this.cameraOffset[1] || this.departingAtoms.length) {
         const previous = this.departingAtoms.length
           ? { ...old, atoms: [...old.atoms, ...this.departingAtoms] } : old;
-        const edge = departingViewEdge(previous, next, Math.abs(x) > Math.abs(gx) ? x : gx, Math.abs(y) > Math.abs(gy) ? y : gy);
+        const edge = departingViewEdge(previous, next, leftPx, rightPx, bottomPx, topPx);
         if (edge === null) snap = this.camera.setCenter(next.cx * TILE, next.cy * TILE, true);
         else this.departingAtoms = edge;
       }
@@ -2016,7 +2050,7 @@ class Game extends InGameShellController {
       const flick = top ? this.flicks.get(id) : undefined;
       const selection = this.spriteTimelines.select(id, app, top, flick?.playback.start === undefined
         ? undefined : { icon: flick.icon, state: flick.state, playback: flick.playback, oneShot: true });
-      if (app.an || app.particles || selection.playback) staticAppearance = false;
+      if (app.an || app.filters?.some(f => f.an?.length) || app.particles || selection.playback) staticAppearance = false;
       return selection;
     };
     this.animEnd = m.clientAnim?.length ? appearanceEnd({ an: m.clientAnim }) : -Infinity;
@@ -2135,14 +2169,20 @@ class Game extends InGameShellController {
       if ((app.f ?? 0) & 128) {
         if (isSecondaryMapScreenLoc(loc)) continue;
         const plane = app.p ?? 0;
-        if (app.an) {
+        const hasFilterAnim = !!app.filters?.some(f => f.an?.length);
+        if (app.an || hasFilterAnim) {
           const timeline = app.an;
           const sampled = { ...app };
           const update = (wt: number, dirty: Set<number>) => {
-            const values = sample(timeline, wt, app.as, app) as Partial<App> | null;
-            sampled.a = values?.a ?? app.a;
-            sampled.tr = values?.tr ?? app.tr;
-            sampled.c = values?.c ?? app.c;
+            if (timeline) {
+              const values = sample(timeline, wt, app.as, app) as Partial<App> | null;
+              sampled.a = values?.a ?? app.a;
+              sampled.tr = values?.tr ?? app.tr;
+              sampled.c = values?.c ?? app.c;
+            }
+            if (hasFilterAnim && app.filters) {
+              sampled.filters = app.filters.map(f => sampleFilter(f, wt));
+            }
             dirty.add(plane);
           };
           if (this.lastAnimationSample !== null) update(this.lastAnimationSample, this.dirtyPlanes);
@@ -2518,7 +2558,7 @@ class Game extends InGameShellController {
   }
 
   sendMouse(ev: MouseEvent, t: 'mouse_down' | 'mouse_up' | 'mouse_drag' | 'mouse_drop', button: 'left' | 'right' | 'middle') {
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = this.getCanvasRect();
     const inside = ev.clientX >= rect.left && ev.clientX < rect.right && ev.clientY >= rect.top && ev.clientY < rect.bottom;
     const h = inside ? this.hit(ev) : null;
     const [mx, my] = this.canvasPoint(ev);
@@ -2756,12 +2796,20 @@ class Game extends InGameShellController {
       const previous = this.hoverPoint;
       this.hoverPoint = e;
       if (previous?.clientX === e.clientX && previous.clientY === e.clientY) return;
-      this.updateHover();
+      if (!this.hoverCoalesced) {
+        this.hoverCoalesced = true;
+        this.hoverPending = false;
+        this.updateHover();
+      } else {
+        this.hoverPending = true;
+      }
     });
     this.canvas.addEventListener('mouseleave', () => {
       if (this.hovered) this.send({ t: 'mouse_exited', id: this.hovered, ix: 16, iy: 16 });
       this.hovered = 0;
       this.hoverPoint = undefined;
+      this.hoverCoalesced = false;
+      this.hoverPending = false;
     });
     this.canvas.addEventListener('wheel', (e) => {
       if (!this.view) return;
@@ -2974,11 +3022,19 @@ class Game extends InGameShellController {
     }
     this.devtools.recordFrame(now, drawMs ?? 0, drawMs !== undefined, backend, this.ops.length, this.emitters.size, this.maptexts.length);
     if (drawMs !== undefined && backend === 'webgl') {
-      if (drawMs > 28) {
+      const fpsLimit = this.settings.quality.fpsLimit;
+      const pacingLow = fpsLimit !== 'vsync' && fpsLimit !== 'uncapped' && Number(fpsLimit) < 50;
+      const dt = this.lastFrameRendered && this.lastWebglFrameAt > -Infinity ? now - this.lastWebglFrameAt : NaN;
+      const activeFrameMs = !pacingLow && dt > 0 && dt < 250 ? dt : undefined;
+      this.lastWebglFrameAt = now;
+      const gpuMs = this.gpu?.kind === 'webgl' ? this.gpu.lastGpuMs : undefined;
+      const sampleMs = Math.max(drawMs, gpuMs ?? 0, activeFrameMs ?? 0);
+      const fastLimit = activeFrameMs !== undefined && gpuMs === undefined ? 19 : 14;
+      if (sampleMs > 28) {
         this.webglSlowStreak++;
         this.webglFastStreak = 0;
         if (this.webglSlowStreak >= 8) this.webglAdaptiveFast = true;
-      } else if (drawMs < 14) {
+      } else if (sampleMs < fastLimit) {
         this.webglSlowStreak = 0;
         if (this.webglAdaptiveFast && ++this.webglFastStreak >= 30) {
           this.webglAdaptiveFast = false;
@@ -2987,7 +3043,10 @@ class Game extends InGameShellController {
       } else {
         this.webglSlowStreak = Math.max(0, this.webglSlowStreak - 1);
       }
+    } else if (backend !== 'webgl') {
+      this.lastWebglFrameAt = -Infinity;
     }
+    this.lastFrameRendered = drawMs !== undefined;
     const wantMeter = (this.settings.display.performanceHud || gameSettingsOpen()) && !document.hidden;
     if (wantMeter) {
       if (!this.performanceMeterActive) {
@@ -3011,6 +3070,7 @@ class Game extends InGameShellController {
 
   draw = (stamp: number) => {
     requestAnimationFrame(this.draw);
+    this.hoverCoalesced = false;
     const now = this.frameClock.at(stamp);
     if (this.view && this.viewRescue?.capable) this.viewRescue.poll(performance.now());
     const allowed = this.framePacer.allows(now, this.settings.quality.fpsLimit);
@@ -3080,7 +3140,13 @@ class Game extends InGameShellController {
       if (updated && particleRevision === undefined) particleRevision = ++this.animationRevision;
     }
     if (particleRevision !== undefined) this.lastPipelineOps = null;
-    const edgeExpired = this.departingAtoms.length > 0 && !this.followCameraOffset[0] && !this.followCameraOffset[1];
+    const edgeEyeId = v.eyeId ?? v.mobId;
+    const edgeEyeGlide = edgeEyeId !== undefined ? this.glides.get(edgeEyeId) : undefined;
+    const edgeEyeGliding = !!edgeEyeGlide && now < edgeEyeGlide.t0 + edgeEyeGlide.ms;
+    const edgeExpired = this.departingAtoms.length > 0
+      && !this.followCameraOffset[0] && !this.followCameraOffset[1]
+      && !this.cameraOffset[0] && !this.cameraOffset[1]
+      && !edgeEyeGliding;
     if (edgeExpired) this.departingAtoms = [];
     if (flicksChanged || particleLayout || edgeExpired || this.glideSideDepthChanged(v, now) ||
         animationChanged && (this.lastAnimationSample ?? -Infinity) < this.structuralAnimationEnd) this.layout(v, now);
@@ -3103,7 +3169,8 @@ class Game extends InGameShellController {
     const q = this.settings.quality;
     const allowPhysicalRaster = this.physicalCamera && !this.phaseRelay && !!this.gpu && v.pipeline && this.gpuMode !== 'canvas'
       && q.preset !== 'performance' && !q.reducePlaneFilters && !reconstructsWorldPixels(q)
-      && (this.gpu.kind !== 'webgl' || (this.gpu.gpuInfo?.tier === 'discrete' && !this.webglAdaptiveFast));
+      && this.gpu.gpuInfo?.tier === 'discrete'
+      && (this.gpu.kind !== 'webgl' || !this.webglAdaptiveFast);
     this.rasterScale = allowPhysicalRaster
       ? [Math.min(2, Math.max(1, this.presentationSize.width / this.canvas.width)),
         Math.min(2, Math.max(1, this.presentationSize.height / this.canvas.height))]
@@ -3149,7 +3216,8 @@ class Game extends InGameShellController {
     // Re-pick with the geometry sampled for this frame. Explicit pointer/geometry updates
     // stay immediate; passive camera-glide re-picks run at ~20Hz (server tick cadence) to
     // keep high-refresh (120-240Hz) walking frames free of per-frame hit-test stalls.
-    if (this.hoverGeometryChanged || (spritesChanged && (!moved || Math.abs(now - this.lastAutoHoverAt) >= 48))) {
+    if (this.hoverPending || this.hoverGeometryChanged || (spritesChanged && (!moved || Math.abs(now - this.lastAutoHoverAt) >= 48))) {
+      this.hoverPending = false;
       this.updateHover();
       this.lastAutoHoverAt = now;
     }
@@ -3463,6 +3531,7 @@ class Game extends InGameShellController {
       display: 'none', width: this.canvas.style.width, height: this.canvas.style.height,
     });
     this.canvas.after(canvas);
+    if (backend.gpuInfo?.tier === 'integrated' && this.canvas.parentElement) this.fitCanvas();
   }
 
   private transformedBoundsYUp(transform: Transform | undefined, x: number, y: number, w: number, h: number, pad: number, originX?: number, originY?: number): [number, number, number, number] {
@@ -3602,28 +3671,70 @@ class Game extends InGameShellController {
     return { nodes, textSurfaces };
   }
 
+  private static readonly EMPTY_MAPTEXT_SLOTS = {
+    before: new Map<DrawOp, MaptextOp[]>(),
+    after: new Map<DrawOp, MaptextOp[]>(),
+    tail: [] as MaptextOp[],
+  };
+
   /** Find the sprite slots for standalone maptext on a sorted plane. */
   private maptextSlots(ops: readonly DrawOp[], planeTexts: readonly MaptextOp[] = []) {
+    if (!planeTexts.length) return Game.EMPTY_MAPTEXT_SLOTS;
+    const texts = planeTexts.filter(m => m.group === undefined);
+    if (!texts.length) return Game.EMPTY_MAPTEXT_SLOTS;
     const before = new Map<DrawOp, MaptextOp[]>(), after = new Map<DrawOp, MaptextOp[]>();
     const tail: MaptextOp[] = [];
-    const texts = planeTexts.filter(m => m.group === undefined);
     const depth = (a: MaptextOp | DrawOp, b: MaptextOp | DrawOp) => compareDepth(a, b);
     texts.sort((a, b) => depth(a, b) || (a.beforeSeq ?? 0) - (b.beforeSeq ?? 0));
+    let bySeq: Map<number, DrawOp> | undefined;
+    for (let i = 0; i < texts.length; i++) {
+      if (texts[i].afterSeq !== undefined) { bySeq = new Map<number, DrawOp>(); break; }
+    }
+    const rootOps: DrawOp[] = [];
+    let monotonic = true;
+    let prevRoot: DrawOp | undefined;
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (bySeq) {
+        const seq = this.drawSequence(op);
+        if (!bySeq.has(seq)) bySeq.set(seq, op);
+      }
+      if (op.group === undefined || (op.groupAnchor && op.parentGroup === undefined)) {
+        if (monotonic && prevRoot && compareDrawOps(prevRoot, op, this.drawSequence) > 0) monotonic = false;
+        prevRoot = op;
+        rootOps.push(op);
+      }
+    }
     for (const text of texts) {
-      const owner = text.afterSeq === undefined ? undefined : ops.find(op => this.drawSequence(op) === text.afterSeq);
-      const next = owner ?? ops.find(op => {
-        // Only root operations have independent layer ordering.
-        if (op.group !== undefined && (!op.groupAnchor || op.parentGroup !== undefined)) return false;
-        const order = depth(op, text);
-        return order > 0 || order === 0 && this.drawSequence(op) >= (text.beforeSeq ?? Infinity);
-      });
+      const owner = text.afterSeq === undefined ? undefined : bySeq!.get(text.afterSeq);
+      let next = owner;
+      if (!next && rootOps.length) {
+        const beforeSeq = text.beforeSeq ?? Infinity;
+        if (monotonic) {
+          let lo = 0, hi = rootOps.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            const op = rootOps[mid];
+            const order = depth(op, text);
+            if (order > 0 || (order === 0 && this.drawSequence(op) >= beforeSeq)) hi = mid;
+            else lo = mid + 1;
+          }
+          next = lo < rootOps.length ? rootOps[lo] : undefined;
+        } else {
+          for (let i = 0; i < rootOps.length; i++) {
+            const op = rootOps[i];
+            const order = depth(op, text);
+            if (order > 0 || (order === 0 && this.drawSequence(op) >= beforeSeq)) { next = op; break; }
+          }
+        }
+      }
       if (!next) {
         tail.push(text);
       } else {
         const slots = owner ? after : before;
-        const list = slots.get(next) ?? [];
-        list.push(text);
-        slots.set(next, list);
+        const list = slots.get(next);
+        if (list) list.push(text);
+        else slots.set(next, [text]);
       }
     }
     return { before, after, tail };
@@ -4013,9 +4124,11 @@ class Game extends InGameShellController {
     let overscanPlanes = new Set<number>();
     const phaseX = this.phaseRelay ? this.cameraPhase[0] : 0;
     const phaseY = this.phaseRelay ? this.cameraPhase[1] : 0;
+    const snapX = this.snapPixel(this.cameraOffset[0], 0);
+    const snapY = this.snapPixel(this.cameraOffset[1], 1);
     if (this.settings.display.cameraSmoothing &&
-        Math.abs(this.snapPixel(this.cameraOffset[0],0) + phaseX) <= OVERSCAN &&
-        Math.abs(this.snapPixel(this.cameraOffset[1],1) + phaseY) <= OVERSCAN) {
+        Math.abs(snapX) <= OVERSCAN && Math.abs(snapX + phaseX) <= OVERSCAN &&
+        Math.abs(snapY) <= OVERSCAN && Math.abs(snapY + phaseY) <= OVERSCAN) {
       const nativeWorld = hasNativeWorldSurfaces(this.settings.quality);
       const textPlane = (id: number) => !!scene.planeTexts.get(id)?.some(t => !nativeWorld || t.screen);
       // Screen-anchored art (such as space/planet parallax) must remain locked
@@ -4118,8 +4231,10 @@ class Game extends InGameShellController {
       const eyeGlide = eyeId === undefined ? undefined : this.glides.get(eyeId);
       const [egx, egy] = eyeId === undefined ? ZERO_OFFSET : this.pose(eyeId, now);
       const [esx, esy] = curView.eyeStep ?? [0, 0];
-      fogEyeX = curView.rx + 0.5 + (esx + egx) / TILE;
-      fogEyeY = curView.ry + 0.5 + (esy + egy) / TILE;
+      // Quantize fog eye coordinates to 1/8 tile (4px) so micro sub-pixel wobble
+      // does not rebuild the fog visibility pass every frame.
+      fogEyeX = Math.round((curView.rx + 0.5 + (esx + egx) / TILE) * 8) / 8;
+      fogEyeY = Math.round((curView.ry + 0.5 + (esy + egy) / TILE) * 8) / 8;
       const xrayFogMode = gpuFogActive ? fogMode : 0;
       if (fogPlateId !== undefined && (sightFlags & (SEE_MOBS | SEE_OBJS | SEE_TURFS)) !== 0 &&
           (xrayFogMode === 0 || (sightFlags & SEE_MOBS) !== 0)) {
@@ -4255,7 +4370,7 @@ class Game extends InGameShellController {
         const asset = assetRevision(op.icon);
         const old = this.stableWorldSprites.get(op);
         let sprite: GPUSprite;
-        if (old && old.asset === asset && old.raw === !!rawPixels.get(old.image) && textures.pin(old.sprite.image)) {
+        if (old && old.asset === asset && old.raw === !!rawPixels.get(old.image) && textures.pin(old.sprite.image, old.sprite.uv)) {
           if (old.os === os && old.frame !== stableFrame) {
             sprite = old.sprite;
             sprite.x = x;

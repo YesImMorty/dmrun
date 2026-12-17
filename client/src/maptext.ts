@@ -920,7 +920,7 @@ export class MaptextLayer {
   private probe(html: string, w: number, h: number): HTMLDivElement {
     const probe = document.createElement('div');
     probe.className = 'mt';
-    probe.style.cssText = `position:absolute;left:-100000px;top:0;width:${w}px;height:${h}px;overflow:visible;pointer-events:none;`;
+    probe.style.cssText = `position:absolute;left:-100000px;top:0;width:${w}px;height:${h}px;overflow:visible;pointer-events:none;contain:layout style;`;
     probe.replaceChildren(this.sanitize(expandInlineFontShorthand(html)));
     this.root.append(probe);
     return probe;
@@ -932,8 +932,10 @@ export class MaptextLayer {
     try {
       let pad = 0;
       let pixelated = false;
+      const styleCache = new WeakMap<Element, CSSStyleDeclaration>();
       const checkStyle = (el: Element, isRoot: boolean): CSSStyleDeclaration | null => {
         const st = getComputedStyle(el);
+        styleCache.set(el, st);
         if (!pixelated && pixelFamilies.size && hasText(el)) {
           pixelated = hasPixelFont(st.fontFamily);
         }
@@ -961,13 +963,15 @@ export class MaptextLayer {
         return st;
       };
       if (!checkStyle(probe, true)) return null;
-      for (const el of probe.querySelectorAll('*')) {
-        if (UNSUPPORTED_FAST_TAGS.has(el.tagName)) return null;
-        if (el.localName === 'img') {
-          const image = el as HTMLImageElement;
-          if (!image.complete || !image.naturalWidth) return null;
+      if (probe.childElementCount > 0) {
+        for (const el of probe.querySelectorAll('*')) {
+          if (UNSUPPORTED_FAST_TAGS.has(el.tagName)) return null;
+          if (el.localName === 'img') {
+            const image = el as HTMLImageElement;
+            if (!image.complete || !image.naturalWidth) return null;
+          }
+          if (!checkStyle(el, false)) return null;
         }
-        if (!checkStyle(el, false)) return null;
       }
       maptextAlignment(probe);
       const width = Math.min(2048, Math.max(w, probe.scrollWidth));
@@ -993,13 +997,12 @@ export class MaptextLayer {
       const sy = probeRect.height > 0 ? h / probeRect.height : 1;
       const range = document.createRange();
       const walker = document.createTreeWalker(probe, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-      const styleCache = new WeakMap<Element, CSSStyleDeclaration>();
       let node: Node | null;
       while ((node = walker.nextNode())) {
         if ('localName' in node) {
           const image = node as HTMLImageElement;
           if (image.localName !== 'img') continue;
-          const style = getComputedStyle(image);
+          const style = styleCache.get(image) ?? getComputedStyle(image);
           const rect = image.getBoundingClientRect();
           if (style.visibility === 'hidden' || rect.width <= 0 || rect.height <= 0) continue;
           ctx.globalAlpha = Number(style.opacity);

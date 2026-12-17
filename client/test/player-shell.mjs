@@ -861,24 +861,24 @@ test('display settings persist the HUD and effects, with live localized performa
 
   shell.connection('Crew', 'connected');
   shell.setPlayerMetrics({ backend: 'webgpu', fps: 165, drawnFps: 3, rttMs: 37 });
-  assert.equal(get('player-metrics').textContent, 'WebGPU · 重绘 3/s');
-  assert.match(get('player-metrics').title, /回调 165\/s · 重绘 3\/s/);
+  assert.equal(get('player-metrics').textContent, 'WebGPU · 165 FPS');
+  assert.match(get('player-metrics').title, /165 FPS · 重绘 3\/s/);
   shell.setPerformanceSample({ fps: 59.9, drawnFps: 3, frameMs: 16.7, drawMs: 1.2, downlinkKB: 12.34 });
-  assert.equal(hud.textContent, 'WebGPU · 回调 60/s · 重绘 3/s · 回调间隔 16.7 ms · 绘制 1.2 ms · RTT 37 ms · ↓ 12.3 KB/s');
+  assert.equal(hud.textContent, 'WebGPU · 60 FPS · 帧间隔 16.7 ms · 绘制 1.2 ms · 延迟 37 ms · ↓ 12.3 KB/s');
   shell.setLocale('en');
   assert.equal(gi.parentElement.textContent.trim(), '2D Global Illumination');
   assert.match(gi.parentElement.title, /raytraced global illumination/i);
   assert.deepEqual([...giQuality.options].map(o => o.textContent), ['Fast', 'High']);
-  assert.equal(hud.textContent, 'WebGPU · 60 callbacks/s · 3 draws/s · Callback interval 16.7 ms · Draw 1.2 ms · RTT 37 ms · ↓ 12.3 KB/s');
+  assert.equal(hud.textContent, 'WebGPU · 60 FPS · Frame 16.7 ms · Draw 1.2 ms · RTT 37 ms · ↓ 12.3 KB/s');
   assert.equal(preset.selectedOptions[0].textContent, 'Ultra');
   assert.equal(upscaler.selectedOptions[0].textContent, 'SMAA 1×');
   assert.match(upscaler.parentElement.title, /SMAA|xBR-Lite/);
   assert.match(get('quality-sharpening').parentElement.title, /CAS/);
   assert.match(get('quality-tonemap').parentElement.title, /ACES/);
-  assert.equal(get('player-metrics').textContent, 'WebGPU · 3 draws/s');
-  assert.match(get('player-metrics').title, /165 callbacks\/s · 3 draws\/s/);
-  shell.setPlayerMetrics({ backend: 'canvas', drawnFps: 0, rttMs: null });
-  assert.equal(get('player-metrics').textContent, 'Canvas · 0 draws/s');
+  assert.equal(get('player-metrics').textContent, 'WebGPU · 165 FPS');
+  assert.match(get('player-metrics').title, /165 FPS · 3 draws\/s/);
+  shell.setPlayerMetrics({ backend: 'canvas', fps: 60, drawnFps: 0, rttMs: null });
+  assert.equal(get('player-metrics').textContent, 'Canvas · 60 FPS');
   assert.match(get('player-metrics').title, /unchanged map can show zero/);
   assert.match(hud.textContent, /^Canvas .* RTT — ms/);
 

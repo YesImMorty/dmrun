@@ -129,7 +129,7 @@ fn directLight(uv: vec2f, count: i32) -> vec4f {
     let a = loadAux(vec2i(0,i)) * 255.0;
     let b = loadAux(vec2i(1,i)) * 255.0;
     let c = loadAux(vec2i(2,i));
-    if (c.a >= 0.999) { continue; }
+    if (c.a <= 0.001 || c.a > 65.5 / 180.0) { continue; }
     let pos = ((a.xz + a.yw * 256.0 - 8192.0) / 16.0) * srcSize() / u.f1.xy;
     if (sdf(pos) <= 0.0) { continue; }
     let radius = (b.x + b.y * 256.0) * tile / 512.0;
@@ -142,7 +142,7 @@ fn directLight(uv: vec2f, count: i32) -> vec4f {
     let bulb = b.z * tile / 128.0;
     let radial = 1.0 - smoothstep(0.45, 1.0, dist / radius);
     let rayVis = select(1.0, coneTrace(start, (pos - start) / dist, dist, bulb, tile), dist > 0.75);
-    let scatter = srgbToLinear(c.rgb) * (0.24 * smoothstep(edge, mix(edge, 1.0, 0.35), facing));
+    let scatter = srgbToLinear(c.rgb) * (0.15 * smoothstep(edge, mix(edge, 1.0, 0.45), facing));
     beamRgb += scatter * (radial * rayVis);
   }
   // 89/255 stays below 0.35 even after storage quantization. Keep R = 1.0 (no black carving).

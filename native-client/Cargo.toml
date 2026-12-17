@@ -26,6 +26,10 @@ webview = [
     "dep:wry",
     "dep:gtk",
     "dep:webkit2gtk",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:wayland-sys",
+    "dep:libc",
     "dep:webview2-com",
     "dep:windows-core",
 ]
@@ -39,6 +43,7 @@ dmrun-client-core = { path = "../crates/dmrun-client-core" }
 # Windowing, GPU & immediate-mode UI
 winit = "0.30"
 wgpu = "24"
+raw-window-handle = "0.6"
 egui = "0.31"
 egui-wgpu = "0.31"
 egui-winit = "0.31"
@@ -73,9 +78,12 @@ symphonia = { version = "0.5", optional = true, features = ["all"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }
 webkit2gtk = { version = "2.0.1", features = ["v2_40"], optional = true }
+wayland-client = { version = "0.31", features = ["system", "dlopen"], optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
+wayland-sys = { version = "0.31", features = ["client", "dlopen"], optional = true }
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-raw-window-handle = "0.6"
 webview2-com = { version = "0.37", optional = true }
 windows-core = { version = "0.61", optional = true }
 windows = { version = "0.61", features = [

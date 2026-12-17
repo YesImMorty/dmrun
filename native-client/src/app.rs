@@ -1242,19 +1242,23 @@ impl FrameClock {
 
 /// Retry wakeup delay when in-flight GPU frames hit `max_in_flight`.
 ///
-/// Under VSync or active movement glides on high-refresh displays (144–240 Hz, 4–7 ms period),
-/// sleeping 4–16 ms misses entire VBlanks and creates visible movement stutter; clamp focused
-/// VSync/gliding retries cleanly to `1..=4 ms`.
+/// Focused windows retry promptly so neither VSync-OFF unlimited rendering nor high-refresh
+/// explicit FPS caps (`max_fps > 0`) stall behind a 4–6 ms artificial sleep, while unfocused
+/// windows retain relaxed 4–16 ms backpressure throttling.
 pub fn compute_backpressure_retry_delay(
     pacing: Option<Duration>,
     effective_vsync: bool,
     focused: bool,
-    active_glide: bool,
+    _active_glide: bool,
 ) -> Duration {
-    if focused && (effective_vsync || active_glide) {
-        pacing.map_or(Duration::from_millis(2), |interval| {
-            (interval / 2).clamp(Duration::from_millis(1), Duration::from_millis(4))
-        })
+    if focused {
+        if let Some(interval) = pacing {
+            (interval / 4).clamp(Duration::from_micros(400), Duration::from_millis(2))
+        } else if effective_vsync {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_micros(300)
+        }
     } else {
         (pacing.unwrap_or(Duration::from_millis(12)) / 2)
             .clamp(Duration::from_millis(4), Duration::from_millis(16))
@@ -1538,6 +1542,11 @@ pub struct DmrunApp {
     last_pointer_phys: [f32; 2],
     pointer_mods: WebViewModifierKeys,
     key_mods_alt: bool,
+    pending_webview_move: Option<(f32, f32, WebViewModifierKeys)>,
+    pending_surface_resize: Option<(u32, u32)>,
+    cached_scale_factor: f64,
+    last_ws_viewport: Option<(u32, u32, u32, u32)>,
+    last_webview_viewport: Option<WebViewViewport>,
     last_connect_params: Option<(ServerEndpoint, String, Option<String>, String)>,
     pending_fullscreen_toggle: bool,
     pending_window_drag: bool,
@@ -1779,6 +1788,11 @@ impl DmrunApp {
             last_pointer_phys: [0.0, 0.0],
             pointer_mods: WebViewModifierKeys::default(),
             key_mods_alt: false,
+            pending_webview_move: None,
+            pending_surface_resize: None,
+            cached_scale_factor: 1.0,
+            last_ws_viewport: None,
+            last_webview_viewport: None,
             last_connect_params: None,
             pending_fullscreen_toggle: false,
             pending_window_drag: false,
@@ -3159,6 +3173,7 @@ impl DmrunApp {
         }
         self.active_endpoint = Some(endpoint);
         self.ws = Some(handle);
+        self.last_ws_viewport = None;
         if self.config.auto_save_replay_on_exit
             && self.replay.playback.is_none()
             && !self.is_automated_run()
@@ -3772,7 +3787,6 @@ impl DmrunApp {
             "avgFrameMs": avg_ms,
             "p99FrameMs": p99_ms,
             "frameHistoryMs": samples,
-            "frameTimesMs": samples,
             "gpu": gpu_info.adapter_name,
             "backend": gpu_info.backend,
             "deviceType": gpu_info.device_type,
@@ -3874,6 +3888,7 @@ impl DmrunApp {
         if let Some(ws) = self.ws.take() {
             ws.disconnect();
         }
+        self.last_ws_viewport = None;
         self.reset_round_state();
         self.workspace
             .reset_for_connection(self.workspace.server_title.clone());
@@ -3894,6 +3909,7 @@ impl DmrunApp {
         if let Some(ws) = self.ws.take() {
             ws.disconnect();
         }
+        self.last_ws_viewport = None;
         self.active_endpoint = None;
         self.warm_rejoin = None;
         self.assets.detach();
@@ -3935,6 +3951,7 @@ impl DmrunApp {
     /// physical client rectangle (`GetClientRect(hwnd)` on Windows) so zero black right/bottom
     /// margin can appear during startup, reveal, resize, or DPI scale changes.
     fn sync_window_and_webview_bounds(&mut self, state: &mut GpuSurfaceState) {
+        self.pending_surface_resize = None;
         let win_size = state.window.inner_size();
         #[cfg(all(target_os = "windows", feature = "webview"))]
         let (w, h) =
@@ -3944,7 +3961,8 @@ impl DmrunApp {
         let (w, h) = (win_size.width, win_size.height);
 
         if w > 0 && h > 0 {
-            if state.surface_config.width != w || state.surface_config.height != h {
+            let size_changed = state.surface_config.width != w || state.surface_config.height != h;
+            if size_changed {
                 state.surface_config.width = w;
                 state.surface_config.height = h;
                 state
@@ -3954,8 +3972,35 @@ impl DmrunApp {
                 self.static_present_count = 0;
             }
             if let Some(host) = state.native_webview.as_mut() {
-                let _ = host.resize(w, h, state.window.scale_factor());
-                host.commit();
+                let _ = host.resize(w, h, self.cached_scale_factor);
+                // `host.resize()` already commits DirectComposition once controller is ready.
+                if size_changed && !host.is_ready() {
+                    host.commit();
+                }
+            }
+        }
+    }
+
+    fn flush_pending_webview_move(&mut self) {
+        if let Some((x, y, mods)) = self.pending_webview_move.take() {
+            if let Some(host) = self
+                .gpu_state
+                .as_mut()
+                .and_then(|s| s.native_webview.as_mut())
+            {
+                if host.is_visible() {
+                    let _ = host.forward_mouse_input(WebViewMouseEventKind::Move, x, y, mods);
+                }
+            }
+        }
+    }
+
+    fn flush_pending_webview_move_with_state(&mut self, state: &mut GpuSurfaceState) {
+        if let Some((x, y, mods)) = self.pending_webview_move.take() {
+            if let Some(host) = state.native_webview.as_mut() {
+                if host.is_visible() {
+                    let _ = host.forward_mouse_input(WebViewMouseEventKind::Move, x, y, mods);
+                }
             }
         }
     }
@@ -4259,8 +4304,16 @@ impl DmrunApp {
                     }
                     self.server_tl = view.tl;
                     self.camera.smooth_camera = self.config.render.smooth_camera;
-                    self.camera
-                        .on_view_with_edge_forget(&view, ev_now_ms, &next_edge_forget);
+                    let prev_atoms = self
+                        .current_view
+                        .as_ref()
+                        .map_or(&[][..], |v| v.atoms.as_slice());
+                    self.camera.on_view_with_edge_forget_and_prev(
+                        prev_atoms,
+                        &view,
+                        ev_now_ms,
+                        &next_edge_forget,
+                    );
                     self.workspace.set_server_tl(view.tl);
                     self.audio.update_acoustic_grid(&view);
                     self.settings_drawer
@@ -4281,9 +4334,13 @@ impl DmrunApp {
                             }));
                         }
                     }
+                    let has_submap_colon =
+                        view.screen.iter().any(|s| s.screen_loc.as_bytes().contains(&b':'));
                     self.current_view = Some(*view);
                     self.view_rev = self.view_rev.wrapping_add(1);
-                    self.submaps_dirty = true;
+                    if self.had_submaps || has_submap_colon {
+                        self.submaps_dirty = true;
+                    }
                     self.next_redraw_at = None;
                 }
                 SessionEvent::ChatOutput { control, text } => {
@@ -5693,7 +5750,8 @@ impl DmrunApp {
         now_ms: f64,
         time_ds: f64,
     ) {
-        // 0. Poll async native WebView lifecycle / cursor events.
+        // 0. Flush any coalesced WebView2 pointer-move event and poll async lifecycle / cursor events.
+        self.flush_pending_webview_move_with_state(state);
         let mut window_state_dirty = false;
         let mut need_bounds_sync = false;
         if let Some(host) = state.native_webview.as_mut() {
@@ -5828,6 +5886,7 @@ impl DmrunApp {
             self.push_window_state();
         }
         if sync_win_fullscreen_bounds {
+            self.pending_surface_resize = None;
             // Synchronously resize swapchain & WebView2 to the real client rect (covers taskbar cleanly).
             #[cfg(all(target_os = "windows", feature = "webview"))]
             if let Some((w, h)) =
@@ -5836,19 +5895,46 @@ impl DmrunApp {
                 )
             {
                 if w > 0 && h > 0 {
-                    state.surface_config.width = w;
-                    state.surface_config.height = h;
-                    state
-                        .surface
-                        .configure(&state.gpu.device, &state.surface_config);
+                    let size_changed =
+                        state.surface_config.width != w || state.surface_config.height != h;
+                    if size_changed {
+                        state.surface_config.width = w;
+                        state.surface_config.height = h;
+                        state
+                            .surface
+                            .configure(&state.gpu.device, &state.surface_config);
+                    }
                     if let Some(host) = state.native_webview.as_mut() {
-                        let _ = host.resize(w, h, state.window.scale_factor());
-                        host.commit();
+                        let _ = host.resize(w, h, self.cached_scale_factor);
+                        if size_changed && !host.is_ready() {
+                            host.commit();
+                        }
                     }
                 }
             }
             #[cfg(not(all(target_os = "windows", feature = "webview")))]
             let _ = sync_win_fullscreen_bounds;
+        }
+        if let Some((w, h)) = self.pending_surface_resize.take() {
+            if w > 0 && h > 0 {
+                let size_changed =
+                    state.surface_config.width != w || state.surface_config.height != h;
+                if size_changed {
+                    state.surface_config.width = w;
+                    state.surface_config.height = h;
+                    state
+                        .surface
+                        .configure(&state.gpu.device, &state.surface_config);
+                    self.swapchain_dirty = true;
+                    self.static_present_count = 0;
+                }
+                if let Some(host) = state.native_webview.as_mut() {
+                    let _ = host.resize(w, h, self.cached_scale_factor);
+                    if size_changed && !host.is_ready() {
+                        host.commit();
+                    }
+                }
+            }
         }
         if self.pending_open_launcher {
             self.pending_open_launcher = false;
@@ -5914,7 +6000,7 @@ impl DmrunApp {
             egui.ctx
                 .set_zoom_factor(self.config.ui_scale.clamp(0.85, 1.60));
         }
-        let dpi_scale = DpiScale::new(state.window.scale_factor() as f32 * self.config.ui_scale);
+        let dpi_scale = DpiScale::new(self.cached_scale_factor as f32 * self.config.ui_scale);
 
         let audio_backend = self.audio.backend_name();
         let webview_backend = state
@@ -5924,9 +6010,8 @@ impl DmrunApp {
             .unwrap_or_else(|| self.webview.backend_name());
 
         if let Some(ws) = self.ws.as_ref() {
-            let win_size = state.window.inner_size();
-            let logical_w = ((win_size.width as f32) / dpi_scale.get()).max(320.0);
-            let logical_h = ((win_size.height as f32) / dpi_scale.get()).max(240.0);
+            let logical_w = ((state.surface_config.width as f32) / dpi_scale.get()).max(320.0);
+            let logical_h = ((state.surface_config.height as f32) / dpi_scale.get()).max(240.0);
             let (map_w, map_h) = if let Some(sr) = self.stage_rect {
                 (sr.w.max(64.0) as u32, sr.h.max(64.0) as u32)
             } else {
@@ -5935,18 +6020,28 @@ impl DmrunApp {
                     self.workspace.last_viewport_logical.y.max(64.0) as u32,
                 )
             };
-            ws.update_viewport(ViewportMetrics {
-                map_width: map_w,
-                map_height: map_h,
-                window_width: logical_w as u32,
-                window_height: logical_h as u32,
-            });
-            self.webview.set_viewport(WebViewViewport {
+            let win_w = logical_w as u32;
+            let win_h = logical_h as u32;
+            let ws_vp_key = (map_w, map_h, win_w, win_h);
+            if self.last_ws_viewport != Some(ws_vp_key) {
+                self.last_ws_viewport = Some(ws_vp_key);
+                ws.update_viewport(ViewportMetrics {
+                    map_width: map_w,
+                    map_height: map_h,
+                    window_width: win_w,
+                    window_height: win_h,
+                });
+            }
+            let wv_vp = WebViewViewport {
                 x: 0,
                 y: 0,
-                width: logical_w as u32,
-                height: logical_h as u32,
-            });
+                width: win_w,
+                height: win_h,
+            };
+            if self.last_webview_viewport != Some(wv_vp) {
+                self.last_webview_viewport = Some(wv_vp);
+                self.webview.set_viewport(wv_vp);
+            }
         }
 
         // Skip all GPU work while minimized, occluded, or zero-sized (network/UI/audio already polled above).
@@ -6243,16 +6338,20 @@ impl DmrunApp {
                 self.static_present_count = 0;
             }
             comp.notify_view_revision(self.view_rev);
+            comp.set_render_graph_telemetry_enabled(
+                self.telemetry_stream_enabled || self.workspace.show_perf_hud,
+            );
             let client_anim_active = self.camera.has_active_client_anim(comp.anim().world_time());
-            // When the SS13 scene is completely static and both swapchain buffers already hold
-            // this frame, skip swapchain acquire/submit/present completely so idle GPU 3D drops to ~0%.
+            // When the SS13 scene is completely static (including unchanged 10 Hz DMI frames)
+            // and both swapchain buffers already hold this frame, skip swapchain acquire/present.
             if comp.can_skip_present(
                 &self.camera,
                 &self.assets,
                 &self.config.render,
                 &live_extras,
                 now_ms,
-                DpiScale::new(state.window.scale_factor() as f32),
+                time_ds,
+                DpiScale::new(self.cached_scale_factor as f32),
             ) && !client_anim_active
                 && !self.swapchain_dirty
                 && self.static_present_count >= 2
@@ -6315,7 +6414,7 @@ impl DmrunApp {
                 &self.camera,
                 &self.assets,
                 &self.config.render,
-                DpiScale::new(state.window.scale_factor() as f32),
+                DpiScale::new(self.cached_scale_factor as f32),
                 render_now_ms,
                 render_time_ds,
                 Some(&live_extras),
@@ -7192,6 +7291,7 @@ impl ApplicationHandler for DmrunApp {
         let (init_w, init_h) = (inner.width, inner.height);
         let size = winit::dpi::PhysicalSize::new(init_w.max(1), init_h.max(1));
         let scale_factor = window.scale_factor();
+        self.cached_scale_factor = scale_factor;
 
         #[allow(unused_mut)]
         let mut native_webview = if use_win_dcomp {
@@ -7327,7 +7427,10 @@ impl ApplicationHandler for DmrunApp {
             .unwrap_or(caps.formats[0]);
 
         let present_mode = if self.launch_opts.benchmark_frames.is_some() {
-            if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            let prefer_mailbox = native_webview.is_some();
+            if prefer_mailbox && caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
                 wgpu::PresentMode::Immediate
             } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
                 wgpu::PresentMode::Mailbox
@@ -7504,16 +7607,16 @@ impl ApplicationHandler for DmrunApp {
             WindowEvent::CursorMoved { position, .. } if webview_visible => {
                 if self.frameless_active {
                     if let Some(state) = self.gpu_state.as_ref() {
-                        let maximized = state.window.is_maximized();
-                        let fullscreen = state.window.fullscreen().is_some();
-                        let size = state.window.inner_size();
-                        let edge = if !maximized && !fullscreen {
+                        let (w, h) = self
+                            .pending_surface_resize
+                            .unwrap_or((state.surface_config.width, state.surface_config.height));
+                        let edge = if !self.window_maximized && !self.window_fullscreen {
                             hit_test_resize_edge(
                                 position.x as f32,
                                 position.y as f32,
-                                size.width,
-                                size.height,
-                                6.0 * state.window.scale_factor() as f32,
+                                w,
+                                h,
+                                6.0 * self.cached_scale_factor as f32,
                             )
                         } else {
                             None
@@ -7528,31 +7631,22 @@ impl ApplicationHandler for DmrunApp {
                         }
                     }
                 }
-                if let Some(host) = self
-                    .gpu_state
-                    .as_mut()
-                    .and_then(|s| s.native_webview.as_mut())
-                {
-                    let _ = host.forward_mouse_input(
-                        WebViewMouseEventKind::Move,
-                        position.x as f32,
-                        position.y as f32,
-                        self.pointer_mods,
-                    );
-                }
+                self.pending_webview_move =
+                    Some((position.x as f32, position.y as f32, self.pointer_mods));
             }
             WindowEvent::MouseInput {
                 state: btn_state,
                 button,
                 ..
             } if webview_visible => {
+                self.flush_pending_webview_move();
                 if self.frameless_active
                     && btn_state == ElementState::Pressed
                     && button == MouseButton::Left
                 {
                     if let Some(edge) = self.active_resize_edge {
                         let started_resize = if let Some(state) = self.gpu_state.as_ref() {
-                            if !state.window.is_maximized() && state.window.fullscreen().is_none() {
+                            if !self.window_maximized && !self.window_fullscreen {
                                 self.pointer_mods.left_button = false;
                                 let _ = state.window.drag_resize_window(edge.to_winit());
                                 true
@@ -7594,6 +7688,7 @@ impl ApplicationHandler for DmrunApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } if webview_visible => {
+                self.flush_pending_webview_move();
                 if let Some(host) = self
                     .gpu_state
                     .as_mut()
@@ -7610,6 +7705,7 @@ impl ApplicationHandler for DmrunApp {
                 }
             }
             WindowEvent::CursorLeft { .. } if webview_visible => {
+                self.flush_pending_webview_move();
                 if let Some(host) = self
                     .gpu_state
                     .as_mut()
@@ -7713,6 +7809,8 @@ impl ApplicationHandler for DmrunApp {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.cached_scale_factor = scale_factor;
+                self.pending_surface_resize = None;
                 self.swapchain_dirty = true;
                 self.static_present_count = 0;
                 self.next_redraw_at = None;
@@ -7727,14 +7825,20 @@ impl ApplicationHandler for DmrunApp {
                     #[cfg(not(all(target_os = "windows", feature = "webview")))]
                     let (w, h) = (inner.width, inner.height);
                     if w > 0 && h > 0 {
-                        state.surface_config.width = w;
-                        state.surface_config.height = h;
-                        state
-                            .surface
-                            .configure(&state.gpu.device, &state.surface_config);
+                        let size_changed =
+                            state.surface_config.width != w || state.surface_config.height != h;
+                        if size_changed {
+                            state.surface_config.width = w;
+                            state.surface_config.height = h;
+                            state
+                                .surface
+                                .configure(&state.gpu.device, &state.surface_config);
+                        }
                         if let Some(host) = state.native_webview.as_mut() {
                             let _ = host.resize(w, h, scale_factor);
-                            host.commit();
+                            if size_changed && !host.is_ready() {
+                                host.commit();
+                            }
                         }
                     }
                     if let Some(egui) = state.egui.as_ref() {
@@ -7767,7 +7871,7 @@ impl ApplicationHandler for DmrunApp {
                 self.static_present_count = 0;
                 self.next_redraw_at = None;
                 let mut resized_window_state = None;
-                if let Some(state) = self.gpu_state.as_mut() {
+                if let Some(state) = self.gpu_state.as_ref() {
                     #[cfg(all(target_os = "windows", feature = "webview"))]
                     let (w, h) =
                         crate::native_webview::windows_dcomp::client_rect_physical_size_for_window(
@@ -7777,17 +7881,10 @@ impl ApplicationHandler for DmrunApp {
                     #[cfg(not(all(target_os = "windows", feature = "webview")))]
                     let (w, h) = (new_size.width, new_size.height);
                     if w > 0 && h > 0 {
-                        state.surface_config.width = w;
-                        state.surface_config.height = h;
-                        state
-                            .surface
-                            .configure(&state.gpu.device, &state.surface_config);
-                        if let Some(host) = state.native_webview.as_mut() {
-                            let _ = host.resize(w, h, state.window.scale_factor());
-                            host.commit();
-                        }
-                        let sf = state.window.scale_factor() as f32;
+                        self.pending_surface_resize = Some((w, h));
+                        let sf = self.cached_scale_factor as f32;
                         self.config.window_size = [w as f32 / sf, h as f32 / sf];
+                        state.window.request_redraw();
                     }
                     resized_window_state = Some((
                         state.window.is_maximized(),
@@ -7795,9 +7892,13 @@ impl ApplicationHandler for DmrunApp {
                     ));
                 }
                 if let Some((maximized, fullscreen)) = resized_window_state {
+                    let state_changed = self.window_maximized != maximized
+                        || self.window_fullscreen != fullscreen;
                     self.window_maximized = maximized;
                     self.window_fullscreen = fullscreen;
-                    self.push_window_state();
+                    if state_changed {
+                        self.push_window_state();
+                    }
                 }
             }
             WindowEvent::Occluded(occluded) => {
@@ -7819,6 +7920,7 @@ impl ApplicationHandler for DmrunApp {
         if self.quitting {
             return;
         }
+        self.flush_pending_webview_move();
         if self.launch_opts.benchmark_frames.is_some() {
             event_loop.set_control_flow(ControlFlow::Poll);
             if let Some(state) = self.gpu_state.as_ref() {
@@ -11605,18 +11707,27 @@ mod tests {
             assert_eq!(clock.at(stamp), stamp);
         }
 
-        // Backpressure retry delay never sleeps a full 6 ms 165 Hz frame when focused under VSync.
+        // Backpressure retry delay keeps focused VSync, high-refresh caps, and VSync-OFF unlimited
+        // responsive without artificial 4-6 ms ceilings while keeping unfocused throttling intact.
         assert_eq!(
             compute_backpressure_retry_delay(None, true, true, true),
-            Duration::from_millis(2)
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            compute_backpressure_retry_delay(None, false, true, false),
+            Duration::from_micros(300)
         );
         assert_eq!(
             compute_backpressure_retry_delay(Some(Duration::from_millis(16)), true, true, true),
-            Duration::from_millis(4)
+            Duration::from_millis(2)
         );
         assert_eq!(
-            compute_backpressure_retry_delay(Some(Duration::from_millis(6)), false, true, true),
-            Duration::from_millis(3)
+            compute_backpressure_retry_delay(Some(Duration::from_millis(6)), false, true, false),
+            Duration::from_micros(1500)
+        );
+        assert_eq!(
+            compute_backpressure_retry_delay(Some(Duration::from_millis(1)), false, true, false),
+            Duration::from_micros(400)
         );
         assert_eq!(
             compute_backpressure_retry_delay(Some(Duration::from_millis(33)), true, false, false),

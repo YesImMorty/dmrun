@@ -180,8 +180,10 @@ export abstract class InGameShellController {
   protected readonly subMapBg = new Map<string, string>();
   protected readonly frameOutput = new WeakMap<HTMLIFrameElement, FrameState>();
   protected activeIframeDrag?: IframeMoveDragHandle;
-  protected readonly subFrames = new WeakMap<SubMap, { ops?: DrawOp[]; assets: number; width: number; height: number }>();
+  protected readonly subFrames = new WeakMap<SubMap, { ops?: DrawOp[]; assets: number; width: number; height: number; bg: string; indices?: number[] }>();
   protected readonly subOrders = new WeakMap<DrawOp[], { ops: DrawOp[]; subAnchors: Map<number, DrawOp> }>();
+  private submapScratchCanvas?: HTMLCanvasElement;
+  private submapScratchCtx?: CanvasRenderingContext2D | null;
   readonly mapControls = new Map<string, MapControl>();
   readonly controlVisible = new Map<string, boolean>();
   readonly controlOverrides = new Map<string, Record<string, string>>();
@@ -1768,29 +1770,31 @@ export abstract class InGameShellController {
       const batch = this.subBatches.get(id);
       const rawOps = batch?.ops ?? this.subOps.get(id);
       const { width, height } = m.canvas;
+      const bg = this.subMapBackground(id);
       const last = this.subFrames.get(m);
-      if (!animationChanged && last && last.ops === rawOps && last.assets === assets && last.width === width && last.height === height) {
+      if (!animationChanged && last && !last.indices && last.ops === rawOps && last.assets === assets && last.width === width && last.height === height && last.bg === bg) {
         continue;
       }
-      this.subFrames.delete(m);
-      const ctx = m.canvas.getContext('2d');
-      if (!ctx) continue;
-      ctx.setTransform?.(1, 0, 0, 1, 0, 0);
-      ctx.globalAlpha = 1;
-      ctx.globalCompositeOperation = 'source-over';
-      if (typeof ctx.fillRect === 'function') {
-        ctx.fillStyle = this.subMapBackground(id);
-        ctx.fillRect(0, 0, width, height);
-      } else {
-        ctx.clearRect(0, 0, width, height);
-      }
       if (!rawOps?.length) {
-        this.subFrames.set(m, { ops:rawOps, assets, width, height });
+        this.subFrames.delete(m);
+        const ctx = m.canvas.getContext('2d');
+        if (!ctx) continue;
+        ctx.setTransform?.(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = 'source-over';
+        if (typeof ctx.fillRect === 'function') {
+          ctx.fillStyle = bg;
+          ctx.fillRect(0, 0, width, height);
+        } else {
+          ctx.clearRect(0, 0, width, height);
+        }
+        this.subFrames.set(m, { ops: rawOps, assets, width, height, bg });
         continue;
       }
 
       const tile = batch?.iconSize || TILE;
       let stable = true;
+      let hasAnimated = false;
       let order = this.subOrders.get(rawOps);
       if (!order) {
         const presentAnchors = new Map(rawOps.filter((op) => op.groupAnchor).map((op) => [op.group!, op]));
@@ -1812,6 +1816,7 @@ export abstract class InGameShellController {
 
       const { ops, subAnchors } = order;
       const frames: { op: DrawOp; ic: LoadedIcon; sx: number; sy: number; x: number; y: number }[] = [];
+      const frameIndices: number[] = [];
       let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
       let [fx0, fy0, fx1, fy1] = [Infinity, Infinity, -Infinity, -Infinity];
       for (const op of ops) {
@@ -1832,10 +1837,11 @@ export abstract class InGameShellController {
           const st = ic.meta.states[op.state] ?? ic.meta.states[''];
           if (!st) continue;
           if (st.f > 1) {
-            stable = false;
+            hasAnimated = true;
             needMoreFrames = true;
           }
           const idx = opFrameIndex(st, op, now, true, !op.screen && this.submapMoving(op.id,now));
+          frameIndices.push(idx);
           const { cols } = ic.meta;
           ({ w, h } = ic.meta);
           const x = (op.abs?.[0] ?? op.tx * tile) + op.px;
@@ -1857,7 +1863,28 @@ export abstract class InGameShellController {
         y1 = Math.max(y1, Math.ceil((by + fitH) / tile) * tile);
       }
       if (!(x1 > x0 && y1 > y0)) [x0, y0, x1, y1] = [fx0, fy0, fx1, fy1];
-      if (stable) this.subFrames.set(m, { ops:rawOps, assets, width, height });
+      if (!animationChanged && stable && last && last.ops === rawOps && last.assets === assets
+          && last.width === width && last.height === height && last.bg === bg
+          && last.indices && last.indices.length === frameIndices.length) {
+        let same = true;
+        for (let i = 0; i < frameIndices.length; i++) {
+          if (frameIndices[i] !== last.indices[i]) { same = false; break; }
+        }
+        if (same) continue;
+      }
+      this.subFrames.delete(m);
+      const ctx = m.canvas.getContext('2d');
+      if (!ctx) continue;
+      ctx.setTransform?.(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+      if (typeof ctx.fillRect === 'function') {
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, width, height);
+      } else {
+        ctx.clearRect(0, 0, width, height);
+      }
+      if (stable) this.subFrames.set(m, { ops: rawOps, assets, width, height, bg, indices: hasAnimated ? frameIndices : undefined });
       if (!frames.length || !(x1 > x0 && y1 > y0)) continue;
 
       const scale = Math.min(width / (x1 - x0), height / (y1 - y0));
@@ -1890,12 +1917,18 @@ export abstract class InGameShellController {
           if (op.group !== undefined) continue;
           const frame = frameOf.get(op);
           if (frame) {
-            drawSubmapFrame(ctx, frame, x0, y1, (target, image, sw, sh, dx, dy) => {
-              const c = this.doc.createElement('canvas');
-              c.width = sw;
-              c.height = sh;
-              const cctx = c.getContext('2d');
+            drawSubmapFrame(ctx, frame, x0, y1, (_target, image, sw, sh, dx, dy) => {
+              let c = this.submapScratchCanvas;
+              if (!c) {
+                c = this.doc.createElement('canvas');
+                this.submapScratchCanvas = c;
+                this.submapScratchCtx = c.getContext('2d');
+              }
+              const cctx = this.submapScratchCtx;
               if (!cctx) return null;
+              if (c.width !== sw) c.width = sw;
+              if (c.height !== sh) c.height = sh;
+              cctx.clearRect(0, 0, sw, sh);
               cctx.drawImage(image, 0, 0, sw, sh);
               return { canvas: c, x: dx, y: dy };
             });

@@ -43,9 +43,8 @@ pub fn max_atlas_layers_for_tier(
 }
 /// Compute the next GPU `Texture2DArray` layer capacity when growing past `current`.
 ///
-/// Uses incremental `+4` layer steps on integrated/software GPUs (`4 -> 8 -> 12 -> 16 -> 20 -> 24`)
-/// and bounded `+4`/`+8` steps on discrete GPUs (`4 -> 8 -> 12 -> 16 -> 24 -> 32 -> 40 -> 48 -> 56 -> 64`),
-/// eliminating 256 MB overshoot slack and halving peak DX12 copy-growth VRAM spikes.
+/// Uses exponential doubling from the tier's initial floor (`8 -> 16 -> 24` on low-VRAM / iGPU
+/// and `16 -> 32 -> 64` on discrete GPUs), reducing copy-reallocations from 9 down to <= 2.
 pub fn next_atlas_layer_count(
     current: u32,
     needed: u32,
@@ -53,16 +52,15 @@ pub fn next_atlas_layer_count(
     incremental: bool,
 ) -> u32 {
     let cap = max_layers.max(1);
+    let min_layers = if incremental { 8u32 } else { 16u32 };
     let target = needed.max(current.saturating_add(1));
-    let grown = if incremental {
-        let step = if current < 4 { 4 - current } else { 4 };
-        current.saturating_add(step).max(target)
-    } else if current >= 16 {
-        current.saturating_add(8).max(target)
-    } else {
-        let step = if current < 4 { 4 - current } else { 4 };
-        current.saturating_add(step).max(target)
-    };
+    let mut grown = current
+        .max(min_layers / 2)
+        .saturating_mul(2)
+        .max(min_layers);
+    while grown < target && grown < cap {
+        grown = grown.saturating_mul(2);
+    }
     grown.min(cap)
 }
 /// 1px extruded border on each side prevents bilinear bleed between packed sheets.
@@ -688,7 +686,7 @@ impl GpuMegaAtlas {
     ) -> Self {
         let page_size = page_size.clamp(256, device.limits().max_texture_dimension_2d.min(4096));
         let max_layers = max_layers.clamp(1, device.limits().max_texture_array_layers.min(MEGA_ATLAS_MAX_LAYERS));
-        let initial_layers = 4u32.min(max_layers);
+        let initial_layers = if incremental_growth { 8u32 } else { 16u32 }.min(max_layers);
 
         let (texture, view) = create_atlas_array_texture(device, page_size, initial_layers);
         let bind_group_nearest =
@@ -798,10 +796,16 @@ impl GpuMegaAtlas {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Currently allocated GPU `Texture2DArray` layer count (`4 -> 8 -> 16 -> 32 -> 64`).
+    /// Currently allocated GPU `Texture2DArray` layer count (`16 -> 32 -> 64`, or `8 -> 16` on low VRAM).
     #[inline]
     pub fn gpu_layers(&self) -> u32 {
         self.gpu_layers
+    }
+
+    /// Page side length in texels (e.g. `2048` or `1024`).
+    #[inline]
+    pub fn page_size(&self) -> u32 {
+        self.allocator.page_size()
     }
 
     /// Refresh a resident layer's LRU frame stamp in O(1).
@@ -1029,9 +1033,10 @@ impl GpuMegaAtlas {
         );
         queue.submit(Some(encoder.finish()));
 
-        // Replace bind groups, view, and texture first so the old Texture2DArray has zero live
-        // references, then synchronize the device so DX12/Vulkan immediately reclaims its VRAM
-        // instead of holding stacked 4+8+16+32+64 layer copies in shared GPU memory!
+        // Replace bind groups, view, and texture so the old Texture2DArray has zero Rust-side
+        // references. wgpu queue submission order guarantees the copy completes before any
+        // subsequent render pass samples `new_tex` and keeps `old_tex` alive until GPU completion
+        // without blocking the main thread on `device.poll(Maintain::Wait)`.
         let old_bg_nearest = std::mem::replace(
             &mut self.bind_group_nearest,
             create_atlas_bind_group(device, bgl, &new_view, nearest_sampler, "mega_atlas_bg_nearest"),
@@ -1046,9 +1051,6 @@ impl GpuMegaAtlas {
         drop(old_bg_linear);
         drop(old_view);
         drop(old_tex);
-        // Wait for the copy transfer to finish so DX12/Vulkan immediately reclaims the old
-        // multi-hundred-MB Texture2DArray and 2 GB GPUs never peak at 2× atlas VRAM during growth.
-        device.poll(wgpu::Maintain::Wait);
         self.gpu_layers = new_layers;
     }
 }
@@ -1180,21 +1182,18 @@ mod tests {
         assert_eq!(max_atlas_layers_for_gpu(false, 16), 16);
         assert_eq!(max_atlas_layers_for_gpu(true, 16), 16);
 
-        // Integrated GPU incremental steps: 4 -> 8 -> 12 -> 16 -> 20 -> 24 (no 2x overshoot).
+        // Low-VRAM / iGPU exponential steps: 8 -> 16 -> 24 (1-2 copy-reallocs instead of 5).
         assert_eq!(next_atlas_layer_count(4, 5, igpu_cap, true), 8);
-        assert_eq!(next_atlas_layer_count(8, 9, igpu_cap, true), 12);
-        assert_eq!(next_atlas_layer_count(12, 13, igpu_cap, true), 16);
-        assert_eq!(next_atlas_layer_count(16, 17, igpu_cap, true), 20);
-        assert_eq!(next_atlas_layer_count(20, 21, igpu_cap, true), 24);
+        assert_eq!(next_atlas_layer_count(8, 9, igpu_cap, true), 16);
+        assert_eq!(next_atlas_layer_count(16, 17, igpu_cap, true), 24);
         assert_eq!(next_atlas_layer_count(24, 25, igpu_cap, true), 24);
+        assert_eq!(next_atlas_layer_count(8, 9, MEGA_ATLAS_MAX_LAYERS_LOW_VRAM, true), 16);
 
-        // Discrete GPU uses +4 up to 16 and +8 above 16 (4->8->12->16->24->32->40->48->56->64)
-        // to avoid 256 MB unused layer overshoot and halve DX12 copy-growth VRAM spikes.
-        assert_eq!(next_atlas_layer_count(4, 5, 64, false), 8);
-        assert_eq!(next_atlas_layer_count(8, 9, 64, false), 12);
-        assert_eq!(next_atlas_layer_count(16, 17, 64, false), 24);
-        assert_eq!(next_atlas_layer_count(32, 33, 64, false), 40);
-        assert_eq!(next_atlas_layer_count(56, 57, 64, false), 64);
+        // Discrete GPU exponential doubling: 16 -> 32 -> 64 (2 copy-reallocs instead of 9).
+        assert_eq!(next_atlas_layer_count(16, 17, 64, false), 32);
+        assert_eq!(next_atlas_layer_count(32, 33, 64, false), 64);
+        assert_eq!(next_atlas_layer_count(64, 65, 64, false), 64);
+        assert_eq!(next_atlas_layer_count(16, 17, 32, false), 32);
     }
 
     #[test]

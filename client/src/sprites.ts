@@ -15,7 +15,7 @@ import {
 import { resourceKey, serverPath } from './server-path.js';
 import { applyAppearanceColors, type Color } from './color.js';
 import { compose, type Transform } from './transform.js';
-import { sample } from './animate.js';
+import { sample, sampleFilter } from './animate.js';
 import { sideMapGlideRowDelta, sideMapOffsetRow, sideMapStepRow } from './layer.js';
 import type { ParticleSpec } from './particles.js';
 import type { App, AppearanceFilter, Atom, ViewMsg } from './protocol.js';
@@ -216,7 +216,11 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     const b = app.b || blend;
     const inheritedTransform = (app.f ?? 0) & 8 ? undefined : transform;
     const tr = app.tr && inheritedTransform ? compose(app.tr, inheritedTransform) : app.tr ?? inheritedTransform;
-    const filters = app.filters?.length ? app.filters : undefined;
+    const filters = app.filters?.length
+      ? (flattenState.animTime !== null && app.filters.some(f => f.an?.length)
+          ? app.filters.map(f => sampleFilter(f, flattenState.animTime!))
+          : app.filters)
+      : undefined;
     // Reference: filters apply to the main icon plus its maptext and particles.
     // KEEP_TOGETHER adds the underlay/overlay composite. Either way the
     // filtered set renders to one surface before the filters run, and groups
@@ -266,7 +270,11 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
       const planeChange = capp.p !== undefined && capp.p > FLOAT_PLANE && capp.p !== pl;
       const keepApart = ((capp.f ?? 0) & 64) !== 0;
       const detached = keepApart || planeChange;
-      const childLockedSideY = !detached && (lockedSideY || keepTogether);
+      // Multi-tile KEEP_TOGETHER structures (e.g. TG tram subfloor with overlays at
+      // pixel_y = +32..+128 and no offscreen composite group) sort each tile overlay
+      // on its own row rather than locking northern rows to the southwest root row.
+      const multiTileOffset = !openGroup && !lockedSideY && Math.abs(capp.y ?? 0) >= TILE;
+      const childLockedSideY = !detached && !multiTileOffset && (lockedSideY || keepTogether);
       walk(capp, d, here, pl, x, y, sy, nextBaseStepRow, nextStepRowRaw, nextPixelAccum, sr, sp, childLockedSideY,
         detached ? a : memberAlpha,
         detached ? c : memberColors,

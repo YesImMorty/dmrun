@@ -85,7 +85,8 @@ export class MapFeedback {
     const frame = clickPulseFrame(now - pulse.started, reduce);
     if (!frame) { pulse.node.remove(); return false; }
     const [left, top] = pulse.position();
-    Object.assign(pulse.node.style, { left: `${left}%`, top: `${top}%`, scale: String(frame.scale), opacity: String(frame.opacity) });
+    pulse.node.style.transform = `translate3d(${left}cqw, ${top}cqh, 0) translate(-50%, -50%) scale(${frame.scale})`;
+    pulse.node.style.opacity = String(frame.opacity);
     return true;
   }
 
@@ -97,10 +98,20 @@ export class MapFeedback {
   }
 }
 
-const utf8 = new TextEncoder();
-
 export function wireBytes(data: string | ArrayBuffer): number {
-  return typeof data === 'string' ? utf8.encode(data).byteLength : data.byteLength;
+  if (typeof data !== 'string') return data.byteLength;
+  let bytes = 0;
+  for (let i = 0; i < data.length; i++) {
+    const code = data.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < data.length) {
+      const next = data.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
+      else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
 }
 
 /** Follow the rAF timeline with a bounded phase/period filter. A real

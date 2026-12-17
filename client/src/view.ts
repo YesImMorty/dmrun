@@ -40,14 +40,35 @@ export function glideAt(g: Glide | undefined, now: number): [number, number] {
 
 /** Only the strip still inside the moving camera can use the previous view.
  * Rows dropped inside the new rectangle (occluded, deleted, etc.) do not linger. */
-export function departingViewEdge(previous: ViewMsg, next: ViewMsg, ox: number, oy: number): Atom[] | null {
+export function departingViewEdge(previous: ViewMsg, next: ViewMsg, ox: number, oy: number): Atom[] | null;
+export function departingViewEdge(
+  previous: ViewMsg,
+  next: ViewMsg,
+  leftPx: number,
+  rightPx: number,
+  bottomPx: number,
+  topPx: number,
+): Atom[] | null;
+export function departingViewEdge(
+  previous: ViewMsg,
+  next: ViewMsg,
+  a: number,
+  b: number,
+  c?: number,
+  d?: number,
+): Atom[] | null {
   const current = new Set(next.atoms.map(row => row[0]));
   // A z change can look like a short step in x/y. Require a shared turf.
   if (!previous.atoms.some(row => row[3] === 0 && row[7] === undefined && current.has(row[0]))) return null;
   const left = next.cx - next.rx, right = next.cx + next.rx;
   const bottom = next.cy - next.ry, top = next.cy + next.ry;
-  const oldLeft = left - Math.ceil(Math.max(0, ox) / TILE), oldRight = right + Math.ceil(Math.max(0, -ox) / TILE);
-  const oldBottom = bottom - Math.ceil(Math.max(0, oy) / TILE), oldTop = top + Math.ceil(Math.max(0, -oy) / TILE);
+  const asymmetric = c !== undefined || d !== undefined;
+  const leftPx = Math.max(0, a);
+  const rightPx = Math.max(0, asymmetric ? b : -a);
+  const bottomPx = Math.max(0, asymmetric ? (c ?? 0) : b);
+  const topPx = Math.max(0, asymmetric ? (d ?? 0) : -b);
+  const oldLeft = left - Math.ceil(leftPx / TILE), oldRight = right + Math.ceil(rightPx / TILE);
+  const oldBottom = bottom - Math.ceil(bottomPx / TILE), oldTop = top + Math.ceil(topPx / TILE);
   const revoked = next.edgeForget && new Set(next.edgeForget.map(([x, y]) => `${x},${y}`));
   return previous.atoms.filter(([id, x, y]) =>
     !current.has(id) && !revoked?.has(`${x},${y}`) && (x < left || x > right || y < bottom || y > top)

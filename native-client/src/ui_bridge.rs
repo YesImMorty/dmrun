@@ -331,11 +331,20 @@ impl OutboundState {
     fn send_or_buffer(&mut self, text: String) {
         if self.shell_ready {
             if let Some(tx) = self.active_tx.as_ref() {
-                if tx.send(text.clone()).is_ok() {
-                    return;
+                match tx.send(text) {
+                    Ok(()) => return,
+                    Err(mpsc::error::SendError(unsent)) => {
+                        // Active sink closed unexpectedly — re-buffer without cloning until shell reconnects.
+                        self.shell_ready = false;
+                        self.active_tx = None;
+                        if self.buffered.len() >= MAX_PRE_READY_BUFFER {
+                            self.buffered.pop_front();
+                        }
+                        self.buffered.push_back(unsent);
+                        return;
+                    }
                 }
             }
-            // Active sink closed unexpectedly — re-buffer until shell reconnects.
             self.shell_ready = false;
             self.active_tx = None;
         }
@@ -355,8 +364,8 @@ impl OutboundState {
         let mut flushed = 0usize;
         if let Some(tx) = self.active_tx.as_ref() {
             while let Some(msg) = self.buffered.pop_front() {
-                if tx.send(msg.clone()).is_err() {
-                    self.buffered.push_front(msg);
+                if let Err(mpsc::error::SendError(unsent)) = tx.send(msg) {
+                    self.buffered.push_front(unsent);
                     self.shell_ready = false;
                     self.active_tx = None;
                     break;
@@ -1160,6 +1169,12 @@ impl UiBridgeHandle {
     }
 
     fn send_typed_json(&self, tag: &str, payload: &Value) {
+        if let Value::Object(map) = payload {
+            if map.get("t").and_then(Value::as_str) == Some(tag) {
+                self.send_json(payload);
+                return;
+            }
+        }
         let mut msg = match payload {
             Value::Object(map) => Value::Object(map.clone()),
             other => serde_json::json!({ "payload": other }),

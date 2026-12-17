@@ -15,6 +15,39 @@ const UPLOAD_PIXEL_BUDGET = 512 * 512;
 const BURST_PIXEL_BUDGET = 8 * UPLOAD_PIXEL_BUDGET;
 const UPLOAD_TIME_BUDGET_MS = 3.5;
 const BURST_TIME_BUDGET_MS = 8.0;
+const DYNAMIC_ATLAS_SIZE = 2048;
+const DYNAMIC_ATLAS_MAX_FRAME = 128;
+const DYNAMIC_ATLAS_BYTES = DYNAMIC_ATLAS_SIZE * DYNAMIC_ATLAS_SIZE * 4;
+
+interface AtlasShelf {
+  y: number;
+  cellW: number;
+  cellH: number;
+  nextX: number;
+  freeX: number[];
+}
+interface AtlasPage {
+  key: string;
+  surface: GPUSurface;
+  entry: TextureEntry;
+  binary: boolean;
+  shelves: AtlasShelf[];
+  nextY: number;
+  pinnedEpoch: number;
+  slots: Set<AtlasSlot>;
+}
+interface AtlasSlot {
+  key: string;
+  page: AtlasPage;
+  shelf: AtlasShelf;
+  x: number;
+  y: number;
+  epoch: number;
+  alive: boolean;
+  region: GLTextureRegion;
+  cells?: Map<number, CachedCell>;
+  cell?: number;
+}
 
 interface TextureEntry {
   key: string;
@@ -23,8 +56,17 @@ interface TextureEntry {
   epoch: number;
   cells?: Map<number, CachedCell>;
   cell?: number;
+  atlasPage?: AtlasPage;
 }
-interface CachedCell { owner: TextureEntry; region: GLTextureRegion }
+interface CachedCell { owner?: TextureEntry; slot?: AtlasSlot; region: GLTextureRegion }
+
+function atlasBucket(size: number): number {
+  if (size <= 32) return 32;
+  if (size <= 48) return 48;
+  if (size <= 64) return 64;
+  if (size <= 96) return 96;
+  return 128;
+}
 
 function binaryAlpha(pixels: ArrayLike<number>): boolean {
   for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 0 && pixels[i] !== 255) return false;
@@ -36,6 +78,7 @@ function binaryAlpha(pixels: ArrayLike<number>): boolean {
 export class GLTextures {
   private ids = new WeakMap<object, number>();
   private nextId = 0;
+  private nextAtlasPageId = 0;
   private decoded = new WeakMap<object, {
     rawId: number; iw: number; ih: number; width: number; height: number;
     cropped: boolean; cells: Map<number, CachedCell>;
@@ -45,6 +88,9 @@ export class GLTextures {
   private entries = new Map<string, TextureEntry>();
   private bySurface = new WeakMap<GPUSurface, TextureEntry>();
   private surfaceTiles = new WeakMap<GPUSurface, Map<number, number>>();
+  private atlasPages: AtlasPage[] = [];
+  private atlasSlots = new Map<string, AtlasSlot>();
+  private slotByUv = new WeakMap<readonly number[], AtlasSlot>();
   // A single cold atlas must also fit the budget on the CPU upload fallback.
   static wholeAtlasPixels = UPLOAD_PIXEL_BUDGET;
   private uploadedPixels = 0;
@@ -56,6 +102,10 @@ export class GLTextures {
    * view needs are not all touched in every frame. The limit must hold the
    * atlases of a whole view, or every changed frame re-uploads them. */
   constructor(private gpu: GPUBackend, private limit = 256 * 1024 * 1024) {}
+
+  private get maxAtlasPages(): number {
+    return Math.max(1, Math.min(4, Math.floor(this.limit / DYNAMIC_ATLAS_BYTES)));
+  }
 
   private id(value: object): number {
     let id = this.ids.get(value);
@@ -78,13 +128,24 @@ export class GLTextures {
     for (const [key, entry] of this.entries) {
       if (this.bytes <= this.limit) break;
       if (entry.epoch === this.epoch) break;
-      if (entry.cell === undefined) entry.cells?.clear();
-      else entry.cells?.delete(entry.cell);
+      if (entry.atlasPage) {
+        this.clearAtlasPageSlots(entry.atlasPage);
+        const idx = this.atlasPages.indexOf(entry.atlasPage);
+        if (idx >= 0) this.atlasPages.splice(idx, 1);
+      } else if (entry.cell === undefined) {
+        entry.cells?.clear();
+      } else {
+        entry.cells?.delete(entry.cell);
+      }
       this.entries.delete(key); this.bySurface.delete(entry.surface);
       this.bytes -= entry.bytes; this.gpu.destroy(entry.surface);
     }
   }
   dispose(): void {
+    for (const slot of this.atlasSlots.values()) slot.alive = false;
+    this.atlasSlots.clear();
+    this.atlasPages = [];
+    this.slotByUv = new WeakMap();
     for (const entry of this.entries.values()) this.gpu.destroy(entry.surface);
     this.decoded = new WeakMap();
     this.entries.clear(); this.bySurface = new WeakMap(); this.surfaceTiles = new WeakMap(); this.bytes = 0;
@@ -94,9 +155,100 @@ export class GLTextures {
     this.entries.set(entry.key, entry);
     entry.epoch = this.epoch;
   }
-  pin(surface: GPUSurface): boolean {
+  private touchAtlasSlot(slot: AtlasSlot) {
+    this.atlasSlots.delete(slot.key);
+    this.atlasSlots.set(slot.key, slot);
+    slot.epoch = this.epoch;
+    this.touch(slot.page.entry);
+  }
+  private releaseAtlasSlot(slot: AtlasSlot) {
+    slot.alive = false;
+    this.atlasSlots.delete(slot.key);
+    slot.page.slots.delete(slot);
+    if (slot.cell !== undefined) slot.cells?.delete(slot.cell);
+    slot.shelf.freeX.push(slot.x);
+  }
+  private clearAtlasPageSlots(page: AtlasPage) {
+    for (const slot of page.slots) {
+      slot.alive = false;
+      this.atlasSlots.delete(slot.key);
+      if (slot.cell !== undefined) slot.cells?.delete(slot.cell);
+    }
+    page.slots.clear();
+    page.shelves.length = 0;
+    page.nextY = 0;
+  }
+  private allocateAtlasSlot(aw: number, ah: number, binary: boolean): { page: AtlasPage; shelf: AtlasShelf; x: number; y: number } | null {
+    const cellW = atlasBucket(aw), cellH = atlasBucket(ah);
+    // 1. Reuse a free slot or append on an existing matching shelf.
+    for (const page of this.atlasPages) {
+      if (page.binary !== binary) continue;
+      for (const shelf of page.shelves) {
+        if (shelf.cellW !== cellW || shelf.cellH !== cellH) continue;
+        if (shelf.freeX.length > 0) return { page, shelf, x: shelf.freeX.pop()!, y: shelf.y };
+        if (shelf.nextX + cellW <= DYNAMIC_ATLAS_SIZE) {
+          const x = shelf.nextX;
+          shelf.nextX += cellW;
+          return { page, shelf, x, y: shelf.y };
+        }
+      }
+      if (page.nextY + cellH <= DYNAMIC_ATLAS_SIZE) {
+        const shelf: AtlasShelf = { y: page.nextY, cellW, cellH, nextX: cellW, freeX: [] };
+        page.nextY += cellH;
+        page.shelves.push(shelf);
+        return { page, shelf, x: 0, y: shelf.y };
+      }
+    }
+    // 2. Allocate a new 2048x2048 page if under dynamic atlas page cap.
+    if (this.atlasPages.length < this.maxAtlasPages) {
+      const surface = this.gpu.create(DYNAMIC_ATLAS_SIZE, DYNAMIC_ATLAS_SIZE);
+      surface.smooth = false;
+      surface.binaryAlpha = binary;
+      const key = `dynamic-atlas:${++this.nextAtlasPageId}`;
+      this.put(key, surface);
+      const entry = this.entries.get(key)!;
+      const shelf: AtlasShelf = { y: 0, cellW, cellH, nextX: cellW, freeX: [] };
+      const page: AtlasPage = {
+        key, surface, entry, binary, shelves: [shelf], nextY: cellH, pinnedEpoch: 0, slots: new Set(),
+      };
+      entry.atlasPage = page;
+      this.atlasPages.push(page);
+      return { page, shelf, x: 0, y: 0 };
+    }
+    // 3. Evict the oldest LRU slot of matching bucket not used/pinned this frame.
+    for (const slot of this.atlasSlots.values()) {
+      if (slot.epoch === this.epoch || slot.page.pinnedEpoch === this.epoch) continue;
+      if (slot.page.binary !== binary || slot.shelf.cellW !== cellW || slot.shelf.cellH !== cellH) continue;
+      this.releaseAtlasSlot(slot);
+      return { page: slot.page, shelf: slot.shelf, x: slot.shelf.freeX.pop()!, y: slot.shelf.y };
+    }
+    // 4. Recycle an entire cold LRU page of matching binary kind without reallocating GPU memory.
+    let oldestPage: AtlasPage | undefined;
+    for (const page of this.atlasPages) {
+      if (page.binary !== binary || page.entry.epoch === this.epoch || page.pinnedEpoch === this.epoch) continue;
+      if (!oldestPage || page.entry.epoch < oldestPage.entry.epoch) oldestPage = page;
+    }
+    if (oldestPage) {
+      this.clearAtlasPageSlots(oldestPage);
+      const shelf: AtlasShelf = { y: 0, cellW, cellH, nextX: cellW, freeX: [] };
+      oldestPage.shelves.push(shelf);
+      oldestPage.nextY = cellH;
+      return { page: oldestPage, shelf, x: 0, y: 0 };
+    }
+    return null;
+  }
+  pin(surface: GPUSurface, uv?: readonly number[]): boolean {
     const entry = this.bySurface.get(surface);
     if (!entry) return false;
+    if (entry.atlasPage) {
+      if (uv) {
+        const slot = this.slotByUv.get(uv);
+        if (!slot || !slot.alive || slot.page !== entry.atlasPage) return false;
+        this.touchAtlasSlot(slot);
+        return true;
+      }
+      entry.atlasPage.pinnedEpoch = this.epoch;
+    }
     this.touch(entry);
     return true;
   }
@@ -229,15 +381,27 @@ export class GLTextures {
       }
       const hit = decoded.cells.get(cell);
       if (hit) {
-        this.touch(hit.owner);
+        if (hit.slot) this.touchAtlasSlot(hit.slot);
+        else if (hit.owner) this.touch(hit.owner);
         return hit.region;
       }
     }
-    const uv: GLTextureRegion['uv'] = region ? [0, 0, 1, 1]
+    let uv: GLTextureRegion['uv'] = region ? [0, 0, 1, 1]
       : [sx / iw, 1 - (sy + height) / ih, (sx + width) / iw, 1 - sy / ih];
     const key = `${this.id(image)}:${rawId}:${iw}x${ih}` + (region ? `:${sx},${sy},${width},${height}` : '');
     const [ax, ay, aw, ah] = region ? [sx, sy, width, height] : [0, 0, iw, ih];
-    let atlas = this.get(key);
+    const useDynamicAtlas = region && aw <= DYNAMIC_ATLAS_MAX_FRAME && ah <= DYNAMIC_ATLAS_MAX_FRAME && this.limit >= DYNAMIC_ATLAS_BYTES;
+    let atlasSlot: AtlasSlot | undefined;
+    let atlas: GPUSurface | undefined;
+    if (useDynamicAtlas) {
+      atlasSlot = this.atlasSlots.get(key);
+      if (atlasSlot) {
+        this.touchAtlasSlot(atlasSlot);
+        atlas = atlasSlot.page.surface;
+        uv = atlasSlot.region.uv;
+      }
+    }
+    if (!atlas) atlas = this.get(key);
     if (!atlas) {
       const pixels = aw * ah;
       const elapsedMs = this.uploads > 0 ? performance.now() - this.frameStartMs : 0;
@@ -250,35 +414,73 @@ export class GLTextures {
       }
       this.uploads++;
       this.uploadedPixels += pixels;
-      atlas = this.gpu.create(aw, ah);
-      try {
-        if (raw) {
-          const flipped = new Uint8Array(aw * ah * 4), stride = iw * 4, row = aw * 4;
-          for (let y = 0; y < ah; y++) {
-            const from = (ay + y) * stride + ax * 4;
-            flipped.set(raw.data.subarray(from, from + row), (ah - y - 1) * row);
+      let flipped: Uint8Array | undefined;
+      let crop: HTMLCanvasElement | undefined;
+      let isBinary = false;
+      if (raw) {
+        flipped = new Uint8Array(aw * ah * 4);
+        const stride = iw * 4, row = aw * 4;
+        for (let y = 0; y < ah; y++) {
+          const from = (ay + y) * stride + ax * 4;
+          flipped.set(raw.data.subarray(from, from + row), (ah - y - 1) * row);
+        }
+        isBinary = binaryAlpha(flipped);
+      } else if (region) {
+        crop = bandCanvas(image, ax, ay, aw, ah) ?? undefined;
+        if (!crop) {
+          crop = cropCanvas(aw, ah);
+          // A GPU-backed temporary would synchronously drain the render queue.
+          crop.getContext('2d', { willReadFrequently: true })!.drawImage(image, ax, ay, aw, ah, 0, 0, aw, ah);
+        }
+      }
+      const packed = useDynamicAtlas ? this.allocateAtlasSlot(aw, ah, isBinary) : null;
+      if (packed) {
+        const { page, shelf, x, y } = packed;
+        try {
+          if (flipped) this.gpu.upload(page.surface, flipped, [x, y, aw, ah]);
+          else this.gpu.uploadImage(page.surface, crop!, false, [x, y]);
+        } catch (error) {
+          shelf.freeX.push(x);
+          throw error;
+        }
+        uv = [x / DYNAMIC_ATLAS_SIZE, y / DYNAMIC_ATLAS_SIZE, (x + aw) / DYNAMIC_ATLAS_SIZE, (y + ah) / DYNAMIC_ATLAS_SIZE];
+        atlas = page.surface;
+        atlasSlot = {
+          key, page, shelf, x, y, epoch: this.epoch, alive: true,
+          region: { image: page.surface, uv },
+        };
+        this.atlasSlots.set(key, atlasSlot);
+        this.slotByUv.set(uv, atlasSlot);
+        page.slots.add(atlasSlot);
+        this.touchAtlasSlot(atlasSlot);
+      } else {
+        atlas = this.gpu.create(aw, ah);
+        try {
+          if (flipped) {
+            this.gpu.upload(atlas, flipped);
+            atlas.binaryAlpha = isBinary;
+          } else if (crop) {
+            this.gpu.uploadImage(atlas, crop);
+          } else {
+            this.gpu.uploadImage(atlas, image);
           }
-          this.gpu.upload(atlas, flipped);
-          atlas.binaryAlpha = binaryAlpha(flipped);
-        } else if (region) {
-          let crop = bandCanvas(image, ax, ay, aw, ah);
-          if (!crop) {
-            crop = cropCanvas(aw, ah);
-            // A GPU-backed temporary would synchronously drain the render queue.
-            crop.getContext('2d', { willReadFrequently: true })!.drawImage(image, ax, ay, aw, ah, 0, 0, aw, ah);
-          }
-          this.gpu.uploadImage(atlas, crop);
-        } else this.gpu.uploadImage(atlas, image);
-      } catch (error) { this.gpu.destroy(atlas); throw error; }
-      this.put(key, atlas);
+        } catch (error) { this.gpu.destroy(atlas); throw error; }
+        this.put(key, atlas);
+      }
     }
     if (!colors.length) {
-      const result = { image: atlas, uv };
+      const result = atlasSlot ? atlasSlot.region : { image: atlas, uv };
       if (aligned && decoded) {
-        const owner = this.entries.get(key)!;
-        owner.cells = decoded.cells;
-        owner.cell = region ? cell : undefined;
-        decoded.cells.set(cell, { owner, region: result });
+        if (atlasSlot) {
+          atlasSlot.cells = decoded.cells;
+          atlasSlot.cell = cell;
+          decoded.cells.set(cell, { slot: atlasSlot, region: result });
+        } else {
+          const owner = this.entries.get(key)!;
+          owner.cells = decoded.cells;
+          owner.cell = region ? cell : undefined;
+          decoded.cells.set(cell, { owner, region: result });
+        }
       }
       return result;
     }

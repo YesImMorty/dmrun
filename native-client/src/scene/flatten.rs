@@ -624,7 +624,15 @@ pub fn flatten_atom_with_side_map_glide(
             .map(|list| {
                 list.iter()
                     .map(|f| {
-                        let mut nf = f.clone();
+                        let mut nf = if let Some(ctx) = anim_ctx {
+                            if f.an.as_ref().is_some_and(|t| !t.is_empty()) {
+                                crate::scene::sample_filter_at(f, ctx.world_time)
+                            } else {
+                                f.clone()
+                            }
+                        } else {
+                            f.clone()
+                        };
                         // Normalize BYOND rays filter flags default to 3.
                         if nf.filter_type.as_deref() == Some("rays") && nf.flags.is_none() {
                             nf.flags = Some(3);
@@ -778,7 +786,13 @@ pub fn flatten_atom_with_side_map_glide(
             } else {
                 child_stack
             };
-            let child_locked_side_y = !detached && (locked_side_y || keep_together);
+            // Multi-tile KEEP_TOGETHER structures (e.g. TG tram subfloor with overlays at
+            // pixel_y = +32..+128 and no offscreen composite group) sort each tile overlay
+            // on its own row rather than locking northern rows to the southwest root row.
+            let multi_tile_offset =
+                !open_group && !locked_side_y && capp.y.unwrap_or(0.0).abs() >= 32.0;
+            let child_locked_side_y =
+                !detached && !multi_tile_offset && (locked_side_y || keep_together);
             walk(
                 capp,
                 atom_id,
@@ -984,11 +998,12 @@ pub fn flatten_atom_with_side_map_glide(
 /// BYOND `screen_loc` parser (ranges, swapped axis keywords, secondary-map filtering).
 pub use dmrun_client_core::screen_loc::{parse_screen_loc, parse_screen_positions};
 
-/// If `piece` targets a secondary BYOND `MAP` control (e.g. `"character_preview_map:CENTER"`
-/// or `"character_preview_[0x2001234]:1,1"`), return `(lowercased_map_id, inner_screen_loc)`.
-/// Primary map prefixes (`"map"`, `"*.map"`) and BYOND anchor keywords (`CENTER`, `NORTH`, ...)
-/// return `None`.
-pub fn split_secondary_map_screen_loc(spec: &str) -> Option<(String, String)> {
+/// Borrowed zero-allocation core of [`split_secondary_map_screen_loc`].
+#[inline]
+fn split_secondary_map_screen_loc_borrowed(spec: &str) -> Option<(&str, &str)> {
+    if !spec.as_bytes().contains(&b':') {
+        return None;
+    }
     let trimmed = spec.trim();
     let (prefix, rest) = trimmed.split_once(':')?;
     let p = prefix.trim();
@@ -996,45 +1011,59 @@ pub fn split_secondary_map_screen_loc(spec: &str) -> Option<(String, String)> {
     if p.is_empty() || rest.is_empty() {
         return None;
     }
-    let first = p.as_bytes()[0];
+    let pb = p.as_bytes();
+    let first = pb[0];
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return None;
     }
     // Match `client/src/view.ts:94` (`/^([a-z_][^:,\s]*):(.*)$/i`) so tg refs like
     // `"character_preview_[0x2001234]:1,1"` are accepted cleanly.
-    if p.bytes()
-        .any(|b| b == b',' || b.is_ascii_whitespace() || b == b':')
+    if pb
+        .iter()
+        .any(|&b| b == b',' || b.is_ascii_whitespace() || b == b':')
     {
         return None;
     }
-    let up = p.to_ascii_uppercase();
-    if up == "MAP" || up.ends_with(".MAP") {
+    if p.eq_ignore_ascii_case("MAP")
+        || (pb.len() >= 4 && pb[pb.len() - 4..].eq_ignore_ascii_case(b".MAP"))
+    {
         return None;
     }
-    const KWS: [&str; 9] = [
-        "CENTER", "WEST", "EAST", "NORTH", "SOUTH", "LEFT", "RIGHT", "TOP", "BOTTOM",
+    const KWS: [&[u8]; 9] = [
+        b"CENTER", b"WEST", b"EAST", b"NORTH", b"SOUTH", b"LEFT", b"RIGHT", b"TOP", b"BOTTOM",
     ];
     if KWS.iter().any(|kw| {
-        up == *kw
-            || up
-                .strip_prefix(kw)
-                .is_some_and(|r| r.starts_with('+') || r.starts_with('-') || r.starts_with(' '))
+        pb.len() >= kw.len()
+            && pb[..kw.len()].eq_ignore_ascii_case(kw)
+            && (pb.len() == kw.len() || matches!(pb[kw.len()], b'+' | b'-' | b' '))
     }) {
         return None;
     }
-    Some((p.to_ascii_lowercase(), rest.to_string()))
+    Some((p, rest))
+}
+
+/// If `piece` targets a secondary BYOND `MAP` control (e.g. `"character_preview_map:CENTER"`
+/// or `"character_preview_[0x2001234]:1,1"`), return `(lowercased_map_id, inner_screen_loc)`.
+/// Primary map prefixes (`"map"`, `"*.map"`) and BYOND anchor keywords (`CENTER`, `NORTH`, ...)
+/// return `None`.
+pub fn split_secondary_map_screen_loc(spec: &str) -> Option<(String, String)> {
+    split_secondary_map_screen_loc_borrowed(spec)
+        .map(|(p, rest)| (p.to_ascii_lowercase(), rest.to_string()))
 }
 
 /// Returns `true` when every semicolon-separated piece of `spec` targets a secondary map control
 /// (e.g. `"character_preview_map:CENTER"` or `"preview:1,1"`) rather than the main map.
 pub fn is_secondary_map_screen_loc(spec: &str) -> bool {
+    if !spec.as_bytes().contains(&b':') {
+        return false;
+    }
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return false;
     }
     trimmed
         .split(';')
-        .all(|piece| split_secondary_map_screen_loc(piece).is_some())
+        .all(|piece| split_secondary_map_screen_loc_borrowed(piece).is_some())
 }
 
 /// Serializable draw op matching `client/src/sprites.ts::DrawOp` 1:1 for `native_submap_ops`
@@ -1171,6 +1200,9 @@ pub fn extract_submap_batches(
     let mut by_map: HashMap<String, SubmapParts<'_>> = HashMap::new();
 
     for scr in screen {
+        if !scr.screen_loc.as_bytes().contains(&b':') {
+            continue;
+        }
         for piece in scr.screen_loc.split(';') {
             let Some((map_id, inner_loc)) = split_secondary_map_screen_loc(piece) else {
                 continue;
@@ -2529,5 +2561,100 @@ mod tests {
         assert_eq!(ghost.layers()[0].icon, "icons/mob/human.dmi");
         assert!(!ghost.layers().iter().any(|o| o.icon.contains("light_256")));
         assert!(!ghost.layers().iter().any(|o| o.icon.contains("eyes")));
+    }
+
+    #[test]
+    fn multi_tile_keep_together_tram_subfloor_and_hos_wood_table_ordering() {
+        let atom = |id: u64, x: i32, y: i32, rank: u8, app: App| AtomRow {
+            id,
+            x,
+            y,
+            rank,
+            name: format!("a_{id}").into(),
+            app: Arc::new(app),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+
+        // 1) Multi-tile KEEP_TOGETHER tram subfloor (f = PIXEL_SCALE | KEEP_TOGETHER = 544)
+        //    has overlays at pixel_y = +32..+128; each upper tile must sort on its actual row
+        //    behind floors (2.58), benches (3.0), doors (2.59), and mobs (4.0).
+        let tram = atom(
+            1301,
+            65,
+            130,
+            1,
+            App {
+                i: Some("tram.dmi".into()),
+                s: Some("subfloor_130".into()),
+                p: Some(-4),
+                l: Some(2.57),
+                f: Some(544),
+                o: Some(vec![
+                    App { i: Some("tram.dmi".into()), s: Some("subfloor_131".into()), y: Some(32.0), ..Default::default() },
+                    App { i: Some("tram.dmi".into()), s: Some("subfloor_132".into()), y: Some(64.0), ..Default::default() },
+                    App { i: Some("tram.dmi".into()), s: Some("subfloor_134".into()), y: Some(128.0), ..Default::default() },
+                ]),
+                ..Default::default()
+            },
+        );
+        let floor_131 = atom(1302, 65, 131, 1, App { i: Some("tram.dmi".into()), s: Some("floor_131".into()), p: Some(-4), l: Some(2.58), ..Default::default() });
+        let bench_132 = atom(1303, 65, 132, 1, App { i: Some("tram.dmi".into()), s: Some("bench_132".into()), p: Some(-4), l: Some(3.0), ..Default::default() });
+        let cat_132 = atom(1304, 65, 132, 2, App { i: Some("mob.dmi".into()), s: Some("cat_132".into()), p: Some(-4), l: Some(4.0), f: Some(KEEP_TOGETHER), ..Default::default() });
+        let door_134 = atom(1305, 65, 134, 1, App { i: Some("tram.dmi".into()), s: Some("door_134".into()), p: Some(-4), l: Some(2.59), ..Default::default() });
+
+        let mut ops = Vec::new();
+        let mut mt = Vec::new();
+        let mut seq = 1u64;
+        for row in [&tram, &floor_131, &bench_132, &cat_132, &door_134] {
+            flatten_atom_with_side_map(row, &mut ops, &mut mt, &mut seq, None, None, true);
+        }
+        let ordered = order_grouped_ops(ops);
+        let pos = |state: &str| ordered.iter().position(|o| !o.group_anchor && o.state == state).unwrap();
+        assert!(pos("subfloor_131") < pos("floor_131"));
+        assert!(pos("subfloor_132") < pos("bench_132"));
+        assert!(pos("subfloor_132") < pos("cat_132"));
+        assert!(pos("subfloor_134") < pos("door_134"));
+
+        // 2) Single-tile KEEP_TOGETHER overhang (|y| < 32) remains locked to parent's row.
+        let naga = atom(
+            1306,
+            10,
+            11,
+            2,
+            App {
+                i: Some("mob.dmi".into()),
+                s: Some("naga_body".into()),
+                p: Some(-4),
+                l: Some(4.0),
+                f: Some(KEEP_TOGETHER),
+                o: Some(vec![App { i: Some("mob.dmi".into()), s: Some("naga_tail".into()), y: Some(-12.0), ..Default::default() }]),
+                ..Default::default()
+            },
+        );
+        let south_wall = atom(1307, 10, 10, 1, App { i: Some("wall.dmi".into()), s: Some("south_wall".into()), p: Some(-4), l: Some(3.1), ..Default::default() });
+        let mut naga_ops = Vec::new();
+        for row in [&naga, &south_wall] {
+            flatten_atom_with_side_map(row, &mut naga_ops, &mut mt, &mut seq, None, None, true);
+        }
+        let naga_states: Vec<String> = order_grouped_ops(naga_ops).into_iter().filter(|o| !o.group_anchor).map(|o| o.state).collect();
+        assert_eq!(naga_states, vec!["naga_body", "naga_tail", "south_wall"]);
+
+        // 3) HoS wooden table: hourglass on north wood table (y = -12) draws above south wood table.
+        let wood_n = atom(1401, 173, 138, 1, App { i: Some("t.dmi".into()), s: Some("wood_n".into()), p: Some(-4), l: Some(2.8), ..Default::default() });
+        let wood_s = atom(1402, 173, 137, 1, App { i: Some("t.dmi".into()), s: Some("wood_s".into()), p: Some(-4), l: Some(2.8), ..Default::default() });
+        let hourglass = atom(1403, 173, 138, 1, App { i: Some("i.dmi".into()), s: Some("hourglass".into()), p: Some(-4), l: Some(3.0), x: Some(-4.0), y: Some(-12.0), ..Default::default() });
+        let mut wood_ops = Vec::new();
+        for row in [&wood_n, &wood_s, &hourglass] {
+            flatten_atom_with_side_map(row, &mut wood_ops, &mut mt, &mut seq, None, None, true);
+        }
+        let wood_ordered = order_grouped_ops(wood_ops);
+        let wpos = |state: &str| wood_ordered.iter().position(|o| !o.group_anchor && o.state == state).unwrap();
+        assert!(wpos("wood_n") < wpos("hourglass"));
+        assert!(wpos("wood_s") < wpos("hourglass"));
     }
 }

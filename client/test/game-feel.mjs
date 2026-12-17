@@ -90,10 +90,11 @@ test('map feedback repositions and clears click rings', t => {
   let left = 21;
   feedback.pulse(0, () => [left, 40]);
   const pulse = layer.querySelector('.click-pulse');
-  assert.equal(pulse.style.left, '21%');
+  assert.equal(pulse.style.left, '');
+  assert.match(pulse.style.transform, /^translate3d\(21cqw, 40cqh, 0\) translate\(-50%, -50%\) scale\(/);
   left = 33;
   feedback.update(90);
-  assert.equal(pulse.style.left, '33%');
+  assert.match(pulse.style.transform, /^translate3d\(33cqw, 40cqh, 0\) translate\(-50%, -50%\) scale\(/);
   reduce = true;
   feedback.update(91);
   feedback.pulse(91, () => [1, 2]);

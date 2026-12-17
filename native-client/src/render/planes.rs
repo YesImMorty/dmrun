@@ -1,5 +1,184 @@
 use super::*;
+
+#[inline]
+fn union_scissor(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    if a[2] == 0 || a[3] == 0 {
+        return b;
+    }
+    if b[2] == 0 || b[3] == 0 {
+        return a;
+    }
+    let x0 = a[0].min(b[0]);
+    let y0 = a[1].min(b[1]);
+    let x1 = a[0].saturating_add(a[2]).max(b[0].saturating_add(b[2]));
+    let y1 = a[1].saturating_add(a[3]).max(b[1].saturating_add(b[3]));
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+#[inline]
+fn clamp_scissor_rect(rect: [u32; 4], full_w: u32, full_h: u32) -> Option<[u32; 4]> {
+    let x = rect[0].min(full_w);
+    let y = rect[1].min(full_h);
+    let w = rect[2].min(full_w.saturating_sub(x));
+    let h = rect[3].min(full_h.saturating_sub(y));
+    (w > 0 && h > 0).then_some([x, y, w, h])
+}
+
+/// Decide whether writing `slot` with `scissor` can skip a full-viewport `LoadOp::Clear` by
+/// wiping only the previous dirty scissor rect with `fs_clear_transparent` (`BlendState::REPLACE`).
+/// Always falls back to `LoadOp::Clear(TRANSPARENT)` on first use each frame or after an unscissored write.
+#[inline]
+fn prepare_slot_clear(
+    slot_dirty: &mut Vec<Option<Option<[u32; 4]>>>,
+    slot: usize,
+    scissor: Option<[u32; 4]>,
+    full_w: u32,
+    full_h: u32,
+) -> (wgpu::LoadOp<wgpu::Color>, Option<[u32; 4]>) {
+    if slot >= slot_dirty.len() {
+        slot_dirty.resize(slot + 1, None);
+    }
+    let prev = slot_dirty[slot];
+    slot_dirty[slot] = Some(scissor);
+    if let (Some(_cur), Some(Some(prev_rect))) = (scissor, prev) {
+        let Some(clamped) = clamp_scissor_rect(prev_rect, full_w, full_h) else {
+            return (wgpu::LoadOp::Load, None);
+        };
+        let prev_area = u64::from(clamped[2]) * u64::from(clamped[3]);
+        let full_area = u64::from(full_w.max(1)) * u64::from(full_h.max(1));
+        if prev_area * 4 <= full_area {
+            return (wgpu::LoadOp::Load, Some(clamped));
+        }
+    }
+    (wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), None)
+}
+
+#[inline]
+fn expand_slot_dirty(
+    slot_dirty: &mut Vec<Option<Option<[u32; 4]>>>,
+    slot: usize,
+    scissor: Option<[u32; 4]>,
+) {
+    if slot >= slot_dirty.len() {
+        slot_dirty.resize(slot + 1, None);
+    }
+    slot_dirty[slot] = match (slot_dirty[slot], scissor) {
+        (Some(Some(prev)), Some(cur)) => Some(Some(union_scissor(prev, cur))),
+        _ => Some(None),
+    };
+}
+
+#[inline]
+fn mark_slot_full_dirty(slot_dirty: &mut Vec<Option<Option<[u32; 4]>>>, slot: usize) {
+    if slot >= slot_dirty.len() {
+        slot_dirty.resize(slot + 1, None);
+    }
+    slot_dirty[slot] = Some(None);
+}
+
+#[inline]
+fn mark_slot_clean(slot_dirty: &mut Vec<Option<Option<[u32; 4]>>>, slot: usize) {
+    if slot >= slot_dirty.len() {
+        slot_dirty.resize(slot + 1, None);
+    }
+    slot_dirty[slot] = Some(Some([0, 0, 0, 0]));
+}
+
+struct PreparedDirectRelay {
+    direct_fullscreen: bool,
+    pipe_idx: usize,
+    src_key: BgTexKey,
+    use_linear_bg: bool,
+    uniform_offset: u32,
+}
+
 impl WgpuCompositor {
+    fn ensure_clear_transparent_pipeline(&mut self, device: &wgpu::Device) -> wgpu::RenderPipeline {
+        self.world_pipelines
+            .entry("fs_clear_transparent")
+            .or_insert_with(|| {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("dmrun_clear_transparent_layout"),
+                    bind_group_layouts: &[],
+                    push_constant_ranges: &[],
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("dmrun_clear_transparent_pipeline"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader_module,
+                        entry_point: Some("vs_quad"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader_module,
+                        entry_point: Some("fs_clear_transparent"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: TARGET_FORMAT,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
+                })
+            })
+            .clone()
+    }
+
+    fn flush_pending_scene_composites(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_target_key: BgTexKey,
+        scene_cleared: &mut bool,
+        pending: &mut Vec<(usize, usize, u32)>,
+        draw_calls: &mut usize,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let load_op = if *scene_cleared {
+            wgpu::LoadOp::Load
+        } else {
+            *scene_cleared = true;
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+        };
+        let scene_view = self.resolve_bg_tex_view(scene_target_key);
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dmrun_ss13_plane_hw_composite_batch"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: load_op,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        let mut last_pipe: Option<usize> = None;
+        for (src_slot, pipe_idx, offset) in pending.drain(..) {
+            if last_pipe != Some(pipe_idx) {
+                rpass.set_pipeline(&self.plane_composite_pipelines[pipe_idx]);
+                last_pipe = Some(pipe_idx);
+            }
+            let src_key = BgTexKey::PlaneTarget(src_slot);
+            let bg = &self.cached_post_bgs[&(src_key, src_key)];
+            rpass.set_bind_group(0, bg, &[offset]);
+            rpass.draw(0..4, 0..1);
+            *draw_calls += 1;
+        }
+    }
     /// Execute the real SS13 multi-plane + `KEEP_TOGETHER` group + 14-filter composition DAG
     /// (`PLANE_MASTER`, `BLEND_MULTIPLY`/`ADD`/`SUBTRACT`/`INSET`, `*` plane & sprite render targets,
     /// positioned/transformed `render_source` relays, and all 14 BYOND filters on BOTH planes and
@@ -69,6 +248,8 @@ impl WgpuCompositor {
         mp.referenced_source_names.clear();
         mp.sprite_target_slots.clear();
         mp.rendered_sprite_targets.clear();
+        mp.slot_dirty_rect.clear();
+        mp.pending_scene_composites.clear();
 
         let mut max_depth = 0usize;
         for (&pid, items) in &self.scratch_plane_items {
@@ -383,7 +564,7 @@ impl WgpuCompositor {
         let total_slots = scratch_base
             + 2
             + (depth_cap + 1) * 3
-            + usize::from(gi_enabled && lighting_plane_id.is_some());
+            + usize::from(gi_enabled && settings.smooth_lighting && lighting_plane_id.is_some());
         self.ensure_plane_targets(device, total_slots.max(6));
 
         let scene_target_key = if use_world_hud_split {
@@ -609,6 +790,7 @@ impl WgpuCompositor {
             final_key = BgTexKey::Output;
 
             if !hud_order.is_empty() {
+                mp.slot_dirty_rect.clear();
                 let mut hud_cleared = true;
                 let mut unused_fx = false;
                 let mut unused_rc = 0.0;
@@ -694,6 +876,8 @@ impl WgpuCompositor {
     ) {
         let reduce_plane_filters =
             settings.reduce_plane_filters || settings.preset == GraphicsPreset::Performance;
+        let mut pending_composites = std::mem::take(&mut mp.pending_scene_composites);
+        pending_composites.clear();
         let order_len = plane_slice.len();
         let mut idx = 0usize;
         while idx < order_len {
@@ -729,6 +913,13 @@ impl WgpuCompositor {
             };
 
             if is_simple(pid) {
+                self.flush_pending_scene_composites(
+                    encoder,
+                    scene_target_key,
+                    scene_cleared,
+                    &mut pending_composites,
+                    draw_calls,
+                );
                 let start_idx = idx;
                 while idx < order_len && is_simple(plane_slice[idx]) {
                     idx += 1;
@@ -859,6 +1050,20 @@ impl WgpuCompositor {
 
                 let is_active_game_plate = active_game_plate == Some(pid);
                 let ded_slot = mp.target_slot_map.get(&pid).copied();
+                // Flush batched scene composites before evaluating any plane that could overwrite
+                // a queued scratch slot (`>= scratch_base`) or recycled dedicated slot (`ded_slot`).
+                if pending_composites
+                    .iter()
+                    .any(|&(s, _, _)| s >= scratch_base || Some(s) == ded_slot)
+                {
+                    self.flush_pending_scene_composites(
+                        encoder,
+                        scene_target_key,
+                        scene_cleared,
+                        &mut pending_composites,
+                        draw_calls,
+                    );
+                }
                 let has_post = pm.as_ref().is_some_and(|m| {
                     plane_has_active_filters(&m.filters, reduce_plane_filters)
                         || m.transform.is_some()
@@ -866,8 +1071,7 @@ impl WgpuCompositor {
                 });
                 let direct_to_ded = ded_slot.is_some()
                     && pm_alpha >= 0.999
-                    && !(lighting_plane_id == Some(pid)
-                        && (settings.smooth_lighting || gi_enabled))
+                    && !(lighting_plane_id == Some(pid) && settings.smooth_lighting)
                     && !(specular_plane_id == Some(pid) && settings.smooth_lighting)
                     && !has_post
                     && !(is_active_game_plate
@@ -908,7 +1112,7 @@ impl WgpuCompositor {
 
                 let mut plane_cur = initial_slot;
                 let is_lighting_plane =
-                    lighting_plane_id == Some(pid) && (settings.smooth_lighting || gi_enabled);
+                    lighting_plane_id == Some(pid) && settings.smooth_lighting;
                 let is_smooth_specular =
                     specular_plane_id == Some(pid) && settings.smooth_lighting;
                 if is_lighting_plane || is_smooth_specular {
@@ -921,8 +1125,9 @@ impl WgpuCompositor {
                         color: [1.; 4],
                     };
                     // Legacy GPU peak extraction needs the original unsmoothed
-                    // light field. Explicit EXT2 emitters still use it for GI.
-                    if is_lighting_plane && gi_enabled {
+                    // light field only when smooth_lighting overwrites it; otherwise
+                    // GI reuses `ded_slot` directly with zero extra fullscreen copy.
+                    if is_lighting_plane && gi_enabled && settings.smooth_lighting {
                         let raw = scratch_base + 2 + (depth_cap + 1) * 3;
                         let pipe = self.composite_pipeline.clone();
                         self.draw_fx(
@@ -937,6 +1142,7 @@ impl WgpuCompositor {
                             post_slot_cursor,
                             draw_calls,
                         );
+                        mark_slot_full_dirty(&mut mp.slot_dirty_rect, raw);
                         mp.raw_light = Some(raw);
                     }
                     if settings.smooth_lighting {
@@ -962,6 +1168,7 @@ impl WgpuCompositor {
                             post_slot_cursor,
                             draw_calls,
                         );
+                        mark_slot_full_dirty(&mut mp.slot_dirty_rect, dst);
                         plane_cur = dst;
                     }
                 }
@@ -1028,6 +1235,7 @@ impl WgpuCompositor {
                         post_slot_cursor,
                         draw_calls,
                     );
+                    mark_slot_full_dirty(&mut mp.slot_dirty_rect, dst);
                     plane_cur = dst;
                     pm_alpha = 1.;
                 }
@@ -1070,6 +1278,7 @@ impl WgpuCompositor {
                             settings.gi_intensity,
                         );
                         self.rc_grid.cached = Some(grid);
+                        mark_slot_full_dirty(&mut mp.slot_dirty_rect, alt_slot);
                         plane_cur = alt_slot;
                         *draw_calls += 1;
                         *rc_encode_ms = rc_t0.elapsed().as_secs_f32() * 1000.0;
@@ -1092,6 +1301,7 @@ impl WgpuCompositor {
                             post_slot_cursor,
                             draw_calls,
                         );
+                        mark_slot_full_dirty(&mut mp.slot_dirty_rect, dst);
                         plane_cur = dst;
                         *world_fx_applied = true;
                     }
@@ -1118,6 +1328,7 @@ impl WgpuCompositor {
                             post_slot_cursor,
                             draw_calls,
                         ) {
+                            mark_slot_full_dirty(&mut mp.slot_dirty_rect, alt_slot);
                             plane_cur = alt_slot;
                             *fog_active = true;
                             *world_fx_applied = true;
@@ -1159,6 +1370,7 @@ impl WgpuCompositor {
                         rpass.set_bind_group(0, bg, &[offset]);
                         rpass.draw(0..4, 0..1);
                         *draw_calls += 1;
+                        mark_slot_full_dirty(&mut mp.slot_dirty_rect, ds);
                     }
                     mp.rendered_nonempty.insert(pid, ds);
                     // Unambiguous plane names resolve via rendered_nonempty.
@@ -1177,7 +1389,8 @@ impl WgpuCompositor {
                 }
                 (plane_cur, pm_alpha)
             };
-            // Composite visible non-star plane onto `scene_target_key` using hardware ROP blending.
+            // Queue visible non-star plane composite onto `scene_target_key` so consecutive
+            // pre-evaluated / distinct-slot planes merge into a single hardware-ROP RenderPass.
             {
                 let blend_mode = pm.as_ref().map_or(0, |m| m.blend_mode);
                 let pipe_idx = blend_mode_pipeline_index(blend_mode) as usize;
@@ -1193,34 +1406,17 @@ impl WgpuCompositor {
                 );
                 let src_key = BgTexKey::PlaneTarget(plane_cur);
                 self.ensure_post_bg(device, src_key, src_key);
-                let bg = &self.cached_post_bgs[&(src_key, src_key)];
-                let load_op = if *scene_cleared {
-                    wgpu::LoadOp::Load
-                } else {
-                    *scene_cleared = true;
-                    wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-                };
-                let scene_view = self.resolve_bg_tex_view(scene_target_key);
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("dmrun_ss13_plane_hw_composite"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: scene_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: load_op,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rpass.set_pipeline(&self.plane_composite_pipelines[pipe_idx]);
-                rpass.set_bind_group(0, bg, &[offset]);
-                rpass.draw(0..4, 0..1);
-                *draw_calls += 1;
+                pending_composites.push((plane_cur, pipe_idx, offset));
             }
         }
+        self.flush_pending_scene_composites(
+            encoder,
+            scene_target_key,
+            scene_cleared,
+            &mut pending_composites,
+            draw_calls,
+        );
+        mp.pending_scene_composites = pending_composites;
     }
 
     /// Recursively execute `PlaneDrawItem`s (`Sprites`, positioned/transformed `Relay`s, and nested
@@ -1284,22 +1480,152 @@ impl WgpuCompositor {
             }
         }
 
+        let out_w = self.output_target.width.max(1);
+        let out_h = self.output_target.height.max(1);
         let item_count = items.len();
         let mut i = 0usize;
 
         while i < item_count {
             match &items[i] {
-                PlaneDrawItem::Sprites { .. } => {
+                PlaneDrawItem::Sprites { .. }
+                | PlaneDrawItem::Relay {
+                    composed_cm: None, ..
+                } => {
+                    // Merge consecutive `Sprites` and direct (`composed_cm: None`) `Relay` items
+                    // targeting the same `dst_slot` into a single RenderPass!
                     let start = i;
-                    while i < item_count && matches!(items[i], PlaneDrawItem::Sprites { .. }) {
-                        i += 1;
+                    let mut has_direct_relay = false;
+                    let mut has_sprite = false;
+                    while i < item_count {
+                        match &items[i] {
+                            PlaneDrawItem::Sprites { .. } => {
+                                has_sprite = true;
+                                i += 1;
+                            }
+                            PlaneDrawItem::Relay {
+                                composed_cm: None, ..
+                            } => {
+                                has_direct_relay = true;
+                                i += 1;
+                            }
+                            _ => break,
+                        }
                     }
-                    let load_op = if dst_cleared {
-                        wgpu::LoadOp::Load
+
+                    // Pre-stage uniforms, pipelines, and bind groups for any direct relays in this run.
+                    let mut prepared_relays: Vec<(usize, PreparedDirectRelay)> = Vec::new();
+                    if has_direct_relay {
+                        for (rel_idx, item) in items[start..i].iter().enumerate() {
+                            let PlaneDrawItem::Relay {
+                                source_target,
+                                blend,
+                                alpha,
+                                composed_cm: None,
+                                offset_xy,
+                                pivot,
+                                transform,
+                                is_fullscreen,
+                            } = item
+                            else {
+                                continue;
+                            };
+                            let Some(src_slot) = resolve_named_target_slot(mp, source_target)
+                            else {
+                                continue;
+                            };
+                            let src_origin = mp
+                                .named_target_origins
+                                .get(source_target)
+                                .copied()
+                                .unwrap_or([0.0, 0.0]);
+                            let delta = [offset_xy[0] - src_origin[0], offset_xy[1] - src_origin[1]];
+                            let direct_fullscreen = *is_fullscreen
+                                && delta[0].abs() < 0.01
+                                && delta[1].abs() < 0.01
+                                && transform.is_none();
+                            let src_key = BgTexKey::PlaneTarget(src_slot);
+                            let pipe_idx = blend_mode_pipeline_index(*blend) as usize;
+                            let (uniform_offset, use_linear_bg) = if direct_fullscreen {
+                                let offset = self.stage_post_slot(
+                                    post_slot_cursor,
+                                    PostUniformRaw {
+                                        logical_size,
+                                        offset_xy: [0.0, 0.0],
+                                        p0: [COMPOSITE_MODE_DIRECT_COPY, *alpha, 0.0, 0.0],
+                                        p1: [0.0; 4],
+                                        color: [1.0; 4],
+                                    },
+                                );
+                                self.ensure_post_bg(device, src_key, src_key);
+                                (offset, false)
+                            } else {
+                                let eff_pivot = if mp.named_target_origins.contains_key(source_target)
+                                    && !mp.target_to_plane.get(source_target).is_some_and(|pid| {
+                                        self.cached_plane_masters
+                                            .get(pid)
+                                            .and_then(|m| m.render_target.as_deref())
+                                            == Some(source_target.as_str())
+                                    }) {
+                                    [src_origin[0] + 16.0, src_origin[1] + 16.0]
+                                } else {
+                                    *pivot
+                                };
+                                let u = build_transformed_relay_uniform_aa(
+                                    logical_size,
+                                    delta,
+                                    eff_pivot,
+                                    *transform,
+                                    *alpha,
+                                    use_linear,
+                                );
+                                let offset = self.stage_post_slot(post_slot_cursor, u);
+                                self.ensure_transformed_relay_pipeline(device, pipe_idx);
+                                if use_linear {
+                                    self.ensure_post_bg_linear(device, src_key, src_key);
+                                } else {
+                                    self.ensure_post_bg(device, src_key, src_key);
+                                }
+                                (offset, use_linear)
+                            };
+                            prepared_relays.push((
+                                start + rel_idx,
+                                PreparedDirectRelay {
+                                    direct_fullscreen,
+                                    pipe_idx,
+                                    src_key,
+                                    use_linear_bg,
+                                    uniform_offset,
+                                },
+                            ));
+                        }
+                    }
+
+                    if !has_sprite && prepared_relays.is_empty() {
+                        continue;
+                    }
+
+                    let eff_scissor = if prepared_relays.is_empty() {
+                        scissor
+                    } else {
+                        None
+                    };
+                    let (load_op, clear_rect) = if dst_cleared {
+                        expand_slot_dirty(&mut mp.slot_dirty_rect, dst_slot, eff_scissor);
+                        (wgpu::LoadOp::Load, None)
                     } else {
                         dst_cleared = true;
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                        prepare_slot_clear(
+                            &mut mp.slot_dirty_rect,
+                            dst_slot,
+                            eff_scissor,
+                            out_w,
+                            out_h,
+                        )
                     };
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
+
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("dmrun_ss13_plane_sprites"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1314,32 +1640,80 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    if let Some([sx, sy, sw, sh]) = scissor {
-                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                        rpass.set_scissor_rect(cx, cy, cw, ch);
+                        rpass.set_pipeline(pipe);
+                        rpass.draw(0..4, 0..1);
                     }
-                    rpass.set_bind_group(0, &self.atlas_scene_bg, &[]);
+                    if let Some([sx, sy, sw, sh]) = eff_scissor {
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                    } else if clear_rect.is_some() {
+                        rpass.set_scissor_rect(0, 0, out_w, out_h);
+                    }
+
+                    let mut atlas_bg_bound = false;
                     let mut cur_linear: Option<bool> = None;
-                    for item in &items[start..i] {
-                        if let PlaneDrawItem::Sprites {
-                            blend_bucket,
-                            range,
-                        } = item
-                        {
-                            let force_nearest = (*blend_bucket & BLEND_BUCKET_FORCE_NEAREST) != 0;
-                            let pipe_idx = (*blend_bucket & !BLEND_BUCKET_FORCE_NEAREST) as usize;
-                            let want_linear = use_linear && !force_nearest;
-                            if cur_linear != Some(want_linear) {
-                                rpass.set_bind_group(
-                                    1,
-                                    self.mega_atlas.bind_group(want_linear),
-                                    &[],
-                                );
-                                cur_linear = Some(want_linear);
+                    let mut relay_cursor = 0usize;
+                    for (offset_idx, item) in items[start..i].iter().enumerate() {
+                        let abs_idx = start + offset_idx;
+                        match item {
+                            PlaneDrawItem::Sprites {
+                                blend_bucket,
+                                range,
+                            } => {
+                                if !atlas_bg_bound {
+                                    rpass.set_bind_group(0, &self.atlas_scene_bg, &[]);
+                                    atlas_bg_bound = true;
+                                }
+                                let force_nearest = (*blend_bucket & BLEND_BUCKET_FORCE_NEAREST) != 0;
+                                let pipe_idx = (*blend_bucket & !BLEND_BUCKET_FORCE_NEAREST) as usize;
+                                let want_linear = use_linear && !force_nearest;
+                                if cur_linear != Some(want_linear) {
+                                    rpass.set_bind_group(
+                                        1,
+                                        self.mega_atlas.bind_group(want_linear),
+                                        &[],
+                                    );
+                                    cur_linear = Some(want_linear);
+                                }
+                                rpass.set_pipeline(&self.atlas_pipelines[pipe_idx]);
+                                rpass.draw(0..6, range.clone());
+                                *draw_calls += 1;
+                                *sprite_draw_calls += 1;
                             }
-                            rpass.set_pipeline(&self.atlas_pipelines[pipe_idx]);
-                            rpass.draw(0..6, range.clone());
-                            *draw_calls += 1;
-                            *sprite_draw_calls += 1;
+                            PlaneDrawItem::Relay { .. } => {
+                                if let Some((_, rel)) = prepared_relays
+                                    .get(relay_cursor)
+                                    .filter(|(idx, _)| *idx == abs_idx)
+                                {
+                                    relay_cursor += 1;
+                                    atlas_bg_bound = false;
+                                    cur_linear = None;
+                                    if rel.direct_fullscreen {
+                                        let bg = &self.cached_post_bgs[&(rel.src_key, rel.src_key)];
+                                        rpass.set_pipeline(
+                                            &self.plane_composite_pipelines[rel.pipe_idx],
+                                        );
+                                        rpass.set_bind_group(0, bg, &[rel.uniform_offset]);
+                                    } else {
+                                        let bg = if rel.use_linear_bg {
+                                            &self.cached_post_linear_bgs
+                                                [&(rel.src_key, rel.src_key)]
+                                        } else {
+                                            &self.cached_post_bgs[&(rel.src_key, rel.src_key)]
+                                        };
+                                        rpass.set_pipeline(
+                                            self.transformed_relay_pipelines[rel.pipe_idx]
+                                                .as_ref()
+                                                .expect("transformed_relay_pipeline ensured"),
+                                        );
+                                        rpass.set_bind_group(0, bg, &[rel.uniform_offset]);
+                                    }
+                                    rpass.draw(0..4, 0..1);
+                                    *draw_calls += 1;
+                                }
+                            }
+                            PlaneDrawItem::Group(_) => unreachable!(),
                         }
                     }
                 }
@@ -1347,7 +1721,7 @@ impl WgpuCompositor {
                     source_target,
                     blend,
                     alpha,
-                    composed_cm,
+                    composed_cm: Some(run),
                     offset_xy,
                     pivot,
                     transform,
@@ -1364,43 +1738,41 @@ impl WgpuCompositor {
                         .unwrap_or([0.0, 0.0]);
 
                     let mut eff_src_slot = src_slot;
-                    if let Some(run) = composed_cm {
-                        for (idx, &cm_gpu) in run.as_slice().iter().enumerate() {
-                            let dst = if eff_src_slot == relay_cm_slot {
-                                scratch_base
-                            } else {
-                                relay_cm_slot
-                            };
-                            let cm_off = self.stage_plane_color_slot(
-                                color_slot_cursor,
-                                cm_gpu,
-                                idx != 0,
-                                idx + 1 < run.as_slice().len(),
-                            );
-                            let src_key = BgTexKey::PlaneTarget(eff_src_slot);
-                            self.ensure_plane_color_bg(device, src_key);
-                            let cm_bg = &self.cached_plane_color_bgs[&src_key];
-                            let mut rpass =
-                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("dmrun_ss13_relay_color_matrix"),
-                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: &self.plane_targets[dst].view,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                            store: wgpu::StoreOp::Store,
-                                        },
-                                    })],
-                                    depth_stencil_attachment: None,
-                                    timestamp_writes: None,
-                                    occlusion_query_set: None,
-                                });
-                            rpass.set_pipeline(&self.plane_color_pipeline);
-                            rpass.set_bind_group(0, cm_bg, &[cm_off]);
-                            rpass.draw(0..4, 0..1);
-                            *draw_calls += 1;
-                            eff_src_slot = dst;
-                        }
+                    for (idx, &cm_gpu) in run.as_slice().iter().enumerate() {
+                        let dst = if eff_src_slot == relay_cm_slot {
+                            scratch_base
+                        } else {
+                            relay_cm_slot
+                        };
+                        let cm_off = self.stage_plane_color_slot(
+                            color_slot_cursor,
+                            cm_gpu,
+                            idx != 0,
+                            idx + 1 < run.as_slice().len(),
+                        );
+                        let src_key = BgTexKey::PlaneTarget(eff_src_slot);
+                        self.ensure_plane_color_bg(device, src_key);
+                        let cm_bg = &self.cached_plane_color_bgs[&src_key];
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dmrun_ss13_relay_color_matrix"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.plane_targets[dst].view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(&self.plane_color_pipeline);
+                        rpass.set_bind_group(0, cm_bg, &[cm_off]);
+                        rpass.draw(0..4, 0..1);
+                        *draw_calls += 1;
+                        mark_slot_full_dirty(&mut mp.slot_dirty_rect, dst);
+                        eff_src_slot = dst;
                     }
 
                     let delta = [offset_xy[0] - src_origin[0], offset_xy[1] - src_origin[1]];
@@ -1412,9 +1784,11 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(eff_src_slot);
                     let pipe_idx = blend_mode_pipeline_index(*blend) as usize;
                     let load_op = if dst_cleared {
+                        expand_slot_dirty(&mut mp.slot_dirty_rect, dst_slot, None);
                         wgpu::LoadOp::Load
                     } else {
                         dst_cleared = true;
+                        mark_slot_full_dirty(&mut mp.slot_dirty_rect, dst_slot);
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
                     };
 
@@ -1613,6 +1987,7 @@ impl WgpuCompositor {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            mark_slot_clean(&mut mp.slot_dirty_rect, child_base);
         }
 
         let mut grp_cur = child_base;
@@ -1639,6 +2014,16 @@ impl WgpuCompositor {
                 );
                 let src_key = BgTexKey::PlaneTarget(grp_cur);
                 self.ensure_plane_color_bg(device, src_key);
+                let (load_op, clear_rect) = prepare_slot_clear(
+                    &mut mp.slot_dirty_rect,
+                    alt,
+                    active_scissor,
+                    out_w,
+                    out_h,
+                );
+                let clear_pipe = clear_rect
+                    .is_some()
+                    .then(|| self.ensure_clear_transparent_pipeline(device));
                 let bg = &self.cached_plane_color_bgs[&src_key];
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("dmrun_group_color_matrix"),
@@ -1646,7 +2031,7 @@ impl WgpuCompositor {
                         view: &self.plane_targets[alt].view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            load: load_op,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -1654,6 +2039,11 @@ impl WgpuCompositor {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
+                if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                    rpass.set_scissor_rect(cx, cy, cw, ch);
+                    rpass.set_pipeline(pipe);
+                    rpass.draw(0..4, 0..1);
+                }
                 rpass.set_pipeline(&self.plane_color_pipeline);
                 if let Some([sx, sy, sw, sh]) = active_scissor {
                     rpass.set_scissor_rect(sx, sy, sw, sh);
@@ -1697,6 +2087,16 @@ impl WgpuCompositor {
                 if use_tr {
                     self.ensure_transformed_relay_pipeline(device, 0);
                 }
+                let (load_op, clear_rect) = prepare_slot_clear(
+                    &mut mp.slot_dirty_rect,
+                    alt,
+                    active_scissor,
+                    out_w,
+                    out_h,
+                );
+                let clear_pipe = clear_rect
+                    .is_some()
+                    .then(|| self.ensure_clear_transparent_pipeline(device));
                 let bg = if use_tr && use_linear {
                     self.ensure_post_bg_linear(device, src_key, src_key);
                     &self.cached_post_linear_bgs[&(src_key, src_key)]
@@ -1710,7 +2110,7 @@ impl WgpuCompositor {
                         view: &self.plane_targets[alt].view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            load: load_op,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -1718,6 +2118,11 @@ impl WgpuCompositor {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
+                if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                    rpass.set_scissor_rect(cx, cy, cw, ch);
+                    rpass.set_pipeline(pipe);
+                    rpass.draw(0..4, 0..1);
+                }
                 if use_tr {
                     rpass.set_pipeline(
                         self.transformed_relay_pipelines[0]
@@ -1850,6 +2255,7 @@ impl WgpuCompositor {
                 rpass.set_bind_group(0, bg, &[offset]);
                 rpass.draw(0..4, 0..1);
                 *draw_calls += 1;
+                mark_slot_full_dirty(&mut mp.slot_dirty_rect, tslot);
                 mp.named_target_slots.insert(tname.clone(), tslot);
                 mp.named_target_origins
                     .insert(tname.clone(), group.origin_xy);
@@ -1866,12 +2272,22 @@ impl WgpuCompositor {
         // Composite the finished `KEEP_TOGETHER` / filtered group into `dst_slot`!
         let src_key = BgTexKey::PlaneTarget(grp_cur);
         let pipe_idx = blend_mode_pipeline_index(group.blend) as usize;
-        let load_op = if *dst_cleared {
-            wgpu::LoadOp::Load
+        let (load_op, clear_rect) = if *dst_cleared {
+            expand_slot_dirty(&mut mp.slot_dirty_rect, dst_slot, active_scissor);
+            (wgpu::LoadOp::Load, None)
         } else {
             *dst_cleared = true;
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            prepare_slot_clear(
+                &mut mp.slot_dirty_rect,
+                dst_slot,
+                active_scissor,
+                out_w,
+                out_h,
+            )
         };
+        let clear_pipe = clear_rect
+            .is_some()
+            .then(|| self.ensure_clear_transparent_pipeline(device));
 
         if final_transform.is_some() {
             let offset = self.stage_post_slot(
@@ -1907,6 +2323,11 @@ impl WgpuCompositor {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                rpass.set_scissor_rect(cx, cy, cw, ch);
+                rpass.set_pipeline(pipe);
+                rpass.draw(0..4, 0..1);
+            }
             rpass.set_pipeline(
                 self.transformed_relay_pipelines[pipe_idx]
                     .as_ref()
@@ -1945,6 +2366,11 @@ impl WgpuCompositor {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                rpass.set_scissor_rect(cx, cy, cw, ch);
+                rpass.set_pipeline(pipe);
+                rpass.draw(0..4, 0..1);
+            }
             rpass.set_pipeline(&self.plane_composite_pipelines[pipe_idx]);
             if let Some([sx, sy, sw, sh]) = active_scissor {
                 rpass.set_scissor_rect(sx, sy, sw, sh);
@@ -1978,11 +2404,13 @@ impl WgpuCompositor {
         filter_origin: Option<[f32; 2]>,
         scissor: Option<[u32; 4]>,
         logical_size: [f32; 2],
-        mp: &MultiPlaneScratch,
+        mp: &mut MultiPlaneScratch,
         post_slot_cursor: &mut usize,
         color_slot_cursor: &mut usize,
         draw_calls: &mut usize,
     ) -> Option<usize> {
+        let out_w = self.output_target.width.max(1);
+        let out_h = self.output_target.height.max(1);
         let mut cur = initial_slot;
         let s0 = level_base;
         let s1 = level_base + 1;
@@ -2018,6 +2446,11 @@ impl WgpuCompositor {
             );
             let src_key = BgTexKey::PlaneTarget(cur);
             self.ensure_plane_color_bg(device, src_key);
+            let (load_op, clear_rect) =
+                prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+            let clear_pipe = clear_rect
+                .is_some()
+                .then(|| self.ensure_clear_transparent_pipeline(device));
             let bg = &self.cached_plane_color_bgs[&src_key];
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("dmrun_filter_leading_cm"),
@@ -2025,7 +2458,7 @@ impl WgpuCompositor {
                     view: &self.plane_targets[alt].view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: load_op,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2033,6 +2466,11 @@ impl WgpuCompositor {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                rpass.set_scissor_rect(cx, cy, cw, ch);
+                rpass.set_pipeline(pipe);
+                rpass.draw(0..4, 0..1);
+            }
             rpass.set_pipeline(&self.plane_color_pipeline);
             if let Some([sx, sy, sw, sh]) = scissor {
                 rpass.set_scissor_rect(sx, sy, sw, sh);
@@ -2084,6 +2522,11 @@ impl WgpuCompositor {
                     );
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_post_bg(device, src_key, mask_key);
+                    let (load_op, clear_rect) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_bgs[&(src_key, mask_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("dmrun_filter_alpha"),
@@ -2091,7 +2534,7 @@ impl WgpuCompositor {
                             view: &self.plane_targets[alt].view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: load_op,
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -2099,6 +2542,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                        rpass.set_scissor_rect(cx, cy, cw, ch);
+                        rpass.set_pipeline(pipe);
+                        rpass.draw(0..4, 0..1);
+                    }
                     rpass.set_pipeline(&self.alpha_mask_pipeline);
                     if let Some([sx, sy, sw, sh]) = scissor {
                         rpass.set_scissor_rect(sx, sy, sw, sh);
@@ -2119,6 +2567,11 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_color_filter_pipeline(device);
                     self.ensure_color_filter_bg(device, src_key);
+                    let (load_op, clear_rect) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_color_filter_bgs[&src_key];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("dmrun_filter_color"),
@@ -2126,7 +2579,7 @@ impl WgpuCompositor {
                             view: &self.plane_targets[alt].view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: load_op,
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -2134,6 +2587,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                        rpass.set_scissor_rect(cx, cy, cw, ch);
+                        rpass.set_pipeline(pipe);
+                        rpass.draw(0..4, 0..1);
+                    }
                     rpass.set_pipeline(
                         self.color_filter_pipeline
                             .as_ref()
@@ -2160,6 +2618,11 @@ impl WgpuCompositor {
                     );
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_post_bg(device, src_key, src_key);
+                    let (load_op_h, clear_rect_h) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, s2, scissor, out_w, out_h);
+                    let clear_pipe_h = clear_rect_h
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg_h = &self.cached_post_bgs[&(src_key, src_key)];
                     {
                         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2168,7 +2631,7 @@ impl WgpuCompositor {
                                 view: &self.plane_targets[s2].view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    load: load_op_h,
                                     store: wgpu::StoreOp::Store,
                                 },
                             })],
@@ -2176,6 +2639,13 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
+                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
+                            (clear_rect_h, clear_pipe_h.as_ref())
+                        {
+                            rpass.set_scissor_rect(cx, cy, cw, ch);
+                            rpass.set_pipeline(pipe);
+                            rpass.draw(0..4, 0..1);
+                        }
                         rpass.set_pipeline(
                             self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
                         );
@@ -2193,6 +2663,11 @@ impl WgpuCompositor {
                     );
                     let s2_key = BgTexKey::PlaneTarget(s2);
                     self.ensure_post_bg(device, s2_key, s2_key);
+                    let (load_op_v, clear_rect_v) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe_v = clear_rect_v
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg_v = &self.cached_post_bgs[&(s2_key, s2_key)];
                     {
                         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2201,7 +2676,7 @@ impl WgpuCompositor {
                                 view: &self.plane_targets[alt].view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    load: load_op_v,
                                     store: wgpu::StoreOp::Store,
                                 },
                             })],
@@ -2209,6 +2684,13 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
+                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
+                            (clear_rect_v, clear_pipe_v.as_ref())
+                        {
+                            rpass.set_scissor_rect(cx, cy, cw, ch);
+                            rpass.set_pipeline(pipe);
+                            rpass.draw(0..4, 0..1);
+                        }
                         rpass.set_pipeline(
                             self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
                         );
@@ -2234,6 +2716,11 @@ impl WgpuCompositor {
                             build_drop_shadow_uniform(logical_size, f, kernel, 0, Some(dilate_r)),
                         );
                         self.ensure_post_bg(device, src_key, src_key);
+                        let (load_op_d, clear_rect_d) =
+                            prepare_slot_clear(&mut mp.slot_dirty_rect, s2, scissor, out_w, out_h);
+                        let clear_pipe_d = clear_rect_d
+                            .is_some()
+                            .then(|| self.ensure_clear_transparent_pipeline(device));
                         let bg_d = &self.cached_post_bgs[&(src_key, src_key)];
                         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("dmrun_filter_shadow_dilate"),
@@ -2241,7 +2728,7 @@ impl WgpuCompositor {
                                 view: &self.plane_targets[s2].view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    load: load_op_d,
                                     store: wgpu::StoreOp::Store,
                                 },
                             })],
@@ -2249,6 +2736,13 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
+                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
+                            (clear_rect_d, clear_pipe_d.as_ref())
+                        {
+                            rpass.set_scissor_rect(cx, cy, cw, ch);
+                            rpass.set_pipeline(pipe);
+                            rpass.draw(0..4, 0..1);
+                        }
                         rpass.set_pipeline(
                             self.drop_shadow_pipeline
                                 .as_ref()
@@ -2271,6 +2765,11 @@ impl WgpuCompositor {
                         build_drop_shadow_uniform(logical_size, f, kernel, 1, None),
                     );
                     self.ensure_post_bg(device, blur_in, src_key);
+                    let (load_op_h, clear_rect_h) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, s3, scissor, out_w, out_h);
+                    let clear_pipe_h = clear_rect_h
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg_h = &self.cached_post_bgs[&(blur_in, src_key)];
                     {
                         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2279,7 +2778,7 @@ impl WgpuCompositor {
                                 view: &self.plane_targets[s3].view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    load: load_op_h,
                                     store: wgpu::StoreOp::Store,
                                 },
                             })],
@@ -2287,6 +2786,13 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
+                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
+                            (clear_rect_h, clear_pipe_h.as_ref())
+                        {
+                            rpass.set_scissor_rect(cx, cy, cw, ch);
+                            rpass.set_pipeline(pipe);
+                            rpass.draw(0..4, 0..1);
+                        }
                         rpass.set_pipeline(
                             self.drop_shadow_pipeline
                                 .as_ref()
@@ -2307,6 +2813,11 @@ impl WgpuCompositor {
                     );
                     let s3_key = BgTexKey::PlaneTarget(s3);
                     self.ensure_post_bg(device, s3_key, src_key);
+                    let (load_op_v, clear_rect_v) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe_v = clear_rect_v
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg_v = &self.cached_post_bgs[&(s3_key, src_key)];
                     {
                         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2315,7 +2826,7 @@ impl WgpuCompositor {
                                 view: &self.plane_targets[alt].view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    load: load_op_v,
                                     store: wgpu::StoreOp::Store,
                                 },
                             })],
@@ -2323,6 +2834,13 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
+                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
+                            (clear_rect_v, clear_pipe_v.as_ref())
+                        {
+                            rpass.set_scissor_rect(cx, cy, cw, ch);
+                            rpass.set_pipeline(pipe);
+                            rpass.draw(0..4, 0..1);
+                        }
                         rpass.set_pipeline(
                             self.drop_shadow_pipeline
                                 .as_ref()
@@ -2343,6 +2861,11 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_outline_pipeline(device);
                     self.ensure_post_bg(device, src_key, src_key);
+                    let (load_op, clear_rect) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_bgs[&(src_key, src_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("dmrun_filter_outline"),
@@ -2350,7 +2873,7 @@ impl WgpuCompositor {
                             view: &self.plane_targets[alt].view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: load_op,
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -2358,6 +2881,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                        rpass.set_scissor_rect(cx, cy, cw, ch);
+                        rpass.set_pipeline(pipe);
+                        rpass.draw(0..4, 0..1);
+                    }
                     rpass.set_pipeline(
                         self.outline_pipeline
                             .as_ref()
@@ -2377,8 +2905,6 @@ impl WgpuCompositor {
                     }
                     let thresh = parse_bloom_threshold(f);
                     let (hw, hh) = self.ensure_filter_half_targets(device, logical_size);
-                    let out_w = self.output_target.width.max(1);
-                    let out_h = self.output_target.height.max(1);
                     let down_ratio = (hw as f32 / logical_size[0].max(1.0))
                         .min(hh as f32 / logical_size[1].max(1.0))
                         .clamp(0.15, 1.0);
@@ -2548,6 +3074,11 @@ impl WgpuCompositor {
                         },
                     );
                     self.ensure_post_bg_linear(device, half0_key, src_key);
+                    let (load_op, clear_rect) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg_c = &self.cached_post_linear_bgs[&(half0_key, src_key)];
                     {
                         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2556,7 +3087,7 @@ impl WgpuCompositor {
                                 view: &self.plane_targets[alt].view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    load: load_op,
                                     store: wgpu::StoreOp::Store,
                                 },
                             })],
@@ -2564,6 +3095,13 @@ impl WgpuCompositor {
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
+                        if let (Some([cx, cy, cw, ch]), Some(pipe)) =
+                            (clear_rect, clear_pipe.as_ref())
+                        {
+                            rpass.set_scissor_rect(cx, cy, cw, ch);
+                            rpass.set_pipeline(pipe);
+                            rpass.draw(0..4, 0..1);
+                        }
                         rpass.set_pipeline(
                             self.bloom_composite_pipeline
                                 .as_ref()
@@ -2609,6 +3147,11 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_displace_pipeline(device);
                     self.ensure_post_bg_linear(device, src_key, mask_key);
+                    let (load_op, clear_rect) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_linear_bgs[&(src_key, mask_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("dmrun_filter_displace"),
@@ -2616,7 +3159,7 @@ impl WgpuCompositor {
                             view: &self.plane_targets[alt].view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: load_op,
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -2624,6 +3167,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                        rpass.set_scissor_rect(cx, cy, cw, ch);
+                        rpass.set_pipeline(pipe);
+                        rpass.draw(0..4, 0..1);
+                    }
                     rpass.set_pipeline(
                         self.displace_pipeline
                             .as_ref()
@@ -2645,6 +3193,11 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_wave_pipeline(device);
                     self.ensure_post_bg_linear(device, src_key, src_key);
+                    let (load_op, clear_rect) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_linear_bgs[&(src_key, src_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("dmrun_filter_wave"),
@@ -2652,7 +3205,7 @@ impl WgpuCompositor {
                             view: &self.plane_targets[alt].view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: load_op,
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -2660,6 +3213,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                        rpass.set_scissor_rect(cx, cy, cw, ch);
+                        rpass.set_pipeline(pipe);
+                        rpass.draw(0..4, 0..1);
+                    }
                     rpass.set_pipeline(self.wave_pipeline.as_ref().expect("wave_pipeline ensured"));
                     if let Some([sx, sy, sw, sh]) = scissor {
                         rpass.set_scissor_rect(sx, sy, sw, sh);
@@ -2677,6 +3235,11 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_ripple_pipeline(device);
                     self.ensure_post_bg_linear(device, src_key, src_key);
+                    let (load_op, clear_rect) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_linear_bgs[&(src_key, src_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("dmrun_filter_ripple"),
@@ -2684,7 +3247,7 @@ impl WgpuCompositor {
                             view: &self.plane_targets[alt].view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: load_op,
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -2692,6 +3255,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                        rpass.set_scissor_rect(cx, cy, cw, ch);
+                        rpass.set_pipeline(pipe);
+                        rpass.draw(0..4, 0..1);
+                    }
                     rpass.set_pipeline(
                         self.ripple_pipeline
                             .as_ref()
@@ -2713,6 +3281,11 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_rays_pipeline(device);
                     self.ensure_post_bg(device, src_key, src_key);
+                    let (load_op, clear_rect) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_bgs[&(src_key, src_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("dmrun_filter_rays"),
@@ -2720,7 +3293,7 @@ impl WgpuCompositor {
                             view: &self.plane_targets[alt].view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: load_op,
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -2728,6 +3301,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                        rpass.set_scissor_rect(cx, cy, cw, ch);
+                        rpass.set_pipeline(pipe);
+                        rpass.draw(0..4, 0..1);
+                    }
                     rpass.set_pipeline(self.rays_pipeline.as_ref().expect("rays_pipeline ensured"));
                     if let Some([sx, sy, sw, sh]) = scissor {
                         rpass.set_scissor_rect(sx, sy, sw, sh);
@@ -2768,6 +3346,11 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_layer_filter_pipeline(device);
                     self.ensure_post_bg_linear(device, src_key, layer_key);
+                    let (load_op, clear_rect) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_linear_bgs[&(src_key, layer_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("dmrun_filter_layer"),
@@ -2775,7 +3358,7 @@ impl WgpuCompositor {
                             view: &self.plane_targets[alt].view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: load_op,
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -2783,6 +3366,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                        rpass.set_scissor_rect(cx, cy, cw, ch);
+                        rpass.set_pipeline(pipe);
+                        rpass.draw(0..4, 0..1);
+                    }
                     rpass.set_pipeline(
                         self.layer_filter_pipeline
                             .as_ref()
@@ -2809,6 +3397,11 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_directional_blur_pipeline(device);
                     self.ensure_post_bg_linear(device, src_key, src_key);
+                    let (load_op, clear_rect) =
+                        prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
+                    let clear_pipe = clear_rect
+                        .is_some()
+                        .then(|| self.ensure_clear_transparent_pipeline(device));
                     let bg = &self.cached_post_linear_bgs[&(src_key, src_key)];
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("dmrun_filter_dir_blur"),
@@ -2816,7 +3409,7 @@ impl WgpuCompositor {
                             view: &self.plane_targets[alt].view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: load_op,
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -2824,6 +3417,11 @@ impl WgpuCompositor {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect, clear_pipe.as_ref()) {
+                        rpass.set_scissor_rect(cx, cy, cw, ch);
+                        rpass.set_pipeline(pipe);
+                        rpass.draw(0..4, 0..1);
+                    }
                     rpass.set_pipeline(
                         self.directional_blur_pipeline
                             .as_ref()
@@ -2842,5 +3440,44 @@ impl WgpuCompositor {
         }
 
         Some(cur)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_slot_clear_reuses_small_dirty_rect_and_falls_back_on_first_or_large_use() {
+        let mut dirty: Vec<Option<Option<[u32; 4]>>> = Vec::new();
+        let (w, h) = (1000, 1000);
+
+        // First use of slot 2 in a frame must perform a full LoadOp::Clear.
+        let (op1, rect1) = prepare_slot_clear(&mut dirty, 2, Some([10, 20, 64, 64]), w, h);
+        assert!(matches!(op1, wgpu::LoadOp::Clear(_)));
+        assert_eq!(rect1, None);
+
+        // Second small scissored use clears ONLY the previous 64x64 dirty rect in-pass.
+        let (op2, rect2) = prepare_slot_clear(&mut dirty, 2, Some([300, 400, 80, 80]), w, h);
+        assert!(matches!(op2, wgpu::LoadOp::Load));
+        assert_eq!(rect2, Some([10, 20, 64, 64]));
+
+        // Expanding dirty rect with a second draw widens what the next reuse clears.
+        expand_slot_dirty(&mut dirty, 2, Some([350, 450, 50, 50]));
+        let (op3, rect3) = prepare_slot_clear(&mut dirty, 2, Some([100, 100, 32, 32]), w, h);
+        assert!(matches!(op3, wgpu::LoadOp::Load));
+        assert_eq!(rect3, Some([300, 400, 100, 100]));
+
+        // Large dirty rect (>25% of viewport) falls back to hardware LoadOp::Clear.
+        mark_slot_full_dirty(&mut dirty, 2);
+        let (op4, rect4) = prepare_slot_clear(&mut dirty, 2, Some([10, 10, 32, 32]), w, h);
+        assert!(matches!(op4, wgpu::LoadOp::Clear(_)));
+        assert_eq!(rect4, None);
+
+        // Unscissored draw always does LoadOp::Clear and marks the full texture dirty.
+        let (op5, rect5) = prepare_slot_clear(&mut dirty, 2, None, w, h);
+        assert!(matches!(op5, wgpu::LoadOp::Clear(_)));
+        assert_eq!(rect5, None);
+        assert_eq!(dirty[2], Some(None));
     }
 }

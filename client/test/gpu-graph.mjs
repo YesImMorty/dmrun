@@ -707,52 +707,51 @@ test('Original and GI, bloom, and SMAA preserve premultiplied text through a fra
   }
 });
 
-test('WebGL submits ordered atlas slots, flushing only at capacity or a state boundary', t => {
-  const draws = [], uploads = [], samplers = [], bound = [];
-  let active = 0, samplerIndices, elements, indexBuffer;
-  const allocations = { vertices: [], elements: [] };
+test('WebGL submits ordered instanced atlas slots, flushing only at capacity or a state boundary', t => {
+  const draws = [], uploads = [], samplers = [], bound = [], recordUploads = [];
+  let active = 0, samplerIndices, attribBase = 0, recordTex;
+  const allocations = { vertices: [] };
   const deleted = new Set();
   const gl = new Proxy({
-    TEXTURE0: 100, MAX_TEXTURE_IMAGE_UNITS: 200, ARRAY_BUFFER: 300, ELEMENT_ARRAY_BUFFER: 301, UNSIGNED_INT: 302,
+    TEXTURE0: 100, MAX_TEXTURE_IMAGE_UNITS: 200, ARRAY_BUFFER: 300, TRIANGLE_STRIP: 303,
     getParameter: key => key === 200 ? 32 : 'Test adapter',
     getExtension: () => null, isContextLost: () => false,
+    createTexture: () => ({ id: Math.random() }),
     activeTexture: unit => { active = unit - 100; },
-    bindTexture: (_, tex) => { bound[active] = tex; },
+    bindTexture: (_, tex) => { bound[active] = tex; if (active === 16) recordTex = tex; },
     bindSampler: (slot, sampler) => { samplers[slot] = sampler; },
-    bindBuffer: (target, buffer) => { if (target === 301) indexBuffer = buffer; },
-    deleteBuffer: buffer => deleted.add(buffer),
+    deleteTexture: tex => deleted.add(tex),
     uniform1iv: (_, slots) => { samplerIndices = [...slots]; },
+    vertexAttribPointer: (loc, _size, _type, _norm, stride, offset) => {
+      if (loc === 0) {
+        assert.equal(stride, 80);
+        attribBase = offset / 80;
+      }
+    },
     bufferData: (target, data) => {
-      if (target === 301) {
-        assert.ok(data instanceof Uint32Array);
-        elements = data;
-        allocations.elements.push(data.length / 6);
-      } else if (target === 300 && typeof data === 'number') allocations.vertices.push(data);
+      if (target === 300 && typeof data === 'number') allocations.vertices.push(data);
     },
     bufferSubData: (target, offset, data, start, length) => {
       assert.equal(target, 300);
-      const stride = 31;
+      const stride = 20;
       const slots = [];
-      for (let i = start; i < start + length; i += stride * 4) {
-        const slot = data[i + 30];
-        for (let j = 1; j < 4; j++) assert.equal(data[i + j * stride + 30], slot);
-        slots.push(slot);
+      for (let i = start; i < start + length; i += stride) {
+        slots.push(Math.floor(data[i + 17] / 4));
       }
-      assert.equal(length, slots.length * stride * 4);
+      assert.equal(length, slots.length * stride);
       uploads.push({ offset, slots, data, length });
     },
-    drawElements: (_, count, type, offset) => {
-      assert.equal(type, 302);
-      const first = offset / (6 * Uint32Array.BYTES_PER_ELEMENT);
+    texSubImage2D: (...args) => { recordUploads.push(args); },
+    drawArraysInstanced: (mode, firstVertex, vertexCount, instanceCount) => {
+      assert.equal(mode, 303);
+      assert.equal(firstVertex, 0);
+      assert.equal(vertexCount, 4);
+      const first = attribBase;
       const upload = uploads.at(-1);
-      const start = first - upload.offset / (31 * 4 * 4);
-      const slots = upload.slots.slice(start, start + count / 6);
-      assert.equal(slots.length * 6, count);
-      for (let i = first; i < first + slots.length; i++) {
-        const corner = i * 4;
-        assert.deepEqual([...elements.subarray(i * 6, i * 6 + 6)], [corner, corner + 1, corner + 2, corner + 2, corner + 1, corner + 3]);
-      }
-      draws.push({ first, count, textures: slots.map(i => bound[samplerIndices[i]]), indices: samplerIndices, samplers: [...samplers] });
+      const start = first - upload.offset / 80;
+      const slots = upload.slots.slice(start, start + instanceCount);
+      assert.equal(slots.length, instanceCount);
+      draws.push({ first, count: instanceCount, textures: slots.map(i => bound[samplerIndices[i]]), indices: samplerIndices, samplers: [...samplers] });
     },
   }, { get: (obj, key) => obj[key] ?? (() => ({})) });
   const old = globalThis.document;
@@ -764,14 +763,15 @@ test('WebGL submits ordered atlas slots, flushing only at capacity or a state bo
     image: {...surface(8, 8), texture: {i}, smooth: i === 3}, x: i, y: 0, width: 8, height: 8, alpha: 1, blend: 0,
   }));
   gpu.sprites(target, sprites.slice(0, 6));
-  assert.deepEqual(draws.map(d => d.count), [36]);
-  assert.equal(uploads[0].length, 6 * 31 * 4);
+  assert.deepEqual(draws.map(d => d.count), [6]);
+  assert.equal(uploads[0].length, 6 * 20);
+  assert.equal(recordUploads.length, 0, 'no record texture upload when no color matrices or oriented clips are used');
   assert.deepEqual(draws[0].textures, sprites.slice(0, 6).map(s => s.image.texture));
   assert.ok(draws[0].samplers[3]);
   assert.deepEqual(draws[0].indices, [0,1,2,3,4,5,0,0,0,0,0,0,0,0,0,0]);
   draws.length = 0;
   gpu.sprites(target, [...sprites.slice(0,16), sprites[1], sprites[16]]);
-  assert.deepEqual(draws.map(d => d.count), [102,6]);
+  assert.deepEqual(draws.map(d => d.count), [17,1]);
   assert.deepEqual(draws.map(d => d.first), [6,23]);
   assert.equal(uploads.length, 2);
   assert.deepEqual(uploads.at(-1).slots, [...Array(16).keys(), 1, 0]);
@@ -780,22 +780,24 @@ test('WebGL submits ordered atlas slots, flushing only at capacity or a state bo
   assert.ok(samplers.every(s => s === null));
   draws.length = 0;
   gpu.sprites(target, [sprites[0], {...sprites[1], blend: 2}, {...sprites[2], blend: 2, clip: [0,0,4,4]}]);
-  assert.deepEqual(draws.map(d => d.count), [6,6,6]);
+  assert.deepEqual(draws.map(d => d.count), [1,1,1]);
+  // Matrix upload happens only when a sprite carries a color matrix.
+  gpu.sprites(target, [{ ...sprites[0], matrix: Array(20).fill(0) }]);
+  assert.equal(recordUploads.length, 1);
   draws.length = 0;
-  gpu.sprites(target, Array(4096).fill(sprites[0]));
-  assert.equal(draws[0].first, 0, 'vertex ring wraps without reallocating indices');
-  assert.deepEqual(allocations.elements, [4096]);
-  assert.deepEqual(allocations.vertices, [4096 * 31 * 4 * 4, 4096 * 31 * 4 * 4]);
+  gpu.sprites(target, Array(8192).fill(sprites[0]));
+  assert.equal(draws[0].first, 0, 'instance ring wraps cleanly');
+  assert.deepEqual(allocations.vertices, [8192 * 80, 8192 * 80]);
   draws.length = 0;
-  gpu.sprites(target, Array(4097).fill(sprites[0]));
+  gpu.sprites(target, Array(8193).fill(sprites[0]));
   assert.equal(draws[0].first, 0, 'capacity growth resets the ring');
-  assert.deepEqual(allocations.elements, [4096, 8192]);
+  assert.deepEqual(allocations.vertices, [8192 * 80, 8192 * 80, 16384 * 80]);
   gpu.dispose();
-  assert.ok(deleted.has(indexBuffer));
+  assert.ok(deleted.has(recordTex));
   gl.getParameter = key => key === 200 ? 4 : 'Test adapter';
   draws.length = 0;
   new GLCompositor().sprites(target, sprites.slice(0,6));
-  assert.deepEqual(draws.map(d => d.count), [24,12]);
+  assert.deepEqual(draws.map(d => d.count), [3,3]);
 });
 
 test('Original draws plain planes into the opaque frame and isolates destination-dependent sprites', () => {
@@ -1100,7 +1102,7 @@ test('WebGL narrows proven 1:1 relays without splitting texture runs or retainin
     TEXTURE0: 100, MAX_TEXTURE_IMAGE_UNITS: 200,
     getParameter: () => 16, getExtension: () => null, isContextLost: () => false,
     bufferSubData: (_target, _offset, data, start, length) => { packed = data.slice(start, start + length); },
-    drawElements: (_type, count) => { draws.push(count); },
+    drawArraysInstanced: (_mode, _first, _verts, count) => { draws.push(count); },
   }, { get: (obj, key) => obj[key] ?? (() => ({})) });
   const old = globalThis.document;
   globalThis.document = { createElement: () => ({ getContext: () => gl }) };
@@ -1112,15 +1114,15 @@ test('WebGL narrows proven 1:1 relays without splitting texture runs or retainin
   const transparent = { ...scene, texture: {}, contentBounds: [0, 0, 0, 0] };
   const sprite = image => ({ image, x: 0, y: 0, width: 640, height: 480, alpha: 1, blend: 0 });
   gpu.sprites(scene, [sprite(source), sprite(overlay), sprite(transparent)]);
-  assert.deepEqual(draws, [12]);
-  assert.equal(packed.length, 2 * 4 * 31);
+  assert.deepEqual(draws, [2]);
+  assert.equal(packed.length, 2 * 20);
   const approx = (actual, expected) => assert.ok(Math.abs(actual - expected) <= 1e-6);
   approx(packed[0], -.6);
   approx(packed[1], -.6);
   approx(packed[3], .2);
-  approx(packed[4], .2);
-  approx(packed[31], .2);
-  approx(packed[31 + 3], .6);
+  approx(packed[12], .2);
+  approx(packed[13], .2);
+  approx(packed[14], .6);
   assert.deepEqual(scene.contentBounds, [128, 96, 448, 336]);
 
   const scaled = { ...surface(1281, 961), texture: {} };
@@ -1128,20 +1130,21 @@ test('WebGL narrows proven 1:1 relays without splitting texture runs or retainin
   gpu.sprites(scaled, [sprite(source), sprite(overlay)], true, sx, sy);
   const unmodified = packed;
   gpu.sprites(scaled, [sprite(source), sprite(transparent), sprite(overlay)], true, sx, sy);
-  assert.deepEqual(draws.slice(-2), [12, 12]);
+  assert.deepEqual(draws.slice(-2), [2, 2]);
   assert.deepEqual(packed, unmodified);
   const drawCount = draws.length;
   gpu.sprites(scaled, [sprite(transparent)], true, sx, sy);
   assert.equal(draws.length, drawCount);
   assert.deepEqual(scaled.contentBounds, [0, 0, 0, 0]);
   gpu.sprites(scaled, [{ ...sprite(transparent), matrix: Array(20).fill(0) }], true, sx, sy);
-  assert.equal(draws.at(-1), 6);
+  assert.equal(draws.at(-1), 1);
   gpu.sprites(scaled, [{ ...sprite(transparent), blend: 4 }], true, sx, sy);
   assert.equal(draws.length, drawCount + 2);
 
   gpu.sprites(scene, [{ ...sprite(source), blend: 4 }]);
   approx(packed[0], -1);
-  approx(packed[3], 0);
+  approx(packed[3], 1);
+  approx(packed[12], 0);
   assert.deepEqual(scene.contentBounds, [0, 0, 640, 480]);
 
   gpu.clear(source);
@@ -1399,4 +1402,85 @@ test('GLTextures burst uploads enforce pixel cap to prevent cold-join frame free
   textures.endFrame();
   assert.ok(uploaded >= 1 && uploaded <= 8, `expected bounded burst upload count in 1..8, got ${uploaded}`);
   textures.dispose();
+});
+
+test('GLTextures packs small region=true DMI frames into a shared 2048x2048 dynamic atlas and keeps >128px frames individual', t => {
+  class Atlas { naturalWidth = 1024; naturalHeight = 512; }
+  const previous = globalThis.HTMLImageElement;
+  const previousNow = performance.now;
+  globalThis.HTMLImageElement = Atlas;
+  performance.now = () => 1000;
+  t.after(() => { globalThis.HTMLImageElement = previous; performance.now = previousNow; });
+  const gpu = backend(), textures = new GLTextures(gpu, 64 * 1024 * 1024);
+  const img = new Atlas();
+  const raw = { width: 1024, height: 512, data: new Uint8Array(1024 * 512 * 4).fill(255) };
+  textures.beginFrame();
+  const r1 = textures.frame(img, raw, 0, 0, 32, 32, [], 'large.dmi');
+  const r2 = textures.frame(img, raw, 32, 0, 32, 32, [], 'large.dmi');
+  const big = textures.frame(img, raw, 0, 0, 256, 256, [], 'large.dmi');
+  textures.endFrame();
+  assert.equal(r1.image, r2.image, 'two 32x32 cropped frames share one dynamic atlas surface');
+  assert.deepEqual([r1.image.width, r1.image.height], [2048, 2048]);
+  assert.deepEqual(r1.uv, [0, 0, 32 / 2048, 32 / 2048]);
+  assert.deepEqual(r2.uv, [32 / 2048, 0, 64 / 2048, 32 / 2048]);
+  assert.equal(textures.pin(r1.image, r1.uv), true);
+  assert.notEqual(big.image, r1.image, '>128px cropped frames stay on individual textures');
+  assert.deepEqual([big.image.width, big.image.height], [256, 256]);
+  assert.deepEqual(big.uv, [0, 0, 1, 1]);
+  textures.dispose();
+  assert.equal(textures.pin(r1.image, r1.uv), false, 'disposed atlas slots no longer pin');
+});
+
+test('postEncoding avoids 4x texelFetch on opaque premultiplied plates and hasBeams filters wide corridor tubes', async () => {
+  const { postEncoding } = await import('../dist/gpu-types.js');
+  const { hasBeams } = await import('../dist/ultra-pipeline.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  assert.equal(postEncoding({ width: 64, height: 64, premultiplied: true, opaque: true }), 0);
+  assert.equal(postEncoding({ width: 64, height: 64, premultiplied: true, opaque: false }), 2);
+  assert.equal(postEncoding({ width: 64, height: 64, premultiplied: true, smooth: true }), 1);
+  const ultra = qualityPreset('ultra');
+  assert.equal(hasBeams(ultra, [[0, 0, 128, 1, 255, 255, 255, 0, 85]]), false, '170 deg corridor tube (coneHalf=85) is excluded');
+  assert.equal(hasBeams(ultra, [[0, 0, 128, 1, 255, 255, 255, 0, 45]]), true, 'narrow flashlight cone (coneHalf=45) enables beams');
+  assert.equal(hasBeams(ultra, [[0, 0, 128, 1, 255, 255, 255, 0, 65]]), true, 'boundary coneHalf=65 enables beams');
+});
+
+test('WebGPU presentation backpressure uses a per-frame sliding window (<3 in-flight)', async () => {
+  const resolvers = [];
+  const gpu = Object.assign(Object.create(WebGPUCompositor.prototype), {
+    trackPresentations: false,
+    pendingPresentations: 0,
+    configuredSize: '16:16',
+    canvas: { width: 16, height: 16 },
+    paramFloats: new Float32Array(44),
+    paramInts: new Int32Array(44),
+    encoderSurfaces: new Set(),
+    dummyView: {},
+    presentPipeline: {},
+    device: {
+      queue: {
+        onSubmittedWorkDone: () => new Promise(r => resolvers.push(r)),
+      },
+    },
+    setMatrix() {},
+    allocUniform: () => 0,
+    flushClear() {},
+    flush() {},
+    timestampWrites: () => undefined,
+    getCompBindGroup: () => ({}),
+    getEncoder: () => ({
+      beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, end() {} }),
+    }),
+    ctx: { getCurrentTexture: () => ({ createView: () => ({}) }) },
+  });
+  const src = { width: 16, height: 16, premultiplied: false, view: {} };
+  assert.equal(gpu.canPresentFrame(), true);
+  gpu.present(src);
+  assert.equal(gpu.canPresentFrame(), true);
+  gpu.present(src);
+  assert.equal(gpu.canPresentFrame(), true);
+  gpu.present(src);
+  assert.equal(gpu.canPresentFrame(), false, '3 in-flight frames pause new submissions');
+  resolvers.shift()();
+  await Promise.resolve();
+  assert.equal(gpu.canPresentFrame(), true, 'completing 1 frame immediately re-opens the sliding window');
 });

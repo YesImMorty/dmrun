@@ -168,18 +168,18 @@
   canvas { image-rendering: pixelated; display: block; }
   #view { background: #000; }
   #view:focus-visible { outline-offset: -2px; }
-  #view-feedback { position: absolute; inset: 0; z-index: 4; overflow: hidden; pointer-events: none; }
-  .click-pulse { position: absolute; width: 24px; height: 24px; translate: -50% -50%; border-radius: 50%;
-    border: 1.5px solid var(--accent); box-shadow: 0 0 0 1px rgb(16 18 25 / .65); }
-  #performance-hud { position: absolute; inset: auto auto 8px 8px; z-index: 5; pointer-events: none;
-    max-width: calc(100% - 16px); padding: 4px 9px; border: 1px solid rgb(255 255 255 / .14); border-radius: 12px;
-    background: rgb(5 20 33 / .9); color: #eef9ff; font: 11px/1.4 var(--mono); font-variant-numeric: tabular-nums; }
+  #view-feedback { position: absolute; inset: 0; z-index: 4; overflow: hidden; pointer-events: none; container-type: size; }
+  .click-pulse { position: absolute; left: 0; top: 0; width: 24px; height: 24px; border-radius: 50%;
+    border: 1.5px solid var(--accent); box-shadow: 0 0 0 1px rgb(16 18 25 / .65); will-change: transform, opacity; }
+  #performance-hud { position: absolute; inset: auto auto max(12px, env(safe-area-inset-bottom, 0px)) 10px; z-index: 6; pointer-events: none;
+    max-width: calc(100% - 20px); box-sizing: border-box; padding: 5px 10px; border: 1px solid rgb(255 255 255 / .14); border-radius: 12px;
+    background: rgb(5 20 33 / .92); color: #eef9ff; font: 11px/1.45 var(--mono); font-variant-numeric: tabular-nums; }
   .drag-ghost { position: fixed; pointer-events: none; z-index: 7; opacity: .48; image-rendering: pixelated; }
   #overlays { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
   .overlay { position: absolute; pointer-events: auto; }
-  .overlay.overlay-blur { backdrop-filter: blur(6px); }
+  .overlay.overlay-blur { background: rgb(11 14 20 / .92); }
   .submap { position: absolute; pointer-events: none; image-rendering: pixelated; }
-  #maptext { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; overflow: hidden; z-index: 2;
+  #maptext { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; overflow: hidden; z-index: 2; contain: layout style;
     font: 6pt "Grand9K Pixel", "Microsoft YaHei UI", "Noto Sans CJK SC", "PingFang SC", monospace;
     color: #fff; line-height: 1; -webkit-font-smoothing: antialiased; }
   .dmrun-inline-icon { vertical-align: middle; }
@@ -266,7 +266,7 @@
   .win input[data-skin-control]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
   #telemetry { position: absolute; left: 10px; top: 10px; z-index: 5; pointer-events: none; min-width: min(244px, calc(100% - 20px)); max-width: calc(100% - 20px); box-sizing: border-box; padding: 9px 11px; border-radius: 10px;
-    background: rgb(11 14 20 / .84); border: 1px solid rgb(255 255 255 / .09); box-shadow: var(--shadow); backdrop-filter: blur(10px);
+    background: rgb(11 14 20 / .92); border: 1px solid rgb(255 255 255 / .09); box-shadow: var(--shadow);
     font: 11.5px/1.45 var(--mono); color: var(--fg); display: flex; flex-direction: column; gap: 6px; }
   #telemetry[hidden] { display: none; }
   .tel-body { display: flex; flex-direction: column; gap: 6px; }
@@ -362,7 +362,7 @@
   .win-utility { display: none; }
   .win.dmrun-drag-source { opacity: .45; transition: opacity 80ms ease; }
   .tgui-drag-strip { position: absolute; z-index: 2; cursor: move; background: transparent; touch-action: none; user-select: none; }
-  :is(.modal, .modal-closing) { position: fixed; inset: 0; background: rgb(5 7 11 / .6); backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; z-index: 10000; padding: 16px; }
+  :is(.modal, .modal-closing) { position: fixed; inset: 0; background: rgb(5 7 11 / .78); display: flex; align-items: center; justify-content: center; z-index: 10000; padding: 16px; }
   .modal-closing { pointer-events: none; }
   .modal-box { background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; padding: 20px; min-width: min(340px, 100%); max-width: 520px;
     display: flex; flex-direction: column; gap: 12px; max-height: 100%; overflow-wrap: anywhere; box-shadow: var(--shadow); }

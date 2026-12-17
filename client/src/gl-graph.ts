@@ -373,7 +373,7 @@ export class GLPlaneGraph {
   private sizedPool = new Map<string, GPUSurface[]>();
   private usedSized = new Set<GPUSurface>();
   private sizedPoolBytes = 0;
-  private cache = new Map<number, { revision: number; surface: GPUSurface }>();
+  private cache = new Map<number, { revision: number; surface: GPUSurface; hud?: GPUSurface | null }>();
   private references = new Map<GPUSurface, number>();
   private cacheBytes = 0;
   private groupCache = new Map<string, { epoch: number; surface: GPUSurface; bytes: number }>();
@@ -552,26 +552,34 @@ export class GLPlaneGraph {
     this.used.clear();
     for (const surface of [...this.usedSized]) this.releaseSized(surface);
   }
-  private cacheSurface(id: number, revision: number, surface: GPUSurface): void {
-    this.used.delete(surface);
-    this.usedSized.delete(surface);
-    const references = this.references.get(surface) ?? 0;
-    this.references.set(surface, references + 1);
-    if (!references) this.cacheBytes += surface.width * surface.height * 4;
-    this.cache.set(id, { revision, surface });
+  private cacheSurface(id: number, revision: number, surface: GPUSurface, hud?: GPUSurface | null): void {
+    const retain = (s: GPUSurface) => {
+      this.used.delete(s);
+      this.usedSized.delete(s);
+      const references = this.references.get(s) ?? 0;
+      this.references.set(s, references + 1);
+      if (!references) this.cacheBytes += s.width * s.height * 4;
+    };
+    retain(surface);
+    if (hud && hud !== surface) retain(hud);
+    this.cache.set(id, { revision, surface, hud });
   }
   private uncache(id: number): void {
     const entry = this.cache.get(id);
     if (!entry) return;
     this.cache.delete(id);
-    const references = this.references.get(entry.surface)! - 1;
-    if (references) this.references.set(entry.surface, references);
-    else {
-      this.references.delete(entry.surface); this.cacheBytes -= entry.surface.width * entry.surface.height * 4;
-      if (this.retainedSurfaces.has(entry.surface)) return;
-      if (entry.surface.width === this.width && entry.surface.height === this.height) this.pool.push(entry.surface);
-      else this.releaseSizedForce(entry.surface);
-    }
+    const releaseCached = (s: GPUSurface) => {
+      const references = this.references.get(s)! - 1;
+      if (references) this.references.set(s, references);
+      else {
+        this.references.delete(s); this.cacheBytes -= s.width * s.height * 4;
+        if (this.retainedSurfaces.has(s)) return;
+        if (s.width === this.width && s.height === this.height) this.pool.push(s);
+        else this.releaseSizedForce(s);
+      }
+    };
+    releaseCached(entry.surface);
+    if (entry.hud && entry.hud !== entry.surface) releaseCached(entry.hud);
   }
   private releaseSizedForce(surface: GPUSurface): void {
     const key = `${surface.width}x${surface.height}`;
@@ -1326,24 +1334,85 @@ export class GLPlaneGraph {
           continue;
         }
         black = false;
-        const raw = renderPlane(plane.id);
         const light = plane.lighting && mode === 4;
+        // For the standard game + HUD relay, render HUD siblings once into an FBO,
+        // composite onto the world relay, and reuse the same HUD FBO for coverage.
+        const mixed = protect && !light && plane.overlay && !plane.transform && !plane.filters?.length && !plane.color &&
+          (plane.alpha === undefined || plane.alpha === 1) &&
+          plane.operations[0]?.type === 'relay' && plane.operations[0].enhance;
+        const canSplitHud = mixed && !done.has(plane.id) && !plane.target && plane.operations.length > 1
+          && plane.operations.slice(1).every(op =>
+            op.type === 'sprites' ? op.sprites.every(s => s.blend <= 1) : (op.blend ?? 0) <= 1);
+        let raw: GPUSurface;
+        let hudSurface: GPUSurface | null | undefined;
+        let hudOwned = false;
+        if (canSplitHud) {
+          const { width: pw, height: ph } = backing(plane.id), size = planeSize(plane.id);
+          const sx = pw / size.width, sy = ph / size.height;
+          const cached = this.cache.get(plane.id);
+          if (cached && cached.revision === plane.revision && cached.surface.width === pw && cached.surface.height === ph && cached.hud !== undefined) {
+            this.cache.delete(plane.id); this.cache.set(plane.id, cached);
+            raw = cached.surface;
+            hudSurface = cached.hud;
+            done.set(plane.id, raw);
+          } else {
+            const world = this.renderOperations(pw, ph, [plane.operations[0]], renderPlane, filterIcon,
+              size.width === this.width && size.height === this.height, planeSize, sx, sy, plane.hiDpi, plane.hiDpi ? undefined : plane.id);
+            const hud = this.renderOperations(pw, ph, plane.operations.slice(1), renderPlane, filterIcon,
+              false, planeSize, sx, sy, plane.hiDpi);
+            hudSurface = hud.surface;
+            hudOwned = hud.owned;
+            let rawOwned = false;
+            if (world.surface && hud.surface) {
+              const combined = this.takeFor(pw, ph);
+              this.gpu.blend(combined, hud.surface, world.surface, 0);
+              if (world.owned) this.release(world.surface);
+              raw = combined;
+              rawOwned = true;
+            } else if (world.surface) {
+              raw = world.surface;
+              rawOwned = world.owned;
+            } else if (hud.surface) {
+              raw = hud.surface;
+              rawOwned = hud.owned;
+              hudOwned = false;
+            } else {
+              raw = this.takeFor(pw, ph);
+              this.gpu.clear(raw);
+              rawOwned = true;
+            }
+            if (plane.hiDpi) {
+              const smooth = this.smoothText(raw, rawOwned);
+              rawOwned ||= smooth !== raw;
+              raw = smooth;
+            }
+            done.set(plane.id, raw);
+            if (plane.revision !== undefined) {
+              this.cacheSurface(plane.id, plane.revision, raw, hudOwned ? hudSurface : null);
+              if (hudOwned) hudOwned = false;
+            }
+          }
+        } else {
+          raw = renderPlane(plane.id);
+        }
         const image = light && this.quality.smoothLighting && !this.lightInputs.has(plane.id) ? this.lightPass(raw, plane.id) : raw;
         if (light) { worldLight = this.lightInputs.get(plane.id) ?? raw; lightRevision = this.worldVersion(plane.id); }
         if (protect && !light) {
-          // For the standard game + HUD relay, draw the HUD siblings alone to
-          // obtain their actual filtered alpha. Complex mixed planes protect their full footprint.
-          const mixed = plane.overlay && !plane.transform && !plane.filters?.length && !plane.color &&
-            (plane.alpha === undefined || plane.alpha === 1) &&
-            plane.operations[0]?.type === 'relay' && plane.operations[0].enhance;
           if (mixed) {
             if (mode <= 1) updateCoverage(raw, false);
-            const size = planeSize(plane.id);
-            const hud = this.renderOperations(raw.width, raw.height, plane.operations.slice(1), renderPlane, filterIcon,
-              false, planeSize, raw.width / size.width, raw.height / size.height);
-            if (hud.surface) {
-              updateCoverage(hud.surface, true);
-              if (hud.owned) this.release(hud.surface);
+            if (canSplitHud) {
+              if (hudSurface) {
+                updateCoverage(hudSurface, true);
+                if (hudOwned) this.release(hudSurface);
+              }
+            } else if (plane.operations.length > 1) {
+              const size = planeSize(plane.id);
+              const hud = this.renderOperations(raw.width, raw.height, plane.operations.slice(1), renderPlane, filterIcon,
+                false, planeSize, raw.width / size.width, raw.height / size.height);
+              if (hud.surface) {
+                updateCoverage(hud.surface, true);
+                if (hud.owned) this.release(hud.surface);
+              }
             }
           } else if (plane.overlay || (plane.world && mode <= 1)) updateCoverage(raw, !!plane.overlay);
         }

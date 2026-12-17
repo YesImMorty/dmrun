@@ -19,8 +19,7 @@
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: rgb(11 14 20 / .78);
 }
 
 .dm-settings-drawer {

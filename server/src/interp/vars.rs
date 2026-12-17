@@ -701,6 +701,19 @@ impl Vm {
 
     pub fn has_var_sym(&self, id: ObjId, sym: Sym) -> bool {
         let Some(o) = self.obj(id) else { return false };
+        if self.ty_dm_filter == Some(o.ty) {
+            if o.vars.contains_sym(sym) {
+                return true;
+            }
+            let key = self.sym_str(sym);
+            let kind = o
+                .vars
+                .get_sym(sym::TYPE)
+                .map(|v| self.flat(v).to_string())
+                .unwrap_or_default();
+            return crate::natives::appearance::filter_allowed_fields(&kind)
+                .is_some_and(|allowed| allowed.contains(&key));
+        }
         o.vars.contains_sym(sym)
             || matches!(sym, sym::TYPE | sym::PARENT_TYPE | sym::LOC | sym::X | sym::Y | sym::Z | sym::VARS)
             || (sym == sym::CONTENTS && (o.kind.is_atom() || o.kind == Kind::World))
@@ -881,8 +894,13 @@ impl Vm {
         }
         if sym == sym::ALPHA && (kind.is_atom() || kind == Kind::Appearance || self.has_type_flag(o.ty, tflags::IMAGE)) {
             if let Some(Value::List(color)) = o.vars.get_sym(sym::COLOR) {
-                if let Some(a) = color.borrow().items.get(15).and_then(Value::as_num) {
-                    return Ok(Value::Num((a * 255.0).clamp(0.0, 255.0).trunc()));
+                let color = color.borrow();
+                if let Some(aa) = color.items.get(15).and_then(Value::as_num) {
+                    // For 5x4 color matrices, an opaque source pixel (0,0,0,1) maps
+                    // to `aa + ca` (items[15] + items[19]). TG lighting_object uses
+                    // aa=0, ca=1 (opaque alpha=255), which getFlatIcon() inspects.
+                    let ca = color.items.get(19).and_then(Value::as_num).unwrap_or(0.0);
+                    return Ok(Value::Num(((aa + ca) * 255.0).clamp(0.0, 255.0).trunc()));
                 }
             }
         }
@@ -1235,6 +1253,9 @@ impl Vm {
                 if items.len() >= 16 {
                     items[12..15].fill(Value::Num(0.0));
                     items[15] = Value::Num(v.as_num().unwrap_or(0.0).clamp(0.0, 255.0) / 255.0);
+                    if items.len() >= 20 {
+                        items[19] = Value::Num(0.0);
+                    }
                     return self.set_var_sym(target, sym::COLOR, Value::list(items));
                 }
             }

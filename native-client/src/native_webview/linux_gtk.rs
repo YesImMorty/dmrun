@@ -12,8 +12,10 @@
 //! Headless CLI modes (`--headless-gpu`, `--benchmark-frames`, `--screenshot`, `--agent-api`)
 //! continue using pure `wgpu` offscreen rendering with zero GTK initialization and zero OS windows.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +32,31 @@ use super::{
     NativeWebViewConfig, NativeWebViewEvent, StageViewportRect, WindowResizeEdge,
     default_user_data_dir,
 };
+
+/// Explicit next-frame wakeup schedule requested by the tick callback when running
+/// on the zero-copy Wayland `wl_subsurface` presenter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum LinuxWakeSchedule {
+    /// Wait passively for the next Wayland `wl_surface.frame()` callback (VSync) or
+    /// the 16 ms housekeeping fallback timer when occluded.
+    #[default]
+    VsyncOrFallback,
+    /// Schedule a precise one-shot `glib::timeout_add_local_once` after this delay
+    /// (for `max_fps` caps, unfocused 30 FPS throttling, or GPU backpressure retry).
+    After(Duration),
+    /// Schedule a one-shot `glib::idle_add_local_once` (`Priority::DEFAULT_IDLE`)
+    /// for uncapped `vsync = false, max_fps = 0` without starving GTK/WebKit input.
+    ImmediateIdle,
+}
+
+/// Convert a remaining frame-pacing duration into a GLib millisecond timeout rounded UP
+/// (`ceil` to whole milliseconds, minimum 1 ms) so `glib::timeout_add_local_once` never
+/// truncates e.g. `16.66 ms -> 16 ms` and triggers a wasted early wakeup before deadline.
+#[inline]
+pub(crate) fn compute_glib_timer_delay(remaining: Duration) -> Duration {
+    let ms = remaining.as_micros().div_ceil(1_000).max(1);
+    Duration::from_millis(ms.min(u64::MAX as u128) as u64)
+}
 
 /// Return value from a Linux GTK frame-clock tick callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,6 +399,9 @@ struct LinuxGtkInner {
     webview: WebView,
     allowed_origin: Option<String>,
     frame: FrameSlot,
+    wayland: Option<super::linux_wayland::WaylandSubsurfaceHost>,
+    wayland_revealed: bool,
+    pending_wayland_wake: LinuxWakeSchedule,
     events: VecDeque<NativeWebViewEvent>,
     visible: bool,
     ready: bool,
@@ -416,6 +446,9 @@ impl LinuxGtkHostHandle {
         }
         let (canvas, stage_rect) = {
             let mut inner = self.inner.borrow_mut();
+            if inner.wayland.is_some() {
+                return;
+            }
             let mut updated = false;
             if let Some(surface) = ensure_writable_surface(&mut inner.frame, width, height) {
                 surface.flush();
@@ -466,6 +499,9 @@ impl LinuxGtkHostHandle {
         }
         let (canvas, stage_rect) = {
             let mut inner = self.inner.borrow_mut();
+            if inner.wayland.is_some() {
+                return;
+            }
             let mut updated = false;
             if let Some(surface) = ensure_writable_surface(&mut inner.frame, width, height) {
                 surface.flush();
@@ -505,12 +541,21 @@ impl LinuxGtkHostHandle {
     /// union via `queue_draw_area` so minor layout updates avoid unnecessarily dirtying the
     /// right `#side` sidebar overlay.
     pub fn set_stage_rect(&self, rect: Option<StageViewportRect>) {
-        let (canvas, prev_rect) = {
+        let (canvas, prev_rect, skip_redraw) = {
             let mut inner = self.inner.borrow_mut();
+            if inner.frame.stage_rect == rect {
+                return;
+            }
             let prev = inner.frame.stage_rect;
             inner.frame.stage_rect = rect;
-            (inner.canvas.clone(), prev)
+            // In Wayland subsurface mode before initial reveal, the canvas stays opaque `#101219`
+            // until `set_wayland_revealed(true)` triggers the single cutout redraw.
+            let skip_redraw = inner.wayland.is_some() && !inner.wayland_revealed;
+            (inner.canvas.clone(), prev, skip_redraw)
         };
+        if skip_redraw {
+            return;
+        }
         let scale = canvas.scale_factor().max(1) as f64;
         let alloc = canvas.allocation();
         let alloc_w = alloc.width() as f64;
@@ -526,6 +571,186 @@ impl LinuxGtkHostHandle {
             }
         }
         canvas.queue_draw();
+    }
+
+    /// Return `(wl_display*, child_wl_surface*)` when a zero-copy Wayland `wl_subsurface` is mounted.
+    pub fn wayland_raw_handles(&self) -> Option<(NonNull<c_void>, NonNull<c_void>)> {
+        let inner = self.inner.borrow();
+        inner
+            .wayland
+            .as_ref()
+            .filter(|wl| !wl.is_unmapped())
+            .map(|wl| wl.raw_handles())
+    }
+
+    /// Return `true` when an active (non-unmapped) Wayland `wl_subsurface` is mounted.
+    pub fn has_wayland_subsurface(&self) -> bool {
+        self.inner
+            .borrow()
+            .wayland
+            .as_ref()
+            .is_some_and(|wl| !wl.is_unmapped())
+    }
+
+    /// Disable the Wayland subsurface at runtime (e.g. when Vulkan swapchain initialization
+    /// fails) and fall back cleanly to the Cairo BGRA readback canvas.
+    pub fn disable_wayland_subsurface(&self) {
+        let canvas = {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(mut wl) = inner.wayland.take() {
+                wl.teardown();
+            }
+            inner.wayland_revealed = false;
+            inner.pending_wayland_wake = LinuxWakeSchedule::VsyncOrFallback;
+            inner.canvas.clone()
+        };
+        canvas.queue_draw();
+    }
+
+    /// Tear down the Wayland subsurface cleanly in strict protocol order.
+    ///
+    /// Caller MUST drop `wgpu::Surface<'static>` BEFORE invoking this method.
+    pub fn teardown_wayland_subsurface(&self) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(mut wl) = inner.wayland.take() {
+            wl.teardown();
+        }
+        inner.wayland_revealed = false;
+        inner.pending_wayland_wake = LinuxWakeSchedule::VsyncOrFallback;
+    }
+
+    /// Return the effective display scale factor (`wp_fractional_scale_v1` `preferred_scale / 120`
+    /// when Wayland subsurface + `wp_viewporter` are active, otherwise GTK integer `scale_factor`).
+    pub fn wayland_effective_scale(&self) -> f64 {
+        let inner = self.inner.borrow();
+        let gtk_scale = inner.window.scale_factor().max(1) as f64;
+        inner
+            .wayland
+            .as_ref()
+            .map_or(gtk_scale, |wl| wl.effective_scale(gtk_scale))
+    }
+
+    /// Synchronize the Wayland subsurface's `wp_viewport` destination (or fallback buffer scale)
+    /// to the current GTK window allocation and return the exact physical swapchain `(width, height)`.
+    pub fn sync_wayland_geometry(&self) -> Option<(u32, u32)> {
+        let mut inner = self.inner.borrow_mut();
+        let alloc = inner.window.allocation();
+        let lw = alloc.width().max(1);
+        let lh = alloc.height().max(1);
+        let gtk_scale = inner.window.scale_factor().max(1);
+        if let Some(gdk_win) = inner.window.window() {
+            gdk_win.set_opaque_region(None);
+        }
+        let wl = inner.wayland.as_mut()?;
+        if wl.is_unmapped() {
+            return None;
+        }
+        Some(wl.sync_geometry(lw, lh, gtk_scale))
+    }
+
+    /// Arm a `wl_surface.frame()` callback on the Wayland subsurface (no commit; paired with `frame.present()`).
+    pub fn request_wayland_frame_callback(&self) {
+        if let Some(wl) = self.inner.borrow_mut().wayland.as_mut() {
+            wl.request_frame_callback();
+        }
+    }
+
+    /// Arm `wl_surface.frame()`, commit the subsurface with no new buffer, and flush
+    /// (for static-frame skipping with 0% GPU).
+    pub fn commit_wayland_frame_heartbeat(&self) {
+        if let Some(wl) = self.inner.borrow_mut().wayland.as_mut() {
+            wl.commit_bare_frame_callback();
+        }
+    }
+
+    /// Flush outgoing requests queued on the Wayland subsurface connection.
+    pub fn flush_wayland(&self) {
+        if let Some(wl) = self.inner.borrow().wayland.as_ref() {
+            wl.flush();
+        }
+    }
+
+    /// Return `true` while a `wl_surface.frame()` callback is pending compositor delivery.
+    pub fn is_wayland_frame_callback_pending(&self) -> bool {
+        self.inner
+            .borrow()
+            .wayland
+            .as_ref()
+            .is_some_and(|wl| wl.is_frame_callback_pending())
+    }
+
+    /// Mark whether the first Wayland Vulkan frame has been presented and the `#stage` cutout
+    /// may now be punched through GTK's opaque `#101219` backing canvas.
+    pub fn set_wayland_revealed(&self, revealed: bool) {
+        let redraw_target = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.wayland_revealed == revealed {
+                None
+            } else {
+                inner.wayland_revealed = revealed;
+                Some((inner.canvas.clone(), inner.frame.stage_rect))
+            }
+        };
+        if let Some((canvas, stage_rect)) = redraw_target {
+            if revealed {
+                queue_stage_redraw(&canvas, stage_rect);
+            } else {
+                canvas.queue_draw();
+            }
+        }
+    }
+
+    pub(crate) fn set_wayland_wake(&self, schedule: LinuxWakeSchedule) {
+        self.inner.borrow_mut().pending_wayland_wake = schedule;
+    }
+
+    pub(crate) fn take_wayland_wake(&self) -> LinuxWakeSchedule {
+        std::mem::take(&mut self.inner.borrow_mut().pending_wayland_wake)
+    }
+
+    fn attach_wayland_source<F>(&self, on_dispatch: F) -> bool
+    where
+        F: FnMut() -> bool + 'static,
+    {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(wl) = inner.wayland.as_mut() {
+            if !wl.is_unmapped() {
+                wl.attach_glib_source(on_dispatch);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn dispatch_wayland_pending(
+        &self,
+        now: Instant,
+    ) -> (super::linux_wayland::WaylandDispatchEvents, Duration) {
+        let Ok(mut inner) = self.inner.try_borrow_mut() else {
+            return (
+                super::linux_wayland::WaylandDispatchEvents::default(),
+                Duration::from_secs_f64(1.0 / 60.0),
+            );
+        };
+        if let Some(wl) = inner.wayland.as_mut() {
+            wl.dispatch_pending(now)
+        } else {
+            (
+                super::linux_wayland::WaylandDispatchEvents::default(),
+                Duration::from_secs_f64(1.0 / 60.0),
+            )
+        }
+    }
+
+    /// Return `(logical_width, logical_height, gtk_integer_scale)` of the GTK window allocation.
+    pub fn window_logical_size_and_scale(&self) -> (i32, i32, i32) {
+        let win = self.inner.borrow().window.clone();
+        let alloc = win.allocation();
+        (
+            alloc.width().max(1),
+            alloc.height().max(1),
+            win.scale_factor().max(1),
+        )
     }
 
     /// Navigate the transparent top WebView to `url`.
@@ -663,11 +888,25 @@ impl LinuxGtkHostHandle {
 
     /// Return `(physical_width, physical_height, scale_factor)` of the GTK window.
     pub fn window_size(&self) -> (u32, u32, f64) {
-        let win = self.inner.borrow().window.clone();
-        let alloc = win.allocation();
-        let scale = win.scale_factor().max(1) as f64;
-        let w = ((alloc.width().max(1) as f64) * scale).round() as u32;
-        let h = ((alloc.height().max(1) as f64) * scale).round() as u32;
+        let inner = self.inner.borrow();
+        let alloc = inner.window.allocation();
+        let lw = alloc.width().max(1);
+        let lh = alloc.height().max(1);
+        let gtk_scale = inner.window.scale_factor().max(1);
+        if let Some(wl) = inner.wayland.as_ref().filter(|wl| !wl.is_unmapped()) {
+            let eff_scale = wl.effective_scale(gtk_scale as f64);
+            let (bw, bh) = super::linux_wayland::compute_wayland_buffer_size(
+                lw,
+                lh,
+                wl.preferred_scale_120(),
+                wl.has_viewport(),
+                gtk_scale,
+            );
+            return (bw.max(1), bh.max(1), eff_scale);
+        }
+        let scale = gtk_scale as f64;
+        let w = ((lw as f64) * scale).round() as u32;
+        let h = ((lh as f64) * scale).round() as u32;
         (w.max(1), h.max(1), scale)
     }
 
@@ -795,6 +1034,9 @@ impl LinuxGtkOverlayHost {
             webview: webview.clone(),
             allowed_origin,
             frame: FrameSlot::default(),
+            wayland: None,
+            wayland_revealed: false,
+            pending_wayland_wake: LinuxWakeSchedule::VsyncOrFallback,
             events: VecDeque::from([NativeWebViewEvent::Ready]),
             visible: config.initial_visible,
             ready: true,
@@ -807,13 +1049,47 @@ impl LinuxGtkOverlayHost {
             last_input_time: 0,
         }));
 
-        // Bottom layer draw handler: zero-clone Cairo blit from the persistent Rgb24 surface.
+        // Bottom layer draw handler:
+        // - Zero-copy Wayland wl_subsurface mode: opaque `#101219` outside `#stage`, exact
+        //   `Operator::Clear` cutout over `#stage` once revealed (zero per-frame redraws!).
+        // - X11 / Cairo fallback mode: zero-clone Cairo blit from the persistent Rgb24 surface.
         let inner_draw = Rc::clone(&inner);
         canvas.connect_draw(move |widget, cr| {
             let _ = cr.save();
             let alloc = widget.allocation();
             let scale = widget.scale_factor().max(1) as f64;
             let guard = inner_draw.borrow();
+
+            if guard.wayland.is_some() {
+                cr.set_operator(gtk::cairo::Operator::Source);
+                cr.set_source_rgba(0.063, 0.071, 0.098, 1.0);
+                let _ = cr.paint();
+
+                if guard.wayland_revealed {
+                    if let Some((cx, cy, cw, ch)) = guard
+                        .frame
+                        .stage_rect
+                        .and_then(|r| {
+                            r.logical_rect_for_allocation(
+                                scale,
+                                alloc.width() as f64,
+                                alloc.height() as f64,
+                            )
+                        })
+                        .and_then(|(lx, ly, lw, lh)| {
+                            super::linux_wayland::snap_wayland_cutout_logical(lx, ly, lw, lh)
+                        })
+                    {
+                        cr.set_antialias(gtk::cairo::Antialias::None);
+                        cr.set_operator(gtk::cairo::Operator::Clear);
+                        cr.rectangle(cx, cy, cw, ch);
+                        let _ = cr.fill();
+                    }
+                }
+                let _ = cr.restore();
+                return gtk::glib::Propagation::Proceed;
+            }
+
             let fw = guard.frame.width;
             let fh = guard.frame.height;
             let (dst_x, dst_y, dst_w, dst_h) = guard
@@ -1104,8 +1380,49 @@ impl LinuxGtkOverlayHost {
             gtk::glib::Propagation::Stop
         });
 
+        let inner_unmap = Rc::clone(&inner);
+        window.connect_unmap(move |_| {
+            if let Ok(mut guard) = inner_unmap.try_borrow_mut() {
+                if let Some(wl) = guard.wayland.as_mut() {
+                    wl.on_parent_unmap();
+                }
+            }
+        });
+
         window.show_all();
         webview.set_visible(config.initial_visible);
+        if config.transparent && !super::linux_wayland::is_wayland_subsurface_disabled_by_env() {
+            let alloc = window.allocation();
+            let init_lw = alloc.width().max(logical_w).max(1);
+            let init_lh = alloc.height().max(logical_h).max(1);
+            let gtk_scale = window.scale_factor().max(1);
+            match super::linux_wayland::WaylandSubsurfaceHost::try_mount(
+                &window,
+                init_lw,
+                init_lh,
+                gtk_scale,
+            ) {
+                Ok(Some(wl)) => {
+                    tracing::info!(
+                        "Mounted zero-copy Wayland wl_subsurface (viewporter={}, preferred_scale_120={:?}, effective_scale={:.3})",
+                        wl.has_viewport(),
+                        wl.preferred_scale_120(),
+                        wl.effective_scale(gtk_scale as f64),
+                    );
+                    inner.borrow_mut().wayland = Some(wl);
+                }
+                Ok(None) => {
+                    tracing::debug!(
+                        "Wayland subsurface skipped (non-Wayland GDK backend or disabled); using Cairo readback"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Wayland subsurface mount failed ({err}); falling back to async Cairo readback"
+                    );
+                }
+            }
+        }
         if let Some(url) = config.initial_url.as_deref() {
             webview.load_uri(url);
         }
@@ -1138,8 +1455,14 @@ impl LinuxGtkOverlayHost {
         );
     }
 
-    /// Game windows render and publish once per GDK tick. The launcher
-    /// and windows whose clock stops still service IPC on a low priority timer.
+    /// Game windows render and publish once per display VSync tick:
+    /// - On Wayland with an active `wl_subsurface`: driven by our private Wayland `GSource` +
+    ///   `wl_surface.frame()` callbacks (full native refresh rate e.g. 165 Hz + automatic
+    ///   compositor occlusion pausing), paired with one-shot `timeout_add_local_once` for
+    ///   `max_fps`/unfocused caps, `idle_add_local_once` (`Priority::DEFAULT_IDLE`) for uncapped
+    ///   rendering, and the 16 ms housekeeping fallback timer when occluded.
+    /// - On X11 / Cairo fallback / Launcher: driven by `canvas.add_tick_callback` + the 16 ms
+    ///   housekeeping fallback timer.
     pub(crate) fn run_with_frame_timing<F>(
         self,
         enable_frame_clock: bool,
@@ -1155,14 +1478,133 @@ impl LinuxGtkOverlayHost {
             stopped: bool,
         }
 
+        fn cancel_pending_wakes(
+            timer_id: &Cell<Option<gtk::glib::SourceId>>,
+            idle_id: &Cell<Option<gtk::glib::SourceId>>,
+        ) {
+            if let Some(id) = timer_id.take() {
+                id.remove();
+            }
+            if let Some(id) = idle_id.take() {
+                id.remove();
+            }
+        }
+
+        fn run_wayland_tick<F>(
+            driver: &Rc<RefCell<TickDriver<F>>>,
+            handle: &LinuxGtkHostHandle,
+            timer_id: &Rc<Cell<Option<gtk::glib::SourceId>>>,
+            idle_id: &Rc<Cell<Option<gtk::glib::SourceId>>>,
+            timing: Option<LinuxFrameTiming>,
+        ) -> bool
+        where
+            F: FnMut(&LinuxGtkHostHandle, Option<LinuxFrameTiming>) -> LinuxTickControl + 'static,
+        {
+            if handle.is_quit_requested() {
+                if let Ok(mut d) = driver.try_borrow_mut() {
+                    d.stopped = true;
+                }
+                cancel_pending_wakes(timer_id, idle_id);
+                return false;
+            }
+            let Ok(mut d) = driver.try_borrow_mut() else {
+                return true;
+            };
+            if d.stopped {
+                drop(d);
+                cancel_pending_wakes(timer_id, idle_id);
+                return false;
+            }
+            handle.set_wayland_wake(LinuxWakeSchedule::VsyncOrFallback);
+            if let Some(t) = timing {
+                d.last_vsync = Some(t.edge);
+            }
+            let ctrl = (d.on_tick)(handle, timing);
+            d.wants_high_rate_poll = ctrl.wants_high_rate_poll;
+            if !ctrl.keep_running {
+                d.stopped = true;
+                drop(d);
+                cancel_pending_wakes(timer_id, idle_id);
+                handle.request_quit();
+                return false;
+            }
+            drop(d);
+
+            match handle.take_wayland_wake() {
+                LinuxWakeSchedule::VsyncOrFallback => {
+                    cancel_pending_wakes(timer_id, idle_id);
+                }
+                LinuxWakeSchedule::After(delay) => {
+                    cancel_pending_wakes(timer_id, idle_id);
+                    let wait = compute_glib_timer_delay(delay);
+                    let d_cb = Rc::clone(driver);
+                    let h_cb = handle.clone();
+                    let t_cb = Rc::clone(timer_id);
+                    let i_cb = Rc::clone(idle_id);
+                    let id = gtk::glib::timeout_add_local_once(wait, move || {
+                        t_cb.set(None);
+                        let _ = run_wayland_tick(&d_cb, &h_cb, &t_cb, &i_cb, None);
+                    });
+                    timer_id.set(Some(id));
+                }
+                LinuxWakeSchedule::ImmediateIdle => {
+                    cancel_pending_wakes(timer_id, idle_id);
+                    let d_cb = Rc::clone(driver);
+                    let h_cb = handle.clone();
+                    let t_cb = Rc::clone(timer_id);
+                    let i_cb = Rc::clone(idle_id);
+                    let id = gtk::glib::idle_add_local_once(move || {
+                        i_cb.set(None);
+                        let _ = run_wayland_tick(&d_cb, &h_cb, &t_cb, &i_cb, None);
+                    });
+                    idle_id.set(Some(id));
+                }
+            }
+            true
+        }
+
+        let use_wayland_clock = enable_frame_clock && self.handle.has_wayland_subsurface();
         let driver = Rc::new(RefCell::new(TickDriver {
             on_tick,
-            last_vsync: enable_frame_clock.then(Instant::now),
+            // On Wayland subsurface, let the 16 ms housekeeping timer service startup network
+            // immediately until the first real `wl_callback.done` arrives and takes over.
+            last_vsync: (enable_frame_clock && !use_wayland_clock).then(Instant::now),
             wants_high_rate_poll: false,
             stopped: false,
         }));
 
-        if enable_frame_clock {
+        let pending_timer_id: Rc<Cell<Option<gtk::glib::SourceId>>> = Rc::new(Cell::new(None));
+        let pending_idle_id: Rc<Cell<Option<gtk::glib::SourceId>>> = Rc::new(Cell::new(None));
+
+        if use_wayland_clock {
+            let handle_wl = self.handle.clone();
+            let driver_wl = Rc::clone(&driver);
+            let timer_wl = Rc::clone(&pending_timer_id);
+            let idle_wl = Rc::clone(&pending_idle_id);
+            let _ = self.handle.attach_wayland_source(move || {
+                let now = Instant::now();
+                let (events, refresh) = handle_wl.dispatch_wayland_pending(now);
+                if events.frame_done {
+                    let timing = LinuxFrameTiming { edge: now, refresh };
+                    run_wayland_tick(&driver_wl, &handle_wl, &timer_wl, &idle_wl, Some(timing))
+                } else if events.scale_changed {
+                    run_wayland_tick(&driver_wl, &handle_wl, &timer_wl, &idle_wl, None)
+                } else {
+                    !handle_wl.is_quit_requested()
+                }
+            });
+
+            // Immediate frame-0 kick once `gtk::main()` starts so we don't wait 16 ms on launch.
+            let handle_kick = self.handle.clone();
+            let driver_kick = Rc::clone(&driver);
+            let timer_kick = Rc::clone(&pending_timer_id);
+            let idle_kick = Rc::clone(&pending_idle_id);
+            let kick_id = gtk::glib::idle_add_local_once(move || {
+                idle_kick.set(None);
+                let _ = run_wayland_tick(&driver_kick, &handle_kick, &timer_kick, &idle_kick, None);
+            });
+            pending_idle_id.set(Some(kick_id));
+        } else if enable_frame_clock {
             let canvas = self.handle.inner.borrow().canvas.clone();
             let handle_vsync = self.handle.clone();
             let driver_vsync = Rc::clone(&driver);
@@ -1199,37 +1641,69 @@ impl LinuxGtkOverlayHost {
 
         let handle_timer = self.handle.clone();
         let driver_timer = Rc::clone(&driver);
+        let timer_fallback = Rc::clone(&pending_timer_id);
+        let idle_fallback = Rc::clone(&pending_idle_id);
         gtk::glib::timeout_add_local_full(
             poll_interval,
             gtk::glib::Priority::DEFAULT_IDLE,
             move || {
-            if handle_timer.is_quit_requested() {
-                if let Ok(mut d) = driver_timer.try_borrow_mut() {
-                    d.stopped = true;
+                if handle_timer.is_quit_requested() {
+                    if let Ok(mut d) = driver_timer.try_borrow_mut() {
+                        d.stopped = true;
+                    }
+                    cancel_pending_wakes(&timer_fallback, &idle_fallback);
+                    return gtk::glib::ControlFlow::Break;
                 }
-                return gtk::glib::ControlFlow::Break;
-            }
-            let Ok(mut d) = driver_timer.try_borrow_mut() else {
-                return gtk::glib::ControlFlow::Continue;
-            };
-            if d.stopped {
-                return gtk::glib::ControlFlow::Break;
-            }
-            if !d.wants_high_rate_poll && !fallback_due(d.last_vsync, Instant::now()) {
-                return gtk::glib::ControlFlow::Continue;
-            }
-            let ctrl = (d.on_tick)(&handle_timer, None);
-            d.wants_high_rate_poll = ctrl.wants_high_rate_poll;
-            if !ctrl.keep_running {
-                d.stopped = true;
-                drop(d);
-                handle_timer.request_quit();
-                return gtk::glib::ControlFlow::Break;
-            }
-            gtk::glib::ControlFlow::Continue
-        });
+                let (should_run, stopped) = {
+                    let Ok(d) = driver_timer.try_borrow() else {
+                        return gtk::glib::ControlFlow::Continue;
+                    };
+                    (
+                        d.wants_high_rate_poll || fallback_due(d.last_vsync, Instant::now()),
+                        d.stopped,
+                    )
+                };
+                if stopped {
+                    cancel_pending_wakes(&timer_fallback, &idle_fallback);
+                    return gtk::glib::ControlFlow::Break;
+                }
+                if !should_run {
+                    return gtk::glib::ControlFlow::Continue;
+                }
+                if use_wayland_clock {
+                    if run_wayland_tick(
+                        &driver_timer,
+                        &handle_timer,
+                        &timer_fallback,
+                        &idle_fallback,
+                        None,
+                    ) {
+                        gtk::glib::ControlFlow::Continue
+                    } else {
+                        gtk::glib::ControlFlow::Break
+                    }
+                } else {
+                    let Ok(mut d) = driver_timer.try_borrow_mut() else {
+                        return gtk::glib::ControlFlow::Continue;
+                    };
+                    if d.stopped {
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                    let ctrl = (d.on_tick)(&handle_timer, None);
+                    d.wants_high_rate_poll = ctrl.wants_high_rate_poll;
+                    if !ctrl.keep_running {
+                        d.stopped = true;
+                        drop(d);
+                        handle_timer.request_quit();
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                    gtk::glib::ControlFlow::Continue
+                }
+            },
+        );
 
         gtk::main();
+        cancel_pending_wakes(&pending_timer_id, &pending_idle_id);
     }
 
     /// Run the native GTK3 event loop, invoking `on_tick` every `tick_ms` milliseconds
@@ -1869,6 +2343,33 @@ mod tests {
         assert_eq!(
             scaled.logical_rect_for_allocation(2.0, 1.0, 1.0),
             Some((0.0, 30.0, 1395.0, 995.0))
+        );
+    }
+
+    #[test]
+    fn glib_timer_delay_rounds_up_sub_millisecond_remainders_with_1ms_floor() {
+        assert_eq!(compute_glib_timer_delay(Duration::ZERO), Duration::from_millis(1));
+        assert_eq!(
+            compute_glib_timer_delay(Duration::from_micros(250)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            compute_glib_timer_delay(Duration::from_micros(1_000)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            compute_glib_timer_delay(Duration::from_micros(1_001)),
+            Duration::from_millis(2)
+        );
+        // 60 FPS = 16_667 us -> 17 ms (no early wakeup before phase-locked deadline)
+        assert_eq!(
+            compute_glib_timer_delay(Duration::from_micros(16_667)),
+            Duration::from_millis(17)
+        );
+        // 120 FPS = 8_333 us -> 9 ms
+        assert_eq!(
+            compute_glib_timer_delay(Duration::from_micros(8_333)),
+            Duration::from_millis(9)
         );
     }
 }

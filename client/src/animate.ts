@@ -3,7 +3,7 @@
 // keys from a value to another over `t` deciseconds with an easing curve.
 // Times are world.time; the client follows the server clock ('clock' messages).
 
-import type { App } from './protocol.js';
+import type { App, AppearanceFilter } from './protocol.js';
 import { compose, type Transform } from './transform.js';
 
 export interface AnimStep { t: number; e: number; f?: number; v: [key: string, from: unknown, to: unknown][] }
@@ -240,9 +240,45 @@ export function endTime(tracks: AnimTrack[], slice?: AnimSlice): number {
 
 export function appearanceEnd(app: App): number {
   let end = app.an ? endTime(app.an, app.as) : -Infinity;
+  for (const filter of app.filters ?? []) {
+    if (filter.an?.length) end = Math.max(end, endTime(filter.an));
+  }
   for (const child of app.o ?? []) end = Math.max(end, appearanceEnd(child));
   for (const child of app.u ?? []) end = Math.max(end, appearanceEnd(child));
   return end;
+}
+
+/** Sample active `animate(filter, ...)` tracks for one appearance filter at `wt` (deciseconds). */
+export function sampleFilter(filter: AppearanceFilter, wt: number): AppearanceFilter {
+  if (!filter.an?.length) return filter;
+  const values = sample(filter.an, wt);
+  if (!values) return filter;
+  const out: AppearanceFilter = { ...filter };
+  if (typeof values.x === 'number') out.x = values.x;
+  if (typeof values.y === 'number') out.y = values.y;
+  if (typeof values.size === 'number') out.size = values.size;
+  if (typeof values.offset === 'number') out.offset = values.offset;
+  if (typeof values.radius === 'number') out.radius = values.radius;
+  if (typeof values.falloff === 'number') out.falloff = values.falloff;
+  if (typeof values.factor === 'number') out.factor = values.factor;
+  if (typeof values.density === 'number') out.density = values.density;
+  if (typeof values.repeat === 'number') out.repeat = values.repeat;
+  if (values.threshold !== undefined) out.threshold = values.threshold as AppearanceFilter['threshold'];
+  if (values.c !== undefined) out.color = values.c as AppearanceFilter['color'];
+  if (Array.isArray(values.tr) && values.tr.length === 6) out.transform = values.tr as Transform;
+  if (typeof values.a === 'number') {
+    const aByte = Math.max(0, Math.min(255, Math.round(values.a)));
+    out.alpha = aByte;
+    if (out.type === 'outline' || out.type === 'drop_shadow') {
+      const base = hex(typeof out.color === 'string' ? out.color : '#000000') ?? [0, 0, 0, 255];
+      out.color = '#'
+        + base[0].toString(16).padStart(2, '0')
+        + base[1].toString(16).padStart(2, '0')
+        + base[2].toString(16).padStart(2, '0')
+        + aByte.toString(16).padStart(2, '0');
+    }
+  }
+  return out;
 }
 
 /** Numeric tracks keep the same draw, hit, and layer slots throughout their lifetime. */

@@ -115,6 +115,46 @@ function formatTraceOffset(ms: number) {
 }
 
 /** Client-side performance telemetry HUD (F3) and live atom/pipeline inspector (F4). */
+class TimestampRing {
+  private buf: Float64Array;
+  private head = 0;
+  private count = 0;
+  constructor(capacity = 512) { this.buf = new Float64Array(capacity); }
+  get length(): number { return this.count; }
+  push(value: number): void {
+    const cap = this.buf.length;
+    if (this.count === cap) {
+      const next = new Float64Array(cap * 2);
+      const first = cap - this.head;
+      next.set(this.buf.subarray(this.head), 0);
+      next.set(this.buf.subarray(0, this.head), first);
+      this.buf = next;
+      this.head = 0;
+    }
+    this.buf[(this.head + this.count) % this.buf.length] = value;
+    this.count++;
+  }
+  pruneBefore(cutoff: number): void {
+    const cap = this.buf.length;
+    while (this.count > 0 && this.buf[this.head] < cutoff) {
+      this.head = (this.head + 1) % cap;
+      this.count--;
+    }
+  }
+  intervals(): number[] {
+    if (this.count <= 1) return [];
+    const cap = this.buf.length;
+    const out = new Array<number>(this.count - 1);
+    let prev = this.buf[this.head];
+    for (let i = 1; i < this.count; i++) {
+      const cur = this.buf[(this.head + i) % cap];
+      out[i - 1] = cur - prev;
+      prev = cur;
+    }
+    return out;
+  }
+}
+
 export class DevTools {
   private hud = $('telemetry');
   private telemetryBody = el('div', 'tel-body');
@@ -148,8 +188,8 @@ export class DevTools {
   private firstPacket = 0;
   private deltaChangedRows = 0;
   private deltaTotalRows = 0;
-  private rafTimes: number[] = [];
-  private drawTimes: number[] = [];
+  private rafTimes = new TimestampRing();
+  private drawTimes = new TimestampRing();
   private lastDrawMs = 0;
   private lastHudPaint = 0;
   private lastBadgePaint = -Infinity;
@@ -381,7 +421,7 @@ export class DevTools {
     this.maptexts = maptexts;
     this.rafTimes.push(now);
     const cutoff = now - 1000;
-    while (this.rafTimes.length && this.rafTimes[0] < cutoff) this.rafTimes.shift();
+    this.rafTimes.pruneBefore(cutoff);
     if (drawn) {
       this.lastDrawMs = elapsedMs;
       this.drawTimes.push(now);
@@ -390,7 +430,7 @@ export class DevTools {
         this.renderInspector();
       }
     }
-    while (this.drawTimes.length && this.drawTimes[0] < cutoff) this.drawTimes.shift();
+    this.drawTimes.pruneBefore(cutoff);
     if (backendChanged || now - this.lastBadgePaint >= 250) {
       this.lastBadgePaint = now;
       setPlayerMetrics({ backend, fps: this.rafTimes.length, drawnFps: this.drawTimes.length });
@@ -539,7 +579,7 @@ export class DevTools {
     row(text('telPixels'), `${map.width}×${map.height} → ${output.width}×${output.height}`);
     row(text('telFps'), `${snap.fps} / ${snap.drawnFps}`);
     if (this.rafTimes.length > 1) {
-      const intervals = this.rafTimes.slice(1).map((at, i) => at - this.rafTimes[i]).sort((a, b) => a - b);
+      const intervals = this.rafTimes.intervals().sort((a, b) => a - b);
       row(text('telFrame95'), text('msDecimal', { value: intervals[Math.ceil(intervals.length * .95) - 1].toFixed(2) }));
     }
     const quic = this.quicStatus?.();

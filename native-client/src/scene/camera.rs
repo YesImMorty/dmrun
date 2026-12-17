@@ -1,4 +1,4 @@
-use crate::protocol::{App, AtomRow, DecodedView, WireColor};
+use crate::protocol::{App, AtomRow, DecodedView};
 use crate::scene::animate_state::{
     AnimationState, app_has_any_tracks, protocol_tracks_to_core, sample_core_tracks_for_app,
 };
@@ -13,7 +13,7 @@ use crate::scene::flatten::{
 use crate::scene::layer::{
     BACKGROUND_LAYER, EFFECTS_LAYER, SIDE_MAP, compare_draw_ops, infer_side_map, order_grouped_ops,
 };
-use crate::scene::transform::{Affine2D, inverse_point};
+use crate::scene::transform::inverse_point;
 use crate::scene::units::{LogicalPx, LogicalVec2, TILE_LOGICAL};
 use dmrun_client_core::animate::{CoreAnimTrack, tracks_end_time};
 use serde::{Deserialize, Serialize};
@@ -143,12 +143,24 @@ pub fn departing_view_edge(
     oy: f32,
     edge_forget: &[(i32, i32)],
 ) -> Vec<AtomRow> {
-    if prev_atoms.is_empty() || (ox.abs() < 1e-3 && oy.abs() < 1e-3) {
+    departing_view_edge_chained(prev_atoms, &[], next, ox, oy, edge_forget)
+}
+
+fn departing_view_edge_chained(
+    prev_atoms: &[AtomRow],
+    extra_prev: &[AtomRow],
+    next: &DecodedView,
+    ox: f32,
+    oy: f32,
+    edge_forget: &[(i32, i32)],
+) -> Vec<AtomRow> {
+    if (prev_atoms.is_empty() && extra_prev.is_empty()) || (ox.abs() < 1e-3 && oy.abs() < 1e-3) {
         return Vec::new();
     }
     let current: HashSet<u64> = next.atoms.iter().map(|a| a.id).collect();
     let has_shared_turf = prev_atoms
         .iter()
+        .chain(extra_prev.iter())
         .any(|a| a.rank == 0 && a.loc.is_none() && current.contains(&a.id));
     if !has_shared_turf {
         return Vec::new();
@@ -166,9 +178,10 @@ pub fn departing_view_edge(
     let old_top = top + ((-oy).max(0.0) / tile).ceil() as i32;
 
     let revoked: HashSet<(i32, i32)> = edge_forget.iter().copied().collect();
-    let mut seen: HashSet<u64> = HashSet::with_capacity(prev_atoms.len().min(128));
+    let mut seen: HashSet<u64> = HashSet::with_capacity((prev_atoms.len() + extra_prev.len()).min(128));
     prev_atoms
         .iter()
+        .chain(extra_prev.iter())
         .filter(|a| {
             !current.contains(&a.id)
                 && !revoked.contains(&(a.x, a.y))
@@ -207,6 +220,8 @@ pub struct CameraFollow {
     anchor_now_ms: f64,
     /// Tracked per-atom position `(x, y, step, vis_px, vis_py, has_anim)`.
     atom_positions: HashMap<u64, (i32, i32, [f32; 2], f32, f32, bool)>,
+    /// Double-buffered scratch map swapped with `atom_positions` each view tick to avoid reallocs.
+    next_atom_positions: HashMap<u64, (i32, i32, [f32; 2], f32, f32, bool)>,
     /// Sparse map of atoms currently having non-zero `(step_x, step_y)` (typically 0..2 entries).
     atom_steps: HashMap<u64, [f32; 2]>,
     /// O(1) register fast-path when exactly one atom has a non-zero `step` (solo walking).
@@ -246,6 +261,7 @@ impl CameraFollow {
             anchor_wt: None,
             anchor_now_ms: 0.0,
             atom_positions: HashMap::new(),
+            next_atom_positions: HashMap::new(),
             atom_steps: HashMap::new(),
             single_step: None,
             atom_glides: HashMap::new(),
@@ -270,6 +286,36 @@ impl CameraFollow {
     /// [`departing_view_edge`] drops newly occluded border tiles cleanly.
     pub fn on_view_with_edge_forget(
         &mut self,
+        view: &DecodedView,
+        now_ms: f64,
+        edge_forget: &[(i32, i32)],
+    ) {
+        let prev = std::mem::take(&mut self.prev_atoms);
+        self.on_view_impl(&prev, view, now_ms, edge_forget);
+        if self.smooth_camera {
+            self.prev_atoms = view.atoms.clone();
+        }
+    }
+
+    /// Zero-clone variant of [`on_view_with_edge_forget`] for callers that already retain the
+    /// previous `DecodedView`: borrows `prev_atoms` directly and avoids deep-cloning `view.atoms`
+    /// on every 20 Hz tick.
+    pub fn on_view_with_edge_forget_and_prev(
+        &mut self,
+        prev_atoms: &[AtomRow],
+        view: &DecodedView,
+        now_ms: f64,
+        edge_forget: &[(i32, i32)],
+    ) {
+        if !self.prev_atoms.is_empty() {
+            self.prev_atoms.clear();
+        }
+        self.on_view_impl(prev_atoms, view, now_ms, edge_forget);
+    }
+
+    fn on_view_impl(
+        &mut self,
+        prev_atoms: &[AtomRow],
         view: &DecodedView,
         now_ms: f64,
         edge_forget: &[(i32, i32)],
@@ -341,7 +387,11 @@ impl CameraFollow {
         };
 
         self.mount = mount_id;
-        let mut next_positions = HashMap::with_capacity(view.atoms.len());
+        let mut next_positions = std::mem::take(&mut self.next_atom_positions);
+        next_positions.clear();
+        if next_positions.capacity() < view.atoms.len() {
+            next_positions.reserve(view.atoms.len() - next_positions.capacity());
+        }
         let mut eye_atom_present = false;
         self.atom_steps.clear();
         for atom in &view.atoms {
@@ -508,22 +558,14 @@ impl CameraFollow {
             let cam_x = gx + new_eye_step[0];
             let cam_y = gy + new_eye_step[1];
             if cam_x.abs() > 1e-3 || cam_y.abs() > 1e-3 {
-                if self.departing_atoms.is_empty() {
-                    self.departing_atoms = departing_view_edge(
-                        &self.prev_atoms,
-                        view,
-                        -cam_x,
-                        -cam_y,
-                        edge_forget,
-                    );
-                } else {
-                    let mut combined =
-                        Vec::with_capacity(self.prev_atoms.len() + self.departing_atoms.len());
-                    combined.extend_from_slice(&self.prev_atoms);
-                    combined.extend_from_slice(&self.departing_atoms);
-                    self.departing_atoms =
-                        departing_view_edge(&combined, view, -cam_x, -cam_y, edge_forget);
-                }
+                self.departing_atoms = departing_view_edge_chained(
+                    prev_atoms,
+                    &self.departing_atoms,
+                    view,
+                    -cam_x,
+                    -cam_y,
+                    edge_forget,
+                );
             } else {
                 self.departing_atoms.clear();
             }
@@ -551,7 +593,8 @@ impl CameraFollow {
                 self.anchor_now_ms = now_ms;
             }
         }
-        self.atom_positions = next_positions;
+        let old_positions = std::mem::replace(&mut self.atom_positions, next_positions);
+        self.next_atom_positions = old_positions;
         // Retain recently finished glides for up to `MAX_STEP_INTERVAL_MS` so server
         // `authority_time_ms` cadence history survives minor WAN jitter & non-moving intermediate
         // ticks; all active-state queries (`is_active`, `has_active_glides`, `sample`) ignore
@@ -572,7 +615,6 @@ impl CameraFollow {
         };
         self.atom_moved_until_ms
             .retain(|id, until| self.atom_positions.contains_key(id) && *until > now_ms);
-        self.prev_atoms = view.atoms.clone();
     }
 
     /// Atoms retained along the departing viewport edge during smooth camera glides.
@@ -1095,11 +1137,11 @@ pub struct HitTestCache {
     cached_combined_time_key: Option<(i64, i64)>,
     static_ops: Vec<DrawOp>,
     static_root_indices: Vec<usize>,
-    static_has_groups: bool,
+    static_group_anchors: HashMap<u64, usize>,
     dynamic_entries: Vec<DynamicHitEntry>,
     ordered_dynamic_ops: Vec<DrawOp>,
     dynamic_root_indices: Vec<usize>,
-    dynamic_has_groups: bool,
+    dynamic_group_anchors: HashMap<u64, usize>,
     static_plane_modes: HashMap<i32, PlaneHitMode>,
     dynamic_plane_modes: bool,
     cached_dynamic_plane_modes: HashMap<i32, PlaneHitMode>,
@@ -1131,11 +1173,11 @@ impl HitTestCache {
         self.cached_side_map = false;
         self.static_ops.clear();
         self.static_root_indices.clear();
-        self.static_has_groups = false;
+        self.static_group_anchors.clear();
         self.dynamic_entries.clear();
         self.ordered_dynamic_ops.clear();
         self.dynamic_root_indices.clear();
-        self.dynamic_has_groups = false;
+        self.dynamic_group_anchors.clear();
         self.static_plane_modes.clear();
         self.dynamic_plane_modes = false;
         self.cached_dynamic_plane_modes.clear();
@@ -1208,7 +1250,7 @@ impl HitTestCache {
         }
         self.ordered_dynamic_ops = order_grouped_ops(dyn_ops);
         self.dynamic_root_indices = compute_root_indices(&self.ordered_dynamic_ops);
-        self.dynamic_has_groups = self.ordered_dynamic_ops.iter().any(|op| op.group_anchor);
+        collect_group_anchors(&self.ordered_dynamic_ops, &mut self.dynamic_group_anchors);
         self.cached_dynamic_time_key = Some(time_key);
         time_key
     }
@@ -1241,7 +1283,7 @@ impl HitTestCache {
             return hit_test_slice_with_rank(
                 &self.static_ops,
                 None,
-                self.static_has_groups,
+                Some(&self.static_group_anchors),
                 None,
                 None,
                 self.cached_side_map,
@@ -1265,7 +1307,7 @@ impl HitTestCache {
             hit_test_slice_with_rank(
                 &self.ordered_dynamic_ops,
                 Some(&self.dynamic_root_indices),
-                self.dynamic_has_groups,
+                Some(&self.dynamic_group_anchors),
                 None,
                 None,
                 self.cached_side_map,
@@ -1287,7 +1329,7 @@ impl HitTestCache {
             hit_test_slice_with_rank(
                 &self.static_ops,
                 Some(&self.static_root_indices),
-                self.static_has_groups,
+                Some(&self.static_group_anchors),
                 static_plane_override,
                 dyn_root_op,
                 self.cached_side_map,
@@ -1358,11 +1400,11 @@ impl HitTestCache {
         self.rebuild_count = self.rebuild_count.wrapping_add(1);
         self.static_ops.clear();
         self.static_root_indices.clear();
-        self.static_has_groups = false;
+        self.static_group_anchors.clear();
         self.dynamic_entries.clear();
         self.ordered_dynamic_ops.clear();
         self.dynamic_root_indices.clear();
-        self.dynamic_has_groups = false;
+        self.dynamic_group_anchors.clear();
         self.static_plane_modes.clear();
         self.dynamic_plane_modes = false;
         self.cached_dynamic_plane_modes.clear();
@@ -1468,20 +1510,22 @@ impl HitTestCache {
 
         let raw_static = std::mem::take(&mut self.static_ops);
         self.static_ops = order_grouped_ops(raw_static);
-        self.static_has_groups = self.static_ops.iter().any(|op| op.group_anchor);
+        collect_group_anchors(&self.static_ops, &mut self.static_group_anchors);
         if !self.dynamic_entries.is_empty() || self.dynamic_plane_modes {
             self.static_root_indices = compute_root_indices(&self.static_ops);
         }
     }
 }
 
-#[derive(Clone)]
-struct GroupHitMeta {
-    parent_group: Option<u64>,
-    alpha: f32,
-    transform: Option<Affine2D>,
-    pivot_op_pos: [f32; 2],
-    colors: Vec<WireColor>,
+fn collect_group_anchors(ops: &[DrawOp], out: &mut HashMap<u64, usize>) {
+    out.clear();
+    for (idx, op) in ops.iter().enumerate() {
+        if op.group_anchor {
+            if let Some(gid) = op.group {
+                out.insert(gid, idx);
+            }
+        }
+    }
 }
 
 /// Pixel-accurate hit-test over depth-sorted `DrawOp`s (walking front-to-back).
@@ -1500,12 +1544,11 @@ pub fn hit_test<F>(
 where
     F: FnMut(&str) -> Option<Arc<DecodedSpriteSheet>>,
 {
-    let has_groups = ops.iter().any(|op| op.group_anchor);
     let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
     hit_test_slice_with_rank(
         ops,
         None,
-        has_groups,
+        None,
         None,
         None,
         false,
@@ -1523,7 +1566,7 @@ where
 fn hit_test_slice_with_rank<'a, F>(
     ops: &'a [DrawOp],
     root_indices: Option<&[usize]>,
-    has_groups: bool,
+    precomputed_anchors: Option<&HashMap<u64, usize>>,
     plane_modes: Option<&HashMap<i32, PlaneHitMode>>,
     early_stop_below: Option<&DrawOp>,
     side_map: bool,
@@ -1540,27 +1583,16 @@ where
     let cx = cursor_logical.x.get();
     let cy = cursor_logical.y.get();
 
-    // Collect `KEEP_TOGETHER` group anchor metadata only if any groups exist.
-    let mut group_meta: HashMap<u64, GroupHitMeta> = HashMap::new();
-    if has_groups {
-        for op in ops {
-            if op.group_anchor {
-                if let Some(gid) = op.group {
-                    let pos = camera.sprite_logical_pos_at(op, now_ms, time_ds);
-                    group_meta.insert(
-                        gid,
-                        GroupHitMeta {
-                            parent_group: op.parent_group,
-                            alpha: op.alpha,
-                            transform: op.transform,
-                            pivot_op_pos: pos,
-                            colors: op.colors.clone(),
-                        },
-                    );
-                }
-            }
+    // Use precomputed group anchor indices from `HitTestCache` (zero scan/alloc on hover),
+    // falling back to a lightweight index table only for standalone `hit_test(ops, ...)` calls.
+    let mut local_anchors: HashMap<u64, usize> = HashMap::new();
+    let anchors: &HashMap<u64, usize> = match precomputed_anchors {
+        Some(map) => map,
+        None => {
+            collect_group_anchors(ops, &mut local_anchors);
+            &local_anchors
         }
-    }
+    };
 
     for (idx, op) in ops.iter().enumerate().rev() {
         let root_idx = root_indices.map_or(idx, |roots| roots[idx]);
@@ -1594,34 +1626,33 @@ where
             continue;
         }
 
-        // Unwind any enclosing `KEEP_TOGETHER` group anchor transforms/alpha/colors (outermost -> innermost).
+        // Unwind any enclosing `KEEP_TOGETHER` group anchor transforms/alpha (outermost -> innermost)
+        // using a stack array (zero heap allocs per op) and computing pivot position lazily.
         let (mut cur_x, mut cur_y) = (cx, cy);
         let mut group_alpha = 1.0f32;
-        let mut group_colors: Vec<WireColor> = Vec::new();
-        if !group_meta.is_empty() {
+        let mut chain = [0usize; 16];
+        let mut chain_len = 0usize;
+        if !anchors.is_empty() {
             if let Some(mut gid) = op.group {
-                let mut chain = Vec::with_capacity(4);
-                let mut guard = 0usize;
-                while let Some(meta) = group_meta.get(&gid) {
-                    chain.push(meta);
-                    guard += 1;
-                    if guard >= 16 {
+                while let Some(&anchor_idx) = anchors.get(&gid) {
+                    chain[chain_len] = anchor_idx;
+                    chain_len += 1;
+                    if chain_len >= 16 {
                         break;
                     }
-                    match meta.parent_group {
+                    match ops[anchor_idx].parent_group {
                         Some(p) => gid = p,
                         None => break,
                     }
                 }
                 let mut transform_ok = true;
-                for meta in chain.into_iter().rev() {
-                    group_alpha *= meta.alpha;
-                    if !meta.colors.is_empty() {
-                        group_colors.extend(meta.colors.iter().cloned());
-                    }
-                    if let Some(gtr) = meta.transform {
-                        let px = meta.pivot_op_pos[0] + 16.0;
-                        let py = meta.pivot_op_pos[1] + 16.0;
+                for &anchor_idx in chain[..chain_len].iter().rev() {
+                    let anchor = &ops[anchor_idx];
+                    group_alpha *= anchor.alpha;
+                    if let Some(gtr) = anchor.transform {
+                        let pivot_pos = camera.sprite_logical_pos_at(anchor, now_ms, time_ds);
+                        let px = pivot_pos[0] + 16.0;
+                        let py = pivot_pos[1] + 16.0;
                         let Some([ix, iy]) = inverse_point(gtr, cur_x - px, cur_y - py) else {
                             transform_ok = false;
                             break;
@@ -1719,9 +1750,16 @@ where
                         sheet.rgba[idx + 2],
                         sheet.rgba[idx + 3],
                     ];
-                    for color in op.colors.iter().chain(group_colors.iter()) {
+                    for color in &op.colors {
                         if let Some(mat) = parse_color(color) {
                             apply_color_matrix_rgba(&mut pixel, &mat);
+                        }
+                    }
+                    for &anchor_idx in chain[..chain_len].iter().rev() {
+                        for color in &ops[anchor_idx].colors {
+                            if let Some(mat) = parse_color(color) {
+                                apply_color_matrix_rgba(&mut pixel, &mat);
+                            }
                         }
                     }
                     if pixel[3] > 0 {
@@ -3595,5 +3633,162 @@ mod tests {
             "static southern door must beat northern overhanging mob under SIDE_MAP"
         );
         assert_eq!(cached_door, full_door);
+    }
+
+    #[test]
+    fn on_view_with_edge_forget_and_prev_matches_departing_atoms_without_cloning_prev() {
+        let mk_turf = |id: u64, x: i32, y: i32| AtomRow {
+            id,
+            x,
+            y,
+            rank: 0,
+            name: format!("turf_{x}_{y}").into(),
+            app: Arc::new(App::default()),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let mut v1 = empty_view(10, 10, 1, 1);
+        v1.atoms = vec![
+            mk_turf(1, 9, 10),
+            mk_turf(2, 10, 10),
+            mk_turf(3, 11, 10),
+            AtomRow {
+                id: 100,
+                x: 10,
+                y: 10,
+                rank: 2,
+                name: "player".into(),
+                app: Arc::new(App::default()),
+                glide: Some(8.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            },
+        ];
+        v1.eye_id = Some(100);
+        v1.mob_id = Some(100);
+
+        let mut v2 = empty_view(11, 10, 1, 1);
+        v2.atoms = vec![
+            mk_turf(2, 10, 10),
+            mk_turf(3, 11, 10),
+            mk_turf(4, 12, 10),
+            AtomRow {
+                id: 100,
+                x: 11,
+                y: 10,
+                rank: 2,
+                name: "player".into(),
+                app: Arc::new(App::default()),
+                glide: Some(8.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            },
+        ];
+        v2.eye_id = Some(100);
+        v2.mob_id = Some(100);
+
+        let mut cam_clone = CameraFollow::new(true);
+        cam_clone.on_view_with_edge_forget(&v1, 0.0, &[]);
+        cam_clone.on_view_with_edge_forget(&v2, 50.0, &[]);
+
+        let mut cam_zero_clone = CameraFollow::new(true);
+        cam_zero_clone.on_view_with_edge_forget_and_prev(&[], &v1, 0.0, &[]);
+        cam_zero_clone.on_view_with_edge_forget_and_prev(&v1.atoms, &v2, 50.0, &[]);
+
+        assert!(
+            cam_zero_clone.prev_atoms.is_empty(),
+            "zero-clone path must never retain a cloned copy of view.atoms"
+        );
+        assert_eq!(
+            cam_zero_clone.departing_atoms(60.0).len(),
+            cam_clone.departing_atoms(60.0).len()
+        );
+        assert_eq!(cam_zero_clone.departing_atoms(60.0)[0].id, 1);
+        assert_eq!(
+            cam_zero_clone.camera_offset(60.0),
+            cam_clone.camera_offset(60.0)
+        );
+    }
+
+    #[test]
+    fn hit_test_cache_precomputed_group_anchors_match_standalone_hit_test() {
+        let mut view = empty_view(10, 10, 3, 3);
+        // Rotated 90 deg CW KEEP_TOGETHER parent (`flags = 32`, `tr = [0, 1, 0, -1, 0, 0]`)
+        // with a child overlay shifted +16px in local X -> rotates to -16px in world Y!
+        view.atoms.push(AtomRow {
+            id: 901,
+            x: 10,
+            y: 10,
+            rank: 1,
+            name: "rotated_group".into(),
+            app: Arc::new(App {
+                i: Some("grp.dmi".into()),
+                p: Some(0),
+                l: Some(3.0),
+                f: Some(32),
+                tr: Some([0.0, 1.0, 0.0, -1.0, 0.0, 0.0]),
+                o: Some(vec![App {
+                    i: Some("grp.dmi".into()),
+                    x: Some(16.0),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        let mut cam = CameraFollow::new(false);
+        cam.on_view(&view, 0.0);
+        let sheet = Arc::new(DecodedSpriteSheet {
+            path: "grp.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255u8; 32 * 32 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+        let anim = AnimationState::default();
+        let mut cache = HitTestCache::new();
+
+        // Tile (10,10) with rx=3,ry=3 has origin (7,7), so tile bottom-left is (96,96), pivot (112,112).
+        // Probe multiple points around the rotated overlay and verify cached == standalone!
+        for &(px, py) in &[
+            (112.0, 92.0),  // hits rotated overlay
+            (112.0, 112.0), // hits center
+            (140.0, 112.0), // outside rotated overlay (would hit if unrotated!)
+            (10.0, 10.0),   // miss
+        ] {
+            let probe = LogicalVec2::new(px, py);
+            let cached = cache.hit_test(&view, 1, &anim, 0.0, 0.0, &cam, probe, 0.0, 0.0, |_| {
+                Some(Arc::clone(&sheet))
+            });
+            let ops = cache.get_ops(&view, 1, &anim, 0.0, 0.0);
+            let standalone = hit_test(ops, &cam, probe, 0.0, 0.0, |_| Some(Arc::clone(&sheet)));
+            assert_eq!(cached, standalone, "mismatch at probe ({px}, {py})");
+        }
+        assert!(
+            !cache.static_group_anchors.is_empty(),
+            "static KEEP_TOGETHER group anchor index must be precomputed in HitTestCache"
+        );
     }
 }

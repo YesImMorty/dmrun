@@ -682,15 +682,36 @@ fn apply_owned_rows<T: HasObjectId + Clone>(
     changes: Vec<T>,
     order: &[u64],
 ) -> Result<Vec<T>, DeltaError> {
-    // Most pose-only deltas preserve order. Move the vector wholesale.
-    if changes.is_empty()
-        && previous.len() == order.len()
+    // Most pose-only and small in-place appearance deltas preserve row order.
+    let same_order = previous.len() == order.len()
         && previous
             .iter()
             .zip(order)
-            .all(|(r, &id)| r.object_id() == id)
-    {
-        return Ok(std::mem::take(previous));
+            .all(|(r, &id)| r.object_id() == id);
+    if same_order {
+        if changes.is_empty() {
+            return Ok(std::mem::take(previous));
+        }
+        if changes.len() <= 16 {
+            let mut out = std::mem::take(previous);
+            // Deduplicate `changes` keeping the last row per ID (matches HashMap::insert).
+            let mut dedup: Vec<T> = Vec::with_capacity(changes.len());
+            for ch in changes {
+                let cid = ch.object_id();
+                if let Some(existing) = dedup.iter_mut().find(|r| r.object_id() == cid) {
+                    *existing = ch;
+                } else {
+                    dedup.push(ch);
+                }
+            }
+            for row in &mut out {
+                let rid = row.object_id();
+                if let Some(ch) = dedup.iter().find(|r| r.object_id() == rid) {
+                    *row = ch.clone();
+                }
+            }
+            return Ok(out);
+        }
     }
     // Index before draining so malformed frames leave the previous rows intact.
     let mut indices = HashMap::with_capacity(previous.len() + changes.len());
@@ -724,11 +745,7 @@ pub fn apply_poses(mut atoms: Vec<AtomRow>, poses: &[PoseDelta]) -> Vec<AtomRow>
     if poses.is_empty() {
         return atoms;
     }
-    let by_id: HashMap<u64, PoseDelta> = poses.iter().copied().map(|p| (p.id, p)).collect();
-    for row in &mut atoms {
-        let Some(p) = by_id.get(&row.id) else {
-            continue;
-        };
+    let apply_one = |row: &mut AtomRow, p: PoseDelta| {
         let pose = dmrun_client_core::view_delta::apply_pose_delta(
             dmrun_client_core::Pose {
                 pixel_x: row.app.x,
@@ -736,7 +753,7 @@ pub fn apply_poses(mut atoms: Vec<AtomRow>, poses: &[PoseDelta]) -> Vec<AtomRow>
                 step: row.app.step,
                 ..Default::default()
             },
-            *p,
+            p,
         );
         let app = Arc::make_mut(&mut row.app);
         app.d = Some(pose.dir);
@@ -746,6 +763,20 @@ pub fn apply_poses(mut atoms: Vec<AtomRow>, poses: &[PoseDelta]) -> Vec<AtomRow>
         row.x = pose.x;
         row.y = pose.y;
         row.glide = pose.glide;
+    };
+    if poses.len() <= 8 {
+        for row in &mut atoms {
+            if let Some(&p) = poses.iter().rfind(|p| p.id == row.id) {
+                apply_one(row, p);
+            }
+        }
+        return atoms;
+    }
+    let by_id: HashMap<u64, PoseDelta> = poses.iter().copied().map(|p| (p.id, p)).collect();
+    for row in &mut atoms {
+        if let Some(&p) = by_id.get(&row.id) {
+            apply_one(row, p);
+        }
     }
     atoms
 }
@@ -923,5 +954,72 @@ mod tests {
             .expect("delta without eyePixel decodes");
         assert_eq!(v3.eye_pixel, [0.0, 0.0]);
         assert!(v3.client_anim.is_none());
+    }
+
+    #[test]
+    fn apply_owned_rows_in_place_small_changes_and_linear_poses_match_general_path() {
+        let mk_atom = |id: u64, x: i32, y: i32, name: &str| AtomRow {
+            id,
+            x,
+            y,
+            rank: 1,
+            name: name.into(),
+            app: Arc::new(App::default()),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let initial = vec![
+            mk_atom(1, 1, 1, "a"),
+            mk_atom(2, 2, 2, "b"),
+            mk_atom(3, 3, 3, "c"),
+            mk_atom(4, 4, 4, "d"),
+        ];
+        // Duplicate change for ID 2: last entry ("b_final") must win just like HashMap::insert!
+        let changes = vec![
+            mk_atom(2, 2, 2, "b_mid"),
+            mk_atom(2, 2, 2, "b_final"),
+            mk_atom(4, 4, 4, "d_new"),
+        ];
+        let order = [1, 2, 3, 4];
+        let general = apply_rows(&initial, changes.clone(), &order).unwrap();
+        let mut owned_prev = initial;
+        let fast = apply_owned_rows(&mut owned_prev, changes, &order).unwrap();
+        assert_eq!(fast.len(), general.len());
+        for (a, b) in fast.iter().zip(&general) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.name, b.name);
+        }
+        assert_eq!(fast[1].name.as_ref(), "b_final");
+        assert_eq!(fast[3].name.as_ref(), "d_new");
+
+        // Linear <= 8 poses path: duplicate pose for ID 3 must apply last pose cleanly.
+        let poses = vec![
+            PoseDelta {
+                id: 3,
+                x: 5,
+                y: 6,
+                dir: 2,
+                glide: 8.0,
+                sx: 0.0,
+                sy: 0.0,
+            },
+            PoseDelta {
+                id: 3,
+                x: 7,
+                y: 8,
+                dir: 4,
+                glide: 12.0,
+                sx: 4.0,
+                sy: -2.0,
+            },
+        ];
+        let posed = apply_poses(fast, &poses);
+        assert_eq!((posed[2].x, posed[2].y, posed[2].app.d), (7, 8, Some(4)));
+        assert_eq!(posed[2].glide, Some(12.0));
+        assert_eq!(posed[2].app.step, Some([4.0, -2.0]));
     }
 }

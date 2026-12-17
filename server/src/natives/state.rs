@@ -140,3 +140,23 @@ pub fn anim_key(var: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+/// The client's animation key for an animatable `/dm_filter` field.
+pub fn filter_anim_key(var: &str) -> Option<&'static str> {
+    Some(match var {
+        "alpha" => "a",
+        "color" => "c",
+        "transform" => "tr",
+        "x" => "x",
+        "y" => "y",
+        "size" => "size",
+        "offset" => "offset",
+        "radius" => "radius",
+        "falloff" => "falloff",
+        "factor" => "factor",
+        "density" => "density",
+        "threshold" => "threshold",
+        "repeat" => "repeat",
+        _ => return None,
+    })
+}

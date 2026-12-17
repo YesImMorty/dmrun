@@ -48,6 +48,8 @@ export interface GPUSurface {
   width: number;
   height: number;
   premultiplied: boolean;
+  /** True when the surface's alpha channel is guaranteed 1.0 everywhere. */
+  opaque?: boolean;
   /** Immutable nearest-sampled atlas with exclusively zero or full alpha. */
   binaryAlpha?: boolean;
   /** A supersampled text surface uses linear sampling and premultiplied texels. */
@@ -55,9 +57,10 @@ export interface GPUSurface {
 }
 
 /** Linear post passes interpolate smooth premultiplied images directly.
- * Pixel-art planes decode to their straight RGBA8 texels before interpolation. */
+ * Pixel-art planes decode to their straight RGBA8 texels before interpolation,
+ * unless alpha is guaranteed 1.0 everywhere (where straight === premultiplied). */
 export function postEncoding(surface: GPUSurface): number {
-  if (!surface.premultiplied) return 0;
+  if (!surface.premultiplied || surface.opaque) return 0;
   return surface.smooth ? 1 : 2;
 }
 

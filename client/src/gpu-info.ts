@@ -15,6 +15,11 @@ export function classifyGpuTier(renderer: string, fallback = false): GpuTier {
   return 'unknown';
 }
 
+/** Non-software adapters (including redacted/unknown adapters on privacy browsers like Brave) are hardware-capable. */
+export function isHardwareTier(tier: GpuTier | undefined): boolean {
+  return tier !== undefined && tier !== 'software';
+}
+
 export const canvasGpuInfo: GpuInfo = { backend: 'canvas', renderer: '', tier: 'software' };
 
 export type WebGPUState = 'pending' | 'ready' | 'insecure' | 'noApi' | 'noAdapter' | 'software' | 'setupFailed' | 'firstFrameFailed' | 'deviceLost' | 'renderFailed';

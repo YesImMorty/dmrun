@@ -779,6 +779,31 @@ pub(crate) struct ScreenImageOverrides {
 }
 
 impl Vm {
+    fn serialize_anim_tracks(&self, id: ObjId, now: f32) -> Option<Vec<Json>> {
+        let tracks = self.ext.animations.get(&id)?;
+        let live = |t: &&crate::natives::AnimTrack| {
+            t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now
+        };
+        if !tracks.iter().any(|t| live(&t)) {
+            return None;
+        }
+        Some(
+            tracks
+                .iter()
+                .filter(live)
+                .map(|t| {
+                    json!({
+                        "s": t.start, "l": t.loops, "parallel": t.parallel,
+                        "st": t.steps.iter().map(|st| json!({
+                            "t": st.time, "e": st.easing,
+                            "v": st.vars.iter().map(|(k, from, to)| json!([k, from, to])).collect::<Vec<_>>(),
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect(),
+        )
+    }
+
     /// Serialize the constant values of a particle set. Weighted icon and
     /// state lists retain their order and weights instead of becoming a JSON
     /// object, whose keys could not distinguish files from text.
@@ -1397,19 +1422,9 @@ impl Vm {
                 }
                 {
                     let now = self.caches.view_time.unwrap_or(self.time);
-                    if let Some(tracks) = self.ext.animations.get(&id) {
-                        let live = |t: &&crate::natives::AnimTrack| t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now;
-                        if tracks.iter().any(|t| live(&t)) {
-                            let an: Vec<Json> = tracks.iter().filter(live).map(|t| json!({
-                                "s": t.start, "l": t.loops, "parallel": t.parallel,
-                                "st": t.steps.iter().map(|st| json!({
-                                    "t": st.time, "e": st.easing,
-                                    "v": st.vars.iter().map(|(k, from, to)| json!([k, from, to])).collect::<Vec<_>>(),
-                                })).collect::<Vec<_>>(),
-                            })).collect();
-                            write_field(out, start_len, "an");
-                            push_json_val(out, &Json::Array(an));
-                        }
+                    if let Some(an) = self.serialize_anim_tracks(id, now) {
+                        write_field(out, start_len, "an");
+                        push_json_val(out, &Json::Array(an));
                     }
                 }
                 if let Some(blend) = num(sym::BLEND_MODE).filter(|n| *n != 0.0) {
@@ -1502,6 +1517,10 @@ impl Vm {
                                         data.insert("transform".into(), json!(nums));
                                     }
                                 }
+                            }
+                            let now = self.caches.view_time.unwrap_or(self.time);
+                            if let Some(an) = self.serialize_anim_tracks(fid, now) {
+                                data.insert("an".into(), Json::Array(an));
                             }
                             result.push(Json::Object(data));
                         }
@@ -2078,5 +2097,39 @@ mod tests {
         let back = dmrun_protocol::binary_view::app_to_json(&bin);
         assert_eq!(back["o"][0]["m"], 0);
         assert_eq!(back["u"][0]["m"], 0);
+    }
+
+    #[test]
+    fn filter_animation_serializes_tracks_on_healthdoll_outline_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("filter_anim.dme");
+        std::fs::write(&dme, r##"
+/obj/limb
+    icon = 'hud.dmi'
+    icon_state = "chest0"
+/world/New()
+    ..()
+    var/obj/limb/L = new()
+    L.tag = "limb"
+    L.filters += filter(type = "outline", name = "wound_outline", color = "#FF0033", alpha = 0, size = 1.2)
+    var/f = L.filters[1]
+    animate(f, alpha = 200, time = 15, loop = -1)
+    animate(alpha = 0, time = 15)
+"##).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let limb = vm.tags["limb"];
+        let json = vm.appearance_json(&Value::Ref(limb), None, 0).unwrap();
+        let filters = json["filters"].as_array().expect("filters emitted");
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0]["type"], "outline");
+        let an = filters[0]["an"].as_array().expect("filter animation tracks emitted");
+        assert_eq!(an.len(), 1);
+        assert_eq!(an[0]["l"], -1);
+        let steps = an[0]["st"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["v"][0], json!(["a", 0.0, 200.0]));
+        assert_eq!(steps[1]["v"][0], json!(["a", 200.0, 0.0]));
     }
 }

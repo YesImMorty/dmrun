@@ -941,10 +941,54 @@ var dmrunDragZoneTracker = (function () {
     }
     return { x: x, y: y, width: w, height: h };
   }
+  var observedTitleBar = null;
+  var rootMo = null;
+  var titleMo = null;
+  var resizeObs = null;
+  function attachRootObserver() {
+    if (typeof MutationObserver !== 'function' || !document.documentElement) return;
+    try {
+      if (!rootMo) rootMo = new MutationObserver(schedule);
+      rootMo.disconnect();
+      rootMo.observe(document.documentElement, { childList: true, subtree: true });
+    } catch (_) {}
+  }
+  function attachTitleBar(titleBar) {
+    if (observedTitleBar === titleBar) return;
+    observedTitleBar = titleBar;
+    if (titleMo) { try { titleMo.disconnect(); } catch (_) {} }
+    if (resizeObs) { try { resizeObs.disconnect(); } catch (_) {} }
+    if (!titleBar) {
+      attachRootObserver();
+      return;
+    }
+    if (rootMo) { try { rootMo.disconnect(); } catch (_) {} }
+    if (typeof MutationObserver === 'function') {
+      try {
+        if (!titleMo) titleMo = new MutationObserver(schedule);
+        titleMo.observe(titleBar, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+        if (titleBar.parentElement) titleMo.observe(titleBar.parentElement, { childList: true });
+        if (document.body && document.body !== titleBar.parentElement) titleMo.observe(document.body, { childList: true });
+      } catch (_) {}
+    }
+    if (typeof ResizeObserver === 'function') {
+      try {
+        if (!resizeObs) resizeObs = new ResizeObserver(schedule);
+        resizeObs.observe(titleBar);
+      } catch (_) {}
+    }
+  }
   function sync() {
     pending = false;
     var zone = null;
-    try { zone = measure(); } catch (_) { zone = null; }
+    try {
+      var titleEl = document.querySelector('.TitleBar__title');
+      var titleBar = titleEl && typeof titleEl.closest === 'function' ? titleEl.closest('.TitleBar') : null;
+      if (titleBar !== observedTitleBar || (observedTitleBar && observedTitleBar.isConnected === false)) {
+        attachTitleBar(titleBar && titleBar.isConnected !== false ? titleBar : null);
+      }
+      zone = measure();
+    } catch (_) { zone = null; }
     var key = zone ? (zone.x + ',' + zone.y + ',' + zone.width + ',' + zone.height) : 'null';
     if (key === lastKey) return;
     lastKey = key;
@@ -961,12 +1005,7 @@ var dmrunDragZoneTracker = (function () {
       sync();
     }
   }
-  if (typeof MutationObserver === 'function' && document.documentElement) {
-    try {
-      var mo = new MutationObserver(schedule);
-      mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
-    } catch (_) {}
-  }
+  attachRootObserver();
   window.addEventListener('resize', schedule);
   document.addEventListener('DOMContentLoaded', schedule);
   window.addEventListener('load', schedule);

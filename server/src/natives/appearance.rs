@@ -1,7 +1,7 @@
 use crate::interp::*;
 use crate::value::*;
 use super::color::color_bytes;
-use super::state::{anim_key, AnimStep, AnimTrack};
+use super::state::{anim_key, filter_anim_key, AnimStep, AnimTrack};
 
 pub(crate) const FILTER_FIELDS: &[&str] = &["type", "size", "color", "x", "y", "offset", "flags", "border", "render_source", "icon", "space", "transform", "blend_mode", "density", "threshold", "factor", "repeat", "radius", "falloff", "alpha", "name"];
 
@@ -460,7 +460,21 @@ impl Vm {
             ("tr", m) if self.is_matrix(m) => serde_json::json!(self.mat_of(m.as_ref().unwrap()).to_vec()),
             ("tr", _) => serde_json::json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
             ("c", Value::Text(t)) => serde_json::json!(t.flat().to_string()),
+            ("c", Value::List(list)) => {
+                let nums: Vec<serde_json::Value> = list
+                    .borrow()
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        Value::Num(n) if n.is_finite() => serde_json::json!(n),
+                        Value::Text(t) => serde_json::json!(t.flat().to_string()),
+                        _ => serde_json::Value::Null,
+                    })
+                    .collect();
+                serde_json::Value::Array(nums)
+            }
             ("c", _) => serde_json::Value::Null,
+            ("threshold", Value::Text(t)) => serde_json::json!(t.flat().to_string()),
             ("a", Value::Null) => serde_json::json!(255.0),
             (_, v) => serde_json::json!(v.as_num().unwrap_or(0.0)),
         }
@@ -512,6 +526,7 @@ impl Vm {
             None => f.last_animation.clone(),
         };
         let Some(id) = target.as_ref() else { return Ok(Value::Null) };
+        let is_filter = self.obj(id).is_some_and(|o| self.ty_dm_filter == Some(o.ty));
         let relative = flags & 256 != 0;
         // Each animated var: (client key, from, to), from its value before this step.
         let mut vars = Vec::new();
@@ -525,7 +540,8 @@ impl Vm {
                     value = Value::Num(old + delta);
                 }
             }
-            if let Some(k) = anim_key(&key) {
+            let client_key = if is_filter { filter_anim_key(&key) } else { anim_key(&key) };
+            if let Some(k) = client_key {
                 let from = self.anim_value(k, &before);
                 self.set_var(&target, &key, value.clone())?;
                 let after = self.get_var(&target, &key)?;

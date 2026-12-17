@@ -438,6 +438,8 @@ pub struct AppearanceFilter {
     pub density: Option<f32>,
     #[serde(default, deserialize_with = "de_lenient_opt_f32")]
     pub factor: Option<f32>,
+    #[serde(default)]
+    pub an: Option<Vec<AnimTrack>>,
 }
 
 /// Animation track / step definitions (`app.an`, `app.as`).

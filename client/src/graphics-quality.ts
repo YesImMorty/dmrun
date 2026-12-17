@@ -147,9 +147,10 @@ export function saveQuality(quality: GraphicsQuality, storage?: SettingsStore): 
 export interface MapSize { width: number; height: number }
 
 /** Limit both the longest side and total fill cost, preserving the aspect ratio. */
-export function backingSize(width: number, height: number, dpr: number): MapSize {
+export function backingSize(width: number, height: number, dpr: number, maxPixels = 3840 * 2160, maxSide = 4096): MapSize {
+  const safeW = Math.max(1, width), safeH = Math.max(1, height);
   const scale = Math.min(Number.isFinite(dpr) && dpr > 0 ? dpr : 1,
-    4096 / Math.max(width, height), Math.sqrt((3840 * 2160) / (width * height)));
+    maxSide / Math.max(safeW, safeH), Math.sqrt(maxPixels / (safeW * safeH)));
   return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
 }
 

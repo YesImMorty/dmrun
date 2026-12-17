@@ -139,18 +139,21 @@ test('bound1/bound2 clipping and empty/oriented clips behave consistently on Can
   const gl = {
     ARRAY_BUFFER: 1, STREAM_DRAW: 2, FRAMEBUFFER: 3, COLOR_BUFFER_BIT: 4, BLEND: 5,
     FUNC_ADD: 6, SCISSOR_TEST: 7, TEXTURE0: 8, TEXTURE_2D: 9, ONE: 10, ONE_MINUS_SRC_ALPHA: 11,
-    TRIANGLES: 12, UNSIGNED_INT: 13,
+    TRIANGLE_STRIP: 12, FLOAT: 13, RGBA32F: 14, RGBA: 15,
     isContextLost: () => false, useProgram() {}, bindVertexArray() {}, bindBuffer() {},
     bufferData() {}, bufferSubData() {}, bindFramebuffer() {}, viewport() {},
     clearColor() {}, clear() {}, enable() {}, disable() {}, blendEquation() {},
     blendFuncSeparate() {}, uniform1iv() {}, activeTexture() {}, bindTexture() {}, bindSampler() {},
+    vertexAttribPointer() {}, texImage2D() {}, texSubImage2D() {},
     scissor: (...args) => glCalls.scissors.push(args),
-    drawElements: () => { glCalls.draws++; },
+    drawArraysInstanced: () => { glCalls.draws++; },
   };
   const glComp = Object.create(GLCompositor.prototype);
   Object.assign(glComp, {
     gl, runs: [], damageBounds: [0,0,0,0], spriteProgram: {}, spriteVao: {}, spriteBuffer: {}, spriteCap: 8, spriteOffset: 0,
-    spriteVertices: new Float32Array(8 * 4 * 31), textureSlots: 8, batchTextures: [], batchSmooth: [],
+    spriteVertices: new Float32Array(8 * 20), textureSlots: 8, batchTextures: [], batchSmooth: [],
+    recordTexture: {}, recordCap: 64, recordCount: 0, recordTexAllocated: true, records: new Float32Array(64 * 20),
+    matrixIds: new Map(), boundSpriteBase: -1,
     scissor: [0, 0, 0, 0], activeSlots: 0, samplerUnits: {}, samplerMaps: Array.from({ length: 9 }, () => new Int32Array(8)),
     linearSampler: {}, regionLighting: false, writes: new WeakMap(), nextContentRevision: 0,
   });

@@ -1961,7 +1961,8 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.deepEqual(canvases.get(source).scale.mock.calls.at(-1).arguments, [3.16, 3.63]);
     assert.deepEqual(rasterScale.mock.calls.at(-1).arguments, [3.63]);
     game.feedback.update(now);
-    assert.ok(Math.abs(parseFloat(pulse.style.left) - (movedLeft + 4.5)) < 1e-9);
+    const pulseLeft = parseFloat(/translate3d\(([-0-9.]+)cqw/.exec(pulse.style.transform)?.[1] ?? 'NaN');
+    assert.ok(Math.abs(pulseLeft - (movedLeft + 4.5)) < 1e-9);
   });
 
   await t.test('selecting a renderer replaces the URL override and reports refused software adapters', async st => {
@@ -2007,13 +2008,15 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     const gl = new Proxy({
       getExtension: name => name === 'WEBGL_debug_renderer_info' ? { UNMASKED_RENDERER_WEBGL: 1 } : null,
       getParameter: name => name === 1 ? 'ANGLE (Intel UHD Graphics 770)' : 'WebKit WebGL',
+      isContextLost: () => false,
       RENDERER: 2,
     }, { get: (target, key) => target[key] ?? (() => ({})) });
     const getContext = st.mock.fn(() => gl);
     const canvas = { getContext };
     st.mock.method(document, 'createElement', () => canvas);
     const attributes = {
-      alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: false,
+      alpha: false, antialias: false, depth: false, stencil: false,
+      premultipliedAlpha: true, preserveDrawingBuffer: false,
       powerPreference: 'high-performance', desynchronized: false,
     };
     assert.deepEqual(new GLCompositor().gpuInfo, {
@@ -2031,11 +2034,15 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
       game.ensureGpu();
       assert.deepEqual(getContext.mock.calls.map(call => call.arguments), [
         ['webgl2', { ...attributes, preserveDrawingBuffer: true }],
-        ['webgl2', { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true }],
+        ['webgl2', {
+          alpha: false, antialias: false, depth: false, stencil: false,
+          premultipliedAlpha: true, preserveDrawingBuffer: true,
+        }],
       ]);
       assert.deepEqual(attach.mock.calls[0].arguments[0].gpuInfo, {
         backend: 'webgl', renderer: 'WebKit WebGL', tier: 'unknown',
       });
+      assert.equal(attach.mock.calls[0].arguments[0].hardware, true);
     } finally {
       game.search.delete('preserveBuffer');
       game.gpuMode = 'canvas';

@@ -7,9 +7,12 @@
 //!     `wgpu::SurfaceTargetUnsafe::CompositionVisual`.
 //!   - Top `IDCompositionVisual` bound to ONE `ICoreWebView2CompositionController` with
 //!     `DefaultBackgroundColor = (0, 0, 0, 0)` for zero-airspace hardware per-pixel alpha.
-//! - **Linux (`linux_gtk.rs`)**: Uses a native `gtk::Window` + `gtk::Overlay` (works on both
-//!   Wayland and X11 with zero `winit`/GTK conflict) with a bottom BGRA surface presenting
-//!   `WgpuCompositor` frames and ONE top transparent `webkit2gtk::WebView`.
+//! - **Linux (`linux_gtk.rs` + `linux_wayland.rs`)**: Uses a native `gtk::Window` +
+//!   `gtk::Overlay` (works on both Wayland and X11 with zero `winit`/GTK conflict). On Wayland,
+//!   mounts a zero-copy `wl_subsurface` (`place_below` + `set_desync` + empty input region +
+//!   `wp_viewporter` + `wp_fractional_scale_v1`) bound directly to a `wgpu` Vulkan swapchain
+//!   underneath ONE transparent `webkit2gtk::WebView`, with automatic fallback on X11 or
+//!   non-Vulkan systems to the async 3-slot BGRA Cairo readback path.
 //! - **Stub (`stub.rs`)**: Compile-time fallback when built with `--no-default-features`
 //!   (headless CI / server-side tests).
 
@@ -23,6 +26,9 @@ pub mod windows_dcomp;
 
 #[cfg(all(target_os = "linux", feature = "webview"))]
 pub mod linux_gtk;
+
+#[cfg(all(target_os = "linux", feature = "webview"))]
+pub mod linux_wayland;
 
 /// Active OS WebView composition backend compiled into this binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

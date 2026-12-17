@@ -624,13 +624,13 @@ fn map_to_sampled(raw: HashMap<String, AnimValue>) -> Option<SampledAnim> {
 }
 
 /// Sample all running animation tracks at `world_time` (in deciseconds), returning
-/// animated overrides or `None` when nothing is running.
-pub fn sample_tracks(
+/// the raw interpolated property map (including filter fields like `size`, `offset`, `radius`).
+pub fn sample_tracks_raw(
     tracks: &[CoreAnimTrack],
     world_time: f64,
     slice: Option<CoreAnimSlice>,
     base_offsets: Option<AnimBaseOffsets>,
-) -> Option<SampledAnim> {
+) -> Option<HashMap<String, AnimValue>> {
     if tracks.is_empty() {
         return None;
     }
@@ -649,7 +649,8 @@ pub fn sample_tracks(
                 wt = sl.phase + phase;
             }
         }
-        return map_to_sampled(sample_native(tracks, wt));
+        let raw = sample_native(tracks, wt);
+        return if raw.is_empty() { None } else { Some(raw) };
     }
 
     let mut out: HashMap<String, AnimValue> = HashMap::new();
@@ -744,7 +745,18 @@ pub fn sample_tracks(
         }
     }
 
-    map_to_sampled(out)
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Sample all running animation tracks at `world_time` (in deciseconds), returning
+/// animated overrides or `None` when nothing is running.
+pub fn sample_tracks(
+    tracks: &[CoreAnimTrack],
+    world_time: f64,
+    slice: Option<CoreAnimSlice>,
+    base_offsets: Option<AnimBaseOffsets>,
+) -> Option<SampledAnim> {
+    sample_tracks_raw(tracks, world_time, slice, base_offsets).and_then(map_to_sampled)
 }
 
 /// World time (deciseconds) when the last track finishes, or `f64::INFINITY` if any active
