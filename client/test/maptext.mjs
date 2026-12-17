@@ -157,6 +157,12 @@ test('raster cache evicts the least recently used entry at the entry and byte li
   assert.notEqual(layer.raster(query(1)), second);
 
   layer.setDisplayScale(4);
+  // Simulate full-box ink so tight-cropping preserves the 2000x2000 surface to exercise byte-limit eviction.
+  const fullRange = t.mock.method(document, 'createRange', () => ({
+    selectNodeContents() {},
+    setStart() {}, setEnd() {},
+    getClientRects: () => [{ left: 0, top: 0, width: 498, height: 498 }],
+  }));
   const large = id => ({ html: String(id), w: 498, h: 498 });
   const a = layer.raster(large('a')), b = layer.raster(large('b'));
   assert.deepEqual([a.canvas.width, a.canvas.height], [2000, 2000]);
@@ -164,6 +170,7 @@ test('raster cache evicts the least recently used entry at the entry and byte li
   layer.raster(large('c'));
   assert.equal(layer.raster(large('a')), a);
   assert.notEqual(layer.raster(large('b')), b);
+  fullRange.mock.restore();
 
   const colored = id => ({ ...query(id), colors: ['#ff0000'] });
   const color = layer.raster(colored(0)), old = layer.raster(colored(1));
@@ -171,6 +178,18 @@ test('raster cache evicts the least recently used entry at the entry and byte li
   assert.equal(layer.raster(colored(0)), color);
   layer.raster(colored(128));
   assert.notEqual(layer.raster(colored(1)), old);
+});
+
+test('sparse full-viewport screentip tight-crops to ink bounds while preserving raster alignment', t => {
+  const { layer } = fixture(t);
+  layer.setDisplayScale(2);
+  const box = { mx: 0, my: 10, w: 672, h: 480 };
+  const raster = layer.raster({ ...box, html: "<span class='context' style='text-align: center; color: white'>墙</span>" });
+  assert.ok(raster.canvas.width * raster.canvas.height < 1348 * 964 * 0.05,
+    `expected tight crop well below 5% of 1348x964, got ${raster.canvas.width}x${raster.canvas.height}`);
+  const [, rasterBottom] = maptextRasterPosition(0, 448, box, raster);
+  const baseline = 480 - (rasterBottom + raster.height) + raster.canvas.baseline;
+  assert.equal(baseline, 20);
 });
 
 test('rich XHTML fallback decodes at the requested density even across a zoom change', async t => {

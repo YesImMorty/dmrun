@@ -238,6 +238,10 @@ export class UltraWorld {
     const scale = upscalerMode(quality.antiAliasing);
     const guard = mask ? 4 : 0;
     if (quality.sharpening === 0 && !quality.atmosphere) {
+      if (frame.width === size.width && frame.height === size.height) {
+        this.gpu.present(frame, size, false);
+        return;
+      }
       this.gpu.present(frame, size, false, PostPass.Upscale, scale | guard, mask);
       return;
     }

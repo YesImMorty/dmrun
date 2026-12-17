@@ -16,7 +16,7 @@ import {
  * Every operation writes a different target; framebuffer feedback is invalid. */
 export interface GLSurface extends GPUSurface {
   texture: WebGLTexture;
-  framebuffer: WebGLFramebuffer;
+  framebuffer: WebGLFramebuffer | null;
   contentBounds?: SurfaceBounds;
 }
 
@@ -69,6 +69,8 @@ export class GLCompositor implements GPUBackend {
   private recordTexture: WebGLTexture;
   private recordCap = 256;
   private recordCount = 0;
+  private recordUploadedRows = 0;
+  private inFrame = false;
   private recordTexAllocated = false;
   private records = new Float32Array(256 * RECORD_FLOATS);
   private matrixIds = new Map<readonly number[], number>();
@@ -299,6 +301,17 @@ export class GLCompositor implements GPUBackend {
         vec4 c = unprem(texelFetch(src, p, 0), srcPremultiplied);
         return vec4(c.rgb * c.a, c.a);
       }
+      vec4 blurPair(ivec2 a, ivec2 b, ivec2 dims, float wa, float wb) {
+        if (any(lessThan(a, ivec2(0))) || any(greaterThanEqual(a, dims)) ||
+            any(lessThan(b, ivec2(0))) || any(greaterThanEqual(b, dims))) {
+          vec4 ca = any(lessThan(a, ivec2(0))) || any(greaterThanEqual(a, dims)) ? vec4(0.0) : texelFetch(src, a, 0);
+          vec4 cb = any(lessThan(b, ivec2(0))) || any(greaterThanEqual(b, dims)) ? vec4(0.0) : texelFetch(src, b, 0);
+          return ca * wa + cb * wb;
+        }
+        float weight = wa + wb;
+        vec2 point = mix(vec2(a), vec2(b), wb / weight) + 0.5;
+        return textureLod(src, point / vec2(dims), 0.0) * weight;
+      }
       float alphaTexel(ivec2 p, ivec2 dims) {
         if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, dims))) return 0.0;
         return texelFetch(src, p, 0).a;
@@ -360,7 +373,7 @@ export class GLCompositor implements GPUBackend {
           vec3 premultiplied = s.rgb * s.a + effectColor.rgb * outlineAlpha * (1.0 - s.a);
           result = vec4(a > 0.0 ? premultiplied / a : vec3(0.0), a);
         } else if (operation == 8) {
-          // Bloom extract + circular offset grow
+          // Bloom extract + circular offset grow (mode == 1 outputs premultiplied RGBA for linear-paired blur)
           ivec2 pos = ivec2(gl_FragCoord.xy), dims = textureSize(src, 0);
           vec4 best = vec4(0.0);
           for (int dy = -radius; dy <= radius; dy++) for (int dx = -radius; dx <= radius; dx++) {
@@ -371,20 +384,42 @@ export class GLCompositor implements GPUBackend {
               if (any(greaterThan(floor(c.rgb * 255.0 + 0.5), filterParams0.rgb))) best = max(best, c);
             }
           }
-          result = best;
+          result = mode == 1 ? vec4(best.rgb * best.a, best.a) : best;
         } else if (operation == 9) {
           // Separable premultiplied RGBA Gaussian blur (mode 0 = H, mode 1 = V)
+          // flags & 1: premultiplied input with linear sampler bound (paired taps)
+          // flags & 2: output premultiplied RGBA
           ivec2 pos = ivec2(gl_FragCoord.xy), dims = textureSize(src, 0);
-          vec4 acc = blurTexel(pos, dims);
+          bool fastPair = (flags & 1) != 0;
+          vec4 acc = fastPair ? texelFetch(src, pos, 0) : blurTexel(pos, dims);
           float ratio = gaussianRatio, stepRatio = ratio * ratio, weight = 1.0;
-          for (int i = 1; i <= radius; i++) {
+          ivec2 axis = mode == 0 ? ivec2(1,0) : ivec2(0,1);
+          int i = 1;
+          if (fastPair) {
+            for (; i < radius; i += 2) {
+              float wa = weight * ratio;
+              ratio *= stepRatio;
+              weight = wa * ratio;
+              ratio *= stepRatio;
+              ivec2 a = axis * i, b = a + axis;
+              acc += blurPair(pos + a, pos + b, dims, wa, weight);
+              acc += blurPair(pos - a, pos - b, dims, wa, weight);
+            }
+          }
+          for (; i <= radius; i++) {
             weight *= ratio;
             ratio *= stepRatio;
-            ivec2 delta = mode == 0 ? ivec2(i,0) : ivec2(0,i);
-            acc += weight * (blurTexel(pos + delta, dims) + blurTexel(pos - delta, dims));
+            ivec2 delta = axis * i;
+            if (fastPair) {
+              vec4 cp = any(lessThan(pos + delta, ivec2(0))) || any(greaterThanEqual(pos + delta, dims)) ? vec4(0.0) : texelFetch(src, pos + delta, 0);
+              vec4 cm = any(lessThan(pos - delta, ivec2(0))) || any(greaterThanEqual(pos - delta, dims)) ? vec4(0.0) : texelFetch(src, pos - delta, 0);
+              acc += weight * (cp + cm);
+            } else {
+              acc += weight * (blurTexel(pos + delta, dims) + blurTexel(pos - delta, dims));
+            }
           }
           acc /= totalWeight;
-          result = vec4(acc.a > 0.0 ? acc.rgb / acc.a : vec3(0.0), acc.a);
+          result = (flags & 2) != 0 ? acc : vec4(acc.a > 0.0 ? acc.rgb / acc.a : vec3(0.0), acc.a);
         } else if (operation == 10) {
           // Bloom additive composite over destination (unpremultiplied straight RGBA)
           vec4 s = unprem(texture(src, uv), srcPremultiplied);
@@ -780,16 +815,33 @@ export class GLCompositor implements GPUBackend {
             float weight = 0.0;
             if (operation == 24) {
               // Integer taps keep the bilinear footprint from crossing a wall.
-              float wall = mode != 0 ? wallAt(uv) : 0.0;
-              for (int y=-1; y<=1; y++) for (int x=-1; x<=1; x++) {
-                vec2 q = uv + vec2(x,y) * stepUV * 2.0;
-                if (mode != 0 && (wallAt(q) != wall || wallAt(vec2(q.x,uv.y)) != wall || wallAt(vec2(uv.x,q.y)) != wall)) continue;
-                vec4 c = sampleStraight(src,q,premultiplied);
-                float w = float((2-abs(x))*(2-abs(y)));
-                sum += vec4(srgbToLinear(c.rgb)*c.a,c.a)*w;
-                weight += w;
+              // Taps land on exact texel centers (+-2px), so direct texelFetch avoids
+              // 4x redundant bilinear reads on premultiplied surfaces, and cardinal
+              // wall checks are reused across each row/column.
+              ivec2 dims = textureSize(src, 0);
+              ivec2 hi = dims - 1;
+              ivec2 base = ivec2(gl_FragCoord.xy);
+              bool checkWall = mode != 0;
+              float wall = checkWall ? wallAt(uv) : 0.0;
+              vec2 step2 = stepUV * 2.0;
+              bool wx0 = !checkWall || wallAt(vec2(uv.x - step2.x, uv.y)) == wall;
+              bool wx2 = !checkWall || wallAt(vec2(uv.x + step2.x, uv.y)) == wall;
+              bool wy0 = !checkWall || wallAt(vec2(uv.x, uv.y - step2.y)) == wall;
+              bool wy2 = !checkWall || wallAt(vec2(uv.x, uv.y + step2.y)) == wall;
+              for (int y = -1; y <= 1; y++) {
+                bool rowOk = y == 0 ? true : (y < 0 ? wy0 : wy2);
+                if (!rowOk) continue;
+                for (int x = -1; x <= 1; x++) {
+                  bool colOk = x == 0 ? true : (x < 0 ? wx0 : wx2);
+                  if (!colOk) continue;
+                  if (checkWall && x != 0 && y != 0 && wallAt(uv + vec2(x, y) * step2) != wall) continue;
+                  vec4 c = straightTexel(texelFetch(src, clamp(base + ivec2(x, y) * 2, ivec2(0), hi), 0), premultiplied);
+                  float w = float((2 - abs(x)) * (2 - abs(y)));
+                  sum += vec4(srgbToLinear(c.rgb) * c.a, c.a) * w;
+                  weight += w;
+                }
               }
-              result = vec4(linearToSrgb(sum.rgb/max(sum.a,0.00001)),sum.a/weight);
+              result = vec4(linearToSrgb(sum.rgb / max(sum.a, 0.00001)), sum.a / weight);
               return;
             }
             for (int i = 0; i < 4; i++) {
@@ -990,8 +1042,8 @@ export class GLCompositor implements GPUBackend {
 
   create(width: number, height: number, hdr = false): GLSurface {
     if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) throw new Error('Invalid surface size');
-    const gl = this.gl, texture = gl.createTexture(), framebuffer = gl.createFramebuffer();
-    if (!texture || !framebuffer) throw new Error('Cannot allocate surface');
+    const gl = this.gl, texture = gl.createTexture();
+    if (!texture) throw new Error('Cannot allocate surface');
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -1000,22 +1052,38 @@ export class GLCompositor implements GPUBackend {
     const floating = hdr && this.floatTargets;
     gl.texImage2D(gl.TEXTURE_2D, 0, floating ? gl.RGBA16F : gl.RGBA8, width, height, 0, gl.RGBA,
       floating ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null);
+    return { texture, framebuffer: null, width, height, premultiplied: false };
+  }
+
+  private fbo(surface: GLSurface): WebGLFramebuffer {
+    if (surface.framebuffer !== null) return surface.framebuffer;
+    const gl = this.gl;
+    const framebuffer = gl.createFramebuffer();
+    if (!framebuffer) throw new Error('Cannot allocate framebuffer');
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, surface.texture, 0);
     if (!this.fboChecked) {
-      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Incomplete framebuffer');
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        gl.deleteFramebuffer(framebuffer);
+        throw new Error('Incomplete framebuffer');
+      }
       this.fboChecked = true;
     }
-    return { texture, framebuffer, width, height, premultiplied: false };
+    surface.framebuffer = framebuffer;
+    return framebuffer;
   }
 
   destroy(surface: GLSurface): void {
-    this.gl.deleteFramebuffer(surface.framebuffer); this.gl.deleteTexture(surface.texture);
+    if (surface.framebuffer) {
+      this.gl.deleteFramebuffer(surface.framebuffer);
+      surface.framebuffer = null;
+    }
+    this.gl.deleteTexture(surface.texture);
   }
 
   clear(surface: GLSurface, rgba: [number, number, number, number] = [0, 0, 0, 0]): void {
     const gl = this.gl;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, surface.framebuffer);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo(surface));
     gl.clearColor(...rgba); gl.clear(gl.COLOR_BUFFER_BIT);
     surface.premultiplied = false;
     surface.opaque = rgba[3] >= 1;
@@ -1024,6 +1092,10 @@ export class GLCompositor implements GPUBackend {
   }
 
   beginFrame(timing: boolean): void {
+    this.inFrame = true;
+    this.recordCount = 0;
+    this.recordUploadedRows = 0;
+    this.matrixIds?.clear();
     if (!timing) return;
     const gl = this.gl;
     if (this.timer === undefined) this.timer = gl.getExtension('EXT_disjoint_timer_query_webgl2');
@@ -1047,6 +1119,8 @@ export class GLCompositor implements GPUBackend {
   }
 
   endFrame(): void {
+    this.inFrame = false;
+    this.matrixIds?.clear();
     if (!this.timerActive) return;
     this.gl.endQuery(this.timer!.TIME_ELAPSED_EXT);
     this.timerActive = false;
@@ -1201,14 +1275,18 @@ export class GLCompositor implements GPUBackend {
       this.spriteOffset = 0;
       this.boundSpriteBase = -1;
     }
-    this.recordCount = 0;
-    this.matrixIds.clear();
+    if (!this.inFrame) {
+      this.recordCount = 0;
+      this.recordUploadedRows = 0;
+      this.matrixIds.clear();
+    }
+    const recordStart = this.recordCount;
     let floatPos = 0;
     const invW2 = 2 / gt.width, invH2 = 2 / gt.height;
     const baseOffset = this.spriteOffset;
     this.spriteOffset += needed;
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, gt.framebuffer); gl.viewport(0, 0, gt.width, gt.height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo(gt)); gl.viewport(0, 0, gt.width, gt.height);
     this.markWritten(gt, damage);
     const setClip = (clip?: GPUSprite['clip']) => {
       const [x, y, w, h] = clip ? spriteScissor(clip, gt.width, gt.height, sx, sy, this.scissor)
@@ -1300,14 +1378,28 @@ export class GLCompositor implements GPUBackend {
     gl.activeTexture(gl.TEXTURE0 + this.textureSlots);
     gl.bindTexture(gl.TEXTURE_2D, this.recordTexture);
     gl.bindSampler(this.textureSlots, null);
-    if (this.recordCount > 0) {
-      const rows = (this.recordCount + RECORD_ROW_RECORDS - 1) >> 6;
-      if (!this.recordTexAllocated) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, RECORD_TEX_WIDTH, this.recordCap / RECORD_ROW_RECORDS, 0, gl.RGBA, gl.FLOAT, null);
-        this.recordTexAllocated = true;
+    if (this.recordCount > recordStart || (this.recordCount > 0 && !this.recordTexAllocated)) {
+      const endRows = (this.recordCount + RECORD_ROW_RECORDS - 1) >> 6;
+      if (endRows > 0) {
+        if (!this.recordTexAllocated) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, RECORD_TEX_WIDTH, this.recordCap / RECORD_ROW_RECORDS, 0, gl.RGBA, gl.FLOAT, null);
+          this.recordTexAllocated = true;
+          this.recordUploadedRows = 0;
+        }
+        const startRow = this.recordUploadedRows;
+        if (endRows > startRow) {
+          gl.texSubImage2D(
+            gl.TEXTURE_2D, 0, 0, startRow, RECORD_TEX_WIDTH, endRows - startRow,
+            gl.RGBA, gl.FLOAT, this.records, startRow * RECORD_ROW_RECORDS * RECORD_FLOATS,
+          );
+          this.recordUploadedRows = endRows;
+        }
+        // Advance to the next full row boundary so later sprites() calls in this
+        // frame write disjoint rows and never stall earlier draws on row 0.
+        if (this.inFrame) this.recordCount = endRows * RECORD_ROW_RECORDS;
       }
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, RECORD_TEX_WIDTH, rows, gl.RGBA, gl.FLOAT, this.records, 0);
     }
+    let dirtySamplers = 0;
     for (let i=0; i<runCount; i++) {
       const run = this.runs[i];
       const slots = run.textures.length;
@@ -1318,7 +1410,12 @@ export class GLCompositor implements GPUBackend {
       for (let slot = 0; slot < slots; slot++) {
         gl.activeTexture(gl.TEXTURE0 + slot);
         gl.bindTexture(gl.TEXTURE_2D, run.textures[slot]);
-        gl.bindSampler(slot, run.smoothing[slot] ? this.linearSampler : null);
+        const wantLinear = run.smoothing[slot];
+        const bit = 1 << slot;
+        if (wantLinear !== ((dirtySamplers & bit) !== 0)) {
+          gl.bindSampler(slot, wantLinear ? this.linearSampler : null);
+          dirtySamplers ^= bit;
+        }
       }
       run.textures.length = 0;
       setClip(run.clip);
@@ -1347,7 +1444,11 @@ export class GLCompositor implements GPUBackend {
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, run.count);
     }
     gl.activeTexture(gl.TEXTURE0);
-    for (let slot = 0; slot < usedSlots; slot++) gl.bindSampler(slot, null);
+    if (dirtySamplers) {
+      for (let slot = 0; slot < usedSlots; slot++) {
+        if (dirtySamplers & (1 << slot)) gl.bindSampler(slot, null);
+      }
+    }
     textures.length = 0;
     gl.blendEquation(gl.FUNC_ADD);
     gl.disable(gl.SCISSOR_TEST);
@@ -1373,7 +1474,7 @@ export class GLCompositor implements GPUBackend {
     const gl = this.gl;
     if (gl.isContextLost()) throw new Error('WebGL context lost');
     gl.disable(gl.BLEND); this.useComposite(operation <= 3 || operation === 7 ? 0 : operation === 19 ? 2 : 1); gl.bindVertexArray(this.quadVao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer); gl.viewport(0, 0, target.width, target.height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo(target)); gl.viewport(0, 0, target.width, target.height);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, source.texture);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, destination.texture);
     gl.uniform1i(this.uniforms.operation, operation); gl.uniform1i(this.uniforms.mode, mode);
@@ -1389,7 +1490,7 @@ export class GLCompositor implements GPUBackend {
     if (damage) gl.disable(gl.SCISSOR_TEST);
     this.markWritten(target, damage);
     target.contentBounds = undefined;
-    target.premultiplied = operation === 7;
+    target.premultiplied = operation === 7 || (operation === 8 && mode === 1) || (operation === 9 && (flags & 2) !== 0);
     target.opaque = operation === 1 && !!destination.opaque && mode !== 6;
   }
 
@@ -1503,7 +1604,7 @@ export class GLCompositor implements GPUBackend {
     this.useComposite(1);
     gl.uniform4f(this.uniforms.filterParams0, threshold[0], threshold[1], threshold[2], 0);
     gl.uniform1i(this.uniforms.radius, grow);
-    this.draw(gA, gs, gs, 8, 0);
+    this.draw(gA, gs, gs, 8, size > 0 ? 1 : 0);
 
     const { radius, ratio, total } = blurKernel(size, gs.width, gs.height);
     let glow = gA;
@@ -1513,8 +1614,13 @@ export class GLCompositor implements GPUBackend {
       gl.uniform1f(this.uniforms.gaussianRatio, ratio);
       gl.uniform1f(this.uniforms.totalWeight, total);
       gl.uniform1i(this.uniforms.radius, radius);
-      this.draw(gB, gA, gA, 9, 0);
-      this.draw(glow, gB, gB, 9, 1);
+      gl.bindSampler(0, this.linearSampler);
+      try {
+        this.draw(gB, gA, gA, 9, 0, 0, 3);
+        this.draw(glow, gB, gB, 9, 1, 0, 1);
+      } finally {
+        gl.bindSampler(0, null);
+      }
     }
 
     this.useComposite(1);
@@ -1611,7 +1717,7 @@ export class GLCompositor implements GPUBackend {
 
   post(target: GPUSurface, source: GPUSurface, auxiliary: GPUSurface, pass: PostPass, flags = 0, giScale?: number, walls?: import('./gpu-types.js').WallTransform, elapsedSeconds?: number): void {
     const surface = target as GLSurface;
-    this.drawPost(surface.framebuffer, target, source as GLSurface, auxiliary as GLSurface, pass, flags, giScale, walls, elapsedSeconds);
+    this.drawPost(this.fbo(surface), target, source as GLSurface, auxiliary as GLSurface, pass, flags, giScale, walls, elapsedSeconds);
     this.markWritten(surface);
     surface.contentBounds = undefined;
     target.premultiplied = false;
@@ -1676,7 +1782,7 @@ export class GLCompositor implements GPUBackend {
   read(surface: GPUSurface): Uint8Array {
     const gs = surface as GLSurface;
     const gl = this.gl, pixels = new Uint8Array(gs.width * gs.height * 4);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, gs.framebuffer);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo(gs));
     gl.readPixels(0, 0, gs.width, gs.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     return pixels;
   }

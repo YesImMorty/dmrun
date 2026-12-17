@@ -454,8 +454,11 @@ class Game extends InGameShellController {
     animation: number; key: string; animated: DrawOp[];
   }>();
   private gpuLayout?: { scene: ReturnType<Game['indexScene']>; planes: Map<number, {
-    metadata: string; keys: string[]; revision: number;
+    metadata: string; ops: readonly DrawOp[]; keys?: (string | undefined)[]; revision: number;
   }> };
+  private layoutSeq = 0;
+  private lastHoverLayoutSeq = -1;
+  private cachedPhysicalRelay?: { scene: ReturnType<Game['indexScene']>; key: string; op: DrawOp | undefined };
   private presentationSize = { width: 1, height: 1 };
   private presentationDpr = 1;
   private canvasPresentation?: HTMLCanvasElement;
@@ -1647,6 +1650,7 @@ class Game extends InGameShellController {
 
   /** Whether an atom currently has an active step/throw glide (for `movement = 1` DMI states). */
   private isAtomMoving(id: number, now: number): boolean {
+    if (!this.glides.size) return false;
     const glide = this.glides.get(id);
     return !!glide && !glide.pixelOnly && now < glide.t0 + glide.ms + 50;
   }
@@ -2010,7 +2014,7 @@ class Game extends InGameShellController {
           const key = `plane:${plane}`;
           scene.localContents.set(key, (scene.localContents.get(key) ?? 0) | (base.screen ? 2 : 1));
           if (this.gpuLayout?.scene === scene && !this.gpuLayout.planes.has(plane)) {
-            this.gpuLayout.planes.set(plane, { metadata: '', keys: [], revision: ++this.nextLayoutRevision });
+            this.gpuLayout.planes.set(plane, { metadata: '', ops: [], revision: ++this.nextLayoutRevision });
           }
           binding.planeHint = 0;
         } else if (planeList) {
@@ -2262,6 +2266,7 @@ class Game extends InGameShellController {
     this.surfaceLighting = [...masters.values()].some(master =>
       master.rt === 'lighting_plane' || master.filters?.some(filter => filter.render_source?.includes('RENDER_PLANE_EMISSIVE')));
     this.surfaceFov = this.ops.some(op => op.screen && op.alpha > 0 && op.source?.startsWith('*FOV Game rendering plate'));
+    this.layoutSeq++;
     flattenState.animTime = null;
   }
 
@@ -2502,7 +2507,7 @@ class Game extends InGameShellController {
       const st = ic.meta.states[op.state] ?? ic.meta.states[''];
       if (!st) continue;
       const cols = ic.meta.cols;
-      const idx = opFrameIndex(st, op, scene?.now ?? this.frameNow, false, !op.screen && this.isAtomMoving(op.id, scene?.now ?? this.frameNow));
+      const idx = opFrameIndex(st, op, scene?.now ?? this.frameNow, false, !!st.movement && !op.screen && this.isAtomMoving(op.id, scene?.now ?? this.frameNow));
       const sx = (idx % cols) * w + ix;
       const sy = Math.floor(idx / cols) * h + (h - 1 - iy);
       if (alphaAt(ic.img, sx, sy, op.colors) > 0) return hit();
@@ -2572,7 +2577,7 @@ class Game extends InGameShellController {
     const state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
     if (!ic || !state) return null;
     const { w, h, cols } = ic.meta;
-    const frame = opFrameIndex(state, op, now, startPlayback, !op.screen && this.isAtomMoving(op.id, now));
+    const frame = opFrameIndex(state, op, now, startPlayback, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
     return { image: tint(ic.img, frame % cols * w, Math.floor(frame / cols) * h, w, h, op.colors), sw: w, sh: h };
   }
 
@@ -3201,7 +3206,7 @@ class Game extends InGameShellController {
       const op = this.animatedOps[i];
       const ic = icons.get(op.icon)!;
       const state = (ic.meta.states[op.state] ?? ic.meta.states[''])!;
-      const frame = opFrameIndex(state, op, now, true, !op.screen && this.isAtomMoving(op.id, now));
+      const frame = opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
       if (frame !== this.frameIndices[i]) framesChanged = true;
       this.frameIndices[i] = frame;
     }
@@ -3213,11 +3218,14 @@ class Game extends InGameShellController {
       timing.assetsMs = at - stageAt;
       stageAt = at;
     }
-    // Re-pick with the geometry sampled for this frame. Explicit pointer/geometry updates
-    // stay immediate; passive camera-glide re-picks run at ~20Hz (server tick cadence) to
-    // keep high-refresh (120-240Hz) walking frames free of per-frame hit-test stalls.
-    if (this.hoverPending || this.hoverGeometryChanged || (spritesChanged && (!moved || Math.abs(now - this.lastAutoHoverAt) >= 48))) {
+    // Re-pick with the geometry sampled for this frame. Explicit pointer/geometry/layout updates
+    // stay immediate; passive glide/animation re-picks run at ~20Hz (server tick cadence) to
+    // keep high-refresh (120-240Hz) and stationary animated frames free of per-frame hit-test stalls.
+    const layoutChanged = this.layoutSeq !== this.lastHoverLayoutSeq;
+    if (this.hoverPending || this.hoverGeometryChanged || layoutChanged
+        || (spritesChanged && Math.abs(now - this.lastAutoHoverAt) >= 48)) {
       this.hoverPending = false;
+      this.lastHoverLayoutSeq = this.layoutSeq;
       this.updateHover();
       this.lastAutoHoverAt = now;
     }
@@ -3301,7 +3309,7 @@ class Game extends InGameShellController {
       // A missing state draws the icon's default ("") state, as in BYOND.
       const st = ic.meta.states[op.state] ?? ic.meta.states[''];
       if (!st) continue;
-      const idx = opFrameIndex(st, op, now, true, !op.screen && this.isAtomMoving(op.id, now));
+      const idx = opFrameIndex(st, op, now, true, !!st.movement && !op.screen && this.isAtomMoving(op.id, now));
       const { w, h, cols } = ic.meta;
       const sx = (idx % cols) * w;
       const sy = Math.floor(idx / cols) * h;
@@ -3581,9 +3589,34 @@ class Game extends InGameShellController {
           continue;
         }
         const metadata = cacheKey([master, texts, texts.length ? ops.map(this.drawSequence) : null]);
-        const keys = ops.map(drawOpKey);
-        planes.set(id, old && metadata === old.metadata && sameItems(keys, old.keys) ? old
-          : { metadata, keys, revision: ++this.nextLayoutRevision });
+        if (!old || metadata !== old.metadata || old.ops.length !== ops.length) {
+          planes.set(id, { metadata, ops, revision: ++this.nextLayoutRevision });
+          continue;
+        }
+        let same = true;
+        let oldKeys = old.keys;
+        let newKeys: (string | undefined)[] | undefined;
+        for (let i = 0; i < ops.length; i++) {
+          const a = ops[i], b = old.ops[i];
+          if (a === b) continue;
+          oldKeys ??= new Array(old.ops.length);
+          const kb = oldKeys[i] ?? (oldKeys[i] = drawOpKey(b));
+          const ka = drawOpKey(a);
+          if (ka !== kb) { same = false; break; }
+          newKeys ??= new Array(ops.length);
+          newKeys[i] = ka;
+        }
+        if (oldKeys) old.keys = oldKeys;
+        if (same) {
+          if (newKeys) {
+            for (let i = 0; i < ops.length; i++) {
+              if (newKeys[i] === undefined && oldKeys?.[i] !== undefined) newKeys[i] = oldKeys[i];
+            }
+          }
+          planes.set(id, { metadata, ops, keys: newKeys ?? old.keys, revision: old.revision });
+        } else {
+          planes.set(id, { metadata, ops, revision: ++this.nextLayoutRevision });
+        }
       }
       this.gpuLayout = { scene, planes };
     }
@@ -3852,8 +3885,14 @@ class Game extends InGameShellController {
     const q = this.settings.quality;
     if (q.resolutionScale !== 'auto-integer' || worldEffects(q) || protectPresentation(q) || q.smoothLighting ||
         this.presentationSize.width <= this.canvas.width || this.presentationSize.height <= this.canvas.height) return;
-    const { targets, checks, planeOps } = this.sceneIndex();
+    const scene = this.sceneIndex();
+    const key = `${this.presentationSize.width}x${this.presentationSize.height}|${this.canvas.width}x${this.canvas.height}`;
+    if (this.cachedPhysicalRelay?.scene === scene && this.cachedPhysicalRelay.key === key) {
+      return this.cachedPhysicalRelay.op;
+    }
+    const { targets, checks, planeOps } = scene;
     const activePlate = selectActiveGameColorPlate(targets, checks, this.masters);
+    let found: DrawOp | undefined;
     for (const op of checks) {
       if (!isGameColorPlate(op.source, targets) || (activePlate !== undefined && targets.get(op.source!) !== activePlate) ||
           !op.abs || op.abs[0] || op.abs[1] || op.px || op.py ||
@@ -3862,8 +3901,10 @@ class Game extends InGameShellController {
       const master = this.masters.get(op.plane);
       if (master?.rt || master?.tr || master?.filters?.length || master?.c || (master?.b ?? 0) > 1) continue;
       const hud = op.source!.replace('*Game ', '*Non-Game ');
-      if (planeOps.get(op.plane)?.some(peer => peer.source === hud)) return op;
+      if (planeOps.get(op.plane)?.some(peer => peer.source === hud)) { found = op; break; }
     }
+    this.cachedPhysicalRelay = { scene, key, op: found };
+    return found;
   }
 
   private sampleCameraPhase(): [number, number] {
@@ -4118,7 +4159,7 @@ class Game extends InGameShellController {
     const sourceId = (name: string) => targets.has(name) ? `plane:${targets.get(name)}` : spriteTargets.has(name) ? `sprite:${name}` : `missing:${name}`;
     const spriteFrame = (op: DrawOp) => {
       const state = this.leafIcon(op, false)?.state;
-      return state && state.f > 1 ? opFrameIndex(state, op, now, true, !op.screen && this.isAtomMoving(op.id, now)) : null;
+      return state && state.f > 1 ? opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now)) : null;
     };
     const activeGamePlateId = selectActiveGameColorPlate(targets, checks, this.masters);
     let overscanPlanes = new Set<number>();
@@ -4184,8 +4225,17 @@ class Game extends InGameShellController {
         // lit game target. HUD and chat are relayed through its sibling.
         const gameColor = !!(flags & 1) && !textSurfaces.has(key) && isGameColorPlate(plane.target, targets) && !((localContents.get(key) ?? 0) & 2);
         if (gameColor) protectInput(key, gameColorInputs);
+      }
+      for (const [id, plane] of planes) {
+        const key = `plane:${id}`;
+        const flags = contents.get(key) ?? 0;
+        const gameColor = !!(flags & 1) && !textSurfaces.has(key) && isGameColorPlate(plane.target, targets) && !((localContents.get(key) ?? 0) & 2);
+        // Internal `*` render targets feeding only the game plate (e.g. space parallax,
+        // lighting backdrop, clickcatcher) stay at logical world resolution instead of
+        // rendering 900+ screen tiles at full display HiDPI only to be downsampled back.
+        const internalGameInput = !!plane.target?.startsWith('*') && gameColorInputs.has(key) && !textSurfaces.has(key);
         plane.world = !textSurfaces.has(key) && (gameColor || flags === 1);
-        plane.overlay = textSurfaces.has(key) || (!gameColor && !!(flags & 2));
+        plane.overlay = textSurfaces.has(key) || (!gameColor && !internalGameInput && !!(flags & 2));
         // Goon's ambient light is a screen object, and tg cuts emissives out
         // of its lighting plate with a screen-derived mask. Both are light
         // fields when multiplied over the game, irrespective of their inputs.
@@ -4387,7 +4437,7 @@ class Game extends InGameShellController {
           const leaf = this.leafIcon(op, true);
           if (!leaf || leaf.state.f !== 1) return false;
           const { img, meta } = leaf.icon;
-          const frame = opFrameIndex(leaf.state, op, now, true, !op.screen && this.isAtomMoving(op.id, now));
+          const frame = opFrameIndex(leaf.state, op, now, true, !!leaf.state.movement && !op.screen && this.isAtomMoving(op.id, now));
           const raw = rawPixels.get(img);
           const region = textures.frame(img, raw, (frame % meta.cols) * meta.w, Math.floor(frame / meta.cols) * meta.h,
             meta.w, meta.h, op.colors, op.icon);
@@ -4436,7 +4486,7 @@ class Game extends InGameShellController {
           const leaf = this.leafIcon(op, true);
           if (!leaf) return;
           const ic = leaf.icon;
-          const { w: iw, h: ih, cols } = ic.meta, frame = opFrameIndex(leaf.state, op, now, true, !op.screen && this.isAtomMoving(op.id, now));
+          const { w: iw, h: ih, cols } = ic.meta, frame = opFrameIndex(leaf.state, op, now, true, !!leaf.state.movement && !op.screen && this.isAtomMoving(op.id, now));
           sw = iw; sh = ih; pivotW = iw; pivotH = ih;
           if (op.colors.length) {
             let color = this.leafColors.get(op.colors);
@@ -4918,7 +4968,7 @@ class Game extends InGameShellController {
           const x = sprite.x + cx - fx, y = sprite.y + cy - fy;
           const frame = this.leafIcon(leaf, false);
           const key = cacheKey([leaf.icon, assetRevision(leaf.icon),
-            frame && opFrameIndex(frame.state, leaf, now, true, !leaf.screen && this.isAtomMoving(leaf.id, now)), fw, fh, x, y, sprite.width, sprite.height,
+            frame && opFrameIndex(frame.state, leaf, now, true, !!frame.state.movement && !leaf.screen && this.isAtomMoving(leaf.id, now)), fw, fh, x, y, sprite.width, sprite.height,
             sprite.alpha, sprite.blend, sprite.transform, leaf.colors, anchorFilters]);
           return {
             type: 'group', x: fx - ox, y: fy - oy, width: fw, height: fh,
@@ -5024,7 +5074,7 @@ class Game extends InGameShellController {
         const ic = icon(op.icon), state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
         if (!ic || !state) { spriteImages.set(name, null); return null; }
         if (op.colors.some(Array.isArray) && !this.atlasPrefetch.hasPending()) requestRawPixels(ic.img);
-        const { w: sw, h: sh, cols } = ic.meta, frame = opFrameIndex(state, op, now, true, !op.screen && this.isAtomMoving(op.id, now));
+        const { w: sw, h: sh, cols } = ic.meta, frame = opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
         const region = textures.frame(ic.img, rawPixels.get(ic.img), (frame % cols) * sw, Math.floor(frame / cols) * sh, sw, sh, op.colors, op.icon);
         if (!region) return null;
         const result = textures.slate(region, sw, sh, op.alpha, op.transform);
@@ -5098,11 +5148,11 @@ class Game extends InGameShellController {
           }
         }
         for (const name of synthIds.keys()) spriteSource(name);
+        const needSplitHud = protectPresentation(quality) && (quality.sharpening > 0 || quality.atmosphere || quality.resolutionScale === 'auto-integer');
         for (const [id, ops] of planeOps) {
           const plane = planeFor(id);
           const os = overscanPlanes.has(id);
-          if (this.gpuGraph!.hasCached(id, plane.revision) &&
-              !(protectPresentation(quality) && plane.overlay && !plane.target?.startsWith('*'))) continue;
+          if (this.gpuGraph!.hasCached(id, plane.revision) && !(needSplitHud && plane.gameRelay)) continue;
           const outOps = plane.operations as GPUPlaneOperation[];
           const { before, after, tail } = this.maptextSlots(ops, scene.planeTexts.get(id));
           const emitMts = (list: readonly MaptextOp[] | undefined) => {
@@ -5741,7 +5791,7 @@ class Game extends InGameShellController {
     const spriteFrame = (op: DrawOp) => {
       const ic = icons.get(op.icon);
       const state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
-      return state && state.f > 1 ? opFrameIndex(state, op, now, true, !op.screen && this.isAtomMoving(op.id, now)) : null;
+      return state && state.f > 1 ? opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now)) : null;
     };
     const { nodes, textSurfaces } = this.renderNodes(scene, sourceId, spriteFrame);
     const displayScale = this.maptextSurfaceScale();
@@ -5804,7 +5854,7 @@ class Game extends InGameShellController {
         const ic = icon(op.icon);
         const state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
         if (!ic || !state) { activeSlates.delete(name); return null; }
-        const frame = opFrameIndex(state, op, now, true, !op.screen && this.isAtomMoving(op.id, now));
+        const frame = opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
         width = ic.meta.w; height = ic.meta.h;
         image = tint(ic.img, (frame % ic.meta.cols) * width, Math.floor(frame / ic.meta.cols) * height, width, height, op.colors);
         colorsApplied = true;
@@ -5910,7 +5960,7 @@ class Game extends InGameShellController {
             top = Math.min(top, Math.floor(y));
             right = Math.max(right, Math.ceil(x + ic.meta.w));
             bottom = Math.max(bottom, Math.ceil(y + ic.meta.h));
-            sprites.push({ op, ic, frame: opFrameIndex(state, op, now, true, !op.screen && this.isAtomMoving(op.id, now)), x, y });
+            sprites.push({ op, ic, frame: opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now)), x, y });
           }
           if (!sprites.length) return;
           left = Math.max(-pad, left); top = Math.max(-pad, top);

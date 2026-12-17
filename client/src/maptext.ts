@@ -978,23 +978,30 @@ export class MaptextLayer {
       const height = Math.min(2048, Math.max(h, probe.scrollHeight));
       pad = Math.min(32, pad);
       const cw = width + pad * 2, ch = height + pad * 2;
-      const scale = rasterDensity(cw, ch, displayScale === 0 ? 1 : maptextRasterScale(displayScale, pixelated));
-
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.ceil(cw * scale);
-      canvas.height = Math.ceil(ch * scale);
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return null;
-      const rasterX = pixelated ? scale : canvas.width / cw;
-      const rasterY = pixelated ? scale : canvas.height / ch;
-      ctx.scale(rasterX, rasterY);
-      if (pixelated) ctx.imageSmoothingEnabled = false;
-      ctx.textBaseline = 'alphabetic';
-      ctx.lineJoin = 'round';
-
       const probeRect = probe.getBoundingClientRect();
       const sx = probeRect.width > 0 ? w / probeRect.width : 1;
       const sy = probeRect.height > 0 ? h / probeRect.height : 1;
+
+      type FastImageOp = {
+        kind: 'img'; image: HTMLImageElement; opacity: number;
+        x: number; y: number; w: number; h: number;
+      };
+      type FastShadow = NonNullable<ReturnType<typeof parseTextShadows>>[number];
+      type FastTextOp = {
+        kind: 'text'; font: string; letterSpacing: string; color: string; opacity: number;
+        strokeW: number; strokeColor: string; paintOrder: string; fontSizePx: number;
+        shadows: FastShadow[]; blurred: FastShadow | undefined; snap: boolean;
+        segs: { text: string; x: number; y: number; w: number; h: number }[];
+      };
+      const ops: (FastImageOp | FastTextOp)[] = [];
+      let inkMinX = Infinity, inkMinY = Infinity, inkMaxX = -Infinity, inkMaxY = -Infinity;
+      const expandInk = (x0: number, y0: number, x1: number, y1: number) => {
+        if (x0 < inkMinX) inkMinX = x0;
+        if (y0 < inkMinY) inkMinY = y0;
+        if (x1 > inkMaxX) inkMaxX = x1;
+        if (y1 > inkMaxY) inkMaxY = y1;
+      };
+
       const range = document.createRange();
       const walker = document.createTreeWalker(probe, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
       let node: Node | null;
@@ -1005,10 +1012,12 @@ export class MaptextLayer {
           const style = styleCache.get(image) ?? getComputedStyle(image);
           const rect = image.getBoundingClientRect();
           if (style.visibility === 'hidden' || rect.width <= 0 || rect.height <= 0) continue;
-          ctx.globalAlpha = Number(style.opacity);
-          ctx.drawImage(image, (rect.left - probeRect.left) * sx + pad, (rect.top - probeRect.top) * sy + pad,
-            rect.width * sx, rect.height * sy);
-          ctx.globalAlpha = 1;
+          const ix = (rect.left - probeRect.left) * sx;
+          const iy = (rect.top - probeRect.top) * sy;
+          const iw = rect.width * sx;
+          const ih = rect.height * sy;
+          ops.push({ kind: 'img', image, opacity: Number(style.opacity), x: ix, y: iy, w: iw, h: ih });
+          expandInk(ix, iy, ix + iw, iy + ih);
           continue;
         }
         const textNode = node as Text;
@@ -1031,71 +1040,153 @@ export class MaptextLayer {
         const blurredShadows = shadows.filter((s) => s.blur > 0);
         if (blurredShadows.length > 1) return null;
 
-        ctx.font = `${st.fontStyle} ${st.fontWeight} ${st.fontSize} ${st.fontFamily}`;
-        if ('letterSpacing' in ctx) {
-          ctx.letterSpacing = st.letterSpacing && st.letterSpacing !== 'normal' ? st.letterSpacing : '0px';
-        }
+        const font = `${st.fontStyle} ${st.fontWeight} ${st.fontSize} ${st.fontFamily}`;
+        const letterSpacing = st.letterSpacing && st.letterSpacing !== 'normal' ? st.letterSpacing : '0px';
         const strokeW = parseFloat(st.getPropertyValue('-webkit-text-stroke-width'));
         const strokeColor = st.getPropertyValue('-webkit-text-stroke-color');
         const fontSizePx = parseFloat(st.fontSize) || 12;
         const paintOrder = st.getPropertyValue('paint-order') || '';
-        const prevAlpha = ctx.globalAlpha;
-        ctx.globalAlpha = Number.isFinite(opacity) ? Math.min(1, opacity) : 1;
-
         const snap = pixelated && hasPixelFont(st.fontFamily);
+        const strokeBleed = Number.isFinite(strokeW) && strokeW > 0 ? Math.ceil(strokeW) : 0;
+        let sLeft = strokeBleed, sRight = strokeBleed, sTop = strokeBleed, sBottom = strokeBleed;
+        for (const s of shadows) {
+          const blurPad = Math.ceil(s.blur * 2);
+          sLeft = Math.max(sLeft, Math.ceil(-s.dx) + blurPad);
+          sRight = Math.max(sRight, Math.ceil(s.dx) + blurPad);
+          sTop = Math.max(sTop, Math.ceil(-s.dy) + blurPad);
+          sBottom = Math.max(sBottom, Math.ceil(s.dy) + blurPad);
+        }
+        const glyphMargin = Math.max(4, Math.ceil(fontSizePx * 0.4));
+        const mappedSegs: FastTextOp['segs'] = [];
         for (const seg of segs) {
           let drawText = seg.text;
           if (st.textTransform === 'uppercase') drawText = drawText.toUpperCase();
           else if (st.textTransform === 'lowercase') drawText = drawText.toLowerCase();
-          const metricKey = [fontRevision, ctx.font, ctx.letterSpacing, ctx.direction, drawText].join('|');
+          const x = (seg.rect.left - probeRect.left) * sx;
+          const y = (seg.rect.top - probeRect.top) * sy;
+          const sw = seg.rect.width * sx;
+          const sh = seg.rect.height * sy;
+          mappedSegs.push({ text: drawText, x, y, w: sw, h: sh });
+          expandInk(x - sLeft - glyphMargin, y - sTop - glyphMargin, x + sw + sRight + glyphMargin, y + sh + sBottom + glyphMargin);
+        }
+        ops.push({
+          kind: 'text',
+          font,
+          letterSpacing,
+          color: st.color,
+          opacity: Number.isFinite(opacity) ? Math.min(1, opacity) : 1,
+          strokeW,
+          strokeColor,
+          paintOrder,
+          fontSizePx,
+          shadows,
+          blurred: blurredShadows[0],
+          snap,
+          segs: mappedSegs,
+        });
+      }
+
+      // Large HUD/screentip boxes (e.g. 672x480 full-viewport area/hover banners)
+      // often contain a single short label. Tight-crop to ink bounds to avoid
+      // allocating and uploading multi-megabyte transparent canvases on every change.
+      let originX = -pad, originY = -pad, outW = cw, outH = ch;
+      if (ops.length === 0 && cw * ch > 64 * 64) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1;
+        canvas.height = 1;
+        return { canvas, x: 0, y: 0, width: 1, height: 1, pixelated };
+      }
+      if (ops.length > 0 && cw * ch > 128 * 128 && Number.isFinite(inkMinX)) {
+        const cropLeft = Math.max(-pad, Math.floor(inkMinX));
+        const cropTop = Math.max(-pad, Math.floor(inkMinY));
+        const cropRight = Math.min(width + pad, Math.ceil(inkMaxX));
+        const cropBottom = Math.min(height + pad, Math.ceil(inkMaxY));
+        const cropW = Math.max(1, cropRight - cropLeft);
+        const cropH = Math.max(1, cropBottom - cropTop);
+        if (cropW * cropH < cw * ch * 0.6) {
+          originX = cropLeft;
+          originY = cropTop;
+          outW = cropW;
+          outH = cropH;
+        }
+      }
+
+      const scale = rasterDensity(outW, outH, displayScale === 0 ? 1 : maptextRasterScale(displayScale, pixelated));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(outW * scale);
+      canvas.height = Math.ceil(outH * scale);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return null;
+      const rasterX = pixelated ? scale : canvas.width / outW;
+      const rasterY = pixelated ? scale : canvas.height / outH;
+      ctx.scale(rasterX, rasterY);
+      if (pixelated) ctx.imageSmoothingEnabled = false;
+      ctx.textBaseline = 'alphabetic';
+      ctx.lineJoin = 'round';
+
+      for (let oi = 0; oi < ops.length; oi++) {
+        const op = ops[oi];
+        if (op.kind === 'img') {
+          ctx.globalAlpha = op.opacity;
+          ctx.drawImage(op.image, op.x - originX, op.y - originY, op.w, op.h);
+          ctx.globalAlpha = 1;
+          continue;
+        }
+        ctx.font = op.font;
+        if ('letterSpacing' in ctx) ctx.letterSpacing = op.letterSpacing;
+        const prevAlpha = ctx.globalAlpha;
+        ctx.globalAlpha = op.opacity;
+        for (let si = 0; si < op.segs.length; si++) {
+          const seg = op.segs[si];
+          const metricKey = [fontRevision, ctx.font, ctx.letterSpacing, ctx.direction, seg.text].join('|');
           let m = this.metrics.get(metricKey);
           if (!m) {
             if (this.metrics.size >= 2048) this.metrics.clear();
-            this.metrics.set(metricKey, m = ctx.measureText(drawText));
+            this.metrics.set(metricKey, m = ctx.measureText(seg.text));
           }
-          const asc = m.fontBoundingBoxAscent || m.actualBoundingBoxAscent || fontSizePx * 0.8;
-          const desc = m.fontBoundingBoxDescent || m.actualBoundingBoxDescent || fontSizePx * 0.2;
-          let bx = (seg.rect.left - probeRect.left) * sx + pad;
-          let by = (seg.rect.top - probeRect.top) * sy + pad + (seg.rect.height * sy + asc - desc) / 2;
-          if (snap) {
+          const asc = m.fontBoundingBoxAscent || m.actualBoundingBoxAscent || op.fontSizePx * 0.8;
+          const desc = m.fontBoundingBoxDescent || m.actualBoundingBoxDescent || op.fontSizePx * 0.2;
+          let bx = seg.x - originX;
+          let by = seg.y - originY + (seg.h + asc - desc) / 2;
+          if (op.snap) {
             bx = Math.round(bx * rasterX) / rasterX;
             by = Math.round(by * rasterY) / rasterY;
           }
 
-          for (const s of shadows) {
+          for (const s of op.shadows) {
             if (s.blur > 0) continue;
             ctx.fillStyle = s.color;
-            ctx.fillText(drawText, bx + s.dx, by + s.dy);
+            ctx.fillText(seg.text, bx + s.dx, by + s.dy);
           }
-          if (blurredShadows.length === 1) {
-            const bs = blurredShadows[0];
+          if (op.blurred) {
+            const bs = op.blurred;
             ctx.shadowColor = bs.color;
             ctx.shadowOffsetX = bs.dx * rasterX;
             ctx.shadowOffsetY = bs.dy * rasterY;
             ctx.shadowBlur = bs.blur * Math.max(rasterX, rasterY);
           }
-          if (Number.isFinite(strokeW) && strokeW > 0 && paintOrder.startsWith('stroke')) {
-            ctx.lineWidth = strokeW;
-            ctx.strokeStyle = strokeColor;
-            ctx.strokeText(drawText, bx, by);
+          if (Number.isFinite(op.strokeW) && op.strokeW > 0 && op.paintOrder.startsWith('stroke')) {
+            ctx.lineWidth = op.strokeW;
+            ctx.strokeStyle = op.strokeColor;
+            ctx.strokeText(seg.text, bx, by);
           }
-          ctx.fillStyle = st.color;
-          ctx.fillText(drawText, bx, by);
-          if (blurredShadows.length === 1) {
+          ctx.fillStyle = op.color;
+          ctx.fillText(seg.text, bx, by);
+          if (op.blurred) {
             ctx.shadowColor = 'transparent';
             ctx.shadowOffsetX = 0;
             ctx.shadowOffsetY = 0;
             ctx.shadowBlur = 0;
           }
-          if (Number.isFinite(strokeW) && strokeW > 0 && !paintOrder.startsWith('stroke')) {
-            ctx.lineWidth = strokeW;
-            ctx.strokeStyle = strokeColor;
-            ctx.strokeText(drawText, bx, by);
+          if (Number.isFinite(op.strokeW) && op.strokeW > 0 && !op.paintOrder.startsWith('stroke')) {
+            ctx.lineWidth = op.strokeW;
+            ctx.strokeStyle = op.strokeColor;
+            ctx.strokeText(seg.text, bx, by);
           }
         }
         ctx.globalAlpha = prevAlpha;
       }
-      return { canvas, x: -pad, y: -pad, width: pixelated ? canvas.width / scale : cw, height: pixelated ? canvas.height / scale : ch, pixelated };
+      return { canvas, x: originX, y: originY, width: pixelated ? canvas.width / scale : outW, height: pixelated ? canvas.height / scale : outH, pixelated };
     } finally {
       if (!measuredProbe) probe.remove();
     }

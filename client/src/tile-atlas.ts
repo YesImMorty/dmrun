@@ -89,6 +89,21 @@ export class TileAtlas {
     return pixels;
   }
 
+  pixelsFlipped(x: number, y: number, w: number, h: number): Uint8Array {
+    const out = new Uint8Array(w * h * 4), stride = this.width * 4 + 1, rowBytes = w * 4;
+    let dy = 0;
+    while (dy < h) {
+      const sy = y + dy, band = Math.floor(sy / this.rows), input = this.band(band);
+      const count = Math.min(this.rows - sy % this.rows, h - dy);
+      for (let row = 0; row < count; row++) {
+        const start = (sy % this.rows + row) * stride + 1 + x * 4;
+        out.set(input.subarray(start, start + rowBytes), (h - 1 - (dy + row)) * rowBytes);
+      }
+      dy += count;
+    }
+    return out;
+  }
+
   canvas(x: number, y: number, w: number, h: number): HTMLCanvasElement {
     const image = new ImageData(w, h), stride = this.width * 4 + 1;
     let dy = 0;
@@ -104,6 +119,17 @@ export class TileAtlas {
     const canvas = cropCanvas(w,h);
     canvas.getContext('2d', {willReadFrequently: true})!.putImageData(image, 0, 0);
     return canvas;
+  }
+}
+
+export function bandPixelsFlipped(img: HTMLImageElement | HTMLCanvasElement, x: number, y: number,
+    w: number, h: number): Uint8Array | undefined {
+  if (!(img instanceof HTMLImageElement) || !Number.isInteger(x) || !Number.isInteger(y)
+      || !Number.isInteger(w) || !Number.isInteger(h)) return;
+  const bands = tileAtlases.get(img);
+  if (bands) {
+    try { return bands.pixelsFlipped(x, y, w, h); }
+    catch { tileAtlases.delete(img); /* A valid native image can still draw an unsupported private band. */ }
   }
 }
 

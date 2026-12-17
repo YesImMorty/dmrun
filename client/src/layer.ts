@@ -160,8 +160,14 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
         const hasCoords = ops[start].tx !== undefined && ops[start].ty !== undefined;
         const visX = hasCoords ? new Float64Array(m) : null;
         const visY = hasCoords ? new Float64Array(m) : null;
-        const cols = hasCoords ? new Map<number, number[]>() : null;
-        if (hasCoords && visX && visY && cols) {
+        const colOf = hasCoords ? new Int32Array(m) : null;
+        const rowOf = hasCoords ? new Int32Array(m) : null;
+        let minCol = 0, numCols = 0, minRow = 0, numRows = 0;
+        let cellHead: Int32Array | null = null;
+        let cellNext: Int32Array | null = null;
+        let colMap: Map<number, number[]> | null = null;
+        if (hasCoords && visX && visY && colOf && rowOf) {
+          let loC = Infinity, hiC = -Infinity, loR = Infinity, hiR = -Infinity;
           for (let k = 0; k < m; k++) {
             const op = ops[start + k];
             const vx = (op.tx ?? 0) * 32 + (op.px ?? 0);
@@ -169,58 +175,101 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
             visX[k] = vx;
             visY[k] = vy;
             const col = Math.floor(vx / 32);
-            let bucket = cols.get(col);
-            if (!bucket) {
-              bucket = [];
-              cols.set(col, bucket);
+            const row = Math.floor(vy / 32);
+            colOf[k] = col;
+            rowOf[k] = row;
+            if (col < loC) loC = col;
+            if (col > hiC) hiC = col;
+            if (row < loR) loR = row;
+            if (row > hiR) hiR = row;
+          }
+          const spanC = hiC - loC + 1;
+          const spanR = hiR - loR + 1;
+          if (spanC > 0 && spanR > 0 && spanC * spanR <= 16384) {
+            minCol = loC;
+            numCols = spanC;
+            minRow = loR;
+            numRows = spanR;
+            cellHead = new Int32Array(spanC * spanR).fill(-1);
+            cellNext = new Int32Array(m);
+            for (let k = m - 1; k >= 0; k--) {
+              const cell = (rowOf[k] - minRow) * numCols + (colOf[k] - minCol);
+              cellNext[k] = cellHead[cell];
+              cellHead[cell] = k;
             }
-            bucket.push(k);
+          } else {
+            colMap = new Map<number, number[]>();
+            for (let k = 0; k < m; k++) {
+              const col = colOf[k];
+              let bucket = colMap.get(col);
+              if (!bucket) {
+                bucket = [];
+                colMap.set(col, bucket);
+              }
+              bucket.push(k);
+            }
           }
         }
 
-        const adj: number[][] = Array.from({ length: m }, () => []);
-
-        const addEdge = (i: number, j: number) => {
+        const isBackward = (i: number, j: number): boolean => {
           const pi = physY[i];
           const pj = physY[j];
           const dp = pi - pj;
-          let iBeforeJ: boolean;
-          if (Math.abs(dp) >= 32) {
-            iBeforeJ = dp > 0;
-          } else {
-            const ai = ops[start + i];
-            const aj = ops[start + j];
-            if (ai.layer !== aj.layer) {
-              iBeforeJ = ai.layer < aj.layer;
-            } else if (pi !== pj) {
-              iBeforeJ = pi > pj;
-            } else if (ai.sideY !== aj.sideY) {
-              iBeforeJ = ai.sideY! > aj.sideY!;
-            } else {
-              iBeforeJ = true; // i < j already follows baseline sub -> seq order
-            }
-          }
-          if (iBeforeJ) {
-            adj[i].push(j);
-          } else {
-            adj[j].push(i);
-          }
+          if (Math.abs(dp) >= 32) return dp < 0;
+          const ai = ops[start + i];
+          const aj = ops[start + j];
+          if (ai.layer !== aj.layer) return ai.layer > aj.layer;
+          if (pi !== pj) return pi < pj;
+          if (ai.sideY !== aj.sideY) return ai.sideY! < aj.sideY!;
+          return false;
         };
 
-        if (hasCoords && visX && visY && cols) {
-          for (let i = 0; i < m; i++) {
-            const vxi = visX[i];
-            const vyi = visY[i];
-            const col = Math.floor(vxi / 32);
-            for (let dc = -1; dc <= 1; dc++) {
-              const bucket = cols.get(col + dc);
-              if (!bucket) continue;
-              for (let bi = 0; bi < bucket.length; bi++) {
-                const j = bucket[bi];
-                if (j <= i) continue;
-                if (Math.abs(vxi - visX[j]) >= 32) continue;
-                if (Math.abs(vyi - visY[j]) >= 32) continue;
-                addEdge(i, j);
+        // Pass 1: detect backward edges (j -> i with j > i) without allocating graph structures.
+        const inA = new Uint8Array(m);
+        const seeds: number[] = [];
+        const markSeed = (i: number, j: number) => {
+          if (!inA[i]) { inA[i] = 1; seeds.push(i); }
+          if (!inA[j]) { inA[j] = 1; seeds.push(j); }
+        };
+
+        if (hasCoords && visX && visY && colOf && rowOf) {
+          if (cellHead && cellNext) {
+            for (let i = 0; i < m; i++) {
+              const vxi = visX[i];
+              const vyi = visY[i];
+              const ci0 = colOf[i] - minCol;
+              const ri0 = rowOf[i] - minRow;
+              const cLo = ci0 > 0 ? ci0 - 1 : 0;
+              const cHi = ci0 + 1 < numCols ? ci0 + 1 : numCols - 1;
+              const rLo = ri0 > 0 ? ri0 - 1 : 0;
+              const rHi = ri0 + 1 < numRows ? ri0 + 1 : numRows - 1;
+              for (let ri = rLo; ri <= rHi; ri++) {
+                const rowBase = ri * numCols;
+                for (let ci = cLo; ci <= cHi; ci++) {
+                  for (let j = cellHead[rowBase + ci]; j !== -1; j = cellNext[j]) {
+                    if (j <= i) continue;
+                    if (Math.abs(vxi - visX[j]) >= 32) continue;
+                    if (Math.abs(vyi - visY[j]) >= 32) continue;
+                    if (isBackward(i, j)) markSeed(i, j);
+                  }
+                }
+              }
+            }
+          } else if (colMap) {
+            for (let i = 0; i < m; i++) {
+              const vxi = visX[i];
+              const vyi = visY[i];
+              const col = colOf[i];
+              for (let dc = -1; dc <= 1; dc++) {
+                const bucket = colMap.get(col + dc);
+                if (!bucket) continue;
+                for (let bi = 0; bi < bucket.length; bi++) {
+                  const j = bucket[bi];
+                  if (j <= i) continue;
+                  if (Math.abs(vxi - visX[j]) >= 32) continue;
+                  if (Math.abs(vyi - visY[j]) >= 32) continue;
+                  if (isBackward(i, j)) markSeed(i, j);
+                }
               }
             }
           }
@@ -229,24 +278,153 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
             const pi = physY[i];
             for (let j = i + 1; j < m; j++) {
               if (Math.abs(pi - physY[j]) >= 32) continue;
-              addEdge(i, j);
+              if (isBackward(i, j)) markSeed(i, j);
             }
           }
         }
 
-        // Iterative Tarjan SCC condensation so cycles break locally in baseline order.
+        // No backward edge in this run means baseline order is already the exact topological order.
+        if (seeds.length === 0) {
+          start = end;
+          continue;
+        }
+
+        // Pass 2: expand seeds to the exact weakly connected components containing backward edges.
+        // Vertices outside A have only forward edges internal to B, so Tarjan + min-heap on A
+        // merged with sorted B produces the exact same output as running on all m vertices.
+        for (let q = 0; q < seeds.length; q++) {
+          const u = seeds[q];
+          if (hasCoords && visX && visY && colOf && rowOf) {
+            const vxu = visX[u];
+            const vyu = visY[u];
+            if (cellHead && cellNext) {
+              const ci0 = colOf[u] - minCol;
+              const ri0 = rowOf[u] - minRow;
+              const cLo = ci0 > 0 ? ci0 - 1 : 0;
+              const cHi = ci0 + 1 < numCols ? ci0 + 1 : numCols - 1;
+              const rLo = ri0 > 0 ? ri0 - 1 : 0;
+              const rHi = ri0 + 1 < numRows ? ri0 + 1 : numRows - 1;
+              for (let ri = rLo; ri <= rHi; ri++) {
+                const rowBase = ri * numCols;
+                for (let ci = cLo; ci <= cHi; ci++) {
+                  for (let v = cellHead[rowBase + ci]; v !== -1; v = cellNext[v]) {
+                    if (inA[v] || v === u) continue;
+                    if (Math.abs(vxu - visX[v]) >= 32) continue;
+                    if (Math.abs(vyu - visY[v]) >= 32) continue;
+                    inA[v] = 1;
+                    seeds.push(v);
+                  }
+                }
+              }
+            } else if (colMap) {
+              const col = colOf[u];
+              for (let dc = -1; dc <= 1; dc++) {
+                const bucket = colMap.get(col + dc);
+                if (!bucket) continue;
+                for (let bi = 0; bi < bucket.length; bi++) {
+                  const v = bucket[bi];
+                  if (inA[v] || v === u) continue;
+                  if (Math.abs(vxu - visX[v]) >= 32) continue;
+                  if (Math.abs(vyu - visY[v]) >= 32) continue;
+                  inA[v] = 1;
+                  seeds.push(v);
+                }
+              }
+            }
+          } else {
+            const pu = physY[u];
+            for (let v = 0; v < m; v++) {
+              if (inA[v] || v === u) continue;
+              if (Math.abs(pu - physY[v]) >= 32) continue;
+              inA[v] = 1;
+              seeds.push(v);
+            }
+          }
+        }
+
+        seeds.sort((a, b) => a - b);
+        const aCount = seeds.length;
+        const localOf = new Int32Array(m).fill(-1);
+        for (let li = 0; li < aCount; li++) localOf[seeds[li]] = li;
+
+        const adj: number[][] = Array.from({ length: aCount }, () => []);
+        const addLocalEdge = (li: number, lj: number) => {
+          const gi = seeds[li];
+          const gj = seeds[lj];
+          if (isBackward(gi, gj)) adj[lj].push(li);
+          else adj[li].push(lj);
+        };
+
+        if (hasCoords && visX && visY && colOf && rowOf) {
+          if (cellHead && cellNext) {
+            for (let li = 0; li < aCount; li++) {
+              const i = seeds[li];
+              const vxi = visX[i];
+              const vyi = visY[i];
+              const ci0 = colOf[i] - minCol;
+              const ri0 = rowOf[i] - minRow;
+              const cLo = ci0 > 0 ? ci0 - 1 : 0;
+              const cHi = ci0 + 1 < numCols ? ci0 + 1 : numCols - 1;
+              const rLo = ri0 > 0 ? ri0 - 1 : 0;
+              const rHi = ri0 + 1 < numRows ? ri0 + 1 : numRows - 1;
+              for (let ri = rLo; ri <= rHi; ri++) {
+                const rowBase = ri * numCols;
+                for (let ci = cLo; ci <= cHi; ci++) {
+                  for (let j = cellHead[rowBase + ci]; j !== -1; j = cellNext[j]) {
+                    if (j <= i) continue;
+                    const lj = localOf[j];
+                    if (lj < 0) continue;
+                    if (Math.abs(vxi - visX[j]) >= 32) continue;
+                    if (Math.abs(vyi - visY[j]) >= 32) continue;
+                    addLocalEdge(li, lj);
+                  }
+                }
+              }
+            }
+          } else if (colMap) {
+            for (let li = 0; li < aCount; li++) {
+              const i = seeds[li];
+              const vxi = visX[i];
+              const vyi = visY[i];
+              const col = colOf[i];
+              for (let dc = -1; dc <= 1; dc++) {
+                const bucket = colMap.get(col + dc);
+                if (!bucket) continue;
+                for (let bi = 0; bi < bucket.length; bi++) {
+                  const j = bucket[bi];
+                  if (j <= i) continue;
+                  const lj = localOf[j];
+                  if (lj < 0) continue;
+                  if (Math.abs(vxi - visX[j]) >= 32) continue;
+                  if (Math.abs(vyi - visY[j]) >= 32) continue;
+                  addLocalEdge(li, lj);
+                }
+              }
+            }
+          }
+        } else {
+          for (let li = 0; li < aCount; li++) {
+            const pi = physY[seeds[li]];
+            for (let lj = li + 1; lj < aCount; lj++) {
+              if (Math.abs(pi - physY[seeds[lj]]) >= 32) continue;
+              addLocalEdge(li, lj);
+            }
+          }
+        }
+
+        // Iterative Tarjan SCC condensation on A so cycles break locally in baseline order.
         let indexCounter = 0;
-        const indices = new Int32Array(m).fill(-1);
-        const lowlink = new Int32Array(m);
-        const onStack = new Uint8Array(m);
+        const indices = new Int32Array(aCount).fill(-1);
+        const lowlink = new Int32Array(aCount);
+        const onStack = new Uint8Array(aCount);
         const tarjanStack: number[] = [];
         const callNode: number[] = [];
         const callEdge: number[] = [];
-        const compOf = new Int32Array(m);
+        const compOf = new Int32Array(aCount);
         const sccs: number[][] = [];
         const sccMin: number[] = [];
 
-        for (let startV = 0; startV < m; startV++) {
+        for (let startV = 0; startV < aCount; startV++) {
           if (indices[startV] !== -1) continue;
           indices[startV] = indexCounter;
           lowlink[startV] = indexCounter;
@@ -294,7 +472,7 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
                 }
                 if (members.length > 1) members.sort((a, b) => a - b);
                 sccs.push(members);
-                sccMin.push(members[0]);
+                sccMin.push(seeds[members[0]]);
               }
             }
           }
@@ -303,7 +481,7 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
         const numSccs = sccs.length;
         const sccAdj: number[][] = Array.from({ length: numSccs }, () => []);
         const sccInDeg = new Int32Array(numSccs);
-        for (let u = 0; u < m; u++) {
+        for (let u = 0; u < aCount; u++) {
           const cu = compOf[u];
           const nbrs = adj[u];
           for (let ni = 0; ni < nbrs.length; ni++) {
@@ -358,11 +536,19 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
 
         const out = new Array<T>(m);
         let outLen = 0;
+        let bCursor = 0;
+        while (bCursor < m && inA[bCursor]) bCursor++;
         while (heap.length > 0) {
           const cid = heapPop();
+          const minGlobal = sccMin[cid];
+          while (bCursor < m && bCursor < minGlobal) {
+            out[outLen++] = ops[start + bCursor];
+            bCursor++;
+            while (bCursor < m && inA[bCursor]) bCursor++;
+          }
           const members = sccs[cid];
           for (let mi = 0; mi < members.length; mi++) {
-            out[outLen++] = ops[start + members[mi]];
+            out[outLen++] = ops[start + seeds[members[mi]]];
           }
           const nbrs = sccAdj[cid];
           for (let ni = 0; ni < nbrs.length; ni++) {
@@ -370,6 +556,11 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
             sccInDeg[nextCid]--;
             if (sccInDeg[nextCid] === 0) heapPush(nextCid);
           }
+        }
+        while (bCursor < m) {
+          out[outLen++] = ops[start + bCursor];
+          bCursor++;
+          while (bCursor < m && inA[bCursor]) bCursor++;
         }
         for (let k = 0; k < m; k++) ops[start + k] = out[k];
       }
@@ -382,44 +573,83 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
 /** A wide map has thousands of sprites sharing a few depths. Group equal depths
  * before sorting. The flatten pass already emits most such groups in sequence. */
 export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
-  const hasSide = ops.some(op => op.sideY !== undefined);
-  if (ops.length < 256 || hasSide) {
+  let hasSide = false;
+  let mixedSide = false;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op.sideY !== undefined) hasSide = true;
+    else if (!op.screen && op.layer < BACKGROUND_LAYER && Math.floor(op.layer / EFFECTS_LAYER) <= 0) mixedSide = true;
+  }
+  if (ops.length < 256 || (hasSide && mixedSide)) {
     ops.sort((a, b) => compareDrawOps(a, b, sequence));
     if (hasSide) resolveSideMapOverlaps(ops);
     return ops;
   }
-  type Bucket = { items: DrawOp[]; needsSort: boolean };
+  type Bucket = { items: DrawOp[]; needsSort: boolean; side: boolean };
   type Layers = Map<number, Map<number, Bucket>>;
-  const planes = new Map<number, [Layers, Layers]>();
+  type SideRows = Map<number, Map<number, Bucket>>;
+  const planes = new Map<number, [Layers, Layers, SideRows]>();
   const buckets: Bucket[] = [];
-  for (const op of ops) {
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
     let plane = planes.get(op.plane);
     if (!plane) {
-      plane = [new Map(), new Map()];
+      plane = [new Map(), new Map(), new Map()];
       planes.set(op.plane, plane);
     }
-    const layers = plane[op.screen ? 1 : 0];
-    let subs = layers.get(op.layer);
-    if (!subs) {
-      subs = new Map();
-      layers.set(op.layer, subs);
+    const isSide = hasSide && !op.screen && op.layer < BACKGROUND_LAYER && Math.floor(op.layer / EFFECTS_LAYER) <= 0 && op.sideY !== undefined;
+    if (isSide) {
+      const row = op.sideRow ?? sideMapRow(op.sideY!);
+      let byLayer = plane[2].get(row);
+      if (!byLayer) {
+        byLayer = new Map();
+        plane[2].set(row, byLayer);
+      }
+      let bucket = byLayer.get(op.layer);
+      if (!bucket) {
+        bucket = { items: [op], needsSort: false, side: true };
+        byLayer.set(op.layer, bucket);
+        buckets.push(bucket);
+      } else {
+        if (!bucket.needsSort) {
+          const prev = bucket.items[bucket.items.length - 1];
+          if (op.sideY! > prev.sideY! || (op.sideY! === prev.sideY! && (op.sub < prev.sub || (op.sub === prev.sub && sequence(op) < sequence(prev))))) {
+            bucket.needsSort = true;
+          }
+        }
+        bucket.items.push(op);
+      }
+    } else {
+      const layers = plane[op.screen ? 1 : 0];
+      let subs = layers.get(op.layer);
+      if (!subs) {
+        subs = new Map();
+        layers.set(op.layer, subs);
+      }
+      let bucket = subs.get(op.sub);
+      if (!bucket) {
+        bucket = { items: [op], needsSort: false, side: false };
+        subs.set(op.sub, bucket);
+        buckets.push(bucket);
+      } else {
+        if (!bucket.needsSort && sequence(op) < sequence(bucket.items[bucket.items.length - 1])) {
+          bucket.needsSort = true;
+        }
+        bucket.items.push(op);
+      }
     }
-    let bucket = subs.get(op.sub);
-    if (!bucket) {
-      bucket = { items: [], needsSort: false };
-      subs.set(op.sub, bucket);
-      buckets.push(bucket);
-    } else if (sequence(op) < sequence(bucket.items[bucket.items.length - 1])) {
-      bucket.needsSort = true;
-    }
-    bucket.items.push(op);
   }
   buckets.sort((a, b) => compareDrawOps(a.items[0], b.items[0], sequence));
   let index = 0;
-  for (const { items, needsSort } of buckets) {
-    if (needsSort) items.sort((a, b) => sequence(a) - sequence(b));
-    for (const item of items) ops[index++] = item;
+  for (let bi = 0; bi < buckets.length; bi++) {
+    const { items, needsSort, side } = buckets[bi];
+    if (needsSort) {
+      if (side) items.sort((a, b) => (b.sideY! - a.sideY!) || (a.sub - b.sub) || (sequence(a) - sequence(b)));
+      else items.sort((a, b) => sequence(a) - sequence(b));
+    }
+    for (let ii = 0; ii < items.length; ii++) ops[index++] = items[ii];
   }
+  if (hasSide) resolveSideMapOverlaps(ops);
   return ops;
 }
 
@@ -442,16 +672,25 @@ export function orderGroupedDrawOps(
     if (op.groupAnchor) { node.anchor = op; node.parent = op.parentGroup; }
     else node.ops.push(op);
   }
+  const childrenByParent = new Map<number, number[]>();
+  for (const [id, node] of groupNodes) {
+    if (node.parent === undefined) continue;
+    let children = childrenByParent.get(node.parent);
+    if (!children) { children = []; childrenByParent.set(node.parent, children); }
+    children.push(id);
+  }
   const built = new Set<number>();
   const buildGroup = (id: number): Unit | null => {
     const node = groupNodes.get(id);
     if (!node?.anchor || built.has(id)) return null;
     built.add(id);
     const items: Unit[] = node.ops.map((op) => ({ key: op, items: [] }));
-    for (const [childId, child] of groupNodes) {
-      if (child.parent !== id) continue;
-      const unit = buildGroup(childId);
-      if (unit) items.push(unit);
+    const children = childrenByParent.get(id);
+    if (children) {
+      for (let i = 0; i < children.length; i++) {
+        const unit = buildGroup(children[i]);
+        if (unit) items.push(unit);
+      }
     }
     items.sort((a, b) => compareDrawOps(a.key, b.key, sequence, true));
     return { key: node.anchor, items: [{ key: node.anchor, items: [] }, ...items] };

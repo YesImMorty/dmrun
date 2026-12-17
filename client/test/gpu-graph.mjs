@@ -1484,3 +1484,113 @@ test('WebGPU presentation backpressure uses a per-frame sliding window (<3 in-fl
   await Promise.resolve();
   assert.equal(gpu.canPresentFrame(), true, 'completing 1 frame immediately re-opens the sliding window');
 });
+
+test('GLCompositor creates FBOs lazily and allocates monotonic disjoint recordTexture rows within a frame', t => {
+  let fboCreates = 0;
+  const recordUploads = [];
+  const gl = new Proxy({
+    TEXTURE0: 100, MAX_TEXTURE_IMAGE_UNITS: 200, ARRAY_BUFFER: 300, TRIANGLE_STRIP: 303,
+    FRAMEBUFFER_COMPLETE: 36053,
+    getParameter: key => key === 200 ? 32 : 'Test adapter',
+    getExtension: () => null, isContextLost: () => false,
+    checkFramebufferStatus: () => 36053,
+    createTexture: () => ({ id: Math.random() }),
+    createFramebuffer: () => ({ id: ++fboCreates }),
+    texSubImage2D: (_target, _level, xoff, yoff, width, height) => {
+      recordUploads.push({ xoff, yoff, width, height });
+    },
+  }, { get: (obj, key) => obj[key] ?? (() => ({})) });
+  const old = globalThis.document;
+  globalThis.document = { createElement: () => ({ getContext: () => gl }) };
+  t.after(() => { if (old) globalThis.document = old; else delete globalThis.document; });
+  const gpu = new GLCompositor();
+  const readOnly = gpu.create(64, 64);
+  const target = gpu.create(64, 64);
+  assert.equal(fboCreates, 0, 'create() does not eagerly allocate framebuffers for textures');
+  assert.equal(readOnly.framebuffer, null);
+  const m1 = Array(20).fill(0), m2 = Array(20).fill(1);
+  const sprite = (matrix) => ({ image: readOnly, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0, matrix });
+  gpu.beginFrame(false);
+  gpu.sprites(target, [sprite(m1)]);
+  assert.equal(fboCreates, 1, 'target FBO allocated lazily on first render');
+  assert.equal(readOnly.framebuffer, null, 'read-only source never allocates an FBO');
+  assert.deepEqual(recordUploads, [{ xoff: 0, yoff: 0, width: 320, height: 1 }]);
+  // Reusing the same matrix in the same frame triggers zero additional record uploads.
+  gpu.sprites(target, [sprite(m1)]);
+  assert.equal(recordUploads.length, 1);
+  // A new matrix in the same frame uploads to row 1, never overwriting row 0.
+  gpu.sprites(target, [sprite(m2)]);
+  assert.deepEqual(recordUploads.at(-1), { xoff: 0, yoff: 1, width: 320, height: 1 });
+  gpu.endFrame();
+  // Next frame resets cleanly back to row 0.
+  gpu.beginFrame(false);
+  gpu.sprites(target, [sprite(m2)]);
+  assert.deepEqual(recordUploads.at(-1), { xoff: 0, yoff: 0, width: 320, height: 1 });
+  gpu.endFrame();
+  gpu.dispose();
+});
+
+test('GLTextures packs small/medium whole DMIs (<=256px) into shared dynamic atlas pages with exact sub-cell UVs', t => {
+  class Sheet { constructor(w, h) { this.naturalWidth = w; this.naturalHeight = h; } }
+  const previous = globalThis.HTMLImageElement;
+  const previousNow = performance.now;
+  globalThis.HTMLImageElement = Sheet;
+  performance.now = () => 1000;
+  t.after(() => { globalThis.HTMLImageElement = previous; performance.now = previousNow; });
+  const gpu = backend(), textures = new GLTextures(gpu, 64 * 1024 * 1024);
+  const small = new Sheet(64, 64), med = new Sheet(256, 256);
+  textures.beginFrame();
+  const c00 = textures.frame(small, null, 0, 0, 32, 32, [], 'small.dmi');
+  const c10 = textures.frame(small, null, 32, 0, 32, 32, [], 'small.dmi');
+  const m00 = textures.frame(med, null, 0, 0, 32, 32, [], 'med.dmi');
+  textures.endFrame();
+  assert.equal(c00.image, c10.image, 'cells of a small whole DMI share the dynamic atlas page');
+  assert.equal(c00.image, m00.image, 'small and <=256px whole DMIs pack onto the same 2048x2048 atlas page');
+  assert.deepEqual([c00.image.width, c00.image.height], [2048, 2048]);
+  assert.deepEqual(c00.uv, [0, 32 / 2048, 32 / 2048, 64 / 2048]);
+  assert.deepEqual(c10.uv, [32 / 2048, 32 / 2048, 64 / 2048, 64 / 2048]);
+  assert.equal(textures.pin(c00.image, c00.uv), true);
+  assert.equal(textures.pin(c10.image, c10.uv), true);
+  assert.equal(textures.pin(m00.image, m00.uv), true);
+  assert.equal(gpu.calls.filter(([op]) => op === 'create').length, 1, 'only 1 dynamic atlas texture created');
+  textures.dispose();
+});
+
+test('GLPlaneGraph crops overscanned world relay via viewport UV before upscaling and pools lightInputs', async () => {
+  const { PostPass } = await import('../dist/gpu-types.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend();
+  const createdSizes = [];
+  const destroyed = [];
+  gpu.create = (w, h) => { createdSizes.push([w, h]); return surface(w, h); };
+  gpu.destroy = (s) => { destroyed.push([s.width, s.height]); };
+  gpu.post = () => {};
+  gpu.color = () => {};
+  gpu.mask = () => {};
+  const graph = new GLPlaneGraph(gpu, 672, 480, undefined, undefined, qualityPreset('high'));
+  const display = { width: 1500, height: 1071 };
+  const planes = (rev) => [
+    { id: 10, width: 800, height: 608, target: '*RENDER_PLANE_EMISSIVE', revision: rev, operations: [] },
+    {
+      id: 15, width: 800, height: 608, target: '*lighting', lighting: true, revision: rev,
+      filters: [{ type: 'mask', source: 10, inverse: true }],
+      operations: [],
+    },
+    { id: 1, width: 800, height: 608, world: true, target: '*game', revision: rev, operations: [] },
+    {
+      id: 100, overlay: true, gameRelay: true, revision: rev,
+      operations: [{
+        type: 'relay', source: 1, enhance: true, lightSource: 15,
+        width: 672, height: 480, x: 0, y: 0,
+        uv: [64 / 800, 64 / 608, (64 + 672) / 800, (64 + 480) / 608],
+      }],
+    },
+  ];
+  graph.tryRender(planes(1), undefined, display);
+  assert.equal(createdSizes.some(([w, h]) => w > 1500 || h > 1071), false,
+    `overscan relay must crop before upscale instead of creating >1500x1071 FBOs: ${JSON.stringify(createdSizes)}`);
+  const destroyedBefore = destroyed.length;
+  for (let rev = 2; rev <= 6; rev++) graph.tryRender(planes(rev), undefined, display);
+  assert.equal(destroyed.length, destroyedBefore, 'updating lighting/world planes reuses pooled surfaces without destroying 800x608 FBOs');
+  graph.dispose();
+});
