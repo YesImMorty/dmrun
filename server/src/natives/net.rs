@@ -251,7 +251,10 @@ impl Vm {
     /// Send one BYOND Topic or HTTP request. Socket work runs off the VM
     /// thread; only the calling DM task sleeps while it is in flight.
     pub(crate) fn world_export(&mut self, args: &[Value]) -> RtResult<Value> {
-        if self.standby_mode{crate::standby::request_reboot()}
+        if self.standby_mode {
+            let preview: String = self.flat(&arg(args, 0)).chars().take(60).collect();
+            crate::standby::abort_standby(&format!("world.Export:{preview}"));
+        }
         let address = self.flat(&arg(args, 0)).to_string();
         let byond = address.starts_with("byond://");
         let http = address.starts_with("http://") || address.starts_with("https://");

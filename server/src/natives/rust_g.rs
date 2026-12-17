@@ -140,7 +140,9 @@ impl Vm {
             if let Some(value) = self.rustg_export(func, args, execute)? {
                 return Ok(Some(value));
             }
-            if self.standby_mode { crate::standby::request_reboot() }
+            if self.standby_mode {
+                crate::standby::abort_standby(&format!("rust_g:unimplemented:{library}:{func}"));
+            }
             self.byond_api_call(library, func, args, usr, execute)
         })();
         match response {

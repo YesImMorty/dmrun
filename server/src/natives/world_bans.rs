@@ -100,9 +100,41 @@ fn match_rules(
 }
 
 impl WorldBans {
+    pub(super) fn reset_after_standby(&mut self) {
+        self.db = None;
+        self.order = TickOrder::default();
+    }
+
     // Reading an unconfigured or read-only game must not require a writable data directory.
     fn db(&mut self, root: &Path, create: bool) -> RtResult<Option<&Connection>> {
         if self.db.is_none() {
+            if crate::standby::overlay_active() {
+                let real_path = root.join(BAN_FILE);
+                let real_exists = real_path.try_exists().map_err(storage_error)?;
+                if !real_exists && !create {
+                    return Ok(None);
+                }
+                let Some(staged) = crate::standby::overlay_write_path(Path::new(BAN_FILE)) else {
+                    crate::standby::abort_standby("world.SetConfig:ban:overlay");
+                };
+                if !staged.try_exists().map_err(storage_error)? {
+                    if real_exists {
+                        std::fs::copy(&real_path, &staged).map_err(storage_error)?;
+                    } else {
+                        let conn = Connection::open(&staged).map_err(storage_error)?;
+                        conn.execute_batch(SCHEMA).map_err(storage_error)?;
+                    }
+                }
+                let conn = Connection::open_with_flags(&staged, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .map_err(storage_error)?;
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS rules_sticky ON rules(hub) WHERE instr(raw,'type=sticky')>0;
+                     CREATE INDEX IF NOT EXISTS rules_spelling ON rules(hub,name COLLATE NOCASE)",
+                )
+                .map_err(storage_error)?;
+                self.db = Some(conn);
+                return Ok(self.db.as_ref());
+            }
             let path = root.join(BAN_FILE);
             let exists = path.try_exists().map_err(storage_error)?;
             if !exists && !create {
@@ -287,6 +319,10 @@ impl Vm {
             .filter(|v| !matches!(v, Value::Null))
             .map(|v| self.flat(v).to_string());
         self.ext.world_bans.get(&self.rsc_root, hub, name)
+    }
+
+    pub(crate) fn reset_world_bans_after_standby(&mut self) {
+        self.ext.world_bans.reset_after_standby();
     }
 
     pub(super) fn set_world_ban(&mut self, args: &[Value]) -> RtResult<()> {

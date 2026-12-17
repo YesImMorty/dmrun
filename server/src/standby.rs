@@ -1532,6 +1532,7 @@ impl Planner {
                     }
                 }
                 // Previous round VM has exited and been dropped; promote safe staged files now!
+                vm.reset_world_bans_after_standby();
                 promote_overlay_for_thread();
                 b.planner.boot_seed = replay::active_rng_seed();
                 b.planner.armed = false;

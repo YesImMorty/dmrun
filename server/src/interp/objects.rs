@@ -1189,7 +1189,9 @@ impl Vm {
             return Ok(());
         }
         if id == self.world {
-            if self.standby_mode {crate::standby::request_reboot()}
+            if self.standby_mode {
+                crate::standby::abort_standby("del(world)");
+            }
             // del(world) shuts the server down.
             if self.defer_savefile_exit(false) { return Ok(()); }
             self.flush_extension_audit();

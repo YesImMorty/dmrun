@@ -127,9 +127,11 @@ impl Vm {
                     }
                 }
                 let raw_set = self.flat(&arg(args, 0)).to_string();
-                if self.standby_mode {crate::standby::request_reboot()}
                 let set = normalize_config_set(&raw_set).to_string();
                 if set == "ban" {
+                    if self.standby_mode && !crate::standby::overlay_active() {
+                        crate::standby::abort_standby("world.SetConfig:ban");
+                    }
                     self.set_world_ban(args)?;
                     return Ok(Some(Value::Null));
                 }
@@ -163,10 +165,11 @@ impl Vm {
             }
             ("/world", "Reboot") => {
                 if self.defer_savefile_exit(true) { return Ok(Some(Value::Null)); }
-                if !self.standby_mode {
-                    self.flush_extension_audit();
-                    self.flush_savefiles_at_exit()?;
+                if self.standby_mode {
+                    crate::standby::abort_standby("world.Reboot");
                 }
+                self.flush_extension_audit();
+                self.flush_savefiles_at_exit()?;
                 crate::standby::request_reboot()
             }
             ("/world", "IsBanned") => self.check_world_ban(args)?,

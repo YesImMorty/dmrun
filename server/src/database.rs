@@ -66,7 +66,9 @@ impl Vm {
 
     /// Methods of /database and /database/query; None when `name` is not one.
     pub fn database_method(&mut self, id: ObjId, is_query: bool, name: &str, args: &[Value]) -> RtResult<Option<Value>> {
-        if self.standby_mode{crate::standby::request_reboot()}
+        if self.standby_mode {
+            crate::standby::abort_standby(&format!("database:{name}"));
+        }
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
         if !is_query {
             return Ok(Some(match name {
