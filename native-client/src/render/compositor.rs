@@ -31,11 +31,12 @@ use crate::scene::camera::{SEE_TURFS, is_full_xray};
 use crate::scene::dmi::{
     DmiTimelineTracker, dir_to_slot, lookup_state, select_frame_index_with_loop,
 };
+use crate::scene::layer::{SideMapOverlapKey, resolve_side_map_overlaps};
 use crate::scene::{
     Affine2D, AnimationState, AssetManager, CameraFollow, ColorMatrix, DpiScale, DrawOp,
     FlattenAnimCtx, FogGrid, MaptextOp, PLANE_MASTER, PhysicalVec2, PlateMasterInfo, PlateRelayOp,
     SIDE_MAP, SubmapBatch, ViewportConfig, ZoomMode, app_has_any_tracks, build_fog_grid,
-    compare_depth, compute_stage_present_rect, extract_submap_batches_from_view,
+    compare_depth, compare_draw_ops, compute_stage_present_rect, extract_submap_batches_from_view,
     flatten_atom_with_side_map, flatten_atom_with_side_map_glide, infer_side_map,
     is_game_color_plate, is_secondary_map_screen_loc, order_grouped_ops, parse_color,
     parse_screen_positions, sample_app_at, sampled_color_to_wire, select_active_game_color_plate,
@@ -402,7 +403,29 @@ enum PreparedStaticKind {
 struct PreparedStaticOp {
     plane: i32,
     sort_key: OpSortKey,
+    overlap_key: SideMapOverlapKey,
     kind: PreparedStaticKind,
+}
+
+#[derive(Clone, Copy)]
+struct StaticUnitSpan {
+    start: usize,
+    end: usize,
+    sort_key: OpSortKey,
+    overlap_key: SideMapOverlapKey,
+}
+
+#[derive(Clone, Copy)]
+enum MergeUnitSource {
+    Static(usize, usize),
+    Dynamic(usize, usize),
+}
+
+#[derive(Clone, Copy)]
+struct MergedUnit {
+    source: MergeUnitSource,
+    sort_key: OpSortKey,
+    overlap_key: SideMapOverlapKey,
 }
 
 #[derive(Clone)]
@@ -484,6 +507,15 @@ struct MultiPlaneScratch {
     referenced_source_names: HashSet<String>,
     sprite_target_slots: HashMap<String, usize>,
     rendered_sprite_targets: HashSet<String>,
+    /// Top-level root units (single op or contiguous `KEEP_TOGETHER` / filtered group tree)
+    /// inside `prepared_static_ops`, stored in baseline monotonic `OpSortKey::cmp_depth` order.
+    prepared_static_units: Vec<StaticUnitSpan>,
+    /// Precomputed `resolve_side_map_overlaps` permutation of `prepared_static_units` indices
+    /// for the zero-allocation static-only `SIDE_MAP` path.
+    prepared_static_unit_order: Vec<usize>,
+    /// Reusable scratch buffers for unified static+dynamic `SIDE_MAP` overlap resolution.
+    scratch_dyn_units: Vec<StaticUnitSpan>,
+    scratch_merged_units: Vec<MergedUnit>,
 }
 
 /// Lightweight per-sheet entry cached by `WgpuCompositor`.
@@ -835,6 +867,8 @@ impl WgpuCompositor {
         self.cached_plane_specs.clear();
         self.cached_fog_grid = None;
         self.prepared_static_ops.clear();
+        self.mp_scratch.prepared_static_units.clear();
+        self.mp_scratch.prepared_static_unit_order.clear();
         self.prepared_dmi_anim_indices.clear();
         self.prepared_used_layers.clear();
         self.last_frame_used_layers_mask = 0;
@@ -1544,7 +1578,11 @@ impl WgpuCompositor {
                     tmp_ops.extend(ex.extra_overlay_ops.iter().cloned());
                 }
             }
-            let ordered_dyn = order_grouped_ops(tmp_ops);
+            let ordered_dyn = if side_map {
+                order_grouped_ops_baseline(tmp_ops)
+            } else {
+                order_grouped_ops(tmp_ops)
+            };
             // Compute root-anchor sort keys for dynamic ops so grouped ops merge atomically.
             compute_root_sort_keys(&ordered_dyn, &mut self.scratch_dynamic_keys);
             // Ensure dynamic & departing sprites' sheets are uploaded into the Mega-Atlas.
@@ -2404,7 +2442,11 @@ impl WgpuCompositor {
 
         self.cached_sight_flags = view.map_or(0, |v| v.sight_flags);
 
-        let ordered_static = order_grouped_ops(static_ops);
+        let ordered_static = if side_map {
+            order_grouped_ops_baseline(static_ops)
+        } else {
+            order_grouped_ops(static_ops)
+        };
         let plane_specs = extract_plane_specs(&ordered_static, &base_masters);
         let has_static_relays = ordered_static.iter().any(|op| op.source.is_some());
         let has_static_groups_or_targets = ordered_static.iter().any(|op| {
@@ -3199,6 +3241,7 @@ impl WgpuCompositor {
                     continue;
                 }
                 let sort_key = static_keys[i];
+                let overlap_key = draw_op_overlap_key(op, 0.0);
                 if op.group_anchor {
                     let Some(gid) = op.group else {
                         continue;
@@ -3212,6 +3255,7 @@ impl WgpuCompositor {
                     self.prepared_static_ops.push(PreparedStaticOp {
                         plane: op.plane,
                         sort_key,
+                        overlap_key,
                         kind: PreparedStaticKind::GroupAnchor {
                             gid,
                             parent_group: op.parent_group,
@@ -3237,6 +3281,7 @@ impl WgpuCompositor {
                     self.prepared_static_ops.push(PreparedStaticOp {
                         plane: op.plane,
                         sort_key,
+                        overlap_key,
                         kind: PreparedStaticKind::Relay {
                             id: op.id,
                             tx: op.tx,
@@ -3458,6 +3503,7 @@ impl WgpuCompositor {
                 self.prepared_static_ops.push(PreparedStaticOp {
                     plane: op.plane,
                     sort_key,
+                    overlap_key,
                     kind: PreparedStaticKind::Sprite {
                         id: op.id,
                         icon: op.icon.clone(),
@@ -3551,6 +3597,25 @@ impl WgpuCompositor {
         for bit in 0..64u32 {
             if (layers_seen & (1u64 << bit)) != 0 {
                 self.prepared_used_layers.push(bit);
+            }
+        }
+
+        {
+            let mp = &mut self.mp_scratch;
+            mp.prepared_static_units.clear();
+            mp.prepared_static_unit_order.clear();
+            if self.cached_side_map && !self.prepared_static_ops.is_empty() {
+                extract_prepared_static_units(
+                    &self.prepared_static_ops,
+                    &mut mp.prepared_static_units,
+                );
+                let unit_count = mp.prepared_static_units.len();
+                mp.prepared_static_unit_order.reserve(unit_count);
+                mp.prepared_static_unit_order.extend(0..unit_count);
+                let units_ref = &mp.prepared_static_units;
+                resolve_side_map_overlaps(&mut mp.prepared_static_unit_order, |&ui| {
+                    units_ref[ui].overlap_key
+                });
             }
         }
 
@@ -3943,51 +4008,17 @@ impl WgpuCompositor {
             }
         };
 
-        // 3-way depth-ordered merge: static prepared ops + dynamic ops + ungrouped maptext/particles!
-        // Note: We clone nothing in the hot static-only path by indexing `self.prepared_static_ops` directly.
-        let s_len = self.prepared_static_ops.len();
-        let d_len = dyn_ops_slice.len();
-        let e_len = ungrouped_extras.len();
-        let mut si = 0usize;
-        let mut di = 0usize;
-        let mut ei = 0usize;
-
-        while si < s_len || di < d_len || ei < e_len {
-            // Choose smallest sort_key among the 3 streams (static <= dynamic <= extra).
-            let pick: u8 = {
-                let sk = (si < s_len).then(|| self.prepared_static_ops[si].sort_key);
-                let dk = (di < d_len).then(|| dyn_keys_slice[di]);
-                let ek = (ei < e_len).then(|| ungrouped_extras[ei].sort_key());
-                let mut best_kind = 0u8;
-                let mut best_key: Option<OpSortKey> = None;
-                if let Some(k) = sk {
-                    best_key = Some(k);
-                    best_kind = 0;
-                }
-                if let Some(k) = dk {
-                    if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
-                        best_key = Some(k);
-                        best_kind = 1;
-                    }
-                }
-                if let Some(k) = ek {
-                    if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
-                        best_kind = 2;
-                    }
-                }
-                best_kind
-            };
-
-            match pick {
-                0 => {
-                    let plane = self.prepared_static_ops[si].plane;
-                    // Handle GroupAnchor, Relay, or Sprite from `prepared_static_ops[si]`.
-                    let op_tag = match &self.prepared_static_ops[si].kind {
-                        PreparedStaticKind::GroupAnchor { .. } => 0u8,
-                        PreparedStaticKind::Relay { .. } => 1u8,
-                        PreparedStaticKind::Sprite { .. } => 2u8,
-                    };
-                    match op_tag {
+        macro_rules! emit_static_op {
+            ($si:expr) => {{
+                let si: usize = $si;
+                let plane = self.prepared_static_ops[si].plane;
+                // Handle GroupAnchor, Relay, or Sprite from `prepared_static_ops[si]`.
+                let op_tag = match &self.prepared_static_ops[si].kind {
+                    PreparedStaticKind::GroupAnchor { .. } => 0u8,
+                    PreparedStaticKind::Relay { .. } => 1u8,
+                    PreparedStaticKind::Sprite { .. } => 2u8,
+                };
+                match op_tag {
                         0 => {
                             if needs_plane_pipeline {
                                 if let PreparedStaticKind::GroupAnchor {
@@ -4260,63 +4291,64 @@ impl WgpuCompositor {
                                 let is_star_standalone = target_opt
                                     .as_deref()
                                     .is_some_and(|t| t.starts_with('*'));
-                                if is_star_standalone && !needs_plane_pipeline {
-                                    si += 1;
-                                    continue;
+                                if !(is_star_standalone && !needs_plane_pipeline) {
+                                    let raw_pos = compute_pos(id, tx, ty, px, py, abs);
+                                    let (shift, translate) = if is_star_standalone {
+                                        (raw_pos, [0.0, 0.0])
+                                    } else {
+                                        group_stack
+                                            .last()
+                                            .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
+                                                (f.star_shift, f.group_translate)
+                                            })
+                                    };
+                                    let sx = raw_pos[0] - shift[0] + translate[0];
+                                    let sy = raw_pos[1] - shift[1] + translate[1];
+                                    let cm_index = if let Some(cm) = color_matrix {
+                                        cm.upload(&mut self.scratch_cms)
+                                    } else {
+                                        0
+                                    };
+                                    let idx = self.scratch_instances.len() as u32;
+                                    self.scratch_instances.push(SpriteInstanceCompact {
+                                        pos_size: [
+                                            sx + affine_cf[0],
+                                            sy + affine_cf[1],
+                                            size[0],
+                                            size[1],
+                                        ],
+                                        uv_rect,
+                                        affine_abcd,
+                                        clip_rect: [0.0; 4],
+                                        tint_rgba,
+                                        atlas_layer,
+                                        cm_index,
+                                        alpha_bits,
+                                    });
+                                    self.scratch_instance_gens.push(atlas_gen);
+                                    if atlas_layer < 64 {
+                                        frame_layers_mask |= 1u64 << atlas_layer;
+                                    }
+                                    push_packed_sprite!(
+                                        plane,
+                                        blend_bucket,
+                                        idx,
+                                        target_opt,
+                                        [sx, sy],
+                                        size,
+                                        abs.is_some()
+                                    );
                                 }
-                                let raw_pos = compute_pos(id, tx, ty, px, py, abs);
-                                let (shift, translate) = if is_star_standalone {
-                                    (raw_pos, [0.0, 0.0])
-                                } else {
-                                    group_stack
-                                        .last()
-                                        .map_or(([0.0, 0.0], [0.0, 0.0]), |f| {
-                                            (f.star_shift, f.group_translate)
-                                        })
-                                };
-                                let sx = raw_pos[0] - shift[0] + translate[0];
-                                let sy = raw_pos[1] - shift[1] + translate[1];
-                                let cm_index = if let Some(cm) = color_matrix {
-                                    cm.upload(&mut self.scratch_cms)
-                                } else {
-                                    0
-                                };
-                                let idx = self.scratch_instances.len() as u32;
-                                self.scratch_instances.push(SpriteInstanceCompact {
-                                    pos_size: [
-                                        sx + affine_cf[0],
-                                        sy + affine_cf[1],
-                                        size[0],
-                                        size[1],
-                                    ],
-                                    uv_rect,
-                                    affine_abcd,
-                                    clip_rect: [0.0; 4],
-                                    tint_rgba,
-                                    atlas_layer,
-                                    cm_index,
-                                    alpha_bits,
-                                });
-                                self.scratch_instance_gens.push(atlas_gen);
-                                if atlas_layer < 64 {
-                                    frame_layers_mask |= 1u64 << atlas_layer;
-                                }
-                                push_packed_sprite!(
-                                    plane,
-                                    blend_bucket,
-                                    idx,
-                                    target_opt,
-                                    [sx, sy],
-                                    size,
-                                    abs.is_some()
-                                );
                             }
                         }
                     }
-                    si += 1;
-                }
-                1 => {
-                    let op = &dyn_ops_slice[di];
+                }};
+        }
+
+        macro_rules! emit_dynamic_op {
+            ($di:expr) => {{
+                let di: usize = $di;
+                let op = &dyn_ops_slice[di];
                     if op.group_anchor {
                         if needs_plane_pipeline {
                             if let Some(gid) = op.group {
@@ -4532,23 +4564,26 @@ impl WgpuCompositor {
                             }
                         }
                     }
-                    di += 1;
+                }};
+        }
+
+        macro_rules! emit_extra_op {
+            ($ei:expr) => {{
+                let ei: usize = $ei;
+                if needs_plane_pipeline {
+                    flush_group_stack(
+                        &mut group_stack,
+                        None,
+                        &mut grouped_mt,
+                        &mut grouped_pt,
+                        &mut self.scratch_instances,
+                        &mut self.scratch_instance_gens,
+                        &mut frame_layers_mask,
+                        &mut self.scratch_cms,
+                        &mut self.scratch_plane_items,
+                        &mut self.scratch_planes_seen,
+                    );
                 }
-                _ => {
-                    if needs_plane_pipeline {
-                        flush_group_stack(
-                            &mut group_stack,
-                            None,
-                            &mut grouped_mt,
-                            &mut grouped_pt,
-                            &mut self.scratch_instances,
-                            &mut self.scratch_instance_gens,
-                            &mut frame_layers_mask,
-                            &mut self.scratch_cms,
-                            &mut self.scratch_plane_items,
-                            &mut self.scratch_planes_seen,
-                        );
-                    }
                     match &ungrouped_extras[ei] {
                         UngroupedExtra::Maptext(mt) => {
                             let cm_index = if let Some(ref cm) = mt.color_matrix {
@@ -4613,9 +4648,135 @@ impl WgpuCompositor {
                             );
                         }
                     }
-                    ei += 1;
+                }};
+        }
+
+        // 3-way depth-ordered merge: static prepared ops + dynamic ops + ungrouped maptext/particles!
+        // Note: We clone nothing in any path by indexing `self.prepared_static_ops` / `dyn_ops_slice` directly.
+        let s_len = self.prepared_static_ops.len();
+        let d_len = dyn_ops_slice.len();
+        let e_len = ungrouped_extras.len();
+
+        if !self.cached_side_map {
+            let mut cur_si = 0usize;
+            let mut cur_di = 0usize;
+            let mut cur_ei = 0usize;
+            while cur_si < s_len || cur_di < d_len || cur_ei < e_len {
+                // Choose smallest sort_key among the 3 streams (static <= dynamic <= extra).
+                let pick: u8 = {
+                    let sk = (cur_si < s_len).then(|| self.prepared_static_ops[cur_si].sort_key);
+                    let dk = (cur_di < d_len).then(|| dyn_keys_slice[cur_di]);
+                    let ek = (cur_ei < e_len).then(|| ungrouped_extras[cur_ei].sort_key());
+                    let mut best_kind = 0u8;
+                    let mut best_key: Option<OpSortKey> = None;
+                    if let Some(k) = sk {
+                        best_key = Some(k);
+                        best_kind = 0;
+                    }
+                    if let Some(k) = dk {
+                        if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
+                            best_key = Some(k);
+                            best_kind = 1;
+                        }
+                    }
+                    if let Some(k) = ek {
+                        if best_key.map_or(true, |bk| k.cmp_depth(&bk) == Ordering::Less) {
+                            best_kind = 2;
+                        }
+                    }
+                    best_kind
+                };
+                match pick {
+                    0 => {
+                        emit_static_op!(cur_si);
+                        cur_si += 1;
+                    }
+                    1 => {
+                        emit_dynamic_op!(cur_di);
+                        cur_di += 1;
+                    }
+                    _ => {
+                        emit_extra_op!(cur_ei);
+                        cur_ei += 1;
+                    }
                 }
             }
+        } else if d_len == 0 {
+            // Static-only SIDE_MAP fast path: reuse precomputed overlap-resolved unit order
+            // with zero per-frame allocations or overlap graph rebuilds.
+            let static_units = std::mem::take(&mut self.mp_scratch.prepared_static_units);
+            let static_unit_order =
+                std::mem::take(&mut self.mp_scratch.prepared_static_unit_order);
+            let mut cur_ei = 0usize;
+            for &ui in &static_unit_order {
+                let unit = static_units[ui];
+                while cur_ei < e_len
+                    && ungrouped_extras[cur_ei]
+                        .sort_key()
+                        .cmp_depth(&unit.sort_key)
+                        == Ordering::Less
+                {
+                    emit_extra_op!(cur_ei);
+                    cur_ei += 1;
+                }
+                for cur_si in unit.start..unit.end {
+                    emit_static_op!(cur_si);
+                }
+            }
+            while cur_ei < e_len {
+                emit_extra_op!(cur_ei);
+                cur_ei += 1;
+            }
+            self.mp_scratch.prepared_static_units = static_units;
+            self.mp_scratch.prepared_static_unit_order = static_unit_order;
+        } else {
+            // Unified SIDE_MAP merge: monotonically merge static + dynamic root units in baseline
+            // depth order, resolve physical-Y overlaps across the unified stream, then emit each
+            // top-level unit atomically so KEEP_TOGETHER / filtered groups stay contiguous.
+            let mut dyn_units = std::mem::take(&mut self.mp_scratch.scratch_dyn_units);
+            let mut merged_units = std::mem::take(&mut self.mp_scratch.scratch_merged_units);
+            extract_dyn_units(
+                dyn_ops_slice,
+                dyn_keys_slice,
+                camera,
+                now_ms,
+                &mut dyn_units,
+            );
+            merge_side_map_units(
+                &self.mp_scratch.prepared_static_units,
+                &dyn_units,
+                &mut merged_units,
+            );
+            let mut cur_ei = 0usize;
+            for &unit in &merged_units {
+                while cur_ei < e_len
+                    && ungrouped_extras[cur_ei]
+                        .sort_key()
+                        .cmp_depth(&unit.sort_key)
+                        == Ordering::Less
+                {
+                    emit_extra_op!(cur_ei);
+                    cur_ei += 1;
+                }
+                match unit.source {
+                    MergeUnitSource::Static(start, end) => {
+                        for cur_si in start..end {
+                            emit_static_op!(cur_si);
+                        }
+                    }
+                    MergeUnitSource::Dynamic(start, end) => {
+                        for cur_di in start..end {
+                            emit_dynamic_op!(cur_di);
+                        }
+                    }
+                }
+            }
+            while cur_ei < e_len {
+                emit_extra_op!(cur_ei);
+                cur_ei += 1;
+            }
+            self.mp_scratch.scratch_dyn_units = dyn_units;
+            self.mp_scratch.scratch_merged_units = merged_units;
         }
 
         // Flush any remaining open groups & orphan grouped maptext/particles (when plane pipeline is off).
@@ -5490,6 +5651,377 @@ fn compute_root_sort_keys(ops: &[DrawOp], out: &mut Vec<OpSortKey>) {
         };
         out.push(key);
     }
+}
+
+#[inline]
+fn draw_op_overlap_key(op: &DrawOp, glide_y_round: f32) -> SideMapOverlapKey {
+    SideMapOverlapKey {
+        plane: op.plane,
+        layer: op.layer,
+        screen: op.screen,
+        side_y: op.side_y,
+        side_phys_y: op.side_phys_y,
+        vis_x: (op.tx as f32) * 32.0 + op.px,
+        vis_y: (op.ty as f32) * 32.0 + op.py + glide_y_round,
+    }
+}
+
+/// Order `DrawOp`s into contiguous `KEEP_TOGETHER` / filtered group trees in monotonic
+/// baseline `compare_draw_ops` order (without `resolve_side_map_overlaps`), matching
+/// `crate::scene::layer::order_grouped_ops` 1:1 on group construction so static and dynamic
+/// streams can merge monotonically before unified `SIDE_MAP` overlap resolution.
+fn order_grouped_ops_baseline(mut ops: Vec<DrawOp>) -> Vec<DrawOp> {
+    if !ops.iter().any(|op| op.group.is_some()) {
+        ops.sort_by(compare_draw_ops);
+        return ops;
+    }
+
+    #[inline]
+    fn compare_group_members(a: &DrawOp, b: &DrawOp) -> Ordering {
+        compare_depth(
+            a.plane, a.layer, a.sub, a.screen, a.side_y, a.side_row, a.seq,
+            b.plane, b.layer, b.sub, b.screen, b.side_y, b.side_row, b.seq,
+            true,
+        )
+    }
+
+    struct GroupNode {
+        anchor: Option<DrawOp>,
+        parent: Option<u64>,
+        members: Vec<DrawOp>,
+    }
+
+    enum Unit {
+        Leaf(DrawOp),
+        Group { anchor: DrawOp, items: Vec<Unit> },
+    }
+
+    impl Unit {
+        fn key(&self) -> &DrawOp {
+            match self {
+                Self::Leaf(op) => op,
+                Self::Group { anchor, .. } => anchor,
+            }
+        }
+
+        fn expand(self, out: &mut Vec<DrawOp>) {
+            match self {
+                Self::Leaf(op) => out.push(op),
+                Self::Group { anchor, items } => {
+                    out.push(anchor);
+                    for item in items {
+                        item.expand(out);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut group_nodes: HashMap<u64, GroupNode> = HashMap::new();
+    let mut group_order: Vec<u64> = Vec::new();
+    let mut plain: Vec<DrawOp> = Vec::new();
+
+    for op in ops {
+        let Some(gid) = op.group else {
+            plain.push(op);
+            continue;
+        };
+        let entry = group_nodes.entry(gid).or_insert_with(|| {
+            group_order.push(gid);
+            GroupNode {
+                anchor: None,
+                parent: None,
+                members: Vec::new(),
+            }
+        });
+        if op.group_anchor {
+            entry.parent = op.parent_group;
+            entry.anchor = Some(op);
+        } else {
+            entry.members.push(op);
+        }
+    }
+
+    let mut children_of: HashMap<u64, Vec<u64>> = HashMap::new();
+    for &gid in &group_order {
+        if let Some(parent) = group_nodes.get(&gid).and_then(|n| n.parent) {
+            children_of.entry(parent).or_default().push(gid);
+        }
+    }
+
+    fn build_group(
+        gid: u64,
+        nodes: &mut HashMap<u64, GroupNode>,
+        children_of: &HashMap<u64, Vec<u64>>,
+        built: &mut HashSet<u64>,
+    ) -> Option<Unit> {
+        if built.contains(&gid) {
+            return None;
+        }
+        let has_anchor = nodes.get(&gid).and_then(|n| n.anchor.as_ref()).is_some();
+        if !has_anchor {
+            return None;
+        }
+        built.insert(gid);
+        let node = nodes.remove(&gid)?;
+        let anchor = node.anchor?;
+        let mut items: Vec<Unit> = node.members.into_iter().map(Unit::Leaf).collect();
+        if let Some(child_ids) = children_of.get(&gid) {
+            for &cid in child_ids {
+                if let Some(unit) = build_group(cid, nodes, children_of, built) {
+                    items.push(unit);
+                }
+            }
+        }
+        items.sort_by(|a, b| compare_group_members(a.key(), b.key()));
+        Some(Unit::Group { anchor, items })
+    }
+
+    let mut built: HashSet<u64> = HashSet::new();
+    let mut root_units: Vec<Unit> = plain.into_iter().map(Unit::Leaf).collect();
+
+    for &gid in &group_order {
+        let is_top = group_nodes.get(&gid).is_some_and(|n| n.parent.is_none());
+        if !is_top {
+            continue;
+        }
+        if let Some(unit) = build_group(gid, &mut group_nodes, &children_of, &mut built) {
+            root_units.push(unit);
+        } else if let Some(node) = group_nodes.remove(&gid) {
+            for op in node.members {
+                root_units.push(Unit::Leaf(op));
+            }
+        }
+    }
+
+    for &gid in &group_order {
+        if built.contains(&gid) {
+            continue;
+        }
+        if let Some(unit) = build_group(gid, &mut group_nodes, &children_of, &mut built) {
+            root_units.push(unit);
+        } else if let Some(node) = group_nodes.remove(&gid) {
+            for op in node.members {
+                root_units.push(Unit::Leaf(op));
+            }
+        }
+    }
+
+    root_units.sort_by(|a, b| compare_draw_ops(a.key(), b.key()));
+
+    let mut result = Vec::new();
+    for unit in root_units {
+        unit.expand(&mut result);
+    }
+    result
+}
+
+/// Partition a baseline-ordered `prepared_static_ops` slice into indivisible top-level
+/// root units (single plain ops or contiguous outermost `KEEP_TOGETHER` / filtered group trees).
+fn extract_prepared_static_units(ops: &[PreparedStaticOp], out: &mut Vec<StaticUnitSpan>) {
+    out.clear();
+    let mut open_stack: Vec<u64> = Vec::with_capacity(8);
+    let mut unit_start: Option<usize> = None;
+    let mut unit_sort_key: Option<OpSortKey> = None;
+    let mut unit_overlap_key: Option<SideMapOverlapKey> = None;
+
+    for (i, op) in ops.iter().enumerate() {
+        let (is_anchor, group, parent_group) = match &op.kind {
+            PreparedStaticKind::GroupAnchor {
+                gid, parent_group, ..
+            } => (true, Some(*gid), *parent_group),
+            PreparedStaticKind::Sprite { group, .. } | PreparedStaticKind::Relay { group, .. } => {
+                (false, *group, None)
+            }
+        };
+        let belongs_to_open_unit = if open_stack.is_empty() {
+            false
+        } else if is_anchor {
+            parent_group.is_some_and(|pg| open_stack.contains(&pg))
+        } else {
+            group.is_some_and(|g| open_stack.contains(&g))
+        };
+
+        if belongs_to_open_unit {
+            let keep_gid = if is_anchor {
+                parent_group.unwrap()
+            } else {
+                group.unwrap()
+            };
+            while open_stack.last().copied() != Some(keep_gid) {
+                open_stack.pop();
+            }
+            if is_anchor {
+                if let Some(gid) = group {
+                    open_stack.push(gid);
+                }
+            }
+        } else {
+            if let Some(start) = unit_start {
+                out.push(StaticUnitSpan {
+                    start,
+                    end: i,
+                    sort_key: unit_sort_key.unwrap(),
+                    overlap_key: unit_overlap_key.unwrap(),
+                });
+            }
+            open_stack.clear();
+            unit_start = Some(i);
+            unit_sort_key = Some(op.sort_key);
+            unit_overlap_key = Some(op.overlap_key);
+            if is_anchor {
+                if let Some(gid) = group {
+                    open_stack.push(gid);
+                }
+            }
+        }
+    }
+
+    if let Some(start) = unit_start {
+        out.push(StaticUnitSpan {
+            start,
+            end: ops.len(),
+            sort_key: unit_sort_key.unwrap(),
+            overlap_key: unit_overlap_key.unwrap(),
+        });
+    }
+}
+
+/// Partition a baseline-ordered dynamic `DrawOp` slice into indivisible top-level root units,
+/// incorporating each gliding world atom's live vertical glide offset into `vis_y`.
+fn extract_dyn_units(
+    ops: &[DrawOp],
+    keys: &[OpSortKey],
+    camera: &CameraFollow,
+    now_ms: f64,
+    out: &mut Vec<StaticUnitSpan>,
+) {
+    debug_assert_eq!(ops.len(), keys.len());
+    out.clear();
+    let mut open_stack: Vec<u64> = Vec::with_capacity(8);
+    let mut unit_start: Option<usize> = None;
+    let mut unit_sort_key: Option<OpSortKey> = None;
+    let mut unit_overlap_key: Option<SideMapOverlapKey> = None;
+
+    for (i, op) in ops.iter().enumerate() {
+        let is_anchor = op.group_anchor;
+        let group = op.group;
+        let parent_group = op.parent_group;
+        let belongs_to_open_unit = if open_stack.is_empty() {
+            false
+        } else if is_anchor {
+            parent_group.is_some_and(|pg| open_stack.contains(&pg))
+        } else {
+            group.is_some_and(|g| open_stack.contains(&g))
+        };
+
+        if belongs_to_open_unit {
+            let keep_gid = if is_anchor {
+                parent_group.unwrap()
+            } else {
+                group.unwrap()
+            };
+            while open_stack.last().copied() != Some(keep_gid) {
+                open_stack.pop();
+            }
+            if is_anchor {
+                if let Some(gid) = group {
+                    open_stack.push(gid);
+                }
+            }
+        } else {
+            if let Some(start) = unit_start {
+                out.push(StaticUnitSpan {
+                    start,
+                    end: i,
+                    sort_key: unit_sort_key.unwrap(),
+                    overlap_key: unit_overlap_key.unwrap(),
+                });
+            }
+            open_stack.clear();
+            unit_start = None;
+            if !is_anchor && op.alpha <= 0.0 {
+                continue;
+            }
+            let glide_y_round = if op.abs.is_none() && op.side_y.is_some() {
+                camera.atom_offset(op.id, now_ms)[1].round()
+            } else {
+                0.0
+            };
+            unit_start = Some(i);
+            unit_sort_key = Some(keys[i]);
+            unit_overlap_key = Some(draw_op_overlap_key(op, glide_y_round));
+            if is_anchor {
+                if let Some(gid) = group {
+                    open_stack.push(gid);
+                }
+            }
+        }
+    }
+
+    if let Some(start) = unit_start {
+        out.push(StaticUnitSpan {
+            start,
+            end: ops.len(),
+            sort_key: unit_sort_key.unwrap(),
+            overlap_key: unit_overlap_key.unwrap(),
+        });
+    }
+}
+
+/// Merge monotonic baseline-ordered static and dynamic root units and resolve BYOND 516
+/// `SIDE_MAP` physical-Y overlaps across the unified stream without cloning any `DrawOp`.
+fn merge_side_map_units(
+    static_units: &[StaticUnitSpan],
+    dyn_units: &[StaticUnitSpan],
+    out: &mut Vec<MergedUnit>,
+) {
+    out.clear();
+    out.reserve(static_units.len() + dyn_units.len());
+    let mut su = 0usize;
+    let mut du = 0usize;
+    while su < static_units.len() && du < dyn_units.len() {
+        if dyn_units[du]
+            .sort_key
+            .cmp_depth(&static_units[su].sort_key)
+            == Ordering::Less
+        {
+            let u = dyn_units[du];
+            out.push(MergedUnit {
+                source: MergeUnitSource::Dynamic(u.start, u.end),
+                sort_key: u.sort_key,
+                overlap_key: u.overlap_key,
+            });
+            du += 1;
+        } else {
+            let u = static_units[su];
+            out.push(MergedUnit {
+                source: MergeUnitSource::Static(u.start, u.end),
+                sort_key: u.sort_key,
+                overlap_key: u.overlap_key,
+            });
+            su += 1;
+        }
+    }
+    while su < static_units.len() {
+        let u = static_units[su];
+        out.push(MergedUnit {
+            source: MergeUnitSource::Static(u.start, u.end),
+            sort_key: u.sort_key,
+            overlap_key: u.overlap_key,
+        });
+        su += 1;
+    }
+    while du < dyn_units.len() {
+        let u = dyn_units[du];
+        out.push(MergedUnit {
+            source: MergeUnitSource::Dynamic(u.start, u.end),
+            sort_key: u.sort_key,
+            overlap_key: u.overlap_key,
+        });
+        du += 1;
+    }
+    resolve_side_map_overlaps(out, |u| u.overlap_key);
 }
 
 /// Collect a top-level particle emitter anchor from an atom.
@@ -7735,6 +8267,15 @@ mod tests {
                 side_row: None,
                 seq: id,
             },
+            overlap_key: SideMapOverlapKey {
+                plane: 0,
+                layer: 2.0,
+                screen: false,
+                side_y: None,
+                side_phys_y: None,
+                vis_x: 320.0,
+                vis_y: 320.0,
+            },
             kind: PreparedStaticKind::Sprite {
                 id,
                 icon: icon.to_string(),
@@ -8080,6 +8621,8 @@ mod tests {
             self.icon_to_sheet.clear();
             self.resolved_sheets.clear();
             self.prepared_static_ops.clear();
+            self.mp_scratch.prepared_static_units.clear();
+            self.mp_scratch.prepared_static_unit_order.clear();
             self.prepared_used_layers.clear();
             self.last_frame_used_layers_mask = 0;
             self.prepared_static_dirty = true;
@@ -8906,5 +9449,358 @@ mod tests {
         let (w2, _, rgba2) =
             render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 16.0, 0.2);
         assert_tile_rect_rgba(&rgba2, w2, 32, 32, 32, 32, cyan, "Post-reload tile must show new cyan pixels");
+    }
+
+    #[test]
+    fn side_map_unified_static_dynamic_merge_preserves_robotics_lab_plasteel_and_groups() {
+        use crate::protocol::{AnimStep, AnimTrack};
+
+        let mk_atom = |id: u64, x: i32, y: i32, rank: u8, app: App| AtomRow {
+            id,
+            x,
+            y,
+            rank,
+            name: format!("atom_{id}").into(),
+            app: Arc::new(app),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+
+        let drop_track = || {
+            Some(vec![AnimTrack {
+                s: 1.0,
+                l: Some(1),
+                st: vec![AnimStep {
+                    t: 2.0,
+                    e: 0,
+                    f: None,
+                    v: vec![json!(["y", 10.0, 0.0])],
+                }],
+                parallel: None,
+                mode: None,
+            }])
+        };
+
+        // Static Robotics Lab column (177, 120..123) + KEEP_TOGETHER mob with nested filtered group +
+        // unrelated southern column (180, 118..110).
+        let static_atoms = vec![
+            mk_atom(1, 177, 123, 1, App { i: Some("t.dmi".into()), s: Some("table_123".into()), p: Some(-4), l: Some(2.8), ..Default::default() }),
+            mk_atom(2, 177, 123, 2, App {
+                i: Some("h.dmi".into()),
+                s: Some("mob_body".into()),
+                p: Some(-4),
+                l: Some(4.0),
+                f: Some(32), // KEEP_TOGETHER
+                a: Some(200.0), // opens group anchor
+                o: Some(vec![
+                    App {
+                        i: Some("h.dmi".into()),
+                        s: Some("mob_hat".into()),
+                        l: Some(-180.0),
+                        f: Some(32),
+                        a: Some(200.0), // opens nested child group
+                        o: Some(vec![App {
+                            i: Some("h.dmi".into()),
+                            s: Some("mob_badge".into()),
+                            l: Some(-170.0),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    App {
+                        i: Some("h.dmi".into()),
+                        s: Some("mob_hair".into()),
+                        l: Some(-160.0),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }),
+            mk_atom(3, 177, 122, 1, App { i: Some("t.dmi".into()), s: Some("table_122".into()), p: Some(-4), l: Some(2.8), ..Default::default() }),
+            mk_atom(4, 177, 121, 1, App { i: Some("t.dmi".into()), s: Some("table_121".into()), p: Some(-4), l: Some(2.8), ..Default::default() }),
+            mk_atom(5, 177, 121, 1, App { i: Some("i.dmi".into()), s: Some("prox_121".into()), p: Some(-4), l: Some(3.0), y: Some(4.0), ..Default::default() }),
+            mk_atom(6, 177, 120, 1, App { i: Some("t.dmi".into()), s: Some("table_120".into()), p: Some(-4), l: Some(2.8), ..Default::default() }),
+            mk_atom(7, 177, 120, 1, App { i: Some("i.dmi".into()), s: Some("sniffer_120".into()), p: Some(-4), l: Some(2.9), y: Some(5.0), ..Default::default() }),
+            mk_atom(8, 180, 118, 1, App { i: Some("t.dmi".into()), s: Some("other_118".into()), p: Some(-4), l: Some(2.8), ..Default::default() }),
+            mk_atom(9, 180, 110, 1, App { i: Some("t.dmi".into()), s: Some("other_110".into()), p: Some(-4), l: Some(2.8), ..Default::default() }),
+        ];
+
+        // Dynamic dropped items (TG13 `do_drop_animation` leaves finished `an` track forever!).
+        let dyn_atoms = vec![
+            mk_atom(10, 177, 120, 1, App { i: Some("i.dmi".into()), s: Some("plasteel_120".into()), p: Some(-4), l: Some(3.0), an: drop_track(), ..Default::default() }),
+            mk_atom(11, 177, 122, 1, App { i: Some("i.dmi".into()), s: Some("item_122".into()), p: Some(-4), l: Some(3.0), y: Some(-6.0), an: drop_track(), ..Default::default() }),
+        ];
+
+        let mut static_ops = Vec::new();
+        let mut mt = Vec::new();
+        let mut seq = 1u64;
+        for a in &static_atoms {
+            flatten_atom_with_side_map(a, &mut static_ops, &mut mt, &mut seq, None, None, true);
+        }
+        let ordered_static = order_grouped_ops_baseline(static_ops);
+        let mut static_keys = Vec::new();
+        compute_root_sort_keys(&ordered_static, &mut static_keys);
+
+        let prepared: Vec<PreparedStaticOp> = ordered_static
+            .iter()
+            .enumerate()
+            .map(|(i, op)| {
+                let overlap_key = draw_op_overlap_key(op, 0.0);
+                let kind = if op.group_anchor {
+                    PreparedStaticKind::GroupAnchor {
+                        gid: op.group.unwrap(),
+                        parent_group: op.parent_group,
+                        id: op.id,
+                        tx: op.tx,
+                        ty: op.ty,
+                        px: op.px,
+                        py: op.py,
+                        abs: op.abs,
+                        alpha: op.alpha,
+                        blend: op.blend,
+                        composed_cm: None,
+                        transform: op.transform,
+                        filters: Vec::new(),
+                        target: None,
+                        icon_size: None,
+                    }
+                } else {
+                    PreparedStaticKind::Sprite {
+                        id: op.id,
+                        icon: op.icon.clone(),
+                        state: op.state.clone(),
+                        dir: op.dir,
+                        tx: op.tx,
+                        ty: op.ty,
+                        px: op.px,
+                        py: op.py,
+                        abs: op.abs,
+                        affine_abcd: [1.0, 0.0, 0.0, 1.0],
+                        affine_cf: [0.0, 0.0],
+                        tint_rgba: u32::MAX,
+                        color_matrix: None,
+                        atlas_layer: 0,
+                        atlas_gen: 0,
+                        static_uv: [0.0, 0.0, 1.0, 1.0],
+                        size: [32.0, 32.0],
+                        alpha_bits: 1.0f32.to_bits(),
+                        blend_bucket: 0,
+                        group: op.group,
+                        target: None,
+                        dmi_anim: None,
+                        has_movement_state: false,
+                        has_finite_loop: false,
+                        oversized_sheet: false,
+                    }
+                };
+                PreparedStaticOp {
+                    plane: op.plane,
+                    sort_key: static_keys[i],
+                    overlap_key,
+                    kind,
+                }
+            })
+            .collect();
+
+        let mut anim = AnimationState::new();
+        anim.set_world_time(100.0); // finished track (`1.0 + 2.0 <= 100.0`)
+        let anim_ctx = FlattenAnimCtx {
+            world_time: 100.0,
+            now_sec: 10.0,
+            anim: &anim,
+        };
+        let mut dyn_ops = Vec::new();
+        for a in &dyn_atoms {
+            flatten_atom_with_side_map_glide(a, &mut dyn_ops, &mut mt, &mut seq, None, Some(anim_ctx), true, 0.0);
+        }
+        let ordered_dyn = order_grouped_ops_baseline(dyn_ops);
+        let mut dyn_keys = Vec::new();
+        compute_root_sort_keys(&ordered_dyn, &mut dyn_keys);
+
+        let cam = CameraFollow::new(false);
+        let mut static_units = Vec::new();
+        let mut dyn_units = Vec::new();
+        let mut merged = Vec::new();
+        extract_prepared_static_units(&prepared, &mut static_units);
+        extract_dyn_units(&ordered_dyn, &dyn_keys, &cam, 0.0, &mut dyn_units);
+        merge_side_map_units(&static_units, &dyn_units, &mut merged);
+
+        let mut expanded: Vec<String> = Vec::new();
+        for unit in &merged {
+            match unit.source {
+                MergeUnitSource::Static(s, e) => {
+                    for op in &prepared[s..e] {
+                        match &op.kind {
+                            PreparedStaticKind::GroupAnchor { gid, .. } => {
+                                expanded.push(format!("anchor:{gid}"));
+                            }
+                            PreparedStaticKind::Sprite { state, .. } => {
+                                expanded.push(state.clone());
+                            }
+                            PreparedStaticKind::Relay { .. } => expanded.push("relay".into()),
+                        }
+                    }
+                }
+                MergeUnitSource::Dynamic(s, e) => {
+                    for op in &ordered_dyn[s..e] {
+                        if op.group_anchor {
+                            expanded.push(format!("anchor:{}", op.group.unwrap_or(0)));
+                        } else {
+                            expanded.push(op.state.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let pos = |name: &str| {
+            expanded
+                .iter()
+                .position(|s| s == name)
+                .unwrap_or_else(|| panic!("missing {name} in {expanded:?}"))
+        };
+        assert!(
+            pos("table_120") < pos("plasteel_120"),
+            "dynamic plasteel_120 must draw AFTER static table_120, got {expanded:?}"
+        );
+        assert!(
+            pos("table_122") < pos("item_122") && pos("table_121") < pos("item_122"),
+            "dynamic item_122(py=-6) must draw AFTER both table_122 and table_121, got {expanded:?}"
+        );
+        assert!(
+            pos("plasteel_120") < pos("other_118") && pos("other_118") < pos("other_110"),
+            "table_120/plasteel_120 must stay ahead of southern rows, got {expanded:?}"
+        );
+
+        // Verify the KEEP_TOGETHER mob & its nested child group stayed 100% contiguous.
+        let mob_body_pos = pos("mob_body");
+        let mob_hat_pos = pos("mob_hat");
+        let mob_badge_pos = pos("mob_badge");
+        let mob_hair_pos = pos("mob_hair");
+        let min_m = mob_body_pos.min(mob_hat_pos).min(mob_badge_pos).min(mob_hair_pos);
+        let max_m = mob_body_pos.max(mob_hat_pos).max(mob_badge_pos).max(mob_hair_pos);
+        // Span covers: mob_body + nested anchor + mob_hat + mob_badge + mob_hair (5 contiguous slots).
+        assert_eq!(
+            max_m - min_m,
+            4,
+            "nested KEEP_TOGETHER mob group must remain contiguous, got {expanded:?}"
+        );
+        assert!(
+            expanded[min_m - 1].starts_with("anchor:"),
+            "outer KEEP_TOGETHER anchor must immediately precede its members, got {expanded:?}"
+        );
+    }
+
+    #[test]
+    fn side_map_compositor_renders_dynamic_dropped_plasteel_above_table_in_robotics_lab_column() {
+        use crate::protocol::{AnimStep, AnimTrack};
+
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        // 5x5 tile viewport (160x160) centered at (177, 121): rows 119..=123.
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 160, 160);
+        comp.set_map_format(Some(SIDE_MAP));
+
+        let table_col = [70u8, 80, 95, 255];
+        let prox_col = [200u8, 60, 60, 255];
+        let sniffer_col = [80u8, 190, 80, 255];
+        let plasteel_col = [235u8, 220, 45, 255];
+        let item122_col = [45u8, 210, 240, 255];
+
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet("icons/obj/table.dmi", 32, 32, table_col));
+        assets.insert_sheet(make_solid_sheet("icons/obj/prox.dmi", 32, 32, prox_col));
+        assets.insert_sheet(make_solid_sheet("icons/obj/sniffer.dmi", 32, 32, sniffer_col));
+        assets.insert_sheet(make_solid_sheet("icons/obj/plasteel.dmi", 32, 32, plasteel_col));
+        assets.insert_sheet(make_solid_sheet("icons/obj/item122.dmi", 32, 32, item122_col));
+
+        let mk_atom = |id: u64, x: i32, y: i32, app: App| AtomRow {
+            id,
+            x,
+            y,
+            rank: 1,
+            name: format!("atom_{id}").into(),
+            app: Arc::new(app),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let drop_track = || {
+            Some(vec![AnimTrack {
+                s: 1.0,
+                l: Some(1),
+                st: vec![AnimStep {
+                    t: 2.0,
+                    e: 0,
+                    f: None,
+                    v: vec![json!(["y", 10.0, 0.0])],
+                }],
+                parallel: None,
+                mode: None,
+            }])
+        };
+
+        let mut view = make_test_view(
+            177,
+            121,
+            vec![
+                mk_atom(1, 177, 123, App { i: Some("icons/obj/table.dmi".into()), p: Some(-4), l: Some(2.8), ..Default::default() }),
+                mk_atom(2, 177, 122, App { i: Some("icons/obj/table.dmi".into()), p: Some(-4), l: Some(2.8), ..Default::default() }),
+                mk_atom(3, 177, 122, App { i: Some("icons/obj/item122.dmi".into()), p: Some(-4), l: Some(3.0), y: Some(-6.0), an: drop_track(), ..Default::default() }),
+                mk_atom(4, 177, 121, App { i: Some("icons/obj/table.dmi".into()), p: Some(-4), l: Some(2.8), ..Default::default() }),
+                mk_atom(5, 177, 121, App { i: Some("icons/obj/prox.dmi".into()), p: Some(-4), l: Some(3.0), x: Some(14.0), y: Some(4.0), ..Default::default() }),
+                mk_atom(6, 177, 120, App { i: Some("icons/obj/table.dmi".into()), p: Some(-4), l: Some(2.8), ..Default::default() }),
+                mk_atom(7, 177, 120, App { i: Some("icons/obj/sniffer.dmi".into()), p: Some(-4), l: Some(2.9), y: Some(5.0), ..Default::default() }),
+                mk_atom(8, 177, 120, App { i: Some("icons/obj/plasteel.dmi".into()), p: Some(-4), l: Some(3.0), an: drop_track(), ..Default::default() }),
+            ],
+            Vec::new(),
+        );
+        view.rx = 2;
+        view.ry = 2;
+        view.mob_id = None;
+        view.eye_id = None;
+        view.pipeline = false;
+        view.wt = Some(100.0);
+
+        let mut cam = CameraFollow::new(false);
+        let mut settings = RenderSettings::default();
+        settings.preset = GraphicsPreset::Ultra;
+        settings.fog_of_war = false;
+        settings.smooth_camera = false;
+
+        let (w, h, rgba) =
+            render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 0.0, 100.0);
+        assert_eq!((w, h), (160, 160));
+        assert_eq!(
+            comp.cached_dynamic_atoms.len(),
+            2,
+            "plasteel_120 and item_122 must both route through the dynamic stream"
+        );
+
+        // Tile (177, 120) maps to x=64..96, y=96..128 (top-down). Plasteel must draw ABOVE table_120!
+        let px_at = |x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * w + x) * 4) as usize;
+            [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        };
+        assert_eq!(
+            px_at(70, 112),
+            plasteel_col,
+            "dropped dynamic plasteel on (177, 120) must render ABOVE table_120"
+        );
+        // Tile (177, 122) item with pixel_y=-6 overhangs y=64..70 of tile (177, 121);
+        // at x=70 (left of prox_121 at x>=78), item122 must render ABOVE table_121!
+        assert_eq!(
+            px_at(70, 66),
+            item122_col,
+            "dynamic item_122(pixel_y=-6) overhang must render ABOVE table_121"
+        );
     }
 }

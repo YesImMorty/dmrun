@@ -923,14 +923,44 @@ export class NativeShell extends InGameShellController {
           this.replay=this.playback=undefined;
           return;
         }
-        const z=data.z ?? ('camera' in data ? data.camera?.[2] : undefined) ?? 1;
+        const cam = 'camera' in data && Array.isArray(data.camera) ? data.camera : undefined;
+        const z = data.z ?? cam?.[2] ?? 1;
+        const x = data.x ?? cam?.[0] ?? this.playback?.x;
+        const y = data.y ?? cam?.[1] ?? this.playback?.y;
+        const hasChat = Array.isArray(data.chat);
         this.playback={
           first:0,last:0,tick:0,playing:false,speed:1,pov:false,mobs:[],markers:[],
           chat:this.playback?.chat ?? [], statpanels:this.playback?.statpanels,
-          ...data,z,max_z:data.max_z ?? Math.max(2,z+1)
+          ...data,
+          ...(hasChat ? { chat: data.chat } : {}),
+          ...(x !== undefined ? { x } : {}),
+          ...(y !== undefined ? { y } : {}),
+          ...(x !== undefined && y !== undefined ? { camera: [x, y, z] } : {}),
+          z,
+          max_z:data.max_z ?? Math.max(2,z+1)
         };
         this.replay ??= replayHUD(this.doc,c=>{
-          const payload=c.action==='pan' ? {...c,action:'camera'} : c.action==='follow' ? {action:'follow',id:c.mob_id} : c;
+          const payload = c.action==='pan'
+            ? {...c,action:'camera'}
+            : c.action==='follow'
+              ? {action:'follow',id:c.mob_id}
+              : c.action==='jump'
+                ? {
+                    action:'jump',
+                    ...(c.x !== undefined ? { x: Math.round(c.x) } : {}),
+                    ...(c.y !== undefined ? { y: Math.round(c.y) } : {}),
+                    ...(c.z !== undefined ? { z: Math.round(c.z) } : {}),
+                    ...(c.tick !== undefined ? { tick: Math.round(c.tick) } : {}),
+                  }
+                : c.action==='seek' && (c.x !== undefined || c.y !== undefined || c.z !== undefined)
+                  ? {
+                      action:'seek',
+                      tick: c.tick,
+                      ...(c.x !== undefined ? { x: Math.round(c.x) } : {}),
+                      ...(c.y !== undefined ? { y: Math.round(c.y) } : {}),
+                      ...(c.z !== undefined ? { z: Math.round(c.z) } : {}),
+                    }
+                  : c;
           this.send({t:'native_action',action:'replay_control',payload});
           if (c.action==='close') {this.replay?.dispose();this.replay=this.playback=undefined;}
         }, this.locale);

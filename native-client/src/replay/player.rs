@@ -1,10 +1,27 @@
 use super::archive::{Archive, POV_SINGLE_VIEW, Result};
 use crate::protocol::{DecodedView, SessionEvent, StatPanel, ViewAppearances, decode_dmrb_frame};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 const PLANE_MASTER_FLAG: u32 = 128;
+const BLEND_DEFAULT: u8 = 1;
+const BLEND_ADD: u8 = 2;
 const BLEND_MULTIPLY: u8 = 4;
+const REPLAY_LIGHT_MASTER_ID_BASE: u64 = 0x7FFF_0000;
+const REPLAY_OLIGHT_MASTER_ID_BASE: u64 = 0x7FFF_1000;
+const REPLAY_PLATE_MASTER_ID_BASE: u64 = 0x7FFF_2000;
+const REPLAY_RELAY_ID_BASE: u64 = 0x7FFF_3000;
+const REPLAY_MASK_MASTER_ID_BASE: u64 = 0x7FFF_4000;
+const MAX_REPLAY_CHAT: usize = 500;
+
+#[derive(Default, Clone)]
+struct PlaneHints {
+    lighting: BTreeSet<i32>,
+    overlay_lighting: BTreeSet<i32>,
+    masks: BTreeSet<i32>,
+    additive: BTreeSet<i32>,
+    used: BTreeSet<i32>,
+}
 
 fn is_lighting_overlay_icon(icon: &str) -> bool {
     let lower = icon.to_ascii_lowercase();
@@ -16,10 +33,15 @@ fn is_aux_lighting_icon(icon: &str) -> bool {
     lower.contains("alphacolors") || lower.contains("lava_mask") || lower.contains("starlight")
 }
 
+fn is_overlay_lighting_icon(icon: &str) -> bool {
+    let lower = icon.to_ascii_lowercase();
+    lower.contains("light_overlays") || lower.contains("overlay_light")
+}
+
 fn scan_app_planes(
     app: &Value,
-    lighting: &mut BTreeSet<i32>,
-    masks: &mut BTreeSet<i32>,
+    hints: &mut PlaneHints,
+    inherited_plane: Option<i32>,
     depth: usize,
 ) {
     if depth > 8 {
@@ -28,68 +50,190 @@ fn scan_app_planes(
     let Some(obj) = app.as_object() else {
         return;
     };
-    if let Some(p) = obj
+    let own_plane = obj
         .get("p")
         .and_then(|v| v.as_f64().filter(|n| n.is_finite()).map(|n| n.trunc() as i32))
-    {
-        if p != -32767 {
-            let icon = obj.get("i").and_then(Value::as_str).unwrap_or("");
-            let blend = obj.get("b").and_then(Value::as_f64).map(|n| n as i32);
-            if is_lighting_overlay_icon(icon)
-                || (p > 0 && blend == Some(2) && is_aux_lighting_icon(icon))
-            {
-                if lighting.len() < 32 {
-                    lighting.insert(p);
-                }
-            } else if p <= -40 && masks.len() < 32 {
-                masks.insert(p);
+        .filter(|&p| p != -32767);
+    let eff_plane = own_plane.or(inherited_plane);
+    if let Some(p) = eff_plane {
+        if hints.used.len() < 256 {
+            hints.used.insert(p);
+        }
+        let icon = obj.get("i").and_then(Value::as_str).unwrap_or("");
+        let blend = obj.get("b").and_then(Value::as_f64).map(|n| n as i32);
+        if blend == Some(2) && hints.additive.len() < 64 {
+            hints.additive.insert(p);
+        }
+        if is_lighting_overlay_icon(icon)
+            || (p > 0 && blend == Some(2) && is_aux_lighting_icon(icon))
+        {
+            if hints.lighting.len() < 32 {
+                hints.lighting.insert(p);
             }
+        } else if is_overlay_lighting_icon(icon) {
+            if hints.overlay_lighting.len() < 32 {
+                hints.overlay_lighting.insert(p);
+            }
+        } else if p <= -40 && hints.masks.len() < 32 {
+            hints.masks.insert(p);
         }
     }
     for key in ["o", "u"] {
         if let Some(arr) = obj.get(key).and_then(Value::as_array) {
             for child in arr {
-                scan_app_planes(child, lighting, masks, depth + 1);
+                scan_app_planes(child, hints, eff_plane, depth + 1);
             }
         }
     }
 }
 
-fn synthesize_replay_plane_masters(
-    atoms: &[Value],
-    known_lighting: &BTreeSet<i32>,
-    known_masks: &BTreeSet<i32>,
-) -> Vec<Value> {
-    let mut lighting = known_lighting.clone();
-    let mut masks = known_masks.clone();
+fn scan_atom_row_planes(row: &Value, hints: &mut PlaneHints) {
+    let loc_plane = row
+        .get(11)
+        .and_then(|v| v.as_f64().filter(|n| n.is_finite()).map(|n| n.trunc() as i32))
+        .filter(|&p| p != -32767);
+    if let Some(app) = row.get(5) {
+        scan_app_planes(app, hints, loc_plane, 0);
+    }
+}
+
+fn synthesize_replay_plane_masters(atoms: &[Value], known: &PlaneHints) -> Vec<Value> {
+    let mut hints = known.clone();
     for row in atoms {
-        if let Some(app) = row.get(5) {
-            scan_app_planes(app, &mut lighting, &mut masks, 0);
+        scan_atom_row_planes(row, &mut hints);
+    }
+    let lighting_snapshot: Vec<i32> = hints.lighting.iter().copied().collect();
+    for lp in lighting_snapshot {
+        let candidate = lp.saturating_add(1);
+        if !hints.lighting.contains(&candidate)
+            && hints.additive.contains(&candidate)
+            && hints.overlay_lighting.len() < 32
+        {
+            hints.overlay_lighting.insert(candidate);
         }
     }
+    hints.overlay_lighting.retain(|p| !hints.lighting.contains(p));
+    hints
+        .masks
+        .retain(|p| !hints.lighting.contains(p) && !hints.overlay_lighting.contains(p));
+
+    let mut occupied = hints.used.clone();
+    occupied.extend(hints.lighting.iter().copied());
+    occupied.extend(hints.overlay_lighting.iter().copied());
+    occupied.extend(hints.masks.iter().copied());
+
+    let mut paired: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+    let mut unpaired_overlays: Vec<i32> = Vec::new();
+    if !hints.lighting.is_empty() {
+        for &op in &hints.overlay_lighting {
+            let prev = op.saturating_sub(1);
+            let target_lp = if hints.lighting.contains(&prev) {
+                prev
+            } else if let Some(&lp) = hints.lighting.range(..op).next_back() {
+                lp
+            } else {
+                *hints.lighting.iter().next().unwrap()
+            };
+            paired.entry(target_lp).or_default().push(op);
+        }
+    } else {
+        unpaired_overlays.extend(hints.overlay_lighting.iter().copied());
+    }
+
     let mut screen = Vec::new();
-    let mut seq = 0i64;
-    for plane in &lighting {
-        seq += 1;
+    let mut light_seq = 0u64;
+    let mut olight_seq = 0u64;
+    let mut plate_seq = 0u64;
+    let mut relay_seq = 0u64;
+    let mut mask_seq = 0u64;
+
+    for &lp in &hints.lighting {
+        if let Some(ops) = paired.get(&lp) {
+            let max_plane = ops.iter().copied().fold(lp, i32::max);
+            let mut plate_plane = max_plane.saturating_add(1);
+            while occupied.contains(&plate_plane) {
+                plate_plane = plate_plane.saturating_add(1);
+            }
+            occupied.insert(plate_plane);
+
+            let light_rt = format!("*replay_light_{lp}");
+            light_seq += 1;
+            screen.push(json!([
+                REPLAY_LIGHT_MASTER_ID_BASE + light_seq,
+                "CENTER,CENTER",
+                "replay_lighting_master",
+                {"p": lp, "f": PLANE_MASTER_FLAG, "m": 0, "l": 0, "rt": light_rt}
+            ]));
+
+            let mut olight_rts = Vec::with_capacity(ops.len());
+            for &op in ops {
+                let olight_rt = format!("*replay_olight_{op}");
+                olight_seq += 1;
+                screen.push(json!([
+                    REPLAY_OLIGHT_MASTER_ID_BASE + olight_seq,
+                    "CENTER,CENTER",
+                    "replay_olight_master",
+                    {"p": op, "f": PLANE_MASTER_FLAG, "m": 0, "l": 0, "rt": olight_rt}
+                ]));
+                olight_rts.push(olight_rt);
+            }
+
+            plate_seq += 1;
+            screen.push(json!([
+                REPLAY_PLATE_MASTER_ID_BASE + plate_seq,
+                "CENTER,CENTER",
+                "replay_lighting_plate",
+                {"p": plate_plane, "f": PLANE_MASTER_FLAG, "b": BLEND_MULTIPLY, "m": 0, "l": 0}
+            ]));
+
+            relay_seq += 1;
+            screen.push(json!([
+                REPLAY_RELAY_ID_BASE + relay_seq,
+                "1,1",
+                "replay_light_relay",
+                {"p": plate_plane, "rs": light_rt, "b": BLEND_DEFAULT, "l": 1, "m": 0}
+            ]));
+
+            for (idx, olight_rt) in olight_rts.into_iter().enumerate() {
+                relay_seq += 1;
+                screen.push(json!([
+                    REPLAY_RELAY_ID_BASE + relay_seq,
+                    "1,1",
+                    "replay_olight_relay",
+                    {"p": plate_plane, "rs": olight_rt, "b": BLEND_ADD, "l": 2 + idx as i32, "m": 0}
+                ]));
+            }
+        } else {
+            light_seq += 1;
+            screen.push(json!([
+                REPLAY_LIGHT_MASTER_ID_BASE + light_seq,
+                "CENTER,CENTER",
+                "replay_lighting_master",
+                {"p": lp, "f": PLANE_MASTER_FLAG, "b": BLEND_MULTIPLY, "m": 0, "l": 0}
+            ]));
+        }
+    }
+
+    for op in unpaired_overlays {
+        olight_seq += 1;
         screen.push(json!([
-            -90000 - seq,
+            REPLAY_OLIGHT_MASTER_ID_BASE + olight_seq,
             "CENTER,CENTER",
-            "replay_lighting_master",
-            {"p": plane, "f": PLANE_MASTER_FLAG, "b": BLEND_MULTIPLY, "m": 0, "l": 0}
+            "replay_hidden_olight_master",
+            {"p": op, "f": PLANE_MASTER_FLAG, "m": 0, "l": 0, "rt": format!("*replay_hidden_olight_{op}")}
         ]));
     }
-    for plane in &masks {
-        if lighting.contains(plane) {
-            continue;
-        }
-        seq += 1;
+
+    for &plane in &hints.masks {
+        mask_seq += 1;
         screen.push(json!([
-            -91000 - seq,
+            REPLAY_MASK_MASTER_ID_BASE + mask_seq,
             "CENTER,CENTER",
             "replay_mask_master",
             {"p": plane, "f": PLANE_MASTER_FLAG, "m": 0, "l": 0, "rt": format!("*replay_hidden_{plane}")}
         ]));
     }
+
     screen
 }
 
@@ -137,8 +281,7 @@ struct World {
     chunks: HashMap<(i32, i32, i32), Vec<Value>>,
     mobs: Vec<Value>,
     screen_masters: Vec<Value>,
-    lighting_planes: BTreeSet<i32>,
-    mask_planes: BTreeSet<i32>,
+    plane_hints: PlaneHints,
     pov: Option<DecodedView>,
     statpanels: Option<(Option<String>, Vec<StatPanel>)>,
     wt: f64,
@@ -151,6 +294,7 @@ pub struct Player {
     pub camera: [i32; 3],
     pub follow: Option<u64>,
     world: World,
+    chat: VecDeque<Value>,
     apps: ViewAppearances,
     debt: f64,
     segment: usize,
@@ -176,6 +320,7 @@ impl Player {
             camera,
             follow: None,
             world: World::default(),
+            chat: VecDeque::new(),
             apps: ViewAppearances::new(),
             debt: 0.,
             segment: 0,
@@ -188,13 +333,62 @@ impl Player {
         self.archive.index.segments.last().unwrap().end_tick
     }
     pub fn status(&self) -> Value {
+        let mut mob_entries: Vec<&Value> = self.world.mobs.iter().collect();
+        mob_entries.sort_by_key(|m| {
+            let is_player = m.get("player").and_then(Value::as_bool) == Some(true)
+                || m.get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+            !is_player
+        });
+        let mobs: Vec<Value> = mob_entries
+            .into_iter()
+            .take(1024)
+            .map(|m| {
+                let mut obj = json!({
+                    "id": m["id"],
+                    "name": m["name"],
+                    "x": m["x"],
+                    "y": m["y"],
+                    "z": m["z"],
+                });
+                if let Some(k) = m
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj["key"] = json!(k);
+                }
+                if let Some(p) = m.get("player").and_then(Value::as_bool) {
+                    obj["player"] = json!(p);
+                }
+                if let Some(a) = m
+                    .get("area")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj["area"] = json!(a);
+                }
+                obj
+            })
+            .collect();
         json!({
-            "playing": self.playing, "tick": self.tick, "speed": self.speed,
-            "first": self.archive.index.segments[0].start_tick, "last": self.last(),
-            "camera": self.camera, "z":self.camera[2], "max_z":self.archive.header.max_z,
-            "follow": self.follow, "pov":self.archive.flags & POV_SINGLE_VIEW != 0,
-            "mobs": self.world.mobs.iter().take(512)
-                .map(|m|json!({"id":m["id"],"name":m["name"]})).collect::<Vec<_>>()
+            "playing": self.playing,
+            "tick": self.tick,
+            "speed": self.speed,
+            "first": self.archive.index.segments[0].start_tick,
+            "last": self.last(),
+            "camera": self.camera,
+            "x": self.camera[0],
+            "y": self.camera[1],
+            "z": self.camera[2],
+            "max_x": self.archive.header.max_x,
+            "max_y": self.archive.header.max_y,
+            "max_z": self.archive.header.max_z,
+            "follow": self.follow,
+            "pov": self.archive.flags & POV_SINGLE_VIEW != 0,
+            "mobs": mobs,
+            "chat": self.chat.iter().cloned().collect::<Vec<_>>(),
         })
     }
     pub fn public_markers(&self) -> Value {
@@ -206,11 +400,36 @@ impl Player {
                 .filter(|m| m["vis"].is_null() || m["vis"] == 0 || m["vis"] == "public")
                 .filter(|m| m["admin"] != true && m["tick"].is_u64())
                 .take(1024)
-                .map(|m| json!({"tick":m["tick"],"kind":m["kind"],"label":m["label"]}))
+                .map(|m| {
+                    let mut obj = json!({
+                        "tick": m["tick"],
+                        "kind": m["kind"],
+                        "label": m["label"],
+                    });
+                    if let Some(x) = m.get("x").and_then(Value::as_i64) {
+                        obj["x"] = json!(x);
+                    }
+                    if let Some(y) = m.get("y").and_then(Value::as_i64) {
+                        obj["y"] = json!(y);
+                    }
+                    if let Some(z) = m.get("z").and_then(Value::as_i64) {
+                        obj["z"] = json!(z);
+                    }
+                    if let Some(mid) = m.get("mob_id").and_then(Value::as_u64) {
+                        obj["mob_id"] = json!(mid);
+                    }
+                    obj
+                })
                 .collect(),
         )
     }
-    fn apply(&mut self, t: &Value, events: &mut Vec<SessionEvent>, emit: bool) -> Result<()> {
+    fn apply(
+        &mut self,
+        tick: u32,
+        t: &Value,
+        events: &mut Vec<SessionEvent>,
+        emit: bool,
+    ) -> Result<()> {
         let w = &mut self.world;
         w.wt = t["wt"].as_f64().unwrap_or(w.wt);
         if self.archive.flags & POV_SINGLE_VIEW != 0 {
@@ -241,14 +460,7 @@ impl Player {
                 } else {
                     if w.screen_masters.is_empty() {
                         for row in &rows {
-                            if let Some(app) = row.get(5) {
-                                scan_app_planes(
-                                    app,
-                                    &mut w.lighting_planes,
-                                    &mut w.mask_planes,
-                                    0,
-                                );
-                            }
+                            scan_atom_row_planes(row, &mut w.plane_hints);
                         }
                     }
                     w.chunks.insert(key, rows);
@@ -267,14 +479,31 @@ impl Player {
                 });
             }
         }
-        if emit {
-            for msg in items(&t["chat"]) {
-                if let Some(text) = msg
-                    .as_str()
-                    .or_else(|| msg["text"].as_str())
-                    .or_else(|| msg["html"].as_str())
-                {
-                    if !super::recorder::is_raw_tgui_ipc_payload(text) {
+        for msg in items(&t["chat"]) {
+            if let Some(text) = msg
+                .as_str()
+                .or_else(|| msg["text"].as_str())
+                .or_else(|| msg["html"].as_str())
+            {
+                if !super::recorder::is_raw_tgui_ipc_payload(text) {
+                    let mut entry = json!({
+                        "tick": tick,
+                        "text": text,
+                    });
+                    if let Some(x) = msg.get("x").and_then(Value::as_i64) {
+                        entry["x"] = json!(x);
+                    }
+                    if let Some(y) = msg.get("y").and_then(Value::as_i64) {
+                        entry["y"] = json!(y);
+                    }
+                    if let Some(z) = msg.get("z").and_then(Value::as_i64) {
+                        entry["z"] = json!(z);
+                    }
+                    if self.chat.len() >= MAX_REPLAY_CHAT {
+                        self.chat.pop_front();
+                    }
+                    self.chat.push_back(entry);
+                    if emit {
                         events.push(SessionEvent::ChatOutput {
                             control: None,
                             text: text.into(),
@@ -282,6 +511,8 @@ impl Player {
                     }
                 }
             }
+        }
+        if emit {
             for v in items(&t["sounds"]) {
                 if let Ok(cue) = serde_json::from_value(v.get("cue").unwrap_or(v).clone()) {
                     events.push(SessionEvent::Sound(cue));
@@ -322,11 +553,7 @@ impl Player {
         let screen = if !self.world.screen_masters.is_empty() {
             self.world.screen_masters.clone()
         } else {
-            synthesize_replay_plane_masters(
-                &atoms,
-                &self.world.lighting_planes,
-                &self.world.mask_planes,
-            )
+            synthesize_replay_plane_masters(&atoms, &self.world.plane_hints)
         };
         let v = json!({"t":"view","cx":x,"cy":y,"cz":z,"rx":7,"ry":7,"wt":self.world.wt,"tl":self.archive.header.tick_lag,"eyeId":self.follow,"atoms":atoms,"screen":screen,"pipeline":true});
         Ok(self.apps.decode_view_json(&v)?)
@@ -335,6 +562,7 @@ impl Player {
         let target = target.clamp(self.archive.index.segments[0].start_tick, self.last());
         if seek || self.rows.is_empty() {
             self.world = World::default();
+            self.chat.clear();
             self.apps = ViewAppearances::new();
             self.segment = self.archive.keyframe(target);
             self.rows = self.archive.segment(self.segment)?;
@@ -372,7 +600,7 @@ impl Player {
             let t = self.rows[self.cursor].take();
             self.cursor += 1;
             changed = true;
-            self.apply(&t, &mut out, !seek || n == target)?;
+            self.apply(n, &t, &mut out, !seek || n == target)?;
         }
         self.tick = target;
         if target == self.last() {
@@ -437,6 +665,27 @@ impl Player {
         self.debt -= steps as f64;
         self.advance_to(self.tick.saturating_add(steps), false)
     }
+    fn apply_camera_coords(&mut self, c: &Value) -> bool {
+        if self.archive.flags & POV_SINGLE_VIEW != 0 {
+            return false;
+        }
+        let h = &self.archive.header;
+        let mut changed = false;
+        for (i, (key, max)) in [("x", h.max_x), ("y", h.max_y), ("z", h.max_z)]
+            .into_iter()
+            .enumerate()
+        {
+            if let Ok(n) = coord(&c[key]) {
+                self.camera[i] = n.clamp(1, max.clamp(1, 10_000_000) as i32);
+                changed = true;
+            }
+        }
+        if changed {
+            self.follow = None;
+            self.dirty = true;
+        }
+        changed
+    }
     pub fn control(&mut self, c: &Value) -> Result<Vec<SessionEvent>> {
         let action = c["action"].as_str().unwrap_or("");
         if self.archive.flags & POV_SINGLE_VIEW != 0
@@ -459,7 +708,16 @@ impl Player {
                         .saturating_add_signed(coord(&c["delta"])?.signum()),
                 );
             }
-            "seek" => return self.seek(c["tick"].as_u64().ok_or("Missing tick")?.try_into()?),
+            "seek" => {
+                self.apply_camera_coords(c);
+                return self.seek(c["tick"].as_u64().ok_or("Missing tick")?.try_into()?);
+            }
+            "jump" => {
+                self.apply_camera_coords(c);
+                if let Some(tick) = c["tick"].as_u64() {
+                    return self.seek(tick.try_into()?);
+                }
+            }
             "follow" => {
                 self.follow = c["id"].as_u64().or_else(|| c["mob_id"].as_u64());
                 self.dirty = true;

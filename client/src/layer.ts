@@ -112,9 +112,10 @@ export function compareDrawOps(a: DrawOp, b: DrawOp, sequence = ownSequence, ign
  *    southern table) sort by `layer` first, then descending `physY`, then
  *    descending `sideY`, then baseline order.
  *
- * Uses column-bucketed neighbor checks (O(M) edge build) + Kahn's topological
- * sort with a min-heap over baseline indices so independent sprites retain
- * exact baseline order and rare 3-cycles break deterministically by lowest layer. */
+ * Uses column-bucketed neighbor checks (O(M) edge build) + iterative Tarjan SCC
+ * condensation with a min-heap over each SCC's minimum baseline index so acyclic
+ * subgraphs keep exact minimal-perturbation topological order and any cycle breaks
+ * locally in its original baseline order without deferring behind southern rows. */
 export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; ty?: number; px?: number; py?: number }>(ops: T[]): T[] {
   const n = ops.length;
   if (n <= 1) return ops;
@@ -178,7 +179,6 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
         }
 
         const adj: number[][] = Array.from({ length: m }, () => []);
-        const inDeg = new Int32Array(m);
 
         const addEdge = (i: number, j: number) => {
           const pi = physY[i];
@@ -202,10 +202,8 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
           }
           if (iBeforeJ) {
             adj[i].push(j);
-            inDeg[j]++;
           } else {
             adj[j].push(i);
-            inDeg[i]++;
           }
         };
 
@@ -213,7 +211,6 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
           for (let i = 0; i < m; i++) {
             const vxi = visX[i];
             const vyi = visY[i];
-            const pi = physY[i];
             const col = Math.floor(vxi / 32);
             for (let dc = -1; dc <= 1; dc++) {
               const bucket = cols.get(col + dc);
@@ -222,7 +219,7 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
                 const j = bucket[bi];
                 if (j <= i) continue;
                 if (Math.abs(vxi - visX[j]) >= 32) continue;
-                if (Math.abs(vyi - visY[j]) >= 64 && Math.abs(pi - physY[j]) >= 64) continue;
+                if (Math.abs(vyi - visY[j]) >= 32) continue;
                 addEdge(i, j);
               }
             }
@@ -231,20 +228,101 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
           for (let i = 0; i < m; i++) {
             const pi = physY[i];
             for (let j = i + 1; j < m; j++) {
-              if (Math.abs(pi - physY[j]) >= 64) continue;
+              if (Math.abs(pi - physY[j]) >= 32) continue;
               addEdge(i, j);
             }
           }
         }
 
-        // Binary min-heap over baseline index 0..m
+        // Iterative Tarjan SCC condensation so cycles break locally in baseline order.
+        let indexCounter = 0;
+        const indices = new Int32Array(m).fill(-1);
+        const lowlink = new Int32Array(m);
+        const onStack = new Uint8Array(m);
+        const tarjanStack: number[] = [];
+        const callNode: number[] = [];
+        const callEdge: number[] = [];
+        const compOf = new Int32Array(m);
+        const sccs: number[][] = [];
+        const sccMin: number[] = [];
+
+        for (let startV = 0; startV < m; startV++) {
+          if (indices[startV] !== -1) continue;
+          indices[startV] = indexCounter;
+          lowlink[startV] = indexCounter;
+          indexCounter++;
+          onStack[startV] = 1;
+          tarjanStack.push(startV);
+          callNode.push(startV);
+          callEdge.push(0);
+
+          while (callNode.length > 0) {
+            const top = callNode.length - 1;
+            const u = callNode[top];
+            const e = callEdge[top];
+            const nbrs = adj[u];
+            if (e < nbrs.length) {
+              callEdge[top] = e + 1;
+              const v = nbrs[e];
+              if (indices[v] === -1) {
+                indices[v] = indexCounter;
+                lowlink[v] = indexCounter;
+                indexCounter++;
+                onStack[v] = 1;
+                tarjanStack.push(v);
+                callNode.push(v);
+                callEdge.push(0);
+              } else if (onStack[v]) {
+                if (indices[v] < lowlink[u]) lowlink[u] = indices[v];
+              }
+            } else {
+              callNode.pop();
+              callEdge.pop();
+              if (callNode.length > 0) {
+                const parent = callNode[callNode.length - 1];
+                if (lowlink[u] < lowlink[parent]) lowlink[parent] = lowlink[u];
+              }
+              if (lowlink[u] === indices[u]) {
+                const cid = sccs.length;
+                const members: number[] = [];
+                while (true) {
+                  const w = tarjanStack.pop()!;
+                  onStack[w] = 0;
+                  compOf[w] = cid;
+                  members.push(w);
+                  if (w === u) break;
+                }
+                if (members.length > 1) members.sort((a, b) => a - b);
+                sccs.push(members);
+                sccMin.push(members[0]);
+              }
+            }
+          }
+        }
+
+        const numSccs = sccs.length;
+        const sccAdj: number[][] = Array.from({ length: numSccs }, () => []);
+        const sccInDeg = new Int32Array(numSccs);
+        for (let u = 0; u < m; u++) {
+          const cu = compOf[u];
+          const nbrs = adj[u];
+          for (let ni = 0; ni < nbrs.length; ni++) {
+            const cv = compOf[nbrs[ni]];
+            if (cu !== cv) {
+              sccAdj[cu].push(cv);
+              sccInDeg[cv]++;
+            }
+          }
+        }
+
+        // Binary min-heap over SCC ids keyed by each SCC's unique minimum baseline index.
         const heap: number[] = [];
-        const heapPush = (v: number) => {
+        const heapPush = (cid: number) => {
           let idx = heap.length;
-          heap.push(v);
+          heap.push(cid);
           while (idx > 0) {
             const parent = (idx - 1) >> 1;
-            if (heap[parent] <= heap[idx]) break;
+            if (sccMin[heap[parent]] <= sccMin[heap[idx]]) break;
             const tmp = heap[parent];
             heap[parent] = heap[idx];
             heap[idx] = tmp;
@@ -262,8 +340,8 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
               const l = (idx << 1) + 1;
               const r = l + 1;
               let smallest = idx;
-              if (l < len && heap[l] < heap[smallest]) smallest = l;
-              if (r < len && heap[r] < heap[smallest]) smallest = r;
+              if (l < len && sccMin[heap[l]] < sccMin[heap[smallest]]) smallest = l;
+              if (r < len && sccMin[heap[r]] < sccMin[heap[smallest]]) smallest = r;
               if (smallest === idx) break;
               const tmp = heap[idx];
               heap[idx] = heap[smallest];
@@ -274,41 +352,23 @@ export function resolveSideMapOverlaps<T extends DepthSortable & { tx?: number; 
           return top;
         };
 
-        for (let k = 0; k < m; k++) {
-          if (inDeg[k] === 0) heapPush(k);
+        for (let cid = 0; cid < numSccs; cid++) {
+          if (sccInDeg[cid] === 0) heapPush(cid);
         }
 
-        const placed = new Uint8Array(m);
         const out = new Array<T>(m);
         let outLen = 0;
-        while (outLen < m) {
-          let u: number;
-          if (heap.length > 0) {
-            u = heapPop();
-            if (placed[u]) continue;
-          } else {
-            // Deterministic cycle breaker: lowest layer, then furthest north physY, then baseline index.
-            u = -1;
-            for (let k = 0; k < m; k++) {
-              if (placed[k]) continue;
-              if (
-                u === -1 ||
-                ops[start + k].layer < ops[start + u].layer ||
-                (ops[start + k].layer === ops[start + u].layer && physY[k] > physY[u])
-              ) {
-                u = k;
-              }
-            }
+        while (heap.length > 0) {
+          const cid = heapPop();
+          const members = sccs[cid];
+          for (let mi = 0; mi < members.length; mi++) {
+            out[outLen++] = ops[start + members[mi]];
           }
-          placed[u] = 1;
-          out[outLen++] = ops[start + u];
-          const nbrs = adj[u];
+          const nbrs = sccAdj[cid];
           for (let ni = 0; ni < nbrs.length; ni++) {
-            const v = nbrs[ni];
-            if (!placed[v]) {
-              inDeg[v]--;
-              if (inDeg[v] === 0) heapPush(v);
-            }
+            const nextCid = nbrs[ni];
+            sccInDeg[nextCid]--;
+            if (sccInDeg[nextCid] === 0) heapPush(nextCid);
           }
         }
         for (let k = 0; k < m; k++) ops[start + k] = out[k];

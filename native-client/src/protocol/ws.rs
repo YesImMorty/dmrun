@@ -80,13 +80,33 @@ impl Drop for AbortOnDrop {
     }
 }
 
+#[derive(Clone)]
+struct EventTx(mpsc::Sender<(Instant, SessionEvent)>);
+
+impl EventTx {
+    async fn send(
+        &self,
+        ev: SessionEvent,
+    ) -> Result<(), mpsc::error::SendError<(Instant, SessionEvent)>> {
+        self.0.send((Instant::now(), ev)).await
+    }
+
+    async fn send_at(
+        &self,
+        at: Instant,
+        ev: SessionEvent,
+    ) -> Result<(), mpsc::error::SendError<(Instant, SessionEvent)>> {
+        self.0.send((at, ev)).await
+    }
+}
+
 /// Spawn a background task that fetches `/skin` with automatic retries and emits
 /// `SessionEvent::RawUiPacket({"t":"skin", ...})` + `SessionEvent::Skin` as soon as it succeeds.
 /// Dropping the returned guard aborts any pending retry when the WebSocket session ends.
 fn spawn_skin_fetch_task(
     endpoint: ServerEndpoint,
     skin_tree: Arc<RwLock<ClientSkinTree>>,
-    ev_tx: mpsc::Sender<SessionEvent>,
+    ev_tx: EventTx,
     ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> AbortOnDrop {
     let handle = tokio::spawn(async move {
@@ -276,7 +296,7 @@ pub enum SessionCommand {
 pub struct WsHandle {
     tx: mpsc::Sender<SessionCommand>,
     capture: Arc<AtomicBool>,
-    rx: mpsc::Receiver<SessionEvent>,
+    rx: mpsc::Receiver<(Instant, SessionEvent)>,
     viewport: Arc<RwLock<ViewportMetrics>>,
     skin_tree: Arc<RwLock<ClientSkinTree>>,
     binary_view_active: Arc<AtomicBool>,
@@ -349,8 +369,18 @@ impl WsHandle {
 
     pub fn poll_events(&mut self) -> Vec<SessionEvent> {
         let mut events = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
+        while let Ok((_, ev)) = self.rx.try_recv() {
             events.push(ev);
+        }
+        events
+    }
+
+    /// Drain pending session events together with the monotonic [`Instant`] each WebSocket frame
+    /// was received off the network (prior to decode and render-loop wakeup).
+    pub fn poll_events_timed(&mut self) -> Vec<(Instant, SessionEvent)> {
+        let mut events = Vec::new();
+        while let Ok(item) = self.rx.try_recv() {
+            events.push(item);
         }
         events
     }
@@ -581,7 +611,7 @@ pub fn spawn_session_with_binary_opt_in(
             opts,
             effective_prefer_bin,
             cmd_rx,
-            ev_tx,
+            EventTx(ev_tx),
             vp_clone,
             skin_clone,
             bin_flag,
@@ -613,7 +643,7 @@ async fn run_ws_loop(
     opts: WsConnectOptions,
     prefer_binary_view: bool,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
-    ev_tx: mpsc::Sender<SessionEvent>,
+    ev_tx: EventTx,
     viewport: Arc<RwLock<ViewportMetrics>>,
     skin_tree: Arc<RwLock<ClientSkinTree>>,
     binary_view_active: Arc<AtomicBool>,
@@ -736,6 +766,7 @@ async fn run_ws_loop(
             }
             maybe_msg = stream.next() => {
                 last_rx=tokio::time::Instant::now();
+                let recv_at = Instant::now();
                 let Some(msg_res) = maybe_msg else {
                     let _ = ev_tx.send(SessionEvent::Disconnected("Server closed connection".into())).await;
                     break;
@@ -768,7 +799,7 @@ async fn run_ws_loop(
                                     if !view.is_delta && capture.load(Ordering::Relaxed){
                                         let _=ev_tx.send(SessionEvent::PovKeyframe(Arc::from(bin.as_ref()))).await;
                                     }
-                                    let _ = ev_tx.send(SessionEvent::View(Box::new(view))).await;
+                                    let _ = ev_tx.send_at(recv_at, SessionEvent::View(Box::new(view))).await;
                                     publish_view_edges(&appearances, &last_edges, &ev_tx).await;
                                     continue;
                                 }
@@ -803,7 +834,7 @@ async fn run_ws_loop(
                                             if !view.is_delta && capture.load(Ordering::Relaxed){
                                                 let _=ev_tx.send(SessionEvent::PovKeyframe(Arc::from(&bytes[..]))).await;
                                             }
-                                            let _ = ev_tx.send(SessionEvent::View(Box::new(view))).await;
+                                            let _ = ev_tx.send_at(recv_at, SessionEvent::View(Box::new(view))).await;
                                             publish_view_edges(&appearances, &last_edges, &ev_tx).await;
                                             continue;
                                         }
@@ -883,7 +914,7 @@ async fn run_ws_loop(
                 match packet {
                     ServerPacket::RawView(raw) => match appearances.decode_view_json(&raw) {
                         Ok(view) => {
-                            let _ = ev_tx.send(SessionEvent::View(Box::new(view))).await;
+                            let _ = ev_tx.send_at(recv_at, SessionEvent::View(Box::new(view))).await;
                             publish_view_edges(&appearances, &last_edges, &ev_tx).await;
                         }
                         Err(e) => {
@@ -976,7 +1007,7 @@ async fn run_ws_loop(
                         let _ = ev_tx.send(SessionEvent::Denied { reason, message }).await;
                     }
                     ServerPacket::Clock { wt, tl } => {
-                        let _ = ev_tx.send(SessionEvent::Clock { wt, tl }).await;
+                        let _ = ev_tx.send_at(recv_at, SessionEvent::Clock { wt, tl }).await;
                     }
                     ServerPacket::MapFormat { format } => {
                         let _ = ev_tx.send(SessionEvent::MapFormat(format)).await;
@@ -1039,7 +1070,7 @@ async fn run_ws_loop(
 async fn publish_view_edges(
     appearances: &ViewAppearances,
     last_edges: &Arc<RwLock<(Vec<u64>, Vec<[i32; 2]>)>>,
-    ev_tx: &mpsc::Sender<SessionEvent>,
+    ev_tx: &EventTx,
 ) {
     let eg = appearances.last_edge_guard().to_vec();
     let ef = appearances.last_edge_forget().to_vec();
@@ -1710,7 +1741,7 @@ fn silent_websocket_times_out_with_live_tcp() {
     );
     rt.block_on(async {
         let result = tokio::time::timeout(Duration::from_secs(18), async {
-            while let Some(e) = handle.rx.recv().await {
+            while let Some((_, e)) = handle.rx.recv().await {
                 if let SessionEvent::Disconnected(reason) = e {
                     return reason;
                 }

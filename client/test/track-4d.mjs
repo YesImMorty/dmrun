@@ -5,7 +5,12 @@ import { AcousticHud, acousticSector } from '../dist/acoustic-hud.js';
 import { qualityPreset, normalizeQuality, saveQuality, loadQuality } from '../dist/graphics-quality.js';
 import { warmRejoinPlan, watchWarmRound, Recovery } from '../dist/shell.js';
 import { PovRecorder, isRawTguiIpcPayload, extractReplayChatMessages, extractReplayStatSnapshot } from '../dist/replay-recorder.js';
-import { ReplayPlayer } from '../dist/replay-player.js';
+import {
+  ReplayPlayer,
+  classifyReplayMobs,
+  deriveReplayLocations,
+  parseReplayCoordQuery,
+} from '../dist/replay-player.js';
 import { decodeReplay } from '../dist/replay-format.js';
 import { replayHUD } from '../dist/replay-ui.js';
 import { SettingsOverlay } from '../dist/settings-overlay.js';
@@ -303,4 +308,140 @@ test('replayBrowser opens file picker on empty path, opens replay dir, and confi
   assert.equal(delBtn.classList.contains('confirming'), true);
   delBtn.click();
   assert.deepEqual(deleted, ['/home/u/.local/share/dmrun/replays/session-1.dmrec']);
+});
+
+test('replay picker classifies players/mobs/locations, parses coords, and chat drawer filters and jumps to location', (t) => {
+  // Pure helper checks: coords + old-archive heuristic + area centroids.
+  assert.deepEqual(parseReplayCoordQuery('182,124', 4, 255, 255, 8), { x: 182, y: 124, z: 4 });
+  assert.deepEqual(parseReplayCoordQuery('182 124 3', 1, 255, 255, 8), { x: 182, y: 124, z: 3 });
+  assert.deepEqual(parseReplayCoordQuery('(999, 10, z2)', 1, 255, 255, 8), { x: 255, y: 10, z: 2 });
+  assert.equal(parseReplayCoordQuery('Bridge', 1), null);
+
+  const legacyClassified = classifyReplayMobs([
+    { id: 1, name: 'John Doe', x: 50, y: 60, z: 1 },
+    { id: 2, name: '船长', x: 55, y: 65, z: 1 },
+    { id: 3, name: 'lightgeist', x: 10, y: 10, z: 1 },
+    { id: 4, name: 'lightgeist', x: 12, y: 12, z: 1 },
+    { id: 5, name: 'lightgeist', x: 14, y: 14, z: 1 },
+    { id: 6, name: '\uE001Medibot', x: 20, y: 20, z: 1 },
+    { id: 7, name: 'mouse', x: 22, y: 22, z: 1 },
+  ]);
+  assert.deepEqual(legacyClassified.players.map(m => m.id).sort((a, b) => a - b), [1, 2]);
+  assert.deepEqual(legacyClassified.npcs.map(m => m.id).sort((a, b) => a - b), [3, 4, 5, 6, 7]);
+
+  const locs = deriveReplayLocations(
+    [
+      { id: 1, name: 'Alice', area: 'Bridge', x: 100, y: 120, z: 2 },
+      { id: 2, name: 'Bob', area: 'Bridge', x: 110, y: 130, z: 2 },
+    ],
+    [{ tick: 42, kind: 'explosion', label: 'Reactor', x: 80, y: 90, z: 4 }],
+    1,
+  );
+  assert.equal(locs.length, 2);
+  assert.deepEqual(locs[0], { kind: 'marker', name: 'Reactor', markerKind: 'explosion', tick: 42, x: 80, y: 90, z: 4, mob_id: undefined });
+  assert.deepEqual(locs[1], { kind: 'area', name: 'Bridge', x: 105, y: 125, z: 2, count: 2 });
+
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans"><body><div id="stage"></div></body></html>', {
+    pretendToBeVisual: true,
+    url: 'http://localhost/',
+  });
+  const { window } = dom;
+  const { document } = window;
+  const savedAbort = Object.getOwnPropertyDescriptor(globalThis, 'AbortController');
+  Object.defineProperty(globalThis, 'AbortController', { configurable: true, writable: true, value: window.AbortController });
+  t.after(() => {
+    if (savedAbort) Object.defineProperty(globalThis, 'AbortController', savedAbort);
+    else delete globalThis.AbortController;
+    dom.window.close();
+  });
+
+  const cmds = [];
+  const hud = replayHUD(document, (c) => cmds.push(c), 'zh-Hans');
+  const root = document.getElementById('replay-hud');
+  const baseState = {
+    tick: 50, first: 1, last: 200, playing: false, speed: 1, x: 100, y: 120, z: 2, max_x: 255, max_y: 255, max_z: 6,
+    camera: [100, 120, 2], pov: false,
+    mobs: [
+      { id: 11, name: 'Alice', key: 'alice_ckey', player: true, area: '舰桥', x: 100, y: 120, z: 2 },
+      { id: 12, name: 'lightgeist', area: '走廊', x: 40, y: 50, z: 2 },
+    ],
+    markers: [{ tick: 42, kind: 'death', label: 'Bob', x: 88, y: 77, z: 4 }],
+    chat: [
+      { tick: 30, text: '<b>Alice</b> says, "Come to bridge"', x: 100, y: 120, z: 2 },
+      { tick: 45, text: 'Alice whispers something without coords' },
+    ],
+  };
+  hud.update(baseState);
+
+  // Coords readout appears in HUD bar.
+  assert.ok(root.querySelector('.coords').textContent.includes('100,120'));
+
+  // Open picker drawer, search by coordinate, press Enter -> jump!
+  const pickerBtn = root.querySelector('.picker-btn');
+  pickerBtn.click();
+  const picker = root.querySelector('.picker');
+  assert.equal(picker.hidden, false);
+  const pickerSearch = picker.querySelector('.picker-search');
+  pickerSearch.value = '182,124,4';
+  pickerSearch.dispatchEvent(new window.Event('input', { bubbles: true }));
+  pickerSearch.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  assert.deepEqual(cmds.at(-1), { action: 'jump', x: 182, y: 124, z: 4 });
+  assert.equal(picker.hidden, true);
+
+  // Reopen picker, filter to players, follow Alice, verify free-cam reset button appears.
+  pickerBtn.click();
+  pickerSearch.value = 'alice_ckey';
+  pickerSearch.dispatchEvent(new window.Event('input', { bubbles: true }));
+  const aliceBtn = picker.querySelector('button[data-mob-id="11"]');
+  assert.ok(aliceBtn);
+  aliceBtn.click();
+  assert.deepEqual(cmds.at(-1), { action: 'follow', mob_id: 11 });
+
+  hud.update({ ...baseState, follow: 11 });
+  assert.ok(pickerBtn.textContent.includes('Alice'));
+  pickerBtn.click();
+  const freeBtn = picker.querySelector('.picker-free');
+  assert.ok(freeBtn);
+  freeBtn.click();
+  assert.deepEqual(cmds.at(-1), { action: 'follow', mob_id: undefined });
+
+  // Open picker, click Locations tab and jump to marker location (with tick).
+  pickerBtn.click();
+  pickerSearch.value = '';
+  pickerSearch.dispatchEvent(new window.Event('input', { bubbles: true }));
+  picker.querySelector('button[data-picker-tab="locations"]').click();
+  const markerRow = picker.querySelector('button[data-loc-kind="marker"]');
+  assert.ok(markerRow);
+  markerRow.click();
+  assert.deepEqual(cmds.at(-1), { action: 'jump', x: 88, y: 77, z: 4, tick: 42 });
+
+  // KeyH collapse hides open picker too.
+  pickerBtn.click();
+  assert.equal(picker.hidden, false);
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyH', bubbles: true }));
+  assert.equal(root.classList.contains('collapsed'), true);
+  assert.equal(picker.hidden, true);
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyH', bubbles: true }));
+  assert.equal(root.classList.contains('collapsed'), false);
+
+  // Open chat drawer, verify coord pill, filter chat, and click both explicit-coord and mob-name-matched lines.
+  const chatBtn = [...root.querySelectorAll('button')].find(b => b.textContent === '聊天');
+  chatBtn.click();
+  const logDrawer = root.querySelector('.drawer.log');
+  assert.equal(logDrawer.hidden, false);
+  const coordPill = logDrawer.querySelector('.coord-pill');
+  assert.ok(coordPill && coordPill.textContent.includes('100,120'));
+  const chatItems = [...logDrawer.querySelectorAll('.log-item')];
+  assert.equal(chatItems.length, 2);
+  chatItems[0].click();
+  assert.deepEqual(cmds.at(-1), { action: 'jump', tick: 30, x: 100, y: 120, z: 2 });
+  chatItems[1].click();
+  assert.deepEqual(cmds.at(-1), { action: 'jump', tick: 45, x: 100, y: 120, z: 2 });
+
+  const chatSearch = logDrawer.querySelector('.chat-search');
+  chatSearch.value = 'whispers';
+  chatSearch.dispatchEvent(new window.Event('input', { bubbles: true }));
+  assert.equal(logDrawer.querySelectorAll('.log-item').length, 1);
+
+  hud.dispose();
 });

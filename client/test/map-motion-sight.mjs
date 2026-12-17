@@ -412,3 +412,39 @@ test('repeated whole tiles correct even a small metadata speed mismatch', () => 
     assert(Math.abs(-g.ox / g.ms - 32 / 150) < 1e-6);
   }
 });
+
+test('trajectoryGlide holds constant linear velocity for Bresenham pixel mobs and walking NPCs', () => {
+  // 1. Continuous pixel-stepped mob alternating Bresenham 10, 11, 10, 11 px/tick.
+  const strides = [10, 11, 10, 11, 10, 11, 10, 11, 10, 11];
+  let prev;
+  for (let i = 0; i < strides.length; i++) {
+    const t = i * 50;
+    const now = t + [0, 3, -2, 4][i % 4];
+    const g = trajectoryGlide(prev, -strides[i] / 32, 0, 10.5, 50, now, t, false);
+    assert.ok(g && !g.curved, `pixel-stepped mob step ${i} must stay linear`);
+    if (i >= 3) {
+      const vStart = Math.abs(g.ox) / g.ms;
+      assert(Math.abs(vStart - 10.5 / 50) < 0.015, `step ${i} speed drift: ${vStart}`);
+      // Linear glide has constant velocity across the whole duration (no brake to zero).
+      const p1 = glideAt(g, now + g.ms * 0.25)[0];
+      const p2 = glideAt(g, now + g.ms * 0.75)[0];
+      assert(Math.abs((p2 - p1) / (g.ms * 0.5) - vStart) < 1e-6);
+    }
+    prev = g;
+  }
+
+  // 2. 1-tile walking NPC (glideSize = 8 -> 200ms/tile) stays linear on straight runs,
+  //    then switches smoothly to Cubic Hermite on a 90° turn mid-glide.
+  let npc;
+  for (let i = 0; i < 8; i++) {
+    const t = i * 200;
+    npc = trajectoryGlide(npc, -1, 0, 8, 50, t, t, false);
+    assert.ok(npc && !npc.curved, `1-tile walking NPC step ${i} must stay linear`);
+  }
+  const turn = trajectoryGlide(npc, 0, -1, 8, 50, 7 * 200 + 100, 8 * 200, false);
+  assert.ok(turn && turn.curved, '90-degree turn mid-glide must preserve Cubic Hermite arc');
+
+  // 3. Within-tile pixel-only nudge keeps Cubic Hermite and pixelOnly flag.
+  const nudge = trajectoryGlide(undefined, -8 / 32, 0, 8, 50, 100, 100, true);
+  assert.ok(nudge && nudge.curved && nudge.pixelOnly);
+});

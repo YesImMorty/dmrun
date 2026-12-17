@@ -72,6 +72,7 @@ import {
   CANONICAL_ARTIFACT_LABELS,
   orderReleaseArtifacts,
   hostOf,
+  isLocalHostAddress,
   matchSsoProviders,
   defaultLauncherState,
   defaultReleasesState,
@@ -99,6 +100,27 @@ function artifactOsIconSvg(kind: DownloadArtifactKind): { icon: string; name: st
 }
 
 type AuthTab = 'quick' | 'keypair' | 'email' | 'token';
+type EmbeddedStudioView = 'overview' | 'operator' | 'atelier' | 'developer' | 'access';
+type EmbeddedAtelierTool = 'world' | 'dmi' | 'gags' | 'dmm';
+
+function parseEmbeddedStudioView(raw: unknown): EmbeddedStudioView | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase().replace(/^#/, '');
+  if (s === 'overview' || s === 'operator' || s === 'atelier' || s === 'developer' || s === 'access') {
+    return s;
+  }
+  if (s === 'dev') return 'developer';
+  if (s === 'world' || s === 'dmi' || s === 'gags' || s === 'dmm' || s.startsWith('atelier-')) {
+    return 'atelier';
+  }
+  return null;
+}
+
+function parseEmbeddedAtelierTool(raw: unknown): EmbeddedAtelierTool | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const m = /^(?:atelier-)?(world|dmi|gags|dmm)$/i.exec(raw.trim());
+  return m ? (m[1].toLowerCase() as EmbeddedAtelierTool) : undefined;
+}
 
 /**
  * Strictly validate that a URL from embedded Studio (`dmrun:open-native-game` or
@@ -133,6 +155,34 @@ export function parseLoopbackLiveGameUrl(raw: unknown): string | null {
   if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
   const normalizedHost = host === '::1' ? '[::1]' : host;
   return `http://${normalizedHost}:${portNum}`;
+}
+
+/**
+ * Validate a live game or external URL sent by the trusted same-origin embedded Studio
+ * iframe (`dmrun:open-native-game` or `dmrun:open-external-url`). Accepts both local
+ * loopback and remote `http:` / `https:` URLs while rejecting non-HTTP schemes,
+ * embedded credentials, control characters, whitespace, and invalid/empty hostnames.
+ */
+export function parseTrustedLiveGameUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  const host = parsed.hostname.trim().toLowerCase();
+  if (!host || host === '0.0.0.0' || host === '::' || host === '[::]') return null;
+  if (parsed.port) {
+    if (!/^[1-9]\d{0,4}$/.test(parsed.port)) return null;
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+  }
+  return parsed.href;
 }
 
 export function sanitizeLiveMappingPlayerName(raw: unknown): string {
@@ -179,12 +229,22 @@ export class LauncherApp {
   private embeddedStudio: {
     url: string;
     persona: StudioPersona;
+    originPersona: StudioPersona;
+    view: EmbeddedStudioView;
+    tool?: EmbeddedAtelierTool;
     title: string;
     rawUrl?: string;
+    remote: boolean;
+    remoteHost?: string;
+    liveInstanceId?: string;
     loading: boolean;
     returnTab: LauncherTab;
     returnSubView: 'hub' | 'host';
   } | null = null;
+  private studioEmbedRemote = false;
+  private studioRemoteConfigOpen = false;
+  private pendingStudioView?: EmbeddedStudioView;
+  private pendingStudioLiveInstanceId?: string;
 
   // UI view state
   private selectedAddress = '';
@@ -467,7 +527,18 @@ export class LauncherApp {
         this.embeddedStudio.loading = false;
         const loadingEl = this.studioEmbedEl.querySelector<HTMLElement>('#dm-studio-embed-loading');
         if (loadingEl) loadingEl.hidden = true;
-        this.syncEmbeddedStudioContext();
+        const reportedView = parseEmbeddedStudioView(data.view);
+        const reportedTool = parseEmbeddedAtelierTool(data.tool);
+        if (reportedView) {
+          this.applyEmbeddedStudioViewState(reportedView, reportedTool);
+        }
+        this.syncEmbeddedStudioContext({ consumeInstance: true });
+      } else if (data.type === 'dmrun:studio-view-changed') {
+        if (!frame?.contentWindow || ev.source !== frame.contentWindow) return;
+        const nextView = parseEmbeddedStudioView(data.view);
+        if (!nextView) return;
+        const nextTool = parseEmbeddedAtelierTool(data.tool);
+        this.applyEmbeddedStudioViewState(nextView, nextTool);
       } else if (data.type === 'dmrun-studio-launch-game' && typeof data.address === 'string' && data.address.trim()) {
         this.adapter.launchGame({
           address: data.address.trim(),
@@ -479,19 +550,19 @@ export class LauncherApp {
       } else if (data.type === 'dmrun:open-native-game') {
         if (this.adapter.mode !== 'native') return;
         if (!frame?.contentWindow || ev.source !== frame.contentWindow) return;
-        const loopbackUrl = parseLoopbackLiveGameUrl(data.url);
-        if (!loopbackUrl) return;
+        const trustedUrl = parseTrustedLiveGameUrl(data.url);
+        if (!trustedUrl) return;
         this.adapter.launchGame({
-          address: loopbackUrl,
-          playerName: sanitizeLiveMappingPlayerName(data.playerName),
+          address: trustedUrl,
+          ...(data.playerName !== undefined ? { playerName: sanitizeLiveMappingPlayerName(data.playerName) } : {}),
           title: sanitizeLiveMappingTitle(data.title),
         });
       } else if (data.type === 'dmrun:open-external-url') {
         if (this.adapter.mode !== 'native') return;
         if (!frame?.contentWindow || ev.source !== frame.contentWindow) return;
-        const loopbackUrl = parseLoopbackLiveGameUrl(data.url);
-        if (!loopbackUrl) return;
-        this.adapter.openExternal(loopbackUrl);
+        const trustedUrl = parseTrustedLiveGameUrl(data.url);
+        if (!trustedUrl) return;
+        this.adapter.openExternal(trustedUrl);
       }
     }, { signal: this.listeners.signal });
 
@@ -529,7 +600,10 @@ export class LauncherApp {
     return this.cachedBridgeToken || this.extractBridgeTokenFromWindow();
   }
 
-  private decorateStudioProxyUrl(rawUrl: string): string {
+  private decorateStudioProxyUrl(
+    rawUrl: string,
+    opts?: { view?: EmbeddedStudioView; instanceId?: string },
+  ): string {
     const trimmed = rawUrl.trim();
     if (!trimmed) return trimmed;
     try {
@@ -543,6 +617,16 @@ export class LauncherApp {
       parsed.searchParams.set('embed', '1');
       parsed.searchParams.set('theme', resolveEffectiveTheme(this.themeMode, this.win));
       parsed.searchParams.set('lang', this.locale);
+      if (opts?.view) {
+        parsed.hash = `#${opts.view}`;
+        parsed.searchParams.set('persona', opts.view);
+        if (opts.view !== 'atelier') {
+          parsed.searchParams.delete('tool');
+        }
+      }
+      if (opts?.instanceId) {
+        parsed.searchParams.set('instance', opts.instanceId);
+      }
       const winOrigin = this.win.location?.origin;
       const isSameOrigin = trimmed.startsWith('/') || (!!winOrigin && winOrigin !== 'null' && parsed.origin === winOrigin);
       if (isSameOrigin && !parsed.searchParams.has('dmrun_tok')) {
@@ -555,7 +639,11 @@ export class LauncherApp {
     }
   }
 
-  private syncEmbeddedStudioContext(): void {
+  private syncEmbeddedStudioContext(opts?: {
+    view?: EmbeddedStudioView;
+    tool?: EmbeddedAtelierTool;
+    consumeInstance?: boolean;
+  }): void {
     if (!this.embeddedStudio) return;
     const frame = this.studioEmbedEl.querySelector<HTMLIFrameElement>('#dm-studio-embed-frame');
     const targetWin = frame?.contentWindow;
@@ -564,14 +652,79 @@ export class LauncherApp {
     try {
       const parsed = new URL(this.embeddedStudio.url, this.win.location.href);
       if (parsed.origin !== origin) return;
-      targetWin.postMessage({
+      const msg: Record<string, unknown> = {
         type: 'dmrun-studio-sync',
         theme: resolveEffectiveTheme(this.themeMode, this.win),
         lang: this.locale,
-      }, origin);
+      };
+      if (opts?.view) msg.view = opts.view;
+      if (opts?.tool) msg.tool = opts.tool;
+      if (this.embeddedStudio.liveInstanceId) {
+        msg.instance = this.embeddedStudio.liveInstanceId;
+        if (opts?.consumeInstance) {
+          this.embeddedStudio.liveInstanceId = undefined;
+        }
+      }
+      targetWin.postMessage(msg, origin);
     } catch {
       /* ignore postMessage failure */
     }
+  }
+
+  private resolveNormalizedRemoteStudio(): { cleanUrl: string; cleanToken: string } {
+    const rawUrl = this.remoteStudioUrl.trim();
+    let cleanUrl = rawUrl;
+    let cleanToken = this.remoteStudioToken.trim();
+    if (rawUrl) {
+      try {
+        const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl)
+          ? rawUrl
+          : (/^(localhost|127\.0\.0\.1|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(rawUrl)
+            ? `http://${rawUrl}` : `https://${rawUrl}`);
+        const parsed = new URL(candidate);
+        if (!cleanToken) {
+          const qTok = parsed.searchParams.get('token')?.trim();
+          if (qTok) {
+            cleanToken = qTok;
+            this.remoteStudioToken = qTok;
+          }
+        }
+        const normalized = normalizeHttpBase(candidate);
+        if (normalized) {
+          cleanUrl = normalized;
+          this.remoteStudioUrl = normalized;
+        }
+      } catch {
+        /* let host surface parse error */
+      }
+    }
+    return { cleanUrl, cleanToken };
+  }
+
+  private isWorkshopRemoteActive(): boolean {
+    return this.adapter.mode === 'web' || (this.hostFleetRemote && Boolean(this.remoteStudioUrl.trim()));
+  }
+
+  private launchStudioFromWorkshop(
+    persona: StudioPersona,
+    opts?: { targetView?: EmbeddedStudioView; instanceId?: string },
+  ): void {
+    const useRemote = this.isWorkshopRemoteActive();
+    const { cleanUrl, cleanToken } = useRemote
+      ? this.resolveNormalizedRemoteStudio()
+      : { cleanUrl: '', cleanToken: '' };
+    this.pendingStudioView = opts?.targetView;
+    this.pendingStudioLiveInstanceId = opts?.instanceId?.trim() || undefined;
+    if (this.adapter.mode === 'native') {
+      this.showToast(this.t('studioLaunching'), 'info');
+    }
+    this.adapter.openStudio({
+      persona,
+      workspace: this.workspaceInput || this.state.studio.workspace,
+      remote: useRemote,
+      remoteUrl: useRemote ? cleanUrl : '',
+      remoteToken: useRemote ? (cleanToken || undefined) : undefined,
+    });
   }
 
   private isVisible(): boolean {
@@ -669,11 +822,52 @@ export class LauncherApp {
   openEmbeddedStudio(msg: Pick<StudioEmbedOpenMsg, 'url' | 'persona' | 'title' | 'rawUrl'>): void {
     const rawTarget = (msg.url || '').trim();
     if (!/^https?:\/\//i.test(rawTarget) && !rawTarget.startsWith('/')) return;
-    const decoratedUrl = this.decorateStudioProxyUrl(rawTarget);
+    const requestedView = this.pendingStudioView;
+    this.pendingStudioView = undefined;
+    const requestedInstance = this.pendingStudioLiveInstanceId;
+    this.pendingStudioLiveInstanceId = undefined;
+
+    const decoratedUrl = this.decorateStudioProxyUrl(rawTarget, {
+      view: requestedView,
+      instanceId: requestedInstance,
+    });
     const rawPersona = String(msg.persona ?? 'developer').toLowerCase().replace(/^atelier-/, '');
     const persona: StudioPersona = rawPersona === 'world' || rawPersona === 'dmi' || rawPersona === 'gags' || rawPersona === 'dmm' || rawPersona === 'operator'
       ? rawPersona
       : 'developer';
+    let urlView: EmbeddedStudioView | null = null;
+    let urlTool: EmbeddedAtelierTool | undefined;
+    try {
+      const baseHref = this.win.location?.href && /^https?:/i.test(this.win.location.href)
+        ? this.win.location.href
+        : 'http://127.0.0.1/';
+      const parsed = new URL(decoratedUrl, baseHref);
+      urlView = parseEmbeddedStudioView(parsed.hash) ?? parseEmbeddedStudioView(parsed.searchParams.get('persona'));
+      urlTool = parseEmbeddedAtelierTool(parsed.searchParams.get('tool')) ?? parseEmbeddedAtelierTool(parsed.searchParams.get('persona'));
+    } catch {
+      /* fallback to persona */
+    }
+    const defaultView: EmbeddedStudioView = persona === 'operator'
+      ? 'operator'
+      : persona === 'developer'
+        ? 'developer'
+        : 'atelier';
+    const view: EmbeddedStudioView = requestedView ?? urlView ?? defaultView;
+    const tool: EmbeddedAtelierTool | undefined = view === 'atelier'
+      ? (urlTool ?? (persona === 'world' || persona === 'dmi' || persona === 'gags' || persona === 'dmm' ? persona : 'world'))
+      : undefined;
+
+    const rawUrlTrimmed = msg.rawUrl?.trim() || undefined;
+    let remote = false;
+    let remoteHost: string | undefined;
+    if (rawUrlTrimmed && /^https?:\/\//i.test(rawUrlTrimmed)) {
+      remote = !isLocalHostAddress(rawUrlTrimmed);
+      remoteHost = remote ? hostOf(rawUrlTrimmed) : undefined;
+    } else if (this.isWorkshopRemoteActive()) {
+      remote = true;
+      remoteHost = this.remoteStudioUrl.trim() ? hostOf(this.remoteStudioUrl) : undefined;
+    }
+
     const returnTab: LauncherTab = this.adapter.mode === 'web' ? 'features' : 'studio';
     const returnSubView: 'hub' | 'host' = persona === 'operator' ? 'host' : 'hub';
     const title = msg.title?.trim() || this.studioPersonaTitle(persona);
@@ -683,11 +877,18 @@ export class LauncherApp {
       this.stopHeroRotation();
       this.tab = returnTab;
       this.studioSubView = returnSubView;
+      this.studioEmbedRemote = remote;
       this.embeddedStudio = {
         url: decoratedUrl,
         persona,
+        originPersona: persona,
+        view,
+        tool,
         title,
-        rawUrl: msg.rawUrl?.trim() || undefined,
+        rawUrl: rawUrlTrimmed,
+        remote,
+        remoteHost,
+        liveInstanceId: requestedInstance,
         loading: prevUrl !== decoratedUrl,
         returnTab,
         returnSubView,
@@ -773,14 +974,19 @@ export class LauncherApp {
       try { frame.src = 'about:blank'; } catch { /* ignore */ }
     }
     this.embeddedStudio = null;
+    this.studioEmbedRemote = false;
     this.bodyEl.hidden = false;
     this.studioEmbedEl.hidden = true;
     this.studioEmbedEl.replaceChildren();
     return true;
   }
 
-  private workspaceBadgeLabel(persona: StudioPersona): string {
-    if (persona === 'operator' && this.hostFleetRemote && this.remoteStudioUrl.trim()) {
+  private workspaceBadgeLabel(_persona: StudioPersona): string {
+    if (this.embeddedStudio?.remote || this.studioEmbedRemote) {
+      if (this.embeddedStudio?.remoteHost) return this.embeddedStudio.remoteHost;
+      if (this.remoteStudioUrl.trim()) return hostOf(this.remoteStudioUrl);
+    }
+    if (this.hostFleetRemote && this.remoteStudioUrl.trim()) {
       return hostOf(this.remoteStudioUrl);
     }
     const raw = (this.workspaceInput || this.state.studio.workspace || '').trim().replace(/[\\/]+$/, '');
@@ -789,21 +995,53 @@ export class LauncherApp {
     return parts[parts.length - 1] || '';
   }
 
-  private renderEmbeddedStudio(reloadFrame: boolean): void {
-    const cur = this.embeddedStudio;
-    if (!cur) {
-      this.studioEmbedEl.hidden = true;
-      this.studioEmbedEl.replaceChildren();
-      return;
+  private embeddedStudioBadgeLabel(cur: NonNullable<LauncherApp['embeddedStudio']>): string {
+    switch (cur.view) {
+      case 'overview': return this.t('studioNavOverview');
+      case 'access': return this.t('studioNavAccess');
+      case 'operator': return this.t('embedOperatorTitle');
+      case 'developer': return this.studioPersonaTitle('developer');
+      case 'atelier': {
+        const tool = cur.tool ?? (cur.persona === 'dmi' || cur.persona === 'gags' || cur.persona === 'dmm' ? cur.persona : 'world');
+        return this.studioPersonaTitle(tool);
+      }
     }
-    this.bodyEl.hidden = true;
-    this.studioEmbedEl.hidden = false;
+  }
+
+  private applyEmbeddedStudioViewState(view: EmbeddedStudioView, tool?: EmbeddedAtelierTool): void {
+    const cur = this.embeddedStudio;
+    if (!cur) return;
+    const nextTool = view === 'atelier' ? (tool ?? cur.tool ?? 'world') : cur.tool;
+    const nextPersona: StudioPersona = view === 'atelier'
+      ? (nextTool ?? 'world')
+      : view === 'operator'
+        ? 'operator'
+        : view === 'developer'
+          ? 'developer'
+          : cur.persona;
+    if (cur.view === view && cur.tool === nextTool && cur.persona === nextPersona) return;
+    cur.view = view;
+    cur.tool = nextTool;
+    cur.persona = nextPersona;
     this.studioEmbedEl.dataset.studioPersona = cur.persona;
+    this.updateEmbeddedStudioBar();
+  }
 
-    const existingFrame = !reloadFrame
-      ? this.studioEmbedEl.querySelector<HTMLIFrameElement>('#dm-studio-embed-frame')
-      : null;
+  private switchEmbeddedStudioView(view: EmbeddedStudioView): void {
+    const cur = this.embeddedStudio;
+    if (!cur) return;
+    const nextTool = view === 'atelier' ? (cur.tool ?? 'world') : undefined;
+    cur.view = view;
+    if (nextTool) cur.tool = nextTool;
+    if (view === 'atelier') cur.persona = nextTool ?? 'world';
+    else if (view === 'operator') cur.persona = 'operator';
+    else if (view === 'developer') cur.persona = 'developer';
+    this.studioEmbedEl.dataset.studioPersona = cur.persona;
+    this.updateEmbeddedStudioBar();
+    this.syncEmbeddedStudioContext({ view, tool: nextTool });
+  }
 
+  private buildEmbeddedStudioBar(cur: NonNullable<LauncherApp['embeddedStudio']>): HTMLElement {
     // Clean minimal native app breadcrumb bar blending directly into the app surface (no browser chrome).
     const bar = this.doc.createElement('header');
     bar.className = 'dm-studio-embed-bar';
@@ -812,11 +1050,12 @@ export class LauncherApp {
     backBtn.id = 'dm-studio-embed-back';
     backBtn.type = 'button';
     backBtn.className = 'dm-studio-embed-back';
-    backBtn.textContent = this.t(cur.persona === 'operator' ? 'embedBackHost' : 'embedBackStudio');
+    backBtn.style.flexShrink = '0';
+    backBtn.textContent = this.t(cur.originPersona === 'operator' ? 'embedBackHost' : 'embedBackStudio');
     backBtn.addEventListener('click', () => {
       const targetTab = cur.returnTab;
       const targetSub = cur.returnSubView;
-      const targetPersona = cur.persona;
+      const targetPersona = cur.originPersona;
       this.requestConfirmCloseEmbeddedStudio(() => {
         this.tab = targetTab;
         this.studioSubView = targetSub;
@@ -828,26 +1067,75 @@ export class LauncherApp {
     const sep = this.doc.createElement('span');
     sep.className = 'dm-crumb-sep';
     sep.setAttribute('aria-hidden', 'true');
+    sep.style.flexShrink = '0';
     sep.textContent = '/';
 
     const badge = this.doc.createElement('span');
     badge.id = 'dm-studio-embed-badge';
     badge.className = 'dm-studio-embed-tool';
-    badge.textContent = cur.persona === 'operator' ? this.t('embedOperatorTitle') : this.studioPersonaTitle(cur.persona);
+    badge.textContent = this.embeddedStudioBadgeLabel(cur);
 
     const titleEl = this.doc.createElement('span');
     titleEl.id = 'dm-studio-embed-title';
     titleEl.className = 'dm-studio-embed-title';
     titleEl.textContent = cur.title;
 
+    // Compact native-styled view switcher tabs across all Studio workspaces (zero iframe reload).
+    const nav = this.doc.createElement('nav');
+    nav.id = 'dm-studio-embed-nav';
+    nav.className = 'dm-seg dm-studio-embed-nav';
+    nav.setAttribute('role', 'tablist');
+    nav.style.padding = '2px';
+    nav.style.borderRadius = '7px';
+    nav.style.gap = '2px';
+    nav.style.marginLeft = '4px';
+    nav.style.flexShrink = '0';
+
+    const navItems: Array<{ view: EmbeddedStudioView; key: CopyKey }> = [
+      { view: 'overview', key: 'studioNavOverview' },
+      { view: 'operator', key: 'studioNavOperator' },
+      { view: 'atelier', key: 'studioNavAtelier' },
+      { view: 'developer', key: 'studioNavDeveloper' },
+      { view: 'access', key: 'studioNavAccess' },
+    ];
+    for (const item of navItems) {
+      const active = cur.view === item.view;
+      const tabBtn = this.doc.createElement('button');
+      tabBtn.type = 'button';
+      tabBtn.dataset.studioEmbedView = item.view;
+      tabBtn.setAttribute('role', 'tab');
+      tabBtn.setAttribute('aria-pressed', String(active));
+      tabBtn.setAttribute('aria-selected', String(active));
+      tabBtn.style.height = '22px';
+      tabBtn.style.padding = '0 8px';
+      tabBtn.style.fontSize = '11.5px';
+      tabBtn.style.borderRadius = '5px';
+      tabBtn.textContent = this.t(item.key);
+      tabBtn.addEventListener('click', () => this.switchEmbeddedStudioView(item.view));
+      nav.append(tabBtn);
+    }
+
     const wsName = this.workspaceBadgeLabel(cur.persona);
-    const wsEl = wsName ? this.makePill(wsName, 'mono dm-studio-embed-ws') : null;
-    if (wsEl) wsEl.id = 'dm-studio-embed-workspace';
+    const wsEl = wsName
+      ? this.makePill(wsName, cur.remote ? 'mono accent dm-studio-embed-ws' : 'mono dm-studio-embed-ws')
+      : null;
+    if (wsEl) {
+      wsEl.id = 'dm-studio-embed-workspace';
+      if (cur.remote) wsEl.dataset.remoteHost = wsName;
+    }
 
     bar.append(backBtn, sep, badge);
-    if (cur.title !== badge.textContent) bar.append(titleEl);
+    const onInitialView = cur.view === (cur.originPersona === 'operator'
+      ? 'operator'
+      : cur.originPersona === 'developer'
+        ? 'developer'
+        : 'atelier');
+    if (cur.title !== badge.textContent && onInitialView) {
+      bar.append(titleEl);
+    }
+    bar.append(nav);
     if (wsEl) bar.append(wsEl);
-    if (cur.persona === 'world' && cur.rawUrl) {
+    if (cur.view === 'atelier' && (cur.tool ?? cur.persona) === 'world' && cur.rawUrl) {
       // Native download support varies. Open the standalone editor without
       // moving either the bridge secret or the Studio session into the browser.
       let url: URL | undefined;
@@ -870,6 +1158,34 @@ export class LauncherApp {
         bar.append(open);
       }
     }
+    return bar;
+  }
+
+  private updateEmbeddedStudioBar(): void {
+    const cur = this.embeddedStudio;
+    if (!cur) return;
+    const bar = this.buildEmbeddedStudioBar(cur);
+    const oldBar = this.studioEmbedEl.querySelector('.dm-studio-embed-bar');
+    if (oldBar) oldBar.replaceWith(bar);
+    else this.studioEmbedEl.prepend(bar);
+  }
+
+  private renderEmbeddedStudio(reloadFrame: boolean): void {
+    const cur = this.embeddedStudio;
+    if (!cur) {
+      this.studioEmbedEl.hidden = true;
+      this.studioEmbedEl.replaceChildren();
+      return;
+    }
+    this.bodyEl.hidden = true;
+    this.studioEmbedEl.hidden = false;
+    this.studioEmbedEl.dataset.studioPersona = cur.persona;
+
+    const existingFrame = !reloadFrame
+      ? this.studioEmbedEl.querySelector<HTMLIFrameElement>('#dm-studio-embed-frame')
+      : null;
+
+    const bar = this.buildEmbeddedStudioBar(cur);
 
     if (existingFrame) {
       const oldBar = this.studioEmbedEl.querySelector('.dm-studio-embed-bar');
@@ -4114,40 +4430,7 @@ export class LauncherApp {
     openOpBtn.className = 'dm-btn dm-btn-primary dm-btn-sm';
     openOpBtn.textContent = this.t('openConsole');
     openOpBtn.addEventListener('click', () => {
-      if (this.adapter.mode === 'native') {
-        this.showToast(this.t('studioLaunching'), 'info');
-      }
-      const isRemoteOp = this.adapter.mode === 'web' || this.hostFleetRemote;
-      let cleanUrl = this.remoteStudioUrl.trim();
-      let cleanTok = this.remoteStudioToken.trim();
-      if (isRemoteOp && cleanUrl) {
-        try {
-          const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(cleanUrl)
-            ? cleanUrl
-            : (/^(localhost|127\.0\.0\.1|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(cleanUrl)
-              ? `http://${cleanUrl}` : `https://${cleanUrl}`);
-          const parsed = new URL(candidate);
-          if (!cleanTok) {
-            const qTok = parsed.searchParams.get('token')?.trim();
-            if (qTok) {
-              cleanTok = qTok;
-              this.remoteStudioToken = qTok;
-            }
-          }
-          const normalized = normalizeHttpBase(candidate);
-          if (normalized) {
-            cleanUrl = normalized;
-            this.remoteStudioUrl = normalized;
-          }
-        } catch { /* let host surface error */ }
-      }
-      this.adapter.openStudio({
-        persona: 'operator',
-        workspace: this.workspaceInput || this.state.studio.workspace,
-        remote: isRemoteOp,
-        remoteUrl: cleanUrl,
-        remoteToken: cleanTok || undefined,
-      });
+      this.launchStudioFromWorkshop('operator');
     });
     fHead.append(fHeadText, openOpBtn);
     fleetCard.append(fHead);
@@ -4289,12 +4572,35 @@ export class LauncherApp {
         row2.textContent = `:${inst.httpPort} · ${inst.players} ${this.t('players')} · ${inst.state}`;
         left.append(row1, row2);
 
+        const acts = this.doc.createElement('div');
+        acts.style.display = 'flex';
+        acts.style.alignItems = 'center';
+        acts.style.gap = '6px';
+        acts.style.flexWrap = 'wrap';
+
+        const isRunning = Boolean(inst.online || String(inst.state || '').toLowerCase() === 'running');
+        if (isRunning) {
+          const buildB = this.doc.createElement('button');
+          buildB.type = 'button';
+          buildB.className = 'dm-btn dm-btn-sm';
+          buildB.dataset.fleetWorldBuilder = inst.id || inst.name;
+          buildB.textContent = this.t('fleetWorldBuilder');
+          buildB.addEventListener('click', () => {
+            this.launchStudioFromWorkshop('world', {
+              targetView: 'atelier',
+              instanceId: inst.id,
+            });
+          });
+          acts.append(buildB);
+        }
+
         const playB = this.doc.createElement('button');
         playB.type = 'button';
         playB.className = 'dm-btn dm-btn-primary dm-btn-sm';
         playB.textContent = this.t('play');
         playB.addEventListener('click', () => this.adapter.launchGame({ address: inst.connectUrl, title: inst.name }));
-        item.append(left, playB);
+        acts.append(playB);
+        item.append(left, acts);
         fleetList.append(item);
       }
     }
@@ -4346,10 +4652,15 @@ export class LauncherApp {
 
     const badge = this.doc.createElement('span');
     if (this.adapter.mode === 'native') {
-      const ready = st.engineAvailable && st.studioDistAvailable;
-      badge.className = ready ? 'dm-pill ok' : 'dm-pill warn';
-      badge.textContent = this.t(ready ? 'engineReady' : 'engineMissing');
-      if (st.enginePath) badge.title = st.enginePath;
+      if (this.hostFleetRemote) {
+        badge.className = this.remoteStudioUrl.trim() ? 'dm-pill accent mono' : 'dm-pill warn';
+        badge.textContent = this.remoteStudioUrl.trim() ? hostOf(this.remoteStudioUrl) : this.t('studioRemoteNotConfigured');
+      } else {
+        const ready = st.engineAvailable && st.studioDistAvailable;
+        badge.className = ready ? 'dm-pill ok' : 'dm-pill warn';
+        badge.textContent = this.t(ready ? 'engineReady' : 'engineMissing');
+        if (st.enginePath) badge.title = st.enginePath;
+      }
     } else {
       badge.className = 'dm-pill accent';
       badge.textContent = this.t('fleetRemote');
@@ -4358,80 +4669,268 @@ export class LauncherApp {
     topCard.append(head);
 
     if (this.adapter.mode === 'native') {
-      if (!st.engineAvailable || !st.studioDistAvailable) {
-        const hint = this.doc.createElement('div');
-        hint.className = 'dm-feedback-box';
-        hint.textContent = this.t('engineMissingHint');
-        topCard.append(hint);
-      }
+      // Unified Local / Remote Studio Target Bar (synced 1:1 with Operator Console's hostFleetRemote)
+      const targetBar = this.doc.createElement('div');
+      targetBar.id = 'dm-studio-target-bar';
+      targetBar.style.display = 'flex';
+      targetBar.style.alignItems = 'center';
+      targetBar.style.justifyContent = 'space-between';
+      targetBar.style.gap = '10px';
+      targetBar.style.flexWrap = 'wrap';
 
-      const wsRow = this.doc.createElement('div');
-      wsRow.style.display = 'flex';
-      wsRow.style.gap = '8px';
-      wsRow.style.flexWrap = 'wrap';
-      const wsIn = this.doc.createElement('input');
-      wsIn.id = 'dm-studio-workspace';
-      wsIn.className = 'dm-input';
-      wsIn.style.flex = '1 1 260px';
-      wsIn.placeholder = this.t('workspacePh');
-      wsIn.value = this.workspaceInput || st.workspace || '';
-      wsIn.addEventListener('input', () => { this.workspaceInput = wsIn.value; });
-      const browseWsBtn = this.doc.createElement('button');
-      browseWsBtn.id = 'dm-studio-workspace-browse';
-      browseWsBtn.type = 'button';
-      browseWsBtn.className = 'dm-btn';
-      const browseWsIco = this.doc.createElement('span');
-      browseWsIco.style.display = 'inline-flex';
-      this.setIcon(browseWsIco, ICONS.folder);
-      const browseWsTxt = this.doc.createElement('span');
-      browseWsTxt.textContent = this.t('browseFolder');
-      browseWsBtn.append(browseWsIco, browseWsTxt);
-      browseWsBtn.addEventListener('click', () => {
-        this.adapter.pickPath?.({
-          target: 'studio_workspace',
-          kind: 'folder',
-          initialDir: wsIn.value.trim() || st.workspace || undefined,
-        });
+      const targetLeft = this.doc.createElement('div');
+      targetLeft.style.display = 'flex';
+      targetLeft.style.alignItems = 'center';
+      targetLeft.style.gap = '8px';
+      targetLeft.style.flexWrap = 'wrap';
+
+      const modeSeg = this.doc.createElement('div');
+      modeSeg.id = 'dm-studio-mode-seg';
+      modeSeg.className = 'dm-seg';
+
+      const localModeBtn = this.doc.createElement('button');
+      localModeBtn.type = 'button';
+      localModeBtn.dataset.studioMode = 'local';
+      localModeBtn.setAttribute('aria-pressed', String(!this.hostFleetRemote));
+      localModeBtn.textContent = this.t('studioModeLocal');
+      localModeBtn.addEventListener('click', () => {
+        this.hostFleetRemote = false;
+        this.studioRemoteConfigOpen = false;
+        this.adapter.refreshStudio({ workspace: this.workspaceInput || st.workspace, remote: false });
+        this.renderBody();
       });
-      const scanB = this.doc.createElement('button');
-      scanB.type = 'button';
-      scanB.className = 'dm-btn';
-      scanB.textContent = this.t('scanDir');
-      scanB.addEventListener('click', () => this.adapter.refreshStudio({ workspace: wsIn.value }));
-      wsRow.append(wsIn, browseWsBtn, scanB);
-      topCard.append(wsRow);
 
-      if ((st.detectedWorkspaces ?? []).length > 0) {
-        const chips = this.doc.createElement('div');
-        chips.className = 'dm-recent-chips';
-        for (const ws of st.detectedWorkspaces) {
-          const b = this.doc.createElement('button');
-          b.type = 'button';
-          b.className = 'dm-chip-btn';
-          b.textContent = ws.label;
-          b.title = ws.path;
-          b.addEventListener('click', () => {
-            this.workspaceInput = ws.path;
-            this.adapter.refreshStudio({ workspace: ws.path });
-            this.renderBody();
+      const remoteModeBtn = this.doc.createElement('button');
+      remoteModeBtn.type = 'button';
+      remoteModeBtn.dataset.studioMode = 'remote';
+      remoteModeBtn.setAttribute('aria-pressed', String(this.hostFleetRemote));
+      remoteModeBtn.textContent = this.t('studioModeRemote');
+      remoteModeBtn.addEventListener('click', () => {
+        this.hostFleetRemote = true;
+        if (!this.remoteStudioUrl.trim()) {
+          this.studioRemoteConfigOpen = true;
+        } else {
+          const { cleanUrl, cleanToken } = this.resolveNormalizedRemoteStudio();
+          this.adapter.refreshStudio({
+            remote: true,
+            remoteUrl: cleanUrl,
+            remoteToken: cleanToken || undefined,
           });
-          chips.append(b);
         }
-        topCard.append(chips);
+        this.renderBody();
+      });
+      modeSeg.append(localModeBtn, remoteModeBtn);
+      targetLeft.append(modeSeg);
+
+      if (this.hostFleetRemote) {
+        const hasRemoteUrl = Boolean(this.remoteStudioUrl.trim());
+        const hostPill = this.makePill(
+          hasRemoteUrl ? hostOf(this.remoteStudioUrl) : this.t('studioRemoteNotConfigured'),
+          hasRemoteUrl ? 'mono accent' : 'warn',
+        );
+        hostPill.id = 'dm-studio-remote-host';
+        targetLeft.append(hostPill);
+
+        if (hasRemoteUrl) {
+          let statusLabel: string;
+          let statusKind: 'ok' | 'warn' | 'bad';
+          if (st.fleet.loading && st.fleet.remote) {
+            statusLabel = this.t('studioRemoteConnecting');
+            statusKind = 'warn';
+          } else if (st.fleet.error && st.fleet.remote) {
+            statusLabel = this.t('studioRemoteError');
+            statusKind = 'bad';
+          } else if (st.fleet.remote) {
+            statusLabel = this.t('studioRemoteConnected').replace('{n}', String((st.fleet.instances ?? []).length));
+            statusKind = 'ok';
+          } else {
+            statusLabel = this.t('studioRemoteReady');
+            statusKind = 'ok';
+          }
+          const statusPill = this.makePill(statusLabel, statusKind);
+          statusPill.id = 'dm-studio-remote-status';
+          if (st.fleet.error && st.fleet.remote) statusPill.title = st.fleet.error;
+          targetLeft.append(statusPill);
+        }
+
+        const cfgBtn = this.doc.createElement('button');
+        cfgBtn.id = 'dm-studio-remote-edit';
+        cfgBtn.type = 'button';
+        cfgBtn.className = 'dm-btn dm-btn-sm';
+        cfgBtn.textContent = this.t('studioRemoteConfigure');
+        cfgBtn.addEventListener('click', () => {
+          this.studioRemoteConfigOpen = !this.studioRemoteConfigOpen;
+          this.renderBody();
+        });
+        targetLeft.append(cfgBtn);
+
+        if (!hasRemoteUrl) {
+          const jumpHostBtn = this.doc.createElement('button');
+          jumpHostBtn.id = 'dm-studio-remote-host-cfg';
+          jumpHostBtn.type = 'button';
+          jumpHostBtn.className = 'dm-btn dm-btn-sm';
+          jumpHostBtn.textContent = this.t('studioRemoteOpenHostCfg');
+          jumpHostBtn.addEventListener('click', () => this.openStudioSubView('host'));
+          targetLeft.append(jumpHostBtn);
+        }
       }
 
-      if (st.assetCounts) {
-        const counts = st.assetCounts;
-        const plus = counts.truncated ? '+' : '';
-        const pills = this.doc.createElement('div');
-        pills.className = 'dm-station-tags';
-        pills.append(
-          this.makePill(`.dmi ${counts.dmi}${plus}`, 'mono'),
-          this.makePill(`.dmm ${counts.dmm}${plus}`, 'mono'),
-          this.makePill(`.dme ${counts.dme}${plus}`, 'mono'),
-          this.makePill(`GAGS ${counts.gags}${plus}`, 'mono'),
-        );
-        topCard.append(pills);
+      const quickViews = this.doc.createElement('div');
+      quickViews.style.display = 'flex';
+      quickViews.style.alignItems = 'center';
+      quickViews.style.gap = '6px';
+      quickViews.style.flexWrap = 'wrap';
+      for (const qv of [
+        { view: 'overview' as const, key: 'studioNavOverview' as CopyKey },
+        { view: 'access' as const, key: 'studioNavAccess' as CopyKey },
+      ]) {
+        const qb = this.doc.createElement('button');
+        qb.type = 'button';
+        qb.className = 'dm-btn dm-btn-sm';
+        qb.dataset.studioQuickView = qv.view;
+        qb.textContent = this.t(qv.key);
+        qb.addEventListener('click', () => this.launchStudioFromWorkshop('developer', { targetView: qv.view }));
+        quickViews.append(qb);
+      }
+
+      targetBar.append(targetLeft, quickViews);
+      topCard.append(targetBar);
+
+      if (this.hostFleetRemote) {
+        if (this.studioRemoteConfigOpen || !this.remoteStudioUrl.trim()) {
+          const triggerWorkshopRemoteConnect = () => {
+            const { cleanUrl, cleanToken } = this.resolveNormalizedRemoteStudio();
+            urlIn.value = cleanUrl;
+            if (cleanToken) tokIn.value = cleanToken;
+            this.adapter.refreshStudio({
+              remote: true,
+              remoteUrl: cleanUrl,
+              remoteToken: cleanToken || undefined,
+            });
+            if (cleanUrl) this.studioRemoteConfigOpen = false;
+            this.renderBody();
+          };
+          const rRow = this.doc.createElement('div');
+          rRow.style.display = 'flex';
+          rRow.style.gap = '6px';
+          rRow.style.flexWrap = 'wrap';
+          const urlIn = this.doc.createElement('input');
+          urlIn.id = 'dm-studio-remote-url';
+          urlIn.className = 'dm-input';
+          urlIn.style.flex = '1 1 220px';
+          urlIn.placeholder = this.t('remoteUrlPh');
+          urlIn.value = this.remoteStudioUrl;
+          urlIn.addEventListener('input', () => { this.remoteStudioUrl = urlIn.value; });
+          urlIn.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); triggerWorkshopRemoteConnect(); }
+          });
+          const tokIn = this.doc.createElement('input');
+          tokIn.id = 'dm-studio-remote-token';
+          tokIn.type = 'password';
+          tokIn.className = 'dm-input';
+          tokIn.style.flex = '1 1 160px';
+          tokIn.placeholder = this.t('remoteTokenPh');
+          tokIn.value = this.remoteStudioToken;
+          tokIn.addEventListener('input', () => { this.remoteStudioToken = tokIn.value; });
+          tokIn.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); triggerWorkshopRemoteConnect(); }
+          });
+          const connB = this.doc.createElement('button');
+          connB.id = 'dm-studio-remote-connect';
+          connB.type = 'button';
+          connB.className = 'dm-btn dm-btn-primary dm-btn-sm';
+          connB.textContent = this.t('studioRemoteConnect');
+          connB.addEventListener('click', triggerWorkshopRemoteConnect);
+          rRow.append(urlIn, tokIn, connB);
+          const hintEl = this.doc.createElement('div');
+          hintEl.className = 'muted';
+          hintEl.style.fontSize = '12px';
+          hintEl.style.lineHeight = '1.45';
+          hintEl.textContent = this.t('remoteStudioHint');
+          topCard.append(rRow, hintEl);
+        }
+        if (st.fleet.remote && st.fleet.error) {
+          const err = this.doc.createElement('div');
+          err.className = 'dm-feedback-box err';
+          err.textContent = st.fleet.error;
+          topCard.append(err);
+        }
+      } else {
+        if (!st.engineAvailable || !st.studioDistAvailable) {
+          const hint = this.doc.createElement('div');
+          hint.className = 'dm-feedback-box';
+          hint.textContent = this.t('engineMissingHint');
+          topCard.append(hint);
+        }
+
+        const wsRow = this.doc.createElement('div');
+        wsRow.style.display = 'flex';
+        wsRow.style.gap = '8px';
+        wsRow.style.flexWrap = 'wrap';
+        const wsIn = this.doc.createElement('input');
+        wsIn.id = 'dm-studio-workspace';
+        wsIn.className = 'dm-input';
+        wsIn.style.flex = '1 1 260px';
+        wsIn.placeholder = this.t('workspacePh');
+        wsIn.value = this.workspaceInput || st.workspace || '';
+        wsIn.addEventListener('input', () => { this.workspaceInput = wsIn.value; });
+        const browseWsBtn = this.doc.createElement('button');
+        browseWsBtn.id = 'dm-studio-workspace-browse';
+        browseWsBtn.type = 'button';
+        browseWsBtn.className = 'dm-btn';
+        const browseWsIco = this.doc.createElement('span');
+        browseWsIco.style.display = 'inline-flex';
+        this.setIcon(browseWsIco, ICONS.folder);
+        const browseWsTxt = this.doc.createElement('span');
+        browseWsTxt.textContent = this.t('browseFolder');
+        browseWsBtn.append(browseWsIco, browseWsTxt);
+        browseWsBtn.addEventListener('click', () => {
+          this.adapter.pickPath?.({
+            target: 'studio_workspace',
+            kind: 'folder',
+            initialDir: wsIn.value.trim() || st.workspace || undefined,
+          });
+        });
+        const scanB = this.doc.createElement('button');
+        scanB.type = 'button';
+        scanB.className = 'dm-btn';
+        scanB.textContent = this.t('scanDir');
+        scanB.addEventListener('click', () => this.adapter.refreshStudio({ workspace: wsIn.value }));
+        wsRow.append(wsIn, browseWsBtn, scanB);
+        topCard.append(wsRow);
+
+        if ((st.detectedWorkspaces ?? []).length > 0) {
+          const chips = this.doc.createElement('div');
+          chips.className = 'dm-recent-chips';
+          for (const ws of st.detectedWorkspaces) {
+            const b = this.doc.createElement('button');
+            b.type = 'button';
+            b.className = 'dm-chip-btn';
+            b.textContent = ws.label;
+            b.title = ws.path;
+            b.addEventListener('click', () => {
+              this.workspaceInput = ws.path;
+              this.adapter.refreshStudio({ workspace: ws.path });
+              this.renderBody();
+            });
+            chips.append(b);
+          }
+          topCard.append(chips);
+        }
+
+        if (st.assetCounts) {
+          const counts = st.assetCounts;
+          const plus = counts.truncated ? '+' : '';
+          const pills = this.doc.createElement('div');
+          pills.className = 'dm-station-tags';
+          pills.append(
+            this.makePill(`.dmi ${counts.dmi}${plus}`, 'mono'),
+            this.makePill(`.dmm ${counts.dmm}${plus}`, 'mono'),
+            this.makePill(`.dme ${counts.dme}${plus}`, 'mono'),
+            this.makePill(`GAGS ${counts.gags}${plus}`, 'mono'),
+          );
+          topCard.append(pills);
+        }
       }
     } else {
       const rRow = this.doc.createElement('div');
@@ -4546,16 +5045,7 @@ export class LauncherApp {
       if (item.persona !== 'world') launch.style.alignSelf = 'flex-start';
       launch.textContent = this.t('openTool');
       launch.addEventListener('click', () => {
-        if (this.adapter.mode === 'native') {
-          this.showToast(this.t('studioLaunching'), 'info');
-        }
-        this.adapter.openStudio({
-          persona: item.persona,
-          workspace: this.workspaceInput || st.workspace,
-          remote: this.adapter.mode === 'web',
-          remoteUrl: this.remoteStudioUrl,
-          remoteToken: this.remoteStudioToken || undefined,
-        });
+        this.launchStudioFromWorkshop(item.persona);
       });
       card.append(makeCardHead(item.icon, item.pill), title, desc, launch);
       if (item.persona === 'world') {

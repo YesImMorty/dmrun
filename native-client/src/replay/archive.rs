@@ -321,6 +321,18 @@ pub(super) fn encode_stream(
             out.extend(n.to_le_bytes());
         }
         out.extend(z);
+        for t in ticks {
+            let tick_num = t["tick"].as_u64().unwrap_or(e.start_tick as u64);
+            if let Some(markers) = t.get("markers").and_then(Value::as_array) {
+                for m in markers {
+                    let mut entry = m.clone();
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.entry("tick").or_insert_with(|| Value::from(tick_num));
+                    }
+                    index.markers.push(entry);
+                }
+            }
+        }
         index.total_ticks = e.end_tick;
         index.segments.push(e);
     }

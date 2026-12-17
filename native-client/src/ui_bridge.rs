@@ -2519,6 +2519,7 @@ async fn handle_studio_proxy_request(
         format!("{mapped_path}?{forwarded_query}")
     };
     let upstream_url = build_upstream_proxy_url(&upstream.base_url, &mapped_target);
+    let is_remote_upstream = is_remote_studio_upstream(&upstream.base_url);
 
     let method = req.method.to_ascii_uppercase();
     let is_head = method == "HEAD";
@@ -2693,7 +2694,7 @@ async fn handle_studio_proxy_request(
                 && status == 200
                 && content_type.to_ascii_lowercase().starts_with("text/html");
             let final_body = if is_studio_html && !is_head {
-                inject_studio_bridge_auth_html(&body, &shared.token)
+                inject_studio_bridge_auth_html(&body, &shared.token, is_remote_upstream)
             } else {
                 body
             };
@@ -3334,21 +3335,60 @@ fn cookie_matches_token(header: &str, name: &str, expected: &str) -> bool {
     false
 }
 
+/// Return `true` when the upstream Studio base URL points to a non-loopback host
+/// (e.g. a remote VPS Studio such as `https://studio.spacestation14cn.com`).
+fn is_remote_studio_upstream(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let Ok(parsed) = url::Url::parse(&candidate) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let d = domain.trim_end_matches('.').to_ascii_lowercase();
+            !d.is_empty() && d != "localhost"
+        }
+        Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => !ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// Propagate the UI bridge token into proxied Studio SPA HTML so its `<link>`, `<script>`,
 /// and runtime API/SSE/image calls authenticate seamlessly even if a WebView withholds or
-/// clobbers `127.0.0.1` cookies.
-fn inject_studio_bridge_auth_html(raw: &[u8], token: &str) -> Vec<u8> {
+/// clobbers `127.0.0.1` cookies. When proxying a remote Studio upstream, also inject
+/// `<meta name="dmrun-studio-remote" content="1">` so Studio's World Builder detects remote
+/// origin mode accurately even though the iframe itself is loaded from `127.0.0.1`.
+fn inject_studio_bridge_auth_html(raw: &[u8], token: &str, is_remote: bool) -> Vec<u8> {
     let Ok(mut html) = String::from_utf8(raw.to_vec()) else {
         return raw.to_vec();
     };
-    let meta = format!(r#"<meta name="dmrun-bridge-token" content="{token}">"#);
+    let mut metas = String::new();
     if !html.contains("dmrun-bridge-token") {
+        metas.push_str(&format!(
+            r#"<meta name="dmrun-bridge-token" content="{token}">"#
+        ));
+    }
+    if is_remote && !html.contains("dmrun-studio-remote") {
+        if !metas.is_empty() {
+            metas.push_str("\n    ");
+        }
+        metas.push_str(r#"<meta name="dmrun-studio-remote" content="1">"#);
+    }
+    if !metas.is_empty() {
         if let Some(pos) = html.find("</head>") {
-            html.insert_str(pos, &format!("    {meta}\n  "));
+            html.insert_str(pos, &format!("    {metas}\n  "));
         } else if let Some(pos) = html.find("<head>") {
-            html.insert_str(pos + "<head>".len(), &meta);
+            html.insert_str(pos + "<head>".len(), &metas);
         } else {
-            html.insert_str(0, &meta);
+            html.insert_str(0, &metas);
         }
     }
     html = html
@@ -5461,6 +5501,31 @@ mod tests {
                 "native_session_reset".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn studio_proxy_marks_remote_upstreams_via_meta_tag() {
+        assert!(!is_remote_studio_upstream(""));
+        assert!(!is_remote_studio_upstream("http://127.0.0.1:8394"));
+        assert!(!is_remote_studio_upstream("http://localhost:8394/studio"));
+        assert!(!is_remote_studio_upstream("http://[::1]:8394"));
+        assert!(is_remote_studio_upstream("https://studio.spacestation14cn.com"));
+        assert!(is_remote_studio_upstream("http://10.0.0.5:8394"));
+
+        let sample = br#"<!doctype html><html><head><link rel="stylesheet" href="./app.css"></head><body><script src="./app.js"></script></body></html>"#;
+
+        let local_html = String::from_utf8(inject_studio_bridge_auth_html(sample, "tok123", false)).unwrap();
+        assert!(local_html.contains(r#"<meta name="dmrun-bridge-token" content="tok123">"#));
+        assert!(!local_html.contains("dmrun-studio-remote"));
+        assert!(local_html.contains(r#"href="./app.css?dmrun_tok=tok123""#));
+        assert!(local_html.contains(r#"src="./app.js?dmrun_tok=tok123""#));
+
+        let remote_html = String::from_utf8(inject_studio_bridge_auth_html(sample, "tok123", true)).unwrap();
+        assert!(remote_html.contains(r#"<meta name="dmrun-bridge-token" content="tok123">"#));
+        assert!(remote_html.contains(r#"<meta name="dmrun-studio-remote" content="1">"#));
+        let head_end = remote_html.find("</head>").unwrap();
+        assert!(remote_html[..head_end].contains(r#"<meta name="dmrun-studio-remote" content="1">"#));
+        assert!(remote_html.contains(r#"src="./app.js?dmrun_tok=tok123""#));
     }
 }
 

@@ -25,6 +25,8 @@ pub(super) struct ActiveStageButton {
     pub(super) dragging: bool,
     pub(super) last_drag_ms: f64,
     pub(super) last_target: (u64, i32, i32, String),
+    pub(super) down_hit_is_actor: bool,
+    pub(super) down_target: (u64, i32, i32, String),
 }
 
 #[derive(Debug, Clone)]
@@ -167,11 +169,62 @@ impl StagePointerState {
             && dist_logical > crate::scene::flatten::DRAG_START_THRESHOLD_PX
     }
 
+    /// Returns `true` when `hit` landed on a non-HUD world actor (`rank >= 1`, i.e. mob/obj,
+    /// excluding floor/wall turfs `rank == 0` and screen HUD elements).
+    pub(super) fn is_world_actor_hit(
+        hit: &crate::scene::HitResult,
+        view: Option<&DecodedView>,
+    ) -> bool {
+        !hit.screen
+            && hit.id != 0
+            && view.is_some_and(|v| v.atoms.iter().any(|a| a.id == hit.id && a.rank >= 1))
+    }
+
+    /// Preserve a non-drag `Click` on a moving world actor (`rank >= 1`) when the sprite glides
+    /// out from under a nearly stationary cursor between `"down"` and `"up"`, causing `"up"`
+    /// hit-testing to fall through to empty space (`id == 0`) or a turf (`rank == 0`).
+    pub(super) fn resolve_preserved_actor_click(
+        &self,
+        button: i32,
+        x: f64,
+        y: f64,
+        up_hit: Option<&crate::scene::HitResult>,
+        view: Option<&DecodedView>,
+    ) -> Option<(u64, i32, i32, String)> {
+        let active = self.active_button.as_ref()?;
+        if active.button_num != button || active.dragging || !active.down_hit_is_actor {
+            return None;
+        }
+        let down_id = active.down_target.0;
+        if down_id == 0 {
+            return None;
+        }
+        let dist_css = (x - active.start_x).hypot(y - active.start_y);
+        if dist_css > crate::scene::flatten::DRAG_START_THRESHOLD_PX {
+            return None;
+        }
+        let fell_through = match up_hit {
+            None => true,
+            Some(h) if h.screen => false,
+            Some(h) if h.id == 0 => true,
+            Some(h) => view
+                .and_then(|v| v.atoms.iter().find(|a| a.id == h.id))
+                .is_some_and(|a| a.rank == 0),
+        };
+        if !fell_through {
+            return None;
+        }
+        let still_present =
+            view.is_some_and(|v| v.atoms.iter().any(|a| a.id == down_id && a.rank >= 1));
+        still_present.then(|| active.down_target.clone())
+    }
+
     /// Complete a matching button release with BYOND/Web-accurate packet ordering:
     /// - Drag release: `MouseDrop` -> `MouseUp` (server looks up `mouse_down` during `MouseDrop`).
     /// - Click release: `MouseUp` -> `Click` [-> `DblClick`] so SS13's `/client/MouseUp`
     ///   `COMPONENT_CLIENT_MOUSEUP_INTERCEPT` (`automatic_fire`) cancels THIS click rather than
     ///   leaving `click_intercept_time` dangling to swallow the next rapid click.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_button_up(
         &mut self,
@@ -183,6 +236,28 @@ impl StagePointerState {
         ctrl: bool,
         alt: bool,
         sl: String,
+        now_ms: f64,
+        actions: &mut Vec<WorkspaceAction>,
+    ) {
+        self.finish_button_up_with_click_override(
+            button, id, ix, iy, shift, ctrl, alt, sl, None, now_ms, actions,
+        );
+    }
+
+    /// Variant of [`Self::finish_button_up`] allowing a non-drag click to preserve a moving
+    /// world actor hit captured on `"down"` when `"up"` fell through to the floor behind it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_button_up_with_click_override(
+        &mut self,
+        button: i32,
+        id: u64,
+        ix: i32,
+        iy: i32,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        sl: String,
+        click_override: Option<(u64, i32, i32, String)>,
         now_ms: f64,
         actions: &mut Vec<WorkspaceAction>,
     ) {
@@ -227,16 +302,17 @@ impl StagePointerState {
                 alt,
                 sl: sl.clone(),
             }));
+            let (cid, cix, ciy, csl) = click_override.unwrap_or((id, ix, iy, sl));
             self.push_click_packets(
-                id,
-                ix,
-                iy,
+                cid,
+                cix,
+                ciy,
                 active.button_num,
                 active.button_name,
                 shift,
                 ctrl,
                 alt,
-                &sl,
+                &csl,
                 now_ms,
                 actions,
             );

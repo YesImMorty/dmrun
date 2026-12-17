@@ -2252,7 +2252,10 @@ class Game extends InGameShellController {
 
   /** A position-only delta usually preserves the previous sequence permutation. */
   private orderSlotsByDepth(ops: DrawOp[], previous?: readonly DrawOp[], previousOrder?: ReadonlyMap<DrawOp, number>): DrawOp[] {
-    if (previous?.length === ops.length) {
+    // Under SIDE_MAP, resolveSideMapOverlaps can reorder overlapping sprites out of
+    // monotonic compareDrawOps order (and fractional pixel_y deltas can introduce new
+    // overlaps without breaking compareDrawOps), so always run sortDrawOps.
+    if (previous?.length === ops.length && !ops.some(op => op.sideY !== undefined)) {
       const slots = this.orderSlots;
       slots.length = 0;
       let unique = true;

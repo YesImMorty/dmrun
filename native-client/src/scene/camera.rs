@@ -10,7 +10,9 @@ use crate::scene::flatten::{
     flatten_atom_animated, flatten_atom_with_side_map, is_secondary_map_screen_loc,
     parse_screen_positions,
 };
-use crate::scene::layer::{SIDE_MAP, compare_draw_ops, infer_side_map, order_grouped_ops};
+use crate::scene::layer::{
+    BACKGROUND_LAYER, EFFECTS_LAYER, SIDE_MAP, compare_draw_ops, infer_side_map, order_grouped_ops,
+};
 use crate::scene::transform::{Affine2D, inverse_point};
 use crate::scene::units::{LogicalPx, LogicalVec2, TILE_LOGICAL};
 use dmrun_client_core::animate::{CoreAnimTrack, tracks_end_time};
@@ -22,7 +24,9 @@ use std::sync::Arc;
 /// Re-exported from `dmrun-client-core` so Native and Web WASM share the exact same
 /// step/throw/trajectory glide interpolation (including `NO_STEPS = -1.0` snap).
 pub use dmrun_client_core::glide::{
-    StepGlide, compute_step_glide, compute_step_glide_with_authority, compute_trajectory_glide,
+    StepGlide, StepGlideBefore, compute_step_glide, compute_step_glide_with_authority,
+    compute_trajectory_glide, compute_trajectory_glide_for_motion,
+    compute_trajectory_glide_with_authority,
 };
 
 /// BYOND `map.zoom-mode` presentation filtering mode.
@@ -418,39 +422,16 @@ impl CameraFollow {
                     if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
                         let prev = self.atom_glides.get(&atom.id).copied();
                         let next_glide = if use_trajectory {
-                            {
-                                // Measure cadence on the server clock but sample the ongoing
-                                // curve on the local clock to preserve positional continuity.
-                                let mut live = compute_trajectory_glide(
-                                    prev, dx, dy, glide_size, tick_ms, now_ms,
-                                );
-                                if let (Some(g), Some(mut p), Some(wt)) =
-                                    (&mut live, prev, authority_time_ms)
-                                {
-                                    if let Some(last) = p.authority_time_ms {
-                                        p.t0_ms = now_ms - (wt - last);
-                                        if let Some(timed) = compute_trajectory_glide(
-                                            Some(p),
-                                            dx,
-                                            dy,
-                                            glide_size,
-                                            tick_ms,
-                                            now_ms,
-                                        ) {
-                                            g.cadence_ms = timed.cadence_ms;
-                                            if glide_size == 0. && dx.hypot(dy) <= 1.5 {
-                                                g.duration_ms = timed.duration_ms;
-                                            }
-                                        }
-                                    }
-                                }
-                                live
-                            }
-                            .map(|mut g| {
-                                g.authority_time_ms = authority_time_ms;
-                                g.pixel_only = !world_moved;
-                                g
-                            })
+                            compute_trajectory_glide_for_motion(
+                                prev,
+                                dx,
+                                dy,
+                                glide_size,
+                                tick_ms,
+                                now_ms,
+                                authority_time_ms,
+                                !world_moved,
+                            )
                         } else {
                             compute_step_glide_with_authority(
                                 prev,
@@ -1038,6 +1019,68 @@ fn compute_root_indices(ops: &[DrawOp]) -> Vec<usize> {
     out
 }
 
+/// Compare two top-level hit-test root ops (`a` vs `b`) in draw order (`Greater` = drawn in front).
+///
+/// Matches `order_grouped_ops` (baseline `compare_draw_ops` + BYOND 516 `SIDE_MAP` physical-Y
+/// overlap resolution in `resolve_side_map_overlaps`) so partitioned `HitTestCache::hit_test`
+/// agrees bit-for-bit with full `order_grouped_ops(static ∪ dynamic)`.
+fn compare_hit_root_ops(a: &DrawOp, b: &DrawOp, side_map: bool) -> Ordering {
+    if side_map {
+        let eligible = |op: &DrawOp| {
+            !op.screen
+                && op.layer < BACKGROUND_LAYER
+                && (op.layer / EFFECTS_LAYER).floor() as i64 <= 0
+                && op.side_y.is_some()
+        };
+        if a.plane == b.plane && eligible(a) && eligible(b) {
+            let band_a = (a.layer / EFFECTS_LAYER).floor() as i64;
+            let band_b = (b.layer / EFFECTS_LAYER).floor() as i64;
+            if band_a == band_b {
+                let tile = TILE_LOGICAL.get();
+                let vis_x_a = (a.tx as f32) * tile + a.px;
+                let vis_x_b = (b.tx as f32) * tile + b.px;
+                let vis_y_a = (a.ty as f32) * tile + a.py;
+                let vis_y_b = (b.ty as f32) * tile + b.py;
+                let pa = a.side_phys_y.or(a.side_y).unwrap_or(0.0);
+                let pb = b.side_phys_y.or(b.side_y).unwrap_or(0.0);
+                let overlaps = (vis_x_a - vis_x_b).abs() < tile
+                    && ((vis_y_a - vis_y_b).abs() < tile * 2.0 || (pa - pb).abs() < tile * 2.0);
+                if overlaps {
+                    let dp = pa - pb;
+                    if dp.abs() >= tile {
+                        // Larger physical Y is farther north (drawn earlier = Less).
+                        return if dp > 0.0 {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        };
+                    }
+                    if a.layer != b.layer {
+                        return a.layer.total_cmp(&b.layer);
+                    }
+                    if pa != pb {
+                        return if pa > pb {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        };
+                    }
+                    let sya = a.side_y.unwrap_or(0.0);
+                    let syb = b.side_y.unwrap_or(0.0);
+                    if sya != syb {
+                        return if sya > syb {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        };
+                    }
+                }
+            }
+        }
+    }
+    compare_draw_ops(a, b)
+}
+
 /// Cached depth-sorted hit-test op builder keyed by `(view_rev, anim.flick_rev())`.
 ///
 /// Partitions static atoms/screen elements (flattened and sorted once per view revision) from
@@ -1201,6 +1244,7 @@ impl HitTestCache {
                 self.static_has_groups,
                 None,
                 None,
+                self.cached_side_map,
                 camera,
                 cursor_logical,
                 now_ms,
@@ -1224,6 +1268,7 @@ impl HitTestCache {
                 self.dynamic_has_groups,
                 None,
                 None,
+                self.cached_side_map,
                 camera,
                 cursor_logical,
                 now_ms,
@@ -1245,6 +1290,7 @@ impl HitTestCache {
                 self.static_has_groups,
                 static_plane_override,
                 dyn_root_op,
+                self.cached_side_map,
                 camera,
                 cursor_logical,
                 now_ms,
@@ -1258,8 +1304,11 @@ impl HitTestCache {
 
         match (static_hit, dyn_hit) {
             (Some((sh, s_root)), Some((dh, d_root))) => {
-                if compare_draw_ops(&self.static_ops[s_root], &self.ordered_dynamic_ops[d_root])
-                    == Ordering::Greater
+                if compare_hit_root_ops(
+                    &self.static_ops[s_root],
+                    &self.ordered_dynamic_ops[d_root],
+                    self.cached_side_map,
+                ) == Ordering::Greater
                 {
                     Some(sh)
                 } else {
@@ -1459,6 +1508,7 @@ where
         has_groups,
         None,
         None,
+        false,
         camera,
         cursor_logical,
         now_ms,
@@ -1476,6 +1526,7 @@ fn hit_test_slice_with_rank<'a, F>(
     has_groups: bool,
     plane_modes: Option<&HashMap<i32, PlaneHitMode>>,
     early_stop_below: Option<&DrawOp>,
+    side_map: bool,
     camera: &CameraFollow,
     cursor_logical: LogicalVec2,
     now_ms: f64,
@@ -1514,7 +1565,14 @@ where
     for (idx, op) in ops.iter().enumerate().rev() {
         let root_idx = root_indices.map_or(idx, |roots| roots[idx]);
         if let Some(floor_root) = early_stop_below {
-            if compare_draw_ops(&ops[root_idx], floor_root) == Ordering::Less {
+            // Under `SIDE_MAP`, physical-Y interval overlaps can invert baseline `side_row`
+            // order within the same plane; only early-stop once scanning drops to a lower plane.
+            let stop = if side_map {
+                ops[root_idx].plane < floor_root.plane
+            } else {
+                compare_draw_ops(&ops[root_idx], floor_root) == Ordering::Less
+            };
+            if stop {
                 break;
             }
         }
@@ -3299,5 +3357,243 @@ mod tests {
             hit_stepped.id, 702,
             "under SIDE_MAP, south-edge step_y=-16 mob must stay behind southern airlock for hit testing"
         );
+    }
+
+    #[test]
+    fn camera_follow_non_eye_pixel_mob_and_walking_npc_stay_linear_with_authority_cadence() {
+        let mk_view = |mob_x: i32, mob_step_x: f32, npc_x: i32, wt: f64| -> DecodedView {
+            let mut v = empty_view(50, 50, 7, 7);
+            v.cz = Some(1);
+            v.tl = 0.5;
+            v.wt = Some(wt);
+            v.eye_id = Some(1);
+            v.mob_id = Some(1);
+            v.atoms.push(AtomRow {
+                id: 1,
+                x: 50,
+                y: 50,
+                rank: 2,
+                name: "player".into(),
+                app: Arc::new(App::default()),
+                glide: Some(8.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v.atoms.push(AtomRow {
+                id: 50,
+                x: mob_x,
+                y: 50,
+                rank: 2,
+                name: "pixel_mob".into(),
+                app: Arc::new(App {
+                    x: Some(mob_step_x),
+                    step: Some([mob_step_x, 0.0]),
+                    ..Default::default()
+                }),
+                glide: Some(10.5),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v.atoms.push(AtomRow {
+                id: 60,
+                x: npc_x,
+                y: 52,
+                rank: 2,
+                name: "lavaland_npc".into(),
+                app: Arc::new(App::default()),
+                glide: Some(8.0),
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v
+        };
+
+        let mut cam = CameraFollow::new(true);
+        let mut mob_total_px = 0.0f32;
+        let mut npc_x = 46i32;
+        cam.on_view(&mk_view(46, 0.0, npc_x, 10.0), 0.0);
+
+        let strides = [10.0f32, 11.0, 10.0, 11.0, 10.0, 11.0, 10.0, 11.0, 10.0, 11.0, 10.0, 11.0];
+        for (i, &stride) in strides.iter().enumerate() {
+            let tick_idx = i + 1;
+            mob_total_px += stride;
+            let mob_x = 46 + (mob_total_px / 32.0).floor() as i32;
+            let mob_step_x = mob_total_px - ((mob_x - 46) as f32 * 32.0);
+            if tick_idx % 4 == 0 {
+                npc_x += 1;
+            }
+            let wt = 10.0 + tick_idx as f64 * 0.5;
+            let now_ms = tick_idx as f64 * 50.0;
+            cam.on_view(&mk_view(mob_x, mob_step_x, npc_x, wt), now_ms);
+
+            let mob_g = cam.atom_glides.get(&50).copied().expect("pixel mob glide");
+            assert!(!mob_g.curved, "tick {tick_idx}: pixel mob must not use stop-start Hermite");
+            if tick_idx >= 3 {
+                assert_eq!(mob_g.authority_interval_ms, Some(50.0));
+                assert!(mob_g.before.is_some());
+            }
+            if tick_idx % 4 == 0 {
+                let npc_g = cam.atom_glides.get(&60).copied().expect("npc glide");
+                assert!(!npc_g.curved, "tick {tick_idx}: 1-tile walking NPC must stay linear");
+                if tick_idx >= 8 {
+                    assert_eq!(npc_g.authority_interval_ms, Some(200.0));
+                    assert!(npc_g.before.is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hit_test_cache_side_map_resolves_static_vs_dynamic_overlap_parity() {
+        let mut view = empty_view(10, 10, 3, 3);
+        // Tile (10, 10): static table/turf (rank=0 -> static_ops) with dynamic item on top
+        // shifted +20px (side_row=11 > table's side_row=10, but |side_phys_y delta| = 20 < 32
+        // so higher layer 3.0 beats 2.8 under BYOND 516 SIDE_MAP overlap rules!).
+        view.atoms.push(AtomRow {
+            id: 801,
+            x: 10,
+            y: 10,
+            rank: 0,
+            name: "static_table".into(),
+            app: Arc::new(App {
+                i: Some("table.dmi".into()),
+                p: Some(0),
+                l: Some(2.8),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        view.atoms.push(AtomRow {
+            id: 802,
+            x: 10,
+            y: 10,
+            rank: 1,
+            name: "table_cup".into(),
+            app: Arc::new(App {
+                i: Some("cup.dmi".into()),
+                p: Some(0),
+                l: Some(3.0),
+                y: Some(20.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        // Tile (12, 10) vs (12, 11): static southern wall/door (rank=0 -> static_ops, layer=3.1)
+        // must beat northern stepped mob (rank=2 -> dynamic_entries, layer=4.0, step_y=-16).
+        view.atoms.push(AtomRow {
+            id: 803,
+            x: 12,
+            y: 10,
+            rank: 0,
+            name: "south_door".into(),
+            app: Arc::new(App {
+                i: Some("door.dmi".into()),
+                p: Some(0),
+                l: Some(3.1),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        view.atoms.push(AtomRow {
+            id: 804,
+            x: 12,
+            y: 11,
+            rank: 2,
+            name: "north_mob".into(),
+            app: Arc::new(App {
+                i: Some("mob.dmi".into()),
+                p: Some(0),
+                l: Some(4.0),
+                y: Some(-16.0),
+                step: Some([0.0, -16.0]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        let mut cam = CameraFollow::new(false);
+        cam.on_view(&view, 0.0);
+        let sheet = Arc::new(DecodedSpriteSheet {
+            path: "opaque.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255u8; 32 * 32 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+
+        let anim = AnimationState::default();
+        let mut cache = HitTestCache::new();
+        cache.set_map_format(Some(SIDE_MAP));
+
+        // Origin is (7, 7), so tile (10, 10) spans [96..128, 96..128] and cup (+20y) spans
+        // [96..128, 116..148]; overlap point (112, 122) hits both static_table and table_cup.
+        let cup_probe = LogicalVec2::new(112.0, 122.0);
+        let cached_cup = cache
+            .hit_test(&view, 1, &anim, 0.0, 0.0, &cam, cup_probe, 0.0, 0.0, |_| {
+                Some(Arc::clone(&sheet))
+            })
+            .expect("should hit cup on table");
+        let full_ops = cache.get_ops(&view, 1, &anim, 0.0, 0.0);
+        let full_cup = hit_test(full_ops, &cam, cup_probe, 0.0, 0.0, |_| Some(Arc::clone(&sheet)))
+            .expect("full ops cup hit");
+        assert_eq!(
+            cached_cup.id, 802,
+            "dynamic item on table must beat static table under SIDE_MAP"
+        );
+        assert_eq!(cached_cup, full_cup);
+
+        // Tile (12, 10) spans [160..192, 96..128]; stepped north mob at (12, 11, y=-16) spans
+        // [160..192, 112..144]; overlap point (176, 120) hits both south_door and north_mob.
+        let door_probe = LogicalVec2::new(176.0, 120.0);
+        let cached_door = cache
+            .hit_test(&view, 1, &anim, 0.0, 0.0, &cam, door_probe, 0.0, 0.0, |_| {
+                Some(Arc::clone(&sheet))
+            })
+            .expect("should hit southern door");
+        let full_ops = cache.get_ops(&view, 1, &anim, 0.0, 0.0);
+        let full_door = hit_test(full_ops, &cam, door_probe, 0.0, 0.0, |_| {
+            Some(Arc::clone(&sheet))
+        })
+        .expect("full ops door hit");
+        assert_eq!(
+            cached_door.id, 803,
+            "static southern door must beat northern overhanging mob under SIDE_MAP"
+        );
+        assert_eq!(cached_door, full_door);
     }
 }

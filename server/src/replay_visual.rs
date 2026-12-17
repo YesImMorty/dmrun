@@ -1540,11 +1540,23 @@ fn sample(vm: &mut Vm, finishing: bool) {
             .filter(|&(z, cx, cy)| z > vm.maxz || cx * 16 >= vm.maxx || cy * 16 >= vm.maxy)
             .collect();
         chunks.extend(removed.iter().map(|&i| Chunk { i, rows: vec![] }));
+        let non_empty_text = |val: Option<&Value>| -> Option<String> {
+            let Value::Text(t) = val? else {
+                return None;
+            };
+            let s = t.flat();
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
         let mut mobs = Vec::new();
         for id in vm.world_by_kind[Kind::Mob as usize].iter() {
-            let (Some(o), Some((x, y, z))) = (vm.obj(id), vm.coords(id)) else {
+            let (Some(o), Some(turf_id)) = (vm.obj(id), vm.turf_of(id)) else {
                 continue;
             };
+            let Some(turf) = vm.obj(turf_id) else {
+                continue;
+            };
+            let (x, y, z) = turf.xyz;
             if large_map && !c.active_z.contains(&z) {
                 continue;
             }
@@ -1553,6 +1565,23 @@ fn sample(vm: &mut Vm, finishing: bool) {
                 .get_sym(sym::NAME)
                 .map(|v| vm.flat(v).to_string())
                 .unwrap_or_default();
+            let key_str = non_empty_text(o.vars.get_sym(sym::KEY))
+                .or_else(|| non_empty_text(o.vars.get_sym(sym::CKEY)))
+                .or_else(|| {
+                    o.vars
+                        .get_sym(sym::CLIENT)
+                        .and_then(Value::as_ref)
+                        .and_then(|cid| vm.obj(cid))
+                        .and_then(|co| {
+                            non_empty_text(co.vars.get_sym(sym::KEY))
+                                .or_else(|| non_empty_text(co.vars.get_sym(sym::CKEY)))
+                        })
+                });
+            let area_name = turf
+                .loc
+                .and_then(|aid| vm.obj(aid))
+                .filter(|ao| ao.kind == Kind::Area)
+                .and_then(|ao| non_empty_text(ao.vars.get_sym(sym::NAME)));
             let dead = o
                 .vars
                 .get(&vm.syms, "stat")
@@ -1568,7 +1597,15 @@ fn sample(vm: &mut Vm, finishing: bool) {
             } else if !dead {
                 c.dead.remove(&id.0);
             }
-            mobs.push(json!({"id":id.0,"name":name,"x":x,"y":y,"z":z}));
+            let mut mob = json!({"id":id.0,"name":name,"x":x,"y":y,"z":z});
+            if let Some(k) = key_str {
+                mob["key"] = k.into();
+                mob["player"] = true.into();
+            }
+            if let Some(area) = area_name {
+                mob["area"] = area.into();
+            }
+            mobs.push(mob);
         }
         let statpanels = if cfg.include_statpanel {
             PENDING_STAT.take().or_else(|| {

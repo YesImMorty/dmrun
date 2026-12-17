@@ -253,4 +253,92 @@ test('full-world replay synthesizes multiply lighting and hidden emissive plane 
   assert.equal(views[0].pipeline,true);
   assert.ok(views[0].screen.some(s=>s[3].p===10 && s[3].b===4 && ((s[3].f ?? 0) & 128)));
   assert.ok(views[0].screen.some(s=>s[3].p===-46 && s[3].rt?.startsWith('*')));
+  assert.ok(views[0].screen.every(s=>typeof s[0]==='number' && s[0]>=0x7FFF0000));
+});
+
+test('full-world replay pairs O_LIGHTING_VISUAL_PLANE with LIGHTING_PLANE into multiply composite plate using positive u64 IDs', async()=>{
+  const z4Tile=[201,17,8,0,'floor',{
+    i:'icons/turf/floors.dmi',s:'plating',p:-6,
+    o:[
+      {i:'icons/effects/lighting_object.dmi',p:10,l:0.02},
+      {i:'icons/effects/light_overlays/light_160.dmi',p:11,b:2,c:'#f56275',a:180},
+      {i:'icons/turf/floors/lava_mask.dmi',p:-46,c:'#000000'},
+      {i:'icons/turf/floors/lava_mask.dmi',p:-153,c:'#000000'},
+      {i:'icons/obj/doors/airlocks/station/overlays.dmi',s:'unres_1',p:25},
+    ],
+  }];
+  const screen=synthesizeReplayPlaneMasters([z4Tile]);
+  assert.ok(screen.every(s=>Number.isInteger(s[0]) && s[0]>=0x7FFF0000), 'all synthetic IDs must be positive u64s');
+  const lpMaster=screen.find(s=>s[3].p===10 && ((s[3].f ?? 0) & 128));
+  const opMaster=screen.find(s=>s[3].p===11 && ((s[3].f ?? 0) & 128));
+  const plateMaster=screen.find(s=>s[3].b===4 && ((s[3].f ?? 0) & 128));
+  assert.equal(lpMaster?.[3].rt, '*replay_light_10');
+  assert.equal(opMaster?.[3].rt, '*replay_olight_11');
+  assert.ok(plateMaster && plateMaster[3].p > 11 && plateMaster[3].p < 25, 'plate must sit between plane 11 and above-lighting plane 25');
+  const platePlane=plateMaster[3].p;
+  const lightRelay=screen.find(s=>s[3].rs==='*replay_light_10');
+  const olightRelay=screen.find(s=>s[3].rs==='*replay_olight_11');
+  assert.deepEqual([lightRelay?.[1], lightRelay?.[3].p, lightRelay?.[3].b, lightRelay?.[3].l], ['1,1', platePlane, 1, 1]);
+  assert.deepEqual([olightRelay?.[1], olightRelay?.[3].p, olightRelay?.[3].b, olightRelay?.[3].l], ['1,1', platePlane, 2, 2]);
+  assert.ok(screen.some(s=>s[3].p===-46 && s[3].rt==='*replay_hidden_-46'));
+  assert.ok(screen.some(s=>s[3].p===-153 && s[3].rt==='*replay_hidden_-153'));
+  assert.ok(!screen.some(s=>s[3].p===25), 'above-lighting plane 25 must not be altered');
+
+  // Unpaired overlay lighting stays hidden offscreen.
+  const solo=synthesizeReplayPlaneMasters([[202,17,8,0,'lamp',{i:'icons/effects/light_overlays/light_64.dmi',p:11,b:2}]]);
+  assert.equal(solo.length, 1);
+  assert.equal(solo[0][3].rt, '*replay_hidden_olight_11');
+
+  // Multi-Z additive lp+1 pairs automatically, while non-additive normal plane 11 is untouched.
+  const multiZ=synthesizeReplayPlaneMasters([[203,17,8,0,'t',{o:[
+    {i:'icons/effects/lighting_object.dmi',p:-90},
+    {i:'icons/effects/custom_glow.dmi',p:-89,b:2},
+  ]}]]);
+  assert.ok(multiZ.some(s=>s[3].p===-90 && s[3].rt==='*replay_light_-90'));
+  assert.ok(multiZ.some(s=>s[3].p===-89 && s[3].rt==='*replay_olight_-89'));
+  assert.ok(multiZ.some(s=>s[3].p===-88 && s[3].b===4));
+
+  const normalP11=synthesizeReplayPlaneMasters([[204,17,8,0,'t',{o:[
+    {i:'icons/effects/lighting_object.dmi',p:10},
+    {i:'icons/obj/poster.dmi',p:11,b:0},
+  ]}]]);
+  assert.ok(normalP11.some(s=>s[3].p===10 && s[3].b===4 && !s[3].rt));
+  assert.ok(!normalP11.some(s=>s[3].p===11));
+});
+
+test('ReplayPlayer supports jump, seek with coords, camera state and chat coordinates', async()=>{
+  const jumpBodies=[
+    {keyframe:true,world_time_start:0,ticks:[{
+      tick:0,wt:0,
+      chunks:[{z:1,cx:0,cy:0,rows:[[1,5,6,0,'floor',{}]]}],
+      mobs:[{id:10,name:'Alice',key:'alice99',player:true,area:'Bridge',x:5,y:6,z:1}],
+      chat:[{text:'Alice says, "Meet at Bridge"',x:5,y:6,z:1}],
+      markers:[{kind:'death',label:'Bob',x:12,y:14,z:2,mob_id:20}],
+    }]},
+    {keyframe:false,world_time_start:0.5,ticks:[{
+      tick:1,wt:0.5,
+      chunks:[{z:2,cx:0,cy:0,rows:[[2,12,14,1,'body',{}]]}],
+      mobs:[{id:10,name:'Alice',key:'alice99',player:true,area:'Engineering',x:12,y:14,z:2}],
+      chat:[{text:'Engineering alarm',x:12,y:14,z:2}],
+    }]},
+  ];
+  const arc=await decodeReplay(await encodeReplay(header,1,jumpBodies,false));
+  const views=[];
+  const player=new ReplayPlayer(arc,m=>{ if (m.t==='view') views.push(m); });
+  await player.seek(1);
+  assert.equal(player.state.chat.length, 2);
+  assert.deepEqual([player.state.chat[0].x, player.state.chat[0].y, player.state.chat[0].z], [5, 6, 1]);
+  assert.deepEqual([player.state.markers[0].x, player.state.markers[0].y, player.state.markers[0].z], [12, 14, 2]);
+  await player.control({action:'follow',mob_id:10});
+  assert.deepEqual([player.state.x, player.state.y, player.state.z], [12, 14, 2]);
+  await player.control({action:'jump',x:5,y:6,z:1,tick:0});
+  assert.equal(player.state.follow, undefined);
+  assert.equal(player.state.tick, 0);
+  assert.deepEqual([player.state.x, player.state.y, player.state.z], [5, 6, 1]);
+  assert.deepEqual(player.state.camera, [5, 6, 1]);
+  assert.equal(views.at(-1).cx, 5);
+  assert.equal(views.at(-1).cz, 1);
+  await player.control({action:'seek',tick:1,x:12,y:14,z:2});
+  assert.equal(player.state.tick, 1);
+  assert.deepEqual([player.state.x, player.state.y, player.state.z], [12, 14, 2]);
 });

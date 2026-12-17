@@ -1174,6 +1174,93 @@ pub fn check_and_advance_frame_deadline(
     }
 }
 
+/// Bounded phase/period display presentation clock (mirroring `client/src/game-feel.ts::FrameClock`).
+///
+/// Smooths swapchain VBlank wake jitter (e.g. DX12/Vulkan `AutoVsync` on 165 Hz displays) so
+/// consecutive frames advance glides evenly on the monitor's refresh cadence while immediately
+/// resynchronizing on real stalls (>40 ms), missed refreshes, or monitor refresh changes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameClock {
+    previous: Option<f64>,
+    sample: f64,
+    intervals: u32,
+    period: f64,
+}
+
+impl FrameClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn at(&mut self, stamp: f64) -> f64 {
+        if !stamp.is_finite() {
+            return self.sample;
+        }
+        let Some(prev) = self.previous else {
+            self.previous = Some(stamp);
+            self.intervals = 1;
+            self.period = 0.0;
+            self.sample = stamp;
+            return self.sample;
+        };
+        let elapsed = stamp - prev;
+        if elapsed == 0.0 {
+            return self.sample;
+        }
+        self.previous = Some(stamp);
+        if elapsed < 0.0 {
+            self.period = 0.0;
+            self.intervals = 1;
+            self.sample = stamp;
+            return self.sample;
+        }
+        let error = stamp - (self.sample + self.period);
+        if elapsed > 40.0
+            || self.period <= 0.0
+            || error.abs() > 5.0_f64.min(self.period * 0.65)
+        {
+            self.period = if self.period <= 0.0 && elapsed <= 40.0 {
+                elapsed
+            } else {
+                0.0
+            };
+            self.intervals = 1;
+            self.sample = stamp.max(self.sample);
+            return self.sample;
+        }
+        self.intervals = (self.intervals + 1).min(24);
+        self.period += (elapsed - self.period) / f64::from(self.intervals);
+        self.sample += self.period;
+        self.sample += (stamp - self.sample) * 0.16;
+        self.sample
+    }
+}
+
+/// Retry wakeup delay when in-flight GPU frames hit `max_in_flight`.
+///
+/// Under VSync or active movement glides on high-refresh displays (144–240 Hz, 4–7 ms period),
+/// sleeping 4–16 ms misses entire VBlanks and creates visible movement stutter; clamp focused
+/// VSync/gliding retries cleanly to `1..=4 ms`.
+pub fn compute_backpressure_retry_delay(
+    pacing: Option<Duration>,
+    effective_vsync: bool,
+    focused: bool,
+    active_glide: bool,
+) -> Duration {
+    if focused && (effective_vsync || active_glide) {
+        pacing.map_or(Duration::from_millis(2), |interval| {
+            (interval / 2).clamp(Duration::from_millis(1), Duration::from_millis(4))
+        })
+    } else {
+        (pacing.unwrap_or(Duration::from_millis(12)) / 2)
+            .clamp(Duration::from_millis(4), Duration::from_millis(16))
+    }
+}
+
 /// RAII guard requesting 1 ms Windows multimedia timer resolution (`timeBeginPeriod(1)`) so
 /// `winit`'s `ControlFlow::WaitUntil` wakes accurately for 90 / 120 / 144 / 165 / 240 FPS caps
 /// instead of quantizing to Windows' default 15.625 ms (64 Hz) scheduler tick.
@@ -1413,6 +1500,7 @@ pub struct DmrunApp {
     start_instant: Instant,
     last_frame: Instant,
     last_sim_at: Instant,
+    frame_clock: FrameClock,
     server_wt: f64,
     server_wt_anchor: Option<(f64, f64)>,
     server_tl: f64,
@@ -1659,6 +1747,7 @@ impl DmrunApp {
             start_instant: Instant::now(),
             last_frame: Instant::now(),
             last_sim_at: Instant::now(),
+            frame_clock: FrameClock::new(),
             server_wt: 0.0,
             server_wt_anchor: None,
             server_tl: 0.5,
@@ -4034,28 +4123,32 @@ impl DmrunApp {
                 }
             }
         }
-        let mut events = self.poll_replay();
+        let mut events: Vec<(Option<Instant>, SessionEvent)> = self
+            .poll_replay()
+            .into_iter()
+            .map(|ev| (None, ev))
+            .collect();
         if let Some(ws) = self.ws.as_mut() {
             ws.capture_pov(self.replay.recording());
-            let live = ws.poll_events();
-            for e in &live {
+            let live = ws.poll_events_timed();
+            for (_, e) in &live {
                 self.replay.tap(now_ms as u64, e);
             }
-            events.extend(live);
+            events.extend(live.into_iter().map(|(at, ev)| (Some(at), ev)));
         }
         if events.is_empty() {
             return;
         }
         let last_view_idx = events
             .iter()
-            .rposition(|ev| matches!(ev, SessionEvent::View(_)));
+            .rposition(|(_, ev)| matches!(ev, SessionEvent::View(_)));
         let mut iter = events.into_iter().enumerate().peekable();
-        while let Some((idx, ev)) = iter.next() {
+        while let Some((idx, (ev_at, ev))) = iter.next() {
             // Peek immediately following `ViewEdge` for `View` so `on_view_with_edge_forget`
             // receives this exact frame's `edgeForget` coordinates with zero frame lag.
             let next_edge_forget: Vec<(i32, i32)> = if matches!(ev, SessionEvent::View(_)) {
                 match iter.peek() {
-                    Some((_, SessionEvent::ViewEdge { edge_forget, .. })) => {
+                    Some((_, (_, SessionEvent::ViewEdge { edge_forget, .. }))) => {
                         edge_forget.iter().map(|&[x, y]| (x, y)).collect()
                     }
                     _ => Vec::new(),
@@ -4070,6 +4163,9 @@ impl DmrunApp {
             {
                 continue;
             }
+            let ev_now_ms = ev_at.map_or(now_ms, |at| {
+                at.saturating_duration_since(self.start_instant).as_secs_f64() * 1000.0
+            });
             match ev {
                 SessionEvent::Connecting(url) => {
                     self.workspace.connection_status = format!("Connecting to {url}...");
@@ -4157,14 +4253,14 @@ impl DmrunApp {
                     }
                     if let Some(wt) = view.wt {
                         self.server_wt = wt;
-                        self.server_wt_anchor = Some((wt, now_ms));
-                        self.pending_clock_sync = Some((wt, view.tl, now_ms));
-                        self.camera.sync_clock(wt, now_ms);
+                        self.server_wt_anchor = Some((wt, ev_now_ms));
+                        self.pending_clock_sync = Some((wt, view.tl, ev_now_ms));
+                        self.camera.sync_clock(wt, ev_now_ms);
                     }
                     self.server_tl = view.tl;
                     self.camera.smooth_camera = self.config.render.smooth_camera;
                     self.camera
-                        .on_view_with_edge_forget(&view, now_ms, &next_edge_forget);
+                        .on_view_with_edge_forget(&view, ev_now_ms, &next_edge_forget);
                     self.workspace.set_server_tl(view.tl);
                     self.audio.update_acoustic_grid(&view);
                     self.settings_drawer
@@ -4425,10 +4521,10 @@ impl DmrunApp {
                 }
                 SessionEvent::Clock { wt, tl } => {
                     self.server_wt = wt;
-                    self.server_wt_anchor = Some((wt, now_ms));
+                    self.server_wt_anchor = Some((wt, ev_now_ms));
                     self.server_tl = tl;
-                    self.pending_clock_sync = Some((wt, tl, now_ms));
-                    self.camera.sync_clock(wt, now_ms);
+                    self.pending_clock_sync = Some((wt, tl, ev_now_ms));
+                    self.camera.sync_clock(wt, ev_now_ms);
                     if let Some(view) = self.current_view.as_mut() {
                         view.wt = Some(wt);
                         if tl.is_finite() && tl > 0.0 {
@@ -5420,6 +5516,9 @@ impl DmrunApp {
                             );
                     }
                 }
+                let down_hit_is_actor = hit.as_ref().is_some_and(|h| {
+                    StagePointerState::is_world_actor_hit(h, self.current_view.as_ref())
+                });
                 let (id, ix, iy) = hit.map_or((0, 16, 16), |h| (h.id, h.ix + 1, h.iy + 1));
                 let bname = btn_name(button);
                 actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseDown {
@@ -5440,7 +5539,9 @@ impl DmrunApp {
                     start_logical: [point.x.get(), point.y.get()],
                     dragging: false,
                     last_drag_ms: f64::NEG_INFINITY,
-                    last_target: (id, ix, iy, sl),
+                    last_target: (id, ix, iy, sl.clone()),
+                    down_hit_is_actor,
+                    down_target: (id, ix, iy, sl),
                 });
             }
             "up" => {
@@ -5455,8 +5556,15 @@ impl DmrunApp {
                     &self.camera,
                     &self.assets,
                 );
+                let click_override = self.stage_pointer.resolve_preserved_actor_click(
+                    button,
+                    x,
+                    y,
+                    hit.as_ref(),
+                    self.current_view.as_ref(),
+                );
                 let (id, ix, iy) = hit.map_or((0, 16, 16), |h| (h.id, h.ix + 1, h.iy + 1));
-                self.stage_pointer.finish_button_up(
+                self.stage_pointer.finish_button_up_with_click_override(
                     button,
                     id,
                     ix,
@@ -5465,6 +5573,7 @@ impl DmrunApp {
                     ctrl,
                     alt,
                     sl,
+                    click_override,
                     now_ms,
                     actions,
                 );
@@ -5771,6 +5880,7 @@ impl DmrunApp {
                 }
                 self.swapchain_dirty = true;
                 self.static_present_count = 0;
+                self.frame_clock.reset();
                 tracing::info!("Updated swapchain present mode to {:?}", desired_mode);
             }
         }
@@ -5895,15 +6005,17 @@ impl DmrunApp {
             self.maybe_reveal_initial_window(state);
             let pacing = compute_target_frame_interval(
                 self.config.render.max_fps,
-                self.config.render.vsync,
+                effective_vsync,
                 state.gpu.info.is_low_vram(),
                 self.window_focused,
             );
-            self.next_redraw_at = Some(
-                Instant::now()
-                    + (pacing.unwrap_or(Duration::from_millis(12)) / 2)
-                        .clamp(Duration::from_millis(4), Duration::from_millis(16)),
+            let retry_delay = compute_backpressure_retry_delay(
+                pacing,
+                effective_vsync,
+                self.window_focused,
+                self.camera.has_active_glides(now_ms),
             );
+            self.next_redraw_at = Some(Instant::now() + retry_delay);
             return;
         }
 
@@ -6179,6 +6291,15 @@ impl DmrunApp {
                     return;
                 }
             };
+            // Re-sample presentation timestamp AFTER `get_current_texture()` returns (which may
+            // block 0–6+ ms waiting for DX12/Vulkan VBlank) and smooth it through `FrameClock` so
+            // glides advance evenly on the monitor's refresh cadence.
+            let acquired_ms = Instant::now()
+                .saturating_duration_since(self.start_instant)
+                .as_secs_f64()
+                * 1000.0;
+            let render_now_ms = self.frame_clock.at(acquired_ms);
+            let render_time_ds = self.current_time_ds(render_now_ms, render_now_ms / 1000.0);
             let mut encoder =
                 state
                     .gpu
@@ -6195,8 +6316,8 @@ impl DmrunApp {
                 &self.assets,
                 &self.config.render,
                 DpiScale::new(state.window.scale_factor() as f32),
-                now_ms,
-                time_ds,
+                render_now_ms,
+                render_time_ds,
                 Some(&live_extras),
             );
             let cache_hit = comp.telemetry.frame_cache_hit;
@@ -6283,6 +6404,12 @@ impl DmrunApp {
                 return;
             }
         };
+        let acquired_ms = Instant::now()
+            .saturating_duration_since(self.start_instant)
+            .as_secs_f64()
+            * 1000.0;
+        let render_now_ms = self.frame_clock.at(acquired_ms);
+        let render_time_ds = self.current_time_ds(render_now_ms, render_now_ms / 1000.0);
         let swapchain_view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -6326,8 +6453,8 @@ impl DmrunApp {
                 &self.assets,
                 &self.config.render,
                 dpi_scale,
-                now_ms,
-                time_ds,
+                render_now_ms,
+                render_time_ds,
                 Some(&live_extras),
             );
             Some(tex_id)
@@ -6379,8 +6506,8 @@ impl DmrunApp {
                         &self.assets,
                         &mut self.webview,
                         self.config.side_pane_width,
-                        now_ms,
-                        time_ds,
+                        render_now_ms,
+                        render_time_ds,
                     );
                     workspace_actions = acts;
                     let overlay_locale = UiLocale::from_code(&self.config.locale);
@@ -6527,6 +6654,7 @@ impl DmrunApp {
                 if let Some(host) = state.native_webview.as_ref() {
                     host.commit();
                 }
+                self.frame_clock.reset();
                 tracing::info!("Updated swapchain present mode to {:?}", desired_mode);
             }
             let render_copy = self.config.render.clone();
@@ -11367,6 +11495,8 @@ mod tests {
                 dragging,
                 last_drag_ms: f64::NEG_INFINITY,
                 last_target: (42, 16, 16, "8:16,8:16".into()),
+                down_hit_is_actor: false,
+                down_target: (42, 16, 16, "8:16,8:16".into()),
             });
         };
 
@@ -11431,9 +11561,198 @@ mod tests {
             dragging: false,
             last_drag_ms: f64::NEG_INFINITY,
             last_target: (42, 16, 16, "8:16,8:16".into()),
+            down_hit_is_actor: false,
+            down_target: (42, 16, 16, "8:16,8:16".into()),
         };
         assert!(!StagePointerState::exceeds_drag_threshold(&active, 108.0, 100.0, [54.0, 50.0]));
         assert!(StagePointerState::exceeds_drag_threshold(&active, 112.0, 100.0, [56.0, 50.0]));
+    }
+
+    #[test]
+    fn frame_clock_smooths_high_refresh_jitter_and_resets_cleanly_on_stalls() {
+        for hz in [60.0f64, 144.0, 165.0] {
+            let mut clock = FrameClock::new();
+            let period = 1000.0 / hz;
+            let jitter = [0.0, 1.1, -0.9, 0.7, -1.2, 0.4];
+            let mut raw_err = 0.0;
+            let mut filtered_err = 0.0;
+            let mut prev_raw = 0.0;
+            let mut prev_filtered = 0.0;
+            for i in 0..400 {
+                let stamp = i as f64 * period + jitter[i % jitter.len()];
+                let stamp = stamp.max(prev_raw + 0.001);
+                let out = clock.at(stamp);
+                if i > 40 {
+                    raw_err += ((stamp - prev_raw) - period).abs();
+                    filtered_err += ((out - prev_filtered) - period).abs();
+                }
+                if i > 0 {
+                    assert!(out >= prev_filtered, "FrameClock must stay monotonic");
+                }
+                assert!((out - stamp).abs() <= 2.5, "phase drift exceeded bound");
+                prev_raw = stamp;
+                prev_filtered = out;
+            }
+            assert!(
+                filtered_err < raw_err * 0.55,
+                "{hz}Hz jitter smoothing insufficient: filtered={filtered_err:.3} raw={raw_err:.3}"
+            );
+        }
+
+        // Duplicate timestamps, missed VBlanks, and long stalls jump immediately without replay.
+        let mut clock = FrameClock::new();
+        for stamp in [0.0, 16.0, 32.0, 32.0, 64.0, 80.0, 96.0, 4000.0, 4008.0, 4016.0] {
+            assert_eq!(clock.at(stamp), stamp);
+        }
+
+        // Backpressure retry delay never sleeps a full 6 ms 165 Hz frame when focused under VSync.
+        assert_eq!(
+            compute_backpressure_retry_delay(None, true, true, true),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            compute_backpressure_retry_delay(Some(Duration::from_millis(16)), true, true, true),
+            Duration::from_millis(4)
+        );
+        assert_eq!(
+            compute_backpressure_retry_delay(Some(Duration::from_millis(6)), false, true, true),
+            Duration::from_millis(3)
+        );
+        assert_eq!(
+            compute_backpressure_retry_delay(Some(Duration::from_millis(33)), true, false, false),
+            Duration::from_millis(16)
+        );
+    }
+
+    #[test]
+    fn stage_pointer_preserves_click_on_moving_actor_when_release_falls_through_to_floor() {
+        let mk_atom = |id: u64, rank: u8| AtomRow {
+            id,
+            x: 10,
+            y: 10,
+            rank,
+            name: format!("a{id}").into(),
+            app: Arc::new(App::default()),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let view = DecodedView {
+            is_delta: false,
+            mob_id: Some(1),
+            eye_id: Some(1),
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx: 10,
+            cy: 10,
+            cz: Some(1),
+            rx: 7,
+            ry: 7,
+            wt: Some(100.0),
+            tl: 0.5,
+            pipeline: true,
+            atoms: vec![mk_atom(10, 0), mk_atom(500, 2), mk_atom(501, 2)],
+            screen: Vec::new(),
+        };
+        let mk_hit = |id: u64, screen: bool| crate::scene::HitResult {
+            id,
+            ix: 15,
+            iy: 15,
+            screen,
+            plane: if screen { 20 } else { 0 },
+            layer: 4.0,
+        };
+
+        assert!(StagePointerState::is_world_actor_hit(&mk_hit(500, false), Some(&view)));
+        assert!(!StagePointerState::is_world_actor_hit(&mk_hit(10, false), Some(&view)));
+        assert!(!StagePointerState::is_world_actor_hit(&mk_hit(500, true), Some(&view)));
+
+        let press_actor = |ptr: &mut StagePointerState, dragging: bool, is_actor: bool| {
+            ptr.active_button = Some(ActiveStageButton {
+                button_num: 0,
+                button_name: "left",
+                start_x: 100.0,
+                start_y: 100.0,
+                start_logical: [50.0, 50.0],
+                dragging,
+                last_drag_ms: f64::NEG_INFINITY,
+                last_target: (500, 14, 18, "8:14,8:18".into()),
+                down_hit_is_actor: is_actor,
+                down_target: (500, 14, 18, "8:14,8:18".into()),
+            });
+        };
+
+        // 1. Moving mob glided off cursor between down/up -> release hits floor turf (10),
+        //    but Click preserves the pressed mob (500) while MouseUp still fires cleanly.
+        let mut ptr = StagePointerState::default();
+        press_actor(&mut ptr, false, true);
+        let turf_hit = mk_hit(10, false);
+        let preserved = ptr.resolve_preserved_actor_click(0, 102.0, 101.0, Some(&turf_hit), Some(&view));
+        assert_eq!(preserved, Some((500, 14, 18, "8:14,8:18".into())));
+        let mut actions = Vec::new();
+        ptr.finish_button_up_with_click_override(
+            0,
+            10,
+            16,
+            16,
+            false,
+            false,
+            false,
+            "8:16,8:16".into(),
+            preserved,
+            150.0,
+            &mut actions,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                WorkspaceAction::SendPacket(ClientPacket::MouseUp { id: 10, button: "left", .. }),
+                WorkspaceAction::SendPacket(ClientPacket::Click { id: 500, ix: 14, iy: 18, double: false, .. }),
+            ]
+        ));
+
+        // 2. Empty-space fall-through (`up_hit == None`) also preserves pressed actor.
+        press_actor(&mut ptr, false, true);
+        assert_eq!(
+            ptr.resolve_preserved_actor_click(0, 100.0, 100.0, None, Some(&view)),
+            Some((500, 14, 18, "8:14,8:18".into()))
+        );
+
+        // 3. Guardrails: never override drags, large cursor moves, HUD buttons, different actors,
+        //    non-actor down presses, or actors no longer present in `current_view.atoms`.
+        press_actor(&mut ptr, true, true);
+        assert_eq!(ptr.resolve_preserved_actor_click(0, 100.0, 100.0, Some(&turf_hit), Some(&view)), None);
+
+        press_actor(&mut ptr, false, true);
+        assert_eq!(ptr.resolve_preserved_actor_click(0, 112.0, 100.0, Some(&turf_hit), Some(&view)), None);
+
+        let hud_hit = mk_hit(999, true);
+        assert_eq!(ptr.resolve_preserved_actor_click(0, 100.0, 100.0, Some(&hud_hit), Some(&view)), None);
+
+        let other_mob_hit = mk_hit(501, false);
+        assert_eq!(ptr.resolve_preserved_actor_click(0, 100.0, 100.0, Some(&other_mob_hit), Some(&view)), None);
+
+        press_actor(&mut ptr, false, false);
+        assert_eq!(ptr.resolve_preserved_actor_click(0, 100.0, 100.0, Some(&turf_hit), Some(&view)), None);
+
+        let mut gone_view = view.clone();
+        gone_view.atoms.retain(|a| a.id != 500);
+        press_actor(&mut ptr, false, true);
+        assert_eq!(ptr.resolve_preserved_actor_click(0, 100.0, 100.0, Some(&turf_hit), Some(&gone_view)), None);
     }
 
     #[test]

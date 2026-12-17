@@ -33,25 +33,33 @@ function isLoopbackHost(host: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
 }
 
-function isRemoteStudioOrigin(): boolean {
+export function isRemoteStudioOrigin(): boolean {
+  if (typeof document !== "undefined") {
+    const meta = document.querySelector?.('meta[name="dmrun-studio-remote"]');
+    if (meta?.getAttribute("content")?.trim() === "1") {
+      return true;
+    }
+  }
   if (typeof window === "undefined" || !window.location?.hostname) return false;
   return !isLoopbackHost(window.location.hostname);
 }
 
-function isUnreachableRemoteLoopback(rawUrl: string): boolean {
+export function isUnreachableRemoteLoopback(rawUrl: string): boolean {
   if (!rawUrl || !isRemoteStudioOrigin()) return false;
   try {
-    const parsed = new URL(rawUrl, window.location.origin);
+    const base = typeof window !== "undefined" && window.location?.origin ? window.location.origin : undefined;
+    const parsed = base ? new URL(rawUrl, base) : new URL(rawUrl);
     return isLoopbackHost(parsed.hostname);
   } catch {
     return false;
   }
 }
 
-function buildLiveClientUrl(rawUrl: string): string {
+export function buildLiveClientUrl(rawUrl: string): string {
   if (!rawUrl) return "";
   try {
-    const parsed = new URL(rawUrl, window.location.origin);
+    const base = typeof window !== "undefined" && window.location?.origin ? window.location.origin : undefined;
+    const parsed = base ? new URL(rawUrl, base) : new URL(rawUrl);
     if (isLoopbackHost(parsed.hostname)) {
       if (isRemoteStudioOrigin()) return "";
       parsed.searchParams.set("autoconnect", "1");
@@ -212,7 +220,8 @@ export interface LiveMappingCallbacks {
 function safeHttpUrl(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return "";
   try {
-    const parsed = new URL(raw.trim(), window.location.origin);
+    const base = typeof window !== "undefined" && window.location?.origin ? window.location.origin : undefined;
+    const parsed = base ? new URL(raw.trim(), base) : new URL(raw.trim());
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
       return parsed.href;
     }
@@ -220,6 +229,32 @@ function safeHttpUrl(raw: string | null | undefined): string {
     // ignore invalid url
   }
   return "";
+}
+
+export function resolveLiveClientDisplayUrl(
+  resp: Pick<LiveStatusResponse, "public_url" | "http_url" | "target_url" | "url">,
+  matchedInst?: Pick<StudioLiveInstanceInfo, "public_url"> | null,
+  remote = isRemoteStudioOrigin(),
+): string {
+  const candidates = [
+    safeHttpUrl(resp.public_url),
+    safeHttpUrl(matchedInst?.public_url),
+    safeHttpUrl(resp.http_url),
+    safeHttpUrl(resp.target_url),
+    safeHttpUrl(resp.url),
+  ].filter(Boolean);
+  if (candidates.length === 0) return "";
+  if (remote) {
+    const nonLoopback = candidates.find((u) => {
+      try {
+        return !isLoopbackHost(new URL(u).hostname);
+      } catch {
+        return false;
+      }
+    });
+    if (nonLoopback) return nonLoopback;
+  }
+  return candidates[0];
 }
 
 function formatLiveValue(val: unknown): string {
@@ -400,6 +435,7 @@ export class LiveMappingController {
   private instanceName = "";
   private studioInstances: StudioLiveInstanceInfo[] = [];
   private selectedStudioInstanceId = "";
+  private pendingAutoAttachInstanceId = "";
   private errorMsg = "";
   private bootLogs: string[] = [];
   private snapshots: string[] = [];
@@ -483,7 +519,8 @@ export class LiveMappingController {
         e.preventDefault();
         const href = this.splitOpenTabLink.href;
         if (href) {
-          window.parent.postMessage({ type: "dmrun:open-external-url", url: href }, "*");
+          const targetOrigin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "*";
+          window.parent.postMessage({ type: "dmrun:open-external-url", url: href }, targetOrigin);
         }
       }
     };
@@ -544,6 +581,34 @@ export class LiveMappingController {
       this.startAbortCtrl = null;
     }, { once: true });
 
+    window.addEventListener(
+      "dmrun-studio-attach-instance",
+      (ev) => {
+        const detail = (ev as CustomEvent<{ instanceId?: string }>).detail;
+        const id = typeof detail?.instanceId === "string" ? detail.instanceId.trim() : "";
+        if (id) this.requestAutoAttachInstance(id);
+      },
+      { signal },
+    );
+
+    const initialInstance =
+      document.documentElement.dataset.pendingLiveInstance?.trim() ||
+      (() => {
+        try {
+          return new URLSearchParams(window.location.search).get("instance")?.trim() || "";
+        } catch {
+          return "";
+        }
+      })();
+    if (initialInstance) {
+      delete document.documentElement.dataset.pendingLiveInstance;
+      queueMicrotask(() => {
+        if (!this.signal.aborted) {
+          this.requestAutoAttachInstance(initialInstance);
+        }
+      });
+    }
+
     this.renderBar();
     this.renderVvPanel();
   }
@@ -590,6 +655,38 @@ export class LiveMappingController {
       this.renderBar();
       this.cb.onStateChanged();
     }
+  }
+
+  requestAutoAttachInstance(instanceId: string): void {
+    const targetId = instanceId.trim();
+    if (!targetId || this.signal.aborted) return;
+    if (document.documentElement.dataset.pendingLiveInstance === targetId) {
+      delete document.documentElement.dataset.pendingLiveInstance;
+    }
+    this.selectedStudioInstanceId = targetId;
+    if (!this.barOpen) {
+      this.barOpen = true;
+      this.barEl.hidden = false;
+      this.renderBar();
+      this.cb.onStateChanged();
+    }
+    if (api.demo) return;
+    if (this.phase === "ready" && this.instanceId === targetId) {
+      this.pendingAutoAttachInstanceId = "";
+      return;
+    }
+    if (!this.checkedInitialStatus) {
+      this.pendingAutoAttachInstanceId = targetId;
+      this.checkedInitialStatus = true;
+      void this.fetchStatus(true);
+      return;
+    }
+    if (this.pollInFlight) {
+      this.pendingAutoAttachInstanceId = targetId;
+      return;
+    }
+    this.pendingAutoAttachInstanceId = "";
+    void this.attachStudioInstance(targetId);
   }
 
   setSplitOpen(open: boolean): void {
@@ -887,12 +984,7 @@ export class LiveMappingController {
           i.base_url.replace(/\/+$/, "").toLowerCase() ===
             resp.http_url.replace(/\/+$/, "").toLowerCase()),
     );
-    const nextUrl =
-      safeHttpUrl(resp.public_url) ||
-      safeHttpUrl(matchedInst?.public_url) ||
-      safeHttpUrl(resp.http_url) ||
-      safeHttpUrl(resp.target_url) ||
-      safeHttpUrl(resp.url);
+    const nextUrl = resolveLiveClientDisplayUrl(resp, matchedInst);
     if (nextUrl) {
       this.httpUrl = nextUrl;
     } else if (this.phase === "idle") {
@@ -974,6 +1066,15 @@ export class LiveMappingController {
     if (prevPhase !== this.phase) {
       this.renderVvPanel();
       this.cb.onStateChanged();
+    }
+
+    if (this.pendingAutoAttachInstanceId && !api.demo && !this.signal.aborted) {
+      const pendingId = this.pendingAutoAttachInstanceId;
+      this.pendingAutoAttachInstanceId = "";
+      if (!(this.phase === "ready" && this.instanceId === pendingId)) {
+        this.selectedStudioInstanceId = pendingId;
+        void this.attachStudioInstance(pendingId);
+      }
     }
   }
 
@@ -1784,20 +1885,36 @@ export class LiveMappingController {
 
   openNativeGameWindow(): void {
     if (!this.httpUrl || !isEmbeddedInNativeApp()) return;
-    window.parent.postMessage(
-      {
-        type: "dmrun:open-native-game",
-        url: this.httpUrl,
-        playerName: "Mapper",
-        title: "DMRun Live Mapping",
-      },
-      window.location.origin,
-    );
+    if (isUnreachableRemoteLoopback(this.httpUrl)) {
+      toast(
+        liveText(
+          "当前远程实机仅绑定回环地址，未配置 public_url。请在服主台设置公开地址后再打开原生窗口。",
+          "Remote instance has no public_url configured — set public_url in Operator first.",
+        ),
+        true,
+      );
+      return;
+    }
+    const remote = isRemoteStudioOrigin();
+    const payload: Record<string, unknown> = {
+      type: "dmrun:open-native-game",
+      url: this.httpUrl,
+      title: this.instanceName || "DMRun Live Mapping",
+    };
+    if (!remote) {
+      payload.playerName = "Mapper";
+    }
+    window.parent.postMessage(payload, window.location.origin);
     toast(
-      liveText(
-        "已打开原生客户端窗口（Mapper）",
-        "Opened native client window (Mapper)",
-      ),
+      remote
+        ? liveText(
+            `已打开原生客户端窗口（${this.instanceName || this.httpUrl}）`,
+            `Opened native client window (${this.instanceName || this.httpUrl})`,
+          )
+        : liveText(
+            "已打开原生客户端窗口（Mapper）",
+            "Opened native client window (Mapper)",
+          ),
     );
   }
 
@@ -3148,16 +3265,22 @@ export class LiveMappingController {
       this.cb.onStateChanged();
     };
 
+    const unreachableLoopback = isUnreachableRemoteLoopback(this.httpUrl);
     const nativeBtn = isEmbeddedInNativeApp()
       ? el("button", "wb-live-btn wb-live-ctrl-native", liveText("原生窗口", "Native Window"))
       : null;
     if (nativeBtn) {
       nativeBtn.type = "button";
-      nativeBtn.title = liveText(
-        "在独立原生 wgpu 客户端窗口中运行实时映射测试",
-        "Open Live Mapping in native wgpu client window",
-      );
-      nativeBtn.disabled = !this.httpUrl;
+      nativeBtn.title = unreachableLoopback
+        ? liveText(
+            "当前远程实例仅绑定回环地址 127.0.0.1，未配置公开 URL（请在服主台设置 public_url）",
+            "Remote target is bound to loopback without a public_url (configure public_url in Operator)",
+          )
+        : liveText(
+            "在独立原生 wgpu 客户端窗口中运行实时映射测试",
+            "Open Live Mapping in native wgpu client window",
+          );
+      nativeBtn.disabled = !this.httpUrl || unreachableLoopback;
       nativeBtn.onclick = () => this.openNativeGameWindow();
     }
 
@@ -3168,7 +3291,6 @@ export class LiveMappingController {
     splitBtn.disabled = !this.httpUrl;
     splitBtn.onclick = () => this.setSplitOpen(!this.splitOpen);
 
-    const unreachableLoopback = isUnreachableRemoteLoopback(this.httpUrl);
     const openTabBtn = el("a", "wb-live-btn wb-live-link", "↗ " + tr("liveOpenTab"));
     if (this.httpUrl && !unreachableLoopback) {
       openTabBtn.href = buildLiveClientUrl(this.httpUrl);
@@ -3179,7 +3301,8 @@ export class LiveMappingController {
           e.preventDefault();
           const href = openTabBtn.href;
           if (href) {
-            window.parent.postMessage({ type: "dmrun:open-external-url", url: href }, "*");
+            const targetOrigin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "*";
+            window.parent.postMessage({ type: "dmrun:open-external-url", url: href }, targetOrigin);
           }
         }
       };

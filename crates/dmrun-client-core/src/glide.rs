@@ -19,6 +19,21 @@ pub const MAX_THROW_GLIDE_TILES: f32 = 8.0;
 /// before treating the jump as an instant teleport.
 pub const MAX_BURST_GLIDE_TILES: f32 = 4.0;
 
+/// One immediately preceding linear glide leg expressed relative to the new target.
+///
+/// When a smoothed display clock (`FrameClock`) samples slightly earlier than a newly
+/// arrived view's `t0_ms`, [`StepGlide::sample`] evaluates this prior leg instead of
+/// clamping flat at `u = 0` (mirroring Web `Glide.before`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StepGlideBefore {
+    pub t0_ms: f64,
+    pub duration_ms: f64,
+    pub ox: f32,
+    pub oy: f32,
+    pub dx: f32,
+    pub dy: f32,
+}
+
 /// Linear or C1-continuous Cubic Hermite glide state for a moving atom or camera eye.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StepGlide {
@@ -64,6 +79,9 @@ pub struct StepGlide {
     /// Decaying upper envelope of local minus server time, in milliseconds.
     #[serde(default)]
     pub phase_max_ms: Option<f64>,
+    /// One immediately preceding linear leg for smooth sampling when `now_ms < t0_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<StepGlideBefore>,
 }
 
 impl StepGlide {
@@ -72,6 +90,14 @@ impl StepGlide {
     pub fn sample(&self, now_ms: f64) -> [f32; 2] {
         if self.duration_ms <= 0.0 {
             return [0.0, 0.0];
+        }
+        if now_ms < self.t0_ms {
+            if let Some(b) = self.before {
+                if b.duration_ms > 0.0 {
+                    let rem = (1.0 - (now_ms - b.t0_ms) / b.duration_ms).clamp(0.0, 1.0) as f32;
+                    return [b.dx + b.ox * rem, b.dy + b.oy * rem];
+                }
+            }
         }
         let u = ((now_ms - self.t0_ms) / self.duration_ms).clamp(0.0, 1.0) as f32;
         if self.curved {
@@ -89,8 +115,16 @@ impl StepGlide {
     /// Instantaneous visual velocity `[vx, vy]` in pixels per millisecond at `now_ms`.
     #[inline]
     pub fn velocity_px_per_ms(&self, now_ms: f64) -> [f32; 2] {
-        if self.duration_ms <= 0.0 || now_ms < self.t0_ms || now_ms >= self.t0_ms + self.duration_ms
-        {
+        if self.duration_ms <= 0.0 || now_ms >= self.t0_ms + self.duration_ms {
+            return [0.0, 0.0];
+        }
+        if now_ms < self.t0_ms {
+            if let Some(b) = self.before {
+                if b.duration_ms > 0.0 && now_ms >= b.t0_ms && now_ms < b.t0_ms + b.duration_ms {
+                    let inv_b = 1.0 / (b.duration_ms as f32);
+                    return [-b.ox * inv_b, -b.oy * inv_b];
+                }
+            }
             return [0.0, 0.0];
         }
         let inv_d = 1.0 / (self.duration_ms as f32);
@@ -227,6 +261,7 @@ pub fn compute_step_glide_with_authority(
             authority_interval_ms: None,
             avg_step_px: None,
             phase_max_ms: None,
+            before: None,
         });
     }
 
@@ -260,6 +295,27 @@ pub fn compute_step_glide_with_authority(
         Some(prev_avg) => prev_avg * 0.8 + distance * 0.2,
         None => distance,
     };
+    // Keep only the immediately preceding linear leg so a smoothed display clock slightly
+    // earlier than `t0_ms` evaluates the previous segment continuously instead of clamping.
+    let elapsed_prev = previous.map_or(f64::INFINITY, |p| (now_ms - p.t0_ms).max(0.0));
+    let before = previous
+        .filter(|p| {
+            !p.curved
+                && same_direction
+                && p.duration_ms > 0.0
+                && elapsed_prev < p.duration_ms + tick_ms
+        })
+        .map(|p| {
+            let remaining = (1.0 - elapsed_prev / p.duration_ms).clamp(0.0, 1.0) as f32;
+            StepGlideBefore {
+                t0_ms: p.t0_ms,
+                duration_ms: p.duration_ms,
+                ox: p.ox,
+                oy: p.oy,
+                dx: ox - p.ox * remaining,
+                dy: oy - p.oy * remaining,
+            }
+        });
 
     // Maintain constant linear velocity (`total_dist / speed`) across early/late network
     // packets (matching Web `movement-glide.ts`), using server `authority_time_ms` cadence when
@@ -391,6 +447,7 @@ pub fn compute_step_glide_with_authority(
         authority_interval_ms: cadence.or(authority_interval),
         avg_step_px: Some(avg_step_px),
         phase_max_ms,
+        before,
     })
 }
 
@@ -429,6 +486,36 @@ pub fn compute_trajectory_glide_with_authority(
     tick_ms: f64,
     now_ms: f64,
     authority_time_ms: Option<f64>,
+) -> Option<StepGlide> {
+    compute_trajectory_glide_for_motion(
+        previous,
+        dx_tiles,
+        dy_tiles,
+        glide_size,
+        tick_ms,
+        now_ms,
+        authority_time_ms,
+        false,
+    )
+}
+
+/// Extended [`compute_trajectory_glide_with_authority`] that distinguishes true world movement
+/// (`pixel_only == false`) from within-tile `pixel_x`/`pixel_y` nudges (`pixel_only == true`).
+///
+/// World-moving linear continuations and sub-tile pixel steps delegate to
+/// [`compute_step_glide_with_authority`] for constant linear velocity with zero stop-start
+/// Hermite oscillation, while corners/turns, multi-tile throws, and pixel-only drops keep C1
+/// Cubic Hermite curves.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_trajectory_glide_for_motion(
+    previous: Option<StepGlide>,
+    dx_tiles: f32,
+    dy_tiles: f32,
+    glide_size: f32,
+    tick_ms: f64,
+    now_ms: f64,
+    authority_time_ms: Option<f64>,
+    pixel_only: bool,
 ) -> Option<StepGlide> {
     let tile = TILE_SIZE_PX;
     if !dx_tiles.is_finite()
@@ -543,18 +630,53 @@ pub fn compute_trajectory_glide_with_authority(
         let lag_ratio = f64::from((span_px / tile).clamp(0.85, 1.5));
         (target * lag_ratio.min(1.25)).clamp(tick_ms.min(380.0), 380.0)
     };
-    // Sustained straight pixel motion must not ease to a stop every tick.
-    // Keep Hermite interpolation for turns and one-shot nudges.
-    if dist_tiles < 0.95
-        && authority_interval_ms.is_some()
-        && previous.is_some_and(|p| p.dx == dx_tiles && p.dy == dy_tiles)
-        && cadence_ms <= tick_ms + 1.0
-    {
-        let stride = dist_tiles * tile;
+    let distance_px = f64::from(dist_tiles * tile);
+    let same_dir_recent = recent_prev.is_some_and(|p| {
+        !p.pixel_only
+            && same_axis_dir(dx_tiles, p.dx)
+            && same_axis_dir(dy_tiles, p.dy)
+            && {
+                let prev_dist = f64::from(p.dx.abs().max(p.dy.abs()) * tile);
+                prev_dist > 0.0 && (distance_px - prev_dist).abs() <= 2.5_f64.max(prev_dist * 0.35)
+            }
+    });
+    // Continuous straight walking (1-tile NPCs & mobs) and sub-tile pixel-stepping (tolerating
+    // Bresenham ±2.5px stride variation) must hold constant linear velocity instead of easing to
+    // zero at the end of every step and lunging at 1.25× on the next. Keep Cubic Hermite for
+    // corners/turns, multi-tile throws, and within-tile pixel-only nudges.
+    let linear_step = !pixel_only
+        && dist_tiles <= 1.5
+        && (glide_size > 0.0 || cadence_ms > 0.0)
+        && ((dist_tiles < 0.95 && glide_size > 0.0)
+            || (glide_size > 0.0 && prev_active.is_none())
+            || same_dir_recent);
+    if linear_step {
+        let eff_glide_size = if glide_size > 0.0 {
+            glide_size
+        } else {
+            let stride_px = recent_prev
+                .filter(|_| same_dir_recent)
+                .and_then(|p| p.avg_step_px)
+                .map_or(distance_px, |avg| avg * 0.8 + distance_px * 0.2);
+            if dist_tiles < 0.95 && cadence_ms <= tick_ms + 1.0 {
+                stride_px as f32
+            } else {
+                ((stride_px * tick_ms) / cadence_ms.max(tick_ms)) as f32
+            }
+        };
         let mut run = compute_step_glide_with_authority(
-            previous, dx_tiles, dy_tiles, stride, tick_ms, now_ms, auth,
+            previous,
+            dx_tiles,
+            dy_tiles,
+            eff_glide_size,
+            tick_ms,
+            now_ms,
+            auth,
         )?;
         run.cadence_ms = cadence_ms;
+        if run.authority_interval_ms.is_none() {
+            run.authority_interval_ms = authority_interval_ms;
+        }
         return Some(run);
     }
     let duration_ms = if dist_tiles < 0.95 && auth.is_some() {
@@ -622,11 +744,12 @@ pub fn compute_trajectory_glide_with_authority(
         my,
         curved: true,
         cadence_ms,
-        pixel_only: false,
+        pixel_only,
         authority_time_ms: auth,
         authority_interval_ms,
         avg_step_px: None,
         phase_max_ms: None,
+        before: None,
     })
 }
 
@@ -901,6 +1024,7 @@ mod tests {
             authority_interval_ms: None,
             avg_step_px: None,
             phase_max_ms: None,
+            before: None,
         };
         let fresh = compute_trajectory_glide(Some(fast_prev), -1.0, 0.0, 0.0, 50.0, 5000.0)
             .expect("fresh move");
@@ -1093,5 +1217,161 @@ mod tests {
             "burst catch-up duration must stay bounded, got {}",
             g4.duration_ms
         );
+    }
+
+    #[test]
+    fn step_glide_before_leg_samples_previous_segment_continuously_and_serde_stays_compatible() {
+        let mut g = compute_step_glide_with_authority(
+            None,
+            -1.0,
+            0.0,
+            32.0 / 3.0,
+            50.0,
+            10.0,
+            Some(1000.0),
+        )
+        .expect("step 0");
+        assert!(g.before.is_none());
+
+        for i in 1..20 {
+            let t = 10.0 + i as f64 * 150.0;
+            let next = compute_step_glide_with_authority(
+                Some(g),
+                -1.0,
+                0.0,
+                32.0 / 3.0,
+                50.0,
+                t,
+                Some(1000.0 + i as f64 * 150.0),
+            )
+            .expect("step i");
+            assert!(next.before.is_some(), "step {i} must preserve previous leg");
+            for age in [0.0, 0.5, 4.0, 9.0, 16.0] {
+                let sample_next = next.sample(t - age)[0];
+                let sample_prev = g.sample(t - age)[0];
+                assert!(
+                    (sample_next + 32.0 - sample_prev).abs() < 1e-3,
+                    "step {i} age={age}: before leg mismatch ({sample_next} vs {sample_prev})"
+                );
+            }
+            assert!(
+                next.velocity_px_per_ms(t - 4.0)[0] > 0.0,
+                "velocity before t0_ms must follow previous leg"
+            );
+            g = next;
+        }
+
+        // Round-trip serialization with `before: Some(...)`.
+        let json_with_before = serde_json::to_string(&g).unwrap();
+        assert!(json_with_before.contains("\"before\""));
+        let decoded: StepGlide = serde_json::from_str(&json_with_before).unwrap();
+        assert_eq!(decoded, g);
+
+        // Long pause clears `before`, and `None` is omitted from serialized JSON.
+        let paused = compute_step_glide_with_authority(
+            Some(g),
+            -1.0,
+            0.0,
+            32.0 / 3.0,
+            50.0,
+            10_000.0,
+            Some(20_000.0),
+        )
+        .expect("paused step");
+        assert!(paused.before.is_none());
+        let json_no_before = serde_json::to_string(&paused).unwrap();
+        assert!(!json_no_before.contains("\"before\""));
+        let decoded_no_before: StepGlide = serde_json::from_str(&json_no_before).unwrap();
+        assert_eq!(decoded_no_before, paused);
+    }
+
+    #[test]
+    fn trajectory_glide_holds_constant_linear_velocity_for_pixel_mobs_and_walking_npcs() {
+        // 1. Continuous pixel-stepped mob alternating Bresenham 10, 11, 10, 11 px/tick.
+        let strides = [10.0f32, 11.0, 10.0, 11.0, 10.0, 11.0, 10.0, 11.0, 10.0, 11.0];
+        let mut prev: Option<StepGlide> = None;
+        for (i, &px) in strides.iter().enumerate() {
+            let t = i as f64 * 50.0;
+            let now = t + [0.0, 3.0, -2.0, 4.0][i % 4];
+            let g = compute_trajectory_glide_for_motion(
+                prev,
+                -px / 32.0,
+                0.0,
+                10.5,
+                50.0,
+                now,
+                Some(t),
+                false,
+            )
+            .expect("pixel mob step");
+            assert!(!g.curved, "pixel-stepped mob step {i} must stay linear");
+            if i >= 3 {
+                let v_start = g.velocity_px_per_ms(now)[0];
+                let v_end = g.velocity_px_per_ms(now + g.duration_ms - 1.0)[0];
+                assert!(
+                    (v_start - v_end).abs() < 1e-6,
+                    "step {i} must not brake at end of tick: start={v_start} end={v_end}"
+                );
+                assert!(
+                    (v_start - 10.5 / 50.0).abs() < 0.015,
+                    "step {i} velocity drifted from 0.21 px/ms: got {v_start}"
+                );
+            }
+            prev = Some(g);
+        }
+
+        // 2. 1-tile walking NPC (`dist_tiles == 1.0`, `glide_size = 8.0` -> 200ms/tile).
+        let mut npc_prev: Option<StepGlide> = None;
+        for i in 0..8 {
+            let t = i as f64 * 200.0;
+            let g = compute_trajectory_glide_for_motion(
+                npc_prev,
+                -1.0,
+                0.0,
+                8.0,
+                50.0,
+                t,
+                Some(t),
+                false,
+            )
+            .expect("npc step");
+            assert!(!g.curved, "1-tile walking NPC step {i} must stay linear");
+            let v_start = g.velocity_px_per_ms(t)[0];
+            let v_late = g.velocity_px_per_ms(t + g.duration_ms * 0.9)[0];
+            assert!(
+                (v_start - v_late).abs() < 1e-6,
+                "walking NPC step {i} must not brake before next step: start={v_start} late={v_late}"
+            );
+            npc_prev = Some(g);
+        }
+
+        // 3. Mid-glide 90° turn keeps Cubic Hermite corner smoothing.
+        let last_t = 7.0 * 200.0;
+        let turn = compute_trajectory_glide_for_motion(
+            npc_prev,
+            0.0,
+            -1.0,
+            8.0,
+            50.0,
+            last_t + 100.0,
+            Some(last_t + 200.0),
+            false,
+        )
+        .expect("corner turn");
+        assert!(turn.curved, "90-degree turn must stay Cubic Hermite curved");
+
+        // 4. Within-tile pixel-only nudge keeps Cubic Hermite and `pixel_only == true`.
+        let nudge = compute_trajectory_glide_for_motion(
+            None,
+            -8.0 / 32.0,
+            0.0,
+            8.0,
+            50.0,
+            100.0,
+            Some(100.0),
+            true,
+        )
+        .expect("pixel nudge");
+        assert!(nudge.curved && nudge.pixel_only);
     }
 }

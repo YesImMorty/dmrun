@@ -173,6 +173,47 @@ export function trajectoryGlide(
     ? prevCadence * 0.6 + validDt * 0.4
     : (validDt ?? prevCadence ?? 0);
 
+  const distancePx = distTiles * TILE;
+  const prevDistPx = previous ? Math.max(Math.abs(previous.dx), Math.abs(previous.dy)) * TILE : 0;
+  const sameAxis = (a: number, b: number) =>
+    (Math.abs(a) < 1e-4 && Math.abs(b) < 1e-4)
+    || (Math.abs(a) >= 1e-4 && Math.abs(b) >= 1e-4 && Math.sign(a) === Math.sign(b));
+  const sameDirRecent = Boolean(
+    recent && previous && !previous.pixelOnly
+    && sameAxis(dx, previous.dx) && sameAxis(dy, previous.dy)
+    && prevDistPx > 0 && Math.abs(distancePx - prevDistPx) <= Math.max(2.5, prevDistPx * 0.35),
+  );
+  // Continuous straight walking (1-tile NPCs & mobs) and sub-tile pixel-stepping (tolerating
+  // Bresenham ±2.5px stride variation) hold constant linear velocity instead of braking to zero
+  // at every step and lunging at 1.25× on the next. Keep Cubic Hermite for turns, multi-tile
+  // throws, and within-tile pixel-only nudges.
+  const linearStep = !pixelOnly && distTiles <= 1.5 && (glideSize > 0 || cadenceMs > 0) && (
+    (distTiles < 0.95 && glideSize > 0)
+    || (glideSize > 0 && !active)
+    || sameDirRecent
+  );
+  if (linearStep) {
+    let tileMs: number;
+    if (glideSize > 0) {
+      tileMs = (TILE / glideSize) * tickMs;
+    } else {
+      const stridePx = sameDirRecent && previous?.avgStepPx !== undefined
+        ? previous.avgStepPx * 0.8 + distancePx * 0.2
+        : distancePx;
+      const effSpeed = distTiles < 0.95 && cadenceMs <= tickMs + 1
+        ? stridePx
+        : (stridePx * tickMs) / Math.max(tickMs, cadenceMs);
+      tileMs = (TILE / Math.max(1e-4, effSpeed)) * tickMs;
+    }
+    const run = stepGlide(previous, dx, dy, tileMs, tickMs, now, authorityTime);
+    run.cadenceMs = cadenceMs;
+    if (run.authorityInterval === undefined && authorityTime !== undefined) {
+      run.authorityInterval = validDt;
+    }
+    run.pixelOnly = false;
+    return run;
+  }
+
   let ms: number;
   if (distTiles > 1.5) {
     const speed = glideSize > 0 ? glideSize : 12;

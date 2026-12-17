@@ -71,10 +71,15 @@ const parseTheme = (r?: string | null): ThemeMode | undefined =>
   r === "light" || r === "dark" || r === "system" ? r : undefined;
 const personaView = parseView(q.get("persona"));
 let activeAtelierTool = parseTool(q.get("tool")) ?? parseTool(q.get("persona"));
-if (q.has("token") || q.has("dmrun_tok")) {
+const initialInstanceHint = q.get("instance")?.trim() ?? "";
+if (initialInstanceHint) {
+  rootEl.dataset.pendingLiveInstance = initialInstanceHint;
+}
+if (q.has("token") || q.has("dmrun_tok") || q.has("instance")) {
   if (q.has("token")) preference("token", api.token);
   q.delete("token");
   q.delete("dmrun_tok");
+  q.delete("instance");
   try {
     history.replaceState(history.state, "", url);
   } catch {
@@ -100,10 +105,32 @@ const route = (): View => {
   return Object.hasOwn(views, name) ? name as View : (personaView ?? "overview");
 };
 let view = route(),
-  selected = "",
+  selected = initialInstanceHint,
   info: Info = {},
   instances: Instance[] = [],
   life = new AbortController();
+let lastNotifiedView = "";
+let lastNotifiedTool = "";
+function notifyParentViewChanged() {
+  if (!embedded || parent === window) return;
+  const curTool = view === "atelier" ? (activeAtelierTool ?? "world") : "";
+  if (view === lastNotifiedView && curTool === lastNotifiedTool) return;
+  lastNotifiedView = view;
+  lastNotifiedTool = curTool;
+  try {
+    const targetOrigin = location.origin && location.origin !== "null" ? location.origin : "*";
+    parent.postMessage(
+      {
+        type: "dmrun:studio-view-changed",
+        view,
+        ...(curTool ? { tool: curTool } : {}),
+      },
+      targetOrigin,
+    );
+  } catch {
+    /* ignore postMessage failure */
+  }
+}
 let status = "connecting", authDialog: HTMLDialogElement | undefined;
 const header = el("header", "topbar"),
   banner = el("aside", "demo-banner"),
@@ -276,11 +303,29 @@ if (embedded) {
       applyTheme();
     }
     const nl = parseLang(m.lang), nt = parseTool(m.tool), nv = parseView(m.view);
+    const instHint = typeof m.instance === "string" ? m.instance.trim() : "";
     if (nl && nl !== language) { setLanguage(nl); langChanged = true; }
     if (nt && nt !== activeAtelierTool) { activeAtelierTool = nt; navChanged = true; }
-    if (nv && nv !== view) { view = nv; navChanged = true; }
+    if (nv && nv !== view) {
+      view = nv;
+      if (location.hash !== "#" + nv) {
+        try {
+          history.replaceState(null, "", "#" + nv);
+        } catch {
+          /* ignore hash update failure */
+        }
+      }
+      navChanged = true;
+    }
+    if (instHint) {
+      selected = instHint;
+      rootEl.dataset.pendingLiveInstance = instHint;
+    }
     if (navChanged) render();
     else if (langChanged) handleLanguageChanged();
+    if (instHint) {
+      window.dispatchEvent(new CustomEvent("dmrun-studio-attach-instance", { detail: { instanceId: instHint } }));
+    }
   });
 }
 function handleLanguageChanged() {
@@ -317,6 +362,7 @@ function render() {
     return;
   }
   if (!canView(view)) view = "overview";
+  notifyParentViewChanged();
   const root = el("div", "view " + view);
   main.append(root);
   const ctx: Context = {
@@ -516,7 +562,15 @@ async function boot(demo = location.protocol === "file:") {
   }
   render();
   if (embedded && parent !== window) {
-    parent.postMessage({ type: "dmrun-studio-ready", status, view }, location.origin);
+    parent.postMessage(
+      {
+        type: "dmrun-studio-ready",
+        status,
+        view,
+        ...(view === "atelier" ? { tool: activeAtelierTool ?? "world" } : {}),
+      },
+      location.origin,
+    );
   }
 }
 run(boot);

@@ -205,7 +205,6 @@ pub fn resolve_side_map_overlaps<T>(items: &mut [T], key_fn: impl Fn(&T) -> Side
                 }
 
                 let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
-                let mut in_deg: Vec<i32> = vec![0; m];
 
                 for i in 0..m {
                     let ki = keys[start + i];
@@ -223,12 +222,10 @@ pub fn resolve_side_map_overlaps<T>(items: &mut [T], key_fn: impl Fn(&T) -> Side
                             if (ki.vis_x - kj.vis_x).abs() >= TILE_SIZE_PX {
                                 continue;
                             }
-                            let pj = phys_y[j];
-                            if (ki.vis_y - kj.vis_y).abs() >= TILE_SIZE_PX * 2.0
-                                && (pi - pj).abs() >= TILE_SIZE_PX * 2.0
-                            {
+                            if (ki.vis_y - kj.vis_y).abs() >= TILE_SIZE_PX {
                                 continue;
                             }
+                            let pj = phys_y[j];
                             let dp = pi - pj;
                             let i_before_j = if dp.abs() >= TILE_SIZE_PX {
                                 dp > 0.0
@@ -247,62 +244,112 @@ pub fn resolve_side_map_overlaps<T>(items: &mut [T], key_fn: impl Fn(&T) -> Side
                             };
                             if i_before_j {
                                 adj[i].push(j);
-                                in_deg[j] += 1;
                             } else {
                                 adj[j].push(i);
-                                in_deg[i] += 1;
                             }
                         }
                     }
                 }
 
-                let mut heap: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
-                for (k, &deg) in in_deg.iter().enumerate() {
-                    if deg == 0 {
-                        heap.push(Reverse(k));
-                    }
-                }
+                // Iterative Tarjan SCC condensation: topologically orders SCCs by each
+                // component's minimum baseline index and emits multi-node cycles in their
+                // original baseline order so any cycle breaks locally at its own row/column.
+                let mut index_counter = 0u32;
+                let mut indices = vec![u32::MAX; m];
+                let mut lowlink = vec![0u32; m];
+                let mut on_stack = vec![false; m];
+                let mut tarjan_stack: Vec<usize> = Vec::with_capacity(m);
+                let mut call_stack: Vec<(usize, usize)> = Vec::new();
+                let mut comp_of = vec![0usize; m];
+                let mut sccs: Vec<Vec<usize>> = Vec::with_capacity(m);
 
-                let mut placed = vec![false; m];
-                let mut order = Vec::with_capacity(m);
-                while order.len() < m {
-                    let u = loop {
-                        if let Some(Reverse(cand)) = heap.pop() {
-                            if !placed[cand] {
-                                break cand;
+                for start_v in 0..m {
+                    if indices[start_v] != u32::MAX {
+                        continue;
+                    }
+                    indices[start_v] = index_counter;
+                    lowlink[start_v] = index_counter;
+                    index_counter += 1;
+                    on_stack[start_v] = true;
+                    tarjan_stack.push(start_v);
+                    call_stack.push((start_v, 0));
+
+                    while let Some((u, ei)) = call_stack.last_mut() {
+                        let u = *u;
+                        let e = *ei;
+                        if e < adj[u].len() {
+                            *ei = e + 1;
+                            let v = adj[u][e];
+                            if indices[v] == u32::MAX {
+                                indices[v] = index_counter;
+                                lowlink[v] = index_counter;
+                                index_counter += 1;
+                                on_stack[v] = true;
+                                tarjan_stack.push(v);
+                                call_stack.push((v, 0));
+                            } else if on_stack[v] {
+                                lowlink[u] = lowlink[u].min(indices[v]);
                             }
                         } else {
-                            let mut best: Option<usize> = None;
-                            for k in 0..m {
-                                if placed[k] {
-                                    continue;
-                                }
-                                let pick = match best {
-                                    None => true,
-                                    Some(b) => {
-                                        let lk = keys[start + k].layer;
-                                        let lb = keys[start + b].layer;
-                                        lk < lb || (lk == lb && phys_y[k] > phys_y[b])
-                                    }
-                                };
-                                if pick {
-                                    best = Some(k);
-                                }
+                            call_stack.pop();
+                            if let Some(&(parent, _)) = call_stack.last() {
+                                lowlink[parent] = lowlink[parent].min(lowlink[u]);
                             }
-                            break best.unwrap();
-                        }
-                    };
-                    placed[u] = true;
-                    order.push(u);
-                    for &v in &adj[u] {
-                        if !placed[v] {
-                            in_deg[v] -= 1;
-                            if in_deg[v] == 0 {
-                                heap.push(Reverse(v));
+                            if lowlink[u] == indices[u] {
+                                let cid = sccs.len();
+                                let mut members = Vec::new();
+                                loop {
+                                    let w = tarjan_stack.pop().unwrap();
+                                    on_stack[w] = false;
+                                    comp_of[w] = cid;
+                                    members.push(w);
+                                    if w == u {
+                                        break;
+                                    }
+                                }
+                                if members.len() > 1 {
+                                    members.sort_unstable();
+                                }
+                                sccs.push(members);
                             }
                         }
                     }
                 }
+
+                let num_sccs = sccs.len();
+                let mut scc_adj: Vec<Vec<usize>> = vec![Vec::new(); num_sccs];
+                let mut scc_in_deg: Vec<u32> = vec![0; num_sccs];
+                for u in 0..m {
+                    let cu = comp_of[u];
+                    for &v in &adj[u] {
+                        let cv = comp_of[v];
+                        if cu != cv {
+                            scc_adj[cu].push(cv);
+                            scc_in_deg[cv] += 1;
+                        }
+                    }
+                }
+
+                let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+                for (cid, &deg) in scc_in_deg.iter().enumerate() {
+                    if deg == 0 {
+                        heap.push(Reverse((sccs[cid][0], cid)));
+                    }
+                }
+
+                let mut order = Vec::with_capacity(m);
+                while let Some(Reverse((_, cid))) = heap.pop() {
+                    for &v in &sccs[cid] {
+                        order.push(v);
+                    }
+                    for &next_cid in &scc_adj[cid] {
+                        scc_in_deg[next_cid] -= 1;
+                        if scc_in_deg[next_cid] == 0 {
+                            heap.push(Reverse((sccs[next_cid][0], next_cid)));
+                        }
+                    }
+                }
+                debug_assert_eq!(order.len(), m);
 
                 // Reorder `items[start..end]` in-place by applying permutation `order`.
                 let mut pos_of: Vec<usize> = (0..m).collect();
@@ -522,5 +569,114 @@ mod tests {
         assert!(build_fog_grid(Some("0"), Some("000"), None, 1, 1).is_none());
         assert!(build_fog_grid(None, Some("0"), None, -1, 1).is_none());
         assert!(build_fog_grid(None, Some("0"), None, i32::MAX, i32::MAX).is_none());
+    }
+
+    #[test]
+    fn resolve_side_map_overlaps_robotics_lab_column_and_local_cycle_breaking() {
+        #[derive(Clone)]
+        struct Entry {
+            name: &'static str,
+            depth: Depth,
+            key: SideMapOverlapKey,
+        }
+        let mk = |name: &'static str, tx: i32, ty: i32, py: f32, pz: f32, layer: f32, seq: u64| {
+            let side_y = (ty as f32) * TILE_SIZE_PX + py;
+            let side_row = side_map_offset_row(ty, py);
+            Entry {
+                name,
+                depth: Depth {
+                    plane: -4,
+                    layer,
+                    sub: 0.0,
+                    screen: false,
+                    side_y: Some(side_y),
+                    side_row: Some(side_row),
+                    seq,
+                },
+                key: SideMapOverlapKey {
+                    plane: -4,
+                    layer,
+                    screen: false,
+                    side_y: Some(side_y),
+                    side_phys_y: Some(side_y),
+                    vis_x: (tx as f32) * TILE_SIZE_PX,
+                    vis_y: (ty as f32) * TILE_SIZE_PX + py + pz,
+                },
+            }
+        };
+
+        // 1) Robotics Lab table column (177, 120..123) + unrelated southern column (180, 118..110):
+        //    prox_121 (vis_y=3876) and table_120 (vis_y=3840) are 36px >= 32px apart, so NO spurious
+        //    3-cycle forms; plasteel_120 draws AFTER table_120, item_122(py=-6) draws AFTER both
+        //    table_122 and table_121, and table_120 is NEVER pushed past southern rows!
+        let mut items = vec![
+            mk("table_123", 177, 123, 0.0, 0.0, 2.8, 1),
+            mk("table_122", 177, 122, 0.0, 0.0, 2.8, 2),
+            mk("item_122", 177, 122, -6.0, 0.0, 3.0, 3),
+            mk("table_121", 177, 121, 0.0, 0.0, 2.8, 4),
+            mk("prox_121", 177, 121, 4.0, 0.0, 3.0, 5),
+            mk("table_120", 177, 120, 0.0, 0.0, 2.8, 6),
+            mk("sniffer_120", 177, 120, 5.0, 0.0, 2.9, 7),
+            mk("plasteel_120", 177, 120, 0.0, 0.0, 3.0, 8),
+            mk("other_118", 180, 118, 0.0, 0.0, 2.8, 9),
+            mk("other_110", 180, 110, 0.0, 0.0, 2.8, 10),
+        ];
+        items.sort_by(|a, b| compare_depth(&a.depth, &b.depth, false));
+        resolve_side_map_overlaps(&mut items, |e| e.key);
+        let names: Vec<&str> = items.iter().map(|e| e.name).collect();
+        let pos = |n: &str| names.iter().position(|&x| x == n).unwrap();
+        assert!(
+            pos("table_120") < pos("plasteel_120"),
+            "plasteel_120 must draw AFTER table_120, got {names:?}"
+        );
+        assert!(
+            pos("table_122") < pos("item_122") && pos("table_121") < pos("item_122"),
+            "item_122(py=-6) must draw AFTER both table_122 and table_121, got {names:?}"
+        );
+        assert!(
+            pos("plasteel_120") < pos("other_118") && pos("other_118") < pos("other_110"),
+            "column (177, 120) must not be deferred past southern rows, got {names:?}"
+        );
+
+        // 2) True visual-overlap 3-cycle (shifted_mob_121(pz=-4) -> table_120 -> overhang_121(py=-12) -> shifted_mob_121):
+        //    Tarjan SCC breaks the cycle LOCALLY right at row 121..120 without deferring table_120
+        //    past southern rows, and plasteel_120 STILL draws after table_120.
+        let mut cyc = vec![
+            mk("overhang_121", 177, 121, -12.0, 0.0, 3.0, 1),
+            mk("shifted_mob_121", 177, 121, 0.0, -4.0, 4.0, 2),
+            mk("table_120", 177, 120, 0.0, 0.0, 2.8, 3),
+            mk("plasteel_120", 177, 120, 0.0, 0.0, 3.0, 4),
+            mk("other_118", 180, 118, 0.0, 0.0, 2.8, 5),
+            mk("other_110", 180, 110, 0.0, 0.0, 2.8, 6),
+        ];
+        cyc.sort_by(|a, b| compare_depth(&a.depth, &b.depth, false));
+        resolve_side_map_overlaps(&mut cyc, |e| e.key);
+        let cnames: Vec<&str> = cyc.iter().map(|e| e.name).collect();
+        let cpos = |n: &str| cnames.iter().position(|&x| x == n).unwrap();
+        assert!(
+            cpos("table_120") < cpos("plasteel_120"),
+            "plasteel_120 must still draw AFTER table_120 in cyclic column, got {cnames:?}"
+        );
+        assert!(
+            cpos("plasteel_120") < cpos("other_118") && cpos("other_118") < cpos("other_110"),
+            "true 3-cycle must break locally before southern rows, got {cnames:?}"
+        );
+
+        // 3) 64x64 sprite with pixel_z = -16 has |vis_y_a - vis_y_b| = 16 < 32 and still resolves
+        //    cleanly behind southern table, southern cup, and southern closed airlock.
+        let mut tall = vec![
+            mk("mob_64", 10, 11, 0.0, -16.0, 4.0, 1),
+            mk("table_s", 10, 10, 0.0, 0.0, 2.8, 2),
+            mk("cup_s", 10, 10, -4.0, 0.0, 3.0, 3),
+            mk("door_s", 10, 10, 0.0, 0.0, 3.1, 4),
+        ];
+        tall.sort_by(|a, b| compare_depth(&a.depth, &b.depth, false));
+        resolve_side_map_overlaps(&mut tall, |e| e.key);
+        let tnames: Vec<&str> = tall.iter().map(|e| e.name).collect();
+        assert_eq!(
+            tnames,
+            vec!["mob_64", "table_s", "cup_s", "door_s"],
+            "64x64 pixel_z=-16 mob must stay behind southern table, cup, and door"
+        );
     }
 }

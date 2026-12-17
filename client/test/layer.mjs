@@ -316,4 +316,61 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
   }
 }
 
+{
+  // 6) Robotics Lab column (177, 120..123, 4) regression (Bug 4):
+  //    prox_121 (vis_y=3876) and table_120 (vis_y=3840) are 36px >= 32px apart so no spurious
+  //    3-cycle forms; plasteel_120 draws AFTER table_120, item_122(pixel_y=-6) draws AFTER both
+  //    table_122 and table_121, and table_120 stays BEFORE unrelated southern rows (118, 110).
+  const atoms = [
+    [1001, 177, 123, 1, 'Table123', { i: 't.dmi', s: 'table_123', p: -4, l: 2.8 }],
+    [1002, 177, 122, 1, 'Table122', { i: 't.dmi', s: 'table_122', p: -4, l: 2.8 }],
+    [1003, 177, 122, 1, 'Item122', { i: 'i.dmi', s: 'item_122', p: -4, l: 3.0, y: -6 }],
+    [1004, 177, 121, 1, 'Table121', { i: 't.dmi', s: 'table_121', p: -4, l: 2.8 }],
+    [1005, 177, 121, 1, 'Prox121', { i: 'i.dmi', s: 'prox_121', p: -4, l: 3.0, y: 4 }],
+    [1006, 177, 120, 1, 'Table120', { i: 't.dmi', s: 'table_120', p: -4, l: 2.8 }],
+    [1007, 177, 120, 1, 'Sniffer120', { i: 'i.dmi', s: 'sniffer_120', p: -4, l: 2.9, y: 5 }],
+    [1008, 177, 120, 1, 'Plasteel120', { i: 'i.dmi', s: 'plasteel_120', p: -4, l: 3.0 }],
+    [1009, 180, 118, 1, 'Other118', { i: 't.dmi', s: 'other_118', p: -4, l: 2.8 }],
+    [1010, 180, 110, 1, 'Other110', { i: 't.dmi', s: 'other_110', p: -4, l: 2.8 }],
+  ];
+  const ops = [];
+  const seq = { n: 1 };
+  for (const row of atoms) flatten(row, ops, seq, undefined, undefined, false, true);
+  const states = orderGroupedDrawOps(ops).map(o => o.state);
+  assert.ok(states.indexOf('table_120') < states.indexOf('plasteel_120'),
+    `plasteel_120 must draw after table_120, got ${JSON.stringify(states)}`);
+  assert.ok(
+    states.indexOf('table_122') < states.indexOf('item_122') &&
+    states.indexOf('table_121') < states.indexOf('item_122'),
+    `item_122(y=-6) must draw after both table_122 and table_121, got ${JSON.stringify(states)}`,
+  );
+  assert.ok(
+    states.indexOf('plasteel_120') < states.indexOf('other_118') &&
+    states.indexOf('other_118') < states.indexOf('other_110'),
+    `table_120/plasteel_120 must stay before southern rows, got ${JSON.stringify(states)}`,
+  );
+
+  // True visual-overlap 3-cycle breaks locally at its own row via Tarjan SCC condensation,
+  // never deferring table_120 past unrelated southern rows.
+  const cycAtoms = [
+    [1101, 177, 121, 1, 'Overhang121', { i: 'i.dmi', s: 'overhang_121', p: -4, l: 3.0, y: -12 }],
+    [1102, 177, 121, 2, 'ShiftedMob121', { i: 'h.dmi', s: 'shifted_mob_121', p: -4, l: 4.0, f: 32, z: -4 }],
+    [1103, 177, 120, 1, 'Table120', { i: 't.dmi', s: 'table_120', p: -4, l: 2.8 }],
+    [1104, 177, 120, 1, 'Plasteel120', { i: 'i.dmi', s: 'plasteel_120', p: -4, l: 3.0 }],
+    [1105, 180, 118, 1, 'Other118', { i: 't.dmi', s: 'other_118', p: -4, l: 2.8 }],
+    [1106, 180, 110, 1, 'Other110', { i: 't.dmi', s: 'other_110', p: -4, l: 2.8 }],
+  ];
+  const cycOps = [];
+  const cycSeq = { n: 1 };
+  for (const row of cycAtoms) flatten(row, cycOps, cycSeq, undefined, undefined, false, true);
+  const cycStates = orderGroupedDrawOps(cycOps).filter(o => !o.groupAnchor).map(o => o.state);
+  assert.ok(cycStates.indexOf('table_120') < cycStates.indexOf('plasteel_120'),
+    `plasteel_120 must draw after table_120 even with a local 3-cycle, got ${JSON.stringify(cycStates)}`);
+  assert.ok(
+    cycStates.indexOf('plasteel_120') < cycStates.indexOf('other_118') &&
+    cycStates.indexOf('other_118') < cycStates.indexOf('other_110'),
+    `local 3-cycle must break before southern rows, got ${JSON.stringify(cycStates)}`,
+  );
+}
+
 console.log('PASS background layer & SIDE_MAP ordering');

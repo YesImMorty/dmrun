@@ -3777,35 +3777,48 @@ test('embedded Studio dmrun:open-external-url opens loopback URLs via adapter.op
     window.dispatchEvent(new window.MessageEvent('message', { data, origin, source }));
   };
 
-  // Valid loopback URLs (127.0.0.1, localhost, [::1]) are normalized to canonical loopback origins and opened externally.
+  // Valid loopback and remote HTTP(S) URLs from the trusted Studio iframe are accepted.
   sent.length = 0;
   dispatchMsg({ type: 'dmrun:open-external-url', url: 'http://127.0.0.1:45678/?autoconnect=1&player=Mapper' });
-  assert.deepEqual(sent, [{ t: 'open_external', url: 'http://127.0.0.1:45678' }]);
+  assert.deepEqual(sent, [{ t: 'open_external', url: 'http://127.0.0.1:45678/?autoconnect=1&player=Mapper' }]);
 
   sent.length = 0;
   dispatchMsg({ type: 'dmrun:open-external-url', url: 'http://localhost:45678/?autoconnect=1' });
-  assert.deepEqual(sent, [{ t: 'open_external', url: 'http://localhost:45678' }]);
+  assert.deepEqual(sent, [{ t: 'open_external', url: 'http://localhost:45678/?autoconnect=1' }]);
 
   sent.length = 0;
   dispatchMsg({ type: 'dmrun:open-external-url', url: 'http://[::1]:45678/' });
-  assert.deepEqual(sent, [{ t: 'open_external', url: 'http://[::1]:45678' }]);
+  assert.deepEqual(sent, [{ t: 'open_external', url: 'http://[::1]:45678/' }]);
 
-  // Reject non-loopback, credentialed, non-HTTP, and portless URLs.
+  sent.length = 0;
+  dispatchMsg({ type: 'dmrun:open-external-url', url: 'https://spacestation14cn.com/play/' });
+  assert.deepEqual(sent, [{ t: 'open_external', url: 'https://spacestation14cn.com/play/' }]);
+
+  sent.length = 0;
+  dispatchMsg({ type: 'dmrun:open-native-game', url: 'https://spacestation14cn.com/play/', title: 'Main Station' });
+  assert.deepEqual(sent, [{
+    t: 'native_action',
+    action: 'launcher_launch_game',
+    payload: { address: 'https://spacestation14cn.com/play/', title: 'Main Station' },
+  }]);
+
+  // Reject credentialed, non-HTTP, unspecified-host, control-char, and empty URLs.
   sent.length = 0;
   for (const badUrl of [
-    'https://evil.example/',
-    'http://192.168.1.1:8080/',
     'file:///etc/passwd',
     'javascript:alert(1)',
+    'data:text/html,<h1>x</h1>',
     'http://user:pass@127.0.0.1:45678/',
-    'http://127.0.0.1/',
-    'https://127.0.0.1:45678/',
+    'https://user:pass@spacestation14cn.com/play/',
+    'http://0.0.0.0:8380/',
+    'https://spacestation14cn.com/play/\nEvil',
     '',
     null,
   ]) {
     dispatchMsg({ type: 'dmrun:open-external-url', url: badUrl });
+    dispatchMsg({ type: 'dmrun:open-native-game', url: badUrl });
   }
-  assert.deepEqual(sent, [], 'non-loopback / invalid URLs must never trigger openExternal');
+  assert.deepEqual(sent, [], 'unsafe / invalid URLs must never trigger openExternal or launchGame');
 
   // Reject wrong source and wrong origin even for valid loopback URLs.
   dispatchMsg({ type: 'dmrun:open-external-url', url: 'http://127.0.0.1:45678/' }, { source: window });
@@ -3982,4 +3995,160 @@ test('unsaved World Studio draft uses styled Launcher confirmation modal instead
   assert.equal(document.getElementById('dm-confirm-discard-modal'), null);
   assert.equal(app.getEmbeddedStudio(), null);
   assert.equal(app.getTab(), 'home');
+});
+
+test('Workshop remote switcher, Operator fleet World Builder attach, and embedded Studio view switcher stay unified', (t) => {
+  for (const { code: loc } of SUPPORTED_LOCALES) {
+    assert.ok(LAUNCHER_COPY[loc].studioModeLocal?.trim(), `${loc} missing studioModeLocal`);
+    assert.ok(LAUNCHER_COPY[loc].studioModeRemote?.trim(), `${loc} missing studioModeRemote`);
+    assert.ok(LAUNCHER_COPY[loc].fleetWorldBuilder?.trim(), `${loc} missing fleetWorldBuilder`);
+    assert.ok(LAUNCHER_COPY[loc].studioNavOverview?.trim(), `${loc} missing studioNavOverview`);
+    assert.ok(LAUNCHER_COPY[loc].studioNavAccess?.trim(), `${loc} missing studioNavAccess`);
+  }
+
+  globalThis.__DMRUN_LAUNCHER_NO_AUTO_BOOT__ = true;
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans" data-theme="dark"><body data-native-mode="launcher"><div id="mount"></div></body></html>', {
+    url: 'http://127.0.0.1:41234/native-shell.html',
+    pretendToBeVisual: true,
+  });
+  const { window } = dom;
+  const { document } = window;
+  t.after(() => dom.window.close());
+
+  const sent = [];
+  const adapter = new NativeLauncherAdapter((msg) => sent.push(msg));
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    adapter,
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 0,
+  });
+  t.after(() => app.dispose());
+
+  app.applyLauncherState({
+    t: 'launcher_state',
+    version: '0.2.0',
+    favorites: [],
+    recentAddresses: [],
+    directory: { loading: false, servers: [], discoveredMirrors: [] },
+    probes: {},
+    sessions: {},
+    local: { dir: '/workspace', entries: [] },
+    studio: {
+      workspace: '/workspace/tgstation',
+      remoteUrl: 'https://studio.spacestation14cn.com',
+      remoteTokenSet: true,
+      detectedWorkspaces: [],
+      engineAvailable: true,
+      studioDistAvailable: true,
+      fleet: {
+        remote: true,
+        loading: false,
+        instances: [
+          {
+            id: 'main-01',
+            name: '天官十三主服',
+            state: 'running',
+            online: true,
+            branch: 'master',
+            commit: 'abcdef12',
+            players: 18,
+            httpPort: 8380,
+            connectUrl: 'https://spacestation14cn.com/play/',
+          },
+          {
+            id: 'dev-02',
+            name: '停机测试服',
+            state: 'stopped',
+            online: false,
+            players: 0,
+            httpPort: 8381,
+            connectUrl: 'http://127.0.0.1:8381',
+          },
+        ],
+      },
+    },
+  });
+
+  // 1. Switch Workshop to Remote Studio mode and verify synced remote launch from Workshop cards.
+  app.selectTab('studio');
+  const remoteModeBtn = document.querySelector('[data-studio-mode="remote"]');
+  assert.ok(remoteModeBtn, 'Workshop target bar must expose remote Studio mode toggle');
+  remoteModeBtn.click();
+  assert.equal(document.getElementById('dm-studio-remote-host')?.textContent, 'studio.spacestation14cn.com');
+  assert.match(document.getElementById('dm-studio-remote-status')?.textContent || '', /2/);
+
+  sent.length = 0;
+  document.querySelector('button[data-studio-persona="world"]').click();
+  const worldReq = sent.find((m) => m.action === 'launcher_open_studio')?.payload;
+  assert.equal(worldReq?.persona, 'world');
+  assert.equal(worldReq?.remote, true);
+  assert.equal(worldReq?.remoteUrl, 'https://studio.spacestation14cn.com');
+
+  // 2. Open Operator Console sub-view -> running instance has "建造世界", stopped instance does not.
+  document.querySelector('[data-studio-open-card="host"]').click();
+  const buildRunningBtn = document.querySelector('[data-fleet-world-builder="main-01"]');
+  const buildStoppedBtn = document.querySelector('[data-fleet-world-builder="dev-02"]');
+  assert.ok(buildRunningBtn, 'running fleet instance must show direct World Builder button');
+  assert.equal(buildStoppedBtn, null, 'stopped fleet instance must not show direct World Builder button');
+
+  // Clicking fleet World Builder sets pending instance ID and launches remote World Builder.
+  sent.length = 0;
+  buildRunningBtn.click();
+  const fleetWorldReq = sent.find((m) => m.action === 'launcher_open_studio')?.payload;
+  assert.equal(fleetWorldReq?.persona, 'world');
+  assert.equal(fleetWorldReq?.remote, true);
+  assert.equal(fleetWorldReq?.remoteUrl, 'https://studio.spacestation14cn.com');
+
+  // Opening embedded Studio carries ?instance=main-01 and shows remote host badge on ALL views.
+  app.openEmbeddedStudio({
+    url: 'http://127.0.0.1:41234/studio-proxy/?persona=atelier-world&tool=world#atelier',
+    rawUrl: 'https://studio.spacestation14cn.com/?tool=world#atelier',
+    persona: 'world',
+    title: '世界建造',
+  });
+  const frame = document.getElementById('dm-studio-embed-frame');
+  const frameUrl = new URL(frame.src);
+  assert.equal(frameUrl.searchParams.get('instance'), 'main-01');
+  assert.equal(document.getElementById('dm-studio-embed-workspace')?.textContent, 'studio.spacestation14cn.com');
+
+  // 3. Top view switcher in dm-studio-embed-bar switches views via postMessage without reloading iframe.
+  const nav = document.getElementById('dm-studio-embed-nav');
+  assert.ok(nav, 'embedded Studio bar must contain view switcher nav');
+  const views = Array.from(nav.querySelectorAll('[data-studio-embed-view]')).map((b) => b.dataset.studioEmbedView);
+  assert.deepEqual(views, ['overview', 'operator', 'atelier', 'developer', 'access']);
+  assert.equal(nav.querySelector('[data-studio-embed-view="atelier"]').getAttribute('aria-pressed'), 'true');
+
+  const posted = [];
+  const origPost = frame.contentWindow.postMessage.bind(frame.contentWindow);
+  frame.contentWindow.postMessage = (msg, targetOrigin) => {
+    posted.push({ msg, targetOrigin });
+    return origPost(msg, targetOrigin);
+  };
+  const originalSrc = frame.src;
+
+  nav.querySelector('[data-studio-embed-view="operator"]').click();
+  assert.equal(document.getElementById('dm-studio-embed-frame'), frame, 'switching view must NOT reload/replace iframe');
+  assert.equal(frame.src, originalSrc, 'switching view must keep iframe src untouched');
+  assert.equal(
+    document.querySelector('#dm-studio-embed-nav [data-studio-embed-view="operator"]').getAttribute('aria-pressed'),
+    'true',
+  );
+  assert.equal(document.getElementById('dm-studio-embed-workspace')?.textContent, 'studio.spacestation14cn.com');
+  const syncCall = posted.find((p) => p.msg?.type === 'dmrun-studio-sync' && p.msg?.view === 'operator');
+  assert.ok(syncCall, 'clicking view tab must post dmrun-studio-sync with target view');
+  assert.equal(syncCall.targetOrigin, 'http://127.0.0.1:41234');
+
+  // 4. Internal Studio view change (dmrun:studio-view-changed) keeps active pill & remote host badge in sync.
+  window.dispatchEvent(new window.MessageEvent('message', {
+    data: { type: 'dmrun:studio-view-changed', view: 'access' },
+    origin: 'http://127.0.0.1:41234',
+    source: frame.contentWindow,
+  }));
+  assert.equal(
+    document.querySelector('#dm-studio-embed-nav [data-studio-embed-view="access"]').getAttribute('aria-pressed'),
+    'true',
+  );
+  assert.equal(document.getElementById('dm-studio-embed-workspace')?.textContent, 'studio.spacestation14cn.com');
 });

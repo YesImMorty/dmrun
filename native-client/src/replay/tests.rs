@@ -207,3 +207,251 @@ fn binary_only_pov() {
         assert_eq!(view(&p.seek(7).unwrap()).cx, 18);
     });
 }
+#[test]
+fn full_world_replay_synthesizes_valid_u64_plane_masters_and_composite_overlay_lighting() {
+    let lit_tile = json!([
+        101, 16, 16, 0, "floor",
+        {
+            "i": "icons/turf/floors.dmi",
+            "s": "plating",
+            "p": -6,
+            "o": [
+                {"i": "icons/effects/lighting_object.dmi", "p": 10, "l": 0.02},
+                {"i": "icons/effects/light_overlays/light_160.dmi", "p": 11, "b": 2, "c": "#f56275", "a": 180},
+                {"i": "icons/turf/floors/lava_mask.dmi", "s": "lava-255", "p": -46, "c": "#000000"},
+                {"i": "icons/turf/floors/lava_mask.dmi", "s": "lava-255", "p": -153, "c": "#000000"},
+                {"i": "icons/obj/doors/airlocks/station/overlays.dmi", "s": "unres_1", "p": 25}
+            ]
+        }
+    ]);
+    let bytes = encode(
+        &header(),
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 1.0,
+            "ticks": [{
+                "tick": 0,
+                "wt": 1.0,
+                "chunks": [{"z": 1, "cx": 0, "cy": 0, "rows": [lit_tile]}]
+            }]
+        })],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        let evs = p.seek(0).unwrap();
+        let v = view(&evs);
+        assert!(
+            v.screen.iter().all(|s| s.id >= 0x7FFF_0000),
+            "all synthesized screen rows must have positive non-colliding u64 IDs"
+        );
+        let lp_master = v
+            .screen
+            .iter()
+            .find(|s| s.app.p == Some(10) && (s.app.f.unwrap_or(0) & 128) != 0)
+            .expect("missing lighting plane master for plane 10");
+        assert_eq!(lp_master.app.rt.as_deref(), Some("*replay_light_10"));
+
+        let op_master = v
+            .screen
+            .iter()
+            .find(|s| s.app.p == Some(11) && (s.app.f.unwrap_or(0) & 128) != 0)
+            .expect("missing overlay lighting plane master for plane 11");
+        assert_eq!(op_master.app.rt.as_deref(), Some("*replay_olight_11"));
+
+        let plate_master = v
+            .screen
+            .iter()
+            .find(|s| s.app.b == Some(4) && (s.app.f.unwrap_or(0) & 128) != 0)
+            .expect("missing composite multiply lighting plate");
+        let plate_plane = plate_master.app.p.unwrap();
+        assert!(
+            plate_plane > 11 && plate_plane < 25,
+            "composite plate plane {plate_plane} must sit between overlay lighting (11) and above-lighting (25)"
+        );
+
+        let light_relay = v
+            .screen
+            .iter()
+            .find(|s| s.app.rs.as_deref() == Some("*replay_light_10"))
+            .expect("missing turf lighting relay");
+        assert_eq!(light_relay.screen_loc.as_ref(), "1,1");
+        assert_eq!(light_relay.app.p, Some(plate_plane));
+        assert_eq!(light_relay.app.b, Some(1));
+        assert_eq!(light_relay.app.l, Some(1.0));
+
+        let olight_relay = v
+            .screen
+            .iter()
+            .find(|s| s.app.rs.as_deref() == Some("*replay_olight_11"))
+            .expect("missing overlay lighting relay");
+        assert_eq!(olight_relay.screen_loc.as_ref(), "1,1");
+        assert_eq!(olight_relay.app.p, Some(plate_plane));
+        assert_eq!(olight_relay.app.b, Some(2));
+        assert_eq!(olight_relay.app.l, Some(2.0));
+
+        for mask_plane in [-46, -153] {
+            let mask_master = v
+                .screen
+                .iter()
+                .find(|s| s.app.p == Some(mask_plane) && (s.app.f.unwrap_or(0) & 128) != 0)
+                .unwrap_or_else(|| panic!("missing hidden mask master for plane {mask_plane}"));
+            assert!(
+                mask_master
+                    .app
+                    .rt
+                    .as_deref()
+                    .is_some_and(|rt| rt.starts_with("*replay_hidden_"))
+            );
+        }
+        assert!(
+            !v.screen.iter().any(|s| s.app.p == Some(25)),
+            "above-lighting plane 25 must not be hidden or hijacked"
+        );
+    });
+}
+#[test]
+fn unpaired_overlay_lighting_is_hidden_and_normal_plane_11_is_untouched() {
+    // 1. Overlay lighting without any turf lighting plane must stay hidden offscreen.
+    let solo_olight = json!([
+        201, 16, 16, 0, "lamp",
+        {"i": "icons/effects/light_overlays/light_64.dmi", "p": 11, "b": 2, "c": "#ff00ff"}
+    ]);
+    let bytes = encode(
+        &header(),
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 1.0,
+            "ticks": [{"tick": 0, "wt": 1.0, "chunks": [{"z": 1, "cx": 0, "cy": 0, "rows": [solo_olight]}]}]
+        })],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        let evs = p.seek(0).unwrap();
+        let v = view(&evs);
+        let hidden = v
+            .screen
+            .iter()
+            .find(|s| s.app.p == Some(11) && (s.app.f.unwrap_or(0) & 128) != 0)
+            .expect("unpaired overlay lighting plane must have hidden offscreen master");
+        assert_eq!(hidden.app.rt.as_deref(), Some("*replay_hidden_olight_11"));
+        assert!(!v.screen.iter().any(|s| s.app.rs.is_some()));
+    });
+
+    // 2. Non-additive normal icon on plane 11 alongside lighting plane 10 must NOT be misclassified.
+    let normal_p11 = json!([
+        202, 16, 16, 0, "tile",
+        {
+            "i": "icons/turf/floors.dmi",
+            "o": [
+                {"i": "icons/effects/lighting_object.dmi", "p": 10},
+                {"i": "icons/obj/poster.dmi", "p": 11, "b": 0}
+            ]
+        }
+    ]);
+    let bytes2 = encode(
+        &header(),
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 1.0,
+            "ticks": [{"tick": 0, "wt": 1.0, "chunks": [{"z": 1, "cx": 0, "cy": 0, "rows": [normal_p11]}]}]
+        })],
+    )
+    .unwrap();
+    with_file(&bytes2, |path| {
+        let mut p = Player::open(path).unwrap();
+        let evs = p.seek(0).unwrap();
+        let v = view(&evs);
+        let lp = v
+            .screen
+            .iter()
+            .find(|s| s.app.p == Some(10) && (s.app.f.unwrap_or(0) & 128) != 0)
+            .expect("missing simple lighting master for plane 10");
+        assert_eq!(lp.app.b, Some(4));
+        assert!(lp.app.rt.is_none());
+        assert!(!v.screen.iter().any(|s| s.app.p == Some(11)));
+    });
+}
+#[test]
+fn replay_jump_chat_coords_markers_and_mob_metadata() {
+    let bytes = encode(
+        &header(),
+        FULL_WORLD,
+        [
+            json!({
+                "keyframe": true,
+                "world_time_start": 1.0,
+                "ticks": [{
+                    "tick": 0,
+                    "wt": 1.0,
+                    "chunks": [{"z": 1, "cx": 0, "cy": 0, "rows": [[1, 10, 12, 0, "floor", {}]]}],
+                    "mobs": [
+                        {"id": 10, "name": "lightgeist", "x": 4, "y": 5, "z": 1},
+                        {"id": 20, "name": "Alice", "key": "alice_ckey", "player": true, "area": "Bridge", "x": 10, "y": 12, "z": 1}
+                    ],
+                    "chat": [{"text": "Alice says, Hi", "x": 10, "y": 12, "z": 1}],
+                    "markers": [{"kind": "explosion", "label": "Boom", "x": 18, "y": 22, "z": 2, "mob_id": 20, "vis": "public"}]
+                }]
+            }),
+            json!({
+                "keyframe": false,
+                "world_time_start": 1.5,
+                "ticks": [{
+                    "tick": 1,
+                    "wt": 1.5,
+                    "chunks": [{"z": 2, "cx": 1, "cy": 1, "rows": [[2, 18, 22, 1, "debris", {}]]}],
+                    "mobs": [
+                        {"id": 20, "name": "Alice", "key": "alice_ckey", "player": true, "area": "Engineering", "x": 18, "y": 22, "z": 2}
+                    ],
+                    "chat": [{"text": "Engineering boom!", "x": 18, "y": 22, "z": 2}]
+                }]
+            }),
+        ],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        p.seek(1).unwrap();
+        let st = p.status();
+        assert_eq!(st["chat"].as_array().unwrap().len(), 2);
+        assert_eq!(st["chat"][0]["x"], 10);
+        assert_eq!(st["chat"][1]["z"], 2);
+        assert_eq!(st["mobs"][0]["id"], 20);
+        assert_eq!(st["mobs"][0]["key"], "alice_ckey");
+        assert_eq!(st["mobs"][0]["player"], true);
+        assert_eq!(st["mobs"][0]["area"], "Engineering");
+        let markers = p.public_markers();
+        assert_eq!(markers[0]["x"], 18);
+        assert_eq!(markers[0]["y"], 22);
+        assert_eq!(markers[0]["z"], 2);
+        assert_eq!(markers[0]["mob_id"], 20);
+
+        // Follow then jump clears follow, moves camera, and seeks when tick is given.
+        p.control(&json!({"action": "follow", "id": 20})).unwrap();
+        assert_eq!(p.follow, Some(20));
+        let jumped = p
+            .control(&json!({"action": "jump", "x": 10, "y": 12, "z": 1, "tick": 0}))
+            .unwrap();
+        assert_eq!(p.follow, None);
+        assert_eq!(p.tick, 0);
+        assert_eq!(p.camera, [10, 12, 1]);
+        assert_eq!(view(&jumped).cx, 10);
+        assert_eq!(view(&jumped).cy, 12);
+        assert_eq!(view(&jumped).cz, Some(1));
+        assert_eq!(p.status()["x"], 10);
+        assert_eq!(p.status()["y"], 12);
+        assert_eq!(p.status()["mobs"][0]["id"], 20); // player sorted first before NPC!
+
+        // Seek with optional coords also repositions camera cleanly.
+        let sought = p
+            .control(&json!({"action": "seek", "tick": 1, "x": 18, "y": 22, "z": 2}))
+            .unwrap();
+        assert_eq!(p.tick, 1);
+        assert_eq!(p.camera, [18, 22, 2]);
+        assert_eq!(view(&sought).cz, Some(2));
+    });
+}

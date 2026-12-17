@@ -17,8 +17,33 @@ export interface ReplayArchiveHeader {
   asset_base_url?: string;
   asset_hash?: string;
 }
-export interface ReplayMob { id:number; name:string; key?:string; x:number; y:number; z:number }
-export interface ReplayMarker { tick:number; kind:string; label?:string; admin?:boolean }
+export interface ReplayMob {
+  id: number;
+  name: string;
+  key?: string;
+  player?: boolean;
+  area?: string;
+  x: number;
+  y: number;
+  z: number;
+}
+export interface ReplayMarker {
+  tick: number;
+  kind: string;
+  label?: string;
+  admin?: boolean;
+  x?: number;
+  y?: number;
+  z?: number;
+  mob_id?: number;
+}
+export interface ReplayChatItem {
+  tick: number;
+  text: string;
+  x?: number;
+  y?: number;
+  z?: number;
+}
 export interface ReplayChunk { z:number; cx:number; cy:number; rows:Atom[] }
 export interface ReplayStatPanel {
   name: string;
@@ -32,7 +57,7 @@ export interface ReplayTick {
   tick:number; wt:number; chunks?:ReplayChunk[]; mobs?:ReplayMob[];
   screen_masters?:ScreenObj[];
   pov_view?:ViewMsg | ViewDelta; pov_dmrb_b64?:string;
-  chat?:{text:string; control?:string; admin?:boolean; tick?:number}[];
+  chat?:{text:string; control?:string; admin?:boolean; tick?:number; x?:number; y?:number; z?:number}[];
   statpanels?:ReplayStatSnapshot;
   sounds?:Extract<ServerMsg,{t:'sound'}>[];
   flicks?:Extract<ServerMsg,{t:'flick'}>[];
