@@ -210,13 +210,27 @@ impl Worker {
             .map_err(|e| format!("create preview child tempdir: {e}"))?;
 
         let mut cmd = build_worker_command(binary, dir.path(), &child_tmp);
-        let mut child = cmd.spawn().map_err(|e| {
-            let name = binary
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("dmrun");
-            format!("spawn {name} atelier-preview: {e}")
-        })?;
+        // On Linux, spawning a freshly written executable/script while another thread
+        // forks can transiently return ETXTBSY (os error 26); retry briefly.
+        let mut child = {
+            let mut attempt = 0u8;
+            loop {
+                match cmd.spawn() {
+                    Ok(c) => break c,
+                    Err(e) if e.raw_os_error() == Some(26) && attempt < 8 => {
+                        attempt += 1;
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => {
+                        let name = binary
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("dmrun");
+                        return Err(format!("spawn {name} atelier-preview: {e}"));
+                    }
+                }
+            }
+        };
 
         let mut input = child
             .stdin

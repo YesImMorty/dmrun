@@ -4230,11 +4230,21 @@ mod tests {
             for msg in inbound {
                 ws.send(Message::Text(msg.into())).await.unwrap();
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(bridge.is_shell_ready());
         });
 
-        let events = bridge.poll_events();
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            events.extend(bridge.poll_events());
+            if events.iter().any(|e| {
+                matches!(e, UiBridgeEvent::NativeAction { action, .. } if action == "toggle_f3")
+            }) || std::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(events.iter().any(|e| matches!(e, UiBridgeEvent::ShellReady)));
         assert!(events.iter().any(|e| matches!(
             e,
