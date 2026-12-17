@@ -11,8 +11,12 @@ fn normalize_config_set(raw: &str) -> &str {
 
 impl Vm {
     pub(crate) fn finalize_recordings(&mut self) -> RtResult<()> {
-        if let Err(e) = crate::replay::finish_for_reboot(self) { return err(e.to_string()); }
-        if let Err(e) = crate::replay_visual::finish(self) { return err(e.to_string()); }
+        if let Err(e) = crate::replay::finish_for_reboot(self) {
+            eprintln!("[replay] deterministic finalize failed during reboot: {e:#}");
+        }
+        if let Err(e) = crate::replay_visual::finish(self) {
+            eprintln!("[replay] visual finalize failed during reboot: {e:#}");
+        }
         Ok(())
     }
 

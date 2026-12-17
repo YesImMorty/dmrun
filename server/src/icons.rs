@@ -1104,13 +1104,30 @@ fn read_layout(bytes: &[u8]) -> std::io::Result<Metadata> {
     Ok(meta)
 }
 
+fn resolve_icon_disk_path(name: &str) -> std::io::Result<std::path::PathBuf> {
+    if crate::standby::overlay_active() {
+        match crate::standby::overlay_read_path(Path::new(name)) {
+            crate::standby::OverlayRead::Deleted => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "deleted in standby overlay",
+                ));
+            }
+            crate::standby::OverlayRead::Overlay(staged) => return Ok(staged),
+            crate::standby::OverlayRead::Real => {}
+        }
+    }
+    Ok(dm::fix_case(Path::new(name)).into_owned())
+}
+
 fn with_file<T>(
     files: &RefCell<HashMap<String, LoadedFile>>, name: &str, disk: bool,
     read: impl Fn() -> std::io::Result<Vec<u8>>,
     use_file: impl FnOnce(&LoadedFile, &dyn Fn() -> std::io::Result<Vec<u8>>, Option<&[u8]>) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     let stamp = if disk {
-        let stat = std::fs::metadata(dm::fix_case(Path::new(name)))?;
+        let resolved = resolve_icon_disk_path(name)?;
+        let stat = std::fs::metadata(resolved)?;
         Some((stat.modified()?, stat.len()))
     } else { None };
     let files_ref = files.borrow();
@@ -1183,7 +1200,7 @@ pub fn load(path: &str) -> Result<Rc<Icon>, String> {
 }
 
 pub(crate) fn disk_state_names(path: &str) -> Vec<String> {
-    FILES.with(|files| with_file(files, path, true, || dm::dmi::read_png(dm::fix_case(Path::new(path)).as_ref()),
+    FILES.with(|files| with_file(files, path, true, || dm::dmi::read_png(resolve_icon_disk_path(path)?.as_ref()),
         |file, _, _| Ok(file.meta.states.iter().map(|s| s.name.clone()).collect()))).unwrap_or_default()
 }
 
@@ -1650,7 +1667,7 @@ impl Vm {
         match file {
             ResourceFile::Cached(_) => with_file(&self.ext.cached_icon_files, file, false, || self.read_resource_limited(file, dm::dmi::MAX_PNG_BYTES), run),
             ResourceFile::Filesystem(_) => FILES.with(|files| with_file(files, file, true,
-                || dm::dmi::read_png(dm::fix_case(Path::new(file.as_ref())).as_ref()), run)),
+                || dm::dmi::read_png(resolve_icon_disk_path(file.as_ref())?.as_ref()), run)),
         }
     }
 
@@ -1780,8 +1797,14 @@ impl Vm {
             .unwrap_or_default();
             let path = format!("{GENERATED_DIR}/icon-{digest}.dmi");
             if !Path::new(&path).exists() {
-                let _ = std::fs::create_dir_all(GENERATED_DIR);
-                let _ = std::fs::write(&path, &png);
+                if self.standby_mode && crate::standby::overlay_active() {
+                    if let Some(staged) = crate::standby::overlay_write_path(Path::new(&path)) {
+                        let _ = std::fs::write(&staged, &png);
+                    }
+                } else {
+                    let _ = std::fs::create_dir_all(GENERATED_DIR);
+                    let _ = std::fs::write(&path, &png);
+                }
             }
             RENDERS.with_borrow_mut(|renders| renders[slot] = Some((key, path.clone())));
             (path, Some(png))

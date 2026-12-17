@@ -934,6 +934,9 @@ impl Vm {
             self.gc_retain(&value);
         }
         let old = self.obj_mut(id).and_then(|o| o.vars.insert_sym(sym, value));
+        if crate::interp::VarStore::is_visual_sym(sym) {
+            self.mark_replay_dirty(id);
+        }
         if let Some(old) = old.filter(|v| !(weak_location && matches!(v, Value::Ref(_)))) {
             self.gc_release(&old);
         }

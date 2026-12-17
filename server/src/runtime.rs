@@ -618,8 +618,6 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 standby::admit_promoted(vm, start);
             }
             while !shutdown::requested() {
-                planner.poll_with_vm(vm);
-                replay_visual::tick(vm);
                 loop_iters += 1;
                 let start = Instant::now();
                 vm.tick_start = start;
@@ -738,6 +736,18 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                         steady && !paused_idle && !mapping.paused && !net::admission::swapping(),
                     );
                 }
+                // Run warm-standby polling and visual replay sampling inside the tick window
+                // (after simulation & player views, before sleeping to `start + tick`) so they
+                // use idle tick slack instead of stretching tick cadence and causing time dilation.
+                planner.poll_with_vm(vm);
+                if standby::take_swap_request() {
+                    vm.flush_extension_audit();
+                    if let Err(e) = vm.flush_savefiles_at_exit() {
+                        eprintln!("[standby] savefile flush failed before swap: {}", e.msg);
+                    }
+                    standby::request_reboot();
+                }
+                replay_visual::tick(vm);
                 if trace_ticks {
                     let end = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -983,7 +993,9 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             SERVING.store(false, std::sync::atomic::Ordering::Relaxed);
             metrics::global().set_up(false);
             let recorded = finish_recording(replay::take_recorder(), &vm);
-            replay_visual::finish(vm)?;
+            if let Err(e) = replay_visual::finish(vm) {
+                eprintln!("[replay] finalize failed on shutdown: {e:#}");
+            }
             profiler::finish_env_session(&mut profile_out, &mut vm);
             net::admission::stop();
             if let Some(plan) = drained {

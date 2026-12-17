@@ -94,16 +94,7 @@ impl Vm {
             }
             if execute {
                 if crate::standby::overlay_active() {
-                    if func.starts_with("redis_")
-                        || matches!(
-                            func,
-                            "create_qr_code_png"
-                                | "dmi_create_png"
-                                | "dmi_resize_png"
-                                | "dmi_inject_metadata"
-                                | "dmi_strip_metadata"
-                        )
-                    {
+                    if func.starts_with("redis_") {
                         crate::standby::abort_standby(&format!("rust_g:{func}"));
                     }
                     if matches!(func, "sql_query_blocking" | "sql_query_async") {
@@ -175,6 +166,42 @@ impl Vm {
 
     pub fn call_ext(&mut self, library: &str, func: &str, a: &[Value], usr: Value) -> RtResult<Value> {
         self.extension(library, func, a, true, usr)
+    }
+
+    fn resolve_standby_read(&self, raw: &str) -> Option<std::path::PathBuf> {
+        let path = Path::new(raw);
+        if self.standby_mode && crate::standby::overlay_active() {
+            return match crate::standby::overlay_read_path(path) {
+                crate::standby::OverlayRead::Deleted => None,
+                crate::standby::OverlayRead::Overlay(staged) => Some(staged),
+                crate::standby::OverlayRead::Real => Some(path.to_path_buf()),
+            };
+        }
+        Some(path.to_path_buf())
+    }
+
+    fn resolve_standby_write(&self, func: &str, raw: &str, copy_existing: bool) -> String {
+        if !(self.standby_mode && crate::standby::overlay_active()) {
+            return raw.to_string();
+        }
+        let path = Path::new(raw);
+        let existing_real = if copy_existing {
+            match crate::standby::overlay_read_path(path) {
+                crate::standby::OverlayRead::Overlay(staged) => {
+                    return staged.to_string_lossy().into_owned();
+                }
+                crate::standby::OverlayRead::Real if path.is_file() => Some(path.to_path_buf()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let staged = crate::standby::overlay_write_path(path)
+            .unwrap_or_else(|| crate::standby::abort_standby(&format!("rust_g:{func}:outside:{raw}")));
+        if let Some(src) = existing_real {
+            let _ = std::fs::copy(src, &staged);
+        }
+        staged.to_string_lossy().into_owned()
     }
 
     fn rustg_export(&mut self, func: &str, a: &[Value], execute: bool) -> RtResult<Option<Value>> {
@@ -279,8 +306,15 @@ impl Vm {
             "file_write" | "file_append" | "log_write" => {
                 let (data, path) = if func == "log_write" { (s(self, 1), s(self, 0)) } else { (s(self, 0), s(self, 1)) };
                 if self.standby_mode && crate::standby::overlay_active() {
-                    let staged = crate::standby::overlay_write_path(Path::new(&path))
-                        .unwrap_or_else(|| crate::standby::abort_standby(&format!("rust_g:{func}:outside:{path}")));
+                    let Some(staged) = crate::standby::overlay_write_path(Path::new(&path)) else {
+                        // Early boot logging before `GLOB.log_directory` is initialized can pass
+                        // paths like `"/i18n_misses.log"`. Match live read-only/unprivileged behavior
+                        // (return an error string without writing to disk) instead of aborting standby.
+                        if func == "log_write" {
+                            return Ok(Some(Value::str("permission denied (standby sandbox)")));
+                        }
+                        crate::standby::abort_standby(&format!("rust_g:{func}:outside:{path}"));
+                    };
                     let result = match func {
                         "file_write" => write_rustg_file(&staged, &data),
                         "file_append" => std::fs::OpenOptions::new()
@@ -330,14 +364,24 @@ impl Vm {
             },
             "file_get_line_count" => {
                 let p = s(self, 0);
-                self.ext.sf.io_flush_path(Path::new(&p));
-                Value::str(&std::fs::File::open(&p)
+                let Some(resolved) = self.resolve_standby_read(&p) else {
+                    return Ok(Some(Value::str("")));
+                };
+                if !self.standby_mode {
+                    self.ext.sf.io_flush_path(&resolved);
+                }
+                Value::str(&std::fs::File::open(&resolved)
                     .map(|file| BufReader::new(file).lines().count().to_string()).unwrap_or_default())
             },
             "file_seek_line" => {
                 let p = s(self, 0);
-                self.ext.sf.io_flush_path(Path::new(&p));
-                Value::str(&rustg_ext::file_seek_line(&p, &s(self, 1)))
+                let Some(resolved) = self.resolve_standby_read(&p) else {
+                    return Ok(Some(Value::str("")));
+                };
+                if !self.standby_mode {
+                    self.ext.sf.io_flush_path(&resolved);
+                }
+                Value::str(&rustg_ext::file_seek_line(&resolved.to_string_lossy(), &s(self, 1)))
             },
             "json_is_valid" => truthy(rustg_json_is_valid(&s(self, 0))),
             "url_encode" => Value::str(&url_encode(&s(self, 0))),
@@ -345,8 +389,13 @@ impl Vm {
             "hash_string" => Value::str(&hash(&s(self, 0), s(self, 1).as_bytes()).unwrap_or_default()),
             "hash_file" => {
                 let p = s(self, 1);
-                self.ext.sf.io_flush_path(Path::new(&p));
-                Value::str(&std::fs::read(&p).ok().and_then(|b| hash(&s(self, 0), &b)).unwrap_or_default())
+                let Some(resolved) = self.resolve_standby_read(&p) else {
+                    return Ok(Some(Value::str("")));
+                };
+                if !self.standby_mode {
+                    self.ext.sf.io_flush_path(&resolved);
+                }
+                Value::str(&std::fs::read(&resolved).ok().and_then(|b| hash(&s(self, 0), &b)).unwrap_or_default())
             },
             "decode_base64" => Value::str(&decode_base64(&s(self, 0)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()),
             "decode_base32" => Value::str(&decode_base32(&s(self, 0), s(self, 1).trim() == "1" || s(self, 1).eq_ignore_ascii_case("true")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()),
@@ -359,10 +408,17 @@ impl Vm {
             "toml_encode" => Value::str(&rustg_ext::toml_encode(&s(self, 0))),
             "toml_file_to_json" => {
                 let p = s(self, 0);
-                self.ext.sf.io_flush_path(Path::new(&p));
-                let out = match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| {
-                    t.parse::<toml::Table>().map_err(|e| e.to_string())
-                }) {
+                let resolved = self.resolve_standby_read(&p);
+                let out = match resolved
+                    .ok_or_else(|| "file deleted in standby overlay".to_string())
+                    .and_then(|target| {
+                        if !self.standby_mode {
+                            self.ext.sf.io_flush_path(&target);
+                        }
+                        std::fs::read_to_string(&target).map_err(|e| e.to_string())
+                    })
+                    .and_then(|t| t.parse::<toml::Table>().map_err(|e| e.to_string()))
+                {
                     Ok(t) => serde_json::json!({ "success": true, "content": serde_json::to_string(&t).unwrap_or_default() }),
                     Err(e) => serde_json::json!({ "success": false, "content": e }),
                 };
@@ -444,13 +500,20 @@ impl Vm {
                 &s(self, 0).parse::<u16>().ok().map(cuid2).unwrap_or_default()
             ),
             "create_qr_code_png" => {
-                let (path, data) = (s(self, 0), s(self, 1));
-                self.snapshot_file_icons(&path);
-                let result = qr_png(&path, &data);
-                if result == path {
-                    crate::icons::invalidate(&path);
+                let (raw_path, data) = (s(self, 0), s(self, 1));
+                let target = self.resolve_standby_write(func, &raw_path, false);
+                if !self.standby_mode {
+                    self.snapshot_file_icons(&raw_path);
                 }
-                Value::str(&result)
+                let result = qr_png(&target, &data);
+                if result == target {
+                    if !self.standby_mode {
+                        crate::icons::invalidate(&raw_path);
+                    }
+                    Value::str(&raw_path)
+                } else {
+                    Value::str(&result)
+                }
             },
             "create_qr_code_svg" => Value::str(&qr_svg(&s(self, 0))),
             "iconforge_load_gags_config" | "iconforge_load_gags_config_async" => {
@@ -475,7 +538,7 @@ impl Vm {
                     raw_path.clone()
                 };
                 use iconforge::core::spritesheet::{spritesheet_from_universal_icons_str, SpritesheetResult};
-                let result = catch_iconforge_panic(|| gags::with_cache(|| {
+                let mut result = catch_iconforge_panic(|| gags::with_cache(|| {
                     spritesheet_from_universal_icons_str(&path, &sprites, &flatten)
                 })).unwrap_or_else(|error| SpritesheetResult {
                     file_path: None,
@@ -483,7 +546,11 @@ impl Vm {
                     height: None,
                     error: Some(error),
                 });
-                if !self.standby_mode {
+                if self.standby_mode {
+                    if result.file_path.is_some() {
+                        result.file_path = Some(raw_path.clone());
+                    }
+                } else {
                     crate::icons::invalidate(&raw_path);
                 }
                 Value::str(&serde_json::to_string(&result).unwrap_or_else(|_| {
@@ -491,8 +558,17 @@ impl Vm {
                 }))
             },
             "iconforge_generate" | "iconforge_generate_async" | "iconforge_cache_valid" | "iconforge_cache_valid_async" => {
-                let inputs: Vec<String> = (0..if func.contains("cache_valid") { 3 } else { 6 }).map(|i| s(self, i)).collect();
+                let mut inputs: Vec<String> = (0..if func.contains("cache_valid") { 3 } else { 6 }).map(|i| s(self, i)).collect();
                 let cache = func.contains("cache_valid");
+                if !cache && self.standby_mode && crate::standby::overlay_active() {
+                    let staged = crate::standby::overlay_write_dir(Path::new(&inputs[0]))
+                        .unwrap_or_else(|| crate::standby::abort_standby(&format!("iconforge_generate:{}", inputs[0])));
+                    let mut dir_s = staged.to_string_lossy().into_owned();
+                    if !dir_s.ends_with('/') {
+                        dir_s.push('/');
+                    }
+                    inputs[0] = dir_s;
+                }
                 let run = move || {
                     iconforge_call(|| gags::with_cache(|| {
                         let result = if cache {
@@ -549,20 +625,75 @@ impl Vm {
             },
             "iconforge_cleanup" => Value::str(gags::cleanup()),
             "dmi_strip_metadata" => {
-                let path = s(self, 0);
-                self.snapshot_file_icons(&path);
-                let result = lodepng::decode32_file(&path)
-                    .and_then(|image| lodepng::encode32_file(&path, &image.buffer, image.width, image.height));
+                let raw_path = s(self, 0);
+                let target = self.resolve_standby_write(func, &raw_path, true);
+                if !self.standby_mode {
+                    self.snapshot_file_icons(&raw_path);
+                }
+                let result = lodepng::decode32_file(&target)
+                    .and_then(|image| lodepng::encode32_file(&target, &image.buffer, image.width, image.height));
                 match result {
-                    Ok(()) => { crate::icons::invalidate(&path); Value::str("") },
+                    Ok(()) => {
+                        if !self.standby_mode {
+                            crate::icons::invalidate(&raw_path);
+                        }
+                        Value::str("")
+                    }
                     Err(e) => Value::str(&e.to_string()),
                 }
             },
-            "dmi_icon_states" => Value::str(&serde_json::to_string(&crate::icons::disk_state_names(&s(self, 0))).unwrap()),
-            "dmi_create_png" => Value::str(&rustg_ext::dmi_create_png(&s(self, 0), &s(self, 1), &s(self, 2), &s(self, 3))),
-            "dmi_resize_png" => Value::str(&rustg_ext::dmi_resize_png(&s(self, 0), &s(self, 1), &s(self, 2), &s(self, 3))),
-            "dmi_inject_metadata" => Value::str(&rustg_ext::dmi_inject_metadata(&s(self, 0), &s(self, 1))),
-            "dmi_read_metadata" => Value::str(&rustg_ext::dmi_read_metadata_json(&s(self, 0))),
+            "dmi_icon_states" => {
+                let p = s(self, 0);
+                let out = self
+                    .resolve_standby_read(&p)
+                    .map(|resolved| crate::icons::disk_state_names(&resolved.to_string_lossy()))
+                    .unwrap_or_default();
+                Value::str(&serde_json::to_string(&out).unwrap())
+            },
+            "dmi_create_png" => {
+                let raw_path = s(self, 0);
+                let target = self.resolve_standby_write(func, &raw_path, false);
+                if !self.standby_mode {
+                    self.snapshot_file_icons(&raw_path);
+                }
+                let res = rustg_ext::dmi_create_png(&target, &s(self, 1), &s(self, 2), &s(self, 3));
+                if res.is_empty() && !self.standby_mode {
+                    crate::icons::invalidate(&raw_path);
+                }
+                Value::str(&res)
+            },
+            "dmi_resize_png" => {
+                let raw_path = s(self, 0);
+                let target = self.resolve_standby_write(func, &raw_path, true);
+                if !self.standby_mode {
+                    self.snapshot_file_icons(&raw_path);
+                }
+                let res = rustg_ext::dmi_resize_png(&target, &s(self, 1), &s(self, 2), &s(self, 3));
+                if res.is_empty() && !self.standby_mode {
+                    crate::icons::invalidate(&raw_path);
+                }
+                Value::str(&res)
+            },
+            "dmi_inject_metadata" => {
+                let raw_path = s(self, 0);
+                let target = self.resolve_standby_write(func, &raw_path, true);
+                if !self.standby_mode {
+                    self.snapshot_file_icons(&raw_path);
+                }
+                let res = rustg_ext::dmi_inject_metadata(&target, &s(self, 1));
+                if res.is_empty() && !self.standby_mode {
+                    crate::icons::invalidate(&raw_path);
+                }
+                Value::str(&res)
+            },
+            "dmi_read_metadata" => {
+                let p = s(self, 0);
+                let out = self
+                    .resolve_standby_read(&p)
+                    .map(|resolved| rustg_ext::dmi_read_metadata_json(&resolved.to_string_lossy()))
+                    .unwrap_or_default();
+                Value::str(&out)
+            },
         )))
     }
 }

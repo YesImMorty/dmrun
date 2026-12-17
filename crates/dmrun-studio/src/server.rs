@@ -1246,10 +1246,11 @@ fn dispatch_instance_api(
 
     // Route-level RBAC permission check before acquiring locks or reading bodies.
     let required_perm = match (method, sub) {
-        (Method::Get, []) | (Method::Get, ["git"]) | (Method::Get, ["test-merges"]) | (Method::Get, ["logs"]) | (Method::Get, ["hot-reload", "status" | "config"]) => Some(Permission::ViewFleet),
+        (Method::Get, []) | (Method::Get, ["git"]) | (Method::Get, ["test-merges"]) | (Method::Get, ["logs"]) | (Method::Get, ["hot-reload", "status" | "config"]) | (Method::Get, ["standby", "status"]) => Some(Permission::ViewFleet),
         (Method::Put | Method::Patch, []) => Some(Permission::ManageGit),
         (Method::Delete, []) => Some(Permission::ManageInstances),
         (Method::Post, ["start" | "stop" | "restart" | "prewarm" | "cancel-deploy" | "arm-upgrade" | "deploy" | "deploy-round-end" | "reboot" | "prewarm-next-round"])
+        | (Method::Post, ["standby", "arm" | "cancel" | "swap"])
         | (Method::Post, ["snapshot", "save" | "restore"]) => Some(Permission::OperateInstance),
         (Method::Post, ["git", "sync" | "rollback"] | ["sync"] | ["rollback"])
         | (Method::Post | Method::Put | Method::Patch | Method::Delete, ["test-merges", ..]) => Some(Permission::ManageGit),
@@ -1447,8 +1448,12 @@ fn dispatch_instance_api(
             }
             state.operator.proxy_round(id, "GET", &format!("/admin/incidents/{incident}"), None)
         }
+        (Method::Get, ["standby", "status"]) => {
+            state.operator.proxy_round(id, "GET", "/admin/standby/status", None)
+        }
         (Method::Post, ["replay", "start" | "stop" | "bookmark" | "recover" | "config" | "delete"]
-            | ["incidents", "capture"] | ["prewarm-next-round"]) => {
+            | ["incidents", "capture"] | ["prewarm-next-round"]
+            | ["standby", "arm" | "cancel" | "swap"]) => {
             let endpoint = match sub {
                 ["replay", "start"] => "/admin/replay/start",
                 ["replay", "stop"] => "/admin/replay/stop",
@@ -1457,6 +1462,9 @@ fn dispatch_instance_api(
                 ["replay", "config"] => "/admin/replay/config",
                 ["replay", "delete"] => "/admin/replay/delete",
                 ["incidents", "capture"] => "/admin/incidents/capture",
+                ["standby", "arm"] => "/admin/standby/arm",
+                ["standby", "cancel"] => "/admin/standby/cancel",
+                ["standby", "swap"] => "/admin/standby/swap",
                 _ => "/admin/prewarm-next-round",
             };
             let body: Option<serde_json::Value> = match parse_optional_json_body(req, 16 * 1024) {
@@ -1468,6 +1476,7 @@ fn dispatch_instance_api(
         (_, ["replay", "status" | "start" | "stop" | "bookmark" | "recover" | "config" | "delete" | "archives"]
             | ["replay", "archives", ..]
             | ["hot-reload", ..]
+            | ["standby", "status" | "arm" | "cancel" | "swap"]
             | ["incidents"] | ["incidents", _] | ["prewarm-next-round"] | ["replays"]) => {
             StudioResponse::error(405, "method not allowed")
         }

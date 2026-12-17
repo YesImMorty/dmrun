@@ -3373,6 +3373,9 @@ impl Vm {
                                 self.gc_retain(&val);
                             }
                             let old = self.obj_mut(id).unwrap().vars.insert_sym(name, val);
+                            if crate::interp::VarStore::is_visual_sym(name) {
+                                self.mark_replay_dirty(id);
+                            }
                             if let Some(old) = old {
                                 if old.is_gc() {
                                     self.gc_release(&old);

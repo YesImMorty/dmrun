@@ -327,11 +327,46 @@ pub(super) fn serve(
             let ok=enqueue(command);
             return auth_response(req,if ok{202}else{503},json!({"ok":ok}))
         }
-        "/admin/prewarm-next-round" => {
+        "/admin/prewarm-next-round" | "/admin/standby/arm" => {
             if req.method()!=&Method::Post {auth_response(req,405,json!({"error":"POST required"}));return;}
             if !crate::standby::enabled(){auth_response(req,409,json!({"error":"warm standby disabled"}));return;}
             crate::standby::arm();
-            return auth_response(req,202,json!({"ok":true}));
+            return auth_response(req,202,json!({"ok":true,"warm_standby":crate::standby::status_json()}));
+        }
+        "/admin/standby/status" => {
+            if req.method()!=&Method::Get {auth_response(req,405,json!({"error":"GET required"}));return;}
+            return auth_response(req,200,json!({"ok":true,"warm_standby":crate::standby::status_json()}));
+        }
+        "/admin/standby/cancel" => {
+            if req.method()!=&Method::Post {auth_response(req,405,json!({"error":"POST required"}));return;}
+            if !crate::standby::enabled(){auth_response(req,409,json!({"error":"warm standby disabled"}));return;}
+            crate::standby::cancel();
+            return auth_response(req,202,json!({"ok":true,"warm_standby":crate::standby::status_json()}));
+        }
+        "/admin/standby/swap" => {
+            if req.method()!=&Method::Post {auth_response(req,405,json!({"error":"POST required"}));return;}
+            if !crate::standby::enabled(){auth_response(req,409,json!({"error":"warm standby disabled"}));return;}
+            let allow_cold = read_limited_body(&mut req, 4096)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|v| v["allow_cold"].as_bool())
+                .unwrap_or(false)
+                || query_param(&query, "allow_cold") == "1";
+            let ready = crate::standby::is_ready();
+            if !ready && !allow_cold {
+                auth_response(
+                    req,
+                    409,
+                    json!({"ok":false,"error":"warm standby not ready","warm_standby":crate::standby::status_json()}),
+                );
+                return;
+            }
+            crate::standby::request_swap();
+            return auth_response(
+                req,
+                202,
+                json!({"ok":true,"warm":ready,"warm_standby":crate::standby::status_json()}),
+            );
         }
         "/admin/profile/status" => {
             if req.method() != &Method::Get {

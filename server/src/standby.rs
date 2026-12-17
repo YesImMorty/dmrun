@@ -195,6 +195,7 @@ static MODE: OnceLock<Mode> = OnceLock::new();
 static POLICY: OnceLock<Policy> = OnceLock::new();
 static ARM: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
+static SWAP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ARM_REASON: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 static OVERLAY_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -284,7 +285,23 @@ pub fn arm_with_reason(reason: &str) {
 /// Cancel any armed or in-progress standby candidate (used by DM hooks or admin overrides).
 pub fn cancel() {
     ARM.store(false, Release);
+    SWAP_REQUESTED.store(false, Release);
     CANCEL.store(true, Release);
+}
+
+/// True if a warm standby candidate (snapshot or live world) is currently ready to swap.
+pub fn is_ready() -> bool {
+    matches!(metrics::global().warm_standby_state.load(Acquire), 2 | 3)
+}
+
+/// Request an immediate round swap (via `WorldReboot`) on the next simulation tick.
+pub fn request_swap() {
+    SWAP_REQUESTED.store(true, Release);
+}
+
+/// Consume a pending manual swap request on the simulation thread.
+pub fn take_swap_request() -> bool {
+    SWAP_REQUESTED.swap(false, AcqRel)
 }
 
 pub fn configured_reboot_exit_code() -> Option<i32> {
@@ -477,6 +494,7 @@ pub enum OverlayRead {
 struct StandbyOverlay {
     root: PathBuf,
     written: HashSet<PathBuf>,
+    written_dirs: HashSet<PathBuf>,
     deleted: HashSet<PathBuf>,
     deleted_prefixes: Vec<PathBuf>,
     promote_paths: Vec<PathBuf>,
@@ -494,6 +512,7 @@ impl StandbyOverlay {
         Ok(Self {
             root,
             written: HashSet::new(),
+            written_dirs: HashSet::new(),
             deleted: HashSet::new(),
             deleted_prefixes: Vec::new(),
             promote_paths: Vec::new(),
@@ -544,6 +563,12 @@ impl StandbyOverlay {
         if self.written.contains(&rel) {
             return OverlayRead::Overlay(self.root.join(&rel));
         }
+        if self.written_dirs.iter().any(|dir| rel.starts_with(dir)) {
+            let staged = self.root.join(&rel);
+            if staged.is_file() {
+                return OverlayRead::Overlay(staged);
+            }
+        }
         if self.is_deleted_rel(&rel) {
             return OverlayRead::Deleted;
         }
@@ -560,6 +585,16 @@ impl StandbyOverlay {
         if self.written.insert(rel.clone()) && should_promote_rel(&rel) {
             self.promote_paths.push(rel);
         }
+        Some(staged)
+    }
+
+    fn write_dir(&mut self, path: &Path) -> Option<PathBuf> {
+        let rel = Self::normalize_rel(path)?;
+        let staged = self.root.join(&rel);
+        fs::create_dir_all(&staged).ok()?;
+        self.deleted.remove(&rel);
+        self.deleted_prefixes.retain(|p| p != &rel);
+        self.written_dirs.insert(rel);
         Some(staged)
     }
 
@@ -622,25 +657,65 @@ impl StandbyOverlay {
         out
     }
 
-    /// Promote safe staged files (round logs, generated tmp/rsc caches) to the real game
+    /// Promote safe staged files (round logs, generated tmp/rsc/spritesheet caches) to the real game
     /// directory once the previous round has exited cleanly, then clean up the overlay.
     fn promote(&mut self) {
         let mut promoted = 0usize;
-        for rel in std::mem::take(&mut self.promote_paths) {
-            let src = self.root.join(&rel);
-            if !src.is_file() {
-                continue;
+        let mut skipped = 0usize;
+        let mut seen = HashSet::new();
+        let mut promote_one = |src: &Path, rel: &Path| {
+            // Content-addressed resource caches never change for the same filename; skip
+            // re-copying when an identical-sized file already exists in the live directory.
+            if rel.starts_with("data/dmrun-rsc") {
+                if let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(rel)) {
+                    if dm.is_file() && dm.len() == sm.len() {
+                        skipped += 1;
+                        return;
+                    }
+                }
             }
             if let Some(parent) = rel.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            // Never overwrite an existing non-log file unexpectedly; copy logs & new caches cleanly.
-            if fs::copy(&src, &rel).is_ok() {
+            if fs::rename(src, rel).is_ok() || fs::copy(src, rel).is_ok() {
                 promoted += 1;
             }
+        };
+        for rel in std::mem::take(&mut self.promote_paths) {
+            if !seen.insert(rel.clone()) {
+                continue;
+            }
+            let src = self.root.join(&rel);
+            if !src.is_file() {
+                continue;
+            }
+            promote_one(&src, &rel);
         }
-        if promoted > 0 {
-            eprintln!("[standby] promoted {promoted} staged overlay files to live round");
+        for dir_rel in std::mem::take(&mut self.written_dirs) {
+            if !should_promote_rel(&dir_rel) {
+                continue;
+            }
+            let staged_dir = self.root.join(&dir_rel);
+            let mut stack = vec![(staged_dir, dir_rel)];
+            while let Some((src_dir, rel_dir)) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&src_dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let src = entry.path();
+                    let rel = rel_dir.join(entry.file_name());
+                    if src.is_dir() {
+                        stack.push((src, rel));
+                    } else if src.is_file() && seen.insert(rel.clone()) {
+                        promote_one(&src, &rel);
+                    }
+                }
+            }
+        }
+        if promoted > 0 || skipped > 0 {
+            eprintln!(
+                "[standby] promoted {promoted} staged overlay files to live round (skipped {skipped} existing cache files)"
+            );
         }
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -654,9 +729,14 @@ impl Drop for StandbyOverlay {
 
 fn should_promote_rel(rel: &Path) -> bool {
     let s = rel.to_string_lossy().replace('\\', "/");
-    s.starts_with("data/logs/")
+    s == "data/logs"
+        || s.starts_with("data/logs/")
+        || s == "tmp"
         || s.starts_with("tmp/")
+        || s == "data/dmrun-rsc"
         || s.starts_with("data/dmrun-rsc/")
+        || s == "data/spritesheets"
+        || s.starts_with("data/spritesheets/")
 }
 
 struct OverlayGuard;
@@ -687,6 +767,10 @@ pub fn overlay_read_path(path: &Path) -> OverlayRead {
 
 pub fn overlay_write_path(path: &Path) -> Option<PathBuf> {
     STANDBY_OVERLAY.with(|c| c.borrow_mut().as_mut().and_then(|ov| ov.write_path(path)))
+}
+
+pub fn overlay_write_dir(path: &Path) -> Option<PathBuf> {
+    STANDBY_OVERLAY.with(|c| c.borrow_mut().as_mut().and_then(|ov| ov.write_dir(path)))
 }
 
 pub fn overlay_delete(path: &Path) -> Option<bool> {
@@ -752,10 +836,15 @@ fn sql_allowed_in_round_end_with(sql: &str, allow_tables: &[String]) -> bool {
         return false;
     }
 
-    let upper = trimmed_end.to_ascii_uppercase();
+    // Collapse newlines/tabs/multiple spaces so multi-line DM `{"..."}` SQL
+    // strings match consistently without changing identifier or clause tokens.
+    let upper = trimmed_end
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
     if upper.starts_with("SELECT ")
-        || upper.starts_with("SELECT\n")
-        || upper.starts_with("SELECT\t")
+        || upper == "SELECT"
         || upper.starts_with("SHOW ")
         || upper.starts_with("DESCRIBE ")
         || upper.starts_with("DESC ")
@@ -916,6 +1005,14 @@ impl BootReadTracker {
     fn current(&self) -> bool {
         self.0.iter().all(|(p, s)| stamp(p) == *s)
     }
+    fn changed_paths(&self, limit: usize) -> Vec<PathBuf> {
+        self.0
+            .iter()
+            .filter(|(p, s)| stamp(p) != **s)
+            .map(|(p, _)| p.clone())
+            .take(limit)
+            .collect()
+    }
 }
 
 pub struct Sources {
@@ -1064,10 +1161,18 @@ impl Drop for Planner {
 struct Candidate {
     ready: mpsc::Receiver<(BootReadTracker, Duration)>,
     baton: mpsc::Sender<WorldBaton>,
-    worker: thread::JoinHandle<Result<Exit>>,
+    worker: Option<thread::JoinHandle<Result<Exit>>>,
     built: Option<BootReadTracker>,
     map_name: Option<String>,
     cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.cancelled.store(true, Release);
+        }
+    }
 }
 
 enum Exit {
@@ -1108,13 +1213,18 @@ impl Planner {
             return;
         }
         if ARM.swap(false, AcqRel) {
-            self.armed = true;
-            self.watcher.failed_this_round = false;
-            self.arm_reason = arm_reason_cell()
+            let reason = arm_reason_cell()
                 .write()
                 .ok()
                 .and_then(|mut g| g.take())
                 .or_else(|| Some("manual".to_string()));
+            // Ignore duplicate arm requests when a standby candidate is already warming or ready
+            // so `self.armed` does not remain latched and immediately spawn again after the swap.
+            if self.live.is_none() {
+                self.armed = true;
+                self.watcher.failed_this_round = false;
+                self.arm_reason = reason;
+            }
         }
 
         // RoundEnd mode: evaluate declarative trigger_when / wait_when / wait_until rules and optional watch_file once per second.
@@ -1411,6 +1521,8 @@ impl Planner {
                 // Previous round VM has exited and been dropped; promote safe staged files now!
                 promote_overlay_for_thread();
                 b.planner.boot_seed = replay::active_rng_seed();
+                b.planner.armed = false;
+                b.planner.arm_reason = None;
                 b.planner.watcher.reset_for_new_round();
                 vm.standby_mode = false;
                 replay::seed_rng(replay::generate_seed());
@@ -1419,7 +1531,7 @@ impl Planner {
         Ok(Candidate {
             ready,
             baton,
-            worker,
+            worker: Some(worker),
             built: None,
             map_name,
             cancelled,
@@ -1489,8 +1601,12 @@ impl WorldBaton {
             net::admission::begin_round_swap();
             net::probe().reset_for_new_round();
             self.closing.extend(vm.clients.values().map(|c| c.out.clone()));
-            replay::finish_for_reboot(&vm)?;
-            crate::replay_visual::finish(&mut vm)?;
+            if let Err(e) = replay::finish_for_reboot(&vm) {
+                eprintln!("[replay] deterministic finalize failed during reboot: {e:#}");
+            }
+            if let Err(e) = crate::replay_visual::finish(&mut vm) {
+                eprintln!("[replay] visual finalize failed during reboot: {e:#}");
+            }
             vm.finish_world();
             vm.flush_extension_audit();
             vm.flush_savefiles_at_exit().map_err(|e| anyhow::anyhow!(e.msg))?;
@@ -1505,23 +1621,38 @@ impl WorldBaton {
             crate::natives::rust_g::reset_round();
             self.planner.poll();
             let p = &mut self.planner;
-            let base_valid = p.mode != Mode::Off && !net::admission::verifying() && self.sources.valid();
+            let sources_ok = self.sources.valid();
+            let base_valid = p.mode != Mode::Off && !net::admission::verifying() && sources_ok;
             if base_valid {
                 // Live standby candidate carries its own fresh BootReadTracker (`c.built`),
                 // so a map vote that changed `data/next_map.json` before prewarm stays 100% valid!
-                if let Some(c) = p
-                    .live
-                    .take()
-                    .filter(|c| c.built.as_ref().is_some_and(BootReadTracker::current))
-                {
-                    let worker = c.worker;
-                    match c.baton.send(self) {
-                        Ok(()) => return Ok(Exit::Next(worker)),
-                        Err(e) => self = e.0,
+                if let Some(mut c) = p.live.take() {
+                    match c.built.as_ref() {
+                        Some(reads) if reads.current() => {
+                            let worker = c.worker.take().expect("standby worker handle");
+                            match c.baton.send(self) {
+                                Ok(()) => return Ok(Exit::Next(worker)),
+                                Err(e) => self = e.0,
+                            }
+                            crate::begin_reboot();
+                            notify_reboot(self.closing.into_iter(), false);
+                            crate::reboot()
+                        }
+                        Some(reads) => {
+                            let changed: Vec<String> = reads
+                                .changed_paths(5)
+                                .into_iter()
+                                .map(|path| path.display().to_string())
+                                .collect();
+                            eprintln!(
+                                "[standby] ready candidate invalidated by modified boot files: {}",
+                                changed.join(", ")
+                            );
+                        }
+                        None => {
+                            eprintln!("[standby] candidate was still warming during reboot; falling back");
+                        }
                     }
-                    crate::begin_reboot();
-                    notify_reboot(self.closing.into_iter(), false);
-                    crate::reboot()
                 }
                 // Static snapshot requires the original round's boot reads (`p.reads`) to remain unchanged.
                 if p.reads.current() {
@@ -1537,6 +1668,19 @@ impl WorldBaton {
                         }
                     }
                 }
+            } else if p.mode != Mode::Off && !sources_ok {
+                let changed: Vec<String> = self
+                    .sources
+                    .stamps
+                    .changed_paths(5)
+                    .into_iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
+                eprintln!(
+                    "[standby] sources changed (staged_bin={}): {}",
+                    crate::staged_binary_pending(),
+                    changed.join(", ")
+                );
             }
             if p.mode != Mode::Off {
                 m.warm_standby_invalidations_total.fetch_add(1, Relaxed);
@@ -1678,6 +1822,10 @@ mod tests {
             "UPDATE `erro_round` SET map_name = :map WHERE id = :round_id",
             &allow_round
         ));
+        assert!(sql_allowed_in_round_end_with(
+            "\n\tUPDATE erro_round\n\tSET map_name = :map\n\tWHERE id = :round_id\n",
+            &allow_round
+        ));
         // Forbidden mutations must still be blocked.
         assert!(!sql_allowed_in_round_end_with("DELETE FROM erro_ban WHERE id = 1", &allow_round));
         assert!(!sql_allowed_in_round_end_with("INSERT INTO erro_player (ckey) VALUES ('a')", &allow_round));
@@ -1706,6 +1854,15 @@ mod tests {
         assert_eq!(ov.read_path(Path::new("tmp/fresh.txt")), OverlayRead::Overlay(staged2));
         // Path traversal is rejected.
         assert!(ov.write_path(Path::new("../escape.txt")).is_none());
+
+        // Directory staging (e.g. iconforge_generate output dir) is readable through overlay.
+        let staged_dir = ov.write_dir(Path::new("data/spritesheets/")).unwrap();
+        let sheet = staged_dir.join("spritesheet_test_32x32.png");
+        fs::write(&sheet, b"png-bytes").unwrap();
+        assert_eq!(
+            ov.read_path(Path::new("data/spritesheets/spritesheet_test_32x32.png")),
+            OverlayRead::Overlay(sheet)
+        );
     }
 
     #[test]

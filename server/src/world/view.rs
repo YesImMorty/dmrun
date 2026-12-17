@@ -5349,13 +5349,22 @@ pub(crate) fn replay_rows(
             atoms.clear();
             let mut include_turf = true;
             if let Some(o) = vm.obj(t) {
-                if skip_bare_space
-                    && o.contents.is_empty()
-                    && vm.type_path(o.ty).starts_with("/turf/open/space")
-                    && o.vars.get_sym(sym::OVERLAYS).is_none()
-                    && o.vars.get_sym(sym::UNDERLAYS).is_none()
-                {
-                    include_turf = false;
+                if skip_bare_space && o.contents.is_empty() {
+                    let tp = vm.type_path(o.ty);
+                    let has_underlays = match o.vars.get_sym(sym::UNDERLAYS) {
+                        None | Some(Value::Null | Value::LazyEmptyList) => false,
+                        Some(Value::List(l)) => !l.borrow().items.is_empty(),
+                        Some(_) => true,
+                    };
+                    // Omit bare empty space turfs (even when carrying static starlight/parallax
+                    // overlays) on large multi-Z maps so full-round keyframes stay compact.
+                    // Keep shuttle transit space turfs (`/turf/open/space/transit*`) visual.
+                    if tp.starts_with("/turf/open/space")
+                        && !tp.starts_with("/turf/open/space/transit")
+                        && !has_underlays
+                    {
+                        include_turf = false;
+                    }
                 }
                 if include_turf {
                     atoms.push(t);
@@ -5511,4 +5520,121 @@ fn visible_light_color_and_beam_cone_rules() {
     assert_eq!(resolve_light_cone_half_deg(4, 0.0), 38);
     // Explicit narrow spotlights also emit a focused beam.
     assert_eq!(resolve_light_cone_half_deg(1, 90.0), 45);
+}
+
+#[test]
+fn replay_rows_skips_bare_space_with_starlight_overlay_and_keeps_transit() {
+    let src = r#"
+/world
+	maxx = 8
+	maxy = 8
+	maxz = 1
+	turf = /turf/open/space/basic
+/turf/open/space/basic
+	icon = 'space.dmi'
+	icon_state = "4"
+/turf/open/space/transit/north
+	icon = 'space.dmi'
+	icon_state = "transit"
+/obj/crate
+	icon = 'crate.dmi'
+	icon_state = "crate"
+/world/New()
+	..()
+	var/turf/t1 = locate(1, 1, 1)
+	t1.overlays += image('space.dmi', "starlight")
+	var/turf/t2 = locate(2, 1, 1)
+	new /obj/crate(t2)
+	new /turf/open/space/transit/north(locate(3, 1, 1))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("space_skip.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let rows = replay_rows(&mut vm, 1, 0, 0, true);
+    assert!(
+        rows.iter().any(|r| r.contains("\"transit\"")),
+        "shuttle transit space turf must be preserved in replay_rows, got {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("\"crate\"")),
+        "space turf with contents must be preserved in replay_rows, got {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|r| r.contains("\"starlight\"")),
+        "bare /turf/open/space/basic with starlight overlay must be omitted on large maps, got {rows:?}"
+    );
+}
+
+#[test]
+fn area_relocate_and_non_visual_writes_only_dirty_moved_chunk_not_entire_area() {
+    let src = r#"
+/world
+	maxx = 48
+	maxy = 48
+	maxz = 1
+	turf = /turf/open/space/basic
+	area = /area/space
+/area/space
+	var/non_visual_counter = 0
+/area/transit
+	name = "Transit"
+/turf/open/space/basic
+	icon = 'space.dmi'
+	icon_state = "space"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("area_dirty.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let space_area = vm
+        .world_by_kind[Kind::Area as usize]
+        .iter()
+        .find(|&id| vm.obj(id).is_some_and(|o| vm.type_path(o.ty) == "/area/space"))
+        .expect("space area");
+    let transit_area = vm
+        .create(vm.find_type("/area/transit").unwrap(), Vec::new(), Value::Null)
+        .unwrap();
+    let turf_a = *vm.grid.get(&(1, 1, 1)).unwrap(); // chunk (0, 0)
+
+    // Enable replay recording state so dirty tracking runs.
+    let _ = crate::replay_visual::configure(
+        crate::replay_visual::Config {
+            enabled: true,
+            dir: dir.path().join("replays"),
+            ..Default::default()
+        },
+        &[],
+        dir.path(),
+    );
+    crate::replay_visual::begin(&mut vm).unwrap();
+
+    let rev_0_0_before = vm.grid.chunk_rev(1, 0, 0);
+    let rev_2_2_before = vm.grid.chunk_rev(1, 2, 2);
+
+    // 1. Non-visual write on /area/space must NOT dirty distant chunk (2, 2).
+    let sym_nv = vm.intern("non_visual_counter");
+    vm.gc_assign_own_sym(space_area, sym_nv, Value::Num(42.0));
+    assert_eq!(vm.grid.chunk_rev(1, 0, 0), rev_0_0_before);
+    assert_eq!(vm.grid.chunk_rev(1, 2, 2), rev_2_2_before);
+
+    // 2. Relocating a single turf at (1, 1) from /area/space to /area/transit must ONLY dirty
+    //    chunk (0, 0) and must NEVER dirty distant chunk (2, 2).
+    vm.relocate(turf_a, Some(transit_area));
+    assert!(vm.grid.chunk_rev(1, 0, 0) > rev_0_0_before);
+    assert_eq!(vm.grid.chunk_rev(1, 2, 2), rev_2_2_before);
+
+    // 3. An actual visual property write (`color`) on /area/space DOES dirty its chunks.
+    vm.gc_assign_own_sym(space_area, sym::COLOR, Value::str("#ff0000"));
+    assert!(vm.grid.chunk_rev(1, 2, 2) > rev_2_2_before);
+
+    let _ = crate::replay_visual::finish(&mut vm);
 }

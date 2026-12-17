@@ -1237,6 +1237,9 @@ fn start(vm: &mut Vm) -> Result<()> {
                     }
                     let mut written_bytes = 0u64;
                     let tick_u32 = u32::try_from(sample.tick).unwrap_or(u32::MAX);
+                    // Keep every segment well below the 256 MiB DMRREC1 wire limit by
+                    // splitting oversized keyframes/deltas into same-tick follow-up segments.
+                    const MAX_SEGMENT_RAW_BYTES: usize = 128 << 20;
                     for (n, (_, writer)) in tracks.iter_mut().enumerate() {
                         let mut grouped: BTreeMap<&'static str, Vec<&Json>> = BTreeMap::new();
                         let mut track_markers: Vec<Json> = Vec::new();
@@ -1249,58 +1252,88 @@ fn start(vm: &mut Vm) -> Result<()> {
                             }
                             grouped.entry(*k).or_default().push(v);
                         }
-                        raw_buf.clear();
-                        write!(
-                            raw_buf,
-                            "{{\"keyframe\":{},\"world_time_start\":{},\"ticks\":[{{\"tick\":{},\"wt\":{},\"chunks\":[",
-                            if sample.key { "true" } else { "false" },
-                            sample.wt,
-                            sample.tick,
-                            sample.wt,
-                        )?;
-                        let mut first_chunk = true;
-                        for (z, cx, cy) in &changed {
-                            let rows = latest.get(&(*z, *cx, *cy));
-                            if sample.prune_empty && sample.key && rows.is_none_or(Vec::is_empty) {
-                                continue;
-                            }
-                            if !first_chunk {
-                                raw_buf.push(b',');
-                            }
-                            first_chunk = false;
-                            write!(raw_buf, "{{\"z\":{z},\"cx\":{cx},\"cy\":{cy},\"rows\":[")?;
-                            if let Some(rows) = rows {
-                                for (ri, row) in rows.iter().enumerate() {
-                                    if ri > 0 {
-                                        raw_buf.push(b',');
-                                    }
-                                    raw_buf.extend_from_slice(row.as_bytes());
+                        let mut chunk_idx = 0usize;
+                        let mut part = 0usize;
+                        loop {
+                            let is_first_part = part == 0;
+                            let part_key = sample.key && is_first_part;
+                            raw_buf.clear();
+                            write!(
+                                raw_buf,
+                                "{{\"keyframe\":{},\"world_time_start\":{},\"ticks\":[{{\"tick\":{},\"wt\":{},\"chunks\":[",
+                                if part_key { "true" } else { "false" },
+                                sample.wt,
+                                sample.tick,
+                                sample.wt,
+                            )?;
+                            let mut first_chunk = true;
+                            let mut emitted_chunks = 0usize;
+                            while chunk_idx < changed.len() {
+                                let (z, cx, cy) = changed[chunk_idx];
+                                let rows = latest.get(&(z, cx, cy));
+                                if sample.prune_empty && sample.key && rows.is_none_or(Vec::is_empty)
+                                {
+                                    chunk_idx += 1;
+                                    continue;
                                 }
+                                let est_chunk_bytes = 40
+                                    + rows.map_or(0, |r| {
+                                        r.iter().map(|s| s.len() + 1).sum::<usize>()
+                                    });
+                                if emitted_chunks > 0
+                                    && raw_buf.len().saturating_add(est_chunk_bytes)
+                                        > MAX_SEGMENT_RAW_BYTES
+                                {
+                                    break;
+                                }
+                                if !first_chunk {
+                                    raw_buf.push(b',');
+                                }
+                                first_chunk = false;
+                                write!(raw_buf, "{{\"z\":{z},\"cx\":{cx},\"cy\":{cy},\"rows\":[")?;
+                                if let Some(rows) = rows {
+                                    for (ri, row) in rows.iter().enumerate() {
+                                        if ri > 0 {
+                                            raw_buf.push(b',');
+                                        }
+                                        raw_buf.extend_from_slice(row.as_bytes());
+                                    }
+                                }
+                                raw_buf.extend_from_slice(b"]}");
+                                emitted_chunks += 1;
+                                chunk_idx += 1;
                             }
-                            raw_buf.extend_from_slice(b"]}");
-                        }
-                        raw_buf.extend_from_slice(b"],\"mobs\":");
-                        serde_json::to_writer(&mut raw_buf, &sample.mobs)?;
-                        if let Some(stat) = sample.statpanels.as_ref() {
-                            raw_buf.extend_from_slice(b",\"statpanels\":");
-                            serde_json::to_writer(&mut raw_buf, stat)?;
-                        }
-                        for (k, list) in &grouped {
-                            write!(raw_buf, ",\"{k}\":")?;
-                            serde_json::to_writer(&mut raw_buf, list)?;
-                        }
-                        raw_buf.extend_from_slice(b"}]}");
+                            if is_first_part {
+                                raw_buf.extend_from_slice(b"],\"mobs\":");
+                                serde_json::to_writer(&mut raw_buf, &sample.mobs)?;
+                                if let Some(stat) = sample.statpanels.as_ref() {
+                                    raw_buf.extend_from_slice(b",\"statpanels\":");
+                                    serde_json::to_writer(&mut raw_buf, stat)?;
+                                }
+                                for (k, list) in &grouped {
+                                    write!(raw_buf, ",\"{k}\":")?;
+                                    serde_json::to_writer(&mut raw_buf, list)?;
+                                }
+                            } else {
+                                raw_buf.extend_from_slice(b"],\"mobs\":[]");
+                            }
+                            raw_buf.extend_from_slice(b"}]}");
 
-                        writer.write_segment_raw_json(
-                            sample.key,
-                            tick_u32,
-                            tick_u32,
-                            sample.wt,
-                            sample.wt,
-                            &track_markers,
-                            &sample.mobs,
-                            &raw_buf,
-                        )?;
+                            writer.write_segment_raw_json(
+                                part_key,
+                                tick_u32,
+                                tick_u32,
+                                sample.wt,
+                                sample.wt,
+                                if is_first_part { &track_markers } else { &[] },
+                                if is_first_part { &sample.mobs } else { &[] },
+                                &raw_buf,
+                            )?;
+                            part += 1;
+                            if chunk_idx >= changed.len() {
+                                break;
+                            }
+                        }
                         if sample.key {
                             writer.output().sync_data()?;
                         }
@@ -1497,7 +1530,7 @@ fn sample(vm: &mut Vm, finishing: bool) {
         let mut updates = Vec::new();
         let mut chunks = Vec::new();
         let sample_start = Instant::now();
-        const MAX_SAMPLE_BUDGET: Duration = Duration::from_millis(4);
+        const MAX_SAMPLE_BUDGET: Duration = Duration::from_millis(2);
 
         if total_active_chunks > 0 && per_z > 0 && chunks_x > 0 {
             let start_idx = if large_map {

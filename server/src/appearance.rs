@@ -971,6 +971,7 @@ impl Vm {
             if let Some(o) = self.obj_mut(id) {
                 o.vars.bump_rev();
             }
+            self.mark_replay_dirty(id);
             self.invalidate_appearance_json_cache(id);
         }
     }

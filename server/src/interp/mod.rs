@@ -517,9 +517,25 @@ impl VarStore {
     }
 
     #[inline]
+    pub(crate) fn is_visual_sym(k: Sym) -> bool {
+        k.0 <= sym::UNDERLAYS.0
+            || matches!(
+                k,
+                sym::LOC
+                    | sym::STEP_X
+                    | sym::STEP_Y
+                    | sym::APPEARANCE
+                    | sym::VIS_CONTENTS
+                    | sym::FILTERS
+                    | sym::PARTICLES
+                    | sym::GLIDE_SIZE
+                    | sym::ANIMATE_MOVEMENT
+            )
+    }
+
+    #[inline]
     pub fn insert_sym(&mut self, k: Sym, v: Value) -> Option<Value> {
-        if self.rev & 1 == 0 || k.0 <= sym::UNDERLAYS.0 || matches!(k, sym::LOC | sym::STEP_X | sym::STEP_Y
-            | sym::APPEARANCE | sym::VIS_CONTENTS | sym::FILTERS | sym::PARTICLES | sym::GLIDE_SIZE | sym::ANIMATE_MOVEMENT) {
+        if self.rev & 1 == 0 || Self::is_visual_sym(k) {
             self.bump_rev();
         }
         let len = self.own_len();

@@ -830,7 +830,13 @@ impl DmList {
                 return false;
             }
         }
-        self.items.iter().any(|i| i.dm_eq(v))
+        match v {
+            Value::Ref(id) => self.items.iter().any(|i| matches!(i, Value::Ref(x) if x == id)),
+            Value::Num(n) => self.items.iter().any(|i| matches!(i, Value::Num(x) if x == n)),
+            Value::Null => self.items.iter().any(|i| matches!(i, Value::Null)),
+            Value::Path(p) => self.items.iter().any(|i| matches!(i, Value::Path(x) if x == p)),
+            _ => self.items.iter().any(|i| i.dm_eq(v)),
+        }
     }
 
     pub fn find(&self, v: &Value) -> usize {

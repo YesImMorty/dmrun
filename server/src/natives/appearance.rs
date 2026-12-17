@@ -579,6 +579,7 @@ impl Vm {
         } else if let Some(track) = tracks.last_mut() {
             track.steps.push(AnimStep { time, easing, vars });
         }
+        self.mark_replay_dirty(id);
         Ok(Value::Null)
     }
 

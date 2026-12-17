@@ -568,19 +568,42 @@ impl Vm {
         self.objs.get(id.0 as usize).and_then(|o| o.as_deref())
     }
 
-    pub fn obj_mut(&mut self, id: ObjId) -> Option<&mut Obj> {
-        // Fast field writes and overlay list edits can bypass set_var_sym.
-        // Mark the same spatial revision used by the visual recorder.
-        if crate::replay_visual::recording() {
-            if let Some(o) = self.obj(id).filter(|o| o.kind.is_atom()) {
-                if o.kind == Kind::Area {
-                    let tiles: Vec<_> = o.contents.iter().filter_map(|id| self.coords(id)).collect();
-                    for pos in tiles { self.grid.bump_chunk_rev(pos); }
-                } else if let Some(pos) = self.coords(id) {
-                    self.grid.bump_chunk_rev(pos);
+    /// Mark the spatial chunk(s) of `id` dirty for visual replay capture.
+    ///
+    /// Only called when a visual property or spatial placement actually changes,
+    /// never on arbitrary `obj_mut()` borrows (such as area `contents` or
+    /// non-visual var updates on `/area/space`, which can hold 600k+ turfs).
+    #[inline]
+    pub(crate) fn mark_replay_dirty(&mut self, id: ObjId) {
+        if !crate::replay_visual::recording() {
+            return;
+        }
+        let Some(o) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) else {
+            return;
+        };
+        if !o.kind.is_atom() {
+            return;
+        }
+        if o.kind == Kind::Area {
+            let mut last: Option<(i32, i32, i32)> = None;
+            for cid in o.contents.iter() {
+                if let Some(t) = self.objs.get(cid.0 as usize).and_then(|t| t.as_deref()) {
+                    if t.kind == Kind::Turf {
+                        let pos = t.xyz;
+                        let ch = (pos.2, (pos.0 - 1) >> 4, (pos.1 - 1) >> 4);
+                        if last != Some(ch) {
+                            last = Some(ch);
+                            self.grid.bump_chunk_rev(pos);
+                        }
+                    }
                 }
             }
+        } else if let Some(pos) = self.coords(id) {
+            self.grid.bump_chunk_rev(pos);
         }
+    }
+
+    pub fn obj_mut(&mut self, id: ObjId) -> Option<&mut Obj> {
         let obj = self.objs.get_mut(id.0 as usize)?.as_deref_mut()?;
         if obj.kind == Kind::Appearance {
             self.interned_appearance_changes = self.interned_appearance_changes.saturating_add(1);
@@ -1906,9 +1929,14 @@ impl Vm {
         // Constructors still see that argument, but only atoms can be a loc.
         let new = new.filter(|&dest| self.obj(dest).is_some_and(|o| o.kind.is_atom()));
         let old = self.obj(id).and_then(|o| o.loc);
-        if crate::replay_visual::recording(){
-            for turf in [old,new].into_iter().flatten(){
-                if let Some(pos)=self.coords(turf){self.grid.bump_chunk_rev(pos);}
+        if crate::replay_visual::recording() {
+            if let Some(pos) = self.obj(id).filter(|o| o.kind == Kind::Turf).map(|o| o.xyz) {
+                self.grid.bump_chunk_rev(pos);
+            }
+            for turf in [old, new].into_iter().flatten() {
+                if let Some(pos) = self.coords(turf) {
+                    self.grid.bump_chunk_rev(pos);
+                }
             }
         }
         if (old != new || self.ext.bound_locs.contains_key(&id))
@@ -2197,6 +2225,7 @@ impl Vm {
         } else {
             self.vis_image_holders.entry(child).or_default().push(holder);
         }
+        self.mark_replay_dirty(holder);
         true
     }
 
@@ -2219,6 +2248,9 @@ impl Vm {
             if holders.is_empty() {
                 self.vis_image_holders.remove(&child);
             }
+        }
+        if removed > 0 {
+            self.mark_replay_dirty(holder);
         }
         removed > 0
     }

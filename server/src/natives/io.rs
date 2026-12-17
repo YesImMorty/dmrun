@@ -172,8 +172,11 @@ impl Vm {
                 let p = path_of(self, &arg(a, 1));
                 let text = s(self, 0);
                 if self.standby_mode && crate::standby::overlay_active() {
-                    let staged = crate::standby::overlay_write_path(std::path::Path::new(&p))
-                        .unwrap_or_else(|| crate::standby::abort_standby(&format!("text2file outside sandbox: {p}")));
+                    let Some(staged) = crate::standby::overlay_write_path(std::path::Path::new(&p)) else {
+                        // Early boot logging before log directory initialization can resolve to
+                        // root paths like `"/foo.log"`. Match live unwritable-root behavior.
+                        return Ok(Some(Value::bool(false)));
+                    };
                     use std::io::Write;
                     let ok = std::fs::OpenOptions::new()
                         .create(true)
@@ -212,9 +215,21 @@ impl Vm {
             v @ Value::Icon(_) => self.icon_var_value(v),
             v @ (Value::Resource(_) | Value::Text(_)) => {
                 let from = path_of(self, &v);
-                crate::standby::opened(std::path::Path::new(&from));
-                self.ext.sf.io_flush_path(std::path::Path::new(&from));
-                match std::fs::read(&from) {
+                let from_path = std::path::Path::new(&from);
+                crate::standby::opened(from_path);
+                let bytes_res = if self.standby_mode && crate::standby::overlay_active() {
+                    match crate::standby::overlay_read_path(from_path) {
+                        crate::standby::OverlayRead::Deleted => {
+                            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "deleted"))
+                        }
+                        crate::standby::OverlayRead::Overlay(staged) => std::fs::read(&staged),
+                        crate::standby::OverlayRead::Real => std::fs::read(from_path),
+                    }
+                } else {
+                    self.ext.sf.io_flush_path(from_path);
+                    std::fs::read(from_path)
+                };
+                match bytes_res {
                     Ok(bytes) => {
                         // Under the game directory (the cwd), so the client
                         // can fetch it from /rsc/ like any other icon.

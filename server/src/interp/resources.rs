@@ -113,6 +113,15 @@ impl Vm {
         let normalized = resource.normalized();
         let path = Path::new(normalized.as_ref());
         crate::standby::opened(path);
+        if self.standby_mode && crate::standby::overlay_active() {
+            return match crate::standby::overlay_read_path(path) {
+                crate::standby::OverlayRead::Deleted => {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "deleted in standby overlay"))
+                }
+                crate::standby::OverlayRead::Overlay(staged) => std::fs::read(&staged),
+                crate::standby::OverlayRead::Real => std::fs::read(path),
+            };
+        }
         if let Some(bytes) = self.ext.sf.io_latest_savefile_bytes(path) {
             return Ok(bytes.to_vec());
         }
@@ -127,6 +136,17 @@ impl Vm {
         let normalized = resource.normalized();
         let path = Path::new(normalized.as_ref());
         crate::standby::opened(path);
+        if self.standby_mode && crate::standby::overlay_active() {
+            return match crate::standby::overlay_read_path(path) {
+                crate::standby::OverlayRead::Deleted => {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "deleted in standby overlay"))
+                }
+                crate::standby::OverlayRead::Overlay(staged) => CachedFile::from(staged).read_vec(max),
+                crate::standby::OverlayRead::Real => {
+                    CachedFile::from(std::path::PathBuf::from(normalized.as_ref())).read_vec(max)
+                }
+            };
+        }
         if let Some(bytes) = self.ext.sf.io_latest_savefile_bytes(path) {
             if bytes.len() > max {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "file exceeds size limit"));
@@ -154,6 +174,13 @@ impl Vm {
         }
         let path = Path::new(normalized.as_ref());
         crate::standby::opened(path);
+        if self.standby_mode && crate::standby::overlay_active() {
+            return match crate::standby::overlay_read_path(path) {
+                crate::standby::OverlayRead::Deleted => None,
+                crate::standby::OverlayRead::Overlay(staged) => std::fs::metadata(staged).ok().map(|m| m.len()),
+                crate::standby::OverlayRead::Real => std::fs::metadata(path).ok().map(|m| m.len()),
+            };
+        }
         if let Some(bytes) = self.ext.sf.io_latest_savefile_bytes(path) {
             return Some(bytes.len() as u64);
         }
