@@ -92,7 +92,441 @@ struct PreparedDirectRelay {
     uniform_offset: u32,
 }
 
+#[derive(Clone, Copy)]
+struct InlineSpriteTarget {
+    src_idx: u32,
+    blend_bucket: u8,
+    origin_xy: [f32; 2],
+}
+
+fn collect_filter_source_names_in_items(items: &[PlaneDrawItem], out: &mut HashSet<String>) {
+    for item in items {
+        if let PlaneDrawItem::Group(g) = item {
+            for f in &g.filters {
+                if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
+                    out.insert(rs.to_string());
+                }
+            }
+            collect_filter_source_names_in_items(&g.items, out);
+        }
+    }
+}
+
+fn count_sprite_target_producers_in_items(
+    items: &[PlaneDrawItem],
+    counts: &mut HashMap<String, usize>,
+) {
+    for item in items {
+        if let PlaneDrawItem::Group(g) = item {
+            if let Some(rt) = g.target.as_deref().filter(|s| !s.is_empty()) {
+                *counts.entry(rt.to_string()).or_insert(0) += 1;
+            }
+            count_sprite_target_producers_in_items(&g.items, counts);
+        }
+    }
+}
+
+fn validate_inline_relays_in_items(
+    items: &[PlaneDrawItem],
+    candidates: &mut HashMap<String, InlineSpriteTarget>,
+    instances: &[SpriteInstanceCompact],
+) {
+    for item in items {
+        match item {
+            PlaneDrawItem::Relay {
+                source_target,
+                alpha,
+                composed_cm,
+                transform,
+                ..
+            } => {
+                if *alpha <= 0.0 {
+                    continue;
+                }
+                let Some(&cand) = candidates.get(source_target) else {
+                    continue;
+                };
+                let Some(src_inst) = instances.get(cand.src_idx as usize) else {
+                    candidates.remove(source_target);
+                    continue;
+                };
+                let has_clip = src_inst.clip_rect[2] > src_inst.clip_rect[0]
+                    && src_inst.clip_rect[3] > src_inst.clip_rect[1];
+                if transform.is_some() && has_clip {
+                    candidates.remove(source_target);
+                    continue;
+                }
+                if let Some(run) = composed_cm {
+                    let src_alpha = f32::from_bits(src_inst.alpha_bits);
+                    let existing_stages = if src_inst.cm_index > 0 {
+                        ((src_inst.cm_index >> 20) as usize) + 1
+                    } else if src_inst.tint_rgba != 0xFFFF_FFFF {
+                        1
+                    } else {
+                        0
+                    };
+                    let ok = existing_stages + run.as_slice().len() <= 4096
+                        && run.as_slice().iter().all(|cm| {
+                            cm.cm_offset[3].abs() <= 1e-5
+                                && (src_alpha >= 0.999 || cm_commutes_with_alpha(cm))
+                        });
+                    if !ok {
+                        candidates.remove(source_target);
+                    }
+                }
+            }
+            PlaneDrawItem::Group(g) => {
+                validate_inline_relays_in_items(&g.items, candidates, instances);
+            }
+            PlaneDrawItem::Sprites { .. } => {}
+        }
+    }
+}
+
+fn build_inlined_relay_instance(
+    cand: InlineSpriteTarget,
+    blend: u8,
+    alpha: f32,
+    composed_cm: Option<&ColorRun>,
+    offset_xy: [f32; 2],
+    transform: Option<Affine2D>,
+    instances: &mut Vec<SpriteInstanceCompact>,
+    cms: &mut Vec<ColorMatrixGpu>,
+) -> PlaneDrawItem {
+    let mut inst = instances[cand.src_idx as usize];
+    let delta = [
+        offset_xy[0] - cand.origin_xy[0],
+        offset_xy[1] - cand.origin_xy[1],
+    ];
+    let pivot = [cand.origin_xy[0] + 16.0, cand.origin_xy[1] + 16.0];
+    if let Some([ga, gb, gc, gd, ge, gf]) = transform {
+        let [sa, sb, sd, se] = inst.affine_abcd;
+        let [x, y, w, h] = inst.pos_size;
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let dx = cx - pivot[0];
+        let dy = cy - pivot[1];
+        let new_cx = pivot[0] + (ga * dx + gb * dy) + delta[0] + gc;
+        let new_cy = pivot[1] + (gd * dx + ge * dy) + delta[1] + gf;
+        inst.pos_size[0] = new_cx - w * 0.5;
+        inst.pos_size[1] = new_cy - h * 0.5;
+        inst.affine_abcd = [
+            ga * sa + gb * sd,
+            ga * sb + gb * se,
+            gd * sa + ge * sd,
+            gd * sb + ge * se,
+        ];
+    } else {
+        inst.pos_size[0] += delta[0];
+        inst.pos_size[1] += delta[1];
+        if inst.clip_rect[2] > inst.clip_rect[0] && inst.clip_rect[3] > inst.clip_rect[1] {
+            inst.clip_rect[0] += delta[0];
+            inst.clip_rect[1] += delta[1];
+            inst.clip_rect[2] += delta[0];
+            inst.clip_rect[3] += delta[1];
+        }
+    }
+    if let Some(run) = composed_cm {
+        let start = (cms.len() as u32) + 1;
+        let mut count = 0u32;
+        if inst.cm_index > 0 {
+            let src_start = ((inst.cm_index & 0xFFFFF) - 1) as usize;
+            let src_len = ((inst.cm_index >> 20) as usize) + 1;
+            for k in 0..src_len {
+                let cm = cms[src_start + k];
+                cms.push(cm);
+                count += 1;
+            }
+        } else if inst.tint_rgba != 0xFFFF_FFFF {
+            cms.push(tint_rgba_to_cm(inst.tint_rgba));
+            count += 1;
+        }
+        for &cm in run.as_slice() {
+            cms.push(cm);
+            count += 1;
+        }
+        if count > 0 {
+            inst.tint_rgba = 0xFFFF_FFFF;
+            inst.cm_index = start | ((count - 1) << 20);
+        }
+    }
+    let combined_alpha = (f32::from_bits(inst.alpha_bits) * alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    inst.alpha_bits = combined_alpha.to_bits();
+    let new_idx = instances.len() as u32;
+    instances.push(inst);
+    let force_nearest = cand.blend_bucket & BLEND_BUCKET_FORCE_NEAREST;
+    PlaneDrawItem::Sprites {
+        blend_bucket: blend_mode_pipeline_index(blend) | force_nearest,
+        range: new_idx..(new_idx + 1),
+    }
+}
+
+fn rewrite_inlined_items(
+    items: Vec<PlaneDrawItem>,
+    inline_targets: &HashMap<String, InlineSpriteTarget>,
+    top_level: bool,
+    instances: &mut Vec<SpriteInstanceCompact>,
+    cms: &mut Vec<ColorMatrixGpu>,
+    rewrote: &mut bool,
+) -> Vec<PlaneDrawItem> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            PlaneDrawItem::Group(mut g) => {
+                if top_level {
+                    if let Some(tname) = g.target.as_deref() {
+                        if inline_targets.contains_key(tname) {
+                            *rewrote = true;
+                            if !tname.starts_with('*') {
+                                for child in g.items {
+                                    out.push(child);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                g.items = rewrite_inlined_items(
+                    g.items,
+                    inline_targets,
+                    false,
+                    instances,
+                    cms,
+                    rewrote,
+                );
+                out.push(PlaneDrawItem::Group(g));
+            }
+            PlaneDrawItem::Relay {
+                source_target,
+                blend,
+                alpha,
+                composed_cm,
+                offset_xy,
+                pivot,
+                transform,
+                is_fullscreen,
+            } => {
+                if let Some(&cand) = inline_targets.get(&source_target) {
+                    *rewrote = true;
+                    if alpha > 0.0 {
+                        out.push(build_inlined_relay_instance(
+                            cand,
+                            blend,
+                            alpha,
+                            composed_cm.as_ref(),
+                            offset_xy,
+                            transform,
+                            instances,
+                            cms,
+                        ));
+                    }
+                } else {
+                    out.push(PlaneDrawItem::Relay {
+                        source_target,
+                        blend,
+                        alpha,
+                        composed_cm,
+                        offset_xy,
+                        pivot,
+                        transform,
+                        is_fullscreen,
+                    });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn compact_plane_items_into(
+    items: &mut Vec<PlaneDrawItem>,
+    src_instances: &[SpriteInstanceCompact],
+    dst_instances: &mut Vec<SpriteInstanceCompact>,
+) {
+    let old = std::mem::take(items);
+    items.reserve(old.len());
+    for item in old {
+        match item {
+            PlaneDrawItem::Sprites {
+                blend_bucket,
+                range,
+            } => {
+                let start = dst_instances.len() as u32;
+                let s = range.start as usize;
+                let e = (range.end as usize).min(src_instances.len());
+                if s < e {
+                    dst_instances.extend_from_slice(&src_instances[s..e]);
+                }
+                let end = dst_instances.len() as u32;
+                if start == end {
+                    continue;
+                }
+                if let Some(PlaneDrawItem::Sprites {
+                    blend_bucket: last_b,
+                    range: last_r,
+                }) = items.last_mut()
+                {
+                    if *last_b == blend_bucket && last_r.end == start {
+                        last_r.end = end;
+                        continue;
+                    }
+                }
+                items.push(PlaneDrawItem::Sprites {
+                    blend_bucket,
+                    range: start..end,
+                });
+            }
+            PlaneDrawItem::Group(mut g) => {
+                compact_plane_items_into(&mut g.items, src_instances, dst_instances);
+                items.push(PlaneDrawItem::Group(g));
+            }
+            other => items.push(other),
+        }
+    }
+}
+
+/// Inline single-sprite `render_target` groups (such as TGStation emissive blockers `[0x...]`
+/// and `*space_overlay_target0` starlight tiles) directly into instanced `SpriteInstanceCompact`
+/// batches whenever no plane/group filter samples them and every consumer relay can fold its
+/// transform/color/alpha/blend bit-exactly. Eliminates dozens of full-viewport offscreen
+/// textures, clears, snapshot passes, and unscissored full-screen transformed relay draws!
+fn inline_simple_sprite_targets_impl(
+    cached_plane_masters: &HashMap<i32, Arc<PlaneMasterInfo>>,
+    plane_items: &mut HashMap<i32, Vec<PlaneDrawItem>>,
+    instances: &mut Vec<SpriteInstanceCompact>,
+    compact_instances: &mut Vec<SpriteInstanceCompact>,
+    hud_blend_runs: &mut Vec<(u8, Range<u32>)>,
+    cms: &mut Vec<ColorMatrixGpu>,
+) -> bool {
+    let mut non_inlineable: HashSet<String> = HashSet::new();
+    for pm in cached_plane_masters.values() {
+        if let Some(rt) = pm.render_target.as_deref().filter(|s| !s.is_empty()) {
+            non_inlineable.insert(rt.to_string());
+        }
+        for f in &pm.filters {
+            if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
+                non_inlineable.insert(rs.to_string());
+            }
+        }
+    }
+    let mut producer_counts: HashMap<String, usize> = HashMap::new();
+    for items in plane_items.values() {
+        collect_filter_source_names_in_items(items, &mut non_inlineable);
+        count_sprite_target_producers_in_items(items, &mut producer_counts);
+    }
+
+    let mut candidates: HashMap<String, InlineSpriteTarget> = HashMap::new();
+    for items in plane_items.values() {
+        for item in items {
+            let PlaneDrawItem::Group(g) = item else {
+                continue;
+            };
+            let Some(tname) = g.target.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if non_inlineable.contains(tname) || producer_counts.get(tname).copied() != Some(1) {
+                continue;
+            }
+            let is_star = tname.starts_with('*');
+            // Star (`*`) sprite targets are never drawn directly onto their producer plane; they
+            // only render into a fresh transparent target (`dst == 0`), where `BLEND_ADD` (2 /
+            // pipeline bucket 1) produces identical pixels to src-over (`src + 0 == src`)!
+            let max_group_blend = if is_star { 2 } else { 1 };
+            let max_base_bucket = if is_star { 1 } else { 0 };
+            if !g.filters.is_empty()
+                || g.composed_cm.is_some()
+                || g.transform.is_some()
+                || g.alpha < 0.999
+                || g.blend > max_group_blend
+                || g.items.len() != 1
+            {
+                continue;
+            }
+            if let PlaneDrawItem::Sprites {
+                blend_bucket,
+                range,
+            } = &g.items[0]
+            {
+                let base_blend = *blend_bucket & !BLEND_BUCKET_FORCE_NEAREST;
+                if base_blend <= max_base_bucket && range.end == range.start.saturating_add(1) {
+                    candidates.insert(
+                        tname.to_string(),
+                        InlineSpriteTarget {
+                            src_idx: range.start,
+                            blend_bucket: *blend_bucket,
+                            origin_xy: g.origin_xy,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    for items in plane_items.values() {
+        validate_inline_relays_in_items(items, &mut candidates, instances);
+        if candidates.is_empty() {
+            return false;
+        }
+    }
+
+    let mut rewrote = false;
+    let mut pids: Vec<i32> = plane_items.keys().copied().collect();
+    pids.sort_unstable();
+    for &pid in &pids {
+        if let Some(items) = plane_items.remove(&pid) {
+            let updated = rewrite_inlined_items(
+                items,
+                &candidates,
+                true,
+                instances,
+                cms,
+                &mut rewrote,
+            );
+            plane_items.insert(pid, updated);
+        }
+    }
+    if !rewrote {
+        return false;
+    }
+
+    compact_instances.clear();
+    compact_instances.reserve(instances.len());
+    for &pid in &pids {
+        if let Some(items) = plane_items.get_mut(&pid) {
+            compact_plane_items_into(items, instances, compact_instances);
+        }
+    }
+    for (_, range) in hud_blend_runs.iter_mut() {
+        let start = compact_instances.len() as u32;
+        let s = range.start as usize;
+        let e = (range.end as usize).min(instances.len());
+        if s < e {
+            compact_instances.extend_from_slice(&instances[s..e]);
+        }
+        *range = start..(compact_instances.len() as u32);
+    }
+    std::mem::swap(instances, compact_instances);
+    true
+}
+
 impl WgpuCompositor {
+    pub(super) fn inline_simple_sprite_targets(&mut self) {
+        let mut compact = std::mem::take(&mut self.mp_scratch.compact_instances);
+        inline_simple_sprite_targets_impl(
+            &self.cached_plane_masters,
+            &mut self.scratch_plane_items,
+            &mut self.scratch_instances,
+            &mut compact,
+            &mut self.scratch_hud_blend_runs,
+            &mut self.scratch_cms,
+        );
+        self.mp_scratch.compact_instances = compact;
+    }
+
     fn ensure_clear_transparent_pipeline(&mut self, device: &wgpu::Device) -> wgpu::RenderPipeline {
         self.world_pipelines
             .entry("fs_clear_transparent")
@@ -250,6 +684,7 @@ impl WgpuCompositor {
         mp.rendered_sprite_targets.clear();
         mp.slot_dirty_rect.clear();
         mp.pending_scene_composites.clear();
+        mp.identity_aliases.clear();
 
         let mut max_depth = 0usize;
         for (&pid, items) in &self.scratch_plane_items {
@@ -485,6 +920,106 @@ impl WgpuCompositor {
             }
         }
 
+        // Identify zero-copy identity relay planes (e.g. `*RENDER_PLANE_EMISSIVE_BLOOM_MASK`,
+        // `*RENDER_PLANE_SPECULAR_MASK`, or `*Overlight plate` when its only non-empty input is a
+        // single 1:1 fullscreen relay of an earlier plane target with no filters/color/transform/alpha).
+        // Alias them directly to their root producer's texture slot and extend the root's `last_use`
+        // BEFORE interval coloring so the aliased slot never gets recycled early!
+        let reduce_plane_filters =
+            settings.reduce_plane_filters || settings.preset == GraphicsPreset::Performance;
+        for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
+            if !mp.referenced_targets.contains(&pid)
+                || prod_pos.get(&pid) != Some(&pos)
+                || active_game_plate == Some(pid)
+                || (settings.smooth_lighting
+                    && (lighting_plane_id == Some(pid) || specular_plane_id == Some(pid)))
+            {
+                continue;
+            }
+            let pm = self.cached_plane_masters.get(&pid);
+            let pm_ok = pm.is_none_or(|m| {
+                m.alpha >= 0.999
+                    && m.transform.is_none()
+                    && m.color.is_none()
+                    && !plane_has_active_filters(&m.filters, reduce_plane_filters)
+            });
+            if !pm_ok {
+                continue;
+            }
+            let Some(items) = self.scratch_plane_items.get(&pid) else {
+                continue;
+            };
+            if items.is_empty() {
+                continue;
+            }
+            let mut single_src: Option<i32> = None;
+            let mut valid = true;
+            for item in items {
+                let PlaneDrawItem::Relay {
+                    source_target,
+                    blend,
+                    alpha,
+                    composed_cm,
+                    offset_xy,
+                    transform,
+                    is_fullscreen,
+                    ..
+                } = item
+                else {
+                    valid = false;
+                    break;
+                };
+                if mp.sprite_target_names.contains(source_target) {
+                    valid = false;
+                    break;
+                }
+                let src_pid = mp.target_to_plane.get(source_target).copied();
+                let src_live = src_pid.is_some_and(|sp| {
+                    mp.live.contains(&sp)
+                        && self
+                            .scratch_plane_items
+                            .get(&sp)
+                            .is_some_and(|v| !v.is_empty())
+                        && self
+                            .cached_plane_masters
+                            .get(&sp)
+                            .map_or(1.0, |m| m.alpha)
+                            > 0.0
+                });
+                if !src_live {
+                    continue;
+                }
+                let sp = src_pid.unwrap();
+                if single_src.is_some()
+                    || sp == pid
+                    || !mp.referenced_targets.contains(&sp)
+                    || !prod_pos.get(&sp).is_some_and(|&spos| spos < pos)
+                    || composed_cm.is_some()
+                    || *blend > 2
+                    || *alpha < 0.999
+                    || !*is_fullscreen
+                    || offset_xy[0].abs() >= 0.01
+                    || offset_xy[1].abs() >= 0.01
+                    || transform.is_some()
+                {
+                    valid = false;
+                    break;
+                }
+                single_src = Some(sp);
+            }
+            if valid {
+                if let Some(src_pid) = single_src {
+                    let root = mp.identity_aliases.get(&src_pid).copied().unwrap_or(src_pid);
+                    mp.identity_aliases.insert(pid, root);
+                    let alias_end = last_use.get(&pid).copied().unwrap_or(pos);
+                    let root_end = last_use.entry(root).or_insert(alias_end);
+                    if alias_end > *root_end {
+                        *root_end = alias_end;
+                    }
+                }
+            }
+        }
+
         let mut next_slot = 1usize;
         let free_slots = &mut mp.free_slots;
         free_slots.clear();
@@ -493,7 +1028,10 @@ impl WgpuCompositor {
         for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
             // Allocate producer slot BEFORE expiring dependencies read at `pos` so a plane
             // never aliases the slot of any input dependency it consumes on the same step!
-            if mp.referenced_targets.contains(&pid) && prod_pos.get(&pid) == Some(&pos) {
+            if mp.referenced_targets.contains(&pid)
+                && prod_pos.get(&pid) == Some(&pos)
+                && !mp.identity_aliases.contains_key(&pid)
+            {
                 let has_items = self
                     .scratch_plane_items
                     .get(&pid)
@@ -1016,6 +1554,19 @@ impl WgpuCompositor {
                     continue;
                 };
                 (slot, 1.)
+            } else if let Some(&root_pid) = mp.identity_aliases.get(&pid) {
+                if let Some(&slot) = mp.rendered_nonempty.get(&root_pid) {
+                    mp.rendered_nonempty.insert(pid, slot);
+                    if let Some(rt) = pm
+                        .as_ref()
+                        .and_then(|m| m.render_target.as_ref())
+                        .filter(|name| mp.sprite_target_names.contains(*name))
+                    {
+                        mp.named_target_slots.insert(rt.clone(), slot);
+                        mp.named_target_origins.insert(rt.clone(), [0.0, 0.0]);
+                    }
+                }
+                continue;
             } else {
                 let plane_items = self
                     .scratch_plane_items
@@ -1050,6 +1601,81 @@ impl WgpuCompositor {
 
                 let is_active_game_plate = active_game_plate == Some(pid);
                 let ded_slot = mp.target_slot_map.get(&pid).copied();
+                let has_post = pm.as_ref().is_some_and(|m| {
+                    plane_has_active_filters(&m.filters, reduce_plane_filters)
+                        || m.transform.is_some()
+                        || m.color.is_some()
+                });
+
+                // Direct-to-scene fast path for final visible relay-only planes (e.g. TGStation root
+                // plane relaying `*Game rendering plate` + `*Non-Game rendering plate`): composite
+                // each direct fullscreen relay straight into `scene_target_key` without an extra
+                // scratch render pass + full-screen copy!
+                let direct_relays_to_scene = ded_slot.is_none()
+                    && !mp.referenced_targets.contains(&pid)
+                    && !is_active_game_plate
+                    && !has_post
+                    && pm_alpha >= 0.999
+                    && pm.as_ref().map_or(0, |m| m.blend_mode) <= 1
+                    && !(lighting_plane_id == Some(pid) && settings.smooth_lighting)
+                    && !(specular_plane_id == Some(pid) && settings.smooth_lighting)
+                    && plane_items.iter().all(|it| {
+                        if let PlaneDrawItem::Relay {
+                            source_target,
+                            composed_cm: None,
+                            offset_xy,
+                            transform: None,
+                            is_fullscreen: true,
+                            ..
+                        } = it
+                        {
+                            let src_origin = mp
+                                .named_target_origins
+                                .get(source_target)
+                                .copied()
+                                .unwrap_or([0.0, 0.0]);
+                            (offset_xy[0] - src_origin[0]).abs() < 0.01
+                                && (offset_xy[1] - src_origin[1]).abs() < 0.01
+                        } else {
+                            false
+                        }
+                    });
+                if direct_relays_to_scene {
+                    for item in &plane_items {
+                        if let PlaneDrawItem::Relay {
+                            source_target,
+                            blend,
+                            alpha,
+                            ..
+                        } = item
+                        {
+                            if *alpha <= 0.0 {
+                                continue;
+                            }
+                            let Some(src_slot) = resolve_named_target_slot(mp, source_target)
+                            else {
+                                continue;
+                            };
+                            let pipe_idx = blend_mode_pipeline_index(*blend) as usize;
+                            let offset = self.stage_post_slot(
+                                post_slot_cursor,
+                                PostUniformRaw {
+                                    logical_size,
+                                    offset_xy: [0.0, 0.0],
+                                    p0: [COMPOSITE_MODE_DIRECT_COPY, *alpha, 0.0, 0.0],
+                                    p1: [0.0; 4],
+                                    color: [1.0; 4],
+                                },
+                            );
+                            let src_key = BgTexKey::PlaneTarget(src_slot);
+                            self.ensure_post_bg(device, src_key, src_key);
+                            pending_composites.push((src_slot, pipe_idx, offset));
+                        }
+                    }
+                    self.scratch_plane_items.insert(pid, plane_items);
+                    continue;
+                }
+
                 // Flush batched scene composites before evaluating any plane that could overwrite
                 // a queued scratch slot (`>= scratch_base`) or recycled dedicated slot (`ded_slot`).
                 if pending_composites
@@ -1064,11 +1690,6 @@ impl WgpuCompositor {
                         draw_calls,
                     );
                 }
-                let has_post = pm.as_ref().is_some_and(|m| {
-                    plane_has_active_filters(&m.filters, reduce_plane_filters)
-                        || m.transform.is_some()
-                        || m.color.is_some()
-                });
                 let direct_to_ded = ded_slot.is_some()
                     && pm_alpha >= 0.999
                     && !(lighting_plane_id == Some(pid) && settings.smooth_lighting)
@@ -1737,9 +2358,24 @@ impl WgpuCompositor {
                         .copied()
                         .unwrap_or([0.0, 0.0]);
 
+                    let delta = [offset_xy[0] - src_origin[0], offset_xy[1] - src_origin[1]];
+                    let direct_fullscreen = *is_fullscreen
+                        && delta[0].abs() < 0.01
+                        && delta[1].abs() < 0.01
+                        && transform.is_none();
+                    let can_write_direct =
+                        !dst_cleared && direct_fullscreen && *alpha >= 0.999 && *blend <= 2;
+
+                    let run_slice = run.as_slice();
                     let mut eff_src_slot = src_slot;
-                    for (idx, &cm_gpu) in run.as_slice().iter().enumerate() {
-                        let dst = if eff_src_slot == relay_cm_slot {
+                    let mut wrote_directly = false;
+                    for (idx, &cm_gpu) in run_slice.iter().enumerate() {
+                        let is_last = idx + 1 == run_slice.len();
+                        let direct_last = can_write_direct && is_last && eff_src_slot != dst_slot;
+                        let dst = if direct_last {
+                            wrote_directly = true;
+                            dst_slot
+                        } else if eff_src_slot == relay_cm_slot {
                             scratch_base
                         } else {
                             relay_cm_slot
@@ -1748,7 +2384,7 @@ impl WgpuCompositor {
                             color_slot_cursor,
                             cm_gpu,
                             idx != 0,
-                            idx + 1 < run.as_slice().len(),
+                            !is_last,
                         );
                         let src_key = BgTexKey::PlaneTarget(eff_src_slot);
                         self.ensure_plane_color_bg(device, src_key);
@@ -1774,12 +2410,10 @@ impl WgpuCompositor {
                         mark_slot_full_dirty(&mut mp.slot_dirty_rect, dst);
                         eff_src_slot = dst;
                     }
-
-                    let delta = [offset_xy[0] - src_origin[0], offset_xy[1] - src_origin[1]];
-                    let direct_fullscreen = *is_fullscreen
-                        && delta[0].abs() < 0.01
-                        && delta[1].abs() < 0.01
-                        && transform.is_none();
+                    if wrote_directly {
+                        dst_cleared = true;
+                        continue;
+                    }
 
                     let src_key = BgTexKey::PlaneTarget(eff_src_slot);
                     let pipe_idx = blend_mode_pipeline_index(*blend) as usize;
@@ -2219,6 +2853,16 @@ impl WgpuCompositor {
                 if use_tr {
                     self.ensure_transformed_relay_pipeline(device, 0);
                 }
+                let (load_op_t, clear_rect_t) = prepare_slot_clear(
+                    &mut mp.slot_dirty_rect,
+                    tslot,
+                    active_scissor,
+                    out_w,
+                    out_h,
+                );
+                let clear_pipe_t = clear_rect_t
+                    .is_some()
+                    .then(|| self.ensure_clear_transparent_pipeline(device));
                 let bg = if use_tr && use_linear {
                     self.ensure_post_bg_linear(device, src_key, src_key);
                     &self.cached_post_linear_bgs[&(src_key, src_key)]
@@ -2232,7 +2876,7 @@ impl WgpuCompositor {
                         view: &self.plane_targets[tslot].view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            load: load_op_t,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -2240,6 +2884,12 @@ impl WgpuCompositor {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
+                if let (Some([cx, cy, cw, ch]), Some(pipe)) = (clear_rect_t, clear_pipe_t.as_ref())
+                {
+                    rpass.set_scissor_rect(cx, cy, cw, ch);
+                    rpass.set_pipeline(pipe);
+                    rpass.draw(0..4, 0..1);
+                }
                 if use_tr {
                     rpass.set_pipeline(
                         self.transformed_relay_pipelines[0]
@@ -2255,7 +2905,6 @@ impl WgpuCompositor {
                 rpass.set_bind_group(0, bg, &[offset]);
                 rpass.draw(0..4, 0..1);
                 *draw_calls += 1;
-                mark_slot_full_dirty(&mut mp.slot_dirty_rect, tslot);
                 mp.named_target_slots.insert(tname.clone(), tslot);
                 mp.named_target_origins
                     .insert(tname.clone(), group.origin_xy);
@@ -2704,10 +3353,152 @@ impl WgpuCompositor {
                     cur = alt;
                 }
                 "drop_shadow" => {
-                    let kernel = compute_gaussian_kernel(f.size.unwrap_or(1.0));
+                    let size = f.size.unwrap_or(1.0);
                     let dilate_r = f.offset.unwrap_or(0.0).max(0.0).round().min(12.0) as u32;
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_drop_shadow_pipeline(device);
+
+                    // Compact half-logical-res fast path for full-plane soft drop shadows (such as
+                    // TGStation's `*Game world plate` AO `size = 4`): runs the separable Gaussian
+                    // blur on `filter_half_targets` (matching `bloom`), cutting shadow texture loads
+                    // by ~25x-50x while matching logical-pixel blur radius identically across HiDPI!
+                    if dilate_r == 0 && scissor.is_none() && size >= 2.0 {
+                        let (hw, hh) = self.ensure_filter_half_targets(device, logical_size);
+                        let down_ratio = (hw as f32 / logical_size[0].max(1.0))
+                            .min(hh as f32 / logical_size[1].max(1.0))
+                            .clamp(0.15, 1.0);
+                        let half_kernel = compute_gaussian_kernel(size * down_ratio);
+                        let half0_key = BgTexKey::FilterHalf(0);
+                        let half1_key = BgTexKey::FilterHalf(1);
+                        let mut u_h =
+                            build_drop_shadow_uniform(logical_size, f, half_kernel, 3, None);
+                        u_h.p1[1] = 1.0 / (hw.max(1) as f32);
+                        u_h.p1[2] = if out_h > hh.saturating_mul(2) {
+                            0.25 / (hh.max(1) as f32)
+                        } else {
+                            0.0
+                        };
+                        let off_h = self.stage_post_slot(post_slot_cursor, u_h);
+                        self.ensure_post_bg_linear(device, src_key, src_key);
+                        let bg_h = &self.cached_post_linear_bgs[&(src_key, src_key)];
+                        {
+                            let half0_view = &self
+                                .filter_half_targets
+                                .as_ref()
+                                .expect("filter_half_targets ensured")[0]
+                                .view;
+                            let mut rpass =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("dmrun_filter_shadow_half_h"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: half0_view,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                });
+                            rpass.set_pipeline(
+                                self.drop_shadow_pipeline
+                                    .as_ref()
+                                    .expect("drop_shadow_pipeline ensured"),
+                            );
+                            rpass.set_bind_group(0, bg_h, &[off_h]);
+                            rpass.draw(0..4, 0..1);
+                            *draw_calls += 1;
+                        }
+
+                        let blur_out_key = if half_kernel.radius > 0 {
+                            self.ensure_blur_pipeline(device);
+                            let off_v = self.stage_post_slot(
+                                post_slot_cursor,
+                                build_blur_uniform([hw as f32, hh as f32], half_kernel, 1),
+                            );
+                            self.ensure_post_bg(device, half0_key, half0_key);
+                            let bg_v = &self.cached_post_bgs[&(half0_key, half0_key)];
+                            let half1_view = &self
+                                .filter_half_targets
+                                .as_ref()
+                                .expect("filter_half_targets ensured")[1]
+                                .view;
+                            let mut rpass =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("dmrun_filter_shadow_half_v"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: half1_view,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                });
+                            rpass.set_pipeline(
+                                self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
+                            );
+                            rpass.set_bind_group(0, bg_v, &[off_v]);
+                            rpass.draw(0..4, 0..1);
+                            *draw_calls += 1;
+                            half1_key
+                        } else {
+                            half0_key
+                        };
+
+                        let off_comp = self.stage_post_slot(
+                            post_slot_cursor,
+                            build_drop_shadow_uniform(logical_size, f, half_kernel, 4, None),
+                        );
+                        self.ensure_post_bg_linear(device, blur_out_key, src_key);
+                        let (load_op_c, clear_rect_c) =
+                            prepare_slot_clear(&mut mp.slot_dirty_rect, alt, None, out_w, out_h);
+                        let clear_pipe_c = clear_rect_c
+                            .is_some()
+                            .then(|| self.ensure_clear_transparent_pipeline(device));
+                        let bg_c = &self.cached_post_linear_bgs[&(blur_out_key, src_key)];
+                        {
+                            let mut rpass =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("dmrun_filter_shadow_half_comp"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: &self.plane_targets[alt].view,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: load_op_c,
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                });
+                            if let (Some([cx, cy, cw, ch]), Some(pipe)) =
+                                (clear_rect_c, clear_pipe_c.as_ref())
+                            {
+                                rpass.set_scissor_rect(cx, cy, cw, ch);
+                                rpass.set_pipeline(pipe);
+                                rpass.draw(0..4, 0..1);
+                            }
+                            rpass.set_pipeline(
+                                self.drop_shadow_pipeline
+                                    .as_ref()
+                                    .expect("drop_shadow_pipeline ensured"),
+                            );
+                            rpass.set_bind_group(0, bg_c, &[off_comp]);
+                            rpass.draw(0..4, 0..1);
+                            *draw_calls += 1;
+                        }
+                        cur = alt;
+                        continue;
+                    }
+
+                    let kernel = compute_gaussian_kernel(size);
 
                     // Optional Pass 0: Circular alpha dilation (`cur` -> `s2`)
                     let blur_in = if dilate_r > 0 {
@@ -3479,5 +4270,187 @@ mod tests {
         assert!(matches!(op5, wgpu::LoadOp::Clear(_)));
         assert_eq!(rect5, None);
         assert_eq!(dirty[2], Some(None));
+    }
+
+    fn dummy_sprite(x: f32, y: f32) -> SpriteInstanceCompact {
+        SpriteInstanceCompact {
+            pos_size: [x, y, 32.0, 32.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            affine_abcd: [1.0, 0.0, 0.0, 1.0],
+            clip_rect: [0.0; 4],
+            tint_rgba: 0xFFFF_FFFF,
+            atlas_layer: 0,
+            cm_index: 0,
+            alpha_bits: 1.0f32.to_bits(),
+        }
+    }
+
+    #[test]
+    fn inline_simple_sprite_targets_flattens_emissive_blockers_and_starlight_add() {
+        let masters: HashMap<i32, Arc<PlaneMasterInfo>> = HashMap::new();
+        let mut instances = vec![
+            dummy_sprite(32.0, 64.0),  // 0: world sprite before blocker
+            dummy_sprite(64.0, 64.0),  // 1: emissive blocker producer `[0x42]`
+            dummy_sprite(96.0, 64.0),  // 2: world sprite after blocker
+            dummy_sprite(0.0, 0.0),    // 3: `*space_overlay_target0` starlight producer
+        ];
+        let mut compact = Vec::new();
+        let mut hud_runs = Vec::new();
+        let mut cms = vec![ColorMatrixGpu::identity()];
+        let blocker_cm = ColorMatrixGpu {
+            cm0: [0.0; 4],
+            cm1: [0.0; 4],
+            cm2: [0.0; 4],
+            cm3: [0.0, 0.0, 0.0, 1.0],
+            cm_offset: [0.0; 4],
+        };
+
+        let mut plane_items: HashMap<i32, Vec<PlaneDrawItem>> = HashMap::new();
+        plane_items.insert(
+            -4,
+            vec![
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 0..1 },
+                PlaneDrawItem::Group(Box::new(PlaneGroupItem {
+                    alpha: 1.0,
+                    blend: 0,
+                    composed_cm: None,
+                    transform: None,
+                    pivot: [80.0, 80.0],
+                    filters: Vec::new(),
+                    target: Some("[0x42]".into()),
+                    origin_xy: [64.0, 64.0],
+                    items: vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 1..2 }],
+                })),
+                PlaneDrawItem::Sprites { blend_bucket: 0, range: 2..3 },
+            ],
+        );
+        plane_items.insert(
+            -46,
+            vec![PlaneDrawItem::Relay {
+                source_target: "[0x42]".into(),
+                blend: 0,
+                alpha: 1.0,
+                composed_cm: Some(ColorRun::One(blocker_cm)),
+                offset_xy: [64.0, 64.0],
+                pivot: [80.0, 80.0],
+                transform: None,
+                is_fullscreen: false,
+            }],
+        );
+        plane_items.insert(
+            10,
+            vec![
+                PlaneDrawItem::Group(Box::new(PlaneGroupItem {
+                    alpha: 1.0,
+                    blend: 2, // BLEND_ADD starlight object
+                    composed_cm: None,
+                    transform: None,
+                    pivot: [16.0, 16.0],
+                    filters: Vec::new(),
+                    target: Some("*space_overlay_target0".into()),
+                    origin_xy: [0.0, 0.0],
+                    items: vec![PlaneDrawItem::Sprites { blend_bucket: 1, range: 3..4 }],
+                })),
+                PlaneDrawItem::Relay {
+                    source_target: "*space_overlay_target0".into(),
+                    blend: 2,
+                    alpha: 0.75,
+                    composed_cm: None,
+                    offset_xy: [128.0, 160.0],
+                    pivot: [16.0, 16.0],
+                    transform: None,
+                    is_fullscreen: false,
+                },
+                PlaneDrawItem::Relay {
+                    source_target: "*space_overlay_target0".into(),
+                    blend: 2,
+                    alpha: 0.5,
+                    composed_cm: None,
+                    offset_xy: [160.0, 160.0],
+                    pivot: [16.0, 16.0],
+                    transform: None,
+                    is_fullscreen: false,
+                },
+            ],
+        );
+
+        assert!(inline_simple_sprite_targets_impl(
+            &masters,
+            &mut plane_items,
+            &mut instances,
+            &mut compact,
+            &mut hud_runs,
+            &mut cms,
+        ));
+
+        // Plane -4 merged all 3 sprites into 1 contiguous instanced draw!
+        assert_eq!(plane_items[&-4].len(), 1);
+        assert!(matches!(plane_items[&-4][0], PlaneDrawItem::Sprites { blend_bucket: 0, ref range } if range.len() == 3));
+        // Plane -46 converted `[0x42]` relay into 1 sprite instance carrying `blocker_cm`!
+        assert_eq!(plane_items[&-46].len(), 1);
+        let PlaneDrawItem::Sprites { range: em_r, .. } = &plane_items[&-46][0] else {
+            panic!("expected inlined emissive blocker sprite");
+        };
+        assert_eq!(em_r.len(), 1);
+        assert!(instances[em_r.start as usize].cm_index > 0);
+        // Plane 10 dropped the `*` producer and coalesced both BLEND_ADD starlight relays into 1 batch!
+        assert_eq!(plane_items[&10].len(), 1);
+        let PlaneDrawItem::Sprites { blend_bucket: st_b, range: st_r } = &plane_items[&10][0] else {
+            panic!("expected coalesced starlight batch");
+        };
+        assert_eq!(*st_b, 1);
+        assert_eq!(st_r.len(), 2);
+        assert_eq!(instances[st_r.start as usize].pos_size[0], 128.0);
+        assert_eq!(instances[st_r.start as usize + 1].pos_size[0], 160.0);
+    }
+
+    #[test]
+    fn inline_simple_sprite_targets_keeps_filter_referenced_targets_offscreen() {
+        let mut masters: HashMap<i32, Arc<PlaneMasterInfo>> = HashMap::new();
+        masters.insert(
+            22,
+            Arc::new(PlaneMasterInfo {
+                plane_id: 22,
+                render_target: None,
+                blend_mode: 0,
+                alpha: 1.0,
+                color: None,
+                transform: None,
+                filters: vec![AppearanceFilter {
+                    filter_type: Some("alpha".into()),
+                    render_source: Some("*mask_target".into()),
+                    ..Default::default()
+                }],
+            }),
+        );
+        let mut instances = vec![dummy_sprite(0.0, 0.0)];
+        let mut compact = Vec::new();
+        let mut hud_runs = Vec::new();
+        let mut cms = vec![ColorMatrixGpu::identity()];
+        let mut plane_items: HashMap<i32, Vec<PlaneDrawItem>> = HashMap::new();
+        plane_items.insert(
+            1,
+            vec![PlaneDrawItem::Group(Box::new(PlaneGroupItem {
+                alpha: 1.0,
+                blend: 0,
+                composed_cm: None,
+                transform: None,
+                pivot: [16.0, 16.0],
+                filters: Vec::new(),
+                target: Some("*mask_target".into()),
+                origin_xy: [0.0, 0.0],
+                items: vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 0..1 }],
+            }))],
+        );
+
+        assert!(!inline_simple_sprite_targets_impl(
+            &masters,
+            &mut plane_items,
+            &mut instances,
+            &mut compact,
+            &mut hud_runs,
+            &mut cms,
+        ));
+        assert!(matches!(plane_items[&1][0], PlaneDrawItem::Group(_)));
     }
 }

@@ -535,6 +535,10 @@ struct MultiPlaneScratch {
     slot_dirty_rect: Vec<Option<Option<[u32; 4]>>>,
     /// Batched visible plane composites targeting `scene_target_key` (`(src_slot, pipe_idx, uniform_off)`).
     pending_scene_composites: Vec<(usize, usize, u32)>,
+    /// Reusable instance compaction buffer when simple sprite-target groups/relays are inlined.
+    compact_instances: Vec<SpriteInstanceCompact>,
+    /// Zero-copy identity relay aliases (`pid -> root_src_pid`) resolved before liveness coloring.
+    identity_aliases: HashMap<i32, i32>,
 }
 
 /// Lightweight per-sheet entry cached by `WgpuCompositor`.
@@ -1839,6 +1843,10 @@ impl WgpuCompositor {
             if self.mega_atlas.evictions() != self.last_atlas_evictions {
                 self.prepared_static_dirty = true;
             }
+        }
+
+        if needs_plane_pipeline {
+            self.inline_simple_sprite_targets();
         }
 
         // Grow persistent GPU storage buffers only if needed (zero per-frame allocations!).

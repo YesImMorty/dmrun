@@ -613,6 +613,18 @@ fn fs_blur_separable(in: QuadOut) -> @location(0) vec4<f32> {
     return clamp(acc / total_weight, vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
+fn sample_shadow_alpha_linear(u: f32, v: f32, dv: f32) -> f32 {
+    if (u < 0.0 || u > 1.0) {
+        return 0.0;
+    }
+    if (dv > 0.0) {
+        let a0 = textureSampleLevel(src_tex, post_samp, vec2<f32>(u, clamp(v - dv, 0.0, 1.0)), 0.0).a;
+        let a1 = textureSampleLevel(src_tex, post_samp, vec2<f32>(u, clamp(v + dv, 0.0, 1.0)), 0.0).a;
+        return 0.5 * (a0 + a1);
+    }
+    return textureSampleLevel(src_tex, post_samp, vec2<f32>(u, v), 0.0).a;
+}
+
 @fragment
 fn fs_drop_shadow(in: QuadOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(src_tex, 0));
@@ -641,6 +653,51 @@ fn fs_drop_shadow(in: QuadOut) -> @location(0) vec4<f32> {
             }
         }
         return vec4<f32>(0.0, 0.0, 0.0, a);
+    }
+
+    if (mode == 3) {
+        // Half-res linear downsample + horizontal alpha Gaussian blur (`src_tex` full-res -> `half[0]`).
+        // `post.p1.y = 1.0 / half_w`, `post.p1.z = vertical prefilter offset (0.25 / half_h when >2x downscale)`.
+        let step_u = post.p1.y;
+        let dv = post.p1.z;
+        var sum = sample_shadow_alpha_linear(in.uv.x, in.uv.y, dv);
+        var ratio = ratio_init;
+        let step_ratio = ratio * ratio;
+        var weight = 1.0;
+        for (var i: i32 = 1; i <= radius; i = i + 1) {
+            weight = weight * ratio;
+            ratio = ratio * step_ratio;
+            let du = step_u * f32(i);
+            sum = sum + weight * (
+                sample_shadow_alpha_linear(in.uv.x + du, in.uv.y, dv)
+                + sample_shadow_alpha_linear(in.uv.x - du, in.uv.y, dv)
+            );
+        }
+        return vec4<f32>(0.0, 0.0, 0.0, clamp(sum / total_weight, 0.0, 1.0));
+    }
+
+    if (mode == 4) {
+        // Full-res bilinear shadow composite (`src_tex` = blurred half-res alpha, `aux_tex` = original full-res).
+        let f_log = max(post.logical_size, vec2<f32>(1.0));
+        let shadow_uv = in.uv - vec2<f32>(post.offset_xy.x / f_log.x, -post.offset_xy.y / f_log.y);
+        let in_bounds = shadow_uv.x >= 0.0 && shadow_uv.x <= 1.0 && shadow_uv.y >= 0.0 && shadow_uv.y <= 1.0;
+        let blurred = select(
+            0.0,
+            textureSampleLevel(src_tex, post_samp, clamp(shadow_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).a,
+            in_bounds,
+        );
+        let shadow_a = blurred * post.color.a;
+        let shadow_premul = vec4<f32>(post.color.rgb * shadow_a, shadow_a);
+        let shadow_only = post.p1.x > 0.5;
+        if (shadow_only) {
+            return shadow_premul;
+        }
+        let aux_dims = vec2<i32>(textureDimensions(aux_tex, 0));
+        let dst_p = load_premul_clamped(aux_tex, pos, aux_dims);
+        return vec4<f32>(
+            dst_p.rgb + shadow_premul.rgb * (1.0 - dst_p.a),
+            dst_p.a + shadow_premul.a * (1.0 - dst_p.a),
+        );
     }
 
     // Offset is in BYOND logical px (+Y up); framebuffer Y points down, so negate Y.
