@@ -168,9 +168,17 @@ async function scenario(watch) {
     file('game.dm',v3);
     if (!watch) child.kill('SIGUSR1');
     await wait(()=>log.includes('new type /obj/brand_new'),'watch or SIGUSR1');
-    await query('v3');
+    // Atomic hot-reload keeps v2 active whenever unsupported structural changes require a reboot.
+    await query('v2');
     const report = await run('reload',['game.dm']);
-    for (const name of ['old_field','new_field','parent_type','brand_new']) assert.match(report.needs_reboot.join(),new RegExp(name));
+    assert.equal(report.procs_reloaded,0,JSON.stringify(report));
+    for (const name of ['old_field','parent_type','brand_new']) assert.match(report.needs_reboot.join(),new RegExp(name));
+    // Supported structural addition (new constant-initialized var) + proc update reloads cleanly.
+    if (!watch) file('macros.dm','#ifdef FIXTURE\n#define VALUE(X) X\n#endif\n');
+    file('game.dm',game('v3')+'    var/new_field = "hot"\n');
+    const clean = await run('reload',['game.dm']);
+    assert.ok(clean.ok && clean.needs_reboot.length===0 && clean.vars_reloaded>=1,JSON.stringify(clean));
+    await query('v3');
     const meta = async () => (await fetch(base+'/meta/art.dmi')).json();
     const oldMeta = await meta();
     copyFileSync(join(artifacts,'floors.dmi'),join(world,'art.dmi'));
