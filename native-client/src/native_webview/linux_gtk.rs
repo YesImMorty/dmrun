@@ -17,7 +17,58 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+static AUTO_DISABLED_WEBKIT_DMABUF: AtomicBool = AtomicBool::new(false);
+
+/// Decide whether the Linux GTK3 transparent Game Window should default
+/// `WEBKIT_DISABLE_DMABUF_RENDERER=1` before `gtk::init()` / WebKitGTK startup.
+///
+/// On GTK3 Wayland (especially on fractional-DPI outputs where GTK3 renders at 2×
+/// integer scale, e.g. 4096×2492 ≈ 40 MiB > glibc's 32 MiB `M_MMAP_THRESHOLD_MAX`),
+/// WebKitGTK 2.54's DMABuf `AcceleratedBackingStore` (`BufferGBM`) triggers 34–49
+/// full-window `gdk_cairo_draw_from_gl` GPU→CPU readbacks/sec on the GTK main thread,
+/// burning ~400k minor page faults/sec, ~45% kernel CPU, and ~230 ms/s of iGPU time
+/// while starving the Vulkan `wl_subsurface` render loop down to ~27–33 FPS.
+/// Switching the transparent Game Window WebView to `BufferSHM` (`WEBKIT_DISABLE_DMABUF_RENDERER=1`)
+/// keeps `HardwareAccelerationPolicy::Always` (avoiding `BackingStoreCairo` tile-drop bugs)
+/// while dropping `WebView::draw` from 43/s → 1–2/s, iGPU usage from 230 ms/s → 0.0 ms/s,
+/// and minor page faults by ~35–40×. Launcher / Studio windows (`is_game_window == false`)
+/// are left untouched so WebGL2 in embedded World Studio keeps full DMABuf acceleration.
+#[inline]
+pub(crate) fn should_disable_webkit_dmabuf_for_gtk_game_window(
+    is_game_window: bool,
+    existing_env: Option<&str>,
+) -> bool {
+    is_game_window && existing_env.map(str::trim).is_none_or(str::is_empty)
+}
+
+/// Configure `WEBKIT_DISABLE_DMABUF_RENDERER=1` for Linux GTK3 Game Windows before any
+/// background threads or GTK/WebKit initialization run. Honors any explicit user override.
+pub(crate) fn configure_linux_game_window_webkit_env(is_game_window: bool) {
+    let existing = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok();
+    if should_disable_webkit_dmabuf_for_gtk_game_window(is_game_window, existing.as_deref()) {
+        // SAFETY: Invoked once at the top of `DmrunApp::run` on the main thread before any
+        // worker threads, tokio runtimes, or GTK/WebKit processes are spawned.
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+        AUTO_DISABLED_WEBKIT_DMABUF.store(true, Ordering::Release);
+        tracing::info!(
+            "Linux GTK3 Game Window: enabled WEBKIT_DISABLE_DMABUF_RENDERER=1 to avoid \
+             WebKitGTK full-window gdk_cairo_draw_from_gl readback stalls (set \
+             WEBKIT_DISABLE_DMABUF_RENDERER=0 to override)"
+        );
+    }
+}
+
+/// True when DMRun itself auto-set `WEBKIT_DISABLE_DMABUF_RENDERER=1` for this Game Window
+/// process (so spawned Launcher/Studio child processes can clear it and keep WebGL2 DMABuf).
+#[inline]
+pub(crate) fn auto_disabled_webkit_dmabuf() -> bool {
+    AUTO_DISABLED_WEBKIT_DMABUF.load(Ordering::Acquire)
+}
 
 use gtk::prelude::*;
 use webkit2gtk::{
@@ -1044,7 +1095,7 @@ impl LinuxGtkOverlayHost {
             quit_requested: false,
             fullscreen: false,
             maximized: false,
-            focused: true,
+            focused: false,
             last_pointer_root: (0, 0),
             last_input_time: 0,
         }));
@@ -1374,6 +1425,23 @@ impl LinuxGtkOverlayHost {
             gtk::glib::Propagation::Proceed
         });
 
+        let inner_active = Rc::clone(&inner);
+        window.connect_is_active_notify(move |win| {
+            let active = win.is_active();
+            let mut guard = inner_active.borrow_mut();
+            if guard.focused != active {
+                guard.focused = active;
+                let (maximized, fullscreen) = (guard.maximized, guard.fullscreen);
+                guard
+                    .events
+                    .push_back(NativeWebViewEvent::WindowStateChanged {
+                        maximized,
+                        fullscreen,
+                        focused: active,
+                    });
+            }
+        });
+
         let inner_close = Rc::clone(&inner);
         window.connect_delete_event(move |_, _| {
             inner_close.borrow_mut().close_requested = true;
@@ -1390,6 +1458,7 @@ impl LinuxGtkOverlayHost {
         });
 
         window.show_all();
+        inner.borrow_mut().focused = window.is_active();
         webview.set_visible(config.initial_visible);
         if config.transparent && !super::linux_wayland::is_wayland_subsurface_disabled_by_env() {
             let alloc = window.allocation();
@@ -2217,6 +2286,26 @@ mod tests {
                 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 18, 17, 16, 19
             ]
         );
+    }
+
+    #[test]
+    fn webkit_dmabuf_disable_policy_targets_game_window_and_respects_user_override() {
+        assert!(should_disable_webkit_dmabuf_for_gtk_game_window(true, None));
+        assert!(should_disable_webkit_dmabuf_for_gtk_game_window(
+            true,
+            Some("   ")
+        ));
+        assert!(!should_disable_webkit_dmabuf_for_gtk_game_window(
+            false, None
+        ));
+        assert!(!should_disable_webkit_dmabuf_for_gtk_game_window(
+            true,
+            Some("0")
+        ));
+        assert!(!should_disable_webkit_dmabuf_for_gtk_game_window(
+            true,
+            Some("1")
+        ));
     }
 
     #[test]

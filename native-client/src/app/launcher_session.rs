@@ -795,6 +795,10 @@ impl DmrunApp {
             }
         };
         let mut cmd = std::process::Command::new(exe);
+        #[cfg(all(target_os = "linux", feature = "webview"))]
+        if crate::native_webview::linux_gtk::auto_disabled_webkit_dmabuf() {
+            cmd.env_remove("WEBKIT_DISABLE_DMABUF_RENDERER");
+        }
         cmd.args(launcher_reexec_args(&self.launch_opts))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

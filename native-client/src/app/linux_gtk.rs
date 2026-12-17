@@ -249,6 +249,7 @@ impl DmrunApp {
                 ..Default::default()
             },
         )?;
+        app.window_focused = host.handle().is_focused();
 
         let mut session = LinuxGpuSession {
             presenter: None,
@@ -688,7 +689,7 @@ impl DmrunApp {
                             }
                             let callback_pending = gtk_handle.is_wayland_frame_callback_pending();
                             let skip_occluded = should_skip_occluded_wayland_render(
-                                saw_vsync,
+                                saw_vsync || *revealed,
                                 from_vsync,
                                 app.window_focused,
                                 callback_pending,

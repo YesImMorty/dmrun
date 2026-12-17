@@ -1939,6 +1939,20 @@ impl DmrunApp {
         // any background threads or loading libvulkan.
         let initial_gpu_pref = AppConfig::load_default().render.gpu_preference;
         GpuContext::ensure_linux_discrete_vulkan_icd(gpu_name(initial_gpu_pref));
+        #[cfg(all(target_os = "linux", feature = "webview"))]
+        {
+            let interactive_linux_game_window = launch_opts.is_game_window_mode()
+                && !launch_opts.headless_gpu
+                && !launch_opts.legacy_winit
+                && launch_opts.benchmark_frames.is_none()
+                && launch_opts.screenshot_path.is_none()
+                && launch_opts.launcher_screenshot.is_none()
+                && launch_opts.workspace_screenshot.is_none()
+                && launch_opts.agent_api_port.is_none();
+            crate::native_webview::linux_gtk::configure_linux_game_window_webkit_env(
+                interactive_linux_game_window,
+            );
+        }
         cleanup_stale_update_artifacts_async();
         if launch_opts.register_protocol {
             let exe = std::env::current_exe()
@@ -3747,7 +3761,12 @@ impl DmrunApp {
         if !self.telemetry_stream_enabled && !self.workspace.show_perf_hud {
             return;
         }
-        if self.last_telemetry_push.elapsed() < Duration::from_millis(250) {
+        let min_interval = if self.window_focused {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(2000)
+        };
+        if self.last_telemetry_push.elapsed() < min_interval {
             return;
         }
         self.last_telemetry_push = Instant::now();
@@ -4767,7 +4786,9 @@ impl DmrunApp {
         if !matches!(self.screen, AppScreen::Workspace) {
             return;
         }
-        let interval_ms = if self.workspace.show_perf_hud || self.config.developer_mode {
+        let interval_ms = if !self.window_focused {
+            2000
+        } else if self.workspace.show_perf_hud || self.config.developer_mode {
             250
         } else {
             500

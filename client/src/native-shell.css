@@ -1253,3 +1253,6 @@ body[data-window-platform="linux"] #controls-help::backdrop {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+body[data-window-platform="linux"] .dm-meter-fill {
+  transition: none !important;
+}
