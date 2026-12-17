@@ -295,3 +295,29 @@ for (const time of [1, 4, 9, 10, 15]) {
   }
   console.log('PASS healthdoll wound_outline filter animation');
 }
+
+// Slow sub-pixel bobbing (e.g. observer ghost pixel_z 0 -> 2 over 10 ds) keeps
+// exact float coordinates on DrawOp while suppressing no-op plane dirty marks
+// when rasterScale renders onto an integer pixel grid.
+{
+  const bobRow = [99, 5, 5, 2, 'ghost', {
+    i: 'mob.dmi', s: 'ghost', p: 5,
+    an: [{ s: 0, l: -1, st: [step(10, 'z', 0, 2), step(10, 'z', 2, 0)] }],
+    o: [{ i: 'mob.dmi', s: 'ghost_e', p: -46 }],
+  }];
+  const ops = [], hits = [], texts = [];
+  flattenState.animTime = 0;
+  try { flatten(bobRow, ops, { n: 1 }, undefined, hits); }
+  finally { flattenState.animTime = null; }
+  const binding = bindAnimation(bobRow, Infinity, 0, 1, undefined, ops, hits, texts, false);
+  assert.ok(binding);
+  const scale1x = [1, 1];
+  const d1 = new Set();
+  binding.update(0.5, d1, scale1x); // dy = 0.1 -> rounds to 0, same as 0
+  assert.equal(d1.size, 0, 'sub-pixel delta within same integer pixel must not dirty emissive/ghost planes');
+  assert.ok(Math.abs(ops[0].py - 0.1) < 1e-6, 'exact float py is still updated on DrawOp');
+  const d2 = new Set();
+  binding.update(3.0, d2, scale1x); // dy = 0.6 -> rounds to 1
+  assert.ok(d2.has(5) && d2.has(-46), 'crossing an integer pixel boundary marks both planes dirty');
+  console.log('PASS sub-pixel no-op animation dirty suppression');
+}

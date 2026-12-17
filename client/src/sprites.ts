@@ -1,5 +1,5 @@
 import { cacheKey } from './render-cache.js';
-import { TileAtlas } from './tile-atlas.js';
+import { bandPixelAt, TileAtlas } from './tile-atlas.js';
 import { readAtlasBatch, TILE_BATCH_TYPE, TILE_SINGLE } from './atlas-batch.js';
 import {
   ensurePersistentCache,
@@ -352,6 +352,8 @@ export function alphaAt(img: HTMLImageElement, x: number, y: number, colors: rea
     return pixel[3];
   };
   if (raw) return alpha(raw.data, (y * width + x) * 4);
+  const banded = bandPixelAt(img, x, y);
+  if (banded) return alpha(banded, 0);
   const left = x - x % TILE, top = y - y % TILE;
   const key = top * width + left;
   let cells = hitCells.get(img);

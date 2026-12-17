@@ -74,6 +74,7 @@ export class GLCompositor implements GPUBackend {
   private recordUploadedRows = 0;
   private inFrame = false;
   private recordTexAllocated = false;
+  private clipResetCount = -1;
   private records = new Float32Array(256 * RECORD_FLOATS);
   private matrixIds = new Map<readonly number[], number>();
   private boundSpriteBase = -1;
@@ -1124,9 +1125,24 @@ export class GLCompositor implements GPUBackend {
 
   beginFrame(timing: boolean): void {
     this.inFrame = true;
-    this.recordCount = 0;
-    this.recordUploadedRows = 0;
-    this.matrixIds?.clear();
+    // Keep color-matrix rows persistent in recordTexture across frames (up to 32 rows = 160 KB)
+    // so steady/moving frames avoid ~10 RGBA32F texSubImage2D uploads per frame.
+    if (this.recordCount >= 2048) {
+      this.recordCount = 0;
+      this.recordUploadedRows = 0;
+      this.clipResetCount = -1;
+      this.matrixIds?.clear();
+    } else if (this.clipResetCount >= 0) {
+      const keep = this.clipResetCount;
+      this.recordCount = keep;
+      this.recordUploadedRows = Math.min(this.recordUploadedRows, keep >> 6);
+      this.clipResetCount = -1;
+      if (this.matrixIds) {
+        for (const [m, idx] of this.matrixIds) {
+          if (idx >= keep) this.matrixIds.delete(m);
+        }
+      }
+    }
     if (!timing) return;
     const gl = this.gl;
     if (this.timer === undefined) this.timer = gl.getExtension('EXT_disjoint_timer_query_webgl2');
@@ -1151,7 +1167,6 @@ export class GLCompositor implements GPUBackend {
 
   endFrame(): void {
     this.inFrame = false;
-    this.matrixIds?.clear();
     if (!this.timerActive) return;
     this.gl.endQuery(this.timer!.TIME_ELAPSED_EXT);
     this.timerActive = false;
@@ -1252,6 +1267,12 @@ export class GLCompositor implements GPUBackend {
 
   private clipRecord(clip: NonNullable<GPUSprite['clip']>, sx: number, sy: number): number {
     if (clip.length !== 10) return -1;
+    if (this.inFrame && this.clipResetCount < 0) {
+      // Align clip tail to the next disjoint row so persistent matrix rows stay intact.
+      const nextRow = (this.recordCount + RECORD_ROW_RECORDS - 1) >> 6;
+      this.recordCount = nextRow * RECORD_ROW_RECORDS;
+      this.clipResetCount = this.recordCount;
+    }
     const index = this.allocRecord();
     const offset = index * RECORD_FLOATS;
     const ux = clip[6] * sx, uy = clip[7] * sy, vx = clip[8] * sx, vy = clip[9] * sy;
@@ -1311,6 +1332,7 @@ export class GLCompositor implements GPUBackend {
     if (!this.inFrame) {
       this.recordCount = 0;
       this.recordUploadedRows = 0;
+      this.clipResetCount = -1;
       this.matrixIds.clear();
     }
     const recordStart = this.recordCount;
@@ -1854,7 +1876,7 @@ export class GLCompositor implements GPUBackend {
         break;
       }
     }
-    const maxInFlight = this.gpuInfo.tier === 'discrete' ? 3 : 2;
+    const maxInFlight = this.gpuInfo.tier === 'discrete' ? 4 : 3;
     return this.presentFences.length < maxInFlight;
   }
 

@@ -7,7 +7,7 @@ import { FLOAT_PLANE, flatten, flattenState, type DrawOp, type MaptextOp } from 
 
 export interface AnimationBinding {
   end: number;
-  update(time: number, dirty: Set<number>): void;
+  update(time: number, dirty: Set<number>, scale?: readonly [number, number]): void;
 }
 
 const offsets = ['x', 'w', 'y', 'z'];
@@ -58,11 +58,18 @@ function sameFilters(a: readonly unknown[] | undefined, b: readonly unknown[] | 
 }
 
 type Slot = DrawOp | MaptextOp;
-function copyValues(dest: Slot, src: Slot, dirty: Set<number>) {
+function copyValues(dest: Slot, src: Slot, dirty: Set<number>, scale?: readonly [number, number]) {
   if ('hitOrigin' in dest && 'hitOrigin' in src) dest.hitOrigin = src.hitOrigin;
   const filtersChanged = !('html' in dest) && !('html' in src) && !sameFilters(dest.filters, src.filters);
   if (!filtersChanged && dest.px === src.px && dest.py === src.py && dest.alpha === src.alpha &&
       sameValue(dest.colors, src.colors) && sameValue(dest.transform, src.transform)) return;
+  const prevPx = dest.px, prevPy = dest.py, prevAlpha = dest.alpha;
+  const visualChanged = !scale || filtersChanged || !!dest.transform || !!src.transform
+    || ('html' in dest)
+    || !sameValue(dest.colors, src.colors) || !sameValue(dest.transform, src.transform)
+    || Math.round(prevAlpha * 255) !== Math.round(src.alpha * 255)
+    || Math.round(prevPx * scale[0]) !== Math.round(src.px * scale[0])
+    || Math.round(prevPy * scale[1]) !== Math.round(src.py * scale[1]);
   dest.px = src.px;
   dest.py = src.py;
   dest.alpha = src.alpha;
@@ -72,8 +79,10 @@ function copyValues(dest: Slot, src: Slot, dirty: Set<number>) {
     dest.colors = src.colors ?? [];
     if (filtersChanged && !('html' in src)) dest.filters = src.filters;
   }
-  invalidateOpKey(dest);
-  dirty.add(dest.plane);
+  if (visualChanged) {
+    invalidateOpKey(dest);
+    dirty.add(dest.plane);
+  }
 }
 
 export function bindAnimation(row: Atom, end: number, time: number | null, sequence: number,
@@ -93,16 +102,27 @@ export function bindAnimation(row: Atom, end: number, time: number | null, seque
       return [(v?.x ?? app.x ?? 0) + (v?.w ?? app.w ?? 0), (v?.y ?? app.y ?? 0) + (v?.z ?? app.z ?? 0)];
     };
     const [x, y] = position(time);
-    const slots = [...sprites, ...(hits ?? []), ...texts].map(op => ({ op, x: op.px - x, y: op.py - y }));
+    const slots = [...sprites, ...(hits ?? []), ...texts].map(op => ({
+      op, x: op.px - x, y: op.py - y,
+      hasVisualDetail: 'html' in op || !!op.transform || !!('filters' in op && op.filters?.length),
+      lastQx: Math.round(op.px), lastQy: Math.round(op.py), lastSx: 1, lastSy: 1,
+    }));
     let lastX = x, lastY = y;
-    return { end, update(wt, dirty) {
+    return { end, update(wt, dirty, scale) {
       const [dx, dy] = position(wt);
       if (lastX === dx && lastY === dy) return;
       lastX = dx;
       lastY = dy;
+      const sx = scale ? scale[0] : 0, sy = scale ? scale[1] : 0;
       for (const slot of slots) {
-        slot.op.px = slot.x + dx;
-        slot.op.py = slot.y + dy;
+        const nx = slot.x + dx, ny = slot.y + dy;
+        slot.op.px = nx;
+        slot.op.py = ny;
+        if (scale && !slot.hasVisualDetail) {
+          const qx = Math.round(nx * sx), qy = Math.round(ny * sy);
+          if (qx === slot.lastQx && qy === slot.lastQy && sx === slot.lastSx && sy === slot.lastSy) continue;
+          slot.lastQx = qx; slot.lastQy = qy; slot.lastSx = sx; slot.lastSy = sy;
+        }
         invalidateOpKey(slot.op);
         dirty.add(slot.op.plane);
       }
@@ -113,7 +133,7 @@ export function bindAnimation(row: Atom, end: number, time: number | null, seque
   // and op counts stay invariant for numeric keys, including KEEP_TOGETHER groups.
   const next: DrawOp[] = [], nextHits: DrawOp[] = [], nextText: MaptextOp[] = [];
   const select = flattenState.sprite;
-  return { end, update(wt, dirty) {
+  return { end, update(wt, dirty, scale) {
     next.length = nextHits.length = nextText.length = 0;
     flattenState.animTime = wt;
     flattenState.maptext = nextText;
@@ -125,8 +145,8 @@ export function bindAnimation(row: Atom, end: number, time: number | null, seque
       flattenState.maptext = null;
       flattenState.sprite = null;
     }
-    sprites.forEach((op, i) => copyValues(op, next[i], dirty));
-    hits?.forEach((op, i) => copyValues(op, nextHits[i], dirty));
-    texts.forEach((op, i) => copyValues(op, nextText[i], dirty));
+    sprites.forEach((op, i) => copyValues(op, next[i], dirty, scale));
+    hits?.forEach((op, i) => copyValues(op, nextHits[i], dirty, scale));
+    texts.forEach((op, i) => copyValues(op, nextText[i], dirty, scale));
   } };
 }

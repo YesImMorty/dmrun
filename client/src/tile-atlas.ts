@@ -89,6 +89,12 @@ export class TileAtlas {
     return pixels;
   }
 
+  pixelAt(x: number, y: number): Uint8Array {
+    const band = Math.floor(y / this.rows), input = this.band(band);
+    const start = (y % this.rows) * (this.width * 4 + 1) + 1 + x * 4;
+    return input.subarray(start, start + 4);
+  }
+
   pixelsFlipped(x: number, y: number, w: number, h: number): Uint8Array {
     const out = new Uint8Array(w * h * 4), stride = this.width * 4 + 1, rowBytes = w * 4;
     let dy = 0;
@@ -119,6 +125,15 @@ export class TileAtlas {
     const canvas = cropCanvas(w,h);
     canvas.getContext('2d', {willReadFrequently: true})!.putImageData(image, 0, 0);
     return canvas;
+  }
+}
+
+export function bandPixelAt(img: HTMLImageElement | HTMLCanvasElement, x: number, y: number): Uint8Array | undefined {
+  if (typeof HTMLImageElement === 'undefined' || !(img instanceof HTMLImageElement) || !Number.isInteger(x) || !Number.isInteger(y)) return;
+  const bands = tileAtlases.get(img);
+  if (bands) {
+    try { return bands.pixelAt(x, y); }
+    catch { tileAtlases.delete(img); }
   }
 }
 

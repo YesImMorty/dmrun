@@ -105,6 +105,17 @@ import { GameInput, isCompositionKey, macroCommand, mouseButton, screenLoc } fro
 export { mapOverlayControls, controlBox } from './skin.js';
 
 const NO_COLORS: readonly Color[] = [];
+const STABLE_SPRITE_SYM = Symbol('stableWorldSprite');
+const LEAF_ICON_SYM = Symbol('leafIcon');
+type CachedStableSprite = {
+  asset: number; raw: boolean; image: HTMLImageElement; os: boolean; frame: number;
+  colors: readonly Color[]; sprite: GPUSprite;
+};
+type CachedLeafIcon = { revision: number; icon: LoadedIcon; state: LoadedIcon['meta']['states'][string] };
+type CachedDrawOp = DrawOp & {
+  [STABLE_SPRITE_SYM]?: CachedStableSprite;
+  [LEAF_ICON_SYM]?: CachedLeafIcon;
+};
 const OVERSCAN_TILES = 2;
 const OVERSCAN = OVERSCAN_TILES * TILE;
 
@@ -267,11 +278,7 @@ class Game extends InGameShellController {
   private bindings: AnimationBinding[] = [];
   private dirtyPlanes = new Set<number>();
   private animationRevisions = new Map<number, number>();
-  private leafIcons = new WeakMap<DrawOp, { revision: number; icon: LoadedIcon; state: LoadedIcon['meta']['states'][string] }>();
   private stableSpriteFrame = 0;
-  private readonly stableWorldSprites = new WeakMap<DrawOp, {
-    asset: number; raw: boolean; image: HTMLImageElement; os: boolean; frame: number; sprite: GPUSprite;
-  }>();
   private leafColors = new WeakMap<Color[], { matrix?: Matrix; needsRaw: boolean }>();
   private staticRows = new WeakMap<Atom, {
     revision: number; sequence: number; count: number; ops: DrawOp[]; hits: DrawOp[]; texts: MaptextOp[]; relocatable: boolean; sideMap: boolean;
@@ -1915,7 +1922,10 @@ class Game extends InGameShellController {
     slot.pOrigin = pCorners ? [originX, originY] : undefined;
     slot.pCorners = pCorners ?? undefined;
     invalidateOpKey(slot);
-    if (iconStateChanged) this.leafIcons.delete(slot);
+    if (iconStateChanged) {
+      delete (slot as CachedDrawOp)[LEAF_ICON_SYM];
+      delete (slot as CachedDrawOp)[STABLE_SPRITE_SYM];
+    }
     return iconStateChanged;
   }
 
@@ -2278,7 +2288,7 @@ class Game extends InGameShellController {
   private updateAnimations(time: number) {
     this.dirtyPlanes.clear();
     for (const binding of this.bindings) {
-      if (time < binding.end || (this.lastAnimationSample ?? -Infinity) < binding.end) binding.update(time, this.dirtyPlanes);
+      if (time < binding.end || (this.lastAnimationSample ?? -Infinity) < binding.end) binding.update(time, this.dirtyPlanes, this.rasterScale);
     }
     this.lastAnimationSample = time;
     if (this.dirtyPlanes.size) {
@@ -2973,13 +2983,14 @@ class Game extends InGameShellController {
 
   private leafIcon(op: DrawOp, load: boolean) {
     const revision = assetRevision();
-    const cached = this.leafIcons.get(op);
+    const holder = op as CachedDrawOp;
+    const cached = holder[LEAF_ICON_SYM];
     if (cached?.revision === revision) return cached;
     const loaded = load ? icon(op.icon) : icons.get(op.icon);
     const state = loaded && (loaded.meta.states[op.state] ?? loaded.meta.states['']);
     if (!loaded || !state) return;
     const leaf = { revision, icon: loaded, state };
-    this.leafIcons.set(op, leaf);
+    Object.defineProperty(holder, LEAF_ICON_SYM, { value: leaf, configurable: true, writable: true, enumerable: false });
     return leaf;
   }
 
@@ -3224,12 +3235,14 @@ class Game extends InGameShellController {
       timing.assetsMs = at - stageAt;
       stageAt = at;
     }
-    // Re-pick with the geometry sampled for this frame. Explicit pointer/geometry/layout updates
-    // stay immediate; passive glide/animation re-picks run at ~20Hz (server tick cadence) to
-    // keep high-refresh (120-240Hz) and stationary animated frames free of per-frame hit-test stalls.
+    // Re-pick with the geometry sampled for this frame. Explicit pointer/geometry updates
+    // stay immediate; passive glide/layout/animation re-picks run at ~10-20Hz so holding
+    // movement keys does not trigger hover hit-testing + canvas readbacks on every tick.
     const layoutChanged = this.layoutSeq !== this.lastHoverLayoutSeq;
-    if (this.hoverPending || this.hoverGeometryChanged || layoutChanged
-        || (spritesChanged && Math.abs(now - this.lastAutoHoverAt) >= 48)) {
+    const walking = this.walking(now);
+    const hoverInterval = walking ? 100 : 48;
+    if (this.hoverPending || this.hoverGeometryChanged || (!walking && layoutChanged)
+        || ((layoutChanged || spritesChanged) && Math.abs(now - this.lastAutoHoverAt) >= hoverInterval)) {
       this.hoverPending = false;
       this.lastHoverLayoutSeq = this.layoutSeq;
       this.updateHover();
@@ -4426,36 +4439,56 @@ class Game extends InGameShellController {
       const stableFrame = ++this.stableSpriteFrame;
       const appendStableWorldSprite = (dest: GPUPlaneOperation[], op: DrawOp, x: number, y: number, os: boolean): boolean => {
         if (op.abs || op.screen || op.source || op.filters?.length || op.grid ||
-            op.transform || op.group !== undefined || op.clip || op.pCorners || op.colors.length ||
+            op.transform || op.group !== undefined || op.clip || op.pCorners || op.colors.length > 1 ||
             !Number.isInteger(x) || !Number.isInteger(y)) return false;
 
         const asset = assetRevision(op.icon);
-        const old = this.stableWorldSprites.get(op);
+        const holder = op as CachedDrawOp;
+        const old = holder[STABLE_SPRITE_SYM];
         let sprite: GPUSprite;
-        if (old && old.asset === asset && old.raw === !!rawPixels.get(old.image) && textures.pin(old.sprite.image, old.sprite.uv)) {
+        if (old && old.asset === asset && old.colors === op.colors && old.raw === !!rawPixels.get(old.image) && textures.pin(old.sprite.image, old.sprite.uv)) {
           if (old.os === os && old.frame !== stableFrame) {
             sprite = old.sprite;
             sprite.x = x;
             sprite.y = y;
+            sprite.alpha = op.alpha;
             old.frame = stableFrame;
           } else if (old.frame !== stableFrame) {
-            sprite = { ...old.sprite, x, y };
-            this.stableWorldSprites.set(op, { asset, raw: old.raw, image: old.image, os, frame: stableFrame, sprite });
+            sprite = { ...old.sprite, x, y, alpha: op.alpha };
+            Object.defineProperty(holder, STABLE_SPRITE_SYM, {
+              value: { asset, raw: old.raw, image: old.image, os, frame: stableFrame, colors: op.colors, sprite },
+              configurable: true, writable: true, enumerable: false,
+            });
           } else {
             // Never mutate a GPUSprite already queued on another plane in this frame.
-            sprite = { ...old.sprite, x, y };
+            sprite = { ...old.sprite, x, y, alpha: op.alpha };
           }
         } else {
           const leaf = this.leafIcon(op, true);
           if (!leaf || leaf.state.f !== 1) return false;
+          let spriteMatrix: Matrix | undefined;
+          if (op.colors.length === 1) {
+            let color = this.leafColors.get(op.colors);
+            if (!color) {
+              const matrices = op.colors.map(colorMatrix).filter((m): m is Matrix => m !== null);
+              color = { matrix: matrices.length === 1 ? matrices[0] : undefined, needsRaw: op.colors.some(Array.isArray) };
+              this.leafColors.set(op.colors, color);
+            }
+            if (!color.matrix) return false;
+            if (color.needsRaw && !this.atlasPrefetch.hasPending()) requestRawPixels(leaf.icon.img);
+            spriteMatrix = color.matrix;
+          }
           const { img, meta } = leaf.icon;
           const frame = opFrameIndex(leaf.state, op, now, true, !!leaf.state.movement && !op.screen && this.isAtomMoving(op.id, now));
           const raw = rawPixels.get(img);
           const region = textures.frame(img, raw, (frame % meta.cols) * meta.w, Math.floor(frame / meta.cols) * meta.h,
-            meta.w, meta.h, op.colors, op.icon);
+            meta.w, meta.h, NO_COLORS, op.icon);
           if (!region) return false;
-          sprite = { ...region, x, y, width: meta.w, height: meta.h, alpha: op.alpha, blend: op.blend };
-          this.stableWorldSprites.set(op, { asset, raw: !!raw, image: img, os, frame: stableFrame, sprite });
+          sprite = { ...region, x, y, width: meta.w, height: meta.h, alpha: op.alpha, blend: op.blend, matrix: spriteMatrix };
+          Object.defineProperty(holder, STABLE_SPRITE_SYM, {
+            value: { asset, raw: !!raw, image: img, os, frame: stableFrame, colors: op.colors, sprite },
+            configurable: true, writable: true, enumerable: false,
+          });
         }
         let batch = dest.at(-1);
         if (batch?.type !== 'sprites') {
@@ -4463,7 +4496,7 @@ class Game extends InGameShellController {
           dest.push(batch);
           checkedBatches.add(batch);
         }
-        if (!Number.isFinite(sprite.alpha)) checkedBatches.delete(batch);
+        if (!Number.isFinite(sprite.alpha) || (sprite.matrix && !finiteVector(sprite.matrix))) checkedBatches.delete(batch);
         (batch.sprites as GPUSprite[]).push(sprite);
         return true;
       };

@@ -13,12 +13,14 @@ export type GLTextureRegion = GPUTextureRegion;
 
 const UPLOAD_PIXEL_BUDGET = 512 * 512;
 const BURST_PIXEL_BUDGET = 8 * UPLOAD_PIXEL_BUDGET;
-const UPLOAD_TIME_BUDGET_MS = 3.5;
-const BURST_TIME_BUDGET_MS = 8.0;
+const UPLOAD_TIME_BUDGET_MS = 2.0;
+const BURST_TIME_BUDGET_MS = 5.0;
 const DYNAMIC_ATLAS_SIZE = 2048;
 const DYNAMIC_ATLAS_MAX_FRAME = 128;
 const DYNAMIC_ATLAS_MAX_WHOLE = 256;
 const DYNAMIC_ATLAS_BYTES = DYNAMIC_ATLAS_SIZE * DYNAMIC_ATLAS_SIZE * 4;
+const ATLAS_SLOT_SYM = Symbol('atlasSlot');
+type TaggedUv = readonly number[] & { [ATLAS_SLOT_SYM]?: AtlasSlot };
 
 interface AtlasShelf {
   y: number;
@@ -93,7 +95,6 @@ export class GLTextures {
   private surfaceTiles = new WeakMap<GPUSurface, Map<number, number>>();
   private atlasPages: AtlasPage[] = [];
   private atlasSlots = new Map<string, AtlasSlot>();
-  private slotByUv = new WeakMap<readonly number[], AtlasSlot>();
   // A single cold atlas must also fit the budget on the CPU upload fallback.
   static wholeAtlasPixels = UPLOAD_PIXEL_BUDGET;
   private uploadedPixels = 0;
@@ -148,7 +149,6 @@ export class GLTextures {
     for (const slot of this.atlasSlots.values()) slot.alive = false;
     this.atlasSlots.clear();
     this.atlasPages = [];
-    this.slotByUv = new WeakMap();
     for (const entry of this.entries.values()) this.gpu.destroy(entry.surface);
     this.decoded = new WeakMap();
     this.entries.clear(); this.bySurface = new WeakMap(); this.surfaceTiles = new WeakMap(); this.bytes = 0;
@@ -249,7 +249,7 @@ export class GLTextures {
     if (!entry) return false;
     if (entry.atlasPage) {
       if (uv) {
-        const slot = this.slotByUv.get(uv);
+        const slot = (uv as TaggedUv)[ATLAS_SLOT_SYM];
         if (!slot || !slot.alive || slot.page !== entry.atlasPage) return false;
         this.touchAtlasSlot(slot);
         return true;
@@ -407,7 +407,7 @@ export class GLTextures {
         (slot.x + sx + width) / DYNAMIC_ATLAS_SIZE,
         (slot.y + ih - sy) / DYNAMIC_ATLAS_SIZE,
       ];
-      this.slotByUv.set(subUv, slot);
+      Object.defineProperty(subUv, ATLAS_SLOT_SYM, { value: slot, enumerable: false });
       return subUv;
     };
     let atlasSlot: AtlasSlot | undefined;
@@ -444,11 +444,11 @@ export class GLTextures {
           flipped.set(raw.data.subarray(from, from + row), (ah - y - 1) * row);
         }
         isBinary = binaryAlpha(flipped);
-      } else if (region) {
+      } else if (region || useDynamicAtlas) {
         flipped = bandPixelsFlipped(image, ax, ay, aw, ah);
         if (flipped) {
           isBinary = binaryAlpha(flipped);
-        } else {
+        } else if (region) {
           crop = cropCanvas(aw, ah);
           // A GPU-backed temporary would synchronously drain the render queue.
           const cropCtx = crop.getContext('2d', { willReadFrequently: true })!;
@@ -491,7 +491,7 @@ export class GLTextures {
           region: { image: page.surface, uv: slotUv },
         };
         this.atlasSlots.set(key, atlasSlot);
-        this.slotByUv.set(slotUv, atlasSlot);
+        Object.defineProperty(slotUv, ATLAS_SLOT_SYM, { value: atlasSlot, enumerable: false });
         page.slots.add(atlasSlot);
         this.touch(page.entry);
         uv = slotCellUv(atlasSlot);

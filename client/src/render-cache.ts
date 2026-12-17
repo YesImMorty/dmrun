@@ -33,20 +33,23 @@ export function sameItems<T>(items: readonly T[], previous?: readonly T[]): bool
   return true;
 }
 
-const opKeyCache = new WeakMap<object, string>();
+const OP_KEY_SYM = Symbol('opKey');
 
 /** Numeric timeline slots retain their identity between samples. */
-export function invalidateOpKey(op: object): void { opKeyCache.delete(op); }
+export function invalidateOpKey(op: object): void {
+  delete (op as Record<symbol, string | undefined>)[OP_KEY_SYM];
+}
 
 /** The cache walks each DrawOp shape once. Sequence is reflected in
  * the ordered plane slots and is independent of the appearance itself. */
 export function drawOpKey(op: object): string {
-  let key = opKeyCache.get(op);
+  const holder = op as Record<symbol, string | undefined>;
+  let key = holder[OP_KEY_SYM];
   if (key === undefined) {
     const out: string[] = [];
     appendObjectKey(op as Record<string,unknown>, out);
     key = out.join('');
-    opKeyCache.set(op, key);
+    Object.defineProperty(holder, OP_KEY_SYM, { value: key, configurable: true, writable: true, enumerable: false });
   }
   return key;
 }

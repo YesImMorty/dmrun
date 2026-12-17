@@ -1522,10 +1522,13 @@ test('GLCompositor creates FBOs lazily and allocates monotonic disjoint recordTe
   gpu.sprites(target, [sprite(m2)]);
   assert.deepEqual(recordUploads.at(-1), { xoff: 0, yoff: 1, width: 320, height: 1 });
   gpu.endFrame();
-  // Next frame resets cleanly back to row 0.
+  // Next frame reuses persistent matrix rows with zero redundant RGBA32F uploads.
   gpu.beginFrame(false);
   gpu.sprites(target, [sprite(m2)]);
-  assert.deepEqual(recordUploads.at(-1), { xoff: 0, yoff: 0, width: 320, height: 1 });
+  assert.equal(recordUploads.length, 2, 'repeating cached matrix across frames triggers zero texSubImage2D uploads');
+  const m3 = Array(20).fill(0.5);
+  gpu.sprites(target, [sprite(m3)]);
+  assert.deepEqual(recordUploads.at(-1), { xoff: 0, yoff: 2, width: 320, height: 1 });
   gpu.endFrame();
   gpu.dispose();
 });
@@ -1632,8 +1635,10 @@ test('GLCompositor canPresentFrame enforces WebGL2 fenceSync backpressure, timeo
   igpu.present(src);
   assert.equal(igpu.canPresentFrame(), true);
   igpu.present(src);
-  assert.equal(igpu.canPresentFrame(), false, 'integrated tier pauses at 2 in-flight WebGL2 frames');
-  assert.equal(flushes, 2);
+  assert.equal(igpu.canPresentFrame(), true);
+  igpu.present(src);
+  assert.equal(igpu.canPresentFrame(), false, 'integrated tier pauses at 3 in-flight WebGL2 frames');
+  assert.equal(flushes, 3);
   fences[0].signaled = true;
   assert.equal(igpu.canPresentFrame(), true, 'signaled fence re-opens integrated sliding window');
   assert.equal(deleted.length, 1);
@@ -1641,18 +1646,19 @@ test('GLCompositor canPresentFrame enforces WebGL2 fenceSync backpressure, timeo
   assert.equal(igpu.canPresentFrame(), false);
   now += 300;
   assert.equal(igpu.canPresentFrame(), true, '250ms timeout evicts stuck unsignaled fences');
-  assert.equal(deleted.length, 3);
+  assert.equal(deleted.length, 4);
 
   const dgpu = makeGpu('discrete');
   assert.equal(dgpu.canPresentFrame(), true);
   dgpu.present(src);
   dgpu.present(src);
-  assert.equal(dgpu.canPresentFrame(), true, 'discrete tier allows 2 in-flight and accepts a 3rd');
   dgpu.present(src);
-  assert.equal(dgpu.canPresentFrame(), false, 'discrete tier pauses at 3 in-flight frames');
+  assert.equal(dgpu.canPresentFrame(), true, 'discrete tier allows 3 in-flight and accepts a 4th');
+  dgpu.present(src);
+  assert.equal(dgpu.canPresentFrame(), false, 'discrete tier pauses at 4 in-flight frames');
   const beforeDispose = deleted.length;
   dgpu.dispose();
-  assert.equal(deleted.length - beforeDispose, 3, 'dispose cleans up all pending fences');
+  assert.equal(deleted.length - beforeDispose, 4, 'dispose cleans up all pending fences');
 });
 
 test('GLCompositor bloom and shadow use half-res scratch on large planes (>=480x360) and full-res on small planes', () => {
@@ -1822,4 +1828,40 @@ test('GLTextures uploads region=true DMI crops as flipped CPU RGBA bytes instead
   const bottomRow = 31 * 32 * 4;
   assert.deepEqual([...uploadedBytes.subarray(bottomRow, bottomRow + 4)], [11, 22, 33, 255], 'top row is Y-flipped to bottom row for WebGL');
   textures.dispose();
+});
+
+test('GLPlaneGraph zero-copy aliases 1:1 overscan relays, fuses clamping-safe RGB color filters, and direct-roots Original', () => {
+  const gpu = backend();
+  gpu.sprites = (t, s) => { t.premultiplied = true; gpu.calls.push(['sprites', t, s.length]); };
+  gpu.color = (t, _s, m) => { t.premultiplied = false; gpu.calls.push(['color', t, m]); };
+  gpu.blendOpaque = (t) => { gpu.calls.push(['blendOpaque', t]); };
+  const graph = new GLPlaneGraph(gpu, 672, 480);
+  const img = surface(32, 32);
+  const half = [0.5,0,0,0, 0,0.5,0,0, 0,0,0.5,0, 0,0,0,1, 0,0,0,0];
+  const shift = [0.5,0,0,0, 0,0.5,0,0, 0,0,0.5,0, 0,0,0,1, 0.25,0.25,0.25,0];
+  const cutoff = [1.5,0,0,0, 0,1.5,0,0, 0,0,1.5,0, 0,0,0,1, -0.25,-0.25,-0.25,0];
+  const planes = [
+    { id: 1, target: '*emissive', width: 800, height: 608, operations: [{ type: 'sprites', sprites: [{ image: img, x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 }] }] },
+    // Pure 1:1 overscan relay must zero-copy alias plane 1 without drawing sprites.
+    { id: 2, target: '*emissive_mask', width: 800, height: 608, operations: [{ type: 'relay', source: 1, width: 800, height: 608, blend: 1, alpha: 1 }] },
+    // Two clamping-safe RGB color filters fuse into 1 gpu.color pass.
+    { id: 3, target: '*safe_color', width: 800, height: 608, operations: [{ type: 'relay', source: 2, width: 800, height: 608, blend: 1, alpha: 1 }],
+      filters: [{ type: 'color', matrix: half, space: 0 }, { type: 'color', matrix: shift, space: 0 }] },
+    // A cutoff color filter that can exceed [0,1] keeps 2 separate gpu.color passes.
+    { id: 4, target: '*cutoff_color', width: 800, height: 608, operations: [{ type: 'relay', source: 2, width: 800, height: 608, blend: 1, alpha: 1 }],
+      filters: [{ type: 'color', matrix: cutoff, space: 0 }, { type: 'color', matrix: shift, space: 0 }] },
+    // Root visible plane on Original preset composites directly onto output (zero blendOpaque).
+    { id: 5, operations: [{ type: 'relay', source: 3, width: 672, height: 480, blend: 1, alpha: 1 }, { type: 'relay', source: 4, width: 672, height: 480, blend: 1, alpha: 1 }] },
+  ];
+  const res = graph.tryRender(planes);
+  assert.equal(res.ok, true);
+  const spriteCalls = gpu.calls.filter(([op]) => op === 'sprites');
+  const colorCalls = gpu.calls.filter(([op]) => op === 'color');
+  const blendOpaqueCalls = gpu.calls.filter(([op]) => op === 'blendOpaque');
+  // 1 sprite pass for plane 1 + 1 directRoot sprite pass for plane 5; plane 2 aliased zero-copy!
+  assert.equal(spriteCalls.length, 2, 'overscan 1:1 relay aliases without allocating/blitting a duplicate FBO');
+  // Plane 3 fused 2 -> 1 color pass; plane 4 preserved 2 cutoff color passes => 3 total.
+  assert.equal(colorCalls.length, 3, 'safe RGB color pair fuses to 1 pass while clamping cutoff stays 2 passes');
+  assert.equal(blendOpaqueCalls.length, 0, 'Original root plane composites directly into output without extra blendOpaque');
+  graph.dispose();
 });

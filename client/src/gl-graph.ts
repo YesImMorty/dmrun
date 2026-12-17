@@ -231,6 +231,32 @@ export function preflightGPUGraph(planes: readonly GPUPlane[], iconReady?: (path
 
 const ALPHA_MATRIX = (alpha: number) => [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,alpha, 0,0,0,0];
 
+/** Fuse consecutive RGB color matrices when the first cannot exceed [0, 1],
+ * making the intermediate clamp a mathematical no-op. */
+function composeColorMatricesIfSafe(m1: readonly number[], m2: readonly number[]): number[] | null {
+  for (let k = 0; k < 4; k++) {
+    let minY = m1[16 + k], maxY = m1[16 + k];
+    for (let j = 0; j < 4; j++) {
+      const v = m1[j * 4 + k];
+      if (v < 0) minY += v;
+      else maxY += v;
+    }
+    if (minY < -1e-5 || maxY > 1 + 1e-5) return null;
+  }
+  const out = new Array<number>(20);
+  for (let j = 0; j < 4; j++) {
+    for (let o = 0; o < 4; o++) {
+      out[j * 4 + o] = m1[j * 4] * m2[o] + m1[j * 4 + 1] * m2[4 + o]
+        + m1[j * 4 + 2] * m2[8 + o] + m1[j * 4 + 3] * m2[12 + o];
+    }
+  }
+  for (let o = 0; o < 4; o++) {
+    out[16 + o] = m2[16 + o] + m1[16] * m2[o] + m1[17] * m2[4 + o]
+      + m1[18] * m2[8 + o] + m1[19] * m2[12 + o];
+  }
+  return out;
+}
+
 type PlaneSize = (id: number) => MapSize;
 
 function scaleFilter(filter: GPUPlaneFilter, sx: number, sy: number): GPUPlaneFilter {
@@ -812,11 +838,23 @@ export class GLPlaneGraph {
       }
       const filter = scaleFilter(filters[i], sx, sy);
       if (filter.type === 'color') {
+        let matrix = filter.matrix;
+        const space = filter.space ?? 0;
+        if (space === 0) {
+          while (i + 1 < filters.length) {
+            const nextFilter = filters[i + 1];
+            if (nextFilter.type !== 'color' || (nextFilter.space ?? 0) !== 0) break;
+            const composed = composeColorMatricesIfSafe(matrix, nextFilter.matrix);
+            if (!composed) break;
+            matrix = composed;
+            i++;
+          }
+        }
         const preserve = filters[i + 1]?.type === 'color';
         const draw = (surface: GPUSurface, damage?: SurfaceBounds) =>
-          this.gpu.color(surface, output, filter.matrix, [0, 0, 1, 1], preserve, filter.space ?? 0, damage);
+          this.gpu.color(surface, output, matrix, [0, 0, 1, 1], preserve, space, damage);
         const next = key === undefined ? this.takeFor(w, h)
-          : this.pointwisePlane(output, [output], structuralKey([filter, preserve]), draw, key);
+          : this.pointwisePlane(output, [output], structuralKey([matrix, space, preserve]), draw, key);
         if (key === undefined) draw(next);
         if (owned) this.release(output);
         output = next; owned = true;
@@ -921,8 +959,12 @@ export class GLPlaneGraph {
     if (!directTarget && only?.type === 'sprites' && only.sprites.length) {
       return this.compositePlane(w, h, only.sprites, sx, sy, planeId);
     }
-    if (allowRelayFastPath && only?.type === 'relay' && !only.enhance && !only.smoothLight && !only.fog && !only.transform && !only.x && !only.y && !only.uv && only.width === undefined && only.height === undefined && !only.grid && !only.tiles?.length && !only.clip
-      && planeSize(only.source).width * sx === w && planeSize(only.source).height * sy === h
+    if (allowRelayFastPath && only?.type === 'relay' && !only.enhance && !only.smoothLight && !only.fog && !only.transform && !only.x && !only.y
+      && (!only.uv || (only.uv[0] === 0 && only.uv[1] === 0 && only.uv[2] === 1 && only.uv[3] === 1))
+      && (only.width === undefined || Math.round(only.width * sx) === w)
+      && (only.height === undefined || Math.round(only.height * sy) === h)
+      && !only.grid && !only.tiles?.length && !only.clip
+      && Math.round(planeSize(only.source).width * sx) === w && Math.round(planeSize(only.source).height * sy) === h
       && resolvePlane(only.source).width === w && resolvePlane(only.source).height === h) {
       const source = resolvePlane(only.source);
       let rendered = source;
@@ -1269,7 +1311,7 @@ export class GLPlaneGraph {
         done.set(id, cached.surface); return cached.surface;
       }
       active.add(id);
-      const rendered = this.renderOperations(pw, ph, plane.operations, renderPlane, filterIcon, size.width === this.width && size.height === this.height, planeSize, sx, sy, plane.hiDpi, plane.hiDpi ? undefined : id);
+      const rendered = this.renderOperations(pw, ph, plane.operations, renderPlane, filterIcon, true, planeSize, sx, sy, plane.hiDpi, plane.hiDpi ? undefined : id);
       let output = rendered.surface, owned = rendered.owned;
       if (!output) { output = this.takeFor(pw, ph); this.gpu.clear(output); owned = true; }
       const filters: GPUPlaneFilter[] = plane.color ? [{ type: 'color', matrix: plane.color }, ...(plane.filters ?? [])] : [...(plane.filters ?? [])];
@@ -1427,7 +1469,7 @@ export class GLPlaneGraph {
         // Fast path for the root visible master plane on High/Custom (no coverage mask needed):
         // composite its world relay + HUD directly onto the opaque black output surface instead of
         // allocating a full-display intermediate FBO and copying 2M+ pixels a second time.
-        const canDirectRoot = wasBlack && !needCoverage && !light && plane.overlay && !plane.hiDpi && !plane.target && !plane.transform
+        const canDirectRoot = wasBlack && !needCoverage && !light && (direct || plane.overlay) && !plane.hiDpi && !plane.target && !plane.transform
           && !plane.filters?.length && !plane.color && (plane.alpha === undefined || plane.alpha === 1) && mode <= 1
           && !!this.gpu.blendOpaque && !this.cache.has(plane.id) && !done.has(plane.id)
           && !foreground.length && !worldPrefix
