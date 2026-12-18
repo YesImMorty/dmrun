@@ -71,6 +71,10 @@ pub(super) struct ChunkPayload {
     pub tile_ends: [[u32; CHUNK_SIZE]; CHUNK_SIZE],
     /// Immutable row-major handles across all populated non-multi tiles in this chunk.
     pub rows: Box<[Handle]>,
+    /// Lazily populated per-chunk index of `(ly, lx, ObjId)` for rows that are light
+    /// emitters (`light_power > 0`) or `Kind::Mob` (potential handheld lights),
+    /// keyed by `(global_light_rev, chunk_light_rev)` and shared across all viewers & ticks.
+    lights_cache: std::cell::RefCell<(u64, u64, Vec<(u8, u8, ObjId)>)>,
 }
 
 impl ChunkPayload {
@@ -101,7 +105,49 @@ impl ChunkPayload {
         let end = self.tile_ends[ly][lx] as usize;
         Some(&self.rows[start..end])
     }
+
+    /// Append every light-emitting or mob `ObjId` in this chunk whose tile bit is set in `used_mask`.
+    /// Scans `self.rows` at most once per `(global_light_rev, chunk_light_rev)` across all viewers.
+    pub fn collect_light_candidates(
+        &self,
+        vm: &Vm,
+        ty_default_light: &mut Vec<(usize, bool)>,
+        global_light_rev: u64,
+        chunk_light_rev: u64,
+        used_mask: &[u16; CHUNK_SIZE],
+        out: &mut Vec<ObjId>,
+    ) {
+        let mut cache = self.lights_cache.borrow_mut();
+        if cache.0 != global_light_rev || cache.1 != chunk_light_rev {
+            cache.2.clear();
+            for ly in 0..CHUNK_SIZE {
+                let mut mask = self.populated_mask[ly] & !self.multi_mask[ly];
+                while mask != 0 {
+                    let lx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let start = if lx == 0 { self.row_starts[ly] } else { self.tile_ends[ly][lx - 1] } as usize;
+                    let end = self.tile_ends[ly][lx] as usize;
+                    for row in &self.rows[start..end] {
+                        if let Some(o) = vm.obj(row.id) {
+                            if o.kind == Kind::Mob || super::eval_obj_has_light_power(o, ty_default_light) {
+                                cache.2.push((ly as u8, lx as u8, row.id));
+                            }
+                        }
+                    }
+                }
+            }
+            cache.0 = global_light_rev;
+            cache.1 = chunk_light_rev;
+        }
+        for &(ly, lx, id) in &cache.2 {
+            if (used_mask[usize::from(ly)] & (1u16 << lx)) != 0 {
+                out.push(id);
+            }
+        }
+    }
 }
+
+const MAX_NON_FLAT_TILES_PER_CHUNK: usize = 64;
 
 #[derive(Clone, Copy)]
 struct TurfWitness {
@@ -111,18 +157,53 @@ struct TurfWitness {
     mov_start: u32,
     mov_len: u16,
     tile_flat_ok: bool,
-    deps:(usize,usize,usize,usize,bool),
+    lists_start: u32,
+    lists_len: u16,
+    children_start: u32,
+    children_len: u16,
+    interned_start: u32,
+    interned_len: u16,
+}
+
+fn dedup_lists(src: &[Rc<Cell<bool>>]) -> Vec<Rc<Cell<bool>>> {
+    if src.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<Rc<Cell<bool>>> = src.to_vec();
+    out.sort_unstable_by_key(Rc::as_ptr);
+    out.dedup_by(|a, b| Rc::ptr_eq(a, b));
+    out
+}
+
+fn dedup_stamps(src: &[(ObjId, proof::Stamp)]) -> Vec<(ObjId, proof::Stamp)> {
+    if src.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(ObjId, proof::Stamp)> = src.to_vec();
+    out.sort_unstable_by_key(|&(id, _)| id.0);
+    out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    out
 }
 
 struct ChunkEntry {
     pass: u64,
     grid_chunk_rev: u64,
     content_rev: u64,
-    /// Cross-pass flat chunk witness covering all populated tiles in `payload`.
+    /// Cross-pass chunk witness covering all populated tiles in `payload`.
     flat_valid: bool,
-    flat_interned_epoch: Option<u64>,
-    flat_lists: Vec<Rc<Cell<bool>>>,
-    flat_children: Vec<(ObjId, proof::Stamp)>,
+    flat_interned_epoch: Cell<u64>,
+    /// Deduplicated chunk-level flat deps for O(unique) cross-pass `validate_flat`.
+    chunk_lists: Vec<Rc<Cell<bool>>>,
+    chunk_children: Vec<(ObjId, proof::Stamp)>,
+    chunk_interned: Vec<(ObjId, proof::Stamp)>,
+    /// Per-tile flat dep storage for zero-pointer-chase surgical reuse when a chunk rebuilds.
+    tile_lists: Vec<Rc<Cell<bool>>>,
+    tile_children: Vec<(ObjId, proof::Stamp)>,
+    tile_interned: Vec<(ObjId, proof::Stamp)>,
+    /// Multi-turf tiles excluded into `payload.multi_mask` (validated without poisoning the chunk).
+    multi_tiles: Vec<ObjId>,
+    /// Bounded set of visible-only non-flat tiles (e.g. active animation) validated per-row.
+    non_flat_tiles: Vec<(u8, u8)>,
     /// Dense index from `ly * 16 + lx` into `turf_witnesses` (`u16::MAX` if empty or unpopulated).
     tile_witness_idx: [u16; CHUNK_SIZE * CHUNK_SIZE],
     turf_witnesses: Vec<TurfWitness>,
@@ -131,8 +212,37 @@ struct ChunkEntry {
 }
 
 impl ChunkEntry {
+    #[inline]
+    fn chunk_deps_ok(&self, vm: &Vm) -> bool {
+        if !self.chunk_interned.is_empty() {
+            if vm.interned_appearance_changes == u64::MAX {
+                return false;
+            }
+            if self.flat_interned_epoch.get() != vm.interned_appearance_changes {
+                if !self
+                    .chunk_interned
+                    .iter()
+                    .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
+                {
+                    return false;
+                }
+                self.flat_interned_epoch.set(vm.interned_appearance_changes);
+            }
+        }
+        self.chunk_lists.iter().all(|v| v.get())
+            && self
+                .chunk_children
+                .iter()
+                .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
+    }
+
     /// Validate an entire chunk across ticks without touching `Tiles` or `Builder`.
-    fn validate_flat(&self, vm: &Vm, multi_turfs: &crate::fast::HashSet<ObjId>) -> bool {
+    fn validate_flat(
+        &self,
+        vm: &Vm,
+        multi_turfs: &crate::fast::HashSet<ObjId>,
+        builder_inputs: &mut Vec<proof::Input>,
+    ) -> bool {
         if !self.flat_valid || self.grid_chunk_rev == 0 {
             return false;
         }
@@ -140,18 +250,15 @@ impl ChunkEntry {
         if self.grid_chunk_rev != vm.grid.chunk_rev(key.z, key.cx, key.cy) {
             return false;
         }
-        if let Some(epoch) = self.flat_interned_epoch {
-            if epoch != vm.interned_appearance_changes || epoch == u64::MAX {
-                return false;
-            }
-        }
-        if !self.flat_lists.iter().all(|v| v.get()) {
-            return false;
-        }
-        if !self.flat_children.iter().all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o))) {
+        if !self.chunk_deps_ok(vm) {
             return false;
         }
         let has_multi = !multi_turfs.is_empty();
+        if !self.multi_tiles.is_empty()
+            && (!has_multi || !self.multi_tiles.iter().all(|id| multi_turfs.contains(id)))
+        {
+            return false;
+        }
         for tw in &self.turf_witnesses {
             if has_multi && multi_turfs.contains(&tw.turf_id) {
                 return false;
@@ -176,6 +283,17 @@ impl ChunkEntry {
                     return false;
                 };
                 if !estamp.current_non_turf(o) {
+                    return false;
+                }
+            }
+        }
+        if !self.non_flat_tiles.is_empty() {
+            let icon_size = key.icon_size;
+            for &(ly, lx) in &self.non_flat_tiles {
+                let Some(rows) = self.payload.tile_rows(usize::from(ly), usize::from(lx)) else {
+                    return false;
+                };
+                if !rows.iter().all(|row| row.world_deps_valid(vm, icon_size, builder_inputs)) {
                     return false;
                 }
             }
@@ -206,7 +324,7 @@ impl ChunkEntry {
             return turf_id.0 == 0;
         }
         let tw = &self.turf_witnesses[usize::from(wi)];
-        if tw.turf_id != turf_id || !tw.tile_flat_ok {
+        if tw.turf_id != turf_id {
             return false;
         }
         if !multi_turfs.is_empty() && multi_turfs.contains(&turf_id) {
@@ -232,7 +350,37 @@ impl ChunkEntry {
                 return false;
             }
         }
-        if deps_already_valid {
+        if tw.tile_flat_ok {
+            if deps_already_valid {
+                return true;
+            }
+            let ls = tw.lists_start as usize;
+            let ll = tw.lists_len as usize;
+            if !self.tile_lists[ls..ls + ll].iter().all(|v| v.get()) {
+                return false;
+            }
+            let cs = tw.children_start as usize;
+            let cl = tw.children_len as usize;
+            if !self.tile_children[cs..cs + cl]
+                .iter()
+                .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
+            {
+                return false;
+            }
+            let is = tw.interned_start as usize;
+            let il = tw.interned_len as usize;
+            if il != 0 {
+                if vm.interned_appearance_changes == u64::MAX {
+                    return false;
+                }
+                if self.flat_interned_epoch.get() != vm.interned_appearance_changes
+                    && !self.tile_interned[is..is + il]
+                        .iter()
+                        .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
+                {
+                    return false;
+                }
+            }
             return true;
         }
         let Some(old_rows) = self.payload.tile_rows(ly, lx) else {
@@ -359,7 +507,7 @@ impl ChunkFanoutCache {
             }
             if entry.pass != pass
                 && masks_cover(&entry.payload.populated_mask, &needed_mask)
-                && entry.validate_flat(vm, multi_turfs)
+                && entry.validate_flat(vm, multi_turfs, &mut builder.inputs)
             {
                 entry.pass = pass;
                 self.stats.cross_pass_revalidations += 1;
@@ -418,18 +566,8 @@ impl ChunkFanoutCache {
         }
 
         // Check whether previous entry's global flat deps (lists/children/interned) are intact so
-        // surgical tile reuse can skip `world_deps_valid` on unchanged tiles.
-        let prev_deps_all_ok = prev.as_ref().is_some_and(|old| {
-            old.flat_valid
-                && old
-                    .flat_interned_epoch
-                    .is_none_or(|e| e == vm.interned_appearance_changes && e != u64::MAX)
-                && old.flat_lists.iter().all(|v| v.get())
-                && old
-                    .flat_children
-                    .iter()
-                    .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
-        });
+        // surgical tile reuse can skip per-tile dep checks on unchanged flat tiles.
+        let prev_deps_all_ok = prev.as_ref().is_some_and(|old| old.chunk_deps_ok(vm));
 
         let mut rows_out: Vec<Handle> = Vec::with_capacity(
             prev.as_ref().map_or(256, |p| p.payload.rows.len().max(64)),
@@ -439,9 +577,11 @@ impl ChunkFanoutCache {
         let mut multi_mask = [0u16; CHUNK_SIZE];
 
         let mut flat_valid = grid_chunk_rev != 0;
-        let mut flat_has_interned = false;
-        let mut flat_lists: Vec<Rc<Cell<bool>>> = Vec::new();
-        let mut flat_children: Vec<(ObjId, proof::Stamp)> = Vec::new();
+        let mut tile_lists: Vec<Rc<Cell<bool>>> = Vec::new();
+        let mut tile_children: Vec<(ObjId, proof::Stamp)> = Vec::new();
+        let mut tile_interned: Vec<(ObjId, proof::Stamp)> = Vec::new();
+        let mut multi_tiles: Vec<ObjId> = Vec::new();
+        let mut non_flat_tiles: Vec<(u8, u8)> = Vec::new();
         let mut tile_witness_idx = [u16::MAX; CHUNK_SIZE * CHUNK_SIZE];
         let mut turf_witnesses: Vec<TurfWitness> = Vec::new();
         let mut movable_witnesses: Vec<(ObjId, proof::Stamp)> = Vec::new();
@@ -496,11 +636,32 @@ impl ChunkFanoutCache {
                     let old_ml = old_tw.mov_len as usize;
                     movable_witnesses.extend_from_slice(&old.movable_witnesses[old_ms..old_ms + old_ml]);
 
-                    let (a,b,c,d,interned)=old_tw.deps;
-                    let deps=(flat_lists.len(),flat_lists.len()+b-a,flat_children.len(),flat_children.len()+d-c,interned);
-                    flat_lists.extend_from_slice(&old.flat_lists[a..b]);
-                    flat_children.extend_from_slice(&old.flat_children[c..d]);
-                    flat_has_interned |= interned;
+                    let (lists_start, lists_len, children_start, children_len, interned_start, interned_len) =
+                        if old_tw.tile_flat_ok {
+                            let ls = tile_lists.len() as u32;
+                            let ols = old_tw.lists_start as usize;
+                            let oll = old_tw.lists_len as usize;
+                            tile_lists.extend_from_slice(&old.tile_lists[ols..ols + oll]);
+
+                            let cs = tile_children.len() as u32;
+                            let ocs = old_tw.children_start as usize;
+                            let ocl = old_tw.children_len as usize;
+                            tile_children.extend_from_slice(&old.tile_children[ocs..ocs + ocl]);
+
+                            let is = tile_interned.len() as u32;
+                            let ois = old_tw.interned_start as usize;
+                            let oil = old_tw.interned_len as usize;
+                            tile_interned.extend_from_slice(&old.tile_interned[ois..ois + oil]);
+
+                            (ls, old_tw.lists_len, cs, old_tw.children_len, is, old_tw.interned_len)
+                        } else {
+                            if non_flat_tiles.len() < MAX_NON_FLAT_TILES_PER_CHUNK {
+                                non_flat_tiles.push((ly as u8, lx as u8));
+                            } else {
+                                flat_valid = false;
+                            }
+                            (0, 0, 0, 0, 0, 0)
+                        };
                     tile_witness_idx[local_idx] = turf_witnesses.len() as u16;
                     turf_witnesses.push(TurfWitness {
                         turf_id,
@@ -508,7 +669,13 @@ impl ChunkFanoutCache {
                         contents_len: old_tw.contents_len,
                         mov_start,
                         mov_len: old_tw.mov_len,
-                        tile_flat_ok:true, deps,
+                        tile_flat_ok: old_tw.tile_flat_ok,
+                        lists_start,
+                        lists_len,
+                        children_start,
+                        children_len,
+                        interned_start,
+                        interned_len,
                     });
                     tile_ends[ly][lx] = rows_out.len() as u32;
                     continue;
@@ -518,7 +685,7 @@ impl ChunkFanoutCache {
                 if let Some(tile) = tiles.at_turf(vm, turf_id, (wx, wy, key.z)) {
                     if tile.multi || (has_multi_world && multi_turfs.contains(&turf_id)) {
                         multi_mask[ly] |= bit;
-                        flat_valid = false;
+                        multi_tiles.push(turf_id);
                         tile_ends[ly][lx] = rows_out.len() as u32;
                         continue;
                     }
@@ -526,33 +693,61 @@ impl ChunkFanoutCache {
                     rows_out.extend_from_slice(drawn);
 
                     // Record per-tile witness for future cross-pass chunk validation & surgical reuse.
-                    let mut tile_flat_ok = false;
-                    if let Some((t_epoch, t_lists, t_children)) = tile.flat_deps() {
-                        if let Some(t_obj) = vm.obj(turf_id) {
-                            let turf_stamp = proof::Stamp::of(vm, t_obj);
-                            if turf_stamp.reusable() {
-                                let mov_start = movable_witnesses.len() as u32;
-                                let mut mov_ok = true;
-                                let mut mov_count = 0usize;
-                                for cid in t_obj.contents.iter() {
-                                    if let Some(co) = vm.obj(cid) {
-                                        let st = proof::Stamp::of_non_turf(co);
-                                        if st.reusable() && mov_count < usize::from(u16::MAX) {
-                                            movable_witnesses.push((cid, st));
-                                            mov_count += 1;
-                                            continue;
-                                        }
+                    let mut recorded_witness = false;
+                    if let Some(t_obj) = vm.obj(turf_id) {
+                        let turf_stamp = proof::Stamp::of(vm, t_obj);
+                        if turf_stamp.reusable() {
+                            let mov_start = movable_witnesses.len() as u32;
+                            let mut mov_ok = true;
+                            let mut mov_count = 0usize;
+                            for cid in t_obj.contents.iter() {
+                                if let Some(co) = vm.obj(cid) {
+                                    let st = proof::Stamp::of_non_turf(co);
+                                    if st.reusable() && mov_count < usize::from(u16::MAX) {
+                                        movable_witnesses.push((cid, st));
+                                        mov_count += 1;
+                                        continue;
                                     }
-                                    mov_ok = false;
-                                    break;
                                 }
-                                if mov_ok && mov_count == t_obj.contents.len() {
-                                    tile_flat_ok = true;
-                                    if t_epoch.is_some() {
-                                        flat_has_interned = true;
+                                mov_ok = false;
+                                break;
+                            }
+                            if mov_ok && mov_count == t_obj.contents.len() {
+                                if let Some((t_lists, t_children, t_interned)) = tile.flat_deps() {
+                                    if t_lists.len() <= usize::from(u16::MAX)
+                                        && t_children.len() <= usize::from(u16::MAX)
+                                        && t_interned.len() <= usize::from(u16::MAX)
+                                    {
+                                        let lists_start = tile_lists.len() as u32;
+                                        tile_lists.extend_from_slice(t_lists);
+                                        let children_start = tile_children.len() as u32;
+                                        tile_children.extend_from_slice(t_children);
+                                        let interned_start = tile_interned.len() as u32;
+                                        tile_interned.extend_from_slice(t_interned);
+                                        let local_idx = ly * CHUNK_SIZE + lx;
+                                        tile_witness_idx[local_idx] = turf_witnesses.len() as u16;
+                                        turf_witnesses.push(TurfWitness {
+                                            turf_id,
+                                            turf_stamp,
+                                            contents_len: mov_count as u32,
+                                            mov_start,
+                                            mov_len: mov_count as u16,
+                                            tile_flat_ok: true,
+                                            lists_start,
+                                            lists_len: t_lists.len() as u16,
+                                            children_start,
+                                            children_len: t_children.len() as u16,
+                                            interned_start,
+                                            interned_len: t_interned.len() as u16,
+                                        });
+                                        recorded_witness = true;
                                     }
-                                    flat_lists.extend_from_slice(t_lists);
-                                    flat_children.extend_from_slice(t_children);
+                                } else if !tile.drawn_has_omitted
+                                    && non_flat_tiles.len() < MAX_NON_FLAT_TILES_PER_CHUNK
+                                {
+                                    // Visible-only non-flat tile (e.g. animated atom or Proof::Graph):
+                                    // validate just this tile per-row without poisoning the other 255 tiles.
+                                    non_flat_tiles.push((ly as u8, lx as u8));
                                     let local_idx = ly * CHUNK_SIZE + lx;
                                     tile_witness_idx[local_idx] = turf_witnesses.len() as u16;
                                     turf_witnesses.push(TurfWitness {
@@ -561,16 +756,23 @@ impl ChunkFanoutCache {
                                         contents_len: mov_count as u32,
                                         mov_start,
                                         mov_len: mov_count as u16,
-                                        tile_flat_ok: true,
-                                        deps:(flat_lists.len()-t_lists.len(),flat_lists.len(),flat_children.len()-t_children.len(),flat_children.len(),t_epoch.is_some()),
+                                        tile_flat_ok: false,
+                                        lists_start: 0,
+                                        lists_len: 0,
+                                        children_start: 0,
+                                        children_len: 0,
+                                        interned_start: 0,
+                                        interned_len: 0,
                                     });
-                                } else {
-                                    movable_witnesses.truncate(mov_start as usize);
+                                    recorded_witness = true;
                                 }
+                            }
+                            if !recorded_witness {
+                                movable_witnesses.truncate(mov_start as usize);
                             }
                         }
                     }
-                    if !tile_flat_ok {
+                    if !recorded_witness {
                         flat_valid = false;
                     }
                 }
@@ -578,8 +780,10 @@ impl ChunkFanoutCache {
             }
         }
 
-        // Keep the per-tile ranges stable even in partially reusable chunks.
-        let flat_interned_epoch = (flat_valid && flat_has_interned).then_some(vm.interned_appearance_changes);
+        let chunk_lists = dedup_lists(&tile_lists);
+        let chunk_children = dedup_stamps(&tile_children);
+        let chunk_interned = dedup_stamps(&tile_interned);
+        let flat_interned_epoch = Cell::new(if chunk_interned.is_empty() { 0 } else { vm.interned_appearance_changes });
 
         let content_rev = prev.as_ref().map_or(1, |p| p.content_rev.wrapping_add(1).max(1));
         // Reuse previous Rc<ChunkPayload> if masks, offsets, and every Handle pointer match identically.
@@ -602,6 +806,7 @@ impl ChunkFanoutCache {
                 row_starts,
                 tile_ends,
                 rows: rows_out.into_boxed_slice(),
+                lights_cache: std::cell::RefCell::new((0, 0, Vec::new())),
             })
         };
 
@@ -611,8 +816,14 @@ impl ChunkFanoutCache {
             content_rev,
             flat_valid,
             flat_interned_epoch,
-            flat_lists,
-            flat_children,
+            chunk_lists,
+            chunk_children,
+            chunk_interned,
+            tile_lists,
+            tile_children,
+            tile_interned,
+            multi_tiles,
+            non_flat_tiles,
             tile_witness_idx,
             turf_witnesses,
             movable_witnesses,

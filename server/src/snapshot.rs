@@ -1085,8 +1085,8 @@ impl<'a> Serializer<'a> {
             }
             let id = ObjId(idx as u32);
             let in_grid = obj.kind == Kind::Turf && vm.grid.get(&obj.xyz) == Some(&id);
-            let flags = u8::from(obj.dir_mode.explicit)
-                | (u8::from(obj.dir_mode.overridden) << 1)
+            let flags = u8::from(obj.dir_mode.explicit())
+                | (u8::from(obj.dir_mode.overridden()) << 1)
                 | (u8::from(obj.cell_step) << 2)
                 | (u8::from(in_grid) << 3);
             let contents: Vec<u32> = obj.contents.iter().map(|c| c.0).collect();
@@ -2262,10 +2262,10 @@ fn restore_heap_into_vm(
         for &cid in &snap_obj.contents {
             contents.push(ObjId(cid));
         }
-        let dir_mode = AppearanceDir {
-            explicit: (snap_obj.flags & 1) != 0,
-            overridden: (snap_obj.flags & 2) != 0,
-        };
+        let dir_mode = AppearanceDir::new(
+            (snap_obj.flags & 1) != 0,
+            (snap_obj.flags & 2) != 0,
+        );
         let cell_step = (snap_obj.flags & 4) != 0;
         let in_grid = (snap_obj.flags & 8) != 0;
         let initial_name = restorer.text(snap_obj.initial_name)?;
@@ -2277,6 +2277,7 @@ fn restore_heap_into_vm(
             vars,
             loc: (snap_obj.loc != 0).then_some(ObjId(snap_obj.loc)),
             cell_step,
+            has_vis_locs: false,
             contents,
             xyz: snap_obj.xyz,
             initial_name,
@@ -2350,7 +2351,11 @@ fn restore_heap_into_vm(
     vm.vis_locs_lists.clear();
     for &(owner, lid) in &heap.vis_locs_lists {
         vm.vis_locs_lists.insert(ObjId(owner), restorer.list(lid)?);
+        if let Some(o) = vm.objs.get_mut(owner as usize).and_then(|s| s.as_deref_mut()) {
+            o.has_vis_locs = true;
+        }
     }
+    crate::interp::bump_light_rev();
     vm.vis_image_holders.clear();
     for (img, holders) in &heap.vis_image_holders {
         vm.vis_image_holders

@@ -294,15 +294,15 @@ impl Proof {
     }
 
     /// Extract flat per-tile dependency checks (`lists_valid`, `children`,
-    /// `interned`) so `Tile::drawn` can revalidate an entire unchanged tile
-    /// without chasing `Row -> Box<Witness> -> Rc<Proof> -> Box<Dependencies>`.
+    /// `interned`) so `Tile::drawn`, `ChunkEntry`, and HUD fast-paths can
+    /// revalidate unchanged entries without chasing `Row -> Box<Witness> -> Rc<Proof> -> Box<Dependencies>`.
     /// Returns `false` if this proof requires the full `matches_revision_deps_only` path.
     pub(super) fn extract_flat_deps(
         &self,
         vm: &Vm,
         lists: &mut Vec<Rc<std::cell::Cell<bool>>>,
         children: &mut Vec<(ObjId, Stamp)>,
-        has_interned: &mut bool,
+        interned: &mut Vec<(ObjId, Stamp)>,
     ) -> bool {
         match self {
             Self::Revision(_, None) => true,
@@ -320,7 +320,7 @@ impl Proof {
                         }
                         d.interned_epoch.set(vm.interned_appearance_changes);
                     }
-                    *has_interned = true;
+                    interned.extend_from_slice(&d.interned);
                 }
                 if let Some(v) = &d.lists_valid {
                     lists.push(Rc::clone(v));

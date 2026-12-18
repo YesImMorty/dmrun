@@ -933,7 +933,13 @@ impl Vm {
         if !(weak_location && matches!(value, Value::Ref(_))) {
             self.gc_retain(&value);
         }
-        let old = self.obj_mut(id).and_then(|o| o.vars.insert_sym(sym, value));
+        let is_light = crate::interp::VarStore::is_light_sym(sym);
+        let old = self.obj_mut(id).and_then(|o| o.vars.insert_sym_inner(sym, value, !is_light));
+        if is_light {
+            if let Some(pos) = self.coords(id) {
+                self.grid.bump_chunk_light_rev(pos);
+            }
+        }
         if crate::interp::VarStore::is_visual_sym(sym) {
             self.mark_replay_dirty(id);
         }

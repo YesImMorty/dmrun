@@ -472,12 +472,14 @@ impl Vm {
         self.atom_app_cache.remove(&old);
         self.opacity_rev = self.opacity_rev.wrapping_add(1);
         self.grid.invalidate_opacity(old_obj.xyz, self.opacity_rev);
+        self.grid.bump_chunk_light_rev(old_obj.xyz);
         if crate::replay_visual::recording() {
             self.grid.bump_chunk_rev(old_obj.xyz);
         }
         new_obj.xyz = old_obj.xyz;
         new_obj.loc = old_obj.loc;
         new_obj.contents = old_obj.contents;
+        new_obj.has_vis_locs = self.vis_locs_lists.contains_key(&old);
         let new_has_tag = new_obj.vars.get_sym(sym::TAG).is_some_and(|v| !matches!(v, Value::Null));
         if !new_has_tag {
             if let Some(old_tag) = old_obj.vars.get_sym(sym::TAG).cloned() {

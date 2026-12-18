@@ -437,17 +437,33 @@ impl Row {
         })
     }
 
-    /// Extract flat dependency checks for a tile's drawn rows.
+    /// Extract flat dependency checks for a tile's drawn rows or HUD rows.
     pub(super) fn extract_flat_deps(
         &self,
         vm: &Vm,
         icon_size: (u16, u16),
         lists: &mut Vec<Rc<std::cell::Cell<bool>>>,
         children: &mut Vec<(ObjId, proof::Stamp)>,
-        has_interned: &mut bool,
+        interned: &mut Vec<(ObjId, proof::Stamp)>,
     ) -> bool {
         self.witness.as_deref().is_some_and(|w| {
-            w.icon_size == icon_size && w.inputs.extract_flat_deps(vm, lists, children, has_interned)
+            w.icon_size == icon_size && w.inputs.extract_flat_deps(vm, lists, children, interned)
+        })
+    }
+
+    /// Extract flat dependency checks for a retained screen HUD row (also verifies `Placement::Screen`).
+    pub(super) fn extract_screen_flat_deps(
+        &self,
+        vm: &Vm,
+        icon_size: (u16, u16),
+        lists: &mut Vec<Rc<std::cell::Cell<bool>>>,
+        children: &mut Vec<(ObjId, proof::Stamp)>,
+        interned: &mut Vec<(ObjId, proof::Stamp)>,
+    ) -> bool {
+        self.witness.as_deref().is_some_and(|w| {
+            w.placement == Placement::Screen
+                && w.icon_size == icon_size
+                && w.inputs.extract_flat_deps(vm, lists, children, interned)
         })
     }
 

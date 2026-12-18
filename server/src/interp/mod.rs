@@ -187,7 +187,7 @@ impl VarLayout {
     }
 
     #[inline]
-    fn bit(k: Sym) -> u32 {
+    const fn bit(k: Sym) -> u32 {
         1u32 << (k.0 & 31)
     }
 
@@ -534,9 +534,33 @@ impl VarStore {
     }
 
     #[inline]
+    pub(crate) fn is_light_sym(k: Sym) -> bool {
+        (sym::LIGHT_ON.0..=sym::LIGHT_COLOR.0).contains(&k.0)
+    }
+
+    /// True if any of `pixel_x`, `pixel_w`, `pixel_y`, or `pixel_z` may be present
+    /// in this object's own-var bloom filter (single-instruction fast-reject for perimeter scan).
+    #[inline]
+    pub(crate) fn may_have_own_pixel_shift(&self) -> bool {
+        const MASK: u32 = VarLayout::bit(sym::PIXEL_X)
+            | VarLayout::bit(sym::PIXEL_W)
+            | VarLayout::bit(sym::PIXEL_Y)
+            | VarLayout::bit(sym::PIXEL_Z);
+        (self.own_mask & MASK) != 0
+    }
+
+    #[inline]
     pub fn insert_sym(&mut self, k: Sym, v: Value) -> Option<Value> {
+        self.insert_sym_inner(k, v, true)
+    }
+
+    #[inline]
+    pub(crate) fn insert_sym_inner(&mut self, k: Sym, v: Value, bump_global_light: bool) -> Option<Value> {
         if self.rev & 1 == 0 || Self::is_visual_sym(k) {
             self.bump_rev();
+        }
+        if bump_global_light && Self::is_light_sym(k) {
+            bump_light_rev();
         }
         let len = self.own_len();
         let bit = VarLayout::bit(k);
@@ -1008,6 +1032,8 @@ pub struct Obj {
     pub loc: Option<ObjId>,
     /// Opt-in signed player offsets with gameplay occupancy limited to loc.
     pub(crate) cell_step: bool,
+    /// True once this object has an entry in `Vm::vis_locs_lists` (allows O(1) skip of HashMap probes).
+    pub(crate) has_vis_locs: bool,
     pub contents: ObjContents,
     /// Turf coordinates (turfs only).
     pub xyz: (i32, i32, i32),
@@ -1049,6 +1075,18 @@ impl VarStore {
 }
 pub(crate) fn reset_huds() {
     HUD_WATCHERS.with_borrow_mut(|all| all.clear());
+}
+
+static LIGHT_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn current_light_rev() -> u64 {
+    LIGHT_REV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn bump_light_rev() {
+    LIGHT_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 pub struct ClientConn {
     pub(crate) extent_cache:std::cell::RefCell<Option<(String,(i32,i32))>>,

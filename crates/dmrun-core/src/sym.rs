@@ -165,6 +165,12 @@ define_syms! {
     CROSSED_PROC => "Crossed",
     UNCROSS_PROC => "Uncross",
     UNCROSSED_PROC => "Uncrossed",
+    LIGHT_ON => "light_on",
+    LIGHT_POWER => "light_power",
+    LIGHT_RANGE => "light_range",
+    LIGHT_SYSTEM => "light_system",
+    LIGHT_ANGLE => "light_angle",
+    LIGHT_COLOR => "light_color",
 }
 
 // Names used through string lookups that do not need a compile-time symbol.

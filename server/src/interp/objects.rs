@@ -326,6 +326,7 @@ impl Vm {
             self.appearance_json_cache.clear();
             self.appearance_json_inherited_cache.clear();
             self.opacity_rev = self.opacity_rev.wrapping_add(1);
+            crate::interp::bump_light_rev();
         }
     }
 
@@ -641,6 +642,7 @@ impl Vm {
             vars: VarStore::new(vars, defaults),
             loc: None,
             cell_step: false,
+            has_vis_locs: false,
             contents: ObjContents::default(),
             xyz: (0, 0, 0),
             initial_name: self.empty_name.clone(),
@@ -941,6 +943,7 @@ impl Vm {
             vars: VarStore::empty(defaults),
             loc: None,
             cell_step: false,
+            has_vis_locs: false,
             contents: ObjContents::default(),
             xyz: (0, 0, 0),
             initial_name: self.empty_name.clone(),
@@ -1263,6 +1266,14 @@ impl Vm {
         self.contents_lists.remove(&id);
         if self.obj(id).is_some_and(|o| o.kind.is_atom() && o.vars.get_sym(sym::OPACITY).is_some_and(Value::truthy)) {
             self.invalidate_atom_opacity(id);
+        }
+        if self.obj(id).is_some_and(|o| {
+            o.vars.get_sym(sym::LIGHT_RANGE).and_then(Value::as_num).is_some_and(|r| r > 0.0)
+                && o.vars.get_sym(sym::LIGHT_POWER).and_then(Value::as_num).is_some_and(|p| p > 0.0)
+        }) {
+            if let Some(pos) = self.coords(id) {
+                self.grid.bump_chunk_light_rev(pos);
+            }
         }
         if let Some(kind) = self.obj(id).map(|o| o.kind).filter(|k| k.is_atom()) {
             self.world_by_kind[kind as usize].remove(id);
@@ -1955,7 +1966,19 @@ impl Vm {
                 }
             }
         }
-        if old != new { self.clear_player_step(id); }
+        if old != new {
+            self.clear_player_step(id);
+            if self.obj(id).is_some_and(|o| {
+                o.vars.get_sym(sym::LIGHT_RANGE).and_then(Value::as_num).is_some_and(|r| r > 0.0)
+                    && o.vars.get_sym(sym::LIGHT_POWER).and_then(Value::as_num).is_some_and(|p| p > 0.0)
+            }) {
+                for loc_id in [old, new].into_iter().flatten() {
+                    if let Some(pos) = self.coords(loc_id) {
+                        self.grid.bump_chunk_light_rev(pos);
+                    }
+                }
+            }
+        }
         if let Some(old) = old {
             if let Some(o) = self.obj_mut(old) {
                 o.contents.remove(id);
@@ -2196,6 +2219,9 @@ impl Vm {
         list.set_vis_locs_of(child);
         let lr = Rc::new(std::cell::RefCell::new(list));
         self.vis_locs_lists.insert(child, lr.clone());
+        if let Some(o) = self.objs.get_mut(child.0 as usize).and_then(|s| s.as_deref_mut()) {
+            o.has_vis_locs = true;
+        }
         Some(lr)
     }
 

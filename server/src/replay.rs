@@ -793,8 +793,8 @@ impl<'a> StateHasher<'a> {
             self.u32(obj.birth.0);
             self.u8(obj.kind as u8);
             self.str(vm.type_path(obj.ty));
-            self.u8(u8::from(obj.dir_mode.explicit));
-            self.u8(u8::from(obj.dir_mode.overridden));
+            self.u8(u8::from(obj.dir_mode.explicit()));
+            self.u8(u8::from(obj.dir_mode.overridden()));
             self.u8(u8::from(obj.cell_step));
             self.u32(obj.loc.map_or(0, |l| l.0));
             self.i32(obj.xyz.0);

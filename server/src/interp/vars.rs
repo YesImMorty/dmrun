@@ -1081,7 +1081,7 @@ impl Vm {
             if atom && (dir == 0 || matches!(o.vars.get_sym(sym), Some(Value::Num(n)) if *n == f32::from(dir))) {
                 return Ok(());
             }
-            self.obj_mut(id).unwrap().dir_mode.overridden = dir != 0;
+            self.obj_mut(id).unwrap().dir_mode.set_overridden(dir != 0);
             self.gc_assign_own_sym(id, sym, Value::Num(f32::from(dir)));
             return Ok(());
         }

@@ -270,7 +270,7 @@ pub(super) struct Phase2Job {
     pub edge_guard: crate::fast::HashSet<ObjId>,
     pub edge_forget: Vec<(i32, i32)>,
     pub trace_move: Option<crate::world::move_trace::TraceMove>,
-    pub ext2:Option<Box<dmrun_protocol::binary_view::ViewExtras>>,
+    pub ext2: Option<std::sync::Arc<dmrun_protocol::binary_view::ViewExtras>>,
     pub client_anim: Option<String>,
 
     // Flags & parameters.

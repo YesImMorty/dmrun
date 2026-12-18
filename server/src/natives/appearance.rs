@@ -797,10 +797,10 @@ impl Vm {
             if k == "dir" {
                 if matches!(v, Value::Null) { continue; }
                 let dir = v.as_num().unwrap_or_default() as u8;
-                self.obj_mut(id).unwrap().dir_mode = crate::appearance::AppearanceDir {
-                    explicit: dir != 0,
-                    overridden: dir != 0,
-                };
+                self.obj_mut(id).unwrap().dir_mode = crate::appearance::AppearanceDir::new(
+                    dir != 0,
+                    dir != 0,
+                );
                 self.gc_assign_own_sym(id, sym::DIR, Value::Num(f32::from(dir)));
                 continue;
             }

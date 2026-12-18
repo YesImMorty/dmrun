@@ -511,6 +511,14 @@ impl BrowserOut {
     }
 
     pub(super) fn pending_views(&self)->usize { self.views.load(Relaxed) }
+    #[cfg(test)]
+    pub(super) fn clear_test_views(&self) {
+        let mut queue = self.pending.lock().unwrap();
+        queue.views = 0;
+        queue.view_bytes = 0;
+        queue.waiting_for_full = false;
+        self.update_bytes(&queue);
+    }
     pub(super) fn waiting_for_full(&self)->bool { self.waiting.load(Relaxed) }
     pub(super) fn in_flight_bytes(&self)->usize { self.flight.load(Relaxed) }
 

@@ -18,7 +18,7 @@ pub(super) struct Candidate {
 
 impl Candidate {
     #[allow(clippy::too_many_arguments)]
-    pub fn visible_row<'a>(
+    pub fn row_handle<'a>(
         &'a mut self,
         vm: &mut Vm,
         builder: &mut rows::Builder,
@@ -42,7 +42,23 @@ impl Candidate {
             self.row = Some((catalog, built));
             self.row_pass = tile_pass;
         }
-        self.row.as_ref()?.1.as_ref().filter(|r| !r.json.is_empty())
+        self.row.as_ref()?.1.as_ref()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn visible_row<'a>(
+        &'a mut self,
+        vm: &mut Vm,
+        builder: &mut rows::Builder,
+        client: ObjId,
+        catalog: Option<std::num::NonZeroU64>,
+        z: i32,
+        tile_pass: u64,
+        icon_size: (u16, u16),
+        budget: &Rc<Budget>,
+    ) -> Option<&'a Handle> {
+        self.row_handle(vm, builder, client, catalog, z, tile_pass, icon_size, budget)
+            .filter(|r| !r.json.is_empty())
     }
 }
 
@@ -58,11 +74,12 @@ pub(super) struct Tile {
     drawn_for: Option<(Option<std::num::NonZeroU64>, u32)>,
     drawn_icon_size: (u16, u16),
     drawn_z: i32,
-    drawn_has_omitted: bool,
+    pub drawn_has_omitted: bool,
     flat_valid: bool,
-    flat_interned_epoch: Option<u64>,
+    flat_interned_epoch: std::cell::Cell<u64>,
     flat_lists: Vec<Rc<std::cell::Cell<bool>>>,
     flat_children: Vec<(ObjId, proof::Stamp)>,
+    flat_interned: Vec<(ObjId, proof::Stamp)>,
     drawn: Vec<Handle>,
 }
 
@@ -72,14 +89,21 @@ impl Tile {
         self.pass
     }
 
-    /// Expose flat dependency vectors when this tile's drawn rows are cleanly
-    /// flat-validatable without omitted rows, animations, or dynamic icons.
+    /// Expose flat dependency vectors when this tile's drawn and witnessed omitted
+    /// rows are cleanly flat-validatable without animations or dynamic icons.
     #[inline]
     pub fn flat_deps(
         &self,
-    ) -> Option<(Option<u64>, &[Rc<std::cell::Cell<bool>>], &[(ObjId, proof::Stamp)])> {
-        (self.flat_valid && !self.drawn_has_omitted)
-            .then_some((self.flat_interned_epoch, self.flat_lists.as_slice(), self.flat_children.as_slice()))
+    ) -> Option<(
+        &[Rc<std::cell::Cell<bool>>],
+        &[(ObjId, proof::Stamp)],
+        &[(ObjId, proof::Stamp)],
+    )> {
+        (self.flat_valid && !self.drawn_has_omitted).then_some((
+            self.flat_lists.as_slice(),
+            self.flat_children.as_slice(),
+            self.flat_interned.as_slice(),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -105,8 +129,23 @@ impl Tile {
             && !self.drawn_has_omitted
         {
             if self.flat_valid {
-                let interned_ok = self.flat_interned_epoch
-                    .is_none_or(|e| e == vm.interned_appearance_changes && e != u64::MAX);
+                let interned_ok = if self.flat_interned.is_empty() {
+                    true
+                } else if self.flat_interned_epoch.get() == vm.interned_appearance_changes
+                    && vm.interned_appearance_changes != u64::MAX
+                {
+                    true
+                } else if vm.interned_appearance_changes != u64::MAX
+                    && self
+                        .flat_interned
+                        .iter()
+                        .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
+                {
+                    self.flat_interned_epoch.set(vm.interned_appearance_changes);
+                    true
+                } else {
+                    false
+                };
                 if interned_ok
                     && self.flat_lists.iter().all(|v| v.get())
                     && self.flat_children.iter().all(|&(id, stamp)| {
@@ -124,22 +163,60 @@ impl Tile {
         let tile_pass = self.pass;
         let mut idx = 0usize;
         let mut changed = false;
-        let mut has_omitted = false;
+        let mut had_any_omitted = false;
+        let mut has_unwitnessed_omitted = false;
+        self.flat_lists.clear();
+        self.flat_children.clear();
+        self.flat_interned.clear();
+        let mut flat_ok = true;
         for a in &mut self.atoms {
             if a.invisibility <= 0.0 || a.invisibility <= see {
-                if let Some(row) = a.visible_row(vm, builder, client, catalog, z, tile_pass, icon_size, budget) {
-                    if let Some(slot) = self.drawn.get_mut(idx) {
-                        if !Rc::ptr_eq(slot, row) {
-                            *slot = row.clone();
+                if let Some(row) = a.row_handle(vm, builder, client, catalog, z, tile_pass, icon_size, budget) {
+                    if !row.json.is_empty() {
+                        if let Some(slot) = self.drawn.get_mut(idx) {
+                            if !Rc::ptr_eq(slot, row) {
+                                *slot = row.clone();
+                                changed = true;
+                            }
+                        } else {
+                            self.drawn.push(row.clone());
                             changed = true;
                         }
+                        idx += 1;
+                        if flat_ok
+                            && !row.extract_flat_deps(
+                                vm,
+                                icon_size,
+                                &mut self.flat_lists,
+                                &mut self.flat_children,
+                                &mut self.flat_interned,
+                            )
+                        {
+                            flat_ok = false;
+                        }
                     } else {
-                        self.drawn.push(row.clone());
-                        changed = true;
+                        had_any_omitted = true;
+                        // Witnessed empty-json (omitted) atoms (e.g. blank landmarks, markers,
+                        // underfloor pipes, blank lighting) stay flat-validatable as long as
+                        // their flat deps extract cleanly; only non-flat omitted atoms disable
+                        // fast tile/chunk reuse.
+                        if !flat_ok
+                            || !row.extract_flat_deps(
+                                vm,
+                                icon_size,
+                                &mut self.flat_lists,
+                                &mut self.flat_children,
+                                &mut self.flat_interned,
+                            )
+                        {
+                            flat_ok = false;
+                            has_unwitnessed_omitted = true;
+                        }
                     }
-                    idx += 1;
                 } else {
-                    has_omitted = true;
+                    had_any_omitted = true;
+                    flat_ok = false;
+                    has_unwitnessed_omitted = true;
                 }
             }
         }
@@ -152,23 +229,15 @@ impl Tile {
         self.drawn_for = Some(key);
         self.drawn_icon_size = icon_size;
         self.drawn_z = z;
-        self.drawn_has_omitted = has_omitted;
-        self.flat_lists.clear();
-        self.flat_children.clear();
-        let mut has_interned = false;
-        let mut flat_ok = !has_omitted;
-        if flat_ok {
-            for row in &self.drawn {
-                if !row.extract_flat_deps(vm, icon_size, &mut self.flat_lists, &mut self.flat_children, &mut has_interned) {
-                    flat_ok = false;
-                    self.flat_lists.clear();
-                    self.flat_children.clear();
-                    break;
-                }
-            }
+        self.drawn_has_omitted = has_unwitnessed_omitted || (!flat_ok && had_any_omitted);
+        if !flat_ok {
+            self.flat_lists.clear();
+            self.flat_children.clear();
+            self.flat_interned.clear();
         }
         self.flat_valid = flat_ok;
-        self.flat_interned_epoch = (flat_ok && has_interned).then_some(vm.interned_appearance_changes);
+        self.flat_interned_epoch
+            .set(if flat_ok && !self.flat_interned.is_empty() { vm.interned_appearance_changes } else { 0 });
         if changed {
             self.rev = self.rev.wrapping_add(1).max(1);
         }
@@ -363,9 +432,10 @@ impl Tiles {
                     drawn_z: 0,
                     drawn_has_omitted: false,
                     flat_valid: false,
-                    flat_interned_epoch: None,
+                    flat_interned_epoch: std::cell::Cell::new(0),
                     flat_lists: Vec::new(),
                     flat_children: Vec::new(),
+                    flat_interned: Vec::new(),
                     drawn: Vec::new(),
                 });
                 i

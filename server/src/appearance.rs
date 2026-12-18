@@ -131,9 +131,35 @@ pub enum AKey {
 /// A type default, an ordinary runtime write, and a direction pinned by
 /// image(..., dir=...) can all read SOUTH but describe different appearances.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct AppearanceDir {
-    pub(crate) explicit: bool,
-    pub(crate) overridden: bool,
+pub(crate) struct AppearanceDir(u8);
+
+impl AppearanceDir {
+    const EXPLICIT: u8 = 1 << 0;
+    const OVERRIDDEN: u8 = 1 << 1;
+
+    #[inline]
+    pub(crate) const fn new(explicit: bool, overridden: bool) -> Self {
+        Self((explicit as u8) | ((overridden as u8) << 1))
+    }
+
+    #[inline]
+    pub(crate) const fn explicit(self) -> bool {
+        (self.0 & Self::EXPLICIT) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn overridden(self) -> bool {
+        (self.0 & Self::OVERRIDDEN) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_overridden(&mut self, v: bool) {
+        if v {
+            self.0 |= Self::OVERRIDDEN;
+        } else {
+            self.0 &= !Self::OVERRIDDEN;
+        }
+    }
 }
 
 /// Sparse key for the fixed appearance fields. Null and positive numeric zero
@@ -151,7 +177,7 @@ const _: () = assert!(APPEARANCE_VARS.len() <= u64::BITS as usize);
 
 impl Vm {
     pub(crate) fn appearance_has_explicit_dir(&self, id: ObjId) -> bool {
-        self.obj(id).is_some_and(|o| o.dir_mode.explicit)
+        self.obj(id).is_some_and(|o| o.dir_mode.explicit())
     }
 
     #[inline]
@@ -283,9 +309,9 @@ impl Vm {
             }
             o.dir_mode
         };
-        let strip_dir = as_layer && dir_mode.overridden && !dir_mode.explicit;
+        let strip_dir = as_layer && dir_mode.overridden() && !dir_mode.explicit();
         if strip_dir {
-            dir_mode.overridden = false;
+            dir_mode.set_overridden(false);
         }
         let mut values = std::mem::take(&mut self.appearance_key_buf);
         values.clear();
@@ -356,7 +382,7 @@ impl Vm {
                     return Ok(Value::Null);
                 };
                 dir_mode = dm;
-                if kind == Kind::Appearance && !(as_layer && dir_mode.overridden && !dir_mode.explicit) {
+                if kind == Kind::Appearance && !(as_layer && dir_mode.overridden() && !dir_mode.explicit()) {
                     return Ok(v.clone());
                 }
                 if Some(ty) == self.ty_icon {
@@ -415,11 +441,11 @@ impl Vm {
             }
             other => return err(format!("bad appearance source {}", other.type_name())),
         };
-        if as_layer && dir_mode.overridden && !dir_mode.explicit {
+        if as_layer && dir_mode.overridden() && !dir_mode.explicit() {
             // BYOND preserves the live dir in I.appearance, but converts an
             // unpinned write to zero when either I or its snapshot enters a layer.
             fields[IDX_DIR] = Value::Num(0.0);
-            dir_mode.overridden = false;
+            dir_mode.set_overridden(false);
         }
         self.intern_appearance(&mut fields, dir_mode)
     }
@@ -447,9 +473,9 @@ impl Vm {
             .map(|&k| self.live(o.vars.get_sym(k).cloned().unwrap_or(Value::Null)))
             .collect();
         fields[IDX_ICON] = self.icon_var_value(std::mem::replace(&mut fields[IDX_ICON], Value::Null));
-        if as_layer && dir_mode.overridden && !dir_mode.explicit {
+        if as_layer && dir_mode.overridden() && !dir_mode.explicit() {
             fields[IDX_DIR] = Value::Num(0.0);
-            dir_mode.overridden = false;
+            dir_mode.set_overridden(false);
         }
         let result = self.intern_appearance(&mut fields, dir_mode)?;
         if is_ma {

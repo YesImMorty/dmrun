@@ -236,6 +236,7 @@ struct ZLevelSoa {
     turf_opacity: Vec<u8>,
     turf_density: Vec<u8>,
     chunk_rev: Vec<u64>,
+    chunk_light_rev: Vec<u64>,
     chunk_opacity_rev: Vec<u64>,
     last_opacity_edit: u64,
     chunk_density_rev: Vec<u64>,
@@ -262,6 +263,7 @@ impl ZLevelSoa {
             turf_opacity: vec![0; len],
             turf_density: vec![0; len],
             chunk_rev: vec![1; num_chunks],
+            chunk_light_rev: vec![1; num_chunks],
             last_opacity_edit: 0,
             chunk_opacity_rev: vec![0; num_chunks],
             chunk_density_rev: vec![0; num_chunks],
@@ -297,12 +299,15 @@ impl ZLevelSoa {
         }
 
         let mut chunk_rev = vec![1u64; new_num_chunks];
+        let mut chunk_light_rev = vec![1u64; new_num_chunks];
         let mut chunk_opacity_rev = vec![0u64; new_num_chunks];
         let mut chunk_density_rev = vec![0u64; new_num_chunks];
         for cy in 0..self.chunks_y {
             let src = cy * self.chunks_x;
             let dst = cy * new_cx;
             chunk_rev[dst..dst + self.chunks_x].copy_from_slice(&self.chunk_rev[src..src + self.chunks_x]);
+            chunk_light_rev[dst..dst + self.chunks_x]
+                .copy_from_slice(&self.chunk_light_rev[src..src + self.chunks_x]);
             chunk_opacity_rev[dst..dst + self.chunks_x]
                 .copy_from_slice(&self.chunk_opacity_rev[src..src + self.chunks_x]);
             chunk_density_rev[dst..dst + self.chunks_x]
@@ -318,6 +323,7 @@ impl ZLevelSoa {
         self.turf_opacity = turf_opacity;
         self.turf_density = turf_density;
         self.chunk_rev = chunk_rev;
+        self.chunk_light_rev = chunk_light_rev;
         self.chunk_opacity_rev = chunk_opacity_rev;
         self.chunk_density_rev = chunk_density_rev;
     }
@@ -338,6 +344,14 @@ impl ZLevelSoa {
         let cy = (y1 - 1) >> CHUNK_SHIFT;
         let ci = self.chunk_idx(cx, cy);
         self.chunk_rev[ci] = self.chunk_rev[ci].wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    fn bump_chunk_light_for_tile(&mut self, x1: usize, y1: usize) {
+        let cx = (x1 - 1) >> CHUNK_SHIFT;
+        let cy = (y1 - 1) >> CHUNK_SHIFT;
+        let ci = self.chunk_idx(cx, cy);
+        self.chunk_light_rev[ci] = self.chunk_light_rev[ci].wrapping_add(1).max(1);
     }
 }
 
@@ -664,6 +678,62 @@ impl TurfGrid {
         if xu <= level.stride && yu <= level.rows {
             level.bump_chunk_for_tile(xu, yu);
         }
+    }
+
+    /// Read the 16×16 spatial chunk light revision for `(z, cx, cy)`.
+    #[inline]
+    pub fn chunk_light_rev(&self, z: i32, cx: i32, cy: i32) -> u64 {
+        let Some(level) = self.level(z) else { return 0 };
+        if cx < 0 || cy < 0 {
+            return 0;
+        }
+        let (cxu, cyu) = (cx as usize, cy as usize);
+        if cxu >= level.chunks_x || cyu >= level.chunks_y {
+            return 0;
+        }
+        level.chunk_light_rev[level.chunk_idx(cxu, cyu)]
+    }
+
+    /// Bump the light revision of the 16×16 spatial chunk enclosing `pos`, falling back
+    /// to global `bump_light_rev()` for out-of-bounds / sparse coordinates.
+    #[inline]
+    pub fn bump_chunk_light_rev(&mut self, pos: Position) {
+        if Self::direct(pos) {
+            let (xu, yu, z) = (pos.0 as usize, pos.1 as usize, pos.2);
+            if let Some(level) = self.level_mut(z) {
+                if xu <= level.stride && yu <= level.rows {
+                    level.bump_chunk_light_for_tile(xu, yu);
+                    return;
+                }
+            }
+        }
+        crate::interp::bump_light_rev();
+    }
+
+    /// Order-sensitive mix of `chunk_light_rev` across every 16×16 chunk overlapping
+    /// `[x0..=x1, y0..=y1]` on Z-level `z`. Changes iff a light inside that viewport's
+    /// enclosing chunks mutated.
+    #[inline]
+    pub fn viewport_light_rev_hash(&self, z: i32, x0: i32, x1: i32, y0: i32, y1: i32) -> u64 {
+        let Some(level) = self.level(z) else { return 0 };
+        let cx_lo = tile_to_chunk(x0).0.max(0) as usize;
+        let cx_hi = tile_to_chunk(x1).0.max(0) as usize;
+        let cy_lo = tile_to_chunk(y0).0.max(0) as usize;
+        let cy_hi = tile_to_chunk(y1).0.max(0) as usize;
+        let cx_end = cx_hi.min(level.chunks_x.saturating_sub(1));
+        let cy_end = cy_hi.min(level.chunks_y.saturating_sub(1));
+        if cx_lo > cx_end || cy_lo > cy_end || level.chunks_x == 0 || level.chunks_y == 0 {
+            return 0;
+        }
+        let mut h = 0xcbf29ce484222325u64;
+        for cy in cy_lo..=cy_end {
+            let row = cy * level.chunks_x;
+            for cx in cx_lo..=cx_end {
+                h ^= level.chunk_light_rev[row + cx];
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
     }
 
     /// Number of allocated 16×16 chunks `(chunks_x, chunks_y)` on Z-level `z`.
