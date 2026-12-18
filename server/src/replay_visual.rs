@@ -1523,7 +1523,15 @@ fn start(vm: &mut Vm) -> Result<()> {
                                 while idx < key_entries.len() {
                                     let (i @ (z, cx, cy), is_base) = key_entries[idx];
                                     let emit_opt = if is_base {
-                                        latest.get(&i).filter(|r| !r.is_empty()).map(ChunkEmit::BaseFull)
+                                        latest.get(&i).and_then(|r| {
+                                            if !r.is_empty() {
+                                                Some(ChunkEmit::BaseFull(r))
+                                            } else if !sample.prune_empty {
+                                                Some(ChunkEmit::EmptyDelete)
+                                            } else {
+                                                None
+                                            }
+                                        })
                                     } else {
                                         match (baseline.get(&i), latest.get(&i)) {
                                             (Some(b), Some(cur)) => diff_maps(b, cur),

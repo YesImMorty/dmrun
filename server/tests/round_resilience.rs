@@ -151,14 +151,22 @@ fn rounds(mode: &str) {
                 1
             );
             let n = r.index["segments"].as_array().unwrap().len() as u32;
-            assert!((0..n).any(|i| r.read_segment(i).unwrap()["ticks"][0]["chat"][0]["text"] == "hello"));
-            assert!((0..n).any(
-                |i| r.read_segment(i).unwrap()["ticks"][0]["chat"]
-                    .as_array()
-                    .is_some_and(|messages| messages
-                        .iter()
-                        .any(|msg| msg["text"] == "local" && msg["x"] == 2 && msg["vis"] == "public"))
-            ));
+            let all_ticks: Vec<Value> = (0..n)
+                .flat_map(|i| {
+                    r.read_segment(i).unwrap()["ticks"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect();
+            assert!(all_ticks.iter().any(|t| t["chat"]
+                .as_array()
+                .is_some_and(|msgs| msgs.iter().any(|m| m["text"] == "hello"))));
+            assert!(all_ticks.iter().any(|t| t["chat"]
+                .as_array()
+                .is_some_and(|messages| messages
+                    .iter()
+                    .any(|msg| msg["text"] == "local" && msg["x"] == 2 && msg["vis"] == "public"))));
             visual += 1;
         }
     }
@@ -578,18 +586,33 @@ fn dirty_chunk_delta_and_next_independent_keyframe() {
     let mut second = false;
     for i in 0..reader.index["segments"].as_array().unwrap().len() {
         let body = reader.read_segment(i as u32).unwrap();
-        let chunks = body["ticks"][0]["chunks"].as_array().unwrap();
+        let ticks = body["ticks"].as_array().unwrap();
         if body["keyframe"] == true {
-            assert_eq!(chunks.len(), 2);
-            if i > 0 {
-                assert!(chunks.iter().any(|c| c.to_string().contains("changed tile")));
+            let chunks = ticks[0]["chunks"].as_array().unwrap();
+            if i == 0 {
+                assert_eq!(chunks.len(), 2);
+                assert!(chunks.iter().all(|c| c["base"] == true));
+            } else {
+                // Subsequent keyframes are diffed against the immutable baseline (`from_base: true`),
+                // omitting unchanged chunk 0 and emitting only chunk 1's changed tile patch.
+                assert_eq!(body["from_base"], true);
+                assert_eq!(chunks.len(), 1);
+                assert_eq!(chunks[0]["cx"], 1);
+                assert!(chunks[0].to_string().contains("changed tile"));
                 second = true;
             }
-        } else if !chunks.is_empty() {
-            assert_eq!(chunks.len(), 1);
-            assert_eq!(chunks[0]["cx"], 1);
-            assert!(chunks[0].to_string().contains("changed tile"));
-            delta = true;
+        } else {
+            for t in ticks {
+                let Some(chunks) = t.get("chunks").and_then(Value::as_array) else {
+                    continue;
+                };
+                if !chunks.is_empty() {
+                    assert_eq!(chunks.len(), 1);
+                    assert_eq!(chunks[0]["cx"], 1);
+                    assert!(chunks[0].to_string().contains("changed tile"));
+                    delta = true;
+                }
+            }
         }
     }
     assert!(delta && second);
