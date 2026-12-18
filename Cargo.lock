@@ -1109,6 +1109,7 @@ dependencies = [
  "chrono",
  "dmrun-atelier",
  "dmrun-core",
+ "flate2",
  "libc",
  "rand 0.9.5",
  "ring",

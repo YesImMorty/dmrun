@@ -292,6 +292,70 @@ export interface Instance {
   resolved_worktree_dir: string;
   webhook_path: string;
 }
+export interface PlatformArtifactSummary {
+  id: string;
+  commit?: string;
+  version?: string;
+  sha256: string;
+  size_bytes?: number;
+  installed_at_ms?: number;
+  release_dir?: string | null;
+  includes_studio_web?: boolean;
+}
+export interface PlatformUpdateEvent {
+  ts_ms: number;
+  kind: string;
+  target: string;
+  ok: boolean;
+  message: string;
+  id?: string | null;
+  commit?: string | null;
+}
+export interface PlatformUpdateInfo {
+  configured: boolean;
+  enabled: boolean;
+  platform: string;
+  channel: "off" | "main" | "stable" | string;
+  manifest_urls: string[];
+  poll_interval_secs: number;
+  auto_apply_web_client: boolean;
+  auto_apply_engine: boolean;
+  busy: boolean;
+  phase: string;
+  detail?: string | null;
+  started_at_ms?: number | null;
+  last_check_ms?: number | null;
+  last_error?: string | null;
+  update_available: boolean;
+  targets: {
+    web_client: {
+      configured: boolean;
+      client_dir?: string | null;
+      verify_url?: string | null;
+      installed?: PlatformArtifactSummary | null;
+      available?: PlatformArtifactSummary | null;
+      update_available: boolean;
+      can_rollback: boolean;
+      failed_sha256?: string | null;
+    };
+    engine: {
+      configured: boolean;
+      releases_dir?: string | null;
+      game_active_link?: string | null;
+      game_active_target?: string | null;
+      studio_active_link?: string | null;
+      studio_active_target?: string | null;
+      installed?: PlatformArtifactSummary | null;
+      available?: PlatformArtifactSummary | null;
+      update_available: boolean;
+      can_rollback: boolean;
+      can_rollback_game?: boolean;
+      can_rollback_studio?: boolean;
+      failed_sha256?: string | null;
+    };
+  };
+  history: PlatformUpdateEvent[];
+}
 export interface Info {
   version?: string;
   auth_required?: boolean;
@@ -311,6 +375,7 @@ export interface Info {
     restart_reason?: string | null;
     mode?: string;
   };
+  platform_update?: PlatformUpdateInfo;
 }
 export interface FileEntry {
   path: string;

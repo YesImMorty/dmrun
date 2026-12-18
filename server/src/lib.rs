@@ -2126,6 +2126,90 @@ pub fn cli_main() -> anyhow::Result<()> {
                 }
                 None => None,
             };
+            let env_bool = |name: &str, default: bool| -> bool {
+                match crate::settings::env_var(name) {
+                    Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "on" => true,
+                        "0" | "false" | "no" | "off" => false,
+                        _ => default,
+                    },
+                    Err(_) => default,
+                }
+            };
+            let update_channel_raw = arg_value("--update-channel")
+                .or_else(|| crate::settings::env_var("DMRUN_STUDIO_UPDATE_CHANNEL").ok())
+                .unwrap_or_default();
+            let update_channel =
+                dmrun_studio::platform_update::UpdateChannel::parse(&update_channel_raw)?;
+            let update_manifest_urls: Vec<String> = arg_value("--update-manifest-url")
+                .or_else(|| crate::settings::env_var("DMRUN_STUDIO_UPDATE_MANIFEST_URL").ok())
+                .map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let update_poll_secs = arg_value("--update-poll-secs")
+                .or_else(|| crate::settings::env_var("DMRUN_STUDIO_UPDATE_POLL_SECS").ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(120);
+            let update_auto_web_client = if has_flag("--no-update-auto-web-client") {
+                false
+            } else if has_flag("--update-auto-web-client") {
+                true
+            } else {
+                env_bool("DMRUN_STUDIO_UPDATE_AUTO_WEB_CLIENT", true)
+            };
+            let update_auto_engine = if has_flag("--no-update-auto-engine") {
+                false
+            } else if has_flag("--update-auto-engine") {
+                true
+            } else {
+                env_bool("DMRUN_STUDIO_UPDATE_AUTO_ENGINE", true)
+            };
+            let client_dir = arg_value("--client-dir")
+                .or_else(|| {
+                    crate::settings::env_var("DMRUN_STUDIO_CLIENT_DIR")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .map(PathBuf::from);
+            let client_verify_url = arg_value("--client-verify-url").or_else(|| {
+                crate::settings::env_var("DMRUN_STUDIO_CLIENT_VERIFY_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let releases_dir = arg_value("--releases-dir")
+                .or_else(|| {
+                    crate::settings::env_var("DMRUN_STUDIO_RELEASES_DIR")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .map(PathBuf::from);
+            let game_active_link = arg_value("--game-active-link")
+                .or_else(|| {
+                    crate::settings::env_var("DMRUN_STUDIO_GAME_ACTIVE_LINK")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .map(PathBuf::from);
+            let studio_active_link = arg_value("--studio-active-link")
+                .or_else(|| {
+                    crate::settings::env_var("DMRUN_STUDIO_STUDIO_ACTIVE_LINK")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .map(PathBuf::from);
+            let update_keep_releases = arg_value("--update-keep-releases")
+                .or_else(|| crate::settings::env_var("DMRUN_STUDIO_UPDATE_KEEP_RELEASES").ok())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(5);
+            let update_auth_token = arg_value("--update-auth-token").or_else(|| {
+                crate::settings::env_var("DMRUN_STUDIO_UPDATE_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
             dmrun_studio::run(dmrun_studio::StudioConfig {
                 bind,
                 http_port,
@@ -2142,6 +2226,21 @@ pub fn cli_main() -> anyhow::Result<()> {
                     auto_restart_idle_secs,
                     auto_restart_on_round_swap,
                     reboot_exit_code,
+                },
+                platform_update: dmrun_studio::platform_update::PlatformUpdateConfig {
+                    channel: update_channel,
+                    manifest_urls: update_manifest_urls,
+                    poll_interval_secs: update_poll_secs,
+                    auto_apply_web_client: update_auto_web_client,
+                    auto_apply_engine: update_auto_engine,
+                    client_dir,
+                    client_verify_url,
+                    releases_dir,
+                    game_active_link,
+                    studio_active_link,
+                    keep_releases: update_keep_releases,
+                    auth_token: update_auth_token,
+                    platform_override: None,
                 },
             })
         }
@@ -2180,7 +2279,7 @@ pub fn cli_main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--workspace-readonly] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth] [--reboot-exe <path>] [--auto-restart-idle <secs>] [--auto-restart-on-round-swap] [--reboot-exit-code <1..125>]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
+            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--workspace-readonly] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth] [--reboot-exe <path>] [--auto-restart-idle <secs>] [--auto-restart-on-round-swap] [--reboot-exit-code <1..125>] [--update-channel off|main|stable] [--update-manifest-url <url[,url...]>] [--update-poll-secs <secs>] [--client-dir <dir>] [--client-verify-url <url>] [--releases-dir <dir>] [--game-active-link <path>] [--studio-active-link <path>]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
             std::process::exit(2);
         }
     }

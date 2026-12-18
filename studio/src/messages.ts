@@ -377,4 +377,31 @@ role_developer|开发|Developer
 role_viewer|只读|Viewer
 studioUpdateReady|检测到新版 Studio 已就绪（空闲/换局后自动切换）|New Studio binary ready (auto-replaces on idle / round swap)|偵測到新版 Studio 已就緒（空閒/換局後自動切換）
 studioRestartNow|立即重启 Studio|Restart Studio now|立即重啟 Studio
-studioRestarting|正在重启 Studio，稍后自动重连…|Restarting Studio, reconnecting shortly…|正在重啟 Studio，稍後自動重連…`;
+studioRestarting|正在重启 Studio，稍后自动重连…|Restarting Studio, reconnecting shortly…|正在重啟 Studio，稍後自動重連…
+platformUpdateTitle|平台自更新 · Web 客户端 & DMRun 引擎|Platform Auto-Update · Web Client & Engine|平台自更新 · Web 客戶端 & DMRun 引擎
+platformUpdateBanner|检测到新版 Web 客户端或 DMRun 引擎可更新|Update available for Web client or DMRun engine|偵測到新版 Web 客戶端或 DMRun 引擎可更新
+platformUpdateApplyAll|一键更新|Update now|一鍵更新
+platformUpdateQueued|已开始后台更新，请稍候…|Background update started…|已開始背景更新，請稍候…
+platformUpdateCheck|检查更新|Check now|檢查更新
+platformUpdateChannel|更新通道|Channel|更新通道
+platformChannelOff|关闭（手动）|Off (manual)|關閉（手動）
+platformChannelMain|主干滚动 (main)|Main rolling (main)|主幹滾動 (main)
+platformChannelStable|稳定发布 (stable)|Stable release (stable)|穩定發佈 (stable)
+platformPollInterval|轮询间隔|Poll interval|輪詢間隔
+platformPollManual|仅手动|Manual only|僅手動
+platformAutoWeb|自动更新 Web 客户端|Auto-update Web client|自動更新 Web 客戶端
+platformAutoEngine|自动更新 DMRun 引擎|Auto-update DMRun engine|自動更新 DMRun 引擎
+platformWebClient|Web 客户端|Web client|Web 客戶端
+platformEngine|DMRun 引擎 & Studio|DMRun engine & Studio|DMRun 引擎 & Studio
+platformUpToDate|已是最新|Up to date|已是最新
+platformHasUpdate|有新版本|Update available|有新版本
+platformNotConfigured|未配置路径|Not configured|未配置路徑
+platformUpdating|更新中…|Updating…|更新中…
+platformApplyWeb|更新 Web 客户端|Update Web client|更新 Web 客戶端
+platformApplyEngine|更新引擎|Update engine|更新引擎
+platformRollback|回退上一版|Rollback|回退上一版
+platformRollbackWebConfirm|确定将 Web 客户端回退到上一版本吗？|Roll back Web client to previous bundle?|確定將 Web 客戶端回退到上一版本嗎？
+platformRollbackEngineConfirm|确定将 DMRun 引擎与 Studio 软链回退到上一版本吗？|Roll back DMRun engine & Studio links to previous release?|確定將 DMRun 引擎與 Studio 軟鏈回退到上一版本嗎？
+platformEngineNote|新引擎将在空服或本局结束后自动切换，不中断当前回合。|New engine activates cleanly at round end or when idle.|新引擎將在空服或本局結束後自動切換，不中斷當前回合。
+platformLastCheck|上次检查：{time}|Last check: {time}|上次檢查：{time}
+platformHistory|最近更新记录|Recent update events|最近更新紀錄`;

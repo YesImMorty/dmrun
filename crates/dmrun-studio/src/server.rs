@@ -20,6 +20,7 @@ use crate::fs_picker::{self, PickKind, PickPathResponse, PickRequest, PickResult
 use crate::operator::config_files::{self, ConfigEntry};
 use crate::operator::store::{CreateInstanceRequest, UpdateInstanceRequest};
 use crate::operator::OperatorManager;
+use crate::platform_update::{ApplyTarget, PlatformUpdater, PolicyOverrides, RollbackTarget};
 use crate::rbac::{
     AccessStore, AuditFilter, CreateTokenRequest, Permission, Principal, Role, UpdateTokenRequest,
 };
@@ -61,6 +62,7 @@ struct SharedState {
     worlds: crate::preview::Worlds,
     live_mapping: Arc<crate::live_mapping::LiveMappingManager>,
     self_updater: Arc<SelfUpdater>,
+    platform_updater: Arc<PlatformUpdater>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -81,6 +83,7 @@ pub(crate) struct RunningServer {
     operator: Arc<OperatorManager>,
     live_mapping: Arc<crate::live_mapping::LiveMappingManager>,
     self_updater: Arc<SelfUpdater>,
+    platform_updater: Arc<PlatformUpdater>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -122,6 +125,7 @@ impl RunningServer {
             let _ = handle.join();
         }
         self.live_mapping.stop();
+        self.platform_updater.stop_and_join();
         self.operator.shutdown_and_join();
     }
 }
@@ -161,6 +165,14 @@ pub(crate) fn start_server(
     let token_copy = auth.token().map(str::to_string);
     let live_mapping = Arc::new(crate::live_mapping::LiveMappingManager::new());
     let self_updater = Arc::new(SelfUpdater::new(config.self_update));
+    let platform_updater = PlatformUpdater::new(
+        config.platform_update,
+        config.data_dir.clone(),
+        Arc::clone(&operator),
+        Arc::clone(&self_updater),
+        Arc::clone(&shutdown),
+        enable_background_loops,
+    );
     let shared = Arc::new(SharedState {
         started_at: Instant::now(),
         bind: config.bind,
@@ -175,6 +187,7 @@ pub(crate) fn start_server(
         worlds: crate::preview::Worlds::default(),
         live_mapping: Arc::clone(&live_mapping),
         self_updater: Arc::clone(&self_updater),
+        platform_updater: Arc::clone(&platform_updater),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -200,6 +213,7 @@ pub(crate) fn start_server(
                     &shared_loop.operator,
                     &shared_loop.live_mapping,
                     &shared_loop.worlds,
+                    shared_loop.platform_updater.is_busy(),
                 );
                 match server_loop.recv_timeout(Duration::from_millis(250)) {
                     Ok(Some(req)) => {
@@ -233,6 +247,7 @@ pub(crate) fn start_server(
         operator,
         live_mapping,
         self_updater,
+        platform_updater,
         shutdown,
         accept_thread: Some(accept_thread),
     })
@@ -360,6 +375,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
             &state.operator,
             &state.live_mapping,
             &state.worlds,
+            state.platform_updater.is_busy(),
         );
         respond_studio(
             req,
@@ -542,7 +558,9 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
             &state.operator,
             &state.live_mapping,
             &state.worlds,
+            state.platform_updater.is_busy(),
         );
+        let platform_update = state.platform_updater.status_json();
         respond_studio(
             req,
             StudioResponse::json(
@@ -562,6 +580,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                         "running_count": running_count,
                         "principal": principal,
                         "self_update": self_update,
+                        "platform_update": platform_update,
                     },
                 }),
             ),
@@ -597,6 +616,7 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
             &state.operator,
             &state.live_mapping,
             &state.worlds,
+            state.platform_updater.is_busy(),
         ) {
             Ok(()) => {
                 state.access.record_audit(
@@ -644,6 +664,298 @@ fn handle_request(mut req: Request, state: Arc<SharedState>) {
                             "ok": false,
                             "error": format!("Studio is busy ({}); pass force=true to override", busy.join(", ")),
                             "busy_reasons": busy,
+                        }),
+                    ),
+                );
+            }
+        }
+        return;
+    }
+
+    // 5b. Automated platform updates (Web Client + DMRun Engine + Studio UI).
+    if path == "/api/v1/studio/platform-update" {
+        if method != Method::Get {
+            respond_studio(req, StudioResponse::error(405, "GET required"));
+            return;
+        }
+        respond_studio(
+            req,
+            StudioResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "platform_update": state.platform_updater.status_json(),
+                }),
+            ),
+        );
+        return;
+    }
+
+    if path == "/api/v1/studio/platform-update/config" {
+        if method != Method::Put && method != Method::Post {
+            respond_studio(req, StudioResponse::error(405, "PUT required"));
+            return;
+        }
+        if let Err(resp) = require_perm(
+            &principal,
+            Permission::ManageAccess,
+            &state,
+            &client_ip,
+            &method,
+            &path,
+            None,
+        ) {
+            respond_studio(req, resp);
+            return;
+        }
+        let patch: PolicyOverrides = match parse_json_body(&mut req, 16 * 1024) {
+            Ok(p) => p,
+            Err(resp) => {
+                respond_studio(req, resp);
+                return;
+            }
+        };
+        match state.platform_updater.update_policy(patch) {
+            Ok(status) => {
+                state.access.record_audit(
+                    Some(&principal),
+                    &client_ip,
+                    method_str(&method),
+                    &path,
+                    None,
+                    "studio.platform_update.config",
+                    200,
+                    format!(
+                        "channel={} poll={}s auto_web={} auto_engine={}",
+                        status["channel"].as_str().unwrap_or(""),
+                        status["poll_interval_secs"].as_u64().unwrap_or(0),
+                        status["auto_apply_web_client"].as_bool().unwrap_or(false),
+                        status["auto_apply_engine"].as_bool().unwrap_or(false),
+                    ),
+                );
+                respond_studio(
+                    req,
+                    StudioResponse::json(200, json!({ "ok": true, "platform_update": status })),
+                );
+            }
+            Err(err) => {
+                respond_studio(req, StudioResponse::error(400, format!("{err:#}")));
+            }
+        }
+        return;
+    }
+
+    if path == "/api/v1/studio/platform-update/check"
+        || path == "/api/v1/studio/platform-update/apply"
+    {
+        if method != Method::Post {
+            respond_studio(req, StudioResponse::error(405, "POST required"));
+            return;
+        }
+        if let Err(resp) = require_perm(
+            &principal,
+            Permission::ManageAccess,
+            &state,
+            &client_ip,
+            &method,
+            &path,
+            None,
+        ) {
+            respond_studio(req, resp);
+            return;
+        }
+        #[derive(Default, Deserialize)]
+        struct ActionBody {
+            #[serde(default)]
+            apply: bool,
+            #[serde(default)]
+            target: Option<String>,
+            #[serde(default, rename = "async")]
+            run_async: bool,
+        }
+        let body: ActionBody = parse_optional_json_body(&mut req, 8192).unwrap_or_default();
+        let do_apply = path.ends_with("/apply") || body.apply;
+        let target = match ApplyTarget::parse(body.target.as_deref().unwrap_or("all")) {
+            Ok(t) => t,
+            Err(err) => {
+                respond_studio(req, StudioResponse::error(400, format!("{err:#}")));
+                return;
+            }
+        };
+        if body.run_async {
+            match state.platform_updater.spawn_async_action(do_apply, target) {
+                Ok(()) => {
+                    state.access.record_audit(
+                        Some(&principal),
+                        &client_ip,
+                        method_str(&method),
+                        &path,
+                        None,
+                        if do_apply {
+                            "studio.platform_update.apply"
+                        } else {
+                            "studio.platform_update.check"
+                        },
+                        202,
+                        format!("queued async action target={target:?}"),
+                    );
+                    respond_studio(
+                        req,
+                        StudioResponse::json(
+                            202,
+                            json!({
+                                "ok": true,
+                                "queued": true,
+                                "platform_update": state.platform_updater.status_json(),
+                            }),
+                        ),
+                    );
+                }
+                Err(msg) => {
+                    respond_studio(req, StudioResponse::error(409, msg));
+                }
+            }
+            return;
+        }
+        let outcome = if do_apply {
+            state.platform_updater.apply_now(target)
+        } else {
+            state.platform_updater.check_now(false, target)
+        };
+        match outcome {
+            Ok(res) => {
+                state.access.record_audit(
+                    Some(&principal),
+                    &client_ip,
+                    method_str(&method),
+                    &path,
+                    None,
+                    if do_apply {
+                        "studio.platform_update.apply"
+                    } else {
+                        "studio.platform_update.check"
+                    },
+                    200,
+                    res.message.clone(),
+                );
+                respond_studio(
+                    req,
+                    StudioResponse::json(
+                        200,
+                        json!({
+                            "ok": res.ok,
+                            "result": res,
+                            "platform_update": state.platform_updater.status_json(),
+                        }),
+                    ),
+                );
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                state.access.record_audit(
+                    Some(&principal),
+                    &client_ip,
+                    method_str(&method),
+                    &path,
+                    None,
+                    if do_apply {
+                        "studio.platform_update.apply"
+                    } else {
+                        "studio.platform_update.check"
+                    },
+                    500,
+                    msg.clone(),
+                );
+                respond_studio(
+                    req,
+                    StudioResponse::json(
+                        500,
+                        json!({
+                            "ok": false,
+                            "error": msg,
+                            "platform_update": state.platform_updater.status_json(),
+                        }),
+                    ),
+                );
+            }
+        }
+        return;
+    }
+
+    if path == "/api/v1/studio/platform-update/rollback" {
+        if method != Method::Post {
+            respond_studio(req, StudioResponse::error(405, "POST required"));
+            return;
+        }
+        if let Err(resp) = require_perm(
+            &principal,
+            Permission::ManageAccess,
+            &state,
+            &client_ip,
+            &method,
+            &path,
+            None,
+        ) {
+            respond_studio(req, resp);
+            return;
+        }
+        #[derive(Default, Deserialize)]
+        struct RollbackBody {
+            #[serde(default)]
+            target: String,
+        }
+        let body: RollbackBody = parse_optional_json_body(&mut req, 8192).unwrap_or_default();
+        let target = match RollbackTarget::parse(&body.target) {
+            Ok(t) => t,
+            Err(err) => {
+                respond_studio(req, StudioResponse::error(400, format!("{err:#}")));
+                return;
+            }
+        };
+        match state.platform_updater.rollback(target) {
+            Ok(res) => {
+                state.access.record_audit(
+                    Some(&principal),
+                    &client_ip,
+                    method_str(&method),
+                    &path,
+                    None,
+                    "studio.platform_update.rollback",
+                    200,
+                    res.message.clone(),
+                );
+                respond_studio(
+                    req,
+                    StudioResponse::json(
+                        200,
+                        json!({
+                            "ok": true,
+                            "result": res,
+                            "platform_update": state.platform_updater.status_json(),
+                        }),
+                    ),
+                );
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                state.access.record_audit(
+                    Some(&principal),
+                    &client_ip,
+                    method_str(&method),
+                    &path,
+                    None,
+                    "studio.platform_update.rollback",
+                    400,
+                    msg.clone(),
+                );
+                respond_studio(
+                    req,
+                    StudioResponse::json(
+                        400,
+                        json!({
+                            "ok": false,
+                            "error": msg,
+                            "platform_update": state.platform_updater.status_json(),
                         }),
                     ),
                 );

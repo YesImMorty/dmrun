@@ -16,6 +16,7 @@ mod job;
 pub mod fs_picker;
 pub mod live_mapping;
 pub mod operator;
+pub mod platform_update;
 mod preview;
 pub mod rbac;
 pub mod self_update;
@@ -104,6 +105,7 @@ pub struct StudioConfig {
     pub dmrun_bin: Option<PathBuf>,
     pub atelier_handler: Option<AtelierHandler>,
     pub self_update: self_update::SelfUpdateConfig,
+    pub platform_update: platform_update::PlatformUpdateConfig,
 }
 
 impl Default for StudioConfig {
@@ -120,6 +122,7 @@ impl Default for StudioConfig {
             dmrun_bin: None,
             atelier_handler: None,
             self_update: self_update::SelfUpdateConfig::default(),
+            platform_update: platform_update::PlatformUpdateConfig::default(),
         }
     }
 }

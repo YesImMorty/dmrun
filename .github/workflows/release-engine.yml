@@ -1,0 +1,445 @@
+name: Publish Engine & Web Client Updates (Studio Auto-Update)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'client/src/**'
+      - 'client/index.html'
+      - 'client/package*.json'
+      - 'client/build-*.mjs'
+      - 'server/**'
+      - 'crates/**'
+      - 'studio/src/**'
+      - 'studio/index.html'
+      - 'studio/assets/**'
+      - 'studio/build.mjs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/release-engine.yml'
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Target update channel (main or stable)'
+        required: false
+        default: 'main'
+        type: choice
+        options:
+          - main
+          - stable
+      force_rebuild_engine:
+        description: 'Force rebuilding the Linux x86_64 DMRun engine + Studio UI bundle'
+        required: false
+        default: false
+        type: boolean
+      force_rebuild_web:
+        description: 'Force rebuilding the Web Client bundle'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-engine-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_OPTIONS: --max-old-space-size=2048
+
+jobs:
+  publish-engine-bundle:
+    name: Build & Publish Engine + Studio + Web Client Manifest
+    if: >-
+      github.event_name != 'release' ||
+      (github.event.release.prerelease != true && startsWith(github.event.release.tag_name, 'v'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+
+      - name: Resolve release channel & changed components
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          FORCE_ENGINE: ${{ inputs.force_rebuild_engine }}
+          FORCE_WEB: ${{ inputs.force_rebuild_web }}
+        run: |
+          set -euo pipefail
+          REPO="${GITHUB_REPOSITORY}"
+          FULL_SHA="${GITHUB_SHA}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          DATE_STAMP="$(date -u +%Y%m%d)"
+          RELEASE_ID="${DATE_STAMP}-${SHORT_SHA}"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
+            CHANNEL="stable"
+            RELEASE_TAG="engine-stable"
+            REL_TAG_NAME="${{ github.event.release.tag_name }}"
+            VERSION="${REL_TAG_NAME#v}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_CHANNEL}" == "stable" ]]; then
+            CHANNEL="stable"
+            RELEASE_TAG="engine-stable"
+            BASE_VER="$(awk -F'"' '/^version *= *"/ {print $2; exit}' native-client/Cargo.toml)"
+            VERSION="${BASE_VER:-0.1.0}+${SHORT_SHA}"
+          else
+            CHANNEL="main"
+            RELEASE_TAG="engine-main"
+            BASE_VER="$(awk -F'"' '/^version *= *"/ {print $2; exit}' native-client/Cargo.toml)"
+            VERSION="${BASE_VER:-0.1.0}+${SHORT_SHA}"
+          fi
+
+          STAGE="${RUNNER_TEMP}/engine-publish"
+          mkdir -p "$STAGE"
+
+          # Fetch previous manifest & existing asset list from the rolling prerelease (if any).
+          PREV_MANIFEST="${STAGE}/prev-manifest.json"
+          ASSETS_JSON="${STAGE}/existing-assets.json"
+          if gh release view "$RELEASE_TAG" --repo "$REPO" --json assets > "$ASSETS_JSON" 2>/dev/null; then
+            gh release download "$RELEASE_TAG" --repo "$REPO" -p 'engine-manifest.json' -O "$PREV_MANIFEST" 2>/dev/null || rm -f "$PREV_MANIFEST"
+          else
+            echo '{"assets":[]}' > "$ASSETS_JSON"
+          fi
+
+          python3 - "$PREV_MANIFEST" "$ASSETS_JSON" "$CHANNEL" "$FORCE_WEB" "$FORCE_ENGINE" "$GITHUB_OUTPUT" <<'PY'
+          import json, os, re, subprocess, sys
+
+          prev_path, assets_path, channel, force_web, force_eng, out_path = sys.argv[1:7]
+          existing_assets = set()
+          try:
+              with open(assets_path) as f:
+                  for a in json.load(f).get("assets", []):
+                      name = a.get("name")
+                      if name:
+                          existing_assets.add(name)
+          except Exception:
+              pass
+
+          prev = None
+          if os.path.isfile(prev_path):
+              try:
+                  with open(prev_path) as f:
+                      prev = json.load(f)
+              except Exception:
+                  prev = None
+
+          def changed_since(commit):
+              if not commit or not re.fullmatch(r"[0-9a-f]{7,40}", commit):
+                  return None
+              res = subprocess.run(
+                  ["git", "diff", "--name-only", f"{commit}..HEAD"],
+                  capture_output=True, text=True,
+              )
+              if res.returncode != 0:
+                  return None
+              return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+          web_re = re.compile(r"^client/(src/|index\.html$|package.*\.json$|build-.*\.mjs$)")
+          eng_re = re.compile(r"^(server/|crates/(?!dmrun-client-core/)|studio/(src/|index\.html$|assets/|build\.mjs$)|Cargo\.toml$|Cargo\.lock$)")
+
+          prev_web = (prev or {}).get("components", {}).get("web_client")
+          prev_eng = (prev or {}).get("components", {}).get("engine", {}).get("linux-x86_64")
+
+          if channel == "stable" or force_web == "true":
+              build_web = True
+          elif not prev_web or prev_web.get("filename") not in existing_assets:
+              build_web = True
+          else:
+              files = changed_since(prev_web.get("commit", ""))
+              build_web = True if files is None else any(web_re.match(f) for f in files)
+
+          if channel == "stable" or force_eng == "true":
+              build_engine = True
+          elif not prev_eng or prev_eng.get("filename") not in existing_assets:
+              build_engine = True
+          else:
+              files = changed_since(prev_eng.get("commit", ""))
+              build_engine = True if files is None else any(eng_re.match(f) for f in files)
+
+          with open(out_path, "a") as out:
+              out.write(f"build_web={'true' if build_web else 'false'}\n")
+              out.write(f"build_engine={'true' if build_engine else 'false'}\n")
+          print(f"Plan: channel={channel} build_web={build_web} build_engine={build_engine}")
+          PY
+
+          {
+            echo "channel=${CHANNEL}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "full_sha=${FULL_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "release_id=${RELEASE_ID}"
+            echo "version=${VERSION}"
+            echo "stage=${STAGE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        if: steps.plan.outputs.build_web == 'true' || steps.plan.outputs.build_engine == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install client JS dependencies
+        if: steps.plan.outputs.build_web == 'true' || steps.plan.outputs.build_engine == 'true'
+        run: npm ci --prefix client
+
+      - name: Build & package Web Client bundle
+        id: web
+        if: steps.plan.outputs.build_web == 'true'
+        run: |
+          set -euo pipefail
+          npm --prefix client run build
+          test -s client/index.html
+          test -s client/dist/entry.js
+          test -s client/dist/main.js
+          test -s client/dist/auth.js
+
+          FILENAME="dmrun-web-client-${{ steps.plan.outputs.short_sha }}.tar.gz"
+          OUT="${{ steps.plan.outputs.stage }}/${FILENAME}"
+          tar --exclude='*.log' --exclude='native-shell' --exclude='launcher-web' \
+            -czf "$OUT" -C client index.html dist
+
+          SHA="$(sha256sum "$OUT" | awk '{print $1}')"
+          SIZE="$(stat -c%s "$OUT")"
+          ENTRY_SHA="$(sha256sum client/dist/entry.js | awk '{print $1}')"
+          {
+            echo "filename=${FILENAME}"
+            echo "path=${OUT}"
+            echo "sha256=${SHA}"
+            echo "size=${SIZE}"
+            echo "entry_js_sha256=${ENTRY_SHA}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Packaged ${FILENAME} (${SIZE} bytes, sha256=${SHA})"
+
+      - name: Setup Rust toolchain
+        if: steps.plan.outputs.build_engine == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cargo cache
+        if: steps.plan.outputs.build_engine == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-engine-linux
+          shared-key: release-engine-linux
+          cache-on-failure: true
+
+      - name: Build & package Linux x86_64 DMRun Engine + Studio Web UI
+        id: engine
+        if: steps.plan.outputs.build_engine == 'true'
+        run: |
+          set -euo pipefail
+          node studio/build.mjs
+          test -s studio/dist/index.html
+          test -s studio/dist/app.js
+
+          cargo build --locked --release -p dmrun --bin dmrun
+          BIN="target/release/dmrun"
+          test -x "$BIN"
+          "$BIN" --help 2>&1 | grep -q "usage: dmrun"
+
+          PKG_ROOT="${{ steps.plan.outputs.stage }}/engine-pkg"
+          rm -rf "$PKG_ROOT"
+          mkdir -p "$PKG_ROOT/web"
+          install -m 0755 "$BIN" "$PKG_ROOT/dmrun"
+          cp -a studio/dist/. "$PKG_ROOT/web/"
+
+          FILENAME="dmrun-engine-linux-x86_64-${{ steps.plan.outputs.short_sha }}.tar.gz"
+          OUT="${{ steps.plan.outputs.stage }}/${FILENAME}"
+          tar -czf "$OUT" -C "$PKG_ROOT" dmrun web
+
+          SHA="$(sha256sum "$OUT" | awk '{print $1}')"
+          SIZE="$(stat -c%s "$OUT")"
+          DMRUN_SHA="$(sha256sum "$PKG_ROOT/dmrun" | awk '{print $1}')"
+          {
+            echo "filename=${FILENAME}"
+            echo "path=${OUT}"
+            echo "sha256=${SHA}"
+            echo "size=${SIZE}"
+            echo "dmrun_sha256=${DMRUN_SHA}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Packaged ${FILENAME} (${SIZE} bytes, sha256=${SHA}, dmrun_sha256=${DMRUN_SHA})"
+
+      - name: Publish immutable archives & update engine-manifest.json
+        if: steps.plan.outputs.build_web == 'true' || steps.plan.outputs.build_engine == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CHANNEL: ${{ steps.plan.outputs.channel }}
+          RELEASE_TAG: ${{ steps.plan.outputs.release_tag }}
+          FULL_SHA: ${{ steps.plan.outputs.full_sha }}
+          SHORT_SHA: ${{ steps.plan.outputs.short_sha }}
+          RELEASE_ID: ${{ steps.plan.outputs.release_id }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          STAGE: ${{ steps.plan.outputs.stage }}
+          BUILD_WEB: ${{ steps.plan.outputs.build_web }}
+          BUILD_ENGINE: ${{ steps.plan.outputs.build_engine }}
+          WEB_FILENAME: ${{ steps.web.outputs.filename }}
+          WEB_PATH: ${{ steps.web.outputs.path }}
+          WEB_SHA: ${{ steps.web.outputs.sha256 }}
+          WEB_SIZE: ${{ steps.web.outputs.size }}
+          WEB_ENTRY_SHA: ${{ steps.web.outputs.entry_js_sha256 }}
+          ENG_FILENAME: ${{ steps.engine.outputs.filename }}
+          ENG_PATH: ${{ steps.engine.outputs.path }}
+          ENG_SHA: ${{ steps.engine.outputs.sha256 }}
+          ENG_SIZE: ${{ steps.engine.outputs.size }}
+          ENG_BIN_SHA: ${{ steps.engine.outputs.dmrun_sha256 }}
+        run: |
+          set -euo pipefail
+
+          # Ensure rolling prerelease tag exists and points at current commit.
+          # Marked --prerelease so it never interferes with v* desktop client /releases/latest.
+          if ! gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$REPO" \
+              --target "$FULL_SHA" \
+              --prerelease \
+              --title "DMRun Engine & Web Client (${CHANNEL})" \
+              --notes "Automated Studio auto-update channel (${CHANNEL}). Consumed by \`dmrun studio --update-channel ${CHANNEL}\`."
+          fi
+
+          # 1. Upload immutable versioned tarballs FIRST so engine-manifest.json never points at missing assets.
+          UPLOAD_FILES=()
+          if [[ "$BUILD_WEB" == "true" ]]; then
+            UPLOAD_FILES+=("$WEB_PATH")
+          fi
+          if [[ "$BUILD_ENGINE" == "true" ]]; then
+            UPLOAD_FILES+=("$ENG_PATH")
+          fi
+          if [[ "${#UPLOAD_FILES[@]}" -gt 0 ]]; then
+            gh release upload "$RELEASE_TAG" "${UPLOAD_FILES[@]}" --repo "$REPO" --clobber
+          fi
+
+          # 2. Build updated engine-manifest.json & SHA256SUMS.txt.
+          MANIFEST_OUT="${STAGE}/engine-manifest.json"
+          SUMS_OUT="${STAGE}/SHA256SUMS.txt"
+          python3 - <<'PY'
+          import datetime, json, os
+
+          stage = os.environ["STAGE"]
+          repo = os.environ["REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          channel = os.environ["CHANNEL"]
+          full_sha = os.environ["FULL_SHA"]
+          short_sha = os.environ["SHORT_SHA"]
+          rel_id = os.environ["RELEASE_ID"]
+          version = os.environ["VERSION"]
+          base_dl = f"https://github.com/{repo}/releases/download/{tag}"
+
+          prev_path = os.path.join(stage, "prev-manifest.json")
+          prev = {}
+          if os.path.isfile(prev_path):
+              try:
+                  with open(prev_path) as f:
+                      prev = json.load(f)
+              except Exception:
+                  prev = {}
+
+          prev_comps = prev.get("components", {})
+          components = {
+              "web_client": prev_comps.get("web_client"),
+              "engine": dict(prev_comps.get("engine") or {}),
+          }
+
+          if os.environ.get("BUILD_WEB") == "true":
+              fn = os.environ["WEB_FILENAME"]
+              components["web_client"] = {
+                  "id": rel_id,
+                  "commit": full_sha,
+                  "version": version,
+                  "filename": fn,
+                  "url": f"{base_dl}/{fn}",
+                  "sha256": os.environ["WEB_SHA"],
+                  "size_bytes": int(os.environ["WEB_SIZE"]),
+                  "entry_js_sha256": os.environ["WEB_ENTRY_SHA"],
+              }
+
+          if os.environ.get("BUILD_ENGINE") == "true":
+              fn = os.environ["ENG_FILENAME"]
+              components["engine"]["linux-x86_64"] = {
+                  "id": rel_id,
+                  "commit": full_sha,
+                  "version": version,
+                  "filename": fn,
+                  "url": f"{base_dl}/{fn}",
+                  "sha256": os.environ["ENG_SHA"],
+                  "size_bytes": int(os.environ["ENG_SIZE"]),
+                  "dmrun_sha256": os.environ["ENG_BIN_SHA"],
+                  "includes_studio_web": True,
+              }
+
+          if components["web_client"] is None:
+              components.pop("web_client")
+
+          manifest = {
+              "schema_version": 1,
+              "channel": channel,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "commit": full_sha,
+              "short_commit": short_sha,
+              "version": version,
+              "components": components,
+          }
+
+          with open(os.path.join(stage, "engine-manifest.json"), "w") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+          sums = []
+          if "web_client" in components:
+              w = components["web_client"]
+              sums.append(f"{w['sha256']}  {w['filename']}")
+          for _, e in sorted(components["engine"].items()):
+              sums.append(f"{e['sha256']}  {e['filename']}")
+          with open(os.path.join(stage, "SHA256SUMS.txt"), "w") as f:
+              f.write("\n".join(sums) + ("\n" if sums else ""))
+          PY
+
+          # 3. Upload engine-manifest.json LAST so readers always see a consistent snapshot.
+          gh release upload "$RELEASE_TAG" "$MANIFEST_OUT" "$SUMS_OUT" --repo "$REPO" --clobber
+
+          # 4. Update release body with human-readable summary.
+          gh release edit "$RELEASE_TAG" \
+            --repo "$REPO" \
+            --prerelease \
+            --notes "Automated DMRun Studio update channel (\`${CHANNEL}\`). Latest commit: \`${SHORT_SHA}\` (${RELEASE_ID})."
+
+          # 5. Prune old versioned archives on this rolling tag, keeping newest 3 per prefix
+          #    plus everything currently referenced by engine-manifest.json.
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json assets > "${STAGE}/post-assets.json"
+          python3 - "$STAGE" "$RELEASE_TAG" "$REPO" <<'PY'
+          import json, os, subprocess, sys
+
+          stage, tag, repo = sys.argv[1:4]
+          with open(os.path.join(stage, "engine-manifest.json")) as f:
+              manifest = json.load(f)
+          with open(os.path.join(stage, "post-assets.json")) as f:
+              assets = json.load(f).get("assets", [])
+
+          keep_names = {"engine-manifest.json", "SHA256SUMS.txt"}
+          wc = manifest.get("components", {}).get("web_client")
+          if wc and wc.get("filename"):
+              keep_names.add(wc["filename"])
+          for e in manifest.get("components", {}).get("engine", {}).values():
+              if e.get("filename"):
+                  keep_names.add(e["filename"])
+
+          for prefix in ("dmrun-web-client-", "dmrun-engine-linux-x86_64-"):
+              group = [a for a in assets if a.get("name", "").startswith(prefix)]
+              group.sort(key=lambda a: a.get("updatedAt", ""), reverse=True)
+              for a in group[3:]:
+                  name = a["name"]
+                  if name in keep_names:
+                      continue
+                  subprocess.run(
+                      ["gh", "release", "delete-asset", tag, name, "--repo", repo, "--yes"],
+                      check=False,
+                  )
+          PY

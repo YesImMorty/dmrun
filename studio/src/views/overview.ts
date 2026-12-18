@@ -1,8 +1,8 @@
 import type { Context } from "../context";
 import { presets } from "../context";
 import { t } from "../i18n";
-import { action, badge, btn, el, mono, muted, poll, row, stack } from "../ui";
-import type { Instance } from "../types";
+import { action, badge, btn, el, field, modal, mono, muted, poll, row, select, stack, toast, toggle } from "../ui";
+import type { Instance, PlatformUpdateInfo } from "../types";
 import { api, withBridgeToken } from "../api";
 import { live, needsReview } from "./release";
 export const personas = ["operator", "developer", "atelier"] as const;
@@ -125,4 +125,252 @@ export function overview(ctx: Context) {
       ctx.can("manage_instances") && el("section", "overview-panel", el("h2", "", t("templates")), imports(ctx)),
     ),
   );
+  if (!api.demo && ctx.info.platform_update?.configured) {
+    ctx.root.append(platformUpdatePanel(ctx));
+  }
+}
+
+function confirmAction(titleKey: string, text: string, onConfirm: () => Promise<void>) {
+  const d = modal(
+    titleKey,
+    muted(text),
+    el(
+      "div",
+      "actions",
+      btn("cancel", () => d.close()),
+      btn("confirm", async () => {
+        await onConfirm();
+        d.close();
+      }, "primary"),
+    ),
+  );
+}
+
+function fmtShortVer(x?: { id?: string; commit?: string; version?: string } | null) {
+  if (!x) return "—";
+  const sha = x.commit ? x.commit.slice(0, 7) : "";
+  return x.id ? (sha && !x.id.includes(sha) ? `${x.id} (${sha})` : x.id) : (x.version || sha || "—");
+}
+
+function fmtTs(ms?: number | null) {
+  if (!ms) return "—";
+  try {
+    return new Date(ms).toLocaleTimeString();
+  } catch {
+    return "—";
+  }
+}
+
+function platformUpdatePanel(ctx: Context) {
+  const section = el("section", "overview-panel stack");
+  section.style.marginTop = "16px";
+  const isOwner = ctx.can("manage_access");
+  let current: PlatformUpdateInfo = ctx.info.platform_update!;
+  const body = stack();
+  section.append(body);
+
+  async function refreshStatus() {
+    const res = await api.request<{ platform_update?: PlatformUpdateInfo }>("studio/platform-update", {
+      signal: ctx.signal,
+    });
+    if (res?.platform_update) {
+      current = res.platform_update;
+      ctx.info.platform_update = current;
+      draw();
+    }
+  }
+
+  async function savePolicy(patch: Record<string, unknown>) {
+    const res = await api.request<{ platform_update?: PlatformUpdateInfo }>("studio/platform-update/config", {
+      method: "PUT",
+      body: patch,
+    });
+    if (res?.platform_update) {
+      current = res.platform_update;
+      ctx.info.platform_update = current;
+      toast(t("saved"), false);
+      draw();
+    }
+  }
+
+  async function trigger(path: string, payload: Record<string, unknown>) {
+    const res = await api.request<{ platform_update?: PlatformUpdateInfo; queued?: boolean }>(path, {
+      method: "POST",
+      body: payload,
+    });
+    if (res?.platform_update) {
+      current = res.platform_update;
+      ctx.info.platform_update = current;
+    }
+    toast(res?.queued ? t("platformUpdateQueued") : t("done"), false);
+    draw();
+  }
+
+  function draw() {
+    const pu = current;
+    const web = pu.targets.web_client;
+    const eng = pu.targets.engine;
+
+    const statusBadge = pu.busy
+      ? badge(`${t("platformUpdating")} (${pu.phase})`, "amber")
+      : pu.last_error
+      ? badge(t("error"), "bad")
+      : pu.update_available
+      ? badge(t("platformHasUpdate"), "amber")
+      : badge(t("platformUpToDate"), "ok");
+
+    const head = row(
+      el("h2", "", t("platformUpdateTitle")),
+      statusBadge,
+      muted(t("platformLastCheck", { time: fmtTs(pu.last_check_ms) })),
+    );
+
+    const items = stack();
+
+    // Web client status row
+    const webStatus = !web.configured
+      ? badge(t("platformNotConfigured"), "")
+      : web.update_available
+      ? badge(t("platformHasUpdate"), "amber")
+      : badge(t("platformUpToDate"), "ok");
+    items.append(
+      row(
+        el("strong", "", t("platformWebClient")),
+        webStatus,
+        mono(`${fmtShortVer(web.installed)} → ${fmtShortVer(web.available)}`),
+        isOwner && web.configured && !pu.busy && action(
+          t("platformApplyWeb"),
+          () => trigger("studio/platform-update/apply", { target: "web_client", async: true }),
+          web.update_available ? "primary" : "",
+        ),
+        isOwner && web.can_rollback && !pu.busy && action(
+          t("platformRollback"),
+          () => confirmAction(
+            "platformRollback",
+            t("platformRollbackWebConfirm"),
+            () => trigger("studio/platform-update/rollback", { target: "web_client" }),
+          ),
+        ),
+      ),
+    );
+
+    // Engine & Studio status row
+    const engStatus = !eng.configured
+      ? badge(t("platformNotConfigured"), "")
+      : eng.update_available
+      ? badge(t("platformHasUpdate"), "amber")
+      : badge(t("platformUpToDate"), "ok");
+    const activeBase = eng.game_active_target?.split(/[\\/]/).pop() ?? "";
+    items.append(
+      row(
+        el("strong", "", t("platformEngine")),
+        engStatus,
+        mono(
+          `${fmtShortVer(eng.installed) !== "—" ? fmtShortVer(eng.installed) : (activeBase || "—")} → ${fmtShortVer(eng.available)}`,
+        ),
+        isOwner && eng.configured && !pu.busy && action(
+          t("platformApplyEngine"),
+          () => trigger("studio/platform-update/apply", { target: "engine", async: true }),
+          eng.update_available ? "primary" : "",
+        ),
+        isOwner && eng.can_rollback && !pu.busy && action(
+          t("platformRollback"),
+          () => confirmAction(
+            "platformRollback",
+            t("platformRollbackEngineConfirm"),
+            () => trigger("studio/platform-update/rollback", { target: "engine" }),
+          ),
+        ),
+      ),
+    );
+    if (eng.configured) {
+      items.append(muted(t("platformEngineNote")));
+    }
+
+    const controls: (Node | string | false)[] = [];
+    if (isOwner) {
+      const chSel = select(
+        [
+          ["off", t("platformChannelOff")],
+          ["main", t("platformChannelMain")],
+          ["stable", t("platformChannelStable")],
+        ],
+        pu.channel,
+      );
+      chSel.onchange = () => void savePolicy({ channel: chSel.value });
+
+      const pollOpts: [string, string][] = [
+        ["0", t("platformPollManual")],
+        ["60", "60 s"],
+        ["120", "120 s"],
+        ["300", "300 s"],
+        ["600", "600 s"],
+      ];
+      if (!pollOpts.some(([v]) => v === String(pu.poll_interval_secs))) {
+        pollOpts.push([String(pu.poll_interval_secs), `${pu.poll_interval_secs} s`]);
+      }
+      const pollSel = select(pollOpts, String(pu.poll_interval_secs));
+      pollSel.onchange = () => void savePolicy({ poll_interval_secs: Number(pollSel.value) });
+
+      controls.push(
+        row(
+          field("platformUpdateChannel", chSel),
+          field("platformPollInterval", pollSel),
+          web.configured && toggle("platformAutoWeb", pu.auto_apply_web_client, (checked) =>
+            void savePolicy({ auto_apply_web_client: checked }),
+          ),
+          eng.configured && toggle("platformAutoEngine", pu.auto_apply_engine, (checked) =>
+            void savePolicy({ auto_apply_engine: checked }),
+          ),
+          !pu.busy && action(
+            t("platformUpdateCheck"),
+            () => trigger("studio/platform-update/check", { apply: false, async: false }),
+          ),
+          !pu.busy && (web.update_available || eng.update_available) && action(
+            t("platformUpdateApplyAll"),
+            () => trigger("studio/platform-update/apply", { target: "all", async: true }),
+            "primary",
+          ),
+        ),
+      );
+    }
+
+    const errLine = pu.last_error ? badge(pu.last_error, "bad") : false;
+    const detailLine = pu.busy && pu.detail ? muted(pu.detail) : false;
+
+    const historyBox = pu.history?.length
+      ? stack(
+          muted(t("platformHistory")),
+          ...pu.history.slice(0, 4).map((ev) =>
+            row(
+              badge(ev.ok ? "OK" : "ERR", ev.ok ? "ok" : "bad"),
+              mono(fmtTs(ev.ts_ms)),
+              mono(`${ev.kind}/${ev.target}`),
+              muted(ev.message),
+            ),
+          ),
+        )
+      : false;
+
+    const nodes: (Node | string)[] = [head, items];
+    for (const c of controls) {
+      if (c) nodes.push(c);
+    }
+    if (detailLine) nodes.push(detailLine);
+    if (errLine) nodes.push(errLine);
+    if (historyBox) nodes.push(historyBox);
+    body.replaceChildren(...nodes);
+  }
+
+  draw();
+  poll(ctx.signal, 3000, async () => {
+    if (!section.contains(document.activeElement) || current.busy) {
+      try {
+        await refreshStatus();
+      } catch {
+        /* ignore transient poll error */
+      }
+    }
+  });
+  return section;
 }

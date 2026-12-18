@@ -2213,3 +2213,102 @@ fn external_managed_git_sync_webhook_preserves_config_and_triggers_hot_reload() 
         "expected non-fatal offline hot-reload warning in logs: {logs_after}"
     );
 }
+
+#[test]
+fn platform_update_api_enforces_rbac_and_persists_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let client_dir = tmp.path().join("client");
+    fs::create_dir_all(client_dir.join("dist")).unwrap();
+    fs::write(client_dir.join("index.html"), "<!doctype html><html>ok</html>").unwrap();
+    fs::write(client_dir.join("dist/entry.js"), "console.log('v1');").unwrap();
+    fs::write(client_dir.join("dist/main.js"), "console.log('main');").unwrap();
+    fs::write(client_dir.join("dist/auth.js"), "console.log('auth');").unwrap();
+
+    let handle = spawn_for_test(StudioConfig {
+        http_port: 0,
+        data_dir: tmp.path().join("studio-data"),
+        workspace_root: workspace_root_dir(),
+        token: Some("owner-pu-tok".into()),
+        platform_update: dmrun_studio::platform_update::PlatformUpdateConfig {
+            channel: dmrun_studio::platform_update::UpdateChannel::Off,
+            client_dir: Some(client_dir.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let base = handle.base_url();
+    let owner = Some("owner-pu-tok");
+
+    // Issue a viewer token to verify RBAC blocks mutations.
+    let (st, issued) = http_json(
+        "POST",
+        &format!("{base}/api/v1/access/tokens"),
+        owner,
+        &[],
+        Some(&json!({ "label": "viewer-pu", "role": "viewer" })),
+    );
+    assert_eq!(st, 201, "{issued}");
+    let viewer_tok = issued["token"].as_str().unwrap().to_string();
+
+    // Viewer can read status via /studio/info and /studio/platform-update.
+    let (st, info) = http_json("GET", &format!("{base}/api/v1/studio/info"), Some(&viewer_tok), &[], None);
+    assert_eq!(st, 200, "{info}");
+    assert_eq!(info["info"]["platform_update"]["configured"], true);
+    assert_eq!(info["info"]["platform_update"]["channel"], "off");
+    assert_eq!(
+        info["info"]["platform_update"]["targets"]["web_client"]["configured"],
+        true
+    );
+
+    // Viewer gets 403 on config/check/apply/rollback mutations.
+    let (st, _) = http_json(
+        "PUT",
+        &format!("{base}/api/v1/studio/platform-update/config"),
+        Some(&viewer_tok),
+        &[],
+        Some(&json!({ "channel": "main" })),
+    );
+    assert_eq!(st, 403);
+    let (st, _) = http_json(
+        "POST",
+        &format!("{base}/api/v1/studio/platform-update/check"),
+        Some(&viewer_tok),
+        &[],
+        Some(&json!({})),
+    );
+    assert_eq!(st, 403);
+
+    // Owner updates runtime policy; target paths remain locked to CLI config.
+    let (st, updated) = http_json(
+        "PUT",
+        &format!("{base}/api/v1/studio/platform-update/config"),
+        owner,
+        &[],
+        Some(&json!({
+            "channel": "stable",
+            "poll_interval_secs": 300,
+            "auto_apply_web_client": true,
+            "auto_apply_engine": false
+        })),
+    );
+    assert_eq!(st, 200, "{updated}");
+    assert_eq!(updated["platform_update"]["channel"], "stable");
+    assert_eq!(updated["platform_update"]["poll_interval_secs"], 300);
+    assert_eq!(updated["platform_update"]["auto_apply_web_client"], true);
+    assert_eq!(updated["platform_update"]["auto_apply_engine"], false);
+    assert_eq!(
+        updated["platform_update"]["targets"]["web_client"]["client_dir"],
+        client_dir.display().to_string()
+    );
+
+    // Rejects invalid poll_interval_secs < 30 (other than 0).
+    let (st, _) = http_json(
+        "PUT",
+        &format!("{base}/api/v1/studio/platform-update/config"),
+        owner,
+        &[],
+        Some(&json!({ "poll_interval_secs": 5 })),
+    );
+    assert_eq!(st, 400);
+}

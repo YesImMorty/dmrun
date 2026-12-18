@@ -14,6 +14,17 @@
 #   # Exit with code 75 on self-replacement so systemd Restart=always picks up fresh CLI/env/binary
 #   DMRUN_STUDIO_REBOOT_EXIT_CODE=75
 #   DMRUN_STUDIO_REBOOT_EXE=/opt/dmrun/studio-active/dmrun
+#   # Optional: automated platform updates for Web Client + DMRun Engine + Studio UI
+#   # Use a dedicated Studio-writable symlink directory (/opt/dmrun/active/{game,studio})
+#   # pointed to by root-owned /opt/dmrun/game-active and /opt/dmrun/studio-active so
+#   # /opt/dmrun itself stays read-only under ProtectSystem=strict.
+#   DMRUN_STUDIO_UPDATE_CHANNEL=main
+#   DMRUN_STUDIO_UPDATE_POLL_SECS=120
+#   DMRUN_STUDIO_CLIENT_DIR=/opt/dmrun/client
+#   DMRUN_STUDIO_CLIENT_VERIFY_URL=http://127.0.0.1:8380
+#   DMRUN_STUDIO_RELEASES_DIR=/opt/dmrun/releases
+#   DMRUN_STUDIO_GAME_ACTIVE_LINK=/opt/dmrun/active/game
+#   DMRUN_STUDIO_STUDIO_ACTIVE_LINK=/opt/dmrun/active/studio
 
 [Unit]
 Description=DMRun Studio & Control Plane
@@ -57,6 +68,8 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/dmrun-studio
+# When enabling automated Web Client & Engine updates, also grant least-privilege write access:
+# ReadWritePaths=/var/lib/dmrun-studio /opt/dmrun/client /opt/dmrun/releases /opt/dmrun/active
 
 [Install]
 WantedBy=multi-user.target

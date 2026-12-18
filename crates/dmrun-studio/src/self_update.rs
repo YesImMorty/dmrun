@@ -237,6 +237,7 @@ impl SelfUpdater {
         operator: &OperatorManager,
         live_mapping: &LiveMappingManager,
         worlds: &Worlds,
+        platform_update_busy: bool,
     ) -> Vec<&'static str> {
         let mut reasons = Vec::new();
         if operator.managed_child_count() > 0 {
@@ -251,6 +252,9 @@ impl SelfUpdater {
         if worlds.active_count() > 0 {
             reasons.push("preview_world_active");
         }
+        if platform_update_busy {
+            reasons.push("platform_update_active");
+        }
         if self.active_interactive_reqs.load(Ordering::Acquire) > 0 {
             reasons.push("active_request");
         }
@@ -264,6 +268,7 @@ impl SelfUpdater {
         operator: &OperatorManager,
         live_mapping: &LiveMappingManager,
         worlds: &Worlds,
+        platform_update_busy: bool,
     ) {
         if self.restart_requested() {
             return;
@@ -309,7 +314,7 @@ impl SelfUpdater {
             return;
         }
 
-        let busy = self.busy_reasons(operator, live_mapping, worlds);
+        let busy = self.busy_reasons(operator, live_mapping, worlds, platform_update_busy);
         if !busy.is_empty() {
             return;
         }
@@ -337,10 +342,11 @@ impl SelfUpdater {
         operator: &OperatorManager,
         live_mapping: &LiveMappingManager,
         worlds: &Worlds,
+        platform_update_busy: bool,
     ) -> Result<(), Vec<&'static str>> {
         if !force {
             // Exclude the current manual restart request itself from blocking.
-            let mut busy = self.busy_reasons(operator, live_mapping, worlds);
+            let mut busy = self.busy_reasons(operator, live_mapping, worlds, platform_update_busy);
             busy.retain(|r| *r != "active_request");
             if !busy.is_empty() {
                 return Err(busy);
@@ -355,9 +361,10 @@ impl SelfUpdater {
         operator: &OperatorManager,
         live_mapping: &LiveMappingManager,
         worlds: &Worlds,
+        platform_update_busy: bool,
     ) -> Value {
         let staged = self.check_staged_now();
-        let busy = self.busy_reasons(operator, live_mapping, worlds);
+        let busy = self.busy_reasons(operator, live_mapping, worlds, platform_update_busy);
         let mode = if self.config.reboot_exit_code.is_some() {
             "supervisor_exit"
         } else {
