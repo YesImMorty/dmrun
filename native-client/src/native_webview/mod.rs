@@ -578,6 +578,18 @@ impl NativeWebViewHost {
         }
     }
 
+    /// Scale the underlying DirectComposition map visual during debounced live window resizing
+    /// (no-op on platforms without a DirectComposition visual tree).
+    pub fn set_map_scale(&self, sx: f32, sy: f32) {
+        match &self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.set_map_scale(sx, sy),
+            NativeWebViewInner::Stub(_) => {
+                let _ = (sx, sy);
+            }
+        }
+    }
+
     /// Navigate the WebView to a URL (e.g. `http://127.0.0.1:<port>/native-shell.html?token=<tok>`).
     /// Safe to call before [`NativeWebViewEvent::Ready`] — queued and applied automatically once ready.
     pub fn navigate(&mut self, url: &str) -> Result<(), String> {

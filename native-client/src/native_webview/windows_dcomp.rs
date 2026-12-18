@@ -19,7 +19,7 @@
 //!   chat/TGUI inputs, while `#stage` in `native-shell.ts` forwards bare-map clicks/hover/keys
 //!   back to Rust over the loopback WebSocket bridge.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs;
@@ -37,8 +37,8 @@ use webview2_com::{
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionTarget,
-    IDCompositionVisual, IDCompositionVisual2,
+    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionScaleTransform,
+    IDCompositionTarget, IDCompositionTransform, IDCompositionVisual, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -310,6 +310,8 @@ pub struct WindowsDCompHost {
     _dcomp_target: IDCompositionTarget,
     _root_visual: IDCompositionVisual,
     map_visual: IDCompositionVisual,
+    map_scale_transform: Option<IDCompositionScaleTransform>,
+    last_map_scale: Cell<(u32, u32)>,
     _ui_visual: IDCompositionVisual,
     state: Rc<RefCell<AsyncWebViewState>>,
 }
@@ -529,12 +531,15 @@ impl WindowsDCompHost {
             .map_err(|e| format!("CreateCoreWebView2EnvironmentWithOptions call failed: {e}"))?;
         }
 
+        let map_scale_transform = unsafe { dcomp_device.CreateScaleTransform().ok() };
         Ok(Self {
             hwnd,
             dcomp_device,
             _dcomp_target: dcomp_target,
             _root_visual: root_visual,
             map_visual,
+            map_scale_transform,
+            last_map_scale: Cell::new((1.0f32.to_bits(), 1.0f32.to_bits())),
             _ui_visual: ui_visual,
             state,
         })
@@ -543,6 +548,46 @@ impl WindowsDCompHost {
     /// Raw `IDCompositionVisual*` pointer for `wgpu::SurfaceTargetUnsafe::CompositionVisual`.
     pub fn map_composition_visual_ptr(&self) -> *mut c_void {
         self.map_visual.as_raw()
+    }
+
+    /// Apply a hardware DirectComposition scale transform to the bottom `wgpu` swapchain visual.
+    ///
+    /// Used during live drag-resize so DWM stretches the existing swapchain smoothly to the live
+    /// client rect at full FPS with ZERO `IDXGISwapChain3::ResizeBuffers()` / `wait_for_idle`
+    /// stalls, then resets cleanly back to `(1.0, 1.0)` once resize settles.
+    pub fn set_map_scale(&self, sx: f32, sy: f32) {
+        let sx = if sx.is_finite() && sx > 0.01 { sx } else { 1.0 };
+        let sy = if sy.is_finite() && sy > 0.01 { sy } else { 1.0 };
+        let is_identity = (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4;
+        let key = if is_identity {
+            (1.0f32.to_bits(), 1.0f32.to_bits())
+        } else {
+            (sx.to_bits(), sy.to_bits())
+        };
+        if self.last_map_scale.get() == key {
+            return;
+        }
+        if is_identity {
+            unsafe {
+                let _ = self
+                    .map_visual
+                    .SetTransform(None::<&IDCompositionTransform>);
+            }
+            self.last_map_scale.set(key);
+            self.commit();
+            return;
+        }
+        if let Some(ref tx) = self.map_scale_transform {
+            unsafe {
+                let _ = tx.SetCenterX2(0.0);
+                let _ = tx.SetCenterY2(0.0);
+                let _ = tx.SetScaleX2(sx);
+                let _ = tx.SetScaleY2(sy);
+                let _ = self.map_visual.SetTransform(tx);
+            }
+            self.last_map_scale.set(key);
+            self.commit();
+        }
     }
 
     /// Commit pending DirectComposition visual tree changes (call immediately after `surface.configure`).

@@ -101,6 +101,13 @@ use super::{
     default_user_data_dir,
 };
 
+/// GLib priority for `LinuxWakeSchedule::ImmediateIdle` (uncapped `vsync = false, max_fps = 0`).
+///
+/// MUST sit strictly BELOW `GTK_PRIORITY_RESIZE` (`110`) and `GDK_PRIORITY_REDRAW` (`120`) so
+/// uncapped rendering NEVER starves GTK window resizing or WebKitGTK overlay repaints, while
+/// staying ABOVE `G_PRIORITY_DEFAULT_IDLE` (`200`) so frame ticks stay responsive.
+pub(crate) const WAYLAND_UNCAPPED_IDLE_PRIORITY: i32 = 130;
+
 /// Explicit next-frame wakeup schedule requested by the tick callback when running
 /// on the zero-copy Wayland `wl_subsurface` presenter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -112,8 +119,8 @@ pub(crate) enum LinuxWakeSchedule {
     /// Schedule a precise one-shot `glib::timeout_add_local_once` after this delay
     /// (for `max_fps` caps, unfocused 30 FPS throttling, or GPU backpressure retry).
     After(Duration),
-    /// Schedule a one-shot `glib::idle_add_local_once` (`Priority::DEFAULT_IDLE`)
-    /// for uncapped `vsync = false, max_fps = 0` without starving GTK/WebKit input.
+    /// Schedule a one-shot idle at [`WAYLAND_UNCAPPED_IDLE_PRIORITY`] (`130`)
+    /// for uncapped `vsync = false, max_fps = 0` without starving GTK resize/redraw or input.
     ImmediateIdle,
 }
 
@@ -696,6 +703,56 @@ impl LinuxGtkHostHandle {
             .wayland
             .as_ref()
             .map_or(gtk_scale, |wl| wl.effective_scale(gtk_scale))
+    }
+
+    /// Return `true` when the active Wayland subsurface has `wp_viewporter` bound.
+    pub fn has_wayland_viewport(&self) -> bool {
+        self.inner
+            .borrow()
+            .wayland
+            .as_ref()
+            .is_some_and(|wl| !wl.is_unmapped() && wl.has_viewport())
+    }
+
+    /// Return the compositor's fractional scale numerator (in 1/120ths) if advertised.
+    pub fn wayland_preferred_scale_120(&self) -> Option<u32> {
+        self.inner
+            .borrow()
+            .wayland
+            .as_ref()
+            .filter(|wl| !wl.is_unmapped())
+            .and_then(|wl| wl.preferred_scale_120())
+    }
+
+    /// Synchronize the Wayland subsurface's `wl_subsurface` position and `wp_viewport`
+    /// destination to the tight logical map rect `(sub_x, sub_y, sub_w, sub_h)` and return
+    /// the target physical swapchain dimensions `(width, height)`.
+    pub fn sync_wayland_subsurface_rect(
+        &self,
+        sub_x: i32,
+        sub_y: i32,
+        sub_w: i32,
+        sub_h: i32,
+    ) -> Option<(u32, u32)> {
+        let (buf, pos_changed, canvas) = {
+            let mut inner = self.inner.borrow_mut();
+            let gtk_scale = inner.window.scale_factor().max(1);
+            if let Some(gdk_win) = inner.window.window() {
+                gdk_win.set_opaque_region(None);
+            }
+            let wl = inner.wayland.as_mut()?;
+            if wl.is_unmapped() {
+                return None;
+            }
+            let (buf, pos_changed) = wl.sync_subsurface_rect(sub_x, sub_y, sub_w, sub_h, gtk_scale);
+            (buf, pos_changed, inner.canvas.clone())
+        };
+        if pos_changed {
+            // Wayland `wl_subsurface.set_position` is double-buffered on the parent GTK surface;
+            // queue a tiny redraw if no cutout draw was already scheduled so GDK commits promptly.
+            canvas.queue_draw_area(0, 0, 1, 1);
+        }
+        Some(buf)
     }
 
     /// Synchronize the Wayland subsurface's `wp_viewport` destination (or fallback buffer scale)
@@ -1640,7 +1697,7 @@ impl LinuxGtkOverlayHost {
                     let t_cb = Rc::clone(timer_id);
                     let i_cb = Rc::clone(idle_id);
                     let id = gtk::glib::idle_add_local_full(
-                        gtk::glib::Priority::DEFAULT,
+                        gtk::glib::Priority::from(WAYLAND_UNCAPPED_IDLE_PRIORITY),
                         move || {
                             i_cb.set(None);
                             let _ = run_wayland_tick(&d_cb, &h_cb, &t_cb, &i_cb, None);
@@ -2495,6 +2552,19 @@ mod tests {
         assert_eq!(
             compute_glib_timer_delay(Duration::from_micros(8_333)),
             Duration::from_millis(9)
+        );
+    }
+
+    #[test]
+    fn wayland_uncapped_idle_priority_never_starves_gtk_resize_or_redraw() {
+        // GTK_PRIORITY_RESIZE = 110, GDK_PRIORITY_REDRAW = 120, G_PRIORITY_DEFAULT_IDLE = 200.
+        assert!(
+            WAYLAND_UNCAPPED_IDLE_PRIORITY > 120,
+            "ImmediateIdle must run below GDK_PRIORITY_REDRAW (120) so uncapped FPS never freezes resize/UI"
+        );
+        assert!(
+            WAYLAND_UNCAPPED_IDLE_PRIORITY < 200,
+            "ImmediateIdle should stay above generic G_PRIORITY_DEFAULT_IDLE (200)"
         );
     }
 }

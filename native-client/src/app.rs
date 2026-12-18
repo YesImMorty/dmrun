@@ -1091,6 +1091,113 @@ pub(crate) fn coalesce_ui_bridge_events(events: Vec<UiBridgeEvent>) -> Vec<UiBri
     out
 }
 
+/// Settle window before committing a heavy GPU swapchain reallocation (`surface.configure`)
+/// during continuous window resizing (Wayland WM resize animations / Win32 drag-resize).
+///
+/// While resizing, hardware compositor scaling (`wp_viewport` on Wayland, `IDCompositionScaleTransform`
+/// on Windows DirectComposition) stretches the existing swapchain seamlessly at full FPS with
+/// ZERO `VkSwapchainKHR` / `IDXGISwapChain3::ResizeBuffers` `wait_for_idle` stalls, then executes
+/// a single crisp native-resolution `surface.configure` once the resize settles.
+pub(crate) const SWAPCHAIN_RESIZE_SETTLE: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SwapchainResizeDebouncer {
+    pending: Option<(u32, u32)>,
+    last_change: Option<Instant>,
+}
+
+impl SwapchainResizeDebouncer {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn request(&mut self, current: (u32, u32), target: (u32, u32), now: Instant) {
+        let tgt = (target.0.max(1), target.1.max(1));
+        if tgt == current {
+            self.clear();
+            return;
+        }
+        if self.pending != Some(tgt) {
+            self.pending = Some(tgt);
+            self.last_change = Some(now);
+        }
+    }
+
+    pub(crate) fn take_ready(&mut self, current: (u32, u32), now: Instant) -> Option<(u32, u32)> {
+        let target = self.pending?;
+        if target == current {
+            self.clear();
+            return None;
+        }
+        if self
+            .last_change
+            .is_none_or(|t| now.saturating_duration_since(t) >= SWAPCHAIN_RESIZE_SETTLE)
+        {
+            self.clear();
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn remaining(&self, now: Instant) -> Option<Duration> {
+        let _ = self.pending?;
+        let since = self
+            .last_change
+            .map_or(SWAPCHAIN_RESIZE_SETTLE, |t| now.saturating_duration_since(t));
+        Some(SWAPCHAIN_RESIZE_SETTLE.saturating_sub(since))
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.pending = None;
+        self.last_change = None;
+    }
+}
+
+/// Map a live window-physical `#stage` rectangle `[x, y, w, h]` into swapchain buffer coordinates
+/// while the compositor is hardware-scaling an older swapchain `(surf_w, surf_h)` onto the live
+/// client window `(win_w, win_h)`. Identity when `surf == win`.
+#[inline]
+pub(crate) fn scale_stage_rect_for_swapchain(
+    stage_win_phys: [u32; 4],
+    win_phys: (u32, u32),
+    surf_phys: (u32, u32),
+) -> [u32; 4] {
+    let sw = surf_phys.0.max(1);
+    let sh = surf_phys.1.max(1);
+    let ww = win_phys.0.max(1);
+    let wh = win_phys.1.max(1);
+    if sw == ww && sh == wh {
+        let x = stage_win_phys[0].min(sw.saturating_sub(1));
+        let y = stage_win_phys[1].min(sh.saturating_sub(1));
+        let w = stage_win_phys[2].max(1).min(sw.saturating_sub(x).max(1));
+        let h = stage_win_phys[3].max(1).min(sh.saturating_sub(y).max(1));
+        return [x, y, w, h];
+    }
+    let sx = (sw as f64) / (ww as f64);
+    let sy = (sh as f64) / (wh as f64);
+    let x0 = ((stage_win_phys[0] as f64) * sx)
+        .floor()
+        .clamp(0.0, (sw - 1) as f64) as u32;
+    let y0 = ((stage_win_phys[1] as f64) * sy)
+        .floor()
+        .clamp(0.0, (sh - 1) as f64) as u32;
+    let x1 = (((stage_win_phys[0].saturating_add(stage_win_phys[2])) as f64) * sx)
+        .ceil()
+        .clamp((x0 + 1) as f64, sw as f64) as u32;
+    let y1 = (((stage_win_phys[1].saturating_add(stage_win_phys[3])) as f64) * sy)
+        .ceil()
+        .clamp((y0 + 1) as f64, sh as f64) as u32;
+    [x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)]
+}
+
 /// Sanitize user-configured FPS limit (`0` = unlimited, otherwise clamped `15..=1000`).
 #[inline]
 pub fn sanitize_max_fps(raw: u32) -> u32 {
@@ -1544,6 +1651,9 @@ pub struct DmrunApp {
     key_mods_alt: bool,
     pending_webview_move: Option<(f32, f32, WebViewModifierKeys)>,
     pending_surface_resize: Option<(u32, u32)>,
+    live_window_phys_size: Option<(u32, u32)>,
+    swapchain_resize_debouncer: SwapchainResizeDebouncer,
+    last_resize_logical_grid: Option<[u32; 2]>,
     cached_scale_factor: f64,
     last_ws_viewport: Option<(u32, u32, u32, u32)>,
     last_webview_viewport: Option<WebViewViewport>,
@@ -1790,6 +1900,9 @@ impl DmrunApp {
             key_mods_alt: false,
             pending_webview_move: None,
             pending_surface_resize: None,
+            live_window_phys_size: None,
+            swapchain_resize_debouncer: SwapchainResizeDebouncer::new(),
+            last_resize_logical_grid: None,
             cached_scale_factor: 1.0,
             last_ws_viewport: None,
             last_webview_viewport: None,
@@ -3761,10 +3874,14 @@ impl DmrunApp {
         if !self.telemetry_stream_enabled && !self.workspace.show_perf_hud {
             return;
         }
-        let min_interval = if self.window_focused {
-            Duration::from_millis(250)
-        } else {
+        let min_interval = if !self.window_focused {
             Duration::from_millis(2000)
+        } else if cfg!(target_os = "linux") {
+            // Match `push_status_telemetry` (500 ms) so Linux GTK3 WebKitGTK doesn't perform
+            // 4 full-window BufferSHM redraws/sec whenever F3 HUD or Settings telemetry is open.
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(250)
         };
         if self.last_telemetry_push.elapsed() < min_interval {
             return;
@@ -3971,6 +4088,7 @@ impl DmrunApp {
     /// margin can appear during startup, reveal, resize, or DPI scale changes.
     fn sync_window_and_webview_bounds(&mut self, state: &mut GpuSurfaceState) {
         self.pending_surface_resize = None;
+        self.swapchain_resize_debouncer.clear();
         let win_size = state.window.inner_size();
         #[cfg(all(target_os = "windows", feature = "webview"))]
         let (w, h) =
@@ -3980,6 +4098,7 @@ impl DmrunApp {
         let (w, h) = (win_size.width, win_size.height);
 
         if w > 0 && h > 0 {
+            self.live_window_phys_size = Some((w, h));
             let size_changed = state.surface_config.width != w || state.surface_config.height != h;
             if size_changed {
                 state.surface_config.width = w;
@@ -3991,6 +4110,7 @@ impl DmrunApp {
                 self.static_present_count = 0;
             }
             if let Some(host) = state.native_webview.as_mut() {
+                host.set_map_scale(1.0, 1.0);
                 let _ = host.resize(w, h, self.cached_scale_factor);
                 // `host.resize()` already commits DirectComposition once controller is ready.
                 if size_changed && !host.is_ready() {
@@ -5916,6 +6036,7 @@ impl DmrunApp {
         }
         if sync_win_fullscreen_bounds {
             self.pending_surface_resize = None;
+            self.swapchain_resize_debouncer.clear();
             // Synchronously resize swapchain & WebView2 to the real client rect (covers taskbar cleanly).
             #[cfg(all(target_os = "windows", feature = "webview"))]
             if let Some((w, h)) =
@@ -5924,6 +6045,7 @@ impl DmrunApp {
                 )
             {
                 if w > 0 && h > 0 {
+                    self.live_window_phys_size = Some((w, h));
                     let size_changed =
                         state.surface_config.width != w || state.surface_config.height != h;
                     if size_changed {
@@ -5934,6 +6056,7 @@ impl DmrunApp {
                             .configure(&state.gpu.device, &state.surface_config);
                     }
                     if let Some(host) = state.native_webview.as_mut() {
+                        host.set_map_scale(1.0, 1.0);
                         let _ = host.resize(w, h, self.cached_scale_factor);
                         if size_changed && !host.is_ready() {
                             host.commit();
@@ -5944,26 +6067,61 @@ impl DmrunApp {
             #[cfg(not(all(target_os = "windows", feature = "webview")))]
             let _ = sync_win_fullscreen_bounds;
         }
+        let resize_now = Instant::now();
         if let Some((w, h)) = self.pending_surface_resize.take() {
             if w > 0 && h > 0 {
-                let size_changed =
-                    state.surface_config.width != w || state.surface_config.height != h;
-                if size_changed {
-                    state.surface_config.width = w;
-                    state.surface_config.height = h;
-                    state
-                        .surface
-                        .configure(&state.gpu.device, &state.surface_config);
+                self.live_window_phys_size = Some((w, h));
+                let cur_surf = (state.surface_config.width, state.surface_config.height);
+                let use_dcomp_debounce =
+                    state.native_webview.is_some() && self.pending_initial_reveal.is_none();
+                if use_dcomp_debounce {
+                    self.swapchain_resize_debouncer
+                        .request(cur_surf, (w, h), resize_now);
+                    if let Some(host) = state.native_webview.as_mut() {
+                        let sx = (w as f32) / (cur_surf.0.max(1) as f32);
+                        let sy = (h as f32) / (cur_surf.1.max(1) as f32);
+                        host.set_map_scale(sx, sy);
+                        let _ = host.resize(w, h, self.cached_scale_factor);
+                    }
                     self.swapchain_dirty = true;
                     self.static_present_count = 0;
-                }
-                if let Some(host) = state.native_webview.as_mut() {
-                    let _ = host.resize(w, h, self.cached_scale_factor);
-                    if size_changed && !host.is_ready() {
-                        host.commit();
+                } else {
+                    self.swapchain_resize_debouncer.clear();
+                    let size_changed = cur_surf != (w, h);
+                    if size_changed {
+                        state.surface_config.width = w;
+                        state.surface_config.height = h;
+                        state
+                            .surface
+                            .configure(&state.gpu.device, &state.surface_config);
+                        self.swapchain_dirty = true;
+                        self.static_present_count = 0;
+                    }
+                    if let Some(host) = state.native_webview.as_mut() {
+                        host.set_map_scale(1.0, 1.0);
+                        let _ = host.resize(w, h, self.cached_scale_factor);
+                        if size_changed && !host.is_ready() {
+                            host.commit();
+                        }
                     }
                 }
             }
+        }
+        if let Some((rw, rh)) = self.swapchain_resize_debouncer.take_ready(
+            (state.surface_config.width, state.surface_config.height),
+            resize_now,
+        ) {
+            state.surface_config.width = rw;
+            state.surface_config.height = rh;
+            state
+                .surface
+                .configure(&state.gpu.device, &state.surface_config);
+            if let Some(host) = state.native_webview.as_ref() {
+                host.set_map_scale(1.0, 1.0);
+                host.commit();
+            }
+            self.swapchain_dirty = true;
+            self.static_present_count = 0;
         }
         if self.pending_open_launcher {
             self.pending_open_launcher = false;
@@ -6343,28 +6501,49 @@ impl DmrunApp {
             }
             self.flush_pending_animations(comp, sim_dt as f64, now_s);
             let logical = self.camera.logical_view_size();
-            let stage_bounds = if let Some(sv) = comp.stage_viewport() {
-                [sv.x, sv.y, sv.width.max(1), sv.height.max(1)]
-            } else {
+            let surf_phys = (
+                state.surface_config.width.max(1),
+                state.surface_config.height.max(1),
+            );
+            let win_phys = self.live_window_phys_size.unwrap_or(surf_phys);
+            let stage_bounds_win = if let Some(sr) = self.stage_rect {
                 [
-                    0,
-                    0,
-                    state.surface_config.width.max(1),
-                    state.surface_config.height.max(1),
+                    sr.phys_x.max(0) as u32,
+                    sr.phys_y.max(0) as u32,
+                    sr.phys_w.max(1),
+                    sr.phys_h.max(1),
                 ]
+            } else {
+                [0, 0, win_phys.0, win_phys.1]
             };
+            let stage_in_surf =
+                scale_stage_rect_for_swapchain(stage_bounds_win, win_phys, surf_phys);
+            comp.set_stage_viewport(
+                stage_in_surf[0],
+                stage_in_surf[1],
+                stage_in_surf[2],
+                stage_in_surf[3],
+            );
             let cfg = comp.viewport_config();
             let (out_w, out_h) = compute_optimal_output_dims(
-                Some(stage_bounds),
+                Some(stage_bounds_win),
                 [logical.x.get(), logical.y.get()],
                 &cfg,
                 self.config.render.resolution_scale,
                 self.config.render.preset,
                 memory_tier,
             );
-            if comp.resize_output(&state.gpu.device, out_w, out_h) {
-                self.swapchain_dirty = true;
-                self.static_present_count = 0;
+            let logical_grid = [
+                logical.x.get().round().max(1.0) as u32,
+                logical.y.get().round().max(1.0) as u32,
+            ];
+            let logical_grid_changed = self.last_resize_logical_grid != Some(logical_grid);
+            if !self.swapchain_resize_debouncer.is_pending() || logical_grid_changed {
+                self.last_resize_logical_grid = Some(logical_grid);
+                if comp.resize_output(&state.gpu.device, out_w, out_h) {
+                    self.swapchain_dirty = true;
+                    self.static_present_count = 0;
+                }
             }
             comp.notify_view_revision(self.view_rev);
             comp.set_render_graph_telemetry_enabled(
@@ -6395,10 +6574,18 @@ impl DmrunApp {
             let surface_texture = match state.surface.get_current_texture() {
                 Ok(tex) => tex,
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                    self.swapchain_resize_debouncer.clear();
+                    if let Some((lw, lh)) = self.live_window_phys_size {
+                        if lw > 0 && lh > 0 {
+                            state.surface_config.width = lw;
+                            state.surface_config.height = lh;
+                        }
+                    }
                     state
                         .surface
                         .configure(&state.gpu.device, &state.surface_config);
                     if let Some(host) = state.native_webview.as_ref() {
+                        host.set_map_scale(1.0, 1.0);
                         host.commit();
                     }
                     self.swapchain_dirty = true;
@@ -7970,7 +8157,13 @@ impl ApplicationHandler for DmrunApp {
             return;
         }
         let now = Instant::now();
-        let due = self.next_redraw_at.unwrap_or(now);
+        let mut due = self.next_redraw_at.unwrap_or(now);
+        if let Some(rem) = self.swapchain_resize_debouncer.remaining(now) {
+            let settle_due = now + rem;
+            if settle_due < due {
+                due = settle_due;
+            }
+        }
         if now >= due {
             if let Some(state) = self.gpu_state.as_ref() {
                 state.window.request_redraw();
@@ -12292,5 +12485,53 @@ mod tests {
             positional.initial_replay.as_deref(),
             Some("/tmp/local-clip.dmrec")
         );
+    }
+
+    #[test]
+    fn swapchain_resize_debouncer_batches_live_resize_and_settles_once() {
+        let mut deb = SwapchainResizeDebouncer::new();
+        let t0 = Instant::now();
+        // Continuous live resize events every 16 ms must NOT trigger swapchain reconfigure mid-drag.
+        for step in 1..=6u32 {
+            let now = t0 + Duration::from_millis(u64::from(step) * 16);
+            deb.request((1000, 800), (1000 + step * 40, 800 + step * 20), now);
+            assert!(deb.is_pending());
+            assert_eq!(deb.take_ready((1000, 800), now), None);
+        }
+        let last_event = t0 + Duration::from_millis(96);
+        // Before settle window expires -> still pending.
+        assert_eq!(
+            deb.take_ready((1000, 800), last_event + Duration::from_millis(50)),
+            None
+        );
+        assert!(deb.remaining(last_event + Duration::from_millis(50)).unwrap() > Duration::ZERO);
+        // After settle window expires -> commits ONE reconfigure with the latest size.
+        assert_eq!(
+            deb.take_ready((1000, 800), last_event + SWAPCHAIN_RESIZE_SETTLE),
+            Some((1240, 920))
+        );
+        assert!(!deb.is_pending());
+        // Returning back to current swapchain size clears pending without reconfiguring.
+        deb.request((1240, 920), (1400, 1000), last_event + Duration::from_millis(200));
+        assert!(deb.is_pending());
+        deb.request((1240, 920), (1240, 920), last_event + Duration::from_millis(210));
+        assert!(!deb.is_pending());
+    }
+
+    #[test]
+    fn scale_stage_rect_for_swapchain_preserves_alignment_during_dcomp_stretch() {
+        // Identity when swapchain matches window size.
+        assert_eq!(
+            scale_stage_rect_for_swapchain([0, 45, 2000, 1500], (2560, 1545), (2560, 1545)),
+            [0, 45, 2000, 1500]
+        );
+        // Window grew 2x horizontally while swapchain is still 1000x1000 -> stage maps to 0..500.
+        assert_eq!(
+            scale_stage_rect_for_swapchain([0, 100, 1000, 900], (2000, 1000), (1000, 1000)),
+            [0, 100, 500, 900]
+        );
+        // Window shrank to half width while swapchain is still 2000x1000 -> clamped cleanly.
+        let r = scale_stage_rect_for_swapchain([0, 50, 800, 950], (1000, 1000), (2000, 1000));
+        assert_eq!(r, [0, 50, 1600, 950]);
     }
 }

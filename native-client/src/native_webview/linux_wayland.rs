@@ -527,6 +527,8 @@ pub struct WaylandSubsurfaceHost {
     compositor_version: u32,
     raw_display: NonNull<c_void>,
     raw_child_surface: NonNull<c_void>,
+    last_sub_x: i32,
+    last_sub_y: i32,
     last_logical_w: i32,
     last_logical_h: i32,
     last_buffer_scale: i32,
@@ -704,6 +706,8 @@ impl WaylandSubsurfaceHost {
             compositor_version,
             raw_display,
             raw_child_surface,
+            last_sub_x: 0,
+            last_sub_y: 0,
             last_logical_w: lw,
             last_logical_h: lh,
             last_buffer_scale: applied_buffer_scale,
@@ -753,25 +757,46 @@ impl WaylandSubsurfaceHost {
         )
     }
 
-    /// Synchronize `wp_viewport.set_destination(logical_w, logical_h)` (or `set_buffer_scale`
-    /// when `wp_viewporter` is unavailable) and return the exact physical swapchain buffer
-    /// dimensions `(buf_w, buf_h)` (never 0).
-    pub fn sync_geometry(
+    /// Synchronize `wl_subsurface.set_position(sub_x, sub_y)` and
+    /// `wp_viewport.set_destination(logical_w, logical_h)` (or `set_buffer_scale` when
+    /// `wp_viewporter` is unavailable), returning `((buf_w, buf_h), position_changed)`.
+    ///
+    /// When `position_changed` is `true`, the caller must ensure the parent GTK surface commits
+    /// because Wayland `wl_subsurface.set_position` is double-buffered on the parent surface.
+    pub fn sync_subsurface_rect(
         &mut self,
+        sub_x: i32,
+        sub_y: i32,
         logical_w: i32,
         logical_h: i32,
         gtk_scale: i32,
-    ) -> (u32, u32) {
+    ) -> ((u32, u32), bool) {
+        let sx = sub_x.max(0);
+        let sy = sub_y.max(0);
         let lw = logical_w.max(1);
         let lh = logical_h.max(1);
         let scale_int = gtk_scale.max(1);
+        let mut position_changed = false;
 
         if !self.unmapped && !self.torn_down {
             if let Some(ref vp) = self.viewport {
+                let mut flushed = false;
+                if sx != self.last_sub_x || sy != self.last_sub_y {
+                    if let Some(ref sub) = self.subsurface {
+                        sub.set_position(sx, sy);
+                    }
+                    self.last_sub_x = sx;
+                    self.last_sub_y = sy;
+                    position_changed = true;
+                    flushed = true;
+                }
                 if lw != self.last_logical_w || lh != self.last_logical_h {
                     vp.set_destination(lw, lh);
                     self.last_logical_w = lw;
                     self.last_logical_h = lh;
+                    flushed = true;
+                }
+                if flushed {
                     let _ = self.conn.flush();
                 }
             } else {
@@ -789,13 +814,27 @@ impl WaylandSubsurfaceHost {
             }
         }
 
-        compute_wayland_buffer_size(
+        let buf = compute_wayland_buffer_size(
             lw,
             lh,
             self.state.preferred_scale_120,
             self.viewport.is_some(),
             scale_int,
-        )
+        );
+        (buf, position_changed)
+    }
+
+    /// Synchronize `wp_viewport.set_destination(logical_w, logical_h)` (or `set_buffer_scale`
+    /// when `wp_viewporter` is unavailable) at origin `(0, 0)` and return the exact physical
+    /// swapchain buffer dimensions `(buf_w, buf_h)` (never 0).
+    pub fn sync_geometry(
+        &mut self,
+        logical_w: i32,
+        logical_h: i32,
+        gtk_scale: i32,
+    ) -> (u32, u32) {
+        self.sync_subsurface_rect(0, 0, logical_w, logical_h, gtk_scale)
+            .0
     }
 
     /// Arm `child_surface.frame()` if no frame callback is currently pending.
