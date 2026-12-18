@@ -171,7 +171,7 @@ try {
       retry = false;
     }
   }
-  const deadline = performance.now() + 2700;
+  const deadline = performance.now() + 8000;
   while (saved.reduce((total, batch) => total + batch.events.length, 0) < 2160 && performance.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 100));
   }

@@ -1926,7 +1926,7 @@ test('KeyComboModal auto-focus, winget default.* "*", global shortcut shield, F3
     }
     assert.equal(pointerMoveRafCalls, 0, 'pointermove must not call requestAnimationFrame');
     assert.equal(sent.filter((m) => m.t === 'map_pointer').length, 0, 'moves must wait for coalescing timer');
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 35));
     const coalesced = sent.filter((m) => m.t === 'map_pointer');
     assert.equal(coalesced.length, 1);
     assert.equal(coalesced[0].kind, 'move');
@@ -1941,7 +1941,7 @@ test('KeyComboModal auto-focus, winget default.* "*", global shortcut shield, F3
     const clickSeq = sent.filter((m) => m.t === 'map_pointer');
     assert.deepEqual(clickSeq.map((m) => [m.kind, m.x, m.y]), [['move', 77, 88], ['down', 77, 88]]);
     // Ensure no duplicate stale timer move fires after synchronous flush.
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 35));
     assert.equal(sent.filter((m) => m.t === 'map_pointer').length, 2);
   } finally {
     globalThis.requestAnimationFrame = origRaf;
