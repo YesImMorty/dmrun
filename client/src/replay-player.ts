@@ -441,6 +441,32 @@ export class ReplayWorld {
   mobs:ReplayMob[] = [];
   wt = 0;
   constructor(private locked=false) {}
+  seedBase(base: Map<string, Atom[]>) {
+    this.chunks.clear();
+    for (const [key, rows] of base) {
+      this.chunks.set(key, rows);
+      if (!this.screenMasters.length) {
+        for (const row of rows) {
+          scanAtomRowPlanes(
+            row,
+            this.lightingPlanes,
+            this.overlayLightingPlanes,
+            this.maskPlanes,
+            this.additivePlanes,
+            this.usedPlanes,
+          );
+        }
+      }
+    }
+  }
+  snapshotChunks(): Map<string, Atom[]> {
+    const out = new Map<string, Atom[]>();
+    for (const [k, rows] of this.chunks) out.set(k, rows.slice());
+    return out;
+  }
+  snapshotScreenMasters(): ScreenObj[] {
+    return this.screenMasters.slice();
+  }
   apply(t:ReplayTick) {
     this.wt = t.wt;
     if (t.mobs) this.mobs = t.mobs.filter(visible);
@@ -462,11 +488,36 @@ export class ReplayWorld {
       return;
     }
     for (const c of t.chunks ?? []) {
-      const key = [c.z,c.cx,c.cy].join('/');
-      if (c.rows.length) {
-        this.chunks.set(key,c.rows);
+      const key = `${c.z}/${c.cx}/${c.cy}`;
+      let nextRows: Atom[] | undefined;
+      if (Array.isArray(c.rows)) {
+        nextRows = c.rows;
+      } else if (c.put?.length || c.del?.length) {
+        const prev = this.chunks.get(key) ?? [];
+        const delSet = c.del?.length ? new Set(c.del) : undefined;
+        const putMap = new Map<number, Atom>();
+        for (const r of c.put ?? []) putMap.set(r[0], r);
+        const merged: Atom[] = [];
+        for (const r of prev) {
+          const id = r[0];
+          if (delSet?.has(id)) continue;
+          const rep = putMap.get(id);
+          if (rep !== undefined) {
+            merged.push(rep);
+            putMap.delete(id);
+          } else {
+            merged.push(r);
+          }
+        }
+        for (const r of putMap.values()) merged.push(r);
+        nextRows = merged;
+      }
+      if (nextRows === undefined) continue;
+      if (nextRows.length) {
+        this.chunks.set(key, nextRows);
         if (!this.screenMasters.length) {
-          for (const row of c.rows) {
+          const toScan = Array.isArray(c.rows) ? nextRows : (c.put ?? []);
+          for (const row of toScan) {
             scanAtomRowPlanes(
               row,
               this.lightingPlanes,
@@ -545,6 +596,9 @@ export class ReplayPlayer {
       chat: [],
     };
   }
+  get rate(): number {
+    return this.tickRate;
+  }
   private draw() {
     const s = this.state;
     s.mobs = this.world.mobs;
@@ -601,7 +655,14 @@ export class ReplayPlayer {
       for (let i=cursor;i<segments.length && segments[i].start_tick<=tick;i++) {
         const body = await this.archive.segment(i,tick);
         if (generation!==this.generation) return;
-        if (i!==cursor && body.keyframe) world=new ReplayWorld(s.pov);
+        if (body.keyframe && (i!==cursor || rebuild)) {
+          world=new ReplayWorld(s.pov);
+          if (body.from_base && !s.pov) {
+            const base = await this.archive.baseChunks(i);
+            if (generation!==this.generation) return;
+            world.seedBase(base);
+          }
+        }
         cursor=i;
         for (const t of body.ticks) {
           if (t.tick>tick) break;

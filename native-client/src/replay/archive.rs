@@ -4,10 +4,15 @@ use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     time::Duration,
 };
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 pub const FULL_WORLD: u32 = 1;
 pub const POV_SINGLE_VIEW: u32 = 2;
@@ -42,6 +47,13 @@ pub struct Entry {
     pub offset: u64,
     pub byte_len: u64,
     pub keyframe: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_base: bool,
+}
+
+pub struct DecodedSegment {
+    pub from_base: bool,
+    pub ticks: Vec<Value>,
 }
 #[derive(Serialize, Deserialize, Default)]
 pub struct Index {
@@ -116,6 +128,7 @@ pub struct Archive {
     pub index: Index,
     pub flags: u32,
     keys: Vec<usize>,
+    base_cache: HashMap<usize, Vec<((i32, i32, i32), Vec<Value>)>>,
 }
 fn word(bytes: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
@@ -205,6 +218,7 @@ impl Archive {
             index,
             flags,
             keys,
+            base_cache: HashMap::new(),
         })
     }
     pub fn keyframe(&self, tick: u32) -> usize {
@@ -213,7 +227,7 @@ impl Archive {
             .partition_point(|&i| self.index.segments[i].start_tick <= tick)
             .saturating_sub(1)]
     }
-    pub fn segment(&mut self, i: usize) -> Result<Vec<Value>> {
+    pub fn segment(&mut self, i: usize) -> Result<DecodedSegment> {
         let e = self.index.segments.get(i).ok_or("Missing segment")?;
         let b = self.src.read(e.offset, e.byte_len)?;
         let size = word(&b, 16) as usize;
@@ -243,6 +257,8 @@ impl Archive {
         #[derive(Deserialize)]
         struct Body {
             keyframe: bool,
+            #[serde(default)]
+            from_base: bool,
             ticks: Vec<Value>,
         }
         let body: Body = serde_json::from_slice(raw)?;
@@ -260,12 +276,56 @@ impl Archive {
             }
             prev = Some(n);
         }
-        Ok(body.ticks)
+        Ok(DecodedSegment {
+            from_base: body.from_base,
+            ticks: body.ticks,
+        })
+    }
+
+    pub fn base_chunks(&mut self, before_segment: usize) -> Result<Vec<((i32, i32, i32), Vec<Value>)>> {
+        let mut out = Vec::new();
+        let limit = before_segment.min(self.index.segments.len());
+        let indices: Vec<usize> = (0..limit)
+            .filter(|&i| self.index.segments[i].has_base)
+            .collect();
+        for idx in indices {
+            if !self.base_cache.contains_key(&idx) {
+                let seg = self.segment(idx)?;
+                let mut entries = Vec::new();
+                for tick in &seg.ticks {
+                    if let Some(chunks) = tick.get("chunks").and_then(Value::as_array) {
+                        for c in chunks {
+                            if c.get("base").and_then(Value::as_bool) != Some(true) {
+                                continue;
+                            }
+                            let (Some(z), Some(cx), Some(cy)) = (
+                                c.get("z").and_then(Value::as_i64),
+                                c.get("cx").and_then(Value::as_i64),
+                                c.get("cy").and_then(Value::as_i64),
+                            ) else {
+                                continue;
+                            };
+                            let rows = c
+                                .get("rows")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            entries.push(((z as i32, cx as i32, cy as i32), rows));
+                        }
+                    }
+                }
+                self.base_cache.insert(idx, entries);
+            }
+            if let Some(cached) = self.base_cache.get(&idx) {
+                out.extend(cached.iter().cloned());
+            }
+        }
+        Ok(out)
     }
 }
 
 pub fn compress(raw: &[u8]) -> Result<Vec<u8>> {
-    let mut z = DeflateEncoder::new(Vec::new(), Compression::fast());
+    let mut z = DeflateEncoder::new(Vec::new(), Compression::default());
     z.write_all(raw)?;
     Ok(z.finish()?)
 }
@@ -300,6 +360,11 @@ pub(super) fn encode_stream(
         if raw.len() > LIMIT || z.len() + 24 > LIMIT {
             return Err("Clip segment too large".into());
         }
+        let has_base = ticks.iter().any(|t| {
+            t.get("chunks")
+                .and_then(Value::as_array)
+                .is_some_and(|cs| cs.iter().any(|c| c.get("base").and_then(Value::as_bool) == Some(true)))
+        });
         let e = Entry {
             id: index.segments.len() as u32,
             start_tick: first["tick"].as_u64().ok_or("tick")?.try_into()?,
@@ -309,6 +374,7 @@ pub(super) fn encode_stream(
             offset: out.len() as u64,
             byte_len: z.len() as u64 + 24,
             keyframe: body["keyframe"] == true,
+            has_base,
         };
         for n in [
             e.id,

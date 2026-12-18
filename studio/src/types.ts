@@ -100,6 +100,7 @@ export interface ReplayArchive {
   download_url?: string;
   watch_url?: string;
   admin_track?: boolean;
+  recovered?: boolean;
   published?: boolean;
 }
 export interface LocalReplay extends ReplayArchive {

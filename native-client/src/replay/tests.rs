@@ -455,3 +455,51 @@ fn replay_jump_chat_coords_markers_and_mob_metadata() {
         assert_eq!(view(&sought).cz, Some(2));
     });
 }
+
+#[test]
+fn from_base_keyframe_and_row_level_patches_roundtrip() {
+    let bytes = encode(
+        &header(),
+        FULL_WORLD,
+        [
+            json!({
+                "keyframe": true,
+                "world_time_start": 0.0,
+                "ticks": [{
+                    "tick": 0, "wt": 0.0,
+                    "chunks": [{"z":1,"cx":0,"cy":0,"base":true,"rows":[[1,10,10,1,"floor",{}],[2,11,10,1,"mob",{}]]}]
+                }]
+            }),
+            json!({
+                "keyframe": false,
+                "world_time_start": 1.0,
+                "ticks": [
+                    {"tick": 1, "wt": 1.0, "chunks": [{"z":1,"cx":0,"cy":0,"put":[[2,12,10,1,"mob",{}]]}]},
+                    {"tick": 2, "wt": 2.0, "chunks": [{"z":1,"cx":0,"cy":0,"del":[2]}]}
+                ]
+            }),
+            json!({
+                "keyframe": true,
+                "from_base": true,
+                "world_time_start": 3.0,
+                "ticks": [{
+                    "tick": 3, "wt": 3.0,
+                    "chunks": [{"z":1,"cx":0,"cy":0,"put":[[3,13,10,1,"box",{}]],"del":[2]}]
+                }]
+            }),
+        ],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        p.camera = [10, 10, 1];
+        let at3 = p.seek(3).unwrap();
+        let mut ids: Vec<u64> = view(&at3).atoms.iter().map(|a| a.id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 3]);
+
+        let at1 = p.seek(1).unwrap();
+        let mob = view(&at1).atoms.iter().find(|a| a.id == 2).unwrap();
+        assert_eq!((mob.x, mob.y), (12, 10));
+    });
+}

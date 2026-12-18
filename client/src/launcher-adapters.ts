@@ -258,7 +258,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     const {index}=await res.json();
     return {markers:index.markers?.length, mobs:index.mobs?.length, player_count:index.player_count};
   }
-  openReplay(source?:File|string) {
+  openReplay(source?:File|string, _assetBase?:string, openExport=false) {
     if (!source) return;
     const locale = this.app?.getLocale() ?? detectDocumentLocale(typeof document !== 'undefined' ? document : null);
     const frame=document.createElement('iframe');
@@ -266,11 +266,11 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     frame.style.cssText='position:fixed;inset:0;width:100%;height:100%;border:none;z-index:2147483600;background:#101219';
     const onMessage=(e:MessageEvent)=>{
       if (e.origin!==location.origin || e.source!==frame.contentWindow) return;
-      if (e.data==='replay-ready') frame.contentWindow?.postMessage({source, locale},location.origin);
+      if (e.data==='replay-ready') frame.contentWindow?.postMessage({source, locale, export: openExport},location.origin);
       if (e.data==='replay-close') {frame.remove();window.removeEventListener('message',onMessage);}
     };
     window.addEventListener('message',onMessage);
-    frame.src=`./replay.html?replay=1&locale=${encodeURIComponent(locale)}`;
+    frame.src=`./replay.html?replay=1&locale=${encodeURIComponent(locale)}${openExport ? '&export=1' : ''}`;
     document.body.append(frame);
   }
   private app: LauncherApp | null = null;

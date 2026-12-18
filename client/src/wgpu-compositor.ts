@@ -1488,7 +1488,7 @@ export class WebGPUCompositor implements GPUBackend {
         device: this.device,
         format: this.format,
         alphaMode: 'opaque',
-        usage: GPUTextureUsage.RENDER_ATTACHMENT, // Readbacks use offscreen textures.
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
       });
       this.configuredSize = sizeKey;
     }

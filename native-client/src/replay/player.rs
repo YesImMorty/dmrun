@@ -286,6 +286,78 @@ struct World {
     statpanels: Option<(Option<String>, Vec<StatPanel>)>,
     wt: f64,
 }
+impl World {
+    fn seed_base(&mut self, bases: Vec<((i32, i32, i32), Vec<Value>)>) {
+        for (key, rows) in bases {
+            if rows.is_empty() {
+                self.chunks.remove(&key);
+            } else {
+                if self.screen_masters.is_empty() {
+                    for row in &rows {
+                        scan_atom_row_planes(row, &mut self.plane_hints);
+                    }
+                }
+                self.chunks.insert(key, rows);
+            }
+        }
+    }
+    fn apply_chunk(&mut self, c: &Value) -> Result<()> {
+        let key = (coord(&c["z"])?, coord(&c["cx"])?, coord(&c["cy"])?);
+        if c.get("rows").is_some() {
+            let rows: Vec<_> = items(&c["rows"]).cloned().collect();
+            if rows.is_empty() {
+                self.chunks.remove(&key);
+            } else {
+                if self.screen_masters.is_empty() {
+                    for row in &rows {
+                        scan_atom_row_planes(row, &mut self.plane_hints);
+                    }
+                }
+                self.chunks.insert(key, rows);
+            }
+            return Ok(());
+        }
+        let has_put = c.get("put").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let has_del = c.get("del").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        if !has_put && !has_del {
+            return Ok(());
+        }
+        let mut by_id: BTreeMap<u64, Value> = BTreeMap::new();
+        let mut unkeyed: Vec<Value> = Vec::new();
+        if let Some(existing) = self.chunks.remove(&key) {
+            for row in existing {
+                if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                    by_id.insert(id, row);
+                } else {
+                    unkeyed.push(row);
+                }
+            }
+        }
+        if let Some(del_arr) = c.get("del").and_then(Value::as_array) {
+            for id in del_arr.iter().filter_map(Value::as_u64) {
+                by_id.remove(&id);
+            }
+        }
+        for row in items(&c["put"]) {
+            if self.screen_masters.is_empty() {
+                scan_atom_row_planes(row, &mut self.plane_hints);
+            }
+            if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                by_id.insert(id, row.clone());
+            } else {
+                unkeyed.push(row.clone());
+            }
+        }
+        let mut merged: Vec<Value> = by_id.into_values().collect();
+        merged.extend(unkeyed);
+        if merged.is_empty() {
+            self.chunks.remove(&key);
+        } else {
+            self.chunks.insert(key, merged);
+        }
+        Ok(())
+    }
+}
 pub struct Player {
     pub archive: Archive,
     pub tick: u32,
@@ -453,18 +525,7 @@ impl Player {
                 }
             }
             for c in items(&t["chunks"]) {
-                let key = (coord(&c["z"])?, coord(&c["cx"])?, coord(&c["cy"])?);
-                let rows: Vec<_> = items(&c["rows"]).cloned().collect();
-                if rows.is_empty() {
-                    w.chunks.remove(&key);
-                } else {
-                    if w.screen_masters.is_empty() {
-                        for row in &rows {
-                            scan_atom_row_planes(row, &mut w.plane_hints);
-                        }
-                    }
-                    w.chunks.insert(key, rows);
-                }
+                w.apply_chunk(c)?;
             }
             if t["mobs"].is_array() {
                 w.mobs = items(&t["mobs"]).cloned().collect();
@@ -565,7 +626,12 @@ impl Player {
             self.chat.clear();
             self.apps = ViewAppearances::new();
             self.segment = self.archive.keyframe(target);
-            self.rows = self.archive.segment(self.segment)?;
+            let seg = self.archive.segment(self.segment)?;
+            if seg.from_base {
+                let bases = self.archive.base_chunks(self.segment)?;
+                self.world.seed_base(bases);
+            }
+            self.rows = seg.ticks;
             self.cursor = 0;
             self.debt = 0.;
         }
@@ -583,11 +649,16 @@ impl Player {
                     break;
                 }
                 self.segment += 1;
-                self.rows = self.archive.segment(self.segment)?;
+                let seg = self.archive.segment(self.segment)?;
+                self.rows = seg.ticks;
                 self.cursor = 0;
                 if self.archive.index.segments[self.segment].keyframe {
                     self.world = World::default();
                     self.apps = ViewAppearances::new();
+                    if seg.from_base {
+                        let bases = self.archive.base_chunks(self.segment)?;
+                        self.world.seed_base(bases);
+                    }
                 }
                 continue;
             }

@@ -3,6 +3,13 @@ import { ClipAssets, restoreClip } from './replay-assets.js';
 import { decodeReplay, streamReplay, FLAG_POV_SINGLE_VIEW } from './replay-format.js';
 import { ReplayPlayer } from './replay-player.js';
 import { replayHUD } from './replay-ui.js';
+import {
+  detectVideoFormat,
+  exportReplayClipDmrec,
+  exportReplayClipVideo,
+  formatClipFilename,
+  triggerBlobDownload,
+} from './replay-export.js';
 import { PovRecorder } from './replay-recorder.js';
 import { detectDocumentLocale, replayText } from './replay-i18n.js';
 import { normalizeLocale } from './i18n-locales.js';
@@ -494,6 +501,19 @@ class Game extends InGameShellController {
   private readonly playerKey: string;
 
   viewRescue?: ViewRescue;
+  onFrameRendered?: (canvas: HTMLCanvasElement) => void;
+
+  getOutputCanvas(): HTMLCanvasElement {
+    return this.canvas.dataset.renderer && this.canvas.dataset.renderer !== 'canvas' && this.gpu
+      ? this.gpu.canvas
+      : this.canvasPresentation?.style.display === 'block'
+        ? this.canvasPresentation
+        : this.canvas;
+  }
+
+  forceRedraw(): void {
+    this.lastPipelineOps = null;
+  }
 
   constructor(key: string, locale: string, session?: string, replay=false) {
     super(new WebGameHostAdapter(document, msg => this.send(msg)));
@@ -3069,6 +3089,11 @@ class Game extends InGameShellController {
       this.lastWebglFrameAt = -Infinity;
     }
     this.lastFrameRendered = drawMs !== undefined || this.frameDecision === 'backpressure';
+    if (drawMs !== undefined && this.onFrameRendered) {
+      try {
+        this.onFrameRendered(this.getOutputCanvas());
+      } catch { /* ignore transient capture errors */ }
+    }
     const wantMeter = (this.settings.display.performanceHud || gameSettingsOpen()) && !document.hidden;
     if (wantMeter) {
       if (!this.performanceMeterActive) {
@@ -6245,7 +6270,7 @@ let autoCmdSent = false;
 
 installCustomSelectObserver(document);
 
-async function openPlayback(source:File|string, explicitLocale?:string | null) {
+async function openPlayback(source:File|string, explicitLocale?:string | null, initialExportOpen=false) {
   const locale = normalizeLocale(explicitLocale || qs.get('locale') || document.documentElement.lang || navigator.language, 'zh-Hans');
   const close=()=>{
     if (window.parent !== window) window.parent.postMessage('replay-close',location.origin);
@@ -6268,18 +6293,60 @@ async function openPlayback(source:File|string, explicitLocale?:string | null) {
       const {assets}=await archive.segment(0);
       if (assets) await restoreClip(assets,game.replayAudio);
     }
+    let exportActive = false;
+    let player!: ReplayPlayer;
+    const videoFmt = detectVideoFormat();
     const hud=replayHUD(document,command=>{
       if (command.action==='close') {hud.dispose();close();}
+      if (exportActive) return;
       void player.control(command).catch(fail);
-    }, locale);
-    const player=new ReplayPlayer(archive,m=>game.onMessage(m),state=>{
+    }, locale, {
+      rate: (archive.flags & FLAG_POV_SINGLE_VIEW)
+        ? archive.header.record_hz
+        : Math.min(1000, 10 / archive.header.tick_lag),
+      roundId: archive.header.round_id,
+      videoFormatLabel: videoFmt?.label ?? null,
+      initialOpen: initialExportOpen || qs.get('export') === '1',
+      exportVideo: async (opts) => {
+        exportActive = true;
+        try {
+          const result = await exportReplayClipVideo({
+            player,
+            getCanvas: () => game.getOutputCanvas(),
+            setRenderHook: (fn) => { game.onFrameRendered = fn; },
+            forceRedraw: () => game.forceRedraw(),
+            options: opts,
+          });
+          const filename = formatClipFilename(archive.header.round_id, opts.startTick, opts.endTick, result.ext);
+          triggerBlobDownload(result.blob, filename);
+          return { filename, size: result.blob.size };
+        } finally {
+          exportActive = false;
+        }
+      },
+      exportDmrec: async (opts) => {
+        exportActive = true;
+        try {
+          const bytes = await exportReplayClipDmrec(archive, opts);
+          const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'application/octet-stream' });
+          const filename = formatClipFilename(archive.header.round_id, opts.startTick, opts.endTick, 'dmrec');
+          triggerBlobDownload(blob, filename);
+          return { filename, size: blob.size };
+        } finally {
+          exportActive = false;
+        }
+      },
+    });
+    player=new ReplayPlayer(archive,m=>game.onMessage(m),state=>{
       game.replayRate=state.playing ? state.speed : 0;
       hud.update(state);
     },()=>game.resetPlayback());
     await player.seek(player.state.first);
     let previous=performance.now();
     const frame=(now:number)=>{
-      void player.advance(now-previous).catch(error=>{player.state.playing=false;fail(error);});
+      if (!exportActive) {
+        void player.advance(now-previous).catch(error=>{player.state.playing=false;fail(error);});
+      }
       previous=now;
       requestAnimationFrame(frame);
     };
@@ -6297,7 +6364,11 @@ if (replayParam==='1' && window.parent!==window) {
     const validPath = typeof source==='string' && /^\/api\/replays\/([A-Za-z0-9._-]+)\/file$/.exec(source);
     if (!(source instanceof File) && !(validPath && isSafeReplayId(validPath[1]))) return;
     window.removeEventListener('message',receive);
-    void openPlayback(source, typeof e.data?.locale === 'string' ? e.data.locale : undefined);
+    void openPlayback(
+      source,
+      typeof e.data?.locale === 'string' ? e.data.locale : undefined,
+      e.data?.export === true,
+    );
   };
   window.addEventListener('message',receive);
   window.parent.postMessage('replay-ready',location.origin);

@@ -347,3 +347,86 @@ fn sparse_pov_holds_view_without_repeating_transients() {
     assert_eq!(ticks, [3, 4, 5, 6]);
     assert_eq!(events, [(4, json!("b")), (6, json!("c"))]);
 }
+
+#[test]
+fn from_base_keyframe_and_row_level_put_del_patches_roundtrip() {
+    let (hdr, flags, _) = parse_header(&header(FLAG_FULL_WORLD)).unwrap();
+    let idx = parse_seek_index(&index(vec![
+        json!({"id":0,"start_tick":0,"end_tick":0,"start_wt":0,"end_wt":0,"offset":0,"byte_len":24,"keyframe":true,"has_base":true}),
+        json!({"id":1,"start_tick":1,"end_tick":2,"start_wt":1,"end_wt":2,"offset":24,"byte_len":24,"keyframe":false,"has_base":true}),
+        json!({"id":2,"start_tick":3,"end_tick":3,"start_wt":3,"end_wt":3,"offset":48,"byte_len":24,"keyframe":true}),
+    ]))
+    .unwrap();
+    let mut player = ReplayPlayer::new(hdr, flags, idx);
+    // Segment 0: initial baseline chunk (z=1, cx=0, cy=0) with static turf #1 + mob #2
+    player
+        .load_segment(
+            0,
+            serde_json::from_value(json!({
+                "keyframe": true,
+                "world_time_start": 0.0,
+                "ticks": [{
+                    "tick": 0, "wt": 0.0,
+                    "chunks": [{"z":1,"cx":0,"cy":0,"base":true,"rows":[[1,2,2,1,"floor",{}],[2,3,3,1,"mob",{}]]}]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    // Segment 1: batched delta — tick 1 moves mob #2 via put & discovers new base chunk (z=2,0,0); tick 2 deletes mob #2
+    player
+        .load_segment(
+            1,
+            serde_json::from_value(json!({
+                "keyframe": false,
+                "world_time_start": 1.0,
+                "ticks": [
+                    {
+                        "tick": 1, "wt": 1.0,
+                        "chunks": [
+                            {"z":1,"cx":0,"cy":0,"put":[[2,4,3,1,"mob",{}]]},
+                            {"z":2,"cx":0,"cy":0,"base":true,"rows":[[10,2,2,1,"space",{}]]}
+                        ]
+                    },
+                    {
+                        "tick": 2, "wt": 2.0,
+                        "chunks": [{"z":1,"cx":0,"cy":0,"del":[2]}]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    // Segment 2: from_base keyframe — omits unchanged turf #1 and z=2 chunk, only encodes diff vs baseline!
+    player
+        .load_segment(
+            2,
+            serde_json::from_value(json!({
+                "keyframe": true,
+                "from_base": true,
+                "world_time_start": 3.0,
+                "ticks": [{
+                    "tick": 3, "wt": 3.0,
+                    "chunks": [{"z":1,"cx":0,"cy":0,"put":[[3,5,5,1,"box",{}]],"del":[2]}]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Direct random seek to tick 3 (from_base keyframe): must reconstruct baseline turf #1 + box #3 (no mob #2) AND z=2 atom #10!
+    player.seek_tick(3).unwrap();
+    let v1 = player.world.slice_viewport(3, 3, 1, 5, 5, None, false);
+    let mut ids1: Vec<u64> = v1.atoms.iter().map(|r| r[0].as_u64().unwrap()).collect();
+    ids1.sort();
+    assert_eq!(ids1, vec![1, 3]);
+    let v2 = player.world.slice_viewport(2, 2, 2, 5, 5, None, false);
+    assert_eq!(v2.atoms.len(), 1);
+    assert_eq!(v2.atoms[0][0], 10);
+
+    // Seek backwards to tick 1: mob #2 should be at (4,3) along with turf #1
+    player.seek_tick(1).unwrap();
+    let v_mid = player.world.slice_viewport(3, 3, 1, 5, 5, None, false);
+    let mob = v_mid.atoms.iter().find(|r| r[0] == 2).unwrap();
+    assert_eq!((mob[1].as_i64(), mob[2].as_i64()), (Some(4), Some(3)));
+}

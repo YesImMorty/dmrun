@@ -128,7 +128,7 @@ export interface LauncherHostAdapter {
   readonly mode: 'native' | 'web';
   listReplays?(address?:string): Promise<import('./replay-browser.js').ReplayListing[] | void>;
   replayDetails?(id:string): Promise<import('./replay-browser.js').ReplayListing>;
-  openReplay?(source?:File | string, assetBase?:string): void;
+  openReplay?(source?:File | string, assetBase?:string, openExport?:boolean): void;
   deleteReplay?(path:string): void;
   openReplayDir?(): void;
   initialize?(app: LauncherApp): void | Promise<void>;

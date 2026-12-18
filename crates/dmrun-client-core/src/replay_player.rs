@@ -92,6 +92,8 @@ pub struct ReplaySegmentIndex {
     pub offset: u64,
     pub byte_len: u64,
     pub keyframe: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_base: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +204,8 @@ pub fn parse_segment(bytes: &[u8]) -> ReplayResult<(ReplaySegmentHeader, &[u8])>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplaySegmentBody {
     pub keyframe: bool,
+    #[serde(default)]
+    pub from_base: bool,
     pub world_time_start: f64,
     pub ticks: Vec<ReplayTick>,
 }
@@ -227,7 +231,14 @@ pub struct ReplayChunk {
     pub z: i32,
     pub cx: i32,
     pub cy: i32,
-    pub rows: Vec<Value>,
+    #[serde(default)]
+    pub rows: Option<Vec<Value>>,
+    #[serde(default)]
+    pub put: Vec<Value>,
+    #[serde(default)]
+    pub del: Vec<u64>,
+    #[serde(default)]
+    pub base: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -541,7 +552,56 @@ impl ReplayWorldState {
         self.pov_dmrb_b64 = None;
     }
 
-    /// Each dirty chunk replaces all its rows. Empty rows delete a chunk.
+    fn apply_chunk(&mut self, chunk: &ReplayChunk) {
+        let key = (chunk.z, chunk.cx, chunk.cy);
+        if let Some(rows) = &chunk.rows {
+            if rows.is_empty() {
+                self.chunks.remove(&key);
+            } else {
+                self.chunks.insert(key, rows.clone());
+            }
+            return;
+        }
+        if chunk.put.is_empty() && chunk.del.is_empty() {
+            return;
+        }
+        let mut by_id: HashMap<u64, Value> = HashMap::new();
+        let mut order: Vec<u64> = Vec::new();
+        if let Some(existing) = self.chunks.get(&key) {
+            for row in existing {
+                if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                    if !by_id.contains_key(&id) {
+                        order.push(id);
+                    }
+                    by_id.insert(id, row.clone());
+                }
+            }
+        }
+        for id in &chunk.del {
+            by_id.remove(id);
+        }
+        for row in &chunk.put {
+            if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                if !by_id.contains_key(&id) {
+                    order.push(id);
+                }
+                by_id.insert(id, row.clone());
+            }
+        }
+        let mut merged = Vec::with_capacity(by_id.len());
+        for id in order {
+            if let Some(row) = by_id.remove(&id) {
+                merged.push(row);
+            }
+        }
+        if merged.is_empty() {
+            self.chunks.remove(&key);
+        } else {
+            self.chunks.insert(key, merged);
+        }
+    }
+
+    /// Each dirty chunk replaces all its rows or applies per-atom `put`/`del` patches.
     pub fn apply_tick(&mut self, tick: &ReplayTick) {
         self.current_tick = Some(tick.tick);
         self.wt = tick.wt;
@@ -557,12 +617,7 @@ impl ReplayWorldState {
             self.pov_dmrb_b64.clone_from(&tick.pov_dmrb_b64);
         } else {
             for chunk in &tick.chunks {
-                let key = (chunk.z, chunk.cx, chunk.cy);
-                if chunk.rows.is_empty() {
-                    self.chunks.remove(&key);
-                } else {
-                    self.chunks.insert(key, chunk.rows.clone());
-                }
+                self.apply_chunk(chunk);
             }
         }
         if let Some(mobs) = &tick.mobs {
@@ -879,6 +934,19 @@ impl ReplayPlayer {
         if !(first..end).all(|i| self.loaded.contains_key(&i)) {
             return Err("segment not loaded");
         }
+        let needs_base_until = (first..end)
+            .filter(|i| self.loaded[i].keyframe && self.loaded[i].from_base)
+            .max();
+        if let Some(max_key) = needs_base_until {
+            let missing_base = segments
+                .iter()
+                .enumerate()
+                .take(max_key + 1)
+                .any(|(idx, s)| s.has_base && !self.loaded.contains_key(&idx));
+            if missing_base {
+                return Err("segment not loaded");
+            }
+        }
         if previous.is_none() {
             self.world.clear_scene();
             self.world.chat_log.clear();
@@ -891,6 +959,22 @@ impl ReplayPlayer {
                 .partition_point(|t| previous.is_some_and(|p| t.tick <= p));
             if from == 0 && body.keyframe {
                 self.world.clear_scene();
+                if body.from_base {
+                    for (idx, seg) in segments.iter().enumerate().take(i) {
+                        if !seg.has_base {
+                            continue;
+                        }
+                        if let Some(base_body) = self.loaded.get(&idx) {
+                            for bt in &base_body.ticks {
+                                for c in &bt.chunks {
+                                    if c.base {
+                                        self.world.apply_chunk(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             for tick in body.ticks[from..].iter().take_while(|t| t.tick <= target) {
                 self.world.apply_tick(tick);

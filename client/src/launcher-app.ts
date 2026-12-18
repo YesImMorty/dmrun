@@ -546,7 +546,7 @@ export class LauncherApp {
         });
       } else if (data.type === 'dmrun-studio-open-replay' && typeof data.url === 'string' && data.url.trim()) {
         const assetBase = typeof data.assetBase === 'string' && data.assetBase.trim() ? data.assetBase.trim() : undefined;
-        this.adapter.openReplay?.(data.url.trim(), assetBase);
+        this.adapter.openReplay?.(data.url.trim(), assetBase, data.export === true);
       } else if (data.type === 'dmrun:open-native-game') {
         if (this.adapter.mode !== 'native') return;
         if (!frame?.contentWindow || ev.source !== frame.contentWindow) return;

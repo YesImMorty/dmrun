@@ -44,7 +44,15 @@ export interface ReplayChatItem {
   y?: number;
   z?: number;
 }
-export interface ReplayChunk { z:number; cx:number; cy:number; rows:Atom[] }
+export interface ReplayChunk {
+  z:number;
+  cx:number;
+  cy:number;
+  rows?:Atom[];
+  put?:Atom[];
+  del?:number[];
+  base?:boolean;
+}
 export interface ReplayStatPanel {
   name: string;
   lines: [string, string, number?][];
@@ -67,10 +75,10 @@ export interface ReplayAssets {
   icons:[string,import('./sprites.js').IconMeta,string][];
   audio:[string,string][];
 }
-export interface ReplaySegmentBody { assets?:ReplayAssets; keyframe:boolean; world_time_start:number; ticks:ReplayTick[] }
+export interface ReplaySegmentBody { assets?:ReplayAssets; keyframe:boolean; from_base?:boolean; world_time_start:number; ticks:ReplayTick[] }
 export interface ReplaySegmentIndex {
   id:number; start_tick:number; end_tick:number; start_wt:number; end_wt:number;
-  offset:number; byte_len:number; keyframe:boolean;
+  offset:number; byte_len:number; keyframe:boolean; has_base?:boolean;
 }
 export interface ReplaySeekIndex {
   segments:ReplaySegmentIndex[]; markers:ReplayMarker[]; mobs:ReplayMob[];
@@ -156,10 +164,21 @@ export async function encodeReplay(header:ReplayArchiveHeader, flags:number, bod
     check(first && last && (segments.length ? first.tick>=segments.at(-1)!.end_tick : body.keyframe),'invalid segment order');
     const raw = json(body);
     check(raw.length <= MAX_SEGMENT,'segment too large');
-    const payload = compress ? deflateSync(raw,{level:3}) : raw;
+    const payload = compress ? deflateSync(raw,{level:6}) : raw;
     const id = segments.length, byte_len = payload.length + 24;
     parts.push(words(id,Number(compress),first.tick,last.tick,raw.length,payload.length),payload);
-    segments.push({id,offset,byte_len,keyframe:body.keyframe,start_tick:first.tick,end_tick:last.tick,start_wt:first.wt,end_wt:last.wt});
+    const has_base = body.ticks.some(t => t.chunks?.some(c => c.base === true));
+    segments.push({
+      id,
+      offset,
+      byte_len,
+      keyframe: body.keyframe,
+      ...(has_base ? { has_base: true } : {}),
+      start_tick: first.tick,
+      end_tick: last.tick,
+      start_wt: first.wt,
+      end_wt: last.wt,
+    });
     for (const t of body.ticks) {
       for (const m of t.markers ?? []) markers.push({...m,tick:t.tick});
       for (const m of t.mobs ?? []) mobs.set(m.id,m);
@@ -180,9 +199,39 @@ export async function encodeReplay(header:ReplayArchiveHeader, flags:number, bod
 type Read = (offset:number,length:number)=>Promise<Uint8Array>;
 export class ReplayArchive {
   private keys:number[] = [];
+  private baseSegs:number[] = [];
+  private baseCache = new Map<number,Promise<Map<string,Atom[]>>>();
   private cache = new Map<number,Promise<ReplaySegmentBody>>();
   constructor(readonly header:ReplayArchiveHeader, readonly flags:number, readonly index:ReplaySeekIndex, private read:Read) {
-    index.segments.forEach((s,i)=>{ if (s.keyframe) this.keys.push(i); });
+    index.segments.forEach((s,i)=>{
+      if (s.keyframe) this.keys.push(i);
+      if (s.has_base) this.baseSegs.push(i);
+    });
+  }
+  async baseChunks(beforeSegmentId:number): Promise<Map<string,Atom[]>> {
+    const merged = new Map<string,Atom[]>();
+    for (const segId of this.baseSegs) {
+      if (segId >= beforeSegmentId) break;
+      let task = this.baseCache.get(segId);
+      if (!task) {
+        task = this.segment(segId).then(body => {
+          const map = new Map<string,Atom[]>();
+          for (const t of body.ticks) {
+            for (const c of t.chunks ?? []) {
+              if (c.base && Array.isArray(c.rows) && c.rows.length) {
+                map.set(`${c.z}/${c.cx}/${c.cy}`, c.rows);
+              }
+            }
+          }
+          return map;
+        });
+        this.baseCache.set(segId, task);
+        void task.catch(() => { if (this.baseCache.get(segId) === task) this.baseCache.delete(segId); });
+      }
+      const part = await task;
+      for (const [k, rows] of part) merged.set(k, rows);
+    }
+    return merged;
   }
   keyframe(tick:number) {
     let lo=0, hi=this.keys.length;

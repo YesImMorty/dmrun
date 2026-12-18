@@ -10,11 +10,40 @@ import {
 } from './replay-player.js';
 import type { ReplayMob } from './replay-format.js';
 import type { Locale } from './i18n-locales.js';
-import { detectDocumentLocale, replayMarkerLabel, replayText } from './replay-i18n.js';
+import { detectDocumentLocale, formatReplayBytes, replayMarkerLabel, replayText } from './replay-i18n.js';
+import { formatTickTime, type ExportProgress } from './replay-export.js';
 
 type PickerTab = 'all' | 'players' | 'locations' | 'mobs';
 
-export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initialLocale?:Locale) {
+export interface ReplayExportHooks {
+  rate: number;
+  roundId?: string | number;
+  videoFormatLabel: string | null;
+  initialOpen?: boolean;
+  exportVideo: (opts: {
+    startTick: number;
+    endTick: number;
+    speed: number;
+    fps: number;
+    bitrateMbps: number;
+    watermark: boolean;
+    onProgress: (p: ExportProgress) => void;
+    signal: AbortSignal;
+  }) => Promise<{ filename: string; size: number }>;
+  exportDmrec: (opts: {
+    startTick: number;
+    endTick: number;
+    onProgress: (p: ExportProgress) => void;
+    signal: AbortSignal;
+  }) => Promise<{ filename: string; size: number }>;
+}
+
+export function replayHUD(
+  doc:Document,
+  control:(c:ReplayCommand)=>void,
+  initialLocale?:Locale,
+  exportHooks?:ReplayExportHooks,
+) {
   let locale: Locale = detectDocumentLocale(doc, initialLocale);
   const tr = (key: Parameters<typeof replayText>[1], vars?: Record<string, string | number>) => replayText(locale, key, vars);
 
@@ -47,6 +76,31 @@ export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initial
 #replay-hud input[type=search]:focus{border-color:#ffbf76;box-shadow:0 0 0 2px #ffbf7633}
 #replay-hud .marks{position:relative;margin:0 8px;height:12px}
 #replay-hud .marks button{position:absolute;top:0;padding:0;width:7px;height:10px}
+#replay-hud .clip-track{position:relative;height:4px;margin:2px 8px 4px;border-radius:999px;background:#ffffff14;overflow:hidden}
+#replay-hud .clip-fill{position:absolute;top:0;bottom:0;background:linear-gradient(90deg,#ffbf76,#ff8b5e);border-radius:999px}
+#replay-hud .export-panel{padding:10px 12px;display:flex;flex-direction:column;gap:8px;overflow:auto}
+#replay-hud .export-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;color:#ffe2b8}
+#replay-hud .export-range-info{font-size:12px;font-variant-numeric:tabular-nums;background:#192330;border:1px solid #eab77833;border-radius:8px;padding:6px 9px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap}
+#replay-hud .export-btn-row{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+#replay-hud .export-btn-row button{padding:3px 9px;font-size:12px;border-radius:10px;max-width:none}
+#replay-hud .export-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+#replay-hud .export-field{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:#cbd5e1}
+#replay-hud .export-field select{width:100%;max-width:none;border-radius:8px;padding:4px 7px;font-size:12px}
+#replay-hud .export-check{display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;color:#e2e8f0}
+#replay-hud .export-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+#replay-hud .export-actions button{flex:1 1 auto;max-width:none;padding:6px 10px;border-radius:10px;font-weight:500}
+#replay-hud .export-actions button.primary{background:#eab778;color:#1b120c;border-color:#ffd7a1}
+#replay-hud .export-actions button.primary:hover{background:#ffd396}
+#replay-hud .export-actions button.danger{background:#5a1f2b;color:#ffd2da;border-color:#ff667d66}
+#replay-hud .export-actions button.danger:hover{background:#ff667d;color:#1c0b10}
+#replay-hud .export-actions button:disabled{opacity:.45;cursor:not-allowed}
+#replay-hud .export-progress{display:flex;flex-direction:column;gap:4px}
+#replay-hud .export-bar-bg{height:6px;border-radius:999px;background:#ffffff16;overflow:hidden}
+#replay-hud .export-bar-fill{height:100%;width:0%;background:linear-gradient(90deg,#ffbf76,#5de5c7);transition:width .12s linear}
+#replay-hud .export-status{font-size:12px;color:#cbd5e1;overflow-wrap:anywhere}
+#replay-hud .export-status.ok{color:#8ff3d9}
+#replay-hud .export-status.err{color:#ff8fa0}
+#replay-hud .export-hint{font-size:11.5px;opacity:.72}
 #replay-hud .drawer{position:absolute;right:0;bottom:calc(100% + 6px);display:flex;flex-direction:column;max-height:min(38vh,340px);overflow:hidden;width:min(430px,88vw);background:#101720f2;border:1px solid #eab77840;border-radius:12px;box-shadow:0 10px 32px #0009;user-select:text}
 #replay-hud[data-drawer-pos=below] .drawer{bottom:auto;top:calc(100% + 6px)}
 #replay-hud .drawer-head{display:flex;flex-direction:column;gap:6px;padding:8px 9px 7px;border-bottom:1px solid #ffffff16;background:#141d28cc;flex:0 0 auto}
@@ -122,13 +176,23 @@ export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initial
   statBox.hidden = true;
   statBox.style.display = 'none';
 
+  const exportBox = el('div');
+  exportBox.className = 'drawer export-panel';
+  exportBox.hidden = true;
+  exportBox.style.display = 'none';
+
   const miniPill=el('div');miniPill.className='mini-pill';
   const hudBody=el('div');hudBody.className='hud-body';
   const marks=el('div',hudBody);marks.className='marks';
   const slider=el('input',hudBody);slider.type='range';slider.setAttribute('aria-label', tr('tickAria'));
   slider.oninput=()=>control({action:'seek',tick:+slider.value});
+  const clipTrack = el('div', hudBody);
+  clipTrack.className = 'clip-track';
+  clipTrack.hidden = true;
+  const clipFill = el('div', clipTrack);
+  clipFill.className = 'clip-fill';
   const bar=el('div',hudBody);bar.className='bar';
-  const button=(label:string,fn:()=>void,parent=bar)=>{
+  const button=(label:string,fn:()=>void,parent:HTMLElement=bar)=>{
     const b=el('button',parent);b.type='button';b.textContent=label;b.onclick=fn;return b;
   };
   let playing=false;
@@ -200,25 +264,36 @@ export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initial
   followCompat.setAttribute('aria-label', tr('followMobAria'));
   followCompat.onchange = () => control({ action: 'follow', mob_id: followCompat.value ? +followCompat.value : undefined });
 
-  let panelMode: 'none' | 'picker' | 'chat' | 'status' = 'none';
+  let panelMode: 'none' | 'picker' | 'chat' | 'status' | 'export' = 'none';
+  let latestState: ReplayState | undefined;
   let pickerTab: PickerTab = 'all';
   let pickerQuery = '';
   let chatQuery = '';
   let activeStatTab: string | null = null;
+  let clipIn: number | null = null;
+  let clipOut: number | null = null;
+  let clipCustom = false;
+  let exportAbort: AbortController | null = null;
+  let exportOpenedInitially = false;
 
   const syncPanels = () => {
     const showPicker = !collapsed && !locked && panelMode === 'picker';
     const showChat = !collapsed && panelMode === 'chat';
     const showStatus = !collapsed && panelMode === 'status';
+    const showExport = !collapsed && !!exportHooks && panelMode === 'export';
     pickerBox.hidden = !showPicker;
     pickerBox.style.display = showPicker ? '' : 'none';
     log.hidden = !showChat;
     log.style.display = showChat ? '' : 'none';
     statBox.hidden = !showStatus;
     statBox.style.display = showStatus ? '' : 'none';
+    exportBox.hidden = !showExport;
+    exportBox.style.display = showExport ? '' : 'none';
     pickerBtn.setAttribute('aria-pressed', String(showPicker));
     chatBtn.setAttribute('aria-pressed', String(showChat));
     statBtn.setAttribute('aria-pressed', String(showStatus));
+    exportBtn.setAttribute('aria-pressed', String(showExport));
+    updateClipTrack();
   };
   const chatBtn=button(tr('chat'),()=>{
     panelMode = panelMode === 'chat' ? 'none' : 'chat';
@@ -228,9 +303,255 @@ export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initial
     }
   });
   const statBtn=button(tr('status'),()=>{panelMode=panelMode==='status'?'none':'status';syncPanels();});
+  const exportBtn=button('🎬 ' + tr('exportBtn'),()=>{
+    if (!exportHooks) return;
+    panelMode = panelMode === 'export' ? 'none' : 'export';
+    syncPanels();
+    if (panelMode === 'export') updateExportPanel();
+  });
+  exportBtn.hidden = !exportHooks;
   const hideBtn=button('▾ '+tr('hideHud'),()=>setCollapsed(true));
   hideBtn.title=tr('hideHudTitle');
-  const closeBtn=button(tr('close'),()=>control({action:'close'}));
+  const closeBtn=button(tr('close'),()=>{
+    exportAbort?.abort();
+    control({action:'close'});
+  });
+
+  // --- Export drawer controls ---
+  const expHead = el('div', exportBox);
+  expHead.className = 'export-head';
+  const expTitle = el('span', expHead);
+  expTitle.textContent = tr('exportTitle');
+  const expRangeInfo = el('div', exportBox);
+  expRangeInfo.className = 'export-range-info';
+  const expRangeText = el('span', expRangeInfo);
+  const expJumpRow = el('span', expRangeInfo);
+  expJumpRow.className = 'export-btn-row';
+  const expJumpInBtn = button('↖ In', () => {
+    if (clipIn != null) control({ action: 'seek', tick: clipIn });
+  }, expJumpRow);
+  const expJumpOutBtn = button('Out ↗', () => {
+    if (clipOut != null) control({ action: 'seek', tick: clipOut });
+  }, expJumpRow);
+
+  const expRangeBtns = el('div', exportBox);
+  expRangeBtns.className = 'export-btn-row';
+  const setInPoint = () => {
+    const s = latestState;
+    if (!s) return;
+    clipIn = s.tick;
+    if (clipOut == null || clipOut < clipIn) clipOut = s.last;
+    clipCustom = true;
+    updateClipTrack();
+    updateExportPanel();
+  };
+  const setOutPoint = () => {
+    const s = latestState;
+    if (!s) return;
+    clipOut = s.tick;
+    if (clipIn == null || clipIn > clipOut) clipIn = s.first;
+    clipCustom = true;
+    updateClipTrack();
+    updateExportPanel();
+  };
+  const setAroundPreset = () => {
+    const s = latestState;
+    if (!s || !exportHooks) return;
+    const half = Math.max(1, Math.round(30 * exportHooks.rate));
+    clipIn = Math.max(s.first, s.tick - half);
+    clipOut = Math.min(s.last, s.tick + half);
+    clipCustom = true;
+    updateClipTrack();
+    updateExportPanel();
+  };
+  const setFullPreset = () => {
+    const s = latestState;
+    if (!s) return;
+    clipIn = s.first;
+    clipOut = s.last;
+    clipCustom = false;
+    updateClipTrack();
+    updateExportPanel();
+  };
+  const expSetInBtn = button(tr('exportSetIn'), setInPoint, expRangeBtns);
+  const expSetOutBtn = button(tr('exportSetOut'), setOutPoint, expRangeBtns);
+  const expAroundBtn = button(tr('exportPresetAround'), setAroundPreset, expRangeBtns);
+  const expFullBtn = button(tr('exportPresetFull'), setFullPreset, expRangeBtns);
+
+  const expGrid = el('div', exportBox);
+  expGrid.className = 'export-grid';
+  const makeSelectField = (labelText: string, options: [string, string][], initial: string) => {
+    const wrap = el('label', expGrid);
+    wrap.className = 'export-field';
+    const lbl = el('span', wrap);
+    lbl.textContent = labelText;
+    const sel = el('select', wrap);
+    sel.dataset.nativeSelect = 'true';
+    for (const [val, txt] of options) {
+      const opt = el('option', sel);
+      opt.value = val;
+      opt.textContent = txt;
+    }
+    sel.value = initial;
+    return { wrap, lbl, sel };
+  };
+  const expSpeed = makeSelectField(tr('exportSpeed'), [['1', '1×'], ['2', '2×'], ['4', '4×']], '1');
+  const expFps = makeSelectField(tr('exportFps'), [['30', '30 FPS'], ['60', '60 FPS']], '30');
+  const expBitrate = makeSelectField(tr('exportQuality'), [['6', '6 Mbps'], ['12', '12 Mbps'], ['20', '20 Mbps']], '12');
+
+  const expWatermarkLbl = el('label', exportBox);
+  expWatermarkLbl.className = 'export-check';
+  const expWatermark = el('input', expWatermarkLbl);
+  expWatermark.type = 'checkbox';
+  expWatermark.checked = true;
+  const expWatermarkSpan = el('span', expWatermarkLbl);
+  expWatermarkSpan.textContent = tr('exportWatermark');
+
+  const expActions = el('div', exportBox);
+  expActions.className = 'export-actions';
+  const expVideoBtn = el('button', expActions);
+  expVideoBtn.type = 'button';
+  expVideoBtn.className = 'primary';
+  const expDmrecBtn = el('button', expActions);
+  expDmrecBtn.type = 'button';
+  const expCancelBtn = el('button', expActions);
+  expCancelBtn.type = 'button';
+  expCancelBtn.className = 'danger';
+  expCancelBtn.hidden = true;
+
+  const expProgressWrap = el('div', exportBox);
+  expProgressWrap.className = 'export-progress';
+  expProgressWrap.hidden = true;
+  const expBarBg = el('div', expProgressWrap);
+  expBarBg.className = 'export-bar-bg';
+  const expBarFill = el('div', expBarBg);
+  expBarFill.className = 'export-bar-fill';
+  const expStatus = el('div', exportBox);
+  expStatus.className = 'export-status';
+  expStatus.hidden = true;
+  const expHint = el('div', exportBox);
+  expHint.className = 'export-hint';
+  expHint.textContent = tr('exportHint');
+
+  function effectiveClipRange(): [number, number] {
+    const s = latestState;
+    if (!s) return [0, 0];
+    const start = Math.max(s.first, Math.min(s.last, clipIn ?? s.first));
+    const end = Math.max(start, Math.min(s.last, clipOut ?? s.last));
+    return [start, end];
+  }
+
+  function updateClipTrack() {
+    const s = latestState;
+    const visibleTrack = !!exportHooks && !!s && (panelMode === 'export' || clipCustom) && !collapsed;
+    clipTrack.hidden = !visibleTrack;
+    if (!visibleTrack || !s) return;
+    const [start, end] = effectiveClipRange();
+    const total = Math.max(1, s.last - s.first);
+    const leftPct = Math.max(0, Math.min(100, ((start - s.first) / total) * 100));
+    const rightPct = Math.max(leftPct, Math.min(100, ((end - s.first) / total) * 100));
+    clipFill.style.left = `${leftPct}%`;
+    clipFill.style.width = `${Math.max(1.5, rightPct - leftPct)}%`;
+  }
+
+  function formatDurationLabel(ticks: number, rate: number): string {
+    const totalSec = Math.max(0, Math.round(ticks / Math.max(0.01, rate)));
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return m > 0 ? `${m}:${String(s).padStart(2, '0')}` : `${s}s`;
+  }
+
+  function updateExportPanel() {
+    if (!exportHooks || !latestState) return;
+    const s = latestState;
+    const [start, end] = effectiveClipRange();
+    const rate = exportHooks.rate;
+    const ticks = Math.max(1, end - start + 1);
+    expRangeText.textContent = tr('exportDuration', {
+      start: formatTickTime(start, s.first, rate),
+      end: formatTickTime(end, s.first, rate),
+      dur: formatDurationLabel(ticks, rate),
+      ticks,
+    });
+    const busy = !!exportAbort;
+    const hasVideo = !!exportHooks.videoFormatLabel;
+    expVideoBtn.textContent = hasVideo
+      ? tr('exportVideoBtn', { fmt: exportHooks.videoFormatLabel! })
+      : tr('exportVideoBtn', { fmt: 'N/A' });
+    expVideoBtn.disabled = busy || !hasVideo;
+    expDmrecBtn.textContent = tr('exportDmrecBtn');
+    expDmrecBtn.disabled = busy;
+    expCancelBtn.textContent = tr('exportCancel');
+    expCancelBtn.hidden = !busy;
+    expSetInBtn.disabled = expSetOutBtn.disabled = expAroundBtn.disabled = expFullBtn.disabled = busy;
+    expSpeed.sel.disabled = expFps.sel.disabled = expBitrate.sel.disabled = expWatermark.disabled = busy;
+    if (!hasVideo && expStatus.hidden) {
+      expStatus.hidden = false;
+      expStatus.className = 'export-status';
+      expStatus.textContent = tr('exportUnsupported');
+    }
+  }
+
+  async function runExport(kind: 'video' | 'dmrec') {
+    if (!exportHooks || !latestState || exportAbort) return;
+    const [startTick, endTick] = effectiveClipRange();
+    const ac = new AbortController();
+    exportAbort = ac;
+    expProgressWrap.hidden = false;
+    expBarFill.style.width = '2%';
+    expStatus.hidden = false;
+    expStatus.className = 'export-status';
+    expStatus.textContent = tr('exportPreparing', { pct: 0 });
+    updateExportPanel();
+
+    const onProgress = (p: ExportProgress) => {
+      const pct = Math.max(0, Math.min(100, Math.round(p.fraction * 100)));
+      expBarFill.style.width = `${Math.max(2, pct)}%`;
+      if (p.phase === 'preparing') expStatus.textContent = tr('exportPreparing', { pct });
+      else if (p.phase === 'recording') expStatus.textContent = tr('exportRecording', { pct, tick: p.tick, end: p.endTick });
+      else if (p.phase === 'encoding') expStatus.textContent = tr('exportEncoding', { pct });
+      else expStatus.textContent = tr('exportFinalizing');
+    };
+
+    try {
+      const res = kind === 'video'
+        ? await exportHooks.exportVideo({
+            startTick,
+            endTick,
+            speed: Number(expSpeed.sel.value) || 1,
+            fps: Number(expFps.sel.value) || 30,
+            bitrateMbps: Number(expBitrate.sel.value) || 12,
+            watermark: expWatermark.checked,
+            onProgress,
+            signal: ac.signal,
+          })
+        : await exportHooks.exportDmrec({
+            startTick,
+            endTick,
+            onProgress,
+            signal: ac.signal,
+          });
+      expBarFill.style.width = '100%';
+      expStatus.className = 'export-status ok';
+      expStatus.textContent = tr('exportDone', { name: res.filename, size: formatReplayBytes(res.size) });
+    } catch (err) {
+      if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        expStatus.className = 'export-status';
+        expStatus.textContent = tr('exportCancelled');
+      } else {
+        expStatus.className = 'export-status err';
+        expStatus.textContent = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (exportAbort === ac) exportAbort = null;
+      expProgressWrap.hidden = true;
+      updateExportPanel();
+    }
+  }
+
+  expVideoBtn.onclick = () => { void runExport('video'); };
+  expDmrecBtn.onclick = () => { void runExport('dmrec'); };
+  expCancelBtn.onclick = () => { exportAbort?.abort(); };
   syncPanels();
 
   const view = doc.defaultView;
@@ -346,6 +667,15 @@ export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initial
       if (!e.repeat) setCollapsed(!collapsed);
       return;
     }
+    if (exportHooks && !exportAbort && (e.code === 'BracketLeft' || e.code === 'BracketRight')) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!e.repeat) {
+        if (e.code === 'BracketLeft') setInPoint();
+        else setOutPoint();
+      }
+      return;
+    }
     if (root.contains(e.target as Node)) return;
     const i=['KeyW','KeyA','KeyS','KeyD'].indexOf(e.code);
     if (i<0 && e.code!=='Space') return;
@@ -367,7 +697,6 @@ export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initial
   },{signal:abort.signal});
   doc.body.append(root);
   let lastMarkers='',lastChat='',lastMobs='',lastStat='',lastPicker='';
-  let latestState: ReplayState | undefined;
 
   pickerSearch.addEventListener('input', () => {
     pickerQuery = pickerSearch.value;
@@ -727,6 +1056,17 @@ export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initial
     chatSearch.setAttribute('aria-label', tr('chatSearchPlaceholder'));
     chatBtn.textContent = tr('chat');
     statBtn.textContent = tr('status');
+    exportBtn.textContent = '🎬 ' + tr('exportBtn');
+    expTitle.textContent = tr('exportTitle');
+    expSetInBtn.textContent = tr('exportSetIn');
+    expSetOutBtn.textContent = tr('exportSetOut');
+    expAroundBtn.textContent = tr('exportPresetAround');
+    expFullBtn.textContent = tr('exportPresetFull');
+    expSpeed.lbl.textContent = tr('exportSpeed');
+    expFps.lbl.textContent = tr('exportFps');
+    expBitrate.lbl.textContent = tr('exportQuality');
+    expWatermarkSpan.textContent = tr('exportWatermark');
+    expHint.textContent = tr('exportHint');
     hideBtn.textContent = '▾ ' + tr('hideHud');
     hideBtn.title = tr('hideHudTitle');
     showBtn.textContent = '▴ ' + tr('showHud');
@@ -813,6 +1153,13 @@ export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initial
     if (panelMode === 'picker') renderPicker();
     renderChat(true);
     renderStatBox(s);
+    if (exportHooks && !exportOpenedInitially && exportHooks.initialOpen) {
+      exportOpenedInitially = true;
+      panelMode = 'export';
+      syncPanels();
+    }
+    updateClipTrack();
+    if (panelMode === 'export') updateExportPanel();
   }
   function setLocale(next: Locale) {
     locale = detectDocumentLocale(doc, next);
@@ -820,5 +1167,5 @@ export function replayHUD(doc:Document, control:(c:ReplayCommand)=>void, initial
     lastMarkers = lastChat = lastMobs = lastStat = lastPicker = '';
     if (latestState) update(latestState);
   }
-  return {update,setLocale,dispose(){abort.abort();root.remove();}};
+  return {update,setLocale,dispose(){exportAbort?.abort();abort.abort();root.remove();}};
 }

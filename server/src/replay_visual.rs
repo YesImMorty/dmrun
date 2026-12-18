@@ -37,7 +37,7 @@ fn default_max_rounds() -> u32 {
 }
 
 fn default_keyframe_secs() -> u32 {
-    60
+    180
 }
 
 fn default_max_disk_mib() -> u64 {
@@ -368,43 +368,59 @@ pub fn list_archives(include_admin: bool) -> Vec<Json> {
         return Vec::new();
     };
     let mut list = Vec::new();
-    for e in fs::read_dir(&cfg.dir).into_iter().flatten().flatten() {
-        if !e.file_type().is_ok_and(|k| k.is_file()) {
-            continue;
+    let push_dir = |dir: &Path, suffix: &str, recovered_flag: bool, out: &mut Vec<Json>| {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if !e.file_type().is_ok_and(|k| k.is_file()) {
+                continue;
+            }
+            let name = e.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.ends_with(suffix) {
+                continue;
+            }
+            let Some(id) = name_str.strip_suffix(".dmrec") else {
+                continue;
+            };
+            if !valid_archive_id(id) {
+                continue;
+            }
+            let Ok(file) = File::open(e.path()) else {
+                continue;
+            };
+            let Ok(r) = ReplayArchiveReader::new(file) else {
+                continue;
+            };
+            let is_admin = (r.flags & FLAG_HAS_ADMIN_TRACK) != 0;
+            if is_admin && !include_admin {
+                continue;
+            }
+            if r.header["ended_unix_ms"].as_u64().unwrap_or(0) == 0 {
+                continue;
+            }
+            out.push(json!({
+                "id": id,
+                "filename": name_str,
+                "admin_track": is_admin,
+                "recovered": recovered_flag,
+                "published": cfg.publish_after_round_end && !is_admin && !recovered_flag,
+                "header": r.header,
+                "byte_len": r.size,
+                "size_bytes": r.size,
+                "duration_ms": r.index["duration_ms"],
+                "total_ticks": r.index["total_ticks"],
+                "markers_count": r.index["markers"].as_array().map(|a| a.len()).unwrap_or(0),
+                "mobs_count": r.index["mobs"].as_array().map(|a| a.len()).unwrap_or(0),
+            }));
         }
-        let name = e.file_name();
-        let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".dmrec")) else {
-            continue;
-        };
-        if !valid_archive_id(id) {
-            continue;
+    };
+    push_dir(&cfg.dir, ".dmrec", false, &mut list);
+    if include_admin {
+        let rec_dir = cfg.dir.join(".recovered");
+        if rec_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            push_dir(&rec_dir, ".recovered.dmrec", true, &mut list);
         }
-        let Ok(file) = File::open(e.path()) else {
-            continue;
-        };
-        let Ok(r) = ReplayArchiveReader::new(file) else {
-            continue;
-        };
-        let is_admin = (r.flags & FLAG_HAS_ADMIN_TRACK) != 0;
-        if is_admin && !include_admin {
-            continue;
-        }
-        if r.header["ended_unix_ms"].as_u64().unwrap_or(0) == 0 {
-            continue;
-        }
-        list.push(json!({
-            "id": id,
-            "filename": format!("{id}.dmrec"),
-            "admin_track": is_admin,
-            "published": cfg.publish_after_round_end && !is_admin,
-            "header": r.header,
-            "byte_len": r.size,
-            "size_bytes": r.size,
-            "duration_ms": r.index["duration_ms"],
-            "total_ticks": r.index["total_ticks"],
-            "markers_count": r.index["markers"].as_array().map(|a| a.len()).unwrap_or(0),
-            "mobs_count": r.index["mobs"].as_array().map(|a| a.len()).unwrap_or(0),
-        }));
     }
     list.sort_by_key(|v| std::cmp::Reverse(v["header"]["started_unix_ms"].as_u64()));
     list
@@ -1106,6 +1122,9 @@ pub fn recover_pending() -> Result<Json> {
             }
         }
     }
+    if !reports.is_empty() {
+        prune(&cfg);
+    }
     Ok(json!({"recovered":reports,"skipped":skipped,"errors":errors}))
 }
 
@@ -1196,6 +1215,7 @@ fn start(vm: &mut Vm) -> Result<()> {
     let round = name.clone();
     let dir = cfg.dir.clone();
     let include_admin = cfg.include_admin_track;
+    let initial_cfg_for_io = cfg.clone();
     CURRENT_TICKS.store(0, Relaxed);
     CURRENT_BYTES.store(0, Relaxed);
     CURRENT_STARTED_MS.store(started_ms, Relaxed);
@@ -1214,136 +1234,495 @@ fn start(vm: &mut Vm) -> Result<()> {
                 if include_admin {
                     tracks.push(track(&dir, &name, header, true)?);
                 }
-                // Retain wire rows directly as pre-serialized JSON strings so keyframes
-                // never allocate a multi-gigabyte serde_json::Value DOM tree.
-                let mut latest: BTreeMap<(i32, i32, i32), Vec<String>> = BTreeMap::new();
+
+                // Immutable first-seen chunk baseline + current per-atom row state.
+                // Keyframes diff against `baseline` (`from_base: true`), while delta ticks
+                // emit per-atom `put`/`del` patches and batch into ~15s segments.
+                type RowMap = BTreeMap<u64, String>;
+                struct DeltaBatch {
+                    ticks_json: Vec<u8>,
+                    tick_count: usize,
+                    start_tick: u32,
+                    end_tick: u32,
+                    start_wt: f32,
+                    end_wt: f32,
+                    has_base: bool,
+                    markers: Vec<Json>,
+                    mobs: Vec<Json>,
+                }
+                impl DeltaBatch {
+                    fn new() -> Self {
+                        Self {
+                            ticks_json: Vec::with_capacity(64 * 1024),
+                            tick_count: 0,
+                            start_tick: 0,
+                            end_tick: 0,
+                            start_wt: 0.0,
+                            end_wt: 0.0,
+                            has_base: false,
+                            markers: Vec::new(),
+                            mobs: Vec::new(),
+                        }
+                    }
+                    fn clear(&mut self) {
+                        self.ticks_json.clear();
+                        self.tick_count = 0;
+                        self.has_base = false;
+                        self.markers.clear();
+                        self.mobs.clear();
+                    }
+                    fn flush(
+                        &mut self,
+                        writer: &mut ReplayArchiveWriter<File>,
+                        raw_buf: &mut Vec<u8>,
+                    ) -> Result<()> {
+                        if self.tick_count == 0 {
+                            return Ok(());
+                        }
+                        raw_buf.clear();
+                        write!(
+                            raw_buf,
+                            "{{\"keyframe\":false,\"world_time_start\":{},\"ticks\":[",
+                            self.start_wt
+                        )?;
+                        raw_buf.extend_from_slice(&self.ticks_json);
+                        raw_buf.extend_from_slice(b"]}");
+                        writer.write_segment_raw_json(
+                            false,
+                            self.has_base,
+                            self.start_tick,
+                            self.end_tick,
+                            self.start_wt,
+                            self.end_wt,
+                            &self.markers,
+                            &self.mobs,
+                            raw_buf,
+                        )?;
+                        self.clear();
+                        Ok(())
+                    }
+                }
+
+                fn row_atom_id(row: &str) -> Option<u64> {
+                    let rest = row.strip_prefix('[')?;
+                    let end = rest.find(',')?;
+                    rest[..end].trim().parse::<u64>().ok()
+                }
+
+                fn rows_to_map(rows: Vec<String>) -> Option<RowMap> {
+                    let mut map = RowMap::new();
+                    for r in rows {
+                        let id = row_atom_id(&r)?;
+                        map.insert(id, r);
+                    }
+                    Some(map)
+                }
+
+                enum ChunkEmit<'a> {
+                    BaseFull(&'a RowMap),
+                    EmptyDelete,
+                    Patch {
+                        put: Vec<&'a str>,
+                        del: Vec<u64>,
+                    },
+                }
+
+                fn write_chunk_emit(
+                    out: &mut Vec<u8>,
+                    z: i32,
+                    cx: i32,
+                    cy: i32,
+                    emit: &ChunkEmit<'_>,
+                ) -> Result<()> {
+                    match emit {
+                        ChunkEmit::BaseFull(rows) => {
+                            write!(out, "{{\"z\":{z},\"cx\":{cx},\"cy\":{cy},\"base\":true,\"rows\":[")?;
+                            for (i, r) in rows.values().enumerate() {
+                                if i > 0 {
+                                    out.push(b',');
+                                }
+                                out.extend_from_slice(r.as_bytes());
+                            }
+                            out.extend_from_slice(b"]}");
+                        }
+                        ChunkEmit::EmptyDelete => {
+                            write!(out, "{{\"z\":{z},\"cx\":{cx},\"cy\":{cy},\"rows\":[]}}")?;
+                        }
+                        ChunkEmit::Patch { put, del } => {
+                            write!(out, "{{\"z\":{z},\"cx\":{cx},\"cy\":{cy}")?;
+                            if !put.is_empty() {
+                                out.extend_from_slice(b",\"put\":[");
+                                for (i, r) in put.iter().enumerate() {
+                                    if i > 0 {
+                                        out.push(b',');
+                                    }
+                                    out.extend_from_slice(r.as_bytes());
+                                }
+                                out.push(b']');
+                            }
+                            if !del.is_empty() {
+                                out.extend_from_slice(b",\"del\":[");
+                                for (i, id) in del.iter().enumerate() {
+                                    if i > 0 {
+                                        out.push(b',');
+                                    }
+                                    write!(out, "{id}")?;
+                                }
+                                out.push(b']');
+                            }
+                            out.push(b'}');
+                        }
+                    }
+                    Ok(())
+                }
+
+                fn diff_maps<'a>(prev: &RowMap, next: &'a RowMap) -> Option<ChunkEmit<'a>> {
+                    if next.is_empty() {
+                        return (!prev.is_empty()).then_some(ChunkEmit::EmptyDelete);
+                    }
+                    let mut put = Vec::new();
+                    let mut del = Vec::new();
+                    for (id, row) in next {
+                        if prev.get(id).map(String::as_str) != Some(row.as_str()) {
+                            put.push(row.as_str());
+                        }
+                    }
+                    for id in prev.keys() {
+                        if !next.contains_key(id) {
+                            del.push(*id);
+                        }
+                    }
+                    if put.is_empty() && del.is_empty() {
+                        None
+                    } else {
+                        Some(ChunkEmit::Patch { put, del })
+                    }
+                }
+
+                const MAX_SEGMENT_RAW_BYTES: usize = 64 << 20;
+                const DELTA_BATCH_MAX_RAW_BYTES: usize = 2 << 20;
+                const DELTA_BATCH_MAX_TICKS: usize = 30;
+                const DELTA_BATCH_MAX_WT: f32 = 150.0; // 15 seconds in deciseconds
+                const LIVE_PRUNE_STEP_BYTES: u64 = 32 << 20;
+
+                let mut baseline: BTreeMap<(i32, i32, i32), RowMap> = BTreeMap::new();
+                let mut latest: BTreeMap<(i32, i32, i32), RowMap> = BTreeMap::new();
+                let mut batches: Vec<DeltaBatch> = (0..tracks.len()).map(|_| DeltaBatch::new()).collect();
+                let mut last_mobs_json: Vec<Vec<u8>> = vec![Vec::new(); tracks.len()];
                 let mut raw_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                let mut mobs_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+                let mut tick_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
+                let mut has_written_keyframe = false;
+                let mut last_prune_bytes = 0u64;
+
                 for sample in rx.into_iter().chain(tail) {
                     pending.fetch_sub(1, Relaxed);
-                    let mut changed = Vec::with_capacity(sample.chunks.len());
+                    let mut delta_ops: Vec<((i32, i32, i32), bool, Option<RowMap>)> =
+                        Vec::with_capacity(sample.chunks.len());
+                    let mut newly_baselined: HashSet<(i32, i32, i32)> = HashSet::new();
+
                     for Chunk { i, rows } in sample.chunks {
-                        if sample.prune_empty && rows.is_empty() {
-                            if latest.remove(&i).is_some() {
-                                changed.push(i);
+                        let next_map = rows_to_map(rows).unwrap_or_default();
+                        if sample.prune_empty && next_map.is_empty() {
+                            if let Some(prev) = latest.remove(&i) {
+                                delta_ops.push((i, false, Some(prev)));
                             }
-                        } else {
-                            latest.insert(i, rows);
-                            changed.push(i);
+                            continue;
                         }
+                        let is_new_base = !next_map.is_empty() && !baseline.contains_key(&i);
+                        if is_new_base {
+                            baseline.insert(i, next_map.clone());
+                            newly_baselined.insert(i);
+                        }
+                        let prev = latest.insert(i, next_map);
+                        delta_ops.push((i, is_new_base, prev));
                     }
-                    if sample.key {
-                        changed.clear();
-                        changed.extend(latest.keys().copied());
-                    }
-                    let mut written_bytes = 0u64;
+
                     let tick_u32 = u32::try_from(sample.tick).unwrap_or(u32::MAX);
-                    // Keep every segment well below the 256 MiB DMRREC1 wire limit by
-                    // splitting oversized keyframes/deltas into same-tick follow-up segments.
-                    const MAX_SEGMENT_RAW_BYTES: usize = 128 << 20;
-                    for (n, (_, writer)) in tracks.iter_mut().enumerate() {
-                        let mut grouped: BTreeMap<&'static str, Vec<&Json>> = BTreeMap::new();
-                        let mut track_markers: Vec<Json> = Vec::new();
-                        for (k, v) in &sample.events {
-                            if (v["vis"] == "admin") != (n == 1) {
-                                continue;
-                            }
-                            if *k == "markers" {
-                                track_markers.push(v.clone());
-                            }
-                            grouped.entry(*k).or_default().push(v);
+                    mobs_buf.clear();
+                    serde_json::to_writer(&mut mobs_buf, &sample.mobs)?;
+
+                    let mut written_bytes = 0u64;
+                    if sample.key {
+                        // Flush any accumulated delta batch before emitting the keyframe.
+                        for (n, (_, writer)) in tracks.iter_mut().enumerate() {
+                            batches[n].flush(writer, &mut raw_buf)?;
                         }
-                        let mut chunk_idx = 0usize;
-                        let mut part = 0usize;
-                        loop {
-                            let is_first_part = part == 0;
-                            let part_key = sample.key && is_first_part;
-                            raw_buf.clear();
-                            write!(
-                                raw_buf,
-                                "{{\"keyframe\":{},\"world_time_start\":{},\"ticks\":[{{\"tick\":{},\"wt\":{},\"chunks\":[",
-                                if part_key { "true" } else { "false" },
-                                sample.wt,
-                                sample.tick,
-                                sample.wt,
-                            )?;
-                            let mut first_chunk = true;
-                            let mut emitted_chunks = 0usize;
-                            while chunk_idx < changed.len() {
-                                let (z, cx, cy) = changed[chunk_idx];
-                                let rows = latest.get(&(z, cx, cy));
-                                if sample.prune_empty && sample.key && rows.is_none_or(Vec::is_empty)
-                                {
-                                    chunk_idx += 1;
+                        // Build keyframe diff entries against `baseline` (Segment 0 is the
+                        // initial baseline itself; subsequent keyframes set `from_base: true`).
+                        let from_base = has_written_keyframe;
+                        let mut key_entries: Vec<((i32, i32, i32), bool)> = Vec::new();
+                        if !from_base {
+                            for (&i, rows) in &latest {
+                                if sample.prune_empty && rows.is_empty() {
                                     continue;
                                 }
-                                let est_chunk_bytes = 40
-                                    + rows.map_or(0, |r| {
-                                        r.iter().map(|s| s.len() + 1).sum::<usize>()
-                                    });
-                                if emitted_chunks > 0
-                                    && raw_buf.len().saturating_add(est_chunk_bytes)
-                                        > MAX_SEGMENT_RAW_BYTES
-                                {
+                                key_entries.push((i, true));
+                            }
+                        } else {
+                            // Emit newly discovered baseline chunks, deleted baseline chunks,
+                            // and chunks that currently differ from `baseline`.
+                            for &i in &newly_baselined {
+                                if latest.get(&i).is_some_and(|r| !r.is_empty()) {
+                                    key_entries.push((i, true));
+                                }
+                            }
+                            for (&i, base_rows) in &baseline {
+                                if newly_baselined.contains(&i) {
+                                    continue;
+                                }
+                                match latest.get(&i) {
+                                    None => key_entries.push((i, false)),
+                                    Some(cur) if cur.is_empty() => key_entries.push((i, false)),
+                                    Some(cur) if cur != base_rows => key_entries.push((i, false)),
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+
+                        for (n, (_, writer)) in tracks.iter_mut().enumerate() {
+                            let mut grouped: BTreeMap<&'static str, Vec<&Json>> = BTreeMap::new();
+                            let mut track_markers: Vec<Json> = Vec::new();
+                            for (k, v) in &sample.events {
+                                if (v["vis"] == "admin") != (n == 1) {
+                                    continue;
+                                }
+                                if *k == "markers" {
+                                    let mut m = v.clone();
+                                    m["tick"] = tick_u32.into();
+                                    m["wt"] = sample.wt.into();
+                                    track_markers.push(m);
+                                }
+                                grouped.entry(*k).or_default().push(v);
+                            }
+                            let mut idx = 0usize;
+                            let mut part = 0usize;
+                            loop {
+                                let is_first_part = part == 0;
+                                let part_key = is_first_part;
+                                let mut part_has_base = false;
+                                raw_buf.clear();
+                                if part_key && from_base {
+                                    write!(
+                                        raw_buf,
+                                        "{{\"keyframe\":true,\"from_base\":true,\"world_time_start\":{},\"ticks\":[{{\"tick\":{},\"wt\":{},\"chunks\":[",
+                                        sample.wt, sample.tick, sample.wt
+                                    )?;
+                                } else {
+                                    write!(
+                                        raw_buf,
+                                        "{{\"keyframe\":{},\"world_time_start\":{},\"ticks\":[{{\"tick\":{},\"wt\":{},\"chunks\":[",
+                                        if part_key { "true" } else { "false" },
+                                        sample.wt,
+                                        sample.tick,
+                                        sample.wt
+                                    )?;
+                                }
+                                let mut first_chunk = true;
+                                let mut emitted = 0usize;
+                                while idx < key_entries.len() {
+                                    let (i @ (z, cx, cy), is_base) = key_entries[idx];
+                                    let emit_opt = if is_base {
+                                        latest.get(&i).filter(|r| !r.is_empty()).map(ChunkEmit::BaseFull)
+                                    } else {
+                                        match (baseline.get(&i), latest.get(&i)) {
+                                            (Some(b), Some(cur)) => diff_maps(b, cur),
+                                            (Some(_), None) => Some(ChunkEmit::EmptyDelete),
+                                            (None, Some(cur)) if !cur.is_empty() => Some(ChunkEmit::BaseFull(cur)),
+                                            _ => None,
+                                        }
+                                    };
+                                    let Some(emit) = emit_opt else {
+                                        idx += 1;
+                                        continue;
+                                    };
+                                    if emitted > 0 && raw_buf.len() > MAX_SEGMENT_RAW_BYTES {
+                                        break;
+                                    }
+                                    if matches!(emit, ChunkEmit::BaseFull(_)) {
+                                        part_has_base = true;
+                                    }
+                                    if !first_chunk {
+                                        raw_buf.push(b',');
+                                    }
+                                    first_chunk = false;
+                                    write_chunk_emit(&mut raw_buf, z, cx, cy, &emit)?;
+                                    emitted += 1;
+                                    idx += 1;
+                                }
+                                if is_first_part {
+                                    raw_buf.extend_from_slice(b"],\"mobs\":");
+                                    raw_buf.extend_from_slice(&mobs_buf);
+                                    last_mobs_json[n].clear();
+                                    last_mobs_json[n].extend_from_slice(&mobs_buf);
+                                    if let Some(stat) = sample.statpanels.as_ref() {
+                                        raw_buf.extend_from_slice(b",\"statpanels\":");
+                                        serde_json::to_writer(&mut raw_buf, stat)?;
+                                    }
+                                    for (k, list) in &grouped {
+                                        write!(raw_buf, ",\"{k}\":")?;
+                                        serde_json::to_writer(&mut raw_buf, list)?;
+                                    }
+                                } else {
+                                    raw_buf.extend_from_slice(b"]");
+                                }
+                                raw_buf.extend_from_slice(b"}]}");
+
+                                writer.write_segment_raw_json(
+                                    part_key,
+                                    part_has_base,
+                                    tick_u32,
+                                    tick_u32,
+                                    sample.wt,
+                                    sample.wt,
+                                    if is_first_part { &track_markers } else { &[] },
+                                    if is_first_part { &sample.mobs } else { &[] },
+                                    &raw_buf,
+                                )?;
+                                part += 1;
+                                if idx >= key_entries.len() {
                                     break;
                                 }
-                                if !first_chunk {
-                                    raw_buf.push(b',');
-                                }
-                                first_chunk = false;
-                                write!(raw_buf, "{{\"z\":{z},\"cx\":{cx},\"cy\":{cy},\"rows\":[")?;
-                                if let Some(rows) = rows {
-                                    for (ri, row) in rows.iter().enumerate() {
-                                        if ri > 0 {
-                                            raw_buf.push(b',');
-                                        }
-                                        raw_buf.extend_from_slice(row.as_bytes());
-                                    }
-                                }
-                                raw_buf.extend_from_slice(b"]}");
-                                emitted_chunks += 1;
-                                chunk_idx += 1;
                             }
-                            if is_first_part {
-                                raw_buf.extend_from_slice(b"],\"mobs\":");
-                                serde_json::to_writer(&mut raw_buf, &sample.mobs)?;
-                                if let Some(stat) = sample.statpanels.as_ref() {
-                                    raw_buf.extend_from_slice(b",\"statpanels\":");
-                                    serde_json::to_writer(&mut raw_buf, stat)?;
-                                }
-                                for (k, list) in &grouped {
-                                    write!(raw_buf, ",\"{k}\":")?;
-                                    serde_json::to_writer(&mut raw_buf, list)?;
-                                }
-                            } else {
-                                raw_buf.extend_from_slice(b"],\"mobs\":[]");
-                            }
-                            raw_buf.extend_from_slice(b"}]}");
-
-                            writer.write_segment_raw_json(
-                                part_key,
-                                tick_u32,
-                                tick_u32,
-                                sample.wt,
-                                sample.wt,
-                                if is_first_part { &track_markers } else { &[] },
-                                if is_first_part { &sample.mobs } else { &[] },
-                                &raw_buf,
-                            )?;
-                            part += 1;
-                            if chunk_idx >= changed.len() {
-                                break;
-                            }
-                        }
-                        if sample.key {
                             writer.output().sync_data()?;
+                            if let Ok(pos) = writer.output().stream_position() {
+                                written_bytes = written_bytes.saturating_add(pos);
+                            }
                         }
-                        if let Ok(pos) = writer.output().stream_position() {
-                            written_bytes = written_bytes.saturating_add(pos);
+                        has_written_keyframe = true;
+                    } else {
+                        // Delta tick: emit compact per-atom `put`/`del` patches and batch into
+                        // multi-tick segments (~15s / 30 ticks / 2 MiB) for strong deflate ratio.
+                        for (n, (_, writer)) in tracks.iter_mut().enumerate() {
+                            let mut grouped: BTreeMap<&'static str, Vec<&Json>> = BTreeMap::new();
+                            let mut track_markers: Vec<Json> = Vec::new();
+                            for (k, v) in &sample.events {
+                                if (v["vis"] == "admin") != (n == 1) {
+                                    continue;
+                                }
+                                if *k == "markers" {
+                                    let mut m = v.clone();
+                                    m["tick"] = tick_u32.into();
+                                    m["wt"] = sample.wt.into();
+                                    track_markers.push(m);
+                                }
+                                grouped.entry(*k).or_default().push(v);
+                            }
+                            tick_buf.clear();
+                            write!(tick_buf, "{{\"tick\":{},\"wt\":{}", sample.tick, sample.wt)?;
+
+                            let mut tick_has_base = false;
+                            let mut wrote_chunks_field = false;
+                            for (i @ (z, cx, cy), is_new_base, prev_opt) in &delta_ops {
+                                let emit_opt = if *is_new_base {
+                                    latest.get(i).filter(|r| !r.is_empty()).map(ChunkEmit::BaseFull)
+                                } else {
+                                    match (prev_opt.as_ref(), latest.get(i)) {
+                                        (Some(prev), Some(next)) => diff_maps(prev, next),
+                                        (Some(_), None) => Some(ChunkEmit::EmptyDelete),
+                                        (None, Some(next)) if !next.is_empty() => {
+                                            Some(ChunkEmit::BaseFull(next))
+                                        }
+                                        _ => None,
+                                    }
+                                };
+                                let Some(emit) = emit_opt else {
+                                    continue;
+                                };
+                                if matches!(emit, ChunkEmit::BaseFull(_)) {
+                                    tick_has_base = true;
+                                }
+                                if !wrote_chunks_field {
+                                    tick_buf.extend_from_slice(b",\"chunks\":[");
+                                    wrote_chunks_field = true;
+                                } else {
+                                    tick_buf.push(b',');
+                                }
+                                write_chunk_emit(&mut tick_buf, *z, *cx, *cy, &emit)?;
+                            }
+                            if wrote_chunks_field {
+                                tick_buf.push(b']');
+                            }
+
+                            let mobs_changed = last_mobs_json[n] != mobs_buf;
+                            if mobs_changed {
+                                tick_buf.extend_from_slice(b",\"mobs\":");
+                                tick_buf.extend_from_slice(&mobs_buf);
+                                last_mobs_json[n].clear();
+                                last_mobs_json[n].extend_from_slice(&mobs_buf);
+                            }
+                            if let Some(stat) = sample.statpanels.as_ref() {
+                                tick_buf.extend_from_slice(b",\"statpanels\":");
+                                serde_json::to_writer(&mut tick_buf, stat)?;
+                            }
+                            for (k, list) in &grouped {
+                                write!(tick_buf, ",\"{k}\":")?;
+                                serde_json::to_writer(&mut tick_buf, list)?;
+                            }
+                            tick_buf.push(b'}');
+
+                            let batch = &mut batches[n];
+                            if batch.tick_count > 0
+                                && batch.ticks_json.len().saturating_add(tick_buf.len())
+                                    > DELTA_BATCH_MAX_RAW_BYTES
+                            {
+                                batch.flush(writer, &mut raw_buf)?;
+                            }
+                            if batch.tick_count == 0 {
+                                batch.start_tick = tick_u32;
+                                batch.start_wt = sample.wt;
+                            } else {
+                                batch.ticks_json.push(b',');
+                            }
+                            batch.ticks_json.extend_from_slice(&tick_buf);
+                            batch.end_tick = tick_u32;
+                            batch.end_wt = sample.wt;
+                            batch.tick_count += 1;
+                            if tick_has_base {
+                                batch.has_base = true;
+                            }
+                            batch.markers.extend(track_markers);
+                            if mobs_changed {
+                                batch.mobs.clone_from(&sample.mobs);
+                            }
+
+                            let should_flush = batch.tick_count >= DELTA_BATCH_MAX_TICKS
+                                || (batch.end_wt - batch.start_wt) >= DELTA_BATCH_MAX_WT
+                                || batch.ticks_json.len() >= DELTA_BATCH_MAX_RAW_BYTES;
+                            if should_flush {
+                                batch.flush(writer, &mut raw_buf)?;
+                            }
+                            if let Ok(pos) = writer.output().stream_position() {
+                                written_bytes = written_bytes.saturating_add(pos);
+                            }
                         }
                     }
+
                     CURRENT_TICKS.store(sample.tick, Relaxed);
                     CURRENT_BYTES.store(written_bytes, Relaxed);
                     progress.fetch_add(1, Release);
+
+                    // Enforce disk quota live during recording: prune old archives/recovered
+                    // files first, and seal cleanly if this single round alone fills the quota.
+                    if sample.key || written_bytes >= last_prune_bytes.saturating_add(LIVE_PRUNE_STEP_BYTES) {
+                        last_prune_bytes = written_bytes;
+                        let live_cfg = current_config().unwrap_or_else(|| initial_cfg_for_io.clone());
+                        if live_cfg.max_disk_mib > 0 {
+                            prune(&live_cfg);
+                            let max_bytes = live_cfg.max_disk_mib.saturating_mul(1 << 20);
+                            if written_bytes >= max_bytes {
+                                eprintln!(
+                                    "[replay] active recording reached disk quota ({} MiB); sealing round cleanly",
+                                    live_cfg.max_disk_mib
+                                );
+                                ACTIVE.store(false, Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (n, (_, writer)) in tracks.iter_mut().enumerate() {
+                    batches[n].flush(writer, &mut raw_buf)?;
                 }
                 tracks
                     .into_iter()
@@ -1741,41 +2120,59 @@ fn prune(cfg: &Config) {
         return;
     }
     let mut files = vec![];
-    let mut total = 0u64;
+    // Include active `.pending/*.partial` bytes in quota accounting so old archives &
+    // recovered files are evicted while a long round is recording (never deleting `.partial`).
+    let (_, pending_bytes) = dir_files_stats(&cfg.dir.join(".pending"), ".partial");
+    let mut total = pending_bytes;
     let mut stems = std::collections::BTreeSet::new();
-    for e in fs::read_dir(&cfg.dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        if !matches!(
-            p.extension().and_then(|s| s.to_str()),
-            Some("dmrec" | "dmreplay")
-        ) {
-            continue;
-        }
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let base = stem.strip_suffix(".admin").unwrap_or(stem);
-        let Some((id, utc)) = base.split_once('-') else {
-            continue;
-        };
-        if id.parse::<u64>().is_err()
-            || utc.len() != 19
-            || !utc.bytes().enumerate().all(|(n, c)| match n {
-                8 => c == b'T',
-                18 => c == b'Z',
-                _ => c.is_ascii_digit(),
-            })
-        {
-            continue;
-        }
-        if let Ok(m) = e.metadata() {
-            if m.is_file() {
-                total += m.len();
-                stems.insert(base.to_owned());
-                files.push((m.modified().ok(), base.to_owned(), p, m.len()));
+
+    let mut collect_dir = |dir: &Path, is_recovered: bool| {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if !matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("dmrec" | "dmreplay")
+            ) {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let base = stem
+                .strip_suffix(".recovered")
+                .unwrap_or(stem)
+                .strip_suffix(".admin")
+                .unwrap_or(stem.strip_suffix(".recovered").unwrap_or(stem));
+            let Some((id, utc)) = base.split_once('-') else {
+                continue;
+            };
+            if id.parse::<u64>().is_err()
+                || utc.len() != 19
+                || !utc.bytes().enumerate().all(|(n, c)| match n {
+                    8 => c == b'T',
+                    18 => c == b'Z',
+                    _ => c.is_ascii_digit(),
+                })
+            {
+                continue;
+            }
+            if let Ok(m) = e.metadata() {
+                if m.is_file() {
+                    total = total.saturating_add(m.len());
+                    stems.insert(base.to_owned());
+                    // Evict older recovered files ahead of newer finals when timestamps tie.
+                    files.push((m.modified().ok(), !is_recovered, base.to_owned(), p, m.len()));
+                }
             }
         }
+    };
+
+    collect_dir(&cfg.dir, false);
+    let rec_dir = cfg.dir.join(".recovered");
+    if rec_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        collect_dir(&rec_dir, true);
     }
+
     files.sort();
     let max_bytes = if cfg.max_disk_mib == 0 {
         u64::MAX
@@ -1787,7 +2184,7 @@ fn prune(cfg: &Config) {
     } else {
         cfg.max_rounds as usize
     };
-    for (_, base, p, size) in files {
+    for (_, _, base, p, size) in files {
         if total <= max_bytes && stems.len() <= max_rounds {
             break;
         }
@@ -1796,6 +2193,8 @@ fn prune(cfg: &Config) {
             if !cfg.dir.join(format!("{base}.dmrec")).exists()
                 && !cfg.dir.join(format!("{base}.admin.dmrec")).exists()
                 && !cfg.dir.join(format!("{base}.dmreplay")).exists()
+                && !rec_dir.join(format!("{base}.recovered.dmrec")).exists()
+                && !rec_dir.join(format!("{base}.admin.recovered.dmrec")).exists()
             {
                 stems.remove(&base);
             }
@@ -1823,5 +2222,115 @@ mod tests {
             lines,
             vec![json!(["Map:", "MetaStation"]), json!(["Round Time:", "02:19"])]
         );
+    }
+
+    #[test]
+    fn prune_evicts_recovered_and_accounts_for_active_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "dmrun_replay_prune_test_{}_{}",
+            std::process::id(),
+            now()
+        ));
+        let rec_dir = dir.join(".recovered");
+        let pend_dir = dir.join(".pending");
+        fs::create_dir_all(&rec_dir).unwrap();
+        fs::create_dir_all(&pend_dir).unwrap();
+
+        // Active partial = 600 KiB, recovered = 600 KiB, regular = 600 KiB -> total 1.8 MiB vs 1 MiB quota.
+        let blob = vec![0u8; 600 * 1024];
+        let partial = pend_dir.join("1700000003000-20261218T000003000Z.dmrec.partial");
+        let rec_old = rec_dir.join("1700000001000-20261217T000001000Z.recovered.dmrec");
+        let reg_mid = dir.join("1700000002000-20261217T000002000Z.dmrec");
+        fs::write(&rec_old, &blob).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&reg_mid, &blob).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&partial, &blob).unwrap();
+
+        let cfg = Config {
+            dir: dir.clone(),
+            max_disk_mib: 1, // 1024 KiB -> must evict both rec_old and reg_mid, never partial
+            max_rounds: 50,
+            ..Config::default()
+        };
+        prune(&cfg);
+
+        assert!(!rec_old.exists(), "oldest recovered archive should be pruned");
+        assert!(!reg_mid.exists(), "regular archive should be pruned when active pending + archive exceeds quota");
+        assert!(partial.exists(), "active pending partial must never be deleted by prune");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_and_delete_include_recovered_archives() {
+        let dir = std::env::temp_dir().join(format!(
+            "dmrun_replay_list_rec_test_{}_{}",
+            std::process::id(),
+            now()
+        ));
+        let rec_dir = dir.join(".recovered");
+        fs::create_dir_all(&rec_dir).unwrap();
+
+        let write_archive = |path: &Path| {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            let mut w = ReplayArchiveWriter::new(
+                f,
+                FLAG_FULL_WORLD,
+                json!({
+                    "round_id": "test",
+                    "world_name": "TestWorld",
+                    "map_name": "TestMap",
+                    "max_x": 32, "max_y": 32, "max_z": 1,
+                    "icon_size": 32, "tick_lag": 0.5, "record_hz": 2,
+                    "started_unix_ms": 1700000000000u64,
+                }),
+            )
+            .unwrap();
+            w.write_segment_raw_json(
+                true,
+                true,
+                0,
+                0,
+                0.0,
+                0.0,
+                &[],
+                &[],
+                br#"{"keyframe":true,"world_time_start":0,"ticks":[{"tick":0,"wt":0,"chunks":[{"z":1,"cx":0,"cy":0,"base":true,"rows":[[1,1,1,1,"f",{}]]}]}]}"#,
+            )
+            .unwrap();
+            w.finish(1700000010000).unwrap();
+        };
+
+        let regular = dir.join("1700000002000-20261217T000002000Z.dmrec");
+        let recovered = rec_dir.join("1700000001000-20261217T000001000Z.recovered.dmrec");
+        write_archive(&regular);
+        write_archive(&recovered);
+
+        let prev = CONFIG_STATE.write().unwrap().replace(Config {
+            dir: dir.clone(),
+            publish_after_round_end: true,
+            ..Config::default()
+        });
+        let admin_list = list_archives(true);
+        let pub_list = list_archives(false);
+        assert_eq!(admin_list.len(), 2);
+        assert_eq!(pub_list.len(), 1);
+        let rec_entry = admin_list.iter().find(|v| v["recovered"] == true).unwrap();
+        assert_eq!(rec_entry["id"], "1700000001000-20261217T000001000Z.recovered");
+        assert_eq!(rec_entry["published"], false);
+
+        assert!(delete_archive("1700000001000-20261217T000001000Z.recovered").unwrap());
+        assert!(!recovered.exists());
+        assert_eq!(list_archives(true).len(), 1);
+
+        *CONFIG_STATE.write().unwrap() = prev;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -86,7 +86,7 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
         let (start, end) = self.validate(body)?;
         let raw = serde_json::to_vec(body)?;
         ensure!(raw.len() <= MAX_BODY, "segment too large");
-        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&raw)?;
         let bytes = enc.finish()?;
         ensure!(bytes.len() <= MAX_BODY, "payload too large");
@@ -99,6 +99,7 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
     pub fn write_segment_raw_json(
         &mut self,
         keyframe: bool,
+        has_base: bool,
         start_tick: u32,
         end_tick: u32,
         start_wt: f32,
@@ -112,7 +113,7 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
         ensure!(id == 0 || start_tick >= self.last, "unordered ticks");
         ensure!(end_tick >= start_tick, "unordered ticks");
         ensure!(raw.len() <= MAX_BODY, "segment too large");
-        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
         enc.write_all(raw)?;
         let bytes = enc.finish()?;
         ensure!(bytes.len() <= MAX_BODY, "payload too large");
@@ -130,7 +131,7 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
         self.out.write_all(&bytes)?;
         self.out.flush()?;
         self.last = end_tick;
-        self.segments.push(json!({
+        let mut seg = json!({
             "id": id,
             "start_tick": start_tick,
             "end_tick": end_tick,
@@ -139,11 +140,19 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
             "offset": offset,
             "byte_len": 24 + bytes.len(),
             "keyframe": keyframe,
-        }));
+        });
+        if has_base {
+            seg["has_base"] = Value::Bool(true);
+        }
+        self.segments.push(seg);
         for m in markers.iter().filter(|m| m.is_object()) {
             let mut marker = m.clone();
-            marker["tick"] = end_tick.into();
-            marker["wt"] = end_wt.into();
+            if marker.get("tick").and_then(Value::as_u64).is_none() {
+                marker["tick"] = end_tick.into();
+            }
+            if marker.get("wt").and_then(Value::as_f64).is_none() {
+                marker["wt"] = end_wt.into();
+            }
             self.markers.push(marker);
         }
         for m in mobs {
@@ -194,7 +203,16 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
         self.out.write_all(bytes)?;
         self.out.flush()?;
         self.last = end_tick;
-        self.segments.push(json!({"id":id,"start_tick":start_tick,"end_tick":end_tick,"start_wt":first["wt"],"end_wt":last["wt"],"offset":offset,"byte_len":24+bytes.len(),"keyframe":keyframe}));
+        let has_base = ticks.iter().any(|t| {
+            t["chunks"]
+                .as_array()
+                .is_some_and(|cs| cs.iter().any(|c| c["base"].as_bool() == Some(true)))
+        });
+        let mut seg = json!({"id":id,"start_tick":start_tick,"end_tick":end_tick,"start_wt":first["wt"],"end_wt":last["wt"],"offset":offset,"byte_len":24+bytes.len(),"keyframe":keyframe});
+        if has_base {
+            seg["has_base"] = Value::Bool(true);
+        }
+        self.segments.push(seg);
         for t in ticks {
             if let Some(markers) = t["markers"].as_array() {
                 for m in markers.iter().filter(|m| m.is_object()) {

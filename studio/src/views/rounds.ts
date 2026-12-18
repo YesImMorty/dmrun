@@ -29,7 +29,10 @@ const RT_COPY: Record<string, [string, string]> = {
   confirmDeleteReplay: ["确定永久删除回放存档 {id} 吗？", "Permanently delete replay archive {id}?"],
   replayDeleted: ["已删除回放 {id}", "Deleted replay {id}"],
   unpublishedBadge: ["未公开", "Private"],
+  recoveredBadge: ["恢复档", "Recovered"],
   adminTrackBadge: ["管理轨", "Admin"],
+  exportClipBtn: ["导出视频", "Export clip"],
+  recoveredStoragePart: [" · 恢复档 {count} 个 ({size})", " · {count} recovered ({size})"],
   unlimited: ["不限制", "Unlimited"],
   hotReloadConfig: ["热更新配置（服主台）", "Hot-reload configuration"],
   hotWatchAuto: ["自动监听文件变更", "Auto-watch source files"],
@@ -127,8 +130,7 @@ export function roundControls(
   label.setAttribute("aria-label", label.placeholder);
   label.maxLength = 120;
   const archives = el("div", "replay-list", muted(t("loading")));
-  const recovered = el("div", "replay-list");
-  recovered.hidden = true;
+  let fallbackRecovered: ReplayArchive[] = [];
 
   // --- Storage Usage Meter ---
   const storageFill = el("div", "storage-fill");
@@ -157,7 +159,10 @@ export function roundControls(
     storageFill.className = "storage-fill" + (pct >= 90 ? " full" : pct >= 70 ? " warn" : "");
     const free = st.disk_available_bytes != null ? byteSize(st.disk_available_bytes) : "—";
     const pending = st.pending_bytes > 0 ? byteSize(st.pending_bytes) : "0 B";
-    storageSummary.textContent = quotaBytes > 0
+    const recPart = st.recovered_count > 0
+      ? rt("recoveredStoragePart", { count: st.recovered_count, size: byteSize(st.recovered_bytes) })
+      : "";
+    storageSummary.textContent = (quotaBytes > 0
       ? rt("storageSummary", {
         used: byteSize(st.total_bytes),
         quota: byteSize(quotaBytes),
@@ -170,7 +175,7 @@ export function roundControls(
         archives: st.archive_count,
         pending,
         free,
-      });
+      })) + recPart;
     recoverBtn.hidden = st.pending_count === 0;
   }
 
@@ -186,8 +191,8 @@ export function roundControls(
     String(inst?.replay_record_hz ?? 2),
   );
   const cfgKf = select(
-    [["15", "15 s"], ["30", "30 s"], ["60", "60 s"], ["120", "120 s"]],
-    String(inst?.replay_keyframe_secs ?? 60),
+    [["15", "15 s"], ["30", "30 s"], ["60", "60 s"], ["120", "120 s"], ["180", "180 s"], ["300", "300 s"]],
+    String(inst?.replay_keyframe_secs ?? 180),
   );
   const cfgDisk = select(
     [
@@ -239,8 +244,8 @@ export function roundControls(
     const publish = getCheckbox(cfgPublish);
     const includeChat = getCheckbox(cfgChat);
     const includeStat = getCheckbox(cfgStat);
-    const hz = Number(cfgHz.value) || 5;
-    const kf = Number(cfgKf.value) || 15;
+    const hz = Number(cfgHz.value) || 2;
+    const kf = Number(cfgKf.value) || 180;
     const diskMib = Number(cfgDisk.value) || 0;
     const rounds = Number(cfgRounds.value) || 0;
     await api.request(path, {
@@ -454,10 +459,23 @@ export function roundControls(
         items = Array.isArray(response) ? response : response.items;
       }
       if (!Array.isArray(items)) throw Error(t("missing"));
-      archives.replaceChildren(...items.map(item => {
+      // Merge any legacy `status.recovered` entries not already returned by `list_archives`.
+      const seenIds = new Set(
+        items.map(it => String(it.id ?? it.round_id ?? it.filename ?? "").replace(/\.dmrec$/, "")),
+      );
+      const merged: ReplayArchive[] = [...items];
+      for (const rec of fallbackRecovered) {
+        const rid = String(rec.id ?? rec.filename ?? "").replace(/\.dmrec$/, "");
+        if (rid && !seenIds.has(rid)) {
+          seenIds.add(rid);
+          merged.push({ ...rec, id: rid, recovered: true, published: false });
+        }
+      }
+      archives.replaceChildren(...merged.map(item => {
         const archiveId = String(item.id ?? item.round_id ?? item.filename ?? "").replace(/\.dmrec$/, "");
+        const isRecovered = Boolean(item.recovered || archiveId.endsWith(".recovered"));
         const links = replayLinks(game, item);
-        const published = item.published !== false;
+        const published = !isRecovered && item.published !== false;
         const adminFileUrl = withBridgeToken(
           buildApiUrl(
             path + "/replay/archives/" + encodeURIComponent(archiveId) + "/file",
@@ -470,6 +488,31 @@ export function roundControls(
         download.download = item.filename || archiveId + ".dmrec";
         const watch = el("a", "button", t("watchReplay"));
         watch.href = published ? links.watch : adminFileUrl;
+        let exportClip: HTMLAnchorElement | "" = "";
+        if (published || (opts.embedded && parent !== window)) {
+          const exp = el("a", "button", rt("exportClipBtn"));
+          if (opts.embedded && parent !== window) {
+            exp.href = published ? links.watch : adminFileUrl;
+            exp.onclick = e => {
+              e.preventDefault();
+              const fileUrl = published ? links.download : new URL(adminFileUrl, location.href).href;
+              parent.postMessage({
+                type: "dmrun-studio-open-replay",
+                url: fileUrl,
+                assetBase: game,
+                title: item.map_name || archiveId,
+                export: true,
+              }, location.origin);
+            };
+          } else {
+            const expUrl = new URL(links.watch);
+            expUrl.searchParams.set("export", "1");
+            exp.href = expUrl.href;
+            exp.target = "_blank";
+            exp.rel = "noopener noreferrer";
+          }
+          exportClip = exp;
+        }
         if (opts.embedded && parent !== window) {
           watch.onclick = e => {
             e.preventDefault();
@@ -501,21 +544,26 @@ export function roundControls(
             body: { id: archiveId },
           });
           if (res.storage) renderStorage(res.storage);
+          fallbackRecovered = fallbackRecovered.filter(
+            r => String(r.id ?? r.filename ?? "").replace(/\.dmrec$/, "") !== archiveId,
+          );
           toast(rt("replayDeleted", { id: archiveId }));
           await list();
         }, "danger") : "";
         return row(
-          mono(item.round_id ?? item.id ?? item.filename),
-          !published && badge(rt("unpublishedBadge"), "amber"),
+          mono(archiveId),
+          isRecovered && badge(rt("recoveredBadge"), "amber"),
+          !published && !isRecovered && badge(rt("unpublishedBadge"), "amber"),
           item.admin_track && badge(rt("adminTrackBadge"), ""),
           muted(replaySummary(item)),
           watch,
+          exportClip,
           download,
           published && btn("copyReplay", () => copy(links.watch), "text-btn"),
           delBtn,
         );
       }));
-      if (!items.length) archives.append(muted(t("none")));
+      if (!merged.length) archives.append(muted(t("none")));
     } catch (e) {
       if (request === listing && !signal.aborted) {
         archives.replaceChildren(muted(e instanceof HttpError && e.status === 404 ?
@@ -531,9 +579,13 @@ export function roundControls(
       if (request !== version) return;
       if (typeof data.recording !== "boolean") throw Error(t("missing"));
       const on = data.recording;
-      recovered.hidden = !data.recovered?.length;
-      recovered.replaceChildren(...(data.recovered ?? []).map(item =>
-        row(badge(".recovered.dmrec", "ok"), mono(item.name), muted(replaySummary(item)))));
+      fallbackRecovered = (data.recovered ?? []).map(item => ({
+        ...item,
+        id: String(item.name ?? item.id ?? "").replace(/\.dmrec$/, ""),
+        filename: item.name ?? item.filename,
+        recovered: true,
+        published: false,
+      }));
       recording.className = "badge " + (on ? "ok" : "");
       recording.textContent = t(on ? "recording" : "idle");
       const ticks = data.ticks ?? data.total_ticks;
@@ -554,7 +606,6 @@ export function roundControls(
       if (data.storage) renderStorage(data.storage);
     } catch (e) {
       if (request !== version || signal.aborted) return;
-      recovered.hidden = true;
       recording.className = "muted";
       recording.textContent = message(e);
       stats.textContent = "";
@@ -610,7 +661,6 @@ export function roundControls(
       storageMeter,
       replaySettingsBox,
       row(el("h4", "", t("archives")), btn("refresh", list, "text-btn")),
-      recovered,
       archives,
     ),
     hotReloadPanel,
