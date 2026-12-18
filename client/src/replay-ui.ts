@@ -15,11 +15,19 @@ import { formatTickTime, type ExportProgress } from './replay-export.js';
 
 type PickerTab = 'all' | 'players' | 'locations' | 'mobs';
 
+export interface ReplayExportFormat {
+  id: string;
+  label: string;
+  ext?: string;
+}
+
 export interface ReplayExportHooks {
   rate: number;
   roundId?: string | number;
-  videoFormatLabel: string | null;
+  formats?: ReplayExportFormat[];
+  videoFormatLabel?: string | null;
   initialOpen?: boolean;
+  openDir?: () => void;
   exportVideo: (opts: {
     startTick: number;
     endTick: number;
@@ -27,6 +35,7 @@ export interface ReplayExportHooks {
     fps: number;
     bitrateMbps: number;
     watermark: boolean;
+    formatId?: string;
     onProgress: (p: ExportProgress) => void;
     signal: AbortSignal;
   }) => Promise<{ filename: string; size: number }>;
@@ -83,7 +92,7 @@ export function replayHUD(
 #replay-hud .export-range-info{font-size:12px;font-variant-numeric:tabular-nums;background:#192330;border:1px solid #eab77833;border-radius:8px;padding:6px 9px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap}
 #replay-hud .export-btn-row{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
 #replay-hud .export-btn-row button{padding:3px 9px;font-size:12px;border-radius:10px;max-width:none}
-#replay-hud .export-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+#replay-hud .export-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 #replay-hud .export-field{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:#cbd5e1}
 #replay-hud .export-field select{width:100%;max-width:none;border-radius:8px;padding:4px 7px;font-size:12px}
 #replay-hud .export-check{display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;color:#e2e8f0}
@@ -395,9 +404,20 @@ export function replayHUD(
     sel.value = initial;
     return { wrap, lbl, sel };
   };
+  const resolvedFormats: ReplayExportFormat[] = exportHooks?.formats?.length
+    ? exportHooks.formats
+    : exportHooks?.videoFormatLabel
+      ? [{ id: 'default', label: exportHooks.videoFormatLabel }]
+      : [];
+  const expFormat = makeSelectField(
+    tr('exportFormat'),
+    resolvedFormats.length ? resolvedFormats.map(f => [f.id, f.label] as [string, string]) : [['none', 'N/A']],
+    resolvedFormats[0]?.id ?? 'none',
+  );
   const expSpeed = makeSelectField(tr('exportSpeed'), [['1', '1×'], ['2', '2×'], ['4', '4×']], '1');
   const expFps = makeSelectField(tr('exportFps'), [['30', '30 FPS'], ['60', '60 FPS']], '30');
   const expBitrate = makeSelectField(tr('exportQuality'), [['6', '6 Mbps'], ['12', '12 Mbps'], ['20', '20 Mbps']], '12');
+  expFormat.sel.addEventListener('change', () => updateExportPanel());
 
   const expWatermarkLbl = el('label', exportBox);
   expWatermarkLbl.className = 'export-check';
@@ -418,6 +438,11 @@ export function replayHUD(
   expCancelBtn.type = 'button';
   expCancelBtn.className = 'danger';
   expCancelBtn.hidden = true;
+  const expOpenDirBtn = el('button', expActions);
+  expOpenDirBtn.type = 'button';
+  expOpenDirBtn.hidden = !exportHooks?.openDir;
+  expOpenDirBtn.textContent = tr('openDirBtn');
+  expOpenDirBtn.onclick = () => exportHooks?.openDir?.();
 
   const expProgressWrap = el('div', exportBox);
   expProgressWrap.className = 'export-progress';
@@ -474,9 +499,10 @@ export function replayHUD(
       ticks,
     });
     const busy = !!exportAbort;
-    const hasVideo = !!exportHooks.videoFormatLabel;
+    const selectedFmt = resolvedFormats.find(f => f.id === expFormat.sel.value) ?? resolvedFormats[0];
+    const hasVideo = !!selectedFmt;
     expVideoBtn.textContent = hasVideo
-      ? tr('exportVideoBtn', { fmt: exportHooks.videoFormatLabel! })
+      ? tr('exportVideoBtn', { fmt: selectedFmt.label })
       : tr('exportVideoBtn', { fmt: 'N/A' });
     expVideoBtn.disabled = busy || !hasVideo;
     expDmrecBtn.textContent = tr('exportDmrecBtn');
@@ -484,6 +510,7 @@ export function replayHUD(
     expCancelBtn.textContent = tr('exportCancel');
     expCancelBtn.hidden = !busy;
     expSetInBtn.disabled = expSetOutBtn.disabled = expAroundBtn.disabled = expFullBtn.disabled = busy;
+    expFormat.sel.disabled = busy || !hasVideo;
     expSpeed.sel.disabled = expFps.sel.disabled = expBitrate.sel.disabled = expWatermark.disabled = busy;
     if (!hasVideo && expStatus.hidden) {
       expStatus.hidden = false;
@@ -522,6 +549,7 @@ export function replayHUD(
             fps: Number(expFps.sel.value) || 30,
             bitrateMbps: Number(expBitrate.sel.value) || 12,
             watermark: expWatermark.checked,
+            formatId: expFormat.sel.value !== 'none' ? expFormat.sel.value : undefined,
             onProgress,
             signal: ac.signal,
           })
@@ -1062,10 +1090,12 @@ export function replayHUD(
     expSetOutBtn.textContent = tr('exportSetOut');
     expAroundBtn.textContent = tr('exportPresetAround');
     expFullBtn.textContent = tr('exportPresetFull');
+    expFormat.lbl.textContent = tr('exportFormat');
     expSpeed.lbl.textContent = tr('exportSpeed');
     expFps.lbl.textContent = tr('exportFps');
     expBitrate.lbl.textContent = tr('exportQuality');
     expWatermarkSpan.textContent = tr('exportWatermark');
+    expOpenDirBtn.textContent = tr('openDirBtn');
     expHint.textContent = tr('exportHint');
     hideBtn.textContent = '▾ ' + tr('hideHud');
     hideBtn.title = tr('hideHudTitle');

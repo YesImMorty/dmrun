@@ -188,14 +188,20 @@ test('replayHUD export drawer honors initialOpen, [ / ] shortcuts, and invokes e
   });
 
   const calls = [];
+  let openedDir = 0;
   const hud = replayHUD(w.document, () => {}, 'zh-Hans', {
     rate: 2,
     roundId: 'r1',
-    videoFormatLabel: 'MP4 (H.264)',
+    formats: [
+      { id: 'av1-mp4', label: 'MP4 (AV1)', ext: 'mp4' },
+      { id: 'av1-webm', label: 'WebM (AV1)', ext: 'webm' },
+      { id: 'hevc-mp4', label: 'MP4 (H.265/HEVC)', ext: 'mp4' },
+    ],
     initialOpen: true,
+    openDir: () => { openedDir++; },
     exportVideo: async (opts) => {
       calls.push({ kind: 'video', ...opts });
-      return { filename: 'clip.mp4', size: 12345 };
+      return { filename: 'clip.webm', size: 12345 };
     },
     exportDmrec: async (opts) => {
       calls.push({ kind: 'dmrec', ...opts });
@@ -226,6 +232,12 @@ test('replayHUD export drawer honors initialOpen, [ / ] shortcuts, and invokes e
   const exportPanel = w.document.querySelector('#replay-hud .export-panel');
   assert.ok(exportPanel && !exportPanel.hidden, 'export drawer opens automatically when initialOpen is true');
 
+  // Switch format selector to WebM (AV1).
+  const fmtSelect = w.document.querySelector('#replay-hud .export-grid select');
+  assert.ok(fmtSelect);
+  fmtSelect.value = 'av1-webm';
+  fmtSelect.dispatchEvent(new w.Event('change'));
+
   // Press '[' at tick 20 and ']' at tick 60 to select range [20, 60].
   w.document.dispatchEvent(new w.KeyboardEvent('keydown', { code: 'BracketLeft', bubbles: true }));
   hud.update(makeState(60));
@@ -240,20 +252,26 @@ test('replayHUD export drawer honors initialOpen, [ / ] shortcuts, and invokes e
   // Click primary Export Video button and wait a microtask turn.
   const videoBtn = w.document.querySelector('#replay-hud .export-actions button.primary');
   assert.ok(videoBtn);
+  assert.ok(videoBtn.textContent.includes('WebM (AV1)'));
   videoBtn.click();
   await new Promise(r => setTimeout(r, 10));
   assert.equal(calls.length, 1);
   assert.equal(calls[0].kind, 'video');
+  assert.equal(calls[0].formatId, 'av1-webm');
   assert.equal(calls[0].startTick, 20);
   assert.equal(calls[0].endTick, 60);
   assert.equal(calls[0].watermark, true);
 
   // Click Export Clip .dmrec button.
-  const dmrecBtn = w.document.querySelectorAll('#replay-hud .export-actions button')[1];
-  dmrecBtn.click();
+  const actionBtns = w.document.querySelectorAll('#replay-hud .export-actions button');
+  actionBtns[1].click();
   await new Promise(r => setTimeout(r, 10));
   assert.equal(calls.length, 2);
   assert.equal(calls[1].kind, 'dmrec');
   assert.equal(calls[1].startTick, 20);
   assert.equal(calls[1].endTick, 60);
+
+  // Click Open Replay Folder button.
+  actionBtns[3].click();
+  assert.equal(openedDir, 1);
 });

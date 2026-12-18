@@ -5288,6 +5288,9 @@ impl DmrunApp {
                     | "delete_local_replay"
                     | "fetch_server_replays"
                     | "replay_control"
+                    | "replay_export_video"
+                    | "replay_export_dmrec"
+                    | "replay_export_cancel"
                     | "save_pov_clip"
                     | "toggle_pov_recorder" => self.replay_action(&action, &payload),
                     "studio_draft_dirty" => {

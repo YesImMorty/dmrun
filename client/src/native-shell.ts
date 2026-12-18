@@ -1,4 +1,5 @@
-import { replayHUD } from './replay-ui.js';
+import { replayHUD, type ReplayExportFormat } from './replay-ui.js';
+import type { ExportProgress } from './replay-export.js';
 import { showArchiveList, type ReplayListing } from './replay-browser.js';
 // Unified Native UI Shell: runs inside native-client's single transparent
 // hardware-composited WebView (DirectComposition WebView2 on Windows 11 /
@@ -626,6 +627,11 @@ export class NativeShell extends InGameShellController {
   // Advertise the integrated HUD to hosts which inject legacy controls.
   readonly replayInstalled = true;
   private replay?:ReturnType<typeof replayHUD>;
+  private replayExportJob?:{
+    onProgress: (p: ExportProgress) => void;
+    resolve: (res: { filename: string; size: number }) => void;
+    reject: (err: unknown) => void;
+  };
   private playback?:import('./replay-player.js').ReplayState;
   private recordings = {local_replays:[] as ReplayListing[],server_replays:[] as ReplayListing[]};
 
@@ -939,6 +945,41 @@ export class NativeShell extends InGameShellController {
           z,
           max_z:data.max_z ?? Math.max(2,z+1)
         };
+        const rawFormats = 'export_formats' in data && Array.isArray(data.export_formats) ? data.export_formats : [];
+        const nativeFormats: ReplayExportFormat[] = rawFormats.length
+          ? rawFormats.map(f => ({ id: f.id, label: f.label, ext: f.ext }))
+          : [{ id: 'av1-mp4', label: 'MP4 (AV1)', ext: 'mp4' }, { id: 'av1-webm', label: 'WebM (AV1)', ext: 'webm' }];
+        const nativeRate = 'rate' in data && typeof data.rate === 'number' && data.rate > 0 ? data.rate : 2;
+        const nativeRoundId = 'round_id' in data ? data.round_id : undefined;
+        const startNativeExport = (
+          action: 'replay_export_video' | 'replay_export_dmrec',
+          payload: Record<string, unknown>,
+          onProgress: (p: ExportProgress) => void,
+          signal: AbortSignal,
+        ) => new Promise<{ filename: string; size: number }>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(new DOMException('Export cancelled', 'AbortError'));
+            return;
+          }
+          const onAbort = () => {
+            this.send({ t: 'native_action', action: 'replay_export_cancel' });
+            if (this.replayExportJob?.reject === reject) this.replayExportJob = undefined;
+            reject(new DOMException('Export cancelled', 'AbortError'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          this.replayExportJob = {
+            onProgress,
+            resolve: (res) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(res);
+            },
+            reject: (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          };
+          this.send({ t: 'native_action', action, payload });
+        });
         this.replay ??= replayHUD(this.doc,c=>{
           const payload = c.action==='pan'
             ? {...c,action:'camera'}
@@ -962,9 +1003,54 @@ export class NativeShell extends InGameShellController {
                     }
                   : c;
           this.send({t:'native_action',action:'replay_control',payload});
-          if (c.action==='close') {this.replay?.dispose();this.replay=this.playback=undefined;}
-        }, this.locale);
+          if (c.action==='close') {
+            this.replayExportJob = undefined;
+            this.replay?.dispose();
+            this.replay=this.playback=undefined;
+          }
+        }, this.locale, {
+          rate: nativeRate,
+          roundId: nativeRoundId,
+          formats: nativeFormats,
+          openDir: () => this.send({ t: 'native_action', action: 'open_replays_dir' }),
+          exportVideo: (opts) => startNativeExport('replay_export_video', {
+            startTick: opts.startTick,
+            endTick: opts.endTick,
+            speed: opts.speed,
+            fps: opts.fps,
+            bitrateMbps: opts.bitrateMbps,
+            watermark: opts.watermark,
+            formatId: opts.formatId ?? nativeFormats[0]?.id ?? 'av1-mp4',
+          }, opts.onProgress, opts.signal),
+          exportDmrec: (opts) => startNativeExport('replay_export_dmrec', {
+            startTick: opts.startTick,
+            endTick: opts.endTick,
+          }, opts.onProgress, opts.signal),
+        });
         this.replay.update(this.playback);
+        return;
+      }
+      case 'replay_export': {
+        const job = this.replayExportJob;
+        if (!job) return;
+        if (msg.event === 'progress') {
+          job.onProgress({
+            phase: msg.phase ?? 'recording',
+            fraction: typeof msg.fraction === 'number' ? msg.fraction : 0,
+            tick: typeof msg.tick === 'number' ? msg.tick : 0,
+            startTick: typeof msg.startTick === 'number' ? msg.startTick : 0,
+            endTick: typeof msg.endTick === 'number' ? msg.endTick : 0,
+          });
+        } else if (msg.event === 'done') {
+          this.replayExportJob = undefined;
+          job.resolve({ filename: msg.filename ?? 'clip', size: msg.size ?? 0 });
+        } else if (msg.event === 'cancelled') {
+          this.replayExportJob = undefined;
+          job.reject(new DOMException(msg.error || 'Export cancelled', 'AbortError'));
+        } else {
+          this.replayExportJob = undefined;
+          job.reject(new Error(msg.error || 'Replay export failed'));
+        }
         return;
       }
       case 'native_session_reset':

@@ -4,7 +4,7 @@ import { decodeReplay, streamReplay, FLAG_POV_SINGLE_VIEW } from './replay-forma
 import { ReplayPlayer } from './replay-player.js';
 import { replayHUD } from './replay-ui.js';
 import {
-  detectVideoFormat,
+  detectVideoFormats,
   exportReplayClipDmrec,
   exportReplayClipVideo,
   formatClipFilename,
@@ -6295,7 +6295,7 @@ async function openPlayback(source:File|string, explicitLocale?:string | null, i
     }
     let exportActive = false;
     let player!: ReplayPlayer;
-    const videoFmt = detectVideoFormat();
+    const videoFormats = detectVideoFormats();
     const hud=replayHUD(document,command=>{
       if (command.action==='close') {hud.dispose();close();}
       if (exportActive) return;
@@ -6305,7 +6305,8 @@ async function openPlayback(source:File|string, explicitLocale?:string | null, i
         ? archive.header.record_hz
         : Math.min(1000, 10 / archive.header.tick_lag),
       roundId: archive.header.round_id,
-      videoFormatLabel: videoFmt?.label ?? null,
+      formats: videoFormats.map(f => ({ id: f.id, label: f.label, ext: f.ext })),
+      videoFormatLabel: videoFormats[0]?.label ?? null,
       initialOpen: initialExportOpen || qs.get('export') === '1',
       exportVideo: async (opts) => {
         exportActive = true;

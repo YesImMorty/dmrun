@@ -490,7 +490,16 @@ export type HostToShellMsg =
   | { t:'replay_state'; enabled?:boolean; source?:'local' | 'server'; files?:string[];
       replays?:import('./replay-browser.js').ReplayListing[]; message?:string;
       state?:import('./replay-player.js').ReplayState | null;
-      player?:(Partial<import('./replay-player.js').ReplayState> & {camera?:number[]}) | null }
+      player?:(Partial<import('./replay-player.js').ReplayState> & {
+        camera?:number[];
+        rate?:number;
+        round_id?:string | number;
+        export_formats?:{id:string; label:string; ext?:string; backend?:string}[];
+      }) | null }
+  | { t:'replay_export'; event:'progress' | 'done' | 'cancelled' | 'error';
+      phase?:'preparing' | 'recording' | 'encoding' | 'finalizing';
+      fraction?:number; tick?:number; startTick?:number; endTick?:number;
+      filename?:string; path?:string; size?:number; error?:string }
   | {t:'local_replays' | 'server_replays'; replays:import('./replay-browser.js').ReplayListing[]}
   | InspectPlanesMsg
   | NativeInitMsg
@@ -554,6 +563,7 @@ export interface MapKeyMsg {
 
 export type NativeActionKind =
   | 'open_replay_file' | 'open_replays_dir' | 'delete_local_replay' | 'replay_control' | 'list_local_replays' | 'fetch_server_replays'
+  | 'replay_export_video' | 'replay_export_dmrec' | 'replay_export_cancel'
   | 'save_pov_clip' | 'toggle_pov_recorder'
   | 'open_launcher'
   | 'open_launcher_window'

@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod export;
 pub mod player;
 pub mod recorder;
 pub mod ui;
@@ -6,7 +7,11 @@ pub mod ui;
 use crate::protocol::SessionEvent;
 use serde_json::{Value, json};
 use std::{
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{self, Receiver, SyncSender},
+    },
     time::{Duration, Instant},
 };
 
@@ -18,9 +23,11 @@ pub enum Update {
 pub struct Playback {
     tx: SyncSender<Value>,
     pub rx: Receiver<Update>,
+    pub source_path: String,
 }
 impl Playback {
     pub fn open(path: String, asset_override: Option<String>) -> Self {
+        let source_path = path.clone();
         let (tx, commands) = mpsc::sync_channel::<Value>(32);
         let (frames, rx) = mpsc::sync_channel(4);
         std::thread::spawn(move || {
@@ -90,7 +97,7 @@ impl Playback {
                 let _ = frames.send(Update::Error(e.to_string()));
             }
         });
-        Self { tx, rx }
+        Self { tx, rx, source_path }
     }
     pub fn control(&self, c: Value) {
         let _ = self.tx.try_send(c);
@@ -110,12 +117,13 @@ pub struct Runtime {
     full_session: bool,
     has_view: bool,
     captured_full: bool,
+    export_cancel: Option<Arc<AtomicBool>>,
     pub replies: Receiver<Value>,
     reply: SyncSender<Value>,
 }
 impl Default for Runtime {
     fn default() -> Self {
-        let (reply, replies) = mpsc::sync_channel(8);
+        let (reply, replies) = mpsc::sync_channel(32);
         Self {
             playback: None,
             status: Value::Null,
@@ -123,6 +131,7 @@ impl Default for Runtime {
             full_session: false,
             has_view: false,
             captured_full: false,
+            export_cancel: None,
             replies,
             reply,
         }
@@ -137,6 +146,93 @@ impl Runtime {
     }
     pub fn has_recorded_view(&self) -> bool {
         self.has_view && self.capture.is_some()
+    }
+    pub fn cancel_export(&mut self) {
+        if let Some(flag) = self.export_cancel.take() {
+            flag.store(true, Relaxed);
+        }
+    }
+    pub fn start_export_video(
+        &mut self,
+        req: export::VideoExportRequest,
+        assets: crate::scene::AssetManager,
+        render_settings: crate::render::RenderSettings,
+    ) {
+        self.cancel_export();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.export_cancel = Some(Arc::clone(&cancel));
+        let tx = self.reply.clone();
+        std::thread::spawn(move || {
+            let res = export::export_clip_video(req, assets, render_settings, &cancel, |p| {
+                let _ = tx.try_send(json!({
+                    "t": "replay_export",
+                    "event": "progress",
+                    "phase": p.phase,
+                    "fraction": p.fraction,
+                    "tick": p.tick,
+                    "startTick": p.start_tick,
+                    "endTick": p.end_tick,
+                }));
+            });
+            match res {
+                Ok(done) => {
+                    let _ = tx.send(json!({
+                        "t": "replay_export",
+                        "event": "done",
+                        "filename": done.filename,
+                        "path": done.path.to_string_lossy(),
+                        "size": done.size,
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.send(json!({
+                        "t": "replay_export",
+                        "event": if cancel.load(Relaxed) { "cancelled" } else { "error" },
+                        "error": e.to_string(),
+                    }));
+                }
+            }
+        });
+    }
+    pub fn start_export_dmrec(&mut self, source_path: String, start_tick: u32, end_tick: u32) {
+        self.cancel_export();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.export_cancel = Some(Arc::clone(&cancel));
+        let tx = self.reply.clone();
+        std::thread::spawn(move || {
+            let res = recorder::directory().and_then(|dir| {
+                export::export_clip_dmrec(&source_path, start_tick, end_tick, &dir, &cancel, |p| {
+                    let _ = tx.try_send(json!({
+                        "t": "replay_export",
+                        "event": "progress",
+                        "phase": p.phase,
+                        "fraction": p.fraction,
+                        "tick": p.tick,
+                        "startTick": p.start_tick,
+                        "endTick": p.end_tick,
+                    }));
+                })
+            });
+            match res {
+                Ok(done) => {
+                    let _ = tx.send(json!({
+                        "t": "replay_export",
+                        "event": "done",
+                        "filename": done.filename,
+                        "path": done.path.to_string_lossy(),
+                        "size": done.size,
+                        "files": recorder::list(),
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.send(json!({
+                        "t": "replay_export",
+                        "event": if cancel.load(Relaxed) { "cancelled" } else { "error" },
+                        "error": e.to_string(),
+                    }));
+                }
+            }
+        });
     }
     pub fn record(&mut self, on: bool) {
         self.record_with_mode(on, false);

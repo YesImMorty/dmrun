@@ -11,6 +11,7 @@ import {
 import { ReplayWorld, type ReplayPlayer } from './replay-player.js';
 
 export interface VideoFormat {
+  id: string;
   mimeType: string;
   ext: 'mp4' | 'webm';
   label: string;
@@ -38,6 +39,7 @@ export interface VideoExportOptions {
   fps: number;
   bitrateMbps: number;
   watermark: boolean;
+  formatId?: string;
   onProgress?: (p: ExportProgress) => void;
   signal?: AbortSignal;
 }
@@ -50,26 +52,48 @@ export interface VideoExportResult {
 }
 
 const VIDEO_CANDIDATES: readonly VideoFormat[] = [
-  { mimeType: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4', label: 'MP4 (H.264)' },
-  { mimeType: 'video/mp4;codecs=avc1.640028', ext: 'mp4', label: 'MP4 (H.264)' },
-  { mimeType: 'video/mp4', ext: 'mp4', label: 'MP4' },
-  { mimeType: 'video/webm;codecs=vp9', ext: 'webm', label: 'WebM (VP9)' },
-  { mimeType: 'video/webm;codecs=vp8', ext: 'webm', label: 'WebM (VP8)' },
-  { mimeType: 'video/webm', ext: 'webm', label: 'WebM' },
+  { id: 'av1-mp4', mimeType: 'video/mp4;codecs=av01.0.04M.08', ext: 'mp4', label: 'MP4 (AV1)' },
+  { id: 'av1-mp4', mimeType: 'video/mp4;codecs=av01.0.05M.08', ext: 'mp4', label: 'MP4 (AV1)' },
+  { id: 'av1-webm', mimeType: 'video/webm;codecs=av01.0.04M.08', ext: 'webm', label: 'WebM (AV1)' },
+  { id: 'av1-webm', mimeType: 'video/webm;codecs=av1', ext: 'webm', label: 'WebM (AV1)' },
+  { id: 'hevc-mp4', mimeType: 'video/mp4;codecs=hvc1.1.6.L93.B0', ext: 'mp4', label: 'MP4 (H.265/HEVC)' },
+  { id: 'hevc-mp4', mimeType: 'video/mp4;codecs=hev1.1.6.L93.B0', ext: 'mp4', label: 'MP4 (H.265/HEVC)' },
+  { id: 'vp9-webm', mimeType: 'video/webm;codecs=vp9', ext: 'webm', label: 'WebM (VP9)' },
+  { id: 'h264-mp4', mimeType: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4', label: 'MP4 (H.264)' },
+  { id: 'h264-mp4', mimeType: 'video/mp4;codecs=avc1.640028', ext: 'mp4', label: 'MP4 (H.264)' },
+  { id: 'h264-mp4', mimeType: 'video/mp4', ext: 'mp4', label: 'MP4 (H.264)' },
+  { id: 'vp8-webm', mimeType: 'video/webm;codecs=vp8', ext: 'webm', label: 'WebM (VP8)' },
+  { id: 'vp8-webm', mimeType: 'video/webm', ext: 'webm', label: 'WebM' },
 ];
 
-export function detectVideoFormat(): VideoFormat | null {
+export function detectVideoFormats(): VideoFormat[] {
   if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
-    return null;
+    return [];
   }
+  const seen = new Set<string>();
+  const out: VideoFormat[] = [];
   for (const cand of VIDEO_CANDIDATES) {
+    if (seen.has(cand.id)) continue;
     try {
-      if (MediaRecorder.isTypeSupported(cand.mimeType)) return cand;
+      if (MediaRecorder.isTypeSupported(cand.mimeType)) {
+        seen.add(cand.id);
+        out.push(cand);
+      }
     } catch {
       /* ignore unsupported probe */
     }
   }
-  return null;
+  return out;
+}
+
+export function detectVideoFormat(preferredId?: string): VideoFormat | null {
+  const all = detectVideoFormats();
+  if (!all.length) return null;
+  if (preferredId) {
+    const match = all.find(f => f.id === preferredId);
+    if (match) return match;
+  }
+  return all[0];
 }
 
 export function formatTickTime(tick: number, firstTick: number, rate: number): string {
@@ -489,7 +513,7 @@ export async function exportReplayClipVideo(params: {
   forceRedraw?: () => void;
   options: VideoExportOptions;
 }): Promise<VideoExportResult> {
-  const format = detectVideoFormat();
+  const format = detectVideoFormat(params.options.formatId);
   if (!format) {
     throw new Error('MediaRecorder video export is not supported in this browser');
   }

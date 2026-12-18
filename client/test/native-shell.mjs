@@ -2390,6 +2390,39 @@ test('native replay bridge routes the shared HUD to Rust and keeps listing notif
   assert.equal(hud.isConnected,false);
 });
 
+test('native replay export drawer routes AV1 video & dmrec clip IPC and tracks progress', async t => {
+  const {shell,document,sent,window}=createHarness(t);
+  shell.handleHostMessage({t:'locale',locale:'zh-Hans'});
+  shell.handleHostMessage({t:'replay_state',player:{
+    tick:5,first:1,last:100,playing:false,speed:1,rate:2,round_id:'r-77',
+    camera:[16,8,1],mobs:[],follow:null,pov:false,
+    export_formats:[
+      {id:'av1-mp4',label:'MP4 (AV1)',ext:'mp4'},
+      {id:'av1-webm',label:'WebM (AV1)',ext:'webm'},
+    ],
+  }});
+  const hud=document.getElementById('replay-hud');
+  assert.ok(hud);
+  const expToggle=[...hud.querySelectorAll('button')].find(b=>b.textContent.includes('导出'));
+  assert.ok(expToggle);
+  expToggle.click();
+  const fmtSelect=hud.querySelector('.export-grid select');
+  fmtSelect.value='av1-webm';
+  fmtSelect.dispatchEvent(new window.Event('change'));
+  const videoBtn=hud.querySelector('.export-actions button.primary');
+  videoBtn.click();
+  const videoMsg=sent.find(m=>m.action==='replay_export_video');
+  assert.ok(videoMsg);
+  assert.equal(videoMsg.payload.formatId,'av1-webm');
+  assert.equal(videoMsg.payload.startTick,1);
+  assert.equal(videoMsg.payload.endTick,100);
+  shell.handleHostMessage({t:'replay_export',event:'progress',phase:'recording',fraction:0.5,tick:50,startTick:1,endTick:100});
+  assert.ok(hud.querySelector('.export-status').textContent.includes('50%'));
+  shell.handleHostMessage({t:'replay_export',event:'done',filename:'dmrun-replay-r-77-1-100.webm',size:65536});
+  await new Promise(r=>setTimeout(r,10));
+  assert.ok(hud.querySelector('.export-status').textContent.includes('dmrun-replay-r-77-1-100.webm'));
+});
+
 test('native warm reboot uses packet boot, jitter and admission, legacy waits 3000 ms', async t => {
   const {shell,sent,document}=createHarness(t);
   t.mock.timers.enable({apis:['setTimeout','setInterval','Date']});

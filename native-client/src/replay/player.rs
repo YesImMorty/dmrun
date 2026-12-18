@@ -404,6 +404,13 @@ impl Player {
     pub fn last(&self) -> u32 {
         self.archive.index.segments.last().unwrap().end_tick
     }
+    pub fn tick_rate(&self) -> f64 {
+        if self.archive.flags & POV_SINGLE_VIEW != 0 {
+            self.archive.header.record_hz
+        } else {
+            (10. / self.archive.header.tick_lag).min(1000.)
+        }
+    }
     pub fn status(&self) -> Value {
         let mut mob_entries: Vec<&Value> = self.world.mobs.iter().collect();
         mob_entries.sort_by_key(|m| {
@@ -459,6 +466,9 @@ impl Player {
             "max_z": self.archive.header.max_z,
             "follow": self.follow,
             "pov": self.archive.flags & POV_SINGLE_VIEW != 0,
+            "rate": self.tick_rate(),
+            "round_id": self.archive.header.round_id,
+            "export_formats": super::export::detect_available_formats(),
             "mobs": mobs,
             "chat": self.chat.iter().cloned().collect::<Vec<_>>(),
         })
@@ -711,17 +721,16 @@ impl Player {
     pub fn seek(&mut self, t: u32) -> Result<Vec<SessionEvent>> {
         self.advance_to(t, true)
     }
+    pub fn seek_forward(&mut self, t: u32) -> Result<Vec<SessionEvent>> {
+        self.advance_to(t, false)
+    }
     pub fn advance(&mut self, secs: f64) -> Result<Vec<SessionEvent>> {
         if self.rows.is_empty() {
             return self.seek(self.tick);
         }
         // Full-world segment ticks are simulation tick_count, often sparse
         // when record_hz < world.fps. POV ticks use the recorder clock.
-        let rate = if self.archive.flags & POV_SINGLE_VIEW != 0 {
-            self.archive.header.record_hz
-        } else {
-            (10. / self.archive.header.tick_lag).min(1000.)
-        };
+        let rate = self.tick_rate();
         if self.playing {
             self.debt += secs * self.speed * rate;
         }

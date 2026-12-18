@@ -335,6 +335,7 @@ impl DmrunApp {
             }
             "replay_control" => {
                 if p["action"] == "close" {
+                    self.replay.cancel_export();
                     if self.launch_opts.initial_replay.is_some() && self.ui_bridge.is_some() {
                         self.disconnect_inner(false);
                         self.pending_quit = true;
@@ -351,13 +352,106 @@ impl DmrunApp {
                     return;
                 }
             }
+            "replay_export_video" => {
+                let Some(player) = &self.replay.playback else {
+                    if let Some(bridge) = &self.ui_bridge {
+                        bridge.send_json(&json!({
+                            "t": "replay_export",
+                            "event": "error",
+                            "error": locale.tr("当前没有打开的回放", "No active replay"),
+                        }));
+                    }
+                    return;
+                };
+                let start_tick = p["startTick"].as_u64().unwrap_or(0) as u32;
+                let end_tick = p["endTick"].as_u64().unwrap_or(u64::from(start_tick)) as u32;
+                let speed = p["speed"].as_f64().unwrap_or(1.0);
+                let fps = p["fps"].as_u64().unwrap_or(30) as u32;
+                let bitrate_mbps = p["bitrateMbps"].as_u64().unwrap_or(12) as u32;
+                let watermark = p["watermark"].as_bool().unwrap_or(true);
+                let format_id = p["formatId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("av1-mp4")
+                    .to_owned();
+                let st = &self.replay.status;
+                let camera = [
+                    st["x"].as_i64().unwrap_or(1) as i32,
+                    st["y"].as_i64().unwrap_or(1) as i32,
+                    st["z"].as_i64().unwrap_or(1) as i32,
+                ];
+                let follow = st["follow"].as_u64();
+                let logical = self.camera.logical_view_size();
+                let base_w = (logical.x.get().round() as u32).max(480);
+                let base_h = (logical.y.get().round() as u32).max(480);
+                let scale = if base_w <= 640 { 2 } else { 1 };
+                let req = crate::replay::export::VideoExportRequest {
+                    source_path: player.source_path.clone(),
+                    start_tick,
+                    end_tick,
+                    speed,
+                    fps,
+                    bitrate_mbps,
+                    watermark,
+                    format_id,
+                    camera,
+                    follow,
+                    width: (base_w * scale).min(1920) & !1,
+                    height: (base_h * scale).min(1440) & !1,
+                };
+                self.replay
+                    .start_export_video(req, self.assets.clone(), self.config.render.clone());
+                return;
+            }
+            "replay_export_dmrec" => {
+                let Some(player) = &self.replay.playback else {
+                    if let Some(bridge) = &self.ui_bridge {
+                        bridge.send_json(&json!({
+                            "t": "replay_export",
+                            "event": "error",
+                            "error": locale.tr("当前没有打开的回放", "No active replay"),
+                        }));
+                    }
+                    return;
+                };
+                let start_tick = p["startTick"].as_u64().unwrap_or(0) as u32;
+                let end_tick = p["endTick"].as_u64().unwrap_or(u64::from(start_tick)) as u32;
+                self.replay
+                    .start_export_dmrec(player.source_path.clone(), start_tick, end_tick);
+                return;
+            }
+            "replay_export_cancel" => {
+                self.replay.cancel_export();
+                return;
+            }
             _ => return,
         }
         self.replay_reply(reply);
     }
     pub(super) fn poll_replay(&mut self) -> Vec<SessionEvent> {
         while let Ok(msg) = self.replay.replies.try_recv() {
-            if msg["selection"].is_object() {
+            if msg["t"] == "replay_export" {
+                if msg["event"] == "done" {
+                    if let Some(name) = msg["filename"].as_str() {
+                        let locale = crate::ui::i18n::UiLocale::from_code(&self.config.locale);
+                        let toast_msg = if locale.is_zh() {
+                            format!("回放导出完成：{name}")
+                        } else {
+                            format!("Replay export complete: {name}")
+                        };
+                        self.toasts.push(toast_msg, ToastSeverity::Info, 5.);
+                    }
+                    if let Some(files) = msg["files"].as_array() {
+                        self.launcher.replays.files = files
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect();
+                    }
+                }
+                if let Some(bridge) = &self.ui_bridge {
+                    bridge.send_json(&msg);
+                }
+            } else if msg["selection"].is_object() {
                 self.replay_action("open_replay_file", &msg["selection"]);
             } else {
                 self.replay_reply(msg);
