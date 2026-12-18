@@ -4788,6 +4788,14 @@ impl DmrunApp {
         }
         let interval_ms = if !self.window_focused {
             2000
+        } else if cfg!(target_os = "linux") {
+            // Each titlebar DOM mutation triggers a full-window GTK3 WebView SHM composite;
+            // keep F3 HUD snappy at 500 ms while calming background titlebar updates to 1000 ms.
+            if self.workspace.show_perf_hud {
+                500
+            } else {
+                1000
+            }
         } else if self.workspace.show_perf_hud || self.config.developer_mode {
             250
         } else {

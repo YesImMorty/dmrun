@@ -186,3 +186,23 @@ test('browser loader crops the selected DMI cell, preserves its hotspot, and bou
   assert.equal(css, 'url("data:image/png;base64,eA==") 1 2, auto');
   assert.equal(atlas.close.mock.callCount(), 3);
 });
+
+test('redundant identical cursor CSS updates are skipped to avoid unnecessary DOM repaints', async () => {
+  const applied = [];
+  const cursor = new MapCursor(value => applied.push(value), {
+    load: async icon => cursorFrame(icon),
+  });
+  await cursor.set(null);
+  await cursor.set('');
+  await cursor.set({ icon: '' });
+  assert.deepEqual(applied, ['auto']);
+
+  await cursor.set('aim.dmi');
+  await cursor.set('aim.dmi');
+  await cursor.set({ icon: 'aim.dmi' });
+  assert.deepEqual(applied, ['auto', 'url("/aim.dmi.png") 0 0, auto']);
+
+  await cursor.set(null);
+  await cursor.set(null);
+  assert.deepEqual(applied, ['auto', 'url("/aim.dmi.png") 0 0, auto', 'auto']);
+});

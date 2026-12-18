@@ -74,11 +74,18 @@ export class MapCursor {
   private request?: { key: string; abort: AbortController; frame: Promise<CursorFrame> };
   private generation = 0;
   private active: MapCursorSpec | null = null;
+  private lastAppliedCss: string | null = null;
 
   constructor(private readonly apply: (css: string) => void, options: MapCursorOptions = {}) {
     this.load = options.load ?? loadCursorFrame;
     this.maxSize = options.maxSize === 32 || options.maxSize === 64 ? options.maxSize : 128;
     this.cacheSize = Math.max(0, Math.floor(finiteNumber(options.cacheSize) ?? 32));
+  }
+
+  private applyIfChanged(css: string): void {
+    if (this.lastAppliedCss === css) return;
+    this.lastAppliedCss = css;
+    this.apply(css);
   }
 
   get spec(): MapCursorSpec | null { return this.active; }
@@ -94,14 +101,14 @@ export class MapCursor {
       if (generation !== this.generation) return;
     }
     if (key === null || !spec) {
-      this.apply('auto');
+      this.applyIfChanged('auto');
       return;
     }
     const cached = this.cache.get(key);
     if (cached) {
       this.cache.delete(key);
       this.cache.set(key, cached);
-      this.apply(cursorCss(cached, spec, this.maxSize));
+      this.applyIfChanged(cursorCss(cached, spec, this.maxSize));
       return;
     }
     let request = this.request;
@@ -113,7 +120,7 @@ export class MapCursor {
       });
       request = this.request = { key, abort, frame };
     }
-    this.apply('auto');
+    this.applyIfChanged('auto');
     let frame: CursorFrame;
     try {
       frame = await request.frame;
@@ -133,7 +140,7 @@ export class MapCursor {
       if (this.cache.size === this.cacheSize) this.cache.delete(this.cache.keys().next().value!);
       this.cache.set(key, frame);
     }
-    this.apply(css);
+    this.applyIfChanged(css);
   }
 }
 

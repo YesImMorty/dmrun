@@ -2707,13 +2707,8 @@ export class NativeShell extends InGameShellController {
       altKey: boolean;
     };
     let pendingMove: PendingMoveRaw | null = null;
-    let moveRaf: number | undefined;
     let moveTimer: ReturnType<typeof setTimeout> | undefined;
     const cancelMoveSchedulers = () => {
-      if (moveRaf !== undefined) {
-        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(moveRaf);
-        moveRaf = undefined;
-      }
       if (moveTimer !== undefined) {
         clearTimeout(moveTimer);
         moveTimer = undefined;
@@ -2745,21 +2740,14 @@ export class NativeShell extends InGameShellController {
           ctrlKey: !!e.ctrlKey,
           altKey: !!e.altKey,
         };
-        if (moveRaf === undefined && moveTimer === undefined) {
-          if (typeof requestAnimationFrame === 'function') {
-            // Race rAF against an 8 ms timer so rapid same-tick pointermove events still
-            // coalesce into one IPC frame while stalled WebKitGTK rAF can never lag the cursor.
-            moveRaf = requestAnimationFrame(() => {
-              moveRaf = undefined;
-              flushPendingMove();
-            });
-            moveTimer = setTimeout(() => {
-              moveTimer = undefined;
-              flushPendingMove();
-            }, 8);
-          } else {
+        if (moveTimer === undefined) {
+          // Coalesce high-rate OS pointermove into a 125 Hz timer without calling
+          // `requestAnimationFrame()`, so bare-map cursor motion never wakes up
+          // WebKitGTK's full-window SHM compositor when zero DOM pixels changed.
+          moveTimer = setTimeout(() => {
+            moveTimer = undefined;
             flushPendingMove();
-          }
+          }, 8);
         }
         return;
       }

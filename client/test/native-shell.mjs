@@ -1910,29 +1910,42 @@ test('KeyComboModal auto-focus, winget default.* "*", global shortcut shield, F3
     [['down', 'F5'], ['up', 'F5']],
   );
 
-  // 6) pointermove rAF coalescing: 5 rapid moves emit 1 latest move on rAF;
+  // 6) pointermove timer coalescing: 5 rapid moves emit 1 latest move on the coalescing timer
+  //    without calling requestAnimationFrame (avoids waking WebKitGTK's full-window SHM compositor);
   //    rapid moves followed by pointerdown/wheel flush latest move synchronously BEFORE down/wheel!
   sent.length = 0;
-  for (let i = 1; i <= 5; i++) {
-    view.dispatchEvent(new window.MouseEvent('pointermove', { clientX: i * 10, clientY: i * 20, bubbles: true }));
-  }
-  assert.equal(sent.filter((m) => m.t === 'map_pointer').length, 0, 'moves must wait for rAF');
-  await new Promise((r) => setTimeout(r, 15));
-  const coalesced = sent.filter((m) => m.t === 'map_pointer');
-  assert.equal(coalesced.length, 1);
-  assert.equal(coalesced[0].kind, 'move');
-  assert.equal(coalesced[0].x, 50);
-  assert.equal(coalesced[0].y, 100);
+  let pointerMoveRafCalls = 0;
+  const origRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => {
+    pointerMoveRafCalls++;
+    return origRaf(fn);
+  };
+  try {
+    for (let i = 1; i <= 5; i++) {
+      view.dispatchEvent(new window.MouseEvent('pointermove', { clientX: i * 10, clientY: i * 20, bubbles: true }));
+    }
+    assert.equal(pointerMoveRafCalls, 0, 'pointermove must not call requestAnimationFrame');
+    assert.equal(sent.filter((m) => m.t === 'map_pointer').length, 0, 'moves must wait for coalescing timer');
+    await new Promise((r) => setTimeout(r, 15));
+    const coalesced = sent.filter((m) => m.t === 'map_pointer');
+    assert.equal(coalesced.length, 1);
+    assert.equal(coalesced[0].kind, 'move');
+    assert.equal(coalesced[0].x, 50);
+    assert.equal(coalesced[0].y, 100);
 
-  sent.length = 0;
-  view.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 11, clientY: 22, bubbles: true }));
-  view.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 77, clientY: 88, bubbles: true }));
-  view.dispatchEvent(new window.MouseEvent('pointerdown', { clientX: 77, clientY: 88, button: 0, buttons: 1, bubbles: true }));
-  const clickSeq = sent.filter((m) => m.t === 'map_pointer');
-  assert.deepEqual(clickSeq.map((m) => [m.kind, m.x, m.y]), [['move', 77, 88], ['down', 77, 88]]);
-  // Ensure no duplicate stale rAF move fires after synchronous flush.
-  await new Promise((r) => setTimeout(r, 15));
-  assert.equal(sent.filter((m) => m.t === 'map_pointer').length, 2);
+    sent.length = 0;
+    view.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 11, clientY: 22, bubbles: true }));
+    view.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 77, clientY: 88, bubbles: true }));
+    view.dispatchEvent(new window.MouseEvent('pointerdown', { clientX: 77, clientY: 88, button: 0, buttons: 1, bubbles: true }));
+    assert.equal(pointerMoveRafCalls, 0, 'flushed pointermove+pointerdown must not call requestAnimationFrame');
+    const clickSeq = sent.filter((m) => m.t === 'map_pointer');
+    assert.deepEqual(clickSeq.map((m) => [m.kind, m.x, m.y]), [['move', 77, 88], ['down', 77, 88]]);
+    // Ensure no duplicate stale timer move fires after synchronous flush.
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(sent.filter((m) => m.t === 'map_pointer').length, 2);
+  } finally {
+    globalThis.requestAnimationFrame = origRaf;
+  }
 });
 
 test('native_session_reset clears stale statbrowser/TGUI windows, mounts replacement iframe before srcdoc, and input.focus=false blurs cmd', (t) => {

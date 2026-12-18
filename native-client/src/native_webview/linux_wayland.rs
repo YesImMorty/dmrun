@@ -34,6 +34,17 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
+/// GLib priority for our private Wayland `wl_subsurface` `GSource`.
+///
+/// MUST equal `G_PRIORITY_DEFAULT` (`GDK_PRIORITY_EVENTS`), NOT `G_PRIORITY_DEFAULT + 1`:
+/// GLib's `g_main_context_check()` stops checking lower-priority sources as soon as any
+/// `G_PRIORITY_DEFAULT` source (such as GDK's Wayland event source receiving 500–1000 Hz
+/// `wl_pointer.motion` events) becomes ready. Using `G_PRIORITY_DEFAULT` keeps FIFO
+/// insertion order (GDK was attached first in `gtk::init()`, so GDK's `check()` still calls
+/// `wl_display_read_events()` into our private queue first) while guaranteeing `wl_callback.done`
+/// is NEVER starved during continuous mouse movement.
+pub(crate) const WAYLAND_SUBSURFACE_GSOURCE_PRIORITY: c_int = gtk::glib::ffi::G_PRIORITY_DEFAULT;
+
 const DEFAULT_REFRESH_US: u64 = 16_667;
 const MIN_REFRESH_US: u64 = 2_000; // 500 Hz upper bound
 const MAX_REFRESH_US: u64 = 50_000; // 20 Hz lower bound
@@ -862,12 +873,14 @@ impl WaylandSubsurfaceHost {
         unsafe {
             let wl_src = &mut *(raw_source as *mut WaylandGSource);
             wl_src.payload = Box::into_raw(payload);
-            // Run right after GDK's Wayland GSource (`G_PRIORITY_DEFAULT`) so GDK's `check()`
-            // calls `wl_display_read_events()` into our private queue before our `check()` runs,
-            // dispatching every `wl_callback.done` in the exact same GLib poll iteration!
+            // Share `G_PRIORITY_DEFAULT` (`GDK_PRIORITY_EVENTS`) with GDK's Wayland GSource.
+            // Because GDK attached its source first in `gtk::init()`, GLib still runs GDK's
+            // `check()` first (reading into our private queue via `wl_display_read_events()`),
+            // and because both share priority 0, GLib checks and dispatches our `wl_callback.done`
+            // in the exact same poll iteration without starving under 500–1000 Hz mouse motion!
             gtk::glib::ffi::g_source_set_priority(
                 raw_source,
-                gtk::glib::ffi::G_PRIORITY_DEFAULT + 1,
+                WAYLAND_SUBSURFACE_GSOURCE_PRIORITY,
             );
             gtk::glib::ffi::g_source_set_can_recurse(raw_source, gtk::glib::ffi::GFALSE);
             gtk::glib::ffi::g_source_set_name(raw_source, c"dmrun-wayland-subsurface".as_ptr());
@@ -1102,5 +1115,14 @@ mod tests {
             assert!((cx + cw) * scale <= ((px + pw) as f64) + 1e-6);
             assert!((cy + ch) * scale <= ((py + ph) as f64) + 1e-6);
         }
+    }
+
+    #[test]
+    fn wayland_subsurface_gsource_shares_gdk_default_priority_to_prevent_pointer_starvation() {
+        assert_eq!(
+            WAYLAND_SUBSURFACE_GSOURCE_PRIORITY,
+            gtk::glib::ffi::G_PRIORITY_DEFAULT,
+            "G_PRIORITY_DEFAULT + 1 starves wl_callback.done whenever high-rate wl_pointer.motion keeps GDK's priority-0 source ready"
+        );
     }
 }

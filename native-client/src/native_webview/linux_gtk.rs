@@ -1639,10 +1639,14 @@ impl LinuxGtkOverlayHost {
                     let h_cb = handle.clone();
                     let t_cb = Rc::clone(timer_id);
                     let i_cb = Rc::clone(idle_id);
-                    let id = gtk::glib::idle_add_local_once(move || {
-                        i_cb.set(None);
-                        let _ = run_wayland_tick(&d_cb, &h_cb, &t_cb, &i_cb, None);
-                    });
+                    let id = gtk::glib::idle_add_local_full(
+                        gtk::glib::Priority::DEFAULT,
+                        move || {
+                            i_cb.set(None);
+                            let _ = run_wayland_tick(&d_cb, &h_cb, &t_cb, &i_cb, None);
+                            gtk::glib::ControlFlow::Break
+                        },
+                    );
                     idle_id.set(Some(id));
                 }
             }
@@ -1731,7 +1735,7 @@ impl LinuxGtkOverlayHost {
         let idle_fallback = Rc::clone(&pending_idle_id);
         gtk::glib::timeout_add_local_full(
             poll_interval,
-            gtk::glib::Priority::DEFAULT_IDLE,
+            gtk::glib::Priority::DEFAULT,
             move || {
                 if handle_timer.is_quit_requested() {
                     if let Ok(mut d) = driver_timer.try_borrow_mut() {
