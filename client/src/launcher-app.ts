@@ -5105,7 +5105,7 @@ export class LauncherApp {
       this.modalBackEl.querySelector('[role=dialog]')?.setAttribute('aria-labelledby', title.id);
     }
     const focus = (focused ? this.doc.getElementById(focused) : null)
-      ?? this.modalBackEl.querySelector<HTMLElement>('#dm-confirm-discard-cancel, #dm-auth-target, #dm-auth-modal [data-auth-tab][aria-pressed=true]')
+      ?? this.modalBackEl.querySelector<HTMLElement>('#dm-confirm-discard-cancel, #dm-hub-setup-key, #dm-auth-email, #dm-auth-modal .dm-btn-primary')
       ?? this.modalBackEl.querySelector<HTMLElement>('input:not([type=hidden]):enabled')
       ?? this.modalBackEl.querySelector<HTMLElement>('button:enabled');
     focus?.focus({ preventScroll: true });

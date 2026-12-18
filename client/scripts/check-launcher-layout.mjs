@@ -145,19 +145,29 @@ async function checkAuthModal(page, host) {
               errors.push(view + ' clipped end');
             body.scrollTop = 0;
           };
-          for (const view of ['email', 'token', 'quick']) {
-            document.querySelector('[data-auth-tab="' + view + '"]').click();
-            check(view);
-            if (view === 'email') {
-              document.querySelector('[data-auth-mode=register]').click();
-              check('register');
-              document.querySelector('[data-auth-mode=login]').click();
-            }
+          check('otp');
+          document.getElementById('dm-auth-mode-password').click();
+          check('password');
+          document.getElementById('dm-auth-mode-reset').click();
+          check('reset');
+          document.getElementById('dm-auth-mode-otp').click();
+          check('otp-return');
+          const adv = document.querySelector('#dm-auth-modal .dm-auth-advanced');
+          if (!adv) {
+            errors.push('missing advanced token details');
+          } else {
+            adv.open = true;
+            check('advanced');
+            adv.open = false;
           }
           if (document.querySelectorAll('#dm-auth-modal .dm-auth-provider').length !== 1 ||
               !document.querySelector('#dm-auth-sso-domains') || !document.querySelector('.dm-auth-fallback'))
             errors.push('missing or duplicated SSO');
           if (innerWidth === 320) {
+            app.applyLauncherState({ ...state, hubSetupPending: {
+              email: 'pilot@example.com', setupToken: 'test-token', isNewAccount: true,
+            } });
+            check('setup');
             app.applyLauncherState({ ...state, hubByondPending: {
               sessionId: 'test', byondUrl: 'byond://station.example', mode: 'login',
             } });
@@ -171,6 +181,11 @@ async function checkAuthModal(page, host) {
             app.applyLauncherState({ ...state, hubAccount: { key: 'Navigator', byondVerified: true } });
             document.getElementById('dm-btn-open-bind-dmrun').click();
             check('bind');
+            app.applyLauncherState({ ...state, hubAccount: {
+              key: 'Navigator', hasDmrunAccount: true, email: 'pilot@example.com', hasPassword: false,
+            } });
+            document.getElementById('dm-btn-open-set-password').click();
+            check('set-password');
           }
           return errors;
         }, { theme, locale, address, state });
@@ -178,8 +193,8 @@ async function checkAuthModal(page, host) {
         if (locale === 'zh-Hans' && [390, 1440].includes(width)) {
           await capture(page, host + '-auth-' + theme + '-' + width);
           if (output) {
-            await page.locator('[data-auth-tab=email]').click();
-            await capture(page, host + '-email-' + theme + '-' + width);
+            await page.locator('#dm-auth-mode-password').click();
+            await capture(page, host + '-password-' + theme + '-' + width);
           }
         }
       }

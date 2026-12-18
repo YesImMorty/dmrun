@@ -436,14 +436,15 @@ async function inspect(browser) {
           ]);
           await page.locator('#dm-direct-input').fill(origin);
           if (native) {
-            await page.locator('#dm-direct-auth').press('Enter');
+            await page.locator('#dm-lbar-account').press('Enter');
             await visibleControls(page, label + '-auth', {
               '#dm-auth-modal': 'dialog',
-              '#dm-auth-modal .dm-auth-target-row button': 'button',
+              '#dm-auth-email': 'textbox',
+              '#dm-auth-otp-submit': 'button',
             });
-            await page.locator('#dm-auth-modal .dm-auth-target-row button').press('Enter');
-            await visibleControls(page, label + '-auth-target', {
-              '#dm-auth-target': 'textbox',
+            await page.locator('#dm-auth-mode-password').press('Enter');
+            await visibleControls(page, label + '-auth-password', {
+              '#dm-auth-password': 'textbox',
             });
             await page.keyboard.press('Escape');
             await page.locator('#dm-auth-modal').waitFor({ state: 'detached' });

@@ -2197,12 +2197,15 @@ mod binary {
     pub(super) fn decode(bytes: &[u8]) -> Result<(Node, (u16, u16)), String> {
         if bytes.len() > MAX_SAVE_BYTES { return Err("savefile exceeds size limit".into()); }
         let mut input = Cursor::new(bytes);
-        if input.word()? != 16 || input.byte()? != 1 || input.word()? != 516 {
-            return Err("unrecognized savefile header (expected BYOND 516)".into());
+        let header_size = input.word()?;
+        let format = input.byte()?;
+        let writer = input.word()?;
+        if header_size != 16 || format != 1 || !(295..=516).contains(&writer) {
+            return Err(format!("unrecognized savefile header (format={format}, writer={writer})"));
         }
         let required = input.word()?;
         let _minimum_build = input.word()?;
-        if required > 516 {
+        if required > 516 || required > writer {
             return Err(format!("requires BYOND {required}"));
         }
         let version = (input.short()?, input.short()?);
@@ -3552,6 +3555,28 @@ mod tests {
         assert!(binary::decode(&[header.clone(), record].concat()).is_err());
         header[5] = 0;
         assert!(binary::decode(&header).is_err());
+    }
+
+    #[test]
+    fn savefile_binary_accepts_legacy_byond_513_to_515_headers() {
+        for writer in [513u32, 514, 515] {
+            let mut legacy = STOCK.to_vec();
+            legacy[5..9].copy_from_slice(&writer.to_le_bytes());
+            legacy[9..13].copy_from_slice(&295u32.to_le_bytes());
+            let (root, _) = binary::decode(&legacy).expect("legacy BYOND 513-515 savefile should decode");
+            assert_eq!(root.buf, [SVal::Text("root".into()), SVal::Num(23.)]);
+            assert_eq!(
+                root.child("moved").unwrap().buf,
+                [SVal::Text("the replacement outgrows the original allocation".into())]
+            );
+        }
+        // Reject out-of-range writer versions or required > writer.
+        for (writer, required) in [(294u32, 294u32), (517, 295), (515, 516)] {
+            let mut bad = STOCK.to_vec();
+            bad[5..9].copy_from_slice(&writer.to_le_bytes());
+            bad[9..13].copy_from_slice(&required.to_le_bytes());
+            assert!(binary::decode(&bad).is_err(), "accepted writer={writer} required={required}");
+        }
     }
 
     #[test]
