@@ -2133,4 +2133,74 @@ mod tests {
         assert_eq!(steps[0]["v"][0], json!(["a", 0.0, 200.0]));
         assert_eq!(steps[1]["v"][0], json!(["a", 200.0, 0.0]));
     }
+
+    #[test]
+    fn fishing_hud_serializes_frame_overlay_and_animated_vis_contents_completion_mask() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("fishing_hud.dme");
+        std::fs::write(&dme, r##"
+/atom/movable/screen
+    layer = 3
+    plane = 40
+    appearance_flags = 526
+
+/atom/movable/screen/fishing_hud
+    icon = 'fishing_hud.dmi'
+    icon_state = "background_default"
+    appearance_flags = 558
+
+/atom/movable/screen/hud_completion
+    icon = 'fishing_hud.dmi'
+    icon_state = "completion_overlay"
+    vis_flags = 32
+
+/world/New()
+    ..()
+    var/atom/movable/screen/fishing_hud/H = new()
+    H.tag = "fishing_hud"
+    var/mutable_appearance/frame = new()
+    frame.icon = 'fishing_hud.dmi'
+    frame.icon_state = "frame_wood"
+    frame.layer = -1
+    H.overlays += frame
+
+    var/atom/movable/screen/hud_completion/C = new()
+    var/list/args = list("type" = "alpha", "icon" = 'completion_mask.dmi', "name" = "completion_mask")
+    C.filters = list(filter(arglist(args)))
+    H.vis_contents += C
+
+    var/f = C.filters["completion_mask"]
+    animate(f, y = -56, time = 0)
+    animate(f, y = -40, time = 2)
+"##).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let hud = vm.tags["fishing_hud"];
+        let json = vm.appearance_json(&Value::Ref(hud), None, 0).unwrap();
+        assert_eq!(json["s"], "background_default");
+        assert_eq!(json["l"], 3.0);
+        let overlays = json["o"].as_array().expect("overlays + vis_contents emitted");
+        assert_eq!(overlays.len(), 2);
+        assert_eq!(overlays[0]["s"], "frame_wood");
+        assert_eq!(overlays[0]["l"], -1.0);
+        assert_eq!(overlays[1]["s"], "completion_overlay");
+        assert_eq!(overlays[1]["l"], 3.0);
+        let filters = overlays[1]["filters"].as_array().expect("completion_mask filter emitted");
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0]["type"], "alpha");
+        assert_eq!(filters[0]["name"], "completion_mask");
+        assert_eq!(filters[0]["icon"], "completion_mask.dmi");
+        assert_eq!(filters[0]["y"], -40.0);
+        let an = filters[0]["an"].as_array().expect("completion_mask y animation emitted");
+        assert_eq!(an.len(), 1);
+        assert_eq!(an[0]["st"][0]["v"][0], json!(["y", -56.0, -40.0]));
+
+        // Verify DMRB binary_view round-trips the animated alpha mask filter losslessly.
+        let bin = dmrun_protocol::binary_view::app_from_json(&json).unwrap();
+        let back = dmrun_protocol::binary_view::app_to_json(&bin);
+        assert_eq!(back["o"][1]["filters"][0]["icon"], "completion_mask.dmi");
+        assert_eq!(back["o"][1]["filters"][0]["y"], -40.0);
+        assert_eq!(back["o"][1]["filters"][0]["an"][0]["st"][0]["v"][0], json!(["y", -56.0, -40.0]));
+    }
 }

@@ -235,6 +235,7 @@ struct ReadyParticleQuad {
 struct OpSortKey {
     plane: i32,
     layer: f32,
+    stack_seq: u64,
     sub: f64,
     screen: bool,
     side_y: Option<f32>,
@@ -248,6 +249,7 @@ impl OpSortKey {
         Self {
             plane: op.plane,
             layer: op.layer,
+            stack_seq: op.stack_seq,
             sub: op.sub,
             screen: op.screen,
             side_y: op.side_y,
@@ -261,6 +263,7 @@ impl OpSortKey {
         compare_depth(
             self.plane,
             self.layer,
+            self.stack_seq,
             self.sub,
             self.screen,
             self.side_y,
@@ -268,6 +271,7 @@ impl OpSortKey {
             self.seq,
             other.plane,
             other.layer,
+            other.stack_seq,
             other.sub,
             other.screen,
             other.side_y,
@@ -2994,6 +2998,7 @@ impl WgpuCompositor {
                 sort_key: OpSortKey {
                     plane: mt.plane,
                     layer: mt.layer,
+                    stack_seq: mt.stack_seq,
                     sub: mt.sub + 1e-6,
                     screen: mt.screen,
                     side_y: mt.side_y,
@@ -3127,6 +3132,7 @@ impl WgpuCompositor {
             let sort_key = OpSortKey {
                 plane,
                 layer,
+                stack_seq: seq,
                 sub: sub + 2e-6,
                 screen: abs.is_some(),
                 side_y,
@@ -4073,6 +4079,7 @@ impl WgpuCompositor {
                         && is_scr
                         && $target.is_none()
                         && group_stack.is_empty()
+                        && self.scratch_plane_has_world.contains(&pl)
                         && !self.cached_plane_masters.get(&pl).is_some_and(|m| {
                             m.blend_mode >= 2
                                 || m.render_target.is_some()
@@ -5963,8 +5970,8 @@ fn order_grouped_ops_baseline(mut ops: Vec<DrawOp>) -> Vec<DrawOp> {
     #[inline]
     fn compare_group_members(a: &DrawOp, b: &DrawOp) -> Ordering {
         compare_depth(
-            a.plane, a.layer, a.sub, a.screen, a.side_y, a.side_row, a.seq,
-            b.plane, b.layer, b.sub, b.screen, b.side_y, b.side_row, b.seq,
+            a.plane, a.layer, a.stack_seq, a.sub, a.screen, a.side_y, a.side_row, a.seq,
+            b.plane, b.layer, b.stack_seq, b.sub, b.screen, b.side_y, b.side_row, b.seq,
             true,
         )
     }
@@ -8799,6 +8806,7 @@ mod tests {
             sort_key: OpSortKey {
                 plane: 0,
                 layer: 2.0,
+                stack_seq: id,
                 sub: 0.0,
                 screen: false,
                 side_y: None,

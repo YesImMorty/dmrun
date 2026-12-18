@@ -29,7 +29,9 @@ assert.ok(compareLayers(5, 6, true, true) < 0);
 // Filter group anchors and detached mouse hit boxes can arrive out of sequence.
 // Ties keep insertion order even when sequence and depth both match.
 const scene = Array.from({ length: 10_000 }, (_, i) => ({
-  plane: [-21, 0, 4][i % 3], layer: layers[i % layers.length], sub: [0, -0.25, 180][Math.floor(i / 3) % 3],
+  plane: [-21, 0, 4][i % 3], layer: layers[i % layers.length],
+  stackSeq: Math.floor(i / 5) % 17,
+  sub: [0, -0.25, 180][Math.floor(i / 3) % 3],
   screen: i % 7 === 0, seq: (i * 7) % 13, id: i,
 }));
 assert.deepEqual(sortDrawOps(scene.slice()), scene.toSorted(compareDrawOps));
@@ -442,6 +444,100 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
   const nagaStates = orderGroupedDrawOps(nagaOps).filter(o => !o.groupAnchor).map(o => o.state);
   assert.deepEqual(nagaStates, ['naga_body', 'naga_tail', 'south_wall'],
     'single-tile KEEP_TOGETHER child overhang must remain locked behind south_wall');
+}
+
+{
+  // 9) Fishing minigame HUD progress bar regression:
+  //    fishing_hud (layer 3, KEEP_TOGETHER) has a FLOAT_LAYER (-1) overlay ("frame_wood") whose
+  //    pixels are opaque over the progress bar region, followed by same-layer (layer 3)
+  //    vis_contents children (hud_bait, hud_fish, and filtered hud_completion).
+  //    BYOND draws fishing_hud + its float overlay BEFORE vis_contents children on layer 3,
+  //    both in normal mode and when FISHING_MINIGAME_RULE_FLIP opens a KEEP_TOGETHER group.
+  const makeFishingHud = (flipped = false) => [2001, 0, 0, 3, 'fishing minigame', {
+    i: 'icons/hud/fishing_hud.dmi',
+    s: flipped ? 'background_flip' : 'background_default',
+    p: 40,
+    l: 3,
+    f: 558, // APPEARANCE_UI | KEEP_TOGETHER
+    ...(flipped ? { tr: [1, 0, 0, 0, -1, 0] } : {}),
+    o: [
+      { i: 'icons/hud/fishing_hud.dmi', s: 'frame_wood', l: -1 },
+      {
+        i: 'icons/hud/fishing_hud.dmi', s: 'bait_bottom', p: 40, l: 3,
+        o: [{ i: 'icons/hud/fishing_hud.dmi', s: 'bait_top', l: -1 }],
+      },
+      { i: 'icons/hud/fishing_hud.dmi', s: 'fish', p: 40, l: 3 },
+      {
+        i: 'icons/hud/fishing_hud.dmi', s: 'completion_overlay', p: 40, l: 3,
+        filters: [{ type: 'alpha', name: 'completion_mask', icon: 'data/dmrun-rsc/icon-mask.dmi', x: 0, y: -56, flags: 0 }],
+      },
+    ],
+  }];
+
+  for (const flipped of [false, true]) {
+    const ops = [];
+    const seq = { n: 1 };
+    flatten(makeFishingHud(flipped), ops, seq, [200, 150]);
+    const states = orderGroupedDrawOps(ops).filter(o => !o.groupAnchor).map(o => o.state);
+    assert.deepEqual(states, [
+      flipped ? 'background_flip' : 'background_default',
+      'frame_wood',
+      'bait_bottom',
+      'bait_top',
+      'fish',
+      'completion_overlay',
+    ], `fishing HUD (flipped=${flipped}) must draw completion_overlay above frame_wood`);
+  }
+
+  // Also exercise sortDrawOps's >= 256 bucketed fast path (where real station views live).
+  const largeOps = [];
+  const largeSeq = { n: 1 };
+  for (let i = 0; i < 300; i++) {
+    flatten([3000 + i, i % 20, Math.floor(i / 20), 0, 'floor', { i: 'f.dmi', s: 'floor', p: -4, l: 2 }], largeOps, largeSeq);
+  }
+  flatten(makeFishingHud(false), largeOps, largeSeq, [200, 150]);
+  const hudStates = orderGroupedDrawOps(largeOps)
+    .filter(o => o.plane === 40 && !o.groupAnchor)
+    .map(o => o.state);
+  assert.deepEqual(hudStates, [
+    'background_default',
+    'frame_wood',
+    'bait_bottom',
+    'bait_top',
+    'fish',
+    'completion_overlay',
+  ], 'bucketed sortDrawOps (>=256 ops) must keep frame_wood behind hud_completion');
+
+  // Relocated staticRows (sequence offset) must preserve stackSeq ordering across atoms.
+  const atomA = [2010, 5, 5, 1, 'A', {
+    i: 'a.dmi', s: 'a_base', p: 0, l: 3,
+    u: [
+      { i: 'a.dmi', s: 'a_under_abs', l: 3 },
+      { i: 'a.dmi', s: 'a_under_flt', l: -1 },
+    ],
+    o: [{ i: 'a.dmi', s: 'a_over_flt', l: -1 }],
+  }];
+  const atomB = [2011, 5, 5, 1, 'B', {
+    i: 'b.dmi', s: 'b_base', p: 0, l: 3,
+    o: [{ i: 'b.dmi', s: 'b_over_flt', l: -1 }],
+  }];
+  const opsA = [], opsB = [];
+  flatten(atomA, opsA, { n: 1 });
+  flatten(atomB, opsB, { n: 1 });
+  const relocated = new Map();
+  for (const op of opsA) relocated.set(op, op.seq + 100);
+  for (const op of opsB) relocated.set(op, op.seq + 200);
+  const seqFn = (op) => relocated.get(op) ?? op.seq;
+  const combined = [...opsB, ...opsA];
+  sortDrawOps(combined, seqFn);
+  assert.deepEqual(combined.map(o => o.state), [
+    'a_under_abs',
+    'a_under_flt',
+    'a_base',
+    'a_over_flt',
+    'b_base',
+    'b_over_flt',
+  ], 'relocated same-layer atoms must keep float underlays/overlays attached to their owning stack');
 }
 
 console.log('PASS background layer & SIDE_MAP ordering');

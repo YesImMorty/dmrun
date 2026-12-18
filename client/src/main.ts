@@ -3736,7 +3736,7 @@ class Game extends InGameShellController {
     if (!texts.length) return Game.EMPTY_MAPTEXT_SLOTS;
     const before = new Map<DrawOp, MaptextOp[]>(), after = new Map<DrawOp, MaptextOp[]>();
     const tail: MaptextOp[] = [];
-    const depth = (a: MaptextOp | DrawOp, b: MaptextOp | DrawOp) => compareDepth(a, b);
+    const depth = (a: MaptextOp | DrawOp, b: MaptextOp | DrawOp) => compareDepth(a, b, false, this.drawSequence);
     texts.sort((a, b) => depth(a, b) || (a.beforeSeq ?? 0) - (b.beforeSeq ?? 0));
     let bySeq: Map<number, DrawOp> | undefined;
     for (let i = 0; i < texts.length; i++) {
@@ -3794,7 +3794,7 @@ class Game extends InGameShellController {
 
   /** Maptext slots inside a depth-ordered KEEP_TOGETHER/filtered group. */
   private groupMaptextSlots(anchor: DrawOp, members: readonly DrawOp[], maptexts: readonly MaptextOp[]): [number, MaptextOp[]][] {
-    const depth = (a: MaptextOp | DrawOp, b: MaptextOp | DrawOp) => compareDepth(a, b, true);
+    const depth = (a: MaptextOp | DrawOp, b: MaptextOp | DrawOp) => compareDepth(a, b, true, this.drawSequence);
     const groupMaptexts = maptexts.filter(m => m.group === anchor.group);
     groupMaptexts.sort((a, b) => depth(a, b) || (a.beforeSeq ?? 0) - (b.beforeSeq ?? 0));
     const bySlot = new Map<number, MaptextOp[]>();

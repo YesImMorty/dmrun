@@ -21,6 +21,7 @@ pub fn infer_side_map(view: &DecodedView) -> bool {
 pub fn compare_depth(
     plane_a: i32,
     layer_a: f32,
+    stack_seq_a: u64,
     sub_a: f64,
     screen_a: bool,
     side_y_a: Option<f32>,
@@ -28,6 +29,7 @@ pub fn compare_depth(
     seq_a: u64,
     plane_b: i32,
     layer_b: f32,
+    stack_seq_b: u64,
     sub_b: f64,
     screen_b: bool,
     side_y_b: Option<f32>,
@@ -40,6 +42,7 @@ pub fn compare_depth(
         &Depth {
             plane: plane_a,
             layer: layer_a,
+            stack_seq: stack_seq_a,
             sub: sub_a,
             screen: screen_a,
             side_y: side_y_a,
@@ -49,6 +52,7 @@ pub fn compare_depth(
         &Depth {
             plane: plane_b,
             layer: layer_b,
+            stack_seq: stack_seq_b,
             sub: sub_b,
             screen: screen_b,
             side_y: side_y_b,
@@ -59,20 +63,21 @@ pub fn compare_depth(
     )
 }
 
-/// Depth comparator for `DrawOp`: `plane -> band -> screen -> [SIDE_MAP row] -> layer -> [SIDE_MAP y] -> sub -> seq`.
+/// Depth comparator for `DrawOp`: `plane -> band -> screen -> [SIDE_MAP row] -> layer -> [SIDE_MAP y] -> stack_seq -> sub -> seq`.
 #[inline]
 pub fn compare_draw_ops(a: &DrawOp, b: &DrawOp) -> Ordering {
     compare_depth(
-        a.plane, a.layer, a.sub, a.screen, a.side_y, a.side_row, a.seq, b.plane, b.layer, b.sub,
-        b.screen, b.side_y, b.side_row, b.seq, false,
+        a.plane, a.layer, a.stack_seq, a.sub, a.screen, a.side_y, a.side_row, a.seq,
+        b.plane, b.layer, b.stack_seq, b.sub, b.screen, b.side_y, b.side_row, b.seq,
+        false,
     )
 }
 
 #[inline]
 fn compare_group_members(a: &DrawOp, b: &DrawOp) -> Ordering {
     compare_depth(
-        a.plane, a.layer, a.sub, a.screen, a.side_y, a.side_row, a.seq,
-        b.plane, b.layer, b.sub, b.screen, b.side_y, b.side_row, b.seq,
+        a.plane, a.layer, a.stack_seq, a.sub, a.screen, a.side_y, a.side_row, a.seq,
+        b.plane, b.layer, b.stack_seq, b.sub, b.screen, b.side_y, b.side_row, b.seq,
         true,
     )
 }
@@ -888,5 +893,147 @@ mod tests {
         let ordered4 = order_grouped_ops(ops4);
         let states4: Vec<&str> = ordered4.iter().filter(|o| !o.group_anchor).map(|o| o.state.as_str()).collect();
         assert_eq!(states4, vec!["table_n", "table_s", "bottle", "mob_n"]);
+    }
+
+    #[test]
+    fn fishing_hud_draws_vis_contents_completion_bar_above_float_frame_overlay() {
+        use crate::protocol::AppearanceFilter;
+
+        let make_hud = |flipped: bool| {
+            mk_atom(
+                2001,
+                0,
+                0,
+                3,
+                App {
+                    i: Some("icons/hud/fishing_hud.dmi".into()),
+                    s: Some(if flipped { "background_flip" } else { "background_default" }.into()),
+                    p: Some(40),
+                    l: Some(3.0),
+                    f: Some(558), // APPEARANCE_UI | KEEP_TOGETHER
+                    tr: flipped.then_some([1.0, 0.0, 0.0, 0.0, -1.0, 0.0]),
+                    o: Some(vec![
+                        App {
+                            i: Some("icons/hud/fishing_hud.dmi".into()),
+                            s: Some("frame_wood".into()),
+                            l: Some(-1.0),
+                            ..Default::default()
+                        },
+                        App {
+                            i: Some("icons/hud/fishing_hud.dmi".into()),
+                            s: Some("bait_bottom".into()),
+                            p: Some(40),
+                            l: Some(3.0),
+                            o: Some(vec![App {
+                                i: Some("icons/hud/fishing_hud.dmi".into()),
+                                s: Some("bait_top".into()),
+                                l: Some(-1.0),
+                                ..Default::default()
+                            }]),
+                            ..Default::default()
+                        },
+                        App {
+                            i: Some("icons/hud/fishing_hud.dmi".into()),
+                            s: Some("fish".into()),
+                            p: Some(40),
+                            l: Some(3.0),
+                            ..Default::default()
+                        },
+                        App {
+                            i: Some("icons/hud/fishing_hud.dmi".into()),
+                            s: Some("completion_overlay".into()),
+                            p: Some(40),
+                            l: Some(3.0),
+                            filters: Some(vec![AppearanceFilter {
+                                filter_type: Some("alpha".into()),
+                                icon: Some("data/dmrun-rsc/icon-mask.dmi".into()),
+                                x: Some(0.0),
+                                y: Some(-56.0),
+                                flags: Some(0),
+                                ..Default::default()
+                            }]),
+                            ..Default::default()
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            )
+        };
+
+        for flipped in [false, true] {
+            let hud = make_hud(flipped);
+            let mut ops = Vec::new();
+            let mut mt = Vec::new();
+            let mut seq = 1u64;
+            flatten_atom_with_side_map(&hud, &mut ops, &mut mt, &mut seq, Some([200.0, 150.0]), None, false);
+            let ordered = order_grouped_ops(ops);
+            let states: Vec<&str> = ordered
+                .iter()
+                .filter(|o| !o.group_anchor)
+                .map(|o| o.state.as_str())
+                .collect();
+            assert_eq!(
+                states,
+                vec![
+                    if flipped { "background_flip" } else { "background_default" },
+                    "frame_wood",
+                    "bait_bottom",
+                    "bait_top",
+                    "fish",
+                    "completion_overlay",
+                ],
+                "fishing HUD (flipped={flipped}) must draw completion_overlay above frame_wood"
+            );
+        }
+
+        // Same-layer sibling atoms with explicit underlays & float overlays keep each stack intact.
+        let atom_a = mk_atom(
+            2010,
+            5,
+            5,
+            1,
+            App {
+                i: Some("a.dmi".into()),
+                s: Some("a_base".into()),
+                p: Some(0),
+                l: Some(3.0),
+                u: Some(vec![
+                    App { i: Some("a.dmi".into()), s: Some("a_under_abs".into()), l: Some(3.0), ..Default::default() },
+                    App { i: Some("a.dmi".into()), s: Some("a_under_flt".into()), l: Some(-1.0), ..Default::default() },
+                ]),
+                o: Some(vec![
+                    App { i: Some("a.dmi".into()), s: Some("a_over_flt".into()), l: Some(-1.0), ..Default::default() },
+                ]),
+                ..Default::default()
+            },
+        );
+        let atom_b = mk_atom(
+            2011,
+            5,
+            5,
+            1,
+            App {
+                i: Some("b.dmi".into()),
+                s: Some("b_base".into()),
+                p: Some(0),
+                l: Some(3.0),
+                o: Some(vec![
+                    App { i: Some("b.dmi".into()), s: Some("b_over_flt".into()), l: Some(-1.0), ..Default::default() },
+                ]),
+                ..Default::default()
+            },
+        );
+        let mut ops = Vec::new();
+        let mut mt = Vec::new();
+        let mut seq = 1u64;
+        for atom in [&atom_a, &atom_b] {
+            flatten_atom_with_side_map(atom, &mut ops, &mut mt, &mut seq, None, None, false);
+        }
+        let ordered = order_grouped_ops(ops);
+        let states: Vec<&str> = ordered.iter().map(|o| o.state.as_str()).collect();
+        assert_eq!(
+            states,
+            vec!["a_under_abs", "a_under_flt", "a_base", "a_over_flt", "b_base", "b_over_flt"]
+        );
     }
 }

@@ -214,6 +214,7 @@ pub struct DrawOp {
     pub dir: u8,
     pub plane: i32,
     pub layer: f32,
+    pub stack_seq: u64,
     pub sub: f64,
     pub seq: u64,
     pub tx: i32,
@@ -271,6 +272,7 @@ pub struct MaptextOp {
     pub side_row: Option<i32>,
     pub plane: i32,
     pub layer: f32,
+    pub stack_seq: u64,
     pub sub: f64,
     pub screen: bool,
     pub alpha: f32,
@@ -289,6 +291,7 @@ pub struct MaptextOp {
 #[derive(Clone, Copy)]
 struct LayerCtx {
     layer: f32,
+    stack_seq: u64,
     sub: f64,
     scale: f64,
 }
@@ -492,7 +495,9 @@ pub fn flatten_atom_with_side_map_glide(
             .unwrap_or(dir);
         let eff_layer = sampled.as_ref().and_then(|s| s.layer).or(app.l);
 
-        let here = if top || eff_layer.is_some_and(|l| l >= 0.0) {
+        const PENDING_STACK_SEQ: u64 = u64::MAX;
+        let is_absolute = top || eff_layer.is_some_and(|l| l >= 0.0);
+        let mut here = if is_absolute {
             let l = if top {
                 eff_layer.filter(|&l| l >= 0.0).unwrap_or(base_layer)
             } else {
@@ -500,6 +505,7 @@ pub fn flatten_atom_with_side_map_glide(
             };
             LayerCtx {
                 layer: l,
+                stack_seq: PENDING_STACK_SEQ,
                 sub: 0.0,
                 scale: 1.0,
             }
@@ -508,10 +514,13 @@ pub fn flatten_atom_with_side_map_glide(
             let off = if under { f - BAND } else { BAND + f } * ctx.scale;
             LayerCtx {
                 layer: ctx.layer,
+                stack_seq: ctx.stack_seq,
                 sub: ctx.sub + off,
                 scale: ctx.scale / (BAND * 4.0),
             }
         };
+        let ops_start = ops.len();
+        let mt_start = maptext.len();
 
         let pl = match app.p {
             None => plane,
@@ -690,6 +699,7 @@ pub fn flatten_atom_with_side_map_glide(
                 dir: d,
                 plane: pl,
                 layer: here.layer,
+                stack_seq: here.stack_seq,
                 sub: here.sub,
                 seq: gid,
                 tx,
@@ -769,6 +779,7 @@ pub fn flatten_atom_with_side_map_glide(
 
         let run_child = |capp: &App,
                          under_flag: bool,
+                         parent_ctx: LayerCtx,
                          ops: &mut Vec<DrawOp>,
                          maptext: &mut Vec<MaptextOp>,
                          seq: &mut u64| {
@@ -803,7 +814,7 @@ pub fn flatten_atom_with_side_map_glide(
                 mo,
                 abs,
                 d,
-                here,
+                parent_ctx,
                 pl,
                 x,
                 y,
@@ -832,7 +843,29 @@ pub fn flatten_atom_with_side_map_glide(
 
         if let Some(underlays) = &app.u {
             for u in underlays {
-                run_child(u, true, ops, maptext, seq);
+                run_child(u, true, here, ops, maptext, seq);
+            }
+        }
+
+        let emits_sprite = !icon.is_empty() || app.rs.is_some() || hit.opacity == 2;
+        if is_absolute {
+            let my_stack_seq = if emits_sprite {
+                *seq
+            } else {
+                let s = *seq;
+                *seq += 1;
+                s
+            };
+            here.stack_seq = my_stack_seq;
+            for op in &mut ops[ops_start..] {
+                if op.stack_seq == PENDING_STACK_SEQ {
+                    op.stack_seq = my_stack_seq;
+                }
+            }
+            for mt in &mut maptext[mt_start..] {
+                if mt.stack_seq == PENDING_STACK_SEQ {
+                    mt.stack_seq = my_stack_seq;
+                }
             }
         }
 
@@ -849,6 +882,7 @@ pub fn flatten_atom_with_side_map_glide(
                 side_row: sr,
                 plane: pl,
                 layer: here.layer,
+                stack_seq: here.stack_seq,
                 sub: here.sub,
                 screen: abs.is_some(),
                 alpha: if open_group && keep_together { 1.0 } else { a },
@@ -889,7 +923,7 @@ pub fn flatten_atom_with_side_map_glide(
             });
         }
 
-        if !icon.is_empty() || app.rs.is_some() || hit.opacity == 2 {
+        if emits_sprite {
             let my_seq = *seq;
             *seq += 1;
             ops.push(DrawOp {
@@ -899,6 +933,7 @@ pub fn flatten_atom_with_side_map_glide(
                 dir: d,
                 plane: pl,
                 layer: here.layer,
+                stack_seq: here.stack_seq,
                 sub: here.sub,
                 seq: my_seq,
                 tx,
@@ -930,7 +965,7 @@ pub fn flatten_atom_with_side_map_glide(
 
         if let Some(overlays) = &app.o {
             for o in overlays {
-                run_child(o, false, ops, maptext, seq);
+                run_child(o, false, here, ops, maptext, seq);
             }
         }
     }
@@ -962,6 +997,7 @@ pub fn flatten_atom_with_side_map_glide(
         2, // BYOND default SOUTH
         LayerCtx {
             layer: base_layer,
+            stack_seq: 0,
             sub: 0.0,
             scale: 1.0,
         },
@@ -1077,6 +1113,7 @@ pub struct SubmapDrawOp {
     pub dir: u8,
     pub plane: i32,
     pub layer: f32,
+    pub stack_seq: u64,
     pub sub: f64,
     pub seq: u64,
     pub tx: i32,
@@ -1125,6 +1162,7 @@ impl From<&DrawOp> for SubmapDrawOp {
             dir: op.dir,
             plane: op.plane,
             layer: op.layer,
+            stack_seq: op.stack_seq,
             sub: op.sub,
             seq: op.seq,
             tx: op.tx,
@@ -1754,6 +1792,7 @@ impl DragGhostState {
                 dir: 2,
                 plane: DRAG_GHOST_PLANE,
                 layer: 4.0,
+                stack_seq: 0,
                 sub: 0.0,
                 seq: 1,
                 tx: 0,
@@ -1786,6 +1825,7 @@ impl DragGhostState {
                 let mut op = layer_op.clone();
                 op.plane = DRAG_GHOST_PLANE;
                 op.layer = 4.0;
+                op.stack_seq = 0;
                 op.sub = 0.0;
                 op.seq = (idx as u64) + 2;
                 op.abs = Some(origin);

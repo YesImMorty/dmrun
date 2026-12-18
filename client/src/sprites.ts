@@ -28,6 +28,9 @@ export interface DrawOp {
   dir: number;
   plane: number;
   layer: number;
+  /** Absolute-layer stack order: keeps an atom's float-layer underlays/overlays
+   * grouped with that atom before subsequent same-layer atoms or vis_contents. */
+  stackSeq?: number;
   /** Order among float layers drawn at the same layer (see flatten). */
   sub: number;
   seq: number;
@@ -89,7 +92,7 @@ export interface MaptextOp {
   id: number; tx: number; ty: number; abs?: [number, number]; px: number; py: number;
   sideY?: number;
   sideRow?: number;
-  plane: number; layer: number; sub: number; screen: boolean;
+  plane: number; layer: number; stackSeq?: number; sub: number; screen: boolean;
   alpha: number; html: string; w: number; h: number; mx: number; my: number;
   group?: number;
   /** Sprite seq to draw after (the owning appearance's main icon). */
@@ -146,7 +149,8 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
   const mo = atom[5].m === 0 ? 0 : (atom[10] ?? atom[5].m ?? 1);
   const baseLayer = rank === 0 ? 2 : rank === 1 ? 3 : 4;
   const BAND = 200;
-  type Ctx = { layer: number; sub: number; scale: number };
+  type StackRef = { seq: number };
+  type Ctx = { layer: number; sub: number; scale: number; stack: StackRef };
   type Hit = { id?: number; opacity: number; x: number; y: number; icon: string; transform?: Transform; group?: number };
   const hasNonDefaultBlendChild = (parent: App, parentPlane: number): boolean => {
     const visit = (children: readonly App[] | undefined): boolean => {
@@ -170,15 +174,19 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     }
     const sprite = flattenState.sprite?.(atom[0], app, top) ?? { icon: app.i ?? '', state: app.s ?? '' };
     const d = app.d ?? dir;
+    const isAbsolute = top || (app.l !== undefined && app.l >= 0);
     let here: Ctx;
-    if (top || (app.l !== undefined && app.l >= 0)) {
-      // An absolute layer starts its own ordering.
-      here = { layer: top ? (app.l !== undefined && app.l >= 0 ? app.l : baseLayer) : app.l!, sub: 0, scale: 1 };
+    if (isAbsolute) {
+      // An absolute layer starts its own ordering and float-layer stack.
+      here = { layer: top ? (app.l !== undefined && app.l >= 0 ? app.l : baseLayer) : app.l!, sub: 0, scale: 1, stack: { seq: -1 } };
     } else {
       const f = Math.max(-BAND + 1, Math.min(-1, app.l ?? -1));
       const off = (under ? f - BAND : BAND + f) * ctx.scale;
-      here = { layer: ctx.layer, sub: ctx.sub + off, scale: ctx.scale / (BAND * 4) };
+      here = { layer: ctx.layer, sub: ctx.sub + off, scale: ctx.scale / (BAND * 4), stack: ctx.stack };
     }
+    const opsStart = ops.length;
+    const hitStart = hitBoxes?.length ?? 0;
+    const mtStart = flattenState.maptext?.length ?? 0;
     const pl = app.p === undefined || app.p <= FLOAT_PLANE ? plane : app.p;
     const effY = app.y ?? 0;
     const x = px + (app.x ?? 0) + (app.w ?? 0);
@@ -234,7 +242,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     const groupStack: readonly number[] = openGroup ? [seq.n++, ...groups] : groups;
     const groupId = groupStack[0];
     if (openGroup) {
-      ops.push({ id, ...sprite, dir: d, plane: pl, layer: here.layer, sub: here.sub, seq: groupId,
+      ops.push({ id, ...sprite, dir: d, plane: pl, layer: here.layer, stackSeq: here.stack.seq, sub: here.sub, seq: groupId,
         tx, ty, px: x, py: y, sideY: sy, sidePhysY: sp, sideRow: sr,
         // KEEP_TOGETHER applies its own color/alpha/transform to the composite;
         // a plain filtered icon keeps per-sprite appearance values.
@@ -284,6 +292,15 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
         planeChange ? [] : keepApart ? childStack.slice(1) : childStack, hit);
     };
     for (const u of app.u ?? []) child(u, true);
+    const opacity = hit?.opacity ?? mo;
+    const sprites = sprite.icon || app.rs ? ops : (top || app.vi !== undefined) && opacity === 2 ? hitBoxes : undefined;
+    if (isAbsolute) {
+      const stackSeq = sprites ? seq.n : seq.n++;
+      here.stack.seq = stackSeq;
+      for (let i = opsStart; i < ops.length; i++) if (ops[i].stackSeq === -1) ops[i].stackSeq = stackSeq;
+      if (hitBoxes) for (let i = hitStart; i < hitBoxes.length; i++) if (hitBoxes[i].stackSeq === -1) hitBoxes[i].stackSeq = stackSeq;
+      if (flattenState.maptext) for (let i = mtStart; i < flattenState.maptext.length; i++) if (flattenState.maptext[i].stackSeq === -1) flattenState.maptext[i].stackSeq = stackSeq;
+    }
     if (app.mt && flattenState.maptext) {
       const hasIcon = !!(sprite.icon || app.rs);
       // Filters on this appearance cover its maptext; inside KEEP_TOGETHER the
@@ -291,7 +308,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
       // transform. Otherwise the maptext carries its own inherited values.
       flattenState.maptext.push({
         id, tx, ty, abs, px: x, py: y, sideY: sy, sideRow: sr,
-        plane: pl, layer: here.layer, sub: here.sub, screen: !!abs,
+        plane: pl, layer: here.layer, stackSeq: here.stack.seq, sub: here.sub, screen: !!abs,
         alpha: openGroup && keepTogether ? 1 : a,
         html: app.mt, w: app.mw ?? 32, h: app.mh ?? 32, mx: app.mx ?? 0, my: app.my ?? 0,
         group: openGroup ? groupId : groups[0],
@@ -302,10 +319,8 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
         beforeSeq: seq.n,
       });
     }
-    const opacity = hit?.opacity ?? mo;
-    const sprites = sprite.icon || app.rs ? ops : (top || app.vi !== undefined) && opacity === 2 ? hitBoxes : undefined;
     if (sprites) {
-      sprites.push({ id, ...sprite, dir: d, plane: pl, layer: here.layer, sub: here.sub, seq: seq.n++, tx, ty, px: x, py: y, sideY: sy, sidePhysY: sp, sideRow: sr,
+      sprites.push({ id, ...sprite, dir: d, plane: pl, layer: here.layer, stackSeq: here.stack.seq, sub: here.sub, seq: seq.n++, tx, ty, px: x, py: y, sideY: sy, sidePhysY: sp, sideRow: sr,
         alpha: memberAlpha, colors: memberColors, blend: openGroup ? 0 : b, source: app.rs, target: openGroup ? undefined : app.rt, transform: memberTransform,
         abs, mo: opacity, hitId: hit.id,
         hitOrigin: hit === parentHit ? { dx: x - hit.x, dy: y - hit.y, icon: hit.icon, transform: hit.transform, group: hit.group } : undefined,
@@ -314,7 +329,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
     }
     if (app.particles && flattenState.particles) {
       // A visual-contents child keeps its own particle-stream identity.
-      const base: DrawOp = { id, icon: '', state: '', dir: d, plane: pl, layer: here.layer, sub: here.sub, seq: 0,
+      const base: DrawOp = { id, icon: '', state: '', dir: d, plane: pl, layer: here.layer, stackSeq: here.stack.seq, sub: here.sub, seq: 0,
         tx, ty, px: x, py: y, sideY: sy, sidePhysY: sp, sideRow: sr, alpha: memberAlpha, colors: memberColors, blend: openGroup ? 0 : b,
         transform: memberTransform, abs, mo: 0, screen: !!abs, group: groupId };
       const clip = flattenState.particles(app.oid ?? atom[0], app.particles, base, seq, ops);
@@ -326,7 +341,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
   const rgy = !abs && sideMap ? Math.round(glideY) : 0;
   const glideRowDelta = rgy === 0 ? 0 : sideMapGlideRowDelta(rgy);
   const rootSideY = !abs && sideMap ? ty * TILE + anchorY + rgy : undefined;
-  walk(atom[5], 2, { layer: baseLayer, sub: 0, scale: 1 }, atom[11] ?? 0, atom[8] ?? 0, anchorY, rootSideY, ty + glideRowDelta, ty, anchorY, undefined, rootSideY, false, 1, [], 0, undefined, true, false, []);
+  walk(atom[5], 2, { layer: baseLayer, sub: 0, scale: 1, stack: { seq: 0 } }, atom[11] ?? 0, atom[8] ?? 0, anchorY, rootSideY, ty + glideRowDelta, ty, anchorY, undefined, rootSideY, false, 1, [], 0, undefined, true, false, []);
 }
 
 export function blendMode(blend: number): GlobalCompositeOperation {

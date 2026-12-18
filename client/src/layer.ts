@@ -61,6 +61,7 @@ export function compareLayers(a: number, b: number, screenA = false, screenB = f
 export interface DepthSortable {
   plane: number;
   layer: number;
+  stackSeq?: number;
   sub: number;
   screen: boolean;
   sideY?: number;
@@ -68,12 +69,28 @@ export interface DepthSortable {
   sideRow?: number;
 }
 
+function effectiveStack(op: DepthSortable, sequence?: (op: DrawOp) => number): number {
+  if (op.stackSeq === undefined) return 0;
+  if (sequence && 'seq' in op && typeof op.seq === 'number') {
+    return op.stackSeq + (sequence(op as DrawOp) - op.seq);
+  }
+  return op.stackSeq;
+}
+
 /** Compare two sprites or maptexts by BYOND plane, layer band, and SIDE_MAP depth.
  * Under SIDE_MAP (`sideY !== undefined` on non-screen, non-background, band <= 0 sprites),
  * tiles further north (larger `sideRow`) draw behind tiles further south (smaller
  * `sideRow`) regardless of layer; within the same row, `layer` is primary and
- * descending exact `sideY` breaks equal-layer ties (matching BYOND's physical Y rules). */
-export function compareDepth(a: DepthSortable, b: DepthSortable, ignoreSide = false): number {
+ * descending exact `sideY` breaks equal-layer ties (matching BYOND's physical Y rules).
+ * Within equal `(plane, band, screen, row, layer, sideY)`, each absolute-layer
+ * appearance stack (`stackSeq`) completes its float-layer underlays/overlays (`sub`)
+ * before subsequent same-layer atoms or `vis_contents` children draw. */
+export function compareDepth(
+  a: DepthSortable,
+  b: DepthSortable,
+  ignoreSide = false,
+  sequence?: (op: DrawOp) => number,
+): number {
   if (a.plane !== b.plane) return a.plane - b.plane;
   const backgroundA = a.layer >= BACKGROUND_LAYER;
   const backgroundB = b.layer >= BACKGROUND_LAYER;
@@ -89,15 +106,15 @@ export function compareDepth(a: DepthSortable, b: DepthSortable, ignoreSide = fa
     if (rowDiff !== 0) return rowDiff;
     if (a.layer !== b.layer) return a.layer - b.layer;
     if (a.sideY !== b.sideY) return b.sideY - a.sideY;
-    return a.sub - b.sub;
+    return (effectiveStack(a, sequence) - effectiveStack(b, sequence)) || (a.sub - b.sub);
   }
-  return a.layer - b.layer || a.sub - b.sub;
+  return (a.layer - b.layer) || (effectiveStack(a, sequence) - effectiveStack(b, sequence)) || (a.sub - b.sub);
 }
 
 const ownSequence = (op: DrawOp) => op.seq;
 
 export function compareDrawOps(a: DrawOp, b: DrawOp, sequence = ownSequence, ignoreSide = false): number {
-  return compareDepth(a, b, ignoreSide) || sequence(a) - sequence(b);
+  return compareDepth(a, b, ignoreSide, sequence) || sequence(a) - sequence(b);
 }
 
 /** Resolve BYOND 516 SIDE_MAP physical-Y interval overlaps within each contiguous
@@ -586,7 +603,7 @@ export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
     return ops;
   }
   type Bucket = { items: DrawOp[]; needsSort: boolean; side: boolean };
-  type Layers = Map<number, Map<number, Bucket>>;
+  type Layers = Map<number, Bucket>;
   type SideRows = Map<number, Map<number, Bucket>>;
   const planes = new Map<number, [Layers, Layers, SideRows]>();
   const buckets: Bucket[] = [];
@@ -613,7 +630,12 @@ export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
       } else {
         if (!bucket.needsSort) {
           const prev = bucket.items[bucket.items.length - 1];
-          if (op.sideY! > prev.sideY! || (op.sideY! === prev.sideY! && (op.sub < prev.sub || (op.sub === prev.sub && sequence(op) < sequence(prev))))) {
+          const opStack = effectiveStack(op, sequence);
+          const prevStack = effectiveStack(prev, sequence);
+          if (op.sideY! > prev.sideY!
+              || (op.sideY! === prev.sideY!
+                && (opStack < prevStack
+                  || (opStack === prevStack && (op.sub < prev.sub || (op.sub === prev.sub && sequence(op) < sequence(prev))))))) {
             bucket.needsSort = true;
           }
         }
@@ -621,19 +643,20 @@ export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
       }
     } else {
       const layers = plane[op.screen ? 1 : 0];
-      let subs = layers.get(op.layer);
-      if (!subs) {
-        subs = new Map();
-        layers.set(op.layer, subs);
-      }
-      let bucket = subs.get(op.sub);
+      let bucket = layers.get(op.layer);
       if (!bucket) {
         bucket = { items: [op], needsSort: false, side: false };
-        subs.set(op.sub, bucket);
+        layers.set(op.layer, bucket);
         buckets.push(bucket);
       } else {
-        if (!bucket.needsSort && sequence(op) < sequence(bucket.items[bucket.items.length - 1])) {
-          bucket.needsSort = true;
+        if (!bucket.needsSort) {
+          const prev = bucket.items[bucket.items.length - 1];
+          const opStack = effectiveStack(op, sequence);
+          const prevStack = effectiveStack(prev, sequence);
+          if (opStack < prevStack
+              || (opStack === prevStack && (op.sub < prev.sub || (op.sub === prev.sub && sequence(op) < sequence(prev))))) {
+            bucket.needsSort = true;
+          }
         }
         bucket.items.push(op);
       }
@@ -644,8 +667,16 @@ export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
   for (let bi = 0; bi < buckets.length; bi++) {
     const { items, needsSort, side } = buckets[bi];
     if (needsSort) {
-      if (side) items.sort((a, b) => (b.sideY! - a.sideY!) || (a.sub - b.sub) || (sequence(a) - sequence(b)));
-      else items.sort((a, b) => sequence(a) - sequence(b));
+      if (side) {
+        items.sort((a, b) => (b.sideY! - a.sideY!)
+          || (effectiveStack(a, sequence) - effectiveStack(b, sequence))
+          || (a.sub - b.sub)
+          || (sequence(a) - sequence(b)));
+      } else {
+        items.sort((a, b) => (effectiveStack(a, sequence) - effectiveStack(b, sequence))
+          || (a.sub - b.sub)
+          || (sequence(a) - sequence(b)));
+      }
     }
     for (let ii = 0; ii < items.length; ii++) ops[index++] = items[ii];
   }

@@ -96,6 +96,10 @@ pub fn compare_layers(a: f32, b: f32, screen_a: bool, screen_b: bool) -> Orderin
 pub struct Depth {
     pub plane: i32,
     pub layer: f32,
+    /// Absolute-layer appearance stack order: keeps an atom's float-layer
+    /// underlays/overlays grouped with that atom before subsequent same-layer
+    /// atoms or `vis_contents` children.
+    pub stack_seq: u64,
     pub sub: f64,
     pub screen: bool,
     pub side_y: Option<f32>,
@@ -123,6 +127,7 @@ pub fn compare_depth(a: &Depth, b: &Depth, ignore_side: bool) -> Ordering {
         }
     }
     order
+        .then_with(|| a.stack_seq.cmp(&b.stack_seq))
         .then_with(|| a.sub.total_cmp(&b.sub))
         .then_with(|| a.seq.cmp(&b.seq))
 }
@@ -538,6 +543,33 @@ mod tests {
             false
         )
         .is_lt());
+        // Within equal plane/layer, stack_seq precedes sub so an atom's float-layer
+        // overlay (sub > 0) draws BEFORE subsequent same-layer atoms or vis_contents.
+        let frame_overlay = Depth {
+            plane: 40,
+            layer: 3.0,
+            stack_seq: 1,
+            sub: 199.0,
+            screen: true,
+            seq: 2,
+            ..Default::default()
+        };
+        let completion_child = Depth {
+            plane: 40,
+            layer: 3.0,
+            stack_seq: 3,
+            sub: 0.0,
+            screen: true,
+            seq: 3,
+            ..Default::default()
+        };
+        assert!(compare_depth(&frame_overlay, &completion_child, false).is_lt());
+        let same_stack_base = Depth {
+            sub: 0.0,
+            seq: 1,
+            ..frame_overlay
+        };
+        assert!(compare_depth(&same_stack_base, &frame_overlay, false).is_lt());
     }
 
     #[test]
@@ -587,6 +619,7 @@ mod tests {
                 depth: Depth {
                     plane: -4,
                     layer,
+                    stack_seq: seq,
                     sub: 0.0,
                     screen: false,
                     side_y: Some(side_y),
