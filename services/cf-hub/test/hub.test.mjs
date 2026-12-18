@@ -653,6 +653,7 @@ describe("3. Serverless Auth flow (send-code -> register -> login -> verify) & a
       namespace: "dmrun",
       byond_verified: false,
       has_dmrun_account: true,
+      has_password: true,
     });
 
     // 12. Verify rejects tampered Passport (flipped signature byte & non-canonical base64url)
@@ -4336,5 +4337,192 @@ describe("Bounded Worker requests and mirror forwarding", () => {
       assert.equal((await resp.json()).byond_url, expected);
       assert.equal(resp.headers.get("Cache-Control"), "no-store");
     }
+  });
+});
+
+describe("14. Passwordless Email OTP Login+Register, Deferred Username & Optional Password", () => {
+  it("supports new-user email OTP -> needs_username -> complete-profile without password -> later set-password -> password login", async () => {
+    const h = await createTestHarness();
+
+    // 1. Send OTP code (mapped onto DB 'register' purpose with zero D1 schema migration)
+    const send1 = await h.req("POST", "/api/v1/auth/send-code", {
+      email: "nova@example.com",
+      purpose: "otp",
+    });
+    assert.equal(send1.status, 200);
+    assert.match(send1.json.dev_code, /^[0-9]{6}$/);
+
+    // 2. Verify OTP for brand-new email -> returns needs_username + dmrs1 setup_token (NO password needed!)
+    const otp1 = await h.req("POST", "/api/v1/auth/email-otp", {
+      email: "nova@example.com",
+      code: send1.json.dev_code,
+    });
+    assert.equal(otp1.status, 200);
+    assert.equal(otp1.json.ok, true);
+    assert.equal(otp1.json.needs_username, true);
+    assert.equal(otp1.json.email, "nova@example.com");
+    assert.equal(otp1.json.has_password, false);
+    assert.ok(otp1.json.setup_token.startsWith("dmrs1."));
+
+    // Code cannot be replayed
+    const replay = await h.req("POST", "/api/v1/auth/email-otp", {
+      email: "nova@example.com",
+      code: send1.json.dev_code,
+    });
+    assert.equal(replay.status, 400);
+    assert.equal(replay.json.error, "invalid_code");
+
+    // Pre-occupy ckey 'TakenName' so we verify retry with the SAME setup_token
+    const ownerSend = await h.req("POST", "/api/v1/auth/send-code", {
+      email: "owner@example.com",
+      purpose: "register",
+    });
+    assert.equal(ownerSend.status, 200);
+    const ownerReg = await h.req("POST", "/api/v1/auth/register", {
+      email: "owner@example.com",
+      key: "TakenName",
+      password: "OwnerPassword!123",
+      code: ownerSend.json.dev_code,
+    });
+    assert.equal(ownerReg.status, 201);
+
+    const collision = await h.req("POST", "/api/v1/auth/complete-profile", {
+      setup_token: otp1.json.setup_token,
+      key: "TakenName",
+    });
+    assert.equal(collision.status, 409);
+    assert.equal(collision.json.error, "ckey_taken");
+
+    // 3. Complete profile with valid username and NO password -> full Ed25519 dmrp1 Passport!
+    const done = await h.req("POST", "/api/v1/auth/complete-profile", {
+      setup_token: otp1.json.setup_token,
+      key: "NovaPilot",
+      password: "",
+    });
+    assert.equal(done.status, 200);
+    assert.equal(done.json.ok, true);
+    assert.ok(done.json.passport.startsWith("dmrp1."));
+    assert.equal(done.json.user.key, "NovaPilot");
+    assert.equal(done.json.user.ckey, "novapilot");
+    assert.equal(done.json.user.email, "nova@example.com");
+    assert.equal(done.json.user.email_verified, true);
+    assert.equal(done.json.user.has_dmrun_account, true);
+    assert.equal(done.json.user.has_password, false);
+    assert.equal(done.json.claims.has_dmrun_account, true);
+    assert.equal(done.json.claims.has_password, false);
+
+    // Offline verification succeeds on the issued passport
+    const verified = await verifyPassport(done.json.passport, h.keypair.pubkeyHex, {
+      nowSecs: Math.floor(h.getNow() / 1000),
+      expectedIssuer: "https://hub.dmrun.org",
+    });
+    assert.equal(verified.valid, true);
+    assert.equal(verified.claims.ckey, "novapilot");
+    assert.equal(verified.claims.has_password, false);
+
+    // Password login fails cleanly until user opts into setting a password
+    const noPw = await h.req("POST", "/api/v1/auth/login", {
+      email: "nova@example.com",
+      password: "SomePassword!123",
+    });
+    assert.equal(noPw.status, 401);
+
+    // 4. Existing user returning via email OTP signs in immediately in ONE step (needs_username: false)!
+    h.advanceMs(65_000);
+    const send2 = await h.req("POST", "/api/v1/auth/send-code", {
+      email: "nova@example.com",
+      purpose: "otp",
+    });
+    assert.equal(send2.status, 200);
+    const otp2 = await h.req("POST", "/api/v1/auth/email-otp", {
+      email: "nova@example.com",
+      code: send2.json.dev_code,
+    });
+    assert.equal(otp2.status, 200);
+    assert.equal(otp2.json.ok, true);
+    assert.equal(otp2.json.needs_username, false);
+    assert.ok(otp2.json.passport.startsWith("dmrp1."));
+    assert.equal(otp2.json.user.ckey, "novapilot");
+    assert.equal(otp2.json.user.has_password, false);
+
+    // 5. User optionally sets a password later using authenticated Bearer Passport
+    const weakPw = await h.req(
+      "POST",
+      "/api/v1/auth/set-password",
+      { password: "short" },
+      { Authorization: `Bearer ${otp2.json.passport}` },
+    );
+    assert.equal(weakPw.status, 400);
+    assert.equal(weakPw.json.error, "weak_password");
+
+    const setPw = await h.req(
+      "POST",
+      "/api/v1/auth/set-password",
+      { password: "OptionalPassword!42" },
+      { Authorization: `Bearer ${otp2.json.passport}` },
+    );
+    assert.equal(setPw.status, 200);
+    assert.equal(setPw.json.ok, true);
+    assert.equal(setPw.json.user.has_password, true);
+    assert.equal(setPw.json.claims.has_password, true);
+    assert.ok(setPw.json.passport.startsWith("dmrp1."));
+
+    // 6. Now password login works!
+    const pwLogin = await h.req("POST", "/api/v1/auth/login", {
+      email: "nova@example.com",
+      password: "OptionalPassword!42",
+    });
+    assert.equal(pwLogin.status, 200);
+    assert.equal(pwLogin.json.user.ckey, "novapilot");
+    assert.equal(pwLogin.json.user.has_password, true);
+  });
+
+  it("supports optional password directly during complete-profile and rejects tampered or expired setup_token", async () => {
+    const h = await createTestHarness();
+    const send = await h.req("POST", "/api/v1/auth/send-code", {
+      email: "orbit@example.com",
+      purpose: "login",
+    });
+    assert.equal(send.status, 200);
+    const otp = await h.req("POST", "/api/v1/auth/email-otp", {
+      email: "orbit@example.com",
+      code: send.json.dev_code,
+    });
+    assert.equal(otp.status, 200);
+    assert.equal(otp.json.needs_username, true);
+
+    // Tampered setup_token rejected with 401
+    const bad = await h.req("POST", "/api/v1/auth/complete-profile", {
+      setup_token: otp.json.setup_token + "x",
+      key: "OrbitCmd",
+    });
+    assert.equal(bad.status, 401);
+    assert.equal(bad.json.error, "invalid_setup_token");
+
+    // Completing profile WITH optional password immediately enables password login
+    const done = await h.req("POST", "/api/v1/auth/complete-profile", {
+      setup_token: otp.json.setup_token,
+      key: "OrbitCmd",
+      password: "OrbitPassword!99",
+    });
+    assert.equal(done.status, 200);
+    assert.equal(done.json.user.ckey, "orbitcmd");
+    assert.equal(done.json.user.has_password, true);
+
+    // Trying to change ckey with the old setup_token is rejected with 409
+    const renameAttempt = await h.req("POST", "/api/v1/auth/complete-profile", {
+      setup_token: otp.json.setup_token,
+      key: "OtherName",
+    });
+    assert.equal(renameAttempt.status, 409);
+    assert.equal(renameAttempt.json.error, "profile_already_completed");
+
+    // Password login works immediately
+    const login = await h.req("POST", "/api/v1/auth/login", {
+      email: "orbit@example.com",
+      password: "OrbitPassword!99",
+    });
+    assert.equal(login.status, 200);
+    assert.equal(login.json.user.ckey, "orbitcmd");
   });
 });

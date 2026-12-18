@@ -3,6 +3,7 @@ import {
   type HubExternalPendingState,
   type HubExternalProviderItem,
   type LauncherStateMsg,
+  type ServerAuthConfigInfo,
   type ServerAuthSsoInfo,
   type SsoDomainSessionItem,
   type SsoProviderConfig,
@@ -79,6 +80,7 @@ export interface HubPassportClaims {
   byond_display_key?: string | null;
   byond_verified?: boolean;
   has_dmrun_account?: boolean;
+  has_password?: boolean;
   iat?: number;
   exp?: number;
 }
@@ -93,9 +95,18 @@ export interface HubAccountSummary {
   byondDisplayKey?: string | null;
   byondVerified: boolean;
   hasDmrunAccount: boolean;
+  hasPassword?: boolean;
   issuer?: string | null;
   expiresAt?: number | null;
   passport?: string | null;
+}
+
+export interface HubSetupPendingState {
+  setupToken: string;
+  email: string;
+  hasPassword?: boolean;
+  address?: string | null;
+  hubOrigin?: string | null;
 }
 
 export interface HubByondPendingState {
@@ -110,6 +121,7 @@ export type { HubExternalProviderItem, HubExternalPendingState, SsoDomainSession
 
 export interface LauncherStateSnapshot extends LauncherStateMsg {
   hubAccount?: HubAccountSummary | null;
+  hubSetupPending?: HubSetupPendingState | null;
   hubByondPending?: HubByondPendingState | null;
   hubExternalProviders?: HubExternalProviderItem[];
   hubExternalPending?: HubExternalPendingState | null;
@@ -343,6 +355,7 @@ export function decodeHubPassportSummary(
       byondDisplayKey,
       byondVerified,
       hasDmrunAccount,
+      ...(typeof parsed.has_password === 'boolean' ? { hasPassword: parsed.has_password } : {}),
       issuer: typeof parsed.iss === 'string' ? parsed.iss : null,
       expiresAt: exp,
     };
@@ -366,6 +379,7 @@ export function normalizeHubAccount(raw: unknown): HubAccountSummary | null {
   const byondVerified = Boolean(obj.byondVerified ?? obj.byond_verified);
   const rawHasDmrun = obj.hasDmrunAccount ?? obj.has_dmrun_account;
   const hasDmrunAccount = typeof rawHasDmrun === 'boolean' ? rawHasDmrun : Boolean(email);
+  const rawHasPassword = obj.hasPassword ?? obj.has_password;
   const expNum = Number(obj.expiresAt ?? obj.expires_at ?? obj.exp);
   return {
     sub: typeof obj.sub === 'string' ? obj.sub : undefined,
@@ -377,10 +391,63 @@ export function normalizeHubAccount(raw: unknown): HubAccountSummary | null {
     byondDisplayKey,
     byondVerified,
     hasDmrunAccount,
+    ...(typeof rawHasPassword === 'boolean' ? { hasPassword: rawHasPassword } : {}),
     issuer: typeof (obj.issuer ?? obj.iss) === 'string' ? String(obj.issuer ?? obj.iss) : null,
     expiresAt: Number.isFinite(expNum) && expNum > 0 ? expNum : null,
     passport: typeof obj.passport === 'string' && obj.passport.trim() ? obj.passport.trim() : null,
   };
+}
+
+export function normalizeHubSetupPending(raw: unknown): HubSetupPendingState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const setupToken = String(obj.setupToken ?? obj.setup_token ?? '').trim();
+  const email = String(obj.email ?? '').trim();
+  if (!setupToken || !email) return null;
+  const rawHasPassword = obj.hasPassword ?? obj.has_password;
+  return {
+    setupToken,
+    email,
+    ...(typeof rawHasPassword === 'boolean' ? { hasPassword: rawHasPassword } : {}),
+    address: typeof obj.address === 'string' && obj.address.trim() ? obj.address.trim() : null,
+    hubOrigin: typeof (obj.hubOrigin ?? obj.hub_origin) === 'string'
+      ? String(obj.hubOrigin ?? obj.hub_origin).trim() || null
+      : null,
+  };
+}
+
+/**
+ * Returns true ONLY when a server explicitly declares its own independent account system
+ * (community SSO, pubkey-only/explicit pubkey auth, or standalone local email without DMRun Hub Passport).
+ * Servers using DMRun Global Passport (or legacy auth) return false so per-server login clutter stays hidden.
+ */
+export function stationDeclaresOwnAuth(
+  authConfig?: ServerAuthConfigInfo | null,
+  opts?: {
+    ssoLabel?: string | null;
+    pubkeyAuth?: boolean;
+    matchedProviders?: readonly SsoProviderConfig[];
+  },
+): boolean {
+  const passportHubEnabled = Boolean(
+    authConfig?.passportHub?.enabled ?? authConfig?.passport_hub?.enabled,
+  );
+  const ssoEnabled = Boolean(
+    authConfig?.sso?.enabled ||
+      (opts?.ssoLabel && opts.ssoLabel.trim().length > 0) ||
+      (opts?.matchedProviders && opts.matchedProviders.length > 0),
+  );
+  const mode = (authConfig?.mode ?? '').trim().toLowerCase();
+  const pubkeyExplicit = Boolean(
+    mode === 'pubkey' ||
+      authConfig?.pubkeyAuth === true ||
+      authConfig?.pubkey_auth === true ||
+      opts?.pubkeyAuth === true,
+  );
+  const standaloneEmail = Boolean(
+    (mode === 'email' || mode === 'email-verify') && !passportHubEnabled,
+  );
+  return ssoEnabled || pubkeyExplicit || standaloneEmail;
 }
 
 export function normalizeHubExternalProviders(raw: unknown): HubExternalProviderItem[] {

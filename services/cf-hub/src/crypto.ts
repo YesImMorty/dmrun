@@ -119,6 +119,16 @@ export interface PassportClaims {
   byond_display_key?: string;
   byond_verified?: boolean;
   has_dmrun_account?: boolean;
+  has_password?: boolean;
+}
+
+export interface SetupTokenClaims {
+  iss: string;
+  sub: string;
+  email: string;
+  purpose: "complete_profile";
+  iat: number;
+  exp: number;
 }
 
 export interface ReleaseManifestSignature {
@@ -200,7 +210,12 @@ export type PassportVerifyResult =
   | { valid: true; claims: PassportClaims }
   | { valid: false; error: string };
 
+export type SetupTokenVerifyResult =
+  | { valid: true; claims: SetupTokenClaims }
+  | { valid: false; error: string };
+
 export const PASSPORT_PREFIX = "dmrp1";
+export const SETUP_TOKEN_PREFIX = "dmrs1";
 export const RELEASE_MANIFEST_SIGNATURE_SCHEMA = "dmrrel1";
 export const PBKDF2_ITERATIONS = 100_000;
 const PBKDF2_SALT_BYTES = 16;
@@ -459,6 +474,7 @@ export async function signPassport(claims: PassportClaims, privateKey: CryptoKey
     ...(claims.has_dmrun_account !== undefined
       ? { has_dmrun_account: claims.has_dmrun_account }
       : {}),
+    ...(claims.has_password !== undefined ? { has_password: claims.has_password } : {}),
   };
   const payloadJson = JSON.stringify(ordered);
   const payloadB64 = base64UrlEncode(TEXT_ENCODER.encode(payloadJson));
@@ -517,6 +533,9 @@ function isValidClaimsObject(value: unknown): value is PassportClaims {
     return false;
   }
   if (obj["has_dmrun_account"] !== undefined && typeof obj["has_dmrun_account"] !== "boolean") {
+    return false;
+  }
+  if (obj["has_password"] !== undefined && typeof obj["has_password"] !== "boolean") {
     return false;
   }
   return true;
@@ -606,6 +625,7 @@ export async function verifyPassport(
     ...(parsed.has_dmrun_account !== undefined
       ? { has_dmrun_account: parsed.has_dmrun_account }
       : {}),
+    ...(parsed.has_password !== undefined ? { has_password: parsed.has_password } : {}),
   };
 
   if (options.expectedIssuer && claims.iss !== options.expectedIssuer) {
@@ -621,6 +641,132 @@ export async function verifyPassport(
     return { valid: false, error: "token_not_yet_valid" };
   }
 
+  return { valid: true, claims };
+}
+
+export async function signSetupToken(
+  claims: SetupTokenClaims,
+  privateKey: CryptoKey,
+): Promise<string> {
+  const ordered: SetupTokenClaims = {
+    iss: claims.iss,
+    sub: claims.sub,
+    email: claims.email,
+    purpose: "complete_profile",
+    iat: Math.trunc(claims.iat),
+    exp: Math.trunc(claims.exp),
+  };
+  const payloadJson = JSON.stringify(ordered);
+  const payloadB64 = base64UrlEncode(TEXT_ENCODER.encode(payloadJson));
+  const signingInput = `${SETUP_TOKEN_PREFIX}.${payloadB64}`;
+  const sigBuffer = await crypto.subtle.sign(
+    ED25519_ALGORITHM,
+    privateKey,
+    toArrayBuffer(TEXT_ENCODER.encode(signingInput)),
+  );
+  const sigBytes = new Uint8Array(sigBuffer);
+  if (sigBytes.byteLength !== 64) {
+    throw new Error("Ed25519 signature must be 64 bytes");
+  }
+  return `${signingInput}.${base64UrlEncode(sigBytes)}`;
+}
+
+export async function verifySetupToken(
+  token: string,
+  publicKeyOrBytes: CryptoKey | Uint8Array | string,
+  options: VerifyPassportOptions = {},
+): Promise<SetupTokenVerifyResult> {
+  if (typeof token !== "string" || token.length === 0 || token.length > 4096) {
+    return { valid: false, error: "malformed_token" };
+  }
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    return { valid: false, error: "malformed_token" };
+  }
+  const [prefix, payloadB64, sigB64] = parts;
+  if (prefix !== SETUP_TOKEN_PREFIX || !payloadB64 || !sigB64) {
+    return { valid: false, error: "malformed_token" };
+  }
+
+  let payloadBytes: Uint8Array;
+  let sigBytes: Uint8Array;
+  try {
+    payloadBytes = base64UrlDecodeStrict(payloadB64);
+    sigBytes = base64UrlDecodeStrict(sigB64);
+  } catch {
+    return { valid: false, error: "invalid_encoding" };
+  }
+  if (sigBytes.byteLength !== 64) {
+    return { valid: false, error: "invalid_signature_length" };
+  }
+
+  let verifyKey: CryptoKey;
+  try {
+    verifyKey =
+      publicKeyOrBytes instanceof CryptoKey
+        ? publicKeyOrBytes
+        : await importEd25519PublicKey(publicKeyOrBytes);
+  } catch {
+    return { valid: false, error: "invalid_public_key" };
+  }
+
+  const signingInput = `${prefix}.${payloadB64}`;
+  const sigValid = await crypto.subtle.verify(
+    ED25519_ALGORITHM,
+    verifyKey,
+    toArrayBuffer(sigBytes),
+    toArrayBuffer(TEXT_ENCODER.encode(signingInput)),
+  );
+  if (!sigValid) {
+    return { valid: false, error: "invalid_signature" };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(TEXT_DECODER_STRICT.decode(payloadBytes));
+  } catch {
+    return { valid: false, error: "invalid_payload" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { valid: false, error: "invalid_claims" };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    typeof obj["iss"] !== "string" ||
+    obj["iss"].length === 0 ||
+    typeof obj["sub"] !== "string" ||
+    obj["sub"].length === 0 ||
+    typeof obj["email"] !== "string" ||
+    obj["email"].length === 0 ||
+    obj["purpose"] !== "complete_profile" ||
+    typeof obj["iat"] !== "number" ||
+    !Number.isInteger(obj["iat"]) ||
+    typeof obj["exp"] !== "number" ||
+    !Number.isInteger(obj["exp"])
+  ) {
+    return { valid: false, error: "invalid_claims" };
+  }
+
+  const claims: SetupTokenClaims = {
+    iss: obj["iss"],
+    sub: obj["sub"],
+    email: obj["email"],
+    purpose: "complete_profile",
+    iat: obj["iat"],
+    exp: obj["exp"],
+  };
+
+  if (options.expectedIssuer && claims.iss !== options.expectedIssuer) {
+    return { valid: false, error: "issuer_mismatch" };
+  }
+  const nowSecs = options.nowSecs ?? Math.floor(Date.now() / 1000);
+  const maxSkew = options.maxClockSkewSecs ?? 60;
+  if (nowSecs >= claims.exp) {
+    return { valid: false, error: "token_expired" };
+  }
+  if (claims.iat > nowSecs + maxSkew) {
+    return { valid: false, error: "token_not_yet_valid" };
+  }
   return { valid: true, claims };
 }
 

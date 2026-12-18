@@ -5,6 +5,7 @@ import {
   isLegacyDefaultLocalFavorite,
   normalizeHttpBase,
   resolveServerWebUrl,
+  stationDeclaresOwnAuth,
 } from './launcher-core.js';
 
 export const admissionClosed = (probe?: ServerProbeItem): boolean =>
@@ -44,6 +45,7 @@ export interface UnifiedStation {
   authMode?: string | null;
   pubkeyAuth?: boolean;
   ssoLabel?: string | null;
+  hasOwnAuth: boolean;
   isFavorite: boolean;
   featured: boolean;
   inDirectory: boolean;
@@ -84,6 +86,10 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
       authMode: probe?.authConfig?.mode ?? null,
       pubkeyAuth: probePubkey === true,
       ssoLabel: probe?.authConfig?.sso?.enabled ? probe.authConfig.sso.label : null,
+      hasOwnAuth: stationDeclaresOwnAuth(probe?.authConfig, {
+        ssoLabel: probe?.authConfig?.sso?.enabled ? probe.authConfig.sso.label : null,
+        pubkeyAuth: probePubkey === true,
+      }),
       isFavorite: true,
       featured: !!fav.featured,
       inDirectory: false,
@@ -112,8 +118,14 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
       existing.authMode = existing.authMode || dir.authMode || null;
       existing.pubkeyAuth = typeof probePubkey === 'boolean' ? probePubkey : (existing.pubkeyAuth || dir.pubkeyAuth === true);
       existing.ssoLabel = existing.ssoLabel || dir.ssoLabel || null;
+      existing.hasOwnAuth = stationDeclaresOwnAuth(probe?.authConfig, {
+        ssoLabel: existing.ssoLabel,
+        pubkeyAuth: existing.pubkeyAuth,
+      });
       existing.signedIn = existing.signedIn || sessions.has(base);
     } else {
+      const ssoLabel = probe?.authConfig?.sso?.enabled ? probe.authConfig.sso.label : (dir.ssoLabel ?? null);
+      const pubkeyAuth = typeof probePubkey === 'boolean' ? probePubkey : dir.pubkeyAuth === true;
       map.set(base, {
         id: dir.id || base,
         name: dir.name || dir.address,
@@ -131,8 +143,9 @@ export function buildStations(state: LauncherStateSnapshot): UnifiedStation[] {
         online: probe ? probe.online : dir.online,
         rttMs: probe?.rttMs ?? null,
         authMode: probe?.authConfig?.mode ?? dir.authMode ?? null,
-        pubkeyAuth: typeof probePubkey === 'boolean' ? probePubkey : dir.pubkeyAuth === true,
-        ssoLabel: probe?.authConfig?.sso?.enabled ? probe.authConfig.sso.label : (dir.ssoLabel ?? null),
+        pubkeyAuth,
+        ssoLabel,
+        hasOwnAuth: stationDeclaresOwnAuth(probe?.authConfig, { ssoLabel, pubkeyAuth }),
         isFavorite: false,
         featured: false,
         inDirectory: true,

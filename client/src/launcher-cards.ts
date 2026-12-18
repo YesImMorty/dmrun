@@ -34,7 +34,7 @@ export function syncStationCards(
     const signature = JSON.stringify(ribbon
       ? [st.name, st.address, st.webUrl, st.bannerUrl, st.online, st.closedEndpoint, st.closedLabel, st.players]
       : [st.name, st.address, st.webUrl, st.description, st.isFavorite, st.online, st.closedEndpoint, st.closedLabel, st.players, st.maxPlayers,
-         st.rttMs, st.codebase, st.language, st.signedIn, st.ssoLabel, st.pubkeyAuth, st.tags]);
+         st.rttMs, st.codebase, st.language, st.signedIn, st.ssoLabel, st.pubkeyAuth, st.hasOwnAuth, st.tags]);
     let card = old;
     if (!card || rendered.get(card) !== signature) {
       card = ribbon ? buildRibbonCard(view, st) : buildStationCard(view, st);
@@ -227,11 +227,14 @@ export function buildStationCard(view: CardContext, st: UnifiedStation): HTMLEle
   const btns = view.doc.createElement('div');
   btns.className = 'dm-station-btns';
   if (view.adapter.mode === 'native') {
-    const authB = view.doc.createElement('button');
-    authB.type = 'button';
-    authB.className = 'dm-btn dm-btn-sm';
-    authB.textContent = view.t('auth');
-    authB.addEventListener('click', () => view.openAuthModal(st.httpBase));
+    if (st.hasOwnAuth) {
+      const authB = view.doc.createElement('button');
+      authB.type = 'button';
+      authB.className = 'dm-btn dm-btn-sm';
+      authB.textContent = view.t('auth');
+      authB.addEventListener('click', () => view.openAuthModal(st.httpBase));
+      btns.append(authB);
+    }
     const playB = view.doc.createElement('button');
     playB.type = 'button';
     playB.className = 'dm-btn dm-btn-primary dm-btn-sm';
@@ -240,7 +243,7 @@ export function buildStationCard(view: CardContext, st: UnifiedStation): HTMLEle
       view.select(st, false);
       view.launch({ address: st.address, title: st.name }, st.closedEndpoint);
     });
-    btns.append(authB, playB);
+    btns.append(playB);
   } else {
     const webB = view.doc.createElement('button');
     webB.type = 'button';

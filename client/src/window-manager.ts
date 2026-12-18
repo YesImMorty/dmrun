@@ -11,7 +11,7 @@ export interface WindowViewport {
   top?: number;
 }
 
-export type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'se';
+export type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'sw' | 'se';
 
 const TITLEBAR_HEIGHT = 36;
 const MIN_CHROME_WIDTH = 124;
@@ -110,11 +110,14 @@ interface FloatingWindow {
 }
 
 const handleStyles: Record<ResizeEdge, Partial<CSSStyleDeclaration>> = {
-  n: { inset: '0 8px auto 8px', height: '6px' },
-  s: { inset: 'auto 8px 0 8px', height: '6px' },
-  e: { inset: '8px 0 8px auto', width: '6px' },
-  w: { inset: '8px auto 8px 0', width: '6px' },
-  se: { inset: 'auto 0 0 auto', width: '12px', height: '12px' },
+  n: { inset: '0 10px auto 10px', height: '6px' },
+  s: { inset: 'auto 10px 0 10px', height: '6px' },
+  e: { inset: '10px 0 10px auto', width: '6px' },
+  w: { inset: '10px auto 10px 0', width: '6px' },
+  ne: { inset: '0 0 auto auto', width: '12px', height: '12px' },
+  nw: { inset: '0 auto auto 0', width: '12px', height: '12px' },
+  sw: { inset: 'auto auto 0 0', width: '12px', height: '12px' },
+  se: { inset: 'auto 0 0 auto', width: '14px', height: '14px' },
 };
 
 export class FloatingWindowManager {
@@ -304,9 +307,9 @@ export class FloatingWindowManager {
     const entry = this.windows.get(id);
     if (!entry || !entry.options.canResize || entry.options.selfManaged || entry.minimized || !start) return;
     // Snap just the grabbed edge, leaving the opposite edge in place.
-    if (edge === 'w') dx = snap(start.x + dx, 0, 0, SNAP_DISTANCE) - start.x;
+    if (edge.includes('w')) dx = snap(start.x + dx, 0, 0, SNAP_DISTANCE) - start.x;
     const top = entry.options.fitViewport ? this.viewport.top ?? 0 : 0;
-    if (edge === 'n') dy = snap(start.y + dy, top, top, SNAP_DISTANCE) - start.y;
+    if (edge.includes('n')) dy = snap(start.y + dy, top, top, SNAP_DISTANCE) - start.y;
     if (edge.includes('e')) {
       const right = start.x + start.width;
       dx = snap(right + dx, this.viewport.width, this.viewport.width, SNAP_DISTANCE) - right;
@@ -347,7 +350,7 @@ export class FloatingWindowManager {
       const handle = box.ownerDocument.createElement('div');
       handle.dataset.resizeEdge = edge;
       Object.assign(handle.style, {
-        position: 'absolute', zIndex: '1', cursor: edge + '-resize', ...handleStyles[edge],
+        position: 'absolute', zIndex: '3', cursor: edge + '-resize', ...handleStyles[edge],
       });
       handle.setAttribute('aria-hidden', 'true');
       box.append(handle);

@@ -14,7 +14,8 @@ use crate::native_webview::{
 use crate::protocol::desktop_sso::DesktopSsoListener;
 use crate::protocol::http::{
     HubAuthConfig, HubByondPollResult, HubByondStartResult, HubExternalPollResult,
-    HubExternalProvider, HubExternalStartResult, HubPassportResult, derive_hub_api_origins,
+    HubEmailOtpResult, HubExternalProvider, HubExternalStartResult, HubPassportResult,
+    derive_hub_api_origins,
 };
 use crate::protocol::{
     App, AtomRow, AuthConfig, ByondStatusProbe, ClientPacket, DecodedView, DirectoryMirrorEntry,
@@ -406,6 +407,10 @@ enum WebLauncherBgMsg {
         session_id: Option<String>,
         result: Result<HubPassportResult, String>,
     },
+    HubEmailOtpDone {
+        target_address: String,
+        result: Result<HubEmailOtpResult, String>,
+    },
     HubCodeSent {
         target_address: String,
         result: Result<u64, String>,
@@ -444,6 +449,15 @@ struct ProbeSlot {
     last_address: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct HubSetupPendingState {
+    setup_token: String,
+    email: String,
+    has_password: bool,
+    hub_origin: String,
+    target_address: String,
+}
+
 struct WebLauncherState {
     directory_request: u64,
     directory_servers: Vec<DirectoryServerEntry>,
@@ -454,6 +468,7 @@ struct WebLauncherState {
     probe_slots: HashMap<String, ProbeSlot>,
     probes: HashMap<String, WebServerProbe>,
     sso: Option<(String, String, DesktopSsoListener)>,
+    hub_setup_pending: Option<HubSetupPendingState>,
     hub_byond_pending: Option<HubByondPendingState>,
     hub_byond_starting_cancel: Option<Arc<AtomicBool>>,
     hub_external_providers: Vec<HubExternalProvider>,
@@ -612,6 +627,7 @@ impl WebLauncherState {
             probe_slots: HashMap::new(),
             probes: HashMap::new(),
             sso: None,
+            hub_setup_pending: None,
             hub_byond_pending: None,
             hub_byond_starting_cancel: None,
             hub_external_providers: Vec::new(),

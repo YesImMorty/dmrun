@@ -899,6 +899,13 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
 .win iframe { display: block; border: 0; background: #fff; color-scheme: light; }
 .win:not(.framed) iframe { background: transparent; }
 .win.win-map-only iframe { background: #000; pointer-events: none; }
+.win.win-map-only [data-resize-edge="se"] {
+  background: linear-gradient(135deg, transparent 45%, rgb(255 255 255 / .38) 45% 53%, transparent 53% 65%, rgb(255 255 255 / .55) 65% 73%, transparent 73%);
+  border-bottom-right-radius: 7px;
+  opacity: .72;
+  transition: opacity .15s;
+}
+.win.win-map-only [data-resize-edge="se"]:hover { opacity: 1; }
 .win-hidden { opacity: 0; pointer-events: none; }
 .win-hidden iframe { pointer-events: none; }
 .win-utility { display: none; }

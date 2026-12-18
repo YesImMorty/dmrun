@@ -358,6 +358,11 @@
   .win iframe { display: block; border: 0; background: #fff; color-scheme: light; }
   .win:not(.framed) iframe { background: transparent; }
   .win[data-map-only="1"] iframe { background: #000; pointer-events: none; }
+  .win[data-map-only="1"] [data-resize-edge="se"] {
+    background: linear-gradient(135deg, transparent 45%, rgb(255 255 255 / .38) 45% 53%, transparent 53% 65%, rgb(255 255 255 / .55) 65% 73%, transparent 73%);
+    border-bottom-right-radius: 7px; opacity: .72; transition: opacity .15s;
+  }
+  .win[data-map-only="1"] [data-resize-edge="se"]:hover { opacity: 1; }
   .win-hidden { opacity: 0; pointer-events: none; }
   .win-utility { display: none; }
   .win.dmrun-drag-source { opacity: .45; transition: opacity 80ms ease; }

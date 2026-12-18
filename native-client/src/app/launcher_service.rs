@@ -295,9 +295,20 @@ impl DmrunApp {
                     "byondDisplayKey": s.byond_display_key,
                     "byondVerified": s.byond_verified,
                     "hasDmrunAccount": s.has_dmrun_account,
+                    "hasPassword": s.has_password,
                     "exp": s.exp,
                 })
             });
+
+        let hub_setup_pending = self.web_launcher.hub_setup_pending.as_ref().map(|p| {
+            serde_json::json!({
+                "setupToken": p.setup_token,
+                "email": p.email,
+                "hasPassword": p.has_password,
+                "hubOrigin": p.hub_origin,
+                "address": p.target_address,
+            })
+        });
 
         let hub_byond_pending = self.web_launcher.hub_byond_pending.as_ref().map(|p| {
             serde_json::json!({
@@ -429,6 +440,7 @@ impl DmrunApp {
             "ssoPending": sso_pending,
             "ssoDomains": sso_domains,
             "hubAccount": hub_account,
+            "hubSetupPending": hub_setup_pending,
             "hubByondPending": hub_byond_pending,
             "hubExternalProviders": hub_external_providers,
             "hubExternalPending": hub_external_pending,
@@ -1142,6 +1154,52 @@ impl DmrunApp {
                         );
                     }
                 },
+                WebLauncherBgMsg::HubEmailOtpDone {
+                    target_address,
+                    result,
+                } => match result {
+                    Ok(HubEmailOtpResult::NeedsUsername {
+                        setup_token,
+                        email,
+                        has_password,
+                        hub_origin,
+                    }) => {
+                        self.web_launcher.hub_setup_pending = Some(HubSetupPendingState {
+                            setup_token,
+                            email,
+                            has_password,
+                            hub_origin,
+                            target_address: target_address.clone(),
+                        });
+                        let msg = locale
+                            .tr(
+                                "邮箱已验证，请设置你的游戏名。",
+                                "Email verified. Choose your game name to continue.",
+                            )
+                            .to_string();
+                        if let Some(bridge) = self.ui_bridge.as_ref() {
+                            bridge.send_launcher_auth_feedback(&target_address, &msg, false, None);
+                        }
+                        self.web_launcher.dirty = true;
+                        self.push_launcher_state();
+                    }
+                    Ok(HubEmailOtpResult::Authenticated(res)) => {
+                        self.web_launcher.hub_setup_pending = None;
+                        let _ = self.web_launcher.bg_tx.send(WebLauncherBgMsg::HubPassportDone {
+                            action: "hub_email_otp".to_string(),
+                            target_address,
+                            session_id: None,
+                            result: Ok(res),
+                        });
+                    }
+                    Err(err) => {
+                        let nice = localize_auth_error(locale, &err);
+                        if let Some(bridge) = self.ui_bridge.as_ref() {
+                            bridge.send_launcher_auth_feedback(&target_address, &nice, true, None);
+                        }
+                        self.emit_toast(nice, ToastSeverity::Error, 5.0);
+                    }
+                },
                 WebLauncherBgMsg::HubPassportDone {
                     action,
                     target_address,
@@ -1182,6 +1240,7 @@ impl DmrunApp {
                     }
                     match result {
                         Ok(res) => {
+                            self.web_launcher.hub_setup_pending = None;
                             let passport_trimmed = res.passport.trim().to_string();
                             let key_trimmed = res.key.trim().to_string();
                             let _ = self.mutate_config_persisted(|cfg| {
@@ -1219,6 +1278,12 @@ impl DmrunApp {
                                     "{} {label_identity}",
                                     locale.tr("已绑定 BYOND 账号：", "Linked BYOND account:")
                                 ),
+                                "hub_set_password" => locale
+                                    .tr(
+                                        "密码已保存，后续也可使用邮箱和密码登录。",
+                                        "Password saved. You can also sign in with email and password.",
+                                    )
+                                    .to_string(),
                                 _ => format!(
                                     "{} {label_identity}",
                                     locale
@@ -1247,7 +1312,10 @@ impl DmrunApp {
                             } else {
                                 String::new()
                             };
-                            if !exchange_target.is_empty() && !passport_trimmed.is_empty() {
+                            if action != "hub_set_password"
+                                && !exchange_target.is_empty()
+                                && !passport_trimmed.is_empty()
+                            {
                                 if let Ok(ParsedAddress::Dmrun(ep)) =
                                     parse_address(&exchange_target)
                                 {

@@ -221,6 +221,18 @@ pub struct HubPassportResult {
     pub email: Option<String>,
 }
 
+/// Outcome of `POST /api/v1/auth/email-otp` (unified passwordless login + auto-register).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubEmailOtpResult {
+    Authenticated(HubPassportResult),
+    NeedsUsername {
+        setup_token: String,
+        email: String,
+        has_password: bool,
+        hub_origin: String,
+    },
+}
+
 /// Public metadata for a Hub-configured external Community SSO / OAuth2 IdP.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubExternalProvider {
@@ -899,7 +911,7 @@ impl HttpClient {
             .unwrap_or(60))
     }
 
-    /// Bind an email/password DMRun account onto an existing BYOND-verified Hub Passport.
+    /// Bind an email (and optional password) DMRun account onto an existing BYOND-verified Hub Passport.
     pub fn hub_bind_dmrun(
         &self,
         origins: &[String],
@@ -912,14 +924,102 @@ impl HttpClient {
         let mut body = serde_json::json!({
             "email": email.trim(),
             "code": code.trim(),
-            "password": password,
         });
+        if !password.is_empty() {
+            body["password"] = Value::String(password.to_string());
+        }
         if let Some(k) = key.map(str::trim).filter(|s| !s.is_empty()) {
             body["key"] = Value::String(k.to_string());
         }
         let (_, v) = self.hub_post_json_failover(
             origins,
             "/api/v1/auth/byond/bind-dmrun",
+            Some(bearer_passport),
+            &body,
+        )?;
+        parse_hub_passport_result(&v)
+    }
+
+    /// Unified passwordless email OTP login + auto-register on DMRun Hub (`POST /api/v1/auth/email-otp`).
+    pub fn hub_email_otp(
+        &self,
+        origins: &[String],
+        email: &str,
+        code: &str,
+    ) -> Result<HubEmailOtpResult, String> {
+        let body = serde_json::json!({
+            "email": email.trim(),
+            "code": code.trim(),
+        });
+        let (hub_origin, v) =
+            self.hub_post_json_failover(origins, "/api/v1/auth/email-otp", None, &body)?;
+        if v.get("needs_username")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let setup_token = v
+                .get("setup_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Hub response missing setup_token".to_string())?
+                .to_string();
+            let resp_email = v
+                .get("email")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(email.trim())
+                .to_string();
+            let has_password = v
+                .get("has_password")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return Ok(HubEmailOtpResult::NeedsUsername {
+                setup_token,
+                email: resp_email,
+                has_password,
+                hub_origin,
+            });
+        }
+        Ok(HubEmailOtpResult::Authenticated(parse_hub_passport_result(
+            &v,
+        )?))
+    }
+
+    /// Complete a new DMRun email-OTP profile by setting game name and optional password (`POST /api/v1/auth/complete-profile`).
+    pub fn hub_complete_profile(
+        &self,
+        origins: &[String],
+        setup_token: &str,
+        key: &str,
+        password: Option<&str>,
+    ) -> Result<HubPassportResult, String> {
+        let mut body = serde_json::json!({
+            "setup_token": setup_token.trim(),
+            "key": key.trim(),
+        });
+        if let Some(pw) = password.filter(|s| !s.is_empty()) {
+            body["password"] = Value::String(pw.to_string());
+        }
+        let (_, v) =
+            self.hub_post_json_failover(origins, "/api/v1/auth/complete-profile", None, &body)?;
+        parse_hub_passport_result(&v)
+    }
+
+    /// Set or change an optional password on an authenticated DMRun Hub account (`POST /api/v1/auth/set-password`).
+    pub fn hub_set_password(
+        &self,
+        origins: &[String],
+        bearer_passport: &str,
+        password: &str,
+    ) -> Result<HubPassportResult, String> {
+        let body = serde_json::json!({
+            "password": password,
+        });
+        let (_, v) = self.hub_post_json_failover(
+            origins,
+            "/api/v1/auth/set-password",
             Some(bearer_passport),
             &body,
         )?;
@@ -2026,6 +2126,141 @@ mod tests {
             }
             other => panic!("expected Verified, got {other:?}"),
         }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn hub_email_otp_complete_profile_and_set_password_loopback_flow() {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let passport_no_pw = make_test_passport(&serde_json::json!({
+            "iss": "https://dmrun.org",
+            "sub": "usr-otp-1",
+            "key": "NovaPilot",
+            "ckey": "novapilot",
+            "email": "nova@example.com",
+            "email_verified": true,
+            "byond_verified": false,
+            "has_dmrun_account": true,
+            "has_password": false,
+            "iat": now_secs,
+            "exp": now_secs + 3600,
+        }));
+        let passport_with_pw = make_test_passport(&serde_json::json!({
+            "iss": "https://dmrun.org",
+            "sub": "usr-otp-1",
+            "key": "NovaPilot",
+            "ckey": "novapilot",
+            "email": "nova@example.com",
+            "email_verified": true,
+            "byond_verified": false,
+            "has_dmrun_account": true,
+            "has_password": true,
+            "iat": now_secs,
+            "exp": now_secs + 3600,
+        }));
+        let p_no_pw_srv = passport_no_pw.clone();
+        let p_with_pw_srv = passport_with_pw.clone();
+        let otp_calls = Arc::new(AtomicUsize::new(0));
+        let otp_calls_srv = Arc::clone(&otp_calls);
+
+        let (origin, handle) = spawn_mock_hub_server(
+            move |method, path, headers, body| match (method.as_str(), path.as_str()) {
+                ("POST", "/api/v1/auth/email-otp") => {
+                    let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    assert_eq!(req["email"], "nova@example.com");
+                    assert_eq!(req["code"], "123456");
+                    if otp_calls_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            200,
+                            serde_json::json!({
+                                "ok": true,
+                                "needs_username": true,
+                                "setup_token": "dmrs1.setuppayload.sig",
+                                "email": "nova@example.com",
+                                "has_password": false,
+                            }),
+                        )
+                    } else {
+                        (
+                            200,
+                            serde_json::json!({
+                                "ok": true,
+                                "needs_username": false,
+                                "passport": p_no_pw_srv,
+                            }),
+                        )
+                    }
+                }
+                ("POST", "/api/v1/auth/complete-profile") => {
+                    let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    assert_eq!(req["setup_token"], "dmrs1.setuppayload.sig");
+                    assert_eq!(req["key"], "NovaPilot");
+                    assert!(req.get("password").is_none());
+                    (200, serde_json::json!({ "ok": true, "passport": p_no_pw_srv }))
+                }
+                ("POST", "/api/v1/auth/set-password") => {
+                    let expected_auth = format!("Bearer {p_no_pw_srv}");
+                    assert_eq!(
+                        headers.get("authorization").map(String::as_str),
+                        Some(expected_auth.as_str())
+                    );
+                    let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    assert_eq!(req["password"], "OptionalPassword!42");
+                    (200, serde_json::json!({ "ok": true, "passport": p_with_pw_srv }))
+                }
+                other => panic!("unexpected mock hub request: {other:?}"),
+            },
+            4,
+        );
+
+        let http = HttpClient::new();
+        let origins = vec![origin.clone()];
+
+        match http
+            .hub_email_otp(&origins, "nova@example.com", "123456")
+            .expect("first otp")
+        {
+            HubEmailOtpResult::NeedsUsername {
+                setup_token,
+                email,
+                has_password,
+                hub_origin,
+            } => {
+                assert_eq!(setup_token, "dmrs1.setuppayload.sig");
+                assert_eq!(email, "nova@example.com");
+                assert!(!has_password);
+                assert_eq!(hub_origin, origin);
+            }
+            other => panic!("expected NeedsUsername, got {other:?}"),
+        }
+
+        let completed = http
+            .hub_complete_profile(&origins, "dmrs1.setuppayload.sig", "NovaPilot", None)
+            .expect("complete profile");
+        assert_eq!(completed.ckey, "novapilot");
+        let summary_no_pw = decode_hub_passport_summary(&completed.passport).unwrap();
+        assert_eq!(summary_no_pw.has_password, Some(false));
+
+        match http
+            .hub_email_otp(&origins, "nova@example.com", "123456")
+            .expect("second otp")
+        {
+            HubEmailOtpResult::Authenticated(res) => {
+                assert_eq!(res.passport, passport_no_pw);
+                assert_eq!(res.ckey, "novapilot");
+            }
+            other => panic!("expected Authenticated, got {other:?}"),
+        }
+
+        let updated = http
+            .hub_set_password(&origins, &passport_no_pw, "OptionalPassword!42")
+            .expect("set password");
+        assert_eq!(updated.passport, passport_with_pw);
+        let summary_with_pw = decode_hub_passport_summary(&updated.passport).unwrap();
+        assert_eq!(summary_with_pw.has_password, Some(true));
         handle.join().unwrap();
     }
 }

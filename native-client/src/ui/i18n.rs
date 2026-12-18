@@ -731,6 +731,21 @@ pub fn localize_auth_error(locale: UiLocale, raw: &str) -> String {
             "您已被该空间站禁止接入。",
             "You are banned from this station.",
         ))
+    } else if lower.contains("invalid_setup_token") {
+        Some(locale.tr(
+            "邮箱验证已过期，请重新获取验证码。",
+            "Email verification expired. Please request a new code.",
+        ))
+    } else if lower.contains("profile_already_completed") {
+        Some(locale.tr(
+            "该账号已设置过游戏名，请直接重新登录。",
+            "This account already has a game name. Please sign in again.",
+        ))
+    } else if lower.contains("email_required") {
+        Some(locale.tr(
+            "请先绑定已验证的邮箱后再设置密码。",
+            "Please bind a verified email before setting a password.",
+        ))
     } else if lower.contains("taken") {
         Some(locale.tr(
             "该游戏名已被占用，请更换游戏名或使用原凭证登录。",

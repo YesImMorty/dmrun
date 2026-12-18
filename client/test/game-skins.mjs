@@ -222,7 +222,7 @@ test('pointer handles resize and drag, and minimize keeps the embedded element',
   manager.register('chat', bounds, { box, titlebar: bar, onMinimizedChange: value => changes.push(value) });
   manager.register('map', bounds, { canMinimize: false });
   assert.equal(manager.minimize('map'), false);
-  assert.deepEqual(box.children.slice(2).map(child => child.dataset.resizeEdge), ['n', 's', 'e', 'w', 'se']);
+  assert.deepEqual(box.children.slice(2).map(child => child.dataset.resizeEdge), ['n', 's', 'e', 'w', 'ne', 'nw', 'sw', 'se']);
   const se = box.children.at(-1);
   pointer(se, 'pointerdown', 0, 0);
   pointer(se, 'pointermove', 60, 60, 2);

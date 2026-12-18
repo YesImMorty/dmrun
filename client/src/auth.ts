@@ -29,6 +29,7 @@ type HubPassportClaims = {
   byond_display_key?: string | null;
   byond_verified?: boolean;
   has_dmrun_account?: boolean;
+  has_password?: boolean;
   iat?: number;
   exp?: number;
 };
@@ -130,6 +131,19 @@ const AUTH_DICTS = {
     email_taken: '该邮箱已被使用。',
     ckey_taken: '该游戏名已被使用。',
     byond_conflict: '此 BYOND 账号已绑定到其他账号。',
+    otp_hint: 'DMRun 全局账号：输入邮箱获取 6 位验证码即可一键登录或自动注册，新账号进入后再填写游戏名。',
+    otp_submit: '一键登录 / 注册',
+    use_password: '已设置密码？使用密码登录',
+    use_otp: '改用邮箱验证码登录',
+    setup_title: '设置你的游戏名',
+    setup_hint: '邮箱 {email} 已验证！填一个游戏名即可进入游戏，密码可留空以后再设。',
+    setup_password: '设置密码（可选，至少 8 个字符，方便下次登录）',
+    setup_submit: '完成并进入游戏',
+    setup_cancel: '更换邮箱',
+    set_password: '设置密码',
+    set_password_done: '密码已保存，后续也可使用邮箱和密码登录。',
+    invalid_setup_token: '验证已过期，请重新发送邮箱验证码。',
+    profile_already_completed: '该账号已设置过游戏名，请直接登录。',
   },
   en: {
     login: 'Sign in',
@@ -209,6 +223,19 @@ const AUTH_DICTS = {
     email_taken: 'That email address is already in use.',
     ckey_taken: 'That game name is already taken.',
     byond_conflict: 'This BYOND account is already linked to another account.',
+    otp_hint: 'DMRun Global Account: enter your email for a 6-digit code to sign in or register automatically. New accounts pick a game name next.',
+    otp_submit: 'Sign In / Register',
+    use_password: 'Have a password? Sign in with password',
+    use_otp: 'Sign in with email code instead',
+    setup_title: 'Choose your game name',
+    setup_hint: 'Verified {email}! Enter a game name to play — setting a password is optional.',
+    setup_password: 'Password (optional, 8+ characters for password login later)',
+    setup_submit: 'Finish and play',
+    setup_cancel: 'Use another email',
+    set_password: 'Set password',
+    set_password_done: 'Password saved. You can also sign in with email and password.',
+    invalid_setup_token: 'Verification expired. Please request a new code.',
+    profile_already_completed: 'This account already has a game name. Please sign in again.',
   },
   'zh-Hant': {
     login: '電子郵件登入',
@@ -288,6 +315,19 @@ const AUTH_DICTS = {
     email_taken: '此電子郵件已被使用。',
     ckey_taken: '此遊戲名稱已被使用。',
     byond_conflict: '此 BYOND 帳號已綁定至其他帳號。',
+    otp_hint: 'DMRun 全域帳號：輸入信箱取得 6 位驗證碼即可一鍵登入或自動註冊，新帳號進入後再填寫遊戲名。',
+    otp_submit: '一鍵登入 / 註冊',
+    use_password: '已設定密碼？使用密碼登入',
+    use_otp: '改用信箱驗證碼登入',
+    setup_title: '設定你的遊戲名',
+    setup_hint: '信箱 {email} 已驗證！填一個遊戲名即可進入遊戲，密碼可留空之後再設。',
+    setup_password: '設定密碼（選填，至少 8 個字元，方便下次登入）',
+    setup_submit: '完成並進入遊戲',
+    setup_cancel: '更換信箱',
+    set_password: '設定密碼',
+    set_password_done: '密碼已儲存，後續也可使用信箱與密碼登入。',
+    invalid_setup_token: '驗證已過期，請重新傳送驗證碼。',
+    profile_already_completed: '該帳號已設定遊戲名，請直接登入。',
   },
   ja: {
     login: 'メールでログイン',
@@ -367,6 +407,19 @@ const AUTH_DICTS = {
     email_taken: 'このメールアドレスは既に使用されています。',
     ckey_taken: 'このゲーム名は既に使用されています。',
     byond_conflict: 'この BYOND アカウントは別のアカウントに連携されています。',
+    otp_hint: 'DMRun グローバルアカウント：メールアドレスに 6 桁コードを送るだけでログイン・自動登録できます。初回はログイン後にゲーム名を設定します。',
+    otp_submit: 'ログイン / 自動登録',
+    use_password: 'パスワードを設定済みですか？パスワードでログイン',
+    use_otp: 'メール認証コードでログイン',
+    setup_title: 'ゲーム名を設定',
+    setup_hint: '{email} を認証しました。ゲーム名を入力してプレイできます（パスワードは任意）。',
+    setup_password: 'パスワード（任意・8文字以上）',
+    setup_submit: '完了してプレイ',
+    setup_cancel: '別のメールを使う',
+    set_password: 'パスワードを設定',
+    set_password_done: 'パスワードを保存しました。次回からパスワードログインも利用できます。',
+    invalid_setup_token: '認証の有効期限が切れました。もう一度コードを送信してください。',
+    profile_already_completed: 'ゲーム名は既に設定されています。ログインし直してください。',
   },
   ko: {
     login: '이메일 로그인',
@@ -446,6 +499,19 @@ const AUTH_DICTS = {
     email_taken: '이미 사용 중인 이메일입니다.',
     ckey_taken: '이미 사용 중인 게임 이름입니다.',
     byond_conflict: '이 BYOND 계정은 이미 다른 계정에 연결되어 있습니다.',
+    otp_hint: 'DMRun 글로벌 계정: 이메일로 6자리 코드를 받아 바로 로그인하거나 자동 가입할 수 있습니다. 신규 계정은 입장 후 게임 이름을 입력합니다.',
+    otp_submit: '원클릭 로그인 / 가입',
+    use_password: '비밀번호가 있나요? 비밀번호로 로그인',
+    use_otp: '이메일 인증 코드로 로그인',
+    setup_title: '게임 이름 설정',
+    setup_hint: '{email} 인증 완료! 게임 이름을 입력하면 바로 플레이할 수 있으며 비밀번호는 선택 사항입니다.',
+    setup_password: '비밀번호 설정 (선택 사항, 8자 이상)',
+    setup_submit: '완료 후 입장',
+    setup_cancel: '다른 이메일 사용',
+    set_password: '비밀번호 설정',
+    set_password_done: '비밀번호가 저장되었습니다. 앞으로 비밀번호로도 로그인할 수 있습니다.',
+    invalid_setup_token: '인증이 만료되었습니다. 인증 코드를 다시 보내 주세요.',
+    profile_already_completed: '이미 게임 이름이 설정된 계정입니다. 다시 로그인해 주세요.',
   },
   ru: {
     login: 'Вход',
@@ -525,6 +591,19 @@ const AUTH_DICTS = {
     email_taken: 'Этот адрес электронной почты уже используется.',
     ckey_taken: 'Это игровое имя уже занято.',
     byond_conflict: 'Этот аккаунт BYOND уже привязан к другому аккаунту.',
+    otp_hint: 'Глобальный аккаунт DMRun: введите почту и 6-значный код для входа или автоматической регистрации. Новые игроки выбирают имя после входа.',
+    otp_submit: 'Войти / Зарегистрироваться',
+    use_password: 'Есть пароль? Войти по паролю',
+    use_otp: 'Войти по коду из письма',
+    setup_title: 'Выберите игровое имя',
+    setup_hint: 'Почта {email} подтверждена! Укажите игровое имя; пароль можно задать по желанию.',
+    setup_password: 'Пароль (необязательно, от 8 символов)',
+    setup_submit: 'Завершить и играть',
+    setup_cancel: 'Другая почта',
+    set_password: 'Задать пароль',
+    set_password_done: 'Пароль сохранён. Теперь можно входить и по паролю.',
+    invalid_setup_token: 'Срок действия проверки истёк. Запросите новый код.',
+    profile_already_completed: 'Игровое имя уже задано. Войдите снова.',
   },
   es: {
     login: 'Iniciar sesión',
@@ -604,6 +683,19 @@ const AUTH_DICTS = {
     email_taken: 'Ese correo electrónico ya está en uso.',
     ckey_taken: 'Ese nombre de juego ya está ocupado.',
     byond_conflict: 'Esta cuenta BYOND ya está vinculada a otra cuenta.',
+    otp_hint: 'Cuenta Global DMRun: ingresa tu correo y el código de 6 dígitos para entrar o registrarte automáticamente. Las cuentas nuevas eligen su nombre después.',
+    otp_submit: 'Entrar / Registrarse',
+    use_password: '¿Tienes contraseña? Entrar con contraseña',
+    use_otp: 'Entrar con código por correo',
+    setup_title: 'Elige tu nombre de jugador',
+    setup_hint: '¡{email} verificado! Elige un nombre para jugar; la contraseña es opcional.',
+    setup_password: 'Contraseña (opcional, 8+ caracteres)',
+    setup_submit: 'Finalizar y jugar',
+    setup_cancel: 'Usar otro correo',
+    set_password: 'Definir contraseña',
+    set_password_done: 'Contraseña guardada. También podrás entrar con correo y contraseña.',
+    invalid_setup_token: 'La verificación caducó. Solicita un nuevo código.',
+    profile_already_completed: 'Esta cuenta ya tiene un nombre de jugador. Inicia sesión de nuevo.',
   },
 } as const;
 type Label = keyof typeof AUTH_DICTS['zh-Hans'];
@@ -685,6 +777,7 @@ function decodeHubPassportClaims(passport: string, nowSec = Math.floor(Date.now(
       byond_display_key: typeof parsed.byond_display_key === 'string' ? parsed.byond_display_key : null,
       byond_verified: Boolean(parsed.byond_verified),
       has_dmrun_account: hasDmrunAccount,
+      ...(typeof parsed.has_password === 'boolean' ? { has_password: parsed.has_password } : {}),
       iat: typeof parsed.iat === 'number' ? parsed.iat : undefined,
       exp,
     };
@@ -1057,17 +1150,24 @@ function loginCard(
   const nodes: Element[] = [heading, status, languages, feedbackSection];
   const banner = old.querySelector('#server-banner-wrap');
   if (banner) nodes.unshift(banner);
-  if (passportSection) nodes.push(passportSection);
   if (pubkeyNotice) {
     pubkeyNotice.style.marginTop = '12px';
     nodes.push(pubkeyNotice);
   }
-  nodes.push(tabs, form);
+  if (passportHub && !isPubkey) {
+    nodes.push(tabs, form);
+    if (passportSection) nodes.push(passportSection);
+  } else {
+    if (passportSection) nodes.push(passportSection);
+    nodes.push(tabs, form);
+  }
   card.append(...nodes);
   if (!sso && !ssoError && !desktopSso) feedbackSection.hidden = true;
   const options: Tab[] = isPubkey ? [] : ['login', 'register'];
   if (config.byond_native_enabled) options.push('byond');
   let tab: Tab = options[0] ?? 'login';
+  let hubMode: 'otp' | 'password' | 'reset' | 'byond' = 'otp';
+  let hubSetup: { setupToken: string; email: string; hubOrigin: string } | null = null;
   let notice: Label | undefined;
 
   type ByondPending = {
@@ -1166,9 +1266,13 @@ function loginCard(
     const msg = feedback();
     if (byondError) msg.textContent = tr(byondError);
     if (!byondPending) {
-      const startBtn = el('button', 'primary');
+      const startBtn = el('button', isPubkey ? 'primary' : 'shell-btn');
       startBtn.id = 'auth-byond-oneclick-btn';
       startBtn.type = 'button';
+      if (!isPubkey) {
+        startBtn.style.width = '100%';
+        startBtn.style.minHeight = '36px';
+      }
       startBtn.disabled = byondStarting || byondExchanging;
       startBtn.textContent = tr('byond_oneclick');
       startBtn.onclick = async () => {
@@ -1365,6 +1469,184 @@ function loginCard(
       form.hidden = true;
       return;
     }
+
+    // Unified DMRun Global Email OTP Login + Auto-Register flow when passport_hub is enabled
+    if (passportHub) {
+      tabs.hidden = true;
+      form.hidden = false;
+      const msg = feedback();
+      if (notice) msg.textContent = tr(notice);
+
+      if (hubSetup) {
+        const activeSetup = hubSetup;
+        const headingEl = el('h2');
+        headingEl.style.margin = '0 0 6px';
+        headingEl.style.fontSize = '16px';
+        headingEl.textContent = tr('setup_title');
+        const hintEl = el('p', 'auth-note');
+        hintEl.textContent = tr('setup_hint').replace('{email}', activeSetup.email);
+        form.append(headingEl, hintEl);
+        field(form, 'key', 'key', 'text', 'nickname');
+        form.append(note('keyHint'));
+        const pwInput = field(form, 'password', 'setup_password', 'password', 'new-password');
+        pwInput.required = false;
+        submit(form, 'setup_submit', msg, async values => {
+          const key = values.key.trim();
+          const password = values.password ?? '';
+          if (password && Array.from(password).length < 8) {
+            throw new ApiError(400, 'weak_password');
+          }
+          const origins = [activeSetup.hubOrigin, ...hubOriginsFor(passportHub).filter(o => o !== activeSetup.hubOrigin)];
+          const { origin, data } = await hubApi<{ ok?: boolean; passport?: string }>(
+            origins,
+            'complete-profile',
+            { setup_token: activeSetup.setupToken, key, ...(password ? { password } : {}) },
+          );
+          if (!data.passport?.trim()) throw new ApiError(502, 'unavailable');
+          saveStoredHubPassport(data.passport, origin);
+          const session = await api<Session>('passport/exchange', { passport: data.passport });
+          save(session);
+          hubSetup = null;
+          stopByondPoll();
+          off();
+          onAuth(session);
+        });
+        const cancelBtn = button('setup_cancel', () => { hubSetup = null; notice = undefined; render(); });
+        cancelBtn.id = 'auth-hub-setup-cancel';
+        form.append(cancelBtn);
+        return;
+      }
+
+      if (hubMode === 'byond' && config.byond_native_enabled) {
+        form.append(note('byondSteps'), nativeLink(config), note('linkHint'));
+        field(form, 'code', 'ticket', 'text', 'one-time-code');
+        submit(form, 'redeem', msg, async values => {
+          const session = await api<Session>('byond/redeem', values);
+          save(session);
+          stopByondPoll();
+          off();
+          onAuth(session);
+        });
+        form.append(button('use_otp', () => { hubMode = 'otp'; notice = undefined; render(); }));
+        return;
+      }
+
+      if (hubMode === 'otp') {
+        form.append(note('otp_hint'));
+        const email = field(form, 'email', 'email', 'email', 'email');
+        hubCodeField(form, email, hubOriginsFor(passportHub), 'otp', msg, formHubCooldown, 'auth-hub-send-code');
+        submit(form, 'otp_submit', msg, async values => {
+          const { origin, data } = await hubApi<{
+            ok?: boolean;
+            needs_username?: boolean;
+            setup_token?: string;
+            email?: string;
+            passport?: string;
+          }>(
+            hubOriginsFor(passportHub),
+            'email-otp',
+            { email: values.email.trim(), code: values.code.trim() },
+          );
+          if (data.needs_username && data.setup_token?.trim()) {
+            hubSetup = {
+              setupToken: data.setup_token.trim(),
+              email: (data.email ?? values.email).trim(),
+              hubOrigin: origin,
+            };
+            notice = undefined;
+            render();
+            form.querySelector('input')?.focus();
+            return;
+          }
+          if (!data.passport?.trim()) throw new ApiError(502, 'unavailable');
+          saveStoredHubPassport(data.passport, origin);
+          const session = await api<Session>('passport/exchange', { passport: data.passport });
+          save(session);
+          stopByondPoll();
+          off();
+          onAuth(session);
+        });
+        const pwBtn = button('use_password', () => { hubMode = 'password'; notice = undefined; render(); });
+        pwBtn.id = 'auth-toggle-password-login';
+        form.append(pwBtn);
+        if (config.byond_native_enabled) {
+          form.append(button('byond', () => { hubMode = 'byond'; notice = undefined; render(); }));
+        }
+        return;
+      }
+
+      if (hubMode === 'reset') {
+        const email = field(form, 'email', 'email', 'email', 'email');
+        field(form, 'new_password', 'new_password', 'password', 'new-password');
+        hubCodeField(form, email, hubOriginsFor(passportHub), 'reset', msg, formHubCooldown, 'auth-hub-send-code');
+        submit(form, 'reset', msg, async values => {
+          await hubApi(hubOriginsFor(passportHub), 'reset-password', {
+            email: values.email.trim(),
+            code: values.code.trim(),
+            new_password: values.new_password,
+          });
+          hubMode = 'password';
+          notice = 'changed';
+          render();
+        });
+        form.append(button('use_otp', () => { hubMode = 'otp'; notice = undefined; render(); }));
+        return;
+      }
+
+      // Optional password sign-in sub-mode (tries DMRun Hub first, with legacy local fallback)
+      field(form, 'email', 'email', 'email', 'username');
+      field(form, 'password', 'password', 'password', 'current-password');
+      submit(form, 'login', msg, async values => {
+        try {
+          const { origin, data } = await hubApi<{
+            ok?: boolean;
+            needs_username?: boolean;
+            setup_token?: string;
+            email?: string;
+            passport?: string;
+          }>(
+            hubOriginsFor(passportHub),
+            'login',
+            { email: values.email.trim(), password: values.password },
+          );
+          if (data.needs_username && data.setup_token?.trim()) {
+            hubSetup = {
+              setupToken: data.setup_token.trim(),
+              email: (data.email ?? values.email).trim(),
+              hubOrigin: origin,
+            };
+            notice = undefined;
+            render();
+            return;
+          }
+          if (data.passport?.trim()) {
+            saveStoredHubPassport(data.passport, origin);
+            const session = await api<Session>('passport/exchange', { passport: data.passport });
+            save(session);
+            stopByondPoll();
+            off();
+            onAuth(session);
+            return;
+          }
+        } catch (hubErr) {
+          if (!(hubErr instanceof ApiError && (hubErr.status === 401 || hubErr.reason === 'invalid_credentials'))) {
+            throw hubErr;
+          }
+          const session = await api<Session>('login', values);
+          save(session);
+          stopByondPoll();
+          off();
+          onAuth(session);
+          return;
+        }
+        throw new ApiError(502, 'unavailable');
+      });
+      const backOtpBtn = button('use_otp', () => { hubMode = 'otp'; notice = undefined; render(); });
+      backOtpBtn.id = 'auth-toggle-otp-login';
+      form.append(backOtpBtn, button('forgot', () => { hubMode = 'reset'; notice = undefined; render(); }));
+      return;
+    }
+
     tabs.hidden = false;
     form.hidden = false;
     for (const option of options) {
@@ -1382,73 +1664,16 @@ function loginCard(
       if (tab === 'register') { field(form, 'key', 'key', 'text', 'nickname'); form.append(note('keyHint')); }
       const reset = tab === 'reset';
       field(form, reset ? 'new_password' : 'password', tab === 'login' ? 'password' : 'new_password', 'password', tab === 'login' ? 'current-password' : 'new-password');
-      if (passportHub && (reset || tab === 'register')) {
-        hubCodeField(form, email, hubOriginsFor(passportHub), reset ? 'reset' : 'register', msg, formHubCooldown, 'auth-hub-send-code');
-      } else if (reset || tab === 'register' && config.mode === 'email-verify') {
+      if (reset || tab === 'register' && config.mode === 'email-verify') {
         codeField(form, email, reset ? 'reset' : 'register', msg);
       }
     }
     const active = tab;
     submit(form, tab === 'byond' ? 'redeem' : tab, msg, async values => {
       if (active === 'reset') {
-        if (passportHub) {
-          await hubApi(hubOriginsFor(passportHub), 'reset-password', {
-            email: values.email.trim(),
-            code: values.code.trim(),
-            new_password: values.new_password,
-          });
-        } else {
-          await api('reset-password', values);
-        }
+        await api('reset-password', values);
         tab = 'login'; notice = 'changed'; render();
         return;
-      }
-      if (active === 'register' && passportHub) {
-        const { origin, data } = await hubApi<{ ok?: boolean; passport?: string }>(
-          hubOriginsFor(passportHub),
-          'register',
-          {
-            email: values.email.trim(),
-            key: values.key.trim(),
-            password: values.password,
-            code: values.code.trim(),
-          },
-        );
-        if (!data.passport?.trim()) throw new ApiError(502, 'unavailable');
-        saveStoredHubPassport(data.passport, origin);
-        const session = await api<Session>('passport/exchange', { passport: data.passport });
-        save(session);
-        stopByondPoll();
-        off();
-        onAuth(session);
-        return;
-      }
-      if (active === 'login' && passportHub) {
-        try {
-          const session = await api<Session>('login', values);
-          save(session);
-          stopByondPoll();
-          off();
-          onAuth(session);
-          return;
-        } catch (localErr) {
-          if (!(localErr instanceof ApiError && (localErr.status === 401 || localErr.reason === 'invalid_credentials'))) {
-            throw localErr;
-          }
-          const { origin, data } = await hubApi<{ ok?: boolean; passport?: string }>(
-            hubOriginsFor(passportHub),
-            'login',
-            { email: values.email.trim(), password: values.password },
-          );
-          if (!data.passport?.trim()) throw localErr;
-          saveStoredHubPassport(data.passport, origin);
-          const session = await api<Session>('passport/exchange', { passport: data.passport });
-          save(session);
-          stopByondPoll();
-          off();
-          onAuth(session);
-          return;
-        }
       }
       const session = await api<Session>(active === 'byond' ? 'byond/redeem' : active, values);
       save(session);
@@ -1456,7 +1681,7 @@ function loginCard(
       off();
       onAuth(session);
     });
-    if (tab === 'login' && (config.mail_enabled || passportHub)) form.append(button('forgot', () => { tab = 'reset'; notice = undefined; render(); }));
+    if (tab === 'login' && config.mail_enabled) form.append(button('forgot', () => { tab = 'reset'; notice = undefined; render(); }));
   }
   const off = onLocaleChange(() => {
     if (!card.isConnected) { stopByondPoll(); off(); return; }
@@ -1476,7 +1701,7 @@ function hubCodeField(
   form: HTMLElement,
   address: HTMLInputElement,
   origins: readonly string[],
-  purpose: 'bind' | 'register' | 'reset',
+  purpose: 'otp' | 'bind' | 'register' | 'reset',
   msg: HTMLElement,
   cooldownRef: { until: number },
   btnId = 'auth-bind-send-code',
@@ -1517,7 +1742,7 @@ function accountPanel(config: Config, initial: Account) {
   document.getElementById('auth-logout')?.remove();
   document.getElementById('shell-logout')?.remove();
   let account = initial;
-  type Action = 'change' | 'attach' | 'verify' | 'bind_dmrun';
+  type Action = 'change' | 'attach' | 'verify' | 'bind_dmrun' | 'hub_set_password';
   let editing: Action | undefined;
   let linkCode = '';
   let statusNotice: Label | undefined;
@@ -1581,11 +1806,40 @@ function accountPanel(config: Config, initial: Account) {
         bindBtn.id = 'auth-bind-dmrun-btn';
         dialog.append(bindBtn);
       }
-      if (config.mode !== 'pubkey') {
-        const edit = (action: Action) => dialog.append(button(action, () => { editing = action; statusNotice = undefined; render(); }));
+      if (storedHub && storedHub.claims.has_dmrun_account) {
+        const setPwBtn = button(storedHub.claims.has_password ? 'change' : 'set_password', () => {
+          editing = 'hub_set_password';
+          statusNotice = undefined;
+          render();
+        });
+        setPwBtn.id = 'auth-hub-set-password-btn';
+        dialog.append(setPwBtn);
+      }
+      if (config.mode !== 'pubkey' && !storedHub) {
+        const edit = (action: 'change' | 'attach' | 'verify') => dialog.append(button(action, () => { editing = action; statusNotice = undefined; render(); }));
         if (account.email) edit('change');
         if (config.mail_enabled && account.byond_ckey && !account.email_verified) edit(account.email ? 'verify' : 'attach');
       }
+    } else if (editing === 'hub_set_password' && storedHub) {
+      const form = el('form');
+      form.id = 'auth-hub-set-password-form';
+      dialog.append(form);
+      const origins = [storedHub.hubOrigin, ...hubOriginsFor(config.passport_hub).filter((o) => o !== storedHub.hubOrigin)];
+      field(form, 'password', 'new_password', 'password', 'new-password');
+      submit(form, storedHub.claims.has_password ? 'change' : 'set_password', msg, async values => {
+        if (Array.from(values.password).length < 8) throw new ApiError(400, 'weak_password');
+        const { origin, data } = await hubApi<{ ok?: boolean; passport?: string }>(
+          origins,
+          'set-password',
+          { password: values.password },
+          storedHub.passport,
+        );
+        if (!data.passport?.trim()) throw new ApiError(502, 'unavailable');
+        saveStoredHubPassport(data.passport, origin);
+        editing = undefined;
+        statusNotice = 'set_password_done';
+        render();
+      });
     } else if (editing === 'bind_dmrun' && storedHub) {
       const form = el('form');
       form.id = 'auth-bind-dmrun-form';
@@ -1593,15 +1847,19 @@ function accountPanel(config: Config, initial: Account) {
       const origins = [storedHub.hubOrigin, ...hubOriginsFor(config.passport_hub).filter((o) => o !== storedHub.hubOrigin)];
       const address = field(form, 'email', 'email', 'email', 'email');
       hubCodeField(form, address, origins, 'bind', msg, hubCooldown);
-      field(form, 'password', 'new_password', 'password', 'new-password');
+      const pwIn = field(form, 'password', 'setup_password', 'password', 'new-password');
+      pwIn.required = false;
       const keyIn = field(form, 'key', 'bind_dmrun_key', 'text', 'nickname');
       keyIn.required = false;
       submit(form, 'bind_dmrun_submit', msg, async values => {
         const payload: Record<string, unknown> = {
           email: values.email.trim(),
           code: values.code.trim(),
-          password: values.password,
         };
+        if (values.password) {
+          if (Array.from(values.password).length < 8) throw new ApiError(400, 'weak_password');
+          payload.password = values.password;
+        }
         if (values.key?.trim()) payload.key = values.key.trim();
         const { origin, data } = await hubApi<{ ok?: boolean; passport?: string }>(
           origins,
@@ -1615,7 +1873,7 @@ function accountPanel(config: Config, initial: Account) {
         statusNotice = 'bind_dmrun_done';
         render();
       });
-    } else if (editing && config.mode !== 'pubkey') {
+    } else if ((editing === 'change' || editing === 'attach' || editing === 'verify') && config.mode !== 'pubkey') {
       const form = el('form');
       dialog.append(form);
       const action = editing;

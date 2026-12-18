@@ -1133,8 +1133,14 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
       return;
     }
     if (kind === 'hub_logout') {
+      this.state.hubSetupPending = null;
       this.clearHubPassport();
       this.notifyAuth(this.tHub('hubLoggedOut'), false);
+      return;
+    }
+    if (kind === 'hub_cancel_setup') {
+      this.state.hubSetupPending = null;
+      this.pushState();
       return;
     }
     if (kind === 'hub_byond_start') {
@@ -1205,8 +1211,10 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
     }
     if (kind === 'hub_send_code') {
       const email = String(payload.email ?? '').trim();
-      const rawPurpose = String(payload.purpose ?? 'register');
-      const purpose = rawPurpose === 'bind' || rawPurpose === 'reset' ? rawPurpose : 'register';
+      const rawPurpose = String(payload.purpose ?? 'otp');
+      const purpose = rawPurpose === 'bind' || rawPurpose === 'reset' || rawPurpose === 'register' || rawPurpose === 'login'
+        ? rawPurpose
+        : 'otp';
       if (!email) return;
       void (async () => {
         const res = await this.hubFetchJson('/api/v1/auth/send-code', {
@@ -1223,6 +1231,89 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
       })();
       return;
     }
+    if (kind === 'hub_email_otp') {
+      const email = String(payload.email ?? '').trim();
+      const code = String(payload.code ?? '').trim();
+      if (!email || !code) return;
+      void (async () => {
+        const res = await this.hubFetchJson('/api/v1/auth/email-otp', {
+          method: 'POST',
+          body: { email, code },
+        });
+        if (this.disposed) return;
+        if (!res.ok) {
+          this.notifyAuth(res.error || this.tHub('hubAuthFailed'), true, res.retryAfter);
+          return;
+        }
+        if (res.data.needs_username === true && typeof res.data.setup_token === 'string' && res.data.setup_token.trim()) {
+          this.state.hubSetupPending = {
+            setupToken: res.data.setup_token.trim(),
+            email: String(res.data.email ?? email).trim(),
+            hasPassword: Boolean(res.data.has_password),
+            hubOrigin: res.origin,
+          };
+          this.pushState();
+          this.notifyAuth(this.tHub('hubSetupPrompt'), false);
+          return;
+        }
+        if (typeof res.data.passport !== 'string' || !res.data.passport.trim()) {
+          this.notifyAuth(this.tHub('hubAuthFailed'), true);
+          return;
+        }
+        this.state.hubSetupPending = null;
+        this.stopHubByondPoll();
+        this.persistHubPassport(res.data.passport, res.data.claims, res.data.user);
+        this.notifyAuth(this.tHub('hubAuthSuccess'), false);
+      })();
+      return;
+    }
+    if (kind === 'hub_complete_profile') {
+      const setupToken = String(payload.setupToken ?? payload.setup_token ?? this.state.hubSetupPending?.setupToken ?? '').trim();
+      const key = String(payload.key ?? '').trim();
+      const password = String(payload.password ?? '');
+      if (!setupToken || !key) return;
+      const preferredOrigin = this.state.hubSetupPending?.hubOrigin ?? null;
+      void (async () => {
+        const res = await this.hubFetchJson('/api/v1/auth/complete-profile', {
+          method: 'POST',
+          body: { setup_token: setupToken, key, ...(password ? { password } : {}) },
+          preferredOrigin,
+        });
+        if (this.disposed) return;
+        if (!res.ok || typeof res.data.passport !== 'string' || !res.data.passport.trim()) {
+          this.notifyAuth(!res.ok ? res.error : this.tHub('hubAuthFailed'), true);
+          return;
+        }
+        this.state.hubSetupPending = null;
+        this.stopHubByondPoll();
+        this.persistHubPassport(res.data.passport, res.data.claims, res.data.user);
+        this.notifyAuth(this.tHub('hubAuthSuccess'), false);
+      })();
+      return;
+    }
+    if (kind === 'hub_set_password') {
+      const bearer = this.getHubPassport();
+      const password = String(payload.password ?? payload.new_password ?? '');
+      if (!bearer || !password) {
+        this.notifyAuth(this.tHub('hubAuthFailed'), true);
+        return;
+      }
+      void (async () => {
+        const res = await this.hubFetchJson('/api/v1/auth/set-password', {
+          method: 'POST',
+          body: { password },
+          bearer,
+        });
+        if (this.disposed) return;
+        if (!res.ok || typeof res.data.passport !== 'string' || !res.data.passport.trim()) {
+          this.notifyAuth(!res.ok ? res.error : this.tHub('hubAuthFailed'), true);
+          return;
+        }
+        this.persistHubPassport(res.data.passport, res.data.claims, res.data.user);
+        this.notifyAuth(this.tHub('hubSetPasswordSuccess'), false);
+      })();
+      return;
+    }
     if (kind === 'hub_bind_dmrun') {
       const bearer = this.getHubPassport();
       if (!bearer) {
@@ -1236,7 +1327,7 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
       void (async () => {
         const res = await this.hubFetchJson('/api/v1/auth/byond/bind-dmrun', {
           method: 'POST',
-          body: { email, code, password, ...(key ? { key } : {}) },
+          body: { email, code, ...(password ? { password } : {}), ...(key ? { key } : {}) },
           bearer,
         });
         if (this.disposed) return;
@@ -1258,10 +1349,26 @@ export class WebLauncherAdapter implements LauncherHostAdapter {
           body: { email, password },
         });
         if (this.disposed) return;
-        if (!res.ok || typeof res.data.passport !== 'string' || !res.data.passport.trim()) {
-          this.notifyAuth(!res.ok ? res.error : this.tHub('hubAuthFailed'), true);
+        if (!res.ok) {
+          this.notifyAuth(res.error || this.tHub('hubAuthFailed'), true, res.retryAfter);
           return;
         }
+        if (res.data.needs_username === true && typeof res.data.setup_token === 'string' && res.data.setup_token.trim()) {
+          this.state.hubSetupPending = {
+            setupToken: res.data.setup_token.trim(),
+            email: String(res.data.email ?? email).trim(),
+            hasPassword: true,
+            hubOrigin: res.origin,
+          };
+          this.pushState();
+          this.notifyAuth(this.tHub('hubSetupPrompt'), false);
+          return;
+        }
+        if (typeof res.data.passport !== 'string' || !res.data.passport.trim()) {
+          this.notifyAuth(this.tHub('hubAuthFailed'), true);
+          return;
+        }
+        this.state.hubSetupPending = null;
         this.stopHubByondPoll();
         this.persistHubPassport(res.data.passport, res.data.claims, res.data.user);
         this.notifyAuth(this.tHub('hubAuthSuccess'), false);

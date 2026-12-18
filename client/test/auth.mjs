@@ -750,7 +750,7 @@ test('DMRun Hub Web #dmrun_passport handoff auto-exchanges, scrubs hash, and ren
   ]);
 });
 
-test('Unified DMRun Hub email login fallback and registration on /play/ when passport_hub is enabled', async t => {
+test('Unified DMRun Hub email OTP login+auto-register, deferred username, optional password, and password login fallback on /play/', async t => {
   const waitFor = async (pred, timeoutMs = 800) => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -759,18 +759,23 @@ test('Unified DMRun Hub email login fallback and registration on /play/ when pas
     }
     return pred();
   };
-  const payload = Buffer.from(JSON.stringify({
-    iss: 'https://dmrun.org',
-    sub: 'hub-email-1',
-    key: 'Captain@dmrun',
-    ckey: 'captain@dmrun',
-    email: 'captain@example.com',
-    email_verified: true,
-    byond_verified: false,
-    has_dmrun_account: true,
-    exp: Math.floor(Date.now() / 1000) + 3600,
-  }), 'utf8').toString('base64url');
-  const hubPassport = `dmrp1.${payload}.sig`;
+  const makePassport = (hasPassword) => {
+    const payload = Buffer.from(JSON.stringify({
+      iss: 'https://dmrun.org',
+      sub: 'hub-email-1',
+      key: 'Captain@dmrun',
+      ckey: 'captain@dmrun',
+      email: 'captain@example.com',
+      email_verified: true,
+      byond_verified: false,
+      has_dmrun_account: true,
+      has_password: hasPassword,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    }), 'utf8').toString('base64url');
+    return `dmrp1.${payload}.sig`;
+  };
+  const hubPassportNoPw = makePassport(false);
+  const hubPassportWithPw = makePassport(true);
   const hubAcct = {
     email_verified: true,
     key: 'Captain@dmrun',
@@ -779,16 +784,77 @@ test('Unified DMRun Hub email login fallback and registration on /play/ when pas
     byond_ckey: null,
   };
 
-  // 1. Login: local /auth/login returns 401 -> transparently authenticates via dmrun.org Hub and exchanges passport.
+  // 1. Default view when passport_hub is enabled: passwordless email OTP -> needs_username -> complete-profile without password -> set-password in Account dialog.
+  const pOtp = page(
+    t,
+    'email-verify',
+    {
+      'passport/exchange': { ...hubAcct, session_token: 'hub-otp-sess' },
+      me: hubAcct,
+    },
+    false,
+    undefined,
+    '',
+    '',
+    {
+      passport_hub: { enabled: true, issuer: 'https://dmrun.org' },
+      hubFetch: async (url, opts) => {
+        if (url === 'https://dmrun.org/api/v1/auth/send-code') {
+          assert.deepEqual(opts.body, { email: 'captain@example.com', purpose: 'otp' });
+          return Response.json({ ok: true, cooldown: 60 });
+        }
+        if (url === 'https://dmrun.org/api/v1/auth/email-otp') {
+          assert.deepEqual(opts.body, { email: 'captain@example.com', code: '654321' });
+          return Response.json({ ok: true, needs_username: true, setup_token: 'dmrs1.setup.sig', email: 'captain@example.com', has_password: false });
+        }
+        if (url === 'https://dmrun.org/api/v1/auth/complete-profile') {
+          assert.deepEqual(opts.body, { setup_token: 'dmrs1.setup.sig', key: 'Captain' });
+          return Response.json({ ok: true, passport: hubPassportNoPw });
+        }
+        if (url === 'https://dmrun.org/api/v1/auth/set-password') {
+          assert.equal(opts.bearer, `Bearer ${hubPassportNoPw}`);
+          assert.deepEqual(opts.body, { password: 'optionalpassword99' });
+          return Response.json({ ok: true, passport: hubPassportWithPw });
+        }
+        return Response.json({ error: 'unexpected' }, { status: 404 });
+      },
+    },
+  );
+  await pOtp.start();
+  assert.equal(pOtp.doc.querySelector('.auth-tabs').hidden, true, 'passport_hub login hides cluttered login/register tabs');
+  const otpForm = pOtp.doc.querySelector('form');
+  assert.equal(otpForm.querySelector('input[type="password"]'), null, 'default OTP login requires no password');
+  otpForm.querySelector('input[name="email"]').value = 'captain@example.com';
+  pOtp.doc.getElementById('auth-hub-send-code').click();
+  await turn();
+  assert.ok(pOtp.hubCalls.some(c => c.url === 'https://dmrun.org/api/v1/auth/send-code'));
+  otpForm.querySelector('input[name="code"]').value = '654321';
+  otpForm.dispatchEvent(new pOtp.doc.defaultView.Event('submit', { cancelable: true }));
+  assert.equal(await waitFor(() => Boolean(pOtp.doc.querySelector('form input[name="key"]'))), true, 'new email transitions inline to deferred username setup');
+  const setupForm = pOtp.doc.querySelector('form');
+  assert.equal(setupForm.querySelector('input[name="password"]').required, false, 'password during onboarding must be optional');
+  setupForm.querySelector('input[name="key"]').value = 'Captain';
+  setupForm.dispatchEvent(new pOtp.doc.defaultView.Event('submit', { cancelable: true }));
+  assert.equal(await waitFor(() => pOtp.joined.length === 1), true);
+  assert.deepEqual(pOtp.joined, [['Captain@dmrun', 'en', 'hub-otp-sess']]);
+
+  // Inside in-game Account dialog, passwordless Hub user can optionally set a password later!
+  pOtp.button('Account').click();
+  await turn();
+  const setPwBtn = pOtp.doc.getElementById('auth-hub-set-password-btn');
+  assert.ok(setPwBtn, 'Account dialog must offer optional Set password action for Hub account');
+  setPwBtn.click();
+  const pwForm = pOtp.doc.getElementById('auth-hub-set-password-form');
+  pwForm.querySelector('input[name="password"]').value = 'optionalpassword99';
+  pwForm.dispatchEvent(new pOtp.doc.defaultView.Event('submit', { cancelable: true }));
+  assert.equal(await waitFor(() => /Password saved/.test(pOtp.doc.getElementById('auth-dialog').textContent)), true);
+
+  // 2. Optional Password Login toggle: authenticates via dmrun.org Hub and exchanges passport.
   const pLogin = page(
     t,
     'email-verify',
     {
-      login: new Response(JSON.stringify({ error: 'invalid_credentials' }), {
-        status: 401,
-        headers: { 'content-type': 'application/json' },
-      }),
-      'passport/exchange': { ...hubAcct, session_token: 'hub-fallback-sess' },
+      'passport/exchange': { ...hubAcct, session_token: 'hub-pw-sess' },
     },
     false,
     undefined,
@@ -799,63 +865,19 @@ test('Unified DMRun Hub email login fallback and registration on /play/ when pas
       hubFetch: async (url, opts) => {
         if (url === 'https://dmrun.org/api/v1/auth/login') {
           assert.deepEqual(opts.body, { email: 'captain@example.com', password: 'hubpassword123' });
-          return Response.json({ ok: true, passport: hubPassport });
+          return Response.json({ ok: true, passport: hubPassportWithPw });
         }
         return Response.json({ error: 'unexpected' }, { status: 404 });
       },
     },
   );
   await pLogin.start();
+  pLogin.doc.getElementById('auth-toggle-password-login').click();
   const loginForm = pLogin.doc.querySelector('form');
   loginForm.querySelector('input[name="email"]').value = 'captain@example.com';
   loginForm.querySelector('input[name="password"]').value = 'hubpassword123';
   loginForm.dispatchEvent(new pLogin.doc.defaultView.Event('submit', { cancelable: true }));
   assert.equal(await waitFor(() => pLogin.joined.length === 1), true);
-  assert.deepEqual(pLogin.joined, [['Captain@dmrun', 'en', 'hub-fallback-sess']]);
-  assert.deepEqual(pLogin.calls.find(c => c.path === 'passport/exchange')?.body, { passport: hubPassport });
-
-  // 2. Register: when passport_hub is enabled, sends code & registers directly on dmrun.org Hub and exchanges passport.
-  const pReg = page(
-    t,
-    'email-verify',
-    {
-      'passport/exchange': { ...hubAcct, session_token: 'hub-reg-sess' },
-    },
-    false,
-    undefined,
-    '',
-    '',
-    {
-      passport_hub: { enabled: true, issuer: 'https://dmrun.org' },
-      hubFetch: async (url, opts) => {
-        if (url === 'https://dmrun.org/api/v1/auth/send-code') {
-          assert.deepEqual(opts.body, { email: 'captain@example.com', purpose: 'register' });
-          return Response.json({ ok: true, cooldown: 60 });
-        }
-        if (url === 'https://dmrun.org/api/v1/auth/register') {
-          assert.deepEqual(opts.body, {
-            email: 'captain@example.com',
-            key: 'Captain',
-            password: 'hubpassword123',
-            code: '654321',
-          });
-          return Response.json({ ok: true, passport: hubPassport });
-        }
-        return Response.json({ error: 'unexpected' }, { status: 404 });
-      },
-    },
-  );
-  await pReg.start();
-  pReg.button('Register').click();
-  const regForm = pReg.doc.querySelector('form');
-  regForm.querySelector('input[name="email"]').value = 'captain@example.com';
-  pReg.doc.getElementById('auth-hub-send-code').click();
-  await turn();
-  assert.ok(pReg.hubCalls.some(c => c.url === 'https://dmrun.org/api/v1/auth/send-code'));
-  regForm.querySelector('input[name="key"]').value = 'Captain';
-  regForm.querySelector('input[name="password"]').value = 'hubpassword123';
-  regForm.querySelector('input[name="code"]').value = '654321';
-  regForm.dispatchEvent(new pReg.doc.defaultView.Event('submit', { cancelable: true }));
-  assert.equal(await waitFor(() => pReg.joined.length === 1), true);
-  assert.deepEqual(pReg.joined, [['Captain@dmrun', 'en', 'hub-reg-sess']]);
+  assert.deepEqual(pLogin.joined, [['Captain@dmrun', 'en', 'hub-pw-sess']]);
+  assert.deepEqual(pLogin.calls.find(c => c.path === 'passport/exchange')?.body, { passport: hubPassportWithPw });
 });

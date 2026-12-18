@@ -8,10 +8,13 @@ import {
   handleByondPoll,
   handleByondRedeem,
   handleByondStart,
+  handleCompleteProfile,
+  handleEmailOtp,
   handleLogin,
   handleRegister,
   handleResetPassword,
   handleSendCode,
+  handleSetPassword,
   handleVerify,
 } from "./auth.ts";
 import {
@@ -315,6 +318,27 @@ async function routeRequest(
       return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
     }
     return handleSendCode(request, env);
+  }
+
+  if (path === "/api/v1/auth/email-otp") {
+    if (method !== "POST") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleEmailOtp(request, env);
+  }
+
+  if (path === "/api/v1/auth/complete-profile") {
+    if (method !== "POST") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleCompleteProfile(request, env);
+  }
+
+  if (path === "/api/v1/auth/set-password") {
+    if (method !== "POST") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, "no-store");
+    }
+    return handleSetPassword(request, env);
   }
 
   if (path === "/api/v1/auth/register") {

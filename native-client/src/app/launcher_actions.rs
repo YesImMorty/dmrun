@@ -283,7 +283,7 @@ impl DmrunApp {
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("register")
+                    .unwrap_or("otp")
                     .to_string();
                 let origins = derive_hub_api_origins(&self.config.directory_mirrors);
                 self.rt.spawn_blocking(move || {
@@ -291,6 +291,141 @@ impl DmrunApp {
                     let res = http.hub_send_code(&origins, &email, &purpose);
                     let _ = tx.send(WebLauncherBgMsg::HubCodeSent {
                         target_address: address,
+                        result: res,
+                    });
+                });
+                return;
+            }
+            "hub_email_otp" => {
+                let email = payload
+                    .get("email")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let code = payload
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let origins = derive_hub_api_origins(&self.config.directory_mirrors);
+                self.rt.spawn_blocking(move || {
+                    let http = HttpClient::new();
+                    let res = http.hub_email_otp(&origins, &email, &code);
+                    let _ = tx.send(WebLauncherBgMsg::HubEmailOtpDone {
+                        target_address: address,
+                        result: res,
+                    });
+                });
+                return;
+            }
+            "hub_complete_profile" => {
+                let setup_token = payload
+                    .get("setupToken")
+                    .or_else(|| payload.get("setup_token"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        self.web_launcher
+                            .hub_setup_pending
+                            .as_ref()
+                            .map(|p| p.setup_token.clone())
+                    })
+                    .unwrap_or_default();
+                let key = payload
+                    .get("key")
+                    .or_else(|| payload.get("playerName"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let password = payload
+                    .get("password")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let target = if !address.is_empty() {
+                    address
+                } else {
+                    self.web_launcher
+                        .hub_setup_pending
+                        .as_ref()
+                        .map(|p| p.target_address.clone())
+                        .unwrap_or_default()
+                };
+                let mut origins = derive_hub_api_origins(&self.config.directory_mirrors);
+                if let Some(pref) = self
+                    .web_launcher
+                    .hub_setup_pending
+                    .as_ref()
+                    .map(|p| p.hub_origin.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(pos) = origins.iter().position(|o| o.eq_ignore_ascii_case(pref)) {
+                        origins.remove(pos);
+                    }
+                    origins.insert(0, pref.to_string());
+                }
+                self.rt.spawn_blocking(move || {
+                    let http = HttpClient::new();
+                    let res = http.hub_complete_profile(
+                        &origins,
+                        &setup_token,
+                        &key,
+                        password.as_deref(),
+                    );
+                    let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
+                        action: "hub_complete_profile".to_string(),
+                        target_address: target,
+                        session_id: None,
+                        result: res,
+                    });
+                });
+                return;
+            }
+            "hub_cancel_setup" => {
+                self.web_launcher.hub_setup_pending = None;
+                self.web_launcher.dirty = true;
+                self.push_launcher_state();
+                return;
+            }
+            "hub_set_password" => {
+                let Some(bearer) = self
+                    .config
+                    .hub_passport
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && decode_hub_passport_summary(s).is_some())
+                    .map(str::to_string)
+                else {
+                    let msg = locale
+                        .tr(
+                            "请先登录 DMRun 全局账号后再设置密码。",
+                            "Please sign in to your DMRun account before setting a password.",
+                        )
+                        .to_string();
+                    if let Some(bridge) = self.ui_bridge.as_ref() {
+                        bridge.send_launcher_auth_feedback(&address, &msg, true, None);
+                    }
+                    return;
+                };
+                let password = payload
+                    .get("password")
+                    .or_else(|| payload.get("new_password"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let origins = derive_hub_api_origins(&self.config.directory_mirrors);
+                self.rt.spawn_blocking(move || {
+                    let http = HttpClient::new();
+                    let res = http.hub_set_password(&origins, &bearer, &password);
+                    let _ = tx.send(WebLauncherBgMsg::HubPassportDone {
+                        action: "hub_set_password".to_string(),
+                        target_address: address,
+                        session_id: None,
                         result: res,
                     });
                 });
@@ -665,6 +800,7 @@ impl DmrunApp {
                 return;
             }
             "hub_logout" => {
+                self.web_launcher.hub_setup_pending = None;
                 self.web_launcher.cancel_hub_byond_pending();
                 self.web_launcher.cancel_hub_external_pending();
                 let _ = self.mutate_config_persisted(|cfg| {

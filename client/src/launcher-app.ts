@@ -51,6 +51,7 @@ import {
   type HubAccountSummary,
   type HubByondPendingState,
   type HubExternalPendingState,
+  type HubSetupPendingState,
   type LauncherStateSnapshot,
   type LauncherHostAdapter,
   type LauncherAppOptions,
@@ -62,7 +63,9 @@ import {
   normalizeHubByondPending,
   normalizeHubExternalProviders,
   normalizeHubExternalPending,
+  normalizeHubSetupPending,
   normalizeSsoDomainSessions,
+  stationDeclaresOwnAuth,
   canonicalSsoDomainKey,
   displayHostWithPort,
   normalizeHttpBase,
@@ -285,9 +288,14 @@ export class LauncherApp {
   private authModalAddress: string | null = null;
   private authTab: AuthTab | null = null;
   private authTargetDraft: string | null = null;
-  private authEmailMode: 'login' | 'register' | 'reset' = 'login';
+  private authEmailMode: 'otp' | 'login' | 'register' | 'reset' = 'otp';
   private authEmailScope: 'hub' | 'server' | null = null;
   private authEmailDraft = '';
+  private authOtpCodeDraft = '';
+  private hubSetupKeyDraft = '';
+  private hubSetupPasswordDraft = '';
+  private hubSetPasswordOpen = false;
+  private hubSetPasswordDraft = '';
   private hubBindFormOpen = false;
   private hubBindEmail = '';
   private hubBindCode = '';
@@ -1284,12 +1292,16 @@ export class LauncherApp {
     }
     const rawNext = next as LauncherStateSnapshot & {
       hub_account?: unknown;
+      hub_setup_pending?: unknown;
       hub_byond_pending?: unknown;
       hub_external_providers?: unknown;
       hub_external_pending?: unknown;
       sso_domains?: unknown;
     };
     const nextHubAccount = normalizeHubAccount(rawNext.hubAccount ?? rawNext.hub_account);
+    const nextHubSetupPending = normalizeHubSetupPending(
+      rawNext.hubSetupPending ?? rawNext.hub_setup_pending,
+    );
     const nextHubPending = normalizeHubByondPending(rawNext.hubByondPending ?? rawNext.hub_byond_pending);
     const nextHubExtProviders = normalizeHubExternalProviders(
       rawNext.hubExternalProviders ?? rawNext.hub_external_providers,
@@ -1303,6 +1315,7 @@ export class LauncherApp {
       ...defaultLauncherState(),
       ...next,
       hubAccount: nextHubAccount,
+      hubSetupPending: nextHubSetupPending,
       hubByondPending: nextHubPending,
       hubExternalProviders: nextHubExtProviders,
       hubExternalPending: nextHubExtPending,
@@ -1319,6 +1332,14 @@ export class LauncherApp {
       this.hubBindFormOpen = false;
       this.hubBindCode = '';
       this.hubBindPassword = '';
+    }
+    if (!nextHubSetupPending) {
+      this.hubSetupKeyDraft = '';
+      this.hubSetupPasswordDraft = '';
+    }
+    if (!nextHubAccount) {
+      this.hubSetPasswordOpen = false;
+      this.hubSetPasswordDraft = '';
     }
     if (!nextHubPending) {
       this.hubFallbackCode = '';
@@ -1588,13 +1609,16 @@ export class LauncherApp {
     this.authModalAddress = target;
     this.authTargetDraft = null;
     this.authTab = null;
-    this.authEmailMode = 'login';
+    this.authEmailMode = 'otp';
+    this.authOtpCodeDraft = '';
     this.authFeedback = null;
     this.lastAuthSubmitKind = null;
     this.authEmailScope = null;
     this.hubBindFormOpen = false;
     this.hubBindCode = '';
     this.hubBindPassword = '';
+    this.hubSetPasswordOpen = false;
+    this.hubSetPasswordDraft = '';
   }
 
   private dispatchAuthSubmit(payload: Record<string, unknown>): void {
@@ -1773,6 +1797,8 @@ export class LauncherApp {
     this.hubBindFormOpen = false;
     this.hubBindCode = '';
     this.hubBindPassword = '';
+    this.hubSetPasswordOpen = false;
+    this.hubSetPasswordDraft = '';
     this.lastAuthSubmitKind = null;
     this.modalBackEl.classList.remove('open');
     this.modalBackEl.setAttribute('aria-hidden', 'true');
@@ -2273,8 +2299,7 @@ export class LauncherApp {
       ? (ssoDomainName || (this.playerName && !/^spaceman$/i.test(this.playerName) ? this.playerName : this.t('signedIn')))
       : '';
     const openAccount = () => {
-      const target = this.selectedAddress || this.directAddress || this.buildUnifiedStations()[0]?.httpBase || '';
-      this.openAuthModal(target);
+      this.openAuthModal('');
     };
     const accountLabel = hubAccount
       ? (hubAccount.byondVerified
@@ -2807,7 +2832,7 @@ export class LauncherApp {
           this.launchOrRefresh({ address: heroStation.address, title: heroStation.name, viaProtocol: true });
         });
         actions.append(nativeBtn);
-      } else {
+      } else if (heroStation.hasOwnAuth) {
         const authBtn = this.doc.createElement('button');
         authBtn.id = 'dm-hero-auth';
         authBtn.type = 'button';
@@ -3806,16 +3831,7 @@ export class LauncherApp {
 
     row.append(label, input, probeBtn);
     if (this.adapter.mode === 'native') {
-      const authBtn = this.doc.createElement('button');
-      authBtn.id = 'dm-direct-auth';
-      authBtn.type = 'button';
-      authBtn.className = 'dm-btn';
-      authBtn.textContent = this.t('auth');
-      authBtn.addEventListener('click', () => {
-        const addr = readAddress();
-        if (addr) this.openAuthModal(addr);
-      });
-      row.append(authBtn, connectBtn);
+      row.append(connectBtn);
     } else {
       const nativeDirectBtn = this.doc.createElement('button');
       nativeDirectBtn.id = 'dm-direct-native';
@@ -5446,18 +5462,20 @@ export class LauncherApp {
     actions.append(playB, probeB, favB);
 
     if (this.adapter.mode === 'native') {
-      const authB = this.doc.createElement('button');
-      authB.id = 'dm-dossier-auth';
-      authB.type = 'button';
-      authB.className = 'dm-btn';
-      const kIco = this.doc.createElement('span');
-      kIco.style.display = 'inline-flex';
-      this.setIcon(kIco, ICONS.key);
-      const kTxt = this.doc.createElement('span');
-      kTxt.textContent = st.signedIn ? `${this.t('auth')} (${this.t('signedIn')})` : this.t('auth');
-      authB.append(kIco, kTxt);
-      authB.addEventListener('click', () => this.openAuthModal(st.httpBase));
-      actions.append(authB);
+      if (st.hasOwnAuth) {
+        const authB = this.doc.createElement('button');
+        authB.id = 'dm-dossier-auth';
+        authB.type = 'button';
+        authB.className = 'dm-btn';
+        const kIco = this.doc.createElement('span');
+        kIco.style.display = 'inline-flex';
+        this.setIcon(kIco, ICONS.key);
+        const kTxt = this.doc.createElement('span');
+        kTxt.textContent = st.signedIn ? `${this.t('auth')} (${this.t('signedIn')})` : this.t('auth');
+        authB.append(kIco, kTxt);
+        authB.addEventListener('click', () => this.openAuthModal(st.httpBase));
+        actions.append(authB);
+      }
     } else {
       const natB = this.doc.createElement('button');
       natB.id = 'dm-dossier-native';
@@ -5883,9 +5901,10 @@ export class LauncherApp {
 
   private authViewKey(address: string): string {
     const probe = this.getProbeFor(address);
-    return JSON.stringify([address, this.authTab, this.serverSupportsPubkeyAuth(address, probe),
-      probe?.authConfig, this.hasSessionFor(address), this.hasAnySession(), this.state.ssoPending?.address,
-      this.state.ssoDomains, this.state.hubAccount, this.state.hubByondPending?.sessionId,
+    return JSON.stringify([address, this.authEmailMode, this.hubBindFormOpen, this.hubSetPasswordOpen,
+      this.serverSupportsPubkeyAuth(address, probe), probe?.authConfig, this.hasSessionFor(address),
+      this.hasAnySession(), this.state.ssoPending?.address, this.state.ssoDomains, this.state.hubAccount,
+      this.state.hubSetupPending?.setupToken, this.state.hubByondPending?.sessionId,
       this.state.hubExternalProviders, this.state.hubExternalPending?.sessionId, this.state.localIdentityFingerprint]);
   }
 
@@ -5894,6 +5913,22 @@ export class LauncherApp {
     const probe = this.getProbeFor(address);
     const signedIn = this.hasSessionFor(base);
     const pending = !!this.state.ssoPending && (!base || normalizeHttpBase(this.state.ssoPending.address) === base);
+    const serverSso = probe?.authConfig?.sso?.enabled ? probe.authConfig.sso : null;
+    const matchedProviders = base ? matchSsoProviders(base, this.ssoProviders) : [];
+    const pubkeyAllowed = this.serverSupportsPubkeyAuth(base, probe);
+    const supportsPassportHub = Boolean(
+      probe?.authConfig?.passportHub?.enabled ?? probe?.authConfig?.passport_hub?.enabled,
+    );
+    const mode = (probe?.authConfig?.mode ?? '').trim().toLowerCase();
+    const standaloneServerEmail = Boolean(
+      base && !supportsPassportHub && (mode === 'email' || mode === 'email-verify'),
+    );
+    const serverHasOwnAuth = Boolean(
+      base && stationDeclaresOwnAuth(probe?.authConfig, { matchedProviders, pubkeyAuth: pubkeyAllowed }),
+    );
+    const standaloneOnly = Boolean(
+      base && !supportsPassportHub && (standaloneServerEmail || mode === 'pubkey'),
+    );
 
     const card = this.doc.createElement('div');
     card.className = 'dm-modal-card';
@@ -5904,7 +5939,7 @@ export class LauncherApp {
     const head = this.doc.createElement('div');
     head.className = 'dm-modal-head';
     const h = this.doc.createElement('h3');
-    h.textContent = this.t('authTitle');
+    h.textContent = serverHasOwnAuth ? this.t('authTitle') : this.t('authGlobalTitle');
     const closeB = this.doc.createElement('button');
     closeB.type = 'button';
     closeB.className = 'icon-btn';
@@ -5916,161 +5951,132 @@ export class LauncherApp {
     const body = this.doc.createElement('div');
     body.className = 'dm-modal-body';
 
-    const serverSso = probe?.authConfig?.sso?.enabled ? probe.authConfig.sso : null;
-    const matchedProviders = base ? matchSsoProviders(base, this.ssoProviders) : [];
-    const pubkeyAllowed = this.serverSupportsPubkeyAuth(base, probe);
-    const quickAvailable = Boolean(!this.state.hubAccount?.byondVerified || this.state.hubExternalProviders?.length ||
-      serverSso || matchedProviders.length || pending || this.state.hubByondPending || this.state.hubExternalPending);
-    if ((this.authTab === 'keypair' && !pubkeyAllowed) || (this.authTab === 'quick' && !quickAvailable)) {
-      this.authTab = null;
-    }
-    // Late probes may change the default, but never override a valid user selection.
-    const selected = this.authTab ?? (quickAvailable ? 'quick' : 'email');
     this.authViewSnapshot = this.authViewKey(address);
-    body.append(this.buildAuthTarget(base));
-    const status = this.doc.createElement('div');
-    status.className = 'dm-auth-status';
-    if (this.state.hubAccount) status.append(this.buildHubStatus(this.state.hubAccount, base, probe, signedIn));
 
-    if (signedIn || this.hasAnySession()) {
-      const row = this.doc.createElement('div');
-      row.className = 'dm-auth-session';
-      const txt = this.doc.createElement('span');
-      txt.textContent = this.t(signedIn ? 'authSignedInAs' : 'authOtherSignedIn');
-      const logout = this.doc.createElement('button');
-      logout.id = signedIn ? 'dm-auth-signout' : 'dm-auth-signout-all';
-      logout.type = 'button';
-      logout.className = 'dm-auth-link';
-      logout.textContent = this.t(signedIn ? 'authSignOut' : 'authSignOutAll');
-      logout.addEventListener('click', () => {
-        const target = signedIn ? base : '';
-        this.clearLocalSession(target);
-        this.adapter.logoutSso(target);
-        this.renderTitlebar();
-        this.renderBody();
-        this.renderModal();
-      });
-      row.append(txt, logout);
-      status.append(row);
+    if (base) {
+      body.append(this.buildAuthTarget(base));
     }
+
+    const hubSetupPending = this.state.hubSetupPending ?? null;
+    const hubAccount = this.state.hubAccount ?? null;
+    const hubPending = this.state.hubByondPending ?? null;
+    const hubExtPending = this.state.hubExternalPending ?? null;
     const isZh = this.locale === 'zh-Hans' || this.locale === 'zh-Hant';
 
-    // Plan B: Surface active shared Community SSO domain sessions (auto-reused across sibling stations!)
-    const activeDomains = this.state.ssoDomains ?? [];
-    if (activeDomains.length > 0) {
-      const targetDomainKey = canonicalSsoDomainKey(base, serverSso, matchedProviders[0]);
-      const sortedDomains = [...activeDomains].sort((a, b) => {
-        const aMatch = targetDomainKey && a.domainKey === targetDomainKey ? 0 : 1;
-        const bMatch = targetDomainKey && b.domainKey === targetDomainKey ? 0 : 1;
-        return aMatch - bMatch;
-      });
-      const domWrap = this.doc.createElement('div');
-      domWrap.id = 'dm-auth-sso-domains';
-      domWrap.className = 'dm-sso-domains';
-      for (const dom of sortedDomains) {
-        const domRow = this.doc.createElement('div');
-        domRow.className = 'dm-auth-session dm-sso-domain-row';
-        const domLabel = (!isZh ? (dom.labelEn || dom.label) : dom.label) || 'SSO';
-        const domTxt = this.doc.createElement('span');
-        domTxt.textContent = this.t('ssoDomainActiveBadge')
-          .replace('{label}', domLabel)
-          .replace('{key}', dom.key || dom.ckey || 'SSO');
-        const domOut = this.doc.createElement('button');
-        domOut.type = 'button';
-        domOut.className = 'dm-auth-link';
-        domOut.dataset.ssoDomainLogout = dom.domainKey;
-        domOut.textContent = this.t('ssoDomainSignOut');
-        domOut.addEventListener('click', () => {
-          this.state.ssoDomains = (this.state.ssoDomains ?? []).filter((d) => d.domainKey !== dom.domainKey);
-          for (const st of dom.stations) this.clearLocalSession(st);
-          this.adapter.logoutSso(base, dom.domainKey);
+    if (hubSetupPending) {
+      body.append(this.buildHubSetupForm(hubSetupPending, base));
+    } else if (pending || hubPending || hubExtPending) {
+      body.append(this.buildPendingAuthBox(base, pending, hubPending, hubExtPending));
+    } else {
+      const status = this.doc.createElement('div');
+      status.className = 'dm-auth-status';
+      if (hubAccount) {
+        status.append(this.buildHubStatus(hubAccount, base, probe, signedIn));
+      }
+
+      if (signedIn || (base && this.hasAnySession())) {
+        const row = this.doc.createElement('div');
+        row.className = 'dm-auth-session';
+        const txt = this.doc.createElement('span');
+        txt.textContent = this.t(signedIn ? 'authSignedInAs' : 'authOtherSignedIn');
+        const logout = this.doc.createElement('button');
+        logout.id = signedIn ? 'dm-auth-signout' : 'dm-auth-signout-all';
+        logout.type = 'button';
+        logout.className = 'dm-auth-link';
+        logout.textContent = this.t(signedIn ? 'authSignOut' : 'authSignOutAll');
+        logout.addEventListener('click', () => {
+          const target = signedIn ? base : '';
+          this.clearLocalSession(target);
+          this.adapter.logoutSso(target);
           this.renderTitlebar();
           this.renderBody();
           this.renderModal();
         });
-        domRow.append(domTxt, domOut);
-        domWrap.append(domRow);
+        row.append(txt, logout);
+        status.append(row);
       }
-      status.append(domWrap);
-    }
 
-    if (status.childElementCount) body.append(status);
-
-    const tabs = this.doc.createElement('div');
-    tabs.className = 'dm-auth-tabs';
-    const authTabs: Array<{ id: AuthTab; label: CopyKey }> = [];
-    if (quickAvailable) authTabs.push({ id: 'quick', label: 'authTabQuick' });
-    authTabs.push({ id: 'email', label: 'authTabEmail' }, { id: 'token', label: 'authTabToken' });
-    if (pubkeyAllowed) authTabs.push({ id: 'keypair', label: 'authTabKey' });
-    for (const item of authTabs) {
-      const b = this.doc.createElement('button');
-      b.type = 'button';
-      b.id = 'dm-auth-tab-' + item.id;
-      b.dataset.authTab = item.id;
-      b.setAttribute('aria-pressed', String(selected === item.id));
-      b.textContent = this.t(item.label);
-      b.addEventListener('click', () => {
-        if (selected === item.id && !this.hubBindFormOpen) return;
-        this.authTab = item.id;
-        this.authFeedback = null;
-        this.hubBindFormOpen = false;
-        this.renderModal();
-      });
-      tabs.append(b);
-    }
-    body.append(tabs);
-
-    if (selected === 'quick') {
-      body.append(this.buildQuickAuth(base, serverSso, matchedProviders, pending));
-    } else if (selected === 'keypair') {
-      const desc = this.doc.createElement('p');
-      desc.className = 'muted';
-      desc.style.margin = '0';
-      desc.style.fontSize = '12px';
-      desc.textContent = this.t('authKeyDesc');
-      body.append(desc);
-      if (this.state.localIdentityFingerprint) {
-        const fp = this.doc.createElement('div');
-        fp.className = 'dm-feedback-box selectable';
-        fp.style.fontFamily = 'var(--mono)';
-        fp.textContent = `${this.t('authKeyFp')}: ${this.state.localIdentityFingerprint}`;
-        body.append(fp);
+      const activeDomains = this.state.ssoDomains ?? [];
+      if (activeDomains.length > 0) {
+        const targetDomainKey = canonicalSsoDomainKey(base, serverSso, matchedProviders[0]);
+        const sortedDomains = [...activeDomains].sort((a, b) => {
+          const aMatch = targetDomainKey && a.domainKey === targetDomainKey ? 0 : 1;
+          const bMatch = targetDomainKey && b.domainKey === targetDomainKey ? 0 : 1;
+          return aMatch - bMatch;
+        });
+        const domWrap = this.doc.createElement('div');
+        domWrap.id = 'dm-auth-sso-domains';
+        domWrap.className = 'dm-sso-domains';
+        for (const dom of sortedDomains) {
+          const domRow = this.doc.createElement('div');
+          domRow.className = 'dm-auth-session dm-sso-domain-row';
+          const domLabel = (!isZh ? (dom.labelEn || dom.label) : dom.label) || 'SSO';
+          const domTxt = this.doc.createElement('span');
+          domTxt.textContent = this.t('ssoDomainActiveBadge')
+            .replace('{label}', domLabel)
+            .replace('{key}', dom.key || dom.ckey || 'SSO');
+          const domOut = this.doc.createElement('button');
+          domOut.type = 'button';
+          domOut.className = 'dm-auth-link';
+          domOut.dataset.ssoDomainLogout = dom.domainKey;
+          domOut.textContent = this.t('ssoDomainSignOut');
+          domOut.addEventListener('click', () => {
+            this.state.ssoDomains = (this.state.ssoDomains ?? []).filter((d) => d.domainKey !== dom.domainKey);
+            for (const st of dom.stations) this.clearLocalSession(st);
+            this.adapter.logoutSso(base, dom.domainKey);
+            this.renderTitlebar();
+            this.renderBody();
+            this.renderModal();
+          });
+          domRow.append(domTxt, domOut);
+          domWrap.append(domRow);
+        }
+        status.append(domWrap);
       }
-      const keyBtn = this.doc.createElement('button');
-      keyBtn.id = 'dm-auth-pubkey-btn';
-      keyBtn.type = 'button';
-      keyBtn.className = 'dm-btn dm-btn-primary';
-      keyBtn.textContent = this.t('authKeyBtn');
-      keyBtn.addEventListener('click', () => {
-        this.dispatchAuthSubmit({ address: base, kind: 'pubkey' });
-      });
-      body.append(keyBtn);
-    } else if (selected === 'email' && this.hubBindFormOpen && this.state.hubAccount?.byondVerified) {
-      body.append(this.buildBindDmrunForm());
-    } else if (selected === 'email') {
-      this.appendEmailAuth(body, base, probe);
-    } else {
-      const field = this.doc.createElement('div');
-      field.className = 'dm-field';
-      const lbl = this.doc.createElement('label');
-      lbl.textContent = this.t('authTokenLabel');
-      const area = this.doc.createElement('textarea');
-      area.id = 'dm-auth-token';
-      lbl.htmlFor = area.id;
-      area.spellcheck = false;
-      area.placeholder = this.t('authTokenPh');
-      const applyB = this.doc.createElement('button');
-      applyB.type = 'button';
-      applyB.className = 'dm-btn dm-btn-primary';
-      applyB.textContent = this.t('authApplyToken');
-      applyB.addEventListener('click', () => {
-        const raw = area.value.trim();
-        if (!raw) return;
-        const kind = raw.startsWith('dmrp1.') ? 'paste_passport' : 'paste_token';
-        this.dispatchAuthSubmit({ address: base, kind, value: raw });
-      });
-      field.append(lbl, area, applyB);
-      body.append(field);
+
+      if (status.childElementCount) body.append(status);
+
+      if (hubAccount) {
+        if (this.hubBindFormOpen && hubAccount.byondVerified && !hubAccount.hasDmrunAccount) {
+          body.append(this.buildBindDmrunForm());
+        }
+        if (serverHasOwnAuth) {
+          this.appendServerDeclaredAuth(body, base, serverSso, matchedProviders, pubkeyAllowed, standaloneServerEmail, true);
+        }
+      } else if (standaloneOnly) {
+        this.appendServerDeclaredAuth(body, base, serverSso, matchedProviders, pubkeyAllowed, standaloneServerEmail, false);
+        body.append(this.buildAdvancedTokenDetails(base));
+      } else {
+        // Unified Passwordless DMRun Global Email OTP Login + Auto-Register (optional password toggle)
+        this.appendHubEmailAuth(body, base);
+
+        // Secondary methods: ONLY server-declared SSO / pubkey (when applicable) + subtle BYOND fallback
+        const secondary = this.doc.createElement('div');
+        secondary.className = 'dm-auth-secondary';
+        if (serverSso || matchedProviders.length > 0) {
+          const ssoBlock = this.buildServerSsoBlock(base, serverSso, matchedProviders, false);
+          if (ssoBlock) secondary.append(ssoBlock);
+        }
+        const byondBtn = this.doc.createElement('button');
+        byondBtn.id = 'dm-btn-byond-oneclick';
+        byondBtn.type = 'button';
+        byondBtn.className = 'dm-btn';
+        this.setIcon(byondBtn, ICONS.bolt);
+        byondBtn.append(this.t('byondOneClickBtn'));
+        byondBtn.addEventListener('click', () => {
+          this.authFeedback = null;
+          this.dispatchAuthSubmit({ kind: 'hub_byond_start', mode: 'login', ...(base ? { address: base } : {}) });
+        });
+        secondary.append(byondBtn);
+        if (pubkeyAllowed) {
+          secondary.append(this.buildPubkeyAuthButton(base, false));
+        }
+
+        const divider = this.doc.createElement('div');
+        divider.className = 'dm-auth-divider';
+        divider.textContent = this.t('authOtherMethods');
+        body.append(divider, secondary, this.buildAdvancedTokenDetails(base));
+      }
     }
 
     if (this.authFeedback) {
@@ -6085,38 +6091,269 @@ export class LauncherApp {
     this.modalBackEl.append(card);
   }
 
-  private appendEmailAuth(body: HTMLElement, base: string, probe?: ServerProbeItem): void {
-    const config = probe?.authConfig;
-    const mode = config?.mode?.toLowerCase();
-    const stationEmail = !!base && (config?.mailEnabled || (mode !== 'token' && mode !== 'passport'));
-    const supportsHub = config?.passportHub?.enabled ?? config?.passport_hub?.enabled;
-    const scopeId = stationEmail
-      ? this.authEmailScope ?? (this.adapter.mode === 'web' || supportsHub ? 'hub' : 'server')
-      : 'hub';
-    const isHub = scopeId === 'hub';
-    if (stationEmail) {
-      const scope = this.doc.createElement('div');
-      scope.id = 'dm-auth-email-scope';
-      for (const id of ['hub', 'server'] as const) {
-        const label = this.doc.createElement('label');
-        const radio = this.doc.createElement('input');
-        radio.type = 'radio';
-        radio.name = 'auth-scope';
-        radio.id = 'dm-auth-scope-' + id;
-        radio.dataset.emailScope = id;
-        radio.checked = scopeId === id;
-        radio.addEventListener('change', () => {
-          this.authEmailScope = id;
-          this.authFeedback = null;
-          this.renderModal();
-        });
-        label.append(radio, this.t(id === 'hub' ? 'authEmailScopeHub' : 'authEmailScopeServer'));
-        scope.append(label);
-      }
-      body.append(scope);
-    }
+  private buildHubSetupForm(pending: HubSetupPendingState, base: string): HTMLElement {
     const form = this.doc.createElement('form');
+    form.id = 'dm-hub-setup-form';
     form.className = 'dm-auth-form';
+
+    const title = this.doc.createElement('h4');
+    title.className = 'dm-setup-title';
+    title.textContent = this.t('hubSetupTitle');
+
+    const desc = this.doc.createElement('p');
+    desc.className = 'dm-auth-desc';
+    desc.textContent = this.t('hubSetupDesc').replace('{email}', pending.email);
+
+    const keyIn = this.doc.createElement('input');
+    keyIn.id = 'dm-hub-setup-key';
+    keyIn.type = 'text';
+    keyIn.className = 'dm-input';
+    keyIn.maxLength = 24;
+    keyIn.required = true;
+    keyIn.setAttribute('autocomplete', 'nickname');
+    keyIn.placeholder = this.t('authKeyNamePh');
+    keyIn.setAttribute('aria-label', keyIn.placeholder);
+    keyIn.value = this.hubSetupKeyDraft;
+    keyIn.addEventListener('input', () => { this.hubSetupKeyDraft = keyIn.value; });
+
+    const passIn = this.doc.createElement('input');
+    passIn.id = 'dm-hub-setup-password';
+    passIn.type = 'password';
+    passIn.className = 'dm-input';
+    passIn.autocomplete = 'new-password';
+    passIn.placeholder = this.t('hubSetupPasswordPh');
+    passIn.setAttribute('aria-label', passIn.placeholder);
+    passIn.required = false;
+    passIn.value = this.hubSetupPasswordDraft;
+    passIn.addEventListener('input', () => { this.hubSetupPasswordDraft = passIn.value; });
+
+    const subB = this.doc.createElement('button');
+    subB.id = 'dm-hub-setup-submit';
+    subB.type = 'submit';
+    subB.className = 'dm-btn dm-btn-primary';
+    subB.textContent = this.t('hubSetupSubmit');
+
+    const links = this.doc.createElement('div');
+    links.className = 'dm-auth-links';
+    const cancelBtn = this.doc.createElement('button');
+    cancelBtn.id = 'dm-hub-setup-cancel';
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'dm-auth-link';
+    cancelBtn.textContent = this.t('hubSetupCancel');
+    cancelBtn.addEventListener('click', () => {
+      this.state.hubSetupPending = null;
+      this.hubSetupKeyDraft = '';
+      this.hubSetupPasswordDraft = '';
+      this.authFeedback = null;
+      this.dispatchAuthSubmit({ kind: 'hub_cancel_setup' });
+      this.renderModal();
+    });
+    links.append(cancelBtn);
+
+    form.append(title, desc, keyIn, passIn, subB, links);
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const key = keyIn.value.trim();
+      const password = passIn.value;
+      if (!key) return;
+      if (password && Array.from(password).length < 8) {
+        this.authFeedback = { text: this.t('hubSetPasswordPh'), isError: true };
+        this.renderModal();
+        return;
+      }
+      this.authFeedback = null;
+      this.dispatchAuthSubmit({
+        kind: 'hub_complete_profile',
+        setupToken: pending.setupToken,
+        key,
+        ...(password ? { password } : {}),
+        ...(base || pending.address ? { address: base || pending.address } : {}),
+      });
+    });
+    return form;
+  }
+
+  private appendHubEmailAuth(body: HTMLElement, base: string): void {
+    const mode = this.authEmailMode === 'register' ? 'otp' : this.authEmailMode;
+    const form = this.doc.createElement('form');
+    form.id = mode === 'otp' ? 'dm-auth-otp-form' : mode === 'login' ? 'dm-auth-password-form' : 'dm-auth-reset-form';
+    form.className = 'dm-auth-form';
+
+    if (mode === 'otp') {
+      const desc = this.doc.createElement('p');
+      desc.className = 'dm-auth-desc';
+      desc.textContent = this.t('authOtpDesc');
+      form.append(desc);
+    }
+
+    const emailIn = this.doc.createElement('input');
+    emailIn.id = 'dm-auth-email';
+    emailIn.autocomplete = 'email';
+    emailIn.type = 'email';
+    emailIn.className = 'dm-input';
+    emailIn.placeholder = this.t('authEmailPh');
+    emailIn.setAttribute('aria-label', emailIn.placeholder);
+    emailIn.value = this.authEmailDraft;
+    emailIn.required = true;
+    emailIn.addEventListener('input', () => { this.authEmailDraft = emailIn.value; });
+    form.append(emailIn);
+
+    let codeIn: HTMLInputElement | null = null;
+    if (mode === 'otp' || mode === 'reset') {
+      const cRow = this.doc.createElement('div');
+      cRow.className = 'dm-auth-code';
+      codeIn = this.doc.createElement('input');
+      codeIn.id = 'dm-auth-otp-code';
+      codeIn.className = 'dm-input';
+      codeIn.inputMode = 'numeric';
+      codeIn.maxLength = 6;
+      codeIn.autocomplete = 'one-time-code';
+      codeIn.placeholder = this.t('authCodePh');
+      codeIn.setAttribute('aria-label', codeIn.placeholder);
+      codeIn.required = true;
+      codeIn.value = this.authOtpCodeDraft;
+      codeIn.addEventListener('input', () => { this.authOtpCodeDraft = codeIn!.value; });
+
+      const sendB = this.doc.createElement('button');
+      sendB.id = 'dm-auth-send-code';
+      sendB.type = 'button';
+      sendB.className = 'dm-btn dm-btn-sm';
+      const secs = Math.max(0, Math.ceil((this.authCooldownUntil - Date.now()) / 1000));
+      sendB.disabled = secs > 0;
+      sendB.textContent = secs > 0 ? `${this.t('authSendCode')} (${secs}s)` : this.t('authSendCode');
+      sendB.addEventListener('click', () => {
+        const emailVal = emailIn.value.trim();
+        if (!emailVal) {
+          emailIn.focus();
+          return;
+        }
+        this.authEmailDraft = emailVal;
+        this.dispatchAuthSubmit({
+          ...(base ? { address: base } : {}),
+          kind: 'hub_send_code',
+          email: emailVal,
+          purpose: mode === 'reset' ? 'reset' : 'otp',
+        });
+      });
+      cRow.append(codeIn, sendB);
+      form.append(cRow);
+    }
+
+    let passIn: HTMLInputElement | null = null;
+    if (mode === 'login' || mode === 'reset') {
+      passIn = this.doc.createElement('input');
+      passIn.id = 'dm-auth-password';
+      passIn.autocomplete = mode === 'login' ? 'current-password' : 'new-password';
+      passIn.type = 'password';
+      passIn.className = 'dm-input';
+      passIn.placeholder = mode === 'reset' ? this.t('hubSetPasswordPh') : this.t('authPassPh');
+      passIn.setAttribute('aria-label', passIn.placeholder);
+      passIn.required = true;
+      form.append(passIn);
+    }
+
+    const subB = this.doc.createElement('button');
+    subB.id = mode === 'otp' ? 'dm-auth-otp-submit' : mode === 'login' ? 'dm-auth-pass-submit' : 'dm-auth-reset-submit';
+    subB.type = 'submit';
+    subB.className = 'dm-btn dm-btn-primary';
+    subB.textContent = this.t(mode === 'otp' ? 'authOtpSubmit' : mode === 'login' ? 'authSignIn' : 'authReset');
+    form.append(subB);
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const email = emailIn.value.trim();
+      if (!email) return;
+      this.authEmailDraft = email;
+      if (mode === 'otp') {
+        const code = codeIn?.value.trim() ?? '';
+        if (!code) return;
+        this.dispatchAuthSubmit({
+          ...(base ? { address: base } : {}),
+          kind: 'hub_email_otp',
+          email,
+          code,
+        });
+      } else if (mode === 'login') {
+        this.dispatchAuthSubmit({
+          ...(base ? { address: base } : {}),
+          kind: 'hub_email_login',
+          email,
+          password: passIn?.value ?? '',
+        });
+      } else {
+        this.dispatchAuthSubmit({
+          ...(base ? { address: base } : {}),
+          kind: 'hub_reset_password',
+          email,
+          code: codeIn?.value.trim() ?? '',
+          password: passIn?.value ?? '',
+        });
+      }
+    });
+
+    const links = this.doc.createElement('div');
+    links.className = 'dm-auth-links';
+    const switchLink = (targetMode: 'otp' | 'login' | 'reset', label: CopyKey, id?: string) => {
+      const link = this.doc.createElement('button');
+      link.type = 'button';
+      if (id) link.id = id;
+      link.className = 'dm-auth-link';
+      link.dataset.authMode = targetMode;
+      link.textContent = this.t(label);
+      link.addEventListener('click', () => {
+        this.authEmailMode = targetMode;
+        this.authFeedback = null;
+        this.renderModal();
+        this.doc.getElementById('dm-auth-email')?.focus({ preventScroll: true });
+      });
+      links.append(link);
+    };
+    if (mode === 'otp') {
+      switchLink('login', 'authUsePassword', 'dm-auth-mode-password');
+    } else if (mode === 'login') {
+      switchLink('otp', 'authUseOtp', 'dm-auth-mode-otp');
+      switchLink('reset', 'authForgotPassword', 'dm-auth-mode-reset');
+    } else {
+      switchLink('otp', 'authUseOtp', 'dm-auth-mode-otp');
+      switchLink('login', 'authBackToLogin', 'dm-auth-mode-password');
+    }
+    form.append(links);
+    body.append(form);
+  }
+
+  private appendServerDeclaredAuth(
+    body: HTMLElement,
+    base: string,
+    serverSso: ServerAuthSsoInfo | null,
+    matchedProviders: SsoProviderConfig[],
+    pubkeyAllowed: boolean,
+    standaloneServerEmail: boolean,
+    alreadySignedIntoHub: boolean,
+  ): void {
+    const ssoBlock = this.buildServerSsoBlock(base, serverSso, matchedProviders, alreadySignedIntoHub);
+    if (ssoBlock) {
+      if (alreadySignedIntoHub) {
+        const divider = this.doc.createElement('div');
+        divider.className = 'dm-auth-divider';
+        divider.textContent = this.t('authStationSectionTitle');
+        body.append(divider);
+      }
+      body.append(ssoBlock);
+    }
+    if (standaloneServerEmail) {
+      this.appendStandaloneServerEmailForm(body, base, !ssoBlock && !alreadySignedIntoHub);
+    }
+    if (pubkeyAllowed) {
+      body.append(this.buildPubkeyAuthButton(base, !ssoBlock && !standaloneServerEmail && !alreadySignedIntoHub));
+    }
+  }
+
+  private appendStandaloneServerEmailForm(body: HTMLElement, base: string, isPrimary: boolean): void {
+    const mode = this.authEmailMode === 'otp' ? 'login' : this.authEmailMode;
+    const form = this.doc.createElement('form');
+    form.id = 'dm-auth-server-email-form';
+    form.className = 'dm-auth-form';
+
     const emailIn = this.doc.createElement('input');
     emailIn.id = 'dm-auth-email';
     emailIn.autocomplete = 'email';
@@ -6130,7 +6367,7 @@ export class LauncherApp {
     form.append(emailIn);
 
     let keyIn: HTMLInputElement | null = null;
-    if (this.authEmailMode === 'register') {
+    if (mode === 'register') {
       keyIn = this.doc.createElement('input');
       keyIn.className = 'dm-input';
       keyIn.placeholder = this.t('authKeyNamePh');
@@ -6141,7 +6378,7 @@ export class LauncherApp {
     }
 
     const passIn = this.doc.createElement('input');
-    passIn.autocomplete = this.authEmailMode === 'login' ? 'current-password' : 'new-password';
+    passIn.autocomplete = mode === 'login' ? 'current-password' : 'new-password';
     passIn.type = 'password';
     passIn.className = 'dm-input';
     passIn.placeholder = this.t('authPassPh');
@@ -6150,7 +6387,7 @@ export class LauncherApp {
     form.append(passIn);
 
     let codeIn: HTMLInputElement | null = null;
-    if (this.authEmailMode === 'register' || this.authEmailMode === 'reset') {
+    if (mode === 'register' || mode === 'reset') {
       const cRow = this.doc.createElement('div');
       cRow.className = 'dm-auth-code';
       codeIn = this.doc.createElement('input');
@@ -6168,10 +6405,10 @@ export class LauncherApp {
         const emailVal = emailIn.value.trim();
         if (!emailVal) return;
         this.dispatchAuthSubmit({
-          ...(isHub ? {} : { address: base }),
-          kind: isHub ? 'hub_send_code' : 'send_code',
+          address: base,
+          kind: 'send_code',
           email: emailVal,
-          purpose: this.authEmailMode === 'reset' ? 'reset' : 'register',
+          purpose: mode === 'reset' ? 'reset' : 'register',
         });
       });
       cRow.append(codeIn, sendB);
@@ -6180,20 +6417,14 @@ export class LauncherApp {
 
     const subB = this.doc.createElement('button');
     subB.type = 'submit';
-    subB.className = 'dm-btn dm-btn-primary';
-    subB.textContent = this.t(this.authEmailMode === 'login' ? 'authSignIn' : this.authEmailMode === 'register' ? 'authRegister' : 'authReset');
+    subB.className = isPrimary ? 'dm-btn dm-btn-primary' : 'dm-btn';
+    subB.textContent = this.t(mode === 'login' ? 'authSignIn' : mode === 'register' ? 'authRegister' : 'authReset');
     form.append(subB);
     form.addEventListener('submit', (e) => {
       e.preventDefault();
-      const kind = isHub
-        ? (this.authEmailMode === 'login'
-            ? 'hub_email_login'
-            : this.authEmailMode === 'register' ? 'hub_email_register' : 'hub_reset_password')
-        : (this.authEmailMode === 'login'
-            ? 'email_login'
-            : this.authEmailMode === 'register' ? 'email_register' : 'reset_password');
+      const kind = mode === 'login' ? 'email_login' : mode === 'register' ? 'email_register' : 'reset_password';
       this.dispatchAuthSubmit({
-        ...(base ? { address: base } : {}),
+        address: base,
         kind,
         email: emailIn.value.trim(),
         password: passIn.value,
@@ -6201,23 +6432,23 @@ export class LauncherApp {
         ...(codeIn?.value.trim() ? { code: codeIn.value.trim() } : {}),
       });
     });
+
     const links = this.doc.createElement('div');
     links.className = 'dm-auth-links';
-    const modeLink = (mode: 'login' | 'register' | 'reset', label: CopyKey) => {
+    const modeLink = (targetMode: 'login' | 'register' | 'reset', label: CopyKey) => {
       const link = this.doc.createElement('button');
       link.type = 'button';
       link.className = 'dm-auth-link';
-      link.dataset.authMode = mode;
+      link.dataset.authMode = targetMode;
       link.textContent = this.t(label);
       link.addEventListener('click', () => {
-        this.authEmailMode = mode;
+        this.authEmailMode = targetMode;
         this.authFeedback = null;
         this.renderModal();
-        this.doc.getElementById('dm-auth-email')?.focus({ preventScroll: true });
       });
       links.append(link);
     };
-    if (this.authEmailMode === 'login') {
+    if (mode === 'login') {
       modeLink('register', 'authCreateAccount');
       modeLink('reset', 'authForgotPassword');
     } else {
@@ -6227,77 +6458,111 @@ export class LauncherApp {
     body.append(form);
   }
 
+  private buildPubkeyAuthButton(base: string, isPrimary: boolean): HTMLElement {
+    const wrap = this.doc.createElement('div');
+    wrap.className = 'dm-auth-secondary';
+    if (isPrimary && this.state.localIdentityFingerprint) {
+      const fp = this.doc.createElement('div');
+      fp.className = 'dm-feedback-box selectable';
+      fp.style.fontFamily = 'var(--mono)';
+      fp.textContent = `${this.t('authKeyFp')}: ${this.state.localIdentityFingerprint}`;
+      wrap.append(fp);
+    }
+    const keyBtn = this.doc.createElement('button');
+    keyBtn.id = 'dm-auth-pubkey-btn';
+    keyBtn.type = 'button';
+    keyBtn.className = isPrimary ? 'dm-btn dm-btn-primary' : 'dm-btn';
+    keyBtn.textContent = this.t('authKeyBtn');
+    keyBtn.addEventListener('click', () => {
+      this.dispatchAuthSubmit({ address: base, kind: 'pubkey' });
+    });
+    wrap.append(keyBtn);
+    return wrap;
+  }
+
+  private buildAdvancedTokenDetails(base: string): HTMLElement {
+    const details = this.doc.createElement('details');
+    details.className = 'dm-auth-advanced';
+    const summary = this.doc.createElement('summary');
+    summary.textContent = this.t('authAdvancedToken');
+    const field = this.doc.createElement('div');
+    field.className = 'dm-field';
+    const area = this.doc.createElement('textarea');
+    area.id = 'dm-auth-token';
+    area.spellcheck = false;
+    area.placeholder = this.t('authTokenPh');
+    const applyB = this.doc.createElement('button');
+    applyB.id = 'dm-auth-apply-token';
+    applyB.type = 'button';
+    applyB.className = 'dm-btn';
+    applyB.textContent = this.t('authApplyToken');
+    applyB.addEventListener('click', () => {
+      const raw = area.value.trim();
+      if (!raw) return;
+      const kind = raw.startsWith('dmrp1.') ? 'paste_passport' : 'paste_token';
+      this.dispatchAuthSubmit({ ...(base ? { address: base } : {}), kind, value: raw });
+    });
+    field.append(area, applyB);
+    details.append(summary, field);
+    return details;
+  }
+
   private buildAuthTarget(base: string): HTMLElement {
     const row = this.doc.createElement('div');
     row.className = 'dm-auth-target-row';
-    if (base) {
-      const station = this.doc.createElement('span');
-      station.className = 'dm-auth-station';
-      this.setIcon(station, ICONS.sites);
-      const host = this.doc.createElement('strong');
-      host.textContent = displayHostWithPort(base);
-      station.title = base;
-      station.append(host);
-      const toggle = this.doc.createElement('button');
-      toggle.type = 'button';
-      toggle.id = 'dm-auth-switch';
-      toggle.className = 'dm-auth-link';
-      toggle.setAttribute('aria-expanded', String(this.authTargetDraft !== null));
-      toggle.textContent = this.t(this.authTargetDraft === null ? 'authSwitch' : 'cancel');
-      toggle.addEventListener('click', () => {
-        this.authTargetDraft = this.authTargetDraft === null ? base : null;
-        this.renderModal();
-        const input = this.doc.getElementById('dm-auth-target') as HTMLInputElement | null;
-        input?.focus();
-        input?.select();
-      });
-      row.append(station, toggle);
-    }
-    if (!base || this.authTargetDraft !== null) {
-      const form = this.doc.createElement('form');
-      const input = this.doc.createElement('input');
-      input.id = 'dm-auth-target';
-      input.className = 'dm-input';
-      input.placeholder = this.t('stationAddrPh');
-      input.setAttribute('aria-label', input.placeholder);
-      input.value = this.authTargetDraft ?? '';
-      input.required = true;
-      input.addEventListener('input', () => { this.authTargetDraft = input.value; });
-      const probe = this.doc.createElement('button');
-      probe.type = 'submit';
-      probe.className = 'dm-btn';
-      probe.textContent = this.t('probe');
-      form.addEventListener('submit', e => {
-        e.preventDefault();
-        const target = normalizeHttpBase(input.value) || input.value.trim();
-        if (!target) return;
-        this.setAuthTarget(target);
-        this.adapter.probeServer(target);
-        this.renderModal();
-      });
-      form.append(input, probe);
-      row.append(form);
-    }
+    const station = this.doc.createElement('span');
+    station.className = 'dm-auth-station';
+    this.setIcon(station, ICONS.sites);
+    const host = this.doc.createElement('strong');
+    host.textContent = displayHostWithPort(base);
+    station.title = base;
+    station.append(host);
+    row.append(station);
     return row;
   }
 
-  private buildQuickAuth(base: string, serverSso: ServerAuthSsoInfo | null,
-    matchedProviders: SsoProviderConfig[], pending: boolean): HTMLElement {
+  private buildPendingAuthBox(
+    base: string,
+    pending: boolean,
+    hubPending: HubByondPendingState | null,
+    hubExtPending: HubExternalPendingState | null,
+  ): HTMLElement {
     const card = this.doc.createElement('section');
     card.id = 'dm-auth-byond-card';
     card.className = 'dm-auth-quick';
-
-    const hubAccount = this.state.hubAccount ?? null;
-    const hubPending = this.state.hubByondPending ?? null;
     const hubExtProviders = this.state.hubExternalProviders ?? [];
-    const hubExtPending = this.state.hubExternalPending ?? null;
     const isZh = this.locale === 'zh-Hans' || this.locale === 'zh-Hant';
-
     const labelsById = new Map(hubExtProviders.map(p => [
       p.id, (!isZh ? p.labelEn || p.label_en || p.label : p.label) || p.id,
     ]));
 
-    const buildExtWaitBox = (pending: HubExternalPendingState): HTMLElement => {
+    if (pending) {
+      const waitBox = this.doc.createElement('div');
+      waitBox.className = 'dm-byond-wait dm-byond-wait-head';
+      const pulse = this.doc.createElement('span');
+      pulse.className = 'dm-byond-pulse';
+      const wTxt = this.doc.createElement('span');
+      wTxt.className = 'dm-byond-wait-status';
+      wTxt.textContent = this.t('authSsoWaiting');
+      wTxt.prepend(pulse);
+      const cancelB = this.doc.createElement('button');
+      cancelB.id = 'dm-auth-sso-cancel';
+      cancelB.type = 'button';
+      cancelB.className = 'dm-btn dm-btn-sm';
+      cancelB.textContent = this.t('cancel');
+      cancelB.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.state.ssoPending = null;
+        this.authFeedback = null;
+        this.adapter.cancelSso();
+        this.renderModal();
+      });
+      waitBox.append(wTxt, cancelB);
+      card.append(waitBox);
+    }
+    if (hubPending) card.append(this.buildByondWaitBox(hubPending, base));
+    if (hubExtPending) {
       const box = this.doc.createElement('div');
       box.id = 'dm-hub-external-wait';
       box.className = 'dm-byond-wait';
@@ -6308,22 +6573,23 @@ export class LauncherApp {
       const pulse = this.doc.createElement('span');
       pulse.className = 'dm-byond-pulse';
       const statusText = this.doc.createElement('span');
-      statusText.textContent = this.t('hubExternalWaiting').replace('{label}', labelsById.get(pending.providerId) || pending.providerId || 'SSO');
+      statusText.textContent = this.t('hubExternalWaiting')
+        .replace('{label}', labelsById.get(hubExtPending.providerId) || hubExtPending.providerId || 'SSO');
       statusWrap.append(pulse, statusText);
       const btns = this.doc.createElement('div');
       btns.className = 'dm-byond-wait-btns';
-      if (/^https?:\/\//i.test(pending.authorizeUrl)) {
+      if (/^https?:\/\//i.test(hubExtPending.authorizeUrl)) {
         const reopen = this.doc.createElement('a');
         reopen.id = 'dm-btn-hub-external-reopen';
         reopen.className = 'dm-btn dm-btn-sm';
-        reopen.href = pending.authorizeUrl;
+        reopen.href = hubExtPending.authorizeUrl;
         reopen.target = '_blank';
         reopen.rel = 'noopener noreferrer';
         reopen.textContent = this.t('hubExternalReopen');
         reopen.addEventListener('click', (e) => {
           if (this.adapter.mode === 'native') {
             e.preventDefault();
-            this.adapter.openExternal(pending.authorizeUrl);
+            this.adapter.openExternal(hubExtPending.authorizeUrl);
           }
         });
         btns.append(reopen);
@@ -6344,105 +6610,78 @@ export class LauncherApp {
       btns.append(cancelBtn);
       topRow.append(statusWrap, btns);
       box.append(topRow);
-      return box;
-    };
-
-    if (pending) {
-      const waitBox = this.doc.createElement('div');
-      waitBox.className = 'dm-byond-wait dm-byond-wait-head';
-      const pulse = this.doc.createElement('span');
-      pulse.className = 'dm-byond-pulse';
-      const wTxt = this.doc.createElement('span');
-      wTxt.textContent = this.t('authSsoWaiting');
-      const cancelB = this.doc.createElement('button');
-      cancelB.id = 'dm-auth-sso-cancel';
-      cancelB.type = 'button';
-      cancelB.className = 'dm-btn dm-btn-sm';
-      cancelB.textContent = this.t('cancel');
-      cancelB.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.state.ssoPending = null;
-        this.authFeedback = null;
-        this.adapter.cancelSso();
-        this.renderModal();
-      });
-      wTxt.className = 'dm-byond-wait-status';
-      wTxt.prepend(pulse);
-      waitBox.append(wTxt, cancelB);
-      card.append(waitBox);
+      card.append(box);
     }
-    if (hubPending) card.append(this.buildByondWaitBox(hubPending, base));
-    if (hubExtPending) card.append(buildExtWaitBox(hubExtPending));
-    if (pending || hubPending || hubExtPending) return card;
+    return card;
+  }
 
-    if (!hubAccount) {
-      const desc = this.doc.createElement('p');
-      desc.className = 'muted';
-      desc.textContent = this.t('authPrimaryDesc');
-      card.append(desc);
-    }
-    const mode = hubAccount ? 'link' : 'login';
-    if (!hubAccount?.byondVerified) {
-      const cta = this.doc.createElement('button');
-      cta.id = hubAccount ? 'dm-btn-claim-byond' : 'dm-btn-byond-oneclick';
-      cta.type = 'button';
-      cta.className = 'dm-btn dm-btn-primary';
-      this.setIcon(cta, ICONS.bolt);
-      cta.append(this.t(hubAccount ? 'hubClaimByondBtn' : 'byondOneClickBtn'));
-      cta.addEventListener('click', () => {
-        this.authFeedback = null;
-        this.dispatchAuthSubmit({ kind: 'hub_byond_start', mode, ...(base ? { address: base } : {}) });
-      });
-      card.append(cta);
-    }
-
-    const station = this.doc.createElement('div');
-    station.id = 'dm-auth-sso-section';
+  private buildServerSsoBlock(
+    base: string,
+    serverSso: ServerAuthSsoInfo | null,
+    matchedProviders: SsoProviderConfig[],
+    hubAccountSignedIn: boolean,
+  ): HTMLElement | null {
+    if (!serverSso && matchedProviders.length === 0) return null;
+    const isZh = this.locale === 'zh-Hans' || this.locale === 'zh-Hant';
+    const hubExtById = new Map(
+      (this.state.hubExternalProviders ?? []).map((p) => [
+        p.id.toLowerCase(),
+        {
+          provider: p,
+          label: (!isZh ? p.labelEn || p.label_en || p.label : p.label) || p.id,
+        },
+      ]),
+    );
+    const wrap = this.doc.createElement('div');
+    wrap.id = 'dm-auth-sso-section';
     const extList = this.doc.createElement('div');
     extList.id = 'dm-hub-external-providers';
-    const hubRows = new Map<string, HTMLElement>();
-    for (const provider of hubExtProviders) {
-      const row = this.doc.createElement('div');
-      const btn = this.doc.createElement('button');
-      btn.type = 'button';
-      btn.className = 'dm-btn dm-auth-provider';
-      if (hubAccount) btn.dataset.hubExternalLink = provider.id;
-      else btn.dataset.hubExternalProvider = provider.id;
-      const label = labelsById.get(provider.id) || provider.id;
-      btn.append(this.t(hubAccount ? 'hubExternalLinkBtn' : 'hubExternalBtn').replace('{label}', label),
-        this.makePill(this.t('authGlobalBadge')));
-      btn.addEventListener('click', () => {
-        this.authFeedback = null;
-        this.dispatchAuthSubmit({
-          kind: 'hub_external_start', mode, providerId: provider.id, ...(base ? { address: base } : {}),
-        });
-      });
-      row.append(btn);
-      hubRows.set(provider.id.toLowerCase(), row);
-      extList.append(row);
-    }
     const ids = new Set<string>();
     const labels = new Set<string>();
-    const addStation = (id: string, label: string, loginUrl?: string, providerId?: string) => {
+    const mode = hubAccountSignedIn ? 'link' : 'login';
+
+    const addEntry = (id: string, label: string, loginUrl?: string, providerId?: string) => {
       const key = id.trim().toLowerCase();
       if ((key && ids.has(key)) || labels.has(label.toLowerCase())) return;
       if (key) ids.add(key);
       labels.add(label.toLowerCase());
-      // Server-advertised SSO uses the default entry route even when it has a provider ID.
-      const globalRow = hubRows.get(key);
-      (globalRow ?? station).append(this.buildSsoActionRow(base, label, providerId, loginUrl, !!globalRow));
+      const hubMatch = key ? hubExtById.get(key) : undefined;
+      if (hubMatch) {
+        const row = this.doc.createElement('div');
+        const btn = this.doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'dm-btn dm-auth-provider';
+        if (hubAccountSignedIn) btn.dataset.hubExternalLink = hubMatch.provider.id;
+        else btn.dataset.hubExternalProvider = hubMatch.provider.id;
+        btn.append(
+          this.t(hubAccountSignedIn ? 'hubExternalLinkBtn' : 'hubExternalBtn').replace('{label}', hubMatch.label),
+          this.makePill(this.t('authGlobalBadge')),
+        );
+        btn.addEventListener('click', () => {
+          this.authFeedback = null;
+          this.dispatchAuthSubmit({
+            kind: 'hub_external_start',
+            mode,
+            providerId: hubMatch.provider.id,
+            ...(base ? { address: base } : {}),
+          });
+        });
+        row.append(btn, this.buildSsoActionRow(base, label, providerId, loginUrl, true));
+        extList.append(row);
+      } else {
+        wrap.append(this.buildSsoActionRow(base, label, providerId, loginUrl, false));
+      }
     };
+
     if (serverSso) {
       const label = (!isZh ? serverSso.labelEn || serverSso.label_en || serverSso.label : serverSso.label) || 'SSO';
-      addStation(serverSso.providerId || serverSso.provider_id || '', label, serverSso.loginUrl || serverSso.login_url || undefined);
+      addEntry(serverSso.providerId || serverSso.provider_id || '', label, serverSso.loginUrl || serverSso.login_url || undefined);
     }
     for (const p of matchedProviders) {
-      addStation(p.id, (!isZh ? p.labelEn || p.label : p.label) || p.id, p.loginUrl || undefined, p.id);
+      addEntry(p.id, (!isZh ? p.labelEn || p.label : p.label) || p.id, p.loginUrl || undefined, p.id);
     }
-    if (extList.childElementCount) card.append(extList);
-    if (station.childElementCount) card.append(station);
-    return card;
+    if (extList.childElementCount) wrap.prepend(extList);
+    return wrap.childElementCount > 0 ? wrap : null;
   }
 
   private buildHubStatus(hubAccount: HubAccountSummary, base: string, probe: ServerProbeItem | undefined, signedIn: boolean): HTMLElement {
@@ -6464,11 +6703,31 @@ export class LauncherApp {
         ? this.t('hubBoundPill').replace('{email}', hubAccount.email)
         : this.t('hubBoundPillNoEmail');
       badges.append(this.makePill(label, 'ok'));
+      if (hubAccount.hasPassword === true) {
+        badges.append(this.makePill(this.t('hubPasswordSetPill')));
+      } else if (hubAccount.hasPassword === false) {
+        badges.append(this.makePill(this.t('hubPasswordlessPill')));
+      }
     }
     acctCard.append(badges);
 
     const actions = this.doc.createElement('div');
     actions.className = 'dm-hub-account-actions';
+
+    if (hubAccount.hasDmrunAccount) {
+      const pwToggle = this.doc.createElement('button');
+      pwToggle.id = 'dm-btn-open-set-password';
+      pwToggle.type = 'button';
+      pwToggle.className = 'dm-auth-link';
+      pwToggle.setAttribute('aria-expanded', String(this.hubSetPasswordOpen));
+      pwToggle.textContent = this.t(hubAccount.hasPassword ? 'hubChangePasswordBtn' : 'hubSetPasswordBtn');
+      pwToggle.addEventListener('click', () => {
+        this.hubSetPasswordOpen = !this.hubSetPasswordOpen;
+        this.authFeedback = null;
+        this.renderModal();
+      });
+      actions.append(pwToggle);
+    }
 
     if (hubAccount.byondVerified && !hubAccount.hasDmrunAccount) {
       const bindToggle = this.doc.createElement('button');
@@ -6478,12 +6737,24 @@ export class LauncherApp {
       bindToggle.setAttribute('aria-expanded', String(this.hubBindFormOpen));
       bindToggle.textContent = this.t('hubBindDmrunBtn');
       bindToggle.addEventListener('click', () => {
-        this.authTab = 'email';
         this.authFeedback = null;
         this.hubBindFormOpen = !this.hubBindFormOpen;
         this.renderModal();
       });
       actions.append(bindToggle);
+    }
+
+    if (!hubAccount.byondVerified) {
+      const claimBtn = this.doc.createElement('button');
+      claimBtn.id = 'dm-btn-claim-byond';
+      claimBtn.type = 'button';
+      claimBtn.className = 'dm-auth-link';
+      claimBtn.textContent = this.t('hubClaimByondBtn');
+      claimBtn.addEventListener('click', () => {
+        this.authFeedback = null;
+        this.dispatchAuthSubmit({ kind: 'hub_byond_start', mode: 'link', ...(base ? { address: base } : {}) });
+      });
+      actions.append(claimBtn);
     }
 
     const stationSupportsPassport = Boolean(
@@ -6514,11 +6785,14 @@ export class LauncherApp {
     logoutBtn.addEventListener('click', () => {
       this.authTab = null;
       this.state.hubAccount = null;
+      this.state.hubSetupPending = null;
       this.state.hubByondPending = null;
       this.state.hubExternalPending = null;
       this.hubBindFormOpen = false;
       this.hubBindCode = '';
       this.hubBindPassword = '';
+      this.hubSetPasswordOpen = false;
+      this.hubSetPasswordDraft = '';
       this.dispatchAuthSubmit({ kind: 'hub_logout' });
       this.renderTitlebar();
       this.renderBody();
@@ -6526,6 +6800,39 @@ export class LauncherApp {
     });
     badges.append(logoutBtn);
     if (actions.childElementCount) acctCard.append(actions);
+
+    if (this.hubSetPasswordOpen && hubAccount.hasDmrunAccount) {
+      const pwForm = this.doc.createElement('form');
+      pwForm.id = 'dm-hub-set-password-form';
+      pwForm.className = 'dm-inline-pw-form';
+      const pwIn = this.doc.createElement('input');
+      pwIn.id = 'dm-hub-new-password';
+      pwIn.type = 'password';
+      pwIn.className = 'dm-input';
+      pwIn.autocomplete = 'new-password';
+      pwIn.minLength = 8;
+      pwIn.required = true;
+      pwIn.placeholder = this.t('hubSetPasswordPh');
+      pwIn.value = this.hubSetPasswordDraft;
+      pwIn.addEventListener('input', () => { this.hubSetPasswordDraft = pwIn.value; });
+      const pwSub = this.doc.createElement('button');
+      pwSub.id = 'dm-hub-set-password-submit';
+      pwSub.type = 'submit';
+      pwSub.className = 'dm-btn dm-btn-primary dm-btn-sm';
+      pwSub.textContent = this.t('hubSetPasswordSubmit');
+      pwForm.append(pwIn, pwSub);
+      pwForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const password = pwIn.value;
+        if (Array.from(password).length < 8) return;
+        this.authFeedback = null;
+        this.hubSetPasswordDraft = '';
+        this.hubSetPasswordOpen = false;
+        this.dispatchAuthSubmit({ kind: 'hub_set_password', password });
+      });
+      acctCard.append(pwForm);
+    }
+
     return acctCard;
   }
 
@@ -6734,10 +7041,9 @@ export class LauncherApp {
     passIn.name = 'password';
     passIn.type = 'password';
     passIn.className = 'dm-input';
-    passIn.minLength = 8;
-    passIn.placeholder = this.t('authPassPh');
+    passIn.placeholder = this.t('hubBindPasswordOptPh');
     passIn.value = this.hubBindPassword;
-    passIn.required = true;
+    passIn.required = false;
     passIn.addEventListener('input', () => { this.hubBindPassword = passIn.value; });
 
     const keyIn = this.doc.createElement('input');
@@ -6763,12 +7069,17 @@ export class LauncherApp {
       const code = codeIn.value.trim();
       const password = passIn.value;
       const key = keyIn.value.trim();
-      if (!email || !code || !password) return;
+      if (!email || !code) return;
+      if (password && Array.from(password).length < 8) {
+        this.authFeedback = { text: this.t('hubSetPasswordPh'), isError: true };
+        this.renderModal();
+        return;
+      }
       this.dispatchAuthSubmit({
         kind: 'hub_bind_dmrun',
         email,
         code,
-        password,
+        ...(password ? { password } : {}),
         ...(key ? { key } : {}),
       });
     });

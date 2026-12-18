@@ -2,6 +2,9 @@
 // Endpoints:
 //   GET  /api/v1/auth/config
 //   POST /api/v1/auth/send-code
+//   POST /api/v1/auth/email-otp
+//   POST /api/v1/auth/complete-profile
+//   POST /api/v1/auth/set-password
 //   POST /api/v1/auth/register
 //   POST /api/v1/auth/login
 //   POST /api/v1/auth/verify
@@ -27,8 +30,10 @@ import {
   resolveClientIp,
   sha256Hex,
   signPassport,
+  signSetupToken,
   verifyPassport,
   verifyPassword,
+  verifySetupToken,
   verifyVerificationCode,
 } from "./crypto.ts";
 export { normalizeClientIp };
@@ -36,6 +41,7 @@ import type { HubEnv, PassportClaims } from "./crypto.ts";
 import { listPublicExternalProviders } from "./external-sso.ts";
 
 type EmailCodePurpose = "register" | "reset" | "bind";
+type EmailCodeTemplate = EmailCodePurpose | "otp";
 type ByondAuthMode = "login" | "link";
 
 interface EmailCodeRow {
@@ -92,6 +98,7 @@ export interface AuthUserSummary {
   email_verified: boolean;
   namespace: "dmrun";
   has_dmrun_account: boolean;
+  has_password: boolean;
   byond_verified: boolean;
   byond_ckey?: string;
   byond_display_key?: string;
@@ -104,6 +111,7 @@ const CODE_COOLDOWN_MS = 60_000;
 const CODE_TTL_MS = 15 * 60_000;
 const MAX_CODE_ATTEMPTS = 5;
 const DEFAULT_PASSPORT_TTL_SECS = 7 * 24 * 3600;
+const SETUP_TOKEN_TTL_SECS = 30 * 60;
 const MAX_AUTH_BODY_BYTES = 8 * 1024;
 const BYOND_SESSION_TTL_MS = 300_000;
 const BYOND_AUTO_MATCH_WINDOW_MS = 120_000;
@@ -267,7 +275,8 @@ function getKeyId(env: HubEnv): string {
 }
 
 export function buildAuthUser(row: UserRow): AuthUserSummary {
-  const hasDmrunAccount = Boolean(row.email && row.password_hash);
+  const hasDmrunAccount = Boolean(row.email && (row.email_verified || row.password_hash));
+  const hasPassword = Boolean(row.password_hash);
   const byondCkey = row.byond_ckey?.trim() || undefined;
   const byondDisplayKey = row.byond_display_key?.trim() || undefined;
   const byondVerified = Boolean(byondCkey);
@@ -284,6 +293,7 @@ export function buildAuthUser(row: UserRow): AuthUserSummary {
     email_verified: Boolean(row.email_verified),
     namespace: "dmrun",
     has_dmrun_account: hasDmrunAccount,
+    has_password: hasPassword,
     byond_verified: byondVerified,
     ...(byondCkey ? { byond_ckey: byondCkey } : {}),
     ...(byondDisplayKey ? { byond_display_key: byondDisplayKey } : {}),
@@ -315,9 +325,35 @@ export async function issueUserPassport(
     ...(user.byond_display_key ? { byond_display_key: user.byond_display_key } : {}),
     byond_verified: user.byond_verified,
     has_dmrun_account: user.has_dmrun_account,
+    has_password: user.has_password,
   };
   const passport = await signPassport(claims, signingKey.privateKey);
   return { passport, claims };
+}
+
+async function issueUserSetupToken(
+  env: HubEnv,
+  userId: string,
+  email: string,
+  nowMs: number,
+): Promise<{ setupToken: string; expiresIn: number }> {
+  if (!env.HUB_SIGNING_KEY_PKCS8_B64?.trim()) {
+    throw new Error("HUB_SIGNING_KEY_PKCS8_B64 secret is not configured");
+  }
+  const signingKey = await loadSigningKeyMaterial(env.HUB_SIGNING_KEY_PKCS8_B64, getKeyId(env));
+  const iat = Math.floor(nowMs / 1000);
+  const setupToken = await signSetupToken(
+    {
+      iss: getIssuer(env),
+      sub: userId,
+      email,
+      purpose: "complete_profile",
+      iat,
+      exp: iat + SETUP_TOKEN_TTL_SECS,
+    },
+    signingKey.privateKey,
+  );
+  return { setupToken, expiresIn: SETUP_TOKEN_TTL_SECS };
 }
 
 export async function authenticatePassportBearer(
@@ -358,7 +394,7 @@ export async function consumeAuthRateLimit(
 async function dispatchVerificationEmail(
   env: HubEnv,
   email: string,
-  purpose: EmailCodePurpose,
+  template: EmailCodeTemplate,
   code: string,
 ): Promise<{ delivered: boolean; devCode?: string }> {
   const apiKey = env.RESEND_API_KEY?.trim();
@@ -366,10 +402,13 @@ async function dispatchVerificationEmail(
     const from = env.MAIL_FROM?.trim() || "DMRun Hub <noreply@hub.dmrun.org>";
     let subject: string;
     let text: string;
-    if (purpose === "register") {
+    if (template === "otp") {
+      subject = "DMRun 登录验证码 · Sign-In Verification Code";
+      text = `您的 DMRun 登录验证码是：${code}\nYour DMRun sign-in verification code is: ${code}\n该验证码 15 分钟内有效 / This code expires in 15 minutes.`;
+    } else if (template === "register") {
       subject = "DMRun 邮箱注册验证码 · Registration Verification Code";
       text = `您的 DMRun Hub 注册验证码是：${code}\nYour DMRun Hub registration verification code is: ${code}\n该验证码 15 分钟内有效 / This code expires in 15 minutes.`;
-    } else if (purpose === "bind") {
+    } else if (template === "bind") {
       subject = "DMRun 绑定账号验证码 · Account Binding Verification Code";
       text = `您的 DMRun Hub 账号绑定验证码是：${code}\nYour DMRun Hub account binding verification code is: ${code}\n该验证码 15 分钟内有效 / This code expires in 15 minutes.`;
     } else {
@@ -395,7 +434,7 @@ async function dispatchVerificationEmail(
         JSON.stringify({
           message: "resend_dispatch_failed",
           status: response.status,
-          purpose,
+          purpose: template,
           from,
         }),
       );
@@ -409,7 +448,7 @@ async function dispatchVerificationEmail(
       JSON.stringify({
         message: "dev_verification_code",
         email,
-        purpose,
+        purpose: template,
         code,
       }),
     );
@@ -656,8 +695,17 @@ export async function handleSendCode(request: Request, env: HubEnv): Promise<Res
   if (!email) {
     return authJson({ error: "invalid_email" }, 400);
   }
-  const purpose = body["purpose"];
-  if (purpose !== "register" && purpose !== "reset" && purpose !== "bind") {
+  const rawPurpose = body["purpose"];
+  let dbPurpose: EmailCodePurpose;
+  let mailTemplate: EmailCodeTemplate;
+  if (rawPurpose === "otp" || rawPurpose === "login" || rawPurpose === undefined) {
+    // Store under DB CHECK-allowed 'register' slot so zero D1 schema migration is needed.
+    dbPurpose = "register";
+    mailTemplate = "otp";
+  } else if (rawPurpose === "register" || rawPurpose === "reset" || rawPurpose === "bind") {
+    dbPurpose = rawPurpose;
+    mailTemplate = rawPurpose;
+  } else {
     return authJson({ error: "invalid_purpose" }, 400);
   }
 
@@ -665,7 +713,7 @@ export async function handleSendCode(request: Request, env: HubEnv): Promise<Res
   const existing = await env.DB.prepare(
     "SELECT sent_at_ms FROM email_codes WHERE email = ?1 AND purpose = ?2",
   )
-    .bind(email, purpose)
+    .bind(email, dbPurpose)
     .first<{ sent_at_ms: number }>();
 
   if (existing && nowMs - existing.sent_at_ms < CODE_COOLDOWN_MS) {
@@ -704,15 +752,15 @@ export async function handleSendCode(request: Request, env: HubEnv): Promise<Res
        (email, purpose, code_hash, sent_at_ms, expires_at_ms, attempts, used)
      VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)`,
   )
-    .bind(email, purpose, codeHash, nowMs, expiresAtMs)
+    .bind(email, dbPurpose, codeHash, nowMs, expiresAtMs)
     .run();
 
-  const mail = await dispatchVerificationEmail(env, email, purpose, code);
+  const mail = await dispatchVerificationEmail(env, email, mailTemplate, code);
   if (!mail.delivered) {
     await env.DB.prepare(
       "DELETE FROM email_codes WHERE email = ?1 AND purpose = ?2 AND code_hash = ?3",
     )
-      .bind(email, purpose, codeHash)
+      .bind(email, dbPurpose, codeHash)
       .run();
     return authJson({ error: "mail_unavailable" }, 503);
   }
@@ -726,6 +774,291 @@ export async function handleSendCode(request: Request, env: HubEnv): Promise<Res
     },
     200,
   );
+}
+
+export async function handleEmailOtp(request: Request, env: HubEnv): Promise<Response> {
+  if (!env.HUB_SIGNING_KEY_PKCS8_B64?.trim()) {
+    return authJson({ error: "signing_key_unconfigured" }, 503);
+  }
+  const body = await readBoundedAuthJson(request);
+  if (!body) {
+    return authJson({ error: "invalid_json" }, 400);
+  }
+
+  const email = normalizeEmail(body["email"]);
+  if (!email) {
+    return authJson({ error: "invalid_email" }, 400);
+  }
+
+  const nowMs = getNowMs(env);
+  const clientIp = await resolveClientIp(request, env);
+  const ipHash = await sha256Hex(`login-ip:${clientIp}`);
+  const ipLimit = await consumeAuthRateLimit(
+    env,
+    "login_ip",
+    ipHash,
+    nowMs,
+    LOGIN_IP_MAX_PER_WINDOW,
+    LOGIN_RATE_WINDOW_MS,
+  );
+  if (!ipLimit.allowed) {
+    return authJson(
+      { error: "rate_limited", retry_after: ipLimit.retryAfterSecs },
+      429,
+      { "Retry-After": String(ipLimit.retryAfterSecs) },
+    );
+  }
+  const emailHash = await sha256Hex(`login-email:${email}`);
+  const emailLimit = await consumeAuthRateLimit(
+    env,
+    "login_email",
+    emailHash,
+    nowMs,
+    LOGIN_EMAIL_MAX_PER_WINDOW,
+    LOGIN_RATE_WINDOW_MS,
+  );
+  if (!emailLimit.allowed) {
+    return authJson(
+      { error: "rate_limited", retry_after: emailLimit.retryAfterSecs },
+      429,
+      { "Retry-After": String(emailLimit.retryAfterSecs) },
+    );
+  }
+
+  const codeCheck = await verifyAndConsumeCode(env, email, "register", body["code"], nowMs);
+  if (!codeCheck.ok) {
+    return authJson({ error: codeCheck.error }, 400);
+  }
+
+  const consumeRes = await env.DB.prepare(
+    `UPDATE email_codes
+     SET used = 1
+     WHERE email = ?1 AND purpose = 'register' AND code_hash = ?2 AND used = 0 AND expires_at_ms > ?3`,
+  )
+    .bind(email, codeCheck.codeHash, nowMs)
+    .run();
+  if ((consumeRes.meta?.changes ?? 0) !== 1) {
+    return authJson({ error: "invalid_code" }, 400);
+  }
+
+  let userRow = await env.DB.prepare(
+    `SELECT ${USER_SELECT_COLS} FROM users WHERE email = ?1`,
+  )
+    .bind(email)
+    .first<UserRow>();
+
+  if (!userRow) {
+    const newUserId = crypto.randomUUID();
+    try {
+      await env.DB.prepare(
+        `INSERT INTO users
+           (id, email, ckey, display_key, password_hash, email_verified, created_at_ms, last_login_at_ms)
+         VALUES (?1, ?2, NULL, '', NULL, 1, ?3, ?3)`,
+      )
+        .bind(newUserId, email, nowMs)
+        .run();
+      userRow = {
+        id: newUserId,
+        email,
+        ckey: null,
+        display_key: "",
+        password_hash: null,
+        email_verified: 1,
+        byond_ckey: null,
+        byond_display_key: null,
+        byond_verified_at_ms: null,
+        created_at_ms: nowMs,
+        last_login_at_ms: nowMs,
+      };
+    } catch (error) {
+      const raced = await env.DB.prepare(
+        `SELECT ${USER_SELECT_COLS} FROM users WHERE email = ?1`,
+      )
+        .bind(email)
+        .first<UserRow>();
+      if (!raced) {
+        throw error;
+      }
+      userRow = raced;
+    }
+  } else {
+    await env.DB.prepare(
+      "UPDATE users SET email_verified = 1, last_login_at_ms = ?1 WHERE id = ?2",
+    )
+      .bind(nowMs, userRow.id)
+      .run();
+    userRow = { ...userRow, email_verified: 1, last_login_at_ms: nowMs };
+  }
+
+  if (!userRow.ckey && !userRow.byond_ckey) {
+    const { setupToken, expiresIn } = await issueUserSetupToken(env, userRow.id, email, nowMs);
+    return authJson(
+      {
+        ok: true,
+        needs_username: true,
+        setup_token: setupToken,
+        email,
+        has_password: Boolean(userRow.password_hash),
+        expires_in: expiresIn,
+      },
+      200,
+    );
+  }
+
+  const user = buildAuthUser(userRow);
+  const { passport, claims } = await issueUserPassport(env, user, nowMs);
+  return authJson({ ok: true, needs_username: false, passport, claims, user }, 200);
+}
+
+export async function handleCompleteProfile(request: Request, env: HubEnv): Promise<Response> {
+  if (!env.HUB_SIGNING_KEY_PKCS8_B64?.trim()) {
+    return authJson({ error: "signing_key_unconfigured" }, 503);
+  }
+  const body = await readBoundedAuthJson(request);
+  if (!body) {
+    return authJson({ error: "invalid_json" }, 400);
+  }
+
+  const rawSetupToken =
+    typeof body["setup_token"] === "string" && body["setup_token"].trim().length > 0
+      ? body["setup_token"].trim()
+      : extractBearerToken(request) ?? "";
+  if (!rawSetupToken) {
+    return authJson({ error: "invalid_setup_token" }, 401);
+  }
+
+  const nowMs = getNowMs(env);
+  const keyMaterial = await loadSigningKeyMaterial(env.HUB_SIGNING_KEY_PKCS8_B64, getKeyId(env));
+  const verified = await verifySetupToken(rawSetupToken, keyMaterial.publicKey, {
+    nowSecs: Math.floor(nowMs / 1000),
+    expectedIssuer: getIssuer(env),
+  });
+  if (!verified.valid) {
+    return authJson({ error: "invalid_setup_token" }, 401);
+  }
+
+  const keyInfo = normalizeRegisteredKey(body["key"]);
+  if (!keyInfo) {
+    return authJson({ error: "invalid_key" }, 400);
+  }
+
+  const rawPassword = body["password"];
+  let passwordHash: string | null = null;
+  if (rawPassword !== undefined && rawPassword !== null && rawPassword !== "") {
+    const validatedPassword = validateNewPassword(rawPassword);
+    if (!validatedPassword) {
+      return authJson({ error: "weak_password" }, 400);
+    }
+    passwordHash = await hashPassword(validatedPassword);
+  }
+
+  const userRow = await env.DB.prepare(
+    `SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?1`,
+  )
+    .bind(verified.claims.sub)
+    .first<UserRow>();
+  if (!userRow) {
+    return authJson({ error: "invalid_setup_token" }, 401);
+  }
+
+  if (userRow.ckey !== null) {
+    if (userRow.ckey !== keyInfo.ckey) {
+      return authJson({ error: "profile_already_completed" }, 409);
+    }
+    const nextPasswordHash = userRow.password_hash ?? passwordHash;
+    if (passwordHash && !userRow.password_hash) {
+      await env.DB.prepare("UPDATE users SET password_hash = ?1, last_login_at_ms = ?2 WHERE id = ?3")
+        .bind(passwordHash, nowMs, userRow.id)
+        .run();
+    }
+    const user = buildAuthUser({
+      ...userRow,
+      password_hash: nextPasswordHash,
+      email_verified: 1,
+      last_login_at_ms: nowMs,
+    });
+    const { passport, claims } = await issueUserPassport(env, user, nowMs);
+    return authJson({ ok: true, passport, claims, user }, 200);
+  }
+
+  const existingByCkey = await env.DB.prepare("SELECT id FROM users WHERE ckey = ?1 AND id <> ?2")
+    .bind(keyInfo.ckey, userRow.id)
+    .first<{ id: string }>();
+  if (existingByCkey) {
+    return authJson({ error: "ckey_taken" }, 409);
+  }
+
+  try {
+    const updateRes = await env.DB.prepare(
+      `UPDATE users
+       SET ckey = ?1,
+           display_key = ?2,
+           password_hash = COALESCE(?3, password_hash),
+           email_verified = 1,
+           last_login_at_ms = ?4
+       WHERE id = ?5 AND ckey IS NULL`,
+    )
+      .bind(keyInfo.ckey, keyInfo.key, passwordHash, nowMs, userRow.id)
+      .run();
+    if ((updateRes.meta?.changes ?? 0) !== 1) {
+      return authJson({ error: "profile_already_completed" }, 409);
+    }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if (msg.includes("ckey") || msg.includes("unique")) {
+      return authJson({ error: "ckey_taken" }, 409);
+    }
+    throw error;
+  }
+
+  const user = buildAuthUser({
+    ...userRow,
+    ckey: keyInfo.ckey,
+    display_key: keyInfo.key,
+    password_hash: passwordHash ?? userRow.password_hash,
+    email_verified: 1,
+    last_login_at_ms: nowMs,
+  });
+  const { passport, claims } = await issueUserPassport(env, user, nowMs);
+  return authJson({ ok: true, passport, claims, user }, 200);
+}
+
+export async function handleSetPassword(request: Request, env: HubEnv): Promise<Response> {
+  const nowMs = getNowMs(env);
+  const auth = await authenticatePassportBearer(request, env, nowMs);
+  if (!auth.ok) {
+    return auth.response;
+  }
+  const body = await readBoundedAuthJson(request);
+  if (!body) {
+    return authJson({ error: "invalid_json" }, 400);
+  }
+  const rawPassword = body["password"] !== undefined ? body["password"] : body["new_password"];
+  const newPassword = validateNewPassword(rawPassword);
+  if (!newPassword) {
+    return authJson({ error: "weak_password" }, 400);
+  }
+
+  const userRow = await env.DB.prepare(
+    `SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?1`,
+  )
+    .bind(auth.claims.sub)
+    .first<UserRow>();
+  if (!userRow) {
+    return authJson({ error: "invalid_passport" }, 401);
+  }
+  if (!userRow.email || !userRow.email_verified) {
+    return authJson({ error: "email_required" }, 400);
+  }
+
+  const passwordHash = await hashPassword(newPassword);
+  await env.DB.prepare("UPDATE users SET password_hash = ?1 WHERE id = ?2")
+    .bind(passwordHash, userRow.id)
+    .run();
+
+  const user = buildAuthUser({ ...userRow, password_hash: passwordHash });
+  const { passport, claims } = await issueUserPassport(env, user, nowMs);
+  return authJson({ ok: true, passport, claims, user }, 200);
 }
 
 export async function handleRegister(request: Request, env: HubEnv): Promise<Response> {
@@ -760,15 +1093,23 @@ export async function handleRegister(request: Request, env: HubEnv): Promise<Res
     return authJson({ error: "ckey_taken" }, 409);
   }
 
-  const existingByEmail = await env.DB.prepare("SELECT id FROM users WHERE email = ?1")
+  const existingByEmail = await env.DB.prepare(
+    `SELECT ${USER_SELECT_COLS} FROM users WHERE email = ?1`,
+  )
     .bind(email)
-    .first<{ id: string }>();
-  if (existingByEmail) {
+    .first<UserRow>();
+  const canCompleteDraft = Boolean(
+    existingByEmail &&
+      existingByEmail.ckey === null &&
+      existingByEmail.byond_ckey === null &&
+      existingByEmail.password_hash === null,
+  );
+  if (existingByEmail && !canCompleteDraft) {
     return authJson({ error: "email_taken" }, 409);
   }
 
   const passwordHash = await hashPassword(password);
-  const userId = crypto.randomUUID();
+  const userId = existingByEmail?.id ?? crypto.randomUUID();
 
   const consumeRes = await env.DB.prepare(
     `UPDATE email_codes
@@ -783,13 +1124,23 @@ export async function handleRegister(request: Request, env: HubEnv): Promise<Res
   }
 
   try {
-    await env.DB.prepare(
-      `INSERT INTO users
-         (id, email, ckey, display_key, password_hash, email_verified, created_at_ms, last_login_at_ms)
-       VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)`,
-    )
-      .bind(userId, email, keyInfo.ckey, keyInfo.key, passwordHash, nowMs)
-      .run();
+    if (canCompleteDraft) {
+      await env.DB.prepare(
+        `UPDATE users
+         SET ckey = ?1, display_key = ?2, password_hash = ?3, email_verified = 1, last_login_at_ms = ?4
+         WHERE id = ?5 AND ckey IS NULL`,
+      )
+        .bind(keyInfo.ckey, keyInfo.key, passwordHash, nowMs, userId)
+        .run();
+    } else {
+      await env.DB.prepare(
+        `INSERT INTO users
+           (id, email, ckey, display_key, password_hash, email_verified, created_at_ms, last_login_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)`,
+      )
+        .bind(userId, email, keyInfo.ckey, keyInfo.key, passwordHash, nowMs)
+        .run();
+    }
   } catch (error) {
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
     if (msg.includes("ckey")) {
@@ -887,6 +1238,21 @@ export async function handleLogin(request: Request, env: HubEnv): Promise<Respon
   await env.DB.prepare("UPDATE users SET last_login_at_ms = ?1 WHERE id = ?2")
     .bind(nowMs, userRow.id)
     .run();
+
+  if (!userRow.ckey && !userRow.byond_ckey) {
+    const { setupToken, expiresIn } = await issueUserSetupToken(env, userRow.id, email, nowMs);
+    return authJson(
+      {
+        ok: true,
+        needs_username: true,
+        setup_token: setupToken,
+        email,
+        has_password: true,
+        expires_in: expiresIn,
+      },
+      200,
+    );
+  }
 
   const user = buildAuthUser({ ...userRow, last_login_at_ms: nowMs });
   const { passport, claims } = await issueUserPassport(env, user, nowMs);
@@ -1388,9 +1754,14 @@ export async function handleByondBindDmrun(request: Request, env: HubEnv): Promi
   if (!email) {
     return authJson({ error: "invalid_email" }, 400);
   }
-  const password = validateNewPassword(body["password"]);
-  if (!password) {
-    return authJson({ error: "weak_password" }, 400);
+  const rawPassword = body["password"];
+  let passwordHash: string | null = null;
+  if (rawPassword !== undefined && rawPassword !== null && rawPassword !== "") {
+    const validatedPassword = validateNewPassword(rawPassword);
+    if (!validatedPassword) {
+      return authJson({ error: "weak_password" }, 400);
+    }
+    passwordHash = await hashPassword(validatedPassword);
   }
 
   const rawKey = body["key"];
@@ -1426,7 +1797,7 @@ export async function handleByondBindDmrun(request: Request, env: HubEnv): Promi
     return authJson({ error: "ckey_taken" }, 409);
   }
 
-  const passwordHash = await hashPassword(password);
+  const effectivePasswordHash = passwordHash ?? userRow.password_hash;
   const consumeRes = await env.DB.prepare(
     `UPDATE email_codes
      SET used = 1
@@ -1442,7 +1813,7 @@ export async function handleByondBindDmrun(request: Request, env: HubEnv): Promi
   try {
     await env.DB.prepare(
       `UPDATE users
-       SET email = ?1, password_hash = ?2, email_verified = 1, ckey = ?3, display_key = ?4
+       SET email = ?1, password_hash = COALESCE(?2, password_hash), email_verified = 1, ckey = ?3, display_key = ?4
        WHERE id = ?5`,
     )
       .bind(email, passwordHash, keyInfo.ckey, keyInfo.key, userRow.id)
@@ -1461,7 +1832,7 @@ export async function handleByondBindDmrun(request: Request, env: HubEnv): Promi
   const user = buildAuthUser({
     ...userRow,
     email,
-    password_hash: passwordHash,
+    password_hash: effectivePasswordHash,
     email_verified: 1,
     ckey: keyInfo.ckey,
     display_key: keyInfo.key,

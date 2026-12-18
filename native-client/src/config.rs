@@ -1053,6 +1053,8 @@ pub struct HubPassportSummary {
     pub byond_display_key: Option<String>,
     pub byond_verified: bool,
     pub has_dmrun_account: bool,
+    #[serde(default)]
+    pub has_password: Option<bool>,
     pub exp: i64,
 }
 
@@ -1076,6 +1078,8 @@ struct RawHubPassportClaims {
     byond_verified: bool,
     #[serde(default)]
     has_dmrun_account: Option<bool>,
+    #[serde(default)]
+    has_password: Option<bool>,
     #[serde(default)]
     iat: Option<i64>,
     exp: i64,
@@ -1159,6 +1163,7 @@ pub fn decode_hub_passport_summary_at(raw: &str, now_secs: i64) -> Option<HubPas
         byond_display_key,
         byond_verified: raw_claims.byond_verified,
         has_dmrun_account,
+        has_password: raw_claims.has_password,
         exp: raw_claims.exp,
     })
 }

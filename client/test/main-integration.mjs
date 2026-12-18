@@ -646,11 +646,12 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
   await t.test('empty-iframe map-only submap popups never steal focus and clip overhanging sprites on opaque background (#198-1, #198-6)', async st => {
     const view = get('view');
     view.focus();
-    // Register popupwindow in skin, winclone it for an AI 1984 camera popup (no browse HTML).
+    // Register popupwindow in skin (even with can-resize=false as in TG/SPLURT skin.dmf),
+    // winclone it for an AI 1984 camera popup (no browse HTML), and verify free resizing scales the submap canvas.
     game.skin = {
       windows: {
         popupwindow: {
-          elems: [{ id: 'popupwindow', type: 'MAIN', title: '1984 Camera', size: '224x224', titlebar: 'true' }],
+          elems: [{ id: 'popupwindow', type: 'MAIN', title: '1984 Camera', size: '224x224', titlebar: 'true', 'can-resize': 'false' }],
         },
       },
     };
@@ -665,6 +666,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(popup.box.dataset.mapOnly, '1');
     assert.equal(popup.frame.tabIndex, -1);
     assert.equal(popup.frame.style.pointerEvents, 'none');
+    assert.ok(popup.box.children.some(c => c.dataset?.resizeEdge === 'se'), 'map-only popup must enable resize handles even when popupwindow skin has can-resize=false');
 
     // Verify drawSubMaps paints opaque background, ignores firealarm px=+26 overhang for bounds, and clips viewport.
     const floorPath = 'submap-floor-198.dmi';
@@ -709,6 +711,18 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.ok(opsLog.some(e => e[0] === 'rect' && e[1] === 0 && e[2] === 0 && e[3] === 224 && e[4] === 224), 'clips to camera viewport');
     assert.ok(opsLog.some(e => e[0] === 'clip'), 'applies viewport clip');
     assert.equal(opsLog.filter(e => e[0] === 'save').length, opsLog.filter(e => e[0] === 'restore').length, 'balanced save/restore');
+    // Dragging the SE resize handle must scale the submap canvas dynamically (both growing and shrinking).
+    game.floating.resize('camera_1984', 'se', 112, 112);
+    assert.equal(sub.canvas.width, 336);
+    assert.equal(sub.canvas.height, 336);
+    assert.equal(sub.canvas.style.width, '336px');
+    assert.equal(sub.canvas.style.height, '336px');
+    opsLog.length = 0;
+    game.drawSubMaps(0);
+    assert.ok(opsLog.some(e => e[0] === 'setTransform' && Math.abs(e[1] - 1.5) < 1e-6 && Math.abs(e[4] - 1.5) < 1e-6), 'submap scales smoothly to 1.5x when enlarged');
+    game.floating.resize('camera_1984', 'se', -168, -168);
+    assert.equal(sub.canvas.width, 168);
+    assert.equal(sub.canvas.height, 168);
     game.closeWindow('camera_1984');
   });
 

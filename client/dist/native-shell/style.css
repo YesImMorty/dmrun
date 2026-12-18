@@ -2413,6 +2413,60 @@ body:is([data-launcher-mode="web"], [data-native-mode]) {
 #dm-auth-email-scope label:has(:checked) { color: var(--fg); }
 #dm-auth-token { min-width: 0; min-height: 96px; }
 #dm-auth-token:focus { outline: 2px solid var(--accent); }
+.dm-auth-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.dm-auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.dm-auth-divider::before,
+.dm-auth-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.dm-auth-secondary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dm-auth-advanced {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  margin-top: 2px;
+}
+.dm-auth-advanced > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+}
+.dm-auth-advanced > summary:hover { color: var(--fg); }
+.dm-auth-advanced[open] > summary { margin-bottom: 8px; color: var(--fg); }
+.dm-inline-pw-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.dm-setup-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg);
+}
 @media (max-width: 480px) {
   .dm-modal-back:has(#dm-auth-modal) { padding: 10px; }
   #dm-auth-modal .dm-modal-head { padding-block: 10px; }
@@ -4931,6 +4985,13 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
 .win iframe { display: block; border: 0; background: #fff; color-scheme: light; }
 .win:not(.framed) iframe { background: transparent; }
 .win.win-map-only iframe { background: #000; pointer-events: none; }
+.win.win-map-only [data-resize-edge="se"] {
+  background: linear-gradient(135deg, transparent 45%, rgb(255 255 255 / .38) 45% 53%, transparent 53% 65%, rgb(255 255 255 / .55) 65% 73%, transparent 73%);
+  border-bottom-right-radius: 7px;
+  opacity: .72;
+  transition: opacity .15s;
+}
+.win.win-map-only [data-resize-edge="se"]:hover { opacity: 1; }
 .win-hidden { opacity: 0; pointer-events: none; }
 .win-hidden iframe { pointer-events: none; }
 .win-utility { display: none; }

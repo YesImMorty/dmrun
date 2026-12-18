@@ -1325,7 +1325,9 @@ export abstract class InGameShellController {
     }
 
     const options = skinWindowOptions(p);
-    if (p['can-resize'] !== undefined || p.can_resize !== undefined) this.floating.setCanResize(w.id, options.canResize);
+    if (p['can-resize'] !== undefined || p.can_resize !== undefined) {
+      this.floating.setCanResize(w.id, this.isMapOnlyWindow(w) ? true : options.canResize);
+    }
     if (p['can-close'] !== undefined) {
       w.canClose = options.canClose;
       if (w.closeButton) w.closeButton.hidden = !options.canClose;
@@ -1684,24 +1686,32 @@ export abstract class InGameShellController {
   protected syncSubMaps(w: GameWindow): void {
     const ox = w.frame.offsetLeft;
     const oy = w.frame.offsetTop;
+    const mapOnly = this.isMapOnlyWindow(w);
+    const bounds = mapOnly ? this.floating.getBounds(w.id) : undefined;
+    const frameW = bounds ? Math.max(0, Math.round(bounds.width - (w.chrome?.width ?? 0))) : Math.max(0, Math.round(parseFloat(w.frame.style.width) || 0));
+    const frameH = bounds ? Math.max(0, Math.round(bounds.height - (w.chrome?.height ?? 0))) : Math.max(0, Math.round(parseFloat(w.frame.style.height) || 0));
+    let resized = false;
     for (const m of this.subMaps.values()) {
       if (m.parent !== w.id) continue;
       if (m.canvas.parentElement !== w.box) w.box.append(m.canvas);
-      const cssW = Math.max(0, Math.round(m.size[0]));
-      const cssH = Math.max(0, Math.round(m.size[1]));
+      const cssW = mapOnly && frameW > 0 ? frameW : Math.max(0, Math.round(m.size[0]));
+      const cssH = mapOnly && frameH > 0 ? frameH : Math.max(0, Math.round(m.size[1]));
+      const left = mapOnly ? ox : ox + m.pos[0];
+      const top = mapOnly ? oy : oy + m.pos[1];
       Object.assign(m.canvas.style, {
-        left: `${Math.round(ox + m.pos[0])}px`,
-        top: `${Math.round(oy + m.pos[1])}px`,
+        left: `${Math.round(left)}px`,
+        top: `${Math.round(top)}px`,
         width: `${cssW}px`,
         height: `${cssH}px`,
-        clipPath: m.clip ? `inset(${Math.round(m.clip[0])}px ${Math.round(m.clip[1])}px ${Math.round(m.clip[2])}px ${Math.round(m.clip[3])}px)` : '',
+        clipPath: !mapOnly && m.clip ? `inset(${Math.round(m.clip[0])}px ${Math.round(m.clip[1])}px ${Math.round(m.clip[2])}px ${Math.round(m.clip[3])}px)` : '',
       });
       const width = Math.max(1, cssW);
       const height = Math.max(1, cssH);
-      if (m.canvas.width !== width) m.canvas.width = width;
-      if (m.canvas.height !== height) m.canvas.height = height;
+      if (m.canvas.width !== width) { m.canvas.width = width; resized = true; }
+      if (m.canvas.height !== height) { m.canvas.height = height; resized = true; }
       m.canvas.hidden = !!m.hidden || cssW <= 0 || cssH <= 0;
     }
+    if (resized) this.scheduleSubmapDraw();
   }
 
   protected applySubMapSync(from: GameWindow, sync: SubMapSyncPayload): void {
@@ -1755,6 +1765,9 @@ export abstract class InGameShellController {
     if (p['background-color'] !== undefined) {
       m.background = sanitizeSubmapColor(p['background-color']);
       this.subMapBg.set(key, m.background);
+    }
+    if (this.isMapOnlyWindow(w) && !w.docked && !w.overlay && !w.selfManaged) {
+      this.floating.setCanResize(w.id, true);
     }
     this.syncSubMaps(w);
     this.updateWindowInput(w, this.shown(w));
