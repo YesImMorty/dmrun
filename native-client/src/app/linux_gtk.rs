@@ -1,11 +1,16 @@
+use super::linux_wayland_render::{
+    WaylandCompositorCmd, WaylandRenderHandle, WaylandRenderMail, desired_wayland_frame_latency,
+};
 use super::*;
 use crate::native_webview::StageViewportRect;
 use crate::native_webview::linux_gtk::{
-    LinuxGtkHostHandle, LinuxGtkOverlayHost, LinuxTickControl, LinuxWakeSchedule,
+    LinuxGtkHostHandle, LinuxGtkOverlayHost, LinuxTickControl,
 };
 use crate::native_webview::linux_wayland::{
-    compute_wayland_buffer_size, compute_wayland_physical_stage_rect,
+    WaylandWakeFd, compute_wayland_buffer_size, compute_wayland_physical_stage_rect,
 };
+use crate::render::RenderSettings;
+use crate::scene::{AnimationState, FlattenAnimCtx, extract_submap_batches_from_view};
 
 /// Select the optimal Wayland Vulkan swapchain present mode:
 /// `Mailbox` -> `Immediate` -> `Fifo` (fallback first available).
@@ -243,40 +248,47 @@ pub(crate) fn resolve_wayland_subsurface_layout(
 }
 
 enum LinuxPresenter {
-    WaylandSwapchain {
-        surface: wgpu::Surface<'static>,
-        surface_config: wgpu::SurfaceConfiguration,
-        present_modes: Vec<wgpu::PresentMode>,
-        clear_color: wgpu::Color,
-        pending_gpu_frames: Arc<AtomicU32>,
-        resize_debouncer: SwapchainResizeDebouncer,
-        last_geom: (i32, i32, u64),
-        last_sub_rect: Option<(i32, i32, i32, i32)>,
-        last_logical_grid: Option<[u32; 2]>,
+    WaylandThreaded {
+        handle: WaylandRenderHandle,
+        local_anim: AnimationState,
+        last_sent_view_rev: u64,
+        last_sent_view_some: bool,
+        last_sent_smooth_camera: bool,
+        last_sent_render: RenderSettings,
+        last_sent_focused: bool,
+        last_sent_alloc: (i32, i32, u64),
+        last_sent_stage: Option<StageRectInfo>,
+        last_sent_drag_active: bool,
+        last_sent_bench_some: bool,
+        last_sent_map_format: Option<i32>,
+        last_telemetry: RenderTelemetry,
         revealed: bool,
-        surface_dirty: bool,
     },
     CairoReadback {
+        gpu_and_comp: (GpuContext, WgpuCompositor),
         bgra: bool,
         presented_size: Option<(u32, u32)>,
         stage_changed_since_present: bool,
     },
 }
 
-/// Owns the active Linux GPU context + presenter and enforces strict teardown order:
-/// 1. Drop `LinuxPresenter` (dropping `wgpu::Surface<'static>` FIRST!).
-/// 2. Drop `GpuContext` + `WgpuCompositor`.
-/// 3. Tear down the Wayland `wl_subsurface` + `child_surface` + `GSource` (idempotent).
+/// Owns the active Linux GPU presenter and enforces strict teardown order:
+/// 1. Drop `LinuxPresenter` (joining the Wayland render thread so it drops `wgpu::Surface<'static>`,
+///    `WgpuCompositor`, and `GpuContext` FIRST!).
+/// 2. Tear down the Wayland `wl_subsurface` + `child_surface` + `GSource` (idempotent).
 struct LinuxGpuSession {
     presenter: Option<LinuxPresenter>,
-    gpu_and_comp: Option<(GpuContext, WgpuCompositor)>,
     gtk_handle: LinuxGtkHostHandle,
 }
 
 impl LinuxGpuSession {
     fn teardown(&mut self) {
-        self.presenter.take();
-        self.gpu_and_comp.take();
+        if let Some(mut presenter) = self.presenter.take() {
+            if let LinuxPresenter::WaylandThreaded { handle, .. } = &mut presenter {
+                handle.shutdown();
+            }
+            drop(presenter);
+        }
         self.gtk_handle.teardown_wayland_subsurface();
     }
 }
@@ -375,7 +387,6 @@ impl DmrunApp {
 
         let mut session = LinuxGpuSession {
             presenter: None,
-            gpu_and_comp: None,
             gtk_handle: host.handle(),
         };
 
@@ -422,13 +433,21 @@ impl DmrunApp {
                                 map_tight,
                             );
                             let clear_color = clear_color_for_alpha_mode(alpha_mode);
-                            let (alloc_w, alloc_h, _) =
+                            let (alloc_w, alloc_h, gtk_scale_int) =
                                 host.handle().window_logical_size_and_scale();
                             let eff_scale = host.handle().wayland_effective_scale();
                             let (buf_w, buf_h) = host
                                 .handle()
                                 .sync_wayland_geometry()
                                 .unwrap_or((init_w.max(1), init_h.max(1)));
+                            let init_effective_vsync = effective_swapchain_vsync(
+                                app.config.render.vsync,
+                                app.config.render.max_fps,
+                            );
+                            let init_latency = desired_wayland_frame_latency(
+                                gpu.info.is_software(),
+                                init_effective_vsync,
+                            );
                             let surface_config = wgpu::SurfaceConfiguration {
                                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                                 format,
@@ -437,39 +456,120 @@ impl DmrunApp {
                                 present_mode,
                                 alpha_mode,
                                 view_formats: vec![],
-                                desired_maximum_frame_latency: desired_frame_latency_for_gpu(
-                                    gpu.info.is_software(),
-                                ),
+                                desired_maximum_frame_latency: init_latency,
                             };
                             surface.configure(&gpu.device, &surface_config);
-                            let comp = WgpuCompositor::new_for_gpu(&gpu, 480, 480);
-                            app.cached_webview_backend =
-                                "linux-wayland-subsurface-webkit".to_string();
-                            tracing::info!(
-                                "Wayland zero-copy Vulkan SwapChain active (size={}x{}, scale={:.3}, format={:?}, present={:?}, alpha={:?}, map_tight={}, latency={})",
-                                surface_config.width,
-                                surface_config.height,
-                                eff_scale,
-                                surface_config.format,
-                                surface_config.present_mode,
-                                surface_config.alpha_mode,
-                                map_tight,
-                                surface_config.desired_maximum_frame_latency,
-                            );
-                            session.gpu_and_comp = Some((gpu, comp));
-                            session.presenter = Some(LinuxPresenter::WaylandSwapchain {
-                                surface,
-                                surface_config,
-                                present_modes: caps.present_modes,
-                                clear_color,
-                                pending_gpu_frames: Arc::new(AtomicU32::new(0)),
-                                resize_debouncer: SwapchainResizeDebouncer::new(),
-                                last_geom: (alloc_w, alloc_h, eff_scale.to_bits()),
-                                last_sub_rect: None,
-                                last_logical_grid: None,
-                                revealed: false,
-                                surface_dirty: true,
-                            });
+                            let mut comp = WgpuCompositor::new_for_gpu(&gpu, 480, 480);
+                            comp.set_viewport_config(app.effective_viewport_config());
+                            comp.set_map_format(app.map_format);
+
+                            let init_mail = WaylandRenderMail {
+                                render_settings: app.config.render.clone(),
+                                window_focused: app.window_focused,
+                                alloc_w,
+                                alloc_h,
+                                gtk_scale: gtk_scale_int as f64,
+                                stage_rect: app.stage_rect,
+                                drag_ghost_ops: None,
+                                bench_extras: app
+                                    .bench
+                                    .as_ref()
+                                    .and_then(|b| b.synthetic_extras.clone()),
+                                server_wt_anchor: app.server_wt_anchor,
+                                replay_time_ds: None,
+                                telemetry_stream_enabled: app.telemetry_stream_enabled
+                                    || app.workspace.show_perf_hud,
+                                pending_vsync_reconfigure: false,
+                                swapchain_dirty: true,
+                                cmds: Vec::new(),
+                            };
+
+                            match WaylandWakeFd::new().map(Arc::new).and_then(|wake| {
+                                let clock = host
+                                    .handle()
+                                    .take_wayland_render_clock(Arc::clone(&wake))
+                                    .ok_or_else(|| {
+                                        "Failed to detach Wayland render clock".to_string()
+                                    })?;
+                                let surface_w = surface_config.width;
+                                let surface_h = surface_config.height;
+                                let surface_fmt = surface_config.format;
+                                let surface_pm = surface_config.present_mode;
+                                let surface_alpha = surface_config.alpha_mode;
+                                let surface_lat = surface_config.desired_maximum_frame_latency;
+                                let handle = WaylandRenderHandle::spawn(
+                                    gpu,
+                                    surface,
+                                    surface_config,
+                                    caps.present_modes,
+                                    clear_color,
+                                    comp,
+                                    clock,
+                                    app.assets.clone(),
+                                    wake,
+                                    app.start_instant,
+                                    init_mail,
+                                )?;
+                                Ok((
+                                    handle,
+                                    surface_w,
+                                    surface_h,
+                                    surface_fmt,
+                                    surface_pm,
+                                    surface_alpha,
+                                    surface_lat,
+                                ))
+                            }) {
+                                Ok((
+                                    handle,
+                                    surface_w,
+                                    surface_h,
+                                    surface_fmt,
+                                    surface_pm,
+                                    surface_alpha,
+                                    surface_lat,
+                                )) => {
+                                    app.cached_webview_backend =
+                                        "linux-wayland-subsurface-webkit".to_string();
+                                    tracing::info!(
+                                        "Wayland zero-copy Vulkan SwapChain active (threaded, size={}x{}, scale={:.3}, format={:?}, present={:?}, alpha={:?}, map_tight={}, latency={})",
+                                        surface_w,
+                                        surface_h,
+                                        eff_scale,
+                                        surface_fmt,
+                                        surface_pm,
+                                        surface_alpha,
+                                        map_tight,
+                                        surface_lat,
+                                    );
+                                    session.presenter = Some(LinuxPresenter::WaylandThreaded {
+                                        handle,
+                                        local_anim: AnimationState::default(),
+                                        last_sent_view_rev: u64::MAX,
+                                        last_sent_view_some: false,
+                                        last_sent_smooth_camera: app.camera.smooth_camera,
+                                        last_sent_render: app.config.render.clone(),
+                                        last_sent_focused: app.window_focused,
+                                        last_sent_alloc: (alloc_w, alloc_h, eff_scale.to_bits()),
+                                        last_sent_stage: app.stage_rect,
+                                        last_sent_drag_active: false,
+                                        last_sent_bench_some: app
+                                            .bench
+                                            .as_ref()
+                                            .and_then(|b| b.synthetic_extras.as_ref())
+                                            .is_some(),
+                                        last_sent_map_format: app.map_format,
+                                        last_telemetry: RenderTelemetry::default(),
+                                        revealed: false,
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Wayland render thread startup failed ({err}); falling back to async Cairo readback"
+                                    );
+                                    host.handle().disable_wayland_subsurface();
+                                }
+                            }
                         } else {
                             tracing::warn!(
                                 "Wayland Vulkan surface reported no supported formats; falling back to async Cairo readback"
@@ -490,7 +590,7 @@ impl DmrunApp {
 
             // Fallback path (X11, non-Vulkan, or `DMRUN_DISABLE_WAYLAND_SUBSURFACE=1`):
             // headless wgpu + async 3-slot BGRA Cairo readback.
-            if session.gpu_and_comp.is_none() {
+            if session.presenter.is_none() {
                 let gpu = GpuContext::initialize_headless_with_preference(gpu_pref)?;
                 configure_gpu_budgets_and_autotune(
                     &mut app,
@@ -506,8 +606,8 @@ impl DmrunApp {
                             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                         );
                 let comp = WgpuCompositor::new_for_gpu(&gpu, 480, 480);
-                session.gpu_and_comp = Some((gpu, comp));
                 session.presenter = Some(LinuxPresenter::CairoReadback {
+                    gpu_and_comp: (gpu, comp),
                     bgra,
                     presented_size: None,
                     stage_changed_since_present: true,
@@ -516,6 +616,10 @@ impl DmrunApp {
         }
 
         let gpu_info = app.cached_gpu_info.clone();
+        let is_wayland_threaded = matches!(
+            session.presenter.as_ref(),
+            Some(LinuxPresenter::WaylandThreaded { .. })
+        );
         tracing::info!(
             "Linux GTK Frameless Overlay + WebKitGTK 4.1 active (mode={}, presenter={}, gpu={} [{} / {}])",
             if is_game_window {
@@ -524,7 +628,7 @@ impl DmrunApp {
                 "launcher"
             },
             match session.presenter.as_ref() {
-                Some(LinuxPresenter::WaylandSwapchain { .. }) => "wayland-vulkan-subsurface",
+                Some(LinuxPresenter::WaylandThreaded { .. }) => "wayland-vulkan-subsurface-threaded",
                 Some(LinuxPresenter::CairoReadback { .. }) => "cairo-bgra-readback",
                 None => "webview-only",
             },
@@ -537,23 +641,17 @@ impl DmrunApp {
         let mut saw_vsync = false;
         let mut last_render = Instant::now() - Duration::from_millis(20);
         let mut last_fps_sample = Instant::now();
-        let mut last_wayland_perf_log = Instant::now();
-        let mut wayland_present_count: u64 = 0;
-        let mut wayland_skip_count: u64 = 0;
-        let mut wayland_vsync_count: u64 = 0;
-        let mut wayland_busy_count: u64 = 0;
-        let mut sum_render_us: u64 = 0;
-        let mut sum_acquire_us: u64 = 0;
-        let mut sum_submit_us: u64 = 0;
-        let mut sum_vk_present_us: u64 = 0;
-        let mut sum_poll_us: u64 = 0;
-        let mut sum_cfg_us: u64 = 0;
-        let mut cfg_count: u64 = 0;
         let mut next_present_at: Option<Instant> = None;
+        let mut feedback_samples: Vec<f32> = Vec::with_capacity(64);
+        let poll_interval = if is_wayland_threaded {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(16)
+        };
 
         host.run_with_frame_timing(
             is_game_window,
-            Duration::from_millis(16),
+            poll_interval,
             move |gtk_handle, timing| {
                 let from_vsync = timing.is_some();
                 if from_vsync {
@@ -566,32 +664,21 @@ impl DmrunApp {
                 let now_ms = now_s * 1000.0;
                 let time_ds = app.current_time_ds(now_ms, now_s);
 
-                // Pump async readback (Cairo path) or non-blocking device poll (Wayland path) first.
+                // Pump async readback (Cairo fallback path only; Wayland Vulkan runs on its own thread).
                 let mut presented_async = false;
-                if let (Some((gpu, compositor)), Some(presenter)) =
-                    (session.gpu_and_comp.as_mut(), session.presenter.as_mut())
+                if let Some(LinuxPresenter::CairoReadback {
+                    gpu_and_comp: (gpu, compositor),
+                    bgra,
+                    ..
+                }) = session.presenter.as_mut()
                 {
-                    match presenter {
-                        LinuxPresenter::CairoReadback { bgra, .. } => {
-                            let is_bgra = *bgra;
-                            presented_async = compositor.poll_async_readback_with(
-                                &gpu.device,
-                                |w, h, padded_bpr, rgba| {
-                                    gtk_handle.present_mapped(w, h, padded_bpr, rgba, is_bgra);
-                                },
-                            );
-                        }
-                        LinuxPresenter::WaylandSwapchain { .. } => {
-                            if tracing::enabled!(tracing::Level::DEBUG) {
-                                let t0 = Instant::now();
-                                gpu.device.poll(wgpu::Maintain::Poll);
-                                sum_poll_us =
-                                    sum_poll_us.saturating_add(t0.elapsed().as_micros() as u64);
-                            } else {
-                                gpu.device.poll(wgpu::Maintain::Poll);
-                            }
-                        }
-                    }
+                    let is_bgra = *bgra;
+                    presented_async = compositor.poll_async_readback_with(
+                        &gpu.device,
+                        |w, h, padded_bpr, rgba| {
+                            gtk_handle.present_mapped(w, h, padded_bpr, rgba, is_bgra);
+                        },
+                    );
                 }
                 if presented_async {
                     let sample_ms = (now - last_fps_sample).as_secs_f32() * 1000.0;
@@ -653,22 +740,31 @@ impl DmrunApp {
                 }
                 app.drain_network_events(now_ms);
                 app.poll_web_launcher_bg();
-                app.drain_ui_bridge_events(
-                    session.gpu_and_comp.as_mut().map(|(_, c)| c),
-                    now_ms,
-                    now_s,
-                    time_ds,
-                );
+                match session.presenter.as_mut() {
+                    Some(LinuxPresenter::WaylandThreaded { local_anim, .. }) => {
+                        let vcfg = app.effective_viewport_config();
+                        app.drain_ui_bridge_events_with_anim(vcfg, local_anim, now_ms, now_s, time_ds);
+                    }
+                    Some(LinuxPresenter::CairoReadback {
+                        gpu_and_comp: (_, compositor),
+                        ..
+                    }) => {
+                        app.drain_ui_bridge_events(Some(compositor), now_ms, now_s, time_ds);
+                    }
+                    None => {
+                        app.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
+                    }
+                }
                 app.poll_audio();
-                if let Some((_, compositor)) = session.gpu_and_comp.as_mut() {
+
+                if let Some(LinuxPresenter::CairoReadback {
+                    gpu_and_comp: (_, compositor),
+                    ..
+                }) = session.presenter.as_mut()
+                {
                     app.flush_pending_animations(compositor, dt as f64, now_s);
                     app.flush_compositor_updates(compositor, now_s, time_ds);
                 }
-                app.push_status_telemetry(&gpu_info, dt);
-                app.push_telemetry_if_enabled(
-                    &gpu_info,
-                    session.gpu_and_comp.as_ref().map(|(_, c)| &c.telemetry),
-                );
 
                 if app.pending_window_drag {
                     app.pending_window_drag = false;
@@ -705,8 +801,8 @@ impl DmrunApp {
                         bridge.shutdown();
                     }
                     app.rt.shutdown_bounded();
-                    // CRITICAL ORDER: drop wgpu::Surface -> drop GPU/compositor -> tear down
-                    // Wayland subsurface BEFORE gtk::main_quit() hides/destroys the GTK window!
+                    // CRITICAL ORDER: join Wayland render thread (dropping wgpu::Surface + GPU)
+                    // -> tear down Wayland subsurface BEFORE gtk::main_quit() destroys the window!
                     session.teardown();
                     return LinuxTickControl {
                         keep_running: false,
@@ -714,737 +810,444 @@ impl DmrunApp {
                     };
                 }
 
-                if let (Some((gpu, compositor)), Some(presenter)) =
-                    (session.gpu_and_comp.as_mut(), session.presenter.as_mut())
-                {
-                    match presenter {
-                        LinuxPresenter::WaylandSwapchain {
-                            surface,
-                            surface_config,
-                            present_modes,
-                            clear_color,
-                            pending_gpu_frames,
-                            resize_debouncer,
-                            last_geom,
-                            last_sub_rect,
-                            last_logical_grid,
-                            revealed,
-                            surface_dirty,
-                        } => {
-                            if !gtk_handle.has_wayland_subsurface() {
-                                return LinuxTickControl {
-                                    keep_running: true,
-                                    wants_high_rate_poll: false,
-                                };
-                            }
-
-                            let perf_debug = tracing::enabled!(tracing::Level::DEBUG);
-                            let effective_scale = gtk_handle.wayland_effective_scale();
-                            let has_viewport = gtk_handle.has_wayland_viewport();
-                            let pref_scale_120 = gtk_handle.wayland_preferred_scale_120();
-                            let logical = app.camera.logical_view_size();
-                            let logical_grid = [
-                                logical.x.get().round().max(1.0) as u32,
-                                logical.y.get().round().max(1.0) as u32,
-                            ];
-                            let logical_grid_changed = *last_logical_grid != Some(logical_grid);
-                            let cfg = compositor.viewport_config();
-                            let target_mode = select_wayland_present_mode(present_modes);
-
-                            // Helper to reconfigure Vulkan swapchain while recording debug timing.
-                            let mut configure_swapchain =
-                                |cfg_mut: &mut wgpu::SurfaceConfiguration, w: u32, h: u32| {
-                                    let nw = w.max(1);
-                                    let nh = h.max(1);
-                                    if cfg_mut.width == nw
-                                        && cfg_mut.height == nh
-                                        && cfg_mut.present_mode == target_mode
-                                    {
-                                        return;
-                                    }
-                                    let t_cfg = perf_debug.then(Instant::now);
-                                    cfg_mut.width = nw;
-                                    cfg_mut.height = nh;
-                                    cfg_mut.present_mode = target_mode;
-                                    surface.configure(&gpu.device, cfg_mut);
-                                    if let Some(t0) = t_cfg {
-                                        sum_cfg_us = sum_cfg_us
-                                            .saturating_add(t0.elapsed().as_micros() as u64);
-                                        cfg_count = cfg_count.saturating_add(1);
-                                    }
-                                    *surface_dirty = true;
-                                };
-
-                            let stage_bounds_phys = if has_viewport {
-                                if let Some(sr) = app.stage_rect {
-                                    let raw_stage = StageViewportRect::from_physical_dpr_and_viewport(
-                                        sr.phys_x, sr.phys_y, sr.phys_w, sr.phys_h, sr.dpr, sr.vw,
-                                        sr.vh,
-                                    );
-                                    if let Some(layout) = resolve_wayland_subsurface_layout(
-                                        raw_stage,
-                                        gtk_scale,
-                                        alloc_w,
-                                        alloc_h,
-                                        effective_scale,
-                                        pref_scale_120,
-                                        has_viewport,
-                                        [logical.x.get().max(1.0), logical.y.get().max(1.0)],
-                                        &cfg,
-                                    ) {
-                                        let (sx, sy, sw, sh) = layout.sub_rect;
-                                        let buf_target = gtk_handle
-                                            .sync_wayland_subsurface_rect(sx, sy, sw, sh)
-                                            .unwrap_or(layout.target_buf);
-                                        *last_sub_rect = Some(layout.sub_rect);
-                                        *last_geom = (alloc_w, alloc_h, effective_scale.to_bits());
-                                        let cur_surf =
-                                            (surface_config.width, surface_config.height);
-
-                                        if !*revealed
-                                            || app.pending_vsync_reconfigure
-                                            || logical_grid_changed
-                                        {
-                                            app.pending_vsync_reconfigure = false;
-                                            resize_debouncer.clear();
-                                            configure_swapchain(
-                                                surface_config,
-                                                buf_target.0,
-                                                buf_target.1,
-                                            );
-                                        } else {
-                                            resize_debouncer.request(cur_surf, buf_target, now);
-                                            if let Some((rw, rh)) =
-                                                resize_debouncer.take_ready(cur_surf, now)
-                                            {
-                                                configure_swapchain(surface_config, rw, rh);
-                                            }
-                                        }
-
-                                        // When swapchain matches native `buf_target`, place map at exact
-                                        // sub-pixel `stage_in_buf`; during debounced live resize, fill
-                                        // the existing swapchain cleanly while `wp_viewport` scales in HW.
-                                        if (surface_config.width, surface_config.height)
-                                            == buf_target
-                                        {
-                                            compositor.set_stage_viewport(
-                                                layout.stage_in_buf[0],
-                                                layout.stage_in_buf[1],
-                                                layout.stage_in_buf[2],
-                                                layout.stage_in_buf[3],
-                                            );
-                                        } else {
-                                            compositor.set_stage_viewport(
-                                                0,
-                                                0,
-                                                surface_config.width.max(1),
-                                                surface_config.height.max(1),
-                                            );
-                                        }
-
-                                        if last_stage != Some(layout.cutout) {
-                                            last_stage = Some(layout.cutout);
-                                            *surface_dirty = true;
-                                            gtk_handle.set_stage_rect(Some(layout.cutout));
-                                        }
-                                        Some(layout.fit_phys_bounds)
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    // Before first `stage_rect`, sync full-window fallback geometry.
-                                    let geom_key = (alloc_w, alloc_h, effective_scale.to_bits());
-                                    if *last_geom != geom_key || app.pending_vsync_reconfigure {
-                                        *last_geom = geom_key;
-                                        app.pending_vsync_reconfigure = false;
-                                        if let Some((buf_w, buf_h)) =
-                                            gtk_handle.sync_wayland_geometry()
-                                        {
-                                            let cur_surf =
-                                                (surface_config.width, surface_config.height);
-                                            if !*revealed {
-                                                resize_debouncer.clear();
-                                                configure_swapchain(surface_config, buf_w, buf_h);
-                                            } else {
-                                                resize_debouncer.request(
-                                                    cur_surf,
-                                                    (buf_w, buf_h),
-                                                    now,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    if let Some((rw, rh)) = resize_debouncer.take_ready(
-                                        (surface_config.width, surface_config.height),
-                                        now,
-                                    ) {
-                                        configure_swapchain(surface_config, rw, rh);
-                                    }
-                                    None
-                                }
-                            } else {
-                                // Legacy compositor without `wp_viewporter`: full-window subsurface.
-                                let geom_key = (alloc_w, alloc_h, effective_scale.to_bits());
-                                if *last_geom != geom_key || app.pending_vsync_reconfigure {
-                                    *last_geom = geom_key;
-                                    app.pending_vsync_reconfigure = false;
-                                    if let Some((buf_w, buf_h)) = gtk_handle.sync_wayland_geometry()
-                                    {
-                                        resize_debouncer.clear();
-                                        configure_swapchain(surface_config, buf_w, buf_h);
-                                    }
-                                }
-                                if let Some(sr) = app.stage_rect {
-                                    let raw_stage = StageViewportRect::from_physical_dpr_and_viewport(
-                                        sr.phys_x, sr.phys_y, sr.phys_w, sr.phys_h, sr.dpr, sr.vw,
-                                        sr.vh,
-                                    );
-                                    if let Some((stage_phys, cutout_rect)) =
-                                        resolve_wayland_stage_and_cutout(
-                                            raw_stage,
-                                            gtk_scale,
-                                            alloc_w as f64,
-                                            alloc_h as f64,
-                                            effective_scale,
-                                            surface_config.width,
-                                            surface_config.height,
-                                            [logical.x.get().max(1.0), logical.y.get().max(1.0)],
-                                            &cfg,
-                                        )
-                                    {
-                                        compositor.set_stage_viewport(
-                                            stage_phys[0],
-                                            stage_phys[1],
-                                            stage_phys[2],
-                                            stage_phys[3],
-                                        );
-                                        if last_stage != Some(cutout_rect) {
-                                            last_stage = Some(cutout_rect);
-                                            *surface_dirty = true;
-                                            gtk_handle.set_stage_rect(Some(cutout_rect));
-                                        }
-                                        Some(stage_phys)
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            };
-                            if app.swapchain_dirty {
-                                app.swapchain_dirty = false;
-                                *surface_dirty = true;
-                            }
-
-                            let memory_tier = gpu.info.memory_tier();
-                            let is_low_vram = gpu.info.is_low_vram();
-                            let is_software = gpu.info.is_software();
-                            let effective_vsync = effective_swapchain_vsync(
-                                app.config.render.vsync,
-                                app.config.render.max_fps,
-                            );
-                            let target_interval = compute_target_frame_interval(
-                                app.config.render.max_fps,
-                                effective_vsync,
-                                is_low_vram,
-                                app.window_focused,
-                            );
-                            let max_in_flight = max_in_flight_frames_for_gpu(is_software);
-                            let gpu_busy =
-                                pending_gpu_frames.load(Ordering::Acquire) >= max_in_flight;
-                            if gpu_busy {
-                                wayland_busy_count = wayland_busy_count.saturating_add(1);
-                            }
-                            let callback_pending = gtk_handle.is_wayland_frame_callback_pending();
-                            let skip_occluded = should_skip_occluded_wayland_render(
-                                saw_vsync || *revealed,
-                                from_vsync,
-                                app.window_focused,
-                                callback_pending,
-                            );
-                            let edge = timing.map_or(now, |tick| tick.edge);
-                            let should_draw = !skip_occluded
-                                && app.current_view.is_some()
-                                && !gpu_busy
-                                && should_render_linux_gtk_frame(
-                                    edge,
-                                    from_vsync,
-                                    effective_vsync,
-                                    target_interval,
-                                    last_render,
-                                    &mut next_present_at,
-                                );
-
-                            let mut acquire_retry_needed = false;
-                            if should_draw {
-                                let render_now_ms = app.frame_clock.at(now_ms);
-                                let render_ds =
-                                    app.current_time_ds(render_now_ms, render_now_ms / 1000.0);
-                                let render_dt = edge
-                                    .saturating_duration_since(last_render)
-                                    .as_secs_f32()
-                                    .min(0.1);
-                                last_render = edge;
-
-                                let (target_w, target_h) = compute_optimal_output_dims(
-                                    stage_bounds_phys,
-                                    [logical.x.get(), logical.y.get()],
-                                    &cfg,
-                                    app.config.render.resolution_scale,
-                                    app.config.render.preset,
-                                    memory_tier,
-                                );
-                                // Freeze plane/offscreen target reallocations while a live resize
-                                // is actively animating unless the logical map grid changed.
-                                if !resize_debouncer.is_pending() || logical_grid_changed {
-                                    *last_logical_grid = Some(logical_grid);
-                                    if compositor.resize_output(&gpu.device, target_w, target_h) {
-                                        *surface_dirty = true;
-                                    }
-                                }
-
-                                let mut live_extras = app
-                                    .bench
-                                    .as_ref()
-                                    .and_then(|b| b.synthetic_extras.clone())
-                                    .map(|mut ex| {
-                                        ex.dt = render_dt;
-                                        ex
-                                    })
-                                    .unwrap_or(SceneExtras {
-                                        dt: render_dt,
-                                        ..SceneExtras::default()
-                                    });
-                                if let Some(ghost) = app
-                                    .stage_pointer
-                                    .drag_ghost
-                                    .as_ref()
-                                    .filter(|g| g.is_active())
-                                {
-                                    let use_group =
-                                        app.current_view.as_ref().map_or(true, |v| v.pipeline);
-                                    live_extras.extra_overlay_ops = ghost.build_draw_ops(use_group);
-                                }
-
-                                let mut encoder = gpu.device.create_command_encoder(
-                                    &wgpu::CommandEncoderDescriptor {
-                                        label: Some("dmrun_linux_wayland_frame"),
-                                    },
-                                );
-                                let perf_debug = tracing::enabled!(tracing::Level::DEBUG);
-                                let t_render = perf_debug.then(Instant::now);
-                                compositor.notify_view_revision(app.view_rev);
-                                compositor.render_scene_with_extras(
-                                    &gpu.device,
-                                    &gpu.queue,
-                                    &mut encoder,
-                                    app.current_view.as_ref(),
-                                    &app.camera,
-                                    &app.assets,
-                                    &app.config.render,
-                                    DpiScale::new(effective_scale as f32),
-                                    render_now_ms,
-                                    render_ds,
-                                    Some(&live_extras),
-                                );
-                                if let Some(t0) = t_render {
-                                    sum_render_us =
-                                        sum_render_us.saturating_add(t0.elapsed().as_micros() as u64);
-                                }
-
-                                // Static frame skip: keep the previously committed swapchain image
-                                // on screen with 0% GPU while keeping VSync heartbeat alive!
-                                if compositor.telemetry.frame_cache_hit
-                                    && !*surface_dirty
-                                    && *revealed
-                                {
-                                    drop(encoder);
-                                    gtk_handle.commit_wayland_frame_heartbeat();
-                                    let sample_ms =
-                                        (now - last_fps_sample).as_secs_f32() * 1000.0;
-                                    last_fps_sample = now;
-                                    wayland_skip_count = wayland_skip_count.saturating_add(1);
-                                    if from_vsync {
-                                        wayland_vsync_count = wayland_vsync_count.saturating_add(1);
-                                    }
-                                    if sample_ms > 0.25 {
-                                        app.record_frame_sample(sample_ms);
-                                    }
-                                } else {
-                                    let t_acq = perf_debug.then(Instant::now);
-                                    let tex_res = surface.get_current_texture();
-                                    if let Some(t0) = t_acq {
-                                        sum_acquire_us = sum_acquire_us
-                                            .saturating_add(t0.elapsed().as_micros() as u64);
-                                    }
-                                    match tex_res {
-                                        Ok(frame) => {
-                                            let t_sub = perf_debug.then(Instant::now);
-                                            let view = frame.texture.create_view(
-                                                &wgpu::TextureViewDescriptor::default(),
-                                            );
-                                            compositor.present_to_surface_view(
-                                                &gpu.device,
-                                                &gpu.queue,
-                                                &mut encoder,
-                                                &view,
-                                                surface_config.format,
-                                                [surface_config.width, surface_config.height],
-                                                *clear_color,
-                                                &app.config.render,
-                                            );
-                                            submit_frame_tracked(
-                                                &gpu.queue,
-                                                encoder.finish(),
-                                                pending_gpu_frames,
-                                            );
-                                            if let Some(t0) = t_sub {
-                                                sum_submit_us = sum_submit_us
-                                                    .saturating_add(t0.elapsed().as_micros() as u64);
-                                            }
-                                            // Arm wl_surface.frame() right before present() so
-                                            // vkQueuePresentKHR commits buffer + callback atomically.
-                                            let t_vk = perf_debug.then(Instant::now);
-                                            gtk_handle.request_wayland_frame_callback();
-                                            frame.present();
-                                            gtk_handle.flush_wayland();
-                                            if let Some(t0) = t_vk {
-                                                sum_vk_present_us = sum_vk_present_us
-                                                    .saturating_add(t0.elapsed().as_micros() as u64);
-                                            }
-                                            *surface_dirty = false;
-
-                                            if !*revealed && last_stage.is_some() {
-                                                *revealed = true;
-                                                gtk_handle.set_wayland_revealed(true);
-                                            }
-                                            let sample_ms =
-                                                (now - last_fps_sample).as_secs_f32() * 1000.0;
-                                            last_fps_sample = now;
-                                            wayland_present_count =
-                                                wayland_present_count.saturating_add(1);
-                                            if from_vsync {
-                                                wayland_vsync_count =
-                                                    wayland_vsync_count.saturating_add(1);
-                                            }
-                                            if sample_ms > 0.25 {
-                                                app.record_frame_sample(sample_ms);
-                                            }
-                                        }
-                                        Err(
-                                            wgpu::SurfaceError::Outdated
-                                            | wgpu::SurfaceError::Lost,
-                                        ) => {
-                                            resize_debouncer.clear();
-                                            let next_buf = if let Some((sx, sy, sw, sh)) =
-                                                *last_sub_rect
-                                            {
-                                                gtk_handle.sync_wayland_subsurface_rect(
-                                                    sx, sy, sw, sh,
-                                                )
-                                            } else {
-                                                gtk_handle.sync_wayland_geometry()
-                                            };
-                                            if let Some((w, h)) = next_buf {
-                                                surface_config.width = w.max(1);
-                                                surface_config.height = h.max(1);
-                                            }
-                                            let t_cfg = perf_debug.then(Instant::now);
-                                            surface.configure(&gpu.device, surface_config);
-                                            if let Some(t0) = t_cfg {
-                                                sum_cfg_us = sum_cfg_us
-                                                    .saturating_add(t0.elapsed().as_micros() as u64);
-                                                cfg_count = cfg_count.saturating_add(1);
-                                            }
-                                            *surface_dirty = true;
-                                            acquire_retry_needed = true;
-                                        }
-                                        Err(
-                                            wgpu::SurfaceError::Timeout
-                                            | wgpu::SurfaceError::OutOfMemory,
-                                        ) => {
-                                            tracing::debug!(
-                                                "Wayland swapchain acquire transient skip (timeout/oom)"
-                                            );
-                                            acquire_retry_needed = app.window_focused;
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                "Wayland swapchain acquire error: {err}"
-                                            );
-                                            acquire_retry_needed = app.window_focused;
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Schedule the next wakeup for the Wayland subsurface driver.
-                            let next_wake = if skip_occluded || app.current_view.is_none() {
-                                LinuxWakeSchedule::VsyncOrFallback
-                            } else if gpu_busy {
-                                let active_glide = app
-                                    .camera
-                                    .has_active_client_anim(compositor.anim().world_time());
-                                LinuxWakeSchedule::After(compute_backpressure_retry_delay(
-                                    target_interval,
-                                    effective_vsync,
-                                    app.window_focused,
-                                    active_glide,
-                                ))
-                            } else if acquire_retry_needed {
-                                LinuxWakeSchedule::After(Duration::from_millis(2))
-                            } else if let Some(interval) = target_interval {
-                                let now_after = Instant::now();
-                                let rem = next_present_at.map_or(interval, |due| {
-                                    due.saturating_duration_since(now_after)
-                                });
-                                LinuxWakeSchedule::After(rem)
-                            } else if !effective_vsync {
-                                LinuxWakeSchedule::ImmediateIdle
-                            } else {
-                                // Pure VSync (`vsync = true, max_fps = 0`, focused): driven by
-                                // `wl_surface.frame()` callbacks from the Wayland compositor.
-                                if !gtk_handle.is_wayland_frame_callback_pending() {
-                                    gtk_handle.commit_wayland_frame_heartbeat();
-                                }
-                                if let Some(rem) = resize_debouncer.remaining(Instant::now()) {
-                                    LinuxWakeSchedule::After(rem)
-                                } else {
-                                    LinuxWakeSchedule::VsyncOrFallback
-                                }
-                            };
-                            if tracing::enabled!(tracing::Level::DEBUG)
-                                && last_wayland_perf_log.elapsed() >= Duration::from_secs(1)
-                            {
-                                let elapsed =
-                                    last_wayland_perf_log.elapsed().as_secs_f64().max(0.001);
-                                let total = wayland_present_count + wayland_skip_count;
-                                let mean_ms = if app.frame_history_ms.is_empty() {
-                                    0.0
-                                } else {
-                                    app.frame_history_ms.iter().sum::<f32>()
-                                        / (app.frame_history_ms.len() as f32)
-                                };
-                                let hud_fps = if mean_ms > 0.05 { 1000.0 / mean_ms } else { 0.0 };
-                                let n_pres = wayland_present_count.max(1) as f64;
-                                tracing::debug!(
-                                    "Wayland subsurface telemetry: rate={:.1}Hz (present={} skip={} vsync={} busy={}) hud_fps={:.1} mean={:.2}ms focused={} render={:.2}ms acq={:.2}ms sub={:.2}ms vkpres={:.2}ms poll={:.2}ms cfg={:.2}ms(n={}) size={}x{} out={}x{} draws={}(spr={}) planes={}(t={}) sprites={}",
-                                    (total as f64) / elapsed,
-                                    wayland_present_count,
-                                    wayland_skip_count,
-                                    wayland_vsync_count,
-                                    wayland_busy_count,
-                                    hud_fps,
-                                    mean_ms,
-                                    app.window_focused,
-                                    (sum_render_us as f64) / (n_pres * 1000.0),
-                                    (sum_acquire_us as f64) / (n_pres * 1000.0),
-                                    (sum_submit_us as f64) / (n_pres * 1000.0),
-                                    (sum_vk_present_us as f64) / (n_pres * 1000.0),
-                                    (sum_poll_us as f64) / (n_pres * 1000.0),
-                                    (sum_cfg_us as f64) / 1000.0,
-                                    cfg_count,
-                                    surface_config.width,
-                                    surface_config.height,
-                                    compositor.telemetry.physical_size.0,
-                                    compositor.telemetry.physical_size.1,
-                                    compositor.telemetry.draw_calls,
-                                    compositor.telemetry.sprite_draw_calls,
-                                    compositor.telemetry.active_planes,
-                                    compositor.telemetry.plane_target_count,
-                                    compositor.telemetry.sprite_instances,
-                                );
-                                last_wayland_perf_log = Instant::now();
-                                wayland_present_count = 0;
-                                wayland_skip_count = 0;
-                                wayland_vsync_count = 0;
-                                wayland_busy_count = 0;
-                                sum_render_us = 0;
-                                sum_acquire_us = 0;
-                                sum_submit_us = 0;
-                                sum_vk_present_us = 0;
-                                sum_poll_us = 0;
-                                sum_cfg_us = 0;
-                                cfg_count = 0;
-                            }
-                            gtk_handle.set_wayland_wake(next_wake);
+                match session.presenter.as_mut() {
+                    Some(LinuxPresenter::WaylandThreaded {
+                        handle,
+                        local_anim,
+                        last_sent_view_rev,
+                        last_sent_view_some,
+                        last_sent_smooth_camera,
+                        last_sent_render,
+                        last_sent_focused,
+                        last_sent_alloc,
+                        last_sent_stage,
+                        last_sent_drag_active,
+                        last_sent_bench_some,
+                        last_sent_map_format,
+                        last_telemetry,
+                        revealed,
+                    }) => {
+                        // 1. Drain frame samples, reveal flag, and RenderTelemetry from render thread.
+                        feedback_samples.clear();
+                        let (fb_revealed, fb_tel, fb_cutout) =
+                            handle.drain_feedback(&mut feedback_samples);
+                        for sample_ms in feedback_samples.drain(..) {
+                            app.record_frame_sample(sample_ms);
+                        }
+                        *last_telemetry = fb_tel;
+                        if fb_revealed && !*revealed {
+                            *revealed = true;
+                            gtk_handle.set_wayland_revealed(true);
+                        }
+                        if fb_cutout.is_some() && last_stage != fb_cutout {
+                            last_stage = fb_cutout;
+                            gtk_handle.set_stage_rect(fb_cutout);
                         }
 
-                        LinuxPresenter::CairoReadback {
-                            bgra,
-                            presented_size,
-                            stage_changed_since_present,
-                        } => {
+                        // 2. Keep parent `wl_subsurface.set_position(sx, sy)` and GTK cutout synced.
+                        let effective_scale = gtk_handle.wayland_effective_scale();
+                        let has_viewport = gtk_handle.has_wayland_viewport();
+                        let pref_scale_120 = gtk_handle.wayland_preferred_scale_120();
+                        let logical = app.camera.logical_view_size();
+                        let vcfg = app.effective_viewport_config();
+                        if has_viewport {
                             if let Some(sr) = app.stage_rect {
-                                let logical = app.camera.logical_view_size();
-                                let cfg = compositor.viewport_config();
-                                let [px, py, pw, ph] = compute_stage_present_rect(
-                                    [
-                                        sr.phys_x.max(0) as u32,
-                                        sr.phys_y.max(0) as u32,
-                                        sr.phys_w.max(1),
-                                        sr.phys_h.max(1),
-                                    ],
+                                let raw_stage = StageViewportRect::from_physical_dpr_and_viewport(
+                                    sr.phys_x, sr.phys_y, sr.phys_w, sr.phys_h, sr.dpr, sr.vw,
+                                    sr.vh,
+                                );
+                                if let Some(layout) = resolve_wayland_subsurface_layout(
+                                    raw_stage,
+                                    gtk_scale,
+                                    alloc_w,
+                                    alloc_h,
+                                    effective_scale,
+                                    pref_scale_120,
+                                    has_viewport,
                                     [logical.x.get().max(1.0), logical.y.get().max(1.0)],
-                                    &cfg,
-                                );
-                                let rect = StageViewportRect::from_physical_dpr_and_viewport(
-                                    px as i32, py as i32, pw, ph, sr.dpr, sr.vw, sr.vh,
-                                );
-                                if last_stage != Some(rect) {
-                                    last_stage = Some(rect);
-                                    *stage_changed_since_present = true;
-                                    gtk_handle.set_stage_rect(Some(rect));
+                                    &vcfg,
+                                ) {
+                                    gtk_handle.sync_wayland_subsurface_position(
+                                        layout.sub_rect.0,
+                                        layout.sub_rect.1,
+                                    );
+                                    if last_stage != Some(layout.cutout) {
+                                        last_stage = Some(layout.cutout);
+                                        gtk_handle.set_stage_rect(Some(layout.cutout));
+                                    }
                                 }
                             }
+                        }
 
-                            // Phase-locked pacing aligned to Wayland/X11 VSync frame clock + user `max_fps`.
-                            let memory_tier = gpu.info.memory_tier();
-                            let is_low_vram = gpu.info.is_low_vram();
-                            let effective_vsync = effective_swapchain_vsync(
-                                app.config.render.vsync,
-                                app.config.render.max_fps,
+                        // 3. Collect ordered compositor commands + mirror CPU `local_anim` for hit-test.
+                        let mut cmds: Vec<WaylandCompositorCmd> = Vec::new();
+                        if std::mem::take(&mut app.pending_round_reset) {
+                            *local_anim = AnimationState::default();
+                            cmds.push(WaylandCompositorCmd::ResetRound);
+                        }
+                        let replay_time_ds = if !app.replay.status.is_null() {
+                            app.pending_clock_sync = None;
+                            let r_ds = app.current_time_ds(now_ms, now_s);
+                            local_anim.sync_clock(r_ds, app.server_tl);
+                            cmds.push(WaylandCompositorCmd::SyncReplayClock {
+                                time_ds: r_ds,
+                                tl: app.server_tl,
+                            });
+                            Some(r_ds)
+                        } else {
+                            None
+                        };
+                        if let Some((wt, tl, anchored_ms)) = app.pending_clock_sync.take() {
+                            local_anim.sync_clock_at(wt, tl, anchored_ms);
+                            cmds.push(WaylandCompositorCmd::SyncClock {
+                                wt,
+                                tl,
+                                anchored_ms,
+                            });
+                        }
+                        for flick in app.pending_flicks.drain(..) {
+                            local_anim.apply_flick_with_assets(
+                                &flick,
+                                app.current_view.as_ref(),
+                                &app.assets,
+                                now_s,
                             );
-                            let target_interval = compute_target_frame_interval(
-                                app.config.render.max_fps,
-                                effective_vsync,
-                                is_low_vram,
-                                app.window_focused,
-                            );
-                            let skip_occluded = should_skip_occluded_linux_gtk_render(
-                                saw_vsync,
-                                from_vsync,
-                                app.window_focused,
-                            );
-                            let edge = timing.map_or(now, |tick| tick.edge);
-                            let should_draw = !skip_occluded
-                                && app.current_view.is_some()
-                                && compositor.has_idle_readback_slot()
-                                && should_render_linux_gtk_frame(
-                                    edge,
-                                    from_vsync,
-                                    effective_vsync,
-                                    target_interval,
-                                    last_render,
-                                    &mut next_present_at,
-                                );
-
-                            if should_draw {
-                                let sample = timing.map_or(now, |tick| tick.edge + tick.refresh);
-                                let sample_s = sample
-                                    .saturating_duration_since(app.start_instant)
-                                    .as_secs_f64();
-                                let sample_ms = sample_s * 1000.0;
-                                let sample_ds = app.current_time_ds(sample_ms, sample_s);
-                                let render_dt = edge
-                                    .saturating_duration_since(last_render)
-                                    .as_secs_f32()
-                                    .min(0.1);
-                                last_render = edge;
-                                let logical = app.camera.logical_view_size();
-                                let stage_bounds = app.stage_rect.map(|sr| {
-                                    [
-                                        sr.phys_x.max(0) as u32,
-                                        sr.phys_y.max(0) as u32,
-                                        sr.phys_w.max(1),
-                                        sr.phys_h.max(1),
-                                    ]
-                                });
-                                let cfg = compositor.viewport_config();
-                                let (target_w, target_h) = compute_optimal_output_dims(
-                                    stage_bounds,
-                                    [logical.x.get(), logical.y.get()],
-                                    &cfg,
-                                    app.config.render.resolution_scale,
-                                    app.config.render.preset,
-                                    memory_tier,
-                                );
-                                compositor.resize_output(&gpu.device, target_w, target_h);
-
-                                let mut live_extras = app
-                                    .bench
-                                    .as_ref()
-                                    .and_then(|b| b.synthetic_extras.clone())
-                                    .map(|mut ex| {
-                                        ex.dt = render_dt;
-                                        ex
-                                    })
-                                    .unwrap_or(SceneExtras {
-                                        dt: render_dt,
-                                        ..SceneExtras::default()
-                                    });
-                                if let Some(ghost) = app
-                                    .stage_pointer
-                                    .drag_ghost
-                                    .as_ref()
-                                    .filter(|g| g.is_active())
-                                {
-                                    let use_group =
-                                        app.current_view.as_ref().map_or(true, |v| v.pipeline);
-                                    live_extras.extra_overlay_ops = ghost.build_draw_ops(use_group);
+                            cmds.push(WaylandCompositorCmd::ApplyFlick { flick, now_s });
+                        }
+                        for anim_pkt in app.pending_animates.drain(..) {
+                            local_anim.apply_animate_packet(&anim_pkt);
+                            cmds.push(WaylandCompositorCmd::ApplyAnimate(anim_pkt));
+                        }
+                        if replay_time_ds.is_none() && !local_anim.is_wall_clock_anchored() {
+                            local_anim.advance(dt as f64);
+                        }
+                        while let Ok((name, bytes)) = app.pending_font_rx.try_recv() {
+                            cmds.push(WaylandCompositorCmd::RegisterFont {
+                                name,
+                                aliases: Vec::new(),
+                                bytes,
+                            });
+                        }
+                        for font in app.assets.take_loaded_fonts() {
+                            cmds.push(WaylandCompositorCmd::RegisterFont {
+                                name: font.name,
+                                aliases: font.aliases,
+                                bytes: font.bytes,
+                            });
+                        }
+                        if let Some(css) = app.pending_skin_maptext_style.take() {
+                            cmds.push(WaylandCompositorCmd::SetSkinMaptextStyle(css));
+                        }
+                        if let Some(cfg_upd) = app.pending_viewport_config.take() {
+                            cmds.push(WaylandCompositorCmd::SetViewportConfig(cfg_upd));
+                        }
+                        if *last_sent_map_format != app.map_format {
+                            *last_sent_map_format = app.map_format;
+                            cmds.push(WaylandCompositorCmd::SetMapFormat(app.map_format));
+                        }
+                        if app.pending_invalidate_all {
+                            app.pending_invalidate_all = false;
+                            app.pending_invalidate_paths.clear();
+                            app.assets.invalidate_all();
+                            cmds.push(WaylandCompositorCmd::InvalidateAssets);
+                        } else if !app.pending_invalidate_paths.is_empty() {
+                            let paths = std::mem::take(&mut app.pending_invalidate_paths);
+                            app.assets.invalidate_paths(&paths);
+                            cmds.push(WaylandCompositorCmd::InvalidateAssets);
+                        }
+                        if app.submaps_dirty {
+                            app.submaps_dirty = false;
+                            if let Some(bridge) = app.ui_bridge.as_ref() {
+                                if let Some(view) = app.current_view.as_ref() {
+                                    let ctx = FlattenAnimCtx {
+                                        world_time: time_ds,
+                                        now_sec: now_s,
+                                        anim: local_anim,
+                                    };
+                                    let batches = extract_submap_batches_from_view(view, Some(ctx));
+                                    if !batches.is_empty() || app.had_submaps {
+                                        app.had_submaps = !batches.is_empty();
+                                        bridge.send_submap_ops(&batches);
+                                    }
+                                } else if app.had_submaps {
+                                    app.had_submaps = false;
+                                    let empty: HashMap<String, crate::scene::SubmapBatch> =
+                                        HashMap::new();
+                                    bridge.send_submap_ops(&empty);
                                 }
+                            }
+                        }
 
-                                let mut encoder = gpu.device.create_command_encoder(
-                                    &wgpu::CommandEncoderDescriptor {
-                                        label: Some("dmrun_linux_gtk_frame"),
-                                    },
-                                );
-                                compositor.notify_view_revision(app.view_rev);
-                                compositor.render_scene_with_extras(
-                                    &gpu.device,
-                                    &gpu.queue,
+                        // Publish new 20 Hz view/camera snapshot ONLY when view_rev or presence changed.
+                        let view_some = app.current_view.is_some();
+                        if *last_sent_view_rev != app.view_rev
+                            || *last_sent_view_some != view_some
+                        {
+                            *last_sent_view_rev = app.view_rev;
+                            *last_sent_view_some = view_some;
+                            *last_sent_smooth_camera = app.camera.smooth_camera;
+                            cmds.push(WaylandCompositorCmd::SetView {
+                                view_rev: app.view_rev,
+                                view: app.current_view.clone().map(Arc::new),
+                                camera: app.camera.clone_for_render(),
+                            });
+                        } else if *last_sent_smooth_camera != app.camera.smooth_camera {
+                            *last_sent_smooth_camera = app.camera.smooth_camera;
+                            cmds.push(WaylandCompositorCmd::UpdateCamera(
+                                app.camera.clone_for_render(),
+                            ));
+                        }
+
+                        let drag_ops = app
+                            .stage_pointer
+                            .drag_ghost
+                            .as_ref()
+                            .filter(|g| g.is_active())
+                            .map(|ghost| {
+                                let use_group =
+                                    app.current_view.as_ref().map_or(true, |v| v.pipeline);
+                                ghost.build_draw_ops(use_group)
+                            });
+                        let drag_active = drag_ops.is_some();
+                        let bench_extras = app
+                            .bench
+                            .as_ref()
+                            .and_then(|b| b.synthetic_extras.clone());
+                        let bench_some = bench_extras.is_some();
+                        let alloc_key = (alloc_w, alloc_h, effective_scale.to_bits());
+                        let vsync_reconf = std::mem::take(&mut app.pending_vsync_reconfigure);
+                        let swap_dirty = std::mem::take(&mut app.swapchain_dirty);
+
+                        let state_changed = *last_sent_render != app.config.render
+                            || *last_sent_focused != app.window_focused
+                            || *last_sent_alloc != alloc_key
+                            || *last_sent_stage != app.stage_rect
+                            || *last_sent_drag_active != drag_active
+                            || drag_active
+                            || *last_sent_bench_some != bench_some
+                            || vsync_reconf
+                            || swap_dirty
+                            || !cmds.is_empty();
+
+                        if state_changed || replay_time_ds.is_some() {
+                            *last_sent_render = app.config.render.clone();
+                            *last_sent_focused = app.window_focused;
+                            *last_sent_alloc = alloc_key;
+                            *last_sent_stage = app.stage_rect;
+                            *last_sent_drag_active = drag_active;
+                            *last_sent_bench_some = bench_some;
+                            let want_tel =
+                                app.telemetry_stream_enabled || app.workspace.show_perf_hud;
+                            let wt_anchor = app.server_wt_anchor;
+                            let render_clone = app.config.render.clone();
+                            handle.update_mail(state_changed, |m| {
+                                m.render_settings = render_clone;
+                                m.window_focused = app.window_focused;
+                                m.alloc_w = alloc_w;
+                                m.alloc_h = alloc_h;
+                                m.gtk_scale = gtk_scale;
+                                m.stage_rect = app.stage_rect;
+                                m.drag_ghost_ops = drag_ops;
+                                m.bench_extras = bench_extras;
+                                m.server_wt_anchor = wt_anchor;
+                                m.replay_time_ds = replay_time_ds;
+                                m.telemetry_stream_enabled = want_tel;
+                                if vsync_reconf {
+                                    m.pending_vsync_reconfigure = true;
+                                }
+                                if swap_dirty {
+                                    m.swapchain_dirty = true;
+                                }
+                                m.cmds.extend(cmds);
+                            });
+                        }
+
+                        app.push_status_telemetry(&gpu_info, dt);
+                        app.push_telemetry_if_enabled(&gpu_info, Some(last_telemetry));
+                    }
+
+                    Some(LinuxPresenter::CairoReadback {
+                        gpu_and_comp: (gpu, compositor),
+                        bgra,
+                        presented_size,
+                        stage_changed_since_present,
+                    }) => {
+                        app.push_status_telemetry(&gpu_info, dt);
+                        app.push_telemetry_if_enabled(&gpu_info, Some(&compositor.telemetry));
+                        if let Some(sr) = app.stage_rect {
+                            let logical = app.camera.logical_view_size();
+                            let cfg = compositor.viewport_config();
+                            let [px, py, pw, ph] = compute_stage_present_rect(
+                                [
+                                    sr.phys_x.max(0) as u32,
+                                    sr.phys_y.max(0) as u32,
+                                    sr.phys_w.max(1),
+                                    sr.phys_h.max(1),
+                                ],
+                                [logical.x.get().max(1.0), logical.y.get().max(1.0)],
+                                &cfg,
+                            );
+                            let rect = StageViewportRect::from_physical_dpr_and_viewport(
+                                px as i32, py as i32, pw, ph, sr.dpr, sr.vw, sr.vh,
+                            );
+                            if last_stage != Some(rect) {
+                                last_stage = Some(rect);
+                                *stage_changed_since_present = true;
+                                gtk_handle.set_stage_rect(Some(rect));
+                            }
+                        }
+
+                        // Phase-locked pacing aligned to Wayland/X11 VSync frame clock + user `max_fps`.
+                        let memory_tier = gpu.info.memory_tier();
+                        let is_low_vram = gpu.info.is_low_vram();
+                        let effective_vsync = effective_swapchain_vsync(
+                            app.config.render.vsync,
+                            app.config.render.max_fps,
+                        );
+                        let target_interval = compute_target_frame_interval(
+                            app.config.render.max_fps,
+                            effective_vsync,
+                            is_low_vram,
+                            app.window_focused,
+                        );
+                        let skip_occluded = should_skip_occluded_linux_gtk_render(
+                            saw_vsync,
+                            from_vsync,
+                            app.window_focused,
+                        );
+                        let edge = timing.map_or(now, |tick| tick.edge);
+                        let should_draw = !skip_occluded
+                            && app.current_view.is_some()
+                            && compositor.has_idle_readback_slot()
+                            && should_render_linux_gtk_frame(
+                                edge,
+                                from_vsync,
+                                effective_vsync,
+                                target_interval,
+                                last_render,
+                                &mut next_present_at,
+                            );
+
+                        if should_draw {
+                            let sample = timing.map_or(now, |tick| tick.edge + tick.refresh);
+                            let sample_s = sample
+                                .saturating_duration_since(app.start_instant)
+                                .as_secs_f64();
+                            let sample_ms = sample_s * 1000.0;
+                            let sample_ds = app.current_time_ds(sample_ms, sample_s);
+                            let render_dt = edge
+                                .saturating_duration_since(last_render)
+                                .as_secs_f32()
+                                .min(0.1);
+                            last_render = edge;
+                            let logical = app.camera.logical_view_size();
+                            let stage_bounds = app.stage_rect.map(|sr| {
+                                [
+                                    sr.phys_x.max(0) as u32,
+                                    sr.phys_y.max(0) as u32,
+                                    sr.phys_w.max(1),
+                                    sr.phys_h.max(1),
+                                ]
+                            });
+                            let cfg = compositor.viewport_config();
+                            let (target_w, target_h) = compute_optimal_output_dims(
+                                stage_bounds,
+                                [logical.x.get(), logical.y.get()],
+                                &cfg,
+                                app.config.render.resolution_scale,
+                                app.config.render.preset,
+                                memory_tier,
+                            );
+                            compositor.resize_output(&gpu.device, target_w, target_h);
+
+                            let mut live_extras = app
+                                .bench
+                                .as_ref()
+                                .and_then(|b| b.synthetic_extras.clone())
+                                .map(|mut ex| {
+                                    ex.dt = render_dt;
+                                    ex
+                                })
+                                .unwrap_or(SceneExtras {
+                                    dt: render_dt,
+                                    ..SceneExtras::default()
+                                });
+                            if let Some(ghost) = app
+                                .stage_pointer
+                                .drag_ghost
+                                .as_ref()
+                                .filter(|g| g.is_active())
+                            {
+                                let use_group =
+                                    app.current_view.as_ref().map_or(true, |v| v.pipeline);
+                                live_extras.extra_overlay_ops = ghost.build_draw_ops(use_group);
+                            }
+
+                            let mut encoder = gpu.device.create_command_encoder(
+                                &wgpu::CommandEncoderDescriptor {
+                                    label: Some("dmrun_linux_gtk_frame"),
+                                },
+                            );
+                            compositor.notify_view_revision(app.view_rev);
+                            compositor.render_scene_with_extras(
+                                &gpu.device,
+                                &gpu.queue,
+                                &mut encoder,
+                                app.current_view.as_ref(),
+                                &app.camera,
+                                &app.assets,
+                                &app.config.render,
+                                DpiScale::new(gtk_scale as f32),
+                                sample_ms,
+                                sample_ds,
+                                Some(&live_extras),
+                            );
+
+                            let present_size = compute_linux_gtk_present_size(
+                                last_stage.map(|s| [s.phys_w, s.phys_h]),
+                                [target_w, target_h],
+                                &app.config.render,
+                                cfg.zoom_mode,
+                            );
+                            let need_present = !compositor.telemetry.frame_cache_hit
+                                || *presented_size != Some((present_size[0], present_size[1]))
+                                || *stage_changed_since_present;
+
+                            if need_present {
+                                compositor.present_gtk(
+                                    gpu,
                                     &mut encoder,
-                                    app.current_view.as_ref(),
-                                    &app.camera,
-                                    &app.assets,
                                     &app.config.render,
-                                    DpiScale::new(gtk_scale as f32),
-                                    sample_ms,
-                                    sample_ds,
-                                    Some(&live_extras),
+                                    present_size,
+                                    *bgra,
                                 );
-
-                                let present_size = compute_linux_gtk_present_size(
-                                    last_stage.map(|s| [s.phys_w, s.phys_h]),
-                                    [target_w, target_h],
-                                    &app.config.render,
-                                    cfg.zoom_mode,
-                                );
-                                let need_present = !compositor.telemetry.frame_cache_hit
-                                    || *presented_size != Some((present_size[0], present_size[1]))
-                                    || *stage_changed_since_present;
-
-                                if need_present {
-                                    compositor.present_gtk(
-                                        gpu,
-                                        &mut encoder,
-                                        &app.config.render,
-                                        present_size,
-                                        *bgra,
-                                    );
-                                    let slot =
-                                        compositor.encode_async_readback(&gpu.device, &mut encoder);
-                                    gpu.queue.submit(Some(encoder.finish()));
-                                    if let Some(slot_idx) = slot {
-                                        compositor.begin_async_readback_map(slot_idx);
-                                        *presented_size = Some((present_size[0], present_size[1]));
-                                        *stage_changed_since_present = false;
-                                    }
-                                } else if from_vsync && !presented_async {
-                                    let sample_ms =
-                                        (now - last_fps_sample).as_secs_f32() * 1000.0;
-                                    last_fps_sample = now;
-                                    if sample_ms > 0.25 {
-                                        app.record_frame_sample(sample_ms);
-                                    }
+                                let slot =
+                                    compositor.encode_async_readback(&gpu.device, &mut encoder);
+                                gpu.queue.submit(Some(encoder.finish()));
+                                if let Some(slot_idx) = slot {
+                                    compositor.begin_async_readback_map(slot_idx);
+                                    *presented_size = Some((present_size[0], present_size[1]));
+                                    *stage_changed_since_present = false;
+                                }
+                            } else if from_vsync && !presented_async {
+                                let sample_ms =
+                                    (now - last_fps_sample).as_secs_f32() * 1000.0;
+                                last_fps_sample = now;
+                                if sample_ms > 0.25 {
+                                    app.record_frame_sample(sample_ms);
                                 }
                             }
                         }
                     }
+
+                    None => {
+                        app.push_status_telemetry(&gpu_info, dt);
+                        app.push_telemetry_if_enabled(&gpu_info, None);
+                    }
                 }
                 LinuxTickControl {
                     keep_running: true,
-                    wants_high_rate_poll: false,
+                    wants_high_rate_poll: is_wayland_threaded,
                 }
             },
         );

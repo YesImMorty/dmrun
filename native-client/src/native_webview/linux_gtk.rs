@@ -111,6 +111,7 @@ pub(crate) const WAYLAND_UNCAPPED_IDLE_PRIORITY: i32 = 130;
 /// Explicit next-frame wakeup schedule requested by the tick callback when running
 /// on the zero-copy Wayland `wl_subsurface` presenter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(dead_code)]
 pub(crate) enum LinuxWakeSchedule {
     /// Wait passively for the next Wayland `wl_surface.frame()` callback (VSync) or
     /// the 16 ms housekeeping fallback timer when occluded.
@@ -724,6 +725,51 @@ impl LinuxGtkHostHandle {
             .and_then(|wl| wl.preferred_scale_120())
     }
 
+    /// Detach the Wayland subsurface's private `wl_event_queue` and child-surface handles
+    /// into a `Send` [`super::linux_wayland::WaylandRenderClock`] for the dedicated Wayland
+    /// Vulkan render thread.
+    pub(crate) fn take_wayland_render_clock(
+        &self,
+        wake: std::sync::Arc<super::linux_wayland::WaylandWakeFd>,
+    ) -> Option<super::linux_wayland::WaylandRenderClock> {
+        let mut inner = self.inner.borrow_mut();
+        inner.wayland.as_mut()?.take_render_clock(wake)
+    }
+
+    /// Return `true` once the Wayland subsurface's event queue has been moved to the dedicated
+    /// Vulkan render thread.
+    pub(crate) fn is_wayland_render_clock_detached(&self) -> bool {
+        self.inner
+            .borrow()
+            .wayland
+            .as_ref()
+            .is_some_and(|wl| wl.is_render_clock_detached())
+    }
+
+    /// Synchronize ONLY `wl_subsurface.set_position(sub_x, sub_y)` on the parent GTK thread
+    /// (paired with `wp_viewport.set_destination` on the dedicated Wayland render thread).
+    pub(crate) fn sync_wayland_subsurface_position(&self, sub_x: i32, sub_y: i32) {
+        let (pos_changed, canvas) = {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(gdk_win) = inner.window.window() {
+                gdk_win.set_opaque_region(None);
+            }
+            let Some(wl) = inner.wayland.as_mut() else {
+                return;
+            };
+            if wl.is_unmapped() {
+                return;
+            }
+            let pos_changed = wl.sync_subsurface_position_only(sub_x, sub_y);
+            (pos_changed, inner.canvas.clone())
+        };
+        if pos_changed {
+            // Wayland `wl_subsurface.set_position` is double-buffered on the parent GTK surface;
+            // queue a 1x1 damage rect if no cutout draw was already scheduled so GDK commits promptly.
+            canvas.queue_draw_area(0, 0, 1, 1);
+        }
+    }
+
     /// Synchronize the Wayland subsurface's `wl_subsurface` position and `wp_viewport`
     /// destination to the tight logical map rect `(sub_x, sub_y, sub_w, sub_h)` and return
     /// the target physical swapchain dimensions `(width, height)`.
@@ -1205,10 +1251,18 @@ impl LinuxGtkOverlayHost {
                             super::linux_wayland::snap_wayland_cutout_logical(lx, ly, lw, lh)
                         })
                     {
-                        cr.set_antialias(gtk::cairo::Antialias::None);
-                        cr.set_operator(gtk::cairo::Operator::Clear);
-                        cr.rectangle(cx, cy, cw, ch);
-                        let _ = cr.fill();
+                        let clip_intersects = cr
+                            .clip_extents()
+                            .map(|(x0, y0, x1, y1)| {
+                                x1 > cx && x0 < cx + cw && y1 > cy && y0 < cy + ch
+                            })
+                            .unwrap_or(true);
+                        if clip_intersects {
+                            cr.set_antialias(gtk::cairo::Antialias::None);
+                            cr.set_operator(gtk::cairo::Operator::Clear);
+                            cr.rectangle(cx, cy, cw, ch);
+                            let _ = cr.fill();
+                        }
                     }
                 }
                 let _ = cr.restore();
@@ -1710,20 +1764,47 @@ impl LinuxGtkOverlayHost {
             true
         }
 
-        let use_wayland_clock = enable_frame_clock && self.handle.has_wayland_subsurface();
+        let wayland_threaded = self.handle.is_wayland_render_clock_detached();
+        let use_wayland_clock =
+            enable_frame_clock && self.handle.has_wayland_subsurface() && !wayland_threaded;
         let driver = Rc::new(RefCell::new(TickDriver {
             on_tick,
-            // On Wayland subsurface, let the 16 ms housekeeping timer service startup network
-            // immediately until the first real `wl_callback.done` arrives and takes over.
-            last_vsync: (enable_frame_clock && !use_wayland_clock).then(Instant::now),
-            wants_high_rate_poll: false,
+            // On Wayland subsurface (inline or threaded), let the housekeeping timer service
+            // network/UI immediately without waiting for GTK's frame clock.
+            last_vsync: (enable_frame_clock && !use_wayland_clock && !wayland_threaded)
+                .then(Instant::now),
+            wants_high_rate_poll: wayland_threaded,
             stopped: false,
         }));
 
         let pending_timer_id: Rc<Cell<Option<gtk::glib::SourceId>>> = Rc::new(Cell::new(None));
         let pending_idle_id: Rc<Cell<Option<gtk::glib::SourceId>>> = Rc::new(Cell::new(None));
 
-        if use_wayland_clock {
+        if wayland_threaded {
+            // Immediate frame-0 kick once `gtk::main()` starts so initial view/layout syncs
+            // to the dedicated Wayland render thread without waiting for the first timer tick.
+            let handle_kick = self.handle.clone();
+            let driver_kick = Rc::clone(&driver);
+            let kick_id = gtk::glib::idle_add_local_once(move || {
+                if handle_kick.is_quit_requested() {
+                    return;
+                }
+                let Ok(mut d) = driver_kick.try_borrow_mut() else {
+                    return;
+                };
+                if d.stopped {
+                    return;
+                }
+                let ctrl = (d.on_tick)(&handle_kick, None);
+                d.wants_high_rate_poll = ctrl.wants_high_rate_poll;
+                if !ctrl.keep_running {
+                    d.stopped = true;
+                    drop(d);
+                    handle_kick.request_quit();
+                }
+            });
+            pending_idle_id.set(Some(kick_id));
+        } else if use_wayland_clock {
             let handle_wl = self.handle.clone();
             let driver_wl = Rc::clone(&driver);
             let timer_wl = Rc::clone(&pending_timer_id);

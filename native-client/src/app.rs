@@ -733,6 +733,8 @@ mod settings_bridge;
 mod inspector;
 #[cfg(all(target_os="linux",feature="webview"))]
 mod linux_gtk;
+#[cfg(all(target_os="linux",feature="webview"))]
+mod linux_wayland_render;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LatencySummary {
@@ -4949,7 +4951,38 @@ impl DmrunApp {
 
     fn drain_ui_bridge_events(
         &mut self,
+        compositor: Option<&mut WgpuCompositor>,
+        now_ms: f64,
+        now_s: f64,
+        time_ds: f64,
+    ) {
+        self.drain_ui_bridge_events_inner(compositor, None, None, now_ms, now_s, time_ds);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "webview"))]
+    fn drain_ui_bridge_events_with_anim(
+        &mut self,
+        viewport_cfg: ViewportConfig,
+        anim: &crate::scene::AnimationState,
+        now_ms: f64,
+        now_s: f64,
+        time_ds: f64,
+    ) {
+        self.drain_ui_bridge_events_inner(
+            None,
+            Some(viewport_cfg),
+            Some(anim),
+            now_ms,
+            now_s,
+            time_ds,
+        );
+    }
+
+    fn drain_ui_bridge_events_inner(
+        &mut self,
         mut compositor: Option<&mut WgpuCompositor>,
+        fallback_viewport_cfg: Option<ViewportConfig>,
+        fallback_anim: Option<&crate::scene::AnimationState>,
         now_ms: f64,
         now_s: f64,
         time_ds: f64,
@@ -5083,8 +5116,27 @@ impl DmrunApp {
                     alt,
                 } => {
                     if let Some(comp) = compositor.as_deref() {
-                        self.handle_stage_pointer(
-                            comp,
+                        self.handle_stage_pointer_with_anim(
+                            comp.viewport_config(),
+                            comp.anim(),
+                            &kind,
+                            x,
+                            y,
+                            button,
+                            delta_x,
+                            delta_y,
+                            shift,
+                            ctrl,
+                            alt,
+                            now_ms,
+                            now_s,
+                            time_ds,
+                            &mut ws_actions,
+                        );
+                    } else if let (Some(cfg), Some(anim)) = (fallback_viewport_cfg, fallback_anim) {
+                        self.handle_stage_pointer_with_anim(
+                            cfg,
+                            anim,
                             &kind,
                             x,
                             y,
@@ -5423,9 +5475,10 @@ impl DmrunApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_stage_pointer(
+    fn handle_stage_pointer_with_anim(
         &mut self,
-        compositor: &WgpuCompositor,
+        cfg: ViewportConfig,
+        anim: &crate::scene::AnimationState,
         kind: &str,
         x: f64,
         y: f64,
@@ -5456,7 +5509,6 @@ impl DmrunApp {
         let size = self.camera.logical_view_size();
         let lw = size.x.get().max(1.0);
         let lh = size.y.get().max(1.0);
-        let cfg = compositor.viewport_config();
         let [px, py, pw, ph] =
             compute_stage_present_rect([0, 0, stage.phys_w.max(1), stage.phys_h.max(1)], [lw, lh], &cfg);
         let phys_cursor_x = (x * stage.dpr) as f32;
@@ -5474,7 +5526,7 @@ impl DmrunApp {
 
         let anim_wt = self.current_view.as_ref().map_or(time_ds, |v| {
             if v.wt.is_some() {
-                compositor.anim().world_time()
+                anim.world_time()
             } else {
                 time_ds
             }
@@ -5492,7 +5544,7 @@ impl DmrunApp {
             cache.hit_test(
                 view,
                 view_rev,
-                compositor.anim(),
+                anim,
                 anim_wt,
                 now_s,
                 camera,
@@ -5684,7 +5736,7 @@ impl DmrunApp {
                         let ops = self.hit_test_cache.get_ops(
                             view,
                             self.view_rev,
-                            compositor.anim(),
+                            anim,
                             anim_wt,
                             now_s,
                         );

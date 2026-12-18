@@ -272,6 +272,42 @@ impl CameraFollow {
         }
     }
 
+    /// Lightweight snapshot for off-thread rendering (`WgpuCompositor`).
+    ///
+    /// Copies all camera, glide, step, and departing-edge state read during frame rendering
+    /// while skipping the diff-tracking history (`atom_positions`, `next_atom_positions`,
+    /// `prev_atoms`) that is only mutated by `on_view*` on the UI/network thread.
+    pub fn clone_for_render(&self) -> Self {
+        Self {
+            cx: self.cx,
+            cy: self.cy,
+            cz: self.cz,
+            rx: self.rx,
+            ry: self.ry,
+            eye_step: self.eye_step,
+            eye_pixel: self.eye_pixel,
+            eye_glide: self.eye_glide,
+            mount: self.mount,
+            smooth_camera: self.smooth_camera,
+            initialized: self.initialized,
+            eye_id: self.eye_id,
+            mob_id: self.mob_id,
+            client_anim: self.client_anim.clone(),
+            last_view_wt: self.last_view_wt,
+            anchor_wt: self.anchor_wt,
+            anchor_now_ms: self.anchor_now_ms,
+            atom_positions: HashMap::new(),
+            next_atom_positions: HashMap::new(),
+            atom_steps: self.atom_steps.clone(),
+            single_step: self.single_step,
+            atom_glides: self.atom_glides.clone(),
+            single_glide: self.single_glide,
+            atom_moved_until_ms: self.atom_moved_until_ms.clone(),
+            prev_atoms: Vec::new(),
+            departing_atoms: self.departing_atoms.clone(),
+        }
+    }
+
     /// Update camera & atom glide tracks from a newly arrived `DecodedView`.
     ///
     /// Matches `client/src/main.ts::startGlides`: when `eye_id` (or `mob_id`) is
@@ -3790,5 +3826,30 @@ mod tests {
             !cache.static_group_anchors.is_empty(),
             "static KEEP_TOGETHER group anchor index must be precomputed in HitTestCache"
         );
+    }
+
+    #[test]
+    fn clone_for_render_preserves_motion_and_drops_diff_history() {
+        let mut cam = CameraFollow::new(true);
+        cam.cx = 42;
+        cam.cy = 17;
+        cam.cz = Some(2);
+        cam.rx = 9;
+        cam.ry = 7;
+        cam.eye_step = [3.5, -2.0];
+        cam.eye_pixel = [4.0, -1.0];
+        cam.single_step = Some((99, [2.0, 1.0]));
+        cam.atom_steps.insert(99, [2.0, 1.0]);
+        cam.atom_positions
+            .insert(99, (42, 17, [2.0, 1.0], 0.0, 0.0, false));
+        let snap = cam.clone_for_render();
+        assert_eq!((snap.cx, snap.cy, snap.cz, snap.rx, snap.ry), (42, 17, Some(2), 9, 7));
+        assert_eq!(snap.eye_step, [3.5, -2.0]);
+        assert_eq!(snap.eye_pixel, [4.0, -1.0]);
+        assert_eq!(snap.atom_offset(99, 100.0), cam.atom_offset(99, 100.0));
+        assert_eq!(snap.camera_offset(100.0), cam.camera_offset(100.0));
+        assert!(snap.atom_positions.is_empty());
+        assert!(snap.next_atom_positions.is_empty());
+        assert!(snap.prev_atoms.is_empty());
     }
 }

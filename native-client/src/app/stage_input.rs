@@ -1,5 +1,5 @@
 use super::*;
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(dead_code)]
 pub(super) struct StageRectInfo {
     pub(super) x: f64,

@@ -17,8 +17,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_int, c_uint, c_void};
+use std::os::fd::{AsRawFd, RawFd};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use gtk::glib::ObjectType;
@@ -185,6 +188,341 @@ pub(crate) struct WaylandDispatchEvents {
     pub frame_done: bool,
     pub frame_callback_ms: Option<u32>,
     pub scale_changed: bool,
+}
+
+/// Non-blocking Linux `eventfd` wakeup primitive for signaling the dedicated Wayland render thread
+/// from the GTK main thread (new 20 Hz view, resize, settings change, unmap, or shutdown).
+pub(crate) struct WaylandWakeFd {
+    fd: RawFd,
+}
+
+impl WaylandWakeFd {
+    pub(crate) fn new() -> Result<Self, String> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(format!(
+                "eventfd() failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { fd })
+    }
+
+    #[inline]
+    pub(crate) fn raw_fd(&self) -> RawFd {
+        self.fd
+    }
+
+    /// Signal the render thread to wake from `ppoll` immediately (lock-free, non-blocking).
+    #[inline]
+    pub(crate) fn wake(&self) {
+        let val: u64 = 1;
+        unsafe {
+            let _ = libc::write(
+                self.fd,
+                (&val as *const u64).cast::<c_void>(),
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+
+    /// Drain all pending wake counts without blocking. Returns `true` if at least one wake arrived.
+    #[inline]
+    pub(crate) fn drain(&self) -> bool {
+        let mut drained = false;
+        let mut buf: u64 = 0;
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.fd,
+                    (&mut buf as *mut u64).cast::<c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if n > 0 {
+                drained = true;
+            } else {
+                break;
+            }
+        }
+        drained
+    }
+}
+
+impl Drop for WaylandWakeFd {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                let _ = libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+/// Outcome of a single [`WaylandRenderClock::wait_or_poll`] iteration on the render thread.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WaylandPollResult {
+    pub frame_done: bool,
+    pub disconnected: bool,
+}
+
+/// Dedicated render-thread half of a mounted Wayland `wl_subsurface`.
+///
+/// Owns the private `wl_event_queue` and child-surface handles (`wl_surface`, `wp_viewport`)
+/// so Vulkan rendering, VSync `wl_surface.frame()` callbacks, and `wp_viewport` resizing run
+/// completely off the GTK3 main thread — immune to GTK3/WebKitGTK SHM repaints and `memfd_create`
+/// page-fault stalls.
+pub(crate) struct WaylandRenderClock {
+    conn: Connection,
+    event_queue: EventQueue<WaylandState>,
+    qh: QueueHandle<WaylandState>,
+    state: WaylandState,
+    child_surface: wl_surface::WlSurface,
+    viewport: Option<wp_viewport::WpViewport>,
+    compositor_version: u32,
+    last_logical_w: i32,
+    last_logical_h: i32,
+    last_buffer_scale: i32,
+    last_frame_done: Option<Instant>,
+    estimated_refresh: Duration,
+    shared_scale_120: Arc<AtomicU32>,
+    unmapped_flag: Arc<AtomicBool>,
+}
+
+impl WaylandRenderClock {
+    #[inline]
+    pub(crate) fn has_viewport(&self) -> bool {
+        self.viewport.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_unmapped(&self) -> bool {
+        self.unmapped_flag.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_frame_callback_pending(&self) -> bool {
+        self.state.frame_callback.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn preferred_scale_120(&self) -> Option<u32> {
+        self.state.preferred_scale_120
+    }
+
+    #[inline]
+    pub(crate) fn effective_scale(&self, gtk_scale: f64) -> f64 {
+        compute_effective_scale(
+            self.state.preferred_scale_120,
+            self.viewport.is_some(),
+            gtk_scale,
+        )
+    }
+
+    /// Synchronize child-surface `wp_viewport.set_destination(logical_w, logical_h)` (or legacy
+    /// `wl_surface.set_buffer_scale`) atomically ahead of `vkQueuePresentKHR`, returning the exact
+    /// native swapchain buffer size `(buf_w, buf_h)`.
+    pub(crate) fn sync_viewport_destination(
+        &mut self,
+        logical_w: i32,
+        logical_h: i32,
+        gtk_scale: i32,
+    ) -> (u32, u32) {
+        let lw = logical_w.max(1);
+        let lh = logical_h.max(1);
+        let scale_int = gtk_scale.max(1);
+        if !self.is_unmapped() {
+            if let Some(ref vp) = self.viewport {
+                if lw != self.last_logical_w || lh != self.last_logical_h {
+                    vp.set_destination(lw, lh);
+                    self.last_logical_w = lw;
+                    self.last_logical_h = lh;
+                    let _ = self.conn.flush();
+                }
+            } else {
+                if scale_int != self.last_buffer_scale {
+                    if self.compositor_version >= 3 {
+                        self.child_surface.set_buffer_scale(scale_int);
+                    }
+                    self.last_buffer_scale = scale_int;
+                    let _ = self.conn.flush();
+                }
+                self.last_logical_w = lw;
+                self.last_logical_h = lh;
+            }
+        }
+        compute_wayland_buffer_size(
+            lw,
+            lh,
+            self.state.preferred_scale_120,
+            self.viewport.is_some(),
+            scale_int,
+        )
+    }
+
+    /// Arm `child_surface.frame()` right before `frame.present()` (no-op if already pending).
+    pub(crate) fn request_frame_callback(&mut self) {
+        if self.is_unmapped() || self.state.frame_callback.is_some() {
+            return;
+        }
+        let cb = self.child_surface.frame(&self.qh, ());
+        self.state.frame_callback = Some(cb);
+    }
+
+    /// Arm `child_surface.frame()` and commit with no new buffer for 0%-GPU static frame skipping.
+    ///
+    /// Strictly idempotent while a frame callback is already pending so high-rate ticks can NEVER
+    /// flood the Wayland socket send buffer (`EAGAIN`).
+    pub(crate) fn commit_bare_frame_callback(&mut self) {
+        if self.is_unmapped() || self.state.frame_callback.is_some() {
+            return;
+        }
+        self.request_frame_callback();
+        self.child_surface.commit();
+        let _ = self.conn.flush();
+    }
+
+    #[inline]
+    pub(crate) fn flush(&self) {
+        if !self.is_unmapped() {
+            let _ = self.conn.flush();
+        }
+    }
+
+    fn dispatch_pending_inner(&mut self, now: Instant) -> WaylandDispatchEvents {
+        self.state.frame_done = false;
+        self.state.scale_changed = false;
+        if let Err(err) = self.event_queue.dispatch_pending(&mut self.state) {
+            tracing::debug!("Wayland render-thread event_queue dispatch_pending error: {err}");
+        }
+        if self.state.scale_changed {
+            self.shared_scale_120.store(
+                self.state.preferred_scale_120.unwrap_or(0),
+                Ordering::Release,
+            );
+        }
+        let events = WaylandDispatchEvents {
+            frame_done: self.state.frame_done,
+            frame_callback_ms: self.state.last_frame_callback_ms,
+            scale_changed: self.state.scale_changed,
+        };
+        if events.frame_done {
+            if let Some(prev) = self.last_frame_done {
+                let delta_us = now.saturating_duration_since(prev).as_micros() as u64;
+                if (MIN_REFRESH_US..=MAX_REFRESH_US).contains(&delta_us) {
+                    let prev_us = self.estimated_refresh.as_micros() as f64;
+                    let cur_us = delta_us as f64;
+                    let smoothed_us = if (cur_us - prev_us).abs() > prev_us * 0.25 {
+                        cur_us
+                    } else {
+                        prev_us * 0.8 + cur_us * 0.2
+                    };
+                    self.estimated_refresh = Duration::from_micros(
+                        smoothed_us.round().max(MIN_REFRESH_US as f64) as u64,
+                    );
+                }
+            }
+            self.last_frame_done = Some(now);
+        }
+        events
+    }
+
+    /// Thread-safe Wayland `prepare_read()` + `ppoll([wl_fd, wake_fd], timeout)` wait.
+    ///
+    /// - Only invokes `guard.read()` when `wl_fd` actually reports `POLLIN` (so GDK and this
+    ///   thread wake concurrently and never deadlock; timeouts and `wake_fd`-only wakeups drop
+    ///   `guard` -> `wl_display_cancel_read()` in <1 µs without touching GDK).
+    /// - When GDK is busy inside Cairo/WebKitGTK drawing, GDK holds zero active `prepare_read`
+    ///   guards, so `guard.read()` succeeds immediately with zero blocking from GTK.
+    pub(crate) fn wait_or_poll(
+        &mut self,
+        wake: &WaylandWakeFd,
+        timeout: Option<Duration>,
+    ) -> WaylandPollResult {
+        let mut events = self.dispatch_pending_inner(Instant::now());
+        let mail_ready = wake.drain();
+        if events.frame_done || events.scale_changed || mail_ready {
+            return WaylandPollResult {
+                frame_done: events.frame_done,
+                disconnected: false,
+            };
+        }
+
+        if self.is_unmapped() {
+            // Do not touch the Wayland socket while unmapped; wait only on `wake_fd`.
+            let mut pfd = libc::pollfd {
+                fd: wake.raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ts_opt = timeout.map(|d| libc::timespec {
+                tv_sec: d.as_secs().min(i64::MAX as u64) as libc::time_t,
+                tv_nsec: d.subsec_nanos() as libc::c_long,
+            });
+            let ts_ptr = ts_opt
+                .as_ref()
+                .map_or(std::ptr::null(), |t| t as *const libc::timespec);
+            let rc = unsafe { libc::ppoll(&mut pfd, 1, ts_ptr, std::ptr::null()) };
+            if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let _ = wake.drain();
+            }
+            return WaylandPollResult {
+                frame_done: false,
+                disconnected: false,
+            };
+        }
+
+        let _ = self.conn.flush();
+        let mut disconnected = false;
+        if let Some(guard) = self.event_queue.prepare_read() {
+            let wl_fd = guard.connection_fd().as_raw_fd();
+            let mut pfds = [
+                libc::pollfd {
+                    fd: wl_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ts_opt = timeout.map(|d| libc::timespec {
+                tv_sec: d.as_secs().min(i64::MAX as u64) as libc::time_t,
+                tv_nsec: d.subsec_nanos() as libc::c_long,
+            });
+            let ts_ptr = ts_opt
+                .as_ref()
+                .map_or(std::ptr::null(), |t| t as *const libc::timespec);
+            let rc = unsafe { libc::ppoll(pfds.as_mut_ptr(), 2, ts_ptr, std::ptr::null()) };
+            if rc > 0 {
+                if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    disconnected = true;
+                } else if (pfds[0].revents & libc::POLLIN) != 0 {
+                    let _ = guard.read();
+                } else {
+                    drop(guard);
+                }
+                if (pfds[1].revents & libc::POLLIN) != 0 {
+                    let _ = wake.drain();
+                }
+            } else {
+                drop(guard);
+            }
+        }
+
+        if !disconnected {
+            let more = self.dispatch_pending_inner(Instant::now());
+            events.frame_done |= more.frame_done;
+        }
+        WaylandPollResult {
+            frame_done: events.frame_done,
+            disconnected,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -535,6 +873,10 @@ pub struct WaylandSubsurfaceHost {
     last_frame_done: Option<Instant>,
     estimated_refresh: Duration,
     gsource: Option<WaylandGSourceHandle>,
+    shared_scale_120: Arc<AtomicU32>,
+    unmapped_flag: Arc<AtomicBool>,
+    detached_wake: Option<Arc<WaylandWakeFd>>,
+    render_clock_detached: bool,
     unmapped: bool,
     torn_down: bool,
 }
@@ -692,6 +1034,7 @@ impl WaylandSubsurfaceHost {
             state.scale_changed = false;
         }
 
+        let initial_scale_120 = state.preferred_scale_120.unwrap_or(0);
         Ok(Some(Self {
             conn,
             event_queue: Rc::new(RefCell::new(Some(event_queue))),
@@ -714,6 +1057,10 @@ impl WaylandSubsurfaceHost {
             last_frame_done: None,
             estimated_refresh: Duration::from_micros(DEFAULT_REFRESH_US),
             gsource: None,
+            shared_scale_120: Arc::new(AtomicU32::new(initial_scale_120)),
+            unmapped_flag: Arc::new(AtomicBool::new(false)),
+            detached_wake: None,
+            render_clock_detached: false,
             unmapped: false,
             torn_down: false,
         }))
@@ -733,7 +1080,86 @@ impl WaylandSubsurfaceHost {
 
     #[inline]
     pub fn preferred_scale_120(&self) -> Option<u32> {
-        self.state.preferred_scale_120
+        if self.render_clock_detached {
+            let v = self.shared_scale_120.load(Ordering::Acquire);
+            if v > 0 { Some(v) } else { None }
+        } else {
+            self.state.preferred_scale_120
+        }
+    }
+
+    #[inline]
+    pub fn is_render_clock_detached(&self) -> bool {
+        self.render_clock_detached
+    }
+
+    /// Detach the private `wl_event_queue` and child-surface handles into a `Send`
+    /// [`WaylandRenderClock`] for the dedicated Wayland Vulkan render thread.
+    ///
+    /// Parent-surface ownership (`wl_subsurface`, `_parent_surface`) and protocol teardown order
+    /// remain on the GTK main thread; caller MUST join the render thread (dropping `wgpu::Surface`
+    /// and `WaylandRenderClock`) BEFORE calling [`Self::teardown`].
+    pub(crate) fn take_render_clock(
+        &mut self,
+        wake: Arc<WaylandWakeFd>,
+    ) -> Option<WaylandRenderClock> {
+        if self.torn_down || self.unmapped || self.render_clock_detached {
+            return None;
+        }
+        self.detach_glib_source();
+        let event_queue = self.event_queue.try_borrow_mut().ok()?.take()?;
+        let child_surface = self.child_surface.clone()?;
+        let viewport = self.viewport.clone();
+        self.shared_scale_120.store(
+            self.state.preferred_scale_120.unwrap_or(0),
+            Ordering::Release,
+        );
+        let moved_state = WaylandState {
+            compositor: self.state.compositor.clone(),
+            subcompositor: self.state.subcompositor.clone(),
+            viewporter: self.state.viewporter.clone(),
+            fractional_scale_manager: self.state.fractional_scale_manager.clone(),
+            preferred_scale_120: self.state.preferred_scale_120,
+            scale_changed: self.state.scale_changed,
+            frame_callback: self.state.frame_callback.take(),
+            frame_done: self.state.frame_done,
+            last_frame_callback_ms: self.state.last_frame_callback_ms,
+        };
+        self.detached_wake = Some(wake);
+        self.render_clock_detached = true;
+        Some(WaylandRenderClock {
+            conn: self.conn.clone(),
+            event_queue,
+            qh: self.qh.clone(),
+            state: moved_state,
+            child_surface,
+            viewport,
+            compositor_version: self.compositor_version,
+            last_logical_w: self.last_logical_w,
+            last_logical_h: self.last_logical_h,
+            last_buffer_scale: self.last_buffer_scale,
+            last_frame_done: self.last_frame_done,
+            estimated_refresh: self.estimated_refresh,
+            shared_scale_120: Arc::clone(&self.shared_scale_120),
+            unmapped_flag: Arc::clone(&self.unmapped_flag),
+        })
+    }
+
+    /// Update only `wl_subsurface.set_position(sub_x, sub_y)` on the parent GTK thread.
+    /// Returns `true` when the position changed so the caller can commit the parent GTK surface.
+    pub(crate) fn sync_subsurface_position_only(&mut self, sub_x: i32, sub_y: i32) -> bool {
+        let sx = sub_x.max(0);
+        let sy = sub_y.max(0);
+        if self.unmapped || self.torn_down || (sx == self.last_sub_x && sy == self.last_sub_y) {
+            return false;
+        }
+        if let Some(ref sub) = self.subsurface {
+            sub.set_position(sx, sy);
+        }
+        self.last_sub_x = sx;
+        self.last_sub_y = sy;
+        let _ = self.conn.flush();
+        true
     }
 
     #[inline]
@@ -751,7 +1177,7 @@ impl WaylandSubsurfaceHost {
     #[inline]
     pub fn effective_scale(&self, gtk_scale: f64) -> f64 {
         compute_effective_scale(
-            self.state.preferred_scale_120,
+            self.preferred_scale_120(),
             self.viewport.is_some(),
             gtk_scale,
         )
@@ -858,7 +1284,7 @@ impl WaylandSubsurfaceHost {
     /// the previously committed buffer (0% GPU) while still delivering VSync frame callbacks
     /// (and automatically pausing them when occluded).
     pub fn commit_bare_frame_callback(&mut self) {
-        if self.unmapped || self.torn_down {
+        if self.unmapped || self.torn_down || self.state.frame_callback.is_some() {
             return;
         }
         self.request_frame_callback();
@@ -989,13 +1415,21 @@ impl WaylandSubsurfaceHost {
             return;
         }
         self.unmapped = true;
+        self.unmapped_flag.store(true, Ordering::Release);
+        if let Some(wake) = self.detached_wake.as_ref() {
+            wake.wake();
+        }
         self.detach_glib_source();
         self.state.frame_callback.take();
-        if let Some(frac) = self.fractional_scale.take() {
-            frac.destroy();
-        }
-        if let Some(vp) = self.viewport.take() {
-            vp.destroy();
+        // When the render thread owns `viewport`/`fractional_scale`, keep them alive until the
+        // render thread joins and `teardown()` destroys them in strict protocol order.
+        if !self.render_clock_detached {
+            if let Some(frac) = self.fractional_scale.take() {
+                frac.destroy();
+            }
+            if let Some(vp) = self.viewport.take() {
+                vp.destroy();
+            }
         }
         if let Some(sub) = self.subsurface.take() {
             sub.destroy();
@@ -1014,6 +1448,11 @@ impl WaylandSubsurfaceHost {
         }
         self.torn_down = true;
         self.unmapped = true;
+        self.unmapped_flag.store(true, Ordering::Release);
+        if let Some(wake) = self.detached_wake.take() {
+            wake.wake();
+        }
+        self.render_clock_detached = false;
 
         self.detach_glib_source();
         self.state.frame_callback.take();
