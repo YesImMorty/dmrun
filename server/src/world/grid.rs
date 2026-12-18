@@ -236,8 +236,10 @@ struct ZLevelSoa {
     turf_opacity: Vec<u8>,
     turf_density: Vec<u8>,
     chunk_rev: Vec<u64>,
+    view_chunk_rev: Vec<u64>,
     chunk_light_rev: Vec<u64>,
     chunk_opacity_rev: Vec<u64>,
+    chunk_opacity_edit_rev: Vec<u64>,
     last_opacity_edit: u64,
     chunk_density_rev: Vec<u64>,
 }
@@ -263,9 +265,11 @@ impl ZLevelSoa {
             turf_opacity: vec![0; len],
             turf_density: vec![0; len],
             chunk_rev: vec![1; num_chunks],
+            view_chunk_rev: vec![1; num_chunks],
             chunk_light_rev: vec![1; num_chunks],
             last_opacity_edit: 0,
             chunk_opacity_rev: vec![0; num_chunks],
+            chunk_opacity_edit_rev: vec![1; num_chunks],
             chunk_density_rev: vec![0; num_chunks],
         }
     }
@@ -299,17 +303,23 @@ impl ZLevelSoa {
         }
 
         let mut chunk_rev = vec![1u64; new_num_chunks];
+        let mut view_chunk_rev = vec![1u64; new_num_chunks];
         let mut chunk_light_rev = vec![1u64; new_num_chunks];
         let mut chunk_opacity_rev = vec![0u64; new_num_chunks];
+        let mut chunk_opacity_edit_rev = vec![1u64; new_num_chunks];
         let mut chunk_density_rev = vec![0u64; new_num_chunks];
         for cy in 0..self.chunks_y {
             let src = cy * self.chunks_x;
             let dst = cy * new_cx;
             chunk_rev[dst..dst + self.chunks_x].copy_from_slice(&self.chunk_rev[src..src + self.chunks_x]);
+            view_chunk_rev[dst..dst + self.chunks_x]
+                .copy_from_slice(&self.view_chunk_rev[src..src + self.chunks_x]);
             chunk_light_rev[dst..dst + self.chunks_x]
                 .copy_from_slice(&self.chunk_light_rev[src..src + self.chunks_x]);
             chunk_opacity_rev[dst..dst + self.chunks_x]
                 .copy_from_slice(&self.chunk_opacity_rev[src..src + self.chunks_x]);
+            chunk_opacity_edit_rev[dst..dst + self.chunks_x]
+                .copy_from_slice(&self.chunk_opacity_edit_rev[src..src + self.chunks_x]);
             chunk_density_rev[dst..dst + self.chunks_x]
                 .copy_from_slice(&self.chunk_density_rev[src..src + self.chunks_x]);
         }
@@ -323,8 +333,10 @@ impl ZLevelSoa {
         self.turf_opacity = turf_opacity;
         self.turf_density = turf_density;
         self.chunk_rev = chunk_rev;
+        self.view_chunk_rev = view_chunk_rev;
         self.chunk_light_rev = chunk_light_rev;
         self.chunk_opacity_rev = chunk_opacity_rev;
+        self.chunk_opacity_edit_rev = chunk_opacity_edit_rev;
         self.chunk_density_rev = chunk_density_rev;
     }
 
@@ -344,6 +356,22 @@ impl ZLevelSoa {
         let cy = (y1 - 1) >> CHUNK_SHIFT;
         let ci = self.chunk_idx(cx, cy);
         self.chunk_rev[ci] = self.chunk_rev[ci].wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    fn bump_view_chunk_for_tile(&mut self, x1: usize, y1: usize) {
+        let cx = (x1 - 1) >> CHUNK_SHIFT;
+        let cy = (y1 - 1) >> CHUNK_SHIFT;
+        let ci = self.chunk_idx(cx, cy);
+        self.view_chunk_rev[ci] = self.view_chunk_rev[ci].wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    fn bump_chunk_opacity_edit_for_tile(&mut self, x1: usize, y1: usize) {
+        let cx = (x1 - 1) >> CHUNK_SHIFT;
+        let cy = (y1 - 1) >> CHUNK_SHIFT;
+        let ci = self.chunk_idx(cx, cy);
+        self.chunk_opacity_edit_rev[ci] = self.chunk_opacity_edit_rev[ci].wrapping_add(1).max(1);
     }
 
     #[inline]
@@ -389,6 +417,7 @@ impl TurfGrid {
         if x <= level.stride && y <= level.rows {
             let ci = level.chunk_idx((x-1) >> CHUNK_SHIFT, (y-1) >> CHUNK_SHIFT);
             level.chunk_opacity_rev[ci] = 0;
+            level.chunk_opacity_edit_rev[ci] = level.chunk_opacity_edit_rev[ci].wrapping_add(1).max(1);
         }
     }
 
@@ -496,7 +525,9 @@ impl TurfGrid {
         let cy = (yu - 1) >> CHUNK_SHIFT;
         let ci = level.chunk_idx(cx, cy);
         level.chunk_rev[ci] = level.chunk_rev[ci].wrapping_add(1).max(1);
+        level.view_chunk_rev[ci] = level.view_chunk_rev[ci].wrapping_add(1).max(1);
         level.chunk_opacity_rev[ci] = 0;
+        level.chunk_opacity_edit_rev[ci] = level.chunk_opacity_edit_rev[ci].wrapping_add(1).max(1);
         level.chunk_density_rev[ci] = 0;
     }
 
@@ -516,6 +547,7 @@ impl TurfGrid {
         if level.turf_opacity[idx] != bits {
             level.turf_opacity[idx] = bits;
             level.bump_chunk_for_tile(xu, yu);
+            level.bump_chunk_opacity_edit_for_tile(xu, yu);
         }
     }
 
@@ -678,6 +710,83 @@ impl TurfGrid {
         if xu <= level.stride && yu <= level.rows {
             level.bump_chunk_for_tile(xu, yu);
         }
+    }
+
+    /// Read the 16×16 spatial chunk occupancy revision for `(z, cx, cy)`.
+    /// Unlike `chunk_rev` (which also tracks visual replay dirtying), this only
+    /// bumps when turf-grid occupancy changes so nested replay dirtying never
+    /// evicts `ChunkFanoutCache`.
+    #[inline]
+    pub fn view_chunk_rev(&self, z: i32, cx: i32, cy: i32) -> u64 {
+        let Some(level) = self.level(z) else { return 0 };
+        if cx < 0 || cy < 0 {
+            return 0;
+        }
+        let (cxu, cyu) = (cx as usize, cy as usize);
+        if cxu >= level.chunks_x || cyu >= level.chunks_y {
+            return 0;
+        }
+        level.view_chunk_rev[level.chunk_idx(cxu, cyu)]
+    }
+
+    /// Bump the turf-grid occupancy revision of the 16×16 spatial chunk enclosing `pos`.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn bump_view_chunk_rev(&mut self, pos: Position) {
+        if !Self::direct(pos) {
+            return;
+        }
+        let (xu, yu, z) = (pos.0 as usize, pos.1 as usize, pos.2);
+        let Some(level) = self.level_mut(z) else { return };
+        if xu <= level.stride && yu <= level.rows {
+            level.bump_view_chunk_for_tile(xu, yu);
+        }
+    }
+
+    /// Order-sensitive mix of the global opacity epoch and `chunk_opacity_edit_rev`
+    /// across every 16×16 chunk overlapping `[x0..=x1, y0..=y1]` on Z-level `z`.
+    /// Changes iff a global opacity invalidation occurred (map reload / hot reload /
+    /// sparse coordinates) or an overlapping chunk had an opacity edit.
+    #[inline]
+    pub fn viewport_opacity_rev_hash(
+        &self,
+        z: i32,
+        x0: i32,
+        x1: i32,
+        y0: i32,
+        y1: i32,
+        opacity_rev: u64,
+    ) -> u64 {
+        let epoch = if !self.sparse.is_empty() {
+            opacity_rev
+        } else {
+            self.opacity_epoch(opacity_rev)
+        };
+        let mut h = 0xcbf29ce484222325u64 ^ epoch;
+        h = h.wrapping_mul(0x100000001b3);
+        let Some(level) = self.level(z) else {
+            return h;
+        };
+        if x1 < 1 || y1 < 1 || x0 > x1 || y0 > y1 || level.chunks_x == 0 || level.chunks_y == 0 {
+            return h;
+        }
+        let cx_lo = tile_to_chunk(x0.max(1)).0 as usize;
+        let cx_hi = tile_to_chunk(x1).0 as usize;
+        let cy_lo = tile_to_chunk(y0.max(1)).0 as usize;
+        let cy_hi = tile_to_chunk(y1).0 as usize;
+        let cx_end = cx_hi.min(level.chunks_x - 1);
+        let cy_end = cy_hi.min(level.chunks_y - 1);
+        if cx_lo > cx_end || cy_lo > cy_end {
+            return h;
+        }
+        for cy in cy_lo..=cy_end {
+            let row = cy * level.chunks_x;
+            for cx in cx_lo..=cx_end {
+                h ^= level.chunk_opacity_edit_rev[row + cx];
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
     }
 
     /// Read the 16×16 spatial chunk light revision for `(z, cx, cy)`.

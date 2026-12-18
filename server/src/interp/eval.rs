@@ -469,9 +469,38 @@ impl Vm {
                         // append queue as `text2file` so writes never reorder
                         // or stall the tick thread on btrfs.
                         if !matches!(&r, Value::Text(t) if t.flat().starts_with('\u{E0F0}')) {
-                            let mut line = text::strip_markers(&self.flat(&r));
-                            line.push('\n');
-                            let _ = self.ext.sf.io_append_text(std::path::Path::new(&**path), line.into_bytes());
+                            if self.standby_mode {
+                                if !crate::standby::overlay_active() {
+                                    crate::standby::abort_standby("io:file_append");
+                                }
+                                let p = path.replace('\\', "/");
+                                let target = std::path::Path::new(&p);
+                                // Check overlay state before staging so:
+                                // - Deleted (e.g. `fdel(f)` then `f << ...`) starts a fresh overlay file.
+                                // - Overlay appends directly to the existing staged copy.
+                                // - Real copy-on-writes an existing base file first so append preserves it.
+                                let copy_base = matches!(
+                                    crate::standby::overlay_read_path(target),
+                                    crate::standby::OverlayRead::Real
+                                ) && target.is_file();
+                                if let Some(staged) = crate::standby::overlay_write_path(target) {
+                                    if copy_base {
+                                        let _ = std::fs::copy(target, &staged);
+                                    }
+                                    let mut line = text::strip_markers(&self.flat(&r));
+                                    line.push('\n');
+                                    use std::io::Write;
+                                    let _ = std::fs::OpenOptions::new()
+                                        .create(true)
+                                        .append(true)
+                                        .open(&staged)
+                                        .and_then(|mut f| f.write_all(line.as_bytes()));
+                                }
+                            } else {
+                                let mut line = text::strip_markers(&self.flat(&r));
+                                line.push('\n');
+                                let _ = self.ext.sf.io_append_text(std::path::Path::new(&**path), line.into_bytes());
+                            }
                         }
                     } else {
                         self.output(&l, &r);
@@ -1600,7 +1629,7 @@ impl Vm {
                     Some(a) => self.eval_args(f, a)?,
                     None => Vec::new(),
                 };
-                let Value::Path(ty) = v else { return err("new on a non-type value") };
+                let ty = self.resolve_new_type(&v)?;
                 self.new_value(ty, CallArgs::Named(args), f.usr.clone(), global)?
             }
             Term::List(items) => {
@@ -1862,6 +1891,20 @@ impl Vm {
         self.call_unscoped_named(f, sym, name, args)
     }
 
+    pub(crate) fn resolve_new_type(&self, v: &Value) -> RtResult<dm::objtree::NodeIndex> {
+        match v {
+            Value::Path(ty) => Ok(*ty),
+            Value::Text(text) => {
+                let s = text.flat();
+                match self.find_type(&s).filter(|t| t.index() != 0) {
+                    Some(ty) => Ok(ty),
+                    None => err("new on a non-type value"),
+                }
+            }
+            _ => err("new on a non-type value"),
+        }
+    }
+
     pub(crate) fn call_unscoped_named(&mut self, f: &mut Frame, sym: Sym, name: &str, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
         if let Value::Ref(id) = f.src {
             if let Some(o) = self.obj(id) {
@@ -1873,4 +1916,66 @@ impl Vm {
         self.call_global(f, name, args)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_new_accepts_text_typepaths_in_vm_and_ast() {
+        let src = r#"
+var/OUT = ""
+
+/proc/foo()
+    return 1
+
+/datum/foo
+    var/label = "default"
+    New(l)
+        if(!isnull(l))
+            label = l
+
+/proc/try_new_pos(t)
+    try
+        var/datum/foo/x = new t()
+        return "[x.type]:[x.label]"
+    catch(var/exception/e)
+        return e.name
+
+/proc/try_new_named(t)
+    try
+        var/datum/foo/x = new t(l = "named")
+        return "[x.type]:[x.label]"
+    catch(var/exception/e)
+        return e.name
+
+/world/New()
+    var/t = "/datum/foo"
+    var/r_pos = try_new_pos(t)
+    var/datum/foo/b = new t("pos")
+    var/r_named = try_new_named(t)
+    var/r_bad = try_new_pos("/not/a/type")
+    var/r_bad_named = try_new_named("/not/a/type")
+    var/r_proc = try_new_pos("/proc/foo")
+    var/r_root = try_new_pos("/")
+    var/r_num = try_new_pos(42)
+    OUT = "[r_pos]|[b.type]:[b.label]|[r_named]|[r_bad]|[r_bad_named]|[r_proc]|[r_root]|[r_num]"
+"#;
+        let expected = "/datum/foo:default|/datum/foo:pos|/datum/foo:named|new on a non-type value|new on a non-type value|new on a non-type value|new on a non-type value|new on a non-type value";
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("dynamic_new_text.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            if vm_enabled {
+                assert_eq!(vm.vm_stats.compiled_fallback, 0);
+            }
+            let val = vm.get_global("OUT").unwrap().unwrap();
+            assert_eq!(vm.flat(&val).to_string(), expected, "vm={vm_enabled}");
+        }
+    }
 }

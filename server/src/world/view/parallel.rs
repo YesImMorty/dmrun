@@ -170,9 +170,9 @@ impl LosJob {
 }
 
 pub(super) fn run_los_jobs(pool: &rayon::ThreadPool, jobs: &mut [LosJob]) {
-    if jobs.len() >= 8 {
+    if jobs.len() >= 2 {
         pool.install(|| {
-            jobs.par_chunks_mut(4).for_each(|chunk| chunk.iter_mut().for_each(LosJob::compute));
+            jobs.par_iter_mut().for_each(LosJob::compute);
         });
     } else {
         for job in jobs {

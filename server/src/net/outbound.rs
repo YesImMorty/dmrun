@@ -62,7 +62,7 @@ impl WsTelemetry {
 enum State {
     #[default]
     Open,
-    Closing,
+    Closing(&'static str),
     Overloaded,
     Closed,
 }
@@ -186,6 +186,7 @@ pub(super) enum Next {
 pub(super) struct BrowserOut {
     pub(super) rejoin_from: Option<u64>,
     pub(super) resume: Option<uuid::Uuid>,
+    pub(super) ckey_owned_by_http_auth: bool,
     pub(super) compact_views: bool,
     pub(super) order_runs: bool,
     pub(super) layer_cache: bool,
@@ -213,6 +214,7 @@ impl BrowserOut {
         Self {
             rejoin_from: None,
             resume: None,
+            ckey_owned_by_http_auth: false,
             compact_views,
             order_runs,
             layer_cache,
@@ -350,7 +352,7 @@ impl BrowserOut {
         }
         let wake = queue.is_empty();
         if text == CLOSE {
-            queue.state = State::Closing;
+            queue.state = State::Closing("server_close");
         } else {
             let view = start.filter(|start| start.capture == queue.capture)
                 .and_then(|start| {
@@ -368,6 +370,27 @@ impl BrowserOut {
         // parking. Only an empty-to-ready transition needs a wakeup.
         if wake { self.thread.unpark(); }
         Ok(())
+    }
+
+    pub(super) fn close_with_reason(&self, reason: &'static str) {
+        let mut queue = self.pending.lock().unwrap();
+        if queue.state != State::Open {
+            return;
+        }
+        let wake = queue.is_empty();
+        queue.state = State::Closing(reason);
+        self.update_bytes(&queue);
+        drop(queue);
+        if wake {
+            self.thread.unpark();
+        }
+    }
+
+    pub(super) fn close_reason(&self) -> Option<&'static str> {
+        match self.pending.lock().unwrap().state {
+            State::Closing(reason) => Some(reason),
+            _ => None,
+        }
     }
 
     pub(super) fn send_view_binary(&self, kind: Kind, bytes: Vec<u8>, start: Option<ViewStart>, moving: bool) -> Result<(), SendError<Vec<u8>>> {
@@ -449,7 +472,8 @@ impl BrowserOut {
         if queue.is_empty() {
             return match queue.state {
                 State::Open => Next::Idle,
-                state => Next::Close { overloaded: state == State::Overloaded },
+                State::Overloaded => Next::Close { overloaded: true },
+                State::Closing(_) | State::Closed => Next::Close { overloaded: false },
             };
         }
         // Serve primary views and urgent/ordered gameplay events ahead of bulk UI
@@ -562,5 +586,55 @@ impl BrowserOut {
             last_write_ms: self.last_write_ms.load(Relaxed),
             max_write_stall_ms: self.max_write_stall_ms.load(Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_with_reason_preserves_first_reason_and_drains_queued_messages() {
+        let out = BrowserOut::new(false, false, false);
+        out.send(Kind::Event, r#"{"t":"replaced"}"#.into()).unwrap();
+        out.close_with_reason("replaced");
+        // Subsequent close attempts and sends must not overwrite the initial reason.
+        out.close_with_reason("dm_delete_client");
+        assert!(out.send(Kind::Event, r#"{"t":"chat"}"#.into()).is_err());
+        assert_eq!(out.close_reason(), Some("replaced"));
+
+        let mut batch = Vec::new();
+        assert!(matches!(out.next_batch(&mut batch, 4), Next::Ready));
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].payload.as_text(), r#"{"t":"replaced"}"#);
+        batch.clear();
+        out.finish_write();
+
+        assert!(matches!(
+            out.next_batch(&mut batch, 4),
+            Next::Close { overloaded: false }
+        ));
+        assert_eq!(out.close_reason(), Some("replaced"));
+    }
+
+    #[test]
+    fn close_sentinel_defaults_to_server_close_and_overload_clears_subreason() {
+        let out = BrowserOut::new(false, false, false);
+        out.send(Kind::Event, CLOSE.to_owned()).unwrap();
+        assert_eq!(out.close_reason(), Some("server_close"));
+        assert!(matches!(
+            out.next_batch(&mut Vec::new(), 1),
+            Next::Close { overloaded: false }
+        ));
+
+        let overloaded = BrowserOut::new(false, false, false);
+        let mut huge = String::with_capacity(MAX_PENDING_EVENT_BYTES + 1);
+        huge.push_str(r#"{"t":"chat"}"#);
+        assert!(overloaded.send(Kind::Event, huge).is_err());
+        assert_eq!(overloaded.close_reason(), None);
+        assert!(matches!(
+            overloaded.next_batch(&mut Vec::new(), 1),
+            Next::Close { overloaded: true }
+        ));
     }
 }

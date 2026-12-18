@@ -163,6 +163,8 @@ struct TurfWitness {
     children_len: u16,
     interned_start: u32,
     interned_len: u16,
+    icons_start: u32,
+    icons_len: u16,
 }
 
 fn dedup_lists(src: &[Rc<Cell<bool>>]) -> Vec<Rc<Cell<bool>>> {
@@ -185,6 +187,16 @@ fn dedup_stamps(src: &[(ObjId, proof::Stamp)]) -> Vec<(ObjId, proof::Stamp)> {
     out
 }
 
+fn dedup_icon_resources(src: &[(ObjId, ResourceFile)]) -> Vec<(ObjId, ResourceFile)> {
+    if src.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(ObjId, ResourceFile)> = src.to_vec();
+    out.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0).then_with(|| a.1.cmp(&b.1)));
+    out.dedup();
+    out
+}
+
 struct ChunkEntry {
     pass: u64,
     grid_chunk_rev: u64,
@@ -196,10 +208,12 @@ struct ChunkEntry {
     chunk_lists: Vec<Rc<Cell<bool>>>,
     chunk_children: Vec<(ObjId, proof::Stamp)>,
     chunk_interned: Vec<(ObjId, proof::Stamp)>,
+    chunk_icon_resources: Vec<(ObjId, ResourceFile)>,
     /// Per-tile flat dep storage for zero-pointer-chase surgical reuse when a chunk rebuilds.
     tile_lists: Vec<Rc<Cell<bool>>>,
     tile_children: Vec<(ObjId, proof::Stamp)>,
     tile_interned: Vec<(ObjId, proof::Stamp)>,
+    tile_icon_resources: Vec<(ObjId, ResourceFile)>,
     /// Multi-turf tiles excluded into `payload.multi_mask` (validated without poisoning the chunk).
     multi_tiles: Vec<ObjId>,
     /// Bounded set of visible-only non-flat tiles (e.g. active animation) validated per-row.
@@ -234,6 +248,10 @@ impl ChunkEntry {
                 .chunk_children
                 .iter()
                 .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
+            && (self.chunk_icon_resources.is_empty()
+                || self.chunk_icon_resources.iter().all(|(id, file)| {
+                    vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
+                }))
     }
 
     /// Validate an entire chunk across ticks without touching `Tiles` or `Builder`.
@@ -247,7 +265,7 @@ impl ChunkEntry {
             return false;
         }
         let key = self.payload.key;
-        if self.grid_chunk_rev != vm.grid.chunk_rev(key.z, key.cx, key.cy) {
+        if self.grid_chunk_rev != vm.grid.view_chunk_rev(key.z, key.cx, key.cy) {
             return false;
         }
         if !self.chunk_deps_ok(vm) {
@@ -380,6 +398,15 @@ impl ChunkEntry {
                 {
                     return false;
                 }
+            }
+            let ics = tw.icons_start as usize;
+            let icl = tw.icons_len as usize;
+            if icl != 0
+                && !self.tile_icon_resources[ics..ics + icl].iter().all(|(id, file)| {
+                    vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
+                })
+            {
+                return false;
             }
             return true;
         }
@@ -540,7 +567,7 @@ impl ChunkFanoutCache {
         prev: Option<ChunkEntry>,
     ) -> ChunkEntry {
         let pass = self.pass;
-        let grid_chunk_rev = vm.grid.chunk_rev(key.z, key.cx, key.cy);
+        let grid_chunk_rev = vm.grid.view_chunk_rev(key.z, key.cx, key.cy);
         let base_x = chunk_origin(key.cx);
         let base_y = chunk_origin(key.cy);
         let see = f32::from_bits(key.see_bits);
@@ -580,6 +607,7 @@ impl ChunkFanoutCache {
         let mut tile_lists: Vec<Rc<Cell<bool>>> = Vec::new();
         let mut tile_children: Vec<(ObjId, proof::Stamp)> = Vec::new();
         let mut tile_interned: Vec<(ObjId, proof::Stamp)> = Vec::new();
+        let mut tile_icon_resources: Vec<(ObjId, ResourceFile)> = Vec::new();
         let mut multi_tiles: Vec<ObjId> = Vec::new();
         let mut non_flat_tiles: Vec<(u8, u8)> = Vec::new();
         let mut tile_witness_idx = [u16::MAX; CHUNK_SIZE * CHUNK_SIZE];
@@ -636,32 +664,54 @@ impl ChunkFanoutCache {
                     let old_ml = old_tw.mov_len as usize;
                     movable_witnesses.extend_from_slice(&old.movable_witnesses[old_ms..old_ms + old_ml]);
 
-                    let (lists_start, lists_len, children_start, children_len, interned_start, interned_len) =
-                        if old_tw.tile_flat_ok {
-                            let ls = tile_lists.len() as u32;
-                            let ols = old_tw.lists_start as usize;
-                            let oll = old_tw.lists_len as usize;
-                            tile_lists.extend_from_slice(&old.tile_lists[ols..ols + oll]);
+                    let (
+                        lists_start,
+                        lists_len,
+                        children_start,
+                        children_len,
+                        interned_start,
+                        interned_len,
+                        icons_start,
+                        icons_len,
+                    ) = if old_tw.tile_flat_ok {
+                        let ls = tile_lists.len() as u32;
+                        let ols = old_tw.lists_start as usize;
+                        let oll = old_tw.lists_len as usize;
+                        tile_lists.extend_from_slice(&old.tile_lists[ols..ols + oll]);
 
-                            let cs = tile_children.len() as u32;
-                            let ocs = old_tw.children_start as usize;
-                            let ocl = old_tw.children_len as usize;
-                            tile_children.extend_from_slice(&old.tile_children[ocs..ocs + ocl]);
+                        let cs = tile_children.len() as u32;
+                        let ocs = old_tw.children_start as usize;
+                        let ocl = old_tw.children_len as usize;
+                        tile_children.extend_from_slice(&old.tile_children[ocs..ocs + ocl]);
 
-                            let is = tile_interned.len() as u32;
-                            let ois = old_tw.interned_start as usize;
-                            let oil = old_tw.interned_len as usize;
-                            tile_interned.extend_from_slice(&old.tile_interned[ois..ois + oil]);
+                        let is = tile_interned.len() as u32;
+                        let ois = old_tw.interned_start as usize;
+                        let oil = old_tw.interned_len as usize;
+                        tile_interned.extend_from_slice(&old.tile_interned[ois..ois + oil]);
 
-                            (ls, old_tw.lists_len, cs, old_tw.children_len, is, old_tw.interned_len)
+                        let ics = tile_icon_resources.len() as u32;
+                        let oics = old_tw.icons_start as usize;
+                        let oicl = old_tw.icons_len as usize;
+                        tile_icon_resources.extend_from_slice(&old.tile_icon_resources[oics..oics + oicl]);
+
+                        (
+                            ls,
+                            old_tw.lists_len,
+                            cs,
+                            old_tw.children_len,
+                            is,
+                            old_tw.interned_len,
+                            ics,
+                            old_tw.icons_len,
+                        )
+                    } else {
+                        if non_flat_tiles.len() < MAX_NON_FLAT_TILES_PER_CHUNK {
+                            non_flat_tiles.push((ly as u8, lx as u8));
                         } else {
-                            if non_flat_tiles.len() < MAX_NON_FLAT_TILES_PER_CHUNK {
-                                non_flat_tiles.push((ly as u8, lx as u8));
-                            } else {
-                                flat_valid = false;
-                            }
-                            (0, 0, 0, 0, 0, 0)
-                        };
+                            flat_valid = false;
+                        }
+                        (0, 0, 0, 0, 0, 0, 0, 0)
+                    };
                     tile_witness_idx[local_idx] = turf_witnesses.len() as u16;
                     turf_witnesses.push(TurfWitness {
                         turf_id,
@@ -676,6 +726,8 @@ impl ChunkFanoutCache {
                         children_len,
                         interned_start,
                         interned_len,
+                        icons_start,
+                        icons_len,
                     });
                     tile_ends[ly][lx] = rows_out.len() as u32;
                     continue;
@@ -689,7 +741,18 @@ impl ChunkFanoutCache {
                         tile_ends[ly][lx] = rows_out.len() as u32;
                         continue;
                     }
-                    let drawn = tile.drawn(vm, builder, client, key.locale, key.z, see, key.icon_size, budget);
+                    let old_tile_rows = prev.as_ref().and_then(|old| old.payload.tile_rows(ly, lx));
+                    let drawn = tile.drawn_with_hints(
+                        vm,
+                        builder,
+                        client,
+                        key.locale,
+                        key.z,
+                        see,
+                        key.icon_size,
+                        old_tile_rows,
+                        budget,
+                    );
                     rows_out.extend_from_slice(drawn);
 
                     // Record per-tile witness for future cross-pass chunk validation & surgical reuse.
@@ -713,10 +776,11 @@ impl ChunkFanoutCache {
                                 break;
                             }
                             if mov_ok && mov_count == t_obj.contents.len() {
-                                if let Some((t_lists, t_children, t_interned)) = tile.flat_deps() {
+                                if let Some((t_lists, t_children, t_interned, t_icons)) = tile.flat_deps() {
                                     if t_lists.len() <= usize::from(u16::MAX)
                                         && t_children.len() <= usize::from(u16::MAX)
                                         && t_interned.len() <= usize::from(u16::MAX)
+                                        && t_icons.len() <= usize::from(u16::MAX)
                                     {
                                         let lists_start = tile_lists.len() as u32;
                                         tile_lists.extend_from_slice(t_lists);
@@ -724,6 +788,8 @@ impl ChunkFanoutCache {
                                         tile_children.extend_from_slice(t_children);
                                         let interned_start = tile_interned.len() as u32;
                                         tile_interned.extend_from_slice(t_interned);
+                                        let icons_start = tile_icon_resources.len() as u32;
+                                        tile_icon_resources.extend_from_slice(t_icons);
                                         let local_idx = ly * CHUNK_SIZE + lx;
                                         tile_witness_idx[local_idx] = turf_witnesses.len() as u16;
                                         turf_witnesses.push(TurfWitness {
@@ -739,6 +805,8 @@ impl ChunkFanoutCache {
                                             children_len: t_children.len() as u16,
                                             interned_start,
                                             interned_len: t_interned.len() as u16,
+                                            icons_start,
+                                            icons_len: t_icons.len() as u16,
                                         });
                                         recorded_witness = true;
                                     }
@@ -763,6 +831,8 @@ impl ChunkFanoutCache {
                                         children_len: 0,
                                         interned_start: 0,
                                         interned_len: 0,
+                                        icons_start: 0,
+                                        icons_len: 0,
                                     });
                                     recorded_witness = true;
                                 }
@@ -783,6 +853,7 @@ impl ChunkFanoutCache {
         let chunk_lists = dedup_lists(&tile_lists);
         let chunk_children = dedup_stamps(&tile_children);
         let chunk_interned = dedup_stamps(&tile_interned);
+        let chunk_icon_resources = dedup_icon_resources(&tile_icon_resources);
         let flat_interned_epoch = Cell::new(if chunk_interned.is_empty() { 0 } else { vm.interned_appearance_changes });
 
         let content_rev = prev.as_ref().map_or(1, |p| p.content_rev.wrapping_add(1).max(1));
@@ -819,9 +890,11 @@ impl ChunkFanoutCache {
             chunk_lists,
             chunk_children,
             chunk_interned,
+            chunk_icon_resources,
             tile_lists,
             tile_children,
             tile_interned,
+            tile_icon_resources,
             multi_tiles,
             non_flat_tiles,
             tile_witness_idx,

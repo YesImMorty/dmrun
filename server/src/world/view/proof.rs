@@ -137,6 +137,7 @@ impl Dependencies {
                     self.list(l, lists)?;
                 }
                 Some(v) if k == sym::TRANSFORM && vm.is_matrix(v) => self.child(vm, v.as_ref()?)?,
+                Some(v @ Value::Ref(ic)) if k == sym::ICON && vm.ext.icons.contains_key(ic) => self.icon(vm, v)?,
                 _ => return None,
             }
         }
@@ -294,7 +295,7 @@ impl Proof {
     }
 
     /// Extract flat per-tile dependency checks (`lists_valid`, `children`,
-    /// `interned`) so `Tile::drawn`, `ChunkEntry`, and HUD fast-paths can
+    /// `interned`, `icon_resources`) so `Tile::drawn`, `ChunkEntry`, and HUD fast-paths can
     /// revalidate unchanged entries without chasing `Row -> Box<Witness> -> Rc<Proof> -> Box<Dependencies>`.
     /// Returns `false` if this proof requires the full `matches_revision_deps_only` path.
     pub(super) fn extract_flat_deps(
@@ -303,11 +304,12 @@ impl Proof {
         lists: &mut Vec<Rc<std::cell::Cell<bool>>>,
         children: &mut Vec<(ObjId, Stamp)>,
         interned: &mut Vec<(ObjId, Stamp)>,
+        icon_resources: &mut Vec<(ObjId, ResourceFile)>,
     ) -> bool {
         match self {
             Self::Revision(_, None) => true,
             Self::Revision(_, Some(d)) => {
-                if d.animation.is_some() || !d.icon_resources.is_empty() {
+                if d.animation.is_some() {
                     return false;
                 }
                 if !d.interned.is_empty() {
@@ -326,6 +328,9 @@ impl Proof {
                     lists.push(Rc::clone(v));
                 }
                 children.extend_from_slice(&d.children);
+                if !d.icon_resources.is_empty() {
+                    icon_resources.extend(d.icon_resources.iter().cloned());
+                }
                 true
             }
             Self::Graph(_) => false,

@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BinaryHeap, VecDeque},
     fs::{self, File},
     path::{Path, PathBuf},
@@ -56,13 +56,77 @@ pub(crate) fn request() -> bool {
     enabled() && !MANUAL.swap(true, AcqRel)
 }
 
+pub(crate) const SLOW_SPAN_THRESHOLD: Duration = Duration::from_millis(2);
+const MAX_TICK_SLOW_SPANS: usize = 64;
+const MAX_WINDOW_SPAN_TICKS: usize = 1024;
+const MAX_TOP_SLOW_SPANS: usize = 15;
+
 thread_local! {
-    static GC: Cell<(Duration,u64)> = const { Cell::new((Duration::ZERO,0)) };
+    static GC: Cell<(Duration, u64)> = const { Cell::new((Duration::ZERO, 0)) };
+    static INPUT_GC: Cell<(Duration, u64)> = const { Cell::new((Duration::ZERO, 0)) };
+    static TICK_TOP_EVENTS: RefCell<Vec<(String, f64)>> = RefCell::new(Vec::with_capacity(MAX_TICK_SLOW_SPANS));
 }
+
+pub(crate) fn begin_tick() {
+    GC.set((Duration::ZERO, 0));
+    INPUT_GC.set((Duration::ZERO, 0));
+    TICK_TOP_EVENTS.with(|events| events.borrow_mut().clear());
+}
+
 pub(crate) fn record_gc(duration: Duration) {
     GC.with(|c| {
         let (time, n) = c.get();
         c.set((time.saturating_add(duration), n + 1));
+    });
+}
+
+/// Drain GC accumulated during input/host phases before `vm.tick()` starts so
+/// input-phase GC is never subtracted from `phases.vm`.
+pub(crate) fn take_input_gc() -> (Duration, u64) {
+    let taken = GC.replace((Duration::ZERO, 0));
+    INPUT_GC.with(|c| {
+        let (time, n) = c.get();
+        c.set((time.saturating_add(taken.0), n.saturating_add(taken.1)));
+    });
+    taken
+}
+
+/// Returns `(vm_non_gc, vm_gc, total_gc, total_runs)` and resets both phase GC accumulators.
+fn drain_tick_gc(phases_vm: Duration) -> (Duration, Duration, Duration, u64) {
+    let (vm_gc, vm_runs) = GC.replace((Duration::ZERO, 0));
+    let (input_gc, input_runs) = INPUT_GC.replace((Duration::ZERO, 0));
+    let total_gc = vm_gc.saturating_add(input_gc);
+    let total_runs = vm_runs.saturating_add(input_runs);
+    let vm_non_gc = phases_vm.saturating_sub(vm_gc);
+    (vm_non_gc, vm_gc, total_gc, total_runs)
+}
+
+#[inline]
+pub(crate) fn record_slow_span(label: impl Into<String>, elapsed: Duration) {
+    if !enabled() || elapsed < SLOW_SPAN_THRESHOLD {
+        return;
+    }
+    record_slow_span_ms(label.into(), elapsed.as_secs_f64() * 1000.0);
+}
+
+#[cold]
+fn record_slow_span_ms(label: String, elapsed_ms: f64) {
+    TICK_TOP_EVENTS.with(|events| {
+        let mut events = events.borrow_mut();
+        if events.len() < MAX_TICK_SLOW_SPANS {
+            events.push((label, elapsed_ms));
+        } else {
+            let min = events
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
+                .map(|(idx, (_, ms))| (idx, *ms));
+            if let Some((min_idx, min_ms)) = min {
+                if elapsed_ms > min_ms {
+                    events[min_idx] = (label, elapsed_ms);
+                }
+            }
+        }
     });
 }
 
@@ -128,17 +192,27 @@ struct HeapSummary {
     gc_ms: f64,
     gc_census_current: bool,
 }
+#[derive(Clone, Debug, PartialEq)]
+struct SlowSpanSummary {
+    name: String,
+    calls: u64,
+    total_ms: f64,
+    max_ms: f64,
+}
+
 struct Incident {
     reason: &'static str,
     captured_unix_ms: i64,
     ticks: Vec<Tick>,
     heap: HeapSummary,
     profile: profiler::FlightProfile,
+    slow_spans: Vec<SlowSpanSummary>,
     replay: Option<(String, u64)>,
 }
 
 struct History {
     ticks: VecDeque<(Instant, Tick)>,
+    spans: VecDeque<(Instant, Vec<(String, f64)>)>,
     capacity: usize,
     last: Option<Instant>,
 }
@@ -149,11 +223,58 @@ impl History {
         let capacity = cfg.history_secs.saturating_mul(1000).clamp(1, 60000) as usize;
         Self {
             ticks: VecDeque::with_capacity(capacity),
+            spans: VecDeque::new(),
             capacity,
             last: None,
         }
     }
+    fn prune_spans(&mut self, cfg: &Config, now: Instant) {
+        while self
+            .spans
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(cfg.history_secs))
+        {
+            self.spans.pop_front();
+        }
+    }
+    fn push_spans(&mut self, cfg: &Config, now: Instant, tick_spans: Vec<(String, f64)>) {
+        self.prune_spans(cfg, now);
+        while self.spans.len() >= MAX_WINDOW_SPAN_TICKS {
+            self.spans.pop_front();
+        }
+        self.spans.push_back((now, tick_spans));
+    }
+    fn top_slow_spans(&self, limit: usize) -> Vec<SlowSpanSummary> {
+        let mut agg: crate::fast::HashMap<&str, (u64, f64, f64)> = crate::fast::HashMap::default();
+        for (_, tick_spans) in &self.spans {
+            for (name, ms) in tick_spans {
+                let entry = agg.entry(name.as_str()).or_insert((0, 0.0, 0.0));
+                entry.0 += 1;
+                entry.1 += *ms;
+                if *ms > entry.2 {
+                    entry.2 = *ms;
+                }
+            }
+        }
+        let mut out: Vec<SlowSpanSummary> = agg
+            .into_iter()
+            .map(|(name, (calls, total_ms, max_ms))| SlowSpanSummary {
+                name: name.to_owned(),
+                calls,
+                total_ms,
+                max_ms,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.total_ms
+                .total_cmp(&a.total_ms)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        out.truncate(limit);
+        out
+    }
     fn push(&mut self, cfg: &Config, now: Instant, tick: Tick, steady: bool, manual: bool) -> Option<&'static str> {
+        self.prune_spans(cfg, now);
         while self
             .ticks
             .front()
@@ -240,13 +361,43 @@ impl Recorder {
     }
     pub(crate) fn reset(&mut self) {
         self.history.ticks.clear();
+        self.history.spans.clear();
         self.history.last = None;
-        GC.set((Duration::ZERO, 0));
+        begin_tick();
     }
     pub(crate) fn sample(&mut self, vm: &Vm, now: Instant, phases: &metrics::RoundTick, steady: bool) {
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
-        let (gc, runs) = GC.replace((Duration::ZERO, 0));
-        let gc = gc.min(phases.vm);
+        let (vm_non_gc, vm_gc, total_gc, total_runs) = drain_tick_gc(phases.vm);
+        if vm_gc >= SLOW_SPAN_THRESHOLD {
+            record_slow_span_ms("phase:vm_gc".to_owned(), ms(vm_gc));
+        }
+        let vm_non_gc_ms = ms(vm_non_gc).max(0.0);
+        let tick_spans = TICK_TOP_EVENTS.with(|events| {
+            let mut events = events.borrow_mut();
+            if vm_non_gc >= SLOW_SPAN_THRESHOLD {
+                let accounted_vm_ms: f64 = events
+                    .iter()
+                    .filter(|(label, _)| {
+                        !label.starts_with("input:") && !label.starts_with("phase:")
+                    })
+                    .map(|(_, d)| *d)
+                    .sum();
+                let unattributed = vm_non_gc_ms - accounted_vm_ms;
+                if unattributed >= SLOW_SPAN_THRESHOLD.as_secs_f64() * 1000.0
+                    && events.len() < MAX_TICK_SLOW_SPANS
+                {
+                    events.push(("phase:vm_tick".to_owned(), unattributed));
+                }
+            }
+            if events.is_empty() {
+                Vec::new()
+            } else {
+                events.drain(..).collect()
+            }
+        });
+        if !tick_spans.is_empty() {
+            self.history.push_spans(&self.cfg, now, tick_spans);
+        }
         let Some(counts) = vm.flight_counts.as_ref() else {
             return;
         };
@@ -256,8 +407,8 @@ impl Recorder {
             total_ms: ms(phases.work),
             budget_ms: ms(phases.budget),
             input_ms: ms(phases.input),
-            vm_ms: ms(phases.vm - gc),
-            gc_ms: ms(gc),
+            vm_ms: vm_non_gc_ms,
+            gc_ms: ms(total_gc),
             view_ms: ms(phases.views),
             client_count: vm.clients.len(),
             obj_count: counts.total,
@@ -272,16 +423,23 @@ impl Recorder {
             top_types: counts.top(vm),
             gc_pending: vm.gc_pending.len() + vm.gc_heap.len(),
             gc_collecting: vm.gc_collecting.len(),
-            gc_runs: runs,
+            gc_runs: total_runs,
             gc_ms: tick.gc_ms,
             gc_census_current: vm.gc_counts.is_some(),
+        };
+        let profile = profiler::flight_profile();
+        let slow_spans = if profile.is_empty() {
+            self.history.top_slow_spans(MAX_TOP_SLOW_SPANS)
+        } else {
+            Vec::new()
         };
         let incident = Incident {
             reason,
             captured_unix_ms: chrono::Utc::now().timestamp_millis(),
             ticks: self.history.ticks.iter().map(|(_, t)| *t).collect(),
             heap,
-            profile: profiler::flight_profile(),
+            profile,
+            slow_spans,
             replay: crate::replay_visual::latest_segment(),
         };
         if self.tx.as_ref().unwrap().try_send(incident).is_err() {
@@ -314,7 +472,22 @@ fn publish(root: &Path, incident: Incident) -> Result<()> {
     ticks.flush()?;
     drop(ticks);
     fs::write(path.join(FILES[2]), serde_json::to_vec(&incident.heap)?)?;
-    let (procs, folded) = incident.profile.render();
+    let (mut procs, folded) = incident.profile.render();
+    if procs.is_empty() && !incident.slow_spans.is_empty() {
+        procs = incident
+            .slow_spans
+            .into_iter()
+            .map(|span| {
+                json!({
+                    "name": span.name,
+                    "calls": span.calls,
+                    "self_ms": span.total_ms,
+                    "total_ms": span.total_ms,
+                    "max_ms": span.max_ms,
+                })
+            })
+            .collect();
+    }
     let mut files = &FILES[..3];
     if !folded.is_empty() {
         fs::write(path.join(FILES[3]), folded)?;
@@ -462,5 +635,114 @@ mod tests {
         assert!(root.join(&ids[1]).exists());
         assert!(root.join("unrelated").exists());
         assert!(!valid_id("../20261216T000000000Z-tick2"));
+    }
+
+    #[test]
+    fn input_gc_split_does_not_subtract_from_vm_and_clamps_vm_ms() {
+        begin_tick();
+        record_gc(Duration::from_millis(35));
+        let (input_gc, input_runs) = take_input_gc();
+        assert_eq!(input_gc, Duration::from_millis(35));
+        assert_eq!(input_runs, 1);
+
+        record_gc(Duration::from_millis(4));
+        let (vm_non_gc, vm_gc, total_gc, total_runs) = drain_tick_gc(Duration::from_millis(20));
+        assert_eq!(vm_non_gc, Duration::from_millis(16));
+        assert_eq!(vm_gc, Duration::from_millis(4));
+        assert_eq!(total_gc, Duration::from_millis(39));
+        assert_eq!(total_runs, 2);
+
+        // Clock jitter where vm_gc > phases.vm must saturate to 0 instead of underflowing.
+        begin_tick();
+        record_gc(Duration::from_millis(12));
+        let (vm_non_gc, vm_gc, total_gc, total_runs) = drain_tick_gc(Duration::from_millis(5));
+        assert_eq!(vm_non_gc, Duration::ZERO);
+        assert_eq!(vm_gc, Duration::from_millis(12));
+        assert_eq!(total_gc, Duration::from_millis(12));
+        assert_eq!(total_runs, 1);
+    }
+
+    #[test]
+    fn slow_spans_populate_top_procs_in_manifest_without_profiler() {
+        let cfg = Config {
+            history_secs: 10,
+            ..Default::default()
+        };
+        let mut history = History::new(&cfg);
+        let t0 = Instant::now();
+
+        // Expired span outside the 10-second spike window must be dropped.
+        history.push_spans(&cfg, t0, vec![("/proc/expired".into(), 999.0)]);
+        // Populate 20 distinct slow spans inside the active window, with repeated hits.
+        let mut batch = Vec::new();
+        for i in 1..=20 {
+            batch.push((format!("/proc/slow_{i:02}"), i as f64 * 3.0));
+        }
+        history.push_spans(&cfg, t0 + Duration::from_secs(6), batch);
+        history.push_spans(
+            &cfg,
+            t0 + Duration::from_secs(12),
+            vec![
+                ("input:topic:action=heavy".into(), 120.0),
+                ("input:topic:action=heavy".into(), 110.0),
+                ("/proc/slow_01".into(), 2.5),
+            ],
+        );
+        let reason = history.push(
+            &cfg,
+            t0 + Duration::from_secs(12),
+            Tick {
+                tick: 42,
+                total_ms: 250.0,
+                budget_ms: 50.0,
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        assert_eq!(reason, Some("lag_spike"));
+
+        let top = history.top_slow_spans(MAX_TOP_SLOW_SPANS);
+        assert_eq!(top.len(), MAX_TOP_SLOW_SPANS);
+        assert!(top.iter().all(|s| s.name != "/proc/expired"));
+        assert_eq!(top[0].name, "input:topic:action=heavy");
+        assert_eq!(top[0].calls, 2);
+        assert!((top[0].total_ms - 230.0).abs() < 1e-6);
+        assert!((top[0].max_ms - 120.0).abs() < 1e-6);
+        assert_eq!(top[1].name, "/proc/slow_20");
+
+        let dir = tempfile::tempdir().unwrap();
+        let incident = Incident {
+            reason: "lag_spike",
+            captured_unix_ms: 1_700_000_000_000,
+            ticks: vec![Tick {
+                tick: 42,
+                total_ms: 250.0,
+                budget_ms: 50.0,
+                ..Default::default()
+            }],
+            heap: HeapSummary {
+                total_objs: 10,
+                live_lists: 2,
+                top_types: Vec::new(),
+                gc_pending: 0,
+                gc_collecting: 0,
+                gc_runs: 1,
+                gc_ms: 4.0,
+                gc_census_current: true,
+            },
+            profile: profiler::FlightProfile::default(),
+            slow_spans: top,
+            replay: None,
+        };
+        publish(dir.path(), incident).unwrap();
+        let entries = listing(dir.path());
+        assert_eq!(entries.len(), 1);
+        let top_procs = entries[0]["top_procs"].as_array().unwrap();
+        assert_eq!(top_procs.len(), MAX_TOP_SLOW_SPANS);
+        assert_eq!(top_procs[0]["name"], "input:topic:action=heavy");
+        assert_eq!(top_procs[0]["calls"], 2);
+        assert!((top_procs[0]["total_ms"].as_f64().unwrap() - 230.0).abs() < 1e-6);
+        assert!((top_procs[0]["max_ms"].as_f64().unwrap() - 120.0).abs() < 1e-6);
     }
 }

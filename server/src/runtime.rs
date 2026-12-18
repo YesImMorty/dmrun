@@ -621,14 +621,20 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 loop_iters += 1;
                 let start = Instant::now();
                 vm.tick_start = start;
+                if flight.is_some() {
+                    flight_recorder::begin_tick();
+                }
                 let prof_active = profiler::is_active();
                 let timing = !headless || flight.is_some();
                 let steady = !fast_init.is_active() && !mapping.paused && !mapping.initializing;
-                let reload_start = prof_active.then(Instant::now);
+                let reload_start = (prof_active || flight.is_some()).then(Instant::now);
                 if let Some(reload) = reload.as_mut() {
                     reload.tick(&mut vm, &conns);
                 }
                 let reload_dur = reload_start.map_or(Duration::ZERO, |t| t.elapsed());
+                if flight.is_some() && reload_dur >= flight_recorder::SLOW_SPAN_THRESHOLD {
+                    flight_recorder::record_slow_span("phase:hot_reload", reload_dur);
+                }
                 let input_start = (timing || prof_active).then(Instant::now);
                 #[cfg(any(windows, target_os = "linux"))]
                 let usage_start = trace_ticks.then(thread_usage).flatten();
@@ -681,6 +687,12 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     round.mark(Startup::Normal, t0.elapsed());
                 }
                 let input_done = (timing || trace_ticks || trace_phases).then(Instant::now);
+                if flight.is_some() {
+                    let (input_gc, _) = flight_recorder::take_input_gc();
+                    if input_gc >= flight_recorder::SLOW_SPAN_THRESHOLD {
+                        flight_recorder::record_slow_span("phase:input_gc", input_gc);
+                    }
+                }
                 if prof_active {
                     let input_dur = input_start.map_or(Duration::ZERO, |t| t.elapsed());
                     profiler::set_pending_host_phases(reload_dur, input_dur);
@@ -729,10 +741,18 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     }
                 });
                 if let Some(recorder) = &mut flight {
+                    let p = phases.as_ref().unwrap();
+                    if p.views >= flight_recorder::SLOW_SPAN_THRESHOLD {
+                        flight_recorder::record_slow_span("phase:views", p.views);
+                    }
+                    let periodic = work_done.unwrap().saturating_duration_since(tick_done.unwrap());
+                    if periodic >= flight_recorder::SLOW_SPAN_THRESHOLD {
+                        flight_recorder::record_slow_span("phase:periodic", periodic);
+                    }
                     recorder.sample(
                         vm,
                         work_done.unwrap(),
-                        phases.as_ref().unwrap(),
+                        p,
                         steady && !paused_idle && !mapping.paused && !net::admission::swapping(),
                     );
                 }

@@ -244,8 +244,17 @@ impl Vm {
 
     fn current_turn(&self) -> TaskTurn {
         self.yielders.last().map(|ctx| ctx.turn).unwrap_or_else(|| TaskTurn {
-            // Input and boot can run before the main loop installs tick_start.
-            start: Instant::now(),
+            // Share the active tick start once the tick loop has begun so
+            // input handlers and world/Tick() respect remaining tick budget on
+            // `sleep(-1)`. During boot or standalone tests without a fresh
+            // tick start, fall back to `Instant::now()`.
+            start: if self.tick_count > 0
+                && self.tick_start.elapsed() < std::time::Duration::from_secs(5)
+            {
+                self.tick_start
+            } else {
+                Instant::now()
+            },
             backlog: false,
             on_budget: OnBudget::Yield,
         })
@@ -365,19 +374,22 @@ impl Vm {
         self.top_level_in(self.current_turn(), body);
     }
 
-    fn top_level_in<F>(&mut self, turn: TaskTurn, body: F)
+    fn top_level_in<F>(&mut self, turn: TaskTurn, body: F) -> bool
     where
         F: FnOnce(&mut Vm) -> RtResult<Value> + 'static,
     {
         self.budget = 0;
         let roots = crate::gc::TemporaryRoots::new(self);
-        if let Some(Err(e)) = self.run_task_in(turn, body) {
+        let result = self.run_task_in(turn, body);
+        let completed = result.is_some();
+        if let Some(Err(e)) = result {
             self.report(&e);
         }
         drop(roots);
         if let Err(e) = self.collect_garbage() {
             self.report(&e);
         }
+        completed
     }
 
     /// A backlogged DM timer can run at a regular sleep(0) boundary. When
@@ -480,16 +492,38 @@ impl Vm {
         self.tasks.first().is_some_and(|t| t.interrupted_tick.is_some())
     }
 
-    fn resume_sleeper(&mut self, t: Task, mut turn: TaskTurn) {
+    fn resume_sleeper(&mut self, t: Task, mut turn: TaskTurn) -> bool {
         if t.service_input {
             turn.on_budget = OnBudget::ServiceInput;
         }
         self.budget = 0;
-        if let Some(Err(e)) = self.resume_task(t.co, t.id, turn) {
+        let result = self.resume_task(t.co, t.id, turn);
+        let completed = result.is_some();
+        if let Some(Err(e)) = result {
             self.report(&e);
         }
         if let Err(e) = self.collect_garbage() {
             self.report(&e);
+        }
+        completed
+    }
+
+    #[cold]
+    fn format_task_proc_label(
+        &self,
+        proc_info: Option<(dm::objtree::NodeIndex, &'static str)>,
+        fallback: &'static str,
+    ) -> String {
+        match proc_info {
+            Some((ty, name)) => {
+                let owner = self.type_path(ty).trim_end_matches('/');
+                if owner.is_empty() {
+                    format!("/proc/{name}")
+                } else {
+                    format!("{owner}/{name}")
+                }
+            }
+            None => fallback.to_owned(),
         }
     }
 
@@ -533,8 +567,13 @@ impl Vm {
     /// Return false if the last runnable turn still needs another host slice.
     pub fn run_scheduler(&mut self) -> bool {
         self.caches.timer_sample = TimerSample::default();
+        let track_slow = crate::flight_recorder::enabled();
         if let Some(logical_start) = self.tasks.first().and_then(|t| t.interrupted_tick) {
             let t = self.tasks.swap_remove(0);
+            let task_proc = track_slow
+                .then(|| self.parked.get(&t.id).and_then(|(_, frames)| frames.last().copied()))
+                .flatten();
+            let entry_start = track_slow.then(Instant::now);
             let start = std::mem::replace(&mut self.tick_start, logical_start);
             // Host I/O can enqueue new work between slices (e.g. a Topic
             // handler that sleeps). On its next budget check, let the DM
@@ -542,6 +581,13 @@ impl Vm {
             let on_budget = if t.seq == self.task_seq { OnBudget::Heartbeat } else { OnBudget::ServiceInput };
             self.resume_sleeper(t, TaskTurn { start, backlog: false, on_budget });
             self.tick_start = start;
+            if let Some(entry_start) = entry_start {
+                let elapsed = entry_start.elapsed();
+                if elapsed >= crate::flight_recorder::SLOW_SPAN_THRESHOLD {
+                    let label = self.format_task_proc_label(task_proc, "task:sleeper");
+                    crate::flight_recorder::record_slow_span(label, elapsed);
+                }
+            }
             return !self.continuing_pass();
         }
 
@@ -581,6 +627,10 @@ impl Vm {
             skipped: start,
             late_ds: due.first().map_or(0.0, |(deadline, ..)| (now - deadline).max(0.0)),
         };
+        let scheduler_start = Instant::now();
+        let slice_budget = std::time::Duration::from_secs_f32(
+            (self.tick_lag() * 0.1 * 0.85 * self.fast_init_tick_budget_scale()).max(0.01),
+        );
         let mut entries = due.drain(..).peekable();
         while let Some((_, _, entry)) = entries.next() {
             let turn = TaskTurn {
@@ -590,7 +640,8 @@ impl Vm {
                 backlog: entries.peek().is_some_and(|next| next.0 + self.tick_lag() < now),
                 on_budget: if entries.peek().is_none() { OnBudget::Heartbeat } else { OnBudget::Yield },
             };
-            match entry {
+            let entry_start = track_slow.then(Instant::now);
+            let (entry_completed, proc_info, fallback) = match entry {
                 Entry::Spawn(seq) => {
                     let index = slots.remove(&seq).expect("due spawn remains queued");
                     let s = self.spawns.swap_remove(index);
@@ -601,7 +652,15 @@ impl Vm {
                     }
                     self.gc_release_spawn(&s.frame);
                     let (block, compiled, frame, rebases): (_, _, Frame, _) = (s.block, s.compiled, s.frame, s.rebases);
-                    self.top_level_in(turn, move |vm| {
+                    let spawn_proc = track_slow
+                        .then(|| {
+                            compiled
+                                .as_ref()
+                                .map(|(cp, _)| (cp.ty, cp.pname))
+                                .or_else(|| frame.proc.map(|(ty, _, name)| (ty, name)))
+                        })
+                        .flatten();
+                    let completed = self.top_level_in(turn, move |vm| {
                         if let Some(ctx) = vm.yielders.last_mut() { ctx.rebases = rebases; }
                         let mut f = frame;
                         match compiled {
@@ -609,8 +668,43 @@ impl Vm {
                             None => vm.exec_spawned(&mut f, block),
                         }
                     });
+                    (completed, spawn_proc, "task:spawn")
                 }
-                Entry::Task(t) => self.resume_sleeper(t, turn),
+                Entry::Task(t) => {
+                    let task_proc = track_slow
+                        .then(|| self.parked.get(&t.id).and_then(|(_, frames)| frames.last().copied()))
+                        .flatten();
+                    let completed = self.resume_sleeper(t, turn);
+                    (completed, task_proc, "task:sleeper")
+                }
+            };
+            if let Some(entry_start) = entry_start {
+                let elapsed = entry_start.elapsed();
+                if elapsed >= crate::flight_recorder::SLOW_SPAN_THRESHOLD {
+                    let label = self.format_task_proc_label(proc_info, fallback);
+                    crate::flight_recorder::record_slow_span(label, elapsed);
+                }
+            }
+            // Inter-task time slicing: once forward progress is made and the
+            // tick's slice budget is exhausted, defer remaining due entries to
+            // the next tick in their original deadline/sequence order.
+            if entries.peek().is_some()
+                && self.tick_start.elapsed() >= slice_budget
+                && (entry_completed || scheduler_start.elapsed() >= slice_budget)
+            {
+                for (_, _, rem) in entries.by_ref() {
+                    match rem {
+                        Entry::Spawn(seq) => {
+                            slots.remove(&seq);
+                        }
+                        Entry::Task(t) => {
+                            self.tasks.push(t);
+                        }
+                    }
+                }
+                self.caches.sleeping_tasks = SleepingPrefix::default();
+                self.caches.sleeping_spawns = SleepingPrefix::default();
+                break;
             }
         }
         drop(entries);
@@ -873,5 +967,54 @@ mod tests {
         assert!(vm.live_frames.is_empty());
         assert!(vm.frame_stack.is_empty());
         assert!(vm.parked.is_empty());
+    }
+
+    #[test]
+    fn inter_task_time_slicing_requeues_remaining_tasks_in_order() {
+        let mut vm = test_vm();
+        let order = Rc::new(std::cell::RefCell::new(Vec::new()));
+        for id in 1..=3 {
+            let log = order.clone();
+            vm.top_level(move |vm| {
+                vm.sleep_task(1.0);
+                log.borrow_mut().push(id);
+                Ok(Value::Null)
+            });
+        }
+        vm.time = 1.0;
+        vm.tick_start = Instant::now() - std::time::Duration::from_secs(1);
+        assert!(vm.run_scheduler());
+        assert_eq!(order.borrow().as_slice(), &[1]);
+        assert_eq!(vm.tasks.len(), 2);
+
+        vm.tick_start = Instant::now();
+        assert!(vm.run_scheduler());
+        assert_eq!(order.borrow().as_slice(), &[1, 2, 3]);
+        assert!(vm.tasks.is_empty());
+    }
+
+    #[test]
+    fn current_turn_shares_active_tick_start_after_first_tick() {
+        let mut vm = test_vm();
+        vm.tick_start = Instant::now() - std::time::Duration::from_millis(200);
+        // Before tick_count > 0 (boot/tests), current_turn uses a fresh start.
+        let before_tick = Rc::new(Cell::new(false));
+        let flag = before_tick.clone();
+        vm.top_level(move |vm| {
+            flag.set(vm.negative_sleep_delay().is_none());
+            Ok(Value::Null)
+        });
+        assert!(before_tick.get());
+
+        // Once the tick loop has started, top_level shares vm.tick_start.
+        vm.tick_count = 1;
+        vm.tick_start = Instant::now() - std::time::Duration::from_millis(200);
+        let during_tick = Rc::new(Cell::new(false));
+        let flag = during_tick.clone();
+        vm.top_level(move |vm| {
+            flag.set(vm.negative_sleep_delay() == Some(0.0));
+            Ok(Value::Null)
+        });
+        assert!(during_tick.get());
     }
 }

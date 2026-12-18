@@ -950,7 +950,7 @@ fn handle_snapshot_restore(
                     .to_string(),
                 );
             }
-            let _ = conn.out.send(crate::net::CLOSE.to_owned());
+            conn.out.close_with_reason("snapshot_restore");
         }
     }
 

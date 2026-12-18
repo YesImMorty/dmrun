@@ -934,8 +934,14 @@ impl Vm {
             self.gc_retain(&value);
         }
         let is_light = crate::interp::VarStore::is_light_sym(sym);
-        let old = self.obj_mut(id).and_then(|o| o.vars.insert_sym_inner(sym, value, !is_light));
-        if is_light {
+        let (old, is_atom) = match self.obj_mut(id) {
+            Some(o) => {
+                let atom = o.kind.is_atom();
+                (o.vars.insert_sym_inner(sym, value, !is_light), atom)
+            }
+            None => (None, false),
+        };
+        if is_light && is_atom {
             if let Some(pos) = self.coords(id) {
                 self.grid.bump_chunk_light_rev(pos);
             }

@@ -155,6 +155,21 @@ impl WsOut {
     pub(crate) fn auth_verified(&self) -> bool {
         self.auth_verified
     }
+    pub(crate) fn ckey_owned_by_http_auth(&self) -> bool {
+        matches!(&self.sink, OutSink::Browser(out) if out.ckey_owned_by_http_auth)
+    }
+    pub(crate) fn close_with_reason(&self, reason: &'static str) {
+        match &self.sink {
+            OutSink::Browser(out) => out.close_with_reason(reason),
+            #[cfg(test)]
+            OutSink::Text(tx) => {
+                let _ = tx.send(CLOSE.to_owned());
+            }
+            OutSink::Payload(tx) => {
+                let _ = tx.send(WsPayload::Json(CLOSE.to_owned()));
+            }
+        }
+    }
     pub(crate) fn rejoin_from(&self) -> Option<u64> {
         match &self.sink { OutSink::Browser(out) => out.rejoin_from, _ => None }
     }
@@ -1972,5 +1987,25 @@ mod probe_tests {
             payload,
             serde_json::json!({"ready": false, "phase": "shutting_down"})
         );
+    }
+
+    #[test]
+    fn ws_out_close_with_reason_tracks_browser_reason_and_preserves_channel_sentinel() {
+        let browser = WsOut::test_browser();
+        browser.close_with_reason("input_queue_overflow");
+        assert!(browser.send(r#"{"t":"chat"}"#.into()).is_err());
+        let OutSink::Browser(inner) = &browser.sink else {
+            panic!("expected browser sink");
+        };
+        assert_eq!(inner.close_reason(), Some("input_queue_overflow"));
+        assert!(matches!(
+            inner.next_batch(&mut Vec::new(), 1),
+            Next::Close { overloaded: false }
+        ));
+
+        let (tx, rx) = channel();
+        let chan = WsOut::from_channel(tx);
+        chan.close_with_reason("reboot");
+        assert_eq!(rx.try_recv().unwrap(), CLOSE);
     }
 }

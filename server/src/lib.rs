@@ -231,6 +231,7 @@ fn log_fast_init_complete(summary: FastInitSummary) {
 struct InputQueue {
     lanes: HashMap<Option<u64>, InputLane>,
     ready: VecDeque<Option<u64>>,
+    last_overflow_log: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -259,21 +260,30 @@ impl InputSlice {
             processed: 0,
             max_input_wait: Duration::ZERO,
             limit: (clients * 2).max(turns).max(64),
-            soft_deadline: start + budget / 3,
-            hard_deadline: start + budget * 2 / 3,
+            soft_deadline: start + budget / 5,
+            hard_deadline: start + budget / 3,
         }
     }
 
     fn permits(&self, now: Instant) -> bool {
-        self.processed == 0 || (self.processed < self.limit && now < self.hard_deadline
-            && (self.processed < self.turns || now < self.soft_deadline))
+        if self.processed == 0 {
+            return true;
+        }
+        if self.processed >= self.limit || now >= self.hard_deadline {
+            return false;
+        }
+        self.processed < self.turns || now < self.soft_deadline
     }
 }
 
 impl InputQueue {
-    fn clear_for_new_round(&mut self){
-        for lane in self.lanes.values(){if let Some(out)=&lane.out{let _=out.send(net::CLOSE.to_owned());}}
-        *self=Self::default();
+    fn clear_for_new_round(&mut self) {
+        for lane in self.lanes.values() {
+            if let Some(out) = &lane.out {
+                out.close_with_reason("reboot");
+            }
+        }
+        *self = Self::default();
     }
     fn receive(incoming: Receiver<net::NetEvent>) -> std::io::Result<Arc<Mutex<Self>>> {
         let queue = Arc::new(Mutex::new(Self::default()));
@@ -347,7 +357,20 @@ impl InputQueue {
                 {
                     if !pointer {
                         lane.closing = true;
-                        let _ = out.send(net::CLOSE.to_owned());
+                        let conn = key.unwrap();
+                        let len = lane.events.len();
+                        let bytes = lane.input_bytes;
+                        let msg_bytes = text.capacity();
+                        out.close_with_reason("input_queue_overflow");
+                        let should_log = self.last_overflow_log.is_none_or(|last| {
+                            queued.saturating_duration_since(last) >= Duration::from_secs(5)
+                        });
+                        if should_log {
+                            self.last_overflow_log = Some(queued);
+                            eprintln!(
+                                "[ws-input-overflow] conn={conn} len={len} bytes={bytes} msg_bytes={msg_bytes}"
+                            );
+                        }
                     }
                     return;
                 }
@@ -2335,18 +2358,73 @@ mod main_tests {
             let mut slice = InputSlice::new(now, TICK, CLIENTS, queue.ready.len());
             let oldest = queue.oldest_input(now);
             assert!(oldest < Duration::from_millis(100));
-            assert_eq!(oldest, if tick % 5 == 0 { Duration::from_millis(49) } else { Duration::ZERO });
+            let expected_oldest = match tick % 5 {
+                0 => Duration::from_millis(49),
+                1 => Duration::from_millis(99),
+                _ => Duration::ZERO,
+            };
+            assert_eq!(oldest, expected_oldest);
             let mut dispatch = now;
             while let Some(NetEvent::Input { conn, text }) = queue.pop(&mut slice, dispatch) {
                 let seq = serde_json::from_str::<serde_json::Value>(&text).unwrap()["seq"].as_u64().unwrap();
                 assert_eq!(seq, delivered[conn as usize]);
-                assert!(oldest + (dispatch - now) < Duration::from_millis(100));
+                assert!(oldest + (dispatch - now) < Duration::from_millis(120));
                 delivered[conn as usize] += 1;
                 dispatch += Duration::from_micros(250);
             }
-            assert!(queue.ready.is_empty(), "pending input after tick {tick}");
+            assert!(dispatch - now <= TICK / 3 + Duration::from_micros(250));
+            if tick % 5 != 0 {
+                assert!(queue.ready.is_empty(), "pending input after tick {tick}");
+            }
         }
         assert_eq!(delivered, [64; CLIENTS]);
+    }
+
+    #[test]
+    fn input_slice_enforces_tightened_deadlines_and_round_robin_fairness() {
+        let start = Instant::now();
+        let mut slice = InputSlice::new(start, TICK, 33, 33);
+        assert_eq!(slice.soft_deadline, start + TICK / 5);
+        assert_eq!(slice.hard_deadline, start + TICK / 3);
+
+        // First event always makes forward progress, even past the hard deadline.
+        assert!(slice.permits(start + TICK));
+
+        // While processed < turns, hard_deadline bounds the first-turn pass (~16.7ms).
+        slice.processed = 1;
+        assert!(slice.permits(start + Duration::from_millis(15)));
+        assert!(!slice.permits(start + Duration::from_millis(17)));
+
+        // Repeats (processed >= turns) stop at the soft deadline (10ms).
+        slice.processed = 33;
+        assert!(slice.permits(start + Duration::from_millis(9)));
+        assert!(!slice.permits(start + Duration::from_millis(10)));
+
+        // 33 clients taking 1ms each split cleanly across two ticks in round-robin order.
+        let mut queue = connected_queue(start);
+        for conn in 0..33u64 {
+            queue.push(start, NetEvent::Input { conn, text: r#"{"t":"move","dir":1}"#.into() });
+        }
+        let mut tick1 = InputSlice::new(start, TICK, 33, queue.ready.len());
+        let mut t = start;
+        let mut seen = Vec::new();
+        while let Some(NetEvent::Input { conn, .. }) = queue.pop(&mut tick1, t) {
+            seen.push(conn);
+            t += Duration::from_millis(1);
+        }
+        assert_eq!(seen.len(), 17);
+        assert_eq!(seen.first().copied(), Some(0));
+        assert_eq!(seen.last().copied(), Some(16));
+
+        let tick2_start = start + TICK;
+        let mut tick2 = InputSlice::new(tick2_start, TICK, 33, queue.ready.len());
+        let mut t2 = tick2_start;
+        while let Some(NetEvent::Input { conn, .. }) = queue.pop(&mut tick2, t2) {
+            seen.push(conn);
+            t2 += Duration::from_millis(1);
+        }
+        assert_eq!(seen, (0..33u64).collect::<Vec<_>>());
+        assert!(queue.ready.is_empty());
     }
 
     #[test]

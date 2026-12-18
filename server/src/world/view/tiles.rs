@@ -29,6 +29,22 @@ impl Candidate {
         icon_size: (u16, u16),
         budget: &Rc<Budget>,
     ) -> Option<&'a Handle> {
+        self.row_handle_with_hint(vm, builder, client, catalog, z, tile_pass, icon_size, None, budget)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn row_handle_with_hint<'a>(
+        &'a mut self,
+        vm: &mut Vm,
+        builder: &mut rows::Builder,
+        client: ObjId,
+        catalog: Option<std::num::NonZeroU64>,
+        z: i32,
+        tile_pass: u64,
+        icon_size: (u16, u16),
+        external_hint: Option<&Handle>,
+        budget: &Rc<Budget>,
+    ) -> Option<&'a Handle> {
         if self.row_pass != tile_pass || self.row.as_ref().is_none_or(|(lang, _)| *lang != catalog) {
             let placement = Placement::World {
                 x: self.x,
@@ -37,8 +53,14 @@ impl Candidate {
                 rank: self.rank,
                 glide: (self.rank > 0 && self.glide != 0.0).then(|| self.glide.to_bits()),
             };
-            let hint = self.row.as_ref().and_then(|(lang, r)| (*lang == catalog).then_some(r.as_ref()).flatten());
-            let built = builder.world_row(vm, self.id, placement, client, catalog, self.stamp, icon_size, hint, budget);
+            let built = {
+                let hint = self
+                    .row
+                    .as_ref()
+                    .and_then(|(lang, r)| (*lang == catalog).then_some(r.as_ref()).flatten())
+                    .or(external_hint);
+                builder.world_row(vm, self.id, placement, client, catalog, self.stamp, icon_size, hint, budget)
+            };
             self.row = Some((catalog, built));
             self.row_pass = tile_pass;
         }
@@ -80,6 +102,7 @@ pub(super) struct Tile {
     flat_lists: Vec<Rc<std::cell::Cell<bool>>>,
     flat_children: Vec<(ObjId, proof::Stamp)>,
     flat_interned: Vec<(ObjId, proof::Stamp)>,
+    flat_icon_resources: Vec<(ObjId, ResourceFile)>,
     drawn: Vec<Handle>,
 }
 
@@ -90,7 +113,7 @@ impl Tile {
     }
 
     /// Expose flat dependency vectors when this tile's drawn and witnessed omitted
-    /// rows are cleanly flat-validatable without animations or dynamic icons.
+    /// rows are cleanly flat-validatable without animations or `Proof::Graph`.
     #[inline]
     pub fn flat_deps(
         &self,
@@ -98,11 +121,13 @@ impl Tile {
         &[Rc<std::cell::Cell<bool>>],
         &[(ObjId, proof::Stamp)],
         &[(ObjId, proof::Stamp)],
+        &[(ObjId, ResourceFile)],
     )> {
         (self.flat_valid && !self.drawn_has_omitted).then_some((
             self.flat_lists.as_slice(),
             self.flat_children.as_slice(),
             self.flat_interned.as_slice(),
+            self.flat_icon_resources.as_slice(),
         ))
     }
 
@@ -116,6 +141,22 @@ impl Tile {
         z: i32,
         see: f32,
         icon_size: (u16, u16),
+        budget: &Rc<Budget>,
+    ) -> &[Handle] {
+        self.drawn_with_hints(vm, builder, client, catalog, z, see, icon_size, None, budget)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drawn_with_hints(
+        &mut self,
+        vm: &mut Vm,
+        builder: &mut rows::Builder,
+        client: ObjId,
+        catalog: Option<std::num::NonZeroU64>,
+        z: i32,
+        see: f32,
+        icon_size: (u16, u16),
+        old_tile_rows: Option<&[Handle]>,
         budget: &Rc<Budget>,
     ) -> &[Handle] {
         let key = (catalog, see.to_bits());
@@ -151,6 +192,10 @@ impl Tile {
                     && self.flat_children.iter().all(|&(id, stamp)| {
                         vm.obj(id).is_some_and(|o| stamp.current_non_turf(o))
                     })
+                    && (self.flat_icon_resources.is_empty()
+                        || self.flat_icon_resources.iter().all(|(id, file)| {
+                            vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
+                        }))
                 {
                     self.drawn_pass = self.pass;
                     return &self.drawn;
@@ -168,10 +213,38 @@ impl Tile {
         self.flat_lists.clear();
         self.flat_children.clear();
         self.flat_interned.clear();
+        self.flat_icon_resources.clear();
         let mut flat_ok = true;
+        let mut hint_cursor = 0usize;
         for a in &mut self.atoms {
             if a.invisibility <= 0.0 || a.invisibility <= see {
-                if let Some(row) = a.row_handle(vm, builder, client, catalog, z, tile_pass, icon_size, budget) {
+                let external_hint = if a.row.is_none() {
+                    old_tile_rows.and_then(|rows| {
+                        if let Some(h) = rows.get(hint_cursor).filter(|h| h.id == a.id) {
+                            hint_cursor += 1;
+                            return Some(h);
+                        }
+                        if let Some(pos) = rows.iter().position(|h| h.id == a.id) {
+                            hint_cursor = pos + 1;
+                            Some(&rows[pos])
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(row) = a.row_handle_with_hint(
+                    vm,
+                    builder,
+                    client,
+                    catalog,
+                    z,
+                    tile_pass,
+                    icon_size,
+                    external_hint,
+                    budget,
+                ) {
                     if !row.json.is_empty() {
                         if let Some(slot) = self.drawn.get_mut(idx) {
                             if !Rc::ptr_eq(slot, row) {
@@ -190,6 +263,7 @@ impl Tile {
                                 &mut self.flat_lists,
                                 &mut self.flat_children,
                                 &mut self.flat_interned,
+                                &mut self.flat_icon_resources,
                             )
                         {
                             flat_ok = false;
@@ -207,6 +281,7 @@ impl Tile {
                                 &mut self.flat_lists,
                                 &mut self.flat_children,
                                 &mut self.flat_interned,
+                                &mut self.flat_icon_resources,
                             )
                         {
                             flat_ok = false;
@@ -234,6 +309,7 @@ impl Tile {
             self.flat_lists.clear();
             self.flat_children.clear();
             self.flat_interned.clear();
+            self.flat_icon_resources.clear();
         }
         self.flat_valid = flat_ok;
         self.flat_interned_epoch
@@ -436,6 +512,7 @@ impl Tiles {
                     flat_lists: Vec::new(),
                     flat_children: Vec::new(),
                     flat_interned: Vec::new(),
+                    flat_icon_resources: Vec::new(),
                     drawn: Vec::new(),
                 });
                 i

@@ -378,7 +378,7 @@ impl Runtime {
         self.resumes.remove(&id);
         vm.clear_move_trace(id);
         let c = vm.clients.get_mut(&id)?;
-        let _ = c.out.send(net::CLOSE.to_owned());
+        c.out.close_with_reason("hot_reload_resume");
         c.out = out.clone();
         c.locale.clone_from(&login.locale);
         c.delta_enabled = login.view_delta;

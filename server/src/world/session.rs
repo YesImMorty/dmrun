@@ -29,11 +29,11 @@ impl AdmittedGuest {
         let mut replaced = None;
         if let Some(old) = vm.client_by_key(&self.login.key) {
             if self.login.key.starts_with("Guest-") {
-                let _ = out.send(crate::net::CLOSE.to_owned());
+                out.close_with_reason("replaced");
                 return None;
             }
             vm.send(old, serde_json::json!({ "t": "replaced" }));
-            vm.send_raw(old, crate::net::CLOSE);
+            vm.close_client(old, "replaced");
             vm.disconnect(old);
             replaced = Some(old);
         }
@@ -272,7 +272,7 @@ impl Vm {
                     vm.send(client, serde_json::json!({"t":"denied", "reason":"client_new"}));
                 }
                 // Both transports report Disconnect and run the usual Del path.
-                vm.send_raw(client, crate::net::CLOSE);
+                vm.close_client(client, "client_new_no_mob");
             } else if let Some(boot) = vm.clients.get(&client).and_then(|c| c.out.rejoin_from()) {
                 crate::net::admission::joined_from(boot);
             }
@@ -333,13 +333,28 @@ impl Vm {
     }
 
     pub fn disconnect(&mut self, client: ObjId) {
-        let _ = self.delete(client);
+        self.top_level(move |vm| {
+            vm.delete(client)?;
+            Ok(Value::Null)
+        });
+        // If client/Del() suspended before calling ..(), detach the dead
+        // transport/mob immediately so stale sockets and client_by_key lookups
+        // never linger across ticks while Del() finishes asynchronously.
+        if self.clients.contains_key(&client) {
+            self.detach_client(client);
+        }
+    }
+
+    pub(crate) fn close_client(&self, client: ObjId, reason: &'static str) {
+        if let Some(c) = self.clients.get(&client) {
+            c.out.close_with_reason(reason);
+        }
     }
 
     pub(crate) fn detach_client(&mut self, client: ObjId) {
         let Some(connection) = self.clients.remove(&client) else { return };
         self.ext.rsc_cache.lock().unwrap().remove(&connection.cache_scope);
-        let _ = connection.out.send(crate::net::CLOSE.to_owned());
+        connection.out.close_with_reason("dm_delete_client");
         let mob = self.obj(client).and_then(|c| c.vars.get_sym(sym::MOB)).cloned();
         if let Some(Value::Ref(m)) = mob {
             self.clear_player_step(m);

@@ -1268,7 +1268,8 @@ impl Vm {
             self.invalidate_atom_opacity(id);
         }
         if self.obj(id).is_some_and(|o| {
-            o.vars.get_sym(sym::LIGHT_RANGE).and_then(Value::as_num).is_some_and(|r| r > 0.0)
+            o.kind.is_atom()
+                && o.vars.get_sym(sym::LIGHT_RANGE).and_then(Value::as_num).is_some_and(|r| r > 0.0)
                 && o.vars.get_sym(sym::LIGHT_POWER).and_then(Value::as_num).is_some_and(|p| p > 0.0)
         }) {
             if let Some(pos) = self.coords(id) {
@@ -1969,7 +1970,8 @@ impl Vm {
         if old != new {
             self.clear_player_step(id);
             if self.obj(id).is_some_and(|o| {
-                o.vars.get_sym(sym::LIGHT_RANGE).and_then(Value::as_num).is_some_and(|r| r > 0.0)
+                o.kind.is_atom()
+                    && o.vars.get_sym(sym::LIGHT_RANGE).and_then(Value::as_num).is_some_and(|r| r > 0.0)
                     && o.vars.get_sym(sym::LIGHT_POWER).and_then(Value::as_num).is_some_and(|p| p > 0.0)
             }) {
                 for loc_id in [old, new].into_iter().flatten() {

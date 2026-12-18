@@ -1136,7 +1136,7 @@ pub(crate) fn notify_reboot(outputs: impl ExactSizeIterator<Item = net::WsOut>, 
     }
     for out in outputs {
         let _ = out.send(msg.clone());
-        let _ = out.send(net::CLOSE.into());
+        out.close_with_reason("reboot");
     }
 }
 

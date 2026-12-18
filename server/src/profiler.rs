@@ -965,6 +965,10 @@ impl Profiler {
     }
 }
 impl FlightProfile {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.procs.is_empty()
+    }
+
     pub(crate) fn render(self) -> (Vec<Value>, String) {
         let mut stacks = String::new();
         for (stack,ns) in self.folded {
@@ -1143,6 +1147,7 @@ thread_local! {
     };
     static PENDING_HOST_PHASES: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static TICK_GC_NS: Cell<u64> = const { Cell::new(0) };
+    static PENDING_INPUT_GC_NS: Cell<u64> = const { Cell::new(0) };
     static VM_BRIDGE: RefCell<VmProfileBridge> = RefCell::new(VmProfileBridge::default());
 }
 
@@ -1307,6 +1312,10 @@ pub fn record_gc_duration(duration: Duration) {
 pub(crate) fn set_pending_host_phases(hot_reload: Duration, input: Duration) {
     let hr = hot_reload.as_micros().min(u64::MAX as u128) as u64;
     let inp = input.as_micros().min(u64::MAX as u128) as u64;
+    // Separate input/host GC from VM-phase GC before `Vm::tick()` begins so
+    // `on_vm_tick_end` never subtracts input-phase GC from `vm_dur`.
+    let input_gc = TICK_GC_NS.with(|c| c.replace(0));
+    PENDING_INPUT_GC_NS.with(|c| c.set(input_gc));
     PENDING_HOST_PHASES.with(|c| c.set((hr, inp)));
 }
 
@@ -1316,9 +1325,13 @@ fn take_pending_host_phases() -> (u64, u64) {
 }
 
 #[inline]
-fn take_tick_gc_us() -> u64 {
-    let ns = TICK_GC_NS.with(|c| c.replace(0));
-    ns_to_us_nonzero(ns)
+fn take_tick_gc_us() -> (u64, u64) {
+    let vm_gc_ns = TICK_GC_NS.with(|c| c.replace(0));
+    let input_gc_ns = PENDING_INPUT_GC_NS.with(|c| c.replace(0));
+    (
+        ns_to_us_nonzero(vm_gc_ns),
+        ns_to_us_nonzero(vm_gc_ns.saturating_add(input_gc_ns)),
+    )
 }
 
 #[derive(Default)]
@@ -1476,6 +1489,8 @@ impl VmProfileBridge {
 /// An active process-wide recording will attach to the next world on tick 1.
 pub(crate) fn detach_round(vm: &mut Vm) {
     VM_BRIDGE.with_borrow_mut(|bridge| bridge.restore_vm(vm));
+    TICK_GC_NS.with(|c| c.set(0));
+    PENDING_INPUT_GC_NS.with(|c| c.set(0));
     let mut state = GLOBAL.state.lock().unwrap();
     state.vm_attached = false;
     VM_HOOK_ACTIVE.store(state.active, Ordering::Release);
@@ -1506,9 +1521,9 @@ pub(crate) fn on_vm_tick_begin(vm: &mut Vm) {
 #[cold]
 pub(crate) fn on_vm_tick_end(vm: &mut Vm, vm_dur: Duration, view_dur: Duration, total_dur: Duration) {
     let (hot_reload_us, input_us) = take_pending_host_phases();
-    let gc_us = take_tick_gc_us();
+    let (vm_gc_us, gc_us) = take_tick_gc_us();
     let raw_vm_us = vm_dur.as_micros().min(u64::MAX as u128) as u64;
-    let vm_us = raw_vm_us.saturating_sub(gc_us);
+    let vm_us = raw_vm_us.saturating_sub(vm_gc_us);
     let view_us = view_dur.as_micros().min(u64::MAX as u128) as u64;
     let total_us = total_dur.as_micros().min(u64::MAX as u128) as u64;
     let budget_us = (f64::from(vm.tick_lag()) * 100_000.0).round().max(1.0) as u64;
@@ -2186,5 +2201,15 @@ var/started = 0
                 .any(|p| p["name"].as_str().is_some_and(|n| n.ends_with("/work"))),
             "expected /proc/work in top_procs, got {top_procs:?}"
         );
+    }
+
+    #[test]
+    fn host_phase_split_keeps_input_gc_separate_from_vm_gc() {
+        TICK_GC_NS.with(|c| c.set(30_000_000));
+        set_pending_host_phases(Duration::from_millis(1), Duration::from_millis(40));
+        TICK_GC_NS.with(|c| c.set(5_000_000));
+        assert_eq!(take_pending_host_phases(), (1_000, 40_000));
+        assert_eq!(take_tick_gc_us(), (5_000, 35_000));
+        assert_eq!(take_tick_gc_us(), (0, 0));
     }
 }

@@ -2781,8 +2781,11 @@ impl Vm {
                                 self.call_ext(&target.0, &target.1, &values, f.usr.clone())
                             }
                             Op::NewMiniNamed(_) => {
-                                let Value::Path(ty) = stack.pop().unwrap() else { break 'step err("new on a non-type value") };
-                                self.new_value(ty, CallArgs::Named(args), f.usr.clone(), None)
+                                let target = stack.pop().unwrap();
+                                match self.resolve_new_type(&target) {
+                                    Ok(ty) => self.new_value(ty, CallArgs::Named(args), f.usr.clone(), None),
+                                    Err(e) => Err(e),
+                                }
                             }
                             _ => self.call_proc_args(stack.pop().unwrap(), sp.sym, sp.name, CallArgs::Named(args), f.usr.clone()),
                         };
@@ -2892,7 +2895,10 @@ impl Vm {
                     }
                     Op::NewMiniExpr(argc) => {
                         let base = stack.len() - usize::from(argc) - 1;
-                        let Value::Path(ty) = stack[base] else { break 'step err("new on a non-type value") };
+                        let ty = match self.resolve_new_type(&stack[base]) {
+                            Ok(ty) => ty,
+                            Err(e) => break 'step Err(e),
+                        };
                         let out = vtry!(self.new_value(ty, CallArgs::Pos(&stack[base + 1..]), f.usr.clone(), None));
                         stack.truncate(base);
                         stack.push(out);
@@ -3343,8 +3349,9 @@ impl Vm {
             if let Value::Ref(id) = base {
                 if let Some(obj) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) {
                     let ty = obj.ty;
-                    if obj.kind.is_atom()
-                        || (obj.kind == Kind::Datum
+                    let kind = obj.kind;
+                    if kind.is_atom()
+                        || (kind == Kind::Datum
                             && (self.type_flags.get(ty.index()).copied().unwrap_or(0)
                                 & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
                                 == 0)
@@ -3372,7 +3379,13 @@ impl Vm {
                             if val.is_gc() {
                                 self.gc_retain(&val);
                             }
-                            let old = self.obj_mut(id).unwrap().vars.insert_sym(name, val);
+                            let is_light = crate::interp::VarStore::is_light_sym(name);
+                            let old = self.obj_mut(id).unwrap().vars.insert_sym_inner(name, val, !is_light);
+                            if is_light && kind.is_atom() {
+                                if let Some(pos) = self.coords(id) {
+                                    self.grid.bump_chunk_light_rev(pos);
+                                }
+                            }
                             if crate::interp::VarStore::is_visual_sym(name) {
                                 self.mark_replay_dirty(id);
                             }

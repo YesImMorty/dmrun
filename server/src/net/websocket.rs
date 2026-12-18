@@ -183,6 +183,13 @@ fn ws_session<S: Read + Write>(mut ws: tungstenite::WebSocket<S>, query: String,
     outbound.view_binary = view_binary;
     outbound.ext2 = query_param(&query,"ext2")=="1";
     outbound.ws_deflate = codec.is_some();
+    // Perform any SQLite ownership check on this connection thread, off the VM tick loop.
+    outbound.ckey_owned_by_http_auth = if !auth_verified && !address.is_loopback() {
+        let ck = crate::world::ckey(&crate::world::clean_key(&key));
+        !ck.is_empty() && crate::auth::http_service().is_some_and(|a| a.owns_ckey(&ck))
+    } else {
+        false
+    };
     let supports_sight_turf = query_param(&query, "sight_turf") == "1";
     let outbound = Arc::new(outbound);
     let out = WsOut {
@@ -371,7 +378,14 @@ fn ws_session<S: Read + Write>(mut ws: tungstenite::WebSocket<S>, query: String,
             }
             Next::Close { overloaded } => {
                 use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
-                close_reason = if overloaded { "overloaded".to_string() } else { "server_close".to_string() };
+                close_reason = if overloaded {
+                    "overloaded".to_string()
+                } else {
+                    match outbound.close_reason() {
+                        Some("server_close") | None => "server_close".to_string(),
+                        Some(sub) => format!("server_close:{sub}"),
+                    }
+                };
                 let reason = overloaded.then(|| CloseFrame {
                     code: CloseCode::Again,
                     reason: "WebSocket event backlog exceeded".into(),

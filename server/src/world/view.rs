@@ -235,6 +235,7 @@ struct HudWatch {
     dep_lists: Vec<Rc<std::cell::Cell<bool>>>,
     interned: Vec<(ObjId, proof::Stamp)>,
     interned_epoch: std::cell::Cell<u64>,
+    icon_resources: Vec<(ObjId, ResourceFile)>,
     icon_size: (u16, u16),
     catalog: Option<std::num::NonZeroU64>,
 }
@@ -944,6 +945,7 @@ pub(crate) struct ViewPass {
     ty_default_light: Vec<(usize, bool)>,
     ty_default_pixel: Vec<(usize, bool)>,
     perim_scan: HashMap<ObjId, smallvec::SmallVec<[(i32, i32); 2]>>,
+    mob_dir_lights: HashMap<ObjId, smallvec::SmallVec<[ObjId; 2]>>,
     syms: Option<ViewSyms>,
     phase_timings: ViewPhaseTimings,
 }
@@ -1371,6 +1373,7 @@ impl Vm {
         same_atoms: bool,
         snap: &mut ViewSnapshot,
         ty_default_light: &mut Vec<(usize, bool)>,
+        mob_dir_lights: &mut HashMap<ObjId, smallvec::SmallVec<[ObjId; 2]>>,
     ) -> (Option<std::sync::Arc<dmrun_protocol::binary_view::ViewExtras>>, bool) {
         use dmrun_protocol::binary_view::{BitMask, ViewExtras, VisibleLight};
         let c = &self.clients[&client];
@@ -1389,7 +1392,14 @@ impl Vm {
         };
         let ack_seq = c.last_input_seq;
         let eye_step_frac = Some([q4(sym::STEP_X), q4(sym::STEP_Y)]);
-        let level_op_rev = self.grid.level_opacity_revision(eye.z, self.opacity_rev);
+        let vp_op_hash = self.grid.viewport_opacity_rev_hash(
+            eye.z,
+            h.cx - h.rx,
+            h.cx + h.rx,
+            h.cy - h.ry,
+            h.cy + h.ry,
+            self.opacity_rev,
+        );
         let global_light_rev = crate::interp::current_light_rev();
         let vp_light_hash = self.grid.viewport_light_rev_hash(
             eye.z,
@@ -1398,7 +1408,7 @@ impl Vm {
             h.cy - h.ry,
             h.cy + h.ry,
         );
-        let opaque_key = (h.cx, h.cy, eye.z, h.rx, h.ry, level_op_rev);
+        let opaque_key = (h.cx, h.cy, eye.z, h.rx, h.ry, vp_op_hash);
         let lights_key = (
             h.cx,
             h.cy,
@@ -1406,7 +1416,7 @@ impl Vm {
             h.rx,
             h.ry,
             self.icon_size,
-            level_op_rev,
+            vp_op_hash,
             global_light_rev,
             vp_light_hash,
         );
@@ -1526,12 +1536,33 @@ impl Vm {
             }
             // Handheld flashlights, headlamps, and worn suit lights live directly inside a visible
             // mob's `contents` and follow the mob's position & facing direction (`dir`).
+            // Cache active directional light children per mob once per pass across all overlapping viewers.
             if is_mob {
-                for child_id in o.contents.iter() {
-                    if let Some(child) = self.obj(child_id) {
-                        if eval_obj_has_light_power(child, ty_default_light) {
-                            push_light(child, o, x, y, true);
+                let lit_children = mob_dir_lights.entry(id).or_insert_with(|| {
+                    let mut found = smallvec::SmallVec::new();
+                    for child_id in o.contents.iter() {
+                        if let Some(child) = self.obj(child_id) {
+                            if eval_obj_has_light_power(child, ty_default_light)
+                                && !child.vars.get_sym(sym::LIGHT_ON).is_some_and(|v| !v.truthy())
+                            {
+                                let cnum = |k: Sym| {
+                                    child.vars.get_sym(k).and_then(Value::as_num).unwrap_or_default()
+                                };
+                                if resolve_light_cone_half_deg(
+                                    cnum(sym::LIGHT_SYSTEM) as i32,
+                                    cnum(sym::LIGHT_ANGLE),
+                                ) < 180
+                                {
+                                    found.push(child_id);
+                                }
+                            }
                         }
+                    }
+                    found
+                });
+                for &child_id in lit_children.iter() {
+                    if let Some(child) = self.obj(child_id) {
+                        push_light(child, o, x, y, true);
                     }
                 }
             }
@@ -1820,7 +1851,7 @@ impl Vm {
 
     fn visual_line_of_sight_opt(&self, cx: i32, cy: i32, cz: i32, rx: i32, ry: i32, need_opaque: bool) -> (Rc<[bool]>, Option<Rc<[bool]>>) {
         let vm_id = self as *const Vm as usize;
-        let rev = self.grid.level_opacity_revision(cz, self.opacity_rev);
+        let rev = self.grid.viewport_opacity_rev_hash(cz, cx - rx, cx + rx, cy - ry, cy + ry, self.opacity_rev);
         let key = (cx, cy, cz, rx, ry);
         LOS_CACHE.with(|cell| {
             let mut guard = cell.borrow_mut();
@@ -1883,7 +1914,7 @@ impl Vm {
         prev_delta: [i32; 2],
     ) -> (Rc<[bool]>, Rc<[bool]>, Rc<[bool]>) {
         let vm_id = self as *const Vm as usize;
-        let rev = self.grid.level_opacity_revision(cz, self.opacity_rev);
+        let rev = self.grid.viewport_opacity_rev_hash(cz, cx - rx, cx + rx, cy - ry, cy + ry, self.opacity_rev);
         let key = (cx, cy, cz, rx, ry, step[0], step[1], prev_delta[0], prev_delta[1]);
         LOS_CACHE.with(|cell| {
             let mut guard = cell.borrow_mut();
@@ -1999,7 +2030,14 @@ impl Vm {
             let cache = &mut *guard;
             Self::sync_los_cache_header(cache, vm_id, self.opacity_rev);
             let mut enqueue_visual = |cache: &mut LosCache, jobs: &mut Vec<parallel::LosJob>, key: (i32, i32, i32, i32, i32)| {
-                let rev = self.grid.level_opacity_revision(key.2, self.opacity_rev);
+                let rev = self.grid.viewport_opacity_rev_hash(
+                    key.2,
+                    key.0 - key.3,
+                    key.0 + key.3,
+                    key.1 - key.4,
+                    key.1 + key.4,
+                    self.opacity_rev,
+                );
                 if let Some(entry) = cache.visual_results.get(&key) {
                     if entry.rev == rev {
                         return;
@@ -2033,11 +2071,11 @@ impl Vm {
             for (&client, &camera) in pass.clients.iter().zip(&pass.cameras) {
                 let Some(Camera { mob, eye, center: center @ (cx, cy, z), extent: (rx, ry), shift, .. }) = camera else { continue };
                 let conn = &self.clients[&client];
-                let rev = self.grid.level_opacity_revision(z, self.opacity_rev);
+                let departing_rev = self.grid.level_opacity_revision(z, self.opacity_rev);
                 // Pre-warm departing-ground visual LOS masks when opacity changed.
                 if conn.out.edge_guard() {
                     if let Some(snap) = conn.last_snapshot.as_ref() {
-                        if snap.opacity_revision != rev
+                        if snap.opacity_revision != departing_rev
                             && !snap.departing_ground.is_empty()
                             && snap.eye.is_some_and(|e| e.z == z && e.id == eye && e.mob == mob)
                             && snap.header.rx == rx
@@ -2064,6 +2102,14 @@ impl Vm {
                 };
                 let use_ray = conn.out.sight_shade() && pipeline && self.eye_uses_ray_fow(mob, eye, perspective);
                 if use_ray {
+                    let rev = self.grid.viewport_opacity_rev_hash(
+                        oz,
+                        ox - los_rx,
+                        ox + los_rx,
+                        oy - los_ry,
+                        oy + los_ry,
+                        self.opacity_rev,
+                    );
                     let eye_step = self.obj(eye)
                         .filter(|o| o.kind.is_movable() && o.loc.is_some_and(|loc| self.obj(loc).is_some_and(|o| o.kind == Kind::Turf)))
                         .map_or([0, 0], |o| {
@@ -2151,7 +2197,14 @@ impl Vm {
                 let turf_opaque_rc: Option<Rc<[bool]>> = job.turf_opaque.map(Into::into);
                 match job.kind {
                     parallel::LosJobKind::Visual(key) => {
-                        let rev = self.grid.level_opacity_revision(key.2, self.opacity_rev);
+                        let rev = self.grid.viewport_opacity_rev_hash(
+                            key.2,
+                            key.0 - key.3,
+                            key.0 + key.3,
+                            key.1 - key.4,
+                            key.1 + key.4,
+                            self.opacity_rev,
+                        );
 
                         cache.visual_results.put(
                             key,
@@ -2166,7 +2219,14 @@ impl Vm {
                         );
                     }
                     parallel::LosJobKind::Ray { key, base_key, .. } => {
-                        let rev = self.grid.level_opacity_revision(key.2, self.opacity_rev);
+                        let rev = self.grid.viewport_opacity_rev_hash(
+                            key.2,
+                            key.0 - key.3,
+                            key.0 + key.3,
+                            key.1 - key.4,
+                            key.1 + key.4,
+                            self.opacity_rev,
+                        );
 
                         if let Some(base_seen) = job.base_seen {
                             cache.ray_results.put(
@@ -2792,6 +2852,10 @@ impl Vm {
                         }
                         snap.screen.index = job.screen_index;
                         snap.rebuild_screen_fast(icon_size);
+                        if job.header.pipeline && !snap.screen_has_images {
+                            let catalog = self.catalog_for(client).map(crate::i18n::Catalog::id);
+                            self.try_install_hud_watch(client, &snap, icon_size, catalog);
+                        }
                     }
                     pass.row_buffers.push(parallel::RowBuffers {
                         atoms: commit.incoming_atoms,
@@ -2909,6 +2973,7 @@ impl Vm {
             pass.cameras.clear();
             pass.appearances.clear();
             pass.perim_scan.clear();
+            pass.mob_dir_lights.clear();
             pass.scratch.clear();
             pass.builder.finish_pass();
             pass.builder.inputs.clear();
@@ -3385,6 +3450,7 @@ impl Vm {
         icon_size: (u16, u16),
         catalog: Option<std::num::NonZeroU64>,
     ) {
+        snap.hud_valid.take();
         if self.interned_appearance_changes == u64::MAX {
             return;
         }
@@ -3394,13 +3460,28 @@ impl Vm {
         let mut dep_lists: Vec<Rc<std::cell::Cell<bool>>> = Vec::new();
         let mut children: Vec<(ObjId, proof::Stamp)> = Vec::new();
         let mut interned: Vec<(ObjId, proof::Stamp)> = Vec::new();
+        let mut icon_resources: Vec<(ObjId, ResourceFile)> = Vec::new();
         for row in &snap.screen.order {
-            if !row.extract_screen_flat_deps(self, icon_size, &mut dep_lists, &mut children, &mut interned) {
+            if !row.extract_screen_flat_deps(
+                self,
+                icon_size,
+                &mut dep_lists,
+                &mut children,
+                &mut interned,
+                &mut icon_resources,
+            ) {
                 return;
             }
         }
         for row in snap.screen_omitted.values() {
-            if !row.extract_screen_flat_deps(self, icon_size, &mut dep_lists, &mut children, &mut interned) {
+            if !row.extract_screen_flat_deps(
+                self,
+                icon_size,
+                &mut dep_lists,
+                &mut children,
+                &mut interned,
+                &mut icon_resources,
+            ) {
                 return;
             }
         }
@@ -3410,6 +3491,8 @@ impl Vm {
         children.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         interned.sort_unstable_by_key(|&(id, _)| id.0);
         interned.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        icon_resources.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0).then_with(|| a.1.cmp(&b.1)));
+        icon_resources.dedup();
 
         let valid = Rc::new(std::cell::Cell::new(true));
         if let Ok(mut list_mut) = list.try_borrow_mut() {
@@ -3440,6 +3523,7 @@ impl Vm {
             dep_lists,
             interned,
             interned_epoch: std::cell::Cell::new(epoch),
+            icon_resources,
             icon_size,
             catalog,
         }));
@@ -3612,6 +3696,7 @@ impl Vm {
                     let mut band_chunks: [Option<Rc<chunk_fanout::ChunkPayload>>; MAX_BAND_CHUNKS] =
                         [None, None, None, None, None, None];
                     let mut band_row_vis = [[0u8; super::grid::CHUNK_SIZE]; MAX_BAND_CHUNKS];
+                    let mut band_needed_masks = [[0u16; super::grid::CHUNK_SIZE]; MAX_BAND_CHUNKS];
                     let mut band_used = [[0u16; super::grid::CHUNK_SIZE]; MAX_BAND_CHUNKS];
 
                     for (ci, chunk_x) in (cx_lo..=cx_hi).enumerate() {
@@ -3644,6 +3729,7 @@ impl Vm {
                                 needed_mask[ly] = m;
                             }
                         }
+                        band_needed_masks[ci] = needed_mask;
                         if !chunk_fanout::mask_is_empty(&needed_mask) {
                             let key = chunk_fanout::ChunkKey {
                                 z,
@@ -3685,21 +3771,39 @@ impl Vm {
                             let payload = band_chunks[ci].as_deref();
                             let lx0 = (c_left - cx_origin) as usize;
                             let lx1 = (c_right - cx_origin) as usize;
+                            let row_mask = band_needed_masks[ci][ly];
                             if vis == 2 {
                                 if let Some(p) = payload.filter(|p| p.has_span(ly, lx0, lx1)) {
                                     band_used[ci][ly] |= chunk_fanout::span_mask(lx0, lx1);
                                     incoming.extend(p.row_span(ly, lx0, lx1));
                                     continue;
                                 }
+                            } else if vis == 1 && !has_xray_flags && !has_multi_turfs && !self_on_row {
+                                if let Some(p) = payload.filter(|p| {
+                                    (p.populated_mask[ly] & row_mask) == row_mask
+                                        && (p.multi_mask[ly] & row_mask) == 0
+                                }) {
+                                    let mut rem = row_mask;
+                                    while rem != 0 {
+                                        let run_start = rem.trailing_zeros() as usize;
+                                        let run_len = (rem >> run_start).trailing_ones() as usize;
+                                        let run_end = run_start + run_len - 1;
+                                        let rmask = chunk_fanout::span_mask(run_start, run_end);
+                                        band_used[ci][ly] |= rmask;
+                                        incoming.extend(p.row_span(ly, run_start, run_end));
+                                        rem &= !rmask;
+                                    }
+                                    continue;
+                                }
                             }
                             for x in c_left..=c_right {
-                                let tile_full = vis == 2 || sight.tile_fully_visible(x, y);
+                                let lx = (x - cx_origin) as usize;
+                                let tile_full = (row_mask & (1u16 << lx)) != 0;
                                 let is_self_tile = self_on_row && self_pos == Some((x, y));
                                 if !tile_full && !has_xray_flags && !has_multi_turfs && !is_self_tile {
                                     continue;
                                 }
                                 if tile_full {
-                                    let lx = (x - cx_origin) as usize;
                                     if let Some(rows) = payload.and_then(|p| p.tile_rows(ly, lx)) {
                                         band_used[ci][ly] |= 1u16 << lx;
                                         incoming.extend(rows);
@@ -4164,6 +4268,10 @@ impl Vm {
                                             w.interned_epoch.set(self.interned_appearance_changes);
                                             true
                                         }))))
+                            && (w.icon_resources.is_empty()
+                                || w.icon_resources.iter().all(|(id, file)| {
+                                    self.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
+                                }))
                         {
                             return Some(true);
                         }
@@ -4210,6 +4318,7 @@ impl Vm {
                             dep_lists: Vec::new(),
                             interned: Vec::new(),
                             interned_epoch: std::cell::Cell::new(0),
+                            icon_resources: Vec::new(),
                             icon_size,
                             catalog,
                         }));
@@ -4520,7 +4629,7 @@ impl Vm {
         }
         if !s.fast_screen_hit {
             std::mem::swap(&mut snap.screen_omitted, &mut s.screen_omitted);
-            if same_screen && pipeline && !snap.screen_has_images && s.screen_image_candidates.is_empty() {
+            if same_screen && pipeline && !snap.screen_has_images {
                 let catalog = self.catalog_for(client).map(crate::i18n::Catalog::id);
                 self.try_install_hud_watch(client, &snap, icon_size, catalog);
             }
@@ -4574,6 +4683,7 @@ impl Vm {
                 same_atoms,
                 &mut snap,
                 &mut pass.ty_default_light,
+                &mut pass.mob_dir_lights,
             );
             (e, chg, n)
         } else {
@@ -4588,6 +4698,7 @@ impl Vm {
                 false,
                 &mut snap,
                 &mut pass.ty_default_light,
+                &mut pass.mob_dir_lights,
             );
             (e, chg, n)
         };
@@ -4857,7 +4968,8 @@ impl Vm {
         }
         if !same_screen {
             snap.rebuild_screen_fast(icon_size);
-        } else if !s.fast_screen_hit && pipeline && !snap.screen_has_images && s.screen_image_candidates.is_empty() {
+        }
+        if !s.fast_screen_hit && pipeline && !snap.screen_has_images {
             let catalog = self.catalog_for(client).map(crate::i18n::Catalog::id);
             self.try_install_hud_watch(client, &snap, icon_size, catalog);
         }
@@ -4903,6 +5015,7 @@ impl Vm {
             same_atoms,
             &mut snap,
             &mut pass.ty_default_light,
+            &mut pass.mob_dir_lights,
         );
         drop(atoms_rc);
         let c = self.clients.get_mut(&client).unwrap();
