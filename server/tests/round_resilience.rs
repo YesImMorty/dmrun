@@ -334,6 +334,8 @@ fn negotiated_binary_and_json_movement_ack_and_lights() {
     var/light_color = "#223344"
     var/light_angle = 90
 /world/New()
+    var/turf/wall_tile = locate(4,5,1)
+    wall_tile.opacity = 1
     new /obj/lamp(locate(6,5,1))
 /mob/Login()
     ..()

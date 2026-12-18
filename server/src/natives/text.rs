@@ -616,7 +616,8 @@ impl Vm {
             }
             // Split at delimiters beginning at or before End, even if they
             // extend past it. Empty delimiters split between characters.
-            "splittext" => {
+            "splittext" | "splittext_char" => {
+                let chars = name == "splittext_char";
                 let t = text_arg(self, a.first());
                 let d = text_arg(self, a.get(1));
                 let (t, d) = (t.as_str(), d.as_str());
@@ -625,7 +626,13 @@ impl Vm {
                 }
                 let start = num(a, 2, 1.0);
                 let start = if start as i64 == 0 { 1.0 } else { start };
-                let bounds = text_bounds(t.len(), start, num(a, 3, 0.0));
+                let end = num(a, 3, 0.0);
+                let bounds = if chars && !t.is_ascii() {
+                    let indices = text_bounds(t.chars().count(), start, end);
+                    char_offset(t, indices.start)..char_offset(t, indices.end)
+                } else {
+                    text_bounds(t.len(), start, end)
+                };
                 let keep = a.get(4).is_some_and(Value::truthy);
                 let mut parts = Vec::new();
                 let mut last = 0;
@@ -878,6 +885,28 @@ mod tests {
         assert!(unchanged.same_node(&original));
         assert!(matches!(missing, Cow::Borrowed(_)));
         assert_eq!(allocs, 0);
+    }
+
+    #[test]
+    fn splittext_char_handles_string_delimiters_and_utf8_char_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("splittext_char.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world/proc/test_split()
+    var/list/a = splittext_char("甲,乙,丙", ",")
+    var/list/b = splittext_char("甲乙丙", "")
+    var/list/c = splittext_char("甲,乙,丙", ",", 3, 5)
+    return "[jointext(a, "|")]#[jointext(b, "|")]#[jointext(c, "|")]"
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let res = vm.call_proc(Value::Ref(vm.world), "test_split", vec![], Value::Null).unwrap();
+        assert_eq!(vm.flat(&res).as_ref(), "甲|乙|丙#甲|乙|丙#甲,乙|丙");
     }
 
     #[test]
