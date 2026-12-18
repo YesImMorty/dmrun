@@ -20,54 +20,71 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-static AUTO_DISABLED_WEBKIT_DMABUF: AtomicBool = AtomicBool::new(false);
+static AUTO_FORCED_WEBKIT_SHM: AtomicBool = AtomicBool::new(false);
 
 /// Decide whether the Linux GTK3 transparent Game Window should default
-/// `WEBKIT_DISABLE_DMABUF_RENDERER=1` before `gtk::init()` / WebKitGTK startup.
+/// `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` before `gtk::init()` / WebKitGTK startup.
 ///
 /// On GTK3 Wayland (especially on fractional-DPI outputs where GTK3 renders at 2×
-/// integer scale, e.g. 4096×2492 ≈ 40 MiB > glibc's 32 MiB `M_MMAP_THRESHOLD_MAX`),
-/// WebKitGTK 2.54's DMABuf `AcceleratedBackingStore` (`BufferGBM`) triggers 34–49
-/// full-window `gdk_cairo_draw_from_gl` GPU→CPU readbacks/sec on the GTK main thread,
-/// burning ~400k minor page faults/sec, ~45% kernel CPU, and ~230 ms/s of iGPU time
-/// while starving the Vulkan `wl_subsurface` render loop down to ~27–33 FPS.
-/// Switching the transparent Game Window WebView to `BufferSHM` (`WEBKIT_DISABLE_DMABUF_RENDERER=1`)
-/// keeps `HardwareAccelerationPolicy::Always` (avoiding `BackingStoreCairo` tile-drop bugs)
-/// while dropping `WebView::draw` from 43/s → 1–2/s, iGPU usage from 230 ms/s → 0.0 ms/s,
-/// and minor page faults by ~35–40×. Launcher / Studio windows (`is_game_window == false`)
-/// are left untouched so WebGL2 in embedded World Studio keeps full DMABuf acceleration.
+/// integer scale and backing buffers exceed glibc's 32 MiB `M_MMAP_THRESHOLD_MAX`),
+/// WebKitGTK's default DMABuf `AcceleratedBackingStore` (`BufferGBM`) triggers repeated
+/// full-window `gdk_cairo_draw_from_gl` GPU→CPU readbacks on the GTK main thread,
+/// burning kernel page-fault overhead and GPU time while starving the Vulkan
+/// `wl_subsurface` render loop.
+///
+/// Crucially, `WEBKIT_DISABLE_DMABUF_RENDERER=1` clears WebKitGTK's entire
+/// `rendererBufferTransportMode()` and drops back to non-accelerated `BackingStoreCairo`,
+/// which erases/flickers transparent `GtkOverlay` UI regions (top bar + sidebar) to the
+/// dark backing canvas on partial repaints. By contrast, `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`
+/// keeps `AcceleratedBackingStore` active with `RendererBufferTransportMode::SharedMemory`
+/// (`BufferSHM`), eliminating both the `gdk_cairo_draw_from_gl` readback stall and the
+/// `BackingStoreCairo` transparent-overlay flicker. Launcher / Studio windows
+/// (`is_game_window == false`) are left untouched so WebGL2 in embedded World Studio keeps
+/// full DMABuf acceleration.
 #[inline]
-pub(crate) fn should_disable_webkit_dmabuf_for_gtk_game_window(
+pub(crate) fn should_force_webkit_shm_for_gtk_game_window(
     is_game_window: bool,
-    existing_env: Option<&str>,
+    existing_force_shm: Option<&str>,
+    existing_disable_dmabuf: Option<&str>,
 ) -> bool {
-    is_game_window && existing_env.map(str::trim).is_none_or(str::is_empty)
+    is_game_window
+        && existing_force_shm.map(str::trim).is_none_or(str::is_empty)
+        && existing_disable_dmabuf
+            .map(str::trim)
+            .is_none_or(str::is_empty)
 }
 
-/// Configure `WEBKIT_DISABLE_DMABUF_RENDERER=1` for Linux GTK3 Game Windows before any
-/// background threads or GTK/WebKit initialization run. Honors any explicit user override.
+/// Configure `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` for Linux GTK3 Game Windows before any
+/// background threads or GTK/WebKit initialization run. Honors any explicit user override
+/// of `WEBKIT_DMABUF_RENDERER_FORCE_SHM` or `WEBKIT_DISABLE_DMABUF_RENDERER`.
 pub(crate) fn configure_linux_game_window_webkit_env(is_game_window: bool) {
-    let existing = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok();
-    if should_disable_webkit_dmabuf_for_gtk_game_window(is_game_window, existing.as_deref()) {
+    let existing_shm = std::env::var("WEBKIT_DMABUF_RENDERER_FORCE_SHM").ok();
+    let existing_disable = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok();
+    if should_force_webkit_shm_for_gtk_game_window(
+        is_game_window,
+        existing_shm.as_deref(),
+        existing_disable.as_deref(),
+    ) {
         // SAFETY: Invoked once at the top of `DmrunApp::run` on the main thread before any
         // worker threads, tokio runtimes, or GTK/WebKit processes are spawned.
         unsafe {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
         }
-        AUTO_DISABLED_WEBKIT_DMABUF.store(true, Ordering::Release);
+        AUTO_FORCED_WEBKIT_SHM.store(true, Ordering::Release);
         tracing::info!(
-            "Linux GTK3 Game Window: enabled WEBKIT_DISABLE_DMABUF_RENDERER=1 to avoid \
-             WebKitGTK full-window gdk_cairo_draw_from_gl readback stalls (set \
-             WEBKIT_DISABLE_DMABUF_RENDERER=0 to override)"
+            "Linux GTK3 Game Window: enabled WEBKIT_DMABUF_RENDERER_FORCE_SHM=1 to keep \
+             AcceleratedBackingStore BufferSHM active without gdk_cairo_draw_from_gl readback \
+             stalls or BackingStoreCairo transparent-overlay flicker (set \
+             WEBKIT_DMABUF_RENDERER_FORCE_SHM=0 to override)"
         );
     }
 }
 
-/// True when DMRun itself auto-set `WEBKIT_DISABLE_DMABUF_RENDERER=1` for this Game Window
+/// True when DMRun itself auto-set `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` for this Game Window
 /// process (so spawned Launcher/Studio child processes can clear it and keep WebGL2 DMABuf).
 #[inline]
-pub(crate) fn auto_disabled_webkit_dmabuf() -> bool {
-    AUTO_DISABLED_WEBKIT_DMABUF.load(Ordering::Acquire)
+pub(crate) fn auto_forced_webkit_shm() -> bool {
+    AUTO_FORCED_WEBKIT_SHM.load(Ordering::Acquire)
 }
 
 use gtk::prelude::*;
@@ -2289,22 +2306,37 @@ mod tests {
     }
 
     #[test]
-    fn webkit_dmabuf_disable_policy_targets_game_window_and_respects_user_override() {
-        assert!(should_disable_webkit_dmabuf_for_gtk_game_window(true, None));
-        assert!(should_disable_webkit_dmabuf_for_gtk_game_window(
-            true,
-            Some("   ")
+    fn webkit_shm_force_policy_targets_game_window_and_respects_user_overrides() {
+        assert!(should_force_webkit_shm_for_gtk_game_window(
+            true, None, None
         ));
-        assert!(!should_disable_webkit_dmabuf_for_gtk_game_window(
-            false, None
-        ));
-        assert!(!should_disable_webkit_dmabuf_for_gtk_game_window(
+        assert!(should_force_webkit_shm_for_gtk_game_window(
             true,
-            Some("0")
+            Some("   "),
+            Some("")
         ));
-        assert!(!should_disable_webkit_dmabuf_for_gtk_game_window(
+        assert!(!should_force_webkit_shm_for_gtk_game_window(
+            false, None, None
+        ));
+        assert!(!should_force_webkit_shm_for_gtk_game_window(
             true,
+            Some("0"),
+            None
+        ));
+        assert!(!should_force_webkit_shm_for_gtk_game_window(
+            true,
+            Some("1"),
+            None
+        ));
+        assert!(!should_force_webkit_shm_for_gtk_game_window(
+            true,
+            None,
             Some("1")
+        ));
+        assert!(!should_force_webkit_shm_for_gtk_game_window(
+            true,
+            None,
+            Some("0")
         ));
     }
 
