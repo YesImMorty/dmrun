@@ -243,7 +243,8 @@ jobs:
           cargo build --locked --release -p dmrun --bin dmrun
           BIN="target/release/dmrun"
           test -x "$BIN"
-          "$BIN" --help 2>&1 | grep -q "usage: dmrun"
+          HELP_OUT="$("$BIN" --help 2>&1 || true)"
+          grep -q "usage: dmrun" <<<"$HELP_OUT"
 
           PKG_ROOT="${{ steps.plan.outputs.stage }}/engine-pkg"
           rm -rf "$PKG_ROOT"

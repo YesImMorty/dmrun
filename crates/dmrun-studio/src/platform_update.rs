@@ -2528,7 +2528,10 @@ pub(crate) fn verify_dmrun_binary(bin: &Path) -> anyhow::Result<()> {
     if let Some(mut s) = child.stderr.take() {
         let _ = s.read_to_string(&mut out);
     }
-    if !status.success() {
+    // `dmrun --help` prints `usage: dmrun ...` and exits 2 (or 0 in newer/custom wrappers).
+    // Reject any other exit code (e.g. 1, 126, 127), signal kills (None), or missing banner.
+    let exit_ok = matches!(status.code(), Some(0) | Some(2));
+    if !exit_ok {
         bail!(
             "staged binary {} failed --help check (status={status}): {}",
             bin.display(),
@@ -2816,7 +2819,7 @@ mod tests {
             ("dist/main.js", b"main-v2", 0o644, b'0'),
             ("dist/auth.js", b"auth-v2", 0o644, b'0'),
         ]);
-        let v2_script = b"#!/bin/sh\necho 'DMRun v2'\necho 'usage: dmrun studio'\n";
+        let v2_script = b"#!/bin/sh\necho 'DMRun v2' >&2\necho 'usage: dmrun studio' >&2\nexit 2\n";
         let (_ed, eng_tar, eng_sha) = build_targz(&[
             ("dmrun", v2_script, 0o755, b'0'),
             ("web/index.html", b"<!doctype html><html>studio-v2</html>", 0o644, b'0'),
