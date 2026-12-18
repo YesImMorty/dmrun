@@ -2637,6 +2637,23 @@ export class NativeShell extends InGameShellController {
   }
 
   focusMap(): void {
+    this.composing = false;
+    const active = this.doc.activeElement;
+    if (active && active !== this.viewEl) {
+      if (active.tagName?.toUpperCase() === 'IFRAME') {
+        const frame = active as HTMLIFrameElement;
+        const state = this.frameOutput.get(frame);
+        try {
+          frame.contentWindow?.postMessage(
+            { dmrunBlur: true, ...(state ? { generation: state.gen } : {}) },
+            '*',
+          );
+        } catch { /* detached or cross-origin */ }
+        frame.blur?.();
+      } else if (this.isEditableTarget(active)) {
+        (active as HTMLElement).blur?.();
+      }
+    }
     this.viewEl.focus({ preventScroll: true });
     this.setStageFocus(true);
     this.refreshInputMode();
@@ -2897,8 +2914,15 @@ export class NativeShell extends InGameShellController {
       this.refreshInputMode(active);
     };
 
-    this.doc.addEventListener('focusin', (e) => updateFocusState(e.target as Element | null), { capture: true, signal });
-    this.doc.addEventListener('focusout', (e) => updateFocusState(e.relatedTarget as Element | null), { capture: true, signal });
+    this.doc.addEventListener('focusin', (e) => {
+      const target = e.target as Element | null;
+      if (!this.isEditableTarget(target)) this.composing = false;
+      updateFocusState(target);
+    }, { capture: true, signal });
+    this.doc.addEventListener('focusout', (e) => {
+      this.composing = false;
+      updateFocusState(e.relatedTarget as Element | null);
+    }, { capture: true, signal });
     this.win.addEventListener('focus', () => updateFocusState(this.doc.activeElement, true), { signal });
     this.win.addEventListener('blur', () => {
       this.composing = false;
@@ -2930,6 +2954,7 @@ export class NativeShell extends InGameShellController {
 
       const target = (e.composedPath()[0] ?? e.target) as Element | null;
       const editable = this.isEditableTarget(target);
+      if (!editable && this.composing) this.composing = false;
       const inMapOnlyPopup = !editable && this.isMapOnlyPopupElement(target);
       const inControl = !inMapOnlyPopup && (!!target?.closest?.(CONTROL_FOCUS_SELECTOR) || !!target?.closest?.(CHAT_FOCUS_SELECTOR));
       const isIme = this.composing || isCompositionKey(e);
@@ -3006,7 +3031,12 @@ export class NativeShell extends InGameShellController {
       if ((e.metaKey || e.key === 'AltGraph' || e.getModifierState?.('AltGraph')) &&
           /^(?:[WASD]|North|South|East|West|Alt)$/.test(byondKeyName(e)) &&
           !macroCommand(this.macros, e, false, true, true) && !macroCommand(this.macros, e, true, true, true)) return;
-      if (PREVENT_DEFAULT_MAP_CODES.has(e.code) || fKey || e.ctrlKey || e.metaKey || (e.altKey && !editable) || (isIme && !editable && !inControl)) e.preventDefault();
+      const isModifierOnly = e.code === 'ShiftLeft' || e.code === 'ShiftRight' ||
+        e.code === 'ControlLeft' || e.code === 'ControlRight' ||
+        e.key === 'Shift' || e.key === 'Control';
+      if (!isModifierOnly && (PREVENT_DEFAULT_MAP_CODES.has(e.code) || fKey || e.ctrlKey || e.metaKey || (e.altKey && !editable) || (isIme && !editable && !inControl))) {
+        e.preventDefault();
+      }
       this.heldMapKeys.set(code, e.key);
       this.send({
         t: 'map_key',

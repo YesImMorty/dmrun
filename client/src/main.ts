@@ -1853,7 +1853,11 @@ class Game extends InGameShellController {
           }
           continue;
         }
-        this.setGlide(id, stepGlide(this.glides.get(id), dx, dy, tileMs, tickMs, now, stamp));
+        const g = stepGlide(this.glides.get(id), dx, dy, tileMs, tickMs, now, stamp);
+        if (!g.before && g.t0 > this.frameNow && now - this.frameNow <= 25) {
+          g.t0 = this.frameNow;
+        }
+        this.setGlide(id, g);
       }
       // The server only binds a visible, actually ridden vehicle at the
       // same world position. Keep authored sprite offsets and use the same
@@ -4954,6 +4958,29 @@ class Game extends InGameShellController {
         appendLeafSprites(out, op, ox, oy, os, allowStable);
       };
 
+      const planeTargetIds = new Set(targets.values());
+      // Anchor local spatial group filters (icon or sprite-target mask/displace/layer)
+      // to the atom's icon center rather than the expanded group bounding box center,
+      // while leaving full-screen plane render_source filters untouched and never
+      // mutating plan.compiled.
+      const shiftGroupFilters = (filters: readonly GPUPlaneFilter[], dx: number, dy: number): readonly GPUPlaneFilter[] => {
+        if (!filters.length || (dx === 0 && dy === 0)) return filters;
+        let shifted: GPUPlaneFilter[] | null = null;
+        for (let i = 0; i < filters.length; i++) {
+          const f = filters[i];
+          if (f.type === 'mask' || f.type === 'layer') {
+            if (planeTargetIds.has(f.source)) continue;
+            if (!shifted) shifted = filters.slice();
+            shifted[i] = { ...f, x: (f.x ?? 0) + dx, y: (f.y ?? 0) + dy };
+          } else if (f.type === 'displace') {
+            if (f.icon === undefined && planeTargetIds.has(f.source)) continue;
+            if (!shifted) shifted = filters.slice();
+            shifted[i] = { ...f, x: f.x + dx, y: f.y + dy };
+          }
+        }
+        return shifted ?? filters;
+      };
+
       const buildGroupOperation = (anchor: DrawOp, members: readonly DrawOp[], ox: number, oy: number, os = false, excludeSource?: string, allowStable = true): GPUPlaneOperation | null => {
         // Compute tight unpadded content bounds first.
         let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
@@ -5029,7 +5056,7 @@ class Game extends InGameShellController {
           .map((matrix) => ({ type: 'color', matrix }));
         if (anchor.alpha < 1) contentFilters.push({ type: 'color', matrix: alphaMatrix(anchor.alpha) });
 
-        const anchorFilters = (anchor.filters && compiled.get(anchor.filters)) ?? [];
+        const rawAnchorFilters = (anchor.filters && compiled.get(anchor.filters)) ?? [];
         const pad = this.filterPadding(safeFiltersFor(anchor.filters) ?? []);
         let originX = cx + cw / 2, originY = cy + ch / 2;
         const meta = icon(anchor.icon);
@@ -5039,6 +5066,11 @@ class Game extends InGameShellController {
           originY = ay + meta.meta.h / 2;
         }
         const [fx, fy, fw, fh] = this.transformedBoundsYUp(anchor.transform, cx, cy, cw, ch, pad, originX, originY);
+        // Both [fx, fy, fw, fh] and [originX, originY] are BYOND Y-up coordinates,
+        // matching GLCompositor / WebGPUCompositor / GLPlaneGraph filter x/y.
+        const filterDx = meta ? originX + (anchor.transform?.[2] ?? 0) - (fx + fw / 2) : 0;
+        const filterDy = meta ? originY + (anchor.transform?.[5] ?? 0) - (fy + fh / 2) : 0;
+        const anchorFilters = shiftGroupFilters(rawAnchorFilters, filterDx, filterDy);
 
         // A filtered icon or small static KEEP_TOGETHER group can keep its local pixels
         // as it glides across a plane. Apply its filters inside the padded surface once,
@@ -5071,7 +5103,8 @@ class Game extends InGameShellController {
           const frame = this.leafIcon(leaf, false);
           const key = cacheKey([leaf.icon, assetRevision(leaf.icon),
             frame && opFrameIndex(frame.state, leaf, now, true, !!frame.state.movement && !leaf.screen && this.isAtomMoving(leaf.id, now)), fw, fh, x, y, sprite.width, sprite.height,
-            sprite.alpha, sprite.blend, sprite.transform, leaf.colors, anchorFilters, filterIconRevs(anchorFilters)]);
+            sprite.alpha, sprite.blend, sprite.transform, leaf.colors, anchorFilters, filterIconRevs(anchorFilters),
+            ...(filterDx || filterDy ? [filterDx, filterDy] : [])]);
           return {
             type: 'group', x: fx - ox, y: fy - oy, width: fw, height: fh,
             operations: [{ type: 'sprites', sprites: [{ ...sprite, x, y }] }],
@@ -5118,7 +5151,8 @@ class Game extends InGameShellController {
         const outerCacheKey = staticLeafBatch && anchorFilters.every(filter => !('source' in filter))
           ? cacheKey(['group-filtered', fw, fh, cw, ch, cx - fx, cy - fy, anchor.transform,
               anchor.transform ? [originX - fx, originY - fy] : null,
-              contentFilters, anchorFilters, filterIconRevs(anchorFilters), leafBatchKey()])
+              contentFilters, anchorFilters, filterIconRevs(anchorFilters), leafBatchKey(),
+              ...(filterDx || filterDy ? [filterDx, filterDy] : [])])
           : undefined;
         return {
           type: 'group',
@@ -5553,20 +5587,28 @@ class Game extends InGameShellController {
     return canvas;
   }
 
-  private displace(ctx: CanvasRenderingContext2D, filter: AppearanceFilter, resolve?: (name: string) => HTMLCanvasElement | null, scale: SurfaceScale = UNIT_SCALE) {
+  private displace(ctx: CanvasRenderingContext2D, filter: AppearanceFilter, resolve?: (name: string) => HTMLCanvasElement | null, scale: SurfaceScale = UNIT_SCALE, anchorShift?: readonly [number, number]) {
     const map = filter.render_source ? resolve?.(filter.render_source) : filter.icon && this.iconMaskCanvas(filter.icon);
     if (map) {
+      const localShift = anchorShift && (!filter.render_source || !this.sceneIndex().targets.has(filter.render_source)) ? anchorShift : undefined;
       try {
-        displaceCanvas(ctx, this.canvasFilterSource(map, scale), (filter.x ?? 0) * scale[0],
-          (filter.y ?? 0) * scale[1], (filter.size ?? 32) * Math.max(...scale), filter.flags);
+        displaceCanvas(ctx, this.canvasFilterSource(map, scale), (filter.x ?? 0) * scale[0] + (localShift?.[0] ?? 0),
+          (filter.y ?? 0) * scale[1] + (localShift?.[1] ?? 0), (filter.size ?? 32) * Math.max(...scale), filter.flags);
       }
       catch (error) { this.warnTaintedGroup(error); }
     }
   }
 
-  /** Apply an appearance's sprite filters in order on a local surface. */
-  private applySpriteFilters(ctx: CanvasRenderingContext2D, width: number, height: number, filters: readonly AppearanceFilter[], resolveMask?: (name: string) => HTMLCanvasElement | null, scale: SurfaceScale = UNIT_SCALE): void {
+  /** Apply an appearance's sprite filters in order on a local surface.
+   * `anchorCenter` (when provided) is the atom icon's center in surface-local
+   * logical Y-down coordinates so local spatial filters align to the atom
+   * rather than the expanded group bounding box center. */
+  private applySpriteFilters(ctx: CanvasRenderingContext2D, width: number, height: number, filters: readonly AppearanceFilter[], resolveMask?: (name: string) => HTMLCanvasElement | null, scale: SurfaceScale = UNIT_SCALE, anchorCenter?: readonly [number, number]): void {
     const density = Math.max(...scale);
+    // Physical BYOND (Y-up) offset from surface center to atom icon center.
+    const anchorShift: readonly [number, number] | undefined = anchorCenter
+      ? [anchorCenter[0] * scale[0] - width / 2, height / 2 - anchorCenter[1] * scale[1]]
+      : undefined;
     for (const filter of filters) {
       if (filter.type === 'color' && filter.color) {
         const value = this.colorValue(filter.color);
@@ -5624,12 +5666,20 @@ class Game extends InGameShellController {
         ctx.drawImage(original, 0, 0);
         ctx.restore();
       } else if (filter.type === 'displace') {
-        this.displace(ctx, filter, resolveMask, scale);
+        this.displace(ctx, filter, resolveMask, scale, anchorShift);
       } else if (filter.type === 'alpha' && (filter.render_source || filter.icon)) {
         const input = filter.render_source ? (resolveMask?.(filter.render_source) ?? null) : this.iconMaskCanvas(filter.icon!);
         if (!input) continue;
         const mask = this.canvasFilterSource(input, scale);
-        const [mx, my] = alphaMaskOffset(width, height, mask.width, mask.height, (filter.x ?? 0) * scale[0], (filter.y ?? 0) * scale[1]);
+        const localShift = anchorShift && (!filter.render_source || !this.sceneIndex().targets.has(filter.render_source)) ? anchorShift : undefined;
+        const [mx, my] = alphaMaskOffset(
+          width,
+          height,
+          mask.width,
+          mask.height,
+          (filter.x ?? 0) * scale[0] + (localShift?.[0] ?? 0),
+          (filter.y ?? 0) * scale[1] + (localShift?.[1] ?? 0),
+        );
         const flags = filter.flags ?? 0;
         const inverse = (flags & 1) !== 0;
         const swap = (flags & 2) !== 0;
@@ -5848,7 +5898,10 @@ class Game extends InGameShellController {
       sctx.drawImage(content, left - fx, top - fy, cw, ch);
     }
     if (finalDensity !== UNIT_SCALE) sctx.resetTransform();
-    this.applySpriteFilters(sctx, surface.width, surface.height, anchor.filters ?? [], resolveMask, finalDensity);
+    const anchorCenter: [number, number] | undefined = iconMeta
+      ? [originX + (anchor.transform?.[2] ?? 0) - fx, originY - (anchor.transform?.[5] ?? 0) - fy]
+      : undefined;
+    this.applySpriteFilters(sctx, surface.width, surface.height, anchor.filters ?? [], resolveMask, finalDensity, anchorCenter);
     if (finalDensity !== UNIT_SCALE) sctx.scale(...finalDensity);
     clipFilteredSurface(sctx, clipFor?.(anchor, fx, fy));
     // Alpha is already part of the filtered pixels; composite opaque so the

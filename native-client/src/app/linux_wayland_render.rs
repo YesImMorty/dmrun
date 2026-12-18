@@ -976,7 +976,12 @@ fn wayland_render_thread_main(
         }
 
         let now_after = Instant::now();
-        let active_glide = camera.has_active_client_anim(compositor.anim().world_time());
+        let now_after_ms = now_after
+            .saturating_duration_since(start_instant)
+            .as_secs_f64()
+            * 1000.0;
+        let active_glide = camera.has_active_client_anim(compositor.anim().world_time())
+            || camera.has_active_glides(now_after_ms);
         next_poll_timeout = compute_wayland_render_poll_timeout(
             current_view.is_some(),
             clock.is_unmapped(),

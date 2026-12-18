@@ -4,8 +4,24 @@ use super::linux_wayland_render::{
 use super::*;
 use crate::native_webview::StageViewportRect;
 use crate::native_webview::linux_gtk::{
-    LinuxGtkHostHandle, LinuxGtkOverlayHost, LinuxTickControl,
+    LinuxFrameTiming, LinuxGtkHostHandle, LinuxGtkOverlayHost, LinuxTickControl,
 };
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+thread_local! {
+    static LINUX_GTK_WAKE_CALLBACK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+}
+
+struct LinuxGtkWakeGuard;
+
+impl Drop for LinuxGtkWakeGuard {
+    fn drop(&mut self) {
+        LINUX_GTK_WAKE_CALLBACK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
 use crate::native_webview::linux_wayland::{
     WaylandWakeFd, compute_wayland_buffer_size, compute_wayland_physical_stage_rect,
 };
@@ -649,10 +665,38 @@ impl DmrunApp {
             Duration::from_millis(16)
         };
 
-        host.run_with_frame_timing(
-            is_game_window,
-            poll_interval,
-            move |gtk_handle, timing| {
+        // Coalesced cross-thread GLib main-loop wakeup so incoming `UiBridge` events
+        // (`MapKey`/`MapPointer`) and `SessionEvent::View` frames drain in <0.2 ms instead
+        // of waiting 8–16 ms for `timeout_add_local_full`.
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let wake_pending_cb = Arc::clone(&wake_pending);
+        let gtk_wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !wake_pending_cb.swap(true, Ordering::AcqRel) {
+                let flag = Arc::clone(&wake_pending_cb);
+                gtk::glib::MainContext::default().invoke_with_priority(
+                    gtk::glib::Priority::HIGH_IDLE,
+                    move || {
+                        flag.store(false, Ordering::Release);
+                        LINUX_GTK_WAKE_CALLBACK.with(|slot| {
+                            if let Ok(mut guard) = slot.try_borrow_mut() {
+                                if let Some(cb) = guard.as_mut() {
+                                    cb();
+                                }
+                            }
+                        });
+                    },
+                );
+            }
+        });
+        app.set_wake_callbacks(Some(Arc::clone(&gtk_wake_cb)), Some(gtk_wake_cb));
+
+        let stopped = Rc::new(Cell::new(false));
+        let tick_runner: Rc<
+            RefCell<
+                Box<dyn FnMut(&LinuxGtkHostHandle, Option<LinuxFrameTiming>) -> LinuxTickControl>,
+            >,
+        > = Rc::new(RefCell::new(Box::new(
+            move |gtk_handle: &LinuxGtkHostHandle, timing: Option<LinuxFrameTiming>| {
                 let from_vsync = timing.is_some();
                 if from_vsync {
                     saw_vsync = true;
@@ -701,7 +745,26 @@ impl DmrunApp {
                             app.audio.set_window_focused(focused, &app.config.audio);
                             app.push_window_state();
                         }
+                        NativeWebViewEvent::ProcessFailed { kind, recreated } => {
+                            tracing::error!(
+                                "Linux WebKitGTK process failed (kind={kind}, recreated={recreated}); releasing held keys"
+                            );
+                            let mut acts = Vec::new();
+                            app.workspace.release_all_keys(&mut acts);
+                            app.stage_pointer.cancel_active_button(&mut acts);
+                            for act in acts {
+                                if let WorkspaceAction::SendPacket(pkt) = act {
+                                    if let Some(ws) = app.ws.as_ref() {
+                                        ws.send(pkt);
+                                    }
+                                }
+                            }
+                            app.shell_rehydrate_needed = true;
+                        }
                         NativeWebViewEvent::Error(err) => {
+                            if err.contains("WebKitWebProcess terminated") {
+                                app.shell_rehydrate_needed = true;
+                            }
                             tracing::warn!("Linux WebKitGTK event error: {err}");
                         }
                         _ => {}
@@ -755,6 +818,7 @@ impl DmrunApp {
                         app.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
                     }
                 }
+                app.pending_switch_ime_alphanumeric = false;
                 app.poll_audio();
 
                 if let Some(LinuxPresenter::CairoReadback {
@@ -1250,7 +1314,50 @@ impl DmrunApp {
                     wants_high_rate_poll: is_wayland_threaded,
                 }
             },
-        );
+        )));
+
+        let wake_handle = host.handle();
+        let wake_runner = Rc::clone(&tick_runner);
+        let wake_stopped = Rc::clone(&stopped);
+        LINUX_GTK_WAKE_CALLBACK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                if wake_stopped.get() || wake_handle.is_quit_requested() {
+                    return;
+                }
+                let Ok(mut runner) = wake_runner.try_borrow_mut() else {
+                    return;
+                };
+                let ctrl = (*runner)(&wake_handle, None);
+                if !ctrl.keep_running {
+                    wake_stopped.set(true);
+                    drop(runner);
+                    wake_handle.request_quit();
+                }
+            }));
+        });
+        let _wake_guard = LinuxGtkWakeGuard;
+
+        let loop_runner = Rc::clone(&tick_runner);
+        let loop_stopped = Rc::clone(&stopped);
+        host.run_with_frame_timing(is_game_window, poll_interval, move |gtk_handle, timing| {
+            if loop_stopped.get() {
+                return LinuxTickControl {
+                    keep_running: false,
+                    wants_high_rate_poll: false,
+                };
+            }
+            let Ok(mut runner) = loop_runner.try_borrow_mut() else {
+                return LinuxTickControl {
+                    keep_running: true,
+                    wants_high_rate_poll: is_wayland_threaded,
+                };
+            };
+            let ctrl = (*runner)(gtk_handle, timing);
+            if !ctrl.keep_running {
+                loop_stopped.set(true);
+            }
+            ctrl
+        });
         Ok(())
     }
 }

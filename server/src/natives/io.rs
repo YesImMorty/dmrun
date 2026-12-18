@@ -73,8 +73,10 @@ impl Vm {
             "fdel" => {
                 let p = path_of(self, &arg(a, 0));
                 if self.standby_mode && crate::standby::overlay_active() {
+                    self.snapshot_file_icons(&p);
                     let removed = crate::standby::overlay_delete(std::path::Path::new(&p))
                         .unwrap_or_else(|| crate::standby::abort_standby(&format!("fdel outside sandbox: {p}")));
+                    if removed { crate::icons::invalidate(&p); }
                     return Ok(Some(Value::bool(removed)));
                 }
                 // A trailing slash makes symlink_metadata follow directory links.
@@ -93,24 +95,33 @@ impl Vm {
                 let source = self.icon_var_value(arg(a, 0));
                 let (from, to) = (path_of(self, &source), path_of(self, &arg(a, 1)));
                 if self.standby_mode && crate::standby::overlay_active() {
+                    self.snapshot_file_icons(&to);
+                    let src_read = if matches!(&source, Value::Resource(ResourceFile::Cached(_))) {
+                        None
+                    } else {
+                        Some(crate::standby::overlay_read_path(std::path::Path::new(&from)))
+                    };
                     let staged = crate::standby::overlay_write_path(std::path::Path::new(&to))
                         .unwrap_or_else(|| crate::standby::abort_standby(&format!("fcopy outside sandbox: {to}")));
                     let result = match &source {
                         Value::Resource(file @ ResourceFile::Cached(_)) => {
                             self.read_resource(file).and_then(|bytes| std::fs::write(&staged, bytes))
                         }
-                        _ => match crate::standby::overlay_read_path(std::path::Path::new(&from)) {
+                        _ => match src_read.unwrap() {
                             crate::standby::OverlayRead::Deleted => {
                                 Err(std::io::Error::new(std::io::ErrorKind::NotFound, "deleted"))
                             }
-                            crate::standby::OverlayRead::Overlay(src) => std::fs::copy(&src, &staged).map(|_| ()),
+                            crate::standby::OverlayRead::Overlay(src) => {
+                                if src == staged { Ok(()) } else { std::fs::copy(&src, &staged).map(|_| ()) }
+                            }
                             crate::standby::OverlayRead::Real => std::fs::copy(&from, &staged).map(|_| ()),
                         },
                     };
-                    if result.is_err() {
-                        let _ = std::fs::File::create(&staged);
+                    let copied = result.is_ok();
+                    if copied || std::fs::File::create(&staged).is_ok() {
+                        crate::icons::invalidate(&to);
                     }
-                    return Ok(Some(Value::bool(result.is_ok())));
+                    return Ok(Some(Value::bool(copied)));
                 }
                 if !matches!(&source, Value::Resource(ResourceFile::Cached(_))) {
                     self.ext.sf.io_flush_path(std::path::Path::new(&from));
@@ -211,8 +222,16 @@ impl Vm {
         // may be deleted afterwards (tg does exactly that).
         match value {
             v @ Value::Resource(ResourceFile::Cached(_)) => v,
-            v @ Value::Ref(_) if self.type_path_of(&v) == Some("/icon") => self.icon_var_value(v),
-            v @ Value::Icon(_) => self.icon_var_value(v),
+            v if matches!(&v, Value::Icon(_))
+                || matches!(&v, Value::Ref(_) if self.type_path_of(&v) == Some("/icon")) =>
+            {
+                match self.icon_var_value(v) {
+                    res @ (Value::Resource(ResourceFile::Filesystem(_)) | Value::Text(_)) => {
+                        self.copy_resource(res)
+                    }
+                    other => other,
+                }
+            }
             v @ (Value::Resource(_) | Value::Text(_)) => {
                 let from = path_of(self, &v);
                 let from_path = std::path::Path::new(&from);
@@ -355,5 +374,155 @@ mod tests {
         let invalid = Value::str(log.join("impossible.txt").to_str().unwrap());
         let bad = vm.ext_io("text2file", &[Value::str("nope"), invalid]).unwrap().unwrap();
         assert!(!bad.truthy());
+    }
+
+    #[test]
+    fn standby_spritesheet_fcopy_strip_icon_fdel_fcopy_rsc_preserves_and_caches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dme = tmp.path().join("standby_io_test.dme");
+        std::fs::write(&dme, "").unwrap();
+        let vm = Box::new(test_vm(tmp.path()));
+        let sources = crate::standby::Sources::new(&dme, None, &vm.ctx);
+        let root_path = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+
+        let make_tx = std::sync::Arc::clone(&tx);
+        let make = std::sync::Arc::new(move || -> anyhow::Result<Box<Vm>> {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert!(crate::standby::overlay_active(), "standby overlay must be active");
+                let mut vm = test_vm(&root_path);
+                vm.standby_mode = true;
+                let pid = std::process::id();
+                let src_path = format!("data/spritesheets/dmrun_test_src_{pid}.png");
+                let sheet_path = format!("data/spritesheets/dmrun_test_sheet_{pid}.png");
+                let sheet_path2 = format!("data/spritesheets/dmrun_test_sheet2_{pid}.png");
+                let sheet_path3 = format!("data/spritesheets/dmrun_test_sheet3_{pid}.png");
+
+                // 1. Create a 2x2 PNG in the standby overlay, fcopy it, strip metadata,
+                //    load as a lazy /icon, delete the temp file, then fcopy_rsc(icon).
+                let res = vm.call_ext(
+                    "rust_g",
+                    "dmi_create_png",
+                    &[
+                        Value::str(&src_path),
+                        Value::str("2"),
+                        Value::str("2"),
+                        Value::str("#ff0000#00ff00#0000ff#ffffff"),
+                    ],
+                    Value::Null,
+                ).unwrap();
+                assert_eq!(vm.flat(&res).as_ref(), "");
+
+                assert!(vm.ext_io("fcopy", &[Value::str(&src_path), Value::str(&sheet_path)]).unwrap().unwrap().truthy());
+                let strip = vm.call_ext(
+                    "rust_g",
+                    "dmi_strip_metadata",
+                    &[Value::str(&sheet_path)],
+                    Value::Null,
+                ).unwrap();
+                assert_eq!(vm.flat(&strip).as_ref(), "");
+
+                let icon_ty = vm.find_type("/icon").unwrap();
+                let icon_id = vm.instantiate(icon_ty).unwrap();
+                vm.icon_init(icon_id, &[Value::str(&sheet_path)]).unwrap();
+                assert_eq!(vm.icon_method(icon_id, "Width", &[]).unwrap().as_num(), Some(2.0));
+                assert_eq!(vm.icon_method(icon_id, "Height", &[]).unwrap().as_num(), Some(2.0));
+
+                assert!(vm.ext_io("fdel", &[Value::str(&sheet_path)]).unwrap().unwrap().truthy());
+                assert!(!vm.ext_io("fexists", &[Value::str(&sheet_path)]).unwrap().unwrap().truthy());
+                // Snapshotted icon retains its dimensions after fdel in standby.
+                assert_eq!(vm.icon_method(icon_id, "Width", &[]).unwrap().as_num(), Some(2.0));
+                assert_eq!(vm.icon_method(icon_id, "Height", &[]).unwrap().as_num(), Some(2.0));
+
+                let copied = vm.copy_resource(Value::Ref(icon_id));
+                let Value::Resource(ref rsc @ ResourceFile::Cached(_)) = copied else {
+                    panic!("expected Cached resource from fcopy_rsc(/icon), got {copied:?}");
+                };
+                let bytes = vm.read_resource(rsc).expect("cached resource must be readable in standby");
+                assert!(!bytes.is_empty());
+                assert_ne!(hash("md5", &bytes).as_deref(), Some("d41d8cd98f00b204e9800998ecf8427e"));
+                let decoded = lodepng::decode32(&bytes).expect("cached resource must be valid PNG/DMI");
+                assert_eq!((decoded.width, decoded.height), (2, 2));
+
+                // 2. fcopy_rsc(/icon) on a still-lazy filesystem /icon MUST copy into cache
+                //    as ResourceFile::Cached so a subsequent fdel cannot break it.
+                assert!(vm.ext_io("fcopy", &[Value::str(&src_path), Value::str(&sheet_path2)]).unwrap().unwrap().truthy());
+                let lazy_id = vm.instantiate(icon_ty).unwrap();
+                vm.icon_init(lazy_id, &[Value::str(&sheet_path2)]).unwrap();
+                let copied2 = vm.copy_resource(Value::Ref(lazy_id));
+                let Value::Resource(ref rsc2 @ ResourceFile::Cached(_)) = copied2 else {
+                    panic!("expected Cached resource from fcopy_rsc(lazy /icon), got {copied2:?}");
+                };
+                assert!(vm.ext_io("fdel", &[Value::str(&sheet_path2)]).unwrap().unwrap().truthy());
+                let bytes2 = vm.read_resource(rsc2).expect("cached copy must survive fdel of source");
+                assert_eq!(lodepng::decode32(&bytes2).unwrap().width, 2);
+
+                // 3. In standby, rust_g writes (dmi_resize_png) snapshot existing lazy icons
+                //    before modifying and invalidate icons::FILES by logical path afterwards.
+                assert!(vm.ext_io("fcopy", &[Value::str(&src_path), Value::str(&sheet_path3)]).unwrap().unwrap().truthy());
+                let before_id = vm.instantiate(icon_ty).unwrap();
+                vm.icon_init(before_id, &[Value::str(&sheet_path3)]).unwrap();
+                assert_eq!(vm.icon_method(before_id, "Width", &[]).unwrap().as_num(), Some(2.0));
+
+                let resize = vm.call_ext(
+                    "rust_g",
+                    "dmi_resize_png",
+                    &[Value::str(&sheet_path3), Value::str("4"), Value::str("4"), Value::str("nearest")],
+                    Value::Null,
+                ).unwrap();
+                assert_eq!(vm.flat(&resize).as_ref(), "");
+                // Existing icon keeps 2x2 snapshot; new icon sees invalidated 4x4 file.
+                assert_eq!(vm.icon_method(before_id, "Width", &[]).unwrap().as_num(), Some(2.0));
+                let after_id = vm.instantiate(icon_ty).unwrap();
+                vm.icon_init(after_id, &[Value::str(&sheet_path3)]).unwrap();
+                assert_eq!(vm.icon_method(after_id, "Width", &[]).unwrap().as_num(), Some(4.0));
+                assert_eq!(vm.icon_method(after_id, "Height", &[]).unwrap().as_num(), Some(4.0));
+
+                // Real workspace must remain completely untouched.
+                assert!(!std::path::Path::new(&src_path).exists());
+                assert!(!std::path::Path::new(&sheet_path).exists());
+                assert!(!std::path::Path::new(&sheet_path2).exists());
+                assert!(!std::path::Path::new(&sheet_path3).exists());
+            }));
+            let outcome = result.map_err(|p| {
+                p.downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                    .unwrap_or_else(|| "panic in standby test".to_string())
+            });
+            if let Some(sender) = make_tx.lock().unwrap().take() {
+                let _ = sender.send(outcome);
+            }
+            anyhow::bail!("standby test worker complete")
+        });
+
+        let drive = Box::new(move |_vm: &mut Vm, planner: &mut crate::standby::Planner, _| -> anyhow::Result<()> {
+            crate::standby::arm_with_reason("unit_test");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                planner.poll();
+                if let Ok(outcome) = rx.try_recv() {
+                    outcome.map_err(|e| anyhow::anyhow!(e))?;
+                    return Ok(());
+                }
+                if std::time::Instant::now() > deadline {
+                    anyhow::bail!("timed out waiting for standby overlay worker");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+
+        crate::standby::serve(
+            vm,
+            crate::standby::Mode::RoundEnd,
+            Vec::new(),
+            sources,
+            crate::standby::BootReadTracker::default(),
+            None,
+            make,
+            drive,
+        )
+        .unwrap();
     }
 }

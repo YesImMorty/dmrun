@@ -1681,4 +1681,80 @@ assert.equal(takePosted().dmrunLog.message, 'unhandled rejection: bad value');
   }
 }
 
+// Parent { dmrunBlur: true } message blurs active iframe inputs and clears composing/walk state (#241).
+{
+  const dom = new JSDOM('<!doctype html><html><body><input id="say" type="text"></body></html>', {
+    url: 'http://127.0.0.1:8390/browse',
+  });
+  try {
+    const w = dom.window;
+    const d = w.document;
+    const posted = [];
+    const parentStub = { postMessage: msg => posted.push(msg) };
+    const winListeners = new Map();
+    const sb = {
+      EventTarget: class extends EventTarget {},
+      URL,
+      URLSearchParams,
+      location: { href: 'about:srcdoc', assign() {}, replace() {} },
+      document: d,
+      Element: w.Element,
+      screen: {},
+      console: { log() {}, warn() {}, error() {} },
+      parent: parentStub,
+      frameElement: null,
+      XMLHttpRequest: function () {},
+      MouseEvent: w.MouseEvent,
+      SubmitEvent: class extends Event {},
+      HTMLFormElement: undefined,
+      MutationObserver: undefined,
+      setTimeout: (fn) => { fn(); return 1; },
+      clearTimeout() {},
+      requestAnimationFrame: (fn) => { fn(0); return 1; },
+      navigation: undefined,
+      addEventListener: (type, fn) => {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+      __dmrunDocument: 22,
+      __dmrunTgui: true,
+      __dmrunBrowserIds: ['tgui_say'],
+    };
+    sb.XMLHttpRequest.prototype = xhrPrototype();
+    sb.window = sb;
+    vm.runInContext(match[1], vm.createContext(sb));
+
+    const input = d.getElementById('say');
+    input.focus();
+    assert.equal(d.activeElement, input);
+    d.dispatchEvent(new w.Event('compositionstart', { bubbles: true }));
+
+    // Stale generation dmrunBlur must be ignored.
+    for (const fn of winListeners.get('message') || []) {
+      fn({ source: parentStub, data: { dmrunBlur: true, generation: 999 } });
+    }
+    assert.equal(d.activeElement, input);
+
+    // Matching generation dmrunBlur blurs active input and clears composing so Alt walk works again.
+    let blurCount = 0;
+    const origBlur = input.blur.bind(input);
+    input.blur = () => { blurCount++; origBlur(); };
+    for (const fn of winListeners.get('message') || []) {
+      fn({ source: parentStub, data: { dmrunBlur: true, generation: 22 } });
+    }
+    assert.equal(blurCount, 1);
+    assert.notEqual(d.activeElement, input);
+
+    // Verify composing was cleared by triggering Alt walk on body.
+    posted.length = 0;
+    const altEv = { key: 'Alt', code: 'AltLeft', repeat: false, defaultPrevented: false, isComposing: false, keyCode: 18, ctrlKey: false, metaKey: false, target: d.body, preventDefault() {} };
+    for (const fn of winListeners.get('keydown') || []) fn(altEv);
+    assert.ok(posted.some(m => m && m.dmrunWalk === true), 'dmrunBlur must clear composing so TGUI Alt walk works');
+  } finally {
+    dom.window.close();
+  }
+}
+
 console.log('PASS browse bridge routing, callbacks, cookies, scripts, and error reporting');

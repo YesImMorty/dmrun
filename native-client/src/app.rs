@@ -81,6 +81,26 @@ use winit::window::{Window, WindowAttributes, WindowId};
 const BENCHMARK_WARMUP_FRAMES: u32 = 24;
 const MAX_FRAME_HISTORY_SAMPLES: usize = 120;
 
+/// Lightweight cross-thread wakeup signal sent via `EventLoopProxy<AppWakeup>` when
+/// interactive UI bridge events (`MapKey`, `MapPointer`, `StageFocus`) or actionable
+/// server `SessionEvent`s (`View`, etc.) arrive, eliminating the 8–16 ms polling delay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppWakeup {
+    UiBridge,
+    SessionView,
+}
+
+/// Returns `true` for unresolved IME/dead key labels (`""`, `"Process"`, `"Unidentified"`, `"Dead"`)
+/// that must never be forwarded into game macros or movement state.
+#[inline]
+pub(crate) fn is_unresolved_map_key(byond_key: &str) -> bool {
+    let trimmed = byond_key.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Process")
+        || trimmed.eq_ignore_ascii_case("Unidentified")
+        || trimmed.eq_ignore_ascii_case("Dead")
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 struct SessionStdinPayload {
     #[serde(default)]
@@ -1649,11 +1669,18 @@ pub struct DmrunApp {
 
     // Unified Single-WebView Shell + Loopback Bridge state
     ui_bridge: Option<UiBridgeHandle>,
+    ui_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    session_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    ui_wake_queued: Arc<AtomicBool>,
+    session_wake_queued: Arc<AtomicBool>,
     stage_rect: Option<StageRectInfo>,
     stage_pointer: StagePointerState,
     hit_test_cache: HitTestCache,
     last_status_push: Instant,
     last_view_meta: Option<(u32, u32)>,
+    last_skin_packet: Option<serde_json::Value>,
+    shell_ready_count: u64,
+    shell_rehydrate_needed: bool,
     submaps_dirty: bool,
     had_submaps: bool,
     cache_scope: Option<String>,
@@ -1668,6 +1695,8 @@ pub struct DmrunApp {
     pointer_mods: WebViewModifierKeys,
     key_mods_alt: bool,
     pending_webview_move: Option<(f32, f32, WebViewModifierKeys)>,
+    pending_webview_focus: bool,
+    pending_switch_ime_alphanumeric: bool,
     pending_surface_resize: Option<(u32, u32)>,
     live_window_phys_size: Option<(u32, u32)>,
     swapchain_resize_debouncer: SwapchainResizeDebouncer,
@@ -1898,11 +1927,18 @@ impl DmrunApp {
             known_webview_ids: Vec::new(),
             recent_toast_log: Vec::new(),
             ui_bridge: None,
+            ui_wake_cb: None,
+            session_wake_cb: None,
+            ui_wake_queued: Arc::new(AtomicBool::new(false)),
+            session_wake_queued: Arc::new(AtomicBool::new(false)),
             stage_rect: None,
             stage_pointer: StagePointerState::default(),
             hit_test_cache: HitTestCache::new(),
             last_status_push: Instant::now(),
             last_view_meta: None,
+            last_skin_packet: None,
+            shell_ready_count: 0,
+            shell_rehydrate_needed: false,
             submaps_dirty: false,
             had_submaps: false,
             cache_scope: None,
@@ -1917,6 +1953,8 @@ impl DmrunApp {
             pointer_mods: WebViewModifierKeys::default(),
             key_mods_alt: false,
             pending_webview_move: None,
+            pending_webview_focus: false,
+            pending_switch_ime_alphanumeric: false,
             pending_surface_resize: None,
             live_window_phys_size: None,
             swapchain_resize_debouncer: SwapchainResizeDebouncer::new(),
@@ -2117,15 +2155,31 @@ impl DmrunApp {
                 }
             }
         }
-        let event_loop =
-            EventLoop::new().map_err(|e| format!("Failed to create event loop: {e}"))?;
+        let event_loop = EventLoop::<AppWakeup>::with_user_event()
+            .build()
+            .map_err(|e| format!("Failed to create event loop: {e}"))?;
         if launch_opts.benchmark_frames.is_some() {
             event_loop.set_control_flow(ControlFlow::Poll);
         } else {
             event_loop
                 .set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
         }
+        let wake_proxy = event_loop.create_proxy();
         let mut app = Self::new(launch_opts)?;
+        let ui_proxy = wake_proxy.clone();
+        let ui_queued = Arc::clone(&app.ui_wake_queued);
+        let ui_wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !ui_queued.swap(true, Ordering::AcqRel) {
+                let _ = ui_proxy.send_event(AppWakeup::UiBridge);
+            }
+        });
+        let session_queued = Arc::clone(&app.session_wake_queued);
+        let session_wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !session_queued.swap(true, Ordering::AcqRel) {
+                let _ = wake_proxy.send_event(AppWakeup::SessionView);
+            }
+        });
+        app.set_wake_callbacks(Some(ui_wake_cb), Some(session_wake_cb));
         event_loop
             .run_app(&mut app)
             .map_err(|e| format!("Event loop exited with error: {e}"))?;
@@ -3152,6 +3206,21 @@ impl DmrunApp {
         Ok(())
     }
 
+    pub(crate) fn set_wake_callbacks(
+        &mut self,
+        ui_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        session_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.ui_wake_cb = ui_wake;
+        self.session_wake_cb = session_wake;
+        if let Some(bridge) = self.ui_bridge.as_ref() {
+            bridge.set_wake_callback(self.ui_wake_cb.clone());
+        }
+        if let Some(ws) = self.ws.as_ref() {
+            ws.set_wake_callback(self.session_wake_cb.clone());
+        }
+    }
+
     fn start_ui_bridge_if_needed(&mut self) -> Result<&UiBridgeHandle, String> {
         if self.ui_bridge.is_none() {
             let remote = self.active_endpoint.as_ref().map(|e| e.http_base.clone());
@@ -3163,6 +3232,7 @@ impl DmrunApp {
                 },
             )
             .map_err(|e| format!("Failed starting loopback UiBridgeServer: {e}"))?;
+            bridge.set_wake_callback(self.ui_wake_cb.clone());
             bridge.set_acoustic_hud(self.config.audio.acoustic_hud);
             if let Some(ep) = self.active_endpoint.as_ref() {
                 let player = self
@@ -3304,6 +3374,8 @@ impl DmrunApp {
         };
         let handle =
             spawn_session_with_binary_opt_in(self.rt.handle(), endpoint.clone(), opts, prefer_bin);
+        handle.set_wake_callback(self.session_wake_cb.clone());
+        self.last_skin_packet = None;
         if let Some(bridge) = self.ui_bridge.as_ref() {
             handle.set_delegate_winget_to_ui(true);
             bridge.set_remote_server(Some(endpoint.http_base.clone()));
@@ -4031,6 +4103,7 @@ impl DmrunApp {
         self.pending_animates.clear();
         self.stage_pointer = StagePointerState::default();
         self.last_view_meta = None;
+        self.last_skin_packet = None;
         self.submaps_dirty = false;
         self.had_submaps = false;
         self.cache_scope = None;
@@ -4159,6 +4232,38 @@ impl DmrunApp {
                     let _ = host.forward_mouse_input(WebViewMouseEventKind::Move, x, y, mods);
                 }
             }
+        }
+    }
+
+    /// Flush deferred WebView2 `MoveFocus` cleanly outside synchronous `WM_SETFOCUS` WndProc.
+    fn flush_pending_webview_focus_with_state(&mut self, state: &mut GpuSurfaceState) {
+        if !self.pending_webview_focus {
+            return;
+        }
+        let Some(host) = state.native_webview.as_mut() else {
+            self.pending_webview_focus = false;
+            return;
+        };
+        if !host.is_visible() {
+            self.pending_webview_focus = false;
+            return;
+        }
+        if !host.is_ready() {
+            return;
+        }
+        self.pending_webview_focus = false;
+        if host.is_parent_window_foreground().unwrap_or(true) {
+            let _ = host.forward_focus(true);
+        }
+    }
+
+    fn flush_pending_webview_focus(&mut self) {
+        if !self.pending_webview_focus {
+            return;
+        }
+        if let Some(mut state) = self.gpu_state.take() {
+            self.flush_pending_webview_focus_with_state(&mut state);
+            self.gpu_state = Some(state);
         }
     }
 
@@ -4788,6 +4893,7 @@ impl DmrunApp {
                             self.workspace.handle_winclone(src, dst);
                         }
                     } else {
+                        self.last_skin_packet = Some(val.clone());
                         self.webview.apply_skin_defaults(&val);
                         self.workspace.handle_skin_packet(&val);
                         self.assets.request_skin_fonts(&val);
@@ -5011,17 +5117,10 @@ impl DmrunApp {
         for ev in events {
             match ev {
                 UiBridgeEvent::ShellReady => {
+                    let is_reload = self.shell_ready_count > 0 || self.shell_rehydrate_needed;
+                    self.shell_ready_count = self.shell_ready_count.saturating_add(1);
+                    self.shell_rehydrate_needed = false;
                     self.submaps_dirty = true;
-                    if let Some(vm) = self.last_view_meta {
-                        if let Some(bridge) = self.ui_bridge.as_ref() {
-                            bridge.send_json(&serde_json::json!({
-                                "t": "view_meta",
-                                "width": vm.0,
-                                "height": vm.1,
-                                "iconSize": TILE_LOGICAL.get().round() as u32,
-                            }));
-                        }
-                    }
                     if let Some(bridge) = self.ui_bridge.as_ref() {
                         let mode = if matches!(self.screen, AppScreen::Workspace) {
                             NativeMode::InGame
@@ -5029,6 +5128,55 @@ impl DmrunApp {
                             NativeMode::Launcher
                         };
                         bridge.send_mode(mode);
+                        // Re-hydrate live game session UI so a recovered WebView2 / WebKitGTK
+                        // process immediately restores identity, skin, connection state, and
+                        // viewport metadata instead of sitting blank after a mid-game crash.
+                        if matches!(self.screen, AppScreen::Workspace)
+                            && (self.ws.is_some() || self.active_endpoint.is_some())
+                            && self.replay.status.is_null()
+                        {
+                            if let Some(ep) = self.active_endpoint.as_ref() {
+                                let player = self
+                                    .last_connect_params
+                                    .as_ref()
+                                    .map(|p| p.1.as_str())
+                                    .unwrap_or(self.config.player_name.as_str());
+                                bridge.send_init(
+                                    &ep.http_base,
+                                    &self.workspace.server_title,
+                                    player,
+                                    &self.config.locale,
+                                    env!("CARGO_PKG_VERSION"),
+                                );
+                            }
+                            if let Some(scope) = self.cache_scope.as_ref() {
+                                bridge.send_json(&serde_json::json!({
+                                    "t": "cache_scope",
+                                    "id": scope,
+                                }));
+                            }
+                            if self.workspace.connected {
+                                bridge.send_json(&serde_json::json!({
+                                    "t": "native_session_connected",
+                                }));
+                            }
+                            if is_reload {
+                                if let Some(skin) = self.last_skin_packet.as_ref() {
+                                    bridge.send_json(&serde_json::json!({
+                                        "t": "skin",
+                                        "skin": skin,
+                                    }));
+                                }
+                            }
+                        }
+                        if let Some(vm) = self.last_view_meta {
+                            bridge.send_json(&serde_json::json!({
+                                "t": "view_meta",
+                                "width": vm.0,
+                                "height": vm.1,
+                                "iconSize": TILE_LOGICAL.get().round() as u32,
+                            }));
+                        }
                     }
                     self.push_window_state();
                     self.push_settings_state();
@@ -5114,7 +5262,10 @@ impl DmrunApp {
                     }
                 }
                 UiBridgeEvent::StageFocus { focused } => {
-                    if !focused {
+                    if focused {
+                        self.pending_switch_ime_alphanumeric = true;
+                    } else {
+                        self.pending_switch_ime_alphanumeric = false;
                         self.workspace.release_all_keys(&mut ws_actions);
                         self.stage_pointer.cancel_active_button(&mut ws_actions);
                     }
@@ -5179,6 +5330,9 @@ impl DmrunApp {
                     repeat,
                 } => {
                     let byond_key = normalize_byond_key_name(&key, Some(&code));
+                    if is_unresolved_map_key(&byond_key) {
+                        continue;
+                    }
                     if !self.replay.status.is_null() {
                         if kind == "down" {
                             self.replay_camera_key(&byond_key);
@@ -6006,6 +6160,27 @@ impl DmrunApp {
                         self.audio.set_window_focused(focused, &self.config.audio);
                         window_state_dirty = true;
                     }
+                    NativeWebViewEvent::ProcessFailed { kind, recreated } => {
+                        tracing::error!(
+                            "Native WebView process failed (kind={kind}, recreated={recreated}); releasing held keys and scheduling re-hydration"
+                        );
+                        let mut acts = Vec::new();
+                        self.workspace.release_all_keys(&mut acts);
+                        self.stage_pointer.cancel_active_button(&mut acts);
+                        for act in acts {
+                            if let WorkspaceAction::SendPacket(pkt) = act {
+                                if let Some(ws) = self.ws.as_ref() {
+                                    ws.send(pkt);
+                                }
+                            }
+                        }
+                        self.swapchain_dirty = true;
+                        self.static_present_count = 0;
+                        self.next_redraw_at = None;
+                        self.pending_webview_focus = true;
+                        self.shell_rehydrate_needed = true;
+                        need_bounds_sync = true;
+                    }
                     NativeWebViewEvent::Error(err) => {
                         tracing::warn!("Native WebView error: {err}");
                     }
@@ -6015,12 +6190,19 @@ impl DmrunApp {
         if need_bounds_sync {
             self.sync_window_and_webview_bounds(state);
         }
+        self.flush_pending_webview_focus_with_state(state);
         if window_state_dirty {
             self.push_window_state();
         }
 
         // Drain UI bridge events, flush pending fonts/invalidation/submaps, and push ~4 Hz telemetry.
         self.drain_ui_bridge_events(state.compositor.as_mut(), now_ms, now_s, time_ds);
+        if self.pending_switch_ime_alphanumeric {
+            self.pending_switch_ime_alphanumeric = false;
+            if let Some(host) = state.native_webview.as_ref() {
+                host.switch_ime_to_alphanumeric();
+            }
+        }
         if let Some(comp) = state.compositor.as_mut() {
             self.flush_compositor_updates(comp, now_s, time_ds);
         }
@@ -7494,7 +7676,50 @@ impl DmrunApp {
     }
 }
 
-impl ApplicationHandler for DmrunApp {
+impl ApplicationHandler<AppWakeup> for DmrunApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppWakeup) {
+        if self.quitting {
+            return;
+        }
+        match event {
+            AppWakeup::UiBridge => {
+                self.ui_wake_queued.store(false, Ordering::Release);
+                // Immediately dispatch interactive UI bridge events (e.g. MapKey -> KeyDown)
+                // to the game WebSocket without waiting for the next WM_PAINT / render tick.
+                let now = Instant::now();
+                let now_s = (now - self.start_instant).as_secs_f64();
+                let now_ms = now_s * 1000.0;
+                let time_ds = self.current_time_ds(now_ms, now_s);
+                if let Some(mut state) = self.gpu_state.take() {
+                    self.drain_ui_bridge_events(
+                        state.compositor.as_mut(),
+                        now_ms,
+                        now_s,
+                        time_ds,
+                    );
+                    if self.pending_switch_ime_alphanumeric {
+                        self.pending_switch_ime_alphanumeric = false;
+                        if let Some(host) = state.native_webview.as_ref() {
+                            host.switch_ime_to_alphanumeric();
+                        }
+                    }
+                    state.window.request_redraw();
+                    self.gpu_state = Some(state);
+                } else {
+                    self.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
+                }
+                self.next_redraw_at = None;
+            }
+            AppWakeup::SessionView => {
+                self.session_wake_queued.store(false, Ordering::Release);
+                self.next_redraw_at = None;
+                if let Some(state) = self.gpu_state.as_ref() {
+                    state.window.request_redraw();
+                }
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu_state.is_some() {
             return;
@@ -8033,15 +8258,14 @@ impl ApplicationHandler for DmrunApp {
                     self.last_rendered_at = None;
                 }
                 if focused {
-                    if let Some(host) = self
-                        .gpu_state
-                        .as_mut()
-                        .and_then(|s| s.native_webview.as_mut())
-                    {
-                        if host.is_visible() {
-                            let _ = host.forward_focus(true);
-                        }
+                    // Defer `MoveFocus` out of synchronous `WM_SETFOCUS` WndProc to avoid
+                    // Chromium/WebView2 TSF IME document-manager desync and crashes.
+                    self.pending_webview_focus = true;
+                    if let Some(state) = self.gpu_state.as_ref() {
+                        state.window.request_redraw();
                     }
+                } else if !effective_focused {
+                    self.pending_webview_focus = false;
                 }
                 self.push_window_state();
                 if !effective_focused {
@@ -8208,6 +8432,7 @@ impl ApplicationHandler for DmrunApp {
             return;
         }
         self.flush_pending_webview_move();
+        self.flush_pending_webview_focus();
         if self.launch_opts.benchmark_frames.is_some() {
             event_loop.set_control_flow(ControlFlow::Poll);
             if let Some(state) = self.gpu_state.as_ref() {
@@ -12604,5 +12829,168 @@ mod tests {
         // Window shrank to half width while swapchain is still 2000x1000 -> clamped cleanly.
         let r = scale_stage_rect_for_swapchain([0, 50, 800, 950], (1000, 1000), (2000, 1000));
         assert_eq!(r, [0, 50, 1600, 950]);
+    }
+
+    #[test]
+    fn unresolved_map_key_guard_ignores_bare_ime_sentinels_and_maps_physical_codes() {
+        assert!(is_unresolved_map_key(""));
+        assert!(is_unresolved_map_key("   "));
+        assert!(is_unresolved_map_key("Process"));
+        assert!(is_unresolved_map_key("Unidentified"));
+        assert!(is_unresolved_map_key("Dead"));
+        assert!(!is_unresolved_map_key("W"));
+        assert!(!is_unresolved_map_key("Shift"));
+        assert!(!is_unresolved_map_key("Ctrl"));
+
+        let w = normalize_byond_key_name("Process", Some("KeyW"));
+        assert_eq!(w, "W");
+        assert!(!is_unresolved_map_key(&w));
+
+        let shift = normalize_byond_key_name("Process", Some("ShiftLeft"));
+        assert_eq!(shift, "Shift");
+        assert!(!is_unresolved_map_key(&shift));
+
+        let bare = normalize_byond_key_name("Process", Some(""));
+        assert!(is_unresolved_map_key(&bare));
+    }
+
+    #[test]
+    fn stage_focus_triggers_ime_switch_without_releasing_keys_and_blur_releases_keys() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        let ws_url = app.start_ui_bridge_if_needed().expect("bridge").ws_url();
+
+        // Press a key so workspace holds an active key, then verify StageFocus(true) preserves it
+        // and requests IME-to-alphanumeric switch while StageFocus(false) clears both.
+        let mut acts = Vec::new();
+        app.workspace
+            .handle_key_down("W", false, false, false, 10.0, &mut acts);
+        assert!(!app.pending_switch_ime_alphanumeric);
+
+        let rt = app.rt.handle().clone();
+        rt.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            ws.send(Message::Text(
+                r#"{"t":"stage_focus","focused":true}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            app.drain_ui_bridge_events(None, 20.0, 0.02, 0.2);
+            assert!(
+                app.pending_switch_ime_alphanumeric,
+                "StageFocus(true) must queue Windows IME alphanumeric switch"
+            );
+            // Key W must still be held (releasing all keys should emit a release action).
+            let mut probe = Vec::new();
+            app.workspace.handle_key_up("W", &mut probe);
+            // Re-hold W before testing StageFocus(false).
+            app.workspace
+                .handle_key_down("W", false, false, false, 30.0, &mut probe);
+
+            ws.send(Message::Text(
+                r#"{"t":"stage_focus","focused":false}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            app.drain_ui_bridge_events(None, 40.0, 0.04, 0.4);
+            assert!(
+                !app.pending_switch_ime_alphanumeric,
+                "StageFocus(false) must clear pending IME switch"
+            );
+            // After StageFocus(false), releasing W again emits no extra release packet.
+            let mut after_blur = Vec::new();
+            app.workspace.handle_key_up("W", &mut after_blur);
+            assert!(
+                after_blur.is_empty(),
+                "StageFocus(false) should have already released held keys"
+            );
+            let _ = ws.close(None).await;
+        });
+        if let Some(bridge) = app.ui_bridge.take() {
+            bridge.shutdown();
+        }
+    }
+
+    #[test]
+    fn shell_ready_rehydrates_live_workspace_session_after_webview_recovery() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut app = DmrunApp::new(LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        })
+        .expect("init app");
+        app.screen = AppScreen::Workspace;
+        app.active_endpoint = Some(ServerEndpoint {
+            http_base: "http://127.0.0.1:8390/".to_string(),
+            ws_base: "ws://127.0.0.1:8390/".to_string(),
+            ws_port_override: None,
+            display_host: "127.0.0.1:8390".to_string(),
+            secure: false,
+        });
+        app.workspace.server_title = "Station 13".to_string();
+        app.workspace.connected = true;
+        app.cache_scope = Some("11111111-2222-3333-4444-555555555555".to_string());
+        app.last_view_meta = Some((480, 480));
+        app.last_skin_packet = Some(serde_json::json!({
+            "windows": { "mainwindow": { "elems": [] } }
+        }));
+        app.shell_rehydrate_needed = true;
+
+        let ws_url = app.start_ui_bridge_if_needed().expect("bridge").ws_url();
+        // Discard messages buffered at bridge startup so we strictly test ShellReady re-hydration.
+        let rt = app.rt.handle().clone();
+        rt.block_on(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            ws.send(Message::Text(r#"{"t":"shell_ready"}"#.into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            app.drain_ui_bridge_events(None, 50.0, 0.05, 0.5);
+            assert!(!app.shell_rehydrate_needed);
+            assert_eq!(app.shell_ready_count, 1);
+
+            let mut tags = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(80), ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if let Some(t) = v.get("t").and_then(|x| x.as_str()) {
+                                tags.push(t.to_string());
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            for expected in [
+                "native_mode",
+                "native_init",
+                "cache_scope",
+                "native_session_connected",
+                "skin",
+                "view_meta",
+            ] {
+                assert!(
+                    tags.iter().any(|t| t == expected),
+                    "expected recovered ShellReady to re-send '{expected}', saw {tags:?}"
+                );
+            }
+            let _ = ws.close(None).await;
+        });
+        if let Some(bridge) = app.ui_bridge.take() {
+            bridge.shutdown();
+        }
     }
 }

@@ -307,7 +307,9 @@ impl Vm {
             },
             "file_write" | "file_append" | "log_write" => {
                 let (data, path) = if func == "log_write" { (s(self, 1), s(self, 0)) } else { (s(self, 0), s(self, 1)) };
+                let icon_key = icon_cache_key(&path);
                 if self.standby_mode && crate::standby::overlay_active() {
+                    self.snapshot_file_icons(&icon_key);
                     let Some(staged) = crate::standby::overlay_write_path(Path::new(&path)) else {
                         // Early boot logging before `GLOB.log_directory` is initialized can pass
                         // paths like `"/i18n_misses.log"`. Match live read-only/unprivileged behavior
@@ -327,11 +329,14 @@ impl Vm {
                         _ => write_rustg_log(&staged, &data, s(self, 2) != "false"),
                     };
                     return Ok(Some(match result {
-                        Ok(()) => Value::str(""),
+                        Ok(()) => {
+                            crate::icons::invalidate(&icon_key);
+                            Value::str("")
+                        }
                         Err(error) => Value::str(&error.to_string()),
                     }));
                 }
-                self.snapshot_file_icons(&path);
+                self.snapshot_file_icons(&icon_key);
                 let target = Path::new(&path);
                 let result = match func {
                     "file_write" => {
@@ -354,7 +359,7 @@ impl Vm {
                 };
                 match result {
                     Ok(()) => {
-                        crate::icons::invalidate(&path);
+                        crate::icons::invalidate(&icon_key);
                         Value::str("")
                     }
                     Err(error) => Value::str(&error.to_string()),
@@ -503,15 +508,12 @@ impl Vm {
             ),
             "create_qr_code_png" => {
                 let (raw_path, data) = (s(self, 0), s(self, 1));
+                let icon_key = icon_cache_key(&raw_path);
+                self.snapshot_file_icons(&icon_key);
                 let target = self.resolve_standby_write(func, &raw_path, false);
-                if !self.standby_mode {
-                    self.snapshot_file_icons(&raw_path);
-                }
                 let result = qr_png(&target, &data);
                 if result == target {
-                    if !self.standby_mode {
-                        crate::icons::invalidate(&raw_path);
-                    }
+                    crate::icons::invalidate(&icon_key);
                     Value::str(&raw_path)
                 } else {
                     Value::str(&result)
@@ -530,13 +532,14 @@ impl Vm {
             },
             "iconforge_generate_headless" => {
                 let (raw_path, sprites, flatten) = (s(self, 0), s(self, 1), s(self, 2));
+                let icon_key = icon_cache_key(&raw_path);
+                self.snapshot_file_icons(&icon_key);
                 let path = if self.standby_mode && crate::standby::overlay_active() {
                     crate::standby::overlay_write_path(Path::new(&raw_path))
                         .unwrap_or_else(|| crate::standby::abort_standby(&format!("iconforge_generate_headless:{raw_path}")))
                         .to_string_lossy()
                         .into_owned()
                 } else {
-                    self.snapshot_file_icons(&raw_path);
                     raw_path.clone()
                 };
                 use iconforge::core::spritesheet::{spritesheet_from_universal_icons_str, SpritesheetResult};
@@ -548,13 +551,10 @@ impl Vm {
                     height: None,
                     error: Some(error),
                 });
-                if self.standby_mode {
-                    if result.file_path.is_some() {
-                        result.file_path = Some(raw_path.clone());
-                    }
-                } else {
-                    crate::icons::invalidate(&raw_path);
+                if self.standby_mode && result.file_path.is_some() {
+                    result.file_path = Some(raw_path.clone());
                 }
+                crate::icons::invalidate(&icon_key);
                 Value::str(&serde_json::to_string(&result).unwrap_or_else(|_| {
                     r#"{"error":"Serde serialization error"}"#.into()
                 }))
@@ -603,42 +603,37 @@ impl Vm {
             },
             "iconforge_gags" | "iconforge_gags_async" => {
                 let (cfg, colors, raw_out) = (s(self, 0), s(self, 1), s(self, 2));
-                let out = if self.standby_mode && crate::standby::overlay_active() {
+                let icon_key = icon_cache_key(&raw_out);
+                self.snapshot_file_icons(&icon_key);
+                let output = if self.standby_mode && crate::standby::overlay_active() {
                     crate::standby::overlay_write_path(Path::new(&raw_out))
                         .unwrap_or_else(|| crate::standby::abort_standby(&format!("iconforge_gags:{raw_out}")))
                         .to_string_lossy()
                         .into_owned()
                 } else {
-                    self.snapshot_file_icons(&raw_out);
                     raw_out.clone()
                 };
-                let output = out.clone();
                 let gags = self.ext.gags.clone();
                 let run = move || iconforge_call(|| gags.render_to_dmi(&cfg, &colors, &output));
                 if func.ends_with("_async") {
-                    self.start_rustg_job_with_output((!self.standby_mode).then_some(raw_out), run)
+                    self.start_rustg_job_with_output(Some(icon_key.into_owned()), run)
                 } else {
                     let result = run();
-                    if !self.standby_mode {
-                        crate::icons::invalidate(&raw_out);
-                    }
+                    crate::icons::invalidate(&icon_key);
                     Value::str(&result)
                 }
             },
             "iconforge_cleanup" => Value::str(gags::cleanup()),
             "dmi_strip_metadata" => {
                 let raw_path = s(self, 0);
+                let icon_key = icon_cache_key(&raw_path);
+                self.snapshot_file_icons(&icon_key);
                 let target = self.resolve_standby_write(func, &raw_path, true);
-                if !self.standby_mode {
-                    self.snapshot_file_icons(&raw_path);
-                }
                 let result = lodepng::decode32_file(&target)
                     .and_then(|image| lodepng::encode32_file(&target, &image.buffer, image.width, image.height));
                 match result {
                     Ok(()) => {
-                        if !self.standby_mode {
-                            crate::icons::invalidate(&raw_path);
-                        }
+                        crate::icons::invalidate(&icon_key);
                         Value::str("")
                     }
                     Err(e) => Value::str(&e.to_string()),
@@ -654,37 +649,34 @@ impl Vm {
             },
             "dmi_create_png" => {
                 let raw_path = s(self, 0);
+                let icon_key = icon_cache_key(&raw_path);
+                self.snapshot_file_icons(&icon_key);
                 let target = self.resolve_standby_write(func, &raw_path, false);
-                if !self.standby_mode {
-                    self.snapshot_file_icons(&raw_path);
-                }
                 let res = rustg_ext::dmi_create_png(&target, &s(self, 1), &s(self, 2), &s(self, 3));
-                if res.is_empty() && !self.standby_mode {
-                    crate::icons::invalidate(&raw_path);
+                if res.is_empty() {
+                    crate::icons::invalidate(&icon_key);
                 }
                 Value::str(&res)
             },
             "dmi_resize_png" => {
                 let raw_path = s(self, 0);
+                let icon_key = icon_cache_key(&raw_path);
+                self.snapshot_file_icons(&icon_key);
                 let target = self.resolve_standby_write(func, &raw_path, true);
-                if !self.standby_mode {
-                    self.snapshot_file_icons(&raw_path);
-                }
                 let res = rustg_ext::dmi_resize_png(&target, &s(self, 1), &s(self, 2), &s(self, 3));
-                if res.is_empty() && !self.standby_mode {
-                    crate::icons::invalidate(&raw_path);
+                if res.is_empty() {
+                    crate::icons::invalidate(&icon_key);
                 }
                 Value::str(&res)
             },
             "dmi_inject_metadata" => {
                 let raw_path = s(self, 0);
+                let icon_key = icon_cache_key(&raw_path);
+                self.snapshot_file_icons(&icon_key);
                 let target = self.resolve_standby_write(func, &raw_path, true);
-                if !self.standby_mode {
-                    self.snapshot_file_icons(&raw_path);
-                }
                 let res = rustg_ext::dmi_inject_metadata(&target, &s(self, 1));
-                if res.is_empty() && !self.standby_mode {
-                    crate::icons::invalidate(&raw_path);
+                if res.is_empty() {
+                    crate::icons::invalidate(&icon_key);
                 }
                 Value::str(&res)
             },
@@ -716,6 +708,14 @@ fn rustg_json_is_valid(input: &str) -> bool {
         }
     }
     serde_json::from_str::<Json>(input).is_ok_and(|value| fits(&value, 0))
+}
+
+fn icon_cache_key(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains('\\') {
+        std::borrow::Cow::Owned(path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
 }
 
 fn rustg_parent(path: &Path) -> &Path {

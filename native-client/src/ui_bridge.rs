@@ -566,6 +566,7 @@ struct BridgeShared {
     acoustic_hud: RwLock<crate::audio::AcousticHud>,
     shell_ready_flag: AtomicBool,
     event_tx: mpsc::UnboundedSender<UiBridgeEvent>,
+    wake_cb: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     http_agent: ureq::Agent,
     studio_sse_agent: ureq::Agent,
     shutdown_notify: Arc<Notify>,
@@ -573,6 +574,12 @@ struct BridgeShared {
 }
 
 impl BridgeShared {
+    fn notify_wake(&self) {
+        if let Some(cb) = self.wake_cb.read().as_ref().cloned() {
+            cb();
+        }
+    }
+
     fn verify_token(&self, candidate: Option<&str>) -> bool {
         let Some(c) = candidate else {
             return false;
@@ -920,6 +927,7 @@ impl UiBridgeServer {
             acoustic_hud: Default::default(),
             shell_ready_flag: AtomicBool::new(false),
             event_tx,
+            wake_cb: RwLock::new(None),
             http_agent,
             studio_sse_agent,
             shutdown_notify: Arc::clone(&shutdown_notify),
@@ -1017,6 +1025,13 @@ impl UiBridgeHandle {
 
     pub fn is_shell_ready(&self) -> bool {
         self.shared.shell_ready_flag.load(Ordering::Relaxed)
+    }
+
+    /// Register a lightweight cross-thread callback invoked immediately whenever the UI shell
+    /// pushes an event (e.g. `MapKey`, `MapPointer`, `StageFocus`, `ShellReady`) so the desktop
+    /// event loop wakes in <0.2 ms instead of waiting for a periodic timer tick.
+    pub fn set_wake_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.shared.wake_cb.write() = cb;
     }
 
     /// Send an arbitrary JSON message to the Shell (buffered if `shell_ready` has not arrived yet).
@@ -2917,7 +2932,9 @@ async fn handle_shell_ws_message(text: &str, shared: &Arc<BridgeShared>) {
             let flushed = shared.outbound.write().mark_ready_and_flush();
             shared.shell_ready_flag.store(true, Ordering::Relaxed);
             tracing::debug!("Native UI Shell ready (flushed {flushed} buffered messages)");
-            let _ = shared.event_tx.send(UiBridgeEvent::ShellReady);
+            if shared.event_tx.send(UiBridgeEvent::ShellReady).is_ok() {
+                shared.notify_wake();
+            }
         }
         "storage_set" | "storage_remove" | "storage_clear" => {
             // Preserve websocket ordering without blocking the runtime on fsync.
@@ -2943,7 +2960,9 @@ async fn handle_shell_ws_message(text: &str, shared: &Arc<BridgeShared>) {
         }
         _ => {
             if let Some(ev) = parse_shell_event(tag, &val) {
-                let _ = shared.event_tx.send(ev);
+                if shared.event_tx.send(ev).is_ok() {
+                    shared.notify_wake();
+                }
             }
         }
     }
@@ -5551,6 +5570,63 @@ mod tests {
         let head_end = remote_html.find("</head>").unwrap();
         assert!(remote_html[..head_end].contains(r#"<meta name="dmrun-studio-remote" content="1">"#));
         assert!(remote_html.contains(r#"src="./app.js?dmrun_tok=tok123""#));
+    }
+
+    #[test]
+    fn ui_bridge_invokes_wake_callback_on_shell_ready_and_map_key() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "dmrun_wake_test_{}",
+            ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut handle = UiBridgeServer::start(
+            rt.handle(),
+            UiBridgeConfig {
+                cache_dir: Some(tmp.join("cache")),
+                storage_dir: Some(tmp.join("storage")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        handle.set_wake_callback(Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        })));
+
+        let ws_url = handle.ws_url();
+        rt.block_on(async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            ws.send(Message::Text(r#"{"t":"shell_ready"}"#.into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                r#"{"t":"map_key","kind":"down","code":"KeyW","key":"w","shift":false,"ctrl":false,"alt":false,"repeat":false}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while wakes.load(Ordering::Acquire) < 2 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                wakes.load(Ordering::Acquire) >= 2,
+                "expected wake callback for shell_ready and map_key, got {}",
+                wakes.load(Ordering::Acquire)
+            );
+            let _ = ws.close(None).await;
+        });
+
+        let events = handle.poll_events();
+        assert!(events.iter().any(|e| matches!(e, UiBridgeEvent::ShellReady)));
+        assert!(events.iter().any(|e| matches!(e, UiBridgeEvent::MapKey { code, .. } if code == "KeyW")));
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

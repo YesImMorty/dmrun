@@ -4085,6 +4085,533 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.deepEqual(game.verbs,['New']);
   });
 
+  await t.test('Bug #243: GPU and Canvas2D anchor spatial group filters to atom icon center', st => {
+    // Software pixel helpers for verifying exact output alignment on both paths.
+    const makeRgba = (w, h, fillFn) => {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const [r, g, b, a] = fillFn(x, y);
+          const i = (y * w + x) * 4;
+          data[i] = r; data[i + 1] = g; data[i + 2] = b; data[i + 3] = a;
+        }
+      }
+      return data;
+    };
+    const displayPath = 'bug243-display.dmi';
+    const outlinePath = 'bug243-outline.dmi';
+    const tallPath = 'bug243-tall.dmi';
+    const dispPath = 'bug243-disp.dmi';
+    // Bezel cutout: opaque ONLY in x ∈ [4..27], yTop ∈ [8..23] (same rows in Y-up: 8..23).
+    // Note: asymmetric vertical band yTop ∈ [6..17] (Y-up y ∈ [14..25]) also verifies exact vertical orientation!
+    const maskPixelsTopDown = makeRgba(32, 32, (x, yTop) =>
+      x >= 4 && x < 28 && yTop >= 6 && yTop < 18 ? [255, 255, 255, 255] : [0, 0, 0, 0]);
+    const maskPixelsYUp = makeRgba(32, 32, (x, yUp) => {
+      const yTop = 31 - yUp;
+      const i = (yTop * 32 + x) * 4;
+      return [maskPixelsTopDown[i], maskPixelsTopDown[i + 1], maskPixelsTopDown[i + 2], maskPixelsTopDown[i + 3]];
+    });
+    const displayPixelsTopDown = makeRgba(32, 32, () => [20, 40, 80, 255]);
+    const tallPixelsTopDown = makeRgba(32, 96, () => [60, 200, 120, 255]);
+    // Displacement map: R=255 (strong +X pull), G=128 (0 Y pull), A=255 across the 32x32 tile.
+    const dispPixelsTopDown = makeRgba(32, 32, () => [255, 128, 0, 255]);
+    const marqueePixelsTopDown = makeRgba(128, 16, () => [250, 220, 40, 255]);
+
+    const makeIconImg = (w, h, data) => ({ width: w, height: h, naturalWidth: w, naturalHeight: h, _rgba: data });
+    icons.set(displayPath, { img: makeIconImg(32, 32, displayPixelsTopDown), meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    icons.set(outlinePath, { img: makeIconImg(32, 32, maskPixelsTopDown), meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    icons.set(tallPath, { img: makeIconImg(32, 96, tallPixelsTopDown), meta: { w: 32, h: 96, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    icons.set(dispPath, { img: makeIconImg(32, 32, dispPixelsTopDown), meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    st.after(() => {
+      for (const p of [displayPath, outlinePath, tallPath, dispPath]) icons.delete(p);
+      game.disposeGpu();
+      game.masters.clear();
+      game.ops = [];
+      game.maptexts = [];
+      game.view = null;
+      game.pipelineCanvases.clear();
+      game.pipelineRendered.clear();
+    });
+
+    const presSize = { width: 224, height: 160 };
+    const testGlides = new Map();
+    const testDeparting = [];
+    const testCamOffset = [0, 0];
+    st.mock.property(game, 'gpuMode', 'webgl');
+    st.mock.property(game, 'glides', testGlides);
+    st.mock.property(game, 'departingAtoms', testDeparting);
+    st.mock.property(game, 'cameraOffset', testCamOffset);
+    st.mock.property(game, 'presentationSize', presSize);
+    st.mock.property(game.settings.quality, 'resolutionScale', '100%');
+    const prevHidpi = game.settings.quality.hidpiMaptext;
+    st.after(() => { game.settings.quality.hidpiMaptext = prevHidpi; });
+    game.settings.quality.hidpiMaptext = false;
+
+    // --- Part 1: GPU path (buildGroupOperation + GLPlaneGraph) ---
+    {
+      st.mock.property(game.settings.quality, 'sharpening', 0);
+      st.mock.property(game.settings.quality, 'atmosphere', false);
+      st.mock.property(game.settings.quality, 'bloom', 'off');
+      st.mock.property(game.settings.quality, 'gi2d', false);
+      st.mock.property(game.settings.quality, 'smoothLighting', false);
+      st.mock.property(game.settings.quality, 'volumetric', false);
+      st.mock.property(game.settings.quality, 'antiAliasing', 'off');
+      st.mock.property(game.settings.display, 'cameraSmoothing', false);
+
+      // Software Y-up GPU backend implementing the exact GLCompositor / WebGPUCompositor
+      // maskBounds and sprite formulas so we verify both arguments and rendered pixels.
+      const maskCalls = [];
+      const displaceCalls = [];
+      const layerSpriteCalls = [];
+      let presented = null;
+      const makeSurf = (width, height, rgba) => ({
+        width, height,
+        pixels: rgba ? new Uint8ClampedArray(rgba) : new Uint8ClampedArray(width * height * 4),
+      });
+      const blitYUp = (dst, sp) => {
+        const src = sp.image;
+        const dx0 = Math.round(sp.x), dy0 = Math.round(sp.y);
+        const sw = Math.round(sp.width), sh = Math.round(sp.height);
+        for (let y = 0; y < sh; y++) {
+          const ty = dy0 + y;
+          if (ty < 0 || ty >= dst.height) continue;
+          const sy = Math.min(src.height - 1, Math.floor((y + 0.5) * src.height / sh));
+          for (let x = 0; x < sw; x++) {
+            const tx = dx0 + x;
+            if (tx < 0 || tx >= dst.width) continue;
+            const sx = Math.min(src.width - 1, Math.floor((x + 0.5) * src.width / sw));
+            const si = (sy * src.width + sx) * 4;
+            const di = (ty * dst.width + tx) * 4;
+            const sa = (src.pixels[si + 3] / 255) * (sp.alpha ?? 1);
+            if (sa <= 0) continue;
+            const da = dst.pixels[di + 3] / 255;
+            const oa = sa + da * (1 - sa);
+            for (let c = 0; c < 3; c++) {
+              dst.pixels[di + c] = Math.round((src.pixels[si + c] * sa + dst.pixels[di + c] * da * (1 - sa)) / oa);
+            }
+            dst.pixels[di + 3] = Math.round(oa * 255);
+          }
+        }
+      };
+      const gpu = {
+        kind: 'webgl',
+        canvas: new Element(document, 'canvas'),
+        create: (width, height) => makeSurf(width, height),
+        clear: s => s.pixels.fill(0),
+        destroy() {},
+        dispose() {},
+        sprites: (target, sprites, clearFirst = true) => {
+          if (clearFirst) target.pixels.fill(0);
+          if (sprites.length === 2 && sprites[0].width === target.width && sprites[1].width !== target.width) {
+            layerSpriteCalls.push(sprites[1]);
+          }
+          for (const sp of sprites) blitYUp(target, sp);
+        },
+        mask: (target, maskSurf, dest, x = 0, y = 0, inverse = false) => {
+          maskCalls.push({ tw: target.width, th: target.height, mw: maskSurf.width, mh: maskSurf.height, x, y, inverse });
+          const mbX = ((target.width - maskSurf.width) / 2 + x) / target.width;
+          const mbY = ((target.height - maskSurf.height) / 2 + y) / target.height;
+          const mbW = maskSurf.width / target.width;
+          const mbH = maskSurf.height / target.height;
+          target.pixels.fill(0);
+          for (let py = 0; py < target.height; py++) {
+            const uvY = (py + 0.5) / target.height;
+            const my = (uvY - mbY) / mbH;
+            for (let px = 0; px < target.width; px++) {
+              const uvX = (px + 0.5) / target.width;
+              const mx = (uvX - mbX) / mbW;
+              const inside = mx >= 0 && my >= 0 && mx <= 1 && my <= 1;
+              let ma = 0;
+              if (inside) {
+                const mpx = Math.min(maskSurf.width - 1, Math.floor(mx * maskSurf.width));
+                const mpy = Math.min(maskSurf.height - 1, Math.floor(my * maskSurf.height));
+                ma = maskSurf.pixels[(mpy * maskSurf.width + mpx) * 4 + 3] / 255;
+              }
+              if (inverse) ma = 1 - ma;
+              const i = (py * target.width + px) * 4;
+              const oa = (dest.pixels[i + 3] / 255) * ma;
+              if (oa > 0) {
+                target.pixels[i] = dest.pixels[i];
+                target.pixels[i + 1] = dest.pixels[i + 1];
+                target.pixels[i + 2] = dest.pixels[i + 2];
+                target.pixels[i + 3] = Math.round(oa * 255);
+              }
+            }
+          }
+        },
+        displace: (target, mapSurf, dest, x, y, size, flags) => {
+          displaceCalls.push({ tw: target.width, th: target.height, mw: mapSurf.width, mh: mapSurf.height, x, y, size, flags });
+          target.pixels.set(dest.pixels);
+        },
+        blend: (target, src, dst) => {
+          target.pixels.set(dst.pixels);
+          blitYUp(target, { image: src, x: 0, y: 0, width: target.width, height: target.height, alpha: 1 });
+        },
+        unpremultiply: (target, src) => target.pixels.set(src.pixels),
+        color: (target, src) => target.pixels.set(src.pixels),
+        present: src => { presented = makeSurf(src.width, src.height, src.pixels); },
+      };
+
+      game.canvas.width = 224;
+      game.canvas.height = 160;
+      game.attachGpu(gpu);
+      const yUpFromTopDown = (w, h, td) => makeRgba(w, h, (x, yUp) => {
+        const i = ((h - 1 - yUp) * w + x) * 4;
+        return [td[i], td[i + 1], td[i + 2], td[i + 3]];
+      });
+      const displaySurf = makeSurf(32, 32, yUpFromTopDown(32, 32, displayPixelsTopDown));
+      const maskSurf = makeSurf(32, 32, maskPixelsYUp);
+      const tallSurf = makeSurf(32, 96, yUpFromTopDown(32, 96, tallPixelsTopDown));
+      const dispSurf = makeSurf(32, 32, yUpFromTopDown(32, 32, dispPixelsTopDown));
+      const marqueeSurf = makeSurf(128, 16, yUpFromTopDown(128, 16, marqueePixelsTopDown));
+      const marqueeCanvas = { width: 128, height: 16, _rgba: marqueePixelsTopDown };
+      st.mock.method(game.gpuTextures, 'frame', (_img, _raw, _sx, _sy, sw, sh, _colors, path) => {
+        const image = path === outlinePath ? maskSurf : path === tallPath ? tallSurf : path === dispPath ? dispSurf : displaySurf;
+        return { image, uv: [0, 0, 1, 1] };
+      });
+      st.mock.method(game.gpuTextures, 'filterIcon', path => path === dispPath ? { image: dispSurf, uv: [0, 0, 1, 1] } : null);
+      st.mock.method(game.gpuTextures, 'maptext', () => ({ image: marqueeSurf, uv: [0, 0, 1, 1] }));
+      st.mock.method(game.maptextLayer, 'raster', () => ({ canvas: marqueeCanvas, x: 0, y: 0, width: 128, height: 16, pixelated: true }));
+
+      const alphaAtYUp = (surf, x, yUp) => surf.pixels[(yUp * surf.width + x) * 4 + 3];
+      const maxAlphaInBox = (surf, x0, x1, y0, y1) => {
+        let m = 0;
+        for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) m = Math.max(m, alphaAtYUp(surf, x, y));
+        return m;
+      };
+
+      // 1a) Horizontal marquee maptext extending RIGHT (32x32 atom at (32, 32), 128x16 marquee extending to x=160).
+      game.view = { cx: 3, cy: 2, rx: 3, ry: 2, pipeline: true, atoms: [], screen: [] };
+      const groupFilters = [{ type: 'alpha', icon: outlinePath }];
+      game.ops = [
+        { id: 10, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 1, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 1, groupAnchor: true, filters: groupFilters },
+        { id: 10, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 2, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 1 },
+      ];
+      game.maptexts = [
+        { id: 10, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 1, alpha: 1, html: 'SUPPLY SHUTTLE', w: 128, h: 16, mx: 0, my: 16, group: 1 },
+      ];
+      maskCalls.length = 0;
+      assert.equal(game.drawGPUPipeline(10), true);
+      assert.equal(maskCalls.length, 1);
+      assert.deepEqual(maskCalls[0], { tw: 128, th: 32, mw: 32, mh: 32, x: -48, y: 0, inverse: false });
+      // Mask must NOT mutate plan.compiled!
+      assert.equal(game.gpuPlan.compiled.get(groupFilters)[0].x, 0);
+      assert.equal(game.gpuPlan.compiled.get(groupFilters)[0].y, 0);
+      // Pixels inside the atom's 32x32 bezel window [36..59, 46..57] must be visible, while x >= 64 (local x >= 32) must be 0!
+      assert.equal(alphaAtYUp(presented, 48, 50), 255, 'GPU bezel interior must remain visible');
+      assert.equal(maxAlphaInBox(presented, 64, 160, 32, 64), 0, 'GPU marquee must not spill past atom x>=32');
+      assert.equal(maxAlphaInBox(presented, 32, 36, 32, 64), 0, 'GPU left bezel border outside mask must be clipped');
+
+      // Marquee scrolling left (mx = -20) must recompute filterDx = -28 and keep mask locked on atom [32..64].
+      game.maptexts = [{ ...game.maptexts[0], mx: -20 }];
+      maskCalls.length = 0;
+      assert.equal(game.drawGPUPipeline(11), true);
+      assert.equal(maskCalls.length, 1);
+      assert.equal(maskCalls[0].x, -28);
+      assert.equal(maskCalls[0].y, 0);
+      assert.equal(alphaAtYUp(presented, 48, 50), 255);
+      assert.equal(maxAlphaInBox(presented, 64, 160, 32, 64), 0);
+      assert.equal(maxAlphaInBox(presented, 0, 32, 32, 64), 0);
+
+      // 1b) Vertical sign check: child extending UPWARD (y_yup ∈ [32..128], atom in bottom third [32..64]).
+      game.maptexts = [];
+      game.ops = [
+        { id: 11, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 1, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 2, groupAnchor: true, filters: [{ type: 'alpha', icon: outlinePath }] },
+        { id: 11, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 2, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 2 },
+        { id: 12, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 1, seq: 3, icon: tallPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 2 },
+      ];
+      maskCalls.length = 0;
+      assert.equal(game.drawGPUPipeline(12), true);
+      assert.deepEqual([maskCalls[0].tw, maskCalls[0].th, maskCalls[0].x, maskCalls[0].y], [32, 96, 0, -32]);
+      assert.equal(alphaAtYUp(presented, 48, 50), 255, 'GPU upward child: atom bezel at bottom [32..64] must be visible');
+      assert.equal(maxAlphaInBox(presented, 32, 64, 64, 128), 0, 'GPU upward child: pixels above atom (y>=64) must be masked out');
+
+      // Vertical sign check: child extending DOWNWARD (atom at ty=3 => y_yup ∈ [96..128], tall child at ty=1 => y_yup ∈ [32..128]).
+      game.ops = [
+        { id: 13, tx: 1, ty: 3, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 1, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 3, groupAnchor: true, filters: [{ type: 'alpha', icon: outlinePath }] },
+        { id: 13, tx: 1, ty: 3, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 2, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 3 },
+        { id: 14, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 1, seq: 3, icon: tallPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 3 },
+      ];
+      maskCalls.length = 0;
+      assert.equal(game.drawGPUPipeline(13), true);
+      assert.deepEqual([maskCalls[0].tw, maskCalls[0].th, maskCalls[0].x, maskCalls[0].y], [32, 96, 0, 32]);
+      assert.equal(alphaAtYUp(presented, 48, 114), 255, 'GPU downward child: atom bezel at top [96..128] must be visible');
+      assert.equal(maxAlphaInBox(presented, 32, 64, 32, 96), 0, 'GPU downward child: pixels below atom (y<96) must be masked out');
+
+      // 1c) Local displace + layer shift, full-screen plane render_source mask stays unshifted, iconless anchor is no-op.
+      game.masters.set(9, { rt: '*plane_mask' });
+      game.ops = [
+        { id: 15, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 1, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 4, groupAnchor: true,
+          transform: [1, 0, 6, 0, 1, -4],
+          filters: [
+            { type: 'displace', icon: dispPath, x: 2, y: -3, size: 4 },
+            { type: 'layer', icon: outlinePath, x: 1, y: 2, blend_mode: 0 },
+            { type: 'alpha', render_source: '*plane_mask', x: 5, y: 7 },
+          ] },
+        { id: 15, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 2, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 4 },
+        // Iconless group anchor must be a no-op (filterDx=0, filterDy=0).
+        { id: 16, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 5, sub: 0, seq: 3, icon: '', state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 5, groupAnchor: true,
+          filters: [{ type: 'alpha', icon: outlinePath, x: 3, y: -2 }] },
+      ];
+      game.maptexts = [
+        { id: 15, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 1, alpha: 1, html: 'WIDE', w: 128, h: 16, mx: 0, my: 16, group: 4 },
+        { id: 16, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 5, sub: 1, alpha: 1, html: 'NOICON', w: 128, h: 16, mx: 0, my: 16, group: 5 },
+      ];
+      maskCalls.length = 0; displaceCalls.length = 0; layerSpriteCalls.length = 0;
+      assert.equal(game.drawGPUPipeline(14), true);
+      // Displace icon receives authored (2, -3) + (-48, 0) = (-46, -3) even with anchor.transform translation [6, -4].
+      assert.deepEqual([displaceCalls[0].x, displaceCalls[0].y], [-46, -3]);
+      // Displace(size=4) adds pad=4 around [128x32] => surface is [136x40], atom bottom-left is at [4, 4].
+      // Layer icon with authored (1, 2) lands at (136-32)/2 + (1 - 48) = 5 (= 4 + 1), (40-32)/2 + (2 + 0) = 6 (= 4 + 2).
+      assert.deepEqual([layerSpriteCalls[0].x, layerSpriteCalls[0].y], [5, 6]);
+      // Plane-master render_source mask stays at authored (5, 7) (NOT shifted by -48!).
+      assert.deepEqual([maskCalls[0].x, maskCalls[0].y], [5, 7]);
+      // Iconless group anchor stays at authored (3, -2) (no-op).
+      assert.deepEqual([maskCalls[1].x, maskCalls[1].y], [3, -2]);
+      game.masters.clear();
+      game.disposeGpu();
+    }
+
+    // --- Part 2: Canvas2D path (drawPipeline -> renderGroupSurface -> applySpriteFilters) ---
+    {
+      // Pixel-accurate software Canvas2D context mock backing Element canvases.
+      const ctxMap = new WeakMap();
+      const ensureBuf = el => {
+        const w = Math.max(1, el.width || 1), h = Math.max(1, el.height || 1);
+        if (!el._buf || el._bufW !== w || el._bufH !== h) {
+          el._buf = new Uint8ClampedArray(w * h * 4);
+          el._bufW = w; el._bufH = h;
+        }
+        return el._buf;
+      };
+      const getSrcPixels = src => {
+        if (src._rgba) return { data: src._rgba, width: src.width, height: src.height };
+        return { data: ensureBuf(src), width: src.width, height: src.height };
+      };
+      const makeCtx = canvas => {
+        const stack = [];
+        let mat = [1, 0, 0, 1, 0, 0];
+        const ctx = {
+          canvas,
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
+          imageSmoothingEnabled: false,
+          fillStyle: '#000000',
+          save() { stack.push([...mat, ctx.globalAlpha, ctx.globalCompositeOperation]); },
+          restore() {
+            const s = stack.pop();
+            if (!s) return;
+            mat = s.slice(0, 6);
+            ctx.globalAlpha = s[6];
+            ctx.globalCompositeOperation = s[7];
+          },
+          scale(sx, sy) { mat = [mat[0] * sx, mat[1] * sx, mat[2] * sy, mat[3] * sy, mat[4], mat[5]]; },
+          translate(tx, ty) { mat[4] += mat[0] * tx + mat[2] * ty; mat[5] += mat[1] * tx + mat[3] * ty; },
+          transform(a, b, c, d, e, f) {
+            mat = [
+              mat[0] * a + mat[2] * b, mat[1] * a + mat[3] * b,
+              mat[0] * c + mat[2] * d, mat[1] * c + mat[3] * d,
+              mat[0] * e + mat[2] * f + mat[4], mat[1] * e + mat[3] * f + mat[5],
+            ];
+          },
+          resetTransform() { mat = [1, 0, 0, 1, 0, 0]; },
+          clearRect(x, y, w, h) {
+            const buf = ensureBuf(canvas);
+            const x0 = Math.max(0, Math.floor(x)), y0 = Math.max(0, Math.floor(y));
+            const x1 = Math.min(canvas.width, Math.ceil(x + w)), y1 = Math.min(canvas.height, Math.ceil(y + h));
+            for (let py = y0; py < y1; py++) for (let px = x0; px < x1; px++) {
+              const i = (py * canvas.width + px) * 4;
+              buf[i] = buf[i + 1] = buf[i + 2] = buf[i + 3] = 0;
+            }
+          },
+          fillRect() {},
+          createImageData(w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+          getImageData(x, y, w, h) {
+            const buf = ensureBuf(canvas), out = new Uint8ClampedArray(w * h * 4);
+            for (let row = 0; row < h; row++) {
+              const sy = y + row;
+              if (sy < 0 || sy >= canvas.height) continue;
+              for (let col = 0; col < w; col++) {
+                const sx = x + col;
+                if (sx < 0 || sx >= canvas.width) continue;
+                const si = (sy * canvas.width + sx) * 4, di = (row * w + col) * 4;
+                out[di] = buf[si]; out[di + 1] = buf[si + 1]; out[di + 2] = buf[si + 2]; out[di + 3] = buf[si + 3];
+              }
+            }
+            return { width: w, height: h, data: out };
+          },
+          putImageData(img, dx, dy) {
+            const buf = ensureBuf(canvas);
+            for (let row = 0; row < img.height; row++) {
+              const ty = dy + row;
+              if (ty < 0 || ty >= canvas.height) continue;
+              for (let col = 0; col < img.width; col++) {
+                const tx = dx + col;
+                if (tx < 0 || tx >= canvas.width) continue;
+                const si = (row * img.width + col) * 4, di = (ty * canvas.width + tx) * 4;
+                buf[di] = img.data[si]; buf[di + 1] = img.data[si + 1]; buf[di + 2] = img.data[si + 2]; buf[di + 3] = img.data[si + 3];
+              }
+            }
+          },
+          drawImage(src, ...args) {
+            const sp = getSrcPixels(src);
+            let sx = 0, sy = 0, sw = sp.width, sh = sp.height, dx = 0, dy = 0, dw = sw, dh = sh;
+            if (args.length === 2) [dx, dy] = args;
+            else if (args.length === 4) [dx, dy, dw, dh] = args;
+            else if (args.length === 8) [sx, sy, sw, sh, dx, dy, dw, dh] = args;
+            const buf = ensureBuf(canvas);
+            const mode = ctx.globalCompositeOperation;
+            const ddx = dx * mat[0] + mat[4], ddy = dy * mat[3] + mat[5];
+            const ddw = dw * mat[0], ddh = dh * mat[3];
+            const x0 = Math.max(0, Math.floor(ddx)), y0 = Math.max(0, Math.floor(ddy));
+            const x1 = Math.min(canvas.width, Math.ceil(ddx + ddw)), y1 = Math.min(canvas.height, Math.ceil(ddy + ddh));
+            if (mode === 'copy') buf.fill(0);
+            if (mode === 'destination-in') {
+              for (let py = 0; py < canvas.height; py++) for (let px = 0; px < canvas.width; px++) {
+                const di = (py * canvas.width + px) * 4;
+                let ma = 0;
+                if (px >= ddx && px < ddx + ddw && py >= ddy && py < ddy + ddh) {
+                  const rx = Math.min(sw - 1, Math.floor((px + 0.5 - ddx) * sw / ddw));
+                  const ry = Math.min(sh - 1, Math.floor((py + 0.5 - ddy) * sh / ddh));
+                  ma = sp.data[((sy + ry) * sp.width + (sx + rx)) * 4 + 3] / 255;
+                }
+                buf[di + 3] = Math.round(buf[di + 3] * ma);
+                if (buf[di + 3] === 0) buf[di] = buf[di + 1] = buf[di + 2] = 0;
+              }
+              return;
+            }
+            for (let py = y0; py < y1; py++) {
+              const ry = Math.min(sh - 1, Math.floor((py + 0.5 - ddy) * sh / ddh));
+              for (let px = x0; px < x1; px++) {
+                const rx = Math.min(sw - 1, Math.floor((px + 0.5 - ddx) * sw / ddw));
+                const si = ((sy + ry) * sp.width + (sx + rx)) * 4;
+                const di = (py * canvas.width + px) * 4;
+                const sa = (sp.data[si + 3] / 255) * ctx.globalAlpha;
+                if (mode === 'destination-out') {
+                  buf[di + 3] = Math.round(buf[di + 3] * (1 - sa));
+                  if (buf[di + 3] === 0) buf[di] = buf[di + 1] = buf[di + 2] = 0;
+                  continue;
+                }
+                if (sa <= 0) continue;
+                const da = buf[di + 3] / 255;
+                const oa = sa + da * (1 - sa);
+                for (let c = 0; c < 3; c++) {
+                  buf[di + c] = Math.round((sp.data[si + c] * sa + buf[di + c] * da * (1 - sa)) / oa);
+                }
+                buf[di + 3] = Math.round(oa * 255);
+              }
+            }
+          },
+        };
+        return ctx;
+      };
+      st.mock.method(Element.prototype, 'getContext', function () {
+        let c = ctxMap.get(this);
+        if (!c) { c = makeCtx(this); ctxMap.set(this, c); }
+        return c;
+      });
+      st.mock.property(game, 'ctx', game.canvas.getContext('2d'));
+      testGlides.clear();
+      testDeparting.length = 0;
+      testCamOffset[0] = 0; testCamOffset[1] = 0;
+      game.canvas.width = 224;
+      game.canvas.height = 160;
+      const marqueeCanvas = { width: 128, height: 16, _rgba: marqueePixelsTopDown };
+      st.mock.method(game.maptextLayer, 'raster', () => ({ canvas: marqueeCanvas, x: 0, y: 0, width: 128, height: 16, pixelated: true }));
+
+      const alphaAtTopDown = (el, x, yTop) => ensureBuf(el)[(yTop * el.width + x) * 4 + 3];
+      const maxAlphaBoxTD = (el, x0, x1, y0, y1) => {
+        let m = 0;
+        for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) m = Math.max(m, alphaAtTopDown(el, x, y));
+        return m;
+      };
+
+      // 2a) Canvas2D: 32x32 atom at tx=1, ty=1 (canvas x ∈ [32..64], yTop ∈ [96..128]) + 128x16 marquee extending right.
+      // Mask cutout is x ∈ [4..27], yTop ∈ [6..17] inside the atom => canvas x ∈ [36..59], yTop ∈ [102..113].
+      game.view = { cx: 3, cy: 2, rx: 3, ry: 2, pipeline: true, atoms: [], screen: [] };
+      game.ops = [
+        { id: 20, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 1, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 10, groupAnchor: true, filters: [{ type: 'alpha', icon: outlinePath }] },
+        { id: 20, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 2, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 10 },
+      ];
+      game.maptexts = [
+        { id: 20, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 1, alpha: 1, html: 'SUPPLY SHUTTLE', w: 128, h: 16, mx: 0, my: 16, group: 10 },
+      ];
+      game.pipelineCanvases.clear();
+      game.pipelineRendered.clear();
+      game.drawPipeline(20);
+      const p0 = game.pipelineCanvases.get(0);
+      assert.equal(alphaAtTopDown(p0, 48, 108), 255, 'Canvas2D bezel interior must remain visible');
+      assert.equal(maxAlphaBoxTD(p0, 64, 160, 96, 128), 0, 'Canvas2D marquee must not spill past atom x>=32');
+      assert.equal(maxAlphaBoxTD(p0, 32, 36, 96, 128), 0, 'Canvas2D left bezel border outside mask must be clipped');
+
+      // 2a-HiDPI) Canvas2D at 2x presentation scale keeps the mask aligned to the atom in physical pixels.
+      presSize.width = 448;
+      presSize.height = 320;
+      game.settings.quality.hidpiMaptext = true;
+      game.pipelineCanvases.clear();
+      game.pipelineRendered.clear();
+      game.drawPipeline(21);
+      const p0Hi = game.pipelineCanvases.get(0);
+      assert.deepEqual([p0Hi.width, p0Hi.height], [448, 320]);
+      assert.equal(alphaAtTopDown(p0Hi, 96, 216), 255, 'Canvas2D 2x HiDPI bezel interior must remain visible');
+      assert.equal(maxAlphaBoxTD(p0Hi, 128, 320, 192, 256), 0, 'Canvas2D 2x HiDPI marquee must not spill past atom');
+      game.settings.quality.hidpiMaptext = false;
+      presSize.width = 224;
+      presSize.height = 160;
+
+      // 2b) Canvas2D vertical sign check: upward child (atom at yTop ∈ [96..128], tall child at yTop ∈ [32..128]).
+      game.maptexts = [];
+      game.ops = [
+        { id: 21, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 1, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 11, groupAnchor: true, filters: [{ type: 'alpha', icon: outlinePath }] },
+        { id: 21, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 2, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 11 },
+        { id: 22, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 1, seq: 3, icon: tallPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 11 },
+      ];
+      game.pipelineCanvases.clear();
+      game.pipelineRendered.clear();
+      game.drawPipeline(22);
+      const pUp = game.pipelineCanvases.get(0);
+      assert.equal(alphaAtTopDown(pUp, 48, 108), 255, 'Canvas2D upward child: atom bezel at bottom [96..128] must be visible');
+      assert.equal(maxAlphaBoxTD(pUp, 32, 64, 32, 96), 0, 'Canvas2D upward child: pixels above atom (yTop<96) must be masked out');
+
+      // Canvas2D vertical sign check: downward child (atom at ty=3 => yTop ∈ [32..64], tall child at ty=1 => yTop ∈ [32..128]).
+      game.ops = [
+        { id: 23, tx: 1, ty: 3, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 1, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 12, groupAnchor: true, filters: [{ type: 'alpha', icon: outlinePath }] },
+        { id: 23, tx: 1, ty: 3, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 2, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 12 },
+        { id: 24, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 1, seq: 3, icon: tallPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 12 },
+      ];
+      game.pipelineCanvases.clear();
+      game.pipelineRendered.clear();
+      game.drawPipeline(23);
+      const pDown = game.pipelineCanvases.get(0);
+      assert.equal(alphaAtTopDown(pDown, 48, 44), 255, 'Canvas2D downward child: atom bezel at top [32..64] must be visible');
+      assert.equal(maxAlphaBoxTD(pDown, 32, 64, 64, 128), 0, 'Canvas2D downward child: pixels below atom (yTop>=64) must be masked out');
+
+      // 2c) Canvas2D displace aligns to atom [0..32] (not group center [48..80]): red-channel pull shifts
+      // marquee pixels inside [32..64] off their transparent right edge? Better: paint marquee only at x ∈ [64..160]
+      // (yellow) and atom at x ∈ [32..64] (blue), strong +X pull at atom pulls yellow into atom, while x ∈ [80..112] stays untouched!
+      game.ops = [
+        { id: 25, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 1, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 13, groupAnchor: true, filters: [{ type: 'displace', icon: dispPath, size: 16 }] },
+        { id: 25, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 0, seq: 2, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 13 },
+      ];
+      const splitMarquee = makeRgba(128, 16, x => x < 32 ? [0, 0, 0, 0] : [250, 220, 40, 255]);
+      st.mock.method(game.maptextLayer, 'raster', () => ({ canvas: { width: 128, height: 16, _rgba: splitMarquee }, x: 0, y: 0, width: 128, height: 16, pixelated: true }));
+      game.maptexts = [
+        { id: 25, tx: 1, ty: 1, px: 0, py: 0, plane: 0, layer: 4, sub: 1, alpha: 1, html: 'DISP', w: 128, h: 16, mx: 0, my: 16, group: 13 },
+      ];
+      game.pipelineCanvases.clear();
+      game.pipelineRendered.clear();
+      game.drawPipeline(24);
+      const pDisp = game.pipelineCanvases.get(0);
+      // At x=56 (inside atom [32..64], 8px from right edge of atom), +16px pull samples yellow marquee at x=72!
+      const diAtom = (104 * pDisp.width + 56) * 4;
+      assert.ok(ensureBuf(pDisp)[diAtom] > 200, 'Canvas2D displace must act on atom [32..64] and pull yellow from right');
+      // At x=150 (near right end of marquee, where +16px pull would go OOB transparent if displace were wrongly centered/wide):
+      // because displace only runs on [32..64], x=150 stays untouched yellow!
+      const diFar = (104 * pDisp.width + 150) * 4;
+      assert.equal(ensureBuf(pDisp)[diFar + 3], 255, 'Canvas2D displace must not shift pixels outside atom [32..64]');
+    }
+  });
+
   await t.test('RTT uses the matching echo and disconnect releases input and cursor', st => {
     const rtt = st.mock.method(game.devtools, 'setNetworkRtt');
     const cursor = st.mock.method(game.mapCursor, 'set');

@@ -389,7 +389,7 @@ fn check(vm: &mut Vm, peers: &mut [Peer]) {
         if peer.previous.as_ref() == Some(&fresh) {
             assert!(wires.is_empty(), "unchanged stream emitted {wires:?}");
         } else {
-            assert_eq!(wires, vec![packet(peer.previous.as_ref().filter(|_| peer.delta), &fresh, (!vm.ext.animations.is_empty()).then_some(vm.time))]);
+            assert_eq!(wires, vec![packet(peer.previous.as_ref().filter(|_| peer.delta), &fresh, Some(vm.time))]);
         }
         peer.previous = Some(fresh);
     }
@@ -4985,4 +4985,109 @@ fn stagger_initial_binary_views_for_two_hundred_joiners() {
         let sent = vm.clients.values().filter(|c| c.out.pending_views() > 0).count();
         assert_eq!(sent, (pass * 24).min(200));
     }
+}
+
+#[test]
+fn ext2_sight_solid_opaque_excludes_opaque_movables_and_always_emits_wt() {
+    use dmrun_protocol::binary_view::{decode_view_frame, BitMask};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{atomic::AtomicU64, Arc};
+    use std::time::Duration;
+    use tungstenite::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("ext2_solid_opaque.dme");
+    std::fs::write(
+        &dme,
+        r#"
+/world
+    maxx = 9
+    maxy = 9
+    maxz = 1
+    view = 2
+/turf
+    icon = 'floor.dmi'
+    opacity = 0
+/obj/resin_wall
+    icon = 'resin.dmi'
+    opacity = 1
+/mob/Login()
+    ..()
+    loc = locate(3, 3, 1)
+"#,
+    )
+    .unwrap();
+
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    vm.time = 12.5;
+    assert!(vm.ext.animations.is_empty());
+
+    // Solid opaque wall turf at (4, 3, 1); opaque movable resin wall on transparent turf at (2, 3, 1).
+    let wall_turf = *vm.grid.get(&(4, 3, 1)).unwrap();
+    vm.set_var(&Value::Ref(wall_turf), "opacity", Value::Num(1.0)).unwrap();
+    let resin_turf = *vm.grid.get(&(2, 3, 1)).unwrap();
+    let resin = vm.instantiate(vm.find_type("/obj/resin_wall").unwrap()).unwrap();
+    vm.relocate(resin, Some(resin_turf));
+
+    let (events, recv) = channel();
+    let addr = (0..5)
+        .find_map(|_| {
+            let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            crate::net::spawn_ws(addr, events.clone(), Arc::new(AtomicU64::new(1)))
+                .ok()
+                .map(|_| addr)
+        })
+        .expect("loopback listener");
+    let timeout = Duration::from_secs(4);
+    let open = |q: &str| {
+        let stream = TcpStream::connect_timeout(&addr, timeout).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        tungstenite::client(format!("ws://{addr}/?{q}"), stream).unwrap().0
+    };
+    let mut ws_json = open("key=Ext2Json&view=delta&sight=shade&sight_turf=1&ext2=1");
+    let mut ws_bin = open("key=Ext2Bin&view=bin&sight=shade&sight_turf=1&ext2=1");
+    for _ in 0..2 {
+        let crate::net::NetEvent::Connect { login, out, .. } = recv.recv_timeout(timeout).unwrap() else {
+            panic!("expected connect");
+        };
+        vm.connect(&login, out);
+    }
+
+    vm.send_views();
+    let j0 = loop {
+        if let Message::Text(t) = ws_json.read().unwrap() {
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            if v["t"] == "view" || v["t"] == "view_delta" {
+                break v;
+            }
+        }
+    };
+    let b0 = loop {
+        if let Message::Binary(b) = ws_bin.read().unwrap() {
+            if b.starts_with(b"DMRB") {
+                break decode_view_frame(&b).unwrap();
+            }
+        }
+    };
+
+    // 5x5 window centered at (3, 3): (2,3) -> idx 11 (resin movable), (4,3) -> idx 13 (wall turf), (3,4) -> idx 17 (open).
+    const IDX_RESIN: usize = 11;
+    const IDX_WALL: usize = 13;
+    const IDX_OPEN: usize = 17;
+
+    let j_solid_hex = j0["sightSolidOpaque"].as_str().expect("JSON ext2 sightSolidOpaque");
+    let j_solid = BitMask::from_hex(j_solid_hex).unwrap().to_bools(25, false);
+    assert!(!j_solid[IDX_RESIN], "opaque movable (alien resin/airlock) must NOT set sightSolidOpaque");
+    assert!(j_solid[IDX_WALL], "solid wall turf must set sightSolidOpaque");
+    assert!(!j_solid[IDX_OPEN], "open floor must not set sightSolidOpaque");
+    assert_eq!(j0["wt"].as_f64(), Some(12.5), "JSON view must always include wt even without animations");
+
+    let b_solid = b0.extras.sight_solid_opaque.as_ref().expect("DMRB ext2 sight_solid_opaque").to_bools(25, false);
+    assert_eq!(b_solid, j_solid, "DMRB sight_solid_opaque must match JSON");
+    assert_eq!(b0.header.world_time, Some(12.5), "DMRB view must always include wt even without animations");
+
+    let _ = ws_json.close(None);
+    let _ = ws_bin.close(None);
 }

@@ -26,9 +26,17 @@ export class HeldMovement {
   press(code: string): boolean {
     const dir = Object.hasOwn(this.bindings, code) ? this.bindings[code] : undefined;
     if (!dir) return false;
+    const prevDir = this.direction;
     const wasEmpty = this.keys.size === 0;
     this.keys.set(code, dir);
-    if (wasEmpty) this.repeat();
+    if (wasEmpty || this.direction !== prevDir) {
+      if (!wasEmpty) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+        this.dueAt = undefined;
+      }
+      this.repeat();
+    }
     return true;
   }
 
@@ -297,7 +305,9 @@ export class GameInput {
       this.composing = false;
       this.updateFocus(e.relatedTarget as Element | null);
     }, capture);
-    this.doc.addEventListener('compositionstart', () => {
+    this.doc.addEventListener('compositionstart', e => {
+      const target = (e.composedPath?.()[0] ?? e.target) as Element | null;
+      if (!target?.closest?.(editableFocus) && !target?.closest?.(chatFocus)) return;
       this.composing = true;
       this.releaseAll();
     }, capture);
@@ -327,9 +337,14 @@ export class GameInput {
     const blocked = this.listeners.signal.aborted || this.doc.hidden || !!this.doc.querySelector(blockingWindow);
     if (this.walkFrame && (blocked || !focused || active !== this.walkFrame)) this.setFrameWalk(this.walkFrame, false);
     if (blocked) {
+      this.composing = false;
       return this.setMode('window');
     }
     while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    const inEditable = !!active?.closest?.(editableFocus) || !!active?.closest?.(chatFocus);
+    if (!focused || !inEditable || (active && active.isConnected === false)) {
+      this.composing = false;
+    }
     const control = controlMode(active);
     const bodyFocused = active === null || active === this.doc.body || active === this.doc.documentElement;
     const onMap = focused && (bodyFocused || this.options.stage.contains(active) || isMapOnlyPopup(active));
@@ -417,6 +432,7 @@ export class GameInput {
     const blocked = this.doc.hidden || !!this.doc.querySelector(blockingWindow);
     const inEditable = !!target?.closest?.(editableFocus) || !!target?.closest?.(chatFocus);
     const onMap = (mode === 'map' || mode === 'macros') && !controlMode(target);
+    if (onMap && !inEditable && this.composing) this.composing = false;
     // Keep composition-key suppression strictly for editable controls (and active
     // compositionstart sessions). On the non-editable map stage (#stage/#view or
     // map-only popups), CJK IMEs often send keyCode=229/isComposing with physical e.code.
@@ -435,7 +451,13 @@ export class GameInput {
       return;
     }
     const code = e.code || `key:${e.key}`;
-    if (this.heldMacros.has(code) || this.heldMovement.has(code)) { e.preventDefault(); return; }
+    const isShiftOrCtrl = code === 'ShiftLeft' || code === 'ShiftRight' ||
+      code === 'ControlLeft' || code === 'ControlRight' ||
+      e.key === 'Shift' || e.key === 'Control';
+    if (this.heldMacros.has(code) || this.heldMovement.has(code)) {
+      if (!isShiftOrCtrl) e.preventDefault();
+      return;
+    }
     const keyName = byondKeyName(e);
     const altGraph = e.getModifierState?.('AltGraph') || e.key === 'AltGraph';
     const walkChord = onMap && (e.altKey || this.altSources.size > 0) && !e.metaKey && !e.ctrlKey &&
@@ -466,7 +488,7 @@ export class GameInput {
     const up = macroCommand(macros, key, true, onMap || allowFKeyMacro, onMap);
     if (down || up) {
       this.heldMacros.set(code, up);
-      e.preventDefault();
+      if (!isShiftOrCtrl && keyName !== 'Shift' && keyName !== 'Ctrl') e.preventDefault();
       if (down) runMacro(...down);
     } else if (mode === 'map' && onMap && !e.ctrlKey && !e.metaKey && !altGraph &&
                (!e.altKey || walkChord) && this.heldMovement.press(code)) {

@@ -80,15 +80,43 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Whether a `SessionEvent` should wake the desktop UI/render event loop immediately.
+/// Excludes passive sidecar telemetry (`TrafficBytes`, `LatencyMs`, `PovKeyframe`, `ViewEdge`)
+/// so only actionable updates (`View`, `Flick`, `Animate`, `Connected`, `Disconnected`, UI packets)
+/// wake an idle loop.
+fn should_wake_on_session_event(ev: &SessionEvent) -> bool {
+    !matches!(
+        ev,
+        SessionEvent::TrafficBytes { .. }
+            | SessionEvent::LatencyMs(_)
+            | SessionEvent::PovKeyframe(_)
+            | SessionEvent::ViewEdge { .. }
+    )
+}
+
 #[derive(Clone)]
-struct EventTx(mpsc::Sender<(Instant, SessionEvent)>);
+struct EventTx {
+    tx: mpsc::Sender<(Instant, SessionEvent)>,
+    wake_cb: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
 
 impl EventTx {
+    fn notify_wake(&self) {
+        if let Some(cb) = self.wake_cb.read().as_ref().cloned() {
+            cb();
+        }
+    }
+
     async fn send(
         &self,
         ev: SessionEvent,
     ) -> Result<(), mpsc::error::SendError<(Instant, SessionEvent)>> {
-        self.0.send((Instant::now(), ev)).await
+        let wake = should_wake_on_session_event(&ev);
+        let res = self.tx.send((Instant::now(), ev)).await;
+        if res.is_ok() && wake {
+            self.notify_wake();
+        }
+        res
     }
 
     async fn send_at(
@@ -96,7 +124,12 @@ impl EventTx {
         at: Instant,
         ev: SessionEvent,
     ) -> Result<(), mpsc::error::SendError<(Instant, SessionEvent)>> {
-        self.0.send((at, ev)).await
+        let wake = should_wake_on_session_event(&ev);
+        let res = self.tx.send((at, ev)).await;
+        if res.is_ok() && wake {
+            self.notify_wake();
+        }
+        res
     }
 }
 
@@ -304,9 +337,16 @@ pub struct WsHandle {
     dmrb_fallback_triggered: Arc<AtomicBool>,
     delegate_winget_to_ui: Arc<AtomicBool>,
     last_edges: Arc<RwLock<(Vec<u64>, Vec<[i32; 2]>)>>,
+    wake_cb: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl WsHandle {
+    /// Register a lightweight cross-thread callback invoked immediately whenever an actionable
+    /// [`SessionEvent`] (such as [`SessionEvent::View`]) arrives, eliminating event-loop polling delay.
+    pub fn set_wake_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.wake_cb.write() = cb;
+    }
+
     pub fn capture_pov(&self, enabled: bool) {
         self.capture.store(enabled, Ordering::Relaxed);
     }
@@ -604,6 +644,8 @@ pub fn spawn_session_with_binary_opt_in(
     let last_edges: Arc<RwLock<(Vec<u64>, Vec<[i32; 2]>)>> =
         Arc::new(RwLock::new((Vec::new(), Vec::new())));
     let last_edges_clone = Arc::clone(&last_edges);
+    let wake_cb: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
+    let wake_cb_clone = Arc::clone(&wake_cb);
 
     rt.spawn(async move {
         run_ws_loop(
@@ -611,7 +653,10 @@ pub fn spawn_session_with_binary_opt_in(
             opts,
             effective_prefer_bin,
             cmd_rx,
-            EventTx(ev_tx),
+            EventTx {
+                tx: ev_tx,
+                wake_cb: wake_cb_clone,
+            },
             vp_clone,
             skin_clone,
             bin_flag,
@@ -634,6 +679,7 @@ pub fn spawn_session_with_binary_opt_in(
         dmrb_fallback_triggered,
         delegate_winget_to_ui,
         last_edges,
+        wake_cb,
     }
 }
 

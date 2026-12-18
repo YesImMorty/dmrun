@@ -2464,3 +2464,86 @@ test('native settings route beam toggle and shared acoustic arcs', t=>{
   shell.handleHostMessage({t:'acoustic_pulse',sector:3,diffusion:.9,intensity:.8,category:'alarm',duration_ms:600});
   assert.ok(document.querySelector('#stage svg path[transform="rotate(135)"]'));
 });
+
+test('IME teardown blurs prompt/TGUI/cmd inputs before map focus, heals stuck composing, and never preventDefaults Shift/Ctrl (#241)', t => {
+  const { shell, sent, document, window, postFromFrame } = createHarness(t);
+  shell.handleHostMessage({ t: 'native_mode', mode: 'ingame' });
+  const view = document.getElementById('view');
+  const cmd = document.getElementById('cmd');
+
+  // 1. Prompt modal closing mid-composition must blur the active input BEFORE setting inert / removing.
+  shell.handleHostMessage({ t: 'prompt', id: 91, kind: 'text', title: 'Say', message: 'Text:', default: '' });
+  const modal = document.querySelector('.modal');
+  const modalInput = modal.querySelector('input');
+  assert.ok(modalInput);
+  modalInput.focus();
+  modalInput.dispatchEvent(new window.Event('compositionstart', { bubbles: true }));
+  let blurBeforeInert = false;
+  const origBlur = modalInput.blur.bind(modalInput);
+  modalInput.blur = () => {
+    blurBeforeInert = !modal.inert && modal.isConnected;
+    origBlur();
+  };
+  const okBtn = modal.querySelector('.modal-actions button');
+  assert.ok(okBtn);
+  okBtn.click();
+  assert.equal(blurBeforeInert, true, 'prompt input must blur before modal becomes inert or removed');
+  assert.equal(document.activeElement, view);
+
+  // Subsequent map key must forward immediately (composing must NOT remain stuck true).
+  sent.length = 0;
+  view.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyW', key: 'w', bubbles: true, cancelable: true }));
+  view.dispatchEvent(new window.KeyboardEvent('keyup', { code: 'KeyW', key: 'w', bubbles: true, cancelable: true }));
+  assert.deepEqual(
+    sent.filter(m => m.t === 'map_key').map(m => [m.kind, m.code]),
+    [['down', 'KeyW'], ['up', 'KeyW']],
+  );
+
+  // 2. Hiding / closing a loaded TGUI window posts { dmrunBlur: true } to its iframe before hiding.
+  shell.handleHostMessage({ t: 'browse', options: 'window=tgui_say;size=231x30', html: '<html><body><input id="say"/></body></html>' });
+  const tguiSay = shell.windows.get('tgui_say');
+  assert.ok(tguiSay);
+  postFromFrame(tguiSay.frame, { dmrunDocumentLoaded: 1 });
+  const postedToIframe = [];
+  Object.defineProperty(tguiSay.frame, 'contentWindow', {
+    configurable: true,
+    value: { postMessage: (msg) => postedToIframe.push(msg) },
+  });
+  shell.handleHostMessage({ t: 'winset', control: 'tgui_say', params: 'is-visible=true;focus=true' });
+  postedToIframe.length = 0;
+  shell.handleHostMessage({ t: 'winset', control: 'tgui_say', params: 'is-visible=false' });
+  assert.ok(
+    postedToIframe.some(m => m && m.dmrunBlur === true),
+    'hiding TGUI window must post dmrunBlur to iframe',
+  );
+
+  // 3. focusMap() blurs an active editable input (#cmd) before focusing #view and clears composing.
+  cmd.focus();
+  cmd.dispatchEvent(new window.Event('compositionstart', { bubbles: true }));
+  let cmdBlurred = false;
+  const origCmdBlur = cmd.blur.bind(cmd);
+  cmd.blur = () => {
+    cmdBlurred = true;
+    origCmdBlur();
+  };
+  shell.focusMap();
+  assert.equal(cmdBlurred, true, 'focusMap must blur active editable element before focusing #view');
+  assert.equal(document.activeElement, view);
+
+  // 4. Bare Shift / Ctrl (including keyCode 229 and Ctrl+Shift) must NEVER call e.preventDefault() on #view.
+  sent.length = 0;
+  for (const init of [
+    { code: 'ShiftLeft', key: 'Shift', shiftKey: true },
+    { code: 'ShiftRight', key: 'Process', keyCode: 229, shiftKey: true },
+    { code: 'ControlLeft', key: 'Control', ctrlKey: true },
+    { code: 'ShiftLeft', key: 'Shift', ctrlKey: true, shiftKey: true },
+  ]) {
+    const ev = new window.KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+    if (init.keyCode !== undefined) Object.defineProperty(ev, 'keyCode', { value: init.keyCode });
+    view.dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, false, `must not preventDefault on ${init.code} (key=${init.key})`);
+    view.dispatchEvent(new window.KeyboardEvent('keyup', { code: init.code, key: init.key, bubbles: true }));
+  }
+  assert.ok(sent.some(m => m.t === 'map_key' && m.kind === 'down' && m.code === 'ShiftLeft'));
+  assert.ok(sent.some(m => m.t === 'map_key' && m.kind === 'down' && m.code === 'ControlLeft'));
+});

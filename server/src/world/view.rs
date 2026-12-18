@@ -1451,7 +1451,7 @@ impl Vm {
             let mut i = 0usize;
             for y in h.cy - h.ry..=h.cy + h.ry {
                 for x in h.cx - h.rx..=h.cx + h.rx {
-                    if self.grid.opacity_at((x, y, eye.z)) != 0 {
+                    if self.grid.opacity_at((x, y, eye.z)) & super::grid::OPACITY_TURF_BIT != 0 {
                         bytes[i >> 3] |= 1u8 << (i & 7);
                     }
                     i += 1;
@@ -2678,7 +2678,29 @@ impl Vm {
                     if remaining==0{return false}
                     remaining-=1;
                 }
-                paced(c.out.pending_views(),self.tick_count.wrapping_add(u64::from(id.0)))
+                let pending = c.out.pending_views();
+                let eye_snap = (pending == 2).then(|| {
+                    c.last_snapshot.as_ref().and_then(|snap| {
+                        snap.eye.map(|old| (old.id, snap.header.cx, snap.header.cy, old.z, old.step))
+                    })
+                });
+                let _ = c;
+                if let Some(snap_eye) = eye_snap {
+                    let eye_moved = snap_eye.is_none_or(|(eye_id, cx, cy, z, step)| {
+                        let Some(o) = self.obj(eye_id) else { return true };
+                        let cur_step = if o.kind.is_movable() {
+                            let (sx, sy, ..) = self.atom_bounds_i32(o);
+                            [sx, sy]
+                        } else {
+                            [0, 0]
+                        };
+                        self.coords(eye_id) != Some((cx, cy, z)) || cur_step != step
+                    });
+                    if eye_moved {
+                        return true;
+                    }
+                }
+                paced(pending,self.tick_count.wrapping_add(u64::from(id.0)))
             });
             let mut browser_count = 0usize;
             let opacity_rev = self.opacity_rev;
@@ -4544,7 +4566,7 @@ impl Vm {
                 }),
             pixel: eye_pixel_bits,
         };
-        let time = (!self.ext.animations.is_empty()).then_some(view_now);
+        let time = Some(view_now);
         let mount = self.eye_mount(eye_state, syms);
         let mob_sight_flags = self.sight_flags(mob);
         let runs = compact && out.order_runs();
@@ -4822,7 +4844,7 @@ impl Vm {
                 let (sx, sy, ..) = self.atom_bounds_i32(o);
                 [sx, sy]
             }), pixel: eye_pixel_bits };
-        let time = (!self.ext.animations.is_empty()).then_some(view_now);
+        let time = Some(view_now);
         let view_binary = self.clients[&client].out.view_binary();
         let supports_sight_turf = self.clients[&client].out.supports_sight_turf();
         let ws_deflate = self.clients[&client].out.ws_deflate();

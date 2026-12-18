@@ -413,8 +413,50 @@ pub enum NativeWebViewEvent {
         fullscreen: bool,
         focused: bool,
     },
+    /// Embedded browser/renderer/GPU process exited or hung (Windows WebView2 `ProcessFailed`).
+    ProcessFailed { kind: String, recreated: bool },
     /// Non-fatal or fatal host error diagnostic.
     Error(String),
+}
+
+/// Sliding-window crash recovery rate limiter (at most `max_count` recoveries within `window`).
+#[derive(Debug, Clone)]
+#[cfg_attr(not(all(target_os = "windows", feature = "webview")), allow(dead_code))]
+pub(crate) struct ProcessCrashRateLimiter {
+    window: std::time::Duration,
+    max_count: usize,
+    timestamps: std::collections::VecDeque<std::time::Instant>,
+}
+
+#[cfg_attr(not(all(target_os = "windows", feature = "webview")), allow(dead_code))]
+impl ProcessCrashRateLimiter {
+    pub(crate) fn new(window: std::time::Duration, max_count: usize) -> Self {
+        Self {
+            window,
+            max_count,
+            timestamps: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Record a crash at `now` and return `true` if auto-recovery is permitted.
+    pub(crate) fn record_and_allow(&mut self, now: std::time::Instant) -> bool {
+        while self
+            .timestamps
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > self.window)
+        {
+            self.timestamps.pop_front();
+        }
+        if self.timestamps.len() >= self.max_count {
+            return false;
+        }
+        self.timestamps.push_back(now);
+        true
+    }
+
+    pub(crate) fn recent_count(&self) -> usize {
+        self.timestamps.len()
+    }
 }
 
 /// Return whether DevTools should be enabled by default for this process.
@@ -715,6 +757,16 @@ impl NativeWebViewHost {
         }
     }
 
+    /// Switch the active OS IME back to alphanumeric/English mode when keyboard focus returns
+    /// to the non-editable game map stage (Windows IME/TSF; no-op on other platforms).
+    pub fn switch_ime_to_alphanumeric(&self) {
+        match &self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.switch_ime_to_alphanumeric(),
+            NativeWebViewInner::Stub(_) => {}
+        }
+    }
+
     /// Synthesize a left-button release before handing control to the OS modal window drag loop,
     /// preventing WebView2 from staying stuck with a pressed pointer state after dragging.
     pub fn release_pointer_for_window_drag(&mut self, phys_x: f32, phys_y: f32) {
@@ -832,5 +884,24 @@ mod tests {
             Some(WindowResizeEdge::North)
         );
         assert_eq!(hit_test_resize_edge(640.0, 400.0, 1280, 800, 6.0), None);
+    }
+
+    #[test]
+    fn process_crash_rate_limiter_enforces_6_per_60s_window() {
+        let mut limiter = ProcessCrashRateLimiter::new(std::time::Duration::from_secs(60), 6);
+        let t0 = std::time::Instant::now();
+        for i in 0..6u64 {
+            assert!(
+                limiter.record_and_allow(t0 + std::time::Duration::from_secs(i * 5)),
+                "crash #{i} should be allowed"
+            );
+        }
+        assert_eq!(limiter.recent_count(), 6);
+        // 7th crash within 60s window must pause auto-recovery.
+        assert!(!limiter.record_and_allow(t0 + std::time::Duration::from_secs(55)));
+        assert_eq!(limiter.recent_count(), 6);
+        // Once oldest crash expires past 60s, recovery is permitted again.
+        assert!(limiter.record_and_allow(t0 + std::time::Duration::from_secs(61)));
+        assert_eq!(limiter.recent_count(), 6);
     }
 }

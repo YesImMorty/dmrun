@@ -310,8 +310,8 @@ impl Vm {
         }
         let Some(mob) = self.client_mob(client) else { return };
         let usr = Value::Ref(mob);
-        // (target, proc, args): the call runs as its own task.
-        let call: (Value, String, Vec<(Option<String>, Value)>) = match msg["t"].as_str() {
+        // (target, owner, proc, args): the call runs as its own task.
+        let call: (Value, Option<dm::objtree::NodeIndex>, String, Vec<(Option<String>, Value)>) = match msg["t"].as_str() {
             Some("move") => {
                 let dir = msg["dir"].as_i64().unwrap_or(0) as i32;
                 if ![1, 2, 4, 8, 5, 6, 9, 10].contains(&dir) {
@@ -394,7 +394,7 @@ impl Vm {
                     };
                     args.push((None, val));
                 }
-                (target, verb.proc, args)
+                (target, Some(verb.owner), verb.proc, args)
             }
             Some(kind @ ("cmd" | "command")) => 'arm: {
                 // "cmd": a verb from the verb panel; "command": a raw command
@@ -419,7 +419,7 @@ impl Vm {
                     while let Some(ty) = t {
                         if self.ty(ty).procs.get("Command").is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some())) {
                             let line = if text_arg.is_empty() { verb.clone() } else { format!("{verb} {text_arg}") };
-                            break 'arm (Value::Ref(client), "Command".to_string(), vec![(None, Value::str(&line))]);
+                            break 'arm (Value::Ref(client), None, "Command".to_string(), vec![(None, Value::str(&line))]);
                         }
                         t = self.ty(ty).parent_type_index();
                     }
@@ -465,7 +465,7 @@ impl Vm {
                         })
                         .collect(),
                 };
-                (target, verb, args)
+                (target, Some(owner), verb, args)
             }
             Some(kind @ ("native_click" | "native_dblclick" | "native_mouse_down" | "native_mouse_up")) => {
                 if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
@@ -481,6 +481,7 @@ impl Vm {
                 };
                 (
                     Value::Ref(client),
+                    None,
                     proc_name.into(),
                     vec![(None, object), (None, location), (None, Value::str(control)), (None, Value::str(&params))],
                 )
@@ -531,6 +532,7 @@ impl Vm {
                 };
                 (
                     Value::Ref(client),
+                    None,
                     proc_name.into(),
                     vec![(None, object), (None, location), (None, Value::str(control)), (None, Value::str(&params))],
                 )
@@ -545,6 +547,7 @@ impl Vm {
                 let params = Self::resolve_native_params(&msg);
                 (
                     Value::Ref(client),
+                    None,
                     "MouseWheel".into(),
                     vec![
                         (None, object),
@@ -568,6 +571,7 @@ impl Vm {
                 let proc_name = if kind == "native_mouse_drag" { "MouseDrag" } else { "MouseDrop" };
                 (
                     Value::Ref(client),
+                    None,
                     proc_name.into(),
                     vec![
                         (None, src),
@@ -588,6 +592,7 @@ impl Vm {
                 let kind = if msg["double"].as_bool() == Some(true) { "DblClick" } else { "Click" };
                 (
                     Value::Ref(client),
+                    None,
                     kind.into(),
                     vec![(None, object), (None, location), (None, Value::str("mapwindow.map")), (None, Value::str(&params))],
                 )
@@ -600,6 +605,7 @@ impl Vm {
                 let params = Self::mouse_params(&msg);
                 (
                     Value::Ref(client),
+                    None,
                     "MouseWheel".into(),
                     vec![
                         (None, object),
@@ -645,7 +651,7 @@ impl Vm {
                     let name = if kind == "mouse_down" { "MouseDown" } else { "MouseUp" };
                     (name, vec![object, location, control, Value::str(&params)])
                 };
-                (Value::Ref(client), name.into(), args.into_iter().map(|v| (None, v)).collect())
+                (Value::Ref(client), None, name.into(), args.into_iter().map(|v| (None, v)).collect())
             }
             // The pointer moved onto a new object (client.MouseEntered), off one
             // (MouseExited), or over the same one (MouseMove).
@@ -659,7 +665,7 @@ impl Vm {
                     _ => "MouseMove",
                 };
                 let args = vec![object, location, Value::str("mapwindow.map"), Value::str(&params)];
-                (Value::Ref(client), name.into(), args.into_iter().map(|v| (None, v)).collect())
+                (Value::Ref(client), None, name.into(), args.into_iter().map(|v| (None, v)).collect())
             }
             // A legacy info panel tab picked: client.statpanel.
             Some("statpanel") => {
@@ -675,7 +681,7 @@ impl Vm {
                 if self.obj(id).is_none() || !self.clients.get(&client).is_some_and(|c| c.stat_ids.contains(&id)) {
                     return;
                 }
-                (Value::Ref(client), "Click".into(), vec![(None, Value::Ref(id)), (None, Value::Null), (None, Value::str("statwindow.stat")), (None, Value::str("left=1"))])
+                (Value::Ref(client), None, "Click".into(), vec![(None, Value::Ref(id)), (None, Value::Null), (None, Value::str("statwindow.stat")), (None, Value::str("left=1"))])
             }
             Some("winget_reply") => {
                 // Only this client's own pending winget.
@@ -775,7 +781,7 @@ impl Vm {
                     }
                     _ => Value::Null,
                 };
-                (Value::Ref(client), "Topic".into(), vec![(None, Value::str(query)), (None, params), (None, hsrc)])
+                (Value::Ref(client), None, "Topic".into(), vec![(None, Value::str(query)), (None, params), (None, hsrc)])
             }
             Some("locale") => {
                 let loc = msg["locale"].as_str().unwrap_or("en");
@@ -811,8 +817,18 @@ impl Vm {
             }
             _ => return,
         };
-        let (target, proc_name, args) = call;
-        self.top_level(move |vm| vm.call_proc(target, &proc_name, args, usr));
+        let (target, owner, proc_name, args) = call;
+        self.top_level(move |vm| {
+            let target_ty = target.as_ref().and_then(|id| vm.obj(id)).map(|o| o.ty);
+            if let Some((ty, idx)) = target_ty
+                .and_then(|t| owner.filter(|&o| !vm.is_subtype(t, o)))
+                .and_then(|o| vm.find_proc(o, &proc_name))
+            {
+                vm.invoke(ty, idx, &proc_name, target, usr, args)
+            } else {
+                vm.call_proc(target, &proc_name, args, usr)
+            }
+        });
     }
 
     pub fn server_stats_json(&self) -> serde_json::Value {
@@ -2066,5 +2082,115 @@ world/maxz = 1
         assert!(!vm.mouse_down.contains_key(&client));
         assert_eq!(vm.get_var(&Value::Ref(client), "autofire_active").unwrap().as_num(), Some(0.0));
         assert_eq!(vm.get_var(&Value::Ref(client), "mouse_up_count").unwrap().as_num(), Some(2.0));
+    }
+
+    #[test]
+    fn cross_type_verbs_dispatch_with_mob_src_and_preserve_subclass_overrides() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/obj/item/organ/taur_body
+    proc/toggle_cropping(mode as num)
+        set name = "Toggle Cropping"
+        set category = "IC"
+        var/mob/M = src
+        M.crop_hits += 1
+        M.last_mode = mode
+        M.src_matched_usr = (src == usr)
+/mob
+    icon = 'mob.dmi'
+    var/crop_hits = 0
+    var/last_mode = 0
+    var/src_matched_usr = 0
+    var/speak_log = ""
+    verb/speak()
+        speak_log = "base"
+/mob/player
+    Login()
+        loc = locate(3, 3, 1)
+        verbs += /obj/item/organ/taur_body/proc/toggle_cropping
+    speak()
+        speak_log = "player"
+/world/mob = /mob/player
+"#);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login {
+                key: "TaurPlayer".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_native_channel(tx),
+        );
+        let mob = vm.client_mob(client).unwrap();
+        vm.send_views();
+
+        // 1. Dispatch cross-type verb via "cmd" (verb panel).
+        vm.handle_input(client, &json!({"t": "cmd", "verb": "toggle-cropping", "arg": "7"}).to_string());
+        assert_eq!(vm.get_var(&Value::Ref(mob), "crop_hits").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(mob), "last_mode").unwrap().as_num(), Some(7.0));
+        assert_eq!(vm.get_var(&Value::Ref(mob), "src_matched_usr").unwrap().as_num(), Some(1.0));
+
+        // 2. Dispatch cross-type verb via "command" (raw command line using set name alias).
+        vm.handle_input(client, &json!({"t": "command", "text": "Toggle-Cropping 13"}).to_string());
+        assert_eq!(vm.get_var(&Value::Ref(mob), "crop_hits").unwrap().as_num(), Some(2.0));
+        assert_eq!(vm.get_var(&Value::Ref(mob), "last_mode").unwrap().as_num(), Some(13.0));
+
+        // 3. Dispatch cross-type verb via "native_verb" (native client wire verb ID).
+        let (crop_id, speak_id) = {
+            let native = vm.clients.get(&client).and_then(|c| c.native.as_ref()).unwrap();
+            let find_id = |proc_name: &str| {
+                native
+                    .mob_verb_ids
+                    .iter()
+                    .copied()
+                    .find(|&id| {
+                        let idx = usize::from(id - super::super::native_view::FIRST_VERB);
+                        native.verbs[idx].proc == proc_name
+                    })
+                    .unwrap_or_else(|| panic!("missing native verb {proc_name}"))
+            };
+            (find_id("toggle_cropping"), find_id("speak"))
+        };
+        vm.handle_input(
+            client,
+            &json!({
+                "t": "native_verb",
+                "src_kind": 2,
+                "src": mob.0,
+                "id": crop_id,
+                "args": [{"kind": "num", "v": 21}]
+            })
+            .to_string(),
+        );
+        assert_eq!(vm.get_var(&Value::Ref(mob), "crop_hits").unwrap().as_num(), Some(3.0));
+        assert_eq!(vm.get_var(&Value::Ref(mob), "last_mode").unwrap().as_num(), Some(21.0));
+        assert_eq!(vm.get_var(&Value::Ref(mob), "src_matched_usr").unwrap().as_num(), Some(1.0));
+
+        // 4. Inherited mob verb overridden on /mob/player still calls the subclass override
+        //    for both "cmd" and "native_verb".
+        vm.handle_input(client, &json!({"t": "cmd", "verb": "speak"}).to_string());
+        let log1 = vm.get_var(&Value::Ref(mob), "speak_log").unwrap();
+        assert_eq!(vm.flat(&log1).as_ref(), "player");
+
+        vm.set_var(&Value::Ref(mob), "speak_log", Value::str("")).unwrap();
+        vm.handle_input(
+            client,
+            &json!({
+                "t": "native_verb",
+                "src_kind": 2,
+                "src": mob.0,
+                "id": speak_id,
+                "args": []
+            })
+            .to_string(),
+        );
+        let log2 = vm.get_var(&Value::Ref(mob), "speak_log").unwrap();
+        assert_eq!(vm.flat(&log2).as_ref(), "player");
     }
 }

@@ -23,8 +23,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -32,10 +34,11 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, ContextMenuRequestedEventHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, take_pwstr,
+    FocusChangedEventHandler, MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    take_pwstr,
 };
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionScaleTransform,
     IDCompositionTarget, IDCompositionTransform, IDCompositionVisual, IDCompositionVisual2,
@@ -46,6 +49,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Input::Ime::{
+    IMC_SETCONVERSIONMODE, IMC_SETOPENSTATUS, IME_CMODE_FULLSHAPE, IME_CMODE_NATIVE,
+    ImmGetDefaultIMEWnd,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
@@ -54,9 +61,11 @@ use windows::Win32::UI::WindowsAndMessaging::SetClassLongPtrW;
 #[cfg(target_pointer_width = "32")]
 use windows::Win32::UI::WindowsAndMessaging::SetClassLongW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GCLP_HBRBACKGROUND, GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindowLongW, HWND_TOP,
-    IsZoomed, SW_HIDE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos, ShowWindow, WS_MAXIMIZE,
+    EnumChildWindows, GCLP_HBRBACKGROUND, GUITHREADINFO, GWL_STYLE, GetClientRect,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId, HWND_TOP,
+    IsZoomed, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_HIDE, SW_RESTORE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SetWindowLongW, SetWindowPos, ShowWindow, WM_IME_CONTROL, WS_MAXIMIZE,
 };
 use windows_core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
 
@@ -273,12 +282,21 @@ pub fn sync_fullscreen_dwm_chrome(window: &winit::window::Window, fullscreen: bo
 }
 
 use super::{
-    default_user_data_dir, NativeWebViewConfig, NativeWebViewEvent, WebViewModifierKeys,
-    WebViewMouseButton, WebViewMouseEventKind,
+    default_user_data_dir, NativeWebViewConfig, NativeWebViewEvent, ProcessCrashRateLimiter,
+    WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind,
 };
 
 const XBUTTON1_DATA: u32 = 1;
 const XBUTTON2_DATA: u32 = 2;
+
+// Win32 `immdev.h` `WM_IME_CONTROL` query commands (not re-exported by `windows` crate metadata;
+// `IMC_SETCONVERSIONMODE = 0x0002` and `IMC_SETOPENSTATUS = 0x0006` come from `Win32::UI::Input::Ime`).
+const IMC_GETCONVERSIONMODE: usize = 0x0001;
+const IMC_GETOPENSTATUS: usize = 0x0005;
+const IME_SEND_TIMEOUT_MS: u32 = 50;
+
+const PROCESS_FAILED_WINDOW: Duration = Duration::from_secs(60);
+const PROCESS_FAILED_MAX_RECOVERIES: usize = 6;
 
 enum PendingContent {
     Url(String),
@@ -290,15 +308,21 @@ struct AsyncWebViewState {
     comp_controller: Option<ICoreWebView2CompositionController>,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
+    user_data_dir: PathBuf,
+    browser_args: String,
+    last_url: Option<String>,
     allowed_origin: Option<String>,
     pending_content: Option<PendingContent>,
     pending_scripts: VecDeque<String>,
     visible: bool,
+    webview_has_focus: bool,
     width: u32,
     height: u32,
     scale_factor: f64,
     enable_devtools: bool,
     ready: bool,
+    recovering: bool,
+    crash_limiter: ProcessCrashRateLimiter,
     last_system_cursor_id: Option<u32>,
     events: VecDeque<NativeWebViewEvent>,
 }
@@ -399,7 +423,6 @@ impl WindowsDCompHost {
             .clone()
             .unwrap_or_else(|| default_user_data_dir("webview2"));
         let _ = fs::create_dir_all(&user_data_dir);
-        let user_data_h = HSTRING::from(user_data_dir.as_os_str());
 
         // Disable Chromium occlusion/background throttling so DirectComposition visuals stay
         // live even on non-active private desktops or partially covered windows, and disable
@@ -415,11 +438,6 @@ impl WindowsDCompHost {
                 browser_args.push_str(trimmed);
             }
         }
-        let env_opts = CoreWebView2EnvironmentOptions::default();
-        unsafe {
-            env_opts.set_additional_browser_arguments(browser_args);
-        }
-        let env_opts_iface: ICoreWebView2EnvironmentOptions = env_opts.into();
 
         let (init_w, init_h) = client_rect_physical_size(hwnd)
             .map(|(w, h)| (w as u32, h as u32))
@@ -433,103 +451,30 @@ impl WindowsDCompHost {
             comp_controller: None,
             controller: None,
             webview: None,
+            user_data_dir,
+            browser_args,
+            last_url: config.initial_url.clone(),
             allowed_origin,
             pending_content: config.initial_url.map(PendingContent::Url),
             pending_scripts: VecDeque::new(),
             visible: config.initial_visible,
+            webview_has_focus: false,
             width: init_w.max(1),
             height: init_h.max(1),
             scale_factor: config.scale_factor.max(0.5),
             enable_devtools: config.enable_devtools,
             ready: false,
+            recovering: false,
+            crash_limiter: ProcessCrashRateLimiter::new(
+                PROCESS_FAILED_WINDOW,
+                PROCESS_FAILED_MAX_RECOVERIES,
+            ),
             last_system_cursor_id: None,
             events: VecDeque::new(),
         }));
 
         // 2. Non-blocking WebView2 Environment -> CompositionController creation on STA message loop.
-        let state_env = Rc::clone(&state);
-        let ui_visual_env = ui_visual.clone();
-        let dcomp_env = dcomp_device.clone();
-        let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-            move |hr, env_opt| {
-                if let Err(err) = hr {
-                    state_env.borrow_mut().events.push_back(NativeWebViewEvent::Error(
-                        format!("CreateCoreWebView2EnvironmentWithOptions failed: {err}"),
-                    ));
-                    return Ok(());
-                }
-                let Some(env) = env_opt else {
-                    state_env.borrow_mut().events.push_back(NativeWebViewEvent::Error(
-                        "CreateCoreWebView2EnvironmentWithOptions returned null environment".into(),
-                    ));
-                    return Ok(());
-                };
-                state_env.borrow_mut().env = Some(env.clone());
-
-                let env3: ICoreWebView2Environment3 = match env.cast() {
-                    Ok(e3) => e3,
-                    Err(err) => {
-                        state_env.borrow_mut().events.push_back(NativeWebViewEvent::Error(
-                            format!("QueryInterface(ICoreWebView2Environment3) failed: {err}"),
-                        ));
-                        return Ok(());
-                    }
-                };
-
-                let state_comp = Rc::clone(&state_env);
-                let ui_visual_comp = ui_visual_env.clone();
-                let dcomp_comp = dcomp_env.clone();
-                let comp_handler =
-                    CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
-                        move |hr2, comp_opt| {
-                            if let Err(err) = hr2 {
-                                state_comp.borrow_mut().events.push_back(NativeWebViewEvent::Error(
-                                    format!("CreateCoreWebView2CompositionController failed: {err}"),
-                                ));
-                                return Ok(());
-                            }
-                            let Some(comp) = comp_opt else {
-                                state_comp.borrow_mut().events.push_back(NativeWebViewEvent::Error(
-                                    "CreateCoreWebView2CompositionController returned null".into(),
-                                ));
-                                return Ok(());
-                            };
-                            if let Err(err) = finish_composition_setup(
-                                hwnd,
-                                &state_comp,
-                                &ui_visual_comp,
-                                &dcomp_comp,
-                                comp,
-                            ) {
-                                state_comp
-                                    .borrow_mut()
-                                    .events
-                                    .push_back(NativeWebViewEvent::Error(err));
-                            }
-                            Ok(())
-                        },
-                    ));
-
-                unsafe {
-                    if let Err(err) = env3.CreateCoreWebView2CompositionController(hwnd, &comp_handler) {
-                        state_env.borrow_mut().events.push_back(NativeWebViewEvent::Error(
-                            format!("CreateCoreWebView2CompositionController call failed: {err}"),
-                        ));
-                    }
-                }
-                Ok(())
-            },
-        ));
-
-        unsafe {
-            CreateCoreWebView2EnvironmentWithOptions(
-                PCWSTR::null(),
-                PCWSTR(user_data_h.as_ptr()),
-                &env_opts_iface,
-                &env_handler,
-            )
-            .map_err(|e| format!("CreateCoreWebView2EnvironmentWithOptions call failed: {e}"))?;
-        }
+        start_webview2_environment_creation(hwnd, &state, &ui_visual, &dcomp_device)?;
 
         let map_scale_transform = unsafe { dcomp_device.CreateScaleTransform().ok() };
         Ok(Self {
@@ -599,6 +544,7 @@ impl WindowsDCompHost {
 
     pub fn navigate(&mut self, url: &str) -> Result<(), String> {
         let mut st = self.state.borrow_mut();
+        st.last_url = Some(url.to_string());
         if st.allowed_origin.is_none() {
             st.allowed_origin = extract_loopback_origin(url);
         }
@@ -670,7 +616,9 @@ impl WindowsDCompHost {
                     .map_err(|e| format!("ICoreWebView2Controller::SetIsVisible failed: {e}"))?;
                 if visible {
                     let _ = ctrl.NotifyParentWindowPositionChanged();
-                    let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    if self.is_parent_window_foreground() {
+                        let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
                 } else {
                     // Restore keyboard focus back to the main winit HWND for egui Launcher inputs.
                     let _ = SetFocus(Some(self.hwnd));
@@ -731,9 +679,14 @@ impl WindowsDCompHost {
         phys_y: f32,
         mods: WebViewModifierKeys,
     ) -> Result<(), String> {
-        let (comp_opt, visible) = {
+        let (comp_opt, ctrl_opt, visible, webview_has_focus) = {
             let st = self.state.borrow();
-            (st.comp_controller.clone(), st.visible)
+            (
+                st.comp_controller.clone(),
+                st.controller.clone(),
+                st.visible,
+                st.webview_has_focus,
+            )
         };
         if !visible {
             return Ok(());
@@ -741,6 +694,16 @@ impl WindowsDCompHost {
         let Some(comp) = comp_opt else {
             return Ok(());
         };
+        if matches!(kind, WebViewMouseEventKind::Down(_))
+            && !webview_has_focus
+            && self.is_parent_window_foreground()
+        {
+            if let Some(ctrl) = ctrl_opt {
+                unsafe {
+                    let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+            }
+        }
         let point = POINT {
             x: phys_x.round() as i32,
             y: phys_y.round() as i32,
@@ -837,7 +800,7 @@ impl WindowsDCompHost {
             let st = self.state.borrow();
             (st.controller.clone(), st.visible)
         };
-        if focused && visible {
+        if focused && visible && self.is_parent_window_foreground() {
             if let Some(ctrl) = controller {
                 unsafe {
                     let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
@@ -845,6 +808,132 @@ impl WindowsDCompHost {
             }
         }
         Ok(())
+    }
+
+    /// Switch active Windows IME(s) on this window and its WebView2 child HWNDs back to
+    /// alphanumeric / English mode using non-blocking `SendMessageTimeoutW(WM_IME_CONTROL, ...)`.
+    ///
+    /// Called when DOM keyboard focus returns to the non-editable SS13 map stage (`StageFocus(true)`),
+    /// preventing Microsoft Pinyin / CJK IMEs from staying stuck in Chinese composition mode after
+    /// closing chat, prompt modals, or TGUI windows.
+    pub fn switch_ime_to_alphanumeric(&self) {
+        if !self.is_parent_window_foreground() {
+            return;
+        }
+        fn push_unique_hwnd(list: &mut Vec<HWND>, h: HWND) {
+            if !h.is_invalid() && !list.iter().any(|existing| *existing == h) {
+                list.push(h);
+            }
+        }
+        unsafe extern "system" fn enum_children(child: HWND, lparam: LPARAM) -> BOOL {
+            if lparam.0 != 0 && !child.is_invalid() {
+                let list = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+                if !list.iter().any(|existing| *existing == child) {
+                    list.push(child);
+                }
+            }
+            BOOL(1)
+        }
+
+        unsafe {
+            let mut targets: Vec<HWND> = Vec::with_capacity(8);
+            let mut seen_tids: Vec<u32> = Vec::with_capacity(4);
+            let mut push_thread_focus = |tid: u32, targets: &mut Vec<HWND>| {
+                if tid == 0 || seen_tids.contains(&tid) {
+                    return;
+                }
+                seen_tids.push(tid);
+                let mut gti = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetGUIThreadInfo(tid, &mut gti).is_ok() {
+                    push_unique_hwnd(targets, gti.hwndFocus);
+                }
+            };
+
+            // 1. Focused HWND on the parent window's GUI thread.
+            let parent_tid = GetWindowThreadProcessId(self.hwnd, None);
+            push_thread_focus(parent_tid, &mut targets);
+
+            // 2. All child HWNDs under `self.hwnd` (e.g. WebView2's `Chrome_WidgetWin_0` /
+            //    `Chrome_RenderWidgetHostHWND`) and each unique child thread's focused HWND.
+            let mut children: Vec<HWND> = Vec::new();
+            let _ = EnumChildWindows(
+                Some(self.hwnd),
+                Some(enum_children),
+                LPARAM(std::ptr::from_mut(&mut children) as isize),
+            );
+            for child in children {
+                let child_tid = GetWindowThreadProcessId(child, None);
+                push_thread_focus(child_tid, &mut targets);
+                push_unique_hwnd(&mut targets, child);
+            }
+
+            // 3. Parent HWND itself as fallback.
+            push_unique_hwnd(&mut targets, self.hwnd);
+
+            // 4. Deduplicate default IME windows and switch each back to alphanumeric mode.
+            let mut ime_wnds: Vec<HWND> = Vec::with_capacity(targets.len());
+            for target in targets {
+                let ime_wnd = ImmGetDefaultIMEWnd(target);
+                push_unique_hwnd(&mut ime_wnds, ime_wnd);
+            }
+
+            let flags = SMTO_ABORTIFHUNG | SMTO_NORMAL;
+            let clear_mask = (IME_CMODE_NATIVE.0 | IME_CMODE_FULLSHAPE.0) as usize;
+            for ime_wnd in ime_wnds {
+                let mut conv_mode: usize = 0;
+                if SendMessageTimeoutW(
+                    ime_wnd,
+                    WM_IME_CONTROL,
+                    WPARAM(IMC_GETCONVERSIONMODE),
+                    LPARAM(0),
+                    flags,
+                    IME_SEND_TIMEOUT_MS,
+                    Some(&mut conv_mode),
+                )
+                .0 != 0
+                {
+                    let next_mode = conv_mode & !clear_mask;
+                    if next_mode != conv_mode {
+                        let _ = SendMessageTimeoutW(
+                            ime_wnd,
+                            WM_IME_CONTROL,
+                            WPARAM(IMC_SETCONVERSIONMODE as usize),
+                            LPARAM(next_mode as isize),
+                            flags,
+                            IME_SEND_TIMEOUT_MS,
+                            None,
+                        );
+                    }
+                }
+
+                let mut open_status: usize = 0;
+                if SendMessageTimeoutW(
+                    ime_wnd,
+                    WM_IME_CONTROL,
+                    WPARAM(IMC_GETOPENSTATUS),
+                    LPARAM(0),
+                    flags,
+                    IME_SEND_TIMEOUT_MS,
+                    Some(&mut open_status),
+                )
+                .0 != 0
+                    && open_status != 0
+                {
+                    let _ = SendMessageTimeoutW(
+                        ime_wnd,
+                        WM_IME_CONTROL,
+                        WPARAM(IMC_SETOPENSTATUS as usize),
+                        LPARAM(0),
+                        flags,
+                        IME_SEND_TIMEOUT_MS,
+                        None,
+                    );
+                }
+            }
+        }
     }
 
     pub fn poll_events(&mut self) -> Vec<NativeWebViewEvent> {
@@ -935,6 +1024,161 @@ fn apply_bounds_and_scale(
             .map_err(|e| format!("ICoreWebView2Controller::SetBounds failed: {e}"))?;
     }
     Ok((w, h))
+}
+
+fn start_webview2_environment_creation(
+    hwnd: HWND,
+    state: &Rc<RefCell<AsyncWebViewState>>,
+    ui_visual: &IDCompositionVisual,
+    dcomp_device: &IDCompositionDesktopDevice,
+) -> Result<(), String> {
+    let (user_data_dir, browser_args) = {
+        let st = state.borrow();
+        (st.user_data_dir.clone(), st.browser_args.clone())
+    };
+    let _ = fs::create_dir_all(&user_data_dir);
+    let user_data_h = HSTRING::from(user_data_dir.as_os_str());
+
+    let env_opts = CoreWebView2EnvironmentOptions::default();
+    unsafe {
+        env_opts.set_additional_browser_arguments(browser_args);
+    }
+    let env_opts_iface: ICoreWebView2EnvironmentOptions = env_opts.into();
+
+    let state_env = Rc::clone(state);
+    let ui_visual_env = ui_visual.clone();
+    let dcomp_env = dcomp_device.clone();
+    let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+        move |hr, env_opt| {
+            if let Err(err) = hr {
+                let mut st = state_env.borrow_mut();
+                st.recovering = false;
+                st.events.push_back(NativeWebViewEvent::Error(format!(
+                    "CreateCoreWebView2EnvironmentWithOptions failed: {err}"
+                )));
+                return Ok(());
+            }
+            let Some(env) = env_opt else {
+                let mut st = state_env.borrow_mut();
+                st.recovering = false;
+                st.events.push_back(NativeWebViewEvent::Error(
+                    "CreateCoreWebView2EnvironmentWithOptions returned null environment".into(),
+                ));
+                return Ok(());
+            };
+            state_env.borrow_mut().env = Some(env.clone());
+
+            let env3: ICoreWebView2Environment3 = match env.cast() {
+                Ok(e3) => e3,
+                Err(err) => {
+                    let mut st = state_env.borrow_mut();
+                    st.recovering = false;
+                    st.events.push_back(NativeWebViewEvent::Error(format!(
+                        "QueryInterface(ICoreWebView2Environment3) failed: {err}"
+                    )));
+                    return Ok(());
+                }
+            };
+
+            let state_comp = Rc::clone(&state_env);
+            let ui_visual_comp = ui_visual_env.clone();
+            let dcomp_comp = dcomp_env.clone();
+            let comp_handler =
+                CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
+                    move |hr2, comp_opt| {
+                        if let Err(err) = hr2 {
+                            let mut st = state_comp.borrow_mut();
+                            st.recovering = false;
+                            st.events.push_back(NativeWebViewEvent::Error(format!(
+                                "CreateCoreWebView2CompositionController failed: {err}"
+                            )));
+                            return Ok(());
+                        }
+                        let Some(comp) = comp_opt else {
+                            let mut st = state_comp.borrow_mut();
+                            st.recovering = false;
+                            st.events.push_back(NativeWebViewEvent::Error(
+                                "CreateCoreWebView2CompositionController returned null".into(),
+                            ));
+                            return Ok(());
+                        };
+                        if let Err(err) = finish_composition_setup(
+                            hwnd,
+                            &state_comp,
+                            &ui_visual_comp,
+                            &dcomp_comp,
+                            comp,
+                        ) {
+                            let mut st = state_comp.borrow_mut();
+                            st.recovering = false;
+                            st.events.push_back(NativeWebViewEvent::Error(err));
+                        }
+                        Ok(())
+                    },
+                ));
+
+            unsafe {
+                if let Err(err) = env3.CreateCoreWebView2CompositionController(hwnd, &comp_handler)
+                {
+                    let mut st = state_env.borrow_mut();
+                    st.recovering = false;
+                    st.events.push_back(NativeWebViewEvent::Error(format!(
+                        "CreateCoreWebView2CompositionController call failed: {err}"
+                    )));
+                }
+            }
+            Ok(())
+        },
+    ));
+
+    unsafe {
+        CreateCoreWebView2EnvironmentWithOptions(
+            PCWSTR::null(),
+            PCWSTR(user_data_h.as_ptr()),
+            &env_opts_iface,
+            &env_handler,
+        )
+        .map_err(|e| format!("CreateCoreWebView2EnvironmentWithOptions call failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn process_failed_kind_label(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> &'static str {
+    match kind {
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => "browser_process_exited",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => "render_process_exited",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
+            "render_process_unresponsive"
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => {
+            "frame_render_process_exited"
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED => "utility_process_exited",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED => {
+            "sandbox_helper_process_exited"
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED => "gpu_process_exited",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED => {
+            "ppapi_plugin_process_exited"
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED => {
+            "ppapi_broker_process_exited"
+        }
+        _ => "unknown_process_exited",
+    }
+}
+
+fn process_failed_reason_label(reason: COREWEBVIEW2_PROCESS_FAILED_REASON) -> &'static str {
+    match reason {
+        COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED => "unexpected",
+        COREWEBVIEW2_PROCESS_FAILED_REASON_UNRESPONSIVE => "unresponsive",
+        COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED => "terminated",
+        COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED => "crashed",
+        COREWEBVIEW2_PROCESS_FAILED_REASON_LAUNCH_FAILED => "launch_failed",
+        COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY => "out_of_memory",
+        COREWEBVIEW2_PROCESS_FAILED_REASON_PROFILE_DELETED => "profile_deleted",
+        _ => "unknown",
+    }
 }
 
 fn finish_composition_setup(
@@ -1252,12 +1496,238 @@ fn finish_composition_setup(
         let _ = webview.add_NavigationCompleted(&nav_handler, &mut nav_token);
     }
 
+    // Track WebView2 Win32 focus ownership (`GotFocus` / `LostFocus`) and prevent Tab/Shift+Tab
+    // or IME popup dismissal from ejecting keyboard focus out to `winit`'s parent HWND.
+    let state_got_focus = Rc::clone(state);
+    let got_focus_handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+        state_got_focus.borrow_mut().webview_has_focus = true;
+        Ok(())
+    }));
+    let mut got_focus_token = 0i64;
+    unsafe {
+        let _ = controller.add_GotFocus(&got_focus_handler, &mut got_focus_token);
+    }
+
+    let state_lost_focus = Rc::clone(state);
+    let lost_focus_handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+        state_lost_focus.borrow_mut().webview_has_focus = false;
+        Ok(())
+    }));
+    let mut lost_focus_token = 0i64;
+    unsafe {
+        let _ = controller.add_LostFocus(&lost_focus_handler, &mut lost_focus_token);
+    }
+
+    let state_move_focus = Rc::clone(state);
+    let move_focus_handler = MoveFocusRequestedEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args {
+            let is_visible = state_move_focus.borrow().visible;
+            if is_visible {
+                unsafe {
+                    let _ = args.SetHandled(true);
+                }
+            }
+        }
+        Ok(())
+    }));
+    let mut move_focus_token = 0i64;
+    unsafe {
+        let _ = controller.add_MoveFocusRequested(&move_focus_handler, &mut move_focus_token);
+    }
+
+    // Auto-recover if WebView2 browser/renderer/GPU process crashes (e.g. Windows TSF/IME or GPU
+    // reset) so `ui_visual` never disappears permanently exposing a solid-black border.
+    let state_pf = Rc::clone(state);
+    let ui_visual_pf = ui_visual.clone();
+    let dcomp_pf = dcomp_device.clone();
+    let pf_handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+        let mut reason_opt: Option<COREWEBVIEW2_PROCESS_FAILED_REASON> = None;
+        if let Some(a) = args {
+            unsafe {
+                let _ = a.ProcessFailedKind(&mut kind);
+                if let Ok(a2) = a.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+                    let mut r = COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
+                    if a2.Reason(&mut r).is_ok() {
+                        reason_opt = Some(r);
+                    }
+                }
+            }
+        }
+        let kind_label = process_failed_kind_label(kind);
+        let reason_label = reason_opt
+            .map(process_failed_reason_label)
+            .unwrap_or("unknown");
+        tracing::error!("WebView2 ProcessFailed (kind={kind_label}, reason={reason_label})");
+
+        let is_reloadable = matches!(
+            kind,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                | COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+                | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+                | COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+        );
+        let needs_full_recreate = kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+        if !is_reloadable && !needs_full_recreate {
+            state_pf
+                .borrow_mut()
+                .events
+                .push_back(NativeWebViewEvent::ProcessFailed {
+                    kind: kind_label.to_string(),
+                    recreated: false,
+                });
+            return Ok(());
+        }
+
+        let (allow_recover, already_recovering, recent_crashes) = {
+            let mut st = state_pf.borrow_mut();
+            if st.recovering {
+                (false, true, st.crash_limiter.recent_count())
+            } else {
+                let allowed = st.crash_limiter.record_and_allow(Instant::now());
+                (allowed, false, st.crash_limiter.recent_count())
+            }
+        };
+
+        if already_recovering {
+            tracing::warn!(
+                "WebView2 ProcessFailed({kind_label}) ignored while recreation is already in flight"
+            );
+            return Ok(());
+        }
+        if !allow_recover {
+            tracing::error!(
+                "WebView2 ProcessFailed({kind_label}) hit rate limit ({recent_crashes} crashes in 60s); pausing auto-recovery"
+            );
+            state_pf
+                .borrow_mut()
+                .events
+                .push_back(NativeWebViewEvent::ProcessFailed {
+                    kind: kind_label.to_string(),
+                    recreated: false,
+                });
+            return Ok(());
+        }
+
+        let mut reload_ok = false;
+        if is_reloadable {
+            let (wv_opt, ctrl_opt, last_url, w, h, scale) = {
+                let st = state_pf.borrow();
+                (
+                    sender.or_else(|| st.webview.clone()),
+                    st.controller.clone(),
+                    st.last_url.clone(),
+                    st.width,
+                    st.height,
+                    st.scale_factor,
+                )
+            };
+            if let Some(wv) = wv_opt {
+                let reloaded = unsafe { wv.Reload() }.is_ok()
+                    || last_url.as_deref().is_some_and(|url| {
+                        let h_url = HSTRING::from(url);
+                        unsafe { wv.Navigate(PCWSTR(h_url.as_ptr())) }.is_ok()
+                    });
+                if reloaded {
+                    if let Some(ctrl) = ctrl_opt {
+                        let synced = apply_bounds_and_scale(hwnd, &ctrl, w, h, scale).ok();
+                        unsafe {
+                            if let Ok(ctrl2) = ctrl.cast::<ICoreWebView2Controller2>() {
+                                let _ = ctrl2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                                    A: 0,
+                                    R: 0,
+                                    G: 0,
+                                    B: 0,
+                                });
+                            }
+                            let _ = ctrl.NotifyParentWindowPositionChanged();
+                        }
+                        if let Some((nw, nh)) = synced {
+                            let mut st = state_pf.borrow_mut();
+                            st.width = nw;
+                            st.height = nh;
+                        }
+                    }
+                    unsafe {
+                        let _ = dcomp_pf.Commit();
+                    }
+                    reload_ok = true;
+                    tracing::warn!("WebView2 ProcessFailed({kind_label}): reloaded WebView cleanly");
+                }
+            }
+        }
+
+        let mut recreated = false;
+        if needs_full_recreate || !reload_ok {
+            tracing::warn!(
+                "WebView2 ProcessFailed({kind_label}): tearing down dead controller and recreating WebView2 environment"
+            );
+            let (old_comp, old_ctrl, old_wv, old_env) = {
+                let mut st = state_pf.borrow_mut();
+                st.ready = false;
+                st.webview_has_focus = false;
+                st.recovering = true;
+                if st.pending_content.is_none() {
+                    st.pending_content = st.last_url.clone().map(PendingContent::Url);
+                }
+                (
+                    st.comp_controller.take(),
+                    st.controller.take(),
+                    st.webview.take(),
+                    st.env.take(),
+                )
+            };
+            if let Some(comp_old) = old_comp {
+                unsafe {
+                    let _ = comp_old.SetRootVisualTarget(None::<&IUnknown>);
+                }
+                drop(comp_old);
+            }
+            if let Some(ctrl_old) = old_ctrl {
+                unsafe {
+                    let _ = ctrl_old.Close();
+                }
+                drop(ctrl_old);
+            }
+            drop(old_wv);
+            drop(old_env);
+            unsafe {
+                let _ = dcomp_pf.Commit();
+            }
+            match start_webview2_environment_creation(hwnd, &state_pf, &ui_visual_pf, &dcomp_pf) {
+                Ok(()) => {
+                    recreated = true;
+                }
+                Err(err) => {
+                    let mut st = state_pf.borrow_mut();
+                    st.recovering = false;
+                    st.events.push_back(NativeWebViewEvent::Error(format!(
+                        "WebView2 recovery after {kind_label} failed: {err}"
+                    )));
+                }
+            }
+        }
+
+        state_pf
+            .borrow_mut()
+            .events
+            .push_back(NativeWebViewEvent::ProcessFailed {
+                kind: kind_label.to_string(),
+                recreated,
+            });
+        Ok(())
+    }));
+    let mut pf_token = 0i64;
+    unsafe {
+        let _ = webview.add_ProcessFailed(&pf_handler, &mut pf_token);
+    }
+
     unsafe {
         controller
             .SetIsVisible(visible)
             .map_err(|e| format!("SetIsVisible(init) failed: {e}"))?;
         let _ = controller.NotifyParentWindowPositionChanged();
-        if visible {
+        if visible && GetForegroundWindow() == hwnd {
             let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         }
     }
@@ -1266,6 +1736,7 @@ fn finish_composition_setup(
         unsafe {
             match content {
                 PendingContent::Url(url) => {
+                    state.borrow_mut().last_url = Some(url.clone());
                     let h = HSTRING::from(url.as_str());
                     webview
                         .Navigate(PCWSTR(h.as_ptr()))
@@ -1304,6 +1775,7 @@ fn finish_composition_setup(
     st.controller = Some(controller);
     st.webview = Some(webview);
     st.ready = true;
+    st.recovering = false;
     st.events.push_back(NativeWebViewEvent::Ready);
     Ok(())
 }

@@ -162,6 +162,7 @@ struct CachedNativeRow {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct NativeVerb {
+    pub owner: dm::objtree::NodeIndex,
     pub proc: String,
     pub name: String,
     pub desc: String,
@@ -1192,6 +1193,7 @@ impl Vm {
                 (mask, tail)
             }).collect();
             Some(NativeVerb {
+                owner,
                 name: settings.display.clone().unwrap_or_else(|| proc.replace('_', " ")),
                 desc: settings.desc.clone().unwrap_or_default(),
                 category: settings.category.clone().unwrap_or_default(),
@@ -1976,19 +1978,23 @@ mod tests {
             (0..hx.len()).step_by(2).map(|i| u8::from_str_radix(&hx[i..i + 2], 16).unwrap()).collect()
         };
 
+        let dummy_owner = dm::objtree::NodeIndex::new(0);
         let ctx_atom = NativeVerb {
+            owner: dummy_owner,
             proc: "ctx_atom".into(), name: "Ctx Atom".into(), desc: String::new(), category: String::new(),
             hidden: true, instant: false, popup_menu: true, args: vec![(0x0123, [0x7f, 0x10])],
         };
         assert_eq!(ctx_atom.definition(30), hex_at(10, 17));
 
         let mob_action = NativeVerb {
+            owner: dummy_owner,
             proc: "mob_action".into(), name: "Mob Action".into(), desc: "Mob test".into(), category: "IC".into(),
             hidden: false, instant: false, popup_menu: true, args: vec![(0x04, [125, 1]), (0x08, [125, 1])],
         };
         assert_eq!(mob_action.definition(26), hex_at(14, 17));
 
         let no_popup = NativeVerb {
+            owner: dummy_owner,
             proc: "no_popup".into(), name: "No Popup".into(), desc: String::new(), category: String::new(),
             hidden: false, instant: false, popup_menu: false, args: Vec::new(),
         };
@@ -1998,12 +2004,14 @@ mod tests {
         assert_eq!(hid_nopopup.definition(18), hex_at(22, 17));
 
         let vis_inst = NativeVerb {
+            owner: dummy_owner,
             proc: "vis_inst".into(), name: "Vis Inst".into(), desc: String::new(), category: String::new(),
             hidden: false, instant: true, popup_menu: true, args: Vec::new(),
         };
         assert_eq!(vis_inst.definition(17), hex_at(23, 17));
 
         let key_down = NativeVerb {
+            owner: dummy_owner,
             proc: "keyDown".into(), name: "keyDown".into(), desc: String::new(), category: String::new(),
             hidden: true, instant: true, popup_menu: true,
             args: vec![(0x04, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1]), (0x08, [125, 1])],

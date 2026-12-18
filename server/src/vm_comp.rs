@@ -632,6 +632,11 @@ impl<'a> CompProc<'a> {
                             }
                         }
                     }
+                    if arm_i > 0 {
+                        let cond_loc_idx = bctx.locs.len() as u32;
+                        bctx.locs.push(cond.location);
+                        bctx.emit(Op::Stmt(cond_loc_idx));
+                    }
                     self.emit_expr(bctx, &cond.elem)?;
                     let jf = bctx.emit(Op::JumpIfFalse(0));
                     bctx.emit(Op::StmtEnd);
@@ -5138,5 +5143,66 @@ var/global/G_HOT = 42
         assert_eq!(vm.initial_type_var(ty_unit, "hp").unwrap().as_num(), Some(200.0));
         assert_eq!(vm.initial_type_var(ty_unit, "armor").unwrap().as_num(), Some(25.0));
         assert_eq!(vm.type_var_default(ty_boss, "hp").unwrap().as_num(), Some(500.0));
+    }
+
+    #[test]
+    fn else_if_condition_runtime_error_reports_else_if_line() {
+        let code = "\
+/datum/probe
+    proc/truthy_no()
+        return 0
+
+/proc/check_arms(a, b, c)
+    if(a)
+        return 1
+    else if(b.truthy_no())
+        return 2
+    else if(c.truthy_no())
+        return 3
+    return 0
+
+/proc/check_folded(b)
+    if(0)
+        return 1
+    else if(b.truthy_no())
+        return 2
+    return 0
+";
+        let mut vm = vm_for(code);
+        vm.vm_enabled = true;
+        compile_global(&mut vm, "check_arms");
+        compile_global(&mut vm, "check_folded");
+
+        let probe_ty = vm.find_type("/datum/probe").unwrap();
+        let probe = vm.instantiate(probe_ty).unwrap();
+        let mut frame = crate::interp::Frame::new(Value::Null, Value::Null);
+        // Propagate runtime errors directly so we inspect RtError.loc independent of DEBUG.
+        vm.try_depth = 1;
+
+        // First `else if` condition is on line 8 (not opening `if` on line 6).
+        let err1 = vm
+            .call_global_pub(
+                &mut frame,
+                "check_arms",
+                vec![(None, Value::Num(0.0)), (None, Value::Null), (None, Value::Null)],
+            )
+            .expect_err("first else if must fail on null.truthy_no()");
+        assert_eq!(err1.loc.map(|l| l.line), Some(8), "err1={err1:?}");
+
+        // Second `else if` condition is on line 10.
+        let err2 = vm
+            .call_global_pub(
+                &mut frame,
+                "check_arms",
+                vec![(None, Value::Num(0.0)), (None, Value::Ref(probe)), (None, Value::Null)],
+            )
+            .expect_err("second else if must fail on null.truthy_no()");
+        assert_eq!(err2.loc.map(|l| l.line), Some(10), "err2={err2:?}");
+
+        // `else if` after dead constant-folded `if(0)` still reports line 17 (not line 15).
+        let err3 = vm
+            .call_global_pub(&mut frame, "check_folded", vec![(None, Value::Null)])
+            .expect_err("else if after folded if(0) must fail on null.truthy_no()");
+        assert_eq!(err3.loc.map(|l| l.line), Some(17), "err3={err3:?}");
     }
 }

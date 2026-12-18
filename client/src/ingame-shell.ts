@@ -1117,6 +1117,17 @@ export abstract class InGameShellController {
     if (!this.host.native && ready && w.docked === 'stat') showInitialStatusPanel();
   }
 
+  protected blurWindowFrame(w: GameWindow): void {
+    const state = this.frameOutput.get(w.frame);
+    if (!state || (!state.ready && !state.dockReady)) return;
+    try {
+      w.frame.contentWindow?.postMessage(
+        { dmrunBlur: true, generation: state.gen },
+        '*',
+      );
+    } catch { /* detached or cross-origin */ }
+  }
+
   protected updateWindowInput(w: GameWindow, visible: boolean): void {
     // Passive popups such as Tooltip must never steal clicks or map hover underneath;
     // empty `about:blank` map-only popups (`winclone("popupwindow", ...)` with no HTML)
@@ -1127,9 +1138,17 @@ export abstract class InGameShellController {
     if (!visible || inert) {
       this.panelKeys.release(this.frameOutput.get(w.frame));
       this.releaseFrameWalk(w.frame);
+      this.blurWindowFrame(w);
     }
-    if ((!visible || inert) && w.box.contains(this.doc.activeElement)) this.focusMap();
-    if (mapOnly && this.doc.activeElement === w.frame) this.focusMap();
+    if ((!visible || inert) && w.box.contains(this.doc.activeElement)) {
+      (this.doc.activeElement as HTMLElement | null)?.blur?.();
+      this.focusMap();
+    }
+    if (mapOnly && this.doc.activeElement === w.frame) {
+      this.blurWindowFrame(w);
+      w.frame.blur?.();
+      this.focusMap();
+    }
     w.box.inert = inert;
     w.box.style.pointerEvents = disabled ? 'none' : '';
     w.box.classList.toggle('win-map-only', mapOnly);
@@ -1665,9 +1684,13 @@ export abstract class InGameShellController {
     if (w) {
       this.panelKeys.release(this.frameOutput.get(w.frame));
       this.releaseFrameWalk(w.frame);
+      this.blurWindowFrame(w);
     }
     if (byPlayer && w?.onClose) this.send({ t: 'command', text: w.onClose });
-    if (w && (w.box.contains(this.doc.activeElement) || w.restoreButton === this.doc.activeElement)) this.focusMap();
+    if (w && (w.box.contains(this.doc.activeElement) || w.restoreButton === this.doc.activeElement)) {
+      (this.doc.activeElement as HTMLElement | null)?.blur?.();
+      this.focusMap();
+    }
     if (w?.docked) this.show(w, false);
     this.floating.unregister(id);
     w?.restoreButton?.remove();
@@ -2066,6 +2089,10 @@ export abstract class InGameShellController {
     const answer = (value: string | null) => {
       if (!back.classList.contains('modal')) return;
       back.className = 'modal-closing';
+      const active = this.doc.activeElement as HTMLElement | null;
+      if (active && back.contains(active)) {
+        active.blur?.();
+      }
       if (this.animatePrompts) {
         back.inert = true;
         setTimeout(() => back.remove(), 120);

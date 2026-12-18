@@ -611,6 +611,14 @@ if (window.__dmrunTgui) (function () {
       });
     }
   });
+  window.addEventListener('message', function (e) {
+    if (e.source !== parent || !e.data || e.data.dmrunBlur !== true) return;
+    if (e.data.generation !== undefined && e.data.generation !== window.__dmrunDocument) return;
+    var active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && typeof active.blur === 'function') {
+      try { active.blur(); } catch (_) {}
+    }
+  });
   document.addEventListener('click', function (e) {
     if (!dmrunNativeFocus || !dmrunIsHiddenFocusSink(dmrunLastFocusTarget)) return;
     if (document.activeElement && document.activeElement !== document.body && document.activeElement !== document.documentElement) return;
@@ -1551,12 +1559,22 @@ window.addEventListener('keydown', function (e) {
       heldAlt.delete(e.code || e.key);
       if (!heldAlt.size) setWalk(false);
     }, true);
-    document.addEventListener('focusin', function (e) { if (walkControl(e.target)) endMovement(); }, true);
+    document.addEventListener('focusin', function (e) {
+      if (walkControl(e.target)) endMovement();
+      else composing = false;
+    }, true);
+    document.addEventListener('focusout', function () { composing = false; }, true);
     document.addEventListener('compositionstart', function () { composing = true; endMovement(); }, true);
     document.addEventListener('compositionend', function () { composing = false; }, true);
     document.addEventListener('visibilitychange', function () { if (document.hidden) endMovement(); });
     window.addEventListener('blur', function () { composing = false; endMovement(); });
     window.addEventListener('pagehide', function () { endMovement(); });
+    window.addEventListener('message', function (e) {
+      if (e.source !== parent || !e.data || e.data.dmrunBlur !== true) return;
+      if (e.data.generation !== undefined && e.data.generation !== window.__dmrunDocument) return;
+      composing = false;
+      endMovement();
+    });
   }
   function isBlockedShortcut(e, fCode) {
     if (fCode) return true;

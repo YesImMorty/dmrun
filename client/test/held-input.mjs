@@ -24,23 +24,48 @@ test('direct movement starts immediately and follows the latest advertised tick'
   assert.deepEqual(moves, [4, 4, 4]);
 });
 
-test('direct movement tracks physical keys, combines diagonals and can be cleared', ({ mock }) => {
+test('direct movement tracks physical keys, combines diagonals immediately and can be cleared', ({ mock }) => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   mock.method(performance, 'now', () => Date.now());
   const moves = [];
   const held = new HeldMovement(dir => moves.push(dir), () => undefined);
   held.press('ArrowRight');
-  held.press('KeyD');
-  held.press('ArrowUp');
+  held.press('KeyD'); // Same-direction alias does not send a duplicate move.
+  assert.deepEqual(moves, [4]);
+  held.press('ArrowUp'); // Direction change to NE sends immediately and reschedules.
+  assert.deepEqual(moves, [4, 5]);
   assert.equal(held.release('ArrowRight'), true);
   assert.equal(held.release('ArrowRight'), false);
   mock.timers.tick(49);
-  assert.deepEqual(moves, [4]);
-  mock.timers.tick(1);
   assert.deepEqual(moves, [4, 5]);
+  mock.timers.tick(1);
+  assert.deepEqual(moves, [4, 5, 5]);
   held.clear();
   mock.timers.tick(100);
-  assert.deepEqual(moves, [4, 5]);
+  assert.deepEqual(moves, [4, 5, 5]);
+});
+
+test('HeldMovement sends immediately when rolling or changing direction (#239)', ({ mock }) => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  mock.method(performance, 'now', () => Date.now());
+  const moves = [];
+  const held = new HeldMovement(dir => moves.push(dir), () => .5);
+  held.press('KeyW');
+  assert.deepEqual(moves, [1]);
+  mock.timers.tick(20);
+  // Pressing KeyD mid-tick sends diagonal NE immediately instead of waiting 30 ms.
+  held.press('KeyD');
+  assert.deepEqual(moves, [1, 5]);
+  // Old timer from t=0 (would have fired at t=50) must be cancelled; next repeat is at t=70.
+  mock.timers.tick(49);
+  assert.deepEqual(moves, [1, 5]);
+  mock.timers.tick(1);
+  assert.deepEqual(moves, [1, 5, 5]);
+  // Releasing W and pressing S immediately changes direction to SE.
+  held.release('KeyW');
+  held.press('KeyS');
+  assert.deepEqual(moves, [1, 5, 5, 6]);
+  held.clear();
 });
 
 test('direct movement corrects small timer delays and skips missed commands', ({ mock }) => {
@@ -127,11 +152,12 @@ function inputFixture(mock, options = {}) {
   function dispatchFrom(type, target) {
     const event = new Event(type);
     Object.defineProperty(event, 'target', { value: target });
+    Object.defineProperty(event, 'composedPath', { value: () => [target, doc] });
     doc.dispatchEvent(event);
   }
 
   return {
-    doc, stage, input, macros, moves, modes, commands, focus,
+    doc, stage, input, macros, moves, modes, commands, focus, dispatchFrom,
     down: (code, attrs, target) => key('keydown', code, attrs, target),
     up: (code, attrs) => key('keyup', code, attrs),
     blur: () => { focused = false; win.dispatchEvent(new Event('blur')); },
@@ -311,10 +337,10 @@ test('IME flags allow map-stage hotkeys via physical code, suppress editable con
   assert.equal(down('KeyS', { isComposing: true }, editor).defaultPrevented, false);
   focus(fixture.stage);
 
-  // Explicit compositionstart suppresses and cancels active holds until compositionend.
+  // Explicit compositionstart on an editable control suppresses & cancels active holds until compositionend.
   down('KeyD');
-  doc.dispatchEvent(new Event('compositionstart'));
-  down('KeyS'); // Some IMEs omit isComposing on individual events during active composition.
+  fixture.dispatchFrom('compositionstart', editor);
+  down('KeyS', {}, editor);
   mock.timers.tick(500);
   assert.deepEqual(moves, [1, 8, 1, 4]);
   doc.dispatchEvent(new Event('compositionend'));
@@ -715,6 +741,61 @@ test('returning to the map with Alt held re-establishes one modifier for WASD', 
   f.up('KeyS');
   assert.deepEqual(f.commands.map(([cmd, key]) => cmd.split(' ')[0] + ' ' + key), [
     '.keydown Alt', '.keyup Alt', '.keydown Alt', '.keydown A', '.keyup A', '.keydown S', '.keyup Alt', '.keyup S',
+  ]);
+  f.input.dispose();
+});
+
+test('GameInput self-heals stuck composing on detached input and never preventDefaults bare Shift/Ctrl (#241)', ({ mock }) => {
+  const f = inputFixture(mock);
+  const { doc, stage, macros, focus, dispatchFrom, down, up, moves, commands } = f;
+  const editor = new Control(doc, ['input']);
+
+  // Non-editable compositionstart on stage must NOT lock up map movement.
+  dispatchFrom('compositionstart', stage);
+  down('KeyW');
+  up('KeyW');
+  assert.deepEqual(moves, [1]);
+
+  // Simulate an editable input removed mid-composition (no compositionend or focusout fired).
+  focus(editor);
+  dispatchFrom('compositionstart', editor);
+  editor.isConnected = false;
+  doc.activeElement = stage;
+  // Next map keydown must self-heal composing and move cleanly instead of permanently locking up.
+  down('KeyD');
+  up('KeyD');
+  assert.deepEqual(moves, [1, 4]);
+
+  // Bare Shift and Ctrl macros still run, but must NEVER call e.preventDefault() so Windows IME
+  // Shift / Ctrl+Shift language mode toggles keep working.
+  macros.set('SHIFT', { control: 'map', command: '.winset :map.right-click=true' });
+  macros.set('SHIFT+UP', { control: 'map', command: '.winset :map.right-click=false' });
+  installCatchAll(f);
+
+  const shiftEv = down('ShiftLeft', { key: 'Shift', shiftKey: true });
+  assert.equal(shiftEv.defaultPrevented, false);
+  up('ShiftLeft', { key: 'Shift', shiftKey: false });
+
+  const shiftImeEv = down('ShiftRight', { key: 'Process', keyCode: 229, shiftKey: true });
+  assert.equal(shiftImeEv.defaultPrevented, false);
+  up('ShiftRight', { key: 'Shift', shiftKey: false });
+
+  const ctrlEv = down('ControlLeft', { key: 'Control', ctrlKey: true });
+  assert.equal(ctrlEv.defaultPrevented, false);
+  up('ControlLeft', { key: 'Control', ctrlKey: false });
+
+  // Normal map hotkeys still call preventDefault().
+  const wEv = down('KeyW', { key: 'w' });
+  assert.equal(wEv.defaultPrevented, true);
+  up('KeyW', { key: 'w' });
+
+  assert.deepEqual(commands.slice(0, 6), [
+    ['.winset :map.right-click=true', 'Shift'],
+    ['.winset :map.right-click=false', 'Shift'],
+    ['.winset :map.right-click=true', 'Shift'],
+    ['.winset :map.right-click=false', 'Shift'],
+    ['.keydown [[*]]', 'Ctrl'],
+    ['.keyup [[*]]', 'Ctrl'],
   ]);
   f.input.dispose();
 });
