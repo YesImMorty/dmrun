@@ -258,7 +258,7 @@ export const EMISSIVE_RELAY_COLOR: readonly number[] = [
   0, 0, 0, 0,
 ];
 
-const STANDARD_AMBIENT_FLOOR = 0.24;
+const STANDARD_AMBIENT_FLOOR = 0.28;
 const NIGHTVISION_AMBIENT_FLOOR = 0.48;
 
 function ambientCutoffFilters(floor: number): AppearanceFilter[] {
@@ -269,10 +269,15 @@ function ambientCutoffFilters(floor: number): AppearanceFilter[] {
   ];
 }
 
+function isBaseWorldPlane(plane: number): boolean {
+  return plane >= -25 && plane <= 0;
+}
+
 function isLightingOverlayIcon(iconPath: string | undefined): boolean {
   if (!iconPath) return false;
-  const lower = iconPath.toLowerCase();
-  return lower.includes('lighting_object') || lower.includes('lighting_overlay');
+  const lower = iconPath.toLowerCase().replace(/\\/g, '/');
+  if (lower.includes('icons/obj/') || lower.includes('/obj/lighting_overlay')) return false;
+  return lower.includes('lighting_object') || lower.includes('effects/lighting_overlay');
 }
 
 function isAuxiliaryLightingIcon(iconPath: string | undefined): boolean {
@@ -336,17 +341,21 @@ function scanAppearancePlanes(
     if (usedPlanes.size < 256) usedPlanes.add(plane);
     if (app.b === 2 && additivePlanes.size < 64) additivePlanes.add(plane);
     if (
-      isLightingOverlayIcon(app.i)
-      || (plane > 0 && app.b === 2 && isAuxiliaryLightingIcon(app.i))
-    ) {
-      if (lightingPlanes.size < 32) lightingPlanes.add(plane);
-    } else if (isOverlayLightingIcon(app.i)) {
-      if (overlayLightingPlanes.size < 32) overlayLightingPlanes.add(plane);
-    } else if (
       isEmissivePlaneNumber(plane)
       || (plane <= -20 && isEmissiveColorMatrix(app.c))
     ) {
       if (emissivePlanes.size < 32) emissivePlanes.add(plane);
+    } else if (
+      ownPlane !== undefined
+      && !isBaseWorldPlane(plane)
+      && (
+        isLightingOverlayIcon(app.i)
+        || (plane > 0 && app.b === 2 && isAuxiliaryLightingIcon(app.i))
+      )
+    ) {
+      if (lightingPlanes.size < 32) lightingPlanes.add(plane);
+    } else if (isOverlayLightingIcon(app.i)) {
+      if (overlayLightingPlanes.size < 32) overlayLightingPlanes.add(plane);
     } else if (
       (plane <= -40 && plane >= -55)
       || (plane < -55 && (((-45 - plane) % 107 === 0) || isMaskOnlyIcon(app.i)))
@@ -418,7 +427,12 @@ export function synthesizeReplayPlaneMasters(
   }
   for (const lp of [...lightingPlanes]) {
     const candidate = lp + 1;
-    if (!lightingPlanes.has(candidate) && additivePlanes.has(candidate) && overlayLightingPlanes.size < 32) {
+    if (
+      !isBaseWorldPlane(candidate)
+      && !lightingPlanes.has(candidate)
+      && additivePlanes.has(candidate)
+      && overlayLightingPlanes.size < 32
+    ) {
       overlayLightingPlanes.add(candidate);
     }
   }

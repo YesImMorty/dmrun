@@ -58,7 +58,7 @@ test('synthesizeReplayPlaneMasters wires emissive cutout, two-step ambient cutof
     }],
   ];
 
-  // 1. Standard mode (default): ambient cutoff 0.24 + *RENDER_PLANE_EMISSIVE inverse mask.
+  // 1. Standard mode (default): ambient cutoff 0.28 + *RENDER_PLANE_EMISSIVE inverse mask.
   const std = synthesizeReplayPlaneMasters(atoms, 'standard');
   const plateStd = std.find(s => s[2] === 'replay_lighting_plate');
   assert.ok(plateStd, 'expected replay_lighting_plate');
@@ -66,9 +66,9 @@ test('synthesizeReplayPlaneMasters wires emissive cutout, two-step ambient cutof
   assert.equal(plateStd[3].a, undefined);
   assert.equal(plateStd[3].filters?.length, 3);
   assert.equal(plateStd[3].filters[0].type, 'color');
-  assert.equal(plateStd[3].filters[0].color[16], -0.24);
+  assert.equal(plateStd[3].filters[0].color[16], -0.28);
   assert.equal(plateStd[3].filters[1].type, 'color');
-  assert.equal(plateStd[3].filters[1].color[16], 0.24);
+  assert.equal(plateStd[3].filters[1].color[16], 0.28);
   assert.deepEqual(plateStd[3].filters[2], { type: 'alpha', render_source: '*RENDER_PLANE_EMISSIVE', flags: 1 });
 
   const emMask = std.find(s => s[3].rt === '*RENDER_PLANE_EMISSIVE');
@@ -109,6 +109,89 @@ test('synthesizeReplayPlaneMasters wires emissive cutout, two-step ambient cutof
   }]], 'standard');
   assert.ok(customEm.some(s => s[3].p === -25 && s[3].rt === '*replay_emissive_-25'));
   assert.ok(customEm.some(s => s[3].rt === '*RENDER_PLANE_EMISSIVE'));
+});
+
+test('TianGuan13 /obj/machinery/light icons/obj/lighting_overlay.dmi does not hijack FLOOR_PLANE, GAME_PLANE, or EMISSIVE_PLANE', () => {
+  const EMISSIVE_COLOR = [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1, 1,1,1,0];
+  const atoms = [
+    [1, 10, 10, 0, 'floor', {
+      i: 'icons/turf/floors.dmi', s: 'floor', p: -6,
+      o: [
+        { i: 'icons/effects/lighting_object.dmi', p: 10, l: 0.02 },
+      ],
+    }],
+    [2, 10, 10, 1, 'light tube', {
+      i: 'icons/obj/lighting.dmi', s: 'tube1', p: -4,
+      o: [
+        { i: 'icons/obj/lighting_overlay.dmi', s: 'tube', p: -46, c: EMISSIVE_COLOR },
+        { i: 'icons/obj/lighting_overlay.dmi', s: 'tube', p: -32767 },
+        // FLOAT_PLANE inheriting base world plane -4 must never hijack -4 even for effects/lighting_overlay.dmi
+        { i: 'icons/effects/lighting_overlay.dmi', s: 'float', p: -32767 },
+      ],
+    }],
+    [3, 11, 10, 1, 'floor light', {
+      i: 'icons/obj/lighting.dmi', s: 'floor1', p: -6,
+      o: [
+        { i: 'icons/obj/lighting_overlay.dmi', s: 'floor', p: -46, c: EMISSIVE_COLOR },
+        { i: 'icons/obj/lighting_overlay.dmi', s: 'floor', p: -32767 },
+      ],
+    }],
+    [4, 12, 10, 1, 'glow decal', {
+      i: 'icons/effects/effects.dmi', s: 'spark', p: -5, b: 2,
+    }],
+  ];
+
+  for (const mode of ['standard', 'nightvision', 'fullbright']) {
+    const screen = synthesizeReplayPlaneMasters(atoms, mode);
+    const lightingMasters = screen.filter(s =>
+      ((s[3].f ?? 0) & 128) !== 0
+      && (s[2] === 'replay_lighting_master' || s[2] === 'replay_lighting_plate' || s[3].b === 4),
+    );
+    assert.deepEqual(
+      lightingMasters.map(s => s[3].p),
+      [10],
+      `mode=${mode}: lightingPlanes must contain ONLY plane 10`,
+    );
+
+    // FLOOR_PLANE (-6) and GAME_PLANE (-4) must receive NO PLANE_MASTER entries in any mode.
+    for (const worldPlane of [-6, -4]) {
+      assert.ok(
+        !screen.some(s => s[3].p === worldPlane && ((s[3].f ?? 0) & 128) !== 0),
+        `mode=${mode}: world plane ${worldPlane} must never receive a PLANE_MASTER`,
+      );
+    }
+
+    // Plane -46 is always captured as an offscreen emissive source, never as a lighting plane.
+    assert.ok(
+      screen.some(s => s[3].p === -46 && s[3].rt === '*replay_emissive_-46'),
+      `mode=${mode}: expected offscreen emissive capture master for plane -46`,
+    );
+
+    const emMask = screen.find(s => s[3].rt === '*RENDER_PLANE_EMISSIVE');
+    const light10 = lightingMasters[0];
+    if (mode === 'fullbright') {
+      assert.equal(emMask, undefined, 'fullbright mode must skip *RENDER_PLANE_EMISSIVE');
+      assert.equal(
+        screen.filter(s => s[2] === 'replay_emissive_relay').length,
+        0,
+        'fullbright mode must skip emissive relays',
+      );
+      assert.equal(light10[3].a, 0);
+      assert.equal(light10[3].filters, undefined);
+    } else {
+      assert.ok(emMask, `mode=${mode}: expected *RENDER_PLANE_EMISSIVE plane master`);
+      assert.equal(emMask[3].p, -47);
+      const emRelays = screen.filter(s => s[2] === 'replay_emissive_relay');
+      assert.equal(emRelays.length, 1);
+      assert.equal(emRelays[0][3].rs, '*replay_emissive_-46');
+      assert.equal(emRelays[0][3].p, -47);
+      const expectedFloor = mode === 'standard' ? 0.28 : 0.48;
+      assert.equal(light10[3].filters?.length, 3);
+      assert.equal(light10[3].filters[0].color[16], -expectedFloor);
+      assert.equal(light10[3].filters[1].color[16], expectedFloor);
+      assert.deepEqual(light10[3].filters[2], { type: 'alpha', render_source: '*RENDER_PLANE_EMISSIVE', flags: 1 });
+    }
+  }
 });
 
 test('replay-minimap classifies all terrain classes, infers legacy & metadata Z-levels, and hit-tests nested areas/players', () => {
@@ -273,9 +356,9 @@ test('ReplayPlayer handles lighting control, lazy minimap loading, and smart Z l
   const player = new ReplayPlayer(arc, m => { if (m.t === 'view') views.push(m); }, s => states.push(structuredClone(s)));
   await player.seek(0);
 
-  // Default lighting mode is standard (0.24 cutoff).
+  // Default lighting mode is standard (0.28 cutoff).
   assert.equal(player.state.lighting_mode, 'standard');
-  assert.equal(views.at(-1).screen.find(s => s[3].p === 10)?.[3].filters?.[0].color[16], -0.24);
+  assert.equal(views.at(-1).screen.find(s => s[3].p === 10)?.[3].filters?.[0].color[16], -0.28);
 
   // Switching to fullbright immediately re-emits frame with a: 0.
   await player.control({ action: 'lighting', mode: 'fullbright' });

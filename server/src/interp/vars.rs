@@ -1279,7 +1279,12 @@ impl Vm {
         let anchored_truthy = k.is_movable() && sym == self.sym_anchored && v.truthy();
         let (v, alpha) = if appearance_color { crate::appearance::normalize_color(&v) } else { (v, None) };
         self.gc_assign_own_sym(id, sym, v);
-        if k.is_movable() && matches!(sym, sym::TRANSFORM | sym::ICON | sym::BOUND_WIDTH | sym::BOUND_HEIGHT) {
+        if k.is_movable()
+            && (matches!(sym, sym::TRANSFORM | sym::ICON | sym::BOUND_WIDTH | sym::BOUND_HEIGHT)
+                || (matches!(sym, sym::BOUND_X | sym::BOUND_Y)
+                    && !self.ext.oversized_entries.is_empty()
+                    && self.ext.oversized_entries.contains_key(&id)))
+        {
             self.sync_oversized_transform(id);
         }
         if let Some(alpha) = alpha {

@@ -60,7 +60,7 @@ impl Vm {
             "dmrun_pixel_movement_enabled" => {
                 if let [Value::Text(probe)] = a {
                     if probe.as_str() == "pixel_ops_version" {
-                        return Ok(Value::Num(2.0));
+                        return Ok(Value::Num(3.0));
                     }
                 }
                 return Ok(Value::bool(crate::world::player_pixel_movement_enabled()));

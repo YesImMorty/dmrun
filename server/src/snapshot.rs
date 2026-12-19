@@ -2397,9 +2397,10 @@ fn restore_heap_into_vm(
             .bound_locs
             .insert(ObjId(*id), turfs.iter().copied().map(ObjId).collect());
     }
-    vm.ext.oversized_transformed_atoms.clear();
+    vm.clear_oversized_entries();
     vm.non_default_bounds.clear();
     vm.area_var_coords_cache.borrow_mut().clear();
+    let mut oversized_to_index = Vec::new();
     for (idx, slot) in vm.objs.iter().enumerate() {
         let Some(obj) = slot.as_ref() else { continue };
         if !obj.kind.is_movable() { continue; }
@@ -2407,9 +2408,19 @@ fn restore_heap_into_vm(
         if obj.loc.is_some() && !vm.has_default_bounds(obj) {
             vm.non_default_bounds.insert(id);
         }
-        if obj.loc.is_some() && vm.atom_is_oversized(id) {
-            vm.ext.oversized_transformed_atoms.insert(id);
+        if let Some(loc_id) = obj.loc {
+            if let Some(loc) = vm.obj(loc_id) {
+                if loc.kind == Kind::Turf {
+                    if let Some(reach_tiles) = vm.oversized_reach_tiles(id) {
+                        let (x, y, z) = loc.xyz;
+                        oversized_to_index.push((id, z, x, y, reach_tiles));
+                    }
+                }
+            }
         }
+    }
+    for (id, z, x, y, reach_tiles) in oversized_to_index {
+        vm.upsert_oversized_entry(id, z, x, y, reach_tiles);
     }
 
     vm.ext.world_configs.clear();
@@ -3322,5 +3333,49 @@ mod tests {
             crate::replay::compute_world_state_hash(&vm),
             crate::replay::compute_world_state_hash(&restored)
         );
+    }
+
+    #[test]
+    fn snapshot_rebuilds_turf_only_oversized_spatial_index() {
+        let fixture = SnapFixture::build(r##"
+/world
+    maxx = 40
+    maxy = 40
+    maxz = 1
+/obj/locker
+/obj/giant
+/world/New()
+    ..()
+    var/obj/giant/G = new(locate(20, 20, 1))
+    G.tag = "giant_on_turf"
+    G.transform = matrix().Scale(4)
+    var/obj/locker/L = new(locate(5, 5, 1))
+    var/obj/giant/H = new(L)
+    H.tag = "giant_in_locker"
+    H.transform = matrix().Scale(4)
+/proc/query_counts()
+    var/list/all_z = dmrun_native_oversized_atoms(1)
+    var/list/near_g = dmrun_native_oversized_atoms(1, 18, 18, 22, 22)
+    var/list/near_l = dmrun_native_oversized_atoms(1, 4, 4, 6, 6)
+    return "[all_z.len]:[near_g.len]:[near_l.len]"
+"##);
+        let tmp = tempfile::tempdir().unwrap();
+        let snap_path = tmp.path().join("oversized.dmsnap");
+
+        let mut vm = fixture.fresh_vm();
+        vm.boot(&[]).unwrap();
+        assert_eq!(vm.ext.oversized_entries.len(), 1);
+        save_snapshot(&mut vm, &snap_path, "oversized.dme", fixture.fingerprint, Vec::new()).unwrap();
+
+        let mut restored = fixture.fresh_vm();
+        load_and_restore(&mut restored, &snap_path, &fixture.fingerprint, &[]).unwrap();
+        assert_eq!(restored.ext.oversized_entries.len(), 1);
+
+        let mut fa = crate::interp::Frame::new(Value::Null, Value::Null);
+        let mut fb = crate::interp::Frame::new(Value::Null, Value::Null);
+        let a = vm.call_global_pub(&mut fa, "query_counts", Vec::new()).unwrap();
+        let b = restored.call_global_pub(&mut fb, "query_counts", Vec::new()).unwrap();
+        assert_eq!(vm.flat(&a).as_ref(), "1:1:0");
+        assert_eq!(restored.flat(&b).as_ref(), "1:1:0");
     }
 }

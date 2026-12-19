@@ -36,6 +36,53 @@ pub struct Walk {
     pub due: f32,
 }
 
+/// Cached spatial metadata for a turf-direct oversized movable atom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OversizedEntry {
+    pub z: i32,
+    pub x: i32,
+    pub y: i32,
+    pub min_cx: i32,
+    pub max_cx: i32,
+    pub min_cy: i32,
+    pub max_cy: i32,
+    pub reach_tiles: i32,
+}
+
+impl OversizedEntry {
+    #[inline]
+    pub fn new(z: i32, x: i32, y: i32, reach_tiles: i32) -> Self {
+        let reach_tiles = reach_tiles.clamp(1, 16);
+        let min_cx = x.saturating_sub(reach_tiles) >> 4;
+        let max_cx = x.saturating_add(reach_tiles) >> 4;
+        let min_cy = y.saturating_sub(reach_tiles) >> 4;
+        let max_cy = y.saturating_add(reach_tiles) >> 4;
+        Self {
+            z,
+            x,
+            y,
+            min_cx,
+            max_cx,
+            min_cy,
+            max_cy,
+            reach_tiles,
+        }
+    }
+
+    #[inline]
+    pub fn spans_multiple_chunks(&self) -> bool {
+        self.min_cx != self.max_cx || self.min_cy != self.max_cy
+    }
+
+    #[inline]
+    pub fn overlaps_tile_aabb(&self, min_tx: i32, min_ty: i32, max_tx: i32, max_ty: i32) -> bool {
+        self.x.saturating_add(self.reach_tiles) >= min_tx
+            && self.x.saturating_sub(self.reach_tiles) <= max_tx
+            && self.y.saturating_add(self.reach_tiles) >= min_ty
+            && self.y.saturating_sub(self.reach_tiles) <= max_ty
+    }
+}
+
 #[derive(Default)]
 pub struct ExtState {
     pub byond_api: crate::byond_api::Extensions,
@@ -92,8 +139,13 @@ pub struct ExtState {
     pub client_skins: HashMap<ObjId, crate::skin::SkinTree>,
     /// Per-client exported file storage (`hub:ckey -> (filename, bytes)`) backing `client.Export`/`client.Import`.
     pub client_exports: HashMap<String, (String, Vec<u8>)>,
-    /// Placed movable atoms whose `transform`, `bound_width`/`bound_height`, or icon exceeds 32×32.
-    pub oversized_transformed_atoms: HashSet<ObjId>,
+    /// Turf-direct movable atoms whose `transform`, `bound_width`/`bound_height`, or
+    /// multi-tile icon (`w > 32 || h >= 64`) can reach beyond a single 32×32 tile.
+    pub oversized_entries: HashMap<ObjId, OversizedEntry>,
+    /// Per-Z set of indexed oversized atoms for O(|z|) 1-arg `dmrun_native_oversized_atoms(z)`.
+    pub oversized_by_z: HashMap<i32, HashSet<ObjId>>,
+    /// Per-Z 16×16-tile spatial chunk index (`cx = x >> 4`, `cy = y >> 4`) for 5-arg AABB queries.
+    pub oversized_chunks: HashMap<i32, HashMap<(i32, i32), Vec<ObjId>>>,
     /// Epoch of `crate::icons` invalidations for `icon_size_cache`.
     pub(crate) icon_size_cache_epoch: std::cell::Cell<u64>,
     /// Fast per-resource `(width, height)` header cache for oversized icon detection.

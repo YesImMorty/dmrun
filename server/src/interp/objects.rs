@@ -629,7 +629,7 @@ impl Vm {
     fn mark_vis_holders_replay_dirty(&mut self, root: ObjId) {
         // Fast path for the overwhelmingly common single-turf holder case (e.g.
         // `/atom/movable/lighting_object` in `turf.vis_contents`): zero allocations.
-        if self.vis_image_holders.is_empty() {
+        if self.vis_image_holders.is_empty() || !self.vis_image_holders.contains_key(&root) {
             if let Some(vl) = self.vis_locs_lists.get(&root) {
                 if let Ok(bm) = vl.try_borrow() {
                     if bm.items.len() == 1 {
@@ -1466,7 +1466,7 @@ impl Vm {
             }
         }
         self.ext.animations.remove(&id);
-        self.ext.oversized_transformed_atoms.remove(&id);
+        self.remove_oversized_entry(id);
         self.non_default_bounds.remove(&id);
         self.area_var_coords_cache.borrow_mut().remove(&id);
         let was_appearance = self.obj(id).is_some_and(|o| o.kind == Kind::Appearance);
@@ -2272,12 +2272,35 @@ impl Vm {
         }
         if new.is_some() {
             self.sync_bounds_locs(id);
-            if old.is_none() {
-                self.sync_oversized_transform(id);
-            }
         } else {
             self.non_default_bounds.remove(&id);
-            self.ext.oversized_transformed_atoms.remove(&id);
+        }
+        if self.obj(id).is_some_and(|o| o.kind.is_movable()) {
+            let new_turf_xyz = new
+                .and_then(|l| self.obj(l))
+                .filter(|o| o.kind == Kind::Turf)
+                .map(|o| o.xyz);
+            match new_turf_xyz {
+                Some((x, y, z)) => {
+                    if !self.ext.oversized_entries.is_empty()
+                        && self.ext.oversized_entries.contains_key(&id)
+                    {
+                        self.move_oversized_entry(id, x, y, z);
+                    } else {
+                        let old_was_turf = old
+                            .and_then(|l| self.obj(l))
+                            .is_some_and(|o| o.kind == Kind::Turf);
+                        if !old_was_turf {
+                            self.sync_oversized_transform(id);
+                        }
+                    }
+                }
+                None => {
+                    if !self.ext.oversized_entries.is_empty() {
+                        self.remove_oversized_entry(id);
+                    }
+                }
+            }
         }
     }
 

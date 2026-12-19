@@ -461,49 +461,205 @@ impl Vm {
         }
     }
 
-    /// Whether `id` is a live movable atom whose transform, bounds, or icon exceeds a single 32×32 tile.
-    pub(crate) fn atom_is_oversized(&self, id: ObjId) -> bool {
-        let Some(o) = self.obj(id) else { return false };
+    /// Compute the conservative tile reach (`1..=16`) for a live movable atom if its
+    /// transform, bounds, or multi-tile icon (`w > 32 || h >= 64`) extends beyond a
+    /// single 32×32 tile, or `None` if it is single-tile (including 32×48 2.5D props).
+    pub(crate) fn oversized_reach_tiles(&self, id: ObjId) -> Option<i32> {
+        let o = self.obj(id)?;
         if !o.kind.is_movable() {
-            return false;
+            return None;
         }
-        if mat_is_oversized(self.atom_transform_mat(id)) {
-            return true;
-        }
+        let m = match o.vars.get_sym(sym::TRANSFORM) {
+            Some(v) if self.is_matrix(v) => self.mat_of(v.as_ref().unwrap()),
+            _ => MAT_IDENTITY,
+        };
+        let mat_over = mat_is_oversized(m);
+
         let bw = o
             .vars
             .get_sym(sym::BOUND_WIDTH)
             .and_then(Value::as_num)
             .filter(|v| v.is_finite())
-            .unwrap_or(32.0);
+            .map_or(32.0, f64::from);
         let bh = o
             .vars
             .get_sym(sym::BOUND_HEIGHT)
             .and_then(Value::as_num)
             .filter(|v| v.is_finite())
-            .unwrap_or(32.0);
-        if bw > 32.0 || bh > 32.0 {
-            return true;
+            .map_or(32.0, f64::from);
+        let bounds_over = bw > 32.0 || bh > 32.0;
+
+        let icon_size = o
+            .vars
+            .get_sym(sym::ICON)
+            .and_then(|icon_val| self.icon_val_size_fast(icon_val));
+        let icon_over = icon_size.is_some_and(|(w, h)| w > 32 || h >= 64);
+
+        if !mat_over && !bounds_over && !icon_over {
+            return None;
         }
-        if let Some(icon_val) = o.vars.get_sym(sym::ICON) {
-            if let Some((w, h)) = self.icon_val_size_fast(icon_val) {
-                if w > 32 || h > 32 {
-                    return true;
-                }
+
+        let (iw, ih) = match icon_size {
+            Some((w, h)) => (f64::from(w.max(32)), f64::from(h.max(32))),
+            None => (32.0, 32.0),
+        };
+        let half_w = iw * 0.5;
+        let half_h = ih * 0.5;
+        let pivot_dx = (iw - 32.0) * 0.5;
+        let pivot_dy = (ih - 32.0) * 0.5;
+
+        let a = if m[0].is_finite() { f64::from(m[0]).abs() } else { 1.0 };
+        let b = if m[1].is_finite() { f64::from(m[1]).abs() } else { 0.0 };
+        let c = if m[2].is_finite() { f64::from(m[2]).abs() } else { 0.0 };
+        let d = if m[3].is_finite() { f64::from(m[3]).abs() } else { 0.0 };
+        let e = if m[4].is_finite() { f64::from(m[4]).abs() } else { 1.0 };
+        let f = if m[5].is_finite() { f64::from(m[5]).abs() } else { 0.0 };
+
+        let sprite_dx = pivot_dx.abs() + c + (a * half_w + b * half_h);
+        let sprite_dy = pivot_dy.abs() + f + (d * half_w + e * half_h);
+
+        let bx = obj_num(o, sym::BOUND_X);
+        let by = obj_num(o, sym::BOUND_Y);
+        let bound_dx = (bx - 16.0).abs().max((bx + bw - 16.0).abs());
+        let bound_dy = (by - 16.0).abs().max((by + bh - 16.0).abs());
+
+        let max_px = sprite_dx.max(sprite_dy).max(bound_dx).max(bound_dy).min(512.0);
+        Some(((max_px / 32.0).ceil() as i32).clamp(1, 16))
+    }
+
+    pub(crate) fn clear_oversized_entries(&mut self) {
+        self.ext.oversized_entries.clear();
+        self.ext.oversized_by_z.clear();
+        self.ext.oversized_chunks.clear();
+    }
+
+    pub(crate) fn remove_oversized_entry(&mut self, id: ObjId) {
+        let Some(old) = self.ext.oversized_entries.remove(&id) else {
+            return;
+        };
+        if let Some(z_set) = self.ext.oversized_by_z.get_mut(&old.z) {
+            z_set.remove(&id);
+            if z_set.is_empty() {
+                self.ext.oversized_by_z.remove(&old.z);
             }
         }
-        false
+        if let Some(z_chunks) = self.ext.oversized_chunks.get_mut(&old.z) {
+            for cy in old.min_cy..=old.max_cy {
+                for cx in old.min_cx..=old.max_cx {
+                    if let Some(bucket) = z_chunks.get_mut(&(cx, cy)) {
+                        if let Some(pos) = bucket.iter().position(|&v| v == id) {
+                            bucket.swap_remove(pos);
+                        }
+                        if bucket.is_empty() {
+                            z_chunks.remove(&(cx, cy));
+                        }
+                    }
+                }
+            }
+            if z_chunks.is_empty() {
+                self.ext.oversized_chunks.remove(&old.z);
+            }
+        }
+    }
+
+    pub(crate) fn upsert_oversized_entry(
+        &mut self,
+        id: ObjId,
+        z: i32,
+        x: i32,
+        y: i32,
+        reach_tiles: i32,
+    ) {
+        let next = crate::natives::state::OversizedEntry::new(z, x, y, reach_tiles);
+        if let Some(cur) = self.ext.oversized_entries.get_mut(&id) {
+            if *cur == next {
+                return;
+            }
+            if cur.z == next.z
+                && cur.min_cx == next.min_cx
+                && cur.max_cx == next.max_cx
+                && cur.min_cy == next.min_cy
+                && cur.max_cy == next.max_cy
+            {
+                *cur = next;
+                return;
+            }
+            let old = *cur;
+            *cur = next;
+            if old.z != next.z {
+                if let Some(z_set) = self.ext.oversized_by_z.get_mut(&old.z) {
+                    z_set.remove(&id);
+                    if z_set.is_empty() {
+                        self.ext.oversized_by_z.remove(&old.z);
+                    }
+                }
+                self.ext.oversized_by_z.entry(next.z).or_default().insert(id);
+            }
+            if let Some(z_chunks) = self.ext.oversized_chunks.get_mut(&old.z) {
+                for cy in old.min_cy..=old.max_cy {
+                    for cx in old.min_cx..=old.max_cx {
+                        if let Some(bucket) = z_chunks.get_mut(&(cx, cy)) {
+                            if let Some(pos) = bucket.iter().position(|&v| v == id) {
+                                bucket.swap_remove(pos);
+                            }
+                            if bucket.is_empty() {
+                                z_chunks.remove(&(cx, cy));
+                            }
+                        }
+                    }
+                }
+                if z_chunks.is_empty() {
+                    self.ext.oversized_chunks.remove(&old.z);
+                }
+            }
+            let z_chunks = self.ext.oversized_chunks.entry(next.z).or_default();
+            for cy in next.min_cy..=next.max_cy {
+                for cx in next.min_cx..=next.max_cx {
+                    z_chunks.entry((cx, cy)).or_default().push(id);
+                }
+            }
+            return;
+        }
+        self.ext.oversized_entries.insert(id, next);
+        self.ext.oversized_by_z.entry(next.z).or_default().insert(id);
+        let z_chunks = self.ext.oversized_chunks.entry(next.z).or_default();
+        for cy in next.min_cy..=next.max_cy {
+            for cx in next.min_cx..=next.max_cx {
+                z_chunks.entry((cx, cy)).or_default().push(id);
+            }
+        }
+    }
+
+    /// Fast-path coordinate/chunk update when an already-indexed oversized movable moves
+    /// onto another turf without modifying its transform, icon, or bounds.
+    #[inline]
+    pub(crate) fn move_oversized_entry(&mut self, id: ObjId, x: i32, y: i32, z: i32) {
+        if let Some(&cur) = self.ext.oversized_entries.get(&id) {
+            if cur.z == z && cur.x == x && cur.y == y {
+                return;
+            }
+            self.upsert_oversized_entry(id, z, x, y, cur.reach_tiles);
+        }
     }
 
     /// Update the oversized-atom registry whenever a movable's `transform`, `icon`, bounds, or placement changes.
     #[inline]
     pub(crate) fn sync_oversized_transform(&mut self, id: ObjId) {
-        if self.obj(id).is_some_and(|o| o.kind.is_movable() && o.loc.is_some())
-            && self.atom_is_oversized(id)
-        {
-            self.ext.oversized_transformed_atoms.insert(id);
-        } else {
-            self.ext.oversized_transformed_atoms.remove(&id);
+        let turf_xyz = self
+            .obj(id)
+            .filter(|o| o.kind.is_movable())
+            .and_then(|o| o.loc)
+            .and_then(|loc_id| self.obj(loc_id))
+            .filter(|loc| loc.kind == Kind::Turf)
+            .map(|loc| loc.xyz);
+        if let Some((x, y, z)) = turf_xyz {
+            if let Some(reach_tiles) = self.oversized_reach_tiles(id) {
+                self.upsert_oversized_entry(id, z, x, y, reach_tiles);
+                return;
+            }
+        }
+        if !self.ext.oversized_entries.is_empty() {
+            self.remove_oversized_entry(id);
         }
     }
 
@@ -797,7 +953,18 @@ impl Vm {
         ])
     }
 
+    #[inline]
+    fn is_live_turf_movable_on_z(&self, id: ObjId, z: i32) -> bool {
+        self.obj(id).is_some_and(|o| {
+            o.kind.is_movable()
+                && o.loc.is_some_and(|loc_id| {
+                    self.obj(loc_id).is_some_and(|l| l.kind == Kind::Turf && l.xyz.2 == z)
+                })
+        })
+    }
+
     /// `dmrun_native_oversized_atoms(z)`
+    /// `dmrun_native_oversized_atoms(z, min_tx, min_ty, max_tx, max_ty)`
     pub(crate) fn native_oversized_atoms(&mut self, a: &[Value]) -> Value {
         let Some(z) = a
             .first()
@@ -807,30 +974,116 @@ impl Vm {
         else {
             return Value::list(Vec::new());
         };
-        if self.ext.oversized_transformed_atoms.is_empty() {
+        if self.ext.oversized_entries.is_empty() {
             return Value::list(Vec::new());
         }
-        let mut stale = Vec::new();
-        let mut out = Vec::new();
-        for &id in &self.ext.oversized_transformed_atoms {
-            let Some(obj) = self.obj(id) else {
-                stale.push(id);
-                continue;
+
+        // 5-arg spatial AABB query: dmrun_native_oversized_atoms(z, min_tx, min_ty, max_tx, max_ty)
+        if a.len() >= 5 {
+            let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = (
+                arg_finite_f64(a, 1),
+                arg_finite_f64(a, 2),
+                arg_finite_f64(a, 3),
+                arg_finite_f64(a, 4),
+            ) else {
+                return Value::list(Vec::new());
             };
-            if !obj.kind.is_movable() || obj.loc.is_none() || !self.atom_is_oversized(id) {
-                stale.push(id);
-                continue;
+            let min_tx = min_x.floor().clamp(-100_000_000.0, 100_000_000.0) as i32;
+            let min_ty = min_y.floor().clamp(-100_000_000.0, 100_000_000.0) as i32;
+            let max_tx = max_x.ceil().clamp(-100_000_000.0, 100_000_000.0) as i32;
+            let max_ty = max_y.ceil().clamp(-100_000_000.0, 100_000_000.0) as i32;
+            if min_tx > max_tx || min_ty > max_ty {
+                return Value::list(Vec::new());
             }
-            if let Some(loc_id) = obj.loc {
-                if let Some(loc) = self.obj(loc_id) {
-                    if loc.kind == Kind::Turf && loc.xyz.2 == z {
-                        out.push(Value::Ref(id));
+
+            let Some(z_chunks) = self.ext.oversized_chunks.get(&z) else {
+                return Value::list(Vec::new());
+            };
+            if z_chunks.is_empty() {
+                return Value::list(Vec::new());
+            }
+
+            let q_min_cx = min_tx >> 4;
+            let q_max_cx = max_tx >> 4;
+            let q_min_cy = min_ty >> 4;
+            let q_max_cy = max_ty >> 4;
+            let span_cx = i64::from(q_max_cx) - i64::from(q_min_cx) + 1;
+            let span_cy = i64::from(q_max_cy) - i64::from(q_min_cy) + 1;
+            let query_chunk_count = span_cx.saturating_mul(span_cy);
+
+            let mut out = Vec::new();
+            let mut stale = Vec::new();
+
+            if query_chunk_count > (z_chunks.len() as i64).saturating_mul(2).max(16) {
+                if let Some(z_set) = self.ext.oversized_by_z.get(&z) {
+                    for &id in z_set {
+                        let Some(&entry) = self.ext.oversized_entries.get(&id) else {
+                            stale.push(id);
+                            continue;
+                        };
+                        if !entry.overlaps_tile_aabb(min_tx, min_ty, max_tx, max_ty) {
+                            continue;
+                        }
+                        if self.is_live_turf_movable_on_z(id, z) {
+                            out.push(Value::Ref(id));
+                        } else {
+                            stale.push(id);
+                        }
+                    }
+                }
+            } else {
+                let multi_chunk_query = q_min_cx != q_max_cx || q_min_cy != q_max_cy;
+                let mut seen_multi: Option<crate::fast::HashSet<ObjId>> = None;
+                for cy in q_min_cy..=q_max_cy {
+                    for cx in q_min_cx..=q_max_cx {
+                        let Some(bucket) = z_chunks.get(&(cx, cy)) else {
+                            continue;
+                        };
+                        for &id in bucket {
+                            let Some(&entry) = self.ext.oversized_entries.get(&id) else {
+                                stale.push(id);
+                                continue;
+                            };
+                            if !entry.overlaps_tile_aabb(min_tx, min_ty, max_tx, max_ty) {
+                                continue;
+                            }
+                            if multi_chunk_query && entry.spans_multiple_chunks() {
+                                let set = seen_multi.get_or_insert_with(crate::fast::HashSet::default);
+                                if !set.insert(id) {
+                                    continue;
+                                }
+                            }
+                            if self.is_live_turf_movable_on_z(id, z) {
+                                out.push(Value::Ref(id));
+                            } else {
+                                stale.push(id);
+                            }
+                        }
                     }
                 }
             }
+
+            for id in stale {
+                self.remove_oversized_entry(id);
+            }
+            return Value::list(out);
+        }
+
+        // 1-arg whole-Z query: dmrun_native_oversized_atoms(z)
+        let Some(z_set) = self.ext.oversized_by_z.get(&z) else {
+            return Value::list(Vec::new());
+        };
+        let mut out = Vec::with_capacity(z_set.len());
+        let mut stale = Vec::new();
+        for &id in z_set {
+            if self.is_live_turf_movable_on_z(id, z) {
+                out.push(Value::Ref(id));
+            } else {
+                stale.push(id);
+            }
         }
         for id in stale {
-            self.ext.oversized_transformed_atoms.remove(&id);
+            self.remove_oversized_entry(id);
         }
         Value::list(out)
     }
@@ -927,7 +1180,7 @@ mod tests {
         };
         let expected_enabled = Value::bool(crate::world::player_pixel_movement_enabled());
         assert_eq!(get(&mut vm, "probe_zero").as_num(), expected_enabled.as_num());
-        assert_eq!(get(&mut vm, "probe_ver").as_num(), Some(2.0));
+        assert_eq!(get(&mut vm, "probe_ver").as_num(), Some(3.0));
         assert_eq!(get(&mut vm, "probe_other").as_num(), expected_enabled.as_num());
     }
 
@@ -1349,7 +1602,7 @@ mod tests {
         // Scale > 1.25 registers `a`.
         let m_scale = vm.new_matrix([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]).unwrap();
         vm.set_var(&Value::Ref(a), "transform", m_scale).unwrap();
-        assert!(vm.ext.oversized_transformed_atoms.contains(&a));
+        assert!(vm.ext.oversized_entries.contains_key(&a));
         assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![a]);
         assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(2.0)])).is_empty());
 
@@ -1364,7 +1617,7 @@ mod tests {
                 (Some("time".into()), Value::Num(2.0)),
             ],
         ).unwrap();
-        assert!(vm.ext.oversized_transformed_atoms.contains(&b));
+        assert!(vm.ext.oversized_entries.contains_key(&b));
         let mut z1 = list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)]));
         z1.sort_by_key(|id| id.0);
         assert_eq!(z1, vec![a, b]);
@@ -1374,32 +1627,34 @@ mod tests {
         vm.set_var(&Value::Ref(c), "transform", m_z2).unwrap();
         assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(2.0)])), vec![c]);
 
-        // Moving `b` inside a container (loc is no longer a /turf) excludes it from z=1 query.
+        // Moving `b` inside a container (loc is no longer a /turf) immediately unindexes it.
         vm.relocate(b, Some(cont));
+        assert!(!vm.ext.oversized_entries.contains_key(&b));
         assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![a]);
         // Moving `b` back onto z1_turf restores it.
         vm.relocate(b, Some(z1_turf));
+        assert!(vm.ext.oversized_entries.contains_key(&b));
         assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).len(), 2);
 
         // Shrinking `a` back to identity (<= 1.25 and <= 8px) removes `a` from registry immediately.
         let m_small = vm.new_matrix([1.0, 0.0, 4.0, 0.0, 1.0, 0.0]).unwrap();
         vm.set_var(&Value::Ref(a), "transform", m_small).unwrap();
-        assert!(!vm.ext.oversized_transformed_atoms.contains(&a));
+        assert!(!vm.ext.oversized_entries.contains_key(&a));
         assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![b]);
 
         // Deleting `b` removes it from registry.
         vm.delete(b).unwrap();
-        assert!(!vm.ext.oversized_transformed_atoms.contains(&b));
+        assert!(!vm.ext.oversized_entries.contains_key(&b));
         assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
 
-        // Lazy pruning: inject a dead ObjId and a non-oversized live ObjId directly into the set,
-        // and verify dmrun_native_oversized_atoms prunes both cleanly.
-        vm.ext.oversized_transformed_atoms.insert(ObjId(999_999));
-        vm.ext.oversized_transformed_atoms.insert(a);
+        // Lazy pruning: inject a dead ObjId directly into the index,
+        // and verify dmrun_native_oversized_atoms prunes it cleanly without disturbing z=2.
+        vm.upsert_oversized_entry(ObjId(999_999), 1, 2, 2, 1);
         assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
-        assert!(!vm.ext.oversized_transformed_atoms.contains(&ObjId(999_999)));
-        assert!(!vm.ext.oversized_transformed_atoms.contains(&a));
-        assert!(vm.ext.oversized_transformed_atoms.contains(&c));
+        assert!(!vm.ext.oversized_entries.contains_key(&ObjId(999_999)));
+        assert!(!vm.ext.oversized_by_z.contains_key(&1));
+        assert!(!vm.ext.oversized_chunks.contains_key(&1));
+        assert!(vm.ext.oversized_entries.contains_key(&c));
     }
 
     #[test]
@@ -1433,15 +1688,15 @@ mod tests {
 
         // 1) 64x64 icon movable with identity transform appears in dmrun_native_oversized_atoms(1).
         let big = vm.instantiate(big_ty).unwrap();
-        assert!(!vm.ext.oversized_transformed_atoms.contains(&big), "unplaced atom must not be indexed");
+        assert!(!vm.ext.oversized_entries.contains_key(&big), "unplaced atom must not be indexed");
         vm.relocate(big, Some(z1_turf));
-        assert!(vm.ext.oversized_transformed_atoms.contains(&big));
+        assert!(vm.ext.oversized_entries.contains_key(&big));
         assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![big]);
 
         // 2) 32x32 icon movable with identity transform does NOT appear.
         let small = vm.instantiate(small_ty).unwrap();
         vm.relocate(small, Some(z1_turf));
-        assert!(!vm.ext.oversized_transformed_atoms.contains(&small));
+        assert!(!vm.ext.oversized_entries.contains_key(&small));
         assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![big]);
 
         // 3) Resetting transform to identity on a 64x64 icon movable must NOT falsely drop it.
@@ -1449,40 +1704,40 @@ mod tests {
         let ident = vm.new_matrix(MAT_IDENTITY).unwrap();
         vm.set_var(&Value::Ref(big), "transform", scaled.clone()).unwrap();
         vm.set_var(&Value::Ref(big), "transform", ident.clone()).unwrap();
-        assert!(vm.ext.oversized_transformed_atoms.contains(&big));
+        assert!(vm.ext.oversized_entries.contains_key(&big));
         assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![big]);
 
         // 4) Moving big to loc = null removes it; moving back restores it.
         vm.relocate(big, None);
-        assert!(!vm.ext.oversized_transformed_atoms.contains(&big));
+        assert!(!vm.ext.oversized_entries.contains_key(&big));
         assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
         vm.relocate(big, Some(z1_turf));
-        assert!(vm.ext.oversized_transformed_atoms.contains(&big));
+        assert!(vm.ext.oversized_entries.contains_key(&big));
 
         // 5) Changing big's icon back to 32x32 (with identity transform) removes it.
         let small_rsc = Value::Resource(ResourceFile::Filesystem("small32.dmi".into()));
         vm.set_var(&Value::Ref(big), "icon", small_rsc).unwrap();
-        assert!(!vm.ext.oversized_transformed_atoms.contains(&big));
+        assert!(!vm.ext.oversized_entries.contains_key(&big));
         assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
 
         // 6) copy_appearance_vars syncs oversized transform onto dst (and clearing removes it).
         let src_scaled = vm.instantiate(small_ty).unwrap();
         vm.set_var(&Value::Ref(src_scaled), "transform", scaled).unwrap();
         vm.copy_appearance_vars(src_scaled, small, &[]).unwrap();
-        assert!(vm.ext.oversized_transformed_atoms.contains(&small));
+        assert!(vm.ext.oversized_entries.contains_key(&small));
         assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![small]);
 
         let src_plain = vm.instantiate(small_ty).unwrap();
         vm.copy_appearance_vars(src_plain, small, &[]).unwrap();
-        assert!(!vm.ext.oversized_transformed_atoms.contains(&small));
+        assert!(!vm.ext.oversized_entries.contains_key(&small));
         assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
 
         // 7) bound_width > 32 includes a 32x32 identity movable; restoring to 32 removes it.
         vm.set_var(&Value::Ref(small), "bound_width", Value::Num(64.0)).unwrap();
-        assert!(vm.ext.oversized_transformed_atoms.contains(&small));
+        assert!(vm.ext.oversized_entries.contains_key(&small));
         assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![small]);
         vm.set_var(&Value::Ref(small), "bound_width", Value::Num(32.0)).unwrap();
-        assert!(!vm.ext.oversized_transformed_atoms.contains(&small));
+        assert!(!vm.ext.oversized_entries.contains_key(&small));
         assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
     }
 
@@ -1603,6 +1858,8 @@ mod tests {
 /var/global/res_overlap_miss
 /var/global/res_ray_nx
 /var/global/res_oversized_len
+/var/global/res_oversized_aabb_hit
+/var/global/res_oversized_aabb_miss
 /var/global/res_after_reset_len
 /world/New()
     res_ver = dmrun_pixel_movement_enabled("pixel_ops_version")
@@ -1621,6 +1878,10 @@ mod tests {
     I.transform = M
     var/list/ov1 = dmrun_native_oversized_atoms(1)
     res_oversized_len = ov1.len
+    var/list/ov_hit = dmrun_native_oversized_atoms(1, 1, 1, 2, 2)
+    res_oversized_aabb_hit = ov_hit.len
+    var/list/ov_miss = dmrun_native_oversized_atoms(1, 5, 5, 5, 5)
+    res_oversized_aabb_miss = ov_miss.len
     var/obj/test_item/J = new(locate(1, 1, 1))
     I.appearance = J.appearance
     var/list/ov2 = dmrun_native_oversized_atoms(1)
@@ -1639,14 +1900,243 @@ mod tests {
                 let sym = vm.syms.get(name).unwrap();
                 vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
             };
-            assert_eq!(num("res_ver"), 2.0, "bytecode={bytecode}");
+            assert_eq!(num("res_ver"), 3.0, "bytecode={bytecode}");
             assert_eq!(num("res_alpha_w"), 9.0, "bytecode={bytecode}");
             assert_eq!(num("res_box_x1"), -5.0, "bytecode={bytecode}");
             assert_eq!(num("res_overlap_hit"), 1.0, "bytecode={bytecode}");
             assert_eq!(num("res_overlap_miss"), 0.0, "bytecode={bytecode}");
             assert_eq!(num("res_ray_nx"), -1.0, "bytecode={bytecode}");
             assert_eq!(num("res_oversized_len"), 1.0, "bytecode={bytecode}");
+            assert_eq!(num("res_oversized_aabb_hit"), 1.0, "bytecode={bytecode}");
+            assert_eq!(num("res_oversized_aabb_miss"), 0.0, "bytecode={bytecode}");
             assert_eq!(num("res_after_reset_len"), 0.0, "bytecode={bytecode}");
         }
+    }
+
+    #[test]
+    fn oversized_atoms_excludes_25d_vertical_art_and_indexes_true_multitile_icons() {
+        let root = tempfile::tempdir().unwrap();
+        let dmi_32x48 = root.path().join("prop_32x48.dmi");
+        let dmi_32x34 = root.path().join("table_32x34.dmi");
+        let dmi_64x64 = root.path().join("mech_64x64.dmi");
+        let dmi_64x32 = root.path().join("wide_64x32.dmi");
+        let dmi_32x64 = root.path().join("tall_32x64.dmi");
+
+        write_test_dmi(&dmi_32x48, 32, 48, vec![("idle", make_sprite(32, 48, 1, 1, |_, _, bx, by| bx == 16 && by == 16))]);
+        write_test_dmi(&dmi_32x34, 32, 34, vec![("idle", make_sprite(32, 34, 1, 1, |_, _, bx, by| bx == 16 && by == 16))]);
+        write_test_dmi(&dmi_64x64, 64, 64, vec![("idle", make_sprite(64, 64, 1, 1, |_, _, bx, by| bx == 32 && by == 32))]);
+        write_test_dmi(&dmi_64x32, 64, 32, vec![("idle", make_sprite(64, 32, 1, 1, |_, _, bx, by| bx == 32 && by == 16))]);
+        write_test_dmi(&dmi_32x64, 32, 64, vec![("idle", make_sprite(32, 64, 1, 1, |_, _, bx, by| bx == 16 && by == 32))]);
+
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 10
+    maxy = 10
+    maxz = 1
+/obj/railing
+    icon = 'prop_32x48.dmi'
+/obj/fancy_table
+    icon = 'table_32x34.dmi'
+/obj/mech
+    icon = 'mech_64x64.dmi'
+/obj/wide
+    icon = 'wide_64x32.dmi'
+/obj/tall
+    icon = 'tall_32x64.dmi'
+"#,
+        );
+        let turf = *vm.grid.get(&(4, 4, 1)).unwrap();
+
+        let railing = vm.instantiate(vm.find_type("/obj/railing").unwrap()).unwrap();
+        let table = vm.instantiate(vm.find_type("/obj/fancy_table").unwrap()).unwrap();
+        let mech = vm.instantiate(vm.find_type("/obj/mech").unwrap()).unwrap();
+        let wide = vm.instantiate(vm.find_type("/obj/wide").unwrap()).unwrap();
+        let tall = vm.instantiate(vm.find_type("/obj/tall").unwrap()).unwrap();
+
+        for id in [railing, table, mech, wide, tall] {
+            vm.relocate(id, Some(turf));
+        }
+
+        // Single-tile 2.5D vertical props (32x48, 32x34) must NOT be indexed when untransformed.
+        assert!(!vm.ext.oversized_entries.contains_key(&railing), "32x48 must not be indexed");
+        assert!(!vm.ext.oversized_entries.contains_key(&table), "32x34 must not be indexed");
+        // True multi-tile icons (64x64, 64x32, 32x64) MUST be indexed.
+        assert!(vm.ext.oversized_entries.contains_key(&mech), "64x64 must be indexed");
+        assert!(vm.ext.oversized_entries.contains_key(&wide), "64x32 must be indexed");
+        assert!(vm.ext.oversized_entries.contains_key(&tall), "32x64 must be indexed");
+
+        let mut found = list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)]));
+        found.sort_by_key(|id| id.0);
+        let mut expected = vec![mech, wide, tall];
+        expected.sort_by_key(|id| id.0);
+        assert_eq!(found, expected);
+
+        // Transforming a 32x48 prop (e.g. 2x scale) DOES index it; resetting removes it.
+        let scale2 = vm.new_matrix([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(railing), "transform", scale2).unwrap();
+        assert!(vm.ext.oversized_entries.contains_key(&railing));
+        vm.set_var(&Value::Ref(railing), "transform", Value::Null).unwrap();
+        assert!(!vm.ext.oversized_entries.contains_key(&railing));
+    }
+
+    #[test]
+    fn oversized_atoms_excludes_contained_movables_until_placed_on_turf() {
+        let root = tempfile::tempdir().unwrap();
+        let dmi_64 = root.path().join("big64_contained.dmi");
+        write_test_dmi(&dmi_64, 64, 64, vec![("idle", make_sprite(64, 64, 1, 1, |_, _, bx, by| bx == 32 && by == 32))]);
+
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 10
+    maxy = 10
+    maxz = 1
+/obj/locker
+/mob/holder
+/obj/giant_item
+    icon = 'big64_contained.dmi'
+"#,
+        );
+        let turf = *vm.grid.get(&(5, 5, 1)).unwrap();
+        let locker = vm.instantiate(vm.find_type("/obj/locker").unwrap()).unwrap();
+        let holder = vm.instantiate(vm.find_type("/mob/holder").unwrap()).unwrap();
+        let item = vm.instantiate(vm.find_type("/obj/giant_item").unwrap()).unwrap();
+        vm.relocate(locker, Some(turf));
+        vm.relocate(holder, Some(turf));
+
+        // Inside a locker: never indexed, even if transform changes while contained.
+        vm.relocate(item, Some(locker));
+        assert!(!vm.ext.oversized_entries.contains_key(&item));
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
+        let scale3 = vm.new_matrix([3.0, 0.0, 0.0, 0.0, 3.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(item), "transform", scale3).unwrap();
+        assert!(!vm.ext.oversized_entries.contains_key(&item));
+
+        // Transferred from locker to mob hands: still not on a turf -> never indexed.
+        vm.relocate(item, Some(holder));
+        assert!(!vm.ext.oversized_entries.contains_key(&item));
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
+
+        // Dropped from mob onto a turf: immediately indexed in both 1-arg and 5-arg queries.
+        vm.relocate(item, Some(turf));
+        assert!(vm.ext.oversized_entries.contains_key(&item));
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![item]);
+        assert_eq!(
+            list_refs(&call_global(
+                &mut vm,
+                "dmrun_native_oversized_atoms",
+                &[Value::Num(1.0), Value::Num(4.0), Value::Num(4.0), Value::Num(6.0), Value::Num(6.0)],
+            )),
+            vec![item]
+        );
+
+        // Picked back up into locker: immediately removed from entries, per-Z set, and chunks.
+        vm.relocate(item, Some(locker));
+        assert!(!vm.ext.oversized_entries.contains_key(&item));
+        assert!(vm.ext.oversized_by_z.is_empty());
+        assert!(vm.ext.oversized_chunks.is_empty());
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
+        assert!(list_refs(&call_global(
+            &mut vm,
+            "dmrun_native_oversized_atoms",
+            &[Value::Num(1.0), Value::Num(4.0), Value::Num(4.0), Value::Num(6.0), Value::Num(6.0)],
+        )).is_empty());
+    }
+
+    #[test]
+    fn oversized_atoms_spatial_chunks_update_on_move_and_deduplicate_multichunk_giants() {
+        let root = tempfile::tempdir().unwrap();
+        let dmi_64 = root.path().join("mover64.dmi");
+        write_test_dmi(&dmi_64, 64, 64, vec![("idle", make_sprite(64, 64, 1, 1, |_, _, bx, by| bx == 32 && by == 32))]);
+
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 48
+    maxy = 48
+    maxz = 2
+/obj/mover64
+    icon = 'mover64.dmi'
+/obj/giant
+"#,
+        );
+        let query_aabb = |vm: &mut Vm, z: i32, x1: i32, y1: i32, x2: i32, y2: i32| -> Vec<ObjId> {
+            list_refs(&call_global(
+                vm,
+                "dmrun_native_oversized_atoms",
+                &[
+                    Value::Num(z as f32),
+                    Value::Num(x1 as f32),
+                    Value::Num(y1 as f32),
+                    Value::Num(x2 as f32),
+                    Value::Num(y2 as f32),
+                ],
+            ))
+        };
+
+        let t_old = *vm.grid.get(&(3, 3, 1)).unwrap();
+        let t_new = *vm.grid.get(&(36, 36, 1)).unwrap();
+        let t_z2 = *vm.grid.get(&(36, 36, 2)).unwrap();
+        let t_boundary = *vm.grid.get(&(16, 16, 1)).unwrap();
+
+        let mover = vm.instantiate(vm.find_type("/obj/mover64").unwrap()).unwrap();
+        vm.relocate(mover, Some(t_old));
+        assert_eq!(query_aabb(&mut vm, 1, 1, 1, 5, 5), vec![mover]);
+        assert!(query_aabb(&mut vm, 1, 34, 34, 38, 38).is_empty());
+
+        // Delete backing DMI and invalidate cache to prove queries never re-invoke icon_val_size_fast.
+        let path_str = dmi_64.to_string_lossy().into_owned();
+        std::fs::remove_file(&dmi_64).unwrap();
+        crate::icons::invalidate(&path_str);
+
+        // Moving mover across chunk boundaries (chunk (0,0) -> chunk (2,2)) updates cached coords and chunks
+        // without re-reading the deleted icon file.
+        vm.relocate(mover, Some(t_new));
+        let entry = vm.ext.oversized_entries[&mover];
+        assert_eq!((entry.x, entry.y, entry.z), (36, 36, 1));
+        assert!(query_aabb(&mut vm, 1, 1, 1, 5, 5).is_empty(), "must not remain in old chunk");
+        assert_eq!(query_aabb(&mut vm, 1, 34, 34, 38, 38), vec![mover], "must be found in new chunk");
+
+        // Moving mover across Z-levels (z=1 -> z=2) updates both per-Z set and chunks cleanly.
+        vm.relocate(mover, Some(t_z2));
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
+        assert!(query_aabb(&mut vm, 1, 34, 34, 38, 38).is_empty());
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(2.0)])), vec![mover]);
+        assert_eq!(query_aabb(&mut vm, 2, 34, 34, 38, 38), vec![mover]);
+
+        // Multi-chunk giant: 8x scale at chunk corner (16, 16, 1) spans chunks (0,0), (1,0), (0,1), (1,1).
+        let giant = vm.instantiate(vm.find_type("/obj/giant").unwrap()).unwrap();
+        vm.relocate(giant, Some(t_boundary));
+        let scale8 = vm.new_matrix([8.0, 0.0, 0.0, 0.0, 8.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(giant), "transform", scale8).unwrap();
+        let g_entry = vm.ext.oversized_entries[&giant];
+        assert!(g_entry.reach_tiles >= 4, "8x scale must reach >= 4 tiles, got {}", g_entry.reach_tiles);
+        assert!(g_entry.spans_multiple_chunks(), "giant at (16,16) must span multiple 16x16 chunks");
+        assert_eq!((g_entry.min_cx, g_entry.max_cx, g_entry.min_cy, g_entry.max_cy), (0, 1, 0, 1));
+
+        // Multi-chunk query overlapping all 4 chunks returns giant exactly once (no duplicates).
+        assert_eq!(query_aabb(&mut vm, 1, 10, 10, 22, 22), vec![giant]);
+        // Single-tile queries at edges of reach hit; far away misses.
+        assert_eq!(query_aabb(&mut vm, 1, 12, 12, 12, 12), vec![giant]);
+        assert_eq!(query_aabb(&mut vm, 1, 20, 20, 20, 20), vec![giant]);
+        assert!(query_aabb(&mut vm, 1, 35, 35, 45, 45).is_empty());
+        // Huge query box falls back cleanly without duplicates or slow chunk scanning.
+        assert_eq!(query_aabb(&mut vm, 1, 1, 1, 10000, 10000), vec![giant]);
+        // Inverted AABB returns empty.
+        assert!(query_aabb(&mut vm, 1, 20, 20, 10, 10).is_empty());
+
+        // Updating bound_x on an already-oversized atom expands its cached reach and spatial chunks.
+        vm.set_var(&Value::Ref(giant), "transform", Value::Null).unwrap();
+        assert!(!vm.ext.oversized_entries.contains_key(&giant));
+        vm.set_var(&Value::Ref(giant), "bound_width", Value::Num(64.0)).unwrap();
+        let bw_reach = vm.ext.oversized_entries[&giant].reach_tiles;
+        vm.set_var(&Value::Ref(giant), "bound_x", Value::Num(160.0)).unwrap();
+        let bx_entry = vm.ext.oversized_entries[&giant];
+        assert!(bx_entry.reach_tiles > bw_reach, "bound_x offset must widen reach");
+        assert_eq!(query_aabb(&mut vm, 1, 22, 16, 22, 16), vec![giant]);
     }
 }

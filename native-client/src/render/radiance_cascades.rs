@@ -233,8 +233,14 @@ impl SceneGridScratch {
                 })
             }) || v.atoms.iter().any(|atom| {
                 let icon_str = atom.app.i.as_deref().unwrap_or("");
-                contains_ascii_ci(icon_str, "lighting_overlay")
-                    || contains_ascii_ci(icon_str, "lighting_object")
+                let is_obj_fixture = contains_ascii_ci(icon_str, "icons/obj/")
+                    || contains_ascii_ci(icon_str, "icons\\obj\\")
+                    || contains_ascii_ci(icon_str, "/obj/lighting_overlay")
+                    || contains_ascii_ci(icon_str, "\\obj\\lighting_overlay");
+                !is_obj_fixture
+                    && (contains_ascii_ci(icon_str, "lighting_object")
+                        || contains_ascii_ci(icon_str, "effects/lighting_overlay")
+                        || contains_ascii_ci(icon_str, "effects\\lighting_overlay"))
             });
 
             // Use the exact turf channel sampled by smooth lighting. The

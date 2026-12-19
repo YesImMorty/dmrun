@@ -600,10 +600,10 @@ fn lighting_modes_switch_cutoffs_nightvision_and_fullbright() {
             assert_eq!(filters[2].flags, Some(1));
         };
 
-        // Default Standard mode -> r = 0.24
+        // Default Standard mode -> r = 0.28
         let ev_std = p.seek(0).unwrap();
         assert_eq!(p.status()["lighting_mode"], "standard");
-        check_cutoff(view(&ev_std), 0.24);
+        check_cutoff(view(&ev_std), 0.28);
 
         // Nightvision mode -> r = 0.48
         let ev_nvg = p
@@ -612,17 +612,274 @@ fn lighting_modes_switch_cutoffs_nightvision_and_fullbright() {
         assert_eq!(p.status()["lighting_mode"], "nightvision");
         check_cutoff(view(&ev_nvg), 0.48);
 
-        // Fullbright mode -> lighting plate alpha = 0 (no darkening)
+        // Fullbright mode -> lighting plate alpha = 0 (no darkening) and *RENDER_PLANE_EMISSIVE skipped
         let ev_full = p
             .control(&json!({"action": "lighting", "mode": "fullbright"}))
             .unwrap();
         assert_eq!(p.status()["lighting_mode"], "fullbright");
-        let full_plate = view(&ev_full)
+        let full_view = view(&ev_full);
+        let full_plate = full_view
             .screen
             .iter()
             .find(|s| s.app.b == Some(4) && (s.app.f.unwrap_or(0) & 128) != 0)
             .expect("missing lighting plate in fullbright");
         assert_eq!(full_plate.app.a, Some(0.0));
+        assert!(
+            !full_view
+                .screen
+                .iter()
+                .any(|s| s.app.rt.as_deref() == Some("*RENDER_PLANE_EMISSIVE")),
+            "fullbright must skip *RENDER_PLANE_EMISSIVE"
+        );
+        assert!(
+            full_view
+                .screen
+                .iter()
+                .any(|s| s.app.p == Some(-46) && s.app.rt.as_deref() == Some("*replay_emissive_src_-46")),
+            "fullbright must keep emissive capture plane -46 offscreen"
+        );
+    });
+}
+
+#[test]
+fn tianguan13_obj_lighting_overlay_does_not_hijack_world_or_emissive_planes() {
+    use crate::protocol::{WireColor, WireColorEntry};
+    let emissive_color = json!([
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 1,
+        1, 1, 1, 0
+    ]);
+    let rows = json!([
+        [
+            401, 16, 16, 0, "floor",
+            {
+                "i": "icons/turf/floors.dmi",
+                "s": "floor",
+                "p": -6,
+                "o": [
+                    {"i": "icons/effects/lighting_object.dmi", "p": 10, "l": 0.02}
+                ]
+            }
+        ],
+        [
+            402, 16, 16, 1, "light tube",
+            {
+                "i": "icons/obj/lighting.dmi",
+                "s": "tube1",
+                "p": -4,
+                "o": [
+                    {"i": "icons/obj/lighting_overlay.dmi", "s": "tube", "p": -46, "c": emissive_color},
+                    {"i": "icons/obj/lighting_overlay.dmi", "s": "tube", "p": -32767},
+                    {"i": "icons/effects/lighting_overlay.dmi", "s": "float", "p": -32767}
+                ]
+            }
+        ],
+        [
+            403, 17, 16, 1, "floor light",
+            {
+                "i": "icons/obj/lighting.dmi",
+                "s": "floor1",
+                "p": -6,
+                "o": [
+                    {"i": "icons/obj/lighting_overlay.dmi", "s": "floor", "p": -46, "c": emissive_color},
+                    {"i": "icons/obj/lighting_overlay.dmi", "s": "floor", "p": -32767}
+                ]
+            }
+        ],
+        [
+            404, 18, 16, 1, "spark",
+            {
+                "i": "icons/effects/effects.dmi",
+                "s": "spark",
+                "p": -5,
+                "b": 2
+            }
+        ]
+    ]);
+    let bytes = encode(
+        &header(),
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 1.0,
+            "ticks": [{
+                "tick": 0,
+                "wt": 1.0,
+                "chunks": [{"z": 1, "cx": 0, "cy": 0, "rows": rows}]
+            }]
+        })],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        let assert_invariants = |v: &crate::protocol::DecodedView, mode: &str| {
+            let lighting_planes: Vec<i32> = v
+                .screen
+                .iter()
+                .filter(|s| {
+                    (s.app.f.unwrap_or(0) & 128) != 0
+                        && (s.app.b == Some(4)
+                            || s.name.as_ref() == "replay_lighting_master"
+                            || s.name.as_ref() == "replay_lighting_plate")
+                })
+                .filter_map(|s| s.app.p)
+                .collect();
+            assert_eq!(
+                lighting_planes,
+                vec![10],
+                "mode={mode}: lightingPlanes must contain ONLY plane 10"
+            );
+
+            for world_plane in [-6, -4] {
+                assert!(
+                    !v.screen
+                        .iter()
+                        .any(|s| s.app.p == Some(world_plane) && (s.app.f.unwrap_or(0) & 128) != 0),
+                    "mode={mode}: world plane {world_plane} must receive NO PLANE_MASTER"
+                );
+            }
+
+            assert!(
+                v.screen
+                    .iter()
+                    .any(|s| s.app.p == Some(-46) && s.app.rt.as_deref() == Some("*replay_emissive_src_-46")),
+                "mode={mode}: plane -46 must be captured as offscreen emissive source"
+            );
+
+            let em_plate = v
+                .screen
+                .iter()
+                .find(|s| s.app.rt.as_deref() == Some("*RENDER_PLANE_EMISSIVE"));
+            let light10 = v
+                .screen
+                .iter()
+                .find(|s| s.app.p == Some(10) && (s.app.f.unwrap_or(0) & 128) != 0)
+                .expect("missing lighting master for plane 10");
+
+            if mode == "fullbright" {
+                assert!(
+                    em_plate.is_none(),
+                    "fullbright mode must skip *RENDER_PLANE_EMISSIVE"
+                );
+                assert!(
+                    !v.screen.iter().any(|s| s.name.as_ref() == "replay_emissive_relay"),
+                    "fullbright mode must skip emissive relays"
+                );
+                assert_eq!(light10.app.a, Some(0.0));
+                assert!(light10.app.filters.is_none());
+            } else {
+                let plate = em_plate.expect("expected *RENDER_PLANE_EMISSIVE plane master");
+                assert_eq!(plate.app.p, Some(-47));
+                let relay = v
+                    .screen
+                    .iter()
+                    .find(|s| s.app.rs.as_deref() == Some("*replay_emissive_src_-46"))
+                    .expect("missing emissive relay from -46");
+                assert_eq!(relay.app.p, Some(-47));
+                let expected_r: f32 = if mode == "standard" { 0.28 } else { 0.48 };
+                let filters = light10.app.filters.as_ref().expect("expected lighting filters");
+                assert_eq!(filters.len(), 3);
+                let Some(WireColor::Matrix(cutdown)) = &filters[0].color else {
+                    panic!("expected cutdown color matrix");
+                };
+                let Some(WireColor::Matrix(cutup)) = &filters[1].color else {
+                    panic!("expected cutup color matrix");
+                };
+                assert!(matches!(cutdown[16], WireColorEntry::Num(n) if (n + expected_r).abs() < 1e-4));
+                assert!(matches!(cutup[16], WireColorEntry::Num(n) if (n - expected_r).abs() < 1e-4));
+                assert_eq!(filters[2].filter_type.as_deref(), Some("alpha"));
+                assert_eq!(filters[2].render_source.as_deref(), Some("*RENDER_PLANE_EMISSIVE"));
+                assert_eq!(filters[2].flags, Some(1));
+            }
+        };
+
+        let ev_std = p.seek(0).unwrap();
+        assert_invariants(view(&ev_std), "standard");
+
+        let ev_nv = p
+            .control(&json!({"action": "lighting", "mode": "nightvision"}))
+            .unwrap();
+        assert_invariants(view(&ev_nv), "nightvision");
+
+        let ev_fb = p
+            .control(&json!({"action": "lighting", "mode": "fullbright"}))
+            .unwrap();
+        assert_invariants(view(&ev_fb), "fullbright");
+    });
+}
+
+#[test]
+fn recorded_screen_masters_support_nightvision_and_fullbright_parity() {
+    use crate::protocol::{WireColor, WireColorEntry};
+    let screen_masters = json!([
+        [
+            501, "CENTER,CENTER", "lighting_master",
+            {
+                "p": 10, "f": 128, "b": 4, "m": 0, "l": 0,
+                "filters": [
+                    {"type": "alpha", "render_source": "*RENDER_PLANE_EMISSIVE", "flags": 1}
+                ]
+            }
+        ],
+        [
+            502, "CENTER,CENTER", "game_master",
+            {"p": -4, "f": 128, "m": 0, "l": 0}
+        ]
+    ]);
+    let bytes = encode(
+        &header(),
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 1.0,
+            "ticks": [{
+                "tick": 0,
+                "wt": 1.0,
+                "screen_masters": screen_masters,
+                "chunks": [{"z": 1, "cx": 0, "cy": 0, "rows": [[1, 16, 16, 0, "floor", {}]]}]
+            }]
+        })],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+
+        // Standard: recorded masters unchanged
+        let ev_std = p.seek(0).unwrap();
+        let lm_std = view(&ev_std).screen.iter().find(|s| s.id == 501).unwrap();
+        assert_eq!(lm_std.app.filters.as_ref().unwrap().len(), 1);
+
+        // Nightvision: inserts 0.48 cutoff color filters before the alpha filter
+        let ev_nv = p
+            .control(&json!({"action": "lighting", "mode": "nightvision"}))
+            .unwrap();
+        let lm_nv = view(&ev_nv).screen.iter().find(|s| s.id == 501).unwrap();
+        let filters = lm_nv.app.filters.as_ref().unwrap();
+        assert_eq!(filters.len(), 3);
+        let Some(WireColor::Matrix(cutdown)) = &filters[0].color else {
+            panic!("expected cutdown color matrix");
+        };
+        let Some(WireColor::Matrix(cutup)) = &filters[1].color else {
+            panic!("expected cutup color matrix");
+        };
+        assert!(matches!(cutdown[16], WireColorEntry::Num(n) if (n + 0.48).abs() < 1e-4));
+        assert!(matches!(cutup[16], WireColorEntry::Num(n) if (n - 0.48).abs() < 1e-4));
+        assert_eq!(filters[2].filter_type.as_deref(), Some("alpha"));
+        assert_eq!(filters[2].render_source.as_deref(), Some("*RENDER_PLANE_EMISSIVE"));
+        // Non-lighting master untouched
+        let gm_nv = view(&ev_nv).screen.iter().find(|s| s.id == 502).unwrap();
+        assert!(gm_nv.app.filters.is_none());
+
+        // Fullbright: sets lighting master alpha to 0, non-lighting master untouched
+        let ev_fb = p
+            .control(&json!({"action": "lighting", "mode": "fullbright"}))
+            .unwrap();
+        let lm_fb = view(&ev_fb).screen.iter().find(|s| s.id == 501).unwrap();
+        assert_eq!(lm_fb.app.a, Some(0.0));
+        let gm_fb = view(&ev_fb).screen.iter().find(|s| s.id == 502).unwrap();
+        assert_ne!(gm_fb.app.a, Some(0.0));
     });
 }
 

@@ -48,6 +48,9 @@ const EM_RELAY_COLOR: [f64; 20] = [
     0.0, 0.0, 0.0, 0.0,
 ];
 
+const STANDARD_AMBIENT_FLOOR: f64 = 0.28;
+const NIGHTVISION_AMBIENT_FLOOR: f64 = 0.48;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReplayLightingMode {
     #[default]
@@ -76,8 +79,8 @@ impl ReplayLightingMode {
 
     fn cutoff_floor(self) -> Option<f64> {
         match self {
-            Self::Standard => Some(0.24),
-            Self::Nightvision => Some(0.48),
+            Self::Standard => Some(STANDARD_AMBIENT_FLOOR),
+            Self::Nightvision => Some(NIGHTVISION_AMBIENT_FLOOR),
             Self::Fullbright => None,
         }
     }
@@ -93,9 +96,16 @@ struct PlaneHints {
     used: BTreeSet<i32>,
 }
 
+fn is_base_world_plane(p: i32) -> bool {
+    (-25..=0).contains(&p)
+}
+
 fn is_lighting_overlay_icon(icon: &str) -> bool {
-    let lower = icon.to_ascii_lowercase();
-    lower.contains("lighting_object") || lower.contains("lighting_overlay")
+    let lower = icon.to_ascii_lowercase().replace('\\', "/");
+    if lower.contains("icons/obj/") || lower.contains("/obj/lighting_overlay") {
+        return false;
+    }
+    lower.contains("lighting_object") || lower.contains("effects/lighting_overlay")
 }
 
 fn is_aux_lighting_icon(icon: &str) -> bool {
@@ -168,8 +178,17 @@ fn scan_app_planes(
         if blend == Some(2) && hints.additive.len() < 64 {
             hints.additive.insert(p);
         }
-        if is_lighting_overlay_icon(icon)
-            || (p > 0 && blend == Some(2) && is_aux_lighting_icon(icon))
+        if is_tg_emissive_plane(p)
+            || (p <= -20 && has_emissive_color_matrix(obj))
+            || (p < -6 && icon.to_ascii_lowercase().contains("emissive"))
+        {
+            if hints.emissive.len() < 32 {
+                hints.emissive.insert(p);
+            }
+        } else if own_plane.is_some()
+            && !is_base_world_plane(p)
+            && (is_lighting_overlay_icon(icon)
+                || (p > 0 && blend == Some(2) && is_aux_lighting_icon(icon)))
         {
             if hints.lighting.len() < 32 {
                 hints.lighting.insert(p);
@@ -177,13 +196,6 @@ fn scan_app_planes(
         } else if is_overlay_lighting_icon(icon) {
             if hints.overlay_lighting.len() < 32 {
                 hints.overlay_lighting.insert(p);
-            }
-        } else if is_tg_emissive_plane(p)
-            || (p <= -20 && has_emissive_color_matrix(obj))
-            || (p < -6 && icon.to_ascii_lowercase().contains("emissive"))
-        {
-            if hints.emissive.len() < 32 {
-                hints.emissive.insert(p);
             }
         } else if p < -10 && is_genuine_mask_icon(icon) && hints.masks.len() < 32 {
             hints.masks.insert(p);
@@ -208,11 +220,11 @@ fn scan_atom_row_planes(row: &Value, hints: &mut PlaneHints) {
     }
 }
 
-fn build_lighting_filters(lighting_mode: ReplayLightingMode, has_emissive: bool) -> Vec<Value> {
-    let Some(r) = lighting_mode.cutoff_floor() else {
+fn ambient_cutoff_filters(r: f64) -> Vec<Value> {
+    if r <= 0.0 {
         return Vec::new();
-    };
-    let mut filters = vec![
+    }
+    vec![
         json!({
             "type": "color",
             "color": [
@@ -233,7 +245,14 @@ fn build_lighting_filters(lighting_mode: ReplayLightingMode, has_emissive: bool)
                 r, r, r, 0.0
             ]
         }),
-    ];
+    ]
+}
+
+fn build_lighting_filters(lighting_mode: ReplayLightingMode, has_emissive: bool) -> Vec<Value> {
+    let Some(r) = lighting_mode.cutoff_floor() else {
+        return Vec::new();
+    };
+    let mut filters = ambient_cutoff_filters(r);
     if has_emissive {
         filters.push(json!({
             "type": "alpha",
@@ -245,7 +264,7 @@ fn build_lighting_filters(lighting_mode: ReplayLightingMode, has_emissive: bool)
 }
 
 fn apply_lighting_mode_to_screen_masters(screen: &mut [Value], lighting_mode: ReplayLightingMode) {
-    if lighting_mode != ReplayLightingMode::Fullbright {
+    if lighting_mode == ReplayLightingMode::Standard {
         return;
     }
     for row in screen.iter_mut() {
@@ -256,9 +275,48 @@ fn apply_lighting_mode_to_screen_masters(screen: &mut [Value], lighting_mode: Re
             .get("f")
             .and_then(Value::as_u64)
             .is_some_and(|f| (f & u64::from(PLANE_MASTER_FLAG)) != 0);
+        if !is_master {
+            continue;
+        }
         let is_multiply = app.get("b").and_then(Value::as_u64) == Some(u64::from(BLEND_MULTIPLY));
-        if is_master && is_multiply {
-            app.insert("a".into(), json!(0));
+        let is_lighting_rt = app.get("rt").and_then(Value::as_str) == Some("lighting_plane");
+        let has_emissive_alpha = app
+            .get("filters")
+            .and_then(Value::as_array)
+            .is_some_and(|filters| {
+                filters.iter().any(|f| {
+                    f.get("type").and_then(Value::as_str) == Some("alpha")
+                        && f.get("render_source")
+                            .and_then(Value::as_str)
+                            .is_some_and(|rs| rs.contains("RENDER_PLANE_EMISSIVE"))
+                })
+            });
+        let is_light_plate = is_multiply || is_lighting_rt || has_emissive_alpha;
+        if !is_light_plate {
+            continue;
+        }
+        match lighting_mode {
+            ReplayLightingMode::Standard => {}
+            ReplayLightingMode::Fullbright => {
+                app.insert("a".into(), json!(0));
+            }
+            ReplayLightingMode::Nightvision => {
+                let mut existing = app
+                    .get("filters")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let cutoff = ambient_cutoff_filters(NIGHTVISION_AMBIENT_FLOOR);
+                let alpha_idx = existing
+                    .iter()
+                    .position(|f| f.get("type").and_then(Value::as_str) == Some("alpha"));
+                if let Some(idx) = alpha_idx {
+                    existing.splice(idx..idx, cutoff);
+                } else {
+                    existing.extend(cutoff);
+                }
+                app.insert("filters".into(), Value::Array(existing));
+            }
         }
     }
 }
@@ -275,7 +333,8 @@ fn synthesize_replay_plane_masters(
     let lighting_snapshot: Vec<i32> = hints.lighting.iter().copied().collect();
     for lp in lighting_snapshot {
         let candidate = lp.saturating_add(1);
-        if !hints.lighting.contains(&candidate)
+        if !is_base_world_plane(candidate)
+            && !hints.lighting.contains(&candidate)
             && hints.additive.contains(&candidate)
             && hints.overlay_lighting.len() < 32
         {
@@ -324,30 +383,12 @@ fn synthesize_replay_plane_masters(
     let mut mask_seq = 0u64;
     let mut emissive_seq = 0u64;
 
+    let fullbright = lighting_mode == ReplayLightingMode::Fullbright;
     let has_emissive = !hints.emissive.is_empty();
+    let emit_emissive_plate = has_emissive && !fullbright && !hints.lighting.is_empty();
     if has_emissive {
-        let mut emissive_plate_plane = -47;
-        while occupied.contains(&emissive_plate_plane) {
-            emissive_plate_plane = emissive_plate_plane.saturating_sub(1);
-        }
-        occupied.insert(emissive_plate_plane);
-
-        emissive_seq += 1;
-        screen.push(json!([
-            REPLAY_EMISSIVE_MASTER_ID_BASE + emissive_seq,
-            "CENTER,CENTER",
-            "replay_emissive_plate",
-            {
-                "p": emissive_plate_plane,
-                "f": PLANE_MASTER_FLAG,
-                "m": 0,
-                "l": 0,
-                "rt": "*RENDER_PLANE_EMISSIVE",
-                "c": EM_MASK_MATRIX
-            }
-        ]));
-
-        for (idx, &ep) in hints.emissive.iter().enumerate() {
+        let mut em_rts = Vec::with_capacity(hints.emissive.len());
+        for &ep in &hints.emissive {
             let em_rt = format!("*replay_emissive_src_{ep}");
             emissive_seq += 1;
             screen.push(json!([
@@ -356,26 +397,51 @@ fn synthesize_replay_plane_masters(
                 "replay_emissive_master",
                 {"p": ep, "f": PLANE_MASTER_FLAG, "m": 0, "l": 0, "rt": em_rt}
             ]));
+            em_rts.push(em_rt);
+        }
 
-            relay_seq += 1;
+        if emit_emissive_plate {
+            let mut emissive_plate_plane = hints.emissive.iter().next().unwrap().saturating_sub(1);
+            while occupied.contains(&emissive_plate_plane) {
+                emissive_plate_plane = emissive_plate_plane.saturating_sub(1);
+            }
+            occupied.insert(emissive_plate_plane);
+
+            emissive_seq += 1;
             screen.push(json!([
-                REPLAY_RELAY_ID_BASE + relay_seq,
-                "1,1",
-                "replay_emissive_relay",
+                REPLAY_EMISSIVE_MASTER_ID_BASE + emissive_seq,
+                "CENTER,CENTER",
+                "replay_emissive_plate",
                 {
                     "p": emissive_plate_plane,
-                    "rs": em_rt,
-                    "b": BLEND_DEFAULT,
-                    "l": 1 + idx as i32,
+                    "f": PLANE_MASTER_FLAG,
                     "m": 0,
-                    "c": EM_RELAY_COLOR
+                    "l": 0,
+                    "rt": "*RENDER_PLANE_EMISSIVE",
+                    "c": EM_MASK_MATRIX
                 }
             ]));
+
+            for (idx, em_rt) in em_rts.into_iter().enumerate() {
+                relay_seq += 1;
+                screen.push(json!([
+                    REPLAY_RELAY_ID_BASE + relay_seq,
+                    "1,1",
+                    "replay_emissive_relay",
+                    {
+                        "p": emissive_plate_plane,
+                        "rs": em_rt,
+                        "b": BLEND_DEFAULT,
+                        "l": 1 + idx as i32,
+                        "m": 0,
+                        "c": EM_RELAY_COLOR
+                    }
+                ]));
+            }
         }
     }
 
-    let lighting_filters = build_lighting_filters(lighting_mode, has_emissive);
-    let fullbright = lighting_mode == ReplayLightingMode::Fullbright;
+    let lighting_filters = build_lighting_filters(lighting_mode, emit_emissive_plate);
 
     for &lp in &hints.lighting {
         if let Some(ops) = paired.get(&lp) {
