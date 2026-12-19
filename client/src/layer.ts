@@ -602,7 +602,10 @@ export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
     if (hasSide) resolveSideMapOverlaps(ops);
     return ops;
   }
-  type Bucket = { items: DrawOp[]; needsSort: boolean; side: boolean };
+  type Bucket = {
+    items: DrawOp[]; needsSort: boolean; stackMonotonic: boolean; side: boolean;
+    lastSideY: number; lastStack: number; lastSub: number; lastSeq: number;
+  };
   type Layers = Map<number, Bucket>;
   type SideRows = Map<number, Map<number, Bucket>>;
   const planes = new Map<number, [Layers, Layers, SideRows]>();
@@ -614,9 +617,12 @@ export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
       plane = [new Map(), new Map(), new Map()];
       planes.set(op.plane, plane);
     }
+    const effSeq = sequence(op);
+    const opStack = op.stackSeq === undefined ? 0 : op.stackSeq + (effSeq - op.seq);
     const isSide = hasSide && !op.screen && op.layer < BACKGROUND_LAYER && Math.floor(op.layer / EFFECTS_LAYER) <= 0 && op.sideY !== undefined;
     if (isSide) {
-      const row = op.sideRow ?? sideMapRow(op.sideY!);
+      const sideY = op.sideY!;
+      const row = op.sideRow ?? sideMapRow(sideY);
       let byLayer = plane[2].get(row);
       if (!byLayer) {
         byLayer = new Map();
@@ -624,40 +630,49 @@ export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
       }
       let bucket = byLayer.get(op.layer);
       if (!bucket) {
-        bucket = { items: [op], needsSort: false, side: true };
+        bucket = {
+          items: [op], needsSort: false, stackMonotonic: true, side: true,
+          lastSideY: sideY, lastStack: opStack, lastSub: op.sub, lastSeq: effSeq,
+        };
         byLayer.set(op.layer, bucket);
         buckets.push(bucket);
       } else {
         if (!bucket.needsSort) {
-          const prev = bucket.items[bucket.items.length - 1];
-          const opStack = effectiveStack(op, sequence);
-          const prevStack = effectiveStack(prev, sequence);
-          if (op.sideY! > prev.sideY!
-              || (op.sideY! === prev.sideY!
-                && (opStack < prevStack
-                  || (opStack === prevStack && (op.sub < prev.sub || (op.sub === prev.sub && sequence(op) < sequence(prev))))))) {
+          if (sideY > bucket.lastSideY
+              || (sideY === bucket.lastSideY
+                && (opStack < bucket.lastStack
+                  || (opStack === bucket.lastStack && (op.sub < bucket.lastSub || (op.sub === bucket.lastSub && effSeq < bucket.lastSeq)))))) {
             bucket.needsSort = true;
+            bucket.stackMonotonic = false;
           }
         }
+        bucket.lastSideY = sideY;
+        bucket.lastStack = opStack;
+        bucket.lastSub = op.sub;
+        bucket.lastSeq = effSeq;
         bucket.items.push(op);
       }
     } else {
       const layers = plane[op.screen ? 1 : 0];
       let bucket = layers.get(op.layer);
       if (!bucket) {
-        bucket = { items: [op], needsSort: false, side: false };
+        bucket = {
+          items: [op], needsSort: false, stackMonotonic: true, side: false,
+          lastSideY: 0, lastStack: opStack, lastSub: op.sub, lastSeq: effSeq,
+        };
         layers.set(op.layer, bucket);
         buckets.push(bucket);
       } else {
-        if (!bucket.needsSort) {
-          const prev = bucket.items[bucket.items.length - 1];
-          const opStack = effectiveStack(op, sequence);
-          const prevStack = effectiveStack(prev, sequence);
-          if (opStack < prevStack
-              || (opStack === prevStack && (op.sub < prev.sub || (op.sub === prev.sub && sequence(op) < sequence(prev))))) {
-            bucket.needsSort = true;
-          }
+        if (opStack < bucket.lastStack) {
+          bucket.needsSort = true;
+          bucket.stackMonotonic = false;
+        } else if (!bucket.needsSort && opStack === bucket.lastStack
+            && (op.sub < bucket.lastSub || (op.sub === bucket.lastSub && effSeq < bucket.lastSeq))) {
+          bucket.needsSort = true;
         }
+        bucket.lastStack = opStack;
+        bucket.lastSub = op.sub;
+        bucket.lastSeq = effSeq;
         bucket.items.push(op);
       }
     }
@@ -665,20 +680,53 @@ export function sortDrawOps(ops: DrawOp[], sequence = ownSequence): DrawOp[] {
   buckets.sort((a, b) => compareDrawOps(a.items[0], b.items[0], sequence));
   let index = 0;
   for (let bi = 0; bi < buckets.length; bi++) {
-    const { items, needsSort, side } = buckets[bi];
+    const { items, needsSort, stackMonotonic, side } = buckets[bi];
+    const k = items.length;
     if (needsSort) {
-      if (side) {
-        items.sort((a, b) => (b.sideY! - a.sideY!)
-          || (effectiveStack(a, sequence) - effectiveStack(b, sequence))
-          || (a.sub - b.sub)
-          || (sequence(a) - sequence(b)));
-      } else {
-        items.sort((a, b) => (effectiveStack(a, sequence) - effectiveStack(b, sequence))
-          || (a.sub - b.sub)
-          || (sequence(a) - sequence(b)));
+      const seqs = new Float64Array(k);
+      const stacks = new Float64Array(k);
+      for (let ii = 0; ii < k; ii++) {
+        const op = items[ii];
+        const s = sequence(op);
+        seqs[ii] = s;
+        stacks[ii] = op.stackSeq === undefined ? 0 : op.stackSeq + (s - op.seq);
       }
+      if (!side && stackMonotonic) {
+        // Stacks are already non-decreasing; only short same-stack float runs need local insertion sort.
+        for (let ii = 1; ii < k; ii++) {
+          const st = stacks[ii];
+          if (st !== stacks[ii - 1]) continue;
+          const op = items[ii];
+          const sub = op.sub;
+          const sq = seqs[ii];
+          let jj = ii - 1;
+          while (jj >= 0 && stacks[jj] === st && (items[jj].sub > sub || (items[jj].sub === sub && seqs[jj] > sq))) {
+            items[jj + 1] = items[jj];
+            seqs[jj + 1] = seqs[jj];
+            jj--;
+          }
+          items[jj + 1] = op;
+          seqs[jj + 1] = sq;
+        }
+        for (let ii = 0; ii < k; ii++) ops[index++] = items[ii];
+      } else {
+        const order = new Array<number>(k);
+        for (let ii = 0; ii < k; ii++) order[ii] = ii;
+        if (side) {
+          order.sort((a, b) => (items[b].sideY! - items[a].sideY!)
+            || (stacks[a] - stacks[b])
+            || (items[a].sub - items[b].sub)
+            || (seqs[a] - seqs[b]));
+        } else {
+          order.sort((a, b) => (stacks[a] - stacks[b])
+            || (items[a].sub - items[b].sub)
+            || (seqs[a] - seqs[b]));
+        }
+        for (let ii = 0; ii < k; ii++) ops[index++] = items[order[ii]];
+      }
+    } else {
+      for (let ii = 0; ii < k; ii++) ops[index++] = items[ii];
     }
-    for (let ii = 0; ii < items.length; ii++) ops[index++] = items[ii];
   }
   if (hasSide) resolveSideMapOverlaps(ops);
   return ops;
@@ -695,9 +743,8 @@ export function orderGroupedDrawOps(
   if (!ops.some(op => op.group !== undefined)) return sortRoots(ops);
   type Unit = { key: DrawOp; items: Unit[] };
   const groupNodes = new Map<number, { anchor?: DrawOp; parent?: number; ops: DrawOp[] }>();
-  const plain: DrawOp[] = [];
   for (const op of ops) {
-    if (op.group === undefined) { plain.push(op); continue; }
+    if (op.group === undefined) continue;
     let node = groupNodes.get(op.group);
     if (!node) { node = { ops: [] }; groupNodes.set(op.group, node); }
     if (op.groupAnchor) { node.anchor = op; node.parent = op.parentGroup; }
@@ -726,20 +773,33 @@ export function orderGroupedDrawOps(
     items.sort((a, b) => compareDrawOps(a.key, b.key, sequence, true));
     return { key: node.anchor, items: [{ key: node.anchor, items: [] }, ...items] };
   };
-  const roots = plain;
   const trees = new Map<DrawOp, Unit>();
+  const unanchored = new Set<number>();
   for (const [id, node] of groupNodes) {
     if (node.parent !== undefined) continue;
     const unit = buildGroup(id);
-    if (unit) { roots.push(unit.key); trees.set(unit.key, unit); }
-    else for (const op of node.ops) roots.push(op);
+    if (unit) trees.set(unit.key, unit);
+    else unanchored.add(id);
   }
   // A group whose parent is missing still has to draw somewhere.
-  for (const [id, node] of groupNodes) {
-    if (built.has(id)) continue;
+  for (const [id] of groupNodes) {
+    if (built.has(id) || unanchored.has(id)) continue;
     const unit = buildGroup(id);
-    if (unit) { roots.push(unit.key); trees.set(unit.key, unit); }
-    else for (const op of node.ops) roots.push(op);
+    if (unit) trees.set(unit.key, unit);
+    else unanchored.add(id);
+  }
+  // Collect roots in original ops order so group anchors preserve monotonic
+  // sequence/stack order in sortDrawOps instead of tripping full bucket sorts.
+  const roots: DrawOp[] = [];
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op.group === undefined) {
+      roots.push(op);
+    } else if (op.groupAnchor && trees.has(op)) {
+      roots.push(op);
+    } else if (!op.groupAnchor && unanchored.has(op.group)) {
+      roots.push(op);
+    }
   }
   sortRoots(roots);
   const result: DrawOp[] = [];

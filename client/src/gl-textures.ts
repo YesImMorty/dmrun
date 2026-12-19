@@ -17,7 +17,8 @@ const UPLOAD_TIME_BUDGET_MS = 2.0;
 const BURST_TIME_BUDGET_MS = 5.0;
 const DYNAMIC_ATLAS_SIZE = 2048;
 const DYNAMIC_ATLAS_MAX_FRAME = 128;
-const DYNAMIC_ATLAS_MAX_WHOLE = 256;
+const DYNAMIC_ATLAS_MAX_WHOLE = 512;
+const DYNAMIC_ATLAS_MAX_WHOLE_PIXELS = 512 * 256;
 const DYNAMIC_ATLAS_BYTES = DYNAMIC_ATLAS_SIZE * DYNAMIC_ATLAS_SIZE * 4;
 const ATLAS_SLOT_SYM = Symbol('atlasSlot');
 type TaggedUv = readonly number[] & { [ATLAS_SLOT_SYM]?: AtlasSlot };
@@ -70,7 +71,9 @@ function atlasBucket(size: number): number {
   if (size <= 96) return 96;
   if (size <= 128) return 128;
   if (size <= 192) return 192;
-  return 256;
+  if (size <= 256) return 256;
+  if (size <= 384) return 384;
+  return 512;
 }
 
 function binaryAlpha(pixels: ArrayLike<number>): boolean {
@@ -398,7 +401,9 @@ export class GLTextures {
     const key = `${this.id(image)}:${rawId}:${iw}x${ih}` + (region ? `:${sx},${sy},${width},${height}` : '');
     const [ax, ay, aw, ah] = region ? [sx, sy, width, height] : [0, 0, iw, ih];
     const maxAtlasEdge = region ? DYNAMIC_ATLAS_MAX_FRAME : DYNAMIC_ATLAS_MAX_WHOLE;
-    const useDynamicAtlas = aw <= maxAtlasEdge && ah <= maxAtlasEdge && this.limit >= DYNAMIC_ATLAS_BYTES;
+    const useDynamicAtlas = aw <= maxAtlasEdge && ah <= maxAtlasEdge
+      && (region || aw * ah <= DYNAMIC_ATLAS_MAX_WHOLE_PIXELS)
+      && this.limit >= DYNAMIC_ATLAS_BYTES;
     const slotCellUv = (slot: AtlasSlot): GLTextureRegion['uv'] => {
       if (region || (sx === 0 && sy === 0 && width === iw && height === ih)) return slot.region.uv;
       const subUv: GLTextureRegion['uv'] = [

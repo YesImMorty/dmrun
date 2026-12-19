@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { computeOverscanPlanes, RenderRevisions, RenderSurfaceCache, selectActiveGameColorPlate, spriteBatchKey } from '../dist/render-cache.js';
+import { computeOverscanPlanes, drawOpKey, RenderRevisions, RenderSurfaceCache, selectActiveGameColorPlate, spriteBatchKey } from '../dist/render-cache.js';
 
 const cache = new RenderRevisions();
 const graph = new Map([
@@ -122,5 +122,17 @@ assert.notEqual(spriteBatchKey(view, 4, [ops[0], { ...ops[1], alpha: 1 }], [null
   assert.equal(pruned.has(-93), false);
   assert.equal(pruned.has(-97), false);
   assert.equal(pruned.has(-57), true);
+}
+
+{
+  // drawOpKey must ignore layout-local seq and stackSeq so static planes keep cache hits
+  // when atoms enter/leave the viewport during ghost flight.
+  const base = {
+    id: 42, tx: 10, ty: 20, px: 0, py: 0, plane: -2, layer: 2, sub: 0,
+    icon: 'lava.dmi', state: 'lava', dir: 2, alpha: 1, blend: 0,
+    seq: 10, stackSeq: 10,
+  };
+  const shifted = { ...base, seq: 99, stackSeq: 99 };
+  assert.equal(drawOpKey(base), drawOpKey(shifted));
 }
 console.log('PASS render dependency revisions');

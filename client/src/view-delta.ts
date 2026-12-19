@@ -93,6 +93,20 @@ export function expandOrder(previous: number[], runs: (number | [number, number]
 }
 
 const canonicalOrders = new WeakMap<object, readonly number[]>();
+const rowIndices = new WeakMap<readonly [number, ...unknown[]][], Map<number, [number, ...unknown[]]>>();
+
+/** Shared per-array `id -> row` index so delta application, departing-edge
+ * pruning, hover hit-testing, and moving-light resolution never rebuild
+ * redundant 3,000-entry Maps/Sets on every ghost step. */
+export function atomRowMap(atoms: readonly Atom[]): ReadonlyMap<number, Atom> {
+  let map = rowIndices.get(atoms) as Map<number, Atom> | undefined;
+  if (!map) {
+    map = new Map<number, Atom>();
+    for (let i = 0; i < atoms.length; i++) map.set(atoms[i][0], atoms[i]);
+    rowIndices.set(atoms, map);
+  }
+  return map;
+}
 
 // Reconstruct an ordered view from changed rows and the server's current ID
 // order. A missing ID means the stream did not start with a full view.
@@ -104,21 +118,39 @@ export function applyRows<T extends [number, ...unknown[]]>(previous: T[], chang
     for (const row of changes) changed.set(row[0], row);
     const next = previous.map(row => changed.get(row[0]) ?? row);
     canonicalOrders.set(next, order);
+    const prevMap = rowIndices.get(previous);
+    if (prevMap) {
+      const nextMap = new Map(prevMap);
+      for (const [id, row] of changed) nextMap.set(id, row);
+      rowIndices.set(next, nextMap);
+    }
     return next;
   }
-  const rows = new Map<number, T>();
-  for (const row of previous) rows.set(row[0], row);
-  for (const row of changes) rows.set(row[0], row);
-  const next = order.map((id) => {
-    const row = rows.get(id);
+  const prevMap = rowIndices.get(previous);
+  const rows = prevMap ? new Map(prevMap) : new Map<number, [number, ...unknown[]]>();
+  if (!prevMap) {
+    for (let i = 0; i < previous.length; i++) rows.set(previous[i][0], previous[i]);
+  }
+  for (let i = 0; i < changes.length; i++) rows.set(changes[i][0], changes[i]);
+  const next = new Array<T>(order.length);
+  const trackIndex = order.length >= 64;
+  const nextMap = trackIndex ? new Map<number, [number, ...unknown[]]>() : undefined;
+  let identical = order.length === previous.length;
+  for (let i = 0; i < order.length; i++) {
+    const id = order[i];
+    const row = rows.get(id) as T | undefined;
     if (!row) throw new Error(`view delta references unknown object ${id}`);
-    return row;
-  });
-  if (next.length === previous.length && next.every((row, i) => row === previous[i])) {
+    next[i] = row;
+    if (nextMap) nextMap.set(id, row);
+    if (identical && row !== previous[i]) identical = false;
+  }
+  if (identical) {
     canonicalOrders.set(previous, order);
+    if (nextMap) rowIndices.set(previous, nextMap);
     return previous;
   }
   canonicalOrders.set(next, order);
+  if (nextMap) rowIndices.set(next, nextMap);
   return next;
 }
 
@@ -127,6 +159,8 @@ export function applyPoses(atoms: Atom[], poses: PoseDelta[] | undefined): Atom[
   const byId = new Map<number, PoseDelta>();
   for (const p of poses) byId.set(p[0], p);
   let changed = false;
+  const prevMap = rowIndices.get(atoms);
+  const nextMap = prevMap ? new Map(prevMap) : undefined;
   const next = atoms.map((row) => {
     const p = byId.get(row[0]);
     if (!p) return row;
@@ -148,10 +182,12 @@ export function applyPoses(atoms: Atom[], poses: PoseDelta[] | undefined): Atom[
     } else if (glide !== 0) {
       updated[6] = glide;
     }
+    if (nextMap) nextMap.set(updated[0], updated);
     return updated;
   });
   if (!changed) return atoms;
   const known = canonicalOrders.get(atoms);
   if (known) canonicalOrders.set(next, known);
+  if (nextMap) rowIndices.set(next, nextMap);
   return next;
 }

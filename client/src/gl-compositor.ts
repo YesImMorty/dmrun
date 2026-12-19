@@ -1,6 +1,6 @@
 import { spatialDamage, type SurfaceWrite } from './plane-damage.js';
 import {
-  expandSpriteBounds, finishSpriteBounds, isEmptyBounds, isEmptyScaledRelay, relayContentBounds, relayBoundsClip,
+  expandSpriteBounds, finishSpriteBounds, isEmptyBounds, relayContentBounds, relayBoundsClip, scaledRelayContentBounds,
   type SurfaceBounds,
 } from './gpu-sprite-bounds.js';
 import { postFragmentGLSL, POST_SAMPLE_GLSL } from './ultra-glsl.js';
@@ -49,6 +49,7 @@ export class GLCompositor implements GPUBackend {
   private trackPresentations = false;
   private gl: WebGL2RenderingContext;
   private scratchPool: GLSurface[] = [];
+  private smallScratchPool: GLSurface[] = [];
   private fogVisSurface?: GLSurface;
   private programs = new Map<number,{program:WebGLProgram; uniforms:Record<string,Uniform>}>();
   private useComposite: (kind:number) => void;
@@ -1137,9 +1138,10 @@ export class GLCompositor implements GPUBackend {
 
   beginFrame(timing: boolean): void {
     this.inFrame = true;
-    // Keep color-matrix rows persistent in recordTexture across frames (up to 32 rows = 160 KB)
-    // so steady/moving frames avoid ~10 RGBA32F texSubImage2D uploads per frame.
-    if (this.recordCount >= 2048) {
+    // Keep color-matrix rows persistent in recordTexture across frames (up to 64 rows = 320 KB)
+    // so dense scenes (e.g. Lavaland + Persistence Ship lighting_objects) do not wipe & re-upload
+    // every 1-2s.
+    if (this.recordCount >= 4096) {
       this.recordCount = 0;
       this.recordUploadedRows = 0;
       this.clipResetCount = -1;
@@ -1191,6 +1193,10 @@ export class GLCompositor implements GPUBackend {
     this.presentFences = [];
     for (const s of this.scratchPool) this.destroy(s);
     this.scratchPool = [];
+    if (this.smallScratchPool) {
+      for (const s of this.smallScratchPool) this.destroy(s);
+      this.smallScratchPool = [];
+    }
     if (this.fogVisSurface) {
       this.destroy(this.fogVisSurface);
       this.fogVisSurface = undefined;
@@ -1307,19 +1313,35 @@ export class GLCompositor implements GPUBackend {
       if ((sprite.image as GLSurface).texture === gt.texture) throw new Error('Cannot sample the render target');
     }
     if (!clear && !gt.premultiplied) throw new Error('Sprite destination must be premultiplied');
-    // Nearest, 1:1 relays can restrict their geometry to known source
-    // content without changing blending order or the sampled texel centers.
+    // Nearest, 1:1 relays can narrow their geometry to known source content
+    // without splitting texture runs. Scaled or linear-sampled full-plane relays
+    // (such as HiDPI maptext/HUD plates) keep their original geometry and sampler
+    // and scissor-clip to padded source bounds when empty margins are significant.
     const native = sx === 1 && sy === 1;
-    const limitRelays = sprites.length <= 12 && gt.width >= 480 && gt.height >= 480;
-    const bounded = native && limitRelays ? sprites.map(sprite =>
-      ({ sprite, bounds: relayContentBounds(sprite, (sprite.image as GLSurface).contentBounds) }))
-      .filter(({ bounds }) => !bounds || !isEmptyBounds(bounds)) : undefined;
-    // Scaled relays keep their original geometry and sampling. Only drop
-    // known-empty input in a single blend run with room for every texture.
-    if (!native && limitRelays && sx >= 1 && sy >= 1 && sprites.length <= this.textureSlots &&
-        sprites.every(sprite => (sprite.blend === 0 || sprite.blend === 1) && !sprite.clip)) {
-      sprites = sprites.filter(sprite =>
-        !isEmptyScaledRelay(sprite, (sprite.image as GLSurface).contentBounds, sx, sy, gt.width, gt.height));
+    const limitRelays = sprites.length <= 12 && gt.width >= 480 && gt.height >= 480 && sx >= 1 && sy >= 1;
+    const bounded = limitRelays ? sprites.map(sprite => {
+      const simg = sprite.image as GLSurface;
+      const srcBounds = simg.contentBounds;
+      if (native && !simg.smooth) {
+        return { sprite, bounds: relayContentBounds(sprite, srcBounds), scissorOnly: false };
+      }
+      return { sprite, bounds: scaledRelayContentBounds(sprite, srcBounds, sx, sy, gt.width, gt.height), scissorOnly: true };
+    }).filter(({ bounds }) => !bounds || !isEmptyBounds(bounds)) : undefined;
+    // Share a single union scissor across scissor-only relays so scaled/HiDPI
+    // batches skip empty margins without splitting instanced texture runs.
+    let sharedRelayClip: GPUSprite['clip'];
+    if (bounded?.length && bounded.every(entry => entry.scissorOnly && entry.bounds && !entry.sprite.clip)) {
+      const union: SurfaceBounds = [gt.width, gt.height, 0, 0];
+      for (const entry of bounded) {
+        const b = entry.bounds!;
+        if (b[0] < union[0]) union[0] = b[0];
+        if (b[1] < union[1]) union[1] = b[1];
+        if (b[2] > union[2]) union[2] = b[2];
+        if (b[3] > union[3]) union[3] = b[3];
+      }
+      if ((union[2] - union[0]) * (union[3] - union[1]) < gt.width * gt.height * 0.75) {
+        sharedRelayClip = relayBoundsClip(union, bounded[0].sprite, sx, sy);
+      }
     }
     const needed = bounded?.length ?? sprites.length;
     if (!needed && !damage) {
@@ -1400,6 +1422,7 @@ export class GLCompositor implements GPUBackend {
       if (original.clip && (original.clip[2] <= 0 || original.clip[3] <= 0)) continue;
       const simg = original.image as GLSurface;
       const bounds = bounded?.[i].bounds;
+      const scissorOnly = bounded?.[i].scissorOnly ?? false;
       if (trackBounds) trackBounds = expandSpriteBounds(content, original, sx, sy, bounds);
       if (damage && !original.transform && !original.corners && original.width >= 0 && original.height >= 0) {
         const coverage = bounds ?? this.damageBounds;
@@ -1413,12 +1436,18 @@ export class GLCompositor implements GPUBackend {
             coverage[0] >= damage[2] || coverage[1] >= damage[3]) continue;
       }
       let sprite = original;
-      if (bounds && relayBoundsClip(bounds, original)) {
-        const [x, y, right, top] = bounds;
-        sprite = { ...original, x, y, width: right - x, height: top - y,
-          uv: [x / simg.width, y / simg.height, right / simg.width, top / simg.height] };
+      let nextClip = original.clip;
+      if (bounds) {
+        if (!scissorOnly) {
+          if (relayBoundsClip(bounds, original)) {
+            const [x, y, right, top] = bounds;
+            sprite = { ...original, x, y, width: right - x, height: top - y,
+              uv: [x / simg.width, y / simg.height, right / simg.width, top / simg.height] };
+          }
+        } else if (sharedRelayClip) {
+          nextClip = sharedRelayClip;
+        }
       }
-      const nextClip = original.clip;
       const clipChanged = (hasClip || !!nextClip) && !sameSpriteClip(curClip, nextClip);
       const mode = sprite.blend === 2 || sprite.blend === 3 || sprite.blend === 4 || sprite.blend === 5 ? sprite.blend : 0;
       if (blend !== mode || clipChanged) flush(drawn);
@@ -1526,14 +1555,16 @@ export class GLCompositor implements GPUBackend {
   }
 
   private takeScratch(width: number, height: number): GLSurface {
-    const idx = this.scratchPool.findIndex(s => s.width === width && s.height === height);
-    if (idx >= 0) return this.scratchPool.splice(idx, 1)[0];
+    const pool = width * height < 65536 ? (this.smallScratchPool ??= []) : this.scratchPool;
+    const idx = pool.findIndex(s => s.width === width && s.height === height);
+    if (idx >= 0) return pool.splice(idx, 1)[0];
     return this.create(width, height);
   }
 
   private releaseScratch(surface: GLSurface): void {
-    this.scratchPool.push(surface);
-    if (this.scratchPool.length > 20) this.destroy(this.scratchPool.shift()!);
+    const pool = surface.width * surface.height < 65536 ? (this.smallScratchPool ??= []) : this.scratchPool;
+    pool.push(surface);
+    if (pool.length > 20) this.destroy(pool.shift()!);
   }
 
   private draw(target: GLSurface, source: GLSurface, destination: GLSurface, operation: number, mode: number, space = 0, flags = 0, isPlane = 0, damage = this.filterRegions?.shift()): void {
@@ -1598,25 +1629,70 @@ export class GLCompositor implements GPUBackend {
 
   /** Prepare an existing straight-alpha plane for hardware sprite blending. */
   premultiply(target: GPUSurface, source: GPUSurface): void {
-    this.draw(target as GLSurface, source as GLSurface, source as GLSurface, 7, 0);
+    const gt = target as GLSurface, gs = source as GLSurface;
+    const bounds = !this.filterRegions && gs.width === gt.width && gs.height === gt.height ? gs.contentBounds : undefined;
+    if (bounds) {
+      if (isEmptyBounds(bounds)) {
+        this.clear(gt);
+        gt.premultiplied = true;
+        return;
+      }
+      if ((bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) < gs.width * gs.height * 0.75) {
+        this.clear(gt);
+        this.draw(gt, gs, gs, 7, 0, 0, 0, 0, bounds);
+        gt.contentBounds = [bounds[0], bounds[1], bounds[2], bounds[3]];
+        return;
+      }
+    }
+    this.draw(gt, gs, gs, 7, 0);
   }
 
   /** Tint the expanded silhouette once, even where neighboring samples overlap. */
   outline(target: GPUSurface, source: GPUSurface, radius: number, square: boolean, color: readonly number[], sharp = false, intermediate?: GPUSurface): void {
     if (!Number.isInteger(radius) || radius < 1 || radius > 16 || color.length !== 4 || target.width !== source.width || target.height !== source.height) throw new Error('Invalid outline');
+    const gt = target as GLSurface, gs = source as GLSurface;
+    const srcBounds = !this.filterRegions ? gs.contentBounds : undefined;
+    if (srcBounds && isEmptyBounds(srcBounds)) {
+      this.clear(gt);
+      return;
+    }
+    let scissorBounds: SurfaceBounds | undefined;
+    if (srcBounds) {
+      const expanded = finishSpriteBounds(
+        [srcBounds[0] - radius, srcBounds[1] - radius, srcBounds[2] + radius, srcBounds[3] + radius],
+        gs.width, gs.height,
+      );
+      if ((expanded[2] - expanded[0]) * (expanded[3] - expanded[1]) < gs.width * gs.height * 0.75) {
+        scissorBounds = expanded;
+      }
+    }
     const gl = this.gl;
+    if (scissorBounds) this.clear(gt);
     this.useComposite(1);
     gl.uniform4f(this.uniforms.effectColor, color[0], color[1], color[2], color[3]);
     gl.uniform1i(this.uniforms.radius, radius);
     if (square && radius >= 2) {
       const scratch = (intermediate as GLSurface | undefined) ?? this.takeScratch(source.width, source.height);
       try {
-        this.draw(scratch, source as GLSurface, source as GLSurface, 4, 2, 0, Number(sharp));
-        this.draw(target as GLSurface, source as GLSurface, scratch, 4, 3, 0, Number(sharp));
+        if (scissorBounds && srcBounds) {
+          // Mode 2 encodes remaining transmittance 1.0 as IEEE-754 0x3f800000 -> RGBA (0, 0, 128, 63)/255.
+          this.clear(scratch, [0, 0, 128 / 255, 63 / 255]);
+          const horizBox = finishSpriteBounds(
+            [scissorBounds[0], srcBounds[1], scissorBounds[2], srcBounds[3]],
+            gs.width, gs.height,
+          );
+          this.draw(scratch, gs, gs, 4, 2, 0, Number(sharp), 0, horizBox);
+          this.draw(gt, gs, scratch, 4, 3, 0, Number(sharp), 0, scissorBounds);
+          gt.contentBounds = scissorBounds;
+        } else {
+          this.draw(scratch, gs, gs, 4, 2, 0, Number(sharp));
+          this.draw(gt, gs, scratch, 4, 3, 0, Number(sharp));
+        }
       } finally { if (!intermediate) this.releaseScratch(scratch); }
       return;
     }
-    this.draw(target as GLSurface, source as GLSurface, source as GLSurface, 4, square ? 1 : 0, 0, sharp ? 1 : 0);
+    this.draw(gt, gs, gs, 4, square ? 1 : 0, 0, sharp ? 1 : 0, 0, scissorBounds);
+    if (scissorBounds) gt.contentBounds = scissorBounds;
   }
 
   /** Gaussian shadow approximation, with offsets in BYOND's upward Y axis. */

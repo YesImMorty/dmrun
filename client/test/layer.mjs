@@ -538,6 +538,35 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
     'b_base',
     'b_over_flt',
   ], 'relocated same-layer atoms must keep float underlays/overlays attached to their owning stack');
+
+  // Monotonic-stack >=256 bucket fast path: floating underlays/overlays attached to their
+  // owning atom must sort locally by (sub, seq) without falling back to full O(K log K) sort,
+  // and orderGroupedDrawOps must keep group anchors in original encounter order.
+  const bigScene = [];
+  const bigSeq = { n: 1 };
+  for (let i = 0; i < 320; i++) {
+    const grouped = i % 25 === 0;
+    flatten([4000 + i, i % 20, Math.floor(i / 20), 1, `obj${i}`, {
+      i: 'o.dmi', s: `base_${i}`, p: -1, l: 3,
+      f: grouped ? 32 : 0,
+      u: i % 3 === 0 ? [{ i: 'o.dmi', s: `under_${i}`, l: -1 }] : undefined,
+      o: [{ i: 'o.dmi', s: `over_${i}`, l: -1 }],
+    }], bigScene, bigSeq);
+  }
+  const orderedBig = orderGroupedDrawOps(bigScene);
+  for (let i = 0; i < 320; i++) {
+    const bIdx = orderedBig.findIndex(o => o.state === `base_${i}`);
+    const oIdx = orderedBig.findIndex(o => o.state === `over_${i}`);
+    assert.ok(bIdx >= 0 && oIdx === bIdx + 1, `over_${i} must immediately follow base_${i}`);
+    if (i % 3 === 0) {
+      const uIdx = orderedBig.findIndex(o => o.state === `under_${i}`);
+      assert.equal(uIdx, bIdx - 1, `under_${i} must immediately precede base_${i}`);
+    }
+    if (i > 0) {
+      const prevBase = orderedBig.findIndex(o => o.state === `base_${i - 1}`);
+      assert.ok(prevBase < bIdx, `atom ${i - 1} must precede atom ${i} across grouped/ungrouped mix`);
+    }
+  }
 }
 
 console.log('PASS background layer & SIDE_MAP ordering');

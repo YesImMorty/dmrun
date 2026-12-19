@@ -146,8 +146,8 @@ export class UltraWorld {
   }
 
   shade(target: GPUSurface, world: GPUSurface, light: GPUSurface | undefined, quality: GraphicsQuality, cache?: MaterialCache): void {
-    const beams = hasBeams(quality, this.lighting?.lights);
     const webgl = this.gpu.kind === 'webgl' && !this.gpu.cascades;
+    const beams = !(webgl && this.adaptiveFast) && hasBeams(quality, this.lighting?.lights);
     const fast = quality.gi2d && (quality.giQuality === 'fast' || (webgl && this.adaptiveFast));
     const maxFastEdge = webgl ? (this.adaptiveFast ? 192 : 256) : 384;
     const divisor = fast
@@ -177,7 +177,7 @@ export class UltraWorld {
     const transform = this.lighting?.transform ?? this.walls?.transform ?? [world.width,world.height,0,0] as const;
     const tile = 32 * width / transform[0];
     const x = (this.lighting?.origin[0] ?? 0) - transform[2], y = (this.lighting?.origin[1] ?? 0) - transform[3];
-    const key = [this.plane,width,height,this.lighting?.z,this.lighting?.solid ?? this.walls?.version,transform[0],transform[1]].join('|');
+    const key = [this.plane,width,height,this.lighting?.z,transform[0],transform[1]].join('|');
     const prior = this.prior;
     const shift = prior && prior.key === key && prior.frame < this.frame && Math.hypot(x-prior.x,y-prior.y) < 96
       ? [(x-prior.x)/transform[0],(y-prior.y)/transform[1]] : undefined;

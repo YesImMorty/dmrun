@@ -115,7 +115,7 @@ function appendObjectKey(obj: Record<string, unknown>, out: string[]): void {
   out.push('{');
   let first = true;
   for (const key in obj) {
-    if (!Object.prototype.hasOwnProperty.call(obj, key) || key === 'seq') continue;
+    if (!Object.prototype.hasOwnProperty.call(obj, key) || key === 'seq' || key === 'stackSeq') continue;
     const part = obj[key];
     if (part === undefined || typeof part === 'function' || typeof part === 'symbol') continue;
     if (!first) out.push(',');

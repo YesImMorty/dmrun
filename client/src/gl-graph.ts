@@ -455,6 +455,7 @@ export class GLPlaneGraph {
   }
 
   private worldPass(input: GPUSurface, light?: GPUSurface, worldRevision?: string, id?: number, skipSmaa = false): GPUSurface {
+    const webglFast = this.gpu.kind === 'webgl' && this.ultra.adaptiveFast;
     this.ultra.walls = this.wallGrid(id);
     const size = id === undefined ? undefined : this.padded.get(id);
     this.ultra.lighting = size && this.lighting ? { ...this.lighting,
@@ -463,17 +464,30 @@ export class GLPlaneGraph {
     const packed = !!light && this.packedLights.has(light);
     this.ultra.packedLight = packed;
     let source = input;
-    if (this.quality.gi2d || hasBeams(this.quality, this.lighting?.lights)) {
+    const { bloom, tonemap, antiAliasing } = this.quality;
+    const runShade = !webglFast && (this.quality.gi2d || hasBeams(this.quality, this.lighting?.lights));
+    // On WebGL2, a premultiplied non-opaque pixel-art world surface forces 4-tap software
+    // unpremultiply inside every sampleStraight() call across GI/Bloom/Combine/Upscale.
+    // Convert once to straight RGBA before multi-pass post-processing.
+    if (this.gpu.kind === 'webgl' && source.premultiplied && !source.opaque && !source.smooth
+        && (runShade || bloom !== 'off' || tonemap === 'aces')) {
+      const straight = this.takeFor(source.width, source.height);
+      this.gpu.unpremultiply(straight, source);
+      source = straight;
+    }
+    if (runShade) {
       const cached = worldRevision !== undefined
-        ? this.ultra.cachedShade(input, light, this.quality, worldRevision, () => this.takeFor(input.width, input.height)) : undefined;
-      if (cached) source = cached;
+        ? this.ultra.cachedShade(source, light, this.quality, worldRevision, () => this.takeFor(source.width, source.height)) : undefined;
+      let next: GPUSurface;
+      if (cached) next = cached;
       else {
-        source = this.takeFor(input.width, input.height);
-        this.ultra.shade(source, input, light, this.quality);
+        next = this.takeFor(source.width, source.height);
+        this.ultra.shade(next, source, light, this.quality);
       }
+      if (source !== input && next !== source) this.release(source);
+      source = next;
       if (input.smooth) source = this.smoothText(source, true);
     }
-    const { bloom, tonemap, antiAliasing } = this.quality;
     if (bloom !== 'off' || tonemap === 'aces') {
       let glow = source;
       if (bloom !== 'off') {
@@ -499,7 +513,7 @@ export class GLPlaneGraph {
       if (input !== source) this.release(source);
       source = graded;
     }
-    if (skipSmaa || antiAliasing !== 'smaa') return input.smooth && source !== input ? this.smoothText(source, true) : source;
+    if (skipSmaa || webglFast || antiAliasing !== 'smaa') return input.smooth && source !== input ? this.smoothText(source, true) : source;
     const result = this.smaaPass(source, !!input.smooth);
     if (input !== source) this.release(source);
     return result;
@@ -953,6 +967,7 @@ export class GLPlaneGraph {
     allowRelayFastPath: boolean,
     planeSize: PlaneSize, sx: number, sy: number, text = false, planeId?: number,
     directTarget?: GPUSurface,
+    allowNativeSize = false,
   ): { surface: GPUSurface | null; owned: boolean } {
     let output: GPUSurface | null = null, owned = false;
     const only = operations.length === 1 ? operations[0] : undefined;
@@ -1060,7 +1075,7 @@ export class GLPlaneGraph {
         && Math.abs((relayUv[3] - relayUv[1]) * size.height - this.height) < 1e-3
         && Math.abs(relayUv[0] * size.width - Math.round(relayUv[0] * size.width)) < 1e-3
         && Math.abs(relayUv[1] * size.height - Math.round(relayUv[1] * size.height)) < 1e-3);
-      const deferSmaa = canCropOverscan && this.quality.antiAliasing === 'smaa' && !colors.length && !operation.fog;
+      const deferSmaa = canCropOverscan && this.quality.antiAliasing === 'smaa' && !(this.gpu.kind === 'webgl' && this.ultra.adaptiveFast) && !colors.length && !operation.fog;
       if (operation.smoothLight && !this.lightInputs.has(operation.source)) image = this.lightPass(source, operation.source);
       else if (operation.enhance) {
         // Resolving the producer may capture its pre-cutout light for the first time.
@@ -1095,24 +1110,34 @@ export class GLPlaneGraph {
       }
       if (image !== source && source.smooth) image = this.smoothText(image, true);
       // Scale a world relay before blending the higher-density HUD siblings.
+      // When the active AA mode uses nearest scaling (SMAA / Off) and the source
+      // is crisp pixel art, skip the redundant full-display copy and let the final
+      // sprite draw / blendOpaque sample the logical surface directly.
       if (operation.enhance && (sx > 1 || sy > 1)) {
+        const nearestUpscale = !image.smooth && upscalerMode(this.quality.antiAliasing) === 0;
         // When relaying an overscanned world plate via a viewport UV crop, crop to the
         // visible logical viewport first so offscreen overscan margins do not burn fillrate
         // or allocate giant off-pool FBOs (and run SMAA on the cropped logical viewport).
         if (canCropOverscan && image.width === size.width && image.height === size.height) {
-          let cropped = this.takeFor(this.width, this.height);
-          this.gpu.color(cropped, image, IDENTITY_COLOR, relayUv);
-          if (image !== source) this.release(image);
-          if (deferSmaa) {
-            const aa = this.smaaPass(cropped, !!source.smooth);
-            this.release(cropped);
-            cropped = aa;
+          if (deferSmaa || !nearestUpscale || !directTarget) {
+            let cropped = this.takeFor(this.width, this.height);
+            this.gpu.color(cropped, image, IDENTITY_COLOR, relayUv);
+            if (image !== source) this.release(image);
+            if (deferSmaa) {
+              const aa = this.smaaPass(cropped, !!source.smooth);
+              this.release(cropped);
+              cropped = aa;
+            }
+            if (!nearestUpscale) {
+              const upscaled = this.upscale(cropped, Math.max(1, Math.round(this.width * sx)), Math.max(1, Math.round(this.height * sy)));
+              if (upscaled !== cropped) this.release(cropped);
+              image = upscaled;
+            } else {
+              image = cropped;
+            }
+            relayUv = undefined;
           }
-          const upscaled = this.upscale(cropped, Math.max(1, Math.round(this.width * sx)), Math.max(1, Math.round(this.height * sy)));
-          if (upscaled !== cropped) this.release(cropped);
-          image = upscaled;
-          relayUv = undefined;
-        } else {
+        } else if (!nearestUpscale) {
           const upscaled = this.upscale(image, Math.max(1, Math.round(size.width * sx)), Math.max(1, Math.round(size.height * sy)));
           if (image !== source && upscaled !== image) this.release(image);
           image = upscaled;
@@ -1159,13 +1184,22 @@ export class GLPlaneGraph {
           && Math.round(sprites[0].width * sx) === w && Math.round(sprites[0].height * sy) === h
           && !sprites[0].uv && !sprites[0].transform && !sprites[0].clip && !sprites[0].matrix
           && !sprites[0].corners && sprites[0].alpha === 1 && sprites[0].blend <= 1
-          && sprites[0].image.width === w && sprites[0].image.height === h
-          && !sprites[0].image.premultiplied && !this.pinnedGrades.has(sprites[0].image)
-          && temporary.includes(sprites[0].image)) {
+          && !sprites[0].image.premultiplied
+          && (
+            (sprites[0].image.width === w && sprites[0].image.height === h
+              && !this.pinnedGrades.has(sprites[0].image) && temporary.includes(sprites[0].image))
+            || (allowNativeSize && !sprites[0].image.smooth && upscalerMode(this.quality.antiAliasing) === 0)
+          )) {
         const single = sprites[0].image;
-        temporary.splice(temporary.indexOf(single), 1);
-        output = single;
-        owned = true;
+        const tempIdx = !this.pinnedGrades.has(single) ? temporary.indexOf(single) : -1;
+        if (tempIdx >= 0) {
+          temporary.splice(tempIdx, 1);
+          output = single;
+          owned = true;
+        } else {
+          output = single;
+          owned = false;
+        }
       } else {
         ({ surface: output, owned } = this.compositePlane(w, h, sprites, sx, sy, planeId));
       }
@@ -1248,6 +1282,7 @@ export class GLPlaneGraph {
       byId.set(plane.id, plane);
     }
     // Reconstruction filters need the native sprite texel grid as input.
+    const webglFast = this.gpu.kind === 'webgl' && this.ultra.adaptiveFast;
     const reconstruct = reconstructsWorldPixels(this.quality);
     const scaled = this.quality.resolutionScale !== 'auto-integer' && !!display;
     const outputSize = worldBackingSize({ width: this.width, height: this.height }, display, this.quality.resolutionScale);
@@ -1256,7 +1291,9 @@ export class GLPlaneGraph {
       width: Math.min(physical.width, this.width * 2),
       height: Math.min(physical.height, this.height * 2),
     };
-    const worldSize = this.physicalMotion && this.quality.resolutionScale==='auto-integer' ? motionDensity : outputSize;
+    const worldSize = webglFast
+      ? { width: this.width, height: this.height }
+      : this.physicalMotion && this.quality.resolutionScale === 'auto-integer' ? motionDensity : outputSize;
     const planeSize: PlaneSize = id => ({ width: byId.get(id)?.width ?? this.width, height: byId.get(id)?.height ?? this.height });
     const backing = (id: number): MapSize => {
       const { width, height } = planeSize(id);
@@ -1268,13 +1305,13 @@ export class GLPlaneGraph {
       // Synthetic sprite and displacement inputs retain their authored texel size.
       let density: MapSize | undefined;
       if (plane?.hiDpi || plane?.displayBacking) density = physical;
-      else if (this.physicalMotion && !dataPlane && !reconstruct
+      else if (this.physicalMotion && !webglFast && !dataPlane && !reconstruct
         && (this.quality.resolutionScale === 'auto-integer' || this.quality.resolutionScale === '100%')
         && (plane?.width === undefined || (this.padded.has(id) && width >= this.width && height >= this.height))) {
         density = motionDensity;
       } else if (scaled && plane?.width === undefined && plane?.height === undefined) {
         if (plane?.overlay) density = display;
-        else if (!reconstruct && !dataPlane && (!plane?.target?.startsWith('*') || plane.world)) density = worldSize;
+        else if (!webglFast && !reconstruct && !dataPlane && (!plane?.target?.startsWith('*') || plane.world)) density = worldSize;
       }
       return density ? {
         width: Math.max(1, Math.round(width * density.width / this.width)),
@@ -1358,7 +1395,13 @@ export class GLPlaneGraph {
       return output;
     };
     try {
-      let output = this.takeFor(worldSize.width, worldSize.height); this.gpu.clear(output, [0,0,0,1]);
+      const sortedPlanes = [...planes].sort((a, b) => a.id - b.id);
+      const firstVisible = sortedPlanes.find(p => !p.empty && p.alpha !== 0 && !p.target?.startsWith('*'));
+      const firstDisplaySize = firstVisible
+        ? (firstVisible.hiDpi || firstVisible.displayBacking ? physical : scaled && firstVisible.overlay ? display : undefined)
+        : undefined;
+      const initialSize = firstDisplaySize ?? worldSize;
+      let output = this.takeFor(initialSize.width, initialSize.height); this.gpu.clear(output, [0,0,0,1]);
       // A visible mixed master already grades the lit game at its relay.
       // Backdrops and additive effects outside that master composite directly.
       const grade = worldEffects(this.quality);
@@ -1448,15 +1491,21 @@ export class GLPlaneGraph {
         for (const light of lightSurfaces) this.release(light);
         lightSurfaces.length = 0;
       };
-      for (const plane of [...planes].sort((a, b) => a.id - b.id)) {
+      for (const plane of sortedPlanes) {
         if (plane.empty || plane.alpha === 0 || plane.target?.startsWith('*')) continue;
         const mode = plane.blend ?? 0;
         const displaySize = plane.hiDpi || plane.displayBacking ? physical : scaled && plane.overlay ? display : undefined;
         if (displaySize && (output.width !== displaySize.width || output.height !== displaySize.height)) {
           if (plane.overlay) finishWorld();
-          const next = this.upscale(output, displaySize.width, displaySize.height, coverage ?? coverageSingle);
-          this.release(output);
-          output = next;
+          if (black) {
+            this.release(output);
+            output = this.takeFor(displaySize.width, displaySize.height);
+            this.gpu.clear(output, [0, 0, 0, 1]);
+          } else {
+            const next = this.upscale(output, displaySize.width, displaySize.height, coverage ?? coverageSingle);
+            this.release(output);
+            output = next;
+          }
         }
         if (direct && this.directSprites(plane, output, backing(plane.id), planeSize(plane.id), black)) {
           if (plane.operations.length) black = false;
@@ -1469,7 +1518,7 @@ export class GLPlaneGraph {
         // Fast path for the root visible master plane on High/Custom (no coverage mask needed):
         // composite its world relay + HUD directly onto the opaque black output surface instead of
         // allocating a full-display intermediate FBO and copying 2M+ pixels a second time.
-        const canDirectRoot = wasBlack && !needCoverage && !light && (direct || plane.overlay) && !plane.hiDpi && !plane.target && !plane.transform
+        const canDirectRoot = wasBlack && !needCoverage && !light && (direct || plane.overlay) && !plane.target && !plane.transform
           && !plane.filters?.length && !plane.color && (plane.alpha === undefined || plane.alpha === 1) && mode <= 1
           && !!this.gpu.blendOpaque && !this.cache.has(plane.id) && !done.has(plane.id)
           && !foreground.length && !worldPrefix
@@ -1506,14 +1555,15 @@ export class GLPlaneGraph {
             raw = cached.surface;
             hudSurface = cached.hud;
             done.set(plane.id, raw);
-          } else if (wasBlack && !plane.hiDpi && mode <= 1 && !!this.gpu.blendOpaque && !foreground.length && !worldPrefix
+          } else if (wasBlack && mode <= 1 && !!this.gpu.blendOpaque && !foreground.length && !worldPrefix
               && pw === output.width && ph === output.height) {
-            // Composite world + HUD directly onto output on Ultra, avoiding both `combined` and
-            // a redundant second full-display blend while keeping `hudSurface` for Guard.
+            // Composite world + HUD directly onto output on Ultra (even when the root master
+            // carries hiDpi maptext), avoiding `combined`, `smoothText` premultiply, and a
+            // redundant second full-display copy while keeping `hudSurface` for Guard.
             const world = this.renderOperations(pw, ph, [plane.operations[0]], renderPlane, filterIcon,
-              size.width === this.width && size.height === this.height, planeSize, sx, sy, plane.hiDpi, plane.hiDpi ? undefined : plane.id);
+              size.width === this.width && size.height === this.height, planeSize, sx, sy, plane.hiDpi, plane.hiDpi ? undefined : plane.id, undefined, true);
             const hud = this.renderOperations(pw, ph, plane.operations.slice(1), renderPlane, filterIcon,
-              false, planeSize, sx, sy, plane.hiDpi);
+              true, planeSize, sx, sy, plane.hiDpi);
             if (world.surface) {
               this.gpu.blendOpaque(output, world.surface, 0);
               if (world.owned) this.release(world.surface);
@@ -1527,7 +1577,7 @@ export class GLPlaneGraph {
             continue;
           } else {
             const world = this.renderOperations(pw, ph, [plane.operations[0]], renderPlane, filterIcon,
-              size.width === this.width && size.height === this.height, planeSize, sx, sy, plane.hiDpi, plane.hiDpi ? undefined : plane.id);
+              size.width === this.width && size.height === this.height, planeSize, sx, sy, plane.hiDpi, plane.hiDpi ? undefined : plane.id, undefined, true);
             const hud = this.renderOperations(pw, ph, plane.operations.slice(1), renderPlane, filterIcon,
               false, planeSize, sx, sy, plane.hiDpi);
             hudSurface = hud.surface;

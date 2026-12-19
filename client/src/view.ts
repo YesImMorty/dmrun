@@ -1,5 +1,6 @@
 import { compareLayers } from './layer.js';
 import { flatten, FLOAT_PLANE, TILE, type DrawOp } from './sprites.js';
+import { atomRowMap } from './view-delta.js';
 import type { App, Atom, ScreenObj, ViewMsg } from './protocol.js';
 
 /** A slide toward an atom's tile: drawn at `o` pixels (x, y) from it at t0, reaching it after ms.
@@ -57,7 +58,7 @@ export function departingViewEdge(
   c?: number,
   d?: number,
 ): Atom[] | null {
-  const current = new Set(next.atoms.map(row => row[0]));
+  const current = atomRowMap(next.atoms);
   // A z change can look like a short step in x/y. Require a shared turf.
   if (!previous.atoms.some(row => row[3] === 0 && row[7] === undefined && current.has(row[0]))) return null;
   const left = next.cx - next.rx, right = next.cx + next.rx;

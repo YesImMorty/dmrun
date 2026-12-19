@@ -47,7 +47,7 @@ import {
   xrayRevealsOp, type RememberedSurface,
 } from './sight-shade.js';
 import { applyBloom, bloomOptions, hasAuthoredBloom } from './filter-bloom.js';
-import { applyPoses, applyRows, ViewAppearances } from './view-delta.js';
+import { applyPoses, applyRows, atomRowMap, ViewAppearances } from './view-delta.js';
 import { displaceCanvas, GLCompositor, SoftwareWebGL } from './gl-compositor.js';
 import { WebGPUCompositor } from './wgpu-compositor.js';
 import { canvasGpuInfo, WebGPUUnavailable, type GpuInfo, type WebGPUStatus } from './gpu-info.js';
@@ -112,16 +112,21 @@ import { GameInput, isCompositionKey, macroCommand, mouseButton, screenLoc } fro
 export { mapOverlayControls, controlBox } from './skin.js';
 
 const NO_COLORS: readonly Color[] = [];
+const EMPTY_MAPTEXTS: readonly MaptextOp[] = [];
 const STABLE_SPRITE_SYM = Symbol('stableWorldSprite');
 const LEAF_ICON_SYM = Symbol('leafIcon');
+const FRAME_CACHE_SYM = Symbol('opFrameCache');
 type CachedStableSprite = {
   asset: number; raw: boolean; image: HTMLImageElement; os: boolean; frame: number;
+  state: LoadedIcon['meta']['states'][string]; cols: number; spriteFrame: number;
   colors: readonly Color[]; sprite: GPUSprite;
 };
 type CachedLeafIcon = { revision: number; icon: LoadedIcon; state: LoadedIcon['meta']['states'][string] };
+type CachedOpFrame = { stamp: number; frame: number };
 type CachedDrawOp = DrawOp & {
   [STABLE_SPRITE_SYM]?: CachedStableSprite;
   [LEAF_ICON_SYM]?: CachedLeafIcon;
+  [FRAME_CACHE_SYM]?: CachedOpFrame;
 };
 const OVERSCAN_TILES = 2;
 const OVERSCAN = OVERSCAN_TILES * TILE;
@@ -286,6 +291,8 @@ class Game extends InGameShellController {
   private dirtyPlanes = new Set<number>();
   private animationRevisions = new Map<number, number>();
   private stableSpriteFrame = 0;
+  private opFrameStamp = 0;
+  private nextStaticGroupId = 0;
   private leafColors = new WeakMap<Color[], { matrix?: Matrix; needsRaw: boolean }>();
   private staticRows = new WeakMap<Atom, {
     revision: number; sequence: number; count: number; ops: DrawOp[]; hits: DrawOp[]; texts: MaptextOp[]; relocatable: boolean; sideMap: boolean;
@@ -351,18 +358,18 @@ class Game extends InGameShellController {
     const baseKey = this.viewLightsBaseKey(v);
     if (!this.glides.size) return { lights: v.lights, key: baseKey };
     const eyeId = v.eyeId ?? v.mobId;
+    const rows = atomRowMap(v.atoms);
     const movers: { cx: number; cy: number; gx: number; gy: number; isEye: boolean }[] = [];
-    for (const row of v.atoms) {
-      if (row[3] === 0 || row[7] !== undefined) continue;
-      const g = this.glides.get(row[0]);
-      if (!g) continue;
+    for (const [id, g] of this.glides) {
+      const row = rows.get(id);
+      if (!row || row[3] === 0 || row[7] !== undefined) continue;
       const [gx, gy] = glideAt(g, now);
       if (Math.abs(gx) <= 1e-3 && Math.abs(gy) <= 1e-3) continue;
-      const step = (eyeId === row[0] ? v.eyeStep : undefined) ?? row[5].step;
+      const step = (eyeId === id ? v.eyeStep : undefined) ?? row[5].step;
       movers.push({
         cx: (row[1] - 1) * TILE + 16 + (step?.[0] ?? 0),
         cy: (row[2] - 1) * TILE + 16 + (step?.[1] ?? 0),
-        gx, gy, isEye: eyeId === row[0],
+        gx, gy, isEye: eyeId === id,
       });
     }
     if (!movers.length) return { lights: v.lights, key: baseKey };
@@ -414,7 +421,6 @@ class Game extends InGameShellController {
   private shadeLights?: { view: ViewMsg; tones: Int8Array; key: string };
   private fogGridSurface?: GPUSurface;
   private fogGridKey = '';
-  private readonly atomRows = new WeakMap<ViewMsg, ReadonlyMap<number, Atom>>();
   /** The object under the pointer (MouseEntered/MouseExited/MouseMove). */
   private hovered = 0;
   private lastMoveSent?: [number, number, number, number | undefined, number | undefined];
@@ -467,9 +473,10 @@ class Game extends InGameShellController {
   private indexedScene?: ReturnType<Game['indexScene']>;
   private glideIdsVersion = 0;
   private loggedUnsupportedOpFilters = new Set<string>();
-  private planeInputs = new WeakMap<DrawOp[], {
-    assets: number; glideIdsVersion: number; spriteRevision: number; texts: MaptextOp[]; sources: string[]; icons: Map<string, RenderNode>;
-    positioned: DrawOp[]; animated: number[];
+  private planeInputs = new Map<number, {
+    layoutRev: number; opsLen: number; assets: number; glideIdsVersion: number;
+    spriteRevision: number; texts: readonly MaptextOp[]; sources: string[]; icons: Map<string, RenderNode>;
+    positionedIdx: number[]; animatedIdx: number[];
   }>();
   private nextLayoutRevision = 0;
   private spriteTargetInputs = new WeakMap<DrawOp, {
@@ -1064,6 +1071,7 @@ class Game extends InGameShellController {
     this.maptexts = [];
     this.maptextLayer.update([],false);
     this.pipelineRendered.clear();
+    this.planeInputs.clear();
     this.gpuGraph?.dispose();
     this.gpuGraph = null;
     this.gpuSize = '';
@@ -1712,23 +1720,53 @@ class Game extends InGameShellController {
   /** Sprite data supplies tile positions. Only world-anchored content
    * depends on the camera and the current pixel offsets of moving atoms. */
   private positionKey(ops: readonly Pick<DrawOp, 'id' | 'abs'>[], texts: readonly MaptextOp[] = [], panAnchored = false): number[] {
-    const view = this.view!;
+    const view = this.view;
+    if (!view) return [];
     const [cx, cy] = this.cameraOffset;
     const ix = this.snapPixel(cx,0), iy = this.snapPixel(cy,1);
+    const eyeId = view.eyeId ?? view.mobId;
+    if (!panAnchored && eyeId !== undefined) {
+      let hasEye = false;
+      let hasNonEye = false;
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        if (op.abs) continue;
+        if (op.id === eyeId) hasEye = true;
+        else { hasNonEye = true; break; }
+      }
+      if (!hasNonEye) {
+        for (let i = 0; i < texts.length; i++) {
+          const t = texts[i];
+          if (t.abs) continue;
+          if (t.id === eyeId) hasEye = true;
+          else { hasNonEye = true; break; }
+        }
+      }
+      if (!hasEye && !hasNonEye) return [];
+      if (hasEye && !hasNonEye) {
+        // An eye-only non-overscan plane (e.g. TG GHOST_PLANE feeding *Non-Game) stays
+        // at its relativeTexel screen pose during smooth camera glide; omit (ix, iy) so
+        // gliding does not bust the HiDPI HUD composite at 60Hz.
+        const [x, y] = this.pose(eyeId, this.frameNow);
+        const rx = relativeTexel(view, eyeId, x, cx, 0, this.rasterScale[0]);
+        const ry = relativeTexel(view, eyeId, y, cy, 1, this.rasterScale[1]);
+        return [view.cx, view.cy, view.rx, view.ry, -1e9, rx, ry];
+      }
+    }
     let key: number[] | undefined;
     const append = (op: Pick<DrawOp, 'id' | 'abs'>) => {
       if (op.abs) return;
       key ??= panAnchored ? [view.cx, view.cy, view.rx, view.ry] : [view.cx, view.cy, view.rx, view.ry, ix, iy];
       const glide = this.glides.get(op.id);
-      if (glide || op.id === view.mobId) {
+      if (glide || op.id === view.mobId || op.id === eyeId) {
         const [x, y] = this.pose(op.id, this.frameNow);
         const dx = relativeTexel(view,op.id,x,cx,0,this.rasterScale[0]) - ix;
         const dy = relativeTexel(view,op.id,y,cy,1,this.rasterScale[1]) - iy;
         if (dx || dy) key.push(op.id, dx, dy);
       }
     };
-    ops.forEach(append);
-    texts.forEach(append);
+    for (let i = 0; i < ops.length; i++) append(ops[i]);
+    for (let i = 0; i < texts.length; i++) append(texts[i]);
     return key ?? [];
   }
 
@@ -2087,7 +2125,7 @@ class Game extends InGameShellController {
             else planeList.splice(planeStart + nextCount, -delta);
             binding.planeHint = planeStart;
           }
-          this.planeInputs.delete(planeList);
+          this.planeInputs.delete(plane);
         }
         if (base.group !== undefined) {
           for (const targetOp of scene.spriteTargets.values()) this.spriteTargetInputs.delete(targetOp);
@@ -2097,8 +2135,7 @@ class Game extends InGameShellController {
       this.sceneOps = undefined;
     } else if (iconStateChanged) {
       if (scene) {
-        const planeList = scene.planeOps.get(plane);
-        if (planeList) this.planeInputs.delete(planeList);
+        this.planeInputs.delete(plane);
       }
       this.lastAnimOps = null;
       this.sceneOps = undefined;
@@ -2222,9 +2259,31 @@ class Game extends InGameShellController {
       add(row, ops, seq, pos, hits);
       if (staticAppearance) {
         const entries = ops.slice(start);
+        const hitEntries = hits?.slice(hit) ?? [];
+        const canRelocate = text === maptexts.length;
+        if (canRelocate && entries.some(op => op.group !== undefined)) {
+          // Remap layout-local group IDs to globally unique negative IDs so static
+          // filtered / KEEP_TOGETHER atoms stay relocatable across view steps.
+          const remap = new Map<number, number>();
+          const mapGroup = (g: number) => {
+            let neg = remap.get(g);
+            if (neg === undefined) { neg = -(++this.nextStaticGroupId); remap.set(g, neg); }
+            return neg;
+          };
+          const remapList = (list: DrawOp[]) => {
+            for (let i = 0; i < list.length; i++) {
+              const op = list[i];
+              if (op.group !== undefined) op.group = mapGroup(op.group);
+              if (op.parentGroup !== undefined) op.parentGroup = mapGroup(op.parentGroup);
+              if (op.hitOrigin?.group !== undefined) op.hitOrigin.group = mapGroup(op.hitOrigin.group);
+            }
+          };
+          remapList(entries);
+          if (hitEntries.length) remapList(hitEntries);
+        }
         this.staticRows.set(row, { revision, sequence, count: seq.n - sequence, ops: entries,
-          hits: hits?.slice(hit) ?? [], texts: maptexts.slice(text),
-          relocatable: text === maptexts.length && !entries.some(op => op.group !== undefined), sideMap });
+          hits: hitEntries, texts: maptexts.slice(text),
+          relocatable: canRelocate, sideMap });
       }
     };
     const edgeGuard = m.edgeGuard?.length ? new Set(m.edgeGuard) : undefined;
@@ -2328,7 +2387,34 @@ class Game extends InGameShellController {
     this.ops = this.orderOps(ops, this.ops, previousOrder);
     const eyeId = m.eyeId ?? m.mobId;
     this.drawsEye = eyeId !== undefined && this.ops.some(op => !op.screen && op.id === eyeId && !!op.icon && op.alpha > 0);
-    this.mouseOps = hitBoxes.length ? this.orderOps([...ops, ...hitBoxes], this.mouseOps, previousOrder) : this.ops;
+    if (!hitBoxes.length) {
+      this.mouseOps = this.ops;
+    } else if (!sideMap && !hitBoxes.some(op => op.group !== undefined)) {
+      // `this.ops` is already sorted; sort the small hitBox list and merge in O(N + H)
+      // while keeping each root group's contiguous block intact.
+      const sortedHits = sortDrawOps(hitBoxes, this.drawSequence);
+      const merged = new Array<DrawOp>(this.ops.length + sortedHits.length);
+      let i = 0, j = 0, out = 0;
+      const n = this.ops.length, hn = sortedHits.length;
+      while (i < n && j < hn) {
+        if (compareDrawOps(this.ops[i], sortedHits[j], this.drawSequence) <= 0) {
+          const cur = this.ops[i++];
+          merged[out++] = cur;
+          if (cur.groupAnchor && cur.parentGroup === undefined && cur.group !== undefined) {
+            while (i < n && this.ops[i].group !== undefined && !(this.ops[i].groupAnchor && this.ops[i].parentGroup === undefined)) {
+              merged[out++] = this.ops[i++];
+            }
+          }
+        } else {
+          merged[out++] = sortedHits[j++];
+        }
+      }
+      while (i < n) merged[out++] = this.ops[i++];
+      while (j < hn) merged[out++] = sortedHits[j++];
+      this.mouseOps = merged;
+    } else {
+      this.mouseOps = this.orderOps([...ops, ...hitBoxes], this.mouseOps, previousOrder);
+    }
     this.pickGroups = new Map();
     for (const op of ops) if (op.groupAnchor) this.pickGroups.set(op.group!, op);
     this.masters = masters;
@@ -2475,13 +2561,7 @@ class Game extends InGameShellController {
   }
 
   private getAtomRows(view: ViewMsg): ReadonlyMap<number, Atom> {
-    let rows = this.atomRows.get(view);
-    if (!rows) {
-      const m = new Map<number, Atom>();
-      for (const a of view.atoms) m.set(a[0], a);
-      this.atomRows.set(view, rows = m);
-    }
-    return rows;
+    return atomRowMap(view.atoms);
   }
 
   /** The topmost sprite under the mouse, using its displayed frame and
@@ -3115,6 +3195,26 @@ class Game extends InGameShellController {
     return leaf;
   }
 
+  /** Compute an op's current DMI frame index at most once per draw() frame. */
+  private cachedOpFrame(op: DrawOp, state: LoadedIcon['meta']['states'][string], now: number): number {
+    if (state.f <= 1) return opFrameIndex(state, op, now, true, false);
+    const holder = op as CachedDrawOp;
+    const stamp = this.opFrameStamp;
+    const cached = holder[FRAME_CACHE_SYM];
+    if (cached?.stamp === stamp) return cached.frame;
+    const frame = opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
+    if (cached) {
+      cached.stamp = stamp;
+      cached.frame = frame;
+    } else {
+      Object.defineProperty(holder, FRAME_CACHE_SYM, {
+        value: { stamp, frame },
+        configurable: true, writable: true, enumerable: false,
+      });
+    }
+    return frame;
+  }
+
   private spriteRevision(ops: readonly DrawOp[]) {
     let revision = 0;
     for (const op of ops) revision = Math.max(revision, assetRevision(op.icon));
@@ -3173,14 +3273,14 @@ class Game extends InGameShellController {
       this.lastGpuFrameAt = now;
       const gpuMs = this.gpu?.kind === backend ? this.gpu.lastGpuMs : undefined;
       const sampleMs = Math.max(drawMs, gpuMs ?? 0, activeFrameMs ?? 0);
-      const fastLimit = activeFrameMs !== undefined && gpuMs === undefined ? 19 : 14;
+      const fastLimit = activeFrameMs !== undefined && gpuMs === undefined ? 17 : 13;
       if (sampleMs > 28) {
         this.gpuSlowStreak++;
         this.gpuFastStreak = 0;
-        if (this.gpuSlowStreak >= 8) this.gpuAdaptiveFast = true;
+        if (this.gpuSlowStreak >= 6) this.gpuAdaptiveFast = true;
       } else if (sampleMs < fastLimit) {
         this.gpuSlowStreak = 0;
-        if (this.gpuAdaptiveFast && ++this.gpuFastStreak >= 30) {
+        if (this.gpuAdaptiveFast && ++this.gpuFastStreak >= 180) {
           this.gpuAdaptiveFast = false;
           this.gpuFastStreak = 0;
         }
@@ -3266,19 +3366,35 @@ class Game extends InGameShellController {
       && !this.cameraOffset[0] && !this.cameraOffset[1]
       && !edgeEyeGliding;
     if (edgeExpired) this.departingAtoms = [];
+    const maxLive = this.particleMaxLive(v);
+    const worldCamX = v.cx * TILE - this.cameraOffset[0];
+    const worldCamY = v.cy * TILE - this.cameraOffset[1];
     let didLayout = false;
+    let preAdvancedEmitters: Set<ParticleEmitter> | undefined;
     if (this.layoutDirty) {
+      // Advance existing particle emitters BEFORE layout() so layout populates fresh
+      // particle slots in a single pass instead of triggering a second layout() right after.
+      if (this.emitters.size) {
+        preAdvancedEmitters = new Set();
+        for (const emitter of this.emitters.values()) {
+          emitter.maxLive = maxLive;
+          const bindings = this.particleSlots.get(emitter);
+          if (emitter.worldCameraLocked) emitter.syncWorldCamera(worldCamX, worldCamY, v.cz, bindings?.[0]?.baseLinear);
+          else emitter.clearWorldCamera();
+          emitter.advance(now);
+          this.dirtyParticleEmitters.delete(emitter);
+          preAdvancedEmitters.add(emitter);
+        }
+      }
       this.ensureLayout(now);
       didLayout = true;
     }
-    const maxLive = this.particleMaxLive(v);
     let particleLayout = false;
     let particleRevision: number | undefined;
     const particleAssetsChanged = this.emitters.size > 0 && this.particleAssetRevision !== assetRevision();
     if (particleAssetsChanged) this.particleAssetRevision = assetRevision();
-    const worldCamX = v.cx * TILE - this.cameraOffset[0];
-    const worldCamY = v.cy * TILE - this.cameraOffset[1];
     for (const emitter of this.emitters.values()) {
+      if (preAdvancedEmitters?.has(emitter)) continue;
       emitter.maxLive = maxLive;
       const bindings = this.particleSlots.get(emitter);
       const cameraShifted = emitter.worldCameraLocked
@@ -3353,13 +3469,14 @@ class Game extends InGameShellController {
     let stageAt = timing ? performance.now() : 0;
     const assets = this.sceneAssets();
     this.refreshAnimatedOps(assets);
+    this.opFrameStamp++;
     let framesChanged = false;
     if (this.frameIndices.length < this.animatedOps.length) this.frameIndices = new Int32Array(this.animatedOps.length);
     for (let i = 0; i < this.animatedOps.length; i++) {
       const op = this.animatedOps[i];
       const ic = icons.get(op.icon)!;
       const state = (ic.meta.states[op.state] ?? ic.meta.states[''])!;
-      const frame = opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
+      const frame = this.cachedOpFrame(op, state, now);
       if (frame !== this.frameIndices[i]) framesChanged = true;
       this.frameIndices[i] = frame;
     }
@@ -3833,34 +3950,66 @@ class Game extends InGameShellController {
         });
       }
     }
+    const eyeId = this.view?.eyeId ?? this.view?.mobId;
     for (const [id, ops] of planeOps) {
       const master = this.masters.get(id);
-      let input = this.planeInputs.get(ops);
-      if (!input || input.assets !== assets || input.glideIdsVersion !== this.glideIdsVersion) {
-        const positioned: DrawOp[] = [], animated: number[] = [], sources: string[] = [];
+      const layoutRev = this.gpuLayout!.planes.get(id)!.revision;
+      const texts = scene.planeTexts.get(id) ?? EMPTY_MAPTEXTS;
+      let input = this.planeInputs.get(id);
+      if (!input || input.layoutRev !== layoutRev || input.opsLen !== ops.length || input.assets !== assets
+          || input.glideIdsVersion !== this.glideIdsVersion || input.texts !== texts) {
+        const positionedIdx: number[] = [], animatedIdx: number[] = [], sources: string[] = [];
         const iconNodes = new Map<string, RenderNode>();
-        let hasWorld = false;
+        let hasNonEyeWorld = false;
+        let hasEyeWorld = false;
         for (let i = 0; i < ops.length; i++) {
           const op = ops[i];
-          if (spriteFrame(op) !== null) animated.push(i);
-          if (!op.abs && (!hasWorld || this.glides.has(op.id) || op.id === this.view?.mobId)) positioned.push(op);
-          hasWorld ||= !op.abs;
+          if (spriteFrame(op) !== null) animatedIdx.push(i);
+          if (!op.abs) {
+            const isEye = eyeId !== undefined && op.id === eyeId;
+            if (isEye) {
+              if (!hasEyeWorld) { positionedIdx.push(i); hasEyeWorld = true; }
+            } else if (!hasNonEyeWorld || this.glides.has(op.id) || op.id === this.view?.mobId) {
+              positionedIdx.push(i);
+              hasNonEyeWorld = true;
+            }
+          }
           if (op.source) sources.push(sourceId(op.source));
           if (op.filters) sources.push(...filterSources(op.filters, iconNodes, sourceId, assetRevision));
         }
         sources.push(...filterSources(master?.filters, iconNodes, sourceId, assetRevision));
-        input = { assets, glideIdsVersion: this.glideIdsVersion, spriteRevision: this.spriteRevision(ops), texts: scene.planeTexts.get(id) ?? [],
-          sources, icons: iconNodes, positioned, animated };
-        this.planeInputs.set(ops, input);
+        input = { layoutRev, opsLen: ops.length, assets, glideIdsVersion: this.glideIdsVersion, spriteRevision: this.spriteRevision(ops), texts,
+          sources, icons: iconNodes, positionedIdx, animatedIdx };
+        this.planeInputs.set(id, input);
       }
-      const { sources, texts: mts } = input;
+      const { sources, texts: mts, positionedIdx, animatedIdx } = input;
       for (const [key, node] of input.icons) nodes.set(key, node);
-      const frames = input.animated.map(i => spriteFrame(ops[i]));
+      let positioned: DrawOp[];
+      if (positionedIdx.length === 0) positioned = [];
+      else {
+        positioned = new Array<DrawOp>(positionedIdx.length);
+        for (let i = 0; i < positionedIdx.length; i++) positioned[i] = ops[positionedIdx[i]];
+      }
+      let frameKey = '';
+      if (animatedIdx.length) {
+        let h1 = 2166136261 >>> 0;
+        let h2 = 0x9e3779b9 >>> 0;
+        for (let i = 0; i < animatedIdx.length; i++) {
+          const idx = animatedIdx[i];
+          const fr = (spriteFrame(ops[idx]) ?? -1) + 1;
+          h1 = Math.imul(h1 ^ ((idx << 16) ^ fr), 16777619) >>> 0;
+          h2 = Math.imul(h2 ^ ((fr << 11) ^ idx), 2246822519) >>> 0;
+        }
+        frameKey = `${animatedIdx.length}:${h1.toString(36)}:${h2.toString(36)}`;
+      }
       nodes.set(`plane:${id}`, {
-        local: `${this.gpuLayout!.planes.get(id)!.revision}|${this.animationRevisions.get(id) ?? 0}|${this.canvas.width}x${this.canvas.height}`
-          + `|${overscanPlanes?.has(id) ? 'os' : 'sc'}:${this.positionKey(input.positioned, mts, !!overscanPlanes?.has(id))}|${input.spriteRevision}|${mts.length ? maptextRevision() : 0}|${frames}`,
+        local: `${layoutRev}|${this.animationRevisions.get(id) ?? 0}|${this.canvas.width}x${this.canvas.height}`
+          + `|${overscanPlanes?.has(id) ? 'os' : 'sc'}:${this.positionKey(positioned, mts, !!overscanPlanes?.has(id))}|${input.spriteRevision}|${mts.length ? maptextRevision() : 0}|${frameKey}`,
         sources,
       });
+    }
+    if (this.planeInputs.size > planeOps.size + 16) {
+      for (const id of this.planeInputs.keys()) if (!planeOps.has(id)) this.planeInputs.delete(id);
     }
     const textSurfaces = maptextSurfaceNodes(nodes, textNodes);
     const { width, height } = this.presentationSize;
@@ -4045,6 +4194,7 @@ class Game extends InGameShellController {
     }
     const indices = new Map<DrawOp, number>();
     const planeTexts = new Map<number, MaptextOp[]>();
+    const groupTexts = new Map<number, MaptextOp[]>();
     for (let index = 0; index < this.ops.length; index++) {
       const op = this.ops[index];
       if (op.groupAnchor || op.target) indices.set(op, index);
@@ -4067,12 +4217,16 @@ class Game extends InGameShellController {
     for (const m of this.maptexts) {
       const texts = planeTexts.get(m.plane);
       if (texts) texts.push(m); else planeTexts.set(m.plane, [m]);
+      if (m.group !== undefined) {
+        const gtexts = groupTexts.get(m.group);
+        if (gtexts) gtexts.push(m); else groupTexts.set(m.group, [m]);
+      }
       if (!planeOps.has(m.plane)) planeOps.set(m.plane, []);
       const key = `plane:${m.plane}`;
       localContents.set(key, (localContents.get(key) ?? 0) | 2);
     }
     for (const [name, op] of spriteTargets) localContents.set(`sprite:${name}`, op.screen ? 2 : 1);
-    return { indices, planeTexts, ops: this.ops, texts: this.maptexts, masters: new Map(this.masters), targets, spriteTargets, groupAnchors, planeOps, bloomPlanes, localContents, checks, filterInputs };
+    return { indices, planeTexts, groupTexts, ops: this.ops, texts: this.maptexts, masters: new Map(this.masters), targets, spriteTargets, groupAnchors, planeOps, bloomPlanes, localContents, checks, filterInputs };
   }
 
   private sceneIndex() {
@@ -4373,7 +4527,7 @@ class Game extends InGameShellController {
     const sourceId = (name: string) => targets.has(name) ? `plane:${targets.get(name)}` : spriteTargets.has(name) ? `sprite:${name}` : `missing:${name}`;
     const spriteFrame = (op: DrawOp) => {
       const state = this.leafIcon(op, false)?.state;
-      return state && state.f > 1 ? opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now)) : null;
+      return state && state.f > 1 ? this.cachedOpFrame(op, state, now) : null;
     };
     const activeGamePlateId = selectActiveGameColorPlate(targets, checks, this.masters);
     let overscanPlanes = new Set<number>();
@@ -4635,26 +4789,56 @@ class Game extends InGameShellController {
         const holder = op as CachedDrawOp;
         const old = holder[STABLE_SPRITE_SYM];
         let sprite: GPUSprite;
-        if (old && old.asset === asset && old.colors === op.colors && old.raw === !!rawPixels.get(old.image) && textures.pin(old.sprite.image, old.sprite.uv)) {
-          if (old.os === os && old.frame !== stableFrame) {
-            sprite = old.sprite;
-            sprite.x = x;
-            sprite.y = y;
-            sprite.alpha = op.alpha;
-            old.frame = stableFrame;
-          } else if (old.frame !== stableFrame) {
-            sprite = { ...old.sprite, x, y, alpha: op.alpha };
-            Object.defineProperty(holder, STABLE_SPRITE_SYM, {
-              value: { asset, raw: old.raw, image: old.image, os, frame: stableFrame, colors: op.colors, sprite },
-              configurable: true, writable: true, enumerable: false,
-            });
+        if (old && old.asset === asset && old.colors === op.colors && old.raw === !!rawPixels.get(old.image)) {
+          const animFrame = old.state.f > 1 ? this.cachedOpFrame(op, old.state, now) : old.spriteFrame;
+          if (animFrame === old.spriteFrame && textures.pin(old.sprite.image, old.sprite.uv)) {
+            if (old.os === os && old.frame !== stableFrame) {
+              sprite = old.sprite;
+              sprite.x = x;
+              sprite.y = y;
+              sprite.alpha = op.alpha;
+              old.frame = stableFrame;
+            } else if (old.frame !== stableFrame) {
+              sprite = { ...old.sprite, x, y, alpha: op.alpha };
+              Object.defineProperty(holder, STABLE_SPRITE_SYM, {
+                value: { ...old, os, frame: stableFrame, sprite },
+                configurable: true, writable: true, enumerable: false,
+              });
+            } else {
+              // Never mutate a GPUSprite already queued on another plane in this frame.
+              sprite = { ...old.sprite, x, y, alpha: op.alpha };
+            }
           } else {
-            // Never mutate a GPUSprite already queued on another plane in this frame.
-            sprite = { ...old.sprite, x, y, alpha: op.alpha };
+            const raw = rawPixels.get(old.image);
+            const region = textures.frame(
+              old.image, raw,
+              (animFrame % old.cols) * old.sprite.width,
+              Math.floor(animFrame / old.cols) * old.sprite.height,
+              old.sprite.width, old.sprite.height, NO_COLORS, op.icon,
+            );
+            if (!region) return false;
+            if (old.os === os && old.frame !== stableFrame) {
+              sprite = old.sprite;
+              sprite.image = region.image;
+              sprite.uv = region.uv;
+              sprite.x = x;
+              sprite.y = y;
+              sprite.alpha = op.alpha;
+              old.spriteFrame = animFrame;
+              old.frame = stableFrame;
+            } else if (old.frame !== stableFrame) {
+              sprite = { ...old.sprite, image: region.image, uv: region.uv, x, y, alpha: op.alpha };
+              Object.defineProperty(holder, STABLE_SPRITE_SYM, {
+                value: { ...old, spriteFrame: animFrame, os, frame: stableFrame, sprite },
+                configurable: true, writable: true, enumerable: false,
+              });
+            } else {
+              sprite = { ...old.sprite, image: region.image, uv: region.uv, x, y, alpha: op.alpha };
+            }
           }
         } else {
           const leaf = this.leafIcon(op, true);
-          if (!leaf || leaf.state.f !== 1) return false;
+          if (!leaf) return false;
           let spriteMatrix: Matrix | undefined;
           if (op.colors.length === 1) {
             let color = this.leafColors.get(op.colors);
@@ -4668,14 +4852,14 @@ class Game extends InGameShellController {
             spriteMatrix = color.matrix;
           }
           const { img, meta } = leaf.icon;
-          const frame = opFrameIndex(leaf.state, op, now, true, !!leaf.state.movement && !op.screen && this.isAtomMoving(op.id, now));
+          const animFrame = this.cachedOpFrame(op, leaf.state, now);
           const raw = rawPixels.get(img);
-          const region = textures.frame(img, raw, (frame % meta.cols) * meta.w, Math.floor(frame / meta.cols) * meta.h,
+          const region = textures.frame(img, raw, (animFrame % meta.cols) * meta.w, Math.floor(animFrame / meta.cols) * meta.h,
             meta.w, meta.h, NO_COLORS, op.icon);
           if (!region) return false;
           sprite = { ...region, x, y, width: meta.w, height: meta.h, alpha: op.alpha, blend: op.blend, matrix: spriteMatrix };
           Object.defineProperty(holder, STABLE_SPRITE_SYM, {
-            value: { asset, raw: !!raw, image: img, os, frame: stableFrame, colors: op.colors, sprite },
+            value: { asset, raw: !!raw, image: img, state: leaf.state, cols: meta.cols, spriteFrame: animFrame, os, frame: stableFrame, colors: op.colors, sprite },
             configurable: true, writable: true, enumerable: false,
           });
         }
@@ -4720,7 +4904,7 @@ class Game extends InGameShellController {
           const leaf = this.leafIcon(op, true);
           if (!leaf) return;
           const ic = leaf.icon;
-          const { w: iw, h: ih, cols } = ic.meta, frame = opFrameIndex(leaf.state, op, now, true, !!leaf.state.movement && !op.screen && this.isAtomMoving(op.id, now));
+          const { w: iw, h: ih, cols } = ic.meta, frame = this.cachedOpFrame(op, leaf.state, now);
           sw = iw; sh = ih; pivotW = iw; pivotH = ih;
           if (op.colors.length) {
             let color = this.leafColors.get(op.colors);
@@ -4903,8 +5087,8 @@ class Game extends InGameShellController {
           left = Math.min(left, b[0]); bottom = Math.min(bottom, b[1]);
           right = Math.max(right, b[0] + b[2]); top = Math.max(top, b[1] + b[3]);
         };
-        for (const m of this.maptexts) {
-          if (m.group !== anchor.group) continue;
+        const anchorGroupTexts = anchor.group !== undefined ? scene.groupTexts.get(anchor.group) : undefined;
+        if (anchorGroupTexts) for (const m of anchorGroupTexts) {
           const r = this.maptextLayer.raster({ html: m.html, w: m.w, h: m.h });
           if (!r) continue;
           const [bx, by] = opBox(m as unknown as DrawOp, os);
@@ -5149,8 +5333,8 @@ class Game extends InGameShellController {
           left = Math.min(left, b[0]); bottom = Math.min(bottom, b[1]);
           right = Math.max(right, b[0] + b[2]); top = Math.max(top, b[1] + b[3]);
         };
-        for (const m of this.maptexts) {
-          if (m.group !== anchor.group) continue;
+        const groupMts = anchor.group !== undefined ? scene.groupTexts.get(anchor.group) : undefined;
+        if (groupMts) for (const m of groupMts) {
           const r = this.maptextLayer.raster({ html: m.html, w: m.w, h: m.h });
           if (!r) continue;
           const [bx, by] = opBox(m as unknown as DrawOp, os);
@@ -5180,7 +5364,7 @@ class Game extends InGameShellController {
 
         // Build inner content operations relative to [cx, cy].
         const innerOps: GPUPlaneOperation[] = [];
-        const pending = this.groupMaptextSlots(anchor, members, this.maptexts);
+        const pending = groupMts?.length ? this.groupMaptextSlots(anchor, members, groupMts) : [];
         const emitMaptexts = (list: readonly MaptextOp[]) => {
           const sprites: GPUSprite[] = [];
           for (const m of list) {
@@ -5240,7 +5424,7 @@ class Game extends InGameShellController {
         const sprite = batch?.type === 'sprites' && batch.sprites.length === 1 ? batch.sprites[0] : undefined;
         const staticLeafBatch = batch?.type === 'sprites' && batch.sprites.length === members.length
           && members.length > 0 && members.length <= 16
-          && !this.maptexts.some(text => text.group === anchor.group)
+          && !groupMts?.length
           && members.every(m => !m.groupAnchor && !m.target && !m.source && !m.clip && !m.filters?.length && !m.grid && !m.pCorners)
           && batch.sprites.every(s => !s.corners && !s.pivot && !s.clip);
         const leafBatchKey = () => members.map((m, idx) => {
@@ -5248,7 +5432,7 @@ class Game extends InGameShellController {
           const fr = this.leafIcon(m, false);
           return [
             m.icon, assetRevision(m.icon),
-            fr && opFrameIndex(fr.state, m, now, true, !!fr.state.movement && !m.screen && this.isAtomMoving(m.id, now)),
+            fr && this.cachedOpFrame(m, fr.state, now),
             sp.x, sp.y, sp.width, sp.height, sp.alpha, sp.blend, sp.transform, m.colors,
           ];
         });
@@ -5257,12 +5441,12 @@ class Game extends InGameShellController {
         if (anchorFilters.length && !anchor.transform && !contentFilters.length &&
             leaf && sprite && !leaf.groupAnchor && !leaf.target && !leaf.source && !leaf.clip &&
             !leaf.filters?.length && !sprite.corners && !sprite.pivot && !sprite.clip &&
-            !this.maptexts.some(text => text.group === anchor.group) &&
+            !groupMts?.length &&
             anchorFilters.every(filter => !('source' in filter))) {
           const x = sprite.x + cx - fx, y = sprite.y + cy - fy;
           const frame = this.leafIcon(leaf, false);
           const key = cacheKey([leaf.icon, assetRevision(leaf.icon),
-            frame && opFrameIndex(frame.state, leaf, now, true, !!frame.state.movement && !leaf.screen && this.isAtomMoving(leaf.id, now)), fw, fh, x, y, sprite.width, sprite.height,
+            frame && this.cachedOpFrame(leaf, frame.state, now), fw, fh, x, y, sprite.width, sprite.height,
             sprite.alpha, sprite.blend, sprite.transform, leaf.colors, anchorFilters, filterIconRevs(anchorFilters),
             ...(filterDx || filterDy ? [filterDx, filterDy] : [])]);
           return {

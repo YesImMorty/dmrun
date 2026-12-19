@@ -2015,3 +2015,101 @@ test('GLCompositor dilated drop_shadow routes large surfaces and large radii thr
     assert.deepEqual(draws[0].out, [32, 32]);
   }
 });
+
+test('GLCompositor scissors HiDPI outline and premultiply to contentBounds and isolates small scratch pool', () => {
+  const clears = [];
+  const draws = [];
+  const ctx = {
+    useComposite() {},
+    uniforms: { effectColor: 'ec', radius: 'r' },
+    gl: { uniform4f() {}, uniform1i() {} },
+    scratchPool: [],
+    smallScratchPool: [],
+    create: (w, h) => ({ width: w, height: h, premultiplied: false }),
+    destroy() {},
+    clear(t, rgba = [0, 0, 0, 0]) {
+      clears.push({ w: t.width, h: t.height, rgba });
+      t.contentBounds = [0, 0, 0, 0];
+    },
+    draw(out, _src, _aux, op, mode, _space, _flags, _isPlane, damage) {
+      draws.push({ out: [out.width, out.height], op, mode, damage });
+      out.contentBounds = undefined;
+    },
+    takeScratch: GLCompositor.prototype.takeScratch,
+    releaseScratch: GLCompositor.prototype.releaseScratch,
+  };
+  const src = { ...surface(1920, 1080), contentBounds: [700, 900, 900, 940] };
+  const dst = surface(1920, 1080);
+  GLCompositor.prototype.outline.call(ctx, dst, src, 2, true, [0, 0, 0, 1], false);
+  assert.equal(draws.length, 2);
+  assert.deepEqual(draws[0].damage, [698, 900, 902, 940], 'horizontal outline pass scissors to expanded X and source Y');
+  assert.deepEqual(draws[1].damage, [698, 898, 902, 942], 'vertical outline pass scissors to expanded contentBounds');
+  assert.deepEqual(dst.contentBounds, [698, 898, 902, 942], 'outline preserves expanded contentBounds');
+  assert.deepEqual(clears[1].rgba, [0, 0, 128 / 255, 63 / 255], '2-pass square outline clears scratch to transmittance 1.0f');
+
+  draws.length = 0;
+  const pre = surface(1920, 1080);
+  GLCompositor.prototype.premultiply.call(ctx, pre, dst);
+  assert.equal(draws.length, 1);
+  assert.deepEqual(draws[0].damage, [698, 898, 902, 942], 'premultiply scissors to source contentBounds');
+  assert.deepEqual(pre.contentBounds, [698, 898, 902, 942], 'premultiply propagates contentBounds');
+
+  // Small scratch surfaces stay in smallScratchPool so sprite shadows never evict full-screen FBOs.
+  const big = ctx.takeScratch(1920, 1080);
+  ctx.releaseScratch(big);
+  for (let i = 0; i < 25; i++) {
+    const s = ctx.takeScratch(64, 64);
+    ctx.releaseScratch(s);
+  }
+  assert.equal(ctx.scratchPool.length, 1, 'plane-sized scratch FBO stays cached across small shadow bursts');
+  assert.ok(ctx.smallScratchPool.length <= 20, 'small scratch pool stays bounded');
+});
+
+test('GLPlaneGraph WebGL2 adaptiveFast caps world backing, skips GI/SMAA and nearest upscale, and composites hiDpi root directly', async () => {
+  const { PostPass } = await import('../dist/gpu-types.js');
+  const { qualityPreset } = await import('../dist/graphics-quality.js');
+  const gpu = backend();
+  gpu.kind = 'webgl';
+  const postCalls = [];
+  const colorCalls = [];
+  const blendCalls = [];
+  const blendOpaqueCalls = [];
+  gpu.post = (target, _src, _aux, pass) => { postCalls.push({ tw: target.width, th: target.height, pass }); };
+  gpu.color = (target) => { colorCalls.push({ tw: target.width, th: target.height }); };
+  gpu.blend = (...args) => { blendCalls.push(args); };
+  gpu.blendOpaque = (target, src) => { blendOpaqueCalls.push({ tw: target.width, th: target.height, sw: src.width, sh: src.height }); };
+  gpu.present = () => {};
+
+  const graph = new GLPlaneGraph(gpu, 800, 544, undefined, undefined, qualityPreset('ultra'));
+  graph.setAdaptiveFast(true);
+  const display = { width: 1920, height: 1080 };
+  const tile = { image: surface(32, 32), x: 0, y: 0, width: 32, height: 32, alpha: 1, blend: 0 };
+  const planes = [
+    { id: 1, target: '*world', world: true, revision: 1, operations: [{ type: 'sprites', sprites: [tile] }] },
+    { id: 2, target: '*hud', overlay: true, hiDpi: true, revision: 1, operations: [{ type: 'sprites', sprites: [tile] }] },
+    {
+      id: 100, overlay: true, gameRelay: true, hiDpi: true, revision: 1,
+      operations: [
+        { type: 'relay', source: 1, enhance: true, blend: 0 },
+        { type: 'relay', source: 2, blend: 0 },
+      ],
+    },
+  ];
+  const res = graph.tryRender(planes, undefined, display);
+  assert.ok(res.ok);
+  assert.deepEqual([graph.cache.get(1).surface.width, graph.cache.get(1).surface.height], [800, 544],
+    'WebGL2 adaptiveFast keeps non-overscanned world planes at logical resolution');
+  assert.equal(postCalls.some(p => p.pass === PostPass.Flood || p.pass === PostPass.Transport), false,
+    'WebGL2 adaptiveFast skips GI2D flood/transport passes');
+  assert.equal(postCalls.some(p => p.pass === PostPass.SmaaEdges), false,
+    'WebGL2 adaptiveFast skips SMAA passes');
+  assert.equal(colorCalls.length, 0,
+    'nearest SMAA/Off upscale skips redundant full-display color() FBO copy');
+  assert.equal(blendCalls.length, 0,
+    'hiDpi root master composites directly onto output without intermediate combined FBO');
+  assert.deepEqual(blendOpaqueCalls.map(c => [c.tw, c.th, c.sw, c.sh]), [
+    [1920, 1080, 800, 544],
+    [1920, 1080, 1920, 1080],
+  ], 'blendOpaque scales logical world surface directly onto display output');
+  graph.dispose();
+});

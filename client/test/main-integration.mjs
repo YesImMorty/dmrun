@@ -3160,7 +3160,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
       ghostRevision = cache.get(3).revision;
     }
     assert.equal(layout.mock.callCount(),1);
-    assert.equal(sort.mock.callCount(),2); // initial draw order and hit order
+    assert.equal(sort.mock.callCount(),1); // hit boxes merge linearly into already-sorted draw ops
 
     // Keep the pointer half a pixel above the eye's tile edge through a view
     // update and a glide. The bob alone moves the ghost under the pointer.
