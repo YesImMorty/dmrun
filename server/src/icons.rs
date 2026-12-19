@@ -29,6 +29,89 @@ thread_local! {
         RefCell::new(vec![None; 4096]);
     static MASKS: RefCell<Vec<FrameSlot<bool>>> =
         RefCell::new(vec![None; 256]);
+    static FRAME_ALPHA_MASKS: RefCell<Vec<FrameSlot<Rc<AlphaMask>>>> =
+        RefCell::new(vec![None; 4096]);
+}
+
+/// Compact 1-bit alpha mask for a single sprite frame, indexed in 1-based
+/// BYOND coordinates (`x = 1..=w`, `y = 1..=h` upward Y).
+#[derive(Clone, Debug)]
+pub struct AlphaMask {
+    pub w: u16,
+    pub h: u16,
+    /// 1-based BYOND coordinates `[min_x, min_y, max_x, max_y]`, or `None` if 100% transparent.
+    pub bbox: Option<[u16; 4]>,
+    /// 1 bit per pixel (`p.a > 0`), indexed by `(byond_y - 1) * w + (byond_x - 1)`.
+    pub bits: Vec<u64>,
+}
+
+impl AlphaMask {
+    #[inline]
+    pub fn get(&self, bx: u16, by: u16) -> bool {
+        if bx == 0 || by == 0 || bx > self.w || by > self.h {
+            return false;
+        }
+        self.get_unchecked_1based(bx, by)
+    }
+
+    #[inline]
+    pub fn get_unchecked_1based(&self, bx: u16, by: u16) -> bool {
+        let idx = (by as usize - 1) * self.w as usize + (bx as usize - 1);
+        (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    fn build(pixels: &[RGBA], w: u32, h: u32) -> Option<Self> {
+        let w16 = u16::try_from(w).ok()?;
+        let h16 = u16::try_from(h).ok()?;
+        if w16 == 0 || h16 == 0 {
+            return None;
+        }
+        let w_us = w16 as usize;
+        let h_us = h16 as usize;
+        let total = w_us.checked_mul(h_us)?;
+        if pixels.len() < total {
+            return None;
+        }
+        let mut bits = vec![0u64; total.div_ceil(64)];
+        let mut min_x = u16::MAX;
+        let mut min_y = u16::MAX;
+        let mut max_x = 0u16;
+        let mut max_y = 0u16;
+        for top_y in 0..h_us {
+            let byond_y = (h_us - top_y) as u16;
+            let row_bit_base = (byond_y as usize - 1) * w_us;
+            let row = &pixels[top_y * w_us..(top_y + 1) * w_us];
+            for (x0, p) in row.iter().enumerate() {
+                if p.a > 0 {
+                    let bx = (x0 + 1) as u16;
+                    let bit_idx = row_bit_base + x0;
+                    bits[bit_idx >> 6] |= 1u64 << (bit_idx & 63);
+                    if bx < min_x { min_x = bx; }
+                    if bx > max_x { max_x = bx; }
+                    if byond_y < min_y { min_y = byond_y; }
+                    if byond_y > max_y { max_y = byond_y; }
+                }
+            }
+        }
+        let bbox = (min_x <= max_x).then_some([min_x, min_y, max_x, max_y]);
+        Some(AlphaMask { w: w16, h: h16, bbox, bits })
+    }
+}
+
+pub(crate) fn frame_alpha_mask(frame: &Pixels, w: u32, h: u32) -> Option<Rc<AlphaMask>> {
+    let ptr = Rc::as_ptr(frame);
+    FRAME_ALPHA_MASKS.with_borrow_mut(|slots| {
+        let index = frame_slot(frame, slots.len());
+        let slot = &mut slots[index];
+        if let Some((id, mask)) = slot {
+            if id.as_ptr() == ptr && u32::from(mask.w) == w && u32::from(mask.h) == h {
+                return Some(mask.clone());
+            }
+        }
+        let mask = Rc::new(AlphaMask::build(frame, w, h)?);
+        *slot = Some((Rc::downgrade(frame), mask.clone()));
+        Some(mask)
+    })
 }
 
 fn frame_slot(frame: &Pixels, len: usize) -> usize {
@@ -48,6 +131,7 @@ fn writable_pixels(frame: &mut Pixels) -> &mut Vec<RGBA> {
         }
         FRAME_DIGESTS.with_borrow_mut(|slots| forget(slots, frame));
         MASKS.with_borrow_mut(|slots| forget(slots, frame));
+        FRAME_ALPHA_MASKS.with_borrow_mut(|slots| forget(slots, frame));
     }
     Rc::make_mut(frame)
 }
@@ -1008,11 +1092,14 @@ impl Icon {
 
 const RENDER_CACHE_SIZE: usize = 4096;
 
+const DISK_STAT_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
 // A file's metadata survives pixel eviction. Disk files and each VM's immutable
 // resources have separate metadata identities but share the same pixel budget.
 pub(crate) struct LoadedFile {
     meta: Metadata,
     stamp: Option<(std::time::SystemTime, u64)>,
+    checked_at: Cell<Option<std::time::Instant>>,
     slot: Cell<Option<u64>>,
     generated: Option<GeneratedSource>,
 }
@@ -1028,6 +1115,23 @@ struct GeneratedSource {
 struct DecodedFile {
     icon: Rc<Icon>,
     selections: RefCell<HashMap<String, Rc<Icon>>>,
+    state_index: std::cell::OnceCell<HashMap<String, usize>>,
+}
+
+impl DecodedFile {
+    fn state(&self, name: &str) -> Option<&Sprite> {
+        if self.icon.states.len() <= 8 {
+            return self.icon.state(name);
+        }
+        let index = self.state_index.get_or_init(|| {
+            let mut map = HashMap::with_capacity_and_hasher(self.icon.states.len(), Default::default());
+            for (i, (state_name, _)) in self.icon.states.iter().enumerate() {
+                map.entry(state_name.clone()).or_insert(i);
+            }
+            map
+        });
+        index.get(name).map(|&i| &self.icon.states[i].1)
+    }
 }
 
 struct FilePixels {
@@ -1125,19 +1229,54 @@ fn with_file<T>(
     read: impl Fn() -> std::io::Result<Vec<u8>>,
     use_file: impl FnOnce(&LoadedFile, &dyn Fn() -> std::io::Result<Vec<u8>>, Option<&[u8]>) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
+    with_file_inner(files, name, disk, false, read, use_file)
+}
+
+fn with_file_fast<T>(
+    files: &RefCell<HashMap<String, LoadedFile>>, name: &str, disk: bool,
+    read: impl Fn() -> std::io::Result<Vec<u8>>,
+    use_file: impl FnOnce(&LoadedFile, &dyn Fn() -> std::io::Result<Vec<u8>>, Option<&[u8]>) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    with_file_inner(files, name, disk, true, read, use_file)
+}
+
+fn with_file_inner<T>(
+    files: &RefCell<HashMap<String, LoadedFile>>, name: &str, disk: bool, fast_ttl: bool,
+    read: impl Fn() -> std::io::Result<Vec<u8>>,
+    use_file: impl FnOnce(&LoadedFile, &dyn Fn() -> std::io::Result<Vec<u8>>, Option<&[u8]>) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    if fast_ttl {
+        if !disk {
+            let files_ref = files.borrow();
+            if let Some(file) = files_ref.get(name) {
+                return use_file(file, &read, None);
+            }
+        } else if !crate::standby::overlay_active() {
+            let files_ref = files.borrow();
+            if let Some(file) = files_ref.get(name) {
+                if file.checked_at.get().is_some_and(|t| t.elapsed() < DISK_STAT_TTL) {
+                    return use_file(file, &read, None);
+                }
+            }
+        }
+    }
     let stamp = if disk {
         let resolved = resolve_icon_disk_path(name)?;
         let stat = std::fs::metadata(resolved)?;
         Some((stat.modified()?, stat.len()))
     } else { None };
+    let now = disk.then(std::time::Instant::now);
     let files_ref = files.borrow();
     if let Some(file) = files_ref.get(name).filter(|f| f.stamp == stamp) {
+        if now.is_some() {
+            file.checked_at.set(now);
+        }
         return use_file(file, &read, None);
     }
     drop(files_ref);
     let bytes = read()?;
     let meta = read_layout(&bytes)?;
-    let file = LoadedFile { meta, stamp, slot: Cell::default(), generated: None };
+    let file = LoadedFile { meta, stamp, checked_at: Cell::new(now), slot: Cell::default(), generated: None };
     let mut files = files.borrow_mut();
     let file = files.entry(name.to_owned()).insert_entry(file);
     use_file(file.get(), &read, Some(&bytes))
@@ -1162,7 +1301,11 @@ impl LoadedFile {
         let cost = icon.states.iter().flat_map(|(_, s)| &s.images)
             .filter(|p| seen.insert(Rc::as_ptr(p)))
             .map(|p| p.capacity() * size_of::<RGBA>()).sum();
-        let decoded = Rc::new(DecodedFile { icon: Rc::new(icon), selections: RefCell::default() });
+        let decoded = Rc::new(DecodedFile {
+            icon: Rc::new(icon),
+            selections: RefCell::default(),
+            state_index: std::cell::OnceCell::new(),
+        });
         DECODED.with_borrow_mut(|cache| cache.remember(&self.slot, decoded.clone(), cost));
         Ok(decoded)
     }
@@ -1661,6 +1804,173 @@ impl Vm {
         }
     }
 
+    fn decoded_icon_file_fast(&self, file: &ResourceFile) -> Option<Rc<DecodedFile>> {
+        let normalized_owned;
+        let normalized = if file.contains('\\') {
+            normalized_owned = file.normalized();
+            &normalized_owned
+        } else {
+            file
+        };
+        let load = |rf: &ResourceFile| -> std::io::Result<Rc<DecodedFile>> {
+            match rf {
+                ResourceFile::Cached(_) => with_file_fast(
+                    &self.ext.cached_icon_files,
+                    rf,
+                    false,
+                    || self.read_resource_limited(rf, dm::dmi::MAX_PNG_BYTES),
+                    |entry, read, bytes| entry.decoded(read, bytes),
+                ),
+                ResourceFile::Filesystem(_) => FILES.with(|files| {
+                    with_file_fast(
+                        files,
+                        rf,
+                        true,
+                        || dm::dmi::read_png(resolve_icon_disk_path(rf.as_ref())?.as_ref()),
+                        |entry, read, bytes| entry.decoded(read, bytes),
+                    )
+                }),
+            }
+        };
+        if let Ok(decoded) = load(normalized) {
+            return Some(decoded);
+        }
+        let skip_disk = matches!(normalized, ResourceFile::Cached(_)) && self.compiled_resources.is_some();
+        if !skip_disk && !self.rsc_root.as_os_str().is_empty() {
+            let rel = Path::new(normalized.as_ref());
+            if !rel.is_absolute() {
+                let rooted = ResourceFile::Filesystem(
+                    self.rsc_root.join(rel).to_string_lossy().into_owned().into(),
+                );
+                if let Ok(decoded) = load(&rooted) {
+                    return Some(decoded);
+                }
+            }
+        }
+        None
+    }
+
+    fn sprite_alpha_mask(sp: &Sprite, dir: i32, frame: usize) -> Option<Rc<AlphaMask>> {
+        if sp.dirs == 0 || sp.frames == 0 || sp.images.is_empty() {
+            return None;
+        }
+        let d_idx = dir_index(dir);
+        let d = if d_idx < sp.dirs { d_idx } else { 0 };
+        let f = frame.saturating_sub(1);
+        if f >= sp.frames {
+            return None;
+        }
+        frame_alpha_mask(&sp.images[f * sp.dirs + d], sp.w, sp.h)
+    }
+
+    fn lazy_alpha_mask(
+        &self,
+        file: &ResourceFile,
+        lazy: (Option<&str>, Option<usize>, Option<usize>),
+        state: &str,
+        dir: i32,
+        frame: usize,
+    ) -> Option<Rc<AlphaMask>> {
+        let (lazy_state, lazy_dir, lazy_frame) = lazy;
+        let decoded = self.decoded_icon_file_fast(file)?;
+        if lazy_state.is_none() && lazy_dir.is_none() && lazy_frame.is_none() {
+            let sp = decoded.state(state)?;
+            return Self::sprite_alpha_mask(sp, dir, frame);
+        }
+        // Preserve exact `Icon::select` semantics for lazy `/icon` selections.
+        let sp = match lazy_state {
+            Some(ls) => match decoded.state(ls) {
+                Some(sp) => {
+                    if !state.is_empty() {
+                        return None;
+                    }
+                    sp
+                }
+                None => {
+                    // Missing state selector leaves the source icon intact.
+                    return Self::sprite_alpha_mask(decoded.state(state)?, dir, frame);
+                }
+            },
+            None => decoded.state(state)?,
+        };
+        if sp.dirs == 0 || sp.frames == 0 || sp.images.is_empty() {
+            return None;
+        }
+        let d = match lazy_dir {
+            Some(ld) => {
+                if ld >= sp.dirs { return None; }
+                ld
+            }
+            None => {
+                let d_idx = dir_index(dir);
+                if d_idx < sp.dirs { d_idx } else { 0 }
+            }
+        };
+        let f = match lazy_frame {
+            Some(lf) => {
+                if lf >= sp.frames || frame.saturating_sub(1) > 0 {
+                    return None;
+                }
+                lf
+            }
+            None => {
+                let f = frame.saturating_sub(1);
+                if f >= sp.frames { return None; }
+                f
+            }
+        };
+        frame_alpha_mask(&sp.images[f * sp.dirs + d], sp.w, sp.h)
+    }
+
+    /// Resolve a cached 1-bit `AlphaMask` for `(icon_val, state, dir, frame)` (1-based `frame`),
+    /// falling back to `dir = 0` (SOUTH) when `dir_index(dir) >= sp.dirs`, with zero disk
+    /// syscalls on repeated queries of cached files.
+    pub(crate) fn alpha_mask_for(
+        &self,
+        icon_val: &Value,
+        state: &str,
+        dir: i32,
+        frame: usize,
+    ) -> Option<Rc<AlphaMask>> {
+        match icon_val {
+            Value::Resource(file) => self.lazy_alpha_mask(file, (None, None, None), state, dir, frame),
+            Value::Icon(id) => match &self.ext.icons.get(id)?.src {
+                IconSrc::Data(icon) => Self::sprite_alpha_mask(icon.state(state)?, dir, frame),
+                IconSrc::Lazy { file, state: ls, dir: ld, frame: lf } => {
+                    self.lazy_alpha_mask(file, (ls.as_deref(), *ld, *lf), state, dir, frame)
+                }
+            },
+            Value::Text(t) => {
+                let s = t.as_str();
+                if !s.ends_with(".dmi") && !s.ends_with(".png") {
+                    return None;
+                }
+                let normalized = if s.contains('\\') {
+                    ResourceFile::Filesystem(s.replace('\\', "/").into())
+                } else {
+                    ResourceFile::Filesystem(s.into())
+                };
+                self.lazy_alpha_mask(&normalized, (None, None, None), state, dir, frame)
+            }
+            Value::Ref(id) => {
+                if self.is_icon_obj(icon_val).is_some() {
+                    return match &self.ext.icons.get(id)?.src {
+                        IconSrc::Data(icon) => Self::sprite_alpha_mask(icon.state(state)?, dir, frame),
+                        IconSrc::Lazy { file, state: ls, dir: ld, frame: lf } => {
+                            self.lazy_alpha_mask(file, (ls.as_deref(), *ld, *lf), state, dir, frame)
+                        }
+                    };
+                }
+                let icon = self.obj(*id)?.vars.get_sym(crate::interp::sym::ICON)?;
+                if matches!(icon, Value::Ref(_)) && self.is_icon_obj(icon).is_none() {
+                    return None;
+                }
+                self.alpha_mask_for(icon, state, dir, frame)
+            }
+            _ => None,
+        }
+    }
+
     fn with_icon_file<T>(&self, file: &ResourceFile, run: impl FnOnce(
         &LoadedFile, &dyn Fn() -> std::io::Result<Vec<u8>>, Option<&[u8]>
     ) -> std::io::Result<T>) -> std::io::Result<T> {
@@ -1816,7 +2126,7 @@ impl Vm {
             if let std::collections::hash_map::Entry::Vacant(slot) = files.entry(path.clone()) {
                 if let Some(png) = encoded.or_else(|| encode_dmi(&icon).ok()) {
                     if let Ok(meta) = read_layout(&png) {
-                        slot.insert(LoadedFile { meta, stamp: None, slot: Cell::default(), generated: Some(GeneratedSource {
+                        slot.insert(LoadedFile { meta, stamp: None, checked_at: Cell::new(None), slot: Cell::default(), generated: Some(GeneratedSource {
                             png, size: (icon.w, icon.h), delays: icon.states.iter().map(|(_, s)| s.delays.clone()).collect(),
                         }) });
                     }
@@ -2300,6 +2610,25 @@ mod pixel_tests {
     }
 
     #[test]
+    fn frame_alpha_mask_caches_and_evicts_on_writable_pixels() {
+        let mut frame = Rc::new(vec![CLEAR; 4]);
+        let m1 = frame_alpha_mask(&frame, 2, 2).unwrap();
+        assert_eq!(m1.bbox, None);
+        let m2 = frame_alpha_mask(&frame, 2, 2).unwrap();
+        assert!(Rc::ptr_eq(&m1, &m2));
+        let ptr = Rc::as_ptr(&frame);
+        // Set top-right pixel (top_y=0, x0=1 => BYOND (2, 2)) opaque.
+        writable_pixels(&mut frame)[1] = RGBA::new(255, 0, 0, 255);
+        assert_eq!(ptr, Rc::as_ptr(&frame));
+        assert_eq!(Rc::weak_count(&frame), 0);
+        let m3 = frame_alpha_mask(&frame, 2, 2).unwrap();
+        assert!(!Rc::ptr_eq(&m1, &m3));
+        assert_eq!(m3.bbox, Some([2, 2, 2, 2]));
+        assert!(m3.get(2, 2));
+        assert!(!m3.get(1, 1));
+    }
+
+    #[test]
     fn white_multiply_mask_preserves_the_frame_only_when_it_covers_it() {
         let white = RGBA::new(255, 255, 255, 255);
         let mut mask = Rc::new(vec![white; 2]);
@@ -2451,4 +2780,7 @@ mod pixel_tests {
     }
 }
 
-pub(crate) fn reset_round(){PIXEL_CACHE.with_borrow_mut(|x|*x=Default::default());}
+pub(crate) fn reset_round(){
+    PIXEL_CACHE.with_borrow_mut(|x|*x=Default::default());
+    FRAME_ALPHA_MASKS.with_borrow_mut(|slots| slots.fill(None));
+}

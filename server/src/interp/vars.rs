@@ -1188,9 +1188,15 @@ impl Vm {
         // turns it into a cache resource), except on /icon itself.
         let v = if sym == sym::ICON && (matches!(v, Value::Ref(_) | Value::Icon(_)) || (atom || self.has_type_flag(ty, tflags::IMAGE)) && matches!(v, Value::Resource(_))) && self.ty_icon != Some(ty) { self.icon_var_value(v) } else { v };
         // `x.transform = M` keeps a copy of M.
-        let v = if sym == sym::TRANSFORM && (atom || self.has_type_flag(ty, tflags::IMAGE)) && self.is_matrix(&v) {
-            let m = self.mat_of(v.as_ref().unwrap());
-            self.new_matrix(m)?
+        let mut written_transform_mat: Option<crate::natives::matrix::Mat> = None;
+        let v = if sym == sym::TRANSFORM && (atom || self.has_type_flag(ty, tflags::IMAGE)) {
+            if self.is_matrix(&v) {
+                let m = self.mat_of(v.as_ref().unwrap());
+                written_transform_mat = Some(m);
+                self.new_matrix(m)?
+            } else {
+                v
+            }
         } else {
             v
         };
@@ -1268,6 +1274,9 @@ impl Vm {
         let anchored_truthy = k.is_movable() && sym == self.sym_anchored && v.truthy();
         let (v, alpha) = if appearance_color { crate::appearance::normalize_color(&v) } else { (v, None) };
         self.gc_assign_own_sym(id, sym, v);
+        if sym == sym::TRANSFORM && k.is_movable() {
+            self.sync_oversized_transform(id, written_transform_mat);
+        }
         if let Some(alpha) = alpha {
             if let Some(old) = self.obj_mut(id).unwrap().vars.insert_sym(sym::ALPHA, Value::Num(alpha)) {
                 self.gc_release(&old);

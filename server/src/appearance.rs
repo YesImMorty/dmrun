@@ -731,6 +731,7 @@ impl Vm {
                 continue;
             }
             let val = self.obj(app).and_then(|o| o.vars.get_sym(k)).cloned().unwrap_or(Value::Null);
+            let mut written_transform_mat: Option<crate::natives::matrix::Mat> = None;
             let val = match val {
                 Value::List(l) if k == sym::FILTERS => {
                     let copy = self.assign_filters(&Value::List(l))?;
@@ -750,6 +751,7 @@ impl Vm {
                 }
                 m if k == sym::TRANSFORM && self.is_matrix(&m) => {
                     let mat = self.mat_of(m.as_ref().unwrap());
+                    written_transform_mat = Some(mat);
                     self.new_matrix(mat)?
                 }
                 other => other,
@@ -758,6 +760,9 @@ impl Vm {
             let old = self.obj_mut(id).unwrap().vars.insert_sym(k, val);
             if let Some(old) = old {
                 self.gc_release(&old);
+            }
+            if k == sym::TRANSFORM {
+                self.sync_oversized_transform(id, written_transform_mat);
             }
         }
         Ok(())

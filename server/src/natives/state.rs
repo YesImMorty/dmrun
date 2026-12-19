@@ -1,4 +1,4 @@
-use crate::fast::HashMap;
+use crate::fast::{HashMap, HashSet};
 use std::time::Instant;
 use crate::value::{ObjId, Value};
 
@@ -92,6 +92,8 @@ pub struct ExtState {
     pub client_skins: HashMap<ObjId, crate::skin::SkinTree>,
     /// Per-client exported file storage (`hub:ckey -> (filename, bytes)`) backing `client.Export`/`client.Import`.
     pub client_exports: HashMap<String, (String, Vec<u8>)>,
+    /// Movable atoms whose `transform` matrix scales past 1.25x or translates past 8px.
+    pub oversized_transformed_atoms: HashSet<ObjId>,
 }
 
 pub enum Flick {

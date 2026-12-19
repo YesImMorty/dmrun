@@ -1,0 +1,1534 @@
+//! Engine-native sprite-pixel alpha-mask, transform-aware AABB/ray-hit, and
+//! oversized-transform tracking primitives for pixel movement and projectiles.
+
+use crate::icons::AlphaMask;
+use crate::interp::*;
+use crate::value::*;
+use super::matrix::Mat;
+
+pub(crate) const MAT_IDENTITY: Mat = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+#[inline]
+pub(crate) fn mat_is_non_identity(m: Mat) -> bool {
+    m[0] != 1.0 || m[1] != 0.0 || m[2] != 0.0 || m[3] != 0.0 || m[4] != 1.0 || m[5] != 0.0
+}
+
+#[inline]
+pub(crate) fn mat_is_oversized(m: Mat) -> bool {
+    (m[0].abs() + m[1].abs() > 1.25)
+        || (m[3].abs() + m[4].abs() > 1.25)
+        || m[2].abs() > 8.0
+        || m[5].abs() > 8.0
+}
+
+#[inline]
+fn obj_num(o: &Obj, sym: Sym) -> f64 {
+    o.vars
+        .get_sym(sym)
+        .and_then(Value::as_num)
+        .filter(|v| v.is_finite())
+        .map_or(0.0, f64::from)
+}
+
+#[inline]
+fn arg_finite_f64(a: &[Value], i: usize) -> Option<f64> {
+    a.get(i)
+        .and_then(Value::as_num)
+        .filter(|v| v.is_finite())
+        .map(f64::from)
+}
+
+#[inline]
+fn boxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+#[inline]
+fn transform_aabb(base: [f64; 2], local: [f64; 4], m: Mat, max_half: f64) -> [f64; 4] {
+    let [base_x, base_y] = base;
+    let [lx1, ly1, lx2, ly2] = local;
+    let (lx1, lx2) = if lx1 <= lx2 { (lx1, lx2) } else { (lx2, lx1) };
+    let (ly1, ly2) = if ly1 <= ly2 { (ly1, ly2) } else { (ly2, ly1) };
+    if !mat_is_non_identity(m) {
+        return [base_x + lx1, base_y + ly1, base_x + lx2, base_y + ly2];
+    }
+    let a = f64::from(m[0]);
+    let b = f64::from(m[1]);
+    let c = f64::from(m[2]);
+    let d = f64::from(m[3]);
+    let e = f64::from(m[4]);
+    let f = f64::from(m[5]);
+    let lcx = (lx1 + lx2) * 0.5;
+    let lcy = (ly1 + ly2) * 0.5;
+    let lhw = (lx2 - lx1) * 0.5;
+    let lhh = (ly2 - ly1) * 0.5;
+    let tcx = base_x + a * lcx + b * lcy + c;
+    let tcy = base_y + d * lcx + e * lcy + f;
+    let max_h = max_half.max(1.0);
+    let thw = (a.abs() * lhw + b.abs() * lhh).clamp(1.0, max_h);
+    let thh = (d.abs() * lhw + e.abs() * lhh).clamp(1.0, max_h);
+    [tcx - thw, tcy - thh, tcx + thw, tcy + thh]
+}
+
+/// Exact Liang-Barsky 2D segment-vs-AABB intersection for `t in [0, 1]`.
+/// Returns `Some((t_enter, t_exit, nx, ny))` with outward AABB face normal `(±1, 0)` or `(0, ±1)`.
+fn ray_aabb_hit_with_normal(seg: [f64; 4], aabb: [f64; 4]) -> Option<(f64, f64, f64, f64)> {
+    let [x0, y0, x1, y1] = seg;
+    let [xmin, ymin, xmax, ymax] = aabb;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    if dx.abs() < 1e-12 && dy.abs() < 1e-12 {
+        if x0 >= xmin && x0 <= xmax && y0 >= ymin && y0 <= ymax {
+            let d_left = (x0 - xmin).abs();
+            let d_right = (xmax - x0).abs();
+            let d_bot = (y0 - ymin).abs();
+            let d_top = (ymax - y0).abs();
+            let (nx, ny) = if d_left <= d_right && d_left <= d_bot && d_left <= d_top {
+                (-1.0, 0.0)
+            } else if d_right <= d_bot && d_right <= d_top {
+                (1.0, 0.0)
+            } else if d_bot <= d_top {
+                (0.0, -1.0)
+            } else {
+                (0.0, 1.0)
+            };
+            return Some((0.0, 0.0, nx, ny));
+        }
+        return None;
+    }
+
+    let mut t_min = 0.0_f64;
+    let mut t_max = 1.0_f64;
+    let mut hit_nx = 0.0_f64;
+    let mut hit_ny = 0.0_f64;
+    let mut hit_face = false;
+
+    if dx.abs() < 1e-12 {
+        if x0 < xmin || x0 > xmax {
+            return None;
+        }
+    } else {
+        let inv_dx = 1.0 / dx;
+        let (tx1, tx2, nx_enter) = if dx > 0.0 {
+            ((xmin - x0) * inv_dx, (xmax - x0) * inv_dx, -1.0)
+        } else {
+            ((xmax - x0) * inv_dx, (xmin - x0) * inv_dx, 1.0)
+        };
+        if tx1 > t_min {
+            t_min = tx1;
+            hit_nx = nx_enter;
+            hit_ny = 0.0;
+            hit_face = true;
+        }
+        if tx2 < t_max {
+            t_max = tx2;
+        }
+        if t_min > t_max {
+            return None;
+        }
+    }
+
+    if dy.abs() < 1e-12 {
+        if y0 < ymin || y0 > ymax {
+            return None;
+        }
+    } else {
+        let inv_dy = 1.0 / dy;
+        let (ty1, ty2, ny_enter) = if dy > 0.0 {
+            ((ymin - y0) * inv_dy, (ymax - y0) * inv_dy, -1.0)
+        } else {
+            ((ymax - y0) * inv_dy, (ymin - y0) * inv_dy, 1.0)
+        };
+        if ty1 > t_min {
+            t_min = ty1;
+            hit_nx = 0.0;
+            hit_ny = ny_enter;
+            hit_face = true;
+        }
+        if ty2 < t_max {
+            t_max = ty2;
+        }
+        if t_min > t_max {
+            return None;
+        }
+    }
+
+    if !hit_face {
+        // Segment starts inside the AABB: pick outward face normal opposing dominant direction.
+        if dx.abs() >= dy.abs() {
+            hit_nx = if dx >= 0.0 { -1.0 } else { 1.0 };
+            hit_ny = 0.0;
+        } else {
+            hit_nx = 0.0;
+            hit_ny = if dy >= 0.0 { -1.0 } else { 1.0 };
+        }
+    }
+
+    Some((t_min, t_max, hit_nx, hit_ny))
+}
+
+#[inline]
+fn cell_hits(mask: &AlphaMask, ix: i32, iy: i32, rad_x: i32, rad_y: i32) -> bool {
+    if rad_x == 0 && rad_y == 0 {
+        return u16::try_from(ix)
+            .ok()
+            .zip(u16::try_from(iy).ok())
+            .is_some_and(|(bx, by)| mask.get(bx, by));
+    }
+    let w = i32::from(mask.w);
+    let h = i32::from(mask.h);
+    let x_lo = (ix - rad_x).max(1);
+    let x_hi = (ix + rad_x).min(w);
+    let y_lo = (iy - rad_y).max(1);
+    let y_hi = (iy + rad_y).min(h);
+    if x_lo > x_hi || y_lo > y_hi {
+        return false;
+    }
+    for py in y_lo..=y_hi {
+        for px in x_lo..=x_hi {
+            if mask.get_unchecked_1based(px as u16, py as u16) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn forward_normal(lnx: f64, lny: f64, a: f64, b: f64, d: f64, e: f64, det: f64) -> (f64, f64) {
+    // Inverse-transpose of linear part L = [[a, b], [d, e]] is (1/det) * [[e, -d], [-b, a]].
+    // Preserving sign(det) keeps outward normals opposing incoming rays under negative-scale flips.
+    let sign = if det < 0.0 { -1.0 } else { 1.0 };
+    let wnx = (e * lnx - d * lny) * sign;
+    let wny = (-b * lnx + a * lny) * sign;
+    let len = wnx.hypot(wny);
+    if len > 1e-9 {
+        (wnx / len, wny / len)
+    } else {
+        (0.0, 1.0)
+    }
+}
+
+fn sprite_box_overlap_mask(
+    mask: &AlphaMask,
+    bbox: [u16; 4],
+    pivot_x: f64,
+    pivot_y: f64,
+    mat: Mat,
+    query: [f64; 4],
+) -> bool {
+    let w = f64::from(mask.w);
+    let h = f64::from(mask.h);
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let [bx1, by1, bx2, by2] = bbox;
+
+    let lx1 = f64::from(bx1 - 1) - hw;
+    let ly1 = f64::from(by1 - 1) - hh;
+    let lx2 = f64::from(bx2) - hw;
+    let ly2 = f64::from(by2) - hh;
+
+    let broad = transform_aabb([pivot_x, pivot_y], [lx1, ly1, lx2, ly2], mat, 2048.0);
+    if !boxes_overlap(query, broad) {
+        return false;
+    }
+
+    let ox1 = query[0].max(broad[0]);
+    let oy1 = query[1].max(broad[1]);
+    let ox2 = query[2].min(broad[2]);
+    let oy2 = query[3].min(broad[3]);
+    if ox1 >= ox2 || oy1 >= oy2 {
+        return false;
+    }
+
+    let a = f64::from(mat[0]);
+    let b = f64::from(mat[1]);
+    let c = f64::from(mat[2]);
+    let d = f64::from(mat[3]);
+    let e = f64::from(mat[4]);
+    let f = f64::from(mat[5]);
+    let det = a * e - b * d;
+    if det.abs() < 1e-4 {
+        return false;
+    }
+    let inv_det = 1.0 / det;
+
+    let ux1 = ox1 - pivot_x - c;
+    let uy1 = oy1 - pivot_y - f;
+    let ux2 = ox2 - pivot_x - c;
+    let uy2 = oy2 - pivot_y - f;
+
+    let c1x = (e * ux1 - b * uy1) * inv_det + hw;
+    let c1y = (a * uy1 - d * ux1) * inv_det + hh;
+    let c2x = (e * ux2 - b * uy1) * inv_det + hw;
+    let c2y = (a * uy1 - d * ux2) * inv_det + hh;
+    let c3x = (e * ux1 - b * uy2) * inv_det + hw;
+    let c3y = (a * uy2 - d * ux1) * inv_det + hh;
+    let c4x = (e * ux2 - b * uy2) * inv_det + hw;
+    let c4y = (a * uy2 - d * ux2) * inv_det + hh;
+
+    let min_sx = c1x.min(c2x).min(c3x).min(c4x);
+    let max_sx = c1x.max(c2x).max(c3x).max(c4x);
+    let min_sy = c1y.min(c2y).min(c3y).min(c4y);
+    let max_sy = c1y.max(c2y).max(c3y).max(c4y);
+    if max_sx <= 0.0 || min_sx >= w || max_sy <= 0.0 || min_sy >= h {
+        return false;
+    }
+
+    let ix_min = ((min_sx + 1e-5).floor() as i32 + 1).max(i32::from(bx1));
+    let ix_max = ((max_sx - 1e-5).floor() as i32 + 1).min(i32::from(bx2));
+    let iy_min = ((min_sy + 1e-5).floor() as i32 + 1).max(i32::from(by1));
+    let iy_max = ((max_sy - 1e-5).floor() as i32 + 1).min(i32::from(by2));
+    if ix_min > ix_max || iy_min > iy_max {
+        return false;
+    }
+
+    let is_rotated = b != 0.0 || d != 0.0;
+    let cell_hx = (a.abs() + b.abs()) * 0.5;
+    let cell_hy = (d.abs() + e.abs()) * 0.5;
+
+    for iy in iy_min..=iy_max {
+        let ly = f64::from(iy) - 0.5 - hh;
+        for ix in ix_min..=ix_max {
+            if !mask.get_unchecked_1based(ix as u16, iy as u16) {
+                continue;
+            }
+            if !is_rotated {
+                return true;
+            }
+            let lx = f64::from(ix) - 0.5 - hw;
+            let wx = pivot_x + a * lx + b * ly + c;
+            let wy = pivot_y + d * lx + e * ly + f;
+            if wx + cell_hx > ox1 && wx - cell_hx < ox2 && wy + cell_hy > oy1 && wy - cell_hy < oy2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn sprite_ray_hit_mask(
+    mask: &AlphaMask,
+    bbox: [u16; 4],
+    pivot: [f64; 2],
+    mat: Mat,
+    seg: [f64; 4],
+    pad: f64,
+) -> Option<[f64; 5]> {
+    let [pivot_x, pivot_y] = pivot;
+    let [x0, y0, x1, y1] = seg;
+    let w = f64::from(mask.w);
+    let h = f64::from(mask.h);
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let [bx1, by1, bx2, by2] = bbox;
+
+    let a = f64::from(mat[0]);
+    let b = f64::from(mat[1]);
+    let c = f64::from(mat[2]);
+    let d = f64::from(mat[3]);
+    let e = f64::from(mat[4]);
+    let f = f64::from(mat[5]);
+    let det = a * e - b * d;
+    if det.abs() < 1e-4 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+
+    let inv_pt = |wx: f64, wy: f64| -> (f64, f64) {
+        let ux = wx - pivot_x - c;
+        let uy = wy - pivot_y - f;
+        ((e * ux - b * uy) * inv_det + hw, (a * uy - d * ux) * inv_det + hh)
+    };
+    let (sx0, sy0) = inv_pt(x0, y0);
+    let (sx1, sy1) = inv_pt(x1, y1);
+    let sdx = sx1 - sx0;
+    let sdy = sy1 - sy0;
+
+    let scale_x = a.hypot(d).max(1e-4);
+    let scale_y = b.hypot(e).max(1e-4);
+    let lpad_x = if pad > 0.0 { pad / scale_x } else { 0.0 };
+    let lpad_y = if pad > 0.0 { pad / scale_y } else { 0.0 };
+    let rad_x = if pad > 0.0 && lpad_x >= 0.5 { 1 } else { 0 };
+    let rad_y = if pad > 0.0 && lpad_y >= 0.5 { 1 } else { 0 };
+
+    let clip_gx_min = i32::from(bx1) - 1 - rad_x;
+    let clip_gx_max = i32::from(bx2) - 1 + rad_x;
+    let clip_gy_min = i32::from(by1) - 1 - rad_y;
+    let clip_gy_max = i32::from(by2) - 1 + rad_y;
+    let clip_xmin = f64::from(clip_gx_min);
+    let clip_ymin = f64::from(clip_gy_min);
+    let clip_xmax = f64::from(clip_gx_max + 1);
+    let clip_ymax = f64::from(clip_gy_max + 1);
+
+    let (t_enter, t_exit, enter_lnx, enter_lny) =
+        ray_aabb_hit_with_normal([sx0, sy0, sx1, sy1], [clip_xmin, clip_ymin, clip_xmax, clip_ymax])?;
+
+    if sdx.abs() < 1e-12 && sdy.abs() < 1e-12 {
+        let gx = (sx0.floor() as i32).clamp(clip_gx_min, clip_gx_max);
+        let gy = (sy0.floor() as i32).clamp(clip_gy_min, clip_gy_max);
+        if cell_hits(mask, gx + 1, gy + 1, rad_x, rad_y) {
+            let (nx, ny) = forward_normal(enter_lnx, enter_lny, a, b, d, e, det);
+            return Some([0.0, x0, y0, nx, ny]);
+        }
+        return None;
+    }
+
+    let px_start = (sx0 + sdx * t_enter).clamp(clip_xmin, clip_xmax);
+    let py_start = (sy0 + sdy * t_enter).clamp(clip_ymin, clip_ymax);
+
+    let (mut gx, step_x, t_delta_x, mut t_next_x) = if sdx > 1e-12 {
+        let g = (px_start.floor() as i32).clamp(clip_gx_min, clip_gx_max);
+        (g, 1i32, 1.0 / sdx, ((f64::from(g + 1) - sx0) / sdx).max(t_enter))
+    } else if sdx < -1e-12 {
+        let g = ((px_start.ceil() as i32) - 1).clamp(clip_gx_min, clip_gx_max);
+        (g, -1i32, -1.0 / sdx, ((f64::from(g) - sx0) / sdx).max(t_enter))
+    } else {
+        let g = (px_start.floor() as i32).clamp(clip_gx_min, clip_gx_max);
+        (g, 0i32, f64::INFINITY, f64::INFINITY)
+    };
+
+    let (mut gy, step_y, t_delta_y, mut t_next_y) = if sdy > 1e-12 {
+        let g = (py_start.floor() as i32).clamp(clip_gy_min, clip_gy_max);
+        (g, 1i32, 1.0 / sdy, ((f64::from(g + 1) - sy0) / sdy).max(t_enter))
+    } else if sdy < -1e-12 {
+        let g = ((py_start.ceil() as i32) - 1).clamp(clip_gy_min, clip_gy_max);
+        (g, -1i32, -1.0 / sdy, ((f64::from(g) - sy0) / sdy).max(t_enter))
+    } else {
+        let g = (py_start.floor() as i32).clamp(clip_gy_min, clip_gy_max);
+        (g, 0i32, f64::INFINITY, f64::INFINITY)
+    };
+
+    let mut t = t_enter;
+    let mut lnx = enter_lnx;
+    let mut lny = enter_lny;
+    let max_steps = ((clip_gx_max - clip_gx_min + 2).max(0) as usize)
+        .saturating_add((clip_gy_max - clip_gy_min + 2).max(0) as usize)
+        .saturating_add(4);
+
+    for _ in 0..max_steps {
+        if t > t_exit + 1e-9
+            || gx < clip_gx_min
+            || gx > clip_gx_max
+            || gy < clip_gy_min
+            || gy > clip_gy_max
+        {
+            break;
+        }
+        if cell_hits(mask, gx + 1, gy + 1, rad_x, rad_y) {
+            let t_hit = t.clamp(0.0, 1.0);
+            let hx = x0 + (x1 - x0) * t_hit;
+            let hy = y0 + (y1 - y0) * t_hit;
+            let (nx, ny) = forward_normal(lnx, lny, a, b, d, e, det);
+            return Some([t_hit, hx, hy, nx, ny]);
+        }
+        if t_next_x < t_next_y {
+            t = t_next_x;
+            t_next_x += t_delta_x;
+            gx += step_x;
+            lnx = -f64::from(step_x);
+            lny = 0.0;
+        } else if t_next_y < t_next_x {
+            t = t_next_y;
+            t_next_y += t_delta_y;
+            gy += step_y;
+            lnx = 0.0;
+            lny = -f64::from(step_y);
+        } else {
+            if !t_next_x.is_finite() {
+                break;
+            }
+            t = t_next_x;
+            t_next_x += t_delta_x;
+            t_next_y += t_delta_y;
+            gx += step_x;
+            gy += step_y;
+            lnx = -f64::from(step_x);
+            lny = -f64::from(step_y);
+        }
+    }
+    None
+}
+
+impl Vm {
+    /// Read an atom's `TRANSFORM` matrix directly with zero `/matrix` allocation.
+    #[inline]
+    pub(crate) fn atom_transform_mat(&self, id: ObjId) -> Mat {
+        let Some(o) = self.obj(id) else { return MAT_IDENTITY };
+        match o.vars.get_sym(sym::TRANSFORM) {
+            Some(v) if self.is_matrix(v) => self.mat_of(v.as_ref().unwrap()),
+            _ => MAT_IDENTITY,
+        }
+    }
+
+    /// Update the oversized-transform registry whenever a movable's `transform` changes.
+    #[inline]
+    pub(crate) fn sync_oversized_transform(&mut self, id: ObjId, mat: Option<Mat>) {
+        if self.obj(id).is_some_and(|o| o.kind.is_movable())
+            && mat.is_some_and(mat_is_oversized)
+        {
+            self.ext.oversized_transformed_atoms.insert(id);
+        } else {
+            self.ext.oversized_transformed_atoms.remove(&id);
+        }
+    }
+
+    /// Walk up an atom's containment chain (up to 8 hops, matching `dmrun_pixel_carrier`)
+    /// to find `(carrier_id, turf_xyz)`.
+    fn atom_carrier_and_turf(&self, id: ObjId) -> Option<(ObjId, (i32, i32, i32))> {
+        let o = self.obj(id)?;
+        if !o.kind.is_atom() || o.kind == Kind::Area {
+            return None;
+        }
+        if o.kind == Kind::Turf {
+            return Some((id, o.xyz));
+        }
+        let mut carrier = id;
+        for _ in 0..8 {
+            let cur = self.obj(carrier)?;
+            let loc_id = cur.loc?;
+            let loc = self.obj(loc_id)?;
+            if loc.kind == Kind::Turf {
+                return Some((carrier, loc.xyz));
+            }
+            if !loc.kind.is_atom() || loc.kind == Kind::Area {
+                return None;
+            }
+            carrier = loc_id;
+        }
+        let cur = self.obj(carrier)?;
+        let loc_id = cur.loc?;
+        let loc = self.obj(loc_id)?;
+        if loc.kind == Kind::Turf {
+            return Some((carrier, loc.xyz));
+        }
+        let xyz = self.coords(carrier)?;
+        Some((carrier, xyz))
+    }
+
+    fn atom_world_center(&self, id: ObjId) -> Option<(f64, f64)> {
+        let (carrier_id, (tx, ty, _)) = self.atom_carrier_and_turf(id)?;
+        let carrier = self.obj(carrier_id)?;
+        let (sx, sy) = if carrier.kind.is_movable() {
+            (obj_num(carrier, sym::STEP_X), obj_num(carrier, sym::STEP_Y))
+        } else {
+            (0.0, 0.0)
+        };
+        Some((f64::from(tx - 1) * 32.0 + sx, f64::from(ty - 1) * 32.0 + sy))
+    }
+
+    fn atom_pixel_offset(&self, id: ObjId) -> (f64, f64) {
+        let Some(o) = self.obj(id) else { return (0.0, 0.0) };
+        (
+            obj_num(o, sym::PIXEL_X) + obj_num(o, sym::PIXEL_W),
+            obj_num(o, sym::PIXEL_Y) + obj_num(o, sym::PIXEL_Z),
+        )
+    }
+
+    fn atom_alpha_mask(&self, id: ObjId) -> Option<std::rc::Rc<AlphaMask>> {
+        let o = self.obj(id)?;
+        let icon_val = o.vars.get_sym(sym::ICON)?;
+        if matches!(icon_val, Value::Null) {
+            return None;
+        }
+        let state = match o.vars.get_sym(sym::ICON_STATE) {
+            Some(Value::Text(t)) => t.as_str(),
+            _ => "",
+        };
+        if state.is_empty() && self.is_subtype_path(id, "/mob/living/carbon/human") {
+            return None;
+        }
+        let dir = o
+            .vars
+            .get_sym(sym::DIR)
+            .and_then(Value::as_num)
+            .map(|d| d as i32)
+            .filter(|&d| d > 0)
+            .unwrap_or(2);
+        self.alpha_mask_for(icon_val, state, dir, 1)
+    }
+
+    /// `dmrun_native_icon_alpha_box(icon_val, state, dir = 2, frame = 1)`
+    pub(crate) fn native_icon_alpha_box(&self, a: &[Value]) -> Value {
+        let Some(icon_val) = a.first() else { return Value::Null };
+        if matches!(icon_val, Value::Null) {
+            return Value::Null;
+        }
+        let state = match a.get(1) {
+            Some(Value::Text(t)) => t.as_str(),
+            _ => "",
+        };
+        let dir = a
+            .get(2)
+            .and_then(Value::as_num)
+            .map(|d| d as i32)
+            .filter(|&d| d > 0)
+            .unwrap_or(2);
+        let frame = a
+            .get(3)
+            .and_then(Value::as_num)
+            .filter(|v| v.is_finite())
+            .map(|v| v.max(1.0) as usize)
+            .unwrap_or(1);
+        let Some(mask) = self.alpha_mask_for(icon_val, state, dir, frame) else {
+            return Value::Null;
+        };
+        let Some([min_x, min_y, max_x, max_y]) = mask.bbox else {
+            return Value::Null;
+        };
+        Value::list(vec![
+            Value::Num(f32::from(min_x)),
+            Value::Num(f32::from(min_y)),
+            Value::Num(f32::from(max_x)),
+            Value::Num(f32::from(max_y)),
+            Value::Num(f32::from(mask.w)),
+            Value::Num(f32::from(mask.h)),
+        ])
+    }
+
+    /// `dmrun_native_atom_transform_box(atom, lx1, ly1, lx2, ly2, include_pixel_offset = 1, max_half = 512, cx_override = null, cy_override = null)`
+    pub(crate) fn native_atom_transform_box(&self, a: &[Value]) -> Value {
+        let Some(id) = a.first().and_then(Value::as_ref) else { return Value::Null };
+        let Some(obj) = self.obj(id) else { return Value::Null };
+        if !obj.kind.is_atom() {
+            return Value::Null;
+        }
+        let (Some(lx1), Some(ly1), Some(lx2), Some(ly2)) = (
+            arg_finite_f64(a, 1),
+            arg_finite_f64(a, 2),
+            arg_finite_f64(a, 3),
+            arg_finite_f64(a, 4),
+        ) else {
+            return Value::Null;
+        };
+        let include_pixel_offset = a.get(5).is_none_or(Value::truthy);
+        let max_half = arg_finite_f64(a, 6)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(512.0);
+        let cx_override = arg_finite_f64(a, 7);
+        let cy_override = arg_finite_f64(a, 8);
+
+        let (cx, cy) = match (cx_override, cy_override) {
+            (Some(x), Some(y)) => (x, y),
+            (ox, oy) => {
+                let Some((wx, wy)) = self.atom_world_center(id) else { return Value::Null };
+                (ox.unwrap_or(wx), oy.unwrap_or(wy))
+            }
+        };
+        let (px, py) = if include_pixel_offset {
+            self.atom_pixel_offset(id)
+        } else {
+            (0.0, 0.0)
+        };
+        let mat = self.atom_transform_mat(id);
+        let [rx1, ry1, rx2, ry2] = transform_aabb([cx + px, cy + py], [lx1, ly1, lx2, ly2], mat, max_half);
+        Value::list(vec![
+            Value::Num(rx1 as f32),
+            Value::Num(ry1 as f32),
+            Value::Num(rx2 as f32),
+            Value::Num(ry2 as f32),
+        ])
+    }
+
+    /// `dmrun_native_sprite_box_overlap(atom, x1, y1, x2, y2, radius_fallback = 10)`
+    pub(crate) fn native_sprite_box_overlap(&self, a: &[Value]) -> Value {
+        let Some(id) = a.first().and_then(Value::as_ref) else { return Value::bool(false) };
+        let Some(obj) = self.obj(id) else { return Value::bool(false) };
+        if !obj.kind.is_atom() {
+            return Value::bool(false);
+        }
+        let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+            arg_finite_f64(a, 1),
+            arg_finite_f64(a, 2),
+            arg_finite_f64(a, 3),
+            arg_finite_f64(a, 4),
+        ) else {
+            return Value::bool(false);
+        };
+        if x1 >= x2 || y1 >= y2 {
+            return Value::bool(false);
+        }
+        let radius_fallback = arg_finite_f64(a, 5)
+            .filter(|&v| v >= 0.0)
+            .unwrap_or(10.0);
+        let Some((cx, cy)) = self.atom_world_center(id) else {
+            return Value::bool(false);
+        };
+        let query = [x1, y1, x2, y2];
+        if obj.kind == Kind::Turf {
+            return Value::bool(boxes_overlap(query, [cx - 16.0, cy - 16.0, cx + 16.0, cy + 16.0]));
+        }
+
+        let (px, py) = self.atom_pixel_offset(id);
+        let mat = self.atom_transform_mat(id);
+        if let Some(mask) = self.atom_alpha_mask(id) {
+            if let Some(bbox) = mask.bbox {
+                let pivot_x = cx - 16.0 + f64::from(mask.w) * 0.5 + px;
+                let pivot_y = cy - 16.0 + f64::from(mask.h) * 0.5 + py;
+                return Value::bool(sprite_box_overlap_mask(&mask, bbox, pivot_x, pivot_y, mat, query));
+            }
+        }
+        let fallback_box = transform_aabb(
+            [cx + px, cy + py],
+            [-radius_fallback, -radius_fallback, radius_fallback, radius_fallback],
+            mat,
+            2048.0,
+        );
+        Value::bool(boxes_overlap(query, fallback_box))
+    }
+
+    /// `dmrun_native_sprite_ray_hit(atom, x0, y0, x1, y1, pad = 2, radius_fallback = 10)`
+    pub(crate) fn native_sprite_ray_hit(&self, a: &[Value]) -> Value {
+        let Some(id) = a.first().and_then(Value::as_ref) else { return Value::Null };
+        let Some(obj) = self.obj(id) else { return Value::Null };
+        if !obj.kind.is_atom() {
+            return Value::Null;
+        }
+        let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+            arg_finite_f64(a, 1),
+            arg_finite_f64(a, 2),
+            arg_finite_f64(a, 3),
+            arg_finite_f64(a, 4),
+        ) else {
+            return Value::Null;
+        };
+        let pad = arg_finite_f64(a, 5)
+            .filter(|&v| v >= 0.0)
+            .unwrap_or(2.0);
+        let radius_fallback = arg_finite_f64(a, 6)
+            .filter(|&v| v >= 0.0)
+            .unwrap_or(10.0);
+        let Some((cx, cy)) = self.atom_world_center(id) else {
+            return Value::Null;
+        };
+
+        if obj.kind == Kind::Turf {
+            let Some((t, _, nx, ny)) = ray_aabb_hit_with_normal(
+                [x0, y0, x1, y1],
+                [cx - 16.0 - pad, cy - 16.0 - pad, cx + 16.0 + pad, cy + 16.0 + pad],
+            ) else {
+                return Value::Null;
+            };
+            let hx = x0 + (x1 - x0) * t;
+            let hy = y0 + (y1 - y0) * t;
+            return Value::list(vec![
+                Value::Num(t as f32),
+                Value::Num(hx as f32),
+                Value::Num(hy as f32),
+                Value::Num(nx as f32),
+                Value::Num(ny as f32),
+            ]);
+        }
+
+        let (px, py) = self.atom_pixel_offset(id);
+        let mat = self.atom_transform_mat(id);
+        if let Some(mask) = self.atom_alpha_mask(id) {
+            if let Some(bbox) = mask.bbox {
+                let pivot = [cx - 16.0 + f64::from(mask.w) * 0.5 + px, cy - 16.0 + f64::from(mask.h) * 0.5 + py];
+                let Some([t, hx, hy, nx, ny]) =
+                    sprite_ray_hit_mask(&mask, bbox, pivot, mat, [x0, y0, x1, y1], pad)
+                else {
+                    return Value::Null;
+                };
+                return Value::list(vec![
+                    Value::Num(t as f32),
+                    Value::Num(hx as f32),
+                    Value::Num(hy as f32),
+                    Value::Num(nx as f32),
+                    Value::Num(ny as f32),
+                ]);
+            }
+        }
+
+        let fb = transform_aabb(
+            [cx + px, cy + py],
+            [-radius_fallback, -radius_fallback, radius_fallback, radius_fallback],
+            mat,
+            2048.0,
+        );
+        let Some((t, _, nx, ny)) = ray_aabb_hit_with_normal(
+            [x0, y0, x1, y1],
+            [fb[0] - pad, fb[1] - pad, fb[2] + pad, fb[3] + pad],
+        ) else {
+            return Value::Null;
+        };
+        let hx = x0 + (x1 - x0) * t;
+        let hy = y0 + (y1 - y0) * t;
+        Value::list(vec![
+            Value::Num(t as f32),
+            Value::Num(hx as f32),
+            Value::Num(hy as f32),
+            Value::Num(nx as f32),
+            Value::Num(ny as f32),
+        ])
+    }
+
+    /// `dmrun_native_oversized_atoms(z)`
+    pub(crate) fn native_oversized_atoms(&mut self, a: &[Value]) -> Value {
+        let Some(z) = a
+            .first()
+            .and_then(Value::as_num)
+            .filter(|v| v.is_finite())
+            .map(|v| v as i32)
+        else {
+            return Value::list(Vec::new());
+        };
+        if self.ext.oversized_transformed_atoms.is_empty() {
+            return Value::list(Vec::new());
+        }
+        let mut stale = Vec::new();
+        let mut out = Vec::new();
+        for &id in &self.ext.oversized_transformed_atoms {
+            let Some(obj) = self.obj(id) else {
+                stale.push(id);
+                continue;
+            };
+            if !obj.kind.is_movable() || !mat_is_oversized(self.atom_transform_mat(id)) {
+                stale.push(id);
+                continue;
+            }
+            if let Some(loc_id) = obj.loc {
+                if let Some(loc) = self.obj(loc_id) {
+                    if loc.kind == Kind::Turf && loc.xyz.2 == z {
+                        out.push(Value::Ref(id));
+                    }
+                }
+            }
+        }
+        for id in stale {
+            self.ext.oversized_transformed_atoms.remove(&id);
+        }
+        Value::list(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::icons::{Icon, Sprite, RGBA};
+    use std::rc::Rc;
+
+    const SOLID: RGBA = RGBA { r: 255, g: 220, b: 0, a: 255 };
+    const CLEAR: RGBA = RGBA { r: 0, g: 0, b: 0, a: 0 };
+
+    fn make_sprite(w: u32, h: u32, dirs: usize, frames: usize, fill: impl Fn(usize, usize, u32, u32) -> bool) -> Sprite {
+        let mut images = Vec::with_capacity(dirs * frames);
+        for f in 0..frames {
+            for d in 0..dirs {
+                let mut pixels = vec![CLEAR; (w * h) as usize];
+                for by in 1..=h {
+                    for bx in 1..=w {
+                        if fill(d, f, bx, by) {
+                            pixels[((h - by) * w + (bx - 1)) as usize] = SOLID;
+                        }
+                    }
+                }
+                images.push(Rc::new(pixels));
+            }
+        }
+        Sprite {
+            w,
+            h,
+            dirs,
+            frames,
+            delays: Vec::new(),
+            movement: false,
+            loop_count: 0,
+            rewind: false,
+            images,
+        }
+    }
+
+    fn write_test_dmi(path: &std::path::Path, w: u32, h: u32, states: Vec<(&str, Sprite)>) {
+        let icon = Icon {
+            w,
+            h,
+            states: states.into_iter().map(|(n, s)| (n.to_owned(), s)).collect(),
+        };
+        crate::icons::write_dmi(path, &icon).unwrap();
+    }
+
+    fn setup_vm(root: &std::path::Path, code: &str) -> Vm {
+        let dme = root.join("pixel_ops_test.dme");
+        std::fs::write(&dme, code).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, root.to_path_buf(), Default::default());
+        vm.boot(&[]).unwrap();
+        vm
+    }
+
+    fn list_nums(v: &Value) -> Vec<f32> {
+        let Value::List(l) = v else { panic!("expected list, got {v:?}") };
+        l.borrow().items.iter().map(|x| x.as_num().expect("expected num")).collect()
+    }
+
+    fn list_refs(v: &Value) -> Vec<ObjId> {
+        let Value::List(l) = v else { panic!("expected list, got {v:?}") };
+        l.borrow().items.iter().map(|x| x.as_ref().expect("expected ref")).collect()
+    }
+
+    fn call_global(vm: &mut Vm, name: &str, args: &[Value]) -> Value {
+        let mut f = Frame::new(Value::Null, Value::Null);
+        vm.native_global_pos(&mut f, name, args).unwrap()
+    }
+
+    #[test]
+    fn feature_probe_is_backwards_compatible() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/var/global/probe_zero
+/var/global/probe_ver
+/var/global/probe_other
+/world/New()
+    probe_zero = dmrun_pixel_movement_enabled()
+    probe_ver = dmrun_pixel_movement_enabled("pixel_ops_version")
+    probe_other = dmrun_pixel_movement_enabled("something_else")
+"#,
+        );
+        let get = |vm: &mut Vm, name: &str| {
+            let sym = vm.syms.get(name).unwrap();
+            vm.get_global_sym(sym).unwrap().unwrap()
+        };
+        let expected_enabled = Value::bool(crate::world::player_pixel_movement_enabled());
+        assert_eq!(get(&mut vm, "probe_zero").as_num(), expected_enabled.as_num());
+        assert_eq!(get(&mut vm, "probe_ver").as_num(), Some(2.0));
+        assert_eq!(get(&mut vm, "probe_other").as_num(), expected_enabled.as_num());
+    }
+
+    #[test]
+    fn icon_alpha_box_supports_1dir_fallback_frames_empty_and_invalidation() {
+        let root = tempfile::tempdir().unwrap();
+        let dmi_path = root.path().join("sprites.dmi");
+        // 32x32 icon with:
+        // - "banana": 1-dir, opaque at x=10..=20, y=5..=12
+        // - "empty": 1-dir, 100% transparent
+        // - "fourdir": 4-dir, each dir has distinct pixel
+        // - "anim": 1-dir, 2 frames
+        let banana = make_sprite(32, 32, 1, 1, |_, _, bx, by| (10..=20).contains(&bx) && (5..=12).contains(&by));
+        let empty = make_sprite(32, 32, 1, 1, |_, _, _, _| false);
+        let fourdir = make_sprite(32, 32, 4, 1, |d, _, bx, by| match d {
+            0 => bx == 2 && by == 3,   // SOUTH (dir=2)
+            1 => bx == 30 && by == 31, // NORTH (dir=1)
+            2 => bx == 25 && by == 16, // EAST  (dir=4)
+            _ => bx == 4 && by == 16,  // WEST  (dir=8)
+        });
+        let anim = make_sprite(32, 32, 1, 2, |_, f, bx, by| {
+            if f == 0 { bx == 5 && by == 5 } else { bx == 28 && by == 29 }
+        });
+        write_test_dmi(&dmi_path, 32, 32, vec![
+            ("banana", banana),
+            ("empty", empty),
+            ("fourdir", fourdir),
+            ("anim", anim),
+        ]);
+
+        let mut vm = setup_vm(root.path(), "/world\n    maxx = 5\n    maxy = 5\n    maxz = 1\n");
+        let icon_val = Value::Resource(ResourceFile::Filesystem(dmi_path.to_string_lossy().into_owned().into()));
+
+        // 1-dir sprite queried with dir = EAST (4) must automatically fall back to dir = 0 (SOUTH).
+        let box_east = call_global(&mut vm, "dmrun_native_icon_alpha_box", &[
+            icon_val.clone(),
+            Value::str("banana"),
+            Value::Num(4.0),
+            Value::Num(1.0),
+        ]);
+        assert_eq!(list_nums(&box_east), vec![10.0, 5.0, 20.0, 12.0, 32.0, 32.0]);
+
+        // Repeat call hits AlphaMask cache with zero syscalls and returns identical Rc<AlphaMask>.
+        let m1 = vm.alpha_mask_for(&icon_val, "banana", 4, 1).unwrap();
+        let m2 = vm.alpha_mask_for(&icon_val, "banana", 2, 1).unwrap();
+        assert!(Rc::ptr_eq(&m1, &m2));
+
+        // 4-dir sprite distinguishes SOUTH / NORTH / EAST / WEST.
+        assert_eq!(
+            list_nums(&call_global(&mut vm, "dmrun_native_icon_alpha_box", &[icon_val.clone(), Value::str("fourdir"), Value::Num(1.0)])),
+            vec![30.0, 31.0, 30.0, 31.0, 32.0, 32.0]
+        );
+        assert_eq!(
+            list_nums(&call_global(&mut vm, "dmrun_native_icon_alpha_box", &[icon_val.clone(), Value::str("fourdir"), Value::Num(4.0)])),
+            vec![25.0, 16.0, 25.0, 16.0, 32.0, 32.0]
+        );
+
+        // Multi-frame selection (1-based) and out-of-range frame -> null.
+        assert_eq!(
+            list_nums(&call_global(&mut vm, "dmrun_native_icon_alpha_box", &[icon_val.clone(), Value::str("anim"), Value::Num(2.0), Value::Num(2.0)])),
+            vec![28.0, 29.0, 28.0, 29.0, 32.0, 32.0]
+        );
+        assert!(matches!(
+            call_global(&mut vm, "dmrun_native_icon_alpha_box", &[icon_val.clone(), Value::str("anim"), Value::Num(2.0), Value::Num(3.0)]),
+            Value::Null
+        ));
+
+        // 100% transparent state and missing state both return null.
+        assert!(matches!(
+            call_global(&mut vm, "dmrun_native_icon_alpha_box", &[icon_val.clone(), Value::str("empty")]),
+            Value::Null
+        ));
+        assert!(matches!(
+            call_global(&mut vm, "dmrun_native_icon_alpha_box", &[icon_val.clone(), Value::str("missing")]),
+            Value::Null
+        ));
+
+        // Rewriting DMI via write_dmi (which calls icons::invalidate) cleanly invalidates cache.
+        let updated = make_sprite(32, 32, 1, 1, |_, _, bx, by| bx == 1 && by == 32);
+        write_test_dmi(&dmi_path, 32, 32, vec![("banana", updated)]);
+        let after = call_global(&mut vm, "dmrun_native_icon_alpha_box", &[icon_val, Value::str("banana"), Value::Num(4.0)]);
+        assert_eq!(list_nums(&after), vec![1.0, 32.0, 1.0, 32.0, 32.0, 32.0]);
+    }
+
+    #[test]
+    fn atom_transform_box_identity_scale_rotation_offsets_carrier_and_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 10
+    maxy = 10
+    maxz = 1
+/obj/carrier
+/obj/item
+"#,
+        );
+        let turf = *vm.grid.get(&(3, 4, 1)).unwrap(); // cx = 2*32 = 64, cy = 3*32 = 96
+        let carrier_ty = vm.find_type("/obj/carrier").unwrap();
+        let item_ty = vm.find_type("/obj/item").unwrap();
+        let carrier = vm.instantiate(carrier_ty).unwrap();
+        let item = vm.instantiate(item_ty).unwrap();
+        vm.relocate(carrier, Some(turf));
+        vm.relocate(item, Some(carrier));
+        vm.set_var(&Value::Ref(carrier), "step_x", Value::Num(5.0)).unwrap();
+        vm.set_var(&Value::Ref(carrier), "step_y", Value::Num(-3.0)).unwrap();
+        vm.set_var(&Value::Ref(item), "pixel_x", Value::Num(4.0)).unwrap();
+        vm.set_var(&Value::Ref(item), "pixel_w", Value::Num(2.0)).unwrap();
+        vm.set_var(&Value::Ref(item), "pixel_y", Value::Num(-1.0)).unwrap();
+        vm.set_var(&Value::Ref(item), "pixel_z", Value::Num(-4.0)).unwrap();
+
+        // Identity transform, include_pixel_offset = 1 (default):
+        // cx = 64 + 5 = 69, px = 6 => base_x = 75
+        // cy = 96 - 3 = 93, py = -5 => base_y = 88
+        let b1 = call_global(&mut vm, "dmrun_native_atom_transform_box", &[
+            Value::Ref(item), Value::Num(-7.0), Value::Num(-14.0), Value::Num(7.0), Value::Num(8.0),
+        ]);
+        assert_eq!(list_nums(&b1), vec![68.0, 74.0, 82.0, 96.0]);
+
+        // include_pixel_offset = 0 excludes pixel_x/w/y/z.
+        let b2 = call_global(&mut vm, "dmrun_native_atom_transform_box", &[
+            Value::Ref(item), Value::Num(-7.0), Value::Num(-14.0), Value::Num(7.0), Value::Num(8.0), Value::Num(0.0),
+        ]);
+        assert_eq!(list_nums(&b2), vec![62.0, 79.0, 76.0, 101.0]);
+
+        // 10x scale + translation [10, 0, 20, 0, 10, -10] with cx_override=100, cy_override=200, include_pixel_offset=0:
+        // local [-10, -5, 10, 5] -> lcx=0, lcy=0, lhw=10, lhh=5
+        // tcx = 100 + 20 = 120, tcy = 200 - 10 = 190, thw = 100, thh = 50
+        let big = vm.new_matrix([10.0, 0.0, 20.0, 0.0, 10.0, -10.0]).unwrap();
+        vm.set_var(&Value::Ref(item), "transform", big).unwrap();
+        let b3 = call_global(&mut vm, "dmrun_native_atom_transform_box", &[
+            Value::Ref(item),
+            Value::Num(-10.0), Value::Num(-5.0), Value::Num(10.0), Value::Num(5.0),
+            Value::Num(0.0),
+            Value::Num(512.0),
+            Value::Num(100.0),
+            Value::Num(200.0),
+        ]);
+        assert_eq!(list_nums(&b3), vec![20.0, 140.0, 220.0, 240.0]);
+
+        // max_half clamps huge transforms.
+        let b4 = call_global(&mut vm, "dmrun_native_atom_transform_box", &[
+            Value::Ref(item),
+            Value::Num(-10.0), Value::Num(-5.0), Value::Num(10.0), Value::Num(5.0),
+            Value::Num(0.0),
+            Value::Num(40.0),
+            Value::Num(100.0),
+            Value::Num(200.0),
+        ]);
+        assert_eq!(list_nums(&b4), vec![80.0, 150.0, 160.0, 230.0]);
+
+        // 45-degree rotation of [-10..10] x [-10..10] gives half-extent 10*sqrt(2) ~= 14.1421.
+        let rot = vm.new_matrix(crate::natives::matrix::mat_turn(45.0)).unwrap();
+        vm.set_var(&Value::Ref(item), "transform", rot).unwrap();
+        let b5 = list_nums(&call_global(&mut vm, "dmrun_native_atom_transform_box", &[
+            Value::Ref(item),
+            Value::Num(-10.0), Value::Num(-10.0), Value::Num(10.0), Value::Num(10.0),
+            Value::Num(0.0),
+            Value::Num(512.0),
+            Value::Num(0.0),
+            Value::Num(0.0),
+        ]));
+        let expected_h = 10.0 * std::f32::consts::SQRT_2;
+        assert!((b5[0] + expected_h).abs() < 1e-3);
+        assert!((b5[1] + expected_h).abs() < 1e-3);
+        assert!((b5[2] - expected_h).abs() < 1e-3);
+        assert!((b5[3] - expected_h).abs() < 1e-3);
+    }
+
+    #[test]
+    fn sprite_box_overlap_covers_curved_pixels_10x_scale_45deg_flip_64px_1dir_and_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let dmi32 = root.path().join("curve32.dmi");
+        let dmi64 = root.path().join("big64.dmi");
+
+        // Curved banana-like arc in 32x32: 1-dir sprite, opaque in a quarter-ring around (16.5, 16.5),
+        // specifically opaque only in the upper-right arc (bx >= 18 && by >= 18 && r in [7..12]),
+        // leaving the upper-right corner (29..32, 29..32) and lower-left quadrant transparent!
+        let curve = make_sprite(32, 32, 1, 1, |_, _, bx, by| {
+            let dx = bx as f64 - 16.5;
+            let dy = by as f64 - 16.5;
+            let r = dx.hypot(dy);
+            dx > 0.0 && dy > 0.0 && (7.0..=11.0).contains(&r)
+        });
+        // Vertical bar on the LEFT side (bx = 4..=6, by = 10..=22) for flip and rotation checks.
+        let left_bar = make_sprite(32, 32, 1, 1, |_, _, bx, by| (4..=6).contains(&bx) && (10..=22).contains(&by));
+        let empty = make_sprite(32, 32, 1, 1, |_, _, _, _| false);
+        write_test_dmi(&dmi32, 32, 32, vec![("curve", curve), ("bar", left_bar), ("empty", empty)]);
+
+        // 64x64 sprite with a single 4x4 opaque square at top-right (bx=61..=64, by=61..=64).
+        let big64 = make_sprite(64, 64, 1, 1, |_, _, bx, by| bx >= 61 && by >= 61);
+        write_test_dmi(&dmi64, 64, 64, vec![("corner", big64)]);
+
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 10
+    maxy = 10
+    maxz = 1
+/obj/hazard
+/mob/living/carbon/human
+"#,
+        );
+        let turf = *vm.grid.get(&(1, 1, 1)).unwrap(); // cx = 0, cy = 0
+        let haz_ty = vm.find_type("/obj/hazard").unwrap();
+        let haz = vm.instantiate(haz_ty).unwrap();
+        vm.relocate(haz, Some(turf));
+
+        let rsc32 = Value::Resource(ResourceFile::Filesystem(dmi32.to_string_lossy().into_owned().into()));
+        let rsc64 = Value::Resource(ResourceFile::Filesystem(dmi64.to_string_lossy().into_owned().into()));
+        vm.set_var(&Value::Ref(haz), "icon", rsc32.clone()).unwrap();
+        vm.set_var(&Value::Ref(haz), "icon_state", Value::str("curve")).unwrap();
+        // Set dir = EAST (4) on this 1-dir sprite to verify automatic dir=0 fallback!
+        vm.set_var(&Value::Ref(haz), "dir", Value::Num(4.0)).unwrap();
+
+        let overlaps = |vm: &mut Vm, atom: ObjId, x1: f32, y1: f32, x2: f32, y2: f32, fb: f32| -> bool {
+            call_global(vm, "dmrun_native_sprite_box_overlap", &[
+                Value::Ref(atom), Value::Num(x1), Value::Num(y1), Value::Num(x2), Value::Num(y2), Value::Num(fb),
+            ]).truthy()
+        };
+
+        // Transparent corner inside bbox (world [12..15] x [12..15] -> px 29..31, 29..31) must MISS,
+        // while opaque curved pixel (world [6..8] x [6..8] -> px 23..24, 23..24, r ~= 9.2) must HIT!
+        assert!(!overlaps(&mut vm, haz, 12.0, 12.0, 15.0, 15.0, 10.0), "transparent corner must miss");
+        assert!(overlaps(&mut vm, haz, 6.0, 6.0, 8.0, 8.0, 10.0), "opaque curved pixel must hit");
+
+        // 10x scale on curved sprite: opaque arc at local [6..8]x[6..8] maps to world [60..80]x[60..80],
+        // transparent corner [12..15]x[12..15] maps to [120..150]x[120..150].
+        let scale10 = vm.new_matrix([10.0, 0.0, 0.0, 0.0, 10.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(haz), "transform", scale10).unwrap();
+        assert!(!overlaps(&mut vm, haz, 120.0, 120.0, 150.0, 150.0, 10.0), "10x transparent corner must miss");
+        assert!(overlaps(&mut vm, haz, 60.0, 60.0, 80.0, 80.0, 10.0), "10x opaque arc must hit");
+
+        // Negative scale horizontal flip on "bar" (local x in [-13..-10], y in [-7..6]):
+        // flipped to world x in [+10..+13], y in [-7..6]!
+        vm.set_var(&Value::Ref(haz), "icon_state", Value::str("bar")).unwrap();
+        let flip_x = vm.new_matrix([-1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(haz), "transform", flip_x).unwrap();
+        assert!(!overlaps(&mut vm, haz, -13.0, -2.0, -10.0, 2.0, 10.0), "original left side must miss after X flip");
+        assert!(overlaps(&mut vm, haz, 10.5, -2.0, 12.5, 2.0, 10.0), "flipped right side must hit after X flip");
+
+        // 45-degree clockwise rotation of "bar" (local center at (-11.5, 0)):
+        // Under mat_turn(45): wx = c*(-11.5) + s*0 = -8.13, wy = -s*(-11.5) + c*0 = +8.13!
+        let rot45 = vm.new_matrix(crate::natives::matrix::mat_turn(45.0)).unwrap();
+        vm.set_var(&Value::Ref(haz), "transform", rot45).unwrap();
+        assert!(overlaps(&mut vm, haz, -9.0, 7.0, -7.0, 9.0, 10.0), "45-deg rotated bar must hit rotated pos");
+        // Lower-left (-8.13, -8.13) is inside the rotated broadphase AABB but empty in rotated sprite!
+        assert!(!overlaps(&mut vm, haz, -9.0, -9.0, -7.0, -7.0, 10.0), "45-deg rotated empty corner must miss");
+
+        // 64x64 icon pivot: turf (1,1) -> cx=0, cy=0 -> pivot = (16, 16).
+        // Opaque pixels 61..=64 span [44..48] x [44..48] at identity,
+        // and under 2x scale around pivot (16, 16) span [16 + 2*28 .. 16 + 2*32] = [72..80] x [72..80]!
+        vm.set_var(&Value::Ref(haz), "icon", rsc64).unwrap();
+        vm.set_var(&Value::Ref(haz), "icon_state", Value::str("corner")).unwrap();
+        vm.set_var(&Value::Ref(haz), "transform", Value::Null).unwrap();
+        assert!(overlaps(&mut vm, haz, 45.0, 45.0, 47.0, 47.0, 10.0), "64x64 corner at identity");
+        assert!(!overlaps(&mut vm, haz, 0.0, 0.0, 10.0, 10.0, 10.0), "64x64 transparent center");
+        let scale2 = vm.new_matrix([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(haz), "transform", scale2).unwrap();
+        assert!(overlaps(&mut vm, haz, 73.0, 73.0, 79.0, 79.0, 10.0), "64x64 2x around pivot (16,16)");
+        assert!(!overlaps(&mut vm, haz, 45.0, 45.0, 47.0, 47.0, 10.0), "64x64 old pos empty after 2x scale");
+
+        // Turf overlap uses [-16..+16] around turf center (0, 0).
+        assert!(overlaps(&mut vm, turf, 15.0, 15.0, 17.0, 17.0, 10.0));
+        assert!(!overlaps(&mut vm, turf, 16.0, 0.0, 20.0, 5.0, 10.0), "flush edge does not overlap");
+
+        // Blank icon_state human falls back to [-radius_fallback..+radius_fallback].
+        let hum_ty = vm.find_type("/mob/living/carbon/human").unwrap();
+        let hum = vm.instantiate(hum_ty).unwrap();
+        vm.relocate(hum, Some(turf));
+        vm.set_var(&Value::Ref(hum), "icon", rsc32.clone()).unwrap();
+        vm.set_var(&Value::Ref(hum), "icon_state", Value::str("")).unwrap();
+        assert!(overlaps(&mut vm, hum, 8.0, 8.0, 12.0, 12.0, 10.0));
+        assert!(!overlaps(&mut vm, hum, 11.0, 11.0, 15.0, 15.0, 10.0));
+
+        // 100% transparent icon state also falls back to [-radius_fallback..+radius_fallback].
+        vm.set_var(&Value::Ref(haz), "icon", rsc32).unwrap();
+        vm.set_var(&Value::Ref(haz), "icon_state", Value::str("empty")).unwrap();
+        vm.set_var(&Value::Ref(haz), "transform", Value::Null).unwrap();
+        assert!(overlaps(&mut vm, haz, 5.0, 5.0, 8.0, 8.0, 10.0));
+        assert!(!overlaps(&mut vm, haz, 11.0, 11.0, 14.0, 14.0, 10.0));
+    }
+
+    #[test]
+    fn sprite_ray_hit_normals_gaps_rotations_flips_and_fallbacks() {
+        let root = tempfile::tempdir().unwrap();
+        let dmi_path = root.path().join("ray.dmi");
+        // Two solid pillars separated by a transparent gap:
+        // Left pillar: bx in 6..=10, by in 6..=26
+        // Right pillar: bx in 22..=26, by in 6..=26
+        // Gap between them: bx in 11..=21 (11px wide!)
+        let pillars = make_sprite(32, 32, 1, 1, |_, _, bx, by| {
+            (6..=26).contains(&by) && ((6..=10).contains(&bx) || (22..=26).contains(&bx))
+        });
+        // Solid square in center: bx in 11..=22, by in 11..=22 (local [-6..+6] x [-6..+6])
+        let square = make_sprite(32, 32, 1, 1, |_, _, bx, by| {
+            (11..=22).contains(&bx) && (11..=22).contains(&by)
+        });
+        // Also an unnamed "" state that is solid everywhere, to prove /mob/living/carbon/human
+        // with blank icon_state STILL uses fallback rather than base "" pixels!
+        let full_unnamed = make_sprite(32, 32, 1, 1, |_, _, _, _| true);
+        write_test_dmi(&dmi_path, 32, 32, vec![
+            ("pillars", pillars),
+            ("square", square),
+            ("", full_unnamed),
+        ]);
+
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/obj/target
+/mob/living/carbon/human
+"#,
+        );
+        let turf = *vm.grid.get(&(1, 1, 1)).unwrap(); // cx = 0, cy = 0
+        let obj_ty = vm.find_type("/obj/target").unwrap();
+        let target = vm.instantiate(obj_ty).unwrap();
+        vm.relocate(target, Some(turf));
+        let rsc = Value::Resource(ResourceFile::Filesystem(dmi_path.to_string_lossy().into_owned().into()));
+        vm.set_var(&Value::Ref(target), "icon", rsc.clone()).unwrap();
+        vm.set_var(&Value::Ref(target), "icon_state", Value::str("pillars")).unwrap();
+
+        let ray = |vm: &mut Vm, atom: ObjId, x0: f32, y0: f32, x1: f32, y1: f32, pad: f32, fb: f32| -> Option<Vec<f32>> {
+            let v = call_global(vm, "dmrun_native_sprite_ray_hit", &[
+                Value::Ref(atom), Value::Num(x0), Value::Num(y0), Value::Num(x1), Value::Num(y1), Value::Num(pad), Value::Num(fb),
+            ]);
+            if matches!(v, Value::Null) { None } else { Some(list_nums(&v)) }
+        };
+
+        // 1. Vertical ray straight through the transparent gap (x = 0, y = -20 -> +20) must MISS!
+        assert!(ray(&mut vm, target, 0.0, -20.0, 0.0, 20.0, 0.0, 10.0).is_none(), "ray through transparent gap must miss (pad=0)");
+        assert!(ray(&mut vm, target, 0.0, -20.0, 0.0, 20.0, 2.0, 10.0).is_none(), "ray through wide transparent gap must miss (pad=2)");
+
+        // 2. Horizontal ray from left (-20, 0) -> (+20, 0) with pad=0 hits left pillar at x = -11 (bx=6 -> sx=5 -> wx=-11) with normal (-1, 0)!
+        let hit = ray(&mut vm, target, -20.0, 0.0, 20.0, 0.0, 0.0, 10.0).expect("must hit left pillar");
+        assert!((hit[0] - 0.225).abs() < 1e-3, "t={}", hit[0]);
+        assert!((hit[1] - (-11.0)).abs() < 1e-3, "hx={}", hit[1]);
+        assert!((hit[2] - 0.0).abs() < 1e-3, "hy={}", hit[2]);
+        assert!((hit[3] - (-1.0)).abs() < 1e-3, "nx={}", hit[3]);
+        assert!((hit[4] - 0.0).abs() < 1e-3, "ny={}", hit[4]);
+
+        // 3. 45-degree rotated square: ray from NW (-20, +20) -> (0, 0) hits flat rotated face with normal (-sqrt(2)/2, +sqrt(2)/2)!
+        vm.set_var(&Value::Ref(target), "icon_state", Value::str("square")).unwrap();
+        let rot45 = vm.new_matrix(crate::natives::matrix::mat_turn(45.0)).unwrap();
+        vm.set_var(&Value::Ref(target), "transform", rot45).unwrap();
+        let rhit = ray(&mut vm, target, -20.0, 20.0, 0.0, 0.0, 0.0, 10.0).expect("must hit 45-deg rotated square");
+        let s2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((rhit[3] - (-s2)).abs() < 1e-3, "rotated nx={}", rhit[3]);
+        assert!((rhit[4] - s2).abs() < 1e-3, "rotated ny={}", rhit[4]);
+        assert!((rhit[3].hypot(rhit[4]) - 1.0).abs() < 1e-3, "normal must be unit length");
+
+        // 4. Negative-scale X flip: ray from left (-20, 0) -> (+20, 0) must still produce outward normal (-1, 0)!
+        let flip_x = vm.new_matrix([-1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(target), "transform", flip_x).unwrap();
+        let fhit = ray(&mut vm, target, -20.0, 0.0, 20.0, 0.0, 0.0, 10.0).expect("must hit flipped square");
+        assert!((fhit[3] - (-1.0)).abs() < 1e-3, "flipped nx must oppose ray: {}", fhit[3]);
+        assert!((fhit[4] - 0.0).abs() < 1e-3, "flipped ny={}", fhit[4]);
+
+        // 5. /mob/living/carbon/human with blank icon_state falls back to [-radius_fallback..+radius_fallback] expanded by pad
+        //    (even though state "" exists and fills the full 32x32!).
+        let hum_ty = vm.find_type("/mob/living/carbon/human").unwrap();
+        let hum = vm.instantiate(hum_ty).unwrap();
+        vm.relocate(hum, Some(turf));
+        vm.set_var(&Value::Ref(hum), "icon", rsc).unwrap();
+        vm.set_var(&Value::Ref(hum), "icon_state", Value::str("")).unwrap();
+        // radius_fallback = 8, pad = 2 -> fallback box [-10..+10] x [-10..+10].
+        // Ray at y = 13 misses [-10..+10] (whereas 32x32 "" state would hit at [-16..+16]!).
+        assert!(ray(&mut vm, hum, -20.0, 13.0, 20.0, 13.0, 2.0, 8.0).is_none());
+        // Ray at y = 0 hits x = -10 with normal (-1, 0).
+        let hhit = ray(&mut vm, hum, -20.0, 0.0, 20.0, 0.0, 2.0, 8.0).expect("human fallback hit");
+        assert!((hhit[1] - (-10.0)).abs() < 1e-3, "hx={}", hhit[1]);
+        assert!((hhit[3] - (-1.0)).abs() < 1e-3, "nx={}", hhit[3]);
+        assert!((hhit[4] - 0.0).abs() < 1e-3, "ny={}", hhit[4]);
+
+        // 6. Turf ray hit uses [-16 - pad .. +16 + pad] with exact AABB face normal (0, -1) from bottom.
+        let thit = ray(&mut vm, turf, 0.0, -30.0, 0.0, 30.0, 2.0, 10.0).expect("turf hit");
+        assert!((thit[2] - (-18.0)).abs() < 1e-3, "turf hy={}", thit[2]);
+        assert!((thit[3] - 0.0).abs() < 1e-3);
+        assert!((thit[4] - (-1.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn oversized_atoms_registry_tracks_direct_writes_animate_updates_removal_and_gc_prune() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 2
+/obj/prop
+/obj/container
+"#,
+        );
+        let z1_turf = *vm.grid.get(&(2, 2, 1)).unwrap();
+        let z2_turf = *vm.grid.get(&(2, 2, 2)).unwrap();
+        let prop_ty = vm.find_type("/obj/prop").unwrap();
+        let cont_ty = vm.find_type("/obj/container").unwrap();
+
+        let a = vm.instantiate(prop_ty).unwrap();
+        let b = vm.instantiate(prop_ty).unwrap();
+        let c = vm.instantiate(prop_ty).unwrap();
+        let cont = vm.instantiate(cont_ty).unwrap();
+        vm.relocate(a, Some(z1_turf));
+        vm.relocate(b, Some(z1_turf));
+        vm.relocate(c, Some(z2_turf));
+        vm.relocate(cont, Some(z1_turf));
+
+        // Initially empty.
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
+
+        // Scale > 1.25 registers `a`.
+        let m_scale = vm.new_matrix([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(a), "transform", m_scale).unwrap();
+        assert!(vm.ext.oversized_transformed_atoms.contains(&a));
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![a]);
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(2.0)])).is_empty());
+
+        // Translation > 8px via animate() registers `b`.
+        let m_shift = vm.new_matrix([1.0, 0.0, 12.0, 0.0, 1.0, 0.0]).unwrap();
+        let mut frame = Frame::new(Value::Null, Value::Null);
+        vm.native_animate(
+            &mut frame,
+            vec![
+                (None, Value::Ref(b)),
+                (Some("transform".into()), m_shift),
+                (Some("time".into()), Value::Num(2.0)),
+            ],
+        ).unwrap();
+        assert!(vm.ext.oversized_transformed_atoms.contains(&b));
+        let mut z1 = list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)]));
+        z1.sort_by_key(|id| id.0);
+        assert_eq!(z1, vec![a, b]);
+
+        // Oversized atom on z=2 only appears for z=2.
+        let m_z2 = vm.new_matrix([1.5, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(c), "transform", m_z2).unwrap();
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(2.0)])), vec![c]);
+
+        // Moving `b` inside a container (loc is no longer a /turf) excludes it from z=1 query.
+        vm.relocate(b, Some(cont));
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![a]);
+        // Moving `b` back onto z1_turf restores it.
+        vm.relocate(b, Some(z1_turf));
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).len(), 2);
+
+        // Shrinking `a` back to identity (<= 1.25 and <= 8px) removes `a` from registry immediately.
+        let m_small = vm.new_matrix([1.0, 0.0, 4.0, 0.0, 1.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(a), "transform", m_small).unwrap();
+        assert!(!vm.ext.oversized_transformed_atoms.contains(&a));
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![b]);
+
+        // Deleting `b` removes it from registry.
+        vm.delete(b).unwrap();
+        assert!(!vm.ext.oversized_transformed_atoms.contains(&b));
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
+
+        // Lazy pruning: inject a dead ObjId and a non-oversized live ObjId directly into the set,
+        // and verify dmrun_native_oversized_atoms prunes both cleanly.
+        vm.ext.oversized_transformed_atoms.insert(ObjId(999_999));
+        vm.ext.oversized_transformed_atoms.insert(a);
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
+        assert!(!vm.ext.oversized_transformed_atoms.contains(&ObjId(999_999)));
+        assert!(!vm.ext.oversized_transformed_atoms.contains(&a));
+        assert!(vm.ext.oversized_transformed_atoms.contains(&c));
+    }
+
+    #[test]
+    fn zero_syscall_disk_ttl_and_zero_matrix_allocation_on_queries() {
+        let root = tempfile::tempdir().unwrap();
+        let dmi_path = root.path().join("ttl_zero_alloc.dmi");
+        let dot = make_sprite(32, 32, 1, 1, |_, _, bx, by| bx == 16 && by == 16);
+        write_test_dmi(&dmi_path, 32, 32, vec![("dot", dot)]);
+
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/obj/dot
+"#,
+        );
+        let turf = *vm.grid.get(&(1, 1, 1)).unwrap();
+        let dot_ty = vm.find_type("/obj/dot").unwrap();
+        let obj = vm.instantiate(dot_ty).unwrap();
+        vm.relocate(obj, Some(turf));
+        let path_str = dmi_path.to_string_lossy().into_owned();
+        let rsc = Value::Resource(ResourceFile::Filesystem(path_str.clone().into()));
+        vm.set_var(&Value::Ref(obj), "icon", rsc.clone()).unwrap();
+        vm.set_var(&Value::Ref(obj), "icon_state", Value::str("dot")).unwrap();
+
+        // Warm cache from disk.
+        let first = call_global(&mut vm, "dmrun_native_icon_alpha_box", &[rsc.clone(), Value::str("dot")]);
+        assert_eq!(list_nums(&first), vec![16.0, 16.0, 16.0, 16.0, 32.0, 32.0]);
+
+        // Delete backing file without calling icons::invalidate: within 2s TTL, repeated query
+        // hits memory with zero stat() syscalls and still resolves cleanly!
+        std::fs::remove_file(&dmi_path).unwrap();
+        let cached = call_global(&mut vm, "dmrun_native_icon_alpha_box", &[rsc.clone(), Value::str("dot")]);
+        assert_eq!(list_nums(&cached), vec![16.0, 16.0, 16.0, 16.0, 32.0, 32.0]);
+
+        // Verify zero /matrix (or any Obj) allocations on identity & transformed queries.
+        let objs_before = vm.objs.len();
+        let _ = call_global(&mut vm, "dmrun_native_atom_transform_box", &[
+            Value::Ref(obj), Value::Num(-8.0), Value::Num(-8.0), Value::Num(8.0), Value::Num(8.0),
+        ]);
+        assert!(call_global(&mut vm, "dmrun_native_sprite_box_overlap", &[
+            Value::Ref(obj), Value::Num(-1.0), Value::Num(-1.0), Value::Num(0.0), Value::Num(0.0),
+        ]).truthy());
+        let ray_hit = call_global(&mut vm, "dmrun_native_sprite_ray_hit", &[
+            Value::Ref(obj), Value::Num(-5.0), Value::Num(-0.5), Value::Num(5.0), Value::Num(-0.5), Value::Num(0.0),
+        ]);
+        assert!(!matches!(ray_hit, Value::Null));
+        assert_eq!(vm.objs.len(), objs_before, "identity queries must allocate zero /matrix objects");
+
+        // Also verify 1-pixel neighborhood padding at 1x vs exact at 10x scale.
+        // At 1x scale, pixel (16,16) is [-1..0] x [-1..0]. Ray at y = +0.5 misses with pad=0, hits with pad=2.
+        assert!(matches!(
+            call_global(&mut vm, "dmrun_native_sprite_ray_hit", &[
+                Value::Ref(obj), Value::Num(-5.0), Value::Num(0.5), Value::Num(5.0), Value::Num(0.5), Value::Num(0.0),
+            ]),
+            Value::Null
+        ));
+        assert!(!matches!(
+            call_global(&mut vm, "dmrun_native_sprite_ray_hit", &[
+                Value::Ref(obj), Value::Num(-5.0), Value::Num(0.5), Value::Num(5.0), Value::Num(0.5), Value::Num(2.0),
+            ]),
+            Value::Null
+        ));
+        // At 10x scale, pixel (16,16) is [-10..0] x [-10..0]. Ray at y = +5 misses even with pad=2 (lpad = 0.2 < 0.5).
+        let scale10 = vm.new_matrix([10.0, 0.0, 0.0, 0.0, 10.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(obj), "transform", scale10).unwrap();
+        let objs_after_mat = vm.objs.len();
+        assert!(matches!(
+            call_global(&mut vm, "dmrun_native_sprite_ray_hit", &[
+                Value::Ref(obj), Value::Num(-20.0), Value::Num(5.0), Value::Num(20.0), Value::Num(5.0), Value::Num(2.0),
+            ]),
+            Value::Null
+        ));
+        let hit10 = list_nums(&call_global(&mut vm, "dmrun_native_sprite_ray_hit", &[
+            Value::Ref(obj), Value::Num(-20.0), Value::Num(-5.0), Value::Num(20.0), Value::Num(-5.0), Value::Num(2.0),
+        ]));
+        assert!((hit10[1] - (-10.0)).abs() < 1e-3);
+        assert!((hit10[3] - (-1.0)).abs() < 1e-3);
+        assert_eq!(vm.objs.len(), objs_after_mat, "transformed queries must allocate zero /matrix objects");
+
+        // Explicit hot-reload invalidation drops cached entry immediately.
+        crate::icons::invalidate(&path_str);
+        assert!(matches!(
+            call_global(&mut vm, "dmrun_native_icon_alpha_box", &[rsc, Value::str("dot")]),
+            Value::Null
+        ));
+    }
+
+    #[test]
+    fn dm_scripts_call_all_primitives_in_tree_walker_and_bytecode_vm() {
+        for bytecode in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dmi_path = root.path().join("dm_ops.dmi");
+            let sprite = make_sprite(32, 32, 1, 1, |_, _, bx, by| {
+                (12..=20).contains(&bx) && (12..=20).contains(&by)
+            });
+            write_test_dmi(&dmi_path, 32, 32, vec![("box", sprite)]);
+
+            let dme = root.path().join("dm_ops.dme");
+            std::fs::write(
+                &dme,
+                r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/obj/test_item
+    icon = 'dm_ops.dmi'
+    icon_state = "box"
+/var/global/res_ver
+/var/global/res_alpha_w
+/var/global/res_box_x1
+/var/global/res_overlap_hit
+/var/global/res_overlap_miss
+/var/global/res_ray_nx
+/var/global/res_oversized_len
+/var/global/res_after_reset_len
+/world/New()
+    res_ver = dmrun_pixel_movement_enabled("pixel_ops_version")
+    var/obj/test_item/I = new(locate(1, 1, 1))
+    I.dir = EAST
+    var/list/ab = dmrun_native_icon_alpha_box(I.icon, I.icon_state, I.dir, 1)
+    res_alpha_w = ab[3] - ab[1] + 1
+    var/list/tb = dmrun_native_atom_transform_box(I, -5, -5, 5, 5)
+    res_box_x1 = tb[1]
+    res_overlap_hit = dmrun_native_sprite_box_overlap(I, -2, -2, 2, 2)
+    res_overlap_miss = dmrun_native_sprite_box_overlap(I, 10, 10, 14, 14)
+    var/list/rh = dmrun_native_sprite_ray_hit(I, -20, 0, 20, 0, 0)
+    res_ray_nx = rh[4]
+    var/matrix/M = matrix()
+    M.Scale(3)
+    I.transform = M
+    var/list/ov1 = dmrun_native_oversized_atoms(1)
+    res_oversized_len = ov1.len
+    var/obj/test_item/J = new(locate(1, 1, 1))
+    I.appearance = J.appearance
+    var/list/ov2 = dmrun_native_oversized_atoms(1)
+    res_after_reset_len = ov2.len
+"#,
+            )
+            .unwrap();
+
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, root.path().to_path_buf(), Default::default());
+            vm.vm_enabled = bytecode;
+            vm.resource_ref_string(&"dm_ops.dmi".into());
+            vm.boot(&[]).unwrap();
+
+            let mut num = |name: &str| {
+                let sym = vm.syms.get(name).unwrap();
+                vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
+            };
+            assert_eq!(num("res_ver"), 2.0, "bytecode={bytecode}");
+            assert_eq!(num("res_alpha_w"), 9.0, "bytecode={bytecode}");
+            assert_eq!(num("res_box_x1"), -5.0, "bytecode={bytecode}");
+            assert_eq!(num("res_overlap_hit"), 1.0, "bytecode={bytecode}");
+            assert_eq!(num("res_overlap_miss"), 0.0, "bytecode={bytecode}");
+            assert_eq!(num("res_ray_nx"), -1.0, "bytecode={bytecode}");
+            assert_eq!(num("res_oversized_len"), 1.0, "bytecode={bytecode}");
+            assert_eq!(num("res_after_reset_len"), 0.0, "bytecode={bytecode}");
+        }
+    }
+}

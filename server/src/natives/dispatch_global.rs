@@ -57,7 +57,19 @@ impl Vm {
 
     fn native_global_slice_body(&mut self, f: &mut Frame, name: &str, a: &[Value]) -> RtResult<Value> {
         match name {
-            "dmrun_pixel_movement_enabled" => return Ok(Value::bool(crate::world::player_pixel_movement_enabled())),
+            "dmrun_pixel_movement_enabled" => {
+                if let [Value::Text(probe)] = a {
+                    if probe.as_str() == "pixel_ops_version" {
+                        return Ok(Value::Num(2.0));
+                    }
+                }
+                return Ok(Value::bool(crate::world::player_pixel_movement_enabled()));
+            }
+            "dmrun_native_icon_alpha_box" => return Ok(self.native_icon_alpha_box(a)),
+            "dmrun_native_atom_transform_box" => return Ok(self.native_atom_transform_box(a)),
+            "dmrun_native_sprite_box_overlap" => return Ok(self.native_sprite_box_overlap(a)),
+            "dmrun_native_sprite_ray_hit" => return Ok(self.native_sprite_ray_hit(a)),
+            "dmrun_native_oversized_atoms" => return Ok(self.native_oversized_atoms(a)),
             "dmrun_begin_move_trace" => {
                 let [Value::Ref(client), Value::Ref(body)] = a else { return Ok(Value::Null); };
                 if f.src.as_ref() != Some(*client) { return Ok(Value::Null); }

@@ -2389,6 +2389,15 @@ fn restore_heap_into_vm(
             .bound_locs
             .insert(ObjId(*id), turfs.iter().copied().map(ObjId).collect());
     }
+    vm.ext.oversized_transformed_atoms.clear();
+    for (idx, slot) in vm.objs.iter().enumerate() {
+        let Some(obj) = slot.as_ref() else { continue };
+        if !obj.kind.is_movable() { continue; }
+        let id = ObjId(idx as u32);
+        if crate::natives::pixel_ops::mat_is_oversized(vm.atom_transform_mat(id)) {
+            vm.ext.oversized_transformed_atoms.insert(id);
+        }
+    }
 
     vm.ext.world_configs.clear();
     for (sec_idx, entries) in &heap.ext_world_configs {
