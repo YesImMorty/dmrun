@@ -461,11 +461,45 @@ impl Vm {
         }
     }
 
-    /// Update the oversized-transform registry whenever a movable's `transform` changes.
+    /// Whether `id` is a live movable atom whose transform, bounds, or icon exceeds a single 32×32 tile.
+    pub(crate) fn atom_is_oversized(&self, id: ObjId) -> bool {
+        let Some(o) = self.obj(id) else { return false };
+        if !o.kind.is_movable() {
+            return false;
+        }
+        if mat_is_oversized(self.atom_transform_mat(id)) {
+            return true;
+        }
+        let bw = o
+            .vars
+            .get_sym(sym::BOUND_WIDTH)
+            .and_then(Value::as_num)
+            .filter(|v| v.is_finite())
+            .unwrap_or(32.0);
+        let bh = o
+            .vars
+            .get_sym(sym::BOUND_HEIGHT)
+            .and_then(Value::as_num)
+            .filter(|v| v.is_finite())
+            .unwrap_or(32.0);
+        if bw > 32.0 || bh > 32.0 {
+            return true;
+        }
+        if let Some(icon_val) = o.vars.get_sym(sym::ICON) {
+            if let Some((w, h)) = self.icon_val_size_fast(icon_val) {
+                if w > 32 || h > 32 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Update the oversized-atom registry whenever a movable's `transform`, `icon`, bounds, or placement changes.
     #[inline]
-    pub(crate) fn sync_oversized_transform(&mut self, id: ObjId, mat: Option<Mat>) {
-        if self.obj(id).is_some_and(|o| o.kind.is_movable())
-            && mat.is_some_and(mat_is_oversized)
+    pub(crate) fn sync_oversized_transform(&mut self, id: ObjId) {
+        if self.obj(id).is_some_and(|o| o.kind.is_movable() && o.loc.is_some())
+            && self.atom_is_oversized(id)
         {
             self.ext.oversized_transformed_atoms.insert(id);
         } else {
@@ -783,7 +817,7 @@ impl Vm {
                 stale.push(id);
                 continue;
             };
-            if !obj.kind.is_movable() || !mat_is_oversized(self.atom_transform_mat(id)) {
+            if !obj.kind.is_movable() || obj.loc.is_none() || !self.atom_is_oversized(id) {
                 stale.push(id);
                 continue;
             }
@@ -1366,6 +1400,90 @@ mod tests {
         assert!(!vm.ext.oversized_transformed_atoms.contains(&ObjId(999_999)));
         assert!(!vm.ext.oversized_transformed_atoms.contains(&a));
         assert!(vm.ext.oversized_transformed_atoms.contains(&c));
+    }
+
+    #[test]
+    fn oversized_atoms_tracks_large_icons_bounds_copy_appearance_and_nullspace() {
+        let root = tempfile::tempdir().unwrap();
+        let big_path = root.path().join("big64.dmi");
+        let small_path = root.path().join("small32.dmi");
+        let big_sprite = make_sprite(64, 64, 1, 1, |_, _, bx, by| bx == 32 && by == 32);
+        let small_sprite = make_sprite(32, 32, 1, 1, |_, _, bx, by| bx == 16 && by == 16);
+        write_test_dmi(&big_path, 64, 64, vec![("idle", big_sprite)]);
+        write_test_dmi(&small_path, 32, 32, vec![("idle", small_sprite)]);
+
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/obj/big_default
+    icon = 'big64.dmi'
+    icon_state = "idle"
+/obj/small_default
+    icon = 'small32.dmi'
+    icon_state = "idle"
+"#,
+        );
+        let z1_turf = *vm.grid.get(&(2, 2, 1)).unwrap();
+        let big_ty = vm.find_type("/obj/big_default").unwrap();
+        let small_ty = vm.find_type("/obj/small_default").unwrap();
+
+        // 1) 64x64 icon movable with identity transform appears in dmrun_native_oversized_atoms(1).
+        let big = vm.instantiate(big_ty).unwrap();
+        assert!(!vm.ext.oversized_transformed_atoms.contains(&big), "unplaced atom must not be indexed");
+        vm.relocate(big, Some(z1_turf));
+        assert!(vm.ext.oversized_transformed_atoms.contains(&big));
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![big]);
+
+        // 2) 32x32 icon movable with identity transform does NOT appear.
+        let small = vm.instantiate(small_ty).unwrap();
+        vm.relocate(small, Some(z1_turf));
+        assert!(!vm.ext.oversized_transformed_atoms.contains(&small));
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![big]);
+
+        // 3) Resetting transform to identity on a 64x64 icon movable must NOT falsely drop it.
+        let scaled = vm.new_matrix([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]).unwrap();
+        let ident = vm.new_matrix(MAT_IDENTITY).unwrap();
+        vm.set_var(&Value::Ref(big), "transform", scaled.clone()).unwrap();
+        vm.set_var(&Value::Ref(big), "transform", ident.clone()).unwrap();
+        assert!(vm.ext.oversized_transformed_atoms.contains(&big));
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![big]);
+
+        // 4) Moving big to loc = null removes it; moving back restores it.
+        vm.relocate(big, None);
+        assert!(!vm.ext.oversized_transformed_atoms.contains(&big));
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
+        vm.relocate(big, Some(z1_turf));
+        assert!(vm.ext.oversized_transformed_atoms.contains(&big));
+
+        // 5) Changing big's icon back to 32x32 (with identity transform) removes it.
+        let small_rsc = Value::Resource(ResourceFile::Filesystem("small32.dmi".into()));
+        vm.set_var(&Value::Ref(big), "icon", small_rsc).unwrap();
+        assert!(!vm.ext.oversized_transformed_atoms.contains(&big));
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
+
+        // 6) copy_appearance_vars syncs oversized transform onto dst (and clearing removes it).
+        let src_scaled = vm.instantiate(small_ty).unwrap();
+        vm.set_var(&Value::Ref(src_scaled), "transform", scaled).unwrap();
+        vm.copy_appearance_vars(src_scaled, small, &[]).unwrap();
+        assert!(vm.ext.oversized_transformed_atoms.contains(&small));
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![small]);
+
+        let src_plain = vm.instantiate(small_ty).unwrap();
+        vm.copy_appearance_vars(src_plain, small, &[]).unwrap();
+        assert!(!vm.ext.oversized_transformed_atoms.contains(&small));
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
+
+        // 7) bound_width > 32 includes a 32x32 identity movable; restoring to 32 removes it.
+        vm.set_var(&Value::Ref(small), "bound_width", Value::Num(64.0)).unwrap();
+        assert!(vm.ext.oversized_transformed_atoms.contains(&small));
+        assert_eq!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])), vec![small]);
+        vm.set_var(&Value::Ref(small), "bound_width", Value::Num(32.0)).unwrap();
+        assert!(!vm.ext.oversized_transformed_atoms.contains(&small));
+        assert!(list_refs(&call_global(&mut vm, "dmrun_native_oversized_atoms", &[Value::Num(1.0)])).is_empty());
     }
 
     #[test]

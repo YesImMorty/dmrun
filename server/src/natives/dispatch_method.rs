@@ -23,11 +23,43 @@ fn icon_method_params(name: &str) -> Option<&'static [&'static str]> {
 }
 
 impl Vm {
+    fn has_builtin_method(&self, src: &Value, name: &str) -> bool {
+        let Some(id) = src.as_ref() else { return false };
+        let Some(obj) = self.obj(id) else { return false };
+        let root = self.tree.root().index();
+        let mut cur = Some(obj.ty);
+        while let Some(ty) = cur {
+            if ty == root {
+                break;
+            }
+            if let Some(p) = self.ty(ty).procs.get(name) {
+                if p.value.iter().any(|v| v.location.is_builtins()) {
+                    return true;
+                }
+            }
+            cur = self.ty(ty).parent_type_index();
+        }
+        false
+    }
+
     pub fn native_method(&mut self, src: &Value, name: &str, args: Vec<Value>, usr: Value) -> RtResult<Value> {
-        self.native_method_pos(src, name, &args, usr)
+        let is_builtin = self.has_builtin_method(src, name);
+        self.native_method_pos_checked(src, name, &args, usr, is_builtin)
     }
 
     pub fn native_method_named(&mut self, src: &Value, name: &str, args: Vec<(Option<String>, Value)>, usr: Value) -> RtResult<Value> {
+        let is_builtin = self.has_builtin_method(src, name);
+        self.native_method_named_checked(src, name, args, usr, is_builtin)
+    }
+
+    pub(crate) fn native_method_named_checked(
+        &mut self,
+        src: &Value,
+        name: &str,
+        args: Vec<(Option<String>, Value)>,
+        usr: Value,
+        is_builtin: bool,
+    ) -> RtResult<Value> {
         let roots = crate::gc::TemporaryRoots::new(self);
         for value in [src, &usr].into_iter().chain(args.iter().map(|(_, v)| v)) {
             if matches!(value, Value::Ref(_) | Value::Icon(_) | Value::List(_) | Value::Pointer(_)) {
@@ -71,31 +103,43 @@ impl Vm {
         if let Some(id) = src.as_ref().filter(|id| self.obj(*id).is_some_and(|o| Some(o.ty) == self.ty_icon)) {
             if let Some(params) = icon_method_params(name) {
                 let pos = super::util::order_named_args(params, args);
-                let result = self.native_method_inner(src, name, &pos, usr);
+                let result = self.native_method_inner(src, name, &pos, usr, is_builtin);
                 drop(roots);
                 return result;
             }
             let _ = id;
         }
         let pos: Vec<Value> = args.into_iter().map(|(_, v)| v).collect();
-        let result = self.native_method_inner(src, name, &pos, usr);
+        let result = self.native_method_inner(src, name, &pos, usr, is_builtin);
         drop(roots);
         result
     }
 
     pub fn native_method_pos(&mut self, src: &Value, name: &str, args: &[Value], usr: Value) -> RtResult<Value> {
+        let is_builtin = self.has_builtin_method(src, name);
+        self.native_method_pos_checked(src, name, args, usr, is_builtin)
+    }
+
+    pub(crate) fn native_method_pos_checked(
+        &mut self,
+        src: &Value,
+        name: &str,
+        args: &[Value],
+        usr: Value,
+        is_builtin: bool,
+    ) -> RtResult<Value> {
         let roots = crate::gc::TemporaryRoots::new(self);
         for value in [src, &usr].into_iter().chain(args.iter()) {
             if matches!(value, Value::Ref(_) | Value::Icon(_) | Value::List(_) | Value::Pointer(_)) {
                 self.gc_push_root(value.clone());
             }
         }
-        let result = self.native_method_inner(src, name, args, usr);
+        let result = self.native_method_inner(src, name, args, usr, is_builtin);
         drop(roots);
         result
     }
 
-    fn native_method_inner(&mut self, src: &Value, name: &str, args: &[Value], usr: Value) -> RtResult<Value> {
+    fn native_method_inner(&mut self, src: &Value, name: &str, args: &[Value], usr: Value, is_builtin: bool) -> RtResult<Value> {
         if name == "Del" {
             // client/Del disconnects the mob when the override calls ..().
             if let Value::Ref(id) = src {
@@ -103,7 +147,7 @@ impl Vm {
             }
             return Ok(Value::Null);
         }
-        if let Some(v) = self.native_method_ext(src, name, &args, usr.clone())? {
+        if let Some(v) = self.native_method_ext(src, name, &args, usr.clone(), is_builtin)? {
             return Ok(v);
         }
         let kind = self.kind(src);
@@ -332,12 +376,125 @@ impl Vm {
             }
             _ => {
                 let ty = src.as_ref().and_then(|i| self.obj(i)).map(|o| self.type_path(o.ty)).unwrap_or("?");
-                if self.lenient {
+                if is_builtin && self.lenient {
                     self.warn_once(&format!("m:{ty}.{name}"), &format!("lenient: native {ty}.{name}() missing, returned null"));
                     return Ok(Value::Null);
                 }
                 return err(format!("undefined proc {ty}.{name}()"));
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::{Login, WsOut};
+    use std::sync::mpsc;
+
+    #[test]
+    fn lenient_mode_errors_on_undefined_user_proc_but_allows_unimplemented_builtin() {
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("lenient_dispatch.dme");
+            std::fs::write(
+                &dme,
+                r#"
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+
+/var/global/after_undefined_pos = 0
+/var/global/after_undefined_named = 0
+/var/global/after_undefined_dyn = 0
+/var/global/after_builtin_cmd = 0
+/var/global/list/errors = list()
+
+/world/Error(exception/e)
+    errors += e.name
+
+/mob/proc/ghostize(can_reenter = 1)
+    return "ghosted:[can_reenter]"
+
+/obj/mecha
+
+/proc/call_undefined_pos(obj/mecha/M)
+    M.ghostize(FALSE)
+    after_undefined_pos = 1
+
+/proc/call_undefined_named(obj/mecha/M)
+    M.ghostize(can_reenter = FALSE)
+    after_undefined_named = 1
+
+/proc/call_undefined_dyn(obj/mecha/M)
+    call(M, "ghostize")(FALSE)
+    after_undefined_dyn = 1
+
+/proc/call_unimplemented_builtin(client/C)
+    C.Command("say hi")
+    after_builtin_cmd = 1
+"#,
+            )
+            .unwrap();
+
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.lenient = true;
+            vm.boot(&[]).unwrap();
+
+            let (tx, _rx) = mpsc::channel();
+            let login = Login {
+                key: "Pilot".into(),
+                locale: "en".into(),
+                address: "127.0.0.1".into(),
+                token: String::new(),
+                cid: String::new(),
+                view_delta: false,
+            };
+            let client = vm.connect(&login, WsOut::from_channel(tx));
+            let turf = *vm.grid.get(&(1, 1, 1)).unwrap();
+            let mecha_ty = vm.find_type("/obj/mecha").unwrap();
+            let mecha = vm.instantiate(mecha_ty).unwrap();
+            vm.relocate(mecha, Some(turf));
+
+            let mut frame = Frame::new(Value::Null, Value::Null);
+            vm.call_global_pub(&mut frame, "call_undefined_pos", vec![(None, Value::Ref(mecha))]).unwrap();
+            vm.call_global_pub(&mut frame, "call_undefined_named", vec![(None, Value::Ref(mecha))]).unwrap();
+            vm.call_global_pub(&mut frame, "call_undefined_dyn", vec![(None, Value::Ref(mecha))]).unwrap();
+            vm.call_global_pub(&mut frame, "call_unimplemented_builtin", vec![(None, Value::Ref(client))]).unwrap();
+
+            let read_num = |vm: &mut Vm, name: &str| {
+                let sym = vm.syms.get(name).unwrap();
+                vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
+            };
+            assert_eq!(read_num(&mut vm, "after_undefined_pos"), 0.0, "vm_enabled={vm_enabled}: positional undefined proc must abort");
+            assert_eq!(read_num(&mut vm, "after_undefined_named"), 0.0, "vm_enabled={vm_enabled}: named undefined proc must abort");
+            assert_eq!(read_num(&mut vm, "after_undefined_dyn"), 0.0, "vm_enabled={vm_enabled}: dynamic undefined proc must abort");
+            assert_eq!(read_num(&mut vm, "after_builtin_cmd"), 1.0, "vm_enabled={vm_enabled}: unimplemented builtin must respect lenient=true");
+
+            let err_sym = vm.syms.get("errors").unwrap();
+            let errors = match vm.get_global_sym(err_sym).unwrap().unwrap() {
+                Value::List(l) => l.borrow().items.iter().map(|v| vm.flat(v).to_string()).collect::<Vec<_>>(),
+                other => panic!("expected errors list, got {other:?}"),
+            };
+            assert_eq!(
+                errors,
+                vec![
+                    "undefined proc /obj/mecha.ghostize()",
+                    "undefined proc /obj/mecha.ghostize()",
+                    "undefined proc /obj/mecha.ghostize()",
+                ],
+                "vm_enabled={vm_enabled}"
+            );
+
+            // With lenient = false, the unimplemented builtin also errors and aborts.
+            vm.lenient = false;
+            let sym_after = vm.syms.get("after_builtin_cmd").unwrap();
+            vm.globals.insert(sym_after, Value::Num(0.0));
+            vm.call_global_pub(&mut frame, "call_unimplemented_builtin", vec![(None, Value::Ref(client))]).unwrap();
+            assert_eq!(read_num(&mut vm, "after_builtin_cmd"), 0.0, "vm_enabled={vm_enabled}: lenient=false must abort on unimplemented builtin");
+        }
     }
 }

@@ -8,7 +8,7 @@ pub const TILE_SIZE_PX: f32 = 32.0;
 
 /// Maximum number of expanded tiles returned for a single `screen_loc` range (`A to B`),
 /// guarding against pathological full-map spans.
-const MAX_SCREEN_POSITIONS: usize = 400;
+const MAX_SCREEN_POSITIONS: usize = 4096;
 
 const SCREEN_KEYWORDS: [&str; 9] = [
     "CENTER", "WEST", "EAST", "NORTH", "SOUTH", "LEFT", "RIGHT", "TOP", "BOTTOM",
@@ -427,6 +427,18 @@ mod tests {
 
         let multi = parse_screen_positions("1,1;EAST,NORTH", 15, 15);
         assert_eq!(multi, vec![[0.0, 0.0], [448.0, 448.0]]);
+    }
+
+    #[test]
+    fn expands_wide_29x17_fullscreen_range_without_truncating_top_rows() {
+        let positions = parse_screen_positions("WEST,SOUTH to EAST,NORTH", 29, 17);
+        assert_eq!(positions.len(), 29 * 17);
+        assert_eq!(positions.first(), Some(&[0.0, 0.0]));
+        assert_eq!(positions.last(), Some(&[(29 - 1) as f32 * TILE_SIZE_PX, (17 - 1) as f32 * TILE_SIZE_PX]));
+
+        // Pathological spans are still capped at MAX_SCREEN_POSITIONS (4096).
+        let capped = parse_screen_positions("WEST,SOUTH to EAST,NORTH", 100, 100);
+        assert_eq!(capped.len(), MAX_SCREEN_POSITIONS);
     }
 
     #[test]

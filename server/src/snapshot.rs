@@ -2407,7 +2407,7 @@ fn restore_heap_into_vm(
         if obj.loc.is_some() && !vm.has_default_bounds(obj) {
             vm.non_default_bounds.insert(id);
         }
-        if crate::natives::pixel_ops::mat_is_oversized(vm.atom_transform_mat(id)) {
+        if obj.loc.is_some() && vm.atom_is_oversized(id) {
             vm.ext.oversized_transformed_atoms.insert(id);
         }
     }

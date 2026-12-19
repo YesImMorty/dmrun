@@ -3496,7 +3496,7 @@ impl Vm {
                     });
                     proc_id
                 };
-                if proc_id == u32::MAX { return self.native_method_pos(&recv, ic_name, args, usr); }
+                if proc_id == u32::MAX { return self.native_method_pos_checked(&recv, ic_name, args, usr, false); }
                 return self.invoke_proc_entry_pos(proc_id, recv, usr, args);
             }
         }

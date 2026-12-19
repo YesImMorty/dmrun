@@ -31,7 +31,7 @@ impl Vm {
     }
 
     /// Methods on built-in datums (`/regex`, `/icon`, `/world`, ...).
-    pub fn native_method_ext(&mut self, src: &Value, name: &str, args: &[Value], usr: Value) -> RtResult<Option<Value>> {
+    pub fn native_method_ext(&mut self, src: &Value, name: &str, args: &[Value], usr: Value, is_builtin: bool) -> RtResult<Option<Value>> {
         let Some(id) = src.as_ref() else { return Ok(None) };
         let ty_path = match self.obj(id) {
             Some(o) => self.type_path(o.ty),
@@ -244,7 +244,7 @@ impl Vm {
                                     return Ok(Some(v));
                                 }
                                 match (ty_path, name) {
-                        ("/matrix", _) | ("/sound", _) => {
+                        ("/matrix", _) | ("/sound", _) if is_builtin => {
                             // Image operations need the appearance/icon pipeline.
                             self.warn_once(&format!("stub:{ty_path}.{name}"), &format!("{ty_path}.{name}() is a placeholder"));
                             if ty_path == "/matrix" {

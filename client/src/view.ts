@@ -241,8 +241,9 @@ export function screenPositions(loc: string, w: number, h: number): [number, num
       out.push(p1);
       continue;
     }
-    for (let y = Math.min(p1[1], p2[1]); y <= Math.max(p1[1], p2[1]) && out.length < 400; y += TILE) {
-      for (let x = Math.min(p1[0], p2[0]); x <= Math.max(p1[0], p2[0]); x += TILE) out.push([x, y]);
+    const MAX_SCREEN_POSITIONS = 4096;
+    for (let y = Math.min(p1[1], p2[1]); y <= Math.max(p1[1], p2[1]) && out.length < MAX_SCREEN_POSITIONS; y += TILE) {
+      for (let x = Math.min(p1[0], p2[0]); x <= Math.max(p1[0], p2[0]) && out.length < MAX_SCREEN_POSITIONS; x += TILE) out.push([x, y]);
     }
   }
   return out;

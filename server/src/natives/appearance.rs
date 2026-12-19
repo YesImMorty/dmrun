@@ -849,6 +849,9 @@ impl Vm {
             };
             self.gc_assign_own_sym(dst, k, v);
         }
+        if self.obj(dst).is_some_and(|o| o.kind.is_movable()) {
+            self.sync_oversized_transform(dst);
+        }
         Ok(())
     }
 

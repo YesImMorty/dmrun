@@ -169,8 +169,11 @@ impl Vm {
         match self.resolve_proc_dispatch(ty, sym, name) {
             Some(proc_id) => self.invoke_proc_entry_args(proc_id, src, usr, args),
             None => match args {
-                CallArgs::Pos(s) => self.native_method_pos(&src, name, s, usr),
-                CallArgs::Named(v) => self.native_method(&src, name, v.into_iter().map(|a| a.1).collect(), usr),
+                CallArgs::Pos(s) => self.native_method_pos_checked(&src, name, s, usr, false),
+                CallArgs::Named(v) => {
+                    let pos: Vec<Value> = v.into_iter().map(|a| a.1).collect();
+                    self.native_method_pos_checked(&src, name, &pos, usr, false)
+                }
             },
         }
     }
@@ -616,7 +619,7 @@ impl Vm {
             if is_mob_new {
                 return self.invoke_pos(ty, idx, pname, src, usr, pos);
             }
-            return self.native_method_pos(&src, pname, pos, usr);
+            return self.native_method_pos_checked(&src, pname, pos, usr, true);
         }
         if has_override || trace_active() || proc_stats_enabled() {
             return self.invoke_args(ty, idx, pname, src, usr, CallArgs::Pos(pos));
@@ -671,8 +674,8 @@ impl Vm {
                 return self.invoke_args(ty, idx, pname, src, usr, args);
             }
             return match args {
-                CallArgs::Pos(s) => self.native_method_pos(&src, pname, s, usr),
-                CallArgs::Named(v) => self.native_method_named(&src, pname, v, usr),
+                CallArgs::Pos(s) => self.native_method_pos_checked(&src, pname, s, usr, true),
+                CallArgs::Named(v) => self.native_method_named_checked(&src, pname, v, usr, true),
             };
         }
         if has_override || trace_active() || proc_stats_enabled() {
@@ -778,8 +781,8 @@ impl Vm {
                 }
             }
             return match args {
-                CallArgs::Pos(s) => self.native_method_pos(&src, pname, s, usr),
-                CallArgs::Named(v) => self.native_method_named(&src, pname, v, usr),
+                CallArgs::Pos(s) => self.native_method_pos_checked(&src, pname, s, usr, true),
+                CallArgs::Named(v) => self.native_method_named_checked(&src, pname, v, usr, true),
             };
         }
         if self.in_task() && self.no_wait(ty, idx, pname) {

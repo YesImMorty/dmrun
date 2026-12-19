@@ -233,7 +233,7 @@ class Game extends InGameShellController {
         }
   };
 
-  private flicks = new Map<number, { icon: string; state: string; playback: SpritePlayback; queued: number }>();
+  private flicks = new Map<number, { icon: string; state: string; kind: 'state' | 'icon'; playback: SpritePlayback; queued: number }>();
   private spriteTimelines = new SpriteTimelines();
   private lastAnimationSample: number | null = null;
   private emitters = new Map<string, ParticleEmitter>();
@@ -1233,10 +1233,10 @@ class Game extends InGameShellController {
       }
       case 'flick': {
         const app = this.view?.atoms.find(a => a[0] === m.id)?.[5] ?? this.view?.screen.find(s => s[0] === m.id)?.[3];
-        const path = m.kind === 'icon' ? m.value : m.icon === undefined ? app?.i : m.icon;
+        const path = m.kind === 'icon' ? m.value : m.icon == null ? app?.i : m.icon;
         if (!path || !app) break;
         const now = performance.now();
-        this.flicks.set(m.id, { icon: path, state: m.kind === 'icon' ? '' : m.value, playback: {}, queued: now });
+        this.flicks.set(m.id, { icon: path, state: m.kind === 'icon' ? '' : m.value, kind: m.kind, playback: {}, queued: now });
         this.updateFlicks(now);
         if (this.view) this.layoutDirty = true;
         break;
@@ -2505,7 +2505,14 @@ class Game extends InGameShellController {
     for (const [id, flick] of this.flicks) {
       const loaded = icon(flick.icon);
       if (!loaded && !failedIcon(flick.icon) && now - flick.queued < 60000) continue;
-      const state = loaded?.meta.states[flick.state];
+      let state = loaded?.meta.states[flick.state];
+      if (!state && loaded && flick.kind === 'icon') {
+        const firstState = Object.keys(loaded.meta.states)[0];
+        if (firstState !== undefined) {
+          flick.state = firstState;
+          state = loaded.meta.states[firstState];
+        }
+      }
       if (!state || (flick.playback.start !== undefined && now - flick.playback.start >= flickDuration(state))) {
         this.flicks.delete(id);
         changed = true;

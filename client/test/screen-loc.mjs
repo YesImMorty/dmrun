@@ -53,3 +53,14 @@ test('screenCoord and screenPositions reject malformed axes', () => {
   assert.equal(screenCoord('NORTH+1', 15, true), null);
   assert.equal(screenCoord('EAST-1', 15, false), null);
 });
+
+test('screenPositions expands full 29x17 WEST,SOUTH to EAST,NORTH without truncating top rows', () => {
+  const positions = screenPositions('WEST,SOUTH to EAST,NORTH', 29, 17);
+  assert.equal(positions.length, 29 * 17);
+  assert.deepStrictEqual(positions[0], [0, 0]);
+  assert.deepStrictEqual(positions.at(-1), [(29 - 1) * 32, (17 - 1) * 32]);
+
+  // Pathological spans remain capped at 4096.
+  const capped = screenPositions('WEST,SOUTH to EAST,NORTH', 100, 100);
+  assert.equal(capped.length, 4096);
+});

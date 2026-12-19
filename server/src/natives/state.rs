@@ -92,8 +92,12 @@ pub struct ExtState {
     pub client_skins: HashMap<ObjId, crate::skin::SkinTree>,
     /// Per-client exported file storage (`hub:ckey -> (filename, bytes)`) backing `client.Export`/`client.Import`.
     pub client_exports: HashMap<String, (String, Vec<u8>)>,
-    /// Movable atoms whose `transform` matrix scales past 1.25x or translates past 8px.
+    /// Placed movable atoms whose `transform`, `bound_width`/`bound_height`, or icon exceeds 32×32.
     pub oversized_transformed_atoms: HashSet<ObjId>,
+    /// Epoch of `crate::icons` invalidations for `icon_size_cache`.
+    pub(crate) icon_size_cache_epoch: std::cell::Cell<u64>,
+    /// Fast per-resource `(width, height)` header cache for oversized icon detection.
+    pub(crate) icon_size_cache: std::cell::RefCell<HashMap<crate::value::ResourceFile, Option<(u32, u32)>>>,
 }
 
 pub enum Flick {

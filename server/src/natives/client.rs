@@ -471,8 +471,12 @@ impl Vm {
                         let icon = match arg(a, 0) {
                             Value::Text(t) => {
                                 let state = t.flat().to_string();
-                                let icon_res = match self.obj(id).and_then(|o| o.vars.get_sym(sym::ICON)) {
-                                    Some(Value::Resource(path)) => Some(path.clone()),
+                                let icon_res = match self.obj(id).and_then(|o| o.vars.get_sym(sym::ICON)).cloned() {
+                                    Some(Value::Resource(path)) => Some(path),
+                                    Some(Value::Icon(ic)) | Some(Value::Ref(ic)) => match self.icon_resource(ic) {
+                                        Value::Resource(path) => Some(path),
+                                        _ => None,
+                                    },
                                     _ => None,
                                 };
                                 // BYOND ignores state flicks whose state is absent from the target's DMI
@@ -786,5 +790,70 @@ window "panel_tpl"
         assert_eq!(sent.as_num(), Some(1.0));
         assert!(bob_rx.try_iter().any(|s| s.contains("\"t\":\"page\"") && s.contains("ping")));
         let _ = bob;
+    }
+
+    #[test]
+    fn flick_state_resolves_runtime_icon_ref_var() {
+        use crate::icons::{encode_dmi, Icon, Sprite};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dmi = Icon {
+            w: 4,
+            h: 4,
+            states: vec![
+                ("idle".to_string(), Sprite::empty(4, 4)),
+                ("flash".to_string(), Sprite::empty(4, 4)),
+            ],
+        };
+        let dmi_path = dir.path().join("runtime_flick.dmi");
+        std::fs::write(&dmi_path, encode_dmi(&dmi).unwrap()).unwrap();
+
+        let dme = dir.path().join("flick_icon_ref.dme");
+        std::fs::write(
+            &dme,
+            "/world\n    maxx = 1\n    maxy = 1\n    maxz = 1\n/obj/prop\n",
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let (_client, _rx) = connect(&mut vm);
+
+        let mut frame = Frame::new(Value::Null, Value::Null);
+        let prop_ty = vm.find_type("/obj/prop").unwrap();
+        let icon_ty = vm.find_type("/icon").unwrap();
+
+        // Case 1: target.icon is a runtime /icon Value::Ref registered in self.ext.icons.
+        let icon_obj = vm.instantiate(icon_ty).unwrap();
+        vm.icon_method(icon_obj, "New", &[Value::Resource(dmi_path.to_string_lossy().into_owned().into())]).unwrap();
+        let prop1 = vm.instantiate(prop_ty).unwrap();
+        vm.gc_assign_own_sym(prop1, sym::ICON, Value::Ref(icon_obj));
+        vm.ext_ui(&mut frame, "flick", &[Value::str("flash"), Value::Ref(prop1)]).unwrap();
+        vm.ext_ui(&mut frame, "flick", &[Value::str("missing_state"), Value::Ref(prop1)]).unwrap();
+
+        // Case 2: target.icon is a /icon Value::Ref holding a Resource in its own `icon` var.
+        let icon_datum = vm.instantiate(icon_ty).unwrap();
+        vm.gc_assign_own_sym(icon_datum, sym::ICON, Value::Resource(dmi_path.to_string_lossy().into_owned().into()));
+        let prop2 = vm.instantiate(prop_ty).unwrap();
+        vm.gc_assign_own_sym(prop2, sym::ICON, Value::Ref(icon_datum));
+        vm.ext_ui(&mut frame, "flick", &[Value::str("flash"), Value::Ref(prop2)]).unwrap();
+
+        assert_eq!(vm.ext.flicks.len(), 2, "valid state flicks should resolve icon and suppress missing state");
+        match &vm.ext.flicks[0] {
+            (id, Flick::State { state, icon }) => {
+                assert_eq!(*id, prop1);
+                assert_eq!(state, "flash");
+                assert!(icon.as_deref().is_some_and(|p| p.ends_with("runtime_flick.dmi")), "got {icon:?}");
+            }
+            _ => panic!("expected Flick::State for prop1"),
+        }
+        match &vm.ext.flicks[1] {
+            (id, Flick::State { state, icon }) => {
+                assert_eq!(*id, prop2);
+                assert_eq!(state, "flash");
+                assert!(icon.as_deref().is_some_and(|p| p.ends_with("runtime_flick.dmi")), "got {icon:?}");
+            }
+            _ => panic!("expected Flick::State for prop2"),
+        }
     }
 }

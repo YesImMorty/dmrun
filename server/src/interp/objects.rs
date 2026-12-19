@@ -1053,15 +1053,7 @@ impl Vm {
                 if kind == Kind::World && self.sym_str(vi.name) == "hub_password" {
                     self.hub_password_written = true;
                 }
-                let transform_mat = if kind.is_movable() && vi.name == sym::TRANSFORM && self.is_matrix(&v) {
-                    Some(self.mat_of(v.as_ref().unwrap()))
-                } else {
-                    None
-                };
                 self.gc_assign_own_sym(id, vi.name, v);
-                if kind.is_movable() && vi.name == sym::TRANSFORM {
-                    self.sync_oversized_transform(id, transform_mat);
-                }
             }
         }
         if kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE) {
@@ -2163,8 +2155,12 @@ impl Vm {
         }
         if new.is_some() {
             self.sync_bounds_locs(id);
+            if old.is_none() {
+                self.sync_oversized_transform(id);
+            }
         } else {
             self.non_default_bounds.remove(&id);
+            self.ext.oversized_transformed_atoms.remove(&id);
         }
     }
 

@@ -1191,7 +1191,15 @@ impl Drop for LoadedFile {
     }
 }
 
+static ICON_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn icon_cache_epoch() -> u64 {
+    ICON_CACHE_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn invalidate(path: &str) {
+    ICON_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let target = Path::new(path);
     FILES.with_borrow_mut(|files| {
         files.remove(path);
@@ -1205,6 +1213,7 @@ pub fn invalidate(path: &str) {
 /// Evict both the layout and its decoded pixel slot. DM resource literals may
 /// retain interior dots and repeated separators in their original spelling.
 pub(crate) fn invalidate_media(changed: &std::collections::BTreeSet<String>) {
+    ICON_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let paths: std::collections::HashSet<&Path> = changed.iter().map(Path::new).collect();
     FILES.with_borrow_mut(|files| files.retain(|name,_| !paths.contains(Path::new(name))));
 }
@@ -1809,6 +1818,115 @@ impl Vm {
                 Ok(Rc::new(icon.select(state.as_deref(), *dir, *frame, None)))
             }).unwrap_or_else(|_| Rc::new(Icon { w: 32, h: 32, states: Vec::new() })),
         }
+    }
+
+    /// Return cached `(width, height)` for an `icon` var value without decoding pixel data.
+    pub(crate) fn icon_val_size_fast(&self, icon_val: &Value) -> Option<(u32, u32)> {
+        match icon_val {
+            Value::Null => None,
+            Value::Resource(file) => self.icon_file_size_fast(file),
+            Value::Icon(id) => self.icon_obj_size_fast(*id),
+            Value::Ref(id) => {
+                if self.ext.icons.contains_key(id) {
+                    return self.icon_obj_size_fast(*id);
+                }
+                let inner = self.obj(*id)?.vars.get_sym(crate::interp::sym::ICON)?;
+                match inner {
+                    Value::Resource(file) => self.icon_file_size_fast(file),
+                    Value::Icon(inner_id) => self.icon_obj_size_fast(*inner_id),
+                    _ => None,
+                }
+            }
+            Value::Text(t) => {
+                let s = t.as_str();
+                if !s.ends_with(".dmi") && !s.ends_with(".png") {
+                    return None;
+                }
+                let rf = if s.contains('\\') {
+                    ResourceFile::Filesystem(s.replace('\\', "/").into())
+                } else {
+                    ResourceFile::Filesystem(s.into())
+                };
+                self.icon_file_size_fast(&rf)
+            }
+            _ => None,
+        }
+    }
+
+    fn icon_obj_size_fast(&self, id: ObjId) -> Option<(u32, u32)> {
+        let icon = self.ext.icons.get(&id)?;
+        if icon.unresolved_size {
+            return None;
+        }
+        match &icon.src {
+            IconSrc::Data(data) => Some((data.w, data.h)),
+            IconSrc::Lazy { file, .. } => self.icon_file_size_fast(file),
+        }
+    }
+
+    pub(crate) fn icon_file_size_fast(&self, file: &ResourceFile) -> Option<(u32, u32)> {
+        let overlay = crate::standby::overlay_active();
+        if !overlay {
+            let epoch = icon_cache_epoch();
+            if self.ext.icon_size_cache_epoch.get() != epoch {
+                self.ext.icon_size_cache.borrow_mut().clear();
+                self.ext.icon_size_cache_epoch.set(epoch);
+            }
+            if let Some(&cached) = self.ext.icon_size_cache.borrow().get(file) {
+                return cached;
+            }
+        }
+        let size = self.probe_icon_file_size(file);
+        if !overlay {
+            self.ext.icon_size_cache.borrow_mut().insert(file.clone(), size);
+        }
+        size
+    }
+
+    fn probe_icon_file_size(&self, file: &ResourceFile) -> Option<(u32, u32)> {
+        let normalized_owned;
+        let normalized = if file.contains('\\') {
+            normalized_owned = file.normalized();
+            &normalized_owned
+        } else {
+            file
+        };
+        let load_size = |rf: &ResourceFile| -> std::io::Result<(u32, u32)> {
+            match rf {
+                ResourceFile::Cached(_) => with_file_fast(
+                    &self.ext.cached_icon_files,
+                    rf,
+                    false,
+                    || self.read_resource_limited(rf, dm::dmi::MAX_PNG_BYTES),
+                    |entry, _, _| Ok(entry.size()),
+                ),
+                ResourceFile::Filesystem(_) => FILES.with(|files| {
+                    with_file_fast(
+                        files,
+                        rf,
+                        true,
+                        || dm::dmi::read_png(resolve_icon_disk_path(rf.as_ref())?.as_ref()),
+                        |entry, _, _| Ok(entry.size()),
+                    )
+                }),
+            }
+        };
+        if let Ok(size) = load_size(normalized) {
+            return Some(size);
+        }
+        let skip_disk = matches!(normalized, ResourceFile::Cached(_)) && self.compiled_resources.is_some();
+        if !skip_disk && !self.rsc_root.as_os_str().is_empty() {
+            let rel = Path::new(normalized.as_ref());
+            if !rel.is_absolute() {
+                let rooted = ResourceFile::Filesystem(
+                    self.rsc_root.join(rel).to_string_lossy().into_owned().into(),
+                );
+                if let Ok(size) = load_size(&rooted) {
+                    return Some(size);
+                }
+            }
+        }
+        None
     }
 
     fn decoded_icon_file_fast(&self, file: &ResourceFile) -> Option<Rc<DecodedFile>> {

@@ -2813,6 +2813,48 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     icons.delete(path);
   });
 
+  await t.test('flick handles null icon fallback and icon-kind first-state fallback', st => {
+    st.mock.method(performance, 'now', () => 2000);
+    const basePath = 'flick-null-icon.dmi';
+    const iconFlickPath = 'flick-named-only.dmi';
+    icons.set(basePath, { meta: { w: 32, h: 32, cols: 4, states: {
+      idle: { o: 0, d: 1, f: 1, delays: [1] },
+      flash: { o: 1, d: 1, f: 2, delays: [1, 1] },
+    } } });
+    // DMI with no "" state; icon flick must fall back to its first declared state ("spark").
+    icons.set(iconFlickPath, { meta: { w: 32, h: 32, cols: 4, states: {
+      spark: { o: 0, d: 1, f: 3, delays: [1, 1, 1] },
+    } } });
+    const view = { cx: 5, cy: 5, rx: 2, ry: 2, tl: 1, screen: [] };
+    ws.receive({ ...view, t: 'view', atoms: [[92, 5, 5, 2, 'beacon', { i: basePath, s: 'idle' }]] });
+    const opOf = () => { game.ensureLayout(); return game.ops.find(op => op.id === 92); };
+
+    // JSON "icon": null must fall back to app.i instead of dropping the state flick.
+    ws.receive({ t: 'flick', id: 92, kind: 'state', value: 'flash', icon: null });
+    const flashOp = opOf();
+    assert.equal(flashOp?.icon, basePath);
+    assert.equal(flashOp?.state, 'flash');
+    assert.equal(flashOp?.oneShot, true);
+    assert.equal(game.updateFlicks(2000 + 200), true);
+    game.layout(game.view);
+    assert.equal(opOf()?.state, 'idle');
+
+    // Icon flick whose DMI has no "" state must fall back to the first state ("spark").
+    ws.receive({ t: 'flick', id: 92, kind: 'icon', value: iconFlickPath });
+    const sparkOp = opOf();
+    assert.equal(sparkOp?.icon, iconFlickPath);
+    assert.equal(sparkOp?.state, 'spark');
+    assert.equal(sparkOp?.oneShot, true);
+    assert.equal(game.updateFlicks(2000 + 150), false);
+    assert.equal(game.updateFlicks(2000 + 300), true);
+    game.layout(game.view);
+    assert.equal(opOf()?.icon, basePath);
+    assert.equal(opOf()?.state, 'idle');
+
+    icons.delete(basePath);
+    icons.delete(iconFlickPath);
+  });
+
   await t.test('an unchanged secondary map skips its clear until a resize or animation sample', st => {
     const ctx = {clearRect: st.mock.fn()};
     const map = {canvas:{width:64,height:48,getContext:() => ctx}};
