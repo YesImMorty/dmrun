@@ -4877,12 +4877,13 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.deepEqual(game.rasterScale, [1, 1], 'gpuAdaptiveFast must drop 2x supersampling on WebGPU');
     assert.equal(adaptiveCalls.at(-1), true, 'gpuGraph.setAdaptiveFast(true) must activate for WebGPU');
 
-    // 2) Software Canvas 2D fallback displays a one-time localized dismissible toast.
+    // 2) Software Canvas 2D fallback displays a one-time localized dismissible toast inside #stage.
     game.softwareFallbackNotified = false;
     game.setFallback();
     setLocale('zh-Hans');
     game.setFallback('software_webgl');
-    const toast = document.body.children.find(n => n.id === 'gpu-fallback-toast');
+    const toastHost = document.getElementById('stage') ?? document.body;
+    const toast = toastHost.children.find(n => n.id === 'gpu-fallback-toast');
     assert.ok(toast, 'software_webgl fallback must render #gpu-fallback-toast');
     assert.equal(toast.children[0].textContent, text('softwareCanvasWarning'));
     setLocale('en');
@@ -4892,7 +4893,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     toast.children[1].dispatchEvent(new Event('click'));
     assert.equal(toast.isConnected, false, 'dismiss button must remove fallback toast');
     game.setFallback('gpu_unavailable');
-    assert.equal(document.body.children.some(n => n.id === 'gpu-fallback-toast'), false, 'toast must only display once');
+    assert.equal(toastHost.children.some(n => n.id === 'gpu-fallback-toast'), false, 'toast must only display once');
   });
 
   await t.test('RTT uses the matching echo and disconnect releases input and cursor', st => {

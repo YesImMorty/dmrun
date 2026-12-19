@@ -3984,7 +3984,8 @@ class Game extends InGameShellController {
     syncText();
     close.addEventListener('click', () => this.dismissSoftwareFallbackToast());
     toast.append(msg, close);
-    document.body.append(toast);
+    const host = document.getElementById('stage') ?? document.body;
+    host.append(toast);
     this.softwareFallbackToast = toast;
     this.softwareFallbackUnlisten = onLocaleChange(syncText);
   }
