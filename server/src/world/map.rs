@@ -138,8 +138,11 @@ impl Vm {
     }
 
     pub fn boot(&mut self, maps: &[std::path::PathBuf]) -> anyhow::Result<()> {
+        let trace = crate::settings::env_var_os("DMRUN_STARTUP_PROFILE").is_some();
+        let boot_t0 = std::time::Instant::now();
         for map in maps{crate::standby::opened(map);}
         self.snapshot_declared_resources(maps)?;
+        let rsc_dur = boot_t0.elapsed();
         let world_ty = self.find_type("/world").expect("/world");
         self.world = self.instantiate(world_ty).map_err(|e| anyhow::anyhow!(e.msg))?;
         self.icon_size = self.read_world_icon_size();
@@ -165,6 +168,7 @@ impl Vm {
         let held = self.standby_mode || crate::net::admission::verifying();
         self.startup_maps = if held { StartupMaps::Loading } else { StartupMaps::Ready };
         self.top_level(move |vm| {
+            let t_maps = std::time::Instant::now();
             let mut pending = PendingMap::default();
             vm.map_preinit = true;
             // Workers only build DMM dictionaries and coordinate blocks. Apply
@@ -188,8 +192,14 @@ impl Vm {
                 }
             }
             vm.map_preinit = false;
+            let maps_dur = t_maps.elapsed();
+            let t_statics = std::time::Instant::now();
             vm.init_proc_statics();
+            let statics_dur = t_statics.elapsed();
+            let t_globals = std::time::Instant::now();
             vm.init_globals();
+            let globals_dur = t_globals.elapsed();
+            let t_mapnew = std::time::Instant::now();
             let mut declarations = Vec::new();
             for id in pending.areas.into_iter().chain(pending.turfs) {
                 if vm.empty_mapped_new(id, &mut declarations) {
@@ -239,11 +249,18 @@ impl Vm {
                     vm.report(&e);
                 }
             }
+            let mapnew_dur = t_mapnew.elapsed();
             // Subsequent sleeps inside world/New follow normal DM behavior.
             // A game needing a later milestone can set DMRUN_READY_WHEN.
             vm.startup_maps = StartupMaps::Ready;
+            let t_wnew = std::time::Instant::now();
             let world = vm.world;
-            vm.call_proc(Value::Ref(world), "New", Vec::new(), Value::Null)
+            let res = vm.call_proc(Value::Ref(world), "New", Vec::new(), Value::Null);
+            if trace {
+                eprintln!("[boot-profile] rsc={rsc_dur:.2?} maps={maps_dur:.2?} statics={statics_dur:.2?} globals={globals_dur:.2?} map_new={mapnew_dur:.2?} world_new={:.2?} total={:.2?}",
+                    t_wnew.elapsed(), boot_t0.elapsed());
+            }
+            res
         });
         self.startup_maps.pending()?;
         Ok(())
@@ -426,21 +443,17 @@ impl Vm {
         }
         if !created.is_empty() {
             self.opacity_rev = self.opacity_rev.wrapping_add(1);
-            let bound_candidates: Vec<ObjId> = (0..self.objs.len())
-                .filter_map(|i| {
-                    let id = ObjId(i as u32);
-                    self.obj(id)
-                        .filter(|o| o.kind.is_movable() && o.loc.is_some() && !self.has_default_bounds(o))
-                        .map(|_| id)
-                })
-                .collect();
-            for id in bound_candidates {
-                self.sync_bounds_locs(id);
+            if !self.non_default_bounds.is_empty() {
+                let bound_candidates: Vec<ObjId> = self.non_default_bounds.iter().copied().collect();
+                for id in bound_candidates {
+                    self.sync_bounds_locs(id);
+                }
             }
         }
+        let new_sym = self.intern("New");
         for t in created {
             let loc = self.obj(t).and_then(|o| o.loc).map(Value::Ref).unwrap_or(Value::Null);
-            self.call_proc(Value::Ref(t), "New", vec![(None, loc)], Value::Null)?;
+            self.call_proc_pos(Value::Ref(t), new_sym, "New", &[loc], Value::Null)?;
         }
         Ok(())
     }

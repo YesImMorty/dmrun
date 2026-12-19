@@ -10,9 +10,21 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::ast::Ident2;
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use crate::FastSet;
+use std::{cell::RefCell, rc::Rc};
 
-pub(crate) type LexerNames = Rc<RefCell<HashSet<Ident2>>>;
+pub(crate) type LexerNames = Rc<RefCell<FastSet<Ident2>>>;
+
+const IDENT_CONT: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let ch = b as u8;
+        table[b] = ch.is_ascii_alphanumeric() || ch == b'_';
+        b += 1;
+    }
+    table
+};
 use crate::{Context, DMError, FileId, HasLocation, Location, Severity};
 
 /// String literal contents and the processing mode required by the runtime.
@@ -692,6 +704,13 @@ impl<'a> LocationTracker<'a> {
     fn peek(&self) -> Option<u8> {
         self.remaining().first().copied()
     }
+
+    #[inline]
+    fn advance_on_line(&mut self, count: usize) {
+        self.offset += count;
+        self.location.column = u16::try_from(self.location.column as usize + count)
+            .expect("per-line source column limit exceeded");
+    }
 }
 
 impl fmt::Debug for LocationTracker<'_> {
@@ -863,13 +882,35 @@ impl<'ctx> Lexer<'ctx> {
 
     /// Skip insignificant horizontal layout, or one continued physical line.
     fn skip_layout(&mut self, continuation: bool) {
+        if !continuation && !self.at_line_head && !self.input.at_line_end {
+            let rem = self.remaining();
+            let mut n = 0usize;
+            let mut saw_ws = false;
+            while n < rem.len() {
+                match rem[n] {
+                    b' ' | b'\t' => {
+                        saw_ws = true;
+                        n += 1;
+                    }
+                    b'\r' => n += 1,
+                    _ => break,
+                }
+            }
+            if n > 0 {
+                self.input.advance_on_line(n);
+                if saw_ws {
+                    self.close_allowed = false;
+                }
+            }
+            return;
+        }
         let mut continuation = if continuation { 2 } else { 0 };
         loop {
             match self.peek() {
                 Some(b'\r') => {
                     self.next_byte();
                 }
-                Some(b' ' | b'\t') if !self.at_line_head || continuation > 0 => {
+                Some(b' ' | b'\t') if (!self.at_line_head && !self.input.at_line_end) || continuation > 0 => {
                     self.next_byte();
                     self.close_allowed = false;
                 }
@@ -896,15 +937,27 @@ impl<'ctx> Lexer<'ctx> {
         None
     }
 
-    fn read_identifier(&mut self) -> (Ident2, bool) {
+    fn read_identifier_token(&mut self) -> Token {
         let start = self.input.offset - 1;
         // The first byte already established line and directive state.
-        let len = self.remaining().iter()
-            .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_').count();
-        self.input.offset += len;
-        self.input.location.column = u16::try_from(self.input.location.column as usize + len)
-            .expect("per-line source column limit exceeded");
+        let rem = self.remaining();
+        let mut len = 0usize;
+        while len < rem.len() && IDENT_CONT[rem[len] as usize] {
+            len += 1;
+        }
+        self.input.advance_on_line(len);
         let text = std::str::from_utf8(&self.input.inner[start..self.input.offset]).expect("ASCII identifier");
+        if self.directive == Directive::Hash {
+            self.directive = if text == "warn" || text == "error" {
+                Directive::Stringy
+            } else {
+                Directive::Ordinary
+            };
+        }
+        if text == "in" {
+            return Token::Punct(Punctuation::In);
+        }
+        let whitespace = matches!(self.peek(), Some(b' ' | b'\t'));
         let mut names = self.names.borrow_mut();
         let name = if let Some(shared) = names.get(text) {
             shared.clone()
@@ -913,7 +966,8 @@ impl<'ctx> Lexer<'ctx> {
             names.insert(name.clone());
             name
         };
-        (name, matches!(self.peek(), Some(b' ' | b'\t')))
+        self.close_allowed = true;
+        Token::Ident(name, whitespace)
     }
 
     fn read_resource(&mut self, start: Location) -> Token {
@@ -1002,6 +1056,20 @@ impl<'ctx> Lexer<'ctx> {
         let mut segment = self.input.offset;
         let mut opening_interpolation = false;
         let stop = loop {
+            if !self.input.at_line_end {
+                let rem = self.remaining();
+                let mut n = 0usize;
+                while n < rem.len() {
+                    let b = rem[n];
+                    if b == b'"' || b == b'[' || b == b'\\' || b == b'\n' {
+                        break;
+                    }
+                    n += 1;
+                }
+                if n > 0 {
+                    self.input.advance_on_line(n);
+                }
+            }
             let Some(byte) = self.next_byte() else {
                 self.error(start, "unterminated string literal");
                 break self.input.offset;
@@ -1114,6 +1182,27 @@ impl<'ctx> Lexer<'ctx> {
     }
 
     fn read_number(&mut self, start: Location, first: u8) -> Token {
+        if first == b'0' {
+            if !self.peek().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_') {
+                return Token::Int(0);
+            }
+        } else if first.is_ascii_digit() {
+            let mut val: u64 = (first - b'0') as u64;
+            let rem = self.remaining();
+            let mut len = 0usize;
+            while len < rem.len() && rem[len].is_ascii_digit() {
+                if val <= i32::MAX as u64 {
+                    val = val * 10 + (rem[len] - b'0') as u64;
+                }
+                len += 1;
+            }
+            if val <= i32::MAX as u64
+                && !matches!(rem.get(len), Some(b'.' | b'e' | b'E' | b'_' | b'#'))
+            {
+                self.input.advance_on_line(len);
+                return Token::Int(val as i32);
+            }
+        }
         let begin = self.input.offset - 1;
         let mut separators = false;
         let mut radix = 10u32;
@@ -1212,7 +1301,7 @@ impl<'ctx> Lexer<'ctx> {
         }
     }
 
-    fn skip_block_comment(&mut self, start: Location) -> Option<Token> {
+    fn skip_block_comment(&mut self, start: Location, drop_doc_comments: bool) -> Option<LocatedToken> {
         let mut target = None;
         match self.peek() {
             Some(b'*') => {
@@ -1229,6 +1318,20 @@ impl<'ctx> Lexer<'ctx> {
         let mut depth = 1usize;
         let begin = self.input.offset;
         let end = loop {
+            if !self.input.at_line_end {
+                let rem = self.remaining();
+                let mut n = 0usize;
+                while n < rem.len() {
+                    let b = rem[n];
+                    if b == b'/' || b == b'*' || b == b'\n' {
+                        break;
+                    }
+                    n += 1;
+                }
+                if n > 0 {
+                    self.input.advance_on_line(n);
+                }
+            }
             if self.input.remaining().starts_with(b"/*") {
                 self.next_byte();
                 self.next_byte();
@@ -1253,25 +1356,61 @@ impl<'ctx> Lexer<'ctx> {
             }
         };
 
-        Some(Token::DocComment(DocComment {
+        if drop_doc_comments {
+            let end_line = self.input.location().line;
+            if end_line > start.line {
+                self.at_line_head = true;
+                return Some(LocatedToken::new(
+                    Location { file: start.file, line: end_line, column: 1 },
+                    Token::Punct(Punctuation::Newline),
+                ));
+            }
+            return None;
+        }
+
+        Some(LocatedToken::new(start, Token::DocComment(DocComment {
             kind: CommentKind::Block,
             target: target.unwrap_or(DocTarget::FollowingItem),
             text: from_utf8_or_latin1_borrowed(&self.input.inner[begin..end]).into(),
-        }))
+        })))
     }
 
-    fn skip_line_comment(&mut self) -> Option<Token> {
+    fn skip_line_comment(&mut self, drop_doc_comments: bool) -> Option<Token> {
         let mut target = None;
         match self.peek() {
             Some(b'/') => {
                 self.next_byte();
-                target = Some(DocTarget::FollowingItem);
+                if !drop_doc_comments {
+                    target = Some(DocTarget::FollowingItem);
+                }
             }
             Some(b'!') => {
                 self.next_byte();
-                target = Some(DocTarget::EnclosingItem);
+                if !drop_doc_comments {
+                    target = Some(DocTarget::EnclosingItem);
+                }
             }
             _ => {}
+        }
+
+        if target.is_none() {
+            let rem = self.remaining();
+            let mut pos = 0usize;
+            while pos < rem.len() {
+                let b = rem[pos];
+                if b == b'\n' || b == b'\r' || b == b'\\' {
+                    break;
+                }
+                pos += 1;
+            }
+            if pos == rem.len()
+                || rem[pos] == b'\n'
+                || (rem[pos] == b'\r' && rem.get(pos + 1) == Some(&b'\n'))
+            {
+                self.input.advance_on_line(pos);
+                return None;
+            }
+            self.input.advance_on_line(pos);
         }
 
         let mut bytes = Vec::new();
@@ -1312,12 +1451,8 @@ impl<'ctx> Lexer<'ctx> {
             })
         })
     }
-}
 
-impl Iterator for Lexer<'_> {
-    type Item = LocatedToken;
-
-    fn next(&mut self) -> Option<LocatedToken> {
+    pub(crate) fn next_token(&mut self, keep_midline_ws: bool, drop_doc_comments: bool) -> Option<LocatedToken> {
         use Punctuation as P;
         use Token as T;
 
@@ -1325,14 +1460,16 @@ impl Iterator for Lexer<'_> {
         let mut preserved_start: Option<usize> = None;
         let mut illegal_reported = false;
         loop {
-            // Horizontal whitespace is significant to the indenter even when
-            // it has no syntactic role in expressions or macro arguments.
-            if let Some(byte @ (b' ' | b'\t')) = self.peek() {
-                let location = self.location();
-                self.last_token_start = preserved_start.take().unwrap_or(self.input.offset);
-                self.next_byte();
-                self.close_allowed = false;
-                return Some(LocatedToken::new(location, T::Punct(if byte == b'\t' { P::Tab } else { P::Space })));
+            // Horizontal whitespace is significant to the indenter at line start
+            // (and inside macro stringify / directives when keep_midline_ws is true).
+            if keep_midline_ws || self.at_line_head || self.input.at_line_end {
+                if let Some(byte @ (b' ' | b'\t')) = self.peek() {
+                    let location = self.location();
+                    self.last_token_start = preserved_start.take().unwrap_or(self.input.offset);
+                    self.next_byte();
+                    self.close_allowed = false;
+                    return Some(LocatedToken::new(location, T::Punct(if byte == b'\t' { P::Tab } else { P::Space })));
+                }
             }
             self.skip_layout(continuation);
             continuation = false;
@@ -1358,6 +1495,10 @@ impl Iterator for Lexer<'_> {
                 return Some(locate(self.read_directive_message(first)));
             }
 
+            if first.is_ascii_alphabetic() || first == b'_' {
+                return Some(locate(self.read_identifier_token()));
+            }
+
             if first.is_ascii_digit() || (first == b'.' && self.peek().is_some_and(|byte| byte.is_ascii_digit())) {
                 self.close_allowed = false;
                 return Some(locate(self.read_number(location, first)));
@@ -1379,11 +1520,11 @@ impl Iterator for Lexer<'_> {
                     self.directive = Directive::Hash;
                     Some(locate(T::Punct(P::Hash)))
                 }
-                Some(P::BlockComment) => match self.skip_block_comment(location) {
-                    Some(comment) => Some(locate(comment)),
+                Some(P::BlockComment) => match self.skip_block_comment(location, drop_doc_comments) {
+                    Some(token) => Some(token),
                     None => continue,
                 },
-                Some(P::LineComment) => match self.skip_line_comment() {
+                Some(P::LineComment) => match self.skip_line_comment(drop_doc_comments) {
                     Some(comment) => Some(locate(comment)),
                     None => continue,
                 },
@@ -1428,21 +1569,6 @@ impl Iterator for Lexer<'_> {
                     Some(locate(T::Punct(punctuation)))
                 }
                 None => match first {
-                    b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
-                        let (ident, whitespace) = self.read_identifier();
-                        if self.directive == Directive::Hash {
-                            self.directive = if ident == "warn" || ident == "error" {
-                                Directive::Stringy
-                            } else {
-                                Directive::Ordinary
-                            };
-                        }
-                        if ident == "in" {
-                            return Some(locate(T::Punct(P::In)));
-                        }
-                        self.close_allowed = true;
-                        Some(locate(T::Ident(ident, whitespace)))
-                    }
                     b'\\' => {
                         let is_eol_continuation = self
                             .input
@@ -1474,6 +1600,14 @@ impl Iterator for Lexer<'_> {
                 },
             };
         }
+    }
+}
+
+impl Iterator for Lexer<'_> {
+    type Item = LocatedToken;
+
+    fn next(&mut self) -> Option<LocatedToken> {
+        self.next_token(true, false)
     }
 }
 

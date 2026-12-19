@@ -1017,6 +1017,7 @@ dependencies = [
  "anyhow",
  "bincode",
  "flate2",
+ "foldhash",
  "lodepng",
  "rayon",
  "serde",

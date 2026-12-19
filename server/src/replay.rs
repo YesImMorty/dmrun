@@ -678,7 +678,7 @@ impl<'a> StateHasher<'a> {
     }
 
     fn hash_pointer(&mut self, ptr: &PointerTarget) {
-        let is_live = self.vm.live_frames.contains_key(&ptr.frame);
+        let is_live = self.vm.has_live_frame(ptr.frame);
         self.u8(u8::from(is_live));
         match &ptr.place {
             Place::Void => self.u8(0),

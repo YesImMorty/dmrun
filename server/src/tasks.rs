@@ -913,7 +913,7 @@ mod tests {
             saved.set(frame.id);
             vm.register_live_frame(&mut frame);
             assert!(vm.sleep_task(10.0));
-            assert!(vm.live_frames.contains_key(&frame.id));
+            assert!(vm.has_live_frame(frame.id));
             vm.unregister_live_frame(frame.id);
             Ok(Value::Null)
         }).is_none());
@@ -927,17 +927,15 @@ mod tests {
             assert!(vm.sleep_task(1.0));
             panic!("test task panic");
         }).is_none());
-        assert!(vm.live_frames.contains_key(&doomed.get()));
+        assert!(vm.has_live_frame(doomed.get()));
 
         vm.time = 1.0;
         vm.run_scheduler();
-        assert!(vm.live_frames.contains_key(&survivor.get()));
-        assert!(!vm.live_frames.contains_key(&doomed.get()));
-        assert!(!vm.frame_stack.contains(&doomed.get()));
+        assert!(vm.has_live_frame(survivor.get()));
+        assert!(!vm.has_live_frame(doomed.get()));
 
         vm.time = 10.0;
         vm.run_scheduler();
-        assert!(vm.live_frames.is_empty());
         assert!(vm.frame_stack.is_empty());
     }
 
@@ -965,7 +963,6 @@ mod tests {
             vm.parked.insert(context.id, (1.0, Vec::new()));
             panic!("test panic before parking");
         }).is_some());
-        assert!(vm.live_frames.is_empty());
         assert!(vm.frame_stack.is_empty());
         assert!(vm.parked.is_empty());
     }

@@ -66,13 +66,14 @@ impl Vm {
             let executed = self.exec_stmt(f, &stmt.elem);
             drop(roots);
             let executed = match executed {
-                Ok(flow) if self.has_gc_pending() => {
+                Ok(flow) if self.has_runnable_gc() => {
                     let before = self.deleted_count;
                     self.collect_garbage_for_tick().map(|()| {
                         if self.returned_to_deleted_src(f, before) { Flow::Return } else { flow }
                     })
                 }
-                Ok(flow) => self.collect_garbage().map(|()| flow),
+                Ok(flow) if !self.has_gc_pending() => self.collect_garbage().map(|()| flow),
+                Ok(flow) => Ok(flow),
                 // A thrown value lives in RtError until the enclosing catch
                 // stores it; it is not a root during this unwinding step.
                 Err(error) => Err(error),

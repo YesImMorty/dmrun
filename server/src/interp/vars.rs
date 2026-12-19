@@ -957,7 +957,7 @@ impl Vm {
             if live_overlay_owner && matches!(sym, sym::OVERLAYS | sym::UNDERLAYS) {
                 if let Value::List(l) = v {
                     if l.borrow().appearances().is_none() {
-                        let l = Rc::new(std::cell::RefCell::new(l.borrow().copy()));
+                        let l = ListCell::new_rc(l.borrow().copy());
                         self.adopt_overlay_list(id, &l)?;
                         let value = Value::List(l.clone());
                         self.gc_retain(&value);
@@ -1224,7 +1224,7 @@ impl Vm {
                 if self.is_mutable_appearance_obj(k, ty) {
                     match v {
                         Value::Null => Value::list(Vec::new()),
-                        Value::List(l) => Value::List(Rc::new(std::cell::RefCell::new(l.borrow().copy()))),
+                        Value::List(l) => Value::List(ListCell::new_rc(l.borrow().copy())),
                         other => {
                             let snap = self.appearance_snapshot(&other, true)?;
                             if matches!(snap, Value::Null) {
@@ -1237,7 +1237,7 @@ impl Vm {
                 } else {
                     let l = match v {
                         Value::Null => Value::list(Vec::new()),
-                        Value::List(l) => Value::List(Rc::new(std::cell::RefCell::new(l.borrow().copy()))),
+                        Value::List(l) => Value::List(ListCell::new_rc(l.borrow().copy())),
                         other => Value::list(vec![other]),
                     };
                     if let Value::List(r) = &l {
@@ -1248,7 +1248,7 @@ impl Vm {
             } else {
                 let l = match v {
                     Value::Null => Value::list(Vec::new()),
-                    Value::List(l) => Value::List(Rc::new(std::cell::RefCell::new(l.borrow().copy()))),
+                    Value::List(l) => Value::List(ListCell::new_rc(l.borrow().copy())),
                     other => Value::list(vec![other]),
                 };
                 if sym == sym::FILTERS {
@@ -1315,7 +1315,7 @@ impl Vm {
         let kind = if sym == sym::SCREEN { ClientList::Screen } else { ClientList::Images };
         let mut list = DmList::default();
         list.set_client_list(id, kind);
-        let list = Rc::new(std::cell::RefCell::new(list));
+        let list = ListCell::new_rc(list);
         self.gc_assign_own_sym(id, sym, Value::List(list.clone()));
         if let Some(value @ Value::List(_)) = initial {
             self.append_client_display_list(&list, &value)?;
@@ -1444,7 +1444,7 @@ impl Vm {
         if frame == f.id {
             return self.read(f, &t.place);
         }
-        let Some(owner) = self.live_frames.get(&frame).map(|live| live.ptr) else { return Ok(Value::Null) };
+        let Some(owner) = self.live_frame(frame).map(|live| live.ptr) else { return Ok(Value::Null) };
         // SAFETY: registered frames stay in place until their call returns,
         // when they unregister; nothing else borrows them during this read.
         let owner: &Frame = unsafe { &*owner };
@@ -1459,7 +1459,7 @@ impl Vm {
         if frame == f.id {
             return self.write(f, &t.place, v);
         }
-        let Some(owner) = self.live_frames.get(&frame).map(|live| live.ptr) else { return Ok(()) };
+        let Some(owner) = self.live_frame(frame).map(|live| live.ptr) else { return Ok(()) };
         // SAFETY: as in pointer_read.
         let owner: &mut Frame = unsafe { &mut *owner };
         self.write(owner, &t.place, v)
@@ -1541,7 +1541,7 @@ impl Vm {
                         let mut list = DmList::default();
                         list.items = items.into();
                         list.set_args_of(f.id);
-                        *slot = Some(Rc::new(std::cell::RefCell::new(list)));
+                        *slot = Some(ListCell::new_rc(list));
                         f.args_used.set(true);
                     }
                     let list = slot.as_ref().unwrap().clone();
@@ -1549,7 +1549,7 @@ impl Vm {
                 }
                 Special::Global => Value::Global,
                 Special::Callee | Special::Caller => {
-                    let here = self.frame_stack.iter().rposition(|id| *id == f.id);
+                    let here = self.frame_stack.iter().rposition(|live| live.id == f.id);
                     match (here, s) {
                         (Some(i), Special::Callee) => self.make_callee(i)?,
                         (Some(i), _) if i > 0 => self.make_callee(i - 1)?,
@@ -1792,7 +1792,7 @@ impl Vm {
         if target == owner {
             return None;
         }
-        self.live_frames.get(&target).and_then(|frame| frame.args_backing.clone())
+        self.live_frame(target).and_then(|frame| frame.args_backing.clone())
     }
 
     pub fn list_get(&mut self, l: &ListRef, i: &Value) -> RtResult<Value> {
@@ -1911,7 +1911,7 @@ impl Vm {
     }
 
     fn args_index_read(&mut self, list: &ListRef, frame: u64, key: &Value) -> RtResult<Value> {
-        if !self.live_frames.contains_key(&frame) {
+        if !self.has_live_frame(frame) {
             return match key {
                 Value::Num(_) => err("list index out of bounds"),
                 _ => err("bad index"),
@@ -1938,7 +1938,7 @@ impl Vm {
         if frame == current.id {
             return self.args_frame_write(current, n, value);
         }
-        let Some(ptr) = self.live_frames.get(&frame).map(|live| live.ptr) else {
+        let Some(ptr) = self.live_frame(frame).map(|live| live.ptr) else {
             return err("list index out of bounds");
         };
         // SAFETY: a registered frame stays in place until it returns. This is

@@ -389,6 +389,13 @@ fn read_obj_var_readonly<'a>(vm: &'a Vm, id: ObjId, field: &str) -> Option<&'a V
 /// exist as live global objects whose `initialized` var is still `0` or `null`.
 /// Purely inspects existing VM vars with no DM proc calls or side effects.
 pub(crate) fn world_subsystems_initializing(vm: &Vm) -> bool {
+    if let Some(master_sym) = vm.sym_opt("Master") {
+        if let Some(id) = vm.globals.get(&master_sym).and_then(Value::as_ref) {
+            if matches!(read_obj_var_readonly(vm, id, "current_initializing_subsystem"), Some(Value::Ref(_))) {
+                return true;
+            }
+        }
+    }
     let Some(init_sym) = vm.sym_opt("initialized") else {
         return false;
     };

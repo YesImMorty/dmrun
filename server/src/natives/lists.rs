@@ -26,7 +26,7 @@ pub(super) fn params_list(text: &str) -> Value {
             list.assoc.insert(kkey, value);
         }
     }
-    Value::List(Rc::new(std::cell::RefCell::new(list)))
+    Value::List(crate::value::ListCell::new_rc(list))
 }
 
 fn decode_param_text(text: &str) -> Value {
@@ -479,7 +479,7 @@ impl Vm {
                             }
                         }
                     }
-                    Value::List(Rc::new(std::cell::RefCell::new(c)))
+                    Value::List(crate::value::ListCell::new_rc(c))
                 } else {
                     let mode = self.gc_list_mode(l);
                     let tracked = mode != crate::gc::GcListMode::None;

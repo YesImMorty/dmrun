@@ -105,7 +105,9 @@ pub struct TypeDefaults {
     pub syms: Rc<[Sym]>,
     layouts: Rc<VarLayouts>,
     low_slots: Rc<[u16]>,
+    high_table: Rc<[u16]>,
     pub(crate) blocks: Box<[Rc<[Value]>]>,
+    pub(crate) initial_name: Option<Text>,
 }
 
 impl TypeDefaults {
@@ -147,10 +149,38 @@ impl TypeDefaults {
         &self.low_slots
     }
 
+    pub(crate) fn high_table(&self) -> &Rc<[u16]> {
+        &self.high_table
+    }
+
     #[inline]
     fn index(&self, k: Sym) -> Option<usize> {
-        if let Some(&slot) = self.low_slots.get(k.0 as usize) {
-            return (slot != u16::MAX).then_some(slot as usize);
+        let table = &self.high_table;
+        if k.0 < 256 {
+            if let Some(&slot) = self.low_slots.get(k.0 as usize) {
+                return (slot != u16::MAX).then_some(slot as usize);
+            }
+            if !self.low_slots.is_empty() || !table.is_empty() {
+                return None;
+            }
+            return self.syms.binary_search(&k).ok();
+        }
+        if !table.is_empty() {
+            let mask = table.len() - 1;
+            let mut h = (k.0.wrapping_mul(0x9e37_79b1) >> 16) as usize & mask;
+            loop {
+                let slot = unsafe { *table.get_unchecked(h) };
+                if slot == u16::MAX {
+                    return None;
+                }
+                if unsafe { *self.syms.get_unchecked(slot as usize) } == k {
+                    return Some(slot as usize);
+                }
+                h = (h + 1) & mask;
+            }
+        }
+        if !self.low_slots.is_empty() && self.syms.len() < u16::MAX as usize {
+            return None;
         }
         self.syms.binary_search(&k).ok()
     }
@@ -1160,6 +1190,7 @@ pub struct Frame {
 /// identity also lets the scheduler remove frames if that coroutine unwinds.
 #[derive(Clone)]
 pub(crate) struct LiveFrame {
+    pub(crate) id: u64,
     pub(crate) ptr: *mut Frame,
     pub(crate) task: Option<u64>,
     pub(crate) args_backing: Option<ListRef>,
@@ -1216,7 +1247,7 @@ impl Frame {
                 let mut backing = DmList::default();
                 backing.items = source.borrow().items.clone();
                 backing.set_args_of(frame.id);
-                Rc::new(std::cell::RefCell::new(backing))
+                ListCell::new_rc(backing)
             });
             frame.args_used = std::cell::Cell::new(frame.args_backing.is_some());
         } else {
@@ -1395,6 +1426,8 @@ impl std::ops::Deref for VmContext {
     fn deref(&self)->&dm::Context{match self{Self::Boot(c)=>c,Self::Generation(c)=>c}}
 }
 
+pub(crate) const PROC_DISPATCH_L1_SIZE: usize = 8192;
+
 pub struct Vm {
     pub(crate) headless: bool,
     pub ctx: VmContext,
@@ -1449,6 +1482,9 @@ pub struct Vm {
     /// tick never exceeds `GC_TICK_BUDGET` across repeated task/statement calls.
     pub(crate) gc_budget_tick: u64,
     pub(crate) gc_budget_spent: std::time::Duration,
+    /// Set to `tick_count` once tick GC budget is exhausted on this tick so
+    /// subsequent statement-end checks skip `gc_tick_budget()` (`Instant::now`).
+    pub(crate) gc_exhausted_tick: u64,
     /// Tasks currently running their own Del()/collection chain.
     pub(crate) gc_collecting: HashSet<u64>,
     /// Temporary roots that belong to code running outside a coroutine.
@@ -1467,8 +1503,9 @@ pub struct Vm {
     /// Set if `gc_invalidate()` was invoked during a deferred batch (e.g. reentrant list borrow).
     pub(crate) gc_deferred_invalidate: bool,
     /// One machine-word count per list retained in DM storage.
+    pub(crate) gc_list_gen: u32,
     pub(crate) gc_lists: crate::gc::StoredLists,
-    pub(crate) gc_list_links: HashMap<usize, std::rc::Weak<RefCell<DmList>>>,
+    pub(crate) gc_list_links: HashMap<usize, std::rc::Weak<ListCell>>,
     /// Number of scanned DM storage references to each pointer identity.
     pub(crate) gc_pointers: HashMap<usize, usize>,
     /// Sparse expression aliases: aligned pointer identities and low-bit-tagged list identities.
@@ -1517,7 +1554,7 @@ pub struct Vm {
     file_refs: std::cell::RefCell<RefInterner<ResourceName>>,
     pub(crate) resource_refs: std::cell::RefCell<RefInterner<ResourceName>>,
     pub(crate) proc_refs: std::cell::RefCell<RefInterner<Rc<ProcRef>>>,
-    pub(crate) list_refs: std::cell::RefCell<HashMap<usize, std::rc::Weak<std::cell::RefCell<DmList>>>>,
+    pub(crate) list_refs: std::cell::RefCell<HashMap<usize, std::rc::Weak<ListCell>>>,
     pub(crate) list_refs_gc_at: std::cell::Cell<usize>,
     pub(crate) var_inits: HashMap<NodeIndex, Rc<Vec<VarInit>>>,
     pub(crate) type_defaults: HashMap<NodeIndex, Rc<TypeDefaults>>,
@@ -1530,10 +1567,12 @@ pub struct Vm {
     pub(crate) depth: usize,
     /// DM call stack (type, proc) for diagnostics.
     pub(crate) call_stack: Vec<(NodeIndex, &'static str)>,
-    /// Proc calls in progress by Frame id, for pointers to their locals.
-    pub(crate) live_frames: HashMap<u64, LiveFrame>,
-    /// Frame ids of the proc calls in progress, outermost first.
-    pub(crate) frame_stack: Vec<u64>,
+    /// Live proc call frames in progress, outermost first.
+    pub(crate) frame_stack: Vec<LiveFrame>,
+    /// Cached lowest (z, y, x) turf coords per area for O(1) `area.x/y/z` reads.
+    pub(crate) area_var_coords_cache: RefCell<HashMap<ObjId, (i32, i32, i32)>>,
+    /// Placed movables with non-default bounds, avoiding full-world scans on `world.maxz++`.
+    pub(crate) non_default_bounds: HashSet<ObjId>,
     pub(crate) world_tick_cache: Option<bool>,
     /// While a client's Stat() runs: the panel stat() writes to and the panels so far.
     pub(crate) stat_collect: Option<(String, Vec<(String, Vec<serde_json::Value>)>)>,
@@ -1601,6 +1640,9 @@ pub struct Vm {
     pub(crate) compiled_procs: HashMap<(NodeIndex, usize, &'static str), Option<Rc<crate::vm_code::CProc>>>,
     pub(crate) proc_ids: HashMap<(NodeIndex, usize, Sym), u32>,
     pub(crate) proc_dispatch: HashMap<(NodeIndex, Sym), Option<u32>>,
+    /// Direct-mapped L1 cache for `resolve_proc_dispatch`: `(layout_idx, sym, encoded_proc_id)`.
+    /// Empty sentinel: `layout_idx == u32::MAX`. `encoded_proc_id == u32::MAX` encodes `None`.
+    pub(crate) proc_dispatch_l1: Box<[(u32, u32, u32); PROC_DISPATCH_L1_SIZE]>,
     pub(crate) proc_entries: Vec<CompiledProcEntry>,
     pub(crate) value_vec_pool: Vec<Vec<Value>>,
     pub(crate) vm_stats: crate::vm_code::VmStats,
@@ -1690,7 +1732,7 @@ pub(crate) struct Caches {
     var_layouts: Rc<VarLayouts>,
     empty_inits: Rc<Vec<VarInit>>,
     synthesized_name_types: HashSet<NodeIndex>,
-    default_keys: HashMap<Rc<[Sym]>, Rc<[u16]>>,
+    default_keys: HashMap<Rc<[Sym]>, (Rc<[u16]>, Rc<[u16]>)>,
     default_blocks: HashMap<u64, Vec<Rc<[Value]>>>,
     default_maps: HashMap<u64, Vec<Rc<TypeDefaults>>>,
     inherited_literals: HashMap<usize, Value>,
@@ -1995,7 +2037,7 @@ impl Vm {
 
     /// `ref(list)`: unique among live lists (BYOND gives each list its own
     /// reference; tg keys element instances on it). Keeps a weak entry for `locate()`.
-    pub fn list_ref_string(&self, l: &Rc<std::cell::RefCell<DmList>>) -> String {
+    pub fn list_ref_string(&self, l: &ListRef) -> String {
         let key = Rc::as_ptr(l) as usize >> 3;
         let mut refs = self.list_refs.borrow_mut();
         if refs.len() >= self.list_refs_gc_at.get() && !refs.contains_key(&key) {

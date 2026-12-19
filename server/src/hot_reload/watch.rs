@@ -1,7 +1,8 @@
 //! All filesystem traversal and frontend work runs off the world thread.
 use super::sources::{ParseError, ParseOutcome, Sources};
 use super::{now_epoch_ms, Action, Admin, Batch, Command, Diagnostic, HotReloadConfig};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::fast::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
@@ -33,7 +34,7 @@ pub(super) struct Watch {
     client_dist_dir: PathBuf,
     client_index_file: PathBuf,
     client_dist_present: bool,
-    fixed: BTreeMap<PathBuf, Kind>,
+    fixed: HashMap<PathBuf, Kind>,
     entries: HashMap<PathBuf, Option<Stamp>>,
     root_dirs: HashMap<PathBuf, (SystemTime, Vec<PathBuf>, Vec<PathBuf>)>,
     client_dirs: HashMap<PathBuf, (SystemTime, Vec<PathBuf>, Vec<PathBuf>)>,
@@ -67,7 +68,7 @@ impl Watch {
         let client = crate::net::client_dir();
         let client_dist_dir = client.join("dist");
         let client_index_file = client.join("index.html");
-        let mut fixed = BTreeMap::new();
+        let mut fixed = HashMap::default();
         files.for_each(|p| {
             if p.extension().is_some_and(|ext| ext == "dm") {
                 fixed.insert(root.join(p), Kind::Source);
@@ -87,16 +88,16 @@ impl Watch {
             client_index_file,
             client_dist_present: false,
             fixed,
-            entries: HashMap::new(),
-            root_dirs: HashMap::new(),
-            client_dirs: HashMap::new(),
+            entries: HashMap::default(),
+            root_dirs: HashMap::default(),
+            client_dirs: HashMap::default(),
             cached_dirs: Vec::new(),
             cached_files: Vec::new(),
             cached_include_client: false,
             watch_list_dirty: true,
-            failed: HashSet::new(),
+            failed: HashSet::default(),
             active_errors: BTreeMap::new(),
-            pending_sources: HashSet::new(),
+            pending_sources: HashSet::default(),
             boot,
             sources,
             fonts,
@@ -138,7 +139,7 @@ impl Watch {
         &mut self,
         dir: &Path,
         client: bool,
-        found: &mut BTreeMap<PathBuf, Kind>,
+        found: &mut HashMap<PathBuf, Kind>,
         watched_dirs: &mut Vec<CachedDir>,
     ) {
         let Ok(time) = dir.metadata().and_then(|m| m.modified()) else {
@@ -232,7 +233,10 @@ impl Watch {
         {
             self.rebuild_count += 1;
         }
-        let mut paths = BTreeMap::new();
+        let mut paths = HashMap::with_capacity_and_hasher(
+            self.cached_files.len().max(self.fixed.len()),
+            Default::default(),
+        );
         let mut watched_dirs = Vec::with_capacity(self.cached_dirs.len());
         let root = self.root.clone();
         self.discover(&root, false, &mut paths, &mut watched_dirs);
@@ -264,7 +268,9 @@ impl Watch {
             }
         }
         self.cached_dirs = watched_dirs;
-        self.cached_files = paths.into_iter().collect();
+        let mut cached_files: Vec<(PathBuf, Kind)> = paths.into_iter().collect();
+        cached_files.sort_unstable_by(|a, b| a.0.as_os_str().as_encoded_bytes().cmp(b.0.as_os_str().as_encoded_bytes()));
+        self.cached_files = cached_files;
         self.cached_include_client = include_client;
         self.watch_list_dirty = false;
     }
@@ -286,7 +292,10 @@ impl Watch {
         let is_full_scan = explicit.is_none();
         let force = explicit.is_some();
         let scan_files: Vec<(PathBuf, Kind)> = if let Some(names) = explicit {
-            let mut paths = BTreeMap::new();
+            let mut paths = HashMap::with_capacity_and_hasher(
+            self.cached_files.len().max(self.fixed.len()),
+            Default::default(),
+        );
             for name in names {
                 let path = Path::new(&name);
                 let rel = path.strip_prefix(&self.root).unwrap_or(path);

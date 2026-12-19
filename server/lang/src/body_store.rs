@@ -3,7 +3,7 @@
 //! packed; the first evaluation or compilation materializes one immutable slab.
 //! Compiled images retain these slabs and their shared dictionary. The cache
 //! checks the compiler schema and payload digest before restoring either.
-use std::collections::HashMap;
+use crate::FastMap;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,11 +13,22 @@ use crate::Location;
 
 type Dictionary = Arc<OnceLock<Box<[Ident2]>>>;
 
-#[derive(Default)]
 pub(crate) struct Names {
-    ids: HashMap<Ident2, usize>,
+    ids: FastMap<Ident2, usize>,
     words: Vec<Ident2>,
     dictionary: Dictionary,
+    ptr_cache: Box<[(usize, u32); 512]>,
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Self {
+            ids: FastMap::default(),
+            words: Vec::new(),
+            dictionary: Dictionary::default(),
+            ptr_cache: Box::new([(0, 0); 512]),
+        }
+    }
 }
 
 impl Names {
@@ -30,13 +41,26 @@ impl Names {
 
     fn insert(&mut self, owned: Ident2) -> usize {
         let index = self.words.len();
+        let ptr = owned.ptr_id();
         self.ids.insert(owned.clone(), index);
         self.words.push(owned);
+        self.ptr_cache[(ptr >> 5) & 511] = (ptr, index as u32);
         index
     }
 
+    #[inline]
     fn shared_index(&mut self, word: &Ident2) -> usize {
-        self.ids.get(word).copied().unwrap_or_else(|| self.insert(word.clone()))
+        let ptr = word.ptr_id();
+        let slot = (ptr >> 5) & 511;
+        let cached = self.ptr_cache[slot];
+        if cached.0 == ptr {
+            return cached.1 as usize;
+        }
+        let index = self.ids.get(word).copied().unwrap_or_else(|| self.insert(word.clone()));
+        if self.words[index].ptr_id() == ptr {
+            self.ptr_cache[slot] = (ptr, index as u32);
+        }
+        index
     }
 
     pub(crate) fn intern_shared(&mut self, word: &Ident2) -> Ident2 {
@@ -74,7 +98,7 @@ impl BodyExpr {
     pub(crate) fn rewrite_arena(
         &self,
         names: &mut Names,
-        visited: &mut std::collections::HashSet<usize>,
+        visited: &mut crate::FastSet<usize>,
         visit: &mut impl FnMut(&mut Expression),
     ) {
         let key = Arc::as_ptr(&self.arena) as usize;

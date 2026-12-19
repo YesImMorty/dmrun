@@ -1,6 +1,7 @@
 //! Filesystem observations that can change the preprocessed program.
 use crate::paths::{extension_is, CaseCache};
-use std::collections::{BTreeMap, HashMap};
+use crate::FastMap;
+use std::collections::HashMap;
 use std::io::Read;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -13,12 +14,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Dependencies {
     unstable: bool,
-    parents: BTreeMap<PathBuf, Option<PathBuf>>,
-    files: BTreeMap<PathBuf, Option<Stamp>>,
-    probes: BTreeMap<PathBuf, bool>,
+    parents: FastMap<PathBuf, Option<PathBuf>>,
+    files: FastMap<PathBuf, Option<Stamp>>,
+    probes: FastMap<PathBuf, bool>,
     // Path equality normalizes repeated separators and interior dots. Resource
     // literals retain their spelling in DM, even for the same filesystem entry.
-    resources: BTreeMap<OsString, Option<PathBuf>>,
+    resources: FastMap<OsString, Option<PathBuf>>,
 }
 
 /// Metadata used by the live watcher. Even Unix change times can alias
@@ -109,6 +110,17 @@ impl Dependencies {
 
     pub(crate) fn file_stamp(&self, path: &Path) -> Option<FileStamp> {
         Some(self.files.get(path)?.as_ref()?.file)
+    }
+
+    pub(crate) fn canonical_file_path(&self, path: &Path) -> Option<PathBuf> {
+        let stamp = self.files.get(path)?.as_ref()?;
+        if let Some(target) = &stamp.target {
+            return Some(target.clone());
+        }
+        let name = path.file_name()?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let canon_parent = self.parents.get(parent)?.as_ref()?;
+        Some(canon_parent.join(name))
     }
 
     pub(crate) fn probe(&mut self, path: &Path, present: bool) {

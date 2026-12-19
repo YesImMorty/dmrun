@@ -114,7 +114,13 @@ impl Default for ShortIntern {
 impl ShortIntern {
     #[inline]
     fn get_or_insert(&mut self, s: &str, existing_rc: Option<&Rc<str>>) -> Option<Text> {
-        if let Some(node) = self.map.get(s).and_then(Weak::upgrade) {
+        if let Some(slot) = self.map.get_mut(s) {
+            if let Some(node) = slot.upgrade() {
+                return Some(Text(node));
+            }
+            let rc = existing_rc.cloned().unwrap_or_else(|| Rc::from(s));
+            let node = Rc::new(Node::Plain { text: rc, hash: Cell::new(0), markers: Cell::new(u32::MAX) });
+            *slot = Rc::downgrade(&node);
             return Some(Text(node));
         }
         if self.map.len() >= self.next_prune
@@ -700,6 +706,22 @@ impl Text {
     pub fn dm_eq(&self, other: &Text) -> bool {
         if Rc::ptr_eq(&self.0, &other.0) {
             return true;
+        }
+        if let (Node::Plain { text: a, hash: ha, .. }, Node::Plain { text: b, hash: hb, .. }) =
+            (&*self.0, &*other.0)
+        {
+            if a.len() != b.len() {
+                return false;
+            }
+            if Rc::ptr_eq(a, b) {
+                return true;
+            }
+            let ha = ha.get();
+            let hb = hb.get();
+            if ha != 0 && hb != 0 && ha != hb {
+                return false;
+            }
+            return &**a == &**b;
         }
         let ha = self.cached_hash();
         let hb = other.cached_hash();

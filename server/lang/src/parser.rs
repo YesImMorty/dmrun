@@ -7,7 +7,7 @@
 use crate::ast::*;
 use crate::lexer::{LocatedToken, Punctuation, StrLit, Token};
 use crate::objtree::{DocCollection, ObjectTree, ObjectTreeBuilder, ProcDeclBuilder, ProcFlags, ProcReturnType};
-use crate::{Context, DMError, Location, SyntaxMode, SyntaxState};
+use crate::{Context, DMError, FastSet, Location, SyntaxMode, SyntaxState};
 
 mod expr;
 mod stmt;
@@ -22,7 +22,9 @@ pub struct Parser<'ctx> {
     tree: ObjectTreeBuilder,
     names: crate::body_store::Names,
     body: crate::body_store::BodyBuilder,
-    type_paths: std::collections::HashSet<std::sync::Arc<[Ident]>>,
+    type_paths: FastSet<std::sync::Arc<[Ident]>>,
+    empty_type_path: std::sync::Arc<[Ident]>,
+    list_type_path: std::sync::Arc<[Ident]>,
     had_error: bool,
     ternary_depth: usize,
     ternary_bases: Vec<usize>,
@@ -32,48 +34,91 @@ pub struct Parser<'ctx> {
     relative_procs: std::collections::BTreeSet<(crate::objtree::NodeIndex, usize)>,
 }
 
+// Pull tokens in monomorphic batches so LLVM can inline the concrete
+// IndentProcessor -> Preprocessor -> Lexer chain across one trait-object call.
+trait TokenSource {
+    fn fill(
+        &mut self,
+        buffer: &mut Vec<(LocatedToken, SyntaxState)>,
+        current_syntax: &mut SyntaxState,
+        count: usize,
+    ) -> bool;
+}
+
+impl<I: Iterator<Item = LocatedToken>> TokenSource for I {
+    fn fill(
+        &mut self,
+        buffer: &mut Vec<(LocatedToken, SyntaxState)>,
+        current_syntax: &mut SyntaxState,
+        count: usize,
+    ) -> bool {
+        for _ in 0..count {
+            let token = loop {
+                match self.next() {
+                    Some(LocatedToken { token: Token::DocComment(_), .. }) => continue,
+                    Some(LocatedToken { token: Token::Pragma(state), .. }) => {
+                        *current_syntax = state;
+                        continue;
+                    }
+                    Some(tok) => break tok,
+                    None => {
+                        let location = buffer.last().map_or(Location::builtins(), |(t, _)| t.location);
+                        buffer.push((LocatedToken { location, token: Token::Eof }, *current_syntax));
+                        return true;
+                    }
+                }
+            };
+            let is_eof = matches!(token.token, Token::Eof);
+            buffer.push((token, *current_syntax));
+            if is_eof {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 // Most lookahead is two tokens. A ternary can inspect the rest of its
 // expression and a speculative for-header can rewind. Keep absolute positions
 // for both, retiring prefixes only at committed declaration boundaries.
 struct TokenWindow<'a> {
-    input: Box<dyn Iterator<Item = LocatedToken> + 'a>,
-    buffer: std::collections::VecDeque<(LocatedToken, SyntaxState)>,
+    input: Box<dyn TokenSource + 'a>,
+    buffer: Vec<(LocatedToken, SyntaxState)>,
     current_syntax: SyntaxState,
     start: usize,
     eof: bool,
 }
 
 impl TokenWindow<'_> {
+    #[inline]
     fn ensure(&mut self, pos: usize) {
-        while !self.eof && pos >= self.start + self.buffer.len() {
-            let location = self.buffer.back().map_or(Location::builtins(), |(t, _)| t.location);
-            let token = loop {
-                match self.input.next() {
-                    Some(LocatedToken { token: Token::DocComment(_), .. }) => continue,
-                    Some(LocatedToken { token: Token::Pragma(state), .. }) => {
-                        self.current_syntax = state;
-                        continue;
-                    }
-                    Some(tok) => break tok,
-                    None => break LocatedToken { location, token: Token::Eof },
-                }
-            };
-            self.eof = matches!(token.token, Token::Eof);
-            self.buffer.push_back((token, self.current_syntax));
+        if !self.eof && pos >= self.start + self.buffer.len() {
+            self.fill_slow(pos);
         }
     }
 
+    #[cold]
+    fn fill_slow(&mut self, pos: usize) {
+        while !self.eof && pos >= self.start + self.buffer.len() {
+            let need = (pos + 1 - (self.start + self.buffer.len())).max(256);
+            self.eof = self.input.fill(&mut self.buffer, &mut self.current_syntax, need);
+        }
+    }
+
+    #[inline]
     fn get(&self, pos: usize) -> Option<&LocatedToken> {
         self.buffer.get(pos - self.start).map(|(tok, _)| tok)
     }
 
+    #[inline]
     fn syntax_at(&self, pos: usize) -> SyntaxState {
         self.buffer.get(pos - self.start).map_or(self.current_syntax, |(_, syn)| *syn)
     }
 
     fn retire(&mut self, pos: usize) {
-        if pos - self.start >= 1024 {
-            self.buffer.drain(..pos - self.start);
+        let drop_count = pos - self.start;
+        if drop_count >= 1024 {
+            self.buffer.drain(..drop_count);
             self.start = pos;
         }
     }
@@ -103,7 +148,7 @@ impl<'ctx> Parser<'ctx> {
     {
         let mut tokens = TokenWindow {
             input: Box::new(input.into_iter()),
-            buffer: Default::default(),
+            buffer: Vec::with_capacity(1088),
             current_syntax: SyntaxState::default(),
             start: 0,
             eof: false,
@@ -113,9 +158,15 @@ impl<'ctx> Parser<'ctx> {
         if builtins {
             tree.register_builtins();
         }
+        let empty_type_path: std::sync::Arc<[Ident]> = std::sync::Arc::from([]);
+        let list_type_path: std::sync::Arc<[Ident]> = std::sync::Arc::from([String::from("list")]);
+        let mut type_paths = FastSet::default();
+        type_paths.insert(empty_type_path.clone());
+        type_paths.insert(list_type_path.clone());
         Self {
             ctx, tokens, tree, pos: 0, had_error: false,
-            names: Default::default(), body: Default::default(), type_paths: Default::default(),
+            names: Default::default(), body: Default::default(), type_paths,
+            empty_type_path, list_type_path,
             ternary_depth: 0, ternary_bases: Vec::new(), paren_depth: 0,
             c_switch_counter: 0,
             has_relative_prefabs: false,
@@ -283,7 +334,7 @@ impl<'ctx> Parser<'ctx> {
         }
     }
 
-    fn parse_member_vars(&mut self, owner: &str, prefix: &[String], location: Location) {
+    fn parse_member_vars(&mut self, owner: &str, prefix: &[Ident2], location: Location) {
         let mut components = prefix.to_vec();
         let path = self.parse_decl_path();
         for part in &path.segments { self.tree.enter_declaration(Some(part)); }
@@ -339,7 +390,7 @@ impl<'ctx> Parser<'ctx> {
             let mut path = self.parse_decl_path();
             self.finish_operator_name(&mut path);
             for part in &path.segments { self.tree.enter_declaration(Some(part)); }
-            let flags = if path.segments.first().map(String::as_str) == Some("final") && path.segments.len() > 1 {
+            let flags = if path.segments.first().map(Ident2::as_str) == Some("final") && path.segments.len() > 1 {
                 path.segments.remove(0);
                 Some(ProcFlags::FINAL)
             } else {
@@ -350,7 +401,7 @@ impl<'ctx> Parser<'ctx> {
                 return;
             };
             let owner = self.owner_path(current_type, &path, &path.segments);
-            self.parse_proc_tail(&owner, name, Some(kind), flags, location);
+            self.parse_proc_tail(&owner, &name, Some(kind), flags, location);
             return;
         }
 
@@ -387,7 +438,7 @@ impl<'ctx> Parser<'ctx> {
                 Some(i) => (i + 1, if path.segments[i] == "verb" { Some(ProcDeclKind::Verb) } else { Some(ProcDeclKind::Proc) }),
                 None => (path.segments.len() - 1, group),
             };
-            let flags = if path.segments.get(name_index).map(String::as_str) == Some("final") && name_index + 1 < path.segments.len() {
+            let flags = if path.segments.get(name_index).map(Ident2::as_str) == Some("final") && name_index + 1 < path.segments.len() {
                 name_index += 1;
                 Some(ProcFlags::FINAL)
             } else {
@@ -397,10 +448,10 @@ impl<'ctx> Parser<'ctx> {
                 self.error("expected a proc name");
                 return;
             }
-            let name = std::mem::take(&mut path.segments[name_index]);
+            let name = path.segments[name_index].clone();
             let owner_end = marker.unwrap_or(name_index);
             let owner = self.owner_path(current_type, &path, &path.segments[..owner_end]);
-            self.parse_proc_tail(&owner, name, kind, flags, location);
+            self.parse_proc_tail(&owner, &name, kind, flags, location);
             return;
         }
 
@@ -434,7 +485,7 @@ impl<'ctx> Parser<'ctx> {
         }
     }
 
-    fn parse_proc_tail(&mut self, owner: &str, name: String, kind: Option<ProcDeclKind>, flags: Option<ProcFlags>, location: Location) {
+    fn parse_proc_tail(&mut self, owner: &str, name: &str, kind: Option<ProcDeclKind>, flags: Option<ProcFlags>, location: Location) {
         let outer_relative = std::mem::take(&mut self.has_relative_prefabs);
         self.expect_punct(Punctuation::LParen, "`(` after proc name");
         let parameters = self.parse_parameters();
@@ -451,11 +502,11 @@ impl<'ctx> Parser<'ctx> {
         std::mem::take(&mut self.body).finish();
         let ty = self.tree.require_type(location, owner);
         let declaration = kind.map(|kind| ProcDeclBuilder::new(kind, flags));
-        if let Err(error) = self.tree.register_proc(self.ctx, location, ty, &name, declaration, parameters, return_type, code, None) {
+        if let Err(error) = self.tree.register_proc(self.ctx, location, ty, name, declaration, parameters, return_type, code, None) {
             error.register(self.ctx);
             self.had_error = true;
         } else if self.has_relative_prefabs {
-            self.relative_procs.insert((ty, self.tree.proc_slot(ty, &name)));
+            self.relative_procs.insert((ty, self.tree.proc_slot(ty, name)));
         }
         self.has_relative_prefabs = outer_relative;
     }
@@ -491,7 +542,7 @@ impl<'ctx> Parser<'ctx> {
             _ => None,
         };
         let mut segments = Vec::new();
-        if let Some((name, _)) = self.take_ident() {
+        if let Some(name) = self.take_shared_ident() {
             segments.push(name);
         }
         loop {
@@ -512,8 +563,8 @@ impl<'ctx> Parser<'ctx> {
                 _ => break,
             };
             self.advance();
-            match self.take_ident() {
-                Some((name, _)) => segments.push(name),
+            match self.take_shared_ident() {
+                Some(name) => segments.push(name),
                 None => {
                     self.error(format!("expected a name after path separator"));
                     break;
@@ -524,7 +575,7 @@ impl<'ctx> Parser<'ctx> {
         DeclPath { first, segments }
     }
 
-    fn owner_path<'a>(&self, current_type: &'a str, path: &DeclPath, tail: &[String]) -> std::borrow::Cow<'a, str> {
+    fn owner_path<'a>(&self, current_type: &'a str, path: &DeclPath, tail: &[Ident2]) -> std::borrow::Cow<'a, str> {
         let shorthand = path.segments.is_empty() || path.segments.first().is_some_and(|part| matches!(part.as_str(), "proc" | "verb" | "var"));
         let base = if path.first == Some(PathOp::Slash) && !shorthand { "" } else { current_type };
         if tail.is_empty() { return base.into(); }
@@ -540,16 +591,22 @@ impl<'ctx> Parser<'ctx> {
     }
 
     fn type_path(&mut self, path: &[Ident]) -> std::sync::Arc<[Ident]> {
+        if path.is_empty() {
+            return self.empty_type_path.clone();
+        }
         if let Some(shared) = self.type_paths.get(path) { return shared.clone(); }
         let shared = std::sync::Arc::<[Ident]>::from(path);
         self.type_paths.insert(shared.clone());
         shared
     }
 
-    fn var_type_from_components(&mut self, components: &[String]) -> VarType {
+    fn var_type_from_components(&mut self, components: &[Ident2]) -> VarType {
         let mut flags = VarTypeFlags::empty();
-        let mut filtered: Option<Vec<Ident>> = None;
-        for (i, component) in components.iter().enumerate() {
+        if components.is_empty() {
+            return VarType { flags, type_path: self.empty_type_path.clone(), input_type: InputType::empty() };
+        }
+        let mut path_parts: Vec<Ident> = Vec::new();
+        for component in components {
             let flag = match component.as_str() {
                 "static" | "global" => VarTypeFlags::STATIC,
                 "const" => VarTypeFlags::CONST,
@@ -558,17 +615,18 @@ impl<'ctx> Parser<'ctx> {
                 "private" => VarTypeFlags::PRIVATE,
                 "protected" => VarTypeFlags::PROTECTED,
                 _ => {
-                    if let Some(path) = &mut filtered {
-                        path.push(component.clone());
-                    }
+                    path_parts.push(component.as_str().to_owned());
                     continue;
                 }
             };
             flags |= flag;
-            filtered.get_or_insert_with(|| components[..i].to_vec());
         }
-        let type_path = filtered.as_deref().unwrap_or(components);
-        VarType { flags, type_path: self.type_path(type_path), input_type: InputType::empty() }
+        let type_path = if path_parts.len() == 1 && path_parts[0] == "list" {
+            self.list_type_path.clone()
+        } else {
+            self.type_path(&path_parts)
+        };
+        VarType { flags, type_path, input_type: InputType::empty() }
     }
 
     fn parse_var_list(&mut self, allow_multiple: bool) -> Vec<VarStatement> {
@@ -576,12 +634,12 @@ impl<'ctx> Parser<'ctx> {
         self.parse_var_list_tail(var_type, name, allow_multiple)
     }
 
-    fn parse_var_list_tail(&mut self, mut var_type: VarType, mut name: String, allow_multiple: bool) -> Vec<VarStatement> {
+    fn parse_var_list_tail(&mut self, mut var_type: VarType, mut name: Ident2, allow_multiple: bool) -> Vec<VarStatement> {
         let mut result = Vec::with_capacity(1);
         loop {
             let suffix = self.parse_var_suffix();
             if suffix.list.iter().any(Option::is_none) && var_type.type_path.is_empty() {
-                var_type.type_path = self.type_path(&["list".into()]);
+                var_type.type_path = self.list_type_path.clone();
             }
             if self.at_ident("as") {
                 var_type.input_type = self.parse_as_input_type();
@@ -596,13 +654,13 @@ impl<'ctx> Parser<'ctx> {
             if self.at_ident("as") {
                 var_type.input_type = self.parse_as_input_type();
             }
-            let name_id = self.names.intern(&name);
+            let name_id = self.names.intern_shared(&name);
             if !allow_multiple || !self.consume_punct(Punctuation::Comma) {
                 result.push(VarStatement { var_type, name: name_id, value });
                 break;
             }
             result.push(VarStatement { var_type: var_type.clone(), name: name_id, value });
-            let Some((next_name, _)) = self.take_ident() else {
+            let Some(next_name) = self.take_shared_ident() else {
                 self.error("expected a variable name after `,`");
                 break;
             };
@@ -611,21 +669,21 @@ impl<'ctx> Parser<'ctx> {
         result
     }
 
-    fn parse_var_name(&mut self) -> (VarType, String) {
+    fn parse_var_name(&mut self) -> (VarType, Ident2) {
         let mut components = Vec::new();
-        if let Some((name, _)) = self.take_ident() {
+        if let Some(name) = self.take_shared_ident() {
             components.push(name);
         }
         while self.consume_punct(Punctuation::Slash) {
-            match self.take_ident() {
-                Some((name, _)) => components.push(name),
+            match self.take_shared_ident() {
+                Some(name) => components.push(name),
                 None if !components.is_empty() && self.at_punct(Punctuation::Assign) => break,
                 None => { self.error("expected a name in variable type"); break; }
             }
         }
         if components.is_empty() {
             self.error("expected a variable name");
-            return (VarType::default(), "<error>".into());
+            return (VarType::default(), Ident2::from("<error>"));
         }
         let name = components.pop().unwrap();
         (self.var_type_from_components(&components), name)
@@ -655,7 +713,7 @@ impl<'ctx> Parser<'ctx> {
                 let (mut var_type, name) = self.parse_var_name();
                 let suffix = self.parse_var_suffix();
                 if !suffix.list.is_empty() && var_type.type_path.is_empty() {
-                    var_type.type_path = self.type_path(&["list".into()]);
+                    var_type.type_path = self.list_type_path.clone();
                 }
                 let default = if self.consume_punct(Punctuation::Assign) {
                     Some(self.parse_expression_inner())
@@ -669,7 +727,7 @@ impl<'ctx> Parser<'ctx> {
                     var_type.input_type = input_type;
                 }
                 let in_list = if self.consume_punct(Punctuation::In) { Some(self.parse_expression_inner()) } else { None };
-                parameters.push(Parameter { var_type, name, default, input_type, in_list: in_list.map(Box::new), location });
+                parameters.push(Parameter { var_type, name: name.into(), default, input_type, in_list: in_list.map(Box::new), location });
             }
             if !self.consume_punct(Punctuation::Comma) {
                 break;
@@ -683,23 +741,25 @@ impl<'ctx> Parser<'ctx> {
     }
 
     fn finish_operator_name(&mut self, path: &mut DeclPath) {
-        if path.segments.last().map(String::as_str) != Some("operator") {
+        if path.segments.last().map(Ident2::as_str) != Some("operator") {
             return;
         }
         if self.at_punct(Punctuation::LBracket) && self.next_at_punct(Punctuation::RBracket) {
             self.advance();
             self.advance();
-            path.segments.last_mut().unwrap().push_str("[]");
-            if self.consume_punct(Punctuation::Assign) {
-                path.segments.last_mut().unwrap().push('=');
-            }
+            let suffix = if self.consume_punct(Punctuation::Assign) {
+                "operator[]="
+            } else {
+                "operator[]"
+            };
+            *path.segments.last_mut().unwrap() = Ident2::from(suffix);
             return;
         }
         if let Token::String(literal) = self.token().clone() {
             let text = match literal { StrLit::Cooked(text) | StrLit::Raw(text) => text };
             if text.is_empty() {
                 self.advance();
-                path.segments.last_mut().unwrap().push_str("\"\"");
+                *path.segments.last_mut().unwrap() = Ident2::from("operator\"\"");
             }
             return;
         }
@@ -709,7 +769,7 @@ impl<'ctx> Parser<'ctx> {
         };
         if let Some(symbol) = symbol {
             self.advance();
-            path.segments.last_mut().unwrap().push_str(symbol);
+            *path.segments.last_mut().unwrap() = Ident2::from(format!("operator{symbol}"));
         }
     }
 
@@ -722,11 +782,11 @@ impl<'ctx> Parser<'ctx> {
 
 struct DeclPath {
     first: Option<PathOp>,
-    segments: Vec<String>,
+    segments: Vec<Ident2>,
 }
 
-fn path_operator_prefix(segments: &[String]) -> bool {
-    segments.last().map(String::as_str) == Some("operator")
+fn path_operator_prefix(segments: &[Ident2]) -> bool {
+    segments.last().map(Ident2::as_str) == Some("operator")
 }
 
 

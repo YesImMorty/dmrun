@@ -1,5 +1,6 @@
 use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
+use crate::FastMap;
 use std::error::Error;
 use std::fmt;
 use std::path::Path;
@@ -249,7 +250,7 @@ impl Error for DMError {
 #[derive(Debug, Default, Clone)]
 pub struct FileList {
     paths: Vec<Arc<Path>>,
-    ids: HashMap<Arc<Path>, FileId>,
+    ids: FastMap<Arc<Path>, FileId>,
 }
 
 impl FileList {

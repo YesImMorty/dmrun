@@ -747,7 +747,7 @@ impl Vm {
                     if live_owner && matches!(k, sym::OVERLAYS | sym::UNDERLAYS) {
                         c.set_appearances(id);
                     }
-                    Value::List(Rc::new(std::cell::RefCell::new(c)))
+                    Value::List(crate::value::ListCell::new_rc(c))
                 }
                 m if k == sym::TRANSFORM && self.is_matrix(&m) => {
                     let mat = self.mat_of(m.as_ref().unwrap());

@@ -607,24 +607,28 @@ pub fn parse_headless_world(
     let ctx: &'static dm::Context = ctx;
     let mut pp = dm::preprocessor::Preprocessor::with_dependencies(ctx, dme.to_path_buf(), false)
         .with_context(|| format!("open {}", dme.display()))?;
+    pp.set_compact_tokens(true);
     for (k, v) in &defines {
         pp.define(k, v);
     }
-    let tokens: Vec<_> = pp.by_ref().collect();
     let mut declared_resources = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for token in &tokens {
-        if let dm::lexer::Token::Resource(path) = &token.token {
-            if seen.insert(path) {
-                declared_resources.push(path.clone());
+    let (fatal, mut tree) = {
+        let mut seen = fast::HashSet::default();
+        let stream = pp.by_ref().inspect(|token| {
+            if let dm::lexer::Token::Resource(path) = &token.token {
+                if !seen.contains(path.as_str()) {
+                    seen.insert(path.clone());
+                    declared_resources.push(path.clone());
+                }
             }
-        }
-    }
+        });
+        let indents = dm::indents::IndentProcessor::new(ctx, stream);
+        let mut parser = dm::parser::Parser::new(ctx, indents);
+        parser.enable_procs();
+        parser.parse_object_tree_2()
+    };
+    pp.by_ref().for_each(drop);
     let outputs = pp.take_outputs();
-    let indents = dm::indents::IndentProcessor::new(ctx, tokens);
-    let mut parser = dm::parser::Parser::new(ctx, indents);
-    parser.enable_procs();
-    let (fatal, mut tree) = parser.parse_object_tree_2();
     let errors = ctx.errors().iter().filter(|e| e.severity() == dm::Severity::Error).count();
     if fatal {
         anyhow::bail!("fatal parse error");
@@ -774,27 +778,37 @@ fn load_with_history(
             Err(_) => {}
         }
     }
+    let trace = settings::env_var_os("DMRUN_STARTUP_PROFILE").is_some();
+    let parse_start = Instant::now();
     let mut pp = dm::preprocessor::Preprocessor::with_dependencies(ctx, dme.to_path_buf(), cache.is_some() || history.is_some())
         .with_context(|| format!("open {}", dme.display()))?;
+    pp.set_compact_tokens(true);
     if history.is_some() { pp.record_history(); }
     for (k, v) in defines { pp.define(k, v); }
-    let tokens: Vec<_> = pp.by_ref().collect();
     let mut declared = Vec::new();
-    if resources.is_some() || cache.is_some() {
-        let mut seen = std::collections::HashSet::new();
-        for token in &tokens {
-            if let dm::lexer::Token::Resource(path) = &token.token {
-                if seen.insert(path) { declared.push(path.clone()); }
+    let collect_resources = resources.is_some() || cache.is_some();
+    let (fatal, mut tree) = {
+        let mut seen = fast::HashSet::default();
+        let stream = pp.by_ref().inspect(|token| {
+            if collect_resources {
+                if let dm::lexer::Token::Resource(path) = &token.token {
+                    if !seen.contains(path.as_str()) {
+                        seen.insert(path.clone());
+                        declared.push(path.clone());
+                    }
+                }
             }
-        }
-    }
+        });
+        let indents = dm::indents::IndentProcessor::new(ctx, stream);
+        let mut parser = dm::parser::Parser::new(ctx, indents);
+        parser.enable_procs();
+        parser.parse_object_tree_2()
+    };
+    pp.by_ref().for_each(drop);
+    let parse_dur = parse_start.elapsed();
     let dependencies = pp.take_dependencies();
     let journal = pp.take_history();
     let outputs = pp.take_outputs();
-    let indents = dm::indents::IndentProcessor::new(ctx, tokens);
-    let mut parser = dm::parser::Parser::new(ctx, indents);
-    parser.enable_procs();
-    let (fatal, mut tree) = parser.parse_object_tree_2();
     let errors = ctx.errors().iter().filter(|e| e.severity() == dm::Severity::Error).count();
     if fatal {
         anyhow::bail!("fatal parse error");
@@ -803,16 +817,23 @@ fn load_with_history(
         if !allow_parse_errors { anyhow::bail!("world failed to parse ({errors} diagnostics)"); }
         eprintln!("[parse] {errors} errors (continuing with best-effort tree)");
     }
+    let compact_start = Instant::now();
     tree.compact_runtime_initializers();
     compiled_cache::strip_unused_tree_metadata(&mut tree);
+    let compact_dur = compact_start.elapsed();
     let mut cached_journal = None;
     let dependencies=dependencies.map(Arc::new);
     if let Some(deps)=&dependencies {standby::remember(deps.clone());}
+    let cache_write_start = Instant::now();
     if let (Some(cache), Some(deps)) = (cache, dependencies) {
         match cache.write(&deps, ctx, &tree, &outputs, &declared, journal.as_ref()) {
             Ok(saved) => { cached_journal = saved; eprintln!("[cache] stored"); }
             Err(e) => eprintln!("[cache] skipped: {e}"),
         }
+    }
+    if trace {
+        eprintln!("[parse-profile] parse={parse_dur:.2?} compact={compact_dur:.2?} cache_write={:.2?} total={:.2?}",
+            cache_write_start.elapsed(), parse_start.elapsed());
     }
     if let Some(history) = history {
         *history = cached_journal.or_else(|| journal.map(|j| compiled_cache::BootHistory::Ready(Arc::new(j))));
@@ -846,11 +867,18 @@ pub(crate) fn parse_tree_for_hot_reload(
         .replace('\\', "/");
     let mut pp = dm::preprocessor::Preprocessor::with_dependencies(&ctx, dme.to_path_buf(), true)
         .with_context(|| format!("open {}", dme.display()))?;
+    pp.set_compact_tokens(true);
     pp.record_history();
     for (k, v) in defines {
         pp.define(k, v);
     }
-    let tokens: Vec<_> = pp.by_ref().collect();
+    let (fatal, mut tree) = {
+        let indents = dm::indents::IndentProcessor::new(&ctx, pp.by_ref());
+        let mut parser = dm::parser::Parser::new(&ctx, indents);
+        parser.enable_procs();
+        parser.parse_object_tree_2()
+    };
+    pp.by_ref().for_each(drop);
     let journal = pp.take_history();
     let outputs = pp.take_outputs();
 
@@ -896,13 +924,6 @@ pub(crate) fn parse_tree_for_hot_reload(
         }
         return Ok(Err(diagnostics));
     }
-
-    let (fatal, mut tree) = {
-        let indents = dm::indents::IndentProcessor::new(&ctx, tokens);
-        let mut parser = dm::parser::Parser::new(&ctx, indents);
-        parser.enable_procs();
-        parser.parse_object_tree_2()
-    };
 
     let ts = hot_reload::now_epoch_ms();
     let mut diagnostics = map_errors(&ctx, ts);
@@ -2616,6 +2637,78 @@ mod main_tests {
         assert!((vm.time - (t_before + vm.tick_lag())).abs() < 1e-5);
         vm.set_fast_init_tick_budget_scale(1.0);
         assert_eq!(vm.fast_init_tick_budget_scale(), 1.0);
+    }
+
+    #[test]
+    fn fast_init_stays_active_during_master_init_gap_and_subsystem_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("master_init.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/datum/controller/master
+    var/current_initializing_subsystem = null
+/datum/controller/subsystem
+    var/initialized = 1
+var/global/datum/controller/master/Master = new()
+var/global/datum/controller/subsystem/SSatoms = new()
+var/global/datum/controller/subsystem/SSmapping = new()
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = load(&dme, false, None).unwrap();
+        let mut vm = interp::Vm::new(ctx, tree, dir.path().into(), HashMap::default());
+        vm.boot(&[]).unwrap();
+
+        assert!(!world::mapping_mode::world_subsystems_initializing(&vm));
+
+        let master_sym = vm.sym_opt("Master").unwrap();
+        let ssatoms_sym = vm.sym_opt("SSatoms").unwrap();
+        let master = vm.globals.get(&master_sym).unwrap().clone();
+        let ssatoms = vm.globals.get(&ssatoms_sym).unwrap().clone();
+        vm.set_var(&master, "current_initializing_subsystem", ssatoms).unwrap();
+        assert!(world::mapping_mode::world_subsystems_initializing(&vm));
+
+        // While startup is still initializing, light idle ticks (e.g. Master.Initialize(10) gap)
+        // must not prematurely terminate fast-init.
+        let t0 = Instant::now();
+        let mut burst = FastInitBurst::new(true, false, t0, Duration::from_secs(120));
+        for i in 1..=40 {
+            let keep = world::mapping_mode::world_subsystems_initializing(&vm);
+            assert!(keep);
+            assert_eq!(
+                burst.on_tick(
+                    t0 + Duration::from_millis(i),
+                    Duration::from_millis(1),
+                    keep,
+                    false,
+                    true,
+                    false,
+                ),
+                None
+            );
+        }
+        assert!(burst.is_active());
+
+        // Clearing current_initializing_subsystem lets fast-init exit cleanly once idle.
+        vm.set_var(&master, "current_initializing_subsystem", value::Value::Null).unwrap();
+        assert!(!world::mapping_mode::world_subsystems_initializing(&vm));
+        let mut exited = false;
+        for i in 41..=80 {
+            if let Some(summary) = burst.on_tick(
+                t0 + Duration::from_millis(i),
+                Duration::from_millis(1),
+                false,
+                false,
+                true,
+                false,
+            ) {
+                assert_eq!(summary.reason, FastInitExitReason::Idle);
+                exited = true;
+                break;
+            }
+        }
+        assert!(exited && !burst.is_active());
     }
 
     #[test]

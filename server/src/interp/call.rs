@@ -68,39 +68,54 @@ impl Vm {
             self.value_vec_pool.push(v);
         }
     }
+    #[inline]
+    pub(crate) fn live_frame(&self, id: u64) -> Option<&LiveFrame> {
+        self.frame_stack.iter().rev().find(|f| f.id == id)
+    }
+
+    #[inline]
+    pub(crate) fn has_live_frame(&self, id: u64) -> bool {
+        self.live_frame(id).is_some()
+    }
+
+    #[inline]
     pub(crate) fn register_live_frame(&mut self, frame: &mut Frame) {
         self.gc_retain_frame(frame);
         let task = self.yielders.last().map(|context| context.identity());
         let args_backing = frame.args_backing.clone();
-        self.live_frames.insert(frame.id, LiveFrame {
+        self.frame_stack.push(LiveFrame {
+            id: frame.id,
             ptr: frame,
             task,
             args_backing,
         });
-        self.frame_stack.push(frame.id);
     }
 
+    #[inline]
     pub(crate) fn unregister_live_frame(&mut self, id: u64) {
-        self.gc_release_frame(id);
-        if self.frame_stack.last() == Some(&id) {
-            self.frame_stack.pop();
-        } else if let Some(i) = self.frame_stack.iter().rposition(|frame| *frame == id) {
-            self.frame_stack.remove(i);
+        let removed = if self.frame_stack.last().is_some_and(|f| f.id == id) {
+            self.frame_stack.pop()
+        } else {
+            self.frame_stack
+                .iter()
+                .rposition(|f| f.id == id)
+                .map(|i| self.frame_stack.remove(i))
+        };
+        if let Some(live) = removed {
+            self.gc_release_live_frame(live.ptr);
         }
     }
 
     /// The coroutine has unwound, so its frame addresses must not be read.
     pub(crate) fn discard_task_frames(&mut self, task: u64) {
         self.gc_invalidate();
-        self.live_frames.retain(|_, frame| frame.task != Some(task));
-        self.frame_stack.retain(|id| self.live_frames.contains_key(id));
+        self.frame_stack.retain(|frame| frame.task != Some(task));
         self.gc_finish_task(task);
     }
 
     /// A /callee for the proc call at `depth` in the frame stack.
     pub(crate) fn make_callee(&mut self, depth: usize) -> RtResult<Value> {
-        let Some(&fid) = self.frame_stack.get(depth) else { return Ok(Value::Null) };
-        let Some(fp) = self.live_frames.get(&fid).map(|live| live.ptr) else { return Ok(Value::Null) };
+        let Some(fp) = self.frame_stack.get(depth).map(|live| live.ptr) else { return Ok(Value::Null) };
         // SAFETY: a frame in frame_stack is alive (see pointer_read).
         let fr: &Frame = unsafe { &*fp };
         let (src, usr, args, proc) = (fr.src.clone(), fr.usr.clone(), self.current_arguments(fr), fr.proc);
@@ -160,18 +175,40 @@ impl Vm {
         }
     }
 
+    #[inline]
     pub(crate) fn resolve_proc_dispatch(&mut self, ty: NodeIndex, sym: Sym, name: &str) -> Option<u32> {
         let ty = self.method_layout(ty);
-        if let Some(&cached) = self.proc_dispatch.get(&(ty, sym)) {
-            return cached;
+        let ty_idx = ty.index() as u32;
+        let slot = ((ty_idx.wrapping_mul(0x9e37_79b1) ^ sym.0.wrapping_mul(0x85eb_ca6b)) as usize)
+            & (PROC_DISPATCH_L1_SIZE - 1);
+        let (cached_ty, cached_sym, encoded) = self.proc_dispatch_l1[slot];
+        if cached_ty == ty_idx && cached_sym == sym.0 {
+            return (encoded != u32::MAX).then_some(encoded);
         }
-        let res = if let Some((pt, idx)) = self.find_proc_sym(ty, sym) {
-            let pname = self.proc_static_name(pt, name).unwrap();
-            Some(self.resolve_proc_entry(pt, idx, sym, pname))
+        self.resolve_proc_dispatch_slow(ty, sym, name, slot)
+    }
+
+    #[cold]
+    fn resolve_proc_dispatch_slow(
+        &mut self,
+        ty: NodeIndex,
+        sym: Sym,
+        name: &str,
+        slot: usize,
+    ) -> Option<u32> {
+        let res = if let Some(&cached) = self.proc_dispatch.get(&(ty, sym)) {
+            cached
         } else {
-            None
+            let computed = if let Some((pt, idx)) = self.find_proc_sym(ty, sym) {
+                let pname = self.proc_static_name(pt, name).unwrap();
+                Some(self.resolve_proc_entry(pt, idx, sym, pname))
+            } else {
+                None
+            };
+            self.proc_dispatch.insert((ty, sym), computed);
+            computed
         };
-        self.proc_dispatch.insert((ty, sym), res);
+        self.proc_dispatch_l1[slot] = (ty.index() as u32, sym.0, res.unwrap_or(u32::MAX));
         res
     }
 
@@ -413,6 +450,7 @@ impl Vm {
         let name_syms: HashSet<Sym> = names.iter().filter_map(|n| self.sym_opt(n)).collect();
         self.caches.procs.borrow_mut().retain(|(_, s), _| !name_syms.contains(s));
         self.proc_dispatch.retain(|(_, s), _| !name_syms.contains(s));
+        self.proc_dispatch_l1.fill((u32::MAX, 0, 0));
         for cp in self.compiled_procs.values().flatten() {
             cp.clear_call_ics_for(names);
             if names.contains(cp.pname) {
@@ -815,7 +853,7 @@ impl Vm {
         if (cp.field_getter.is_some() || cp.numeric_leaf) && pos.is_empty() && !self.export_dot_next
             && !operator_defaults_dot_to_src(pname)
             && !self.profile.enabled && !proc_stats_enabled() && !native_stats_enabled()
-            && !self.has_gc_pending() && self.budget < 1_999_999_936 && self.budget % 65_536 < 65_472
+            && !self.has_runnable_gc() && self.budget < 1_999_999_936 && self.budget % 65_536 < 65_472
         {
             let direct = src.as_ref().and_then(|id| self.obj(id)).filter(|o| matches!(src, Value::Ref(_))
                 && o.kind != Kind::World && !self.has_type_flag(o.ty, tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR));
@@ -853,7 +891,7 @@ impl Vm {
             && !self.profile.enabled
             && !proc_stats_enabled()
             && !self.export_dot_next
-            && !self.has_gc_pending()
+            && !self.has_runnable_gc()
             && self.budget < 1_999_999_936
             && self.budget % 65_536 < 65_472
         {
@@ -880,7 +918,7 @@ impl Vm {
             && !self.profile.enabled
             && !proc_stats_enabled()
             && !self.export_dot_next
-            && !self.has_gc_pending()
+            && !self.has_runnable_gc()
         {
             if cp.num_slots > 0 {
                 let mut slots = self.take_value_vec(cp.num_slots as usize);
@@ -909,33 +947,42 @@ impl Vm {
                 Err(error) => Err(error),
             };
         }
-        if cp.num_slots > 0 {
-            let mut slots = self.take_value_vec(cp.num_slots as usize);
-            slots.resize(cp.num_slots as usize, Value::Null);
-            f.slot_locals = slots;
-        }
         if !cp.param_has_code && pos.len() <= fixed_count {
-            // Slots own fixed arguments. Only calls with extra arguments or
-            // executable defaults need a separate incoming argument vector.
-            for (i, default) in cp.param_defaults.iter().enumerate() {
-                let value = pos.get(i).unwrap_or(&Value::Null);
-                f.slot_locals[i] = match (value, default) {
-                    (Value::Null, Some(crate::vm_code::ParamDefault::Literal(v))) => v.clone(),
-                    (value, _) => value.clone(),
-                };
-                f.set_slot_declared(i);
+            // Slots own fixed arguments. Push fixed params directly before
+            // zero-filling remaining locals to avoid writing & dropping Nulls.
+            if cp.num_slots > 0 {
+                let mut slots = self.take_value_vec(cp.num_slots as usize);
+                for (i, default) in cp.param_defaults.iter().enumerate() {
+                    let value = pos.get(i).unwrap_or(&Value::Null);
+                    slots.push(match (value, default) {
+                        (Value::Null, Some(crate::vm_code::ParamDefault::Literal(v))) => v.clone(),
+                        (value, _) => value.clone(),
+                    });
+                    f.set_slot_declared(i);
+                }
+                if slots.len() < cp.num_slots as usize {
+                    slots.resize(cp.num_slots as usize, Value::Null);
+                }
+                f.slot_locals = slots;
             }
             f.arg_params = fixed_count;
-        } else if fixed_count > 0 || !pos.is_empty() {
-            let need = fixed_count.max(pos.len());
-            let mut all_args = self.take_value_vec(need);
-            for i in 0..fixed_count {
-                all_args.push(pos.get(i).cloned().unwrap_or(Value::Null));
+        } else {
+            if cp.num_slots > 0 {
+                let mut slots = self.take_value_vec(cp.num_slots as usize);
+                slots.resize(cp.num_slots as usize, Value::Null);
+                f.slot_locals = slots;
             }
-            if pos.len() > fixed_count {
-                all_args.extend(pos[fixed_count..].iter().cloned());
+            if fixed_count > 0 || !pos.is_empty() {
+                let need = fixed_count.max(pos.len());
+                let mut all_args = self.take_value_vec(need);
+                for i in 0..fixed_count {
+                    all_args.push(pos.get(i).cloned().unwrap_or(Value::Null));
+                }
+                if pos.len() > fixed_count {
+                    all_args.extend(pos[fixed_count..].iter().cloned());
+                }
+                f.args = all_args;
             }
-            f.args = all_args;
         }
         f.cproc = Some(cp.clone());
         self.run_compiled_frame(proc_id, ty, pname, f, cp)

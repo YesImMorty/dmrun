@@ -109,96 +109,17 @@ fn list_key(list: &ListRef, expression: bool) -> usize {
     Rc::as_ptr(list) as usize | expression as usize
 }
 
-/// Counts for lists in DM-owned storage. Lists are allocator neighbors, so a
-/// page of two-bit counters replaces a hash entry per address. The sparse
-/// overflow holds additional aliases without imposing a count limit.
+/// Live list counters for GC verification and metrics. Per-list reference
+/// counts live inline on `ListCell` to avoid hash-table lookups on the hot path.
 #[derive(Default)]
 pub(crate) struct StoredLists {
     pub(crate) live: usize,
-    pages: HashMap<usize, [u64; 8]>,
-    overflow: HashMap<usize, usize>,
+    pub(crate) expr_live: usize,
 }
 
 impl StoredLists {
-    const ALIGN: usize = std::mem::align_of::<std::cell::RefCell<crate::value::DmList>>();
-
-    #[inline]
-    fn location(ptr: usize) -> (usize, usize, usize) {
-        let slot = ptr / Self::ALIGN;
-        (slot / 256, slot / 32 % 8, 2 * (slot % 32))
-    }
-
-    #[inline]
-    fn contains(&self, ptr: usize) -> bool {
-        let (page, word, shift) = Self::location(ptr);
-        self.pages.get(&page).is_some_and(|words| (words[word] >> shift) & 3 != 0)
-    }
-
-    #[inline]
-    fn retain(&mut self, ptr: usize) -> bool {
-        let (page, index, shift) = Self::location(ptr);
-        let word = &mut self.pages.entry(page).or_default()[index];
-        let count = (*word >> shift) & 3;
-        if count == 3 {
-            *self.overflow.entry(ptr).or_default() += 1;
-        } else {
-            *word += 1 << shift;
-        }
-        self.live += usize::from(count == 0);
-        count == 0
-    }
-
-    #[inline]
-    fn release(&mut self, ptr: usize) -> bool {
-        use std::collections::hash_map::Entry;
-        let (page, index, shift) = Self::location(ptr);
-        let Entry::Occupied(mut entry) = self.pages.entry(page) else { return false };
-        let words = entry.get_mut();
-        let count = (words[index] >> shift) & 3;
-        if count == 0 { return false; }
-        if count == 3 {
-            if let Entry::Occupied(mut extra) = self.overflow.entry(ptr) {
-                *extra.get_mut() -= 1;
-                if *extra.get() == 0 { extra.remove(); }
-                return false;
-            }
-        }
-        words[index] -= 1 << shift;
-        if words[index] == 0 && words.iter().all(|&w| w == 0) { entry.remove(); }
-        self.live -= usize::from(count == 1);
-        count == 1
-    }
-
-    fn from_census(counts: HashMap<usize, usize>) -> Self {
-        let mut table = Self::default();
-        for (ptr, count) in counts {
-            table.live += usize::from(count != 0);
-            let (page, index, shift) = Self::location(ptr);
-            table.pages.entry(page).or_default()[index] |= (count.min(3) as u64) << shift;
-            if count > 3 { table.overflow.insert(ptr, count - 3); }
-        }
-        table
-    }
-
-    fn snapshot(&self) -> HashMap<usize, usize> {
-        let mut snapshot = HashMap::default();
-        for (&page, words) in &self.pages {
-            for (index, &word) in words.iter().enumerate() {
-                for slot in 0..32 {
-                    let count = (word >> (2 * slot)) & 3;
-                    if count != 0 {
-                        let ptr = (page * 256 + index * 32 + slot) * Self::ALIGN;
-                        snapshot.insert(ptr, count as usize + self.overflow.get(&ptr).copied().unwrap_or(0));
-                    }
-                }
-            }
-        }
-        snapshot
-    }
-
     pub(crate) fn approx_heap_bytes(&self) -> usize {
-        self.pages.capacity() * (std::mem::size_of::<(usize, [u64; 8])>() + 1)
-            + self.overflow.capacity() * (2 * std::mem::size_of::<usize>() + 1)
+        0
     }
 }
 
@@ -230,7 +151,11 @@ impl ExpressionCounts {
     #[inline]
     fn count(&self, id: ObjId) -> u32 {
         let slot = self.slots[id.0 as usize % Self::SLOTS];
-        if slot.0 == id.0 { slot.1 } else {
+        if slot.0 == id.0 {
+            slot.1
+        } else if self.overflow.is_empty() {
+            0
+        } else {
             self.overflow.get(&(id.0 as usize)).copied().unwrap_or(0)
         }
     }
@@ -242,7 +167,12 @@ impl ExpressionCounts {
         if slot.0 == id.0 {
             slot.1 = slot.1.saturating_add(1);
         } else if slot.1 == 0 {
-            *slot = (id.0, self.overflow.remove(&key).unwrap_or(0).saturating_add(1));
+            let prev = if self.overflow.is_empty() {
+                0
+            } else {
+                self.overflow.remove(&key).unwrap_or(0)
+            };
+            *slot = (id.0, prev.saturating_add(1));
         } else {
             let count = self.overflow.entry(key).or_default();
             *count = count.saturating_add(1);
@@ -257,6 +187,9 @@ impl ExpressionCounts {
         if slot.0 == id.0 {
             slot.1 = slot.1.saturating_sub(1);
             return slot.1 == 0;
+        }
+        if self.overflow.is_empty() {
+            return true;
         }
         if let std::collections::hash_map::Entry::Occupied(mut entry) = self.overflow.entry(key) {
             if *entry.get() > 1 {
@@ -300,7 +233,13 @@ impl TemporaryAliases {
     #[inline]
     fn contains(&self, address: usize) -> bool {
         let (key, n) = self.slots[self.index(address)];
-        if key == address { n != 0 } else { self.spill.contains_key(&address) }
+        if key == address {
+            n != 0
+        } else if self.spill.is_empty() {
+            false
+        } else {
+            self.spill.contains_key(&address)
+        }
     }
 
     #[inline]
@@ -308,7 +247,12 @@ impl TemporaryAliases {
         let index = self.index(address);
         let slot = &mut self.slots[index];
         if slot.0 != address && slot.1 == 0 {
-            *slot = (address, self.spill.remove(&address).unwrap_or(0));
+            let prev = if self.spill.is_empty() {
+                0
+            } else {
+                self.spill.remove(&address).unwrap_or(0)
+            };
+            *slot = (address, prev);
         }
         let count = if slot.0 == address { &mut slot.1 } else { self.spill.entry(address).or_default() };
         *count += 1;
@@ -323,6 +267,9 @@ impl TemporaryAliases {
             if slot.1 == 0 { return false; }
             slot.1 -= 1;
             return slot.1 == 0;
+        }
+        if self.spill.is_empty() {
+            return false;
         }
         let std::collections::hash_map::Entry::Occupied(mut e) = self.spill.entry(address) else { return false };
         *e.get_mut() -= 1;
@@ -541,6 +488,7 @@ struct Census {
     counts: StoredObjCounts,
     expr_counts: HashMap<usize, u32>,
     list_refs: HashMap<usize, ListCounts>,
+    list_cells: HashMap<usize, ListRef>,
     pointer_refs: HashMap<usize, usize>,
     expr_pointer_refs: HashMap<usize, usize>,
 }
@@ -634,6 +582,7 @@ impl Census {
             if *refs != 1 {
                 return;
             }
+            self.list_cells.entry(ptr).or_insert_with(|| list.clone());
             for item in &borrowed.items {
                 self.value(vm, item);
             }
@@ -643,12 +592,14 @@ impl Census {
                 self.value(vm, value);
             }
         } else {
+            self.list_cells.entry(ptr).or_insert_with(|| list.clone());
             *self.list_refs.entry(ptr).or_default() += 1;
         }
     }
 
     fn expr_list_value(&mut self, list: &ListRef) {
         let ptr = list_key(list, true);
+        let base_ptr = list_key(list, false);
         if let Ok(borrowed) = list.try_borrow() {
             if borrowed.args_of().is_some() {
                 return;
@@ -659,7 +610,8 @@ impl Census {
             }
             let refs = self.expr_pointer_refs.entry(ptr).or_default();
             *refs += 1;
-            if *refs != 1 || self.list_refs.contains_key(&list_key(list, false)) {
+            self.list_cells.entry(base_ptr).or_insert_with(|| list.clone());
+            if *refs != 1 || self.list_refs.contains_key(&base_ptr) {
                 return;
             }
             for item in &borrowed.items {
@@ -669,6 +621,7 @@ impl Census {
                 self.expr_value(value);
             }
         } else {
+            self.list_cells.entry(base_ptr).or_insert_with(|| list.clone());
             *self.expr_pointer_refs.entry(ptr).or_default() += 1;
         }
     }
@@ -778,6 +731,7 @@ impl Census {
             counts: StoredObjCounts::with_page_capacity(page_cap),
             expr_counts: HashMap::default(),
             list_refs: HashMap::default(),
+            list_cells: HashMap::default(),
             pointer_refs: HashMap::default(),
             expr_pointer_refs: HashMap::default(),
         };
@@ -798,7 +752,7 @@ impl Census {
         for spawned in &vm.spawns {
             census.frame(vm, &spawned.frame);
         }
-        for live in vm.live_frames.values() {
+        for live in &vm.frame_stack {
             // Registered frames remain at stable addresses until unregistered.
             census.frame(vm, unsafe { &*live.ptr });
         }
@@ -901,14 +855,44 @@ impl Vm {
                 return;
             }
         }
-        self.gc_pending.push(id);
+        if self.tick_count != 0 && self.gc_exhausted_tick == self.tick_count {
+            self.gc_heap.push(id);
+        } else {
+            self.gc_pending.push(id);
+        }
     }
 
     #[inline]
+    fn verify_gc_config(&self) -> (usize, bool, bool) {
+        static VERIFY_GC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        match self.gc_verify_override {
+            Some((stride, fatal)) => (stride, fatal, true),
+            None => {
+                let stride = *VERIFY_GC.get_or_init(|| {
+                    if crate::settings::env_var_os("DMRUN_VERIFY_GC").is_none() {
+                        0
+                    } else {
+                        crate::settings::env_var("DMRUN_VERIFY_GC_STRIDE")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(1)
+                            .max(1)
+                    }
+                });
+                let fatal = stride > 0 && crate::settings::env_var_os("DMRUN_VERIFY_GC_FATAL").is_some();
+                (stride, fatal, false)
+            }
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn gc_list_mode(&self, list: &ListRef) -> GcListMode {
-        if self.gc_lists.contains(list_key(list, false)) {
+        if list.gc_gen() != self.gc_list_gen {
+            return GcListMode::None;
+        }
+        if list.gc_stored.get() != 0 {
             GcListMode::Stored
-        } else if self.gc_expr_pointers.contains(list_key(list, true)) {
+        } else if list.gc_expr.get() != 0 {
             GcListMode::Expr
         } else {
             GcListMode::None
@@ -1233,23 +1217,74 @@ impl Vm {
     #[inline]
     fn gc_list_release_expr(&mut self, list: &ListRef) { self.gc_list_drop_ref::<true>(list); }
 
-    #[inline]
-    fn gc_list_increment<const EXPR: bool>(&mut self, key: usize) -> bool {
-        if !EXPR { return self.gc_lists.retain(key); }
-        self.gc_expr_pointers.retain(key)
+    #[inline(always)]
+    fn gc_list_increment<const EXPR: bool>(&mut self, list: &ListRef) -> bool {
+        if list.gc_gen() != self.gc_list_gen {
+            list.set_gc_gen(self.gc_list_gen);
+            list.gc_stored.set(0);
+            list.gc_expr.set(0);
+        }
+        if !EXPR {
+            let prev = list.gc_stored.get();
+            list.gc_stored.set(prev + 1);
+            if prev == 0 {
+                self.gc_lists.live += 1;
+            }
+            prev == 0
+        } else {
+            let prev = list.gc_expr.get();
+            list.gc_expr.set(prev + 1);
+            if prev == 0 {
+                self.gc_lists.expr_live += 1;
+            }
+            prev == 0
+        }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn gc_list_decrement<const EXPR: bool>(&mut self, list: &ListRef) -> bool {
+        if list.gc_gen() != self.gc_list_gen {
+            return false;
+        }
+        if !EXPR {
+            let prev = list.gc_stored.get();
+            if prev == 0 {
+                return false;
+            }
+            list.gc_stored.set(prev - 1);
+            if prev == 1 {
+                self.gc_lists.live -= 1;
+            }
+            prev == 1
+        } else {
+            let prev = list.gc_expr.get();
+            if prev == 0 {
+                return false;
+            }
+            list.gc_expr.set(prev - 1);
+            if prev == 1 {
+                self.gc_lists.expr_live -= 1;
+            }
+            prev == 1
+        }
+    }
+
+    #[inline(always)]
     fn gc_list_other_domain<const EXPR: bool>(&self, list: &ListRef) -> bool {
-        if EXPR { self.gc_lists.contains(list_key(list, false)) }
-        else { self.gc_expr_pointers.contains(list_key(list, true)) }
+        if list.gc_gen() != self.gc_list_gen {
+            return false;
+        }
+        if EXPR {
+            list.gc_stored.get() != 0
+        } else {
+            list.gc_expr.get() != 0
+        }
     }
 
     // Compact membership values are numbers. Their object keys are already in items.
     fn gc_list_add_ref<const EXPR: bool>(&mut self, list: &ListRef) {
-        let key = list_key(list, EXPR);
         let Ok(borrowed) = list.try_borrow() else {
-            self.gc_list_increment::<EXPR>(key);
+            self.gc_list_increment::<EXPR>(list);
             self.gc_invalidate();
             return;
         };
@@ -1260,7 +1295,7 @@ impl Vm {
                 return;
             }
         }
-        if !self.gc_list_increment::<EXPR>(key) || (borrowed.items.is_empty() && borrowed.assoc.is_empty()) { return; }
+        if !self.gc_list_increment::<EXPR>(list) || (borrowed.items.is_empty() && borrowed.assoc.is_empty()) { return; }
         let other_domain = self.gc_list_other_domain::<EXPR>(list);
         if !EXPR && other_domain {
             self.gc_move_list_children::<true>(&borrowed);
@@ -1282,10 +1317,7 @@ impl Vm {
                 }
             }
         }
-        let key = list_key(list, EXPR);
-        if EXPR {
-            if !self.gc_expr_pointers.release(key) { return; }
-        } else if !self.gc_lists.release(key) {
+        if !self.gc_list_decrement::<EXPR>(list) {
             return;
         }
         let other_domain = self.gc_list_other_domain::<EXPR>(list);
@@ -1450,7 +1482,7 @@ impl Vm {
                 Value::List(src) => self.copy_list_value(src),
                 _ => unreachable!(),
             };
-            Some(Value::List(std::rc::Rc::new(std::cell::RefCell::new(copied))))
+            Some(Value::List(crate::value::ListCell::new_rc(copied)))
         } else {
             None
         };
@@ -1506,35 +1538,61 @@ impl Vm {
         self.gc_release(&frame.last_animation);
     }
 
-    pub(crate) fn gc_release_frame(&mut self, id: u64) {
-        let frame = self.live_frames.remove(&id).map(|live| live.ptr);
+    #[inline]
+    pub(crate) fn gc_release_live_frame(&mut self, frame: *mut Frame) {
         // An args list outlives its proc only as an empty, unusable view
         // (BYOND keeps the identity; indexing it reports out of bounds).
-        if let Some(frame) = frame {
-            // The caller unregisters before dropping the frame. Queueing does
-            // not run Del(), so the raw frame remains valid throughout.
-            let frame_ref: &Frame = unsafe { &*frame };
+        // The caller unregisters before dropping the frame. Queueing does
+        // not run Del(), so the raw frame remains valid throughout.
+        let frame_ref: &Frame = unsafe { &*frame };
+        if frame_ref.args_used.get() {
             if let Some(list) = frame_ref.args_backing.clone().or_else(|| frame_ref.args_list.borrow().clone()) {
                 let mut list = list.borrow_mut();
                 list.items.clear();
                 list.assoc.clear();
             }
-            self.gc_release_frame_values(frame_ref);
         }
+        self.gc_release_frame_values(frame_ref);
     }
 
     pub(crate) fn gc_release_spawn(&mut self, frame: &Frame) {
         self.gc_release_frame_values(frame);
     }
 
+    fn install_gc_census(&mut self, census: Census) {
+        let next_gen = self.gc_list_gen.wrapping_add(1) & crate::value::ListCell::MAX_GC_GEN;
+        self.gc_list_gen = if next_gen == 0 { 1 } else { next_gen };
+        let mut live_stored = 0usize;
+        let mut live_expr = 0usize;
+        for (ptr, cell) in &census.list_cells {
+            let stored = census.list_refs.get(ptr).copied().unwrap_or(0) as u32;
+            let expr = census.expr_pointer_refs.get(&(ptr | 1)).copied().unwrap_or(0) as u32;
+            cell.set_gc_gen(self.gc_list_gen);
+            cell.gc_stored.set(stored);
+            cell.gc_expr.set(expr);
+            if stored != 0 {
+                live_stored += 1;
+            }
+            if expr != 0 {
+                live_expr += 1;
+            }
+        }
+        self.gc_lists = StoredLists { live: live_stored, expr_live: live_expr };
+        let ptr_only: HashMap<usize, usize> = census
+            .expr_pointer_refs
+            .into_iter()
+            .filter(|(k, _)| (k & 1) == 0)
+            .collect();
+        self.gc_expr_pointers = TemporaryAliases::from_census(ptr_only);
+        self.gc_pointers = census.pointer_refs;
+        self.gc_counts = Some(census.counts);
+        self.gc_expr_counts = Some(ExpressionCounts::from_census(census.expr_counts));
+    }
+
     fn ensure_gc_census(&mut self) {
         if self.gc_counts.is_none() {
             let census = Census::new(self);
-            self.gc_lists = StoredLists::from_census(census.list_refs);
-            self.gc_pointers = census.pointer_refs;
-            self.gc_expr_pointers = TemporaryAliases::from_census(census.expr_pointer_refs);
-            self.gc_counts = Some(census.counts);
-            self.gc_expr_counts = Some(ExpressionCounts::from_census(census.expr_counts));
+            self.install_gc_census(census);
         }
     }
 
@@ -1560,27 +1618,9 @@ impl Vm {
     }
 
     fn verify_gc_snapshot(&mut self) {
-        static VERIFY_GC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         static LAST_CLEAN: std::sync::Mutex<(Option<String>, usize)> = std::sync::Mutex::new((None, 0));
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let (stride, fatal, per_vm) = match self.gc_verify_override {
-            Some((stride, fatal)) => (stride, fatal, true),
-            None => {
-                let stride = *VERIFY_GC.get_or_init(|| {
-                    if crate::settings::env_var_os("DMRUN_VERIFY_GC").is_none() {
-                        0
-                    } else {
-                        crate::settings::env_var("DMRUN_VERIFY_GC_STRIDE")
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(1)
-                            .max(1)
-                    }
-                });
-                let fatal = stride > 0 && crate::settings::env_var_os("DMRUN_VERIFY_GC_FATAL").is_some();
-                (stride, fatal, false)
-            }
-        };
+        let (stride, fatal, per_vm) = self.verify_gc_config();
         if stride == 0 {
             return;
         }
@@ -1678,9 +1718,39 @@ impl Vm {
                 diffs += 1;
             }
         }
-        check_map(self, &mut stack_cache, "LIST", &self.gc_lists.snapshot(), &actual.list_refs, &mut diffs);
         check_map(self, &mut stack_cache, "PTR", &self.gc_pointers, &actual.pointer_refs, &mut diffs);
-        check_map(self, &mut stack_cache, "EXPR_PTR", &self.gc_expr_pointers.snapshot(), &actual.expr_pointer_refs, &mut diffs);
+        let actual_expr_ptrs: HashMap<usize, usize> = actual
+            .expr_pointer_refs
+            .iter()
+            .filter(|&(&k, _)| (k & 1) == 0)
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        check_map(self, &mut stack_cache, "EXPR_PTR", &self.gc_expr_pointers.snapshot(), &actual_expr_ptrs, &mut diffs);
+        let mut actual_stored_live = 0usize;
+        let mut actual_expr_live = 0usize;
+        for (&ptr, cell) in &actual.list_cells {
+            let (cs, ce) = if cell.gc_gen() == self.gc_list_gen {
+                (cell.gc_stored.get() as usize, cell.gc_expr.get() as usize)
+            } else {
+                (0, 0)
+            };
+            let as_ = actual.list_refs.get(&ptr).copied().unwrap_or(0);
+            let ae = actual.expr_pointer_refs.get(&(ptr | 1)).copied().unwrap_or(0);
+            if as_ != 0 { actual_stored_live += 1; }
+            if ae != 0 { actual_expr_live += 1; }
+            if cs != as_ || ce != ae {
+                let stack_s = format_stack(self, &mut stack_cache);
+                eprintln!("[gc-verify] INLINE_LIST DRIFT ptr=0x{ptr:x}: cached=({cs},{ce}) actual=({as_},{ae}) | stack={stack_s}");
+                diffs += 1;
+                if diffs >= 10 { break; }
+            }
+        }
+        if diffs == 0 && (self.gc_lists.live != actual_stored_live || self.gc_lists.expr_live != actual_expr_live) {
+            let stack_s = format_stack(self, &mut stack_cache);
+            eprintln!("[gc-verify] LIST_LIVE DRIFT: cached=({},{}) actual=({actual_stored_live},{actual_expr_live}) | stack={stack_s}",
+                self.gc_lists.live, self.gc_lists.expr_live);
+            diffs += 1;
+        }
         if diffs > 0 {
             if fatal {
                 let stack_s = format_stack(self, &mut stack_cache).to_owned();
@@ -1692,11 +1762,7 @@ impl Vm {
                 }
                 crate::exit_world(2, Some(format!("GC verification drift ({diffs} diffs) at {stack_s}")));
             }
-            self.gc_lists = StoredLists::from_census(actual.list_refs);
-            self.gc_pointers = actual.pointer_refs;
-            self.gc_expr_pointers = TemporaryAliases::from_census(actual.expr_pointer_refs);
-            self.gc_counts = Some(actual.counts);
-            self.gc_expr_counts = Some(ExpressionCounts::from_census(actual.expr_counts));
+            self.install_gc_census(actual);
         } else if !per_vm {
             let stack_s = format_stack(self, &mut stack_cache).to_owned();
             let mut g = LAST_CLEAN.lock().unwrap();
@@ -1730,14 +1796,27 @@ impl Vm {
         slack.clamp(GC_MIN_SLACK_BUDGET, GC_TICK_BUDGET)
     }
 
+    /// True when GC candidates are queued and this tick still has GC budget left.
+    #[inline(always)]
+    pub(crate) fn has_runnable_gc(&self) -> bool {
+        self.has_gc_pending()
+            && (self.tick_count == 0 || self.gc_exhausted_tick != self.tick_count)
+    }
+
     /// Tick-loop GC entry point: caps cumulative GC work within a single live
     /// tick (`tick_count > 0`) to remaining tick slack (bounded by
     /// `[GC_MIN_SLACK_BUDGET, GC_TICK_BUDGET]`) while keeping boot
     /// (`tick_count == 0`) and explicit `collect_garbage()` calls unbounded.
+    #[inline(always)]
     pub(crate) fn collect_garbage_for_tick(&mut self) -> RtResult<()> {
-        if !self.has_gc_pending() {
+        if !self.has_runnable_gc() {
             return Ok(());
         }
+        self.collect_garbage_for_tick_slow()
+    }
+
+    #[cold]
+    fn collect_garbage_for_tick_slow(&mut self) -> RtResult<()> {
         if self.tick_count == 0 {
             return self.collect_garbage();
         }
@@ -1748,6 +1827,7 @@ impl Vm {
         }
         let cap = self.gc_tick_budget();
         let Some(remaining) = cap.checked_sub(self.gc_budget_spent).filter(|d| !d.is_zero()) else {
+            self.gc_exhausted_tick = tick;
             if !self.gc_pending.is_empty() {
                 self.gc_heap.extend(self.gc_pending.drain(..));
             }
@@ -1759,6 +1839,12 @@ impl Vm {
         // the same tick so sleeping time is never billed against a later tick.
         if self.tick_count == tick {
             self.gc_budget_spent = self.gc_budget_spent.saturating_add(start.elapsed());
+            if self.gc_budget_spent >= cap {
+                self.gc_exhausted_tick = tick;
+                if !self.gc_pending.is_empty() {
+                    self.gc_heap.extend(self.gc_pending.drain(..));
+                }
+            }
         }
         res
     }

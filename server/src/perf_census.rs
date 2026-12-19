@@ -1,7 +1,6 @@
 //! Opt-in census of VM allocations. Sizes are payload estimates based on
 //! capacity and do not include allocator rounding or retained free pages.
 
-use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -104,7 +103,7 @@ impl Census {
                 _ => unreachable!(),
             }
         }
-        self.list_bytes += self.lists.len() * (RC_HEADER + size_of::<RefCell<DmList>>());
+        self.list_bytes += self.lists.len() * (RC_HEADER + size_of::<crate::value::ListCell>());
     }
 
     fn defaults(&mut self, defaults: &Rc<TypeDefaults>) {
@@ -114,6 +113,7 @@ impl Census {
                 + size_of::<TypeDefaults>()
                 + self.default_slice_bytes(&defaults.syms)
                 + self.default_slice_bytes(defaults.low_slots())
+                + self.default_slice_bytes(defaults.high_table())
                 + std::mem::size_of_val(&*defaults.blocks);
             for block in &defaults.blocks {
                 let bytes = self.default_slice_bytes(block);
@@ -247,7 +247,7 @@ impl Census {
                 self.compiled(proc);
             }
         }
-        for live in vm.live_frames.values() {
+        for live in &vm.frame_stack {
             // As in the GC census, frames stay registered at stable addresses
             // while their coroutines are suspended. This walk never resumes DM.
             self.frame(unsafe { &*live.ptr });

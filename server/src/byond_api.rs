@@ -385,7 +385,6 @@ fn run_dm_callback(
         .frame_stack
         .iter()
         .skip(first_frame)
-        .filter_map(|id| vm.live_frames.get(id))
         .find(|frame| frame.task == Some(task));
     // SAFETY: run_task has parked this task on its own live stack. Its registered
     // frames cannot move or unregister until we give control back to the scheduler.

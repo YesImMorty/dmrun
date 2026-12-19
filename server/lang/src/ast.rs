@@ -128,6 +128,13 @@ impl fmt::Display for StringLiteral {
 #[derive(Clone, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Ident2(Arc<String>);
 
+impl Ident2 {
+    #[inline]
+    pub(crate) fn ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
+
 impl std::borrow::Borrow<str> for Ident2 {
     fn borrow(&self) -> &str { self.as_str() }
 }

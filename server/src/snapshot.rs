@@ -12,7 +12,6 @@
 //! `verify_gc_snapshot()` passes with zero drift, and skips `world/New()` and
 //! mapped atom `New()` constructors completely.
 
-use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -674,10 +673,10 @@ pub fn validate_quiescent(vm: &Vm) -> Result<()> {
             stacks.join("; ")
         );
     }
-    if !vm.live_frames.is_empty() {
+    if !vm.frame_stack.is_empty() {
         bail!(
             "cannot snapshot VM with {} live DM call frame(s)",
-            vm.live_frames.len()
+            vm.frame_stack.len()
         );
     }
     for s in &vm.spawns {
@@ -948,14 +947,14 @@ impl<'a> Serializer<'a> {
             Place::Static(ty, s) => SnapPlace::Static(ty.index() as u32, self.intern_str(self.vm.sym_str(*s))),
             Place::Local(s) | Place::LocalSlot(_, s) => {
                 ensure!(
-                    !self.vm.live_frames.contains_key(&ptr.frame),
+                    !self.vm.has_live_frame(ptr.frame),
                     "cannot snapshot pointer to live local frame"
                 );
                 SnapPlace::DeadLocal(self.intern_str(self.vm.sym_str(*s)))
             }
             Place::Special(_) | Place::Dot => {
                 ensure!(
-                    !self.vm.live_frames.contains_key(&ptr.frame),
+                    !self.vm.has_live_frame(ptr.frame),
                     "cannot snapshot pointer to live special frame place"
                 );
                 SnapPlace::Void
@@ -1710,7 +1709,7 @@ impl Restorer {
             proc_static_key_to_addr.insert((ty, pname.to_owned(), def_idx, site_ord), addr);
         }
         let lists = (0..list_count)
-            .map(|_| Rc::new(RefCell::new(DmList::default())))
+            .map(|_| crate::value::ListCell::new_rc(DmList::default()))
             .collect();
         Self {
             strings,
@@ -2125,9 +2124,18 @@ fn restore_heap_into_vm(
             if meta.global_vars { l.global_vars = true; }
             if let Some(id) = meta.appearances { l.set_appearances(ObjId(id)); }
             if let Some(id) = meta.filters_of { l.set_filters_of(ObjId(id)); }
-            if let Some(id) = meta.contents_of { l.set_contents_of(ObjId(id)); }
-            if let Some(id) = meta.vis_contents_of { l.set_vis_contents_of(ObjId(id)); }
-            if let Some(id) = meta.vis_locs_of { l.set_vis_locs_of(ObjId(id)); }
+            if let Some(id) = meta.contents_of {
+                l.set_contents_of(ObjId(id));
+                restorer.lists[idx].mark_atom_view();
+            }
+            if let Some(id) = meta.vis_contents_of {
+                l.set_vis_contents_of(ObjId(id));
+                restorer.lists[idx].mark_atom_view();
+            }
+            if let Some(id) = meta.vis_locs_of {
+                l.set_vis_locs_of(ObjId(id));
+                restorer.lists[idx].mark_atom_view();
+            }
             if let Some(id) = meta.vars_of { l.set_vars_of(ObjId(id)); }
             if let Some(id) = meta.savedir_of { l.set_savedir_of(ObjId(id)); }
             if let Some(frame) = meta.args_of { l.set_args_of(frame); }
@@ -2390,10 +2398,15 @@ fn restore_heap_into_vm(
             .insert(ObjId(*id), turfs.iter().copied().map(ObjId).collect());
     }
     vm.ext.oversized_transformed_atoms.clear();
+    vm.non_default_bounds.clear();
+    vm.area_var_coords_cache.borrow_mut().clear();
     for (idx, slot) in vm.objs.iter().enumerate() {
         let Some(obj) = slot.as_ref() else { continue };
         if !obj.kind.is_movable() { continue; }
         let id = ObjId(idx as u32);
+        if obj.loc.is_some() && !vm.has_default_bounds(obj) {
+            vm.non_default_bounds.insert(id);
+        }
         if crate::natives::pixel_ops::mat_is_oversized(vm.atom_transform_mat(id)) {
             vm.ext.oversized_transformed_atoms.insert(id);
         }
@@ -2765,6 +2778,7 @@ fn rebuild_appearance_cache(vm: &mut Vm, appearance_ids: &[ObjId]) -> Result<()>
 fn verify_restored_gc(vm: &mut Vm) -> Result<bool> {
     vm.gc_pending.clear();
     vm.gc_heap.clear();
+    vm.gc_exhausted_tick = 0;
     vm.gc_invalidate();
 
     // Find any GC-eligible object to populate `gc_counts` / `gc_lists` / `gc_pointers`
@@ -2964,7 +2978,7 @@ mod tests {
                 vm.resource_refs.get_mut().intern(&name);
             }
             vm.headless = true;
-            vm.log_sink = Some(RefCell::new(Vec::new()));
+            vm.log_sink = Some(std::cell::RefCell::new(Vec::new()));
             vm
         }
     }

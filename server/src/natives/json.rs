@@ -21,7 +21,7 @@ struct Encoder<'a> {
     vm: &'a Vm,
     pretty: bool,
     out: String,
-    active: HashSet<*const std::cell::RefCell<DmList>>,
+    active: HashSet<*const crate::value::ListCell>,
 }
 
 impl Encoder<'_> {
@@ -430,7 +430,7 @@ impl Parser<'_> {
                 }
             }
         }
-        Ok(Value::List(Rc::new(std::cell::RefCell::new(entries))))
+        Ok(Value::List(crate::value::ListCell::new_rc(entries)))
     }
 }
 

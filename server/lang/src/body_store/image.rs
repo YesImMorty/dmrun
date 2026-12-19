@@ -17,10 +17,34 @@ fn format() -> impl Options {
     bincode::DefaultOptions::new().with_limit(MAX_IMAGE)
 }
 
+struct RawBytes<'a>(&'a [u8]);
+
+impl Serialize for RawBytes<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(self.0)
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for RawBytes<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = &'de [u8];
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("borrowed byte slice")
+            }
+            fn visit_borrowed_bytes<E: serde::de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+        }
+        d.deserialize_bytes(Visitor).map(RawBytes)
+    }
+}
+
 #[derive(Default)]
 struct WriteTables {
     names: Names,
-    paths: HashMap<Arc<[String]>, u32>,
+    paths: FastMap<Arc<[String]>, u32>,
     body_names: Option<Dictionary>,
     last: Option<Arc<Arena>>,
 }
@@ -104,19 +128,19 @@ impl Serialize for BodyExpr {
             if packed.is_empty() {
                 return Err(serde::ser::Error::custom("procedure already hydrated"));
             }
-            (Some(packed.as_ref()), index).serialize(s)
+            (Some(RawBytes(packed.as_ref())), index).serialize(s)
         } else {
-            (None::<&[u8]>, index).serialize(s)
+            (None::<RawBytes<'_>>, index).serialize(s)
         }
     }
 }
 
 impl<'de> Deserialize<'de> for BodyExpr {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (packed, index) = <(Option<&[u8]>, u32)>::deserialize(d)?;
+        let (packed, index) = <(Option<RawBytes<'de>>, u32)>::deserialize(d)?;
         READ.with_borrow_mut(|slot| {
             let t = slot.as_mut().ok_or_else(|| serde::de::Error::custom("missing image tables"))?;
-            if let Some(bytes) = packed {
+            if let Some(RawBytes(bytes)) = packed {
                 t.last = Some(Arc::new(Arena {
                     dictionary: t.shared.body_names.clone(),
                     packed: Mutex::new(bytes.into()), expressions: OnceLock::new(),
@@ -135,7 +159,7 @@ struct Image<'a> {
     body_names: Vec<u32>,
     paths: Vec<Arc<[String]>>,
     #[serde(borrow)]
-    chunks: Vec<&'a [u8]>,
+    chunks: Vec<RawBytes<'a>>,
     pragmas: crate::PragmaState,
 }
 
@@ -143,7 +167,7 @@ pub(crate) fn encode(graph: &[Type], pragmas: &crate::PragmaState) -> Result<Vec
     let (mut tables, chunks) = scoped(&WRITE, WriteTables::default(), || {
         graph.chunks(CHUNK_TYPES).map(|types| {
             WRITE.with_borrow_mut(|slot| slot.as_mut().unwrap().last = None);
-            let mut bytes = Vec::new();
+            let mut bytes = Vec::with_capacity(64 * 1024);
             // A single pass is essential: collecting dictionary IDs and arena
             // definitions is part of writing, including the first slot of a proc.
             bincode::DefaultOptions::new().serialize_into(&mut bytes, types)?;
@@ -155,12 +179,18 @@ pub(crate) fn encode(graph: &[Type], pragmas: &crate::PragmaState) -> Result<Vec
         words.iter().map(|s| tables.names.shared_index(s) as u32).collect())).unwrap_or_default();
     let mut paths = vec![Arc::default(); tables.paths.len()];
     for (path, i) in tables.paths { paths[i as usize] = path; }
+    let est = chunks.iter().map(Vec::len).sum::<usize>()
+        + tables.names.words.len() * 16
+        + paths.len() * 32
+        + 4096;
     let header = Image {
         names: tables.names.words.iter().map(Ident2::as_str).collect(),
-        body_names, paths, chunks: chunks.iter().map(Vec::as_slice).collect(),
+        body_names, paths, chunks: chunks.iter().map(|c| RawBytes(c.as_slice())).collect(),
         pragmas: pragmas.clone(),
     };
-    Ok(format().serialize(&header)?)
+    let mut out = Vec::with_capacity(est);
+    format().serialize_into(&mut out, &header)?;
+    Ok(out)
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<(Vec<Type>, crate::PragmaState)> {
@@ -170,10 +200,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(Vec<Type>, crate::PragmaState)> {
     let words: Box<[Ident2]> = image.body_names.into_iter().map(|i| names.get(i as usize).cloned()
         .ok_or_else(|| anyhow::anyhow!("invalid arena dictionary"))).collect::<Result<_>>()?;
     let shared = Arc::new(Tables { names, paths: image.paths, body_names: Arc::new(OnceLock::from(words)) });
-    let decode = |bytes: &&[u8]| -> Result<Vec<Type>> {
-        let (_, chunk) = scoped(&READ, ReadTables { shared: shared.clone(), last: None },
-            || format().deserialize::<Vec<Type>>(bytes));
-        let types = chunk?;
+    let decode = |chunk: &RawBytes<'_>| -> Result<Vec<Type>> {
+        let (_, types) = scoped(&READ, ReadTables { shared: shared.clone(), last: None },
+            || format().deserialize::<Vec<Type>>(chunk.0));
+        let types = types?;
         ensure!(types.len() <= CHUNK_TYPES, "oversized type chunk");
         Ok(types)
     };

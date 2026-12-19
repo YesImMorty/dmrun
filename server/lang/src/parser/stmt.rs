@@ -351,8 +351,9 @@ impl Parser<'_> {
         let (mut var_type, name) = self.parse_var_name();
         let suffix = self.parse_var_suffix();
         if !suffix.list.is_empty() && var_type.type_path.is_empty() {
-            var_type.type_path = self.type_path(&["list".into()]);
+            var_type.type_path = self.list_type_path.clone();
         }
+        let name: String = name.into();
         if declared || !var_type.type_path.is_empty() || !var_type.flags.is_empty() {
             (Some(var_type), name)
         } else {

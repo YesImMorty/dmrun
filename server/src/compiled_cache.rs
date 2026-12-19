@@ -170,6 +170,8 @@ impl Cache {
 
     pub fn write(&self, deps: &Dependencies, ctx: &dm::Context, tree: &ObjectTree,
                  outputs: &Outputs, resources: &[String], history: Option<&MacroHistory>) -> Result<Option<BootHistory>> {
+        let trace = crate::settings::env_var_os("DMRUN_STARTUP_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
         let dir = self.path.parent().context("missing cache directory")?;
         std::fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -180,26 +182,69 @@ impl Cache {
         ensure!(errors.iter().all(|e| std::error::Error::source(e).is_none()), "transient input error");
         let manifest = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64)
             .serialize(&(deps, files, &errors[..], outputs, resources))?;
-        tmp.write_all(MAGIC)?;
-        tmp.write_all(&self.key)?;
         // The filename is a stable lookup slot. Bind the compiled image to
         // the full world key, including the observed dependency manifest.
-        let world_key = write_section(&mut tmp, &manifest, &self.key)?;
-        drop(manifest);
-        let bytes = tree.compiled_image()?;
-        ensure!(bytes.len() <= MAX_TREE, "compiled tree too large");
-        write_section(&mut tmp, &bytes, &world_key)?;
-        drop(bytes);
-        let offset = tmp.stream_position()?;
-        if let Some(history) = history {
-            let bytes = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).serialize(history)?;
-            write_section(&mut tmp, &bytes, &world_key)?;
-        }
-        if let Some(reason) = deps.first_changed_reason() {
+        let world_key = checksum(&self.key, &manifest);
+        let t_manifest = t0.elapsed();
+
+        let parallel = rayon::current_num_threads() > 1;
+        let encode_sections = || -> Result<((Vec<u8>, [u8; 32]), Option<(Vec<u8>, [u8; 32])>, std::time::Duration)> {
+            let te0 = std::time::Instant::now();
+            let tree_bytes = tree.compiled_image()?;
+            ensure!(tree_bytes.len() <= MAX_TREE, "compiled tree too large");
+            let (tree_sum, hist) = if let Some(h) = history {
+                if parallel {
+                    let (sum, hist) = rayon::join(
+                        || checksum(&world_key, &tree_bytes),
+                        || -> Result<(Vec<u8>, [u8; 32])> {
+                            let hbytes = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).serialize(h)?;
+                            let hsum = checksum(&world_key, &hbytes);
+                            Ok((hbytes, hsum))
+                        },
+                    );
+                    (sum, Some(hist?))
+                } else {
+                    let sum = checksum(&world_key, &tree_bytes);
+                    let hbytes = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).serialize(h)?;
+                    let hsum = checksum(&world_key, &hbytes);
+                    (sum, Some((hbytes, hsum)))
+                }
+            } else {
+                (checksum(&world_key, &tree_bytes), None)
+            };
+            Ok(((tree_bytes, tree_sum), hist, te0.elapsed()))
+        };
+        let verify_deps = || {
+            let tv0 = std::time::Instant::now();
+            let reason = deps.first_changed_reason();
+            (reason, tv0.elapsed())
+        };
+        let (encoded, (changed_reason, verify_dur)) = if parallel {
+            rayon::join(encode_sections, verify_deps)
+        } else {
+            (encode_sections(), verify_deps())
+        };
+        if let Some(reason) = changed_reason {
             anyhow::bail!("inputs changed during compilation: {reason}");
+        }
+        let ((tree_bytes, tree_sum), hist_section, encode_dur) = encoded?;
+        let tw0 = std::time::Instant::now();
+        tmp.write_all(MAGIC)?;
+        tmp.write_all(&self.key)?;
+        write_section_prehashed(&mut tmp, &manifest, &world_key)?;
+        drop(manifest);
+        write_section_prehashed(&mut tmp, &tree_bytes, &tree_sum)?;
+        drop(tree_bytes);
+        let offset = tmp.stream_position()?;
+        if let Some((hbytes, hsum)) = hist_section {
+            write_section_prehashed(&mut tmp, &hbytes, &hsum)?;
         }
         let file = tmp.persist(&self.path)?;
         prune_stale_dmrunc(dir, &self.path, 2);
+        if trace {
+            eprintln!("[cache-write-profile] manifest={t_manifest:.2?} encode_hash={encode_dur:.2?} verify_deps={verify_dur:.2?} io={:.2?} total={:.2?}",
+                tw0.elapsed(), t0.elapsed());
+        }
         Ok(history.map(|_| BootHistory::Cached { file, offset, key: world_key, changes: Default::default() }))
     }
 }
@@ -413,12 +458,11 @@ fn checksum(key: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
     Sha256::new_with_prefix(key).chain_update(bytes).finalize().into()
 }
 
-fn write_section(out: &mut impl Write, bytes: &[u8], key: &[u8; 32]) -> Result<[u8; 32]> {
-    let sum = checksum(key, bytes);
+fn write_section_prehashed(out: &mut impl Write, bytes: &[u8], sum: &[u8; 32]) -> Result<()> {
     out.write_all(&(bytes.len() as u64).to_le_bytes())?;
-    out.write_all(&sum)?;
+    out.write_all(sum)?;
     out.write_all(bytes)?;
-    Ok(sum)
+    Ok(())
 }
 
 fn read_section_header(input: &mut std::fs::File, file_len: u64, limit: usize) -> Result<(usize, [u8; 32])> {

@@ -706,21 +706,33 @@ impl Vm {
     }
 
     /// References to deleted objects read as null (BYOND's `del` semantics).
-    #[inline]
+    #[inline(always)]
     pub fn live(&self, v: Value) -> Value {
         match v {
-            Value::Ref(id) if self.obj(id).is_none() => Value::Null,
-            Value::List(ref l)
-                if l.try_borrow().is_ok_and(|b| {
-                    b.contents_of().is_some_and(|id| self.obj(id).is_none())
-                        || b.vis_contents_of().is_some_and(|id| self.obj(id).is_none())
-                        || b.vis_locs_of().is_some_and(|id| self.obj(id).is_none())
-                }) =>
-            {
-                Value::Null
+            Value::Ref(id) => {
+                if self.obj(id).is_none() {
+                    Value::Null
+                } else {
+                    Value::Ref(id)
+                }
             }
+            Value::List(ref l) if l.is_atom_view() => self.live_list_slow(v),
             other => other,
         }
+    }
+
+    #[cold]
+    fn live_list_slow(&self, v: Value) -> Value {
+        if let Value::List(ref l) = v {
+            if l.try_borrow().is_ok_and(|b| {
+                b.contents_of().is_some_and(|id| self.obj(id).is_none())
+                    || b.vis_contents_of().is_some_and(|id| self.obj(id).is_none())
+                    || b.vis_locs_of().is_some_and(|id| self.obj(id).is_none())
+            }) {
+                return Value::Null;
+            }
+        }
+        v
     }
 
     /// Diagnostics: (dynamic initializer names, number of shared defaults).
@@ -929,19 +941,53 @@ impl Vm {
         };
         let mut defaults = TypeDefaults::from_pairs(defaults.into_iter().collect(), &mut self.caches.default_blocks);
         defaults.layouts = self.caches.var_layouts.clone();
-        if let Some((keys, slots)) = self.caches.default_keys.get_key_value(&defaults.syms) {
+        if let Some((keys, (slots, high))) = self.caches.default_keys.get_key_value(&defaults.syms) {
             defaults.syms = keys.clone();
             defaults.low_slots = slots.clone();
+            defaults.high_table = high.clone();
         } else {
             // The common built-in fields have small statically assigned symbol
-            // IDs. All types with the same keys share this direct index.
+            // IDs. All types with the same keys share both lookup indices.
             let mut slots = Vec::new();
-            for (i, &Sym(k)) in defaults.syms.iter().enumerate().take_while(|(_, k)| k.0 < 256) {
+            let mut high_start = 0usize;
+            for (i, &Sym(k)) in defaults.syms.iter().enumerate() {
+                if k >= 256 {
+                    break;
+                }
                 slots.resize(k as usize + 1, u16::MAX);
                 slots[k as usize] = i as u16;
+                high_start = i + 1;
             }
+            let high_count = defaults.syms.len() - high_start;
+            let high: Rc<[u16]> = if high_count > 0 && defaults.syms.len() < u16::MAX as usize {
+                let cap = (high_count * 2).next_power_of_two().max(4);
+                let mask = cap - 1;
+                let mut table = vec![u16::MAX; cap];
+                for i in high_start..defaults.syms.len() {
+                    let k = defaults.syms[i].0;
+                    let mut h = (k.wrapping_mul(0x9e37_79b1) >> 16) as usize & mask;
+                    while table[h] != u16::MAX {
+                        h = (h + 1) & mask;
+                    }
+                    table[h] = i as u16;
+                }
+                table.into()
+            } else {
+                Rc::from([])
+            };
             defaults.low_slots = slots.into();
-            self.caches.default_keys.insert(defaults.syms.clone(), defaults.low_slots.clone());
+            defaults.high_table = high;
+            self.caches.default_keys.insert(
+                defaults.syms.clone(),
+                (defaults.low_slots.clone(), defaults.high_table.clone()),
+            );
+        }
+        if is_atom {
+            let n = match defaults.get(sym::NAME) {
+                Some(Value::Text(t)) => t.flattened(),
+                _ => self.empty_name.clone(),
+            };
+            defaults.initial_name = Some(n);
         }
         // These are constant initializers only (including plain text). Key
         // equality preserves number bits, resource kind and proc owner.
@@ -952,6 +998,7 @@ impl Vm {
         let bucket = self.caches.default_maps.entry(hash.finish()).or_default();
         let defaults = match bucket.iter().find(|other| {
             Rc::ptr_eq(&other.syms, &defaults.syms)
+                && other.initial_name.as_ref().map(Text::as_str) == defaults.initial_name.as_ref().map(Text::as_str)
                 && other.blocks.iter().zip(&defaults.blocks).all(|(a, b)| Rc::ptr_eq(a, b))
         }) {
             Some(existing) => existing.clone(),
@@ -970,6 +1017,12 @@ impl Vm {
     pub fn instantiate(&mut self, ty: NodeIndex) -> RtResult<ObjId> {
         let kind = self.kind_of_type(ty);
         let (inits, defaults) = self.var_inits(ty);
+        let fast_atom = kind.is_atom() && inits.is_empty();
+        let initial_name = if fast_atom {
+            defaults.initial_name.clone().unwrap_or_else(|| self.empty_name.clone())
+        } else {
+            self.empty_name.clone()
+        };
         let id = self.alloc(Obj {
             birth: ObjId(self.objs.len() as u32),
             ty,
@@ -981,8 +1034,11 @@ impl Vm {
             has_vis_locs: false,
             contents: ObjContents::default(),
             xyz: (0, 0, 0),
-            initial_name: self.empty_name.clone(),
+            initial_name,
         });
+        if fast_atom {
+            return Ok(id);
+        }
         if !inits.is_empty() {
             let mut frame = Frame::new(Value::Ref(id), Value::Null);
             for vi in inits.iter() {
@@ -1008,12 +1064,11 @@ impl Vm {
                 }
             }
         }
-        if (kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE))
-            && matches!(self.obj(id).unwrap().vars.get_sym(sym::DIR), Some(Value::Num(0.0))) {
-            self.obj_mut(id).unwrap().vars.insert_sym(sym::DIR, Value::Num(2.0));
-        }
-        if let Some(Value::Text(color)) = self.obj(id).unwrap().vars.get_sym(sym::COLOR).cloned() {
-            if kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE) {
+        if kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE) {
+            if matches!(self.obj(id).unwrap().vars.get_sym(sym::DIR), Some(Value::Num(0.0))) {
+                self.obj_mut(id).unwrap().vars.insert_sym(sym::DIR, Value::Num(2.0));
+            }
+            if let Some(Value::Text(color)) = self.obj(id).unwrap().vars.get_sym(sym::COLOR).cloned() {
                 let original = Value::Text(color);
                 let (color, _) = crate::appearance::normalize_color(&original);
                 let vars = &mut self.obj_mut(id).unwrap().vars;
@@ -1107,8 +1162,21 @@ impl Vm {
                 f.ctx_ty = Some(ty);
                 let value = self.eval_var_value(&mut f, &var.value)?;
                 let literal = match &var.value.expression {
-                    Some(expr) => matches!(expr.as_term(), Some(Term::Null | Term::Int(_) | Term::Float(_) | Term::String(_) | Term::Resource(_))),
-                    None => matches!(var.value.constant, None | Some(Constant::Null(_) | Constant::Float(_) | Constant::String(_) | Constant::Resource(_))),
+                    Some(expr) => match expr.as_term() {
+                        Some(Term::Null | Term::Int(_) | Term::Float(_) | Term::String(_) | Term::Resource(_)) => true,
+                        Some(Term::Prefab(_)) => matches!(value, Value::Path(_) | Value::ProcRef(_)),
+                        _ => false,
+                    },
+                    None => matches!(
+                        var.value.constant,
+                        None | Some(
+                            Constant::Null(_)
+                                | Constant::Float(_)
+                                | Constant::String(_)
+                                | Constant::Resource(_)
+                                | Constant::Prefab(_)
+                        )
+                    ),
                 };
                 if literal {
                     self.caches.initial_literals.insert((ty, sym), Some(value.clone()));
@@ -1290,6 +1358,8 @@ impl Vm {
         }
         self.ext.animations.remove(&id);
         self.ext.oversized_transformed_atoms.remove(&id);
+        self.non_default_bounds.remove(&id);
+        self.area_var_coords_cache.borrow_mut().remove(&id);
         let was_appearance = self.obj(id).is_some_and(|o| o.kind == Kind::Appearance);
         if was_appearance {
             self.interned_appearance_changes = self.interned_appearance_changes.saturating_add(1);
@@ -1394,7 +1464,7 @@ impl Vm {
         }
         let mut list = DmList::default();
         list.set_contents_of(id);
-        let lr = Rc::new(std::cell::RefCell::new(list));
+        let lr = ListCell::new_rc(list);
         self.contents_lists.insert(id, lr.clone());
         Value::List(lr)
     }
@@ -1856,17 +1926,28 @@ impl Vm {
 
     /// Synchronize extra (`!= loc`) turf `contents` entries for `id`'s bounding box.
     pub fn sync_bounds_locs(&mut self, id: ObjId) {
+        let mut has_custom_bounds = false;
         let extra = match self.obj(id) {
             Some(o) if o.kind.is_movable() => match o.loc {
-                Some(loc) if self.obj(loc).is_some_and(|lo| lo.kind == Kind::Turf) && !self.has_default_bounds(o) => {
-                    let mut turfs = self.bounds_turfs_at(id, loc);
-                    turfs.retain(|&t| t != loc);
-                    turfs
+                Some(loc) if !self.has_default_bounds(o) => {
+                    has_custom_bounds = true;
+                    if self.obj(loc).is_some_and(|lo| lo.kind == Kind::Turf) {
+                        let mut turfs = self.bounds_turfs_at(id, loc);
+                        turfs.retain(|&t| t != loc);
+                        turfs
+                    } else {
+                        Vec::new()
+                    }
                 }
                 _ => Vec::new(),
             },
             _ => Vec::new(),
         };
+        if has_custom_bounds {
+            self.non_default_bounds.insert(id);
+        } else {
+            self.non_default_bounds.remove(&id);
+        }
         if extra.is_empty() && !self.ext.bound_locs.contains_key(&id) {
             return;
         }
@@ -2065,8 +2146,25 @@ impl Vm {
             self.gc_retain_id(id);
             self.gc_retain_id(new);
         }
+        if old != new {
+            if let Some(xyz) = self.obj(id).filter(|o| o.kind == Kind::Turf).map(|o| o.xyz) {
+                let mut cache = self.area_var_coords_cache.borrow_mut();
+                if let Some(old_area) = old {
+                    cache.remove(&old_area);
+                }
+                if let Some(new_area) = new {
+                    if let Some(cur) = cache.get_mut(&new_area) {
+                        if (xyz.2, xyz.1, xyz.0) < (cur.2, cur.1, cur.0) {
+                            *cur = xyz;
+                        }
+                    }
+                }
+            }
+        }
         if new.is_some() {
             self.sync_bounds_locs(id);
+        } else {
+            self.non_default_bounds.remove(&id);
         }
     }
 
@@ -2098,10 +2196,17 @@ impl Vm {
         let Some(obj) = self.obj(id) else { return (0, 0, 0) };
         match obj.kind {
             Kind::Turf => obj.xyz,
-            Kind::Area => obj.contents.iter().filter_map(|id| self.obj(id))
-                .filter(|turf| turf.kind == Kind::Turf)
-                .map(|turf| turf.xyz)
-                .min_by_key(|&(x, y, z)| (z, y, x)).unwrap_or((0, 0, 0)),
+            Kind::Area => {
+                if let Some(&cached) = self.area_var_coords_cache.borrow().get(&id) {
+                    return cached;
+                }
+                let coords = obj.contents.iter().filter_map(|id| self.obj(id))
+                    .filter(|turf| turf.kind == Kind::Turf)
+                    .map(|turf| turf.xyz)
+                    .min_by_key(|&(x, y, z)| (z, y, x)).unwrap_or((0, 0, 0));
+                self.area_var_coords_cache.borrow_mut().insert(id, coords);
+                coords
+            }
             _ => obj.loc.and_then(|id| self.obj(id)).filter(|loc| loc.kind == Kind::Turf)
                 .map(|loc| loc.xyz).unwrap_or((0, 0, 0)),
         }
@@ -2256,7 +2361,7 @@ impl Vm {
         }
         let mut list = DmList::default();
         list.set_vis_contents_of(holder);
-        let lr = Rc::new(std::cell::RefCell::new(list));
+        let lr = ListCell::new_rc(list);
         self.obj_mut(holder)?.vars.bump_rev();
         self.vis_contents_lists.insert(holder, lr.clone());
         if let Some(Value::List(init_list)) = self.obj(holder)?.vars.get_sym(sym::VIS_CONTENTS).cloned() {
@@ -2279,7 +2384,7 @@ impl Vm {
         }
         let mut list = DmList::default();
         list.set_vis_locs_of(child);
-        let lr = Rc::new(std::cell::RefCell::new(list));
+        let lr = ListCell::new_rc(list);
         self.vis_locs_lists.insert(child, lr.clone());
         if let Some(o) = self.objs.get_mut(child.0 as usize).and_then(|s| s.as_deref_mut()) {
             o.has_vis_locs = true;

@@ -1463,6 +1463,7 @@ impl Planner {
                         }
                         let now = Instant::now();
                         vm.tick_start = now;
+                        vm.gc_exhausted_tick = 0;
                         vm.tick();
                         if burst
                             .on_tick(
@@ -1599,7 +1600,16 @@ impl WorldBaton {
                 }
                 vm.tick_start = Instant::now();
             }
-            self.planner.poll_with_vm(&vm);
+            let ready_for_standby = !vm.startup_maps.pending().unwrap_or(false)
+                && !crate::world::mapping_mode::world_subsystems_initializing(&vm)
+                && crate::readiness::Signal::configured(&vm)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .is_none_or(|r| r.satisfied(&vm));
+            if ready_for_standby {
+                self.planner.poll_with_vm(&vm);
+            }
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (self.drive)(&mut vm, &mut self.planner, promoted)
             }));

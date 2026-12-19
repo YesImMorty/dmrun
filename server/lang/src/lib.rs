@@ -24,3 +24,6 @@ mod paths;
 pub use paths::fix_case;
 
 pub const COMPILER_SCHEMA: &str = env!("DMRUN_COMPILER_SCHEMA");
+
+pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
+pub(crate) type FastSet<T> = std::collections::HashSet<T, foldhash::fast::RandomState>;

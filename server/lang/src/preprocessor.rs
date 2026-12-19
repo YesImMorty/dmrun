@@ -4,10 +4,14 @@
 //! maps and the `FILE_DIR` search stack are not process-global.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::{FastMap, FastSet};
 
 use crate::paths::{self, CaseCache};
 use crate::lexer::{CommentKind, Lexer, LocatedToken, Punctuation, StrLit, Token};
@@ -67,10 +71,39 @@ impl Define {
     }
 }
 
+const DEFINE_BLOOM_WORDS: usize = 4096;
+const DEFINE_BLOOM_MASK: usize = DEFINE_BLOOM_WORDS * 64 - 1;
+
 /// Macro definitions, including previous definitions restored by `#undef`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DefineMap {
-    inner: HashMap<String, Vec<(Location, Define)>>,
+    inner: FastMap<String, Vec<(Location, Define)>>,
+    const_subst: FastMap<String, Arc<[Token]>>,
+    bloom: Box<[u64; DEFINE_BLOOM_WORDS]>,
+    bloom_hasher: foldhash::fast::RandomState,
+}
+
+impl Default for DefineMap {
+    fn default() -> Self {
+        Self {
+            inner: FastMap::default(),
+            const_subst: FastMap::default(),
+            bloom: Box::new([0u64; DEFINE_BLOOM_WORDS]),
+            bloom_hasher: foldhash::fast::RandomState::default(),
+        }
+    }
+}
+
+fn clean_const_subst(subst: &[Token]) -> Arc<[Token]> {
+    subst
+        .iter()
+        .filter(|t| !is_horizontal_space(t))
+        .map(|token| match token {
+            Token::Punct(Punctuation::Newline) => Token::Punct(Punctuation::Semicolon),
+            _ => token.clone(),
+        })
+        .collect::<Vec<_>>()
+        .into()
 }
 
 impl DefineMap {
@@ -80,13 +113,42 @@ impl DefineMap {
         map
     }
 
+    #[inline]
+    fn bloom_set(&mut self, name: &str) {
+        let h = self.bloom_hasher.hash_one(name);
+        let b1 = (h as usize) & DEFINE_BLOOM_MASK;
+        let b2 = ((h >> 18) as usize) & DEFINE_BLOOM_MASK;
+        self.bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+        self.bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+    }
+
+    #[inline]
+    fn bloom_may_contain(&self, name: &str) -> bool {
+        let h = self.bloom_hasher.hash_one(name);
+        let b1 = (h as usize) & DEFINE_BLOOM_MASK;
+        let b2 = ((h >> 18) as usize) & DEFINE_BLOOM_MASK;
+        (self.bloom[b1 >> 6] & (1u64 << (b1 & 63))) != 0
+            && (self.bloom[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+    }
+
     pub fn len(&self) -> usize { self.inner.len() }
     pub fn is_empty(&self) -> bool { self.inner.is_empty() }
     pub fn contains_key(&self, name: &str) -> bool {
+        if !self.bloom_may_contain(name) {
+            return false;
+        }
         self.inner.get(name).is_some_and(|definitions| !definitions.is_empty())
     }
+    #[inline]
     pub fn get(&self, name: &str) -> Option<&(Location, Define)> {
+        if !self.bloom_may_contain(name) {
+            return None;
+        }
         self.inner.get(name).and_then(|definitions| definitions.last())
+    }
+
+    fn get_const_subst(&self, name: &str) -> Option<&Arc<[Token]>> {
+        self.const_subst.get(name)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &(Location, Define))> {
@@ -103,6 +165,15 @@ impl DefineMap {
 
     /// Push a definition and return the previous definition's location.
     pub fn insert(&mut self, name: String, definition: (Location, Define)) -> Option<Location> {
+        self.bloom_set(&name);
+        match &definition.1 {
+            Define::Constant { subst } => {
+                self.const_subst.insert(name.clone(), clean_const_subst(subst));
+            }
+            Define::Function { .. } => {
+                self.const_subst.remove(&name);
+            }
+        }
         let definitions = self.inner.entry(name).or_insert_with(|| Vec::with_capacity(1));
         let previous = definitions.last().map(|(location, _)| *location);
         definitions.push(definition);
@@ -113,8 +184,17 @@ impl DefineMap {
     pub fn remove(&mut self, name: &str) -> Option<(Location, Define)> {
         let definitions = self.inner.get_mut(name)?;
         let removed = definitions.pop();
-        if definitions.is_empty() {
-            self.inner.remove(name);
+        match definitions.last() {
+            Some((_, Define::Constant { subst })) => {
+                self.const_subst.insert(name.to_owned(), clean_const_subst(subst));
+            }
+            Some((_, Define::Function { .. })) => {
+                self.const_subst.remove(name);
+            }
+            None => {
+                self.const_subst.remove(name);
+                self.inner.remove(name);
+            }
         }
         removed
     }
@@ -208,10 +288,10 @@ impl DefineMap {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct MacroHistory {
     changes: Vec<(String, Option<(Location, Define)>, Option<PathBuf>)>,
-    ranges: HashMap<FileId, Vec<std::ops::Range<usize>>>,
-    source_paths: HashMap<FileId,PathBuf>,
-    includes: HashMap<FileId,Vec<FileId>>,
-    stamps: HashMap<FileId, crate::dependencies::FileStamp>,
+    ranges: FastMap<FileId, Vec<std::ops::Range<usize>>>,
+    source_paths: FastMap<FileId,PathBuf>,
+    includes: FastMap<FileId,Vec<FileId>>,
+    stamps: FastMap<FileId, crate::dependencies::FileStamp>,
 }
 
 impl MacroHistory {
@@ -261,6 +341,7 @@ impl MacroHistory {
 enum Input<'ctx> {
     File { lexer: Lexer<'ctx>, path: PathBuf, key: PathBuf, id: FileId },
     Expansion { tokens: VecDeque<Token>, location: Location },
+    ConstExpansion { tokens: Arc<[Token]>, cursor: usize, location: Location },
 }
 
 #[derive(Debug)]
@@ -278,15 +359,17 @@ pub struct Preprocessor<'ctx> {
     lexer_names: crate::lexer::LexerNames,
     env_file: PathBuf,
     inputs: Vec<Input<'ctx>>,
+    file_depth: usize,
+    expansion_depth: usize,
     history: Option<MacroHistory>,
     fragment: Option<std::sync::Arc<MacroHistory>>,
     defines: DefineMap,
     file_dirs: Vec<PathBuf>,
     outputs: Outputs,
     dependencies: std::cell::RefCell<Option<crate::dependencies::Dependencies>>,
-    overlays: HashMap<PathBuf, Vec<u8>>,
-    include_locations: HashMap<PathBuf, Location>,
-    multiple_includes: HashSet<PathBuf>,
+    overlays: FastMap<PathBuf, Vec<u8>>,
+    include_locations: FastMap<PathBuf, Location>,
+    multiple_includes: FastSet<PathBuf>,
     pragma_state: PragmaState,
     pragma_stack: Vec<PragmaState>,
     conditionals: Vec<Conditional>,
@@ -294,6 +377,7 @@ pub struct Preprocessor<'ctx> {
     output: VecDeque<LocatedToken>,
     last_input_loc: Location,
     line_start: bool,
+    compact_tokens: bool,
     finished: bool,
 }
 
@@ -315,7 +399,7 @@ impl<'ctx> Preprocessor<'ctx> {
         overlays: HashMap<PathBuf, Vec<u8>>,
     ) -> Result<Self, DMError> {
         let env_file = crate::fix_case(&env_file).into_owned();
-        let normalized_overlays: HashMap<PathBuf, Vec<u8>> = overlays
+        let normalized_overlays: FastMap<PathBuf, Vec<u8>> = overlays
             .into_iter()
             .map(|(path, bytes)| (identity_path(&path), bytes))
             .collect();
@@ -343,7 +427,7 @@ impl<'ctx> Preprocessor<'ctx> {
         let location = Location { file: id, line: 1, column: 1 };
         let key = identity_path(&source);
         let lexer = Lexer::new(context, id, bytes);
-        let mut include_locations = HashMap::new();
+        let mut include_locations = FastMap::default();
         include_locations.insert(key.clone(), location);
         let pragma_state = PragmaState::default();
         context.set_pragmas(pragma_state.clone());
@@ -353,14 +437,16 @@ impl<'ctx> Preprocessor<'ctx> {
             case_cache: CaseCache::default(),
             lexer_names: lexer.names.clone(),
             inputs: vec![Input::File { lexer, path: source, key, id }],
+            file_depth: 1,
+            expansion_depth: 0,
             history: None, fragment: None,
             defines: DefineMap::with_builtins(),
             file_dirs: Vec::new(),
             outputs: Outputs::default(),
             dependencies: deps.into(),
-            overlays: HashMap::new(),
+            overlays: FastMap::default(),
             include_locations,
-            multiple_includes: HashSet::new(),
+            multiple_includes: FastSet::default(),
             pragma_state,
             pragma_stack: Vec::new(),
             conditionals: Vec::new(),
@@ -368,8 +454,16 @@ impl<'ctx> Preprocessor<'ctx> {
             output: VecDeque::new(),
             last_input_loc: location,
             line_start: true,
+            compact_tokens: false,
             finished: false,
         }
+    }
+
+    /// Omit mid-line horizontal whitespace and doc comments that `IndentProcessor`
+    /// and `Parser` discard anyway, while preserving leading indentation and
+    /// exact whitespace inside `#define` bodies and `#` stringify arguments.
+    pub fn set_compact_tokens(&mut self, enabled: bool) {
+        self.compact_tokens = enabled;
     }
 
     pub fn record_history(&mut self) {
@@ -462,14 +556,14 @@ impl<'ctx> Preprocessor<'ctx> {
     fn current_source_path(&self) -> Option<&Path> {
         self.inputs.iter().rev().find_map(|input| match input {
             Input::File { path, .. } => Some(path.as_path()),
-            Input::Expansion { .. } => None,
+            Input::Expansion { .. } | Input::ConstExpansion { .. } => None,
         })
     }
 
     fn current_source_key(&self) -> Option<&Path> {
         self.inputs.iter().rev().find_map(|input| match input {
             Input::File { key, .. } => Some(key.as_path()),
-            Input::Expansion { .. } => None,
+            Input::Expansion { .. } | Input::ConstExpansion { .. } => None,
         })
     }
 
@@ -480,14 +574,16 @@ impl<'ctx> Preprocessor<'ctx> {
         })
     }
 
-    fn next_input_with_raw(&mut self, capture: bool) -> Option<(LocatedToken, Option<String>)> {
+    fn next_input_inner(&mut self, capture: bool, keep_midline_ws: bool) -> Option<(LocatedToken, Option<String>)> {
         if let Some(token) = self.pushback.pop_front() {
             return Some((token, None));
         }
+        let ws = keep_midline_ws || capture || !self.compact_tokens;
+        let drop_docs = self.compact_tokens;
         loop {
             match self.inputs.last_mut()? {
                 Input::File { lexer, .. } => {
-                    if let Some(token) = lexer.next() {
+                    if let Some(token) = lexer.next_token(ws, drop_docs) {
                         let raw = if !capture || matches!(&token.token, Token::DocComment(_)) {
                             None
                         } else {
@@ -511,19 +607,41 @@ impl<'ctx> Preprocessor<'ctx> {
                         return Some((LocatedToken { location: *location, token }, None));
                     }
                 }
-            }
-            if let Some(Input::File { id, .. }) = self.inputs.pop() {
-                if let Some(h) = &mut self.history {
-                    if let Some(range) = h.ranges.get_mut(&id).and_then(|r| r.last_mut()) {
-                        range.end = h.changes.len();
+                Input::ConstExpansion { tokens, cursor, location } => {
+                    if *cursor < tokens.len() {
+                        let token = tokens[*cursor].clone();
+                        *cursor += 1;
+                        return Some((LocatedToken { location: *location, token }, None));
                     }
                 }
+            }
+            match self.inputs.pop() {
+                Some(Input::File { id, .. }) => {
+                    self.file_depth -= 1;
+                    if let Some(h) = &mut self.history {
+                        if let Some(range) = h.ranges.get_mut(&id).and_then(|r| r.last_mut()) {
+                            range.end = h.changes.len();
+                        }
+                    }
+                }
+                Some(Input::Expansion { .. } | Input::ConstExpansion { .. }) => {
+                    self.expansion_depth -= 1;
+                }
+                None => {}
             }
         }
     }
 
+    fn next_input_with_raw(&mut self, capture: bool) -> Option<(LocatedToken, Option<String>)> {
+        self.next_input_inner(capture, capture)
+    }
+
     fn next_input(&mut self) -> Option<LocatedToken> {
-        self.next_input_with_raw(false).map(|(token, _)| token)
+        self.next_input_inner(false, false).map(|(token, _)| token)
+    }
+
+    fn next_input_ws(&mut self) -> Option<LocatedToken> {
+        self.next_input_inner(false, true).map(|(token, _)| token)
     }
 
     fn line_tokens(&mut self) -> impl Iterator<Item = LocatedToken> + use<'_, 'ctx> {
@@ -533,6 +651,12 @@ impl<'ctx> Preprocessor<'ctx> {
 
     fn read_line(&mut self) -> Vec<LocatedToken> {
         self.line_tokens().collect()
+    }
+
+    fn read_line_ws(&mut self) -> Vec<LocatedToken> {
+        std::iter::from_fn(|| self.next_input_ws())
+            .take_while(|token| token.token != Token::Punct(Punctuation::Newline))
+            .collect()
     }
 
     fn push_token(&mut self, location: Location, token: Token) {
@@ -548,42 +672,57 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 
     fn expansion_depth(&self) -> usize {
-        self.inputs.iter().filter(|input| matches!(input, Input::Expansion { .. })).count()
+        self.expansion_depth
     }
 
     fn parent_active(&self) -> bool {
         self.conditionals.iter().rev().nth(1).is_none_or(|c| c.active)
     }
 
-    fn process(&mut self, token: Token, location: Location, inside_condition: bool, line_start: bool) {
+    fn emit_or_push(&mut self, location: Location, token: Token, inside_condition: bool) -> Option<LocatedToken> {
+        if inside_condition {
+            self.push_token(location, token);
+            None
+        } else {
+            Some(LocatedToken { location, token })
+        }
+    }
+
+    fn process(&mut self, token: Token, location: Location, inside_condition: bool, line_start: bool) -> Option<LocatedToken> {
         let directive = matches!(token, Token::Punct(Punctuation::Hash)) && !inside_condition && line_start;
         if !self.active() && !inside_condition && !directive {
-            return;
+            return None;
         }
         match token {
-            Token::Punct(Punctuation::Hash) if directive => self.directive(location),
+            Token::Punct(Punctuation::Hash) if directive => {
+                self.directive(location);
+                None
+            }
             Token::Ident(name, whitespace) => {
                 if inside_condition && self.is_defined_argument() {
-                    self.push_token(location, Token::Ident(name, whitespace));
-                } else if name == "__FILE__" {
-                    let path = self.fragment.as_ref().and_then(|h| h.source_paths.get(&location.file)).map(PathBuf::as_path)
-                        .or_else(|| self.current_source_path()).map(|p| paths::normalize(&p.to_string_lossy()).into_owned()).unwrap_or_default();
-                    self.push_token(location, Token::String(StrLit::Cooked(path.into_boxed_str())));
-                } else if name == "__LINE__" {
-                    self.push_token(location, Token::Int(location.line as i32));
-                } else if name == "DM_VERSION"
+                    return self.emit_or_push(location, Token::Ident(name, whitespace), inside_condition);
+                }
+                let bytes = name.as_bytes();
+                if bytes.len() == 8 && bytes[0] == b'_' && bytes[1] == b'_' {
+                    if bytes == b"__FILE__" {
+                        let path = self.fragment.as_ref().and_then(|h| h.source_paths.get(&location.file)).map(PathBuf::as_path)
+                            .or_else(|| self.current_source_path()).map(|p| paths::normalize(&p.to_string_lossy()).into_owned()).unwrap_or_default();
+                        return self.emit_or_push(location, Token::String(StrLit::Cooked(path.into_boxed_str())), inside_condition);
+                    } else if bytes == b"__LINE__" {
+                        return self.emit_or_push(location, Token::Int(location.line as i32), inside_condition);
+                    }
+                } else if bytes == b"DM_VERSION"
                     && self.defines.get("DM_VERSION").is_some_and(|(loc, _)| loc.is_builtins())
                 {
-                    self.push_token(location, Token::Int(self.pragma_state.compatibility));
-                } else {
-                    self.expand_or_emit(name, whitespace, location);
+                    return self.emit_or_push(location, Token::Int(self.pragma_state.compatibility), inside_condition);
                 }
+                self.expand_or_emit(name, whitespace, location, inside_condition)
             }
             Token::Resource(resource) if !inside_condition => {
                 let resolved = self.resolve_resource(resource);
-                self.push_token(location, Token::Resource(resolved));
+                Some(LocatedToken { location, token: Token::Resource(resolved) })
             }
-            token => self.push_token(location, token),
+            token => self.emit_or_push(location, token, inside_condition),
         }
     }
 
@@ -606,25 +745,31 @@ impl<'ctx> Preprocessor<'ctx> {
         tokens
     }
 
-    fn expand_or_emit(&mut self, name: crate::ast::Ident2, whitespace: bool, location: Location) {
+    fn expand_or_emit(&mut self, name: crate::ast::Ident2, whitespace: bool, location: Location, inside_condition: bool) -> Option<LocatedToken> {
         let Some((_, definition)) = self.defines.get(&name) else {
-            self.push_token(location, Token::Ident(name, whitespace));
-            return;
+            return self.emit_or_push(location, Token::Ident(name, whitespace), inside_condition);
         };
         if self.expansion_depth() >= MAX_RECURSION_DEPTH {
             self.report(location, format!("expanding {name:?} would exceed max recursion depth of {MAX_RECURSION_DEPTH} levels"));
-            self.push_token(location, Token::Ident(name, whitespace));
-            return;
+            return self.emit_or_push(location, Token::Ident(name, whitespace), inside_condition);
         }
         match definition {
-            Define::Constant { subst } => {
-                let tokens = subst.iter().filter(|t| !is_horizontal_space(t)).map(|token| {
-                    match token {
-                        Token::Punct(Punctuation::Newline) => Token::Punct(Punctuation::Semicolon),
-                        _ => token.clone(),
+            Define::Constant { .. } => {
+                let tokens = Arc::clone(self.defines.get_const_subst(&name).expect("const macro cache"));
+                if tokens.is_empty() {
+                    return None;
+                }
+                if tokens.len() == 1 {
+                    match &tokens[0] {
+                        Token::Ident(..) | Token::Punct(Punctuation::Hash) | Token::Resource(_) => {}
+                        simple => {
+                            return self.emit_or_push(location, simple.clone(), inside_condition);
+                        }
                     }
-                }).collect();
-                self.inputs.push(Input::Expansion { tokens, location });
+                }
+                self.inputs.push(Input::ConstExpansion { tokens, cursor: 0, location });
+                self.expansion_depth += 1;
+                None
             }
             Define::Function { subst, .. } => {
                 let stringify = subst.contains(&Token::Punct(Punctuation::Hash));
@@ -637,21 +782,22 @@ impl<'ctx> Preprocessor<'ctx> {
                     next = self.next_input();
                 }
                 if !next.as_ref().is_some_and(|t| t.token == Token::Punct(Punctuation::LParen)) {
-                    self.push_token(location, Token::Ident(name, whitespace));
                     if let Some(next) = next { self.pushback.push_front(next); }
                     for space in skipped.into_iter().rev() {
                         self.pushback.push_front(space);
                     }
-                    return;
+                    return self.emit_or_push(location, Token::Ident(name, whitespace), inside_condition);
                 }
                 let mut saved = None;
-                let Some(arguments) = self.macro_arguments(location, stringify, &name, &mut saved) else { return };
+                let Some(arguments) = self.macro_arguments(location, stringify, &name, &mut saved) else { return None };
                 let definition = saved.as_ref().unwrap_or_else(|| {
                     &self.defines.get(&name).expect("unchanged macro definition").1
                 });
                 let Define::Function { params, subst, variadic } = definition else { unreachable!() };
-                let Some(expansion) = self.substitute(params, subst, *variadic, arguments, location) else { return };
+                let Some(expansion) = self.substitute(params, subst, *variadic, arguments, location) else { return None };
                 self.inputs.push(Input::Expansion { tokens: Self::expansion_tokens(expansion), location });
+                self.expansion_depth += 1;
+                None
             }
         }
     }
@@ -1097,6 +1243,7 @@ impl<'ctx> Preprocessor<'ctx> {
                 match self.open_include(path, location) {
                     Ok(input) => {
                         self.inputs.push(input);
+                        self.file_depth += 1;
                         // Isolate the included file's indentation from the directive line.
                         self.push_token(location, Token::Punct(Punctuation::Newline));
                     }
@@ -1109,7 +1256,12 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 
     fn open_include(&mut self, path: PathBuf, location: Location) -> Result<Input<'ctx>, DMError> {
-        let key = identity_path(&path);
+        let key = self
+            .dependencies
+            .get_mut()
+            .as_ref()
+            .and_then(|d| d.canonical_file_path(&path))
+            .unwrap_or_else(|| identity_path(&path));
         if let Some(&previous) = self.include_locations.get(&key) {
             if !self.multiple_includes.contains(&key) {
                 return Err(DMError::new(location, format!("duplicate #include {path:?}"))
@@ -1117,7 +1269,7 @@ impl<'ctx> Preprocessor<'ctx> {
                     .with_note(previous, "previously included here"));
             }
         }
-        if self.inputs.iter().filter(|input| matches!(input, Input::File { .. })).count() >= MAX_RECURSION_DEPTH {
+        if self.file_depth >= MAX_RECURSION_DEPTH {
             return Err(DMError::new(location, format!("include nesting exceeds {MAX_RECURSION_DEPTH} levels")));
         }
         let bytes = match self.overlays.get(&key) {
@@ -1146,7 +1298,7 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 
     fn define_directive(&mut self, directive_location: Location) {
-        let line = self.read_line();
+        let line = self.read_line_ws();
         let Some(name_index) = line.iter().position(|token| !is_horizontal_space(&token.token)) else {
             self.report(directive_location, "#define expects a macro name");
             return;
@@ -1253,7 +1405,7 @@ impl<'ctx> Preprocessor<'ctx> {
 
     fn read_message_line(&mut self) -> String {
         let mut tokens = Vec::new();
-        while let Some(token) = self.next_input() {
+        while let Some(token) = self.next_input_ws() {
             if token.token == Token::Punct(Punctuation::Newline) {
                 break;
             }
@@ -1523,7 +1675,7 @@ impl Iterator for Preprocessor<'_> {
             // A continuation suppresses the layout newline, but a directive
             // on the following physical line still controls compilation.
             // Object-like macros can themselves expand to a directive.
-            let expanded_hash = matches!(self.inputs.last(), Some(Input::Expansion { .. }))
+            let expanded_hash = matches!(self.inputs.last(), Some(Input::Expansion { .. } | Input::ConstExpansion { .. }))
                 && matches!(token.token, Token::Punct(Punctuation::Hash));
             let line_start = self.line_start || expanded_hash
                 || (token.location.file == self.last_input_loc.file && token.location.line > self.last_input_loc.line);
@@ -1535,9 +1687,12 @@ impl Iterator for Preprocessor<'_> {
                 Token::Punct(Punctuation::Space | Punctuation::Tab) if line_start => true,
                 _ => false,
             };
-            self.process(token.token, token.location, false, line_start);
+            let emitted = self.process(token.token, token.location, false, line_start);
             if directive {
                 self.line_start = true;
+            }
+            if let Some(tok) = emitted {
+                return Some(tok);
             }
         }
     }

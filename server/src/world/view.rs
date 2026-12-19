@@ -230,7 +230,7 @@ struct Header {
 }
 
 struct HudWatch {
-    list: std::rc::Weak<std::cell::RefCell<crate::value::DmList>>,
+    list: std::rc::Weak<crate::value::ListCell>,
     valid: Rc<std::cell::Cell<bool>>,
     dep_lists: Vec<Rc<std::cell::Cell<bool>>>,
     interned: Vec<(ObjId, proof::Stamp)>,

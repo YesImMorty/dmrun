@@ -296,11 +296,11 @@ impl Vm {
                 (Value::Null, Value::Null) => Value::Null,
                 // null + x is x for any x (text, num, list copy below, datum).
                 (Value::Null, Value::Ref(_) | Value::Path(_) | Value::Resource(_)) => r.clone(),
-                (Value::Null, Value::List(b)) => Value::List(Rc::new(std::cell::RefCell::new(b.borrow().copy()))),
+                (Value::Null, Value::List(b)) => Value::List(ListCell::new_rc(b.borrow().copy())),
                 (Value::List(a), _) => {
                     let mut c = a.borrow().copy();
                     c.add_all(&r);
-                    Value::List(Rc::new(std::cell::RefCell::new(c)))
+                    Value::List(ListCell::new_rc(c))
                 }
                 (Value::Text(a), Value::Null) => Value::Text(a.clone()),
                 (Value::Null, Value::Text(b)) => Value::Text(b.clone()),
@@ -314,7 +314,7 @@ impl Vm {
                 Value::List(a) => {
                     let mut c = a.borrow().copy();
                     c.remove_all(&r);
-                    Value::List(Rc::new(std::cell::RefCell::new(c)))
+                    Value::List(ListCell::new_rc(c))
                 }
                 _ => match nums(&l, &r) {
                     Some((a, b)) => Value::Num(a - b),
@@ -377,7 +377,7 @@ impl Vm {
                 if let (Value::Null, Value::List(list)) = (&l, &r) {
                     match op {
                         BitAnd => return Ok(Value::Num(0.0)),
-                        BitOr | BitXor => return Ok(Value::List(Rc::new(std::cell::RefCell::new(list.borrow().copy())))),
+                        BitOr | BitXor => return Ok(Value::List(ListCell::new_rc(list.borrow().copy()))),
                         _ => {}
                     }
                 }
@@ -420,7 +420,7 @@ impl Vm {
                                 }
                             }
                         }
-                        return Ok(Value::List(Rc::new(std::cell::RefCell::new(c))));
+                        return Ok(Value::List(ListCell::new_rc(c)));
                     }
                     if op == BitOr {
                         if let Value::List(a) = &l {
@@ -446,7 +446,7 @@ impl Vm {
                                     c.items.push(item);
                                 }
                             }
-                            return Ok(Value::List(Rc::new(std::cell::RefCell::new(c))));
+                            return Ok(Value::List(ListCell::new_rc(c)));
                         }
                     }
                     return err(format!("bad operands for {:?}", op));
@@ -1637,7 +1637,7 @@ impl Vm {
                     let template = self.caches.literal_lists.entry(term as *const _ as usize)
                         .or_insert_with(|| crate::vm_comp::literal_list(items));
                     if let Some(template) = template {
-                        let list = Value::List(Rc::new(std::cell::RefCell::new(template.copy())));
+                        let list = Value::List(ListCell::new_rc(template.copy()));
                         self.gc_push_expression_root(list.clone());
                         return Ok((list, None));
                     }

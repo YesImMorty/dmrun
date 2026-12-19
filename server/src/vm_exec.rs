@@ -5,7 +5,7 @@ use dm::ast::{AssignOp, BinaryOp, UnaryOp};
 
 use crate::interp::{err, sym, CallArgs, Frame, Kind, Obj, Place, RtResult, Special, Sym, Vm, tflags};
 use crate::text::{self, Text};
-use crate::value::{DmList, ObjId, Value};
+use crate::value::{DmList, ListCell, ObjId, Value};
 use crate::vm_code::*;
 
 #[cfg(feature = "jit")]
@@ -71,7 +71,8 @@ struct ActiveTry {
 
 #[derive(Clone, Debug)]
 enum IterState {
-    List(std::vec::IntoIter<Value>),
+    List { items: Vec<Value>, idx: usize },
+    Shared { items: Rc<[Value]>, idx: usize },
     Kv(std::vec::IntoIter<(Value, Value)>),
     World(std::vec::IntoIter<ObjId>),
     SmallIds { buf: [ObjId; 25], len: u8, idx: u8 },
@@ -2243,7 +2244,7 @@ impl Vm {
                             if self.gc_root_lens(task) != stmt_base {
                                 self.gc_truncate_roots(task, stmt_base.0, stmt_base.1, stmt_base.2);
                             }
-                            if self.has_gc_pending() {
+                            if self.has_runnable_gc() {
                                 vtry!(self.collect_garbage_for_tick());
                             }
                         }
@@ -2298,7 +2299,11 @@ impl Vm {
                         let mark = self.gc_root_lens(task);
                         let state = match self.live(cont) {
                             Value::List(l) => {
-                                let contents_id = l.borrow().contents_of();
+                                let contents_id = if l.is_atom_view() {
+                                    l.borrow().contents_of()
+                                } else {
+                                    None
+                                };
                                 if let Some(id) = contents_id {
                                     if id == self.world {
                                         let ids = self.filtered_world_objects(spec.filter_ty, spec.input_type);
@@ -2308,19 +2313,56 @@ impl Vm {
                                     }
                                 } else {
                                     let backing = self.resolve_args_list(&l);
-                                    let mut items = backing.as_ref().unwrap_or(&l).borrow().iter_order();
-                                    if spec.filter_ty.is_some() || spec.input_type.is_some() {
-                                        items.retain(|it| {
-                                            spec.filter_ty.is_none_or(|ty| self.istype(it, ty))
-                                                && spec.input_type.is_none_or(|ty| self.matches_input_type(it, ty))
-                                        });
-                                    }
-                                    for it in &items {
-                                        if it.is_gc() {
-                                            self.gc_push_root(it.clone());
+                                    let lr = backing.as_ref().unwrap_or(&l);
+                                    let unfiltered = spec.filter_ty.is_none() && spec.input_type.is_none();
+                                    let shared = if unfiltered {
+                                        if lr.iterated_once() {
+                                            let cached = {
+                                                let b = lr.borrow();
+                                                if !b.has_index_hooks() && b.items.len() >= 4 {
+                                                    Some(b.cached_iter_snap_ref().cloned())
+                                                } else {
+                                                    None
+                                                }
+                                            };
+                                            match cached {
+                                                Some(Some(hit)) => Some(hit),
+                                                Some(None) => Some(lr.borrow_mut().cache_iter_snap()),
+                                                None => None,
+                                            }
+                                        } else {
+                                            lr.mark_iterated_once();
+                                            None
                                         }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((items, has_gc)) = shared {
+                                        if has_gc {
+                                            for it in items.iter() {
+                                                if it.is_gc() {
+                                                    self.gc_push_root(it.clone());
+                                                }
+                                            }
+                                        }
+                                        IterState::Shared { items, idx: 0 }
+                                    } else {
+                                        let len = lr.borrow().items.len();
+                                        let mut items = self.take_value_vec(len);
+                                        lr.borrow().iter_order_into(&mut items);
+                                        if !unfiltered {
+                                            items.retain(|it| {
+                                                spec.filter_ty.is_none_or(|ty| self.istype(it, ty))
+                                                    && spec.input_type.is_none_or(|ty| self.matches_input_type(it, ty))
+                                            });
+                                        }
+                                        for it in &items {
+                                            if it.is_gc() {
+                                                self.gc_push_root(it.clone());
+                                            }
+                                        }
+                                        IterState::List { items, idx: 0 }
                                     }
-                                    IterState::List(items.into_iter())
                                 }
                             }
                             Value::Ref(id) => {
@@ -2334,7 +2376,7 @@ impl Vm {
                                     iter_atom_contents_state(self, id, spec.filter_ty, spec.input_type)
                                 }
                             }
-                            _ => IterState::List(Vec::new().into_iter()),
+                            _ => IterState::List { items: Vec::new(), idx: 0 },
                         };
                         extra.scope_marks.push(mark);
                         stmt_base = self.gc_root_lens(task);
@@ -2503,7 +2545,16 @@ impl Vm {
                         let value = match extra.iters.last_mut().unwrap() {
                             // The world snapshot preserves order without retaining atoms.
                             IterState::World(ids) => ids.find(|id| self.obj(*id).is_some()).map(Value::Ref),
-                            IterState::List(items) => items.next(),
+                            IterState::List { items, idx } if *idx < items.len() => {
+                                let v = std::mem::replace(&mut items[*idx], Value::Null);
+                                *idx += 1;
+                                Some(v)
+                            }
+                            IterState::Shared { items, idx } if *idx < items.len() => {
+                                let v = items[*idx].clone();
+                                *idx += 1;
+                                Some(v)
+                            }
                             IterState::Kv(pairs) => pairs.next().map(|(k, v)| { stack.push(k); v }),
                             IterState::SmallIds { buf, len, idx } if *idx < *len => {
                                 let id = buf[*idx as usize];
@@ -2527,7 +2578,9 @@ impl Vm {
                         let extra = lease.get();
                         let mut earliest = None;
                         for _ in 0..n {
-                            extra.iters.pop();
+                            if let Some(IterState::List { items, .. }) = extra.iters.pop() {
+                                self.recycle_value_vec(items);
+                            }
                             earliest = extra.scope_marks.pop();
                         }
                         if let Some(m) = earliest {
@@ -2794,7 +2847,7 @@ impl Vm {
 
                     Op::CopyLiteralList(idx) => {
                         let list = cp.literal_lists[idx as usize].copy();
-                        stack.push(Value::List(Rc::new(RefCell::new(list))));
+                        stack.push(Value::List(ListCell::new_rc(list)));
                     }
                     Op::MakeListPos(n) => {
                         let base = stack.len() - n as usize;
@@ -2826,7 +2879,7 @@ impl Vm {
                             }
                         }
                         drop(drained);
-                        stack.push(Value::List(Rc::new(RefCell::new(list))));
+                        stack.push(Value::List(ListCell::new_rc(list)));
                     }
                     Op::InterpIcon => {
                         let v = stack.last_mut().unwrap();
@@ -3080,7 +3133,9 @@ impl Vm {
                                 earliest = Some(earliest.map_or(m, |cur| (cur.0.min(m.0), cur.1.min(m.1), cur.2.min(m.2))));
                             }
                             while extra.iters.len() > handler.iter_depth {
-                                extra.iters.pop();
+                                if let Some(IterState::List { items, .. }) = extra.iters.pop() {
+                                    self.recycle_value_vec(items);
+                                }
                                 if let Some(m) = extra.scope_marks.pop() {
                                     earliest = Some(earliest.map_or(m, |cur| (cur.0.min(m.0), cur.1.min(m.1), cur.2.min(m.2))));
                                 }
@@ -3164,7 +3219,7 @@ impl Vm {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn vm_load_slot(&self, value: &Value) -> Value {
         match value {
             Value::Num(n) => Value::Num(*n),
@@ -3172,6 +3227,7 @@ impl Vm {
             Value::Path(p) => Value::Path(*p),
             Value::Ref(id) if self.obj(*id).is_some() => Value::Ref(*id),
             Value::Ref(_) => Value::Null,
+            Value::List(l) if !l.is_atom_view() => Value::List(l.clone()),
             Value::List(_) => self.live(value.clone()),
             other => other.clone(),
         }

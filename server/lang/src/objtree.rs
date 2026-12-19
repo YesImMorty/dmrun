@@ -1,6 +1,6 @@
 //! Stable, source-ordered DreamMaker object tree.
 
-use std::collections::{HashMap, HashSet};
+use crate::{FastMap, FastSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Index, IndexMut, Range};
@@ -21,7 +21,7 @@ type Members<V> = Vec<(Ident2, V)>;
 #[derive(Clone, PartialEq)]
 enum Entries<V> {
     Small(Members<V>),
-    Indexed(Box<(Members<V>, HashMap<Ident2, usize>)>),
+    Indexed(Box<(Members<V>, FastMap<Ident2, usize>)>),
 }
 
 impl<V> Default for Entries<V> {
@@ -576,7 +576,7 @@ impl Hash for ProcRef<'_> {
 #[derive(Debug)]
 pub struct ObjectTree {
     graph: Vec<Type>,
-    types: HashMap<Box<str>, NodeIndex>,
+    types: FastMap<Box<str>, NodeIndex>,
     pragmas: crate::PragmaState,
 }
 impl Default for ObjectTree {
@@ -694,8 +694,8 @@ pub struct ObjectTreeBuilder {
     // separate from inheritance and from the source order of field writes.
     pub(crate) declaration_node: usize,
     declaration_children: Vec<DeclarationLinks>,
-    declaration_parts: HashMap<Box<str>, u32>,
-    declaration_names: HashMap<(u32, u32), u32>,
+    declaration_parts: FastMap<Box<str>, u32>,
+    declaration_names: FastMap<(u32, u32), u32>,
 }
 impl Default for ObjectTreeBuilder {
     fn default() -> Self {
@@ -706,15 +706,19 @@ impl Default for ObjectTreeBuilder {
             parent_path: NodeIndex::end(), parent_type: NodeIndex::end(), docs: DocCollection::default(),
             id: symbols.allocate(), children: Vec::new(),
         };
+        let mut declaration_parts = FastMap::default();
+        declaration_parts.insert(Box::from("var"), 0);
+        let mut declaration_names = FastMap::default();
+        declaration_names.insert((0, 0), 1);
         Self {
-            inner: ObjectTree { graph: vec![root], types: HashMap::new(), pragmas: crate::PragmaState::default() },
+            inner: ObjectTree { graph: vec![root], types: FastMap::default(), pragmas: crate::PragmaState::default() },
             symbols,
             next_var_order: 1,
             declaration_node: 0,
             // The explicit /var group already exists before user source.
             declaration_children: vec![DeclarationLinks { last_child: 1, previous: 0 }, DeclarationLinks::default()],
-            declaration_parts: HashMap::from([(Box::from("var"), 0)]),
-            declaration_names: HashMap::from([((0, 0), 1)]),
+            declaration_parts,
+            declaration_names,
         }
     }
 }
@@ -740,7 +744,7 @@ impl ObjectTreeBuilder {
                 }
             }
         }
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         for (owner, slot) in procs {
             let mut definitions = std::mem::take(&mut self.inner[owner].procs.entries[slot].1.value);
             for proc in &mut definitions {
@@ -1193,16 +1197,20 @@ fn apply_world_icon_size(tree: &mut ObjectTree) {
 }
 
 fn evaluate_all(context: &Context, tree: &mut ObjectTree) {
+    let root = tree.root().index();
     for ty in tree.node_indices() {
         for slot in 0..tree[ty].vars.len() {
+            if tree[ty].vars.entries[slot].1.value.constant.is_some() {
+                continue;
+            }
             let name = tree[ty].vars.entries[slot].0.clone();
             let evaluable = tree[ty].get_var_declaration(&name, tree).is_none_or(|declaration| {
                 let flags = declaration.var_type.flags;
                 let const_evaluable = flags.is_const() || flags.bits() & (VarTypeFlags::STATIC | VarTypeFlags::PROTECTED).bits() == 0;
-                const_evaluable && (flags.is_const() || ty != tree.root().index())
+                const_evaluable && (flags.is_const() || ty != root)
             });
             if !evaluable { continue; }
-            match fold_identifier(tree, ty, &name, false) {
+            match fold_identifier_found(tree, ty, &name, false) {
                 Ok(_) | Err(FoldFailure::Dynamic) => {}
                 Err(FoldFailure::Recursive(location, name)) => {
                     tree[ty].vars.get_mut(&name).map(|var| var.value.being_evaluated = false);
@@ -1227,26 +1235,40 @@ fn fold_identifier(tree: &mut ObjectTree, ty: NodeIndex, name: &str, require_con
         found = Some(tree.root().index());
     }
     let Some(idx) = found else { return Err(FoldFailure::Dynamic); };
-    let declaration = tree[idx].get_var_declaration(name, tree).cloned();
-    let Some(declaration) = declaration else { return Err(FoldFailure::Dynamic); };
-    if require_const && !declaration.var_type.flags.is_const() { return Err(FoldFailure::Dynamic); }
-    let flags = declaration.var_type.flags;
-    if !flags.is_const() && flags.bits() & (VarTypeFlags::STATIC | VarTypeFlags::PROTECTED).bits() != 0 {
-        return Err(FoldFailure::Dynamic);
+    fold_identifier_found(tree, idx, name, require_const)
+}
+
+fn fold_identifier_found(tree: &mut ObjectTree, idx: NodeIndex, name: &str, require_const: bool) -> FoldResult {
+    let has_type_path = {
+        let Some(declaration) = tree[idx].get_var_declaration(name, tree) else {
+            return Err(FoldFailure::Dynamic);
+        };
+        let flags = declaration.var_type.flags;
+        if require_const && !flags.is_const() { return Err(FoldFailure::Dynamic); }
+        if !flags.is_const() && flags.bits() & (VarTypeFlags::STATIC | VarTypeFlags::PROTECTED).bits() != 0 {
+            return Err(FoldFailure::Dynamic);
+        }
+        !declaration.var_type.type_path.is_empty()
+    };
+    if let Some(value) = tree[idx].vars.get(name).and_then(|var| var.value.constant.as_ref()) {
+        return Ok(value.clone());
     }
-    if let Some(value) = tree[idx].vars.get(name).and_then(|var| var.value.constant.clone()) { return Ok(value); }
+    let type_hint = if has_type_path {
+        tree[idx].get_var_declaration(name, tree).unwrap().var_type.type_path.clone()
+    } else {
+        std::sync::Arc::default()
+    };
     let expression = {
         let var = &mut tree[idx].vars.get_mut(name).expect("looked up variable").value;
         if var.being_evaluated { return Err(FoldFailure::Recursive(var.location, name.to_owned())); }
         let Some(expression) = var.expression.take() else {
-            let value = Constant::Null((!declaration.var_type.type_path.is_empty()).then(|| declaration.var_type.type_path.to_vec().into_boxed_slice()));
+            let value = Constant::Null((!type_hint.is_empty()).then(|| type_hint.to_vec().into_boxed_slice()));
             var.constant = Some(value.clone());
             return Ok(value);
         };
         var.being_evaluated = true;
         expression
     };
-    let type_hint = declaration.var_type.type_path;
     let result = Folder { tree, ty: idx, type_hint: &type_hint }.expression(&expression);
     let var = &mut tree[idx].vars.get_mut(name).expect("folded variable").value;
     var.expression = Some(expression);
@@ -1513,8 +1535,10 @@ impl ObjectTree {
     pub fn from_compiled_image(bytes: &[u8]) -> anyhow::Result<Self> {
         let (graph, pragmas) = crate::body_store::image::decode(bytes)?;
         anyhow::ensure!(graph.first().is_some_and(Type::is_root), "missing global type");
-        let types = graph.iter().enumerate().skip(1)
-            .map(|(index, ty)| (Box::from(ty.path.as_str()), NodeIndex::new(index))).collect();
+        let mut types = FastMap::with_capacity_and_hasher(graph.len(), Default::default());
+        for (index, ty) in graph.iter().enumerate().skip(1) {
+            types.insert(Box::from(ty.path.as_str()), NodeIndex::new(index));
+        }
         Ok(Self { graph, types, pragmas })
     }
 }
@@ -1640,7 +1664,7 @@ fn resolve_prefabs_in_block(
     owner: NodeIndex,
     block: &mut Block,
     names: &mut crate::body_store::Names,
-    visited: &mut HashSet<usize>,
+    visited: &mut FastSet<usize>,
 ) {
     for stmt in block.iter_mut() {
         resolve_prefabs_in_stmt(tree, owner, &mut stmt.elem, names, visited);
@@ -1652,7 +1676,7 @@ fn resolve_prefabs_in_stmt(
     owner: NodeIndex,
     stmt: &mut crate::ast::Statement,
     names: &mut crate::body_store::Names,
-    visited: &mut HashSet<usize>,
+    visited: &mut FastSet<usize>,
 ) {
     use crate::ast::{Case, Statement};
     fn rewrite_body(
@@ -1660,7 +1684,7 @@ fn resolve_prefabs_in_stmt(
         owner: NodeIndex,
         b: &crate::body_store::BodyExpr,
         names: &mut crate::body_store::Names,
-        visited: &mut HashSet<usize>,
+        visited: &mut FastSet<usize>,
     ) {
         b.rewrite_arena(names, visited, &mut |e| resolve_prefabs_in_expr(tree, owner, e));
     }

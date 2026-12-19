@@ -45,7 +45,7 @@ pub(crate) fn extension_is(path: &Path, ext: &str) -> bool {
 mod case {
     use super::*;
     use crate::dependencies::FileStamp;
-    use std::collections::HashMap;
+    use crate::FastMap;
     use std::ffi::OsString;
     use std::path::Component;
     use std::sync::Mutex;
@@ -53,13 +53,13 @@ mod case {
     struct Directory {
         stamp: Option<FileStamp>,
         // None means more than one spelling. Exact paths always win.
-        names: HashMap<OsString, Option<OsString>>,
+        names: FastMap<OsString, Option<OsString>>,
     }
 
     /// One per preprocessing or validation pass, shared by validation workers.
     #[derive(Default)]
     pub(crate) struct CaseCache {
-        dirs: Mutex<HashMap<PathBuf, Directory>>,
+        dirs: Mutex<FastMap<PathBuf, Directory>>,
         persistent: bool,
         #[cfg(test)]
         pub(super) scans: std::sync::atomic::AtomicUsize,
@@ -99,7 +99,7 @@ mod case {
                     #[cfg(test)]
                     self.scans
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let mut names = HashMap::new();
+                    let mut names = FastMap::default();
                     for entry in parent.read_dir().ok()? {
                         let spelling = entry.ok()?.file_name();
                         names

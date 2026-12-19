@@ -621,6 +621,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 loop_iters += 1;
                 let start = Instant::now();
                 vm.tick_start = start;
+                vm.gc_exhausted_tick = 0;
                 if flight.is_some() {
                     flight_recorder::begin_tick();
                 }
@@ -763,7 +764,14 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                 // Run warm-standby polling inside the tick window (after simulation &
                 // player views, before sleeping to `start + tick`) so it uses idle tick
                 // slack instead of stretching tick cadence and causing time dilation.
-                planner.poll_with_vm(vm);
+                // Defer spawning a next-round candidate until initial world startup
+                // finishes so standby does not contend with boot/MC initialization.
+                if !awaiting_startup
+                    && !loading_maps
+                    && !world::mapping_mode::world_subsystems_initializing(vm)
+                {
+                    planner.poll_with_vm(vm);
+                }
                 if standby::take_swap_request() {
                     vm.flush_extension_audit();
                     if let Err(e) = vm.flush_savefiles_at_exit() {
@@ -860,13 +868,14 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     }
                     let continuing = vm.continuing_pass();
                     let has_async_jobs = !vm.ext.jobs.is_empty();
-                    let keep_fast_init_for_subsystems =
-                        !held_at_start && pause_after_init && world::mapping_mode::world_subsystems_initializing(&vm);
+                    let keep_fast_init_for_startup = loading_maps
+                        || world::mapping_mode::world_subsystems_initializing(&vm)
+                        || (awaiting_startup && game_ready.as_ref().is_some_and(|c| !c.satisfied(&vm)));
                     if !paused_idle {
                         if let Some(summary) = fast_init.on_tick(
                             now,
                             tick_work,
-                            continuing || keep_fast_init_for_subsystems,
+                            continuing || keep_fast_init_for_startup,
                             !conns.is_empty(),
                             !vm.tasks.is_empty() || !vm.spawns.is_empty(),
                             has_async_jobs,

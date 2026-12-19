@@ -133,7 +133,91 @@ impl std::fmt::Display for ResourceFile {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct ObjId(pub u32);
 
-pub type ListRef = Rc<RefCell<DmList>>;
+const LIST_GEN_MASK: u32 = 0x3FFF_FFFF;
+const LIST_FLAG_ATOM_VIEW: u32 = 1 << 31;
+const LIST_FLAG_ITERATED_ONCE: u32 = 1 << 30;
+
+/// Per-list cell storing the mutable `DmList` alongside inline GC refcounts so
+/// list retain/release/mode checks avoid global hash-table lookups.
+#[derive(Debug)]
+pub struct ListCell {
+    inner: RefCell<DmList>,
+    /// Low 30 bits: GC census generation (`0` = unseen in current census).
+    /// Bit 31: `LIST_FLAG_ATOM_VIEW` (`contents`/`vis_contents`/`vis_locs` proxy).
+    /// Bit 30: `LIST_FLAG_ITERATED_ONCE` (list has been iterated at least once).
+    gc_meta: std::cell::Cell<u32>,
+    pub(crate) gc_stored: std::cell::Cell<u32>,
+    pub(crate) gc_expr: std::cell::Cell<u32>,
+}
+
+impl ListCell {
+    pub(crate) const MAX_GC_GEN: u32 = LIST_GEN_MASK;
+
+    #[inline]
+    pub fn new(list: DmList) -> Self {
+        let flags = if list.contents_of().is_some()
+            || list.vis_contents_of().is_some()
+            || list.vis_locs_of().is_some()
+        {
+            LIST_FLAG_ATOM_VIEW
+        } else {
+            0
+        };
+        Self {
+            inner: RefCell::new(list),
+            gc_meta: std::cell::Cell::new(flags),
+            gc_stored: std::cell::Cell::new(0),
+            gc_expr: std::cell::Cell::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn new_rc(list: DmList) -> ListRef {
+        Rc::new(Self::new(list))
+    }
+
+    #[inline(always)]
+    pub(crate) fn gc_gen(&self) -> u32 {
+        self.gc_meta.get() & LIST_GEN_MASK
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_gc_gen(&self, gen: u32) {
+        debug_assert!(gen <= LIST_GEN_MASK);
+        self.gc_meta.set((self.gc_meta.get() & !LIST_GEN_MASK) | gen);
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_atom_view(&self) -> bool {
+        (self.gc_meta.get() & LIST_FLAG_ATOM_VIEW) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_atom_view(&self) {
+        self.gc_meta.set(self.gc_meta.get() | LIST_FLAG_ATOM_VIEW);
+    }
+
+    #[inline(always)]
+    pub(crate) fn iterated_once(&self) -> bool {
+        (self.gc_meta.get() & LIST_FLAG_ITERATED_ONCE) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_iterated_once(&self) {
+        self.gc_meta.set(self.gc_meta.get() | LIST_FLAG_ITERATED_ONCE);
+    }
+}
+
+impl std::ops::Deref for ListCell {
+    type Target = RefCell<DmList>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+pub type ListRef = Rc<ListCell>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProcRef {
@@ -248,6 +332,7 @@ pub struct ListProperties {
     pub alist: bool,
     view_watchers: Option<Box<ListWatchers>>,
     numeric_sum: Option<f32>,
+    iter_snap: Option<(Rc<[Value]>, bool)>,
     owner_kind: ListOwner,
     owner_id: u32,
     extra: Option<Box<ListSpecial>>,
@@ -309,6 +394,43 @@ impl DmList {
         let storage = std::ops::DerefMut::deref_mut(self);
         (&mut storage.items, &mut storage.assoc)
     }
+
+    #[inline]
+    pub(crate) fn cached_iter_snap_ref(&self) -> Option<&(Rc<[Value]>, bool)> {
+        self.storage.properties.as_deref().and_then(|p| p.iter_snap.as_ref())
+    }
+
+    /// Snapshot iteration order into a shared slice cached on this list until
+    /// its next mutation, without disturbing `view_watchers` or `numeric_sum`.
+    pub(crate) fn cache_iter_snap(&mut self) -> (Rc<[Value]>, bool) {
+        if let Some(cached) = self.storage.properties.as_deref().and_then(|p| p.iter_snap.as_ref()) {
+            return cached.clone();
+        }
+        let snap: Rc<[Value]> = if !self.storage.alist {
+            Rc::from(self.storage.items.as_slice())
+        } else {
+            Rc::from(self.iter_order())
+        };
+        let has_gc = snap.iter().any(Value::is_gc);
+        self.storage
+            .properties
+            .get_or_insert_with(Default::default)
+            .iter_snap = Some((snap.clone(), has_gc));
+        (snap, has_gc)
+    }
+
+    pub(crate) fn iter_order_into(&self, out: &mut Vec<Value>) {
+        out.extend(self.items.iter().cloned());
+        if self.alist {
+            out.sort_by(|a, b| match (a, b) {
+                (Value::Num(x), Value::Num(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
+                (Value::Num(_), _) => std::cmp::Ordering::Greater,
+                (_, Value::Num(_)) => std::cmp::Ordering::Less,
+                (Value::Text(x), Value::Text(y)) => x.as_str().cmp(y.as_str()),
+                _ => std::cmp::Ordering::Equal,
+            });
+        }
+    }
 }
 
 impl std::ops::Deref for DmList {
@@ -321,6 +443,7 @@ impl std::ops::DerefMut for DmList {
         if let Some(props) = &mut self.storage.properties {
             props.view_watchers = None;
             props.numeric_sum = None;
+            props.iter_snap = None;
         }
         &mut self.storage
     }
@@ -331,7 +454,7 @@ impl std::ops::Deref for ListStorage {
 
     fn deref(&self) -> &Self::Target {
         const PLAIN: &ListProperties = &ListProperties {
-            alist: false, view_watchers: None, numeric_sum: None, owner_kind: ListOwner::None, owner_id: 0, extra: None, global_vars: false,
+            alist: false, view_watchers: None, numeric_sum: None, iter_snap: None, owner_kind: ListOwner::None, owner_id: 0, extra: None, global_vars: false,
         };
         self.properties.as_deref().unwrap_or(PLAIN)
     }
@@ -576,7 +699,7 @@ impl Value {
     }
 
     pub fn list(items: Vec<Value>) -> Value {
-        Value::List(Rc::new(RefCell::new(DmList { storage: ListStorage { items: items.into(), ..Default::default() } })))
+        Value::List(ListCell::new_rc(DmList { storage: ListStorage { items: items.into(), ..Default::default() } }))
     }
 
     #[inline]
@@ -625,6 +748,7 @@ impl Value {
         sum
     }
 
+    #[inline(always)]
     pub fn truthy(&self) -> bool {
         match self {
             Value::Null | Value::DeletedSrc(_) => false,
@@ -634,6 +758,7 @@ impl Value {
         }
     }
 
+    #[inline(always)]
     pub fn as_num(&self) -> Option<f32> {
         match self {
             Value::Num(n) => Some(*n),
@@ -642,6 +767,7 @@ impl Value {
         }
     }
 
+    #[inline(always)]
     pub fn as_ref(&self) -> Option<ObjId> {
         match self {
             Value::Ref(r) => Some(*r),
@@ -896,7 +1022,7 @@ impl DmList {
     pub fn detach(target: &ListRef, v: &Value) -> Value {
         match v {
             Value::List(o) if std::rc::Rc::ptr_eq(target, o) => {
-                Value::List(std::rc::Rc::new(std::cell::RefCell::new(o.borrow().copy())))
+                Value::List(ListCell::new_rc(o.borrow().copy()))
             }
             other => other.clone(),
         }
