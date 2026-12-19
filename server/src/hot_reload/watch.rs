@@ -19,13 +19,28 @@ enum Kind {
 
 type Stamp = dm::dependencies::FileStamp;
 
+struct CachedDir {
+    path: PathBuf,
+    modified: SystemTime,
+}
+
 pub(super) struct Watch {
     root: PathBuf,
+    i18n_dir: PathBuf,
     dme: PathBuf,
     client: PathBuf,
+    cached_client_root: PathBuf,
+    client_dist_dir: PathBuf,
+    client_index_file: PathBuf,
+    client_dist_present: bool,
     fixed: BTreeMap<PathBuf, Kind>,
     entries: HashMap<PathBuf, Option<Stamp>>,
-    directories: HashMap<(PathBuf, bool), (SystemTime, Vec<PathBuf>, Vec<PathBuf>)>,
+    root_dirs: HashMap<PathBuf, (SystemTime, Vec<PathBuf>, Vec<PathBuf>)>,
+    client_dirs: HashMap<PathBuf, (SystemTime, Vec<PathBuf>, Vec<PathBuf>)>,
+    cached_dirs: Vec<CachedDir>,
+    cached_files: Vec<(PathBuf, Kind)>,
+    cached_include_client: bool,
+    watch_list_dirty: bool,
     failed: HashSet<PathBuf>,
     active_errors: BTreeMap<String, Vec<Diagnostic>>,
     pending_sources: HashSet<PathBuf>,
@@ -34,6 +49,8 @@ pub(super) struct Watch {
     fonts: serde_json::Value,
     skins: Vec<PathBuf>,
     admin: Option<Arc<Admin>>,
+    #[cfg(test)]
+    rebuild_count: usize,
 }
 
 impl Watch {
@@ -46,6 +63,10 @@ impl Watch {
         boot: SystemTime,
     ) -> Self {
         let root = dme.parent().unwrap().to_owned();
+        let i18n_dir = root.join("i18n");
+        let client = crate::net::client_dir();
+        let client_dist_dir = client.join("dist");
+        let client_index_file = client.join("index.html");
         let mut fixed = BTreeMap::new();
         files.for_each(|p| {
             if p.extension().is_some_and(|ext| ext == "dm") {
@@ -58,11 +79,21 @@ impl Watch {
         }
         Self {
             root,
+            i18n_dir,
             dme: dme.to_owned(),
-            client: crate::net::client_dir(),
+            cached_client_root: client.clone(),
+            client,
+            client_dist_dir,
+            client_index_file,
+            client_dist_present: false,
             fixed,
             entries: HashMap::new(),
-            directories: HashMap::new(),
+            root_dirs: HashMap::new(),
+            client_dirs: HashMap::new(),
+            cached_dirs: Vec::new(),
+            cached_files: Vec::new(),
+            cached_include_client: false,
+            watch_list_dirty: true,
             failed: HashSet::new(),
             active_errors: BTreeMap::new(),
             pending_sources: HashSet::new(),
@@ -71,6 +102,8 @@ impl Watch {
             fonts,
             skins,
             admin: None,
+            #[cfg(test)]
+            rebuild_count: 0,
         }
     }
 
@@ -79,25 +112,62 @@ impl Watch {
         self
     }
 
+    fn sync_client_paths(&mut self) {
+        if self.cached_client_root != self.client {
+            self.cached_client_root = self.client.clone();
+            self.client_dist_dir = self.client.join("dist");
+            self.client_index_file = self.client.join("index.html");
+            self.client_dirs.clear();
+            self.watch_list_dirty = true;
+        }
+    }
+
+    fn is_runtime_path(&self, p: &Path) -> bool {
+        p.strip_prefix(&self.root).is_ok_and(|rel| {
+            rel.starts_with("data")
+                || rel.starts_with("tmp")
+                || rel.starts_with("logs")
+                || rel.starts_with("cache")
+                || rel.starts_with("replays")
+        })
+    }
+
     /// Cache directory listings. Unchanged polls stat tracked files and
     /// directories without reopening or decoding any source or media.
-    fn discover(&mut self, dir: &Path, client: bool, found: &mut BTreeMap<PathBuf, Kind>) {
+    fn discover(
+        &mut self,
+        dir: &Path,
+        client: bool,
+        found: &mut BTreeMap<PathBuf, Kind>,
+        watched_dirs: &mut Vec<CachedDir>,
+    ) {
         let Ok(time) = dir.metadata().and_then(|m| m.modified()) else {
             return;
         };
-        let key = (dir.to_owned(), client);
-        if !self
-            .directories
-            .get(&key)
-            .is_some_and(|(t, _, _)| *t == time)
-        {
+        watched_dirs.push(CachedDir {
+            path: dir.to_path_buf(),
+            modified: time,
+        });
+        let up_to_date = if client {
+            self.client_dirs.get(dir)
+        } else {
+            self.root_dirs.get(dir)
+        }
+        .is_some_and(|(t, _, _)| *t == time);
+        if !up_to_date {
             let Ok(entries) = dir.read_dir() else { return };
             let (mut dirs, mut files) = (Vec::new(), Vec::new());
             for e in entries.flatten() {
                 let path = e.path();
                 let Ok(ty) = e.file_type() else { continue };
                 if ty.is_dir() || (ty.is_symlink() && dir == self.root && path.is_dir()) {
-                    if !client && dir == self.root && matches!(e.file_name().to_str(), Some("data" | "tmp")) {
+                    if !client
+                        && dir == self.root
+                        && matches!(
+                            e.file_name().to_str(),
+                            Some("data" | "tmp" | "logs" | "cache" | "replays")
+                        )
+                    {
                         continue;
                     }
                     if !matches!(
@@ -110,28 +180,98 @@ impl Watch {
                     files.push(path);
                 }
             }
-            self.directories.insert(key.clone(), (time, dirs, files));
+            if client {
+                self.client_dirs.insert(dir.to_path_buf(), (time, dirs, files));
+            } else {
+                self.root_dirs.insert(dir.to_path_buf(), (time, dirs, files));
+            }
         }
-        let (_, dirs, files) = &self.directories[&key];
-        for path in files {
-            found.insert(
-                path.clone(),
-                if client {
-                    Kind::Client
-                } else if self.catalog(path) {
-                    Kind::Catalog
-                } else {
-                    Kind::Media
-                },
-            );
-        }
-        for sub in dirs.clone() {
-            self.discover(&sub, client, found);
+        let subdirs: Vec<PathBuf> = {
+            let dir_cache = if client { &self.client_dirs } else { &self.root_dirs };
+            let (_, dirs, files) = &dir_cache[dir];
+            for path in files {
+                found.insert(
+                    path.clone(),
+                    if client {
+                        Kind::Client
+                    } else if self.catalog(path) {
+                        Kind::Catalog
+                    } else {
+                        Kind::Media
+                    },
+                );
+            }
+            dirs.clone()
+        };
+        for sub in subdirs {
+            self.discover(&sub, client, found, watched_dirs);
         }
     }
 
+    fn dirs_unchanged(&self, include_client: bool) -> bool {
+        if self.watch_list_dirty
+            || self.cached_include_client != include_client
+            || self.cached_dirs.is_empty()
+        {
+            return false;
+        }
+        if include_client && !self.client_dist_present && self.client_dist_dir.exists() {
+            return false;
+        }
+        self.cached_dirs.iter().all(|d| {
+            d.path.metadata().and_then(|m| m.modified()).ok() == Some(d.modified)
+        })
+    }
+
+    fn refresh_cached_files(&mut self, include_client: bool) {
+        self.sync_client_paths();
+        if self.dirs_unchanged(include_client) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.rebuild_count += 1;
+        }
+        let mut paths = BTreeMap::new();
+        let mut watched_dirs = Vec::with_capacity(self.cached_dirs.len());
+        let root = self.root.clone();
+        self.discover(&root, false, &mut paths, &mut watched_dirs);
+        if include_client {
+            let dist = self.client_dist_dir.clone();
+            let before = watched_dirs.len();
+            self.discover(&dist, true, &mut paths, &mut watched_dirs);
+            self.client_dist_present = watched_dirs.len() > before;
+            paths.insert(self.client_index_file.clone(), Kind::Client);
+        } else {
+            self.client_dist_present = false;
+        }
+        for (p, &kind) in &self.fixed {
+            paths.insert(p.clone(), kind);
+        }
+        for p in self.entries.keys() {
+            if !paths.contains_key(p) {
+                let kind = if p.starts_with(&self.client) {
+                    if !include_client {
+                        continue;
+                    }
+                    Kind::Client
+                } else if self.catalog(p) {
+                    Kind::Catalog
+                } else {
+                    Kind::Media
+                };
+                paths.insert(p.clone(), kind);
+            }
+        }
+        self.cached_dirs = watched_dirs;
+        self.cached_files = paths.into_iter().collect();
+        self.cached_include_client = include_client;
+        self.watch_list_dirty = false;
+    }
+
+    #[inline]
     fn catalog(&self, p: &Path) -> bool {
-        p.parent() == Some(self.root.join("i18n").as_path())
+        p.parent() == Some(self.i18n_dir.as_path())
             && p.extension().is_some_and(|e| e == "json")
     }
 
@@ -143,10 +283,10 @@ impl Watch {
             is_scan: true,
             ..Batch::default()
         };
-        let mut paths = BTreeMap::new();
         let is_full_scan = explicit.is_none();
         let force = explicit.is_some();
-        if let Some(names) = explicit {
+        let scan_files: Vec<(PathBuf, Kind)> = if let Some(names) = explicit {
+            let mut paths = BTreeMap::new();
             for name in names {
                 let path = Path::new(&name);
                 let rel = path.strip_prefix(&self.root).unwrap_or(path);
@@ -195,63 +335,56 @@ impl Watch {
                     });
                 }
             }
+            paths.into_iter().collect()
         } else {
-            self.discover(&self.root.clone(), false, &mut paths);
-            if automatic && watch_client {
-                self.discover(&self.client.join("dist"), true, &mut paths);
-                paths.insert(self.client.join("index.html"), Kind::Client);
-            }
-            paths.extend(self.fixed.clone());
-            for p in self.entries.keys() {
-                if !paths.contains_key(p) {
-                    let kind = if p.starts_with(&self.client) {
-                        if !automatic || !watch_client {
-                            continue;
-                        }
-                        Kind::Client
-                    } else if self.catalog(p) {
-                        Kind::Catalog
-                    } else {
-                        Kind::Media
-                    };
-                    paths.insert(p.clone(), kind);
-                }
-            }
-            let watched_count = paths.len();
+            self.refresh_cached_files(automatic && watch_client);
+            let watched_count = self.cached_files.len();
             batch.watched_files = Some(watched_count);
             if let Some(admin) = self.admin.as_ref() {
                 admin.set_watched_files(watched_count);
             }
-        }
+            std::mem::take(&mut self.cached_files)
+        };
         let mut parse_sources = false;
         let mut run_full_tree_diff = false;
         let mut changed_skins = Vec::new();
-        for (p, kind) in paths {
-            let stamp = p
+        for (p, kind) in &scan_files {
+            let p_ref = p.as_path();
+            let kind = *kind;
+            let stamp = p_ref
                 .metadata()
                 .ok()
                 .and_then(|m| Stamp::from_metadata(&m));
             // An explicit reload of generated media must not enroll it in future polls.
-            let runtime_path = p.strip_prefix(&self.root).is_ok_and(|rel| rel.starts_with("data") || rel.starts_with("tmp"));
-            let mut previous = if runtime_path && !self.fixed.contains_key(&p) {
+            let runtime_path = self.is_runtime_path(p_ref);
+            let mut previous = if runtime_path && !self.fixed.contains_key(p_ref) {
                 None
+            } else if let Some(slot) = self.entries.get_mut(p_ref) {
+                let prev = *slot;
+                if prev != stamp {
+                    *slot = stamp;
+                }
+                Some(prev)
             } else {
+                if force {
+                    self.watch_list_dirty = true;
+                }
                 self.entries.insert(p.clone(), stamp)
             };
             if previous.is_none() && matches!(kind, Kind::Source | Kind::Environment) {
                 match self
                     .sources
                     .boot_stamp(if matches!(kind, Kind::Environment) {
-                        &p // The DME is registered under the original path.
+                        p_ref // The DME is registered under the original path.
                     } else {
-                        p.strip_prefix(&self.root).unwrap_or(&p)
+                        p_ref.strip_prefix(&self.root).unwrap_or(p_ref)
                     })
                 {
                     Ok(Some(boot_stamp)) => previous = Some(Some(boot_stamp)),
                     Err(error) => {
-                        let rel_str = p
+                        let rel_str = p_ref
                             .strip_prefix(&self.root)
-                            .unwrap_or(&p)
+                            .unwrap_or(p_ref)
                             .to_string_lossy()
                             .replace('\\', "/");
                         batch.report.errors.push(error.to_string());
@@ -270,14 +403,14 @@ impl Watch {
             let changed = previous.map_or_else(
                 || {
                     stamp.is_some_and(|s| s.modified >= self.boot)
-                        || (stamp.is_none() && self.fixed.contains_key(&p))
+                        || (stamp.is_none() && self.fixed.contains_key(p_ref))
                 },
                 |last| last != stamp,
             );
-            if !force && !changed && (automatic || !self.failed.contains(&p)) {
+            if !force && !changed && (automatic || !self.failed.contains(p_ref)) {
                 continue;
             }
-            let rel = p.strip_prefix(&self.root).unwrap_or(&p);
+            let rel = p_ref.strip_prefix(&self.root).unwrap_or(p_ref);
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             batch.changed_files.insert(rel_str.clone());
             let result = match kind {
@@ -287,7 +420,7 @@ impl Watch {
                     Ok(())
                 }
                 Kind::Source => {
-                    self.pending_sources.remove(&p);
+                    self.pending_sources.remove(p_ref);
                     run_full_tree_diff = true;
                     Ok(())
                 }
@@ -303,10 +436,10 @@ impl Watch {
                     changed_skins.push(p.clone());
                     Ok(())
                 }
-                Kind::Catalog => crate::i18n::read_catalog(&p).map(|cat| {
+                Kind::Catalog => crate::i18n::read_catalog(p_ref).map(|cat| {
                     batch
                         .catalogs
-                        .push((p.file_stem().unwrap().to_string_lossy().into_owned(), cat));
+                        .push((p_ref.file_stem().unwrap().to_string_lossy().into_owned(), cat));
                 }),
                 Kind::Client => {
                     batch.client = true;
@@ -329,9 +462,12 @@ impl Watch {
                     .errors
                     .push(format!("{}: {error}", rel.display()));
             } else if !matches!(kind, Kind::Source | Kind::Skin | Kind::Environment) {
-                self.failed.remove(&p);
+                self.failed.remove(p_ref);
                 self.active_errors.remove(&rel_str);
             }
+        }
+        if is_full_scan {
+            self.cached_files = scan_files;
         }
         if !changed_skins.is_empty() {
             match crate::skin::load_payload(&self.skins, &self.fonts) {
@@ -491,6 +627,7 @@ impl Watch {
                         }
                     }
                     if fixed_delta != 0 {
+                        self.watch_list_dirty = true;
                         if let Some(count) = batch.watched_files.as_mut() {
                             *count = count.saturating_add_signed(fixed_delta);
                             if let Some(admin) = self.admin.as_ref() {
@@ -533,6 +670,7 @@ impl Watch {
                             self.failed.insert(abs.clone());
                             if !self.fixed.contains_key(&abs) {
                                 self.fixed.insert(abs.clone(), Kind::Source);
+                                self.watch_list_dirty = true;
                                 let stamp = abs
                                     .metadata()
                                     .ok()
@@ -710,5 +848,89 @@ mod tests {
         assert!(watch.scan(Some(vec![path.into()]), false, true).assets.contains(path));
         std::fs::write(root.join(path), [1, 2]).unwrap();
         assert!(watch.scan(None, true, true).assets.is_empty());
+    }
+
+    #[test]
+    fn unchanged_polls_reuse_cached_file_list_and_skip_runtime_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dme = root.join("game.dme");
+        let body = root.join("body.dm");
+        std::fs::write(&dme, "#include \"body.dm\"\n").unwrap();
+        std::fs::write(&body, "/world/name = \"test\"\n").unwrap();
+        for sub in ["logs", "cache", "replays", "tmp", "data", "icons/logs", "i18n"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        for path in [
+            "logs/server.png",
+            "cache/thumb.png",
+            "replays/snap.png",
+            "tmp/temp.dmi",
+            "data/gen.dmi",
+            "icons/logs/real.dmi",
+        ] {
+            std::fs::write(root.join(path), [1]).unwrap();
+        }
+        std::fs::write(root.join("i18n/en.json"), "{}").unwrap();
+
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let files = ctx.clone_file_list();
+        let sources = Sources::new(
+            dm::Context::from_files(files.clone()),
+            tree,
+            dme.clone(),
+            vec![],
+            crate::compiled_cache::BootHistory::Ready(Default::default()),
+        );
+        let mut watch = Watch::new(
+            &dme,
+            &files,
+            vec![],
+            sources,
+            serde_json::Value::Null,
+            SystemTime::UNIX_EPOCH,
+        );
+        watch.client = root.join("no-client");
+
+        // Initial poll discovers real media & i18n while skipping top-level runtime dirs.
+        let first = watch.scan(None, true, true);
+        assert_eq!(watch.rebuild_count, 1);
+        assert_eq!(first.assets.into_iter().collect::<Vec<_>>(), ["icons/logs/real.dmi"]);
+        assert_eq!(first.catalogs.len(), 1);
+        assert_eq!(first.catalogs[0].0, "en");
+
+        // Repeated unchanged polls must NOT rebuild the cached file list.
+        for _ in 0..5 {
+            let poll = watch.scan(None, true, true);
+            assert!(poll.changed_files.is_empty());
+        }
+        assert_eq!(watch.rebuild_count, 1, "unchanged polls must reuse cached file list");
+
+        // Editing an existing source file in-place is detected without rebuilding directory listings.
+        std::fs::write(&body, "/world/name = \"updated\"\n").unwrap();
+        let future = SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&body)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        let edited = watch.scan(None, true, true);
+        assert!(edited.changed_files.contains("body.dm"));
+        assert_eq!(watch.rebuild_count, 1, "in-place file edit should not require dir rebuild");
+
+        // Adding a new media file updates its parent directory mtime and triggers a rebuild.
+        let icons_dir = root.join("icons");
+        std::fs::write(icons_dir.join("added.dmi"), [2]).unwrap();
+        // Deterministically simulate a directory mtime tick regardless of coarse filesystem timer resolution.
+        if let Some(d) = watch.cached_dirs.iter_mut().find(|d| d.path == icons_dir) {
+            d.modified -= Duration::from_secs(2);
+        }
+        if let Some(entry) = watch.root_dirs.get_mut(&icons_dir) {
+            entry.0 -= Duration::from_secs(2);
+        }
+        let added = watch.scan(None, true, true);
+        assert_eq!(watch.rebuild_count, 2);
+        assert!(added.assets.contains("icons/added.dmi"));
     }
 }

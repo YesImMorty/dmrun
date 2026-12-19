@@ -294,6 +294,20 @@ impl WsOut {
             supports_sight_turf: false,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn test_browser_full() -> Self {
+        let mut out = BrowserOut::new(true, true, true);
+        out.view_binary = true;
+        out.edge_guard = true;
+        out.sight_shade = true;
+        out.ext2 = true;
+        Self {
+            sink: OutSink::Browser(Arc::new(out)),
+            native_catalog: None,
+            auth_verified: false,
+            supports_sight_turf: true,
+        }
+    }
 
     /// Whether this WebSocket client negotiated binary views.
     pub(crate) fn view_binary(&self) -> bool {

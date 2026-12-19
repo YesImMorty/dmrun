@@ -6,7 +6,7 @@
 //! decoded `browseroutput:update`), status panels (`statbrowser:update` and
 //! legacy `Stat()`), sounds, flicks, and timeline markers.
 use crate::{
-    interp::{sym, Kind, Vm},
+    interp::{sym, Kind, Sym, Vm},
     value::Value,
     world,
 };
@@ -537,6 +537,8 @@ struct Capture {
     terminal: SyncSender<Sample>,
     io: Worker,
     revisions: HashMap<(i32, i32, i32), u64>,
+    row_cache: world::view::ReplayRowCache,
+    stat_sym: Option<Sym>,
     active_z: BTreeSet<i32>,
     scan_cursor: usize,
     dead: HashSet<u32>,
@@ -1756,6 +1758,7 @@ fn start(vm: &mut Vm) -> Result<()> {
             }
             result
         })?;
+    let stat_sym = vm.sym_opt("stat");
     CAP.set(Some(Capture {
         name: round,
         sealed,
@@ -1764,6 +1767,8 @@ fn start(vm: &mut Vm) -> Result<()> {
         terminal,
         io,
         revisions: HashMap::new(),
+        row_cache: world::view::ReplayRowCache::default(),
+        stat_sym,
         active_z: BTreeSet::new(),
         scan_cursor: 0,
         dead: HashSet::new(),
@@ -1952,7 +1957,7 @@ fn sample(vm: &mut Vm, finishing: bool) {
                 if c.revisions.get(&i) == Some(&rev) {
                     continue;
                 }
-                let rows = world::view::replay_rows(vm, z, cx, cy, large_map);
+                let rows = c.row_cache.replay_rows(vm, z, cx, cy, large_map);
                 if !large_map || !rows.is_empty() || c.revisions.contains_key(&i) {
                     chunks.push(Chunk { i, rows });
                 }
@@ -1961,6 +1966,7 @@ fn sample(vm: &mut Vm, finishing: bool) {
                     break;
                 }
             }
+            c.row_cache.finish_sample();
             if large_map {
                 c.scan_cursor = (start_idx + visited) % total_active_chunks;
             }
@@ -1982,6 +1988,11 @@ fn sample(vm: &mut Vm, finishing: bool) {
             let trimmed = s.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
+        let stat_sym = c.stat_sym.or_else(|| {
+            let s = vm.sym_opt("stat");
+            c.stat_sym = s;
+            s
+        });
         let mut mobs = Vec::new();
         for id in vm.world_by_kind[Kind::Mob as usize].iter() {
             let (Some(o), Some(turf_id)) = (vm.obj(id), vm.turf_of(id)) else {
@@ -2016,9 +2027,8 @@ fn sample(vm: &mut Vm, finishing: bool) {
                 .and_then(|aid| vm.obj(aid))
                 .filter(|ao| ao.kind == Kind::Area)
                 .and_then(|ao| non_empty_text(ao.vars.get_sym(sym::NAME)));
-            let dead = o
-                .vars
-                .get(&vm.syms, "stat")
+            let dead = stat_sym
+                .and_then(|s| o.vars.get_sym(s))
                 .and_then(Value::as_num)
                 .is_some_and(|n| n >= 2.);
             if dead && c.dead.insert(id.0) {
@@ -2073,6 +2083,7 @@ fn sample(vm: &mut Vm, finishing: bool) {
                 c.revisions.extend(updates);
                 for i in removed {
                     c.revisions.remove(&i);
+                    c.row_cache.evict(i);
                 }
                 if key {
                     c.key = vm.time + 10. * cfg.keyframe_secs as f32;

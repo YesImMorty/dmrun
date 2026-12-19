@@ -19,6 +19,9 @@ use crate::value::{ListRef, ObjId, Value};
 /// Per-tick GC time budget so mass-deletion storms spread cleanly across
 /// ticks instead of causing >50ms frame spikes.
 pub(crate) const GC_TICK_BUDGET: Duration = Duration::from_millis(8);
+/// Minimum GC time floor per tick when tick slack is already exhausted so GC
+/// never starves while avoiding piling 8ms onto an already-over-budget tick.
+pub(crate) const GC_MIN_SLACK_BUDGET: Duration = Duration::from_millis(1);
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) enum GcListMode {
@@ -87,7 +90,8 @@ impl Drop for DeferredCensus {
         unsafe {
             let vm = &mut *self.vm;
             vm.gc_defer_census = vm.gc_defer_census.saturating_sub(1);
-            if self.invalidate {
+            if self.invalidate || (vm.gc_defer_census == 0 && vm.gc_deferred_invalidate) {
+                vm.gc_deferred_invalidate = false;
                 vm.gc_counts = None;
                 vm.gc_expr_counts = None;
             }
@@ -342,50 +346,194 @@ impl TemporaryAliases {
     }
 }
 
-/// Sparse reference counts for DM-owned storage. Keyed by `ObjId` so memory
-/// and census rebuilds scale with live referenced objects rather than
-/// `vm.objs.len()` (which grows monotonically across long rounds).
+const STORED_PAGE_SHIFT: u32 = 12;
+const STORED_PAGE_LEN: usize = 1 << STORED_PAGE_SHIFT; // 4096
+const STORED_PAGE_MASK: usize = STORED_PAGE_LEN - 1;
+/// Direct-indexed low pages cover IDs `0..268_435_456` (`0x1000_0000`),
+/// well past `0x0800_0000`, with at most 512 KiB of directory pointers.
+/// Any higher `ObjId` (up to `u32::MAX`) spills into `high_pages`.
+const STORED_LOW_PAGE_LIMIT: usize = 65_536;
+
+struct CountPage {
+    live: u16,
+    slots: [u32; STORED_PAGE_LEN],
+}
+
+impl CountPage {
+    #[inline]
+    fn new_boxed() -> Box<Self> {
+        // Heap-allocate directly so creating a 16 KiB page never touches
+        // the coroutine stack frame.
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `CountPage` contains only plain integer fields (`u16` and `[u32; 4096]`),
+        // for which an all-zero bit pattern is valid.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut Self };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        unsafe { Box::from_raw(ptr) }
+    }
+}
+
+/// Sparse, cache-friendly paged reference counts for DM-owned storage.
+///
+/// Direct-indexes `low_pages` (`page = id >> 12`, `slot = id & 4095`) for all
+/// realistic `ObjId`s up to 268M (`0x1000_0000`) with zero hashing during
+/// `Census::new`, `gc_retain`, and `gc_release`, and spills higher IDs up to
+/// `u32::MAX` into `high_pages`. Empty pages are freed as soon as their last
+/// live slot drops to zero so memory scales with live pages rather than
+/// monotonically growing `vm.objs.len()`.
 #[derive(Default)]
 pub(crate) struct StoredObjCounts {
-    counts: HashMap<ObjId, u32>,
+    low_pages: Vec<Option<Box<CountPage>>>,
+    high_pages: HashMap<u32, Box<CountPage>>,
+    live_pages: usize,
 }
 
 impl StoredObjCounts {
-    fn with_capacity(cap: usize) -> Self {
+    fn with_page_capacity(page_cap: usize) -> Self {
         Self {
-            counts: HashMap::with_capacity_and_hasher(cap, Default::default()),
+            low_pages: Vec::with_capacity(page_cap.min(STORED_LOW_PAGE_LIMIT)),
+            high_pages: HashMap::default(),
+            live_pages: 0,
         }
     }
 
     #[inline]
     pub(crate) fn count(&self, id: ObjId) -> u32 {
-        self.counts.get(&id).copied().unwrap_or(0)
+        let page = (id.0 >> STORED_PAGE_SHIFT) as usize;
+        let slot = (id.0 as usize) & STORED_PAGE_MASK;
+        if page < STORED_LOW_PAGE_LIMIT {
+            self.low_pages
+                .get(page)
+                .and_then(|p| p.as_deref())
+                .map_or(0, |p| p.slots[slot])
+        } else {
+            self.high_pages
+                .get(&(page as u32))
+                .map_or(0, |p| p.slots[slot])
+        }
     }
 
     #[inline]
     pub(crate) fn retain(&mut self, id: ObjId) {
-        let count = self.counts.entry(id).or_default();
-        *count = count.saturating_add(1);
+        let page = (id.0 >> STORED_PAGE_SHIFT) as usize;
+        let slot = (id.0 as usize) & STORED_PAGE_MASK;
+        let p: &mut CountPage = if page < STORED_LOW_PAGE_LIMIT {
+            if page >= self.low_pages.len() {
+                self.low_pages.resize_with(page + 1, || None);
+            }
+            let entry = &mut self.low_pages[page];
+            if entry.is_none() {
+                *entry = Some(CountPage::new_boxed());
+                self.live_pages += 1;
+            }
+            entry.as_deref_mut().unwrap()
+        } else {
+            self.high_pages.entry(page as u32).or_insert_with(|| {
+                self.live_pages += 1;
+                CountPage::new_boxed()
+            })
+        };
+        let c = &mut p.slots[slot];
+        if *c == 0 {
+            p.live += 1;
+        }
+        *c = c.saturating_add(1);
     }
 
     /// Returns true when the object's stored reference count dropped to zero
     /// (or was already zero), so the caller should queue it as a GC candidate.
     #[inline]
     pub(crate) fn release(&mut self, id: ObjId) -> bool {
-        use std::collections::hash_map::Entry;
-        if let Entry::Occupied(mut entry) = self.counts.entry(id) {
-            let count = entry.get_mut();
-            if *count > 1 {
-                *count -= 1;
+        let page = (id.0 >> STORED_PAGE_SHIFT) as usize;
+        let slot = (id.0 as usize) & STORED_PAGE_MASK;
+        if page < STORED_LOW_PAGE_LIMIT {
+            let Some(entry) = self.low_pages.get_mut(page) else {
+                return true;
+            };
+            let Some(p) = entry.as_deref_mut() else {
+                return true;
+            };
+            let c = &mut p.slots[slot];
+            if *c > 1 {
+                *c -= 1;
                 return false;
             }
-            entry.remove();
+            if *c == 1 {
+                *c = 0;
+                p.live -= 1;
+                if p.live == 0 {
+                    *entry = None;
+                    self.live_pages -= 1;
+                    if page + 1 == self.low_pages.len() {
+                        while self.low_pages.last().is_some_and(Option::is_none) {
+                            self.low_pages.pop();
+                        }
+                    }
+                }
+            }
+            true
+        } else {
+            use std::collections::hash_map::Entry;
+            if let Entry::Occupied(mut entry) = self.high_pages.entry(page as u32) {
+                let p = entry.get_mut();
+                let c = &mut p.slots[slot];
+                if *c > 1 {
+                    *c -= 1;
+                    return false;
+                }
+                if *c == 1 {
+                    *c = 0;
+                    p.live -= 1;
+                    if p.live == 0 {
+                        entry.remove();
+                        self.live_pages -= 1;
+                    }
+                }
+            }
+            true
         }
-        true
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.live_pages == 0
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self) {
+        self.low_pages.clear();
+        self.high_pages.clear();
+        self.live_pages = 0;
+    }
+
+    fn for_each_nonzero(&self, mut f: impl FnMut(ObjId, u32) -> bool) {
+        for (page, slot_opt) in self.low_pages.iter().enumerate() {
+            let Some(p) = slot_opt.as_deref() else { continue };
+            let base = (page as u32) << STORED_PAGE_SHIFT;
+            for (slot, &count) in p.slots.iter().enumerate() {
+                if count != 0 && !f(ObjId(base | slot as u32), count) {
+                    return;
+                }
+            }
+        }
+        for (&page, p) in &self.high_pages {
+            let base = page << STORED_PAGE_SHIFT;
+            for (slot, &count) in p.slots.iter().enumerate() {
+                if count != 0 && !f(ObjId(base | slot as u32), count) {
+                    return;
+                }
+            }
+        }
     }
 
     pub(crate) fn approx_heap_bytes(&self) -> usize {
-        self.counts.capacity() * (std::mem::size_of::<(ObjId, u32)>() + 1)
+        self.low_pages.capacity() * std::mem::size_of::<Option<Box<CountPage>>>()
+            + self.high_pages.capacity() * (std::mem::size_of::<(u32, Box<CountPage>)>() + 1)
+            + self.live_pages * std::mem::size_of::<CountPage>()
     }
 }
 
@@ -625,9 +773,9 @@ impl Census {
 
     fn new(vm: &Vm) -> Self {
         let census_start = crate::flight_recorder::enabled().then(Instant::now);
-        let live_objs = vm.objs.len().saturating_sub(vm.deleted_count);
+        let page_cap = (vm.objs.len().saturating_add(STORED_PAGE_MASK)) >> STORED_PAGE_SHIFT;
         let mut census = Self {
-            counts: StoredObjCounts::with_capacity(live_objs),
+            counts: StoredObjCounts::with_page_capacity(page_cap),
             expr_counts: HashMap::default(),
             list_refs: HashMap::default(),
             pointer_refs: HashMap::default(),
@@ -926,6 +1074,8 @@ impl Vm {
         if self.gc_defer_census == 0 {
             self.gc_counts = None;
             self.gc_expr_counts = None;
+        } else {
+            self.gc_deferred_invalidate = true;
         }
     }
 
@@ -1468,25 +1618,30 @@ impl Vm {
             })
         }
         let check_counts = |vm: &Vm, label: &str, c: &StoredObjCounts, a: &StoredObjCounts, diffs: &mut usize, stack_cache: &mut Option<String>| {
-            for (&id, &cv) in &c.counts {
+            c.for_each_nonzero(|id, cv| {
                 let av = a.count(id);
                 if cv != av {
                     let stack_s = format_stack(vm, stack_cache);
                     let ty = vm.obj(id).map(|o| vm.type_path(o.ty).to_string()).unwrap_or_else(|| "<deleted>".into());
                     eprintln!("[gc-verify] {label} COUNT DRIFT id={} ({ty}): cached={cv} actual={av} | stack={stack_s}", id.0);
                     *diffs += 1;
-                    if *diffs >= 5 { return; }
+                    if *diffs >= 5 { return false; }
                 }
+                true
+            });
+            if *diffs >= 5 {
+                return;
             }
-            for (&id, &av) in &a.counts {
-                if !c.counts.contains_key(&id) {
+            a.for_each_nonzero(|id, av| {
+                if c.count(id) == 0 {
                     let stack_s = format_stack(vm, stack_cache);
                     let ty = vm.obj(id).map(|o| vm.type_path(o.ty).to_string()).unwrap_or_else(|| "<deleted>".into());
                     eprintln!("[gc-verify] {label} COUNT DRIFT id={} ({ty}): cached=0 actual={av} | stack={stack_s}", id.0);
                     *diffs += 1;
-                    if *diffs >= 5 { return; }
+                    if *diffs >= 5 { return false; }
                 }
-            }
+                true
+            });
         };
         fn check_map<T: Copy + Default + PartialEq + std::fmt::Debug>(
             vm: &Vm,
@@ -1563,8 +1718,21 @@ impl Vm {
         self.collect_garbage_inner(Some(budget))
     }
 
+    /// Remaining tick-slack GC cap: at most [`GC_TICK_BUDGET`] (8ms) and capped
+    /// to the time remaining before `map_reserve`, with a [`GC_MIN_SLACK_BUDGET`]
+    /// (1ms) floor so GC never starves on heavily loaded ticks.
+    #[inline]
+    pub(crate) fn gc_tick_budget(&self) -> Duration {
+        let tick_budget_secs = self.tick_lag() * 0.1 * self.fast_init_tick_budget_scale();
+        let target_secs = (tick_budget_secs - self.map_reserve_secs()).max(0.0);
+        let target = Duration::from_secs_f32(target_secs);
+        let slack = target.saturating_sub(self.tick_start.elapsed());
+        slack.clamp(GC_MIN_SLACK_BUDGET, GC_TICK_BUDGET)
+    }
+
     /// Tick-loop GC entry point: caps cumulative GC work within a single live
-    /// tick (`tick_count > 0`) to [`GC_TICK_BUDGET`] while keeping boot
+    /// tick (`tick_count > 0`) to remaining tick slack (bounded by
+    /// `[GC_MIN_SLACK_BUDGET, GC_TICK_BUDGET]`) while keeping boot
     /// (`tick_count == 0`) and explicit `collect_garbage()` calls unbounded.
     pub(crate) fn collect_garbage_for_tick(&mut self) -> RtResult<()> {
         if !self.has_gc_pending() {
@@ -1578,7 +1746,8 @@ impl Vm {
             self.gc_budget_tick = tick;
             self.gc_budget_spent = Duration::ZERO;
         }
-        let Some(remaining) = GC_TICK_BUDGET.checked_sub(self.gc_budget_spent).filter(|d| !d.is_zero()) else {
+        let cap = self.gc_tick_budget();
+        let Some(remaining) = cap.checked_sub(self.gc_budget_spent).filter(|d| !d.is_zero()) else {
             if !self.gc_pending.is_empty() {
                 self.gc_heap.extend(self.gc_pending.drain(..));
             }
@@ -1649,7 +1818,11 @@ impl Vm {
             }
             Ok(())
         })();
-        deferred.invalidate = result.is_err();
+        // Normal return (including a DM runtime error inside Del()) unwinds
+        // frames and TemporaryRoots cleanly, leaving gc_counts balanced.
+        // Only a Rust panic / forced coroutine drop leaves `invalidate = true`,
+        // or a deferred `gc_invalidate()` during Del() triggers invalidation.
+        deferred.invalidate = false;
         drop(deferred);
         self.gc_collecting.remove(&task);
         result
@@ -1756,8 +1929,8 @@ mod count_tests {
         assert_eq!(counts.count(a), 2);
         assert_eq!(counts.count(b), 1);
         assert!(
-            counts.approx_heap_bytes() < 4096,
-            "sparse stored counts must stay O(live), got {} bytes",
+            counts.approx_heap_bytes() < 512 * 1024,
+            "paged stored counts must stay far below dense Vec<u32>, got {} bytes",
             counts.approx_heap_bytes()
         );
 
@@ -1767,7 +1940,7 @@ mod count_tests {
         assert_eq!(counts.count(a), 0);
         assert!(counts.release(a));
         assert!(counts.release(b));
-        assert!(counts.counts.is_empty());
+        assert!(counts.is_empty());
 
         // End-to-end census + retain/release + GC verification with high ObjIds.
         let ctx = Box::leak(Box::new(dm::Context::default()));
@@ -1781,11 +1954,101 @@ mod count_tests {
         let key = vm.intern("high_ref");
         vm.globals.insert(key, Value::Ref(a));
         assert_eq!(vm.reference_count(a), 1);
-        assert!(vm.gc_counts.as_ref().unwrap().approx_heap_bytes() < 4096);
+        assert!(vm.gc_counts.as_ref().unwrap().approx_heap_bytes() < 512 * 1024);
 
         let removed = vm.globals.remove(&key).unwrap();
         vm.gc_release(&removed);
         vm.collect_garbage().unwrap();
         assert!(vm.obj(a).is_none(), "high-ID datum must collect cleanly once unreferenced");
+    }
+
+    #[test]
+    fn paged_stored_obj_counts_reclaims_empty_pages_and_handles_u32_max() {
+        let mut counts = StoredObjCounts::default();
+        let low_p0 = ObjId(42);
+        let low_p1 = ObjId(STORED_PAGE_LEN as u32 + 7);
+        let above_134m = ObjId(0x0800_0005);
+        let high_edge = ObjId((STORED_LOW_PAGE_LIMIT as u32) << STORED_PAGE_SHIFT);
+        let max_id = ObjId(u32::MAX);
+
+        for id in [low_p0, low_p1, above_134m, high_edge, max_id] {
+            counts.retain(id);
+            counts.retain(id);
+            assert_eq!(counts.count(id), 2);
+        }
+        assert_eq!(counts.live_pages, 5);
+
+        let mut seen = Vec::new();
+        counts.for_each_nonzero(|id, c| {
+            seen.push((id, c));
+            true
+        });
+        assert_eq!(seen.len(), 5);
+        for id in [low_p0, low_p1, above_134m, high_edge, max_id] {
+            assert!(seen.contains(&(id, 2)), "missing {id:?} from for_each_nonzero");
+        }
+
+        // Releasing all refs in a page frees that page immediately.
+        for id in [low_p0, low_p1, above_134m, high_edge, max_id] {
+            assert!(!counts.release(id));
+            assert_eq!(counts.count(id), 1);
+            assert!(counts.release(id));
+            assert_eq!(counts.count(id), 0);
+        }
+        assert!(counts.is_empty());
+        assert_eq!(counts.live_pages, 0);
+        assert!(counts.high_pages.is_empty());
+        assert!(counts.low_pages.is_empty());
+    }
+
+    #[test]
+    fn del_runtime_error_preserves_gc_census_without_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("bad_del.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/datum/child
+/datum/bad_del
+	var/list/items
+/datum/bad_del/New()
+	items = list(new /datum/child())
+/datum/bad_del/Del()
+	var/datum/child/tmp = new /datum/child()
+	var/list/local_list = list(tmp)
+	local_list += items
+	var/x = null
+	x:boom()
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.boot(&[]).unwrap();
+        vm.gc_verify_override = Some((1, true));
+
+        let ty = vm.find_type("/datum/bad_del").unwrap();
+        let id = vm.create(ty, Vec::new(), Value::Null).unwrap();
+        // Establish census before triggering GC on `id`.
+        assert_eq!(vm.reference_count(id), 0);
+        assert!(vm.gc_counts.is_some());
+
+        vm.gc_queue_candidate(id);
+        // Simulate collecting inside a DM `try { ... } catch` scope so `Del()`'s
+        // runtime error propagates as `Err(...)` out of `delete()` -> `collect_garbage_inner()`.
+        vm.try_depth = 1;
+        let res = vm.collect_garbage();
+        vm.try_depth = 0;
+        assert!(res.is_err(), "Del() should surface DM runtime error");
+        assert!(
+            vm.gc_counts.is_some(),
+            "DM runtime error inside Del() must NOT invalidate the GC census"
+        );
+        assert!(
+            vm.gc_expr_counts.is_some(),
+            "DM runtime error inside Del() must NOT invalidate expression counts"
+        );
+        // Strict fatal GC snapshot check must confirm zero drift after Del() error unwind.
+        vm.verify_gc_snapshot();
     }
 }

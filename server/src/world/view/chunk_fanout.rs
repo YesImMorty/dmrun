@@ -259,6 +259,7 @@ impl ChunkEntry {
         &self,
         vm: &Vm,
         multi_turfs: &crate::fast::HashSet<ObjId>,
+        chunk_has_multi: bool,
         builder_inputs: &mut Vec<proof::Input>,
     ) -> bool {
         if !self.flat_valid || self.grid_chunk_rev == 0 {
@@ -271,7 +272,7 @@ impl ChunkEntry {
         if !self.chunk_deps_ok(vm) {
             return false;
         }
-        let has_multi = !multi_turfs.is_empty();
+        let has_multi = chunk_has_multi;
         if !self.multi_tiles.is_empty()
             && (!has_multi || !self.multi_tiles.iter().all(|id| multi_turfs.contains(id)))
         {
@@ -326,6 +327,7 @@ impl ChunkEntry {
         vm: &Vm,
         builder_inputs: &mut Vec<proof::Input>,
         multi_turfs: &crate::fast::HashSet<ObjId>,
+        chunk_has_multi: bool,
         ly: usize,
         lx: usize,
         turf_id: ObjId,
@@ -345,7 +347,7 @@ impl ChunkEntry {
         if tw.turf_id != turf_id {
             return false;
         }
-        if !multi_turfs.is_empty() && multi_turfs.contains(&turf_id) {
+        if chunk_has_multi && multi_turfs.contains(&turf_id) {
             return false;
         }
         let Some(t) = vm.obj(turf_id) else {
@@ -516,6 +518,7 @@ impl ChunkFanoutCache {
         tiles: &mut tiles::Tiles,
         builder: &mut rows::Builder,
         multi_turfs: &crate::fast::HashSet<ObjId>,
+        chunk_has_multi: bool,
         client: ObjId,
         key: ChunkKey,
         needed_mask: [u16; CHUNK_SIZE],
@@ -534,7 +537,7 @@ impl ChunkFanoutCache {
             }
             if entry.pass != pass
                 && masks_cover(&entry.payload.populated_mask, &needed_mask)
-                && entry.validate_flat(vm, multi_turfs, &mut builder.inputs)
+                && entry.validate_flat(vm, multi_turfs, chunk_has_multi, &mut builder.inputs)
             {
                 entry.pass = pass;
                 self.stats.cross_pass_revalidations += 1;
@@ -547,7 +550,7 @@ impl ChunkFanoutCache {
         // Rebuild / grow chunk payload cleanly on demand.
         self.stats.rebuilds += 1;
         let prev = self.chunks.remove(&key);
-        let entry = self.build_entry(vm, tiles, builder, multi_turfs, client, key, needed_mask, budget, prev);
+        let entry = self.build_entry(vm, tiles, builder, multi_turfs, chunk_has_multi, client, key, needed_mask, budget, prev);
         let payload = Rc::clone(&entry.payload);
         self.chunks.insert(key, entry);
         Some(payload)
@@ -560,6 +563,7 @@ impl ChunkFanoutCache {
         tiles: &mut tiles::Tiles,
         builder: &mut rows::Builder,
         multi_turfs: &crate::fast::HashSet<ObjId>,
+        chunk_has_multi: bool,
         client: ObjId,
         key: ChunkKey,
         needed_mask: [u16; CHUNK_SIZE],
@@ -613,7 +617,7 @@ impl ChunkFanoutCache {
         let mut tile_witness_idx = [u16::MAX; CHUNK_SIZE * CHUNK_SIZE];
         let mut turf_witnesses: Vec<TurfWitness> = Vec::new();
         let mut movable_witnesses: Vec<(ObjId, proof::Stamp)> = Vec::new();
-        let has_multi_world = !multi_turfs.is_empty();
+        let has_multi_chunk = chunk_has_multi;
 
         for ly in 0..CHUNK_SIZE {
             row_starts[ly] = rows_out.len() as u32;
@@ -648,7 +652,7 @@ impl ChunkFanoutCache {
                 // Surgical reuse: if this tile existed in `prev` and is completely untouched,
                 // reuse its retained `Handle`s directly without invoking `Tiles`/`Builder`.
                 let reused = prev.as_ref().is_some_and(|old| {
-                    old.tile_reusable(vm, &mut builder.inputs, multi_turfs, ly, lx, turf_id, prev_deps_all_ok)
+                    old.tile_reusable(vm, &mut builder.inputs, multi_turfs, has_multi_chunk, ly, lx, turf_id, prev_deps_all_ok)
                 });
                 if reused {
                     let old = prev.as_ref().unwrap();
@@ -735,7 +739,7 @@ impl ChunkFanoutCache {
 
                 // Fresh / dirty tile build via existing `Tiles` + `Builder` (guarantees identical rows).
                 if let Some(tile) = tiles.at_turf(vm, turf_id, (wx, wy, key.z)) {
-                    if tile.multi || (has_multi_world && multi_turfs.contains(&turf_id)) {
+                    if tile.multi || (has_multi_chunk && multi_turfs.contains(&turf_id)) {
                         multi_mask[ly] |= bit;
                         multi_tiles.push(turf_id);
                         tile_ends[ly][lx] = rows_out.len() as u32;

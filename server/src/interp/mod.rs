@@ -1464,6 +1464,8 @@ pub struct Vm {
     pub(crate) gc_expr_counts: Option<crate::gc::ExpressionCounts>,
     /// Number of active soft-deletion batches that defer full census rebuilds.
     pub(crate) gc_defer_census: usize,
+    /// Set if `gc_invalidate()` was invoked during a deferred batch (e.g. reentrant list borrow).
+    pub(crate) gc_deferred_invalidate: bool,
     /// One machine-word count per list retained in DM storage.
     pub(crate) gc_lists: crate::gc::StoredLists,
     pub(crate) gc_list_links: HashMap<usize, std::rc::Weak<RefCell<DmList>>>,
@@ -1548,6 +1550,8 @@ pub struct Vm {
     pub last_tick_ms: f32,
     /// Exponential moving average of server tick duration, in milliseconds.
     pub avg_tick_ms: f32,
+    /// Exponential moving average of end-of-tick view fanout (`maps`) duration, in milliseconds.
+    pub avg_map_ms: f32,
     /// Active `try` blocks in the running task; errors only propagate to them.
     pub(crate) try_depth: usize,
     /// Open alert()/input() prompts, indexed by the reply id.

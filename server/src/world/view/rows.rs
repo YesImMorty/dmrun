@@ -481,7 +481,7 @@ impl Row {
         }
     }
 
-    #[cfg(test)]
+    #[inline]
     pub fn has_witness(&self) -> bool {
         self.witness.is_some()
     }
@@ -1242,6 +1242,32 @@ impl Builder {
     ) -> Option<Handle> {
         let locale = vm.catalog_for(client).map(crate::i18n::Catalog::id);
         self.row_inner(vm, id, placement, client, locale, None, Some(hidden_vis), budget)
+    }
+
+    pub fn clear_world_examples(&mut self) {
+        self.world_examples = Default::default();
+    }
+
+    pub fn replay_row(
+        &mut self,
+        vm: &mut Vm,
+        id: ObjId,
+        placement: Placement,
+        client: ObjId,
+        previous: Option<&Handle>,
+        budget: &Rc<Budget>,
+    ) -> Option<Handle> {
+        let row = self.row_inner(vm, id, placement, client, None, previous, None, budget)?;
+        if let (Placement::World { rank, .. }, Some(w)) = (placement, &row.witness) {
+            if matches!(&*w.inputs, proof::Proof::Revision(_, None)) && row.appearance.len() <= 4096 {
+                if let Some(slots) = self.world_examples.get_mut(usize::from(rank)) {
+                    if let Some(obj) = vm.obj(id).filter(|o| matches!(o.kind, Kind::Turf | Kind::Obj)) {
+                        slots[Self::example_bucket(obj)] = Some(row.clone());
+                    }
+                }
+            }
+        }
+        Some(row)
     }
 
     pub fn row(

@@ -164,6 +164,48 @@ impl Vm {
         self.tick_usage_samples.budget_scale
     }
 
+    /// Headroom (in seconds) reserved at the end of a tick for `send_views()`
+    /// when clients are connected and not in fast-init burst mode.
+    #[inline]
+    pub(crate) fn map_reserve_secs(&self) -> f32 {
+        if self.clients.is_empty() || self.fast_init_tick_budget_scale() > 1.0 {
+            return 0.0;
+        }
+        (self.avg_map_ms * 1.15 + 3.0) * 0.001
+    }
+
+    /// Adaptive inter-task scheduler slice budget. Reserves `map_reserve_secs()`
+    /// for view fanout when clients are connected and not in fast-init mode,
+    /// clamped to `[55%, 85%]` of the tick budget.
+    #[inline]
+    pub(crate) fn scheduler_slice_budget(&self) -> Duration {
+        let tick_budget = self.tick_lag() * 0.1 * self.fast_init_tick_budget_scale();
+        let budget_secs = if self.clients.is_empty() || self.fast_init_tick_budget_scale() > 1.0 {
+            tick_budget * 0.85
+        } else {
+            (tick_budget - self.map_reserve_secs()).clamp(tick_budget * 0.55, tick_budget * 0.85)
+        };
+        Duration::from_secs_f32(budget_secs.max(0.01))
+    }
+
+    #[inline]
+    pub(crate) fn record_map_duration(&mut self, maps: Duration) {
+        if self.clients.is_empty() {
+            self.avg_map_ms = 0.0;
+            return;
+        }
+        let map_ms = maps.as_secs_f32() * 1000.0;
+        self.avg_map_ms = if self.avg_map_ms == 0.0 {
+            map_ms
+        } else if map_ms > self.avg_map_ms {
+            // Fast rise so sudden crowd/fanout spikes reserve headroom quickly.
+            self.avg_map_ms * 0.65 + map_ms * 0.35
+        } else {
+            // Gentle decay so budget remains stable between bursty ticks.
+            self.avg_map_ms * 0.92 + map_ms * 0.08
+        };
+    }
+
     pub fn tick(&mut self) -> Duration {
         let prof = !self.standby_mode && crate::profiler::vm_hook_active();
         let vm_start = if prof {
@@ -298,6 +340,7 @@ impl Vm {
             }
         }
         let maps = map_start.elapsed();
+        self.record_map_duration(maps);
         if self.profile.maps_enabled {
             self.profile.map_calls += 1;
             self.profile.map_ns += maps.as_nanos() as u64;
@@ -528,5 +571,87 @@ mod tests {
         assert_eq!(delta["atoms"][0][4], "after resync");
         let order: Vec<_> = full["atoms"].as_array().unwrap().iter().map(|row| row[0].clone()).collect();
         assert_eq!(delta["atom_order"], json!(order));
+    }
+}
+
+#[cfg(test)]
+mod adaptive_budget_tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_slice_budget_gc_slack_and_tick_usage_reserve_map_headroom() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("adaptive_budget.dme");
+        std::fs::write(&dme, "/world\n    fps = 20\n").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.boot(&[]).unwrap();
+        let world = Value::Ref(vm.world);
+
+        // 1. With no clients connected: 85% slice budget (42.5ms at 20 FPS), 0 map reserve,
+        // and record_map_duration keeps avg_map_ms at 0.
+        vm.record_map_duration(Duration::from_millis(15));
+        assert_eq!(vm.avg_map_ms, 0.0);
+        assert_eq!(vm.map_reserve_secs(), 0.0);
+        assert!((vm.scheduler_slice_budget().as_secs_f32() - 0.0425).abs() < 1e-4);
+
+        // 2. Connect a client -> EWMA tracks map duration with fast rise & gentle decay.
+        let login = crate::net::Login {
+            key: "BudgetTester".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: "1".into(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        };
+        let _client = vm.connect(&login, crate::net::WsOut::test_browser_ext2());
+        vm.record_map_duration(Duration::from_millis(10));
+        assert!((vm.avg_map_ms - 10.0).abs() < 1e-3);
+        vm.record_map_duration(Duration::from_millis(20));
+        assert!((vm.avg_map_ms - (10.0 * 0.65 + 20.0 * 0.35)).abs() < 1e-3);
+        let after_rise = vm.avg_map_ms;
+        vm.record_map_duration(Duration::from_millis(5));
+        assert!((vm.avg_map_ms - (after_rise * 0.92 + 5.0 * 0.08)).abs() < 1e-3);
+
+        // 3. Adaptive slice_budget clamps to [55%, 85%] of 50ms (= [27.5ms, 42.5ms]).
+        vm.avg_map_ms = 12.0;
+        // reserve = 12 * 1.15 + 3 = 16.8ms -> 50 - 16.8 = 33.2ms
+        assert!((vm.scheduler_slice_budget().as_secs_f32() - 0.0332).abs() < 1e-4);
+        vm.avg_map_ms = 40.0;
+        assert!((vm.scheduler_slice_budget().as_secs_f32() - 0.0275).abs() < 1e-4);
+        vm.avg_map_ms = 0.0;
+        assert!((vm.scheduler_slice_budget().as_secs_f32() - 0.0425).abs() < 1e-4);
+
+        // 4. Fast-init burst disables map reserve cleanly.
+        vm.avg_map_ms = 20.0;
+        vm.set_fast_init_tick_budget_scale(4.0);
+        assert_eq!(vm.map_reserve_secs(), 0.0);
+        assert!((vm.scheduler_slice_budget().as_secs_f32() - 0.17).abs() < 1e-3);
+        vm.set_fast_init_tick_budget_scale(1.0);
+
+        // 5. Remaining-slack GC budget clamps cleanly to [1ms, 8ms].
+        vm.avg_map_ms = 12.0; // target = 33.2ms
+        vm.tick_start = Instant::now();
+        assert_eq!(vm.gc_tick_budget(), crate::gc::GC_TICK_BUDGET);
+        vm.tick_start = Instant::now() - Duration::from_millis(30);
+        let mid_budget = vm.gc_tick_budget();
+        assert!(
+            mid_budget > crate::gc::GC_MIN_SLACK_BUDGET && mid_budget < crate::gc::GC_TICK_BUDGET,
+            "expected slack budget between 1ms and 8ms, got {mid_budget:?}"
+        );
+        vm.tick_start = Instant::now() - Duration::from_millis(45);
+        assert_eq!(vm.gc_tick_budget(), crate::gc::GC_MIN_SLACK_BUDGET);
+
+        // 6. world.tick_usage reflects reserved map headroom only when avg_map_ms > 2.0 and !fast_init.
+        vm.avg_map_ms = 1.5;
+        vm.tick_start = Instant::now() - Duration::from_millis(25);
+        let unreserved = vm.get_var(&world, "tick_usage").unwrap().as_num().unwrap();
+        vm.avg_map_ms = 12.0; // budget_ms = 33.2ms
+        vm.tick_start = Instant::now() - Duration::from_millis(25);
+        let reserved = vm.get_var(&world, "tick_usage").unwrap().as_num().unwrap();
+        assert!(
+            reserved > unreserved + 15.0,
+            "expected higher tick_usage with 12ms map reserve: unreserved={unreserved} reserved={reserved}"
+        );
     }
 }

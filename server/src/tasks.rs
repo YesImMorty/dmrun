@@ -631,9 +631,7 @@ impl Vm {
             late_ds: due.first().map_or(0.0, |(deadline, ..)| (now - deadline).max(0.0)),
         };
         let scheduler_start = Instant::now();
-        let slice_budget = std::time::Duration::from_secs_f32(
-            (self.tick_lag() * 0.1 * 0.85 * self.fast_init_tick_budget_scale()).max(0.01),
-        );
+        let slice_budget = self.scheduler_slice_budget();
         let mut entries = due.drain(..).peekable();
         while let Some((_, _, entry)) = entries.next() {
             let turn = TaskTurn {

@@ -941,6 +941,7 @@ pub(crate) struct ViewPass {
     dictionary: dictionary::Dictionary,
     scratch: ViewScratch,
     multi_turfs: crate::fast::HashSet<ObjId>,
+    multi_turf_chunks: crate::fast::HashSet<(i32, i32, i32)>,
     ty_opacity: Vec<(usize, bool)>,
     ty_default_light: Vec<(usize, bool)>,
     ty_default_pixel: Vec<(usize, bool)>,
@@ -1438,7 +1439,8 @@ impl Vm {
         }
 
         // Reuse packed `sight_solid_opaque` BitMask across ticks whenever viewport & Z opacity
-        // are unchanged; otherwise pack directly into bytes without an intermediate `Vec<bool>`.
+        // are unchanged; otherwise pack directly from `snap.sight_turf_opaque` (already sampled
+        // during LOS for the exact same `(cx, cy, z, rx, ry)` viewport) or fall back to grid scan.
         let sight_solid_opaque = if snap.ext2_opaque_key == Some(opaque_key) {
             snap.ext2.as_ref().and_then(|e| e.sight_solid_opaque.clone())
         } else {
@@ -1448,13 +1450,37 @@ impl Vm {
             let total = ((2 * h.rx + 1) * (2 * h.ry + 1)) as usize;
             let nibbles = total.div_ceil(4) as u32;
             let mut bytes = vec![0u8; (nibbles as usize).div_ceil(2)];
-            let mut i = 0usize;
-            for y in h.cy - h.ry..=h.cy + h.ry {
-                for x in h.cx - h.rx..=h.cx + h.rx {
-                    if self.grid.opacity_at((x, y, eye.z)) & super::grid::OPACITY_TURF_BIT != 0 {
-                        bytes[i >> 3] |= 1u8 << (i & 7);
+            if let Some(turf_opaque) = snap
+                .sight_turf_opaque
+                .as_deref()
+                .filter(|m| {
+                    m.len() == total
+                        && self.grid.rect_opacity_synced(
+                            eye.z,
+                            h.cx - h.rx,
+                            h.cx + h.rx,
+                            h.cy - h.ry,
+                            h.cy + h.ry,
+                            self.opacity_rev,
+                        )
+                })
+            {
+                for (byte_idx, chunk) in turf_opaque.chunks(8).enumerate() {
+                    let mut b = 0u8;
+                    for (bit, &v) in chunk.iter().enumerate() {
+                        b |= u8::from(v) << bit;
                     }
-                    i += 1;
+                    bytes[byte_idx] = b;
+                }
+            } else {
+                let mut i = 0usize;
+                for y in h.cy - h.ry..=h.cy + h.ry {
+                    for x in h.cx - h.rx..=h.cx + h.rx {
+                        if self.grid.opacity_at((x, y, eye.z)) & super::grid::OPACITY_TURF_BIT != 0 {
+                            bytes[i >> 3] |= 1u8 << (i & 7);
+                        }
+                        i += 1;
+                    }
                 }
             }
             BitMask { nibbles, bytes }
@@ -2055,6 +2081,23 @@ impl Vm {
                         return;
                     }
                 }
+                // All-clear grids (e.g. open space) need no visibility raytracing:
+                // cache directly without waking Rayon.
+                if !super::grid::any_zero_u8(&cache.clear) {
+                    let seen: Rc<[bool]> = vec![true; cache.clear.len()].into();
+                    cache.visual_results.put(
+                        key,
+                        VisualEntry {
+                            rev,
+                            clear: cache.clear.as_slice().into(),
+                            turf_opaque_raw: cache.turf_opaque.as_slice().into(),
+                            seen,
+                            opaque: None,
+                            turf_opaque: None,
+                        },
+                    );
+                    return;
+                }
                 jobs.push(parallel::LosJob {
                     kind: parallel::LosJobKind::Visual(key),
                     clear: cache.clear.as_slice().into(),
@@ -2091,15 +2134,41 @@ impl Vm {
                     }
                 }
                 let flags = self.sight_flags(mob);
-                if flags & (BLIND | SEE_THRU) != 0 {
+                if flags & BLIND != 0 {
                     continue;
                 }
+                let see_all_atoms = (flags & SEE_THRU != 0)
+                    || (flags & (SEE_MOBS | SEE_OBJS | SEE_TURFS)) == (SEE_MOBS | SEE_OBJS | SEE_TURFS);
                 let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
                 let perspective = self.client_perspective(client);
                 let origin = if eye == mob || perspective & 1 != 0 { Some(center) } else { self.coords(mob) };
+                let eye_step = self.obj(eye)
+                    .filter(|o| o.kind.is_movable() && o.loc.is_some_and(|loc| self.obj(loc).is_some_and(|o| o.kind == Kind::Turf)))
+                    .map_or([0, 0], |o| {
+                        let (sx, sy, ..) = self.atom_bounds_i32(o);
+                        [sx, sy]
+                    });
+                // Pre-warm edge_guard visual LOS when the eye has a sub-tile step so
+                // living/moving players never compute synchronous LOS on the main thread.
+                let [sx, sy] = eye_step.map(i32::signum);
+                if conn.out.edge_guard() && (sx != 0 || sy != 0) {
+                    let guard_sight = eye == mob
+                        || (origin == Some(center) && self.obj(eye).is_some_and(|o| o.cell_step));
+                    if guard_sight {
+                        enqueue_visual(cache, &mut jobs, (cx, cy, z, rx + sx.abs(), ry + sy.abs()));
+                    }
+                }
+                if see_all_atoms {
+                    continue;
+                }
                 let Some((ox, oy, oz)) = origin.filter(|&(x, y, oz)| oz == z && (x - cx).abs() <= 2 * los_rx && (y - cy).abs() <= 2 * los_ry) else {
                     continue;
                 };
+                // Pre-warm perimeter wallmount expanded LOS `(ox, oy, oz, los_rx + 1, los_ry + 1)`
+                // when the viewer lacks SEE_OBJS (which bypasses perimeter LOS in collect_perimeter).
+                if (flags & SEE_OBJS) == 0 {
+                    enqueue_visual(cache, &mut jobs, (ox, oy, oz, los_rx + 1, los_ry + 1));
+                }
                 let use_ray = conn.out.sight_shade() && pipeline && self.eye_uses_ray_fow(mob, eye, perspective);
                 if use_ray {
                     let rev = self.grid.viewport_opacity_rev_hash(
@@ -2110,12 +2179,6 @@ impl Vm {
                         oy + los_ry,
                         self.opacity_rev,
                     );
-                    let eye_step = self.obj(eye)
-                        .filter(|o| o.kind.is_movable() && o.loc.is_some_and(|loc| self.obj(loc).is_some_and(|o| o.kind == Kind::Turf)))
-                        .map_or([0, 0], |o| {
-                            let (sx, sy, ..) = self.atom_bounds_i32(o);
-                            [sx, sy]
-                        });
                     let prev_delta = conn.last_snapshot.as_ref()
                         .and_then(|snap| snap.eye.map(|old| (snap.header, old)))
                         .filter(|&(h, old)| old.id == eye && old.mob == mob && old.z == z
@@ -2636,12 +2699,31 @@ impl Vm {
             let syms = pass.cached_syms(self);
             let icon_size = self.world_icon_size();
             // A multi-turf movable can be encountered through its anchor or
-            // an overlapping turf. Keep both when scanning obscured cells.
+            // an overlapping turf. Keep both when scanning obscured cells, and
+            // record their enclosing 16×16 chunks so unrelated chunks stay fast.
             if !self.ext.bound_locs.is_empty() {
                 for (&id, extra) in &self.ext.bound_locs {
-                    pass.multi_turfs.extend(extra.iter().copied());
+                    for &turf_id in extra {
+                        if pass.multi_turfs.insert(turf_id) {
+                            if let Some((x, y, z)) = self.coords(turf_id) {
+                                pass.multi_turf_chunks.insert((
+                                    z,
+                                    super::grid::tile_to_chunk(x).0,
+                                    super::grid::tile_to_chunk(y).0,
+                                ));
+                            }
+                        }
+                    }
                     if let Some(anchor) = self.obj(id).and_then(|obj| obj.loc) {
-                        pass.multi_turfs.insert(anchor);
+                        if pass.multi_turfs.insert(anchor) {
+                            if let Some((x, y, z)) = self.coords(anchor) {
+                                pass.multi_turf_chunks.insert((
+                                    z,
+                                    super::grid::tile_to_chunk(x).0,
+                                    super::grid::tile_to_chunk(y).0,
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -2986,6 +3068,7 @@ impl Vm {
                 eprintln!("[view-cache] rows={} bytes={}", budget.rows.get(), budget.bytes.get());
             }
             pass.multi_turfs.clear();
+            pass.multi_turf_chunks.clear();
             pass.tiles.clear();
             pass.chunks.clear();
             pass.transitions.clear();
@@ -3720,8 +3803,14 @@ impl Vm {
                     let mut band_row_vis = [[0u8; super::grid::CHUNK_SIZE]; MAX_BAND_CHUNKS];
                     let mut band_needed_masks = [[0u16; super::grid::CHUNK_SIZE]; MAX_BAND_CHUNKS];
                     let mut band_used = [[0u16; super::grid::CHUNK_SIZE]; MAX_BAND_CHUNKS];
+                    let mut band_has_multi = [false; MAX_BAND_CHUNKS];
+                    let mut any_band_multi = false;
 
                     for (ci, chunk_x) in (cx_lo..=cx_hi).enumerate() {
+                        let chunk_has_multi = has_multi_turfs
+                            && pass.multi_turf_chunks.contains(&(z, chunk_x, chunk_y));
+                        band_has_multi[ci] = chunk_has_multi;
+                        any_band_multi |= chunk_has_multi;
                         let cx_origin = super::grid::chunk_origin(chunk_x);
                         let c_left = cx_origin.max(left);
                         let c_right = (cx_origin + (super::grid::CHUNK_SIZE as i32) - 1).min(right);
@@ -3732,7 +3821,7 @@ impl Vm {
                         let mut needed_mask = [0u16; super::grid::CHUNK_SIZE];
                         for y in band_y0..=band_y1 {
                             if let EyeSight::Remote { y: sy, ry: sry, .. } = sight {
-                                if (y - *sy).abs() > *sry && !has_multi_turfs {
+                                if (y - *sy).abs() > *sry && !chunk_has_multi {
                                     continue;
                                 }
                             }
@@ -3766,6 +3855,7 @@ impl Vm {
                                 &mut pass.tiles,
                                 &mut pass.builder,
                                 &pass.multi_turfs,
+                                chunk_has_multi,
                                 client,
                                 key,
                                 needed_mask,
@@ -3776,18 +3866,24 @@ impl Vm {
 
                     for y in band_y0..=band_y1 {
                         if let EyeSight::Remote { y: sy, ry: sry, .. } = sight {
-                            if (y - *sy).abs() > *sry && !has_multi_turfs {
+                            if (y - *sy).abs() > *sry && !any_band_multi {
                                 continue;
                             }
                         }
                         let ly = (y - cy_origin) as usize;
                         let self_on_row = self_pos.is_some_and(|(_, my)| my == y);
                         for (ci, chunk_x) in (cx_lo..=cx_hi).enumerate() {
+                            let chunk_has_multi = band_has_multi[ci];
+                            if let EyeSight::Remote { y: sy, ry: sry, .. } = sight {
+                                if (y - *sy).abs() > *sry && !chunk_has_multi {
+                                    continue;
+                                }
+                            }
                             let cx_origin = super::grid::chunk_origin(chunk_x);
                             let c_left = cx_origin.max(left);
                             let c_right = (cx_origin + (super::grid::CHUNK_SIZE as i32) - 1).min(right);
                             let vis = band_row_vis[ci][ly];
-                            if vis == 0 && !has_xray_flags && !has_multi_turfs && !self_on_row {
+                            if vis == 0 && !has_xray_flags && !chunk_has_multi && !self_on_row {
                                 continue;
                             }
                             let payload = band_chunks[ci].as_deref();
@@ -3800,7 +3896,7 @@ impl Vm {
                                     incoming.extend(p.row_span(ly, lx0, lx1));
                                     continue;
                                 }
-                            } else if vis == 1 && !has_xray_flags && !has_multi_turfs && !self_on_row {
+                            } else if vis == 1 && !has_xray_flags && !chunk_has_multi && !self_on_row {
                                 if let Some(p) = payload.filter(|p| {
                                     (p.populated_mask[ly] & row_mask) == row_mask
                                         && (p.multi_mask[ly] & row_mask) == 0
@@ -3822,7 +3918,7 @@ impl Vm {
                                 let lx = (x - cx_origin) as usize;
                                 let tile_full = (row_mask & (1u16 << lx)) != 0;
                                 let is_self_tile = self_on_row && self_pos == Some((x, y));
-                                if !tile_full && !has_xray_flags && !has_multi_turfs && !is_self_tile {
+                                if !tile_full && !has_xray_flags && !chunk_has_multi && !is_self_tile {
                                     continue;
                                 }
                                 if tile_full {
@@ -3836,14 +3932,14 @@ impl Vm {
                                 if !tile_full
                                     && !has_xray_flags
                                     && !is_self_tile
-                                    && !pass.multi_turfs.contains(&turf)
+                                    && (!chunk_has_multi || !pass.multi_turfs.contains(&turf))
                                 {
                                     continue;
                                 }
                                 if !tile_full
                                     && xray_mobs_only
                                     && !is_self_tile
-                                    && (!has_multi_turfs || !pass.multi_turfs.contains(&turf))
+                                    && (!chunk_has_multi || !pass.multi_turfs.contains(&turf))
                                     && !self.obj(turf).is_some_and(|t| {
                                         t.contents
                                             .iter()
@@ -3905,8 +4001,11 @@ impl Vm {
                 let group_lo = left.div_euclid(tiles::WIDTH);
                 let group_hi = right.div_euclid(tiles::WIDTH);
                 for y in bottom..=top {
+                    let cy_chunk = super::grid::tile_to_chunk(y).0;
+                    let row_has_multi = has_multi_turfs
+                        && (cx_lo..=cx_hi).any(|cx| pass.multi_turf_chunks.contains(&(z, cx, cy_chunk)));
                     if let EyeSight::Remote { y: sy, ry: sry, .. } = sight {
-                        if (y - *sy).abs() > *sry && !has_multi_turfs {
+                        if (y - *sy).abs() > *sry && !row_has_multi {
                             continue;
                         }
                     }
@@ -3916,8 +4015,14 @@ impl Vm {
                         let x1 = x0 + (tiles::WIDTH - 1);
                         let c_left = x0.max(left);
                         let c_right = x1.min(right);
+                        let group_has_multi = row_has_multi && {
+                            let (gcx0, _) = super::grid::tile_to_chunk(c_left);
+                            let (gcx1, _) = super::grid::tile_to_chunk(c_right);
+                            pass.multi_turf_chunks.contains(&(z, gcx0, cy_chunk))
+                                || (gcx1 != gcx0 && pass.multi_turf_chunks.contains(&(z, gcx1, cy_chunk)))
+                        };
                         let vis = sight.range_visibility(c_left, c_right, y);
-                        if vis == 0 && !has_xray_flags && !has_multi_turfs && !self_on_row {
+                        if vis == 0 && !has_xray_flags && !group_has_multi && !self_on_row {
                             continue;
                         }
                         let strip_full = vis == 2;
@@ -3931,21 +4036,21 @@ impl Vm {
                         for x in c_left..=c_right {
                             let tile_full = strip_full || sight.tile_fully_visible(x, y);
                             let is_self_tile = self_on_row && self_pos == Some((x, y));
-                            if !tile_full && !has_xray_flags && !has_multi_turfs && !is_self_tile {
+                            if !tile_full && !has_xray_flags && !group_has_multi && !is_self_tile {
                                 continue;
                             }
                             let Some(&turf) = self.grid.get(&(x, y, z)) else { continue };
                             if !tile_full
                                 && !has_xray_flags
                                 && !is_self_tile
-                                && !pass.multi_turfs.contains(&turf)
+                                && (!group_has_multi || !pass.multi_turfs.contains(&turf))
                             {
                                 continue;
                             }
                             if !tile_full
                                 && xray_mobs_only
                                 && !is_self_tile
-                                && (!has_multi_turfs || !pass.multi_turfs.contains(&turf))
+                                && (!group_has_multi || !pass.multi_turfs.contains(&turf))
                                 && !self.obj(turf).is_some_and(|t| {
                                     t.contents
                                         .iter()
@@ -6155,10 +6260,132 @@ pub(crate) fn reset_round() {
     LOS_CACHE.with_borrow_mut(|x| *x = Default::default());
 }
 
+/// Persistent per-capture row cache for visual replay recording.
+/// Reuses `rows::Builder` (JSON scratch buffer, surface-type cache, and same-type
+/// appearance examples) plus bounded per-chunk row handles so dirty chunks only
+/// re-serialize atoms whose visual state actually changed.
+pub(crate) struct ReplayRowCache {
+    builder: rows::Builder,
+    budget: Rc<Budget>,
+    vm_id: usize,
+    atoms: Vec<ObjId>,
+    chunks: lru::LruCache<(i32, i32, i32), HashMap<ObjId, Handle>>,
+}
+
+impl Default for ReplayRowCache {
+    fn default() -> Self {
+        Self {
+            builder: rows::Builder::default(),
+            budget: Rc::new(Budget::default()),
+            vm_id: 0,
+            atoms: Vec::new(),
+            chunks: lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap()),
+        }
+    }
+}
+
+impl ReplayRowCache {
+    pub(crate) fn evict(&mut self, chunk: (i32, i32, i32)) {
+        self.chunks.pop(&chunk);
+    }
+
+    pub(crate) fn finish_sample(&mut self) {
+        self.builder.clear_world_examples();
+        self.builder.inputs.clear();
+        if self.builder.buf.capacity() > 1024 * 1024 {
+            self.builder.buf = String::new();
+        }
+    }
+
+    pub(crate) fn replay_rows(
+        &mut self,
+        vm: &mut Vm,
+        z: i32,
+        cx: i32,
+        cy: i32,
+        skip_bare_space: bool,
+    ) -> Vec<String> {
+        let vm_id = vm as *const Vm as usize;
+        if self.vm_id != vm_id {
+            self.builder = rows::Builder::default();
+            self.budget = Rc::new(Budget::default());
+            self.chunks.clear();
+            self.vm_id = vm_id;
+        }
+        let prev_chunk = self.chunks.pop(&(z, cx, cy)).unwrap_or_default();
+        let mut next_chunk: HashMap<ObjId, Handle> =
+            HashMap::with_capacity_and_hasher(prev_chunk.len(), Default::default());
+        let mut rows = Vec::new();
+        for y in 1 + cy * 16..=vm.maxy.min(16 + cy * 16) {
+            for x in 1 + cx * 16..=vm.maxx.min(16 + cx * 16) {
+                let Some(&t) = vm.grid.get(&(x, y, z)) else { continue };
+                self.atoms.clear();
+                let mut include_turf = true;
+                if let Some(o) = vm.obj(t) {
+                    if skip_bare_space && o.contents.is_empty() {
+                        let tp = vm.type_path(o.ty);
+                        let has_underlays = match o.vars.get_sym(sym::UNDERLAYS) {
+                            None | Some(Value::Null | Value::LazyEmptyList) => false,
+                            Some(Value::List(l)) => !l.borrow().items.is_empty(),
+                            Some(_) => true,
+                        };
+                        // Omit bare empty space turfs (even when carrying static starlight/parallax
+                        // overlays) on large multi-Z maps so full-round keyframes stay compact.
+                        // Keep shuttle transit space turfs (`/turf/open/space/transit*`) visual.
+                        if tp.starts_with("/turf/open/space")
+                            && !tp.starts_with("/turf/open/space/transit")
+                            && !has_underlays
+                        {
+                            include_turf = false;
+                        }
+                    }
+                    if include_turf {
+                        self.atoms.push(t);
+                    }
+                    self.atoms.extend(o.contents.iter());
+                } else {
+                    self.atoms.push(t);
+                }
+                for i in 0..self.atoms.len() {
+                    let id = self.atoms[i];
+                    let Some(o) = vm.obj(id) else { continue };
+                    let rank = match o.kind {
+                        Kind::Turf => 0,
+                        Kind::Obj => 1,
+                        Kind::Mob => 2,
+                        _ => continue,
+                    };
+                    let placement = Placement::World {
+                        x,
+                        y,
+                        z,
+                        rank,
+                        glide: (rank != 0).then(|| wire_glide(o).to_bits()),
+                    };
+                    let prev = prev_chunk.get(&id);
+                    if let Some(row) = self.builder.replay_row(vm, id, placement, vm.world, prev, &self.budget) {
+                        if row.has_witness() {
+                            next_chunk.insert(id, row.clone());
+                        }
+                        if !row.json.is_empty() {
+                            rows.push(row.json.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if !next_chunk.is_empty() {
+            self.chunks.put((z, cx, cy), next_chunk);
+        }
+        rows
+    }
+}
+
 /// Capture world rows with the same appearance serializer as a full browser view.
 /// No client screen, private images, or locale overrides participate.
 /// When `skip_bare_space` is true (large multi-Z maps), bare `/turf/open/space*`
 /// tiles with no contents or overlays are omitted to keep full-round replays compact.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn replay_rows(
     vm: &mut Vm,
     z: i32,
@@ -6166,64 +6393,8 @@ pub(crate) fn replay_rows(
     cy: i32,
     skip_bare_space: bool,
 ) -> Vec<String> {
-    let mut builder = rows::Builder::default();
-    let budget = Rc::new(Budget::default());
-    let mut rows = Vec::new();
-    let mut atoms = Vec::new();
-    for y in 1 + cy * 16..=vm.maxy.min(16 + cy * 16) {
-        for x in 1 + cx * 16..=vm.maxx.min(16 + cx * 16) {
-            let Some(&t) = vm.grid.get(&(x, y, z)) else { continue };
-            atoms.clear();
-            let mut include_turf = true;
-            if let Some(o) = vm.obj(t) {
-                if skip_bare_space && o.contents.is_empty() {
-                    let tp = vm.type_path(o.ty);
-                    let has_underlays = match o.vars.get_sym(sym::UNDERLAYS) {
-                        None | Some(Value::Null | Value::LazyEmptyList) => false,
-                        Some(Value::List(l)) => !l.borrow().items.is_empty(),
-                        Some(_) => true,
-                    };
-                    // Omit bare empty space turfs (even when carrying static starlight/parallax
-                    // overlays) on large multi-Z maps so full-round keyframes stay compact.
-                    // Keep shuttle transit space turfs (`/turf/open/space/transit*`) visual.
-                    if tp.starts_with("/turf/open/space")
-                        && !tp.starts_with("/turf/open/space/transit")
-                        && !has_underlays
-                    {
-                        include_turf = false;
-                    }
-                }
-                if include_turf {
-                    atoms.push(t);
-                }
-                atoms.extend(o.contents.iter());
-            } else {
-                atoms.push(t);
-            }
-            for &id in &atoms {
-                let Some(o) = vm.obj(id) else { continue };
-                let rank = match o.kind {
-                    Kind::Turf => 0,
-                    Kind::Obj => 1,
-                    Kind::Mob => 2,
-                    _ => continue,
-                };
-                let placement = Placement::World {
-                    x,
-                    y,
-                    z,
-                    rank,
-                    glide: (rank != 0).then(|| wire_glide(o).to_bits()),
-                };
-                if let Some(row) = builder.row(vm, id, placement, vm.world, None, &budget) {
-                    if !row.json.is_empty() {
-                        rows.push(row.json.to_string());
-                    }
-                }
-            }
-        }
-    }
-    rows
+    let mut cache = ReplayRowCache::default();
+    cache.replay_rows(vm, z, cx, cy, skip_bare_space)
 }
 
 #[test]
@@ -6898,4 +7069,386 @@ fn sight_see_self_skips_occluded_tiles_while_keeping_blind_self_and_see_all_obse
     // 4. Observer (SEE_TURFS | SEE_MOBS | SEE_OBJS | SEE_SELF): sees both hidden_box and hidden_mob.
     assert!(has_state(c_obs, "hidden_box"));
     assert!(has_state(c_obs, "hidden_mob"));
+}
+
+#[test]
+fn per_chunk_multi_turfs_isolates_unrelated_chunks_and_preserves_cross_chunk_wide_atoms() {
+    let src = r#"
+/world
+	maxx = 48
+	maxy = 48
+	maxz = 1
+	view = 3
+	mob = /mob/viewer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/turf/wall
+	icon = 't.dmi'
+	icon_state = "wall"
+	opacity = 1
+/obj/wide
+	icon = 't.dmi'
+	icon_state = "wide"
+	bound_width = 64
+/mob/viewer
+	icon = 't.dmi'
+	icon_state = "viewer"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("multi_chunk.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    // Place a vertical opaque wall at x = 16 separating chunk (0,0) from chunk (1,0),
+    // with a wide movable anchored at (16, 8) (behind wall) overlapping (17, 8) (visible from x=18),
+    // plus another wide movable anchored at (40, 40) in chunk (2,2).
+    let wall_ty = vm.find_type("/turf/wall").unwrap();
+    for y in 1..=16 {
+        let _ = vm.create(wall_ty, vec![(None, Value::Ref(*vm.grid.get(&(16, y, 1)).unwrap()))], Value::Null);
+    }
+    let wide_ty = vm.find_type("/obj/wide").unwrap();
+    let boundary_wide = vm.create(wide_ty, Vec::new(), Value::Null).unwrap();
+    // Anchor at (17, 8) with bound_x = -32 -> overlaps (16, 8) (chunk 0) and (17, 8) (chunk 1),
+    // while viewer is at (15, 8) looking east: (16, 8) is the visible wall edge, (17, 8) is occluded.
+    vm.set_var(&Value::Ref(boundary_wide), "bound_x", Value::Num(-32.0)).unwrap();
+    vm.relocate(boundary_wide, Some(*vm.grid.get(&(17, 8, 1)).unwrap()));
+    assert!(
+        vm.ext.bound_locs[&boundary_wide].contains(vm.grid.get(&(16, 8, 1)).unwrap()),
+        "wide movable must overlap x=16 across the 16-tile chunk boundary"
+    );
+
+    let far_wide = vm.create(wide_ty, Vec::new(), Value::Null).unwrap();
+    vm.relocate(far_wide, Some(*vm.grid.get(&(40, 40, 1)).unwrap()));
+
+    let mut mk = |key: &str, pos: (i32, i32)| {
+        let login = crate::net::Login {
+            key: key.into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: key.into(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        };
+        let c = vm.connect(&login, crate::net::WsOut::test_browser_ext2());
+        let m = vm.client_mob(c).unwrap();
+        vm.relocate(m, Some(*vm.grid.get(&(pos.0, pos.1, 1)).unwrap()));
+        (c, m)
+    };
+    let (c_boundary, _) = mk("BoundaryViewer", (14, 8));
+    let (c_boundary2, _) = mk("BoundaryPeer", (14, 9));
+    let (c_unrelated, _) = mk("UnrelatedViewer", (6, 40));
+    let (c_unrelated2, _) = mk("UnrelatedPeer", (6, 41));
+
+    // Verify chunk mapping directly: chunk (1, 0, 0), (1, 1, 0), (1, 2, 2) have multi-turfs,
+    // while unrelated chunk (1, 0, 2) does NOT.
+    assert_eq!(super::grid::tile_to_chunk(16).0, 0);
+    assert_eq!(super::grid::tile_to_chunk(17).0, 1);
+    assert_eq!(super::grid::tile_to_chunk(40).0, 2);
+
+    // Run single-threaded and parallel passes and verify identical visibility.
+    parallel::set_test_view_threads(Some(1));
+    vm.send_views();
+    let single_b: Vec<ObjId> = vm.clients[&c_boundary].last_snapshot.as_ref().unwrap().atoms.order.iter().map(|r| r.id).collect();
+    let single_u: Vec<ObjId> = vm.clients[&c_unrelated].last_snapshot.as_ref().unwrap().atoms.order.iter().map(|r| r.id).collect();
+    assert!(
+        !single_b.contains(&boundary_wide),
+        "anchor at (17,8) behind opaque wall at x=16 is occluded; wait: (16,8) wall is visible so wide overlapping visible (16,8) must be checked against anchor LOS"
+    );
+
+    // Now move anchor to visible (15, 8) overlapping occluded (17, 8) via (16, 8), and verify visible.
+    vm.set_var(&Value::Ref(boundary_wide), "bound_x", Value::Num(0.0)).unwrap();
+    vm.relocate(boundary_wide, Some(*vm.grid.get(&(15, 8, 1)).unwrap()));
+    for c in [c_boundary, c_boundary2, c_unrelated, c_unrelated2] {
+        vm.clients[&c].out.clear_test_views();
+    }
+    vm.send_views();
+    let visible_b: Vec<ObjId> = vm.clients[&c_boundary].last_snapshot.as_ref().unwrap().atoms.order.iter().map(|r| r.id).collect();
+    assert!(visible_b.contains(&boundary_wide), "wide movable anchored on visible (15,8) overlapping (16,8) must be visible");
+
+    parallel::set_test_view_threads(Some(2));
+    for c in [c_boundary, c_boundary2, c_unrelated, c_unrelated2] {
+        vm.clients[&c].out.clear_test_views();
+    }
+    vm.send_views();
+    let par_b: Vec<ObjId> = vm.clients[&c_boundary].last_snapshot.as_ref().unwrap().atoms.order.iter().map(|r| r.id).collect();
+    let par_u: Vec<ObjId> = vm.clients[&c_unrelated].last_snapshot.as_ref().unwrap().atoms.order.iter().map(|r| r.id).collect();
+    parallel::set_test_view_threads(None);
+
+    assert_eq!(visible_b, par_b);
+    assert_eq!(single_u, par_u);
+}
+
+#[test]
+fn precompute_los_parallel_warms_perimeter_and_edge_guard_and_skips_ghosts() {
+    let src = r#"
+/world
+	maxx = 32
+	maxy = 32
+	maxz = 1
+	view = 3
+	mob = /mob/viewer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/turf/wall
+	icon = 't.dmi'
+	icon_state = "wall"
+	opacity = 1
+/mob/viewer
+	icon = 't.dmi'
+	icon_state = "viewer"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("los_precompute.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    // Put an opaque wall near (8, 8) so living viewers hit real LOS tracing,
+    // and leave (24, 24) completely clear of opaque walls.
+    let wall_ty = vm.find_type("/turf/wall").unwrap();
+    let _ = vm.create(wall_ty, vec![(None, Value::Ref(*vm.grid.get(&(10, 8, 1)).unwrap()))], Value::Null);
+
+    let mut mk = |key: &str, pos: (i32, i32), sight: i32, step_x: i32| {
+        let login = crate::net::Login {
+            key: key.into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: key.into(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        };
+        let c = vm.connect(&login, crate::net::WsOut::test_browser_full());
+        let m = vm.client_mob(c).unwrap();
+        vm.relocate(m, Some(*vm.grid.get(&(pos.0, pos.1, 1)).unwrap()));
+        vm.gc_assign_own_sym(m, sym::SIGHT, Value::Num(sight as f32));
+        if step_x != 0 {
+            vm.gc_assign_own_sym(m, sym::STEP_X, Value::Num(step_x as f32));
+        }
+        (c, m)
+    };
+
+    // Living stepping viewer: needs perimeter (rx+1, ry+1) AND edge_guard (rx+1, ry).
+    let (c_step, m_step) = mk("SteppingLiving", (8, 8), 0, 8);
+    // Viewer with SEE_OBJS: bypasses perimeter LOS in collect_perimeter, no step.
+    let (c_see_objs, m_see_objs) = mk("SeeObjsViewer", (8, 10), SEE_OBJS, 0);
+    // Ghost with SEE_MOBS|SEE_OBJS|SEE_TURFS|SEE_SELF, stationary: needs NO LOS at all.
+    let (c_ghost, m_ghost) = mk("GhostViewer", (8, 12), SEE_MOBS | SEE_OBJS | SEE_TURFS | SEE_SELF, 0);
+    // Living viewer in all-clear space: cached trivially without Rayon.
+    let (c_clear, m_clear) = mk("ClearViewer", (24, 24), 0, 0);
+
+    let mut pass = ViewPass::default();
+    let clients = [c_step, c_see_objs, c_ghost, c_clear];
+    let mobs = [m_step, m_see_objs, m_ghost, m_clear];
+    let centers = [(8, 8, 1), (8, 10, 1), (8, 12, 1), (24, 24, 1)];
+    for i in 0..4 {
+        pass.clients.push(clients[i]);
+        pass.cameras.push(Some(Camera {
+            mob: mobs[i],
+            eye: mobs[i],
+            center: centers[i],
+            extent: (3, 3),
+            shift: (0, 0, 0, 0),
+            public: None,
+        }));
+    }
+    sync_grid_opacity_rect_raw(&mut vm.grid, &vm.objs, &mut pass.ty_opacity, 1, 1, 32, 1, 32, vm.opacity_rev);
+
+    reset_round();
+    let pool = parallel::pool(2).expect("rayon pool");
+    vm.precompute_los_parallel(pool, &pass);
+
+    LOS_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        // Stepping living player has BOTH perimeter (4,4) and edge_guard (4,3) pre-warmed.
+        assert!(cache.visual_results.peek(&(8, 8, 1, 4, 4)).is_some(), "perimeter expanded LOS must be precomputed");
+        assert!(cache.visual_results.peek(&(8, 8, 1, 4, 3)).is_some(), "edge_guard LOS must be precomputed");
+        // SEE_OBJS viewer skips perimeter expanded LOS.
+        assert!(cache.visual_results.peek(&(8, 10, 1, 4, 4)).is_none(), "SEE_OBJS viewer must not waste perimeter LOS");
+        // Ghost with SEE_MOBS|SEE_OBJS|SEE_TURFS skips all LOS.
+        assert!(cache.visual_results.peek(&(8, 12, 1, 3, 3)).is_none(), "ghost must not precompute main LOS");
+        assert!(cache.visual_results.peek(&(8, 12, 1, 4, 4)).is_none(), "ghost must not precompute perimeter LOS");
+        // All-clear living player is cached directly as all-true.
+        let clear_entry = cache.visual_results.peek(&(24, 24, 1, 4, 4)).expect("all-clear perimeter cached");
+        assert!(clear_entry.seen.iter().all(|&v| v), "all-clear LOS must be all-visible");
+    });
+}
+
+#[test]
+fn light_var_writes_keep_global_light_rev_and_ext2_reuses_sight_turf_opaque() {
+    let src = r##"
+/world
+	maxx = 24
+	maxy = 24
+	maxz = 1
+	view = 3
+	mob = /mob/viewer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/turf/wall
+	icon = 't.dmi'
+	icon_state = "wall"
+	opacity = 1
+/obj/closet
+	icon = 't.dmi'
+	icon_state = "closet"
+	opacity = 1
+/obj/lamp
+	icon = 't.dmi'
+	icon_state = "lamp"
+	var/light_on = 1
+	var/light_power = 2
+	var/light_range = 4
+	var/light_color = "#ffffff"
+/datum/light_holder
+	var/light_power = 1
+	var/light_color = "#ffffff"
+/mob/viewer
+	icon = 't.dmi'
+	icon_state = "viewer"
+"##;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("light_and_opaque.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    // Place walls near map edge (1, 1) and interior (4, 3), plus an opaque movable closet at (3, 4).
+    let wall_ty = vm.find_type("/turf/wall").unwrap();
+    for pos in [(1, 1), (4, 3), (5, 3), (2, 5)] {
+        let _ = vm.create(wall_ty, vec![(None, Value::Ref(*vm.grid.get(&(pos.0, pos.1, 1)).unwrap()))], Value::Null);
+    }
+    let closet_ty = vm.find_type("/obj/closet").unwrap();
+    let closet = vm.create(closet_ty, Vec::new(), Value::Null).unwrap();
+    vm.relocate(closet, Some(*vm.grid.get(&(3, 4, 1)).unwrap()));
+
+    // 1. Verify light writes via set_var_sym / gc_assign_own_sym NEVER bump global LIGHT_REV.
+    let lamp_ty = vm.find_type("/obj/lamp").unwrap();
+    let on_map_lamp = vm.create(lamp_ty, Vec::new(), Value::Null).unwrap();
+    vm.relocate(on_map_lamp, Some(*vm.grid.get(&(6, 6, 1)).unwrap()));
+    let nullspace_lamp = vm.create(lamp_ty, Vec::new(), Value::Null).unwrap();
+    let datum_ty = vm.find_type("/datum/light_holder").unwrap();
+    let light_datum = vm.create(datum_ty, Vec::new(), Value::Null).unwrap();
+
+    let rev_before = crate::interp::current_light_rev();
+    let chunk_before = vm.grid.chunk_light_rev(1, 0, 0);
+    vm.set_var_sym(&Value::Ref(on_map_lamp), sym::LIGHT_COLOR, Value::str("#123456")).unwrap();
+    vm.set_var_sym(&Value::Ref(on_map_lamp), sym::LIGHT_ON, Value::Num(0.0)).unwrap();
+    vm.set_var_sym(&Value::Ref(nullspace_lamp), sym::LIGHT_POWER, Value::Num(5.0)).unwrap();
+    vm.set_var_sym(&Value::Ref(light_datum), sym::LIGHT_POWER, Value::Num(3.0)).unwrap();
+    assert_eq!(
+        crate::interp::current_light_rev(),
+        rev_before,
+        "atom/datum light writes must not trigger world-global LIGHT_REV bumps"
+    );
+    assert!(
+        vm.grid.chunk_light_rev(1, 0, 0) > chunk_before,
+        "on-map atom light write must bump its enclosing chunk_light_rev"
+    );
+
+    // 2. Verify ext2 sight_solid_opaque packed from snap.sight_turf_opaque matches grid.opacity_at
+    // bit-for-bit, including map-edge OOB cells, opaque movables (excluded), and pixel-shifted viewports.
+    let login = crate::net::Login {
+        key: "Ext2Opaque".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: false,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::test_browser_full());
+    let mob = vm.client_mob(client).unwrap();
+    // Stand near (2, 2) so the 7x7 viewport includes OOB coordinates (x <= 0, y <= 0),
+    // walls at (1,1), (4,3), (5,3), (2,5), and the opaque movable closet at (3,4).
+    vm.relocate(mob, Some(*vm.grid.get(&(2, 2, 1)).unwrap()));
+    // Shift camera by +32px so los_rx != rx and sight_turf_opaque is cropped before ext2 reuse.
+    vm.set_var_sym(&Value::Ref(client), sym::PIXEL_X, Value::Num(32.0)).unwrap();
+    vm.send_views();
+
+    let snap = vm.clients[&client].last_snapshot.as_ref().unwrap();
+    assert!(snap.sight_turf_opaque.is_some(), "living ext2 client should have sight_turf_opaque");
+    let got = snap.ext2.as_ref().unwrap().sight_solid_opaque.as_ref().unwrap();
+    let h = snap.header;
+    let total = ((2 * h.rx + 1) * (2 * h.ry + 1)) as usize;
+    let nibbles = total.div_ceil(4) as u32;
+    let mut expected = vec![0u8; (nibbles as usize).div_ceil(2)];
+    let mut i = 0usize;
+    for y in h.cy - h.ry..=h.cy + h.ry {
+        for x in h.cx - h.rx..=h.cx + h.rx {
+            if vm.grid.opacity_at((x, y, 1)) & super::grid::OPACITY_TURF_BIT != 0 {
+                expected[i >> 3] |= 1u8 << (i & 7);
+            }
+            i += 1;
+        }
+    }
+    assert_eq!(got.nibbles, nibbles);
+    assert_eq!(got.bytes, expected, "reused sight_turf_opaque must match opacity_at bit-for-bit");
+}
+
+#[test]
+fn replay_row_cache_matches_cold_replay_rows_and_reuses_unchanged_handles() {
+    let src = r#"
+/world
+	maxx = 8
+	maxy = 8
+	maxz = 1
+	turf = /turf/floor
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/crate
+	icon = 't.dmi'
+	icon_state = "crate"
+/mob/crew
+	icon = 't.dmi'
+	icon_state = "alive"
+/world/New()
+	..()
+	new /obj/crate(locate(2, 2, 1))
+	new /mob/crew(locate(3, 3, 1))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("replay_cache.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let floor_id = *vm.grid.get(&(1, 1, 1)).unwrap();
+    let mob_id = vm.world_by_kind[Kind::Mob as usize].iter().next().unwrap();
+
+    let mut cache = ReplayRowCache::default();
+    let first = cache.replay_rows(&mut vm, 1, 0, 0, false);
+    cache.finish_sample();
+    assert_eq!(first, replay_rows(&mut vm, 1, 0, 0, false));
+    let floor_handle_1 = cache.chunks.peek(&(1, 0, 0)).unwrap().get(&floor_id).unwrap().clone();
+    let mob_handle_1 = cache.chunks.peek(&(1, 0, 0)).unwrap().get(&mob_id).unwrap().clone();
+
+    // Mutate only the mob's icon_state and recapture the chunk.
+    vm.gc_assign_own_sym(mob_id, sym::ICON_STATE, Value::str("dead"));
+    let second = cache.replay_rows(&mut vm, 1, 0, 0, false);
+    cache.finish_sample();
+    assert_eq!(second, replay_rows(&mut vm, 1, 0, 0, false));
+
+    let floor_handle_2 = cache.chunks.peek(&(1, 0, 0)).unwrap().get(&floor_id).unwrap().clone();
+    let mob_handle_2 = cache.chunks.peek(&(1, 0, 0)).unwrap().get(&mob_id).unwrap().clone();
+    assert!(
+        Rc::ptr_eq(&floor_handle_1, &floor_handle_2),
+        "unchanged turf row must reuse cached Handle without re-serializing"
+    );
+    assert!(
+        !Rc::ptr_eq(&mob_handle_1, &mob_handle_2),
+        "mutated mob must produce a fresh row Handle"
+    );
+    assert!(mob_handle_2.json.contains("\"dead\""));
 }

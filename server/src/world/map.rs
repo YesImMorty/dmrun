@@ -360,7 +360,17 @@ impl Vm {
                 Some(v) => {
                     let sym = self.intern(k.as_str());
                     self.gc_retain(&v);
-                    if let Some(old) = self.obj_mut(id).unwrap().vars.insert_sym(sym, v) {
+                    let is_light = crate::interp::VarStore::is_light_sym(sym);
+                    let (old, is_atom) = {
+                        let o = self.obj_mut(id).unwrap();
+                        (o.vars.insert_sym_inner(sym, v, !is_light), o.kind.is_atom())
+                    };
+                    if is_light && is_atom {
+                        if let Some(pos) = self.coords(id) {
+                            self.grid.bump_chunk_light_rev(pos);
+                        }
+                    }
+                    if let Some(old) = old {
                         self.gc_release(&old);
                     }
                 }
