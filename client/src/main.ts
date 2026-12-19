@@ -72,9 +72,9 @@ import {
 import { parseParticleCommand } from './particle-command.js';
 import {
   autologin, computerId, connection, enterReplay, focusGameControl, login, mapDisplaySize, nameRefused, nameToken,
-  onPlayerSettingsChange, pendingRejoin, playerSettings, reconnectGame, rendererPreference, reloadClient,
+  onLocaleChange, onPlayerSettingsChange, pendingRejoin, playerSettings, reconnectGame, rendererPreference, reloadClient,
   replacedElsewhere, resolveLoopbackAutoconnect, revealDockedPanel, saveNameToken, serverRebooting, setGameInputMode,
-  setLocale, showInitialStatusPanel, gameSettingsOpen, setPerformanceSample, setPlayerMetrics, setSummaryReader, setSkinSidebarWidth, trackWorldEntry,
+  setLocale, showInitialStatusPanel, gameSettingsOpen, setPerformanceSample, setPlayerMetrics, setSummaryReader, setSkinSidebarWidth, text, trackWorldEntry,
   whenWorldOpens, type CanvasFallbackReason, type Locale, type PlayerSettings, type RendererPreference,
 } from './shell.js';
 import { $ } from './dom.js';
@@ -419,20 +419,28 @@ class Game extends InGameShellController {
   private hovered = 0;
   private lastMoveSent?: [number, number, number, number | undefined, number | undefined];
   private lastMoveSendMs = -Infinity;
+  private pendingMoveFlushAt = Infinity;
+  private pendingMovePayload?: {
+    msg: { t: 'mouse_move'; id: number; ix: number; iy: number; vx?: number; vy?: number; shift: boolean; ctrl: boolean; alt: boolean; sl: string };
+    sent: [number, number, number, number | undefined, number | undefined];
+  };
   private hoverPoint?: Pick<MouseEvent, 'clientX' | 'clientY' | 'shiftKey' | 'ctrlKey' | 'altKey'>;
   private hoverGeometryChanged = false;
-  private hoverCoalesced = false;
   private hoverPending = false;
   private canvasRect: DOMRect | null = null;
   private canvasRectGetter: (() => DOMRect) | null = null;
   private lastAutoHoverAt = -Infinity;
   private performanceMeterActive = false;
   private lastDustTick = -1;
-  private webglSlowStreak = 0;
-  private webglFastStreak = 0;
-  private webglAdaptiveFast = false;
-  private lastWebglFrameAt = -Infinity;
+  private gpuSlowStreak = 0;
+  private gpuFastStreak = 0;
+  private gpuAdaptiveFast = false;
+  private lastGpuFrameAt = -Infinity;
   private lastFrameRendered = false;
+  private layoutDirty = false;
+  private softwareFallbackNotified = false;
+  private softwareFallbackToast?: HTMLElement;
+  private softwareFallbackUnlisten?: () => void;
   lastPipelineAssets = -1;
   private frameIndices = new Int32Array(0);
   /** Unsupported sprite-filter types already reported to the console. */
@@ -788,12 +796,15 @@ class Game extends InGameShellController {
       };
     };
     if (!replay) connect();
-    this.devtools = this.installInspector(() => ({
-      ops: this.ops, masters: this.masters, map: this.canvas, preference: this.gpuMode, webgpu: this.webgpuStatus, gpuMs: this.gpu?.lastGpuMs,
-      localLightingBytes: this.localLighting ? this.gpu?.localLightingBytes ?? 0 : undefined,
-      output: this.canvas.dataset.renderer && this.canvas.dataset.renderer !== 'canvas' && this.gpu
-        ? this.gpu.canvas : this.canvasPresentation?.style.display === 'block' ? this.canvasPresentation : this.canvas,
-    }), (negotiatedQuic || requestedPort) ? () => quic && this.viewRescue
+    this.devtools = this.installInspector(() => {
+      this.ensureLayout();
+      return {
+        ops: this.ops, masters: this.masters, map: this.canvas, preference: this.gpuMode, webgpu: this.webgpuStatus, gpuMs: this.gpu?.lastGpuMs,
+        localLightingBytes: this.localLighting ? this.gpu?.localLightingBytes ?? 0 : undefined,
+        output: this.canvas.dataset.renderer && this.canvas.dataset.renderer !== 'canvas' && this.gpu
+          ? this.gpu.canvas : this.canvasPresentation?.style.display === 'block' ? this.canvasPresentation : this.canvas,
+      };
+    }, (negotiatedQuic || requestedPort) ? () => quic && this.viewRescue
       ? this.viewRescue.quicStatus()
       : { state: 'primary', repairedViews: 0, parityRepairs: 0, datagrams: 0 } : undefined);
     $('retry-webgpu').addEventListener('click', () => {
@@ -1011,7 +1022,13 @@ class Game extends InGameShellController {
     this.verbMenu.close();
     void this.mapCursor.set(null);
     this.hovered = 0;
+    this.lastMoveSent = undefined;
+    this.lastMoveSendMs = -Infinity;
+    this.pendingMoveFlushAt = Infinity;
+    this.pendingMovePayload = undefined;
     this.hoverPoint = this.priorPick = undefined;
+    this.hoverPending = false;
+    this.layoutDirty = false;
     this.pendingPings.clear();
     this.lastPongAt = null;
     this.devtools.setNetworkRtt(null);
@@ -1072,6 +1089,7 @@ class Game extends InGameShellController {
     this.clearGlides();
     this.flicks.clear();
     this.view=null;
+    this.layoutDirty = false;
     this.lastPipelineOps=null;
     this.surfaceMemory.clear();
   }
@@ -1152,7 +1170,8 @@ class Game extends InGameShellController {
           const visible = new Set([...m.atoms.map(a => a[0]), ...m.screen.map(s => s[0]), ...this.departingAtoms.map(a => a[0])]);
           for (const id of this.flicks.keys()) if (!visible.has(id)) this.flicks.delete(id);
         }
-        this.layout(m);
+        if (m.clientAnim?.length) this.animEnd = Math.max(this.animEnd, appearanceEnd({ an: m.clientAnim }));
+        this.layoutDirty = true;
         break;
       }
       case 'msg':
@@ -1199,7 +1218,7 @@ class Game extends InGameShellController {
         const changed = this.mapFormat !== m.format;
         this.mapFormat = m.format;
         if (changed && this.view) {
-          this.layout(this.view);
+          this.layoutDirty = true;
           this.lastPipelineOps = null;
         }
         break;
@@ -1211,7 +1230,7 @@ class Game extends InGameShellController {
         const now = performance.now();
         this.flicks.set(m.id, { icon: path, state: m.kind === 'icon' ? '' : m.value, playback: {}, queued: now });
         this.updateFlicks(now);
-        if (this.view) this.layout(this.view);
+        if (this.view) this.layoutDirty = true;
         break;
       }
       case 'measure':
@@ -1379,6 +1398,7 @@ class Game extends InGameShellController {
           let needsSubMapLayout = false;
           const prefix = `${burst.owner}:`;
           const burstNow = performance.now();
+          this.ensureLayout(burstNow);
           for (const [id, emitter] of this.emitters) {
             if (id.startsWith(prefix) && emitter.burst(burst.count, burstNow)) {
               changed = true;
@@ -2087,8 +2107,17 @@ class Game extends InGameShellController {
     return true;
   }
 
+  /** Flush any coalesced pending view layout on demand before reading scene ops. */
+  ensureLayout(now?: number) {
+    if (!this.layoutDirty || !this.view) return;
+    this.layoutDirty = false;
+    if (now === undefined) this.layout(this.view);
+    else this.layout(this.view, now);
+  }
+
   /** Build the ordered scene and bind numeric timelines to their flattened slots. */
   layout(m: ViewMsg, now = performance.now()) {
+    this.layoutDirty = false;
     flattenState.animTime = this.lastAnimationSample = this.serverTime(now);
     let staticAppearance = false;
     flattenState.sprite = (id, app, top) => {
@@ -2418,6 +2447,7 @@ class Game extends InGameShellController {
   drawMaptext() {
     const v = this.view;
     if (!v) return;
+    this.ensureLayout();
     const H = this.canvas.height;
     const items: MaptextItem[] = [];
     for (let i = 0; i < this.maptexts.length; i++) {
@@ -2444,12 +2474,23 @@ class Game extends InGameShellController {
     return false;
   }
 
+  private getAtomRows(view: ViewMsg): ReadonlyMap<number, Atom> {
+    let rows = this.atomRows.get(view);
+    if (!rows) {
+      const m = new Map<number, Atom>();
+      for (const a of view.atoms) m.set(a[0], a);
+      this.atomRows.set(view, rows = m);
+    }
+    return rows;
+  }
+
   /** The topmost sprite under the mouse, using its displayed frame and
    * bounds. Mouse-opaque sprites also hit on transparent pixels. */
   hit(ev: Pick<MouseEvent, 'clientX' | 'clientY'>, point?: [number, number]) {
     if (!this.view) return null;
     const [mx, my] = point ?? this.canvasPoint(ev);
     const scene = this.priorPick;
+    if (!scene && this.layoutDirty) this.ensureLayout();
     const ops = scene?.ops ?? this.mouseOps;
     const groups = scene?.groups ?? this.pickGroups;
     const [phaseX, phaseY] = scene?.phase ?? this.cameraPhase;
@@ -2462,15 +2503,7 @@ class Game extends InGameShellController {
       for (const master of (scene?.masters ?? this.masters).values()) if (master.rt) targets.add(master.rt);
       for (const target of targets) if (isGameColorPlate(target, targets)) { shaded = true; break; }
     }
-    let atomsById: ReadonlyMap<number, Atom> | undefined;
-    if (shaded && sightFlags) {
-      atomsById = this.atomRows.get(view);
-      if (!atomsById) {
-        const m = new Map<number, Atom>();
-        for (const a of view.atoms) m.set(a[0], a);
-        this.atomRows.set(view, atomsById = m);
-      }
-    }
+    const atomsById = shaded && sightFlags ? this.getAtomRows(view) : undefined;
     for (let i = ops.length - 1; i >= 0; i--) {
       const op = ops[i];
       if (shaded && !op.abs) {
@@ -2526,8 +2559,8 @@ class Game extends InGameShellController {
       let visX: number | undefined, visY: number | undefined;
       if (op.transform) {
         const visHalfW = (Math.abs(op.transform[0]) * w + Math.abs(op.transform[1]) * h) / 2;
-        const visHalfH = (Math.abs(op.transform[2]) * w + Math.abs(op.transform[3]) * h) / 2;
-        visX = Math.floor(x - (left + w / 2 + op.transform[4] - visHalfW));
+        const visHalfH = (Math.abs(op.transform[3]) * w + Math.abs(op.transform[4]) * h) / 2;
+        visX = Math.floor(x - (left + w / 2 + op.transform[2] - visHalfW));
         visY = Math.floor(y - (bottom + h / 2 + op.transform[5] - visHalfH));
       }
       const id = op.hitId ?? op.id;
@@ -2563,7 +2596,17 @@ class Game extends InGameShellController {
     return null;
   }
 
-  private updateHover() {
+  private flushPendingMove(now: number) {
+    const pending = this.pendingMovePayload;
+    this.pendingMovePayload = undefined;
+    this.pendingMoveFlushAt = Infinity;
+    if (!pending || !this.hoverPoint || this.hovered !== pending.msg.id) return;
+    this.lastMoveSendMs = now;
+    this.lastMoveSent = pending.sent;
+    this.send(pending.msg);
+  }
+
+  private updateHover(now = performance.now()) {
     const point = this.hoverPoint;
     if (!point) return;
     const canvasPoint = this.canvasPoint(point);
@@ -2582,20 +2625,45 @@ class Game extends InGameShellController {
       if (id) this.send({ t: 'mouse_entered', id, ...base });
       this.hovered = id;
       this.lastMoveSent = id ? [id, ix, iy, vis.vx, vis.vy] : undefined;
-      this.lastMoveSendMs = performance.now();
+      this.lastMoveSendMs = now;
+      this.pendingMovePayload = undefined;
+      this.pendingMoveFlushAt = Infinity;
       return;
     }
-    if (!id) return;
+    if (!id) {
+      this.pendingMovePayload = undefined;
+      this.pendingMoveFlushAt = Infinity;
+      return;
+    }
+    const isScreen = !!h?.op.screen;
+    const isWorldTurf = !isScreen && !!this.view && this.getAtomRows(this.view).get(id)?.[3] === 0;
+    const minDelta = isWorldTurf ? 2 : 1;
     const prev = this.lastMoveSent;
-    if (prev && prev[0] === id && prev[1] === ix && prev[2] === iy && prev[3] === vis.vx && prev[4] === vis.vy) return;
-    const now = performance.now();
-    const minInterval = h?.op.screen ? 33 : 100;
-    if (now - this.lastMoveSendMs < minInterval) {
-      this.hoverPending = true;
+    if (prev && prev[0] === id) {
+      const dx = Math.abs(ix - prev[1]);
+      const dy = Math.abs(iy - prev[2]);
+      const dvx = vis.vx !== undefined && prev[3] !== undefined ? Math.abs(vis.vx - prev[3]) : (vis.vx !== prev[3] ? minDelta : 0);
+      const dvy = vis.vy !== undefined && prev[4] !== undefined ? Math.abs(vis.vy - prev[4]) : (vis.vy !== prev[4] ? minDelta : 0);
+      if (Math.max(dx, dy, dvx, dvy) < minDelta) {
+        this.pendingMovePayload = undefined;
+        this.pendingMoveFlushAt = Infinity;
+        return;
+      }
+    }
+    const minInterval = isScreen ? 50 : 120;
+    const elapsed = now - this.lastMoveSendMs;
+    if (elapsed >= 0 && elapsed < minInterval) {
+      this.pendingMovePayload = {
+        msg: { t: 'mouse_move', id, ...base },
+        sent: [id, ix, iy, vis.vx, vis.vy],
+      };
+      this.pendingMoveFlushAt = this.lastMoveSendMs + minInterval;
       return;
     }
     this.lastMoveSendMs = now;
     this.lastMoveSent = [id, ix, iy, vis.vx, vis.vy];
+    this.pendingMovePayload = undefined;
+    this.pendingMoveFlushAt = Infinity;
     this.send({ t: 'mouse_move', id, ...base });
   }
 
@@ -2870,20 +2938,15 @@ class Game extends InGameShellController {
       const previous = this.hoverPoint;
       this.hoverPoint = e;
       if (previous?.clientX === e.clientX && previous.clientY === e.clientY) return;
-      if (!this.hoverCoalesced) {
-        this.hoverCoalesced = true;
-        this.hoverPending = false;
-        this.updateHover();
-      } else {
-        this.hoverPending = true;
-      }
+      this.hoverPending = true;
     });
     this.canvas.addEventListener('mouseleave', () => {
       if (this.hovered) this.send({ t: 'mouse_exited', id: this.hovered, ix: 16, iy: 16 });
       this.hovered = 0;
       this.lastMoveSent = undefined;
+      this.pendingMoveFlushAt = Infinity;
+      this.pendingMovePayload = undefined;
       this.hoverPoint = undefined;
-      this.hoverCoalesced = false;
       this.hoverPending = false;
     });
     this.canvas.addEventListener('wheel', (e) => {
@@ -3097,31 +3160,32 @@ class Game extends InGameShellController {
         v.cy * TILE - this.snapPixel(this.cameraOffset[1],1) - this.cameraPhase[1]);
     }
     this.devtools.recordFrame(now, drawMs ?? 0, drawMs !== undefined, backend, this.ops.length, this.emitters.size, this.maptexts.length);
-    if (drawMs !== undefined && backend === 'webgl') {
+    const isGpuBackend = backend === 'webgl' || backend === 'webgpu';
+    if (drawMs !== undefined && isGpuBackend) {
       const fpsLimit = this.settings.quality.fpsLimit;
       const pacingLow = fpsLimit !== 'vsync' && fpsLimit !== 'uncapped' && Number(fpsLimit) < 50;
-      const dt = (this.lastFrameRendered || this.frameDecision === 'backpressure') && this.lastWebglFrameAt > -Infinity
-        ? now - this.lastWebglFrameAt : NaN;
+      const dt = (this.lastFrameRendered || this.frameDecision === 'backpressure') && this.lastGpuFrameAt > -Infinity
+        ? now - this.lastGpuFrameAt : NaN;
       const activeFrameMs = !pacingLow && dt > 0 && dt < 250 ? dt : undefined;
-      this.lastWebglFrameAt = now;
-      const gpuMs = this.gpu?.kind === 'webgl' ? this.gpu.lastGpuMs : undefined;
+      this.lastGpuFrameAt = now;
+      const gpuMs = this.gpu?.kind === backend ? this.gpu.lastGpuMs : undefined;
       const sampleMs = Math.max(drawMs, gpuMs ?? 0, activeFrameMs ?? 0);
       const fastLimit = activeFrameMs !== undefined && gpuMs === undefined ? 19 : 14;
       if (sampleMs > 28) {
-        this.webglSlowStreak++;
-        this.webglFastStreak = 0;
-        if (this.webglSlowStreak >= 8) this.webglAdaptiveFast = true;
+        this.gpuSlowStreak++;
+        this.gpuFastStreak = 0;
+        if (this.gpuSlowStreak >= 8) this.gpuAdaptiveFast = true;
       } else if (sampleMs < fastLimit) {
-        this.webglSlowStreak = 0;
-        if (this.webglAdaptiveFast && ++this.webglFastStreak >= 30) {
-          this.webglAdaptiveFast = false;
-          this.webglFastStreak = 0;
+        this.gpuSlowStreak = 0;
+        if (this.gpuAdaptiveFast && ++this.gpuFastStreak >= 30) {
+          this.gpuAdaptiveFast = false;
+          this.gpuFastStreak = 0;
         }
       } else {
-        this.webglSlowStreak = Math.max(0, this.webglSlowStreak - 1);
+        this.gpuSlowStreak = Math.max(0, this.gpuSlowStreak - 1);
       }
-    } else if (backend !== 'webgl') {
-      this.lastWebglFrameAt = -Infinity;
+    } else if (!isGpuBackend) {
+      this.lastGpuFrameAt = -Infinity;
     }
     this.lastFrameRendered = drawMs !== undefined || this.frameDecision === 'backpressure';
     if (drawMs !== undefined && this.onFrameRendered) {
@@ -3152,7 +3216,6 @@ class Game extends InGameShellController {
 
   draw = (stamp: number) => {
     requestAnimationFrame(this.draw);
-    this.hoverCoalesced = false;
     const now = this.frameClock.at(stamp);
     if (this.view && this.viewRescue?.capable) this.viewRescue.poll(performance.now());
     const allowed = this.framePacer.allows(now, this.settings.quality.fpsLimit);
@@ -3192,6 +3255,19 @@ class Game extends InGameShellController {
     this.frameNow = now;
     this.sampleCamera(now);
     const flicksChanged = this.updateFlicks(now);
+    const edgeEyeId = v.eyeId ?? v.mobId;
+    const edgeEyeGlide = edgeEyeId !== undefined ? this.glides.get(edgeEyeId) : undefined;
+    const edgeEyeGliding = !!edgeEyeGlide && now < edgeEyeGlide.t0 + edgeEyeGlide.ms;
+    const edgeExpired = this.departingAtoms.length > 0
+      && !this.followCameraOffset[0] && !this.followCameraOffset[1]
+      && !this.cameraOffset[0] && !this.cameraOffset[1]
+      && !edgeEyeGliding;
+    if (edgeExpired) this.departingAtoms = [];
+    let didLayout = false;
+    if (this.layoutDirty) {
+      this.ensureLayout(now);
+      didLayout = true;
+    }
     const maxLive = this.particleMaxLive(v);
     let particleLayout = false;
     let particleRevision: number | undefined;
@@ -3222,18 +3298,15 @@ class Game extends InGameShellController {
       if (updated && particleRevision === undefined) particleRevision = ++this.animationRevision;
     }
     if (particleRevision !== undefined) this.lastPipelineOps = null;
-    const edgeEyeId = v.eyeId ?? v.mobId;
-    const edgeEyeGlide = edgeEyeId !== undefined ? this.glides.get(edgeEyeId) : undefined;
-    const edgeEyeGliding = !!edgeEyeGlide && now < edgeEyeGlide.t0 + edgeEyeGlide.ms;
-    const edgeExpired = this.departingAtoms.length > 0
-      && !this.followCameraOffset[0] && !this.followCameraOffset[1]
-      && !this.cameraOffset[0] && !this.cameraOffset[1]
-      && !edgeEyeGliding;
-    if (edgeExpired) this.departingAtoms = [];
-    if (flicksChanged || particleLayout || edgeExpired || this.glideSideDepthChanged(v, now) ||
-        animationChanged && (this.lastAnimationSample ?? -Infinity) < this.structuralAnimationEnd) this.layout(v, now);
-    else if (animationChanged) this.updateAnimations(wt);
-    if (this.subMaps.size) this.drawSubMaps(now, animationChanged);
+    if (particleLayout || (!didLayout && (flicksChanged || edgeExpired || this.glideSideDepthChanged(v, now) ||
+        animationChanged && (this.lastAnimationSample ?? -Infinity) < this.structuralAnimationEnd))) {
+      this.layout(v, now);
+      didLayout = true;
+    } else if (!didLayout && animationChanged) {
+      this.updateAnimations(wt);
+    }
+    const subMapsAnimChanged = animationChanged || (didLayout && wt !== null && wt < this.animEnd);
+    if (this.subMaps.size) this.drawSubMaps(now, subMapsAnimChanged);
     // Sub-pixel relay presentation shifts the entire game plate in physical pixels.
     // Only enable it for detached observers (when the followed eye sprite is not drawn
     // inside the world plate), because the followed player sprite is rasterized onto the
@@ -3252,7 +3325,7 @@ class Game extends InGameShellController {
     const allowPhysicalRaster = this.physicalCamera && !this.phaseRelay && !!this.gpu && v.pipeline && this.gpuMode !== 'canvas'
       && q.preset !== 'performance' && !q.reducePlaneFilters && !reconstructsWorldPixels(q)
       && this.gpu.gpuInfo?.tier === 'discrete'
-      && (this.gpu.kind !== 'webgl' || !this.webglAdaptiveFast);
+      && !this.gpuAdaptiveFast;
     this.rasterScale = allowPhysicalRaster
       ? [Math.min(2, Math.max(1, this.presentationSize.width / this.canvas.width)),
         Math.min(2, Math.max(1, this.presentationSize.height / this.canvas.height))]
@@ -3305,16 +3378,24 @@ class Game extends InGameShellController {
         || ((layoutChanged || spritesChanged) && Math.abs(now - this.lastAutoHoverAt) >= hoverInterval)) {
       this.hoverPending = false;
       this.lastHoverLayoutSeq = this.layoutSeq;
-      this.updateHover();
+      this.updateHover(now);
       this.lastAutoHoverAt = now;
+    } else if (this.pendingMovePayload && (now >= this.pendingMoveFlushAt || now < this.lastMoveSendMs)) {
+      if (layoutChanged || spritesChanged) {
+        this.lastHoverLayoutSeq = this.layoutSeq;
+        this.updateHover(now);
+        this.lastAutoHoverAt = now;
+      } else {
+        this.flushPendingMove(now);
+      }
     }
     this.hoverGeometryChanged = false;
     if (timing) timing.hoverMs = performance.now() - stageAt;
     const hasDustBeams = this.gpu && this.gpuMode !== 'canvas' && v.pipeline && this.settings.quality.dustDensity > 0 && hasBeams(this.settings.quality, v.lights);
-    // When stationary, pace drifting dust motes to ~15 Hz (and skip under WebGL2 slow-frame guard)
+    // When stationary, pace drifting dust motes to ~15 Hz (and skip under GPU slow-frame guard)
     // instead of forcing full-screen post-processing at 60-144 Hz while standing still.
     const dustTick = hasDustBeams ? Math.floor(now / 66) : -1;
-    const driftingDust = !!(hasDustBeams && !(this.gpu?.kind === 'webgl' && this.webglAdaptiveFast)
+    const driftingDust = !!(hasDustBeams && !this.gpuAdaptiveFast
       && (spritesChanged || maptextChanged || dustTick !== this.lastDustTick));
     if (!this.gpu?.deviceLost && !spritesChanged && !maptextChanged && !driftingDust) {
       this.frameDecision = this.gliding(now) ? 'between-pixels' :
@@ -3473,6 +3554,10 @@ class Game extends InGameShellController {
 
   private disposeGpu() {
     this.rasterScale=[1,1];
+    this.gpuSlowStreak = 0;
+    this.gpuFastStreak = 0;
+    this.gpuAdaptiveFast = false;
+    this.lastGpuFrameAt = -Infinity;
     this.cancelWebGPURequest();
     if (this.fogGridSurface) {
       this.gpu?.destroy(this.fogGridSurface);
@@ -3878,12 +3963,50 @@ class Game extends InGameShellController {
     return [...bySlot].sort((a, b) => a[0] - b[0]);
   }
 
+  private showSoftwareFallbackToast() {
+    if (this.softwareFallbackNotified || !document.body) return;
+    this.softwareFallbackNotified = true;
+    const toast = document.createElement('div');
+    toast.id = 'gpu-fallback-toast';
+    toast.className = 'gpu-fallback-toast';
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
+    const msg = document.createElement('span');
+    msg.className = 'gpu-fallback-toast-text';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'gpu-fallback-toast-close';
+    const syncText = () => {
+      msg.textContent = text('softwareCanvasWarning');
+      close.textContent = text('inspClose');
+      close.setAttribute('aria-label', text('inspClose'));
+    };
+    syncText();
+    close.addEventListener('click', () => this.dismissSoftwareFallbackToast());
+    toast.append(msg, close);
+    document.body.append(toast);
+    this.softwareFallbackToast = toast;
+    this.softwareFallbackUnlisten = onLocaleChange(syncText);
+  }
+
+  private dismissSoftwareFallbackToast() {
+    this.softwareFallbackUnlisten?.();
+    this.softwareFallbackUnlisten = undefined;
+    this.softwareFallbackToast?.remove();
+    this.softwareFallbackToast = undefined;
+  }
+
   private setFallback(reason?: CanvasFallbackReason, detail?: GPUFallback): false {
     this.gpuFallback = detail;
     if (this.canvasFallback !== reason) {
       if (reason) console.warn('GPU fallback:', reason, detail);
       this.canvasFallback = reason;
       this.devtools.setCanvasFallback(reason);
+      if (reason === 'software_webgl' || reason === 'gpu_unavailable') {
+        this.showSoftwareFallbackToast();
+      } else if (!reason) {
+        this.dismissSoftwareFallbackToast();
+      }
     }
     return false;
   }
@@ -3949,6 +4072,7 @@ class Game extends InGameShellController {
   }
 
   private sceneIndex() {
+    this.ensureLayout();
     const cached = this.indexedScene;
     if (cached?.ops === this.ops && cached.texts === this.maptexts && cached.masters.size === this.masters.size) {
       for (const [id, master] of this.masters) {
@@ -4101,6 +4225,7 @@ class Game extends InGameShellController {
   private drawGPUPipeline(now: number, timing?: SlowFrameStages): boolean {
     if (this.gpuDisabled) return this.setFallback(this.gpuDisabled);
     if (this.gpu?.deviceLost) return this.failedGPUFrame({ code: 'device_lost', detail: this.gpu.kind });
+    this.ensureLayout(now);
     const w = this.canvas.width, h = this.canvas.height;
     const scene = this.sceneIndex();
     const { targets, spriteTargets, groupAnchors, planeOps, bloomPlanes, localContents, checks, filterInputs } = scene;
@@ -5266,7 +5391,7 @@ class Game extends InGameShellController {
         transform: [w,h,this.snapPixel(this.cameraOffset[0],0),this.snapPixel(this.cameraOffset[1],1)]
       } : undefined;
       this.gpuGraph!.physicalMotion = this.rasterScale.some(s => s > 1);
-      this.gpuGraph!.setAdaptiveFast(gpu.kind === 'webgl' && this.webglAdaptiveFast);
+      this.gpuGraph!.setAdaptiveFast(this.gpuAdaptiveFast);
       if ((gpuFogActive || quality.smoothLighting || quality.gi2d || quality.volumetric) && curView) {
         const cols = 2 * curView.rx + 1, rows = 2 * curView.ry + 1;
         const nextFogKey = `${cols}x${rows}:${curView.sightShade}:${curView.sightOpaque}:${curView.sightSolidOpaque ?? curView.sightTurfOpaque ?? ''}`;
@@ -5976,6 +6101,7 @@ class Game extends InGameShellController {
   /** Render plane-master targets on demand so relays can chain across planes.
    * A target beginning with '*' is available to relays but not drawn itself. */
   drawPipeline(now: number) {
+    this.ensureLayout(now);
     const w = this.canvas.width, h = this.canvas.height;
     const scene = this.sceneIndex();
     const { planeOps: planes, targets, spriteTargets, groupAnchors } = scene;

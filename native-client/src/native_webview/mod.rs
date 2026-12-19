@@ -17,7 +17,7 @@
 //!   (headless CI / server-side tests).
 
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub mod stub;
 
@@ -63,6 +63,10 @@ pub struct NativeWebViewCapabilities {
 pub struct NativeWebViewConfig {
     /// Persistent profile/cache directory (defaults to OS app-local data dir).
     pub user_data_dir: Option<PathBuf>,
+    /// Optional short mode tag (`"launcher"` or `"game"`) used ONLY if the shared
+    /// Windows WebView2 `user_data_dir` hits `ERROR_INVALID_STATE` (`0x8007139F`) and falls
+    /// back to an isolated `<user_data_dir>/<tag>-<pid>` profile folder.
+    pub fallback_profile_tag: Option<String>,
     /// Optional initial URL to load once WebView initialization completes
     /// (e.g. `http://127.0.0.1:<port>/native-shell.html?token=<tok>`).
     pub initial_url: Option<String>,
@@ -86,6 +90,7 @@ impl Default for NativeWebViewConfig {
     fn default() -> Self {
         Self {
             user_data_dir: None,
+            fallback_profile_tag: None,
             initial_url: None,
             initial_visible: false,
             width: 1280,
@@ -470,12 +475,36 @@ pub fn devtools_enabled_from_env() -> bool {
     cfg!(debug_assertions)
 }
 
+/// Default additional Chromium flags passed to Windows WebView2 environments.
+///
+/// Kept identical across Launcher and Game Windows so both share ONE WebView2 browser/GPU
+/// process tree on the unified `user_data_dir`, without disabling Chromium's built-in
+/// occlusion/background throttling (so an occluded Launcher window throttles naturally while
+/// the visible Game Window runs unthrottled).
+pub const WINDOWS_WEBVIEW2_DEFAULT_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --overscroll-history-navigation=0";
+
 /// Resolve the default persistent WebView profile directory under OS app-local storage.
 pub fn default_user_data_dir(subdir: &str) -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("dmrun-client")
         .join(subdir)
+}
+
+/// Compute a mode/PID-scoped fallback WebView2 `user_data_dir` (`<base>/<mode>-<pid>`) when
+/// the shared directory fails with `ERROR_INVALID_STATE` (`0x8007139F`).
+pub fn fallback_isolated_user_data_dir(base: &Path, mode_tag: &str, pid: u32) -> PathBuf {
+    let clean_tag: String = mode_tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let tag = if clean_tag.is_empty() {
+        "window"
+    } else {
+        clean_tag.as_str()
+    };
+    base.join(format!("{tag}-{pid}"))
 }
 
 /// Convert a `winit::event::MouseScrollDelta` into Win32 `WHEEL_DELTA` (120/detent) units
@@ -705,6 +734,25 @@ impl NativeWebViewHost {
             #[cfg(all(target_os = "windows", feature = "webview"))]
             NativeWebViewInner::Windows(w) => w.set_visible(visible),
             NativeWebViewInner::Stub(s) => s.set_visible(visible),
+        }
+    }
+
+    /// Request WebView renderer suspension while a Launcher window is minimized (Windows WebView2
+    /// `ICoreWebView2_3::TrySuspend`; no-op on other backends).
+    pub fn try_suspend(&mut self) {
+        match &mut self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.try_suspend(),
+            NativeWebViewInner::Stub(_) => {}
+        }
+    }
+
+    /// Resume a previously suspended WebView renderer when the window is restored or focused.
+    pub fn resume(&mut self) {
+        match &mut self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.resume(),
+            NativeWebViewInner::Stub(_) => {}
         }
     }
 
@@ -942,5 +990,33 @@ mod tests {
         // Once oldest crash expires past 60s, recovery is permitted again.
         assert!(limiter.record_and_allow(t0 + std::time::Duration::from_secs(61)));
         assert_eq!(limiter.recent_count(), 6);
+    }
+
+    #[test]
+    fn windows_webview2_shared_profile_args_and_fallback_dir() {
+        // Occlusion / background throttling flags must NOT be present so occluded Launcher
+        // windows throttle naturally while sharing one WebView2 environment with Game Windows.
+        assert!(!WINDOWS_WEBVIEW2_DEFAULT_ARGS.contains("--disable-backgrounding-occluded-windows"));
+        assert!(!WINDOWS_WEBVIEW2_DEFAULT_ARGS.contains("--disable-renderer-backgrounding"));
+        assert!(!WINDOWS_WEBVIEW2_DEFAULT_ARGS.contains("--disable-background-timer-throttling"));
+        assert!(WINDOWS_WEBVIEW2_DEFAULT_ARGS.contains("--overscroll-history-navigation=0"));
+
+        let base = PathBuf::from("/tmp/dmrun-client/webview2");
+        assert_eq!(
+            fallback_isolated_user_data_dir(&base, "game", 4242),
+            base.join("game-4242")
+        );
+        assert_eq!(
+            fallback_isolated_user_data_dir(&base, "launcher", 99),
+            base.join("launcher-99")
+        );
+        assert_eq!(
+            fallback_isolated_user_data_dir(&base, "../../bad!tag", 7),
+            base.join("badtag-7")
+        );
+        assert_eq!(
+            fallback_isolated_user_data_dir(&base, "!!!", 7),
+            base.join("window-7")
+        );
     }
 }

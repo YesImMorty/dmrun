@@ -1042,19 +1042,87 @@ fn bloom_add_main_tile(group:vec3u,localId:vec3u,lane:u32) {
 }
 
 @compute @workgroup_size(16, 16)
+fn bloom_extract_half(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dstDims = vec2<i32>(textureDimensions(dstTex));
+  let pos = vec2<i32>(gid.xy);
+  if (pos.x >= dstDims.x || pos.y >= dstDims.y) { return; }
+  let srcDims = vec2<i32>(textureDimensions(srcTex, 0));
+  let base = pos * 2;
+  let grow = u.i0.x;
+  let r2 = grow * grow;
+  let premul = u.i0.z != 0;
+  let zeroThreshold = all(u.threshold.rgb == vec3<f32>(0.0));
+  var best = vec4<f32>(0.0);
+  for (var dy: i32 = -grow; dy <= grow + 1; dy++) {
+    let py = base.y + dy;
+    if (py < 0 || py >= srcDims.y) { continue; }
+    let ey = select(max(0, dy - 1), dy, dy < 0);
+    let ey2 = ey * ey;
+    for (var dx: i32 = -grow; dx <= grow + 1; dx++) {
+      let ex = select(max(0, dx - 1), dx, dx < 0);
+      if (ex * ex + ey2 > r2) { continue; }
+      let px = base.x + dx;
+      if (px < 0 || px >= srcDims.x) { continue; }
+      let texel = textureLoad(srcTex, vec2<i32>(px, py), 0);
+      if (premul && texel.a <= 0.0) { continue; }
+      if (zeroThreshold && all(texel.rgb <= vec3<f32>(0.0))) { continue; }
+      let c = unpremul(texel, premul);
+      if (zeroThreshold || any(floor(c.rgb * 255.0 + 0.5) > u.threshold.rgb)) {
+        best = max(best, c);
+      }
+    }
+  }
+  textureStore(dstTex, pos, best);
+}
+
+@compute @workgroup_size(16, 16)
+fn bloom_add_half(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dims = vec2<i32>(textureDimensions(dstTex));
+  let pos = vec2<i32>(gid.xy);
+  if (pos.x >= dims.x || pos.y >= dims.y) { return; }
+  let premul = u.i0.z != 0;
+  var d = vec4<f32>(0.0);
+  if (u.i0.w == 0) { d = loadSrc(pos, dims, premul); }
+  let uv = (vec2<f32>(pos) + 0.5) / vec2<f32>(dims);
+  let s = textureSampleLevel(auxTex, linearAlpha, uv, 0.0);
+  let ga = u.offset.z;
+  let outA = min(1.0, d.a + s.a * ga);
+  let outP = min(vec3<f32>(1.0), d.rgb * d.a + s.rgb * s.a * ga);
+  textureStore(dstTex, pos, finishStraight(outP, outA));
+}
+
+@compute @workgroup_size(16, 16)
+fn shadow_downsample_half(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dstDims = vec2<i32>(textureDimensions(dstTex));
+  let pos = vec2<i32>(gid.xy);
+  if (pos.x >= dstDims.x || pos.y >= dstDims.y) { return; }
+  let uv = (vec2<f32>(pos) + 0.5) / vec2<f32>(dstDims);
+  let a = textureSampleLevel(srcTex, linearAlpha, uv, 0.0).a;
+  textureStore(dstTex, pos, vec4<f32>(0.0, 0.0, 0.0, a));
+}
+
+@compute @workgroup_size(16, 16)
 fn shadow_grow_alpha(@builtin(global_invocation_id) gid: vec3<u32>) {
   let dims = vec2<i32>(textureDimensions(srcTex, 0));
   let pos = vec2<i32>(gid.xy) + vec2i(u.f0.yz)*16;
   if (pos.x >= dims.x || pos.y >= dims.y) { return; }
   let offset = u.i0.y;
-  var a: f32 = 0.0;
-  for (var dy: i32 = -offset; dy <= offset; dy++) {
-    for (var dx: i32 = -offset; dx <= offset; dx++) {
-      if (dx * dx + dy * dy > offset * offset) { continue; }
-      let p = pos + vec2<i32>(dx, dy);
-      if (p.x >= 0 && p.y >= 0 && p.x < dims.x && p.y < dims.y) {
-        a = max(a, textureLoad(srcTex, p, 0).a);
+  var a: f32 = textureLoad(srcTex, pos, 0).a;
+  if (a < 1.0) {
+    let r2 = offset * offset;
+    for (var dy: i32 = -offset; dy <= offset; dy++) {
+      let py = pos.y + dy;
+      if (py < 0 || py >= dims.y) { continue; }
+      let dy2 = dy * dy;
+      for (var dx: i32 = -offset; dx <= offset; dx++) {
+        if (dx * dx + dy2 > r2) { continue; }
+        let px = pos.x + dx;
+        if (px >= 0 && px < dims.x) {
+          a = max(a, textureLoad(srcTex, vec2<i32>(px, py), 0).a);
+          if (a >= 1.0) { break; }
+        }
       }
+      if (a >= 1.0) { break; }
     }
   }
   textureStore(dstTex, pos, vec4<f32>(0.0, 0.0, 0.0, a));
@@ -1173,6 +1241,20 @@ fn shadow_comp_v_tile(group:vec3u,localId:vec3u,lane:u32) {
   let d = shadowForeground(pos);
   if (d.a == 1.0) { textureStore(dstTex, pos, d); return; }
   textureStore(dstTex, pos, shadowBlend(d, shadowAxis(vec2f(pos) - u.offset.xy, vec2i(0,1), dims)));
+}
+
+@compute @workgroup_size(16, 16)
+fn shadow_upsample_comp(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dstDims = vec2<i32>(textureDimensions(dstTex));
+  let pos = vec2<i32>(gid.xy);
+  if (pos.x >= dstDims.x || pos.y >= dstDims.y) { return; }
+  let d = shadowForeground(pos);
+  if (d.a == 1.0) { textureStore(dstTex, pos, d); return; }
+  let uv = (vec2<f32>(pos) + 0.5) / vec2<f32>(dstDims);
+  let shadowAlpha = textureSampleLevel(srcTex, linearAlpha, uv, 0.0).a;
+  let a = d.a + shadowAlpha * (1.0 - d.a);
+  let p = d.rgb * d.a + u.effectColor.rgb * shadowAlpha * (1.0 - d.a);
+  textureStore(dstTex, pos, finishStraight(p, a));
 }
 
 // One viewport-sized ring per history. Any viewport maps one-to-one to the

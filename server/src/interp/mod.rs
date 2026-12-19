@@ -1420,6 +1420,10 @@ pub struct Vm {
     /// Stable IDs index this table; boxing releases the object allocation on
     /// deletion while retaining a small tombstone for each never-reused ID.
     pub objs: Vec<Option<Box<Obj>>>,
+    /// Sparse high-ID test objects so unit tests can exercise extended refs
+    /// (`>= REF_OBJ_LIMIT`) and GC without allocating multi-gigabyte tables.
+    #[cfg(test)]
+    pub(crate) test_high_objs: HashMap<ObjId, Box<Obj>>,
     pub(crate) flight_counts: Option<crate::flight_recorder::TypeCounts>,
     /// Shared initial name for objects that have no atom name.
     empty_name: Text,
@@ -1455,7 +1459,7 @@ pub struct Vm {
     pub(crate) active_root_task: Option<u64>,
     pub(crate) active_roots: crate::gc::RootStack,
     /// Cached DM storage counts; direct edits update it, structural edits clear it.
-    pub(crate) gc_counts: Option<Vec<u32>>,
+    pub(crate) gc_counts: Option<crate::gc::StoredObjCounts>,
     /// Cached expression-stack counts (`roots.expression`), disjoint from `gc_counts`.
     pub(crate) gc_expr_counts: Option<crate::gc::ExpressionCounts>,
     /// Number of active soft-deletion batches that defer full census rebuilds.
@@ -1905,7 +1909,11 @@ impl<T: Eq + std::hash::Hash + Clone> RefInterner<T> {
 }
 
 pub fn ref_string(id: ObjId) -> String {
-    format!("[0x{:08x}]", id.0)
+    if id.0 < REF_OBJ_LIMIT {
+        format!("[0x{:08x}]", id.0)
+    } else {
+        format!("[0xd{:08x}]", id.0)
+    }
 }
 
 pub fn path_ref_string(ty: NodeIndex) -> String {
@@ -1913,7 +1921,11 @@ pub fn path_ref_string(ty: NodeIndex) -> String {
 }
 
 pub fn icon_ref_string(id: ObjId) -> String {
-    format!("[0x{:x}]", REF_ICON_BASE + id.0)
+    if id.0 < REF_OBJ_LIMIT {
+        format!("[0x{:x}]", REF_ICON_BASE + id.0)
+    } else {
+        format!("[0x28{:08x}]", id.0)
+    }
 }
 
 /// `ref(num)`: non-locateable 0x6a-prefixed float bit tag (never overlaps text).
@@ -1932,8 +1944,26 @@ pub fn text_ref_string(s: &str) -> String {
     format!("[0x6{:07x}]", h & 0x07ff_ffff)
 }
 
+/// Parses the 8-digit hex payload of an extended (`>= REF_OBJ_LIMIT`) object or
+/// icon reference, rejecting `u32::MAX` (`CONTENTS_TOMBSTONE`) and non-hex signs.
+fn parse_extended_obj_id(hex: &str) -> Option<ObjId> {
+    if hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let raw = u32::from_str_radix(hex, 16).ok()?;
+        return (raw >= REF_OBJ_LIMIT && raw != u32::MAX).then_some(ObjId(raw));
+    }
+    None
+}
+
 pub fn parse_ref(s: &str) -> Option<ObjId> {
     let inner = s.strip_prefix("[0x")?.strip_suffix(']')?;
+    if let Some(hex) = inner.strip_prefix(['d', 'D']) {
+        if let Some(id) = parse_extended_obj_id(hex) {
+            return Some(id);
+        }
+    }
+    if !inner.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let raw = u32::from_str_radix(inner, 16).ok()?;
     (raw > 0 && raw < REF_OBJ_LIMIT).then_some(ObjId(raw))
 }
@@ -1991,9 +2021,25 @@ impl Vm {
     pub fn locate_ref(&self, s: &str) -> Option<Value> {
         let inner = s.strip_prefix("[0x")?.strip_suffix(']')?;
         if let Some(hex) = inner.strip_prefix('f') {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             let key = usize::from_str_radix(hex, 16).ok()?;
             let weak = self.list_refs.borrow().get(&key).cloned()?;
             return weak.upgrade().map(Value::List);
+        }
+        if let Some(hex) = inner.strip_prefix(['d', 'D']) {
+            if let Some(id) = parse_extended_obj_id(hex) {
+                return self.obj(id).map(|_| Value::Ref(id));
+            }
+        }
+        if let Some(hex) = inner.strip_prefix("28") {
+            if let Some(id) = parse_extended_obj_id(hex) {
+                return self.obj(id).map(|_| Value::Icon(id));
+            }
+        }
+        if !inner.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
         let raw = u32::from_str_radix(inner, 16).ok()?;
         if raw > 0 && raw < REF_OBJ_LIMIT {
@@ -2126,5 +2172,192 @@ mod var_store_tests {
         }
         assert!(c.is_empty());
         assert_eq!(c.approx_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod ref_encoding_tests {
+    use super::*;
+
+    fn test_vm() -> Vm {
+        let ctx = Box::leak(Box::new(dm::Context::default()));
+        let tree = Box::leak(Box::new(ObjectTree::with_builtins()));
+        Vm::new(ctx, tree, PathBuf::from("."), Default::default())
+    }
+
+    #[test]
+    fn obj_ref_round_trip_across_and_above_ref_obj_limit() {
+        let cases = [
+            (ObjId(1), "[0x00000001]"),
+            (ObjId(0x07ff_ffff), "[0x07ffffff]"),
+            (ObjId(0x0800_0000), "[0xd08000000]"),
+            (ObjId(0x0993_cc2e), "[0xd0993cc2e]"),
+            (ObjId(0x0c00_0001), "[0xd0c000001]"),
+            (ObjId(0x2800_0001), "[0xd28000001]"),
+            (ObjId(0x7fff_fffe), "[0xd7ffffffe]"),
+            (ObjId(u32::MAX - 1), "[0xdfffffffe]"),
+        ];
+
+        let mut vm = test_vm();
+        let datum_ty = vm.find_type("/datum").unwrap();
+
+        // Populate resource slots 0 and 1 (`[0xc000000]`, `[0xc000001]`) and a
+        // live icon at `ObjId(1)` (`[0x28000001]`) to verify zero collisions.
+        let r0 = vm.resource_ref_string(&ResourceName::from("slot0.dmi"));
+        let r1 = vm.resource_ref_string(&ResourceName::from("slot1.dmi"));
+        assert_eq!(r0, "[0xc000000]");
+        assert_eq!(r1, "[0xc000001]");
+        assert_eq!(parse_ref(&r1), None);
+
+        for (id, expected) in cases {
+            if vm.obj(id).is_none() {
+                let fresh = vm.instantiate(datum_ty).unwrap();
+                if fresh != id {
+                    vm.test_relocate_obj(fresh, id);
+                }
+            }
+            let encoded = ref_string(id);
+            assert_eq!(encoded, expected, "ref_string({id:?})");
+            assert_eq!(vm.value_ref_string(&Value::Ref(id)), expected);
+            assert_eq!(parse_ref(&encoded), Some(id), "parse_ref({encoded})");
+            assert!(
+                matches!(vm.locate_ref(&encoded), Some(Value::Ref(found)) if found == id),
+                "locate_ref({encoded}) should resolve to Ref({id:?})"
+            );
+            assert!(
+                matches!(vm.vm_locate(&Value::str(&encoded), None), Value::Ref(found) if found == id),
+                "vm_locate({encoded}) should resolve to Ref({id:?})"
+            );
+        }
+
+        // Uppercase extended hex prefix and digits are also accepted.
+        assert_eq!(parse_ref("[0xD0993CC2E]"), Some(ObjId(0x0993_cc2e)));
+        assert!(matches!(
+            vm.locate_ref("[0xD0993CC2E]"),
+            Some(Value::Ref(ObjId(0x0993_cc2e)))
+        ));
+
+        // Confirm `[0xc000001]` still resolves to the resource while
+        // `ObjId(0x0c00_0001)` resolves to the object via `[0xd0c000001]`.
+        assert!(matches!(
+            vm.locate_ref(&r1),
+            Some(Value::Resource(res)) if res.as_ref() == "slot1.dmi"
+        ));
+        assert!(matches!(
+            vm.locate_ref("[0xd0c000001]"),
+            Some(Value::Ref(ObjId(0x0c00_0001)))
+        ));
+
+        // Confirm `[0x28000001]` resolves to `Icon(ObjId(1))` while
+        // `ObjId(0x2800_0001)` resolves to `Ref(ObjId(0x2800_0001))`.
+        assert!(matches!(
+            vm.locate_ref("[0x28000001]"),
+            Some(Value::Icon(ObjId(1)))
+        ));
+        assert!(matches!(
+            vm.locate_ref("[0xd28000001]"),
+            Some(Value::Ref(ObjId(0x2800_0001)))
+        ));
+
+        // Reject invalid, null, tombstone, below-limit extended, legacy-overflow,
+        // and non-object refs (including TGStation's `[0xe000001]`).
+        for bad in [
+            REF_NULL,
+            "[0x00000000]",
+            "[0x08000000]",
+            "[0x0993cc2e]",
+            "[0xd00000001]",
+            "[0xd07ffffff]",
+            "[0xdffffffff]",
+            "[0xDFFFFFFFF]",
+            "[0xd8000000]",
+            "[0xd+8000000]",
+            "[0x+1]",
+            "[0xe000001]",
+            "[0x28000001]",
+            "[0x2808000000]",
+            "[0x3e000000]",
+        ] {
+            assert_eq!(parse_ref(bad), None, "parse_ref must reject {bad}");
+        }
+        assert!(vm.locate_ref("[0xe000001]").is_none());
+        assert!(vm.locate_ref("[0x08000000]").is_none());
+        assert!(vm.locate_ref("[0x0993cc2e]").is_none());
+        assert!(vm.locate_ref("[0xd00000001]").is_none());
+        assert!(vm.locate_ref("[0xdffffffff]").is_none());
+    }
+
+    #[test]
+    fn icon_ref_round_trip_and_non_collision_across_all_ref_namespaces() {
+        let mut vm = test_vm();
+        let datum_ty = vm.find_type("/datum").unwrap();
+
+        let icon_cases = [
+            (ObjId(1), "[0x28000001]"),
+            (ObjId(0x07ff_ffff), "[0x2fffffff]"),
+            (ObjId(0x0800_0000), "[0x2808000000]"),
+            (ObjId(0x0993_cc2e), "[0x280993cc2e]"),
+            (ObjId(0x0c00_0001), "[0x280c000001]"),
+            (ObjId(0x2800_0001), "[0x2828000001]"),
+            (ObjId(0x7fff_fffe), "[0x287ffffffe]"),
+            (ObjId(u32::MAX - 1), "[0x28fffffffe]"),
+        ];
+
+        for (id, expected) in icon_cases {
+            if vm.obj(id).is_none() {
+                let fresh = vm.instantiate(datum_ty).unwrap();
+                if fresh != id {
+                    vm.test_relocate_obj(fresh, id);
+                }
+            }
+            let encoded = icon_ref_string(id);
+            assert_eq!(encoded, expected, "icon_ref_string({id:?})");
+            assert_eq!(vm.value_ref_string(&Value::Icon(id)), expected);
+            assert_eq!(parse_ref(&encoded), None, "icon ref must not parse as obj ref: {encoded}");
+            assert!(
+                matches!(vm.locate_ref(&encoded), Some(Value::Icon(found)) if found == id),
+                "locate_ref({encoded}) should resolve to Icon({id:?})"
+            );
+        }
+
+        // Uppercase extended icon hex resolves cleanly.
+        assert!(matches!(
+            vm.locate_ref("[0x280993CC2E]"),
+            Some(Value::Icon(ObjId(0x0993_cc2e)))
+        ));
+
+        // Reject below-limit and tombstone extended icon refs.
+        assert!(vm.locate_ref("[0x2800000001]").is_none());
+        assert!(vm.locate_ref("[0x2807ffffff]").is_none());
+        assert!(vm.locate_ref("[0x28ffffffff]").is_none());
+        assert!(vm.locate_ref("[0x28+8000000]").is_none());
+
+        // Verify zero collisions with num_ref_string, text_ref_string,
+        // list_ref_string, and EmptyListInitializer.
+        let num_ref = num_ref_string(1.5);
+        assert!(num_ref.starts_with("[0x6a"));
+        assert_eq!(parse_ref(&num_ref), None);
+        assert!(vm.locate_ref(&num_ref).is_none());
+
+        let txt_ref = text_ref_string("hello world");
+        assert!(txt_ref.starts_with("[0x6"));
+        assert_eq!(parse_ref(&txt_ref), None);
+        assert!(vm.locate_ref(&txt_ref).is_none());
+
+        let list = Value::list(vec![Value::Num(42.0)]);
+        let Value::List(list_rc) = &list else { unreachable!() };
+        let list_ref = vm.list_ref_string(list_rc);
+        assert!(list_ref.starts_with("[0xf"));
+        assert!(matches!(
+            vm.locate_ref(&list_ref),
+            Some(Value::List(found)) if Rc::ptr_eq(&found, list_rc)
+        ));
+
+        let init_ref = vm.value_ref_string(&Value::EmptyListInitializer(
+            crate::value::EmptyListInitializer::Literal,
+        ));
+        assert!(init_ref.starts_with("[0x3e00000"));
+        assert_eq!(parse_ref(&init_ref), None);
+        assert!(vm.locate_ref(&init_ref).is_none());
     }
 }

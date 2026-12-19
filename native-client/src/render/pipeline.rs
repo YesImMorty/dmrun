@@ -109,7 +109,9 @@ impl GpuBackendInfo {
     /// Classify adapter VRAM tier:
     /// - `Low`: integrated GPU, software adapter, or dedicated VRAM `<= 3072 MiB` (catches GTX 960 2 GB,
     ///   GTX 1050 2 GB, GTX 750 Ti, MX150/250, GTX 1060 3 GB, and all iGPUs).
-    /// - `High`: discrete GPU with dedicated VRAM `>= 6144 MiB` (6 GB+).
+    /// - `High`: discrete GPU with dedicated VRAM `>= 5632 MiB` (~5.5 GiB, catching 6 GB GPUs such as
+    ///   RTX 3060/4050 Laptop 6 GB and RTX 2060/GTX 1660 6 GB whose DXGI `DedicatedVideoMemory`
+    ///   reports ~5920–6050 MiB, plus all 8 GB+ GPUs).
     /// - `Standard`: mid-range / unknown discrete GPUs (e.g. 4 GB or non-Windows without VRAM query).
     pub fn memory_tier(&self) -> GpuMemoryTier {
         if self.is_integrated_gpu()
@@ -117,7 +119,7 @@ impl GpuBackendInfo {
             || self.dedicated_vram_mb.is_some_and(|mb| mb <= 3072)
         {
             GpuMemoryTier::Low
-        } else if self.dedicated_vram_mb.is_some_and(|mb| mb >= 6144) {
+        } else if self.dedicated_vram_mb.is_some_and(|mb| mb >= 5632) {
             GpuMemoryTier::High
         } else {
             GpuMemoryTier::Standard
@@ -1551,6 +1553,22 @@ mod tests {
         };
         assert_eq!(gtx1650_4gb.memory_tier(), GpuMemoryTier::Standard);
         assert!(!gtx1650_4gb.is_low_vram());
+
+        // 6 GB Windows discrete GPUs (RTX 3060/4050 Laptop 6 GB, RTX 2060 6 GB, GTX 1660 6 GB)
+        // commonly report ~5920-6050 MiB via DXGI DedicatedVideoMemory and must classify as High.
+        let rtx4050_6gb_dxgi = GpuBackendInfo {
+            adapter_name: "NVIDIA GeForce RTX 4050 Laptop GPU".into(),
+            dedicated_vram_mb: Some(5952),
+            ..gtx960_2gb.clone()
+        };
+        assert_eq!(rtx4050_6gb_dxgi.memory_tier(), GpuMemoryTier::High);
+        assert!(!rtx4050_6gb_dxgi.is_low_vram());
+
+        let boundary_high = GpuBackendInfo {
+            dedicated_vram_mb: Some(5632),
+            ..gtx960_2gb.clone()
+        };
+        assert_eq!(boundary_high.memory_tier(), GpuMemoryTier::High);
 
         let rtx4060_8gb = GpuBackendInfo {
             adapter_name: "NVIDIA GeForce RTX 4060 Laptop GPU".into(),

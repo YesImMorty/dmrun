@@ -9,7 +9,7 @@ use std::sync::Arc;
 use dm::objtree::NodeIndex;
 
 use crate::fast::{HashMap, HashSet};
-use crate::gc::ExpressionCounts;
+use crate::gc::{ExpressionCounts, StoredObjCounts};
 use crate::generator::Gen;
 use crate::interp::{Frame, Obj, Place, PointerTarget, TypeDefaults, VarLayout, VarStore, Vm};
 use crate::text::{Text, TextHeap};
@@ -371,7 +371,7 @@ pub(crate) fn dump(vm: &Vm) {
     let gc_bytes = vm
         .gc_counts
         .as_ref()
-        .map_or(0, |counts| counts.capacity() * size_of::<u32>())
+        .map_or(0, StoredObjCounts::approx_heap_bytes)
         + vm.gc_expr_counts
             .as_ref()
             .map_or(0, ExpressionCounts::approx_heap_bytes)

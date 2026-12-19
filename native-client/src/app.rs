@@ -3346,6 +3346,26 @@ impl DmrunApp {
         if dcomp_failed {
             self.gpu_recovery.request_recovery(true);
         }
+        self.sync_launcher_webview_suspension();
+    }
+
+    /// Suspend a minimized Launcher window's WebView2 renderer (via `ICoreWebView2_3::TrySuspend`)
+    /// and resume it promptly when restored, focused, or leaving Launcher mode.
+    fn sync_launcher_webview_suspension(&mut self) {
+        let is_launcher = matches!(self.screen, AppScreen::Launcher)
+            && !self.launch_opts.is_game_window_mode();
+        let Some(state) = self.gpu_state.as_mut() else {
+            return;
+        };
+        let minimized = state.window.is_minimized() == Some(true);
+        let Some(host) = state.native_webview.as_mut() else {
+            return;
+        };
+        if is_launcher && minimized && self.pending_initial_reveal.is_none() {
+            host.try_suspend();
+        } else {
+            host.resume();
+        }
     }
 
     /// Safely call `surface.configure(...)` ONLY when the GPU device is healthy.
@@ -8380,12 +8400,15 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             match self.start_ui_bridge_if_needed() {
                 Ok(bridge) => {
                     let bridge_url = bridge.url_for_mode(initial_mode);
-                    let profile_subdir = if self.launch_opts.is_game_window_mode() {
+                    let fallback_profile_tag = if self.launch_opts.is_game_window_mode() {
                         "game"
                     } else {
                         "launcher"
                     };
-                    let user_data_dir = default_user_data_dir("webview2").join(profile_subdir);
+                    // Share ONE WebView2 `user_data_dir` across Launcher and Game Windows so
+                    // Windows WebView2 reuses a single Browser/GPU/Network/Storage process tree
+                    // instead of spawning two separate Chromium trees.
+                    let user_data_dir = default_user_data_dir("webview2");
                     match NativeWebViewHost::attach_to_winit_window(
                         &window,
                         NativeWebViewConfig {
@@ -8395,6 +8418,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                             height: size.height.max(1),
                             scale_factor,
                             user_data_dir: Some(user_data_dir),
+                            fallback_profile_tag: Some(fallback_profile_tag.to_string()),
                             ..Default::default()
                         },
                     ) {
@@ -8835,6 +8859,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                         }
                     }
                 }
+                self.sync_launcher_webview_suspension();
             }
             WindowEvent::KeyboardInput { event, .. }
                 if !webview_visible && event.state == ElementState::Pressed && !event.repeat =>
@@ -8988,6 +9013,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                         self.push_window_state();
                     }
                 }
+                self.sync_launcher_webview_suspension();
             }
             WindowEvent::Occluded(occluded) => {
                 self.window_occluded = occluded;
@@ -8996,6 +9022,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     self.static_present_count = 0;
                     self.next_redraw_at = None;
                 }
+                self.sync_launcher_webview_suspension();
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame(event_loop);

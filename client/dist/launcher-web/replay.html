@@ -437,6 +437,14 @@
   #toast-message { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
   #toast-countdown { color: var(--muted); font-size: 12px; }
   #toast-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .gpu-fallback-toast { position: fixed; inset: auto 12px 16px; margin: auto; width: fit-content; max-width: min(620px, calc(100% - 24px));
+    z-index: 10002; display: flex; align-items: center; gap: 10px 14px; padding: 10px 14px;
+    border-radius: 10px; background: var(--panel); color: var(--fg); border: 1px solid var(--line-2);
+    border-inline-start: 3px solid var(--warn); box-shadow: var(--shadow); font-size: calc(13px * var(--ui-scale, 1)); line-height: 1.45; }
+  .gpu-fallback-toast-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  .gpu-fallback-toast-close { flex: none; min-height: 28px; padding: 2px 10px; border-radius: 7px; border: 1px solid var(--line-2);
+    background: var(--bg-2); color: var(--fg); cursor: pointer; font-size: 12px; }
+  .gpu-fallback-toast-close:hover { border-color: var(--accent); color: var(--accent); }
 
   /* Last received view. This layer does not own input or cover chat, settings or dialogs. */
   #last-frame-note { display: none; }

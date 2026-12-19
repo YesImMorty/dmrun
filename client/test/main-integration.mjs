@@ -2716,7 +2716,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     const view = { cx: 5, cy: 5, rx: 2, ry: 2, tl: 1, screen: [] };
     const row = (state, extra = {}) => [91, 5, 5, 2, 'airlock', { i: path, s: state, ...extra }];
     const delta = app => ws.receive({ ...view, t: 'view_delta', atoms: [app], atom_order: [91], screen_order: [] });
-    const sprite = state => game.ops.find(op => op.id === 91 && op.state === state);
+    const sprite = state => { game.ensureLayout(); return game.ops.find(op => op.id === 91 && op.state === state); };
     const frame = (state, time) => opFrameIndex(icons.get(path).meta.states[state], sprite(state), time);
     ws.receive({ ...view, t: 'view', atoms: [row('closed')] });
     ws.receive({ t: 'flick', id: 91, kind: 'state', value: 'opening', icon: path });
@@ -2782,17 +2782,20 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     const tile = (id, layer) => [id,1,1,0,'tile',{i:path,l:layer}];
     ws.receive({t:'view', ...header, wt:0, atoms:[tile(11,3),tile(12,1),tile(13,2)], screen:[]});
     assert.deepEqual(game.clock, { wt: 0, at: now });
+    game.ensureLayout();
     const first = game.ops;
     const layout = st.mock.method(game,'layout');
     const prefetch = st.mock.method(game.atlasPrefetch, 'update');
     const delta = (atoms, wt) => ws.receive({t:'view_delta', ...header, wt, atoms, atom_order:[11,12,13], screen:[], screen_order:[]});
     now = 1100;
     delta([], 1);
+    game.ensureLayout();
     assert.deepEqual(game.clock, { wt: 1, at: now });
     assert.equal(game.ops, first);
     assert.equal(layout.mock.callCount(), 0);
     assert.equal(prefetch.mock.callCount(), 0);
     delta([tile(11,0)]);
+    game.ensureLayout();
     assert.deepEqual(game.ops.map(op => op.id), [11,12,13]);
     assert.equal(game.ops[1], first[0]);
     assert.equal(game.ops[2], first[1]);
@@ -3077,6 +3080,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     ws.receive({ t: 'view', cx: 1, cy: 1, rx: 1, ry: 1, tl: .5, eyeId: 2, mobId: 2, pipeline: true,
       atoms: [[1,1,1,0,'floor',{i:path,p:0,m:0}], [2,1,1,2,'ghost',{p:3,m:2,an:bob,o:[{i:path}]}],
         [3,1,1,1,'lighting',{i:path,p:4,m:0}]], screen: [[90,'','floor master',{p:0,f:128,rt:'floor'}]] });
+    game.ensureLayout();
     const ops = game.ops, hits = game.mouseOps, ghost = ops.find(op => op.id === 2);
     const hit = hits.find(op => op.id === 2 && !op.icon);
     assert.ok(hit && ghost);
@@ -3109,6 +3113,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     const pointer = { clientX: 48, clientY: 63.5 };
     const start = ws.sent.length;
     event(game.canvas, 'mousemove', pointer);
+    game.draw(now);
     const press = { ...pointer, button: 0, pointerId: 7 };
     event(game.canvas, 'pointerdown', press);
     const grab = game.mousePress.source;
@@ -3121,6 +3126,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     const moved = game.view.atoms.map(row => row[0] === 2 ? [2,2,...row.slice(2),32 / 3.25] : row);
     moved.push([5,2,1,2,'override',{ i: path, p: 5, a: 128, an: fade },32 / 3.25,2,-16,-8,0]);
     ws.receive({ ...game.view, cx: 2, atoms: moved });
+    game.ensureLayout();
     const movingOps = game.ops, movingHit = game.mouseOps.find(op => op.id === 2 && !op.icon);
     const override = movingOps.find(op => op.plane === 5);
     game.draw(now);
@@ -3243,6 +3249,7 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     const start = ws.sent.length;
     const hover = () => ws.sent.slice(start).filter(m => m.t === 'mouse_entered' || m.t === 'mouse_exited').map(m => [m.t, m.id]);
     event(canvas, 'mousemove', pointer);
+    draw();
     assert.deepEqual(hover(), [['mouse_entered', 91]]);
     ws.receive({ t: 'browse', options: 'window=mainwindow.tooltip', html: `
       <script>
@@ -4610,6 +4617,282 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
       const diFar = (104 * pDisp.width + 150) * 4;
       assert.equal(ensureBuf(pDisp)[diFar + 3], 255, 'Canvas2D displace must not shift pixels outside atom [32..64]');
     }
+  });
+
+  await t.test('throttled updateHover avoids rAF spin-loop, coalesces mousemove, gates world turf jitter, and flushes cleanly (#247)', st => {
+    let now = 5000;
+    st.mock.method(performance, 'now', () => now);
+    const path = 'hover-247.dmi';
+    icons.set(path, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    st.after(() => {
+      icons.delete(path);
+      event(game.canvas, 'mouseleave');
+    });
+    st.mock.property(game, 'gpuMode', 'canvas');
+    st.mock.property(game, 'ctx', { ...game.ctx, fillRect() {} });
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'hovered', 0);
+    st.mock.property(game, 'hoverPoint', undefined);
+    const rect = { left: 0, top: 0, right: 96, bottom: 96, width: 96, height: 96 };
+    st.mock.method(game.canvas, 'getBoundingClientRect', () => rect);
+    ws.receive({
+      t: 'view', cx: 5, cy: 5, rx: 1, ry: 1, tl: 1, pipeline: false,
+      atoms: [
+        [201, 5, 5, 0, 'floor turf', { i: path, m: 2 }],
+      ],
+      screen: [
+        [301, '1,1', 'sniper scope', { i: path, m: 2 }],
+      ],
+    });
+    game.draw(now);
+
+    const hitSpy = st.mock.method(game, 'hit');
+    const start = ws.sent.length;
+    const moves = () => ws.sent.slice(start).filter(m => m.t === 'mouse_entered' || m.t === 'mouse_exited' || m.t === 'mouse_move');
+
+    // Multiple mousemove DOM events before rAF must NOT run hit() synchronously.
+    event(game.canvas, 'mousemove', { clientX: 10, clientY: 86 });
+    event(game.canvas, 'mousemove', { clientX: 12, clientY: 86 });
+    assert.equal(hitSpy.mock.callCount(), 0, 'mousemove must not run synchronous hit()');
+
+    // First rAF enters screen object 301 (sniper scope).
+    now += 16;
+    game.draw(now);
+    assert.equal(hitSpy.mock.callCount(), 1, 'rAF runs hit() once for coalesced mousemove');
+    assert.deepEqual(moves().map(m => [m.t, m.id, m.ix, m.iy]), [['mouse_entered', 301, 13, 10]]);
+
+    // Move 2px inside sniper scope within the 50ms screen throttle window.
+    event(game.canvas, 'mousemove', { clientX: 14, clientY: 86 });
+    now += 16;
+    game.draw(now);
+    assert.equal(hitSpy.mock.callCount(), 2, 'rAF runs hit() once on pointer motion');
+    assert.equal(moves().length, 1, 'screen mouse_move must wait for 50ms throttle window');
+
+    // Intermediate stationary rAF frames during throttle window must NOT spin-loop hit()!
+    now += 10; game.draw(now);
+    now += 10; game.draw(now);
+    now += 10; game.draw(now);
+    assert.equal(hitSpy.mock.callCount(), 2, 'throttled mouse_move must not re-arm hoverPending spin-loop');
+    assert.equal(moves().length, 1, 'still inside 50ms window (elapsed=46ms)');
+
+    // Crossing 50ms flushes the pending screen mouse_move cleanly without extra hit() on stationary scene.
+    now += 10; // elapsed = 56ms >= 50ms
+    game.draw(now);
+    assert.equal(hitSpy.mock.callCount(), 2, 'stationary flush reuses cached move payload without extra hit()');
+    assert.deepEqual(moves().map(m => [m.t, m.id, m.ix, m.iy]), [
+      ['mouse_entered', 301, 13, 10],
+      ['mouse_move', 301, 15, 10],
+    ]);
+
+    // Subsequent stationary frames stay completely idle.
+    now += 60; game.draw(now);
+    assert.equal(hitSpy.mock.callCount(), 2);
+    assert.equal(moves().length, 2);
+
+    // Move onto world turf 201 (center tile x=[32..63], y=[32..63] => clientY=[32..63]).
+    event(game.canvas, 'mousemove', { clientX: 40, clientY: 48 });
+    now += 16; game.draw(now);
+    assert.equal(moves().at(-1).t, 'mouse_entered');
+    assert.equal(moves().at(-1).id, 201);
+    const afterTurfEnter = moves().length;
+
+    // 1px world turf jitter must be ignored (< 2px threshold).
+    event(game.canvas, 'mousemove', { clientX: 41, clientY: 48 });
+    now += 150; game.draw(now);
+    assert.equal(moves().length, afterTurfEnter, 'world turf 1px move must be gated');
+
+    // Cumulative 2px move within 120ms world interval is throttled then flushed after 120ms without spin-loop.
+    event(game.canvas, 'mousemove', { clientX: 42, clientY: 48 });
+    now += 16; game.draw(now); // elapsed from enter = 166ms -> sends immediately
+    assert.equal(moves().at(-1).t, 'mouse_move');
+    assert.equal(moves().at(-1).id, 201);
+    const afterFirstTurfMove = moves().length;
+
+    event(game.canvas, 'mousemove', { clientX: 45, clientY: 48 });
+    now += 20; game.draw(now); // elapsed = 20ms < 120ms
+    const hitsBeforeWait = hitSpy.mock.callCount();
+    assert.equal(moves().length, afterFirstTurfMove, 'world mouse_move throttled under 120ms');
+    now += 40; game.draw(now); // elapsed = 60ms
+    now += 40; game.draw(now); // elapsed = 100ms
+    assert.equal(hitSpy.mock.callCount(), hitsBeforeWait, 'world throttle window must not spin-loop hit()');
+    assert.equal(moves().length, afterFirstTurfMove);
+    now += 30; game.draw(now); // elapsed = 130ms >= 120ms -> flushes
+    assert.equal(moves().length, afterFirstTurfMove + 1);
+    assert.equal(moves().at(-1).t, 'mouse_move');
+    assert.equal(moves().at(-1).ix, 14);
+  });
+
+  await t.test('visX/visY computes exact row-major [a, b, tx, d, e, ty] transformed coordinates (#247)', st => {
+    const path = 'vis-transform-247.dmi';
+    icons.set(path, { img: {}, meta: { w: 32, h: 64, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    st.after(() => icons.delete(path));
+    st.mock.property(game, 'view', { cx: 1, cy: 1, rx: 2, ry: 2, atoms: [], screen: [] });
+    st.mock.property(game, 'priorPick', undefined);
+    st.mock.property(game, 'cameraOffset', [0, 0]);
+    st.mock.property(game, 'cameraPhase', [0, 0]);
+    st.mock.property(game, 'masters', new Map());
+    st.mock.property(game, 'planeHitModes', new Map());
+    st.mock.property(game, 'pickGroups', new Map());
+    const oldW = game.canvas.width, oldH = game.canvas.height;
+    game.canvas.width = 160; game.canvas.height = 160;
+    st.after(() => { game.canvas.width = oldW; game.canvas.height = oldH; });
+
+    // 1) Scale (2, 0.5) + translate (tx=10, ty=-6) on 32x64 sprite at abs=[40, 40].
+    // Untransformed center: (56, 72). Transformed center: (66, 66).
+    // visHalfW = (2*32 + 0*64)/2 = 32, visHalfH = (0*32 + 0.5*64)/2 = 16.
+    // Transformed bbox: x in [34, 98), y in [50, 82).
+    const scaledOp = {
+      id: 701, icon: path, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 0,
+      tx: 0, ty: 0, px: 0, py: 0, abs: [40, 40], alpha: 255, colors: [], blend: 0, mo: 2, screen: true,
+      transform: [2, 0, 10, 0, 0.5, -6],
+    };
+    st.mock.property(game, 'mouseOps', [scaledOp]);
+    const h1 = game.hit({ clientX: 0, clientY: 0 }, [35, 51]);
+    assert.ok(h1);
+    assert.equal(h1.vx, 1, 'scaled+translated visX must use tx=transform[2]');
+    assert.equal(h1.vy, 1, 'scaled+translated visY must use visHalfH from transform[3..4] and ty=transform[5]');
+    const hCenter = game.hit({ clientX: 0, clientY: 0 }, [66, 66]);
+    assert.equal(hCenter.vx, 32);
+    assert.equal(hCenter.vy, 16);
+
+    // 2) 90° rotation + translate (tx=4, ty=-8): [0, -1, 4, 1, 0, -8] on 32x64 sprite at abs=[40, 40].
+    // Untransformed center: (56, 72). Transformed center: (60, 64).
+    // visHalfW = (0*32 + 1*64)/2 = 32, visHalfH = (1*32 + 0*64)/2 = 16.
+    // Transformed bbox: x in [28, 92), y in [48, 80).
+    const rotOp = { ...scaledOp, id: 702, transform: [0, -1, 4, 1, 0, -8] };
+    game.mouseOps = [rotOp];
+    const hRot = game.hit({ clientX: 0, clientY: 0 }, [30, 50]);
+    assert.ok(hRot);
+    assert.equal(hRot.vx, 2, 'rotated visX must use visHalfW=32 and tx=4');
+    assert.equal(hRot.vy, 2, 'rotated visY must use visHalfH=16 (from transform[3]=1, transform[4]=0) and ty=-8');
+  });
+
+  await t.test('burst view and view_delta messages coalesce layout to once per draw while keeping hit() fresh (#247)', st => {
+    let now = 8000;
+    st.mock.method(performance, 'now', () => now);
+    const path = 'burst-247.dmi';
+    icons.set(path, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    st.after(() => icons.delete(path));
+    st.mock.property(game, 'gpuMode', 'canvas');
+    st.mock.property(game, 'ctx', { ...game.ctx, fillRect() {} });
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'painted', false);
+    st.mock.property(game, 'priorPick', undefined);
+    const rect = { left: 0, top: 0, right: 96, bottom: 96, width: 96, height: 96 };
+    st.mock.method(game.canvas, 'getBoundingClientRect', () => rect);
+
+    const layoutSpy = st.mock.method(game, 'layout');
+    // Burst of 1 full view + 5 rapid view_deltas before any rAF draw().
+    ws.receive({
+      t: 'view', cx: 5, cy: 5, rx: 1, ry: 1, tl: 1, pipeline: false,
+      atoms: [[801, 5, 5, 1, 'item1', { i: path, m: 2 }]], screen: [],
+    });
+    for (let k = 2; k <= 6; k++) {
+      ws.receive({
+        t: 'view_delta', cx: 5, cy: 5, rx: 1, ry: 1, tl: 1, pipeline: false,
+        atoms: [[800 + k, 5, 5, 1, `item${k}`, { i: path, m: 2 }]],
+        atom_order: [800 + k], screen: [], screen_order: [],
+      });
+    }
+    assert.equal(layoutSpy.mock.callCount(), 0, 'burst view/view_delta must defer layout until draw or demand');
+    assert.equal(game.view.atoms[0][0], 806, 'view state stays synchronized with latest delta');
+
+    // draw() runs layout exactly ONCE for the entire 6-message burst.
+    now += 16;
+    game.draw(now);
+    assert.equal(layoutSpy.mock.callCount(), 1, 'draw() runs coalesced layout once');
+    assert.equal(game.hit({ clientX: 48, clientY: 48 })?.id, 806);
+
+    // A second burst followed by direct hit() with no priorPick flushes on demand once, and draw() does not duplicate.
+    game.painted = false;
+    game.priorPick = undefined;
+    for (let k = 7; k <= 10; k++) {
+      ws.receive({
+        t: 'view_delta', cx: 5, cy: 5, rx: 1, ry: 1, tl: 1, pipeline: false,
+        atoms: [[800 + k, 5, 5, 1, `item${k}`, { i: path, m: 2 }]],
+        atom_order: [800 + k], screen: [], screen_order: [],
+      });
+    }
+    assert.equal(layoutSpy.mock.callCount(), 1);
+    assert.equal(game.hit({ clientX: 48, clientY: 48 })?.id, 810, 'hit() triggers ensureLayout() when layoutDirty');
+    assert.equal(layoutSpy.mock.callCount(), 2);
+    now += 16;
+    game.draw(now);
+    assert.equal(layoutSpy.mock.callCount(), 2, 'draw() must not re-run layout after ensureLayout()');
+  });
+
+  await t.test('gpuAdaptiveFast covers WebGPU slow frames and software Canvas fallback shows one-time dismissible toast (#247)', st => {
+    let now = 10000;
+    st.mock.method(performance, 'now', () => now);
+    const path = 'wgpu-adaptive-247.dmi';
+    icons.set(path, { img: {}, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    const prevToast = document.body.querySelector('#gpu-fallback-toast');
+    if (prevToast) prevToast.remove();
+    st.after(() => {
+      icons.delete(path);
+      game.disposeGpu();
+      game.view = null;
+      game.setFallback();
+      game.softwareFallbackNotified = false;
+      setLocale('zh-Hans');
+    });
+
+    // 1) WebGPU slow-frame streak triggers gpuAdaptiveFast, disabling 2x physical raster and enabling graph adaptiveFast.
+    st.mock.property(game, 'gpuMode', 'webgpu');
+    st.mock.property(game, 'webgpuStartup', undefined);
+    st.mock.property(game, 'webgpuGrace', undefined);
+    st.mock.property(game, 'gpuDisabled', false);
+    st.mock.property(game, 'view', null);
+    st.mock.property(game, 'presentationSize', { width: 192, height: 192 });
+    const gpu = {
+      kind: 'webgpu',
+      hardware: true,
+      lastGpuMs: 42,
+      gpuInfo: { backend: 'webgpu', renderer: 'Mock Discrete', tier: 'discrete' },
+      canvas: new Element(document, 'canvas'),
+      create: (width, height) => ({ width, height }),
+      dispose() {}, destroy() {}, sprites() {}, clear() {}, unpremultiply() {}, blend() {}, color() {}, present() {},
+    };
+    game.attachGpu(gpu);
+    st.mock.method(game.gpuTextures, 'frame', () => ({ image: { width: 32, height: 32 }, uv: [0, 0, 1, 1] }));
+    ws.receive({
+      t: 'view', cx: 1, cy: 1, rx: 1, ry: 1, tl: 1, eyeId: 1, mobId: 1, pipeline: true,
+      atoms: [[1, 1, 1, 2, 'player', { i: path, p: 0 }]],
+      screen: [[90, '1,1', 'master', { p: 0, f: 128 }]],
+    });
+    now += 40;
+    game.draw(now);
+    const adaptiveCalls = [];
+    const origSetAdaptive = game.gpuGraph.setAdaptiveFast.bind(game.gpuGraph);
+    st.mock.method(game.gpuGraph, 'setAdaptiveFast', enabled => {
+      adaptiveCalls.push(enabled);
+      return origSetAdaptive(enabled);
+    });
+    for (let i = 0; i < 10; i++) {
+      now += 40;
+      game.lastPipelineOps = null;
+      game.draw(now);
+    }
+    assert.equal(game.gpuAdaptiveFast, true, 'WebGPU slow frames must engage gpuAdaptiveFast');
+    assert.deepEqual(game.rasterScale, [1, 1], 'gpuAdaptiveFast must drop 2x supersampling on WebGPU');
+    assert.equal(adaptiveCalls.at(-1), true, 'gpuGraph.setAdaptiveFast(true) must activate for WebGPU');
+
+    // 2) Software Canvas 2D fallback displays a one-time localized dismissible toast.
+    game.softwareFallbackNotified = false;
+    game.setFallback();
+    setLocale('zh-Hans');
+    game.setFallback('software_webgl');
+    const toast = document.body.children.find(n => n.id === 'gpu-fallback-toast');
+    assert.ok(toast, 'software_webgl fallback must render #gpu-fallback-toast');
+    assert.equal(toast.children[0].textContent, text('softwareCanvasWarning'));
+    setLocale('en');
+    assert.match(toast.children[0].textContent, /CPU Canvas 2D/);
+    assert.match(toast.children[0].textContent, /Desktop Client/);
+    // Clicking dismiss removes the toast and prevents re-showing on subsequent fallback transitions.
+    toast.children[1].dispatchEvent(new Event('click'));
+    assert.equal(toast.isConnected, false, 'dismiss button must remove fallback toast');
+    game.setFallback('gpu_unavailable');
+    assert.equal(document.body.children.some(n => n.id === 'gpu-fallback-toast'), false, 'toast must only display once');
   });
 
   await t.test('RTT uses the matching echo and disconnect releases input and cursor', st => {

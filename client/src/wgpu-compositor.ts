@@ -1228,8 +1228,54 @@ export class WebGPUCompositor implements GPUBackend {
       throw new Error('Invalid shadow');
     }
     const sigma = blur / 2;
-    const radius = sigma > 0 ? Math.min(Math.ceil(sigma * 3), Math.max(ws.width, ws.height)) : 0;
     const growOffset = Math.max(0, Math.min(16, Math.ceil(offset)));
+    const useHalfRes = !this.activeFilter && !this.filterRegions && (
+      (blur >= 3 && growOffset === 0 && !fieldOnly && ws.width >= 480 && ws.height >= 360)
+      || (growOffset > 0 && ws.width >= 32 && ws.height >= 32 && (ws.width * ws.height >= 262_144 || growOffset > 2))
+    );
+    if (useHalfRes) {
+      const hw = Math.max(1, Math.ceil(ws.width / 2)), hh = Math.max(1, Math.ceil(ws.height / 2));
+      const halfA = this.takeScratch(hw, hh), halfB = this.takeScratch(hw, hh);
+      const halfSigma = sigma / 2;
+      const halfRadius = halfSigma > 0 ? Math.min(Math.ceil(halfSigma * 3), Math.max(hw, hh)) : 0;
+      const hx = x / 2, hy = y / 2;
+      const integerOffset = Number.isInteger(hx) && Number.isInteger(hy);
+      const encode = () => {
+        this.paramFloats.fill(0);
+        this.dispatchCompute('shadow_downsample_half', ws, ws, halfA);
+        let alphaHalf = halfA;
+        let blurH = halfB;
+        if (growOffset > 0) {
+          this.paramFloats.fill(0);
+          this.paramInts[13] = Math.max(1, Math.min(8, Math.ceil(growOffset / 2)));
+          this.dispatchCompute('shadow_grow_alpha', halfA, halfA, halfB);
+          alphaHalf = halfB;
+          blurH = halfA;
+        }
+        this.paramFloats.fill(0);
+        this.paramFloats[0] = color[0]; this.paramFloats[1] = color[1]; this.paramFloats[2] = color[2]; this.paramFloats[3] = color[3];
+        this.paramFloats[8] = hx; this.paramFloats[9] = hy; this.paramFloats[11] = gaussianRatio(halfSigma);
+        this.paramInts[12] = halfRadius;
+        this.paramInts[13] = 1;
+        this.paramInts[14] = 0;
+        this.paramInts[15] = 1;
+        this.dispatchCompute('shadow_alpha_grow_h', alphaHalf, ws, blurH);
+        this.paramInts[13] = Number(integerOffset);
+        this.dispatchCompute('shadow_comp_v', blurH, ws, alphaHalf);
+        this.paramInts[14] = ws.premultiplied ? 1 : 0;
+        this.paramInts[15] = Number(fieldOnly);
+        this.dispatchCompute('shadow_upsample_comp', alphaHalf, ws, wt);
+      };
+      try {
+        if (this.computeSequence) this.computeSequence(encode);
+        else encode();
+      } finally {
+        this.releaseScratch(halfB);
+        this.releaseScratch(halfA);
+      }
+      return;
+    }
+    const radius = sigma > 0 ? Math.min(Math.ceil(sigma * 3), Math.max(ws.width, ws.height)) : 0;
     let alphaSrc = ws;
     let temp: WGPUSurface | null = null;
     if (growOffset > 0) {
@@ -1287,6 +1333,43 @@ export class WebGPUCompositor implements GPUBackend {
   ): void {
     const wt = target as WGPUSurface, ws = source as WGPUSurface, wA = scratchA as WGPUSurface, wB = scratchB as WGPUSurface;
     const grow = Math.min(32, Math.max(0, Math.ceil(offset)));
+    if (size >= 2 && !this.activeFilter && !this.filterRegions && !this.regionBloomGlow && ws.width >= 480 && ws.height >= 360) {
+      const hw = Math.max(1, Math.ceil(ws.width / 2)), hh = Math.max(1, Math.ceil(ws.height / 2));
+      const halfA = this.takeScratch(hw, hh), halfB = this.takeScratch(hw, hh);
+      const { radius, ratio, total } = blurKernel(size / 2, hw, hh);
+      const encode = () => {
+        this.paramFloats.fill(0);
+        this.paramFloats[4] = threshold[0];
+        this.paramFloats[5] = threshold[1];
+        this.paramFloats[6] = threshold[2];
+        this.paramInts[12] = grow;
+        this.paramInts[14] = ws.premultiplied ? 1 : 0;
+        this.dispatchCompute('bloom_extract_half', ws, ws, halfA);
+
+        this.paramFloats.fill(0);
+        this.paramFloats[11] = ratio;
+        this.paramFloats[16] = total;
+        this.paramInts[12] = radius;
+        this.paramInts[14] = 0;
+        const sparse = radius <= 8;
+        this.dispatchCompute(sparse ? 'bloom_blur_h' : 'blur_rgba_h', halfA, halfA, halfB);
+        this.dispatchCompute(sparse ? 'bloom_blur_v' : 'blur_rgba_v', halfB, halfB, halfA);
+
+        this.paramFloats.fill(0);
+        this.paramFloats[10] = Math.max(0, Math.min(255, alpha)) / 255;
+        this.paramInts[14] = ws.premultiplied ? 1 : 0;
+        this.paramInts[15] = Number(fieldOnly);
+        this.dispatchCompute('bloom_add_half', ws, halfA, wt);
+      };
+      try {
+        if (this.computeSequence) this.computeSequence(encode);
+        else encode();
+      } finally {
+        this.releaseScratch(halfB);
+        this.releaseScratch(halfA);
+      }
+      return;
+    }
     const specialized = this.efficientPostFX && !this.activeFilter && !this.filterRegions && grow === 1 &&
       threshold.every(value => value === 0);
     const encode = () => {

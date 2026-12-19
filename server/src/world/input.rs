@@ -938,7 +938,7 @@ impl Vm {
         let plane = self.get_var(&Value::Ref(id), "plane").ok().and_then(|v| v.as_num()).unwrap_or(0.0);
         let alpha = self.get_var(&Value::Ref(id), "alpha").ok().and_then(|v| v.as_num()).unwrap_or(255.0);
         let coords = self.coords(id).map(|(x, y, z)| [x, y, z]);
-        let refcount = self.gc_counts.as_ref().and_then(|counts| counts.get(id.0 as usize).copied());
+        let refcount = self.gc_counts.as_ref().map(|counts| counts.count(id));
         json!({
             "t": "inspect_reply",
             "id": id.0,
@@ -1868,12 +1868,12 @@ world/maxz = 1
         );
         vm.tick();
 
-        let client_ref = format!("[0x{:08x}]", client.0);
+        let client_ref = crate::interp::ref_string(client);
         let panel_val = vm.get_var(&Value::Ref(client), "panel").unwrap();
         let Value::Ref(panel_id) = panel_val else {
             panic!("expected panel datum ref");
         };
-        let panel_ref = format!("[0x{:08x}]", panel_id.0);
+        let panel_ref = crate::interp::ref_string(panel_id);
 
         // `?src=[REF(client)];reload_statbrowser=1` must invoke client/Topic ONCE, never recurse via `..()`.
         vm.handle_input(
@@ -1902,6 +1902,88 @@ world/maxz = 1
             Some(1.0),
             "built-in client/Topic ..() must still forward to non-client hsrc datums"
         );
+    }
+
+    #[test]
+    fn topic_resolves_extended_hsrc_ref_above_ref_obj_limit() {
+        let mut vm = test_vm(r#"
+/datum/panel
+    var/hits = 0
+    var/last_act = ""
+    Topic(href, list/href_list)
+        hits += 1
+        last_act = href_list["act"]
+/client
+    var/datum/panel/panel
+    var/saw_hsrc = 0
+    Topic(href, list/href_list, hsrc)
+        if(hsrc == panel)
+            saw_hsrc += 1
+        ..()
+/mob
+    Login()
+        client.panel = new /datum/panel()
+"#);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(
+            &Login {
+                key: "mango".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_native_channel(tx),
+        );
+        vm.tick();
+
+        let panel_val = vm.get_var(&Value::Ref(client), "panel").unwrap();
+        let Value::Ref(orig_panel_id) = panel_val else {
+            panic!("expected panel datum ref");
+        };
+        let high_panel_id = ObjId(0x0993_cc2e);
+        vm.test_relocate_obj(orig_panel_id, high_panel_id);
+        vm.set_var(&Value::Ref(client), "panel", Value::Ref(high_panel_id)).unwrap();
+
+        let high_ref = crate::interp::ref_string(high_panel_id);
+        assert_eq!(high_ref, "[0xd0993cc2e]");
+
+        // Lowercase extended ref in Topic href resolves `hsrc` and forwards cleanly.
+        vm.handle_input(
+            client,
+            &json!({"t": "topic", "href": format!("?src={high_ref};act=join")}).to_string(),
+        );
+        vm.tick();
+        assert_eq!(
+            vm.get_var(&Value::Ref(client), "saw_hsrc").unwrap().as_num(),
+            Some(1.0),
+            "Topic() must resolve extended hsrc [0xd0993cc2e]"
+        );
+        assert_eq!(
+            vm.get_var(&Value::Ref(high_panel_id), "hits").unwrap().as_num(),
+            Some(1.0),
+            "client/Topic ..() must dispatch to extended hsrc datum"
+        );
+        let last_act = vm.get_var(&Value::Ref(high_panel_id), "last_act").unwrap();
+        assert_eq!(vm.flat(&last_act).as_ref(), "join");
+
+        // Uppercase extended ref (`[0xD0993CC2E]`) also resolves `hsrc`.
+        vm.handle_input(
+            client,
+            &json!({"t": "topic", "href": "?src=[0xD0993CC2E];act=observe"}).to_string(),
+        );
+        vm.tick();
+        assert_eq!(
+            vm.get_var(&Value::Ref(client), "saw_hsrc").unwrap().as_num(),
+            Some(2.0),
+        );
+        assert_eq!(
+            vm.get_var(&Value::Ref(high_panel_id), "hits").unwrap().as_num(),
+            Some(2.0),
+        );
+        let last_act = vm.get_var(&Value::Ref(high_panel_id), "last_act").unwrap();
+        assert_eq!(vm.flat(&last_act).as_ref(), "observe");
     }
 
     #[test]

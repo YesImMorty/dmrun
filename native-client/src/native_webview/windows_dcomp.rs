@@ -39,7 +39,7 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
     FocusChangedEventHandler, MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    take_pwstr,
+    TrySuspendCompletedHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::{
@@ -285,9 +285,15 @@ pub fn sync_fullscreen_dwm_chrome(window: &winit::window::Window, fullscreen: bo
 }
 
 use super::{
-    default_user_data_dir, NativeWebViewConfig, NativeWebViewEvent, ProcessCrashRateLimiter,
-    WebViewModifierKeys, WebViewMouseButton, WebViewMouseEventKind,
+    WINDOWS_WEBVIEW2_DEFAULT_ARGS, default_user_data_dir, fallback_isolated_user_data_dir,
+    NativeWebViewConfig, NativeWebViewEvent, ProcessCrashRateLimiter, WebViewModifierKeys,
+    WebViewMouseButton, WebViewMouseEventKind,
 };
+
+/// `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)` (`0x8007139F`): returned when another running
+/// WebView2 instance holds the shared `user_data_dir` with incompatible environment options
+/// or runtime version.
+const HRESULT_ERROR_INVALID_STATE_RAW: i32 = 0x8007_139Fu32 as i32;
 
 const XBUTTON1_DATA: u32 = 1;
 const XBUTTON2_DATA: u32 = 2;
@@ -318,12 +324,15 @@ struct AsyncWebViewState {
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     user_data_dir: PathBuf,
+    fallback_profile_tag: String,
+    used_isolated_user_data_fallback: bool,
     browser_args: String,
     last_url: Option<String>,
     allowed_origin: Option<String>,
     pending_content: Option<PendingContent>,
     pending_scripts: VecDeque<String>,
     visible: bool,
+    suspend_requested: bool,
     webview_has_focus: bool,
     width: u32,
     height: u32,
@@ -438,13 +447,11 @@ impl WindowsDCompHost {
             .unwrap_or_else(|| default_user_data_dir("webview2"));
         let _ = fs::create_dir_all(&user_data_dir);
 
-        // Disable Chromium occlusion/background throttling so DirectComposition visuals stay
-        // live even on non-active private desktops or partially covered windows, and disable
-        // Edge browser chrome features (Mini-Menu on selection, PDF chrome, SmartScreen,
-        // overscroll back/forward history gestures).
-        let mut browser_args = String::from(
-            "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --overscroll-history-navigation=0",
-        );
+        // Disable Edge browser chrome features (Mini-Menu on selection, PDF chrome, SmartScreen,
+        // overscroll back/forward history gestures). Keep browser arguments identical across
+        // Launcher and Game Windows so both share ONE WebView2 browser/GPU process tree on the
+        // unified `user_data_dir`, and let Chromium throttle occluded Launcher windows naturally.
+        let mut browser_args = String::from(WINDOWS_WEBVIEW2_DEFAULT_ARGS);
         if let Ok(extra) = std::env::var("DMRUN_WEBVIEW_EXTRA_ARGS") {
             let trimmed = extra.trim();
             if !trimmed.is_empty() {
@@ -460,6 +467,10 @@ impl WindowsDCompHost {
             .initial_url
             .as_deref()
             .and_then(extract_loopback_origin);
+        let fallback_profile_tag = config
+            .fallback_profile_tag
+            .clone()
+            .unwrap_or_else(|| "window".to_string());
         let gpu_health_check_needed = Arc::new(AtomicBool::new(false));
         let dcomp_commit_failed = Arc::new(AtomicBool::new(false));
         let state = Rc::new(RefCell::new(AsyncWebViewState {
@@ -470,12 +481,15 @@ impl WindowsDCompHost {
             controller: None,
             webview: None,
             user_data_dir,
+            fallback_profile_tag,
+            used_isolated_user_data_fallback: false,
             browser_args,
             last_url: config.initial_url.clone(),
             allowed_origin,
             pending_content: config.initial_url.map(PendingContent::Url),
             pending_scripts: VecDeque::new(),
             visible: config.initial_visible,
+            suspend_requested: false,
             webview_has_focus: false,
             width: init_w.max(1),
             height: init_h.max(1),
@@ -776,11 +790,29 @@ impl WindowsDCompHost {
     }
 
     pub fn set_visible(&mut self, visible: bool) -> Result<(), String> {
-        let (controller, w, h, scale) = {
+        let (controller, webview, was_suspended, w, h, scale) = {
             let mut st = self.state.borrow_mut();
             st.visible = visible;
-            (st.controller.clone(), st.width, st.height, st.scale_factor)
+            let was_suspended = visible && st.suspend_requested;
+            if was_suspended {
+                st.suspend_requested = false;
+            }
+            (
+                st.controller.clone(),
+                st.webview.clone(),
+                was_suspended,
+                st.width,
+                st.height,
+                st.scale_factor,
+            )
         };
+        if was_suspended {
+            if let Some(wv) = webview {
+                if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+                    let _ = unsafe { wv3.Resume() };
+                }
+            }
+        }
         if let Some(ctrl) = controller {
             if visible {
                 if let Ok((applied_w, applied_h)) =
@@ -807,6 +839,95 @@ impl WindowsDCompHost {
             self.commit()?;
         }
         Ok(())
+    }
+
+    /// Request WebView2 renderer suspension via `ICoreWebView2_3::TrySuspend` while a Launcher
+    /// window is minimized, releasing renderer CPU/RAM without affecting Game Windows.
+    pub fn try_suspend(&mut self) {
+        let (controller, webview) = {
+            let mut st = self.state.borrow_mut();
+            if !st.ready || st.recovering || st.suspend_requested {
+                return;
+            }
+            let (Some(ctrl), Some(wv)) = (st.controller.clone(), st.webview.clone()) else {
+                return;
+            };
+            st.suspend_requested = true;
+            (ctrl, wv)
+        };
+        let Ok(wv3) = webview.cast::<ICoreWebView2_3>() else {
+            self.state.borrow_mut().suspend_requested = false;
+            return;
+        };
+        // `ICoreWebView2_3::TrySuspend` requires `IsVisible == FALSE`; intentionally omit
+        // `SetFocus` so minimizing a background Launcher never steals focus from a game window.
+        if let Err(err) = unsafe { controller.SetIsVisible(false) } {
+            tracing::debug!("WebView2 SetIsVisible(false) before TrySuspend failed: {err}");
+            self.state.borrow_mut().suspend_requested = false;
+            return;
+        }
+        let state_cb = Rc::clone(&self.state);
+        let wv3_cb = wv3.clone();
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, is_successful| {
+            let still_wanted = state_cb.borrow().suspend_requested;
+            if let Err(err) = hr {
+                tracing::debug!("WebView2 TrySuspend completed with error: {err}");
+            } else if is_successful {
+                if !still_wanted {
+                    let _ = unsafe { wv3_cb.Resume() };
+                } else {
+                    tracing::debug!("WebView2 Launcher renderer suspended cleanly");
+                }
+            } else {
+                tracing::debug!("WebView2 TrySuspend declined (active media or still visible)");
+            }
+            Ok(())
+        }));
+        if let Err(err) = unsafe { wv3.TrySuspend(&handler) } {
+            tracing::debug!("ICoreWebView2_3::TrySuspend call failed: {err}");
+        }
+    }
+
+    /// Resume a previously suspended WebView2 renderer and restore its visual bounds/visibility.
+    pub fn resume(&mut self) {
+        let (controller, webview, visible, w, h, scale) = {
+            let mut st = self.state.borrow_mut();
+            if !st.suspend_requested {
+                return;
+            }
+            st.suspend_requested = false;
+            (
+                st.controller.clone(),
+                st.webview.clone(),
+                st.visible,
+                st.width,
+                st.height,
+                st.scale_factor,
+            )
+        };
+        if let Some(wv) = webview {
+            if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+                if let Err(err) = unsafe { wv3.Resume() } {
+                    tracing::debug!("ICoreWebView2_3::Resume failed: {err}");
+                }
+            }
+        }
+        if let Some(ctrl) = controller {
+            if visible {
+                if let Ok((applied_w, applied_h)) =
+                    apply_bounds_and_scale(self.hwnd, &ctrl, w, h, scale)
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.width = applied_w;
+                    st.height = applied_h;
+                }
+                unsafe {
+                    let _ = ctrl.SetIsVisible(true);
+                    let _ = ctrl.NotifyParentWindowPositionChanged();
+                }
+                let _ = self.commit();
+            }
+        }
     }
 
     pub fn is_visible(&self) -> bool {
@@ -1237,6 +1358,39 @@ fn start_webview2_environment_creation(
     let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |hr, env_opt| {
             if let Err(err) = hr {
+                if err.code().0 == HRESULT_ERROR_INVALID_STATE_RAW {
+                    let fallback_dir = {
+                        let mut st = state_env.borrow_mut();
+                        if !st.used_isolated_user_data_fallback {
+                            st.used_isolated_user_data_fallback = true;
+                            let dir = fallback_isolated_user_data_dir(
+                                &st.user_data_dir,
+                                &st.fallback_profile_tag,
+                                std::process::id(),
+                            );
+                            st.user_data_dir = dir.clone();
+                            Some(dir)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(dir) = fallback_dir {
+                        tracing::warn!(
+                            "WebView2 shared user_data_dir hit ERROR_INVALID_STATE ({err}); retrying with isolated profile {}",
+                            dir.display()
+                        );
+                        if let Err(retry_err) = start_webview2_environment_creation(hwnd, &state_env)
+                        {
+                            let mut st = state_env.borrow_mut();
+                            st.recovering = false;
+                            st.input_suppressed_until = None;
+                            st.events.push_back(NativeWebViewEvent::Error(format!(
+                                "CreateCoreWebView2EnvironmentWithOptions fallback failed: {retry_err}"
+                            )));
+                        }
+                        return Ok(());
+                    }
+                }
                 let mut st = state_env.borrow_mut();
                 st.recovering = false;
                 st.input_suppressed_until = None;
@@ -1316,14 +1470,42 @@ fn start_webview2_environment_creation(
         },
     ));
 
-    unsafe {
+    let call_res = unsafe {
         CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),
             PCWSTR(user_data_h.as_ptr()),
             &env_opts_iface,
             &env_handler,
         )
-        .map_err(|e| format!("CreateCoreWebView2EnvironmentWithOptions call failed: {e}"))?;
+    };
+    if let Err(err) = call_res {
+        if err.code().0 == HRESULT_ERROR_INVALID_STATE_RAW {
+            let fallback_dir = {
+                let mut st = state.borrow_mut();
+                if !st.used_isolated_user_data_fallback {
+                    st.used_isolated_user_data_fallback = true;
+                    let dir = fallback_isolated_user_data_dir(
+                        &st.user_data_dir,
+                        &st.fallback_profile_tag,
+                        std::process::id(),
+                    );
+                    st.user_data_dir = dir.clone();
+                    Some(dir)
+                } else {
+                    None
+                }
+            };
+            if let Some(dir) = fallback_dir {
+                tracing::warn!(
+                    "WebView2 shared user_data_dir hit synchronous ERROR_INVALID_STATE ({err}); retrying with isolated profile {}",
+                    dir.display()
+                );
+                return start_webview2_environment_creation(hwnd, state);
+            }
+        }
+        return Err(format!(
+            "CreateCoreWebView2EnvironmentWithOptions call failed: {err}"
+        ));
     }
     Ok(())
 }
@@ -1869,6 +2051,7 @@ fn finish_composition_setup(
             let (dcomp_pf, old_comp, old_ctrl, old_wv, old_env) = {
                 let mut st = state_pf.borrow_mut();
                 st.ready = false;
+                st.suspend_requested = false;
                 st.webview_has_focus = false;
                 st.recovering = true;
                 st.input_suppressed_until = Some(Instant::now() + PROCESS_RECOVERY_INPUT_SUPPRESS);
@@ -1987,6 +2170,7 @@ fn finish_composition_setup(
     st.controller = Some(controller);
     st.webview = Some(webview);
     st.ready = true;
+    st.suspend_requested = false;
     st.recovering = false;
     st.input_suppressed_until = None;
     st.events.push_back(NativeWebViewEvent::Ready);

@@ -1865,3 +1865,153 @@ test('GLPlaneGraph zero-copy aliases 1:1 overscan relays, fuses clamping-safe RG
   assert.equal(blendOpaqueCalls.length, 0, 'Original root plane composites directly into output without extra blendOpaque');
   graph.dispose();
 });
+
+test('WebGPUCompositor bloom and shadow use half-res scratch on large planes and dilated drop shadows (#247)', () => {
+  const makeCtx = () => {
+    const dispatches = [];
+    const pool = [];
+    const floats = new Float32Array(44);
+    const ints = new Int32Array(floats.buffer);
+    const ctx = {
+      paramFloats: floats,
+      paramInts: ints,
+      takeScratch: (w, h) => ({ width: w, height: h, premultiplied: false }),
+      releaseScratch: (s) => { pool.push(s); },
+      computeSequence: (fn) => fn(),
+      dispatchCompute(entry, src, aux, dst) {
+        dispatches.push({
+          entry,
+          src: [src.width, src.height],
+          aux: [aux.width, aux.height],
+          dst: [dst.width, dst.height],
+          radius: ints[12],
+          mode: ints[13],
+          fieldOnly: ints[15],
+        });
+      },
+    };
+    return { ctx, dispatches, pool };
+  };
+
+  for (const fieldOnly of [false, true]) {
+    const { ctx, dispatches, pool } = makeCtx();
+    const big = surface(800, 608);
+    WebGPUCompositor.prototype.bloom.call(ctx, surface(800, 608), big, surface(800, 608), surface(800, 608), [0, 0, 0], 4, 1, 255, fieldOnly);
+    assert.deepEqual(dispatches.map(d => [d.entry, d.dst]), [
+      ['bloom_extract_half', [400, 304]],
+      ['bloom_blur_h', [400, 304]],
+      ['bloom_blur_v', [400, 304]],
+      ['bloom_add_half', [800, 608]],
+    ]);
+    assert.equal(dispatches.at(-1).fieldOnly, Number(fieldOnly));
+    assert.equal(pool.length, 2, 'half-res WebGPU bloom releases both scratch surfaces');
+  }
+
+  {
+    const { ctx, dispatches } = makeCtx();
+    const small = surface(64, 64);
+    WebGPUCompositor.prototype.bloom.call(ctx, surface(64, 64), small, surface(64, 64), surface(64, 64), [0, 0, 0], 4, 1, 255, false);
+    assert.equal(dispatches[0].entry, 'bloom_extract_cross', 'small surface WebGPU bloom stays full-res');
+    assert.deepEqual(dispatches[0].dst, [64, 64]);
+  }
+
+  {
+    const { ctx, dispatches, pool } = makeCtx();
+    const big = surface(800, 608);
+    WebGPUCompositor.prototype.shadow.call(ctx, surface(800, 608), surface(800, 608), big, 4, 2, -2, [0, 0, 0, 0.5], 0, undefined, false);
+    assert.deepEqual(dispatches.map(d => [d.entry, d.dst]), [
+      ['shadow_downsample_half', [400, 304]],
+      ['shadow_alpha_grow_h', [400, 304]],
+      ['shadow_comp_v', [400, 304]],
+      ['shadow_upsample_comp', [800, 608]],
+    ]);
+    assert.equal(pool.length, 2, 'half-res WebGPU shadow releases both scratch surfaces');
+  }
+
+  {
+    const { ctx, dispatches, pool } = makeCtx();
+    const big = surface(800, 608);
+    WebGPUCompositor.prototype.shadow.call(ctx, surface(800, 608), surface(800, 608), big, 2, 0, 0, [0, 0, 0, 0.5], 6, undefined, false);
+    assert.deepEqual(dispatches.map(d => [d.entry, d.dst]), [
+      ['shadow_downsample_half', [400, 304]],
+      ['shadow_grow_alpha', [400, 304]],
+      ['shadow_alpha_grow_h', [400, 304]],
+      ['shadow_comp_v', [400, 304]],
+      ['shadow_upsample_comp', [800, 608]],
+    ]);
+    assert.equal(dispatches[1].mode, 3, 'half-res dilation scales growOffset=6 down to radius=3');
+    assert.equal(pool.length, 2);
+  }
+
+  {
+    const { ctx, dispatches } = makeCtx();
+    const med = surface(64, 64);
+    WebGPUCompositor.prototype.shadow.call(ctx, surface(64, 64), surface(64, 64), med, 1, 0, 0, [0, 0, 0, 0.5], 6, undefined, false);
+    assert.equal(dispatches[0].entry, 'shadow_downsample_half', 'growOffset > 2 routes through half-res');
+    assert.deepEqual(dispatches[1].dst, [32, 32]);
+    assert.equal(dispatches[1].mode, 3);
+  }
+});
+
+test('GLCompositor dilated drop_shadow routes large surfaces and large radii through half-res scratch (#247)', () => {
+  const sampler = {};
+  const makeCtx = () => {
+    const draws = [];
+    const pool = [];
+    let lastRadius = -1;
+    const ctx = {
+      useComposite(kind) { assert.equal(kind, 1); },
+      uniforms: { radius: 'radius' },
+      linearSampler: sampler,
+      gl: {
+        uniform1f() {},
+        uniform1i(loc, v) { if (loc === 'radius') lastRadius = v; },
+        uniform2f() {},
+        uniform4f() {},
+        bindSampler() {},
+      },
+      takeScratch: (w, h) => ({ width: w, height: h, premultiplied: false }),
+      releaseScratch: (s) => { pool.push(s); },
+      draw(out, src, _aux, op, mode, _space, flags) {
+        draws.push({ out: [out.width, out.height], src: [src.width, src.height], op, mode, flags, radius: lastRadius });
+      },
+    };
+    return { ctx, draws, pool };
+  };
+
+  {
+    const { ctx, draws, pool } = makeCtx();
+    const big = surface(800, 608);
+    GLCompositor.prototype.shadow.call(ctx, surface(800, 608), surface(800, 608), big, 2, 0, 0, [0, 0, 0, 0.5], 2, undefined, false);
+    assert.deepEqual(draws.map(d => [d.op, d.mode, d.out]), [
+      [11, 1, [400, 304]],
+      [11, 0, [400, 304]],
+      [5, 0, [400, 304]],
+      [6, 1, [400, 304]],
+      [6, 2, [800, 608]],
+    ]);
+    assert.equal(draws[1].radius, 1, 'large surface dilation scales growOffset=2 to halfGrow=1');
+    assert.equal(pool.length, 2);
+  }
+
+  {
+    const { ctx, draws, pool } = makeCtx();
+    const med = surface(64, 64);
+    GLCompositor.prototype.shadow.call(ctx, surface(64, 64), surface(64, 64), med, 1, 0, 0, [0, 0, 0, 0.5], 6, undefined, true);
+    assert.equal(draws[0].op, 11);
+    assert.equal(draws[0].mode, 1);
+    assert.deepEqual(draws[1].out, [32, 32]);
+    assert.equal(draws[1].radius, 3, 'growOffset=6 (>2) routes through half-res with radius=3');
+    assert.equal(draws.at(-1).flags, 1, 'fieldOnly propagates through half-res upsample pass');
+    assert.equal(pool.length, 2);
+  }
+
+  {
+    const { ctx, draws } = makeCtx();
+    const small = surface(32, 32);
+    GLCompositor.prototype.shadow.call(ctx, surface(32, 32), surface(32, 32), small, 1, 0, 0, [0, 0, 0, 0.5], 1, undefined, false);
+    assert.equal(draws[0].op, 11);
+    assert.equal(draws[0].mode, 0, 'small surface with offset=1 stays full-res');
+    assert.deepEqual(draws[0].out, [32, 32]);
+  }
+});

@@ -458,11 +458,23 @@ export class GLCompositor implements GPUBackend {
           } else {
             // Shadow circular alpha dilation prepass
             ivec2 pos = ivec2(gl_FragCoord.xy), dims = textureSize(src, 0);
-            float a = 0.0;
-            for (int dy = -radius; dy <= radius; dy++) for (int dx = -radius; dx <= radius; dx++) {
-              if (dx*dx + dy*dy > radius*radius) continue;
-              ivec2 p = pos + ivec2(dx, dy);
-              if (p.x >= 0 && p.y >= 0 && p.x < dims.x && p.y < dims.y) a = max(a, texelFetch(src, p, 0).a);
+            float a = texelFetch(src, pos, 0).a;
+            if (a < 1.0) {
+              int r2 = radius * radius;
+              for (int dy = -radius; dy <= radius; dy++) {
+                int py = pos.y + dy;
+                if (py < 0 || py >= dims.y) continue;
+                int dy2 = dy * dy;
+                for (int dx = -radius; dx <= radius; dx++) {
+                  if (dx * dx + dy2 > r2) continue;
+                  int px = pos.x + dx;
+                  if (px >= 0 && px < dims.x) {
+                    a = max(a, texelFetch(src, ivec2(px, py), 0).a);
+                    if (a >= 1.0) break;
+                  }
+                }
+                if (a >= 1.0) break;
+              }
             }
             result = vec4(0.0, 0.0, 0.0, a);
           }
@@ -581,7 +593,7 @@ export class GLCompositor implements GPUBackend {
           }
         } else if (operation == 6 && mode == 2) {
           // Composite linearly upsampled half-res shadow field under crisp full-res source.
-          vec4 d = unprem(texture(dst, uv), dstPremultiplied);
+          vec4 d = (flags & 1) != 0 ? vec4(0.0) : unprem(texture(dst, uv), dstPremultiplied);
           float shadowAlpha = textureLod(src, uv, 0.0).a;
           float a = d.a + shadowAlpha * (1.0 - d.a);
           vec3 premultiplied = d.rgb * d.a + effectColor.rgb * shadowAlpha * (1.0 - d.a);
@@ -1614,7 +1626,11 @@ export class GLCompositor implements GPUBackend {
         [gt, g1].some(s => s.width !== gs.width || s.height !== gs.height)) throw new Error('Invalid shadow');
     const gl = this.gl, sigma = blur / 2;
     const growOffset = Math.max(0, Math.min(16, Math.ceil(offset)));
-    if (blur >= 3 && growOffset === 0 && !fieldOnly && !this.filterRegions && gs.width >= 480 && gs.height >= 360) {
+    const useHalfRes = !this.filterRegions && (
+      (blur >= 3 && growOffset === 0 && !fieldOnly && gs.width >= 480 && gs.height >= 360)
+      || (growOffset > 0 && gs.width >= 32 && gs.height >= 32 && (gs.width * gs.height >= 262_144 || growOffset > 2))
+    );
+    if (useHalfRes) {
       const hw = Math.max(1, Math.ceil(gs.width / 2)), hh = Math.max(1, Math.ceil(gs.height / 2));
       const halfA = this.takeScratch(hw, hh), halfB = this.takeScratch(hw, hh);
       const halfSigma = sigma / 2;
@@ -1624,13 +1640,21 @@ export class GLCompositor implements GPUBackend {
       try {
         this.useComposite(1);
         this.draw(halfA, gs, gs, 11, 1);
+        let alphaHalf = halfA;
+        let blurH = halfB;
+        if (growOffset > 0) {
+          gl.uniform1i(this.uniforms.radius, Math.max(1, Math.min(8, Math.ceil(growOffset / 2))));
+          this.draw(halfB, halfA, gs, 11, 0);
+          alphaHalf = halfB;
+          blurH = halfA;
+        }
         gl.uniform1f(this.uniforms.gaussianRatio, gaussianRatio(halfSigma));
         gl.uniform1i(this.uniforms.radius, halfSigma > 0 ? Math.min(Math.ceil(halfSigma * 3), Math.max(hw, hh)) : 0);
         gl.uniform2f(this.uniforms.shadowOffset, hx, hy);
         gl.uniform4f(this.uniforms.effectColor, color[0], color[1], color[2], color[3]);
-        this.draw(halfB, halfA, gs, 5, 0, 0, 1);
-        this.draw(halfA, halfB, gs, 6, 1, 0, Number(integerOffset));
-        this.draw(gt, halfA, gs, 6, 2, 0, 0);
+        this.draw(blurH, alphaHalf, gs, 5, 0, 0, 1);
+        this.draw(alphaHalf, blurH, gs, 6, 1, 0, Number(integerOffset));
+        this.draw(gt, alphaHalf, gs, 6, 2, 0, Number(fieldOnly));
       } finally {
         gl.bindSampler(0, null);
         this.releaseScratch(halfB);

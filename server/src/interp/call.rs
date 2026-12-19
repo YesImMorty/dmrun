@@ -833,7 +833,7 @@ impl Vm {
                     // A zero-count reference still needs its candidate transition.
                     let rooted = |v: &Value| match v {
                         Value::Ref(id) | Value::Icon(id) => self.gc_counts.as_ref()
-                            .and_then(|counts| counts.get(id.0 as usize)).is_some_and(|&n| n != 0),
+                            .is_some_and(|counts| counts.count(*id) != 0),
                         _ => !v.is_gc(),
                     };
                     let (keep_src, keep_usr) = (!rooted(&src), !rooted(&usr));

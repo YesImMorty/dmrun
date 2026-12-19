@@ -565,8 +565,16 @@ impl Vm {
 
     // -----------------------------------------------------------------------
     // Objects
+    #[inline]
     pub fn obj(&self, id: ObjId) -> Option<&Obj> {
-        self.objs.get(id.0 as usize).and_then(|o| o.as_deref())
+        if let Some(obj) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) {
+            return Some(obj);
+        }
+        #[cfg(test)]
+        if let Some(obj) = self.test_high_objs.get(&id) {
+            return Some(obj);
+        }
+        None
     }
 
     /// Mark the spatial chunk(s) of `id` dirty for visual replay capture.
@@ -604,12 +612,37 @@ impl Vm {
         }
     }
 
+    #[inline]
     pub fn obj_mut(&mut self, id: ObjId) -> Option<&mut Obj> {
-        let obj = self.objs.get_mut(id.0 as usize)?.as_deref_mut()?;
+        let obj = match self.objs.get_mut(id.0 as usize).and_then(|o| o.as_deref_mut()) {
+            Some(obj) => obj,
+            None => {
+                #[cfg(test)]
+                {
+                    self.test_high_objs.get_mut(&id).map(|o| o.as_mut())?
+                }
+                #[cfg(not(test))]
+                {
+                    return None;
+                }
+            }
+        };
         if obj.kind == Kind::Appearance {
             self.interned_appearance_changes = self.interned_appearance_changes.saturating_add(1);
         }
         Some(obj)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_relocate_obj(&mut self, from: ObjId, to: ObjId) {
+        assert_ne!(to, CONTENTS_TOMBSTONE, "cannot relocate object to CONTENTS_TOMBSTONE");
+        assert!(self.obj(to).is_none(), "target test ObjId {to:?} is already occupied");
+        let mut obj = self.objs[from.0 as usize]
+            .take()
+            .expect("source ObjId must exist for test relocation");
+        obj.birth = to;
+        self.test_high_objs.insert(to, obj);
+        self.gc_invalidate();
     }
 
     pub fn kind(&self, v: &Value) -> Option<Kind> {
@@ -663,6 +696,8 @@ impl Vm {
             }
         }
         // Ids are never reused: a stale reference must not reach a new object.
+        // Reserve `u32::MAX` for `CONTENTS_TOMBSTONE` and wire sentinels.
+        assert!(self.objs.len() < u32::MAX as usize, "ObjId space exhausted");
         if let Some(counts) = &mut self.flight_counts {
             counts.add(obj.ty.index());
         }
@@ -1289,10 +1324,26 @@ impl Vm {
             self.world_by_kind[kind as usize].remove(id);
             self.world_atom_count = self.world_atom_count.saturating_sub(1);
         }
-        if let (Some(counts), Some(obj)) = (&mut self.flight_counts, &self.objs[id.0 as usize]) {
-            counts.remove(obj.ty.index());
+        #[cfg(test)]
+        if id.0 as usize >= self.objs.len() {
+            if let Some(obj) = self.test_high_objs.remove(&id) {
+                if let Some(counts) = &mut self.flight_counts {
+                    counts.remove(obj.ty.index());
+                }
+            }
+        } else {
+            if let (Some(counts), Some(obj)) = (&mut self.flight_counts, &self.objs[id.0 as usize]) {
+                counts.remove(obj.ty.index());
+            }
+            self.objs[id.0 as usize] = None;
         }
-        self.objs[id.0 as usize] = None;
+        #[cfg(not(test))]
+        {
+            if let (Some(counts), Some(obj)) = (&mut self.flight_counts, &self.objs[id.0 as usize]) {
+                counts.remove(obj.ty.index());
+            }
+            self.objs[id.0 as usize] = None;
+        }
         // Outgoing variables and containment edges are released below. Keep
         // the cache live so a deletion storm does not rebuild it per object.
         // These side tables own native resources, which otherwise outlive the

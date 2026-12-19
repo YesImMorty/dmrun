@@ -84,6 +84,169 @@ fn mark_slot_clean(slot_dirty: &mut Vec<Option<Option<[u32; 4]>>>, slot: usize) 
     slot_dirty[slot] = Some(Some([0, 0, 0, 0]));
 }
 
+/// Topological sort (Kahn) over `mp.live` with dependency-freeing tie-breaking.
+///
+/// Prefers ready referenced-target planes before unreferenced final visible planes, and among
+/// ready planes chooses the one whose execution immediately frees the most currently live
+/// producer slots (maximizing live referenced producers whose remaining consumer count drops
+/// to `0`), breaking ties deterministically by `*`-star rank and `plane_id`.
+pub(super) fn toposort_plane_dag(
+    mp: &mut MultiPlaneScratch,
+    masters: &HashMap<i32, Arc<PlaneMasterInfo>>,
+) {
+    mp.in_deg.clear();
+    for adj in mp.rev_adj.values_mut() {
+        adj.clear();
+    }
+    mp.rem_consumers.clear();
+    mp.ready.clear();
+    mp.order.clear();
+    mp.placed.clear();
+
+    for &pid in &mp.live {
+        mp.in_deg.insert(pid, 0);
+    }
+    for &pid in &mp.live {
+        if let Some(deps) = mp.deps_of.get(&pid) {
+            for &dep in deps {
+                if mp.live.contains(&dep) {
+                    *mp.in_deg.entry(pid).or_insert(0) += 1;
+                    mp.rev_adj.entry(dep).or_default().push(pid);
+                }
+            }
+        }
+    }
+    for (&dep, consumers) in &mp.rev_adj {
+        if !consumers.is_empty() {
+            mp.rem_consumers.insert(dep, consumers.len());
+        }
+    }
+    let star_rank = |pid: i32| -> u8 {
+        let is_star = masters
+            .get(&pid)
+            .and_then(|m| m.render_target.as_deref())
+            .is_some_and(|rt| rt.starts_with('*'));
+        if is_star { 0 } else { 1 }
+    };
+    for (&pid, &deg) in &mp.in_deg {
+        if deg == 0 {
+            mp.ready.push(pid);
+        }
+    }
+    while !mp.ready.is_empty() {
+        let best_idx = mp
+            .ready
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &pid)| {
+                let non_ref = u8::from(!mp.referenced_targets.contains(&pid));
+                let freed = mp.deps_of.get(&pid).map_or(0usize, |deps| {
+                    deps.iter()
+                        .filter(|&&dep| {
+                            mp.referenced_targets.contains(&dep)
+                                && mp.rem_consumers.get(&dep).copied() == Some(1)
+                        })
+                        .count()
+                });
+                (non_ref, std::cmp::Reverse(freed), star_rank(pid), pid)
+            })
+            .map(|(idx, _)| idx)
+            .unwrap();
+        let pid = mp.ready.swap_remove(best_idx);
+        mp.order.push(pid);
+        if let Some(deps) = mp.deps_of.get(&pid) {
+            for &dep in deps {
+                if let Some(rem) = mp.rem_consumers.get_mut(&dep) {
+                    *rem = rem.saturating_sub(1);
+                }
+            }
+        }
+        if let Some(consumers) = mp.rev_adj.get(&pid) {
+            for &c in consumers {
+                if let Some(d) = mp.in_deg.get_mut(&c) {
+                    *d = d.saturating_sub(1);
+                    if *d == 0 {
+                        mp.ready.push(c);
+                    }
+                }
+            }
+        }
+    }
+    if mp.order.len() < mp.live.len() {
+        mp.placed.extend(mp.order.iter().copied());
+        for &pid in &mp.all_planes {
+            if mp.live.contains(&pid) && !mp.placed.contains(&pid) {
+                mp.order.push(pid);
+            }
+        }
+    }
+}
+
+/// Assign offscreen texture slots to live referenced core `render_target` planes using
+/// liveness interval coloring, recycling slots immediately after their final consumer runs.
+///
+/// Reclaims slot `0` whenever `!use_world_hud_split` (since `scene_target_key` writes directly
+/// to `BgTexKey::Output` instead of `BgTexKey::PlaneTarget(0)`). Returns the next unused slot.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assign_referenced_plane_slots(
+    mp: &mut MultiPlaneScratch,
+    world_order: &[i32],
+    hud_order: &[i32],
+    plane_items: &HashMap<i32, Vec<PlaneDrawItem>>,
+    masters: &HashMap<i32, Arc<PlaneMasterInfo>>,
+    use_world_hud_split: bool,
+    slot_budget: PlaneSlotBudget,
+) -> usize {
+    let total_exec = world_order.len() + hud_order.len();
+    let mut next_slot = usize::from(use_world_hud_split);
+    mp.target_slot_map.clear();
+    mp.free_slots.clear();
+    mp.live_slots.clear();
+    for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
+        // Allocate producer slot BEFORE expiring dependencies read at `pos` so a plane
+        // never aliases the slot of any input dependency it consumes on the same step!
+        if mp.referenced_targets.contains(&pid)
+            && mp.prod_pos.get(&pid) == Some(&pos)
+            && !mp.identity_aliases.contains_key(&pid)
+        {
+            let has_items = plane_items.get(&pid).is_some_and(|v| !v.is_empty());
+            let alpha = masters.get(&pid).map_or(1.0, |m| m.alpha);
+            if has_items && alpha > 0.0 {
+                let slot = mp.free_slots.pop().or_else(|| {
+                    if next_slot < slot_budget.max_plane_slot_end {
+                        let s = next_slot;
+                        next_slot += 1;
+                        Some(s)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(slot) = slot {
+                    mp.target_slot_map.insert(pid, slot);
+                    let end_pos = mp
+                        .last_use
+                        .get(&pid)
+                        .copied()
+                        .filter(|&e| e >= pos)
+                        .unwrap_or(total_exec);
+                    mp.live_slots.push((slot, end_pos));
+                }
+            }
+        }
+        // Return slots whose final consumer has now executed.
+        let mut k = 0;
+        while k < mp.live_slots.len() {
+            if mp.live_slots[k].1 <= pos {
+                let (expired_slot, _) = mp.live_slots.swap_remove(k);
+                mp.free_slots.push(expired_slot);
+            } else {
+                k += 1;
+            }
+        }
+    }
+    next_slot
+}
+
 struct PreparedDirectRelay {
     direct_fullscreen: bool,
     pipe_idx: usize,
@@ -671,6 +834,7 @@ impl WgpuCompositor {
         for adj in mp.rev_adj.values_mut() {
             adj.clear();
         }
+        mp.rem_consumers.clear();
         mp.ready.clear();
         mp.order.clear();
         mp.placed.clear();
@@ -777,56 +941,9 @@ impl WgpuCompositor {
             }
         }
 
-        // 3. Topological sort (Kahn), scheduling ready `*`-star planes before visible scene planes
-        //    so consecutive simple visible planes coalesce into 1 render pass!
-        for &pid in &mp.live {
-            mp.in_deg.insert(pid, 0);
-        }
-        for &pid in &mp.live {
-            if let Some(deps) = mp.deps_of.get(&pid) {
-                for &dep in deps {
-                    if mp.live.contains(&dep) {
-                        *mp.in_deg.entry(pid).or_insert(0) += 1;
-                        mp.rev_adj.entry(dep).or_default().push(pid);
-                    }
-                }
-            }
-        }
-        let star_rank = |pid: i32, masters: &HashMap<i32, Arc<PlaneMasterInfo>>| -> u8 {
-            let is_star = masters
-                .get(&pid)
-                .and_then(|m| m.render_target.as_deref())
-                .is_some_and(|rt| rt.starts_with('*'));
-            if is_star { 0 } else { 1 }
-        };
-        for (&pid, &deg) in &mp.in_deg {
-            if deg == 0 {
-                mp.ready
-                    .insert((star_rank(pid, &self.cached_plane_masters), pid));
-            }
-        }
-        while let Some((_, pid)) = mp.ready.pop_first() {
-            mp.order.push(pid);
-            if let Some(consumers) = mp.rev_adj.get(&pid) {
-                for &c in consumers {
-                    if let Some(d) = mp.in_deg.get_mut(&c) {
-                        *d = d.saturating_sub(1);
-                        if *d == 0 {
-                            mp.ready
-                                .insert((star_rank(c, &self.cached_plane_masters), c));
-                        }
-                    }
-                }
-            }
-        }
-        if mp.order.len() < mp.live.len() {
-            mp.placed.extend(mp.order.iter().copied());
-            for &pid in &mp.all_planes {
-                if mp.live.contains(&pid) && !mp.placed.contains(&pid) {
-                    mp.order.push(pid);
-                }
-            }
-        }
+        // 3. Topological sort (Kahn) with dependency-freeing tie-breaking so intermediate
+        //    planes immediately recycle their dead producers' slots before unrelated leaves run!
+        toposort_plane_dag(&mut mp, &self.cached_plane_masters);
 
         // 4. Partition execution order into world vs pure-HUD when no paired `*Game rendering plate` exists
         //    BEFORE liveness slot assignment so lifetimes match actual execution order!
@@ -878,10 +995,11 @@ impl WgpuCompositor {
         //    same frame — cutting 20–30 dedicated full-res plane textures down to ~4–8 peak slots!
         //
         //    Layout:
-        //      0                    = world scene accumulator (non-tg multi-plane GI/Fog)
-        //      1..scratch_base      = live-aliased referenced plane targets + live sprite targets
-        //      scratch_base..+2     = 2 global non-recursive filter scratch slots (`s2`, `s3`)
-        //      scratch_base+2..     = 3 disjoint slots per recursion depth (`s0`, `s1`, `relay_cm`)
+        //      0 (only if `use_world_hud_split`) = world scene accumulator (non-tg multi-plane GI/Fog)
+        //      start..scratch_base               = live-aliased referenced plane targets + live sprite targets
+        //      scratch_base..+2                  = 2 global non-recursive filter scratch slots (`s2`, `s3`)
+        //      scratch_base+2..                  = 3 disjoint slots per recursion depth (`s0`, `s1`, `relay_cm`)
+        //      scratch_base+2+(depth_cap+1)*3    = optional `raw_light` slot (when GI + smooth_lighting)
         let total_exec = world_order.len() + hud_order.len();
         let prod_pos = &mut mp.prod_pos;
         prod_pos.clear();
@@ -1024,55 +1142,15 @@ impl WgpuCompositor {
             gi_enabled && settings.smooth_lighting && lighting_plane_id.is_some();
         let slot_budget =
             PlaneSlotBudget::for_tier(self.memory_tier, has_raw_light_slot, max_depth > 0);
-        let mut next_slot = 1usize;
-        let free_slots = &mut mp.free_slots;
-        free_slots.clear();
-        let live_slots = &mut mp.live_slots;
-        live_slots.clear();
-        for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
-            // Allocate producer slot BEFORE expiring dependencies read at `pos` so a plane
-            // never aliases the slot of any input dependency it consumes on the same step!
-            if mp.referenced_targets.contains(&pid)
-                && prod_pos.get(&pid) == Some(&pos)
-                && !mp.identity_aliases.contains_key(&pid)
-            {
-                let has_items = self
-                    .scratch_plane_items
-                    .get(&pid)
-                    .is_some_and(|v| !v.is_empty());
-                let alpha = self.cached_plane_masters.get(&pid).map_or(1.0, |m| m.alpha);
-                if has_items && alpha > 0.0 {
-                    let slot = free_slots.pop().or_else(|| {
-                        if next_slot < slot_budget.max_plane_slot_end {
-                            let s = next_slot;
-                            next_slot += 1;
-                            Some(s)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(slot) = slot {
-                        mp.target_slot_map.insert(pid, slot);
-                        let end_pos = last_use
-                            .get(&pid)
-                            .copied()
-                            .filter(|&e| e >= pos)
-                            .unwrap_or(total_exec);
-                        live_slots.push((slot, end_pos));
-                    }
-                }
-            }
-            // Return slots whose final consumer has now executed.
-            let mut k = 0;
-            while k < live_slots.len() {
-                if live_slots[k].1 <= pos {
-                    let (expired_slot, _) = live_slots.swap_remove(k);
-                    free_slots.push(expired_slot);
-                } else {
-                    k += 1;
-                }
-            }
-        }
+        let mut next_slot = assign_referenced_plane_slots(
+            &mut mp,
+            &world_order,
+            &hud_order,
+            &self.scratch_plane_items,
+            &self.cached_plane_masters,
+            use_world_hud_split,
+            slot_budget,
+        );
 
         // Collect all render_source target names actually referenced by LIVE planes so dead or
         // unreferenced `*` sprite targets do not allocate idle full-screen offscreen textures.
@@ -1110,8 +1188,9 @@ impl WgpuCompositor {
             next_slot += 1;
         }
         let scratch_base = next_slot;
-        // 2 global non-recursive filter scratch slots + 3 disjoint slots per group recursion depth,
-        // strictly bounded by `max_plane_targets_for_tier(self.memory_tier)` (<=12 Low/Standard, <=24 High).
+        // 2 global non-recursive filter scratch slots + 3 disjoint slots per group recursion depth
+        // (+ optional `raw_light`), soft-capped by tier (24 Low / 28 Standard / 36 High) and
+        // strictly bounded by `MAX_PLANE_TARGETS_HARD_CEILING` (48).
         let (depth_cap, total_slots) =
             slot_budget.finalize(scratch_base, max_depth, self.max_group_depth);
         self.ensure_plane_targets(device, total_slots);

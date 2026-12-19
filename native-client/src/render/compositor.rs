@@ -83,10 +83,18 @@ pub const IGPU_MAX_GROUP_DEPTH: usize = 4;
 const DISCRETE_GPU_MAX_GROUP_DEPTH: usize = 8;
 /// Consecutive frames of excess `plane_targets` before trimming idle slots back to live demand.
 const PLANE_TARGET_SHRINK_FRAMES: u32 = 60;
-/// Hard cap on full-res offscreen `plane_targets` slots on `High` VRAM GPUs.
-pub const MAX_PLANE_TARGETS_HIGH: usize = 24;
-/// Hard cap on full-res offscreen `plane_targets` slots on `Low`/`Standard` VRAM GPUs.
-pub const MAX_PLANE_TARGETS_STANDARD: usize = 12;
+/// Soft cap on full-res offscreen `plane_targets` slots on `Low` VRAM / integrated GPUs.
+/// Optional `*` sprite targets and extra nested-group recursion depth (`> 1`) stay within this cap;
+/// core `render_target` planes are never dropped until [`MAX_PLANE_TARGETS_HARD_CEILING`].
+pub const MAX_PLANE_TARGETS_LOW: usize = 24;
+/// Soft cap on full-res offscreen `plane_targets` slots on `Standard` VRAM GPUs.
+pub const MAX_PLANE_TARGETS_STANDARD: usize = 28;
+/// Soft cap on full-res offscreen `plane_targets` slots on `High` VRAM GPUs (6 GB+).
+pub const MAX_PLANE_TARGETS_HIGH: usize = 36;
+/// Strict upper safety ceiling on full-res offscreen `plane_targets` slots across all tiers.
+/// Guarantees core multi-Z TGstation/SS13 `render_target` plane graphs never silently drop planes
+/// while preventing runaway offscreen texture allocation.
+pub const MAX_PLANE_TARGETS_HARD_CEILING: usize = 48;
 /// Maximum resident BYOND filter `icon=` textures before LRU replacement.
 pub const MAX_FILTER_ICON_TEXTURES: usize = 128;
 /// Hard caps on sampler-bearing `wgpu::BindGroup` caches (sum = 384 << DX12's 2,048-sampler heap limit).
@@ -102,12 +110,13 @@ pub const FULL_RES_MAX_DROP_SHADOW_DILATE_R: u32 = 6;
 /// Minimum scissored pixel area (512×512) at which dilated `drop_shadow` routes through `filter_half_targets`.
 const HALF_RES_DILATE_SCISSOR_AREA_THRESHOLD: u64 = 262_144;
 
-/// Maximum offscreen `plane_targets` slots permitted for the active [`GpuMemoryTier`].
+/// Soft cap on offscreen `plane_targets` slots for the active [`GpuMemoryTier`].
 #[inline]
 pub fn max_plane_targets_for_tier(tier: GpuMemoryTier) -> usize {
     match tier {
         GpuMemoryTier::High => MAX_PLANE_TARGETS_HIGH,
-        GpuMemoryTier::Standard | GpuMemoryTier::Low => MAX_PLANE_TARGETS_STANDARD,
+        GpuMemoryTier::Standard => MAX_PLANE_TARGETS_STANDARD,
+        GpuMemoryTier::Low => MAX_PLANE_TARGETS_LOW,
     }
 }
 
@@ -132,35 +141,46 @@ pub fn should_use_half_res_drop_shadow(
     }
 }
 
-/// Compute safe slot budget for multi-plane `plane_targets` ensuring `total_slots <= max_slots`
-/// while preserving core plane targets first, sprite targets second (without starving group depth),
-/// and mandatory scratch slots last.
+/// Compute safe slot budget for multi-plane `plane_targets`:
+/// - Core `referenced_targets` planes ALWAYS receive a slot up to
+///   `MAX_PLANE_TARGETS_HARD_CEILING - min_scratch`, never silently dropped by tier soft caps.
+/// - Optional `*` sprite targets and extra nested-group recursion depth (`> 1`) stay bounded
+///   by the tier soft cap (`max_slots`), while preserving at least `depth_cap >= 1` whenever
+///   `max_depth > 0` and room remains under [`MAX_PLANE_TARGETS_HARD_CEILING`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaneSlotBudget {
+    /// Tier soft cap (`24` Low, `28` Standard, `36` High) constraining optional sprite targets
+    /// and extra group recursion depth beyond `depth_cap = 1`.
     pub max_slots: usize,
-    /// Exclusive upper bound on slot indices for core plane `render_target` producers (`1..max_plane_slot_end`).
+    /// Strict upper safety ceiling (`MAX_PLANE_TARGETS_HARD_CEILING`) bounding total allocation.
+    pub hard_ceiling: usize,
+    /// Exclusive upper bound on slot indices for core plane `render_target` producers
+    /// (`start_slot..max_plane_slot_end`), sized against `hard_ceiling - min_scratch`.
     pub max_plane_slot_end: usize,
-    /// Exclusive upper bound on slot indices for `*` sprite targets (`1..max_sprite_slot_end`).
+    /// Exclusive upper bound on slot indices for optional `*` sprite targets
+    /// (`start_slot..max_sprite_slot_end`), constrained by the tier soft cap without starving depth 1.
     pub max_sprite_slot_end: usize,
     pub raw_light_extra: usize,
 }
 
 impl PlaneSlotBudget {
     pub fn for_tier(tier: GpuMemoryTier, has_raw_light_slot: bool, wants_nested_groups: bool) -> Self {
-        let max_slots = max_plane_targets_for_tier(tier).max(6);
+        let hard_ceiling = MAX_PLANE_TARGETS_HARD_CEILING;
+        let max_slots = max_plane_targets_for_tier(tier).clamp(6, hard_ceiling);
         let raw_light_extra = usize::from(has_raw_light_slot);
         // Minimum mandatory scratch slots: 2 filter scratch (`s2`, `s3`) + 3 depth-0 slots + optional raw_light.
         let min_scratch = 2 + 3 + raw_light_extra;
-        // Reserve room for at least depth 1 (`+3` slots) before handing slots to `*` sprite targets.
+        // Reserve room for at least depth 1 (`+3` slots) before handing slots to optional `*` sprite targets.
         let pref_scratch = if wants_nested_groups && max_slots >= min_scratch + 4 {
             min_scratch + 3
         } else {
             min_scratch
         };
-        let max_plane_slot_end = max_slots.saturating_sub(min_scratch).max(1);
+        let max_plane_slot_end = hard_ceiling.saturating_sub(min_scratch).max(1);
         let max_sprite_slot_end = max_slots.saturating_sub(pref_scratch).max(1);
         Self {
             max_slots,
+            hard_ceiling,
             max_plane_slot_end,
             max_sprite_slot_end,
             raw_light_extra,
@@ -168,14 +188,23 @@ impl PlaneSlotBudget {
     }
 
     /// Finalize `(depth_cap, total_slots)` given the chosen `scratch_base` (`next_slot`).
+    ///
+    /// Guarantees `scratch_base + 2 + (depth_cap + 1) * 3 + raw_light_extra <= total_slots <= hard_ceiling`
+    /// whenever `scratch_base <= max_plane_slot_end`, and always keeps `depth_cap >= 1` when
+    /// `max_depth > 0 && max_group_depth > 0` if those 3 slots fit inside `hard_ceiling`.
     pub fn finalize(&self, scratch_base: usize, max_depth: usize, max_group_depth: usize) -> (usize, usize) {
-        let remaining_for_groups = self
-            .max_slots
-            .saturating_sub(scratch_base + 2 + self.raw_light_extra);
-        let max_fitting_depth = (remaining_for_groups / 3).saturating_sub(1);
-        let depth_cap = max_depth.min(max_group_depth).min(max_fitting_depth);
-        let total_slots = (scratch_base + 2 + (depth_cap + 1) * 3 + self.raw_light_extra)
-            .min(self.max_slots)
+        let base_fixed = scratch_base + 2 + self.raw_light_extra;
+        let remaining_soft = self.max_slots.saturating_sub(base_fixed);
+        let soft_fitting_depth = (remaining_soft / 3).saturating_sub(1);
+        let remaining_hard = self.hard_ceiling.saturating_sub(base_fixed);
+        let hard_fitting_depth = (remaining_hard / 3).saturating_sub(1);
+        let wanted_depth = max_depth.min(max_group_depth);
+        let min_group_depth = usize::from(wanted_depth > 0).min(hard_fitting_depth);
+        let depth_cap = wanted_depth
+            .min(soft_fitting_depth.max(min_group_depth))
+            .min(hard_fitting_depth);
+        let total_slots = (base_fixed + (depth_cap + 1) * 3)
+            .min(self.hard_ceiling)
             .max(6);
         (depth_cap, total_slots)
     }
@@ -689,7 +718,8 @@ struct MultiPlaneScratch {
     live_slots: Vec<(usize, usize)>,
     in_deg: HashMap<i32, usize>,
     rev_adj: HashMap<i32, Vec<i32>>,
-    ready: BTreeSet<(u8, i32)>,
+    rem_consumers: HashMap<i32, usize>,
+    ready: Vec<i32>,
     order: Vec<i32>,
     placed: HashSet<i32>,
     target_slot_map: HashMap<i32, usize>,
@@ -5868,7 +5898,7 @@ impl WgpuCompositor {
     }
 
     fn ensure_plane_targets(&mut self, device: &wgpu::Device, count: usize) {
-        let count = count.clamp(6, max_plane_targets_for_tier(self.memory_tier));
+        let count = count.clamp(6, MAX_PLANE_TARGETS_HARD_CEILING);
         let w = self.output_target.width;
         let h = self.output_target.height;
         if self
@@ -10789,25 +10819,348 @@ mod tests {
 
     #[test]
     fn plane_target_caps_and_slot_budget_stay_strictly_bounded() {
-        assert_eq!(max_plane_targets_for_tier(GpuMemoryTier::Low), 12);
-        assert_eq!(max_plane_targets_for_tier(GpuMemoryTier::Standard), 12);
-        assert_eq!(max_plane_targets_for_tier(GpuMemoryTier::High), 24);
+        assert_eq!(max_plane_targets_for_tier(GpuMemoryTier::Low), 24);
+        assert_eq!(max_plane_targets_for_tier(GpuMemoryTier::Standard), 28);
+        assert_eq!(max_plane_targets_for_tier(GpuMemoryTier::High), 36);
+        assert_eq!(MAX_PLANE_TARGETS_HARD_CEILING, 48);
 
         for tier in [GpuMemoryTier::Low, GpuMemoryTier::Standard, GpuMemoryTier::High] {
             for has_raw_light in [false, true] {
                 let budget = PlaneSlotBudget::for_tier(tier, has_raw_light, true);
+                let min_scratch = 2 + 3 + usize::from(has_raw_light);
+                assert_eq!(budget.hard_ceiling, MAX_PLANE_TARGETS_HARD_CEILING);
+                assert_eq!(budget.max_plane_slot_end, MAX_PLANE_TARGETS_HARD_CEILING - min_scratch);
                 assert!(budget.max_sprite_slot_end <= budget.max_plane_slot_end);
-                let (depth_cap, total_slots) =
+
+                // Even at maximum core plane pressure, total_slots stays <= hard_ceiling with zero OOB.
+                let (depth_at_max, total_at_max) =
                     budget.finalize(budget.max_plane_slot_end, 16, DISCRETE_GPU_MAX_GROUP_DEPTH);
                 assert!(
-                    total_slots <= budget.max_slots,
-                    "total_slots={total_slots} exceeded cap={} (tier={tier:?})",
-                    budget.max_slots
+                    total_at_max <= MAX_PLANE_TARGETS_HARD_CEILING,
+                    "total_slots={total_at_max} exceeded hard ceiling={MAX_PLANE_TARGETS_HARD_CEILING} (tier={tier:?})"
                 );
                 assert!(
-                    budget.max_plane_slot_end + 2 + (depth_cap + 1) * 3 + budget.raw_light_extra
-                        <= total_slots
+                    budget.max_plane_slot_end + 2 + (depth_at_max + 1) * 3 + budget.raw_light_extra
+                        <= total_at_max
                 );
+
+                // When core planes exceed the tier soft cap but still have room under the hard ceiling,
+                // depth_cap >= 1 is ALWAYS preserved so KEEP_TOGETHER/filter groups are never stripped.
+                let heavy_core_slots = budget.max_slots.saturating_sub(2);
+                let (depth_heavy, total_heavy) =
+                    budget.finalize(heavy_core_slots, 4, DISCRETE_GPU_MAX_GROUP_DEPTH);
+                assert!(
+                    depth_heavy >= 1,
+                    "expected depth_cap >= 1 for heavy core planes (tier={tier:?}, raw_light={has_raw_light})"
+                );
+                assert!(total_heavy <= MAX_PLANE_TARGETS_HARD_CEILING);
+                assert!(
+                    heavy_core_slots + 2 + (depth_heavy + 1) * 3 + budget.raw_light_extra
+                        <= total_heavy
+                );
+
+                // Under normal demand within soft cap, total_slots stays within tier soft cap.
+                let (depth_normal, total_normal) =
+                    budget.finalize(budget.max_sprite_slot_end, 16, DISCRETE_GPU_MAX_GROUP_DEPTH);
+                assert!(depth_normal >= 1);
+                assert!(
+                    total_normal <= budget.max_slots,
+                    "normal total_slots={total_normal} exceeded soft cap={} (tier={tier:?})",
+                    budget.max_slots
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tianguan_full_plane_dag_drops_zero_core_planes_across_all_tiers() {
+        const EMISSIVE: i32 = -46;
+        const SPACE: i32 = -45;
+        const PARALLAX: i32 = -44;
+        const FLOOR: i32 = -43;
+        const WALL: i32 = -42;
+        const GAME: i32 = -41;
+        const ABOVE_GAME: i32 = -40;
+        const RENDER_PLANE_GAME_WORLD: i32 = -35;
+        const LIGHTING: i32 = -30;
+        const O_LIGHT: i32 = -29;
+        const R_TURF_LIGHT: i32 = -25;
+        const R_EMISSIVE: i32 = -24;
+        const R_BLOOM_MASK: i32 = -23;
+        const R_BLOOM: i32 = -22;
+        const R_SPEC_MASK: i32 = -21;
+        const R_UNLIT: i32 = -20;
+        const R_O_LIGHT: i32 = -19;
+        const R_LIGHTING: i32 = -18;
+        const R_LIGHT_MASK: i32 = -17;
+        const R_SPEC: i32 = -16;
+        const HUD: i32 = 10;
+        const ABOVE_HUD: i32 = 11;
+        const R_GAME: i32 = 20;
+        const R_NON_GAME: i32 = 21;
+        const R_MASTER: i32 = 22;
+
+        let planes: &[(i32, Option<&str>, &[i32])] = &[
+            (EMISSIVE, Some("*EMISSIVE"), &[]),
+            (SPACE, Some("*SPACE"), &[]),
+            (PARALLAX, Some("*PARALLAX"), &[]),
+            (FLOOR, Some("*FLOOR"), &[]),
+            (WALL, Some("*WALL"), &[]),
+            (GAME, Some("*GAME"), &[]),
+            (ABOVE_GAME, Some("*ABOVE_GAME"), &[]),
+            (
+                RENDER_PLANE_GAME_WORLD,
+                Some("*RENDER_PLANE_GAME_WORLD"),
+                &[SPACE, PARALLAX, FLOOR, WALL, GAME, ABOVE_GAME],
+            ),
+            (LIGHTING, Some("*LIGHTING"), &[]),
+            (O_LIGHT, Some("*O_LIGHT"), &[]),
+            (R_TURF_LIGHT, Some("*R_TURF_LIGHT"), &[FLOOR, LIGHTING]),
+            (R_EMISSIVE, Some("*R_EMISSIVE"), &[EMISSIVE]),
+            (R_BLOOM_MASK, Some("*R_BLOOM_MASK"), &[R_EMISSIVE]),
+            (R_BLOOM, Some("*R_BLOOM"), &[R_EMISSIVE, R_BLOOM_MASK]),
+            (R_SPEC_MASK, Some("*R_SPEC_MASK"), &[R_EMISSIVE]),
+            (
+                R_UNLIT,
+                Some("*RENDER_PLANE_UNLIT_GAME"),
+                &[RENDER_PLANE_GAME_WORLD],
+            ),
+            (R_O_LIGHT, Some("*R_O_LIGHT"), &[O_LIGHT]),
+            (
+                R_LIGHTING,
+                Some("*RENDER_PLANE_LIGHTING"),
+                &[LIGHTING, R_TURF_LIGHT, R_EMISSIVE, R_O_LIGHT],
+            ),
+            (R_LIGHT_MASK, Some("*R_LIGHT_MASK"), &[R_LIGHTING]),
+            (
+                R_SPEC,
+                Some("*R_SPEC"),
+                &[RENDER_PLANE_GAME_WORLD, R_SPEC_MASK, R_LIGHTING],
+            ),
+            (HUD, Some("*HUD"), &[]),
+            (ABOVE_HUD, Some("*ABOVE_HUD"), &[]),
+            (
+                R_GAME,
+                Some("*RENDER_PLANE_GAME"),
+                &[
+                    RENDER_PLANE_GAME_WORLD,
+                    R_UNLIT,
+                    R_LIGHTING,
+                    R_LIGHT_MASK,
+                    R_BLOOM,
+                    R_SPEC,
+                ],
+            ),
+            (R_NON_GAME, Some("*R_NON_GAME"), &[HUD, ABOVE_HUD]),
+            (R_MASTER, None, &[R_GAME, R_NON_GAME]),
+        ];
+        assert_eq!(planes.len(), 25);
+
+        let mut masters: HashMap<i32, Arc<PlaneMasterInfo>> = HashMap::new();
+        let mut plane_items: HashMap<i32, Vec<PlaneDrawItem>> = HashMap::new();
+        let mut target_names: HashMap<i32, String> = HashMap::new();
+        for &(pid, rt, _) in planes {
+            if let Some(name) = rt {
+                target_names.insert(pid, name.to_string());
+            }
+            masters.insert(
+                pid,
+                Arc::new(PlaneMasterInfo {
+                    plane_id: pid,
+                    render_target: rt.map(str::to_string),
+                    blend_mode: 0,
+                    alpha: 1.0,
+                    color: None,
+                    transform: None,
+                    filters: Vec::new(),
+                }),
+            );
+        }
+        for &(pid, _, deps) in planes {
+            let mut items = Vec::new();
+            if deps.is_empty() {
+                items.push(PlaneDrawItem::Sprites {
+                    blend_bucket: 0,
+                    range: 0..1,
+                });
+            } else {
+                for &dep in deps {
+                    items.push(build_relay_draw_item(
+                        target_names[&dep].clone(),
+                        0,
+                        1.0,
+                        None,
+                        [0.0, 0.0],
+                        None,
+                        [480.0, 480.0],
+                    ));
+                }
+            }
+            plane_items.insert(pid, items);
+        }
+
+        for tier in [GpuMemoryTier::Low, GpuMemoryTier::Standard, GpuMemoryTier::High] {
+            let max_group_depth = if tier == GpuMemoryTier::Low {
+                IGPU_MAX_GROUP_DEPTH
+            } else {
+                DISCRETE_GPU_MAX_GROUP_DEPTH
+            };
+            for has_raw_light in [false, true] {
+                for use_world_hud_split in [false, true] {
+                    let mut mp = MultiPlaneScratch::default();
+                    for &(pid, rt, deps) in planes {
+                        mp.all_planes.insert(pid);
+                        if let Some(name) = rt {
+                            mp.target_to_plane.insert(name.to_string(), pid);
+                        }
+                        mp.deps_of.insert(pid, deps.to_vec());
+                    }
+
+                    // Backward reachability BFS from visible root `R_MASTER`.
+                    mp.live.insert(R_MASTER);
+                    mp.bfs.push_back(R_MASTER);
+                    while let Some(pid) = mp.bfs.pop_front() {
+                        if let Some(deps) = mp.deps_of.get(&pid) {
+                            for &dep in deps {
+                                mp.referenced_targets.insert(dep);
+                                if mp.live.insert(dep) {
+                                    mp.bfs.push_back(dep);
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(mp.live.len(), 25);
+                    assert_eq!(mp.referenced_targets.len(), 24);
+
+                    planes::toposort_plane_dag(&mut mp, &masters);
+                    assert_eq!(mp.order.len(), 25);
+
+                    // Verify topological validity (every dependency executes before its consumer).
+                    let order_pos: HashMap<i32, usize> = mp
+                        .order
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &p)| (p, i))
+                        .collect();
+                    for &(pid, _, deps) in planes {
+                        for &dep in deps {
+                            assert!(
+                                order_pos[&dep] < order_pos[&pid],
+                                "dependency {dep} must precede consumer {pid} in Kahn order"
+                            );
+                        }
+                    }
+
+                    let mut world_order: Vec<i32> = mp
+                        .order
+                        .iter()
+                        .copied()
+                        .filter(|p| mp.referenced_targets.contains(p))
+                        .collect();
+                    world_order.push(R_MASTER);
+                    let hud_order: Vec<i32> = Vec::new();
+
+                    mp.prod_pos.clear();
+                    for (pos, &pid) in world_order.iter().enumerate() {
+                        mp.prod_pos.entry(pid).or_insert(pos);
+                    }
+                    mp.last_use.clear();
+                    for (pos, &pid) in world_order.iter().enumerate() {
+                        if let Some(deps) = mp.deps_of.get(&pid) {
+                            for &dep in deps {
+                                let e = mp.last_use.entry(dep).or_insert(pos);
+                                if pos > *e {
+                                    *e = pos;
+                                }
+                            }
+                        }
+                    }
+                    if has_raw_light {
+                        let gi_end = mp.prod_pos[&R_GAME];
+                        for extra in [R_LIGHTING, R_EMISSIVE] {
+                            let e = mp.last_use.entry(extra).or_insert(gi_end);
+                            if gi_end > *e {
+                                *e = gi_end;
+                            }
+                        }
+                    }
+
+                    let budget = PlaneSlotBudget::for_tier(tier, has_raw_light, true);
+                    let scratch_base = planes::assign_referenced_plane_slots(
+                        &mut mp,
+                        &world_order,
+                        &hud_order,
+                        &plane_items,
+                        &masters,
+                        use_world_hud_split,
+                        budget,
+                    );
+                    let (depth_cap, total_slots) = budget.finalize(scratch_base, 3, max_group_depth);
+
+                    // ZERO core planes may be dropped on ANY memory tier!
+                    assert_eq!(
+                        mp.target_slot_map.len(),
+                        mp.referenced_targets.len(),
+                        "dropped core planes on tier={tier:?} raw_light={has_raw_light} split={use_world_hud_split}"
+                    );
+
+                    // Core gameplay plates must all hold valid distinct slots at R_GAME consumption.
+                    let s_world = mp.target_slot_map[&RENDER_PLANE_GAME_WORLD];
+                    let s_unlit = mp.target_slot_map[&R_UNLIT];
+                    let s_light = mp.target_slot_map[&R_LIGHTING];
+                    let s_game = mp.target_slot_map[&R_GAME];
+                    let distinct_core: HashSet<usize> = [s_world, s_unlit, s_light, s_game].into_iter().collect();
+                    assert_eq!(
+                        distinct_core.len(),
+                        4,
+                        "GAME_WORLD({s_world}), UNLIT({s_unlit}), LIGHTING({s_light}), R_GAME({s_game}) must hold distinct live slots"
+                    );
+
+                    // No two simultaneously live planes may ever alias the same texture slot.
+                    let assigned: Vec<(i32, usize)> = mp
+                        .target_slot_map
+                        .iter()
+                        .map(|(&p, &s)| (p, s))
+                        .collect();
+                    for i in 0..assigned.len() {
+                        let (pa, sa) = assigned[i];
+                        assert!(sa < scratch_base && sa < total_slots);
+                        let (a_start, a_end) = (mp.prod_pos[&pa], mp.last_use[&pa]);
+                        for &(pb, sb) in &assigned[i + 1..] {
+                            let (b_start, b_end) = (mp.prod_pos[&pb], mp.last_use[&pb]);
+                            if a_start <= b_end && b_start <= a_end {
+                                assert_ne!(
+                                    sa, sb,
+                                    "overlapping planes {pa} [{a_start}..={a_end}] and {pb} [{b_start}..={b_end}] aliased slot {sa}"
+                                );
+                            }
+                        }
+                    }
+
+                    // Slot 0 reclamation check: reused when !use_world_hud_split, reserved otherwise.
+                    let uses_slot_0 = mp.target_slot_map.values().any(|&s| s == 0);
+                    assert_eq!(
+                        uses_slot_0, !use_world_hud_split,
+                        "slot 0 reclamation mismatch for use_world_hud_split={use_world_hud_split}"
+                    );
+
+                    // Group depth >= 1 and strict OOB safety on every tier!
+                    assert!(
+                        depth_cap >= 1,
+                        "expected depth_cap >= 1 on tier={tier:?} (got {depth_cap})"
+                    );
+                    assert!(total_slots <= MAX_PLANE_TARGETS_HARD_CEILING);
+                    assert!(
+                        scratch_base + 2 + (depth_cap + 1) * 3 + budget.raw_light_extra
+                            <= total_slots
+                    );
+                    // Dependency-freeing Kahn tie-breaking keeps peak live slots compact.
+                    let peak_live = scratch_base - usize::from(use_world_hud_split);
+                    assert!(
+                        peak_live <= 14,
+                        "expected Kahn dependency-freeing order to keep peak_live <= 14 (got {peak_live})"
+                    );
+                }
             }
         }
     }

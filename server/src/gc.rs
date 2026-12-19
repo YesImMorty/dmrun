@@ -342,8 +342,55 @@ impl TemporaryAliases {
     }
 }
 
+/// Sparse reference counts for DM-owned storage. Keyed by `ObjId` so memory
+/// and census rebuilds scale with live referenced objects rather than
+/// `vm.objs.len()` (which grows monotonically across long rounds).
+#[derive(Default)]
+pub(crate) struct StoredObjCounts {
+    counts: HashMap<ObjId, u32>,
+}
+
+impl StoredObjCounts {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            counts: HashMap::with_capacity_and_hasher(cap, Default::default()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn count(&self, id: ObjId) -> u32 {
+        self.counts.get(&id).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn retain(&mut self, id: ObjId) {
+        let count = self.counts.entry(id).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    /// Returns true when the object's stored reference count dropped to zero
+    /// (or was already zero), so the caller should queue it as a GC candidate.
+    #[inline]
+    pub(crate) fn release(&mut self, id: ObjId) -> bool {
+        use std::collections::hash_map::Entry;
+        if let Entry::Occupied(mut entry) = self.counts.entry(id) {
+            let count = entry.get_mut();
+            if *count > 1 {
+                *count -= 1;
+                return false;
+            }
+            entry.remove();
+        }
+        true
+    }
+
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        self.counts.capacity() * (std::mem::size_of::<(ObjId, u32)>() + 1)
+    }
+}
+
 struct Census {
-    counts: Vec<u32>,
+    counts: StoredObjCounts,
     expr_counts: HashMap<usize, u32>,
     list_refs: HashMap<usize, ListCounts>,
     pointer_refs: HashMap<usize, usize>,
@@ -374,11 +421,7 @@ fn contains_list_cycle_through(start: &ListRef) -> bool {
 impl Census {
     #[inline]
     fn add(&mut self, id: ObjId) {
-        let idx = id.0 as usize;
-        if idx >= self.counts.len() {
-            self.counts.resize(idx + 1, 0);
-        }
-        self.counts[idx] = self.counts[idx].saturating_add(1);
+        self.counts.retain(id);
     }
 
     #[inline]
@@ -558,10 +601,33 @@ impl Census {
         }
     }
 
+    fn scan_obj(&mut self, vm: &Vm, id: ObjId, object: &crate::interp::Obj) {
+        for (name, value) in &object.vars.own {
+            if !vm.gc_weak_var(object.ty, *name, value) {
+                self.value(vm, value);
+            }
+        }
+        if let Some(loc) = object.loc {
+            self.add(loc);
+        }
+        if id != vm.world {
+            for contents in object.contents.iter() {
+                self.add(contents);
+            }
+        }
+        if object.vars.get_sym(crate::interp::sym::TAG).is_some_and(|tag| matches!(tag, Value::Text(text) if !text.is_empty())) {
+            self.add(id);
+        }
+        if object.kind == Kind::Mob && object.vars.get_sym(crate::interp::sym::KEY).is_some_and(|key| matches!(key, Value::Text(text) if !text.is_empty())) {
+            self.add(id);
+        }
+    }
+
     fn new(vm: &Vm) -> Self {
         let census_start = crate::flight_recorder::enabled().then(Instant::now);
+        let live_objs = vm.objs.len().saturating_sub(vm.deleted_count);
         let mut census = Self {
-            counts: vec![0; vm.objs.len()],
+            counts: StoredObjCounts::with_capacity(live_objs),
             expr_counts: HashMap::default(),
             list_refs: HashMap::default(),
             pointer_refs: HashMap::default(),
@@ -615,26 +681,11 @@ impl Census {
         // semantics rather than BYOND's reference-counting semantics.
         for (index, object) in vm.objs.iter().enumerate() {
             let Some(object) = object else { continue };
-            let id = ObjId(index as u32);
-            for (name, value) in &object.vars.own {
-                if !vm.gc_weak_var(object.ty, *name, value) {
-                    census.value(vm, value);
-                }
-            }
-            if let Some(loc) = object.loc {
-                census.add(loc);
-            }
-            if id != vm.world {
-                for contents in object.contents.iter() {
-                    census.add(contents);
-                }
-            }
-            if object.vars.get_sym(crate::interp::sym::TAG).is_some_and(|tag| matches!(tag, Value::Text(text) if !text.is_empty())) {
-                census.add(id);
-            }
-            if object.kind == Kind::Mob && object.vars.get_sym(crate::interp::sym::KEY).is_some_and(|key| matches!(key, Value::Text(text) if !text.is_empty())) {
-                census.add(id);
-            }
+            census.scan_obj(vm, ObjId(index as u32), object);
+        }
+        #[cfg(test)]
+        for (&id, object) in &vm.test_high_objs {
+            census.scan_obj(vm, id, object);
         }
 
         // Unreachable list cycles keep their outgoing edges in BYOND, just
@@ -698,10 +749,7 @@ impl Vm {
             return;
         }
         if let (Some(counts), Some(expr)) = (&self.gc_counts, &self.gc_expr_counts) {
-            let idx = id.0 as usize;
-            if counts.get(idx).copied().unwrap_or(0) != 0
-                || expr.count(id) != 0
-            {
+            if counts.count(id) != 0 || expr.count(id) != 0 {
                 return;
             }
         }
@@ -884,24 +932,14 @@ impl Vm {
     #[inline]
     pub(crate) fn gc_retain_id(&mut self, id: ObjId) {
         if let Some(counts) = &mut self.gc_counts {
-            let idx = id.0 as usize;
-            if idx >= counts.len() {
-                counts.resize(idx + 1, 0);
-            }
-            counts[idx] = counts[idx].saturating_add(1);
+            counts.retain(id);
         }
     }
 
     #[inline]
     pub(crate) fn gc_release_id(&mut self, id: ObjId) {
-        if let Some(counts) = &mut self.gc_counts {
-            let idx = id.0 as usize;
-            if let Some(count) = counts.get_mut(idx) {
-                *count = count.saturating_sub(1);
-                if *count != 0 {
-                    return;
-                }
-            }
+        if self.gc_counts.as_mut().is_some_and(|counts| !counts.release(id)) {
+            return;
         }
         self.gc_queue_candidate(id);
     }
@@ -1353,7 +1391,7 @@ impl Vm {
     #[inline]
     fn gc_count(&mut self, id: ObjId) -> usize {
         self.ensure_gc_census();
-        self.gc_counts.as_ref().unwrap().get(id.0 as usize).copied().unwrap_or(0) as usize
+        self.gc_counts.as_ref().unwrap().count(id) as usize
     }
 
     #[inline]
@@ -1429,17 +1467,24 @@ impl Vm {
                     .join(" <- ")
             })
         }
-        let check_counts = |vm: &Vm, label: &str, c: &[u32], a: &[u32], diffs: &mut usize, stack_cache: &mut Option<String>| {
-            let n = c.len().max(a.len());
-            for idx in 0..n {
-                let cv = c.get(idx).copied().unwrap_or(0);
-                let av = a.get(idx).copied().unwrap_or(0);
+        let check_counts = |vm: &Vm, label: &str, c: &StoredObjCounts, a: &StoredObjCounts, diffs: &mut usize, stack_cache: &mut Option<String>| {
+            for (&id, &cv) in &c.counts {
+                let av = a.count(id);
                 if cv != av {
                     let stack_s = format_stack(vm, stack_cache);
-                    let ty = vm.objs.get(idx).and_then(|o| o.as_ref()).map(|o| vm.type_path(o.ty).to_string()).unwrap_or_else(|| "<deleted>".into());
-                    eprintln!("[gc-verify] {label} COUNT DRIFT id={idx} ({ty}): cached={cv} actual={av} | stack={stack_s}");
+                    let ty = vm.obj(id).map(|o| vm.type_path(o.ty).to_string()).unwrap_or_else(|| "<deleted>".into());
+                    eprintln!("[gc-verify] {label} COUNT DRIFT id={} ({ty}): cached={cv} actual={av} | stack={stack_s}", id.0);
                     *diffs += 1;
-                    if *diffs >= 5 { break; }
+                    if *diffs >= 5 { return; }
+                }
+            }
+            for (&id, &av) in &a.counts {
+                if !c.counts.contains_key(&id) {
+                    let stack_s = format_stack(vm, stack_cache);
+                    let ty = vm.obj(id).map(|o| vm.type_path(o.ty).to_string()).unwrap_or_else(|| "<deleted>".into());
+                    eprintln!("[gc-verify] {label} COUNT DRIFT id={} ({ty}): cached=0 actual={av} | stack={stack_s}", id.0);
+                    *diffs += 1;
+                    if *diffs >= 5 { return; }
                 }
             }
         };
@@ -1696,5 +1741,51 @@ mod count_tests {
         for id in ids {
             assert!(vm.obj(id).is_none(), "object {id:?} should be collected");
         }
+    }
+
+    #[test]
+    fn sparse_stored_obj_counts_handles_high_obj_ids_without_dense_allocation() {
+        let mut counts = StoredObjCounts::default();
+        let a = ObjId(0x0993_cc2e);
+        let b = ObjId(0x7fff_fffe);
+
+        assert_eq!(counts.count(a), 0);
+        counts.retain(a);
+        counts.retain(a);
+        counts.retain(b);
+        assert_eq!(counts.count(a), 2);
+        assert_eq!(counts.count(b), 1);
+        assert!(
+            counts.approx_heap_bytes() < 4096,
+            "sparse stored counts must stay O(live), got {} bytes",
+            counts.approx_heap_bytes()
+        );
+
+        assert!(!counts.release(a));
+        assert_eq!(counts.count(a), 1);
+        assert!(counts.release(a));
+        assert_eq!(counts.count(a), 0);
+        assert!(counts.release(a));
+        assert!(counts.release(b));
+        assert!(counts.counts.is_empty());
+
+        // End-to-end census + retain/release + GC verification with high ObjIds.
+        let ctx = Box::leak(Box::new(dm::Context::default()));
+        let tree = Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins()));
+        let mut vm = Vm::new(ctx, tree, std::path::PathBuf::from("."), Default::default());
+        vm.gc_verify_override = Some((1, true));
+        let datum_ty = vm.find_type("/datum").unwrap();
+        let raw = vm.instantiate(datum_ty).unwrap();
+        vm.test_relocate_obj(raw, a);
+
+        let key = vm.intern("high_ref");
+        vm.globals.insert(key, Value::Ref(a));
+        assert_eq!(vm.reference_count(a), 1);
+        assert!(vm.gc_counts.as_ref().unwrap().approx_heap_bytes() < 4096);
+
+        let removed = vm.globals.remove(&key).unwrap();
+        vm.gc_release(&removed);
+        vm.collect_garbage().unwrap();
+        assert!(vm.obj(a).is_none(), "high-ID datum must collect cleanly once unreferenced");
     }
 }

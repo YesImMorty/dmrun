@@ -38,6 +38,8 @@ impl Vm {
             ty_database: None,
             ty_regex: None,
             objs: Vec::new(),
+            #[cfg(test)]
+            test_high_objs: HashMap::default(),
             flight_counts: crate::flight_recorder::enabled().then(Default::default),
             empty_name: Text::plain(""),
             deleted_count: 0,

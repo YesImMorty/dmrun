@@ -3180,7 +3180,7 @@ impl Vm {
     #[inline(always)]
     fn vm_is_plain_field_obj(&self, base: &Value) -> bool {
         let Value::Ref(id) = base else { return false };
-        let Some(obj) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) else {
+        let Some(obj) = self.obj(*id) else {
             return false;
         };
         obj.kind.is_atom()
@@ -3195,7 +3195,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn vm_read_num_field_ic(&self, cp: &CProc, ic_idx: u32, base: &Value) -> Option<f32> {
         let Value::Ref(id) = base else { return None };
-        let obj = self.objs.get(id.0 as usize)?.as_deref()?;
+        let obj = self.obj(*id)?;
         if !obj.kind.is_atom()
             && !(obj.kind == Kind::Datum
                 && (self.type_flags.get(obj.ty.index()).copied().unwrap_or(0)
@@ -3263,7 +3263,10 @@ impl Vm {
         let Value::Ref(id) = base else {
             return self.get_var_sym(base, name);
         };
-        let Some(obj) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) else {
+        let obj = self.objs.get(id.0 as usize).and_then(|o| o.as_deref());
+        #[cfg(test)]
+        let obj = obj.or_else(|| self.test_high_objs.get(id).map(|o| o.as_ref()));
+        let Some(obj) = obj else {
             return self.get_var_sym(if frame_receiver { &Value::Null } else { base }, name);
         };
         let ty = obj.ty;
@@ -3347,7 +3350,10 @@ impl Vm {
         let (name, flags) = cp.field_ics.read(ic_idx as usize, |ic| (ic.sym, ic.flags));
         if (flags & FIELD_IC_PLAIN_WRITE) != 0 && !crate::interp::trace_write_active() {
             if let Value::Ref(id) = base {
-                if let Some(obj) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) {
+                let obj = self.objs.get(id.0 as usize).and_then(|o| o.as_deref());
+                #[cfg(test)]
+                let obj = obj.or_else(|| self.test_high_objs.get(&id).map(|o| o.as_ref()));
+                if let Some(obj) = obj {
                     let ty = obj.ty;
                     let kind = obj.kind;
                     if kind.is_atom()

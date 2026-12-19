@@ -1,16 +1,16 @@
 //! Build script for `dmrun-client`.
 //!
 //! When targeting Windows (`CARGO_CFG_TARGET_OS == "windows"`), compiles a
-//! minimal Win32 resource script referencing
-//! `../tools/installers/windows/dmrun-client.ico` and links the resulting
-//! resource object directly into `dmrun-client.exe` (and helper binaries) so
-//! Windows Explorer, Taskbar, Alt+Tab, Task Manager, and shortcuts all display
-//! the warm amber/copper orbital DMRun icon.
+//! Win32 resource script embedding `VS_VERSION_INFO` (so Task Manager displays
+//! `DMRun Client` branding and version metadata) and
+//! `../tools/installers/windows/dmrun-client.ico` directly into
+//! `dmrun-client.exe` (and helper binaries) so Windows Explorer, Taskbar,
+//! Alt+Tab, Task Manager, and shortcuts all display the warm amber/copper
+//! orbital DMRun icon.
 //!
 //! Gracefully no-ops on Linux/macOS targets, when `DMRUN_SKIP_WIN_ICON=1`,
-//! when the `.ico` file is absent, or if no resource compiler (`windres`,
-//! `x86_64-w64-mingw32-windres`, `llvm-windres`, `rc.exe`, `llvm-rc`) is
-//! installed on the build host.
+//! or if no resource compiler (`windres`, `x86_64-w64-mingw32-windres`,
+//! `llvm-windres`, `rc.exe`, `llvm-rc`) is installed on the build host.
 
 use std::env;
 use std::fs;
@@ -21,6 +21,7 @@ const ICO_REL_PATH: &str = "../tools/installers/windows/dmrun-client.ico";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed={ICO_REL_PATH}");
     println!("cargo:rerun-if-env-changed=WINDRES");
     println!("cargo:rerun-if-env-changed=DMRUN_SKIP_WIN_ICON");
@@ -39,29 +40,34 @@ fn main() {
         return;
     };
 
+    // Stage `.ico` (when present) and `.rc` inside OUT_DIR and run the resource
+    // compiler with `current_dir(&out_dir)` so the `.rc` file uses a plain
+    // relative filename (avoiding Windows backslash escaping and spaces bugs).
     let ico_path = manifest_dir.join(ICO_REL_PATH);
-    if !ico_path.is_file() {
+    let include_icon = if ico_path.is_file() {
+        let staged_ico = out_dir.join("dmrun-client.ico");
+        match fs::copy(&ico_path, &staged_ico) {
+            Ok(_) => true,
+            Err(err) => {
+                println!(
+                    "cargo:warning=dmrun-client: failed to stage {}: {err}",
+                    ico_path.display()
+                );
+                false
+            }
+        }
+    } else {
         println!(
-            "cargo:warning=dmrun-client: Windows icon not found at {}, skipping PE icon embed",
+            "cargo:warning=dmrun-client: Windows icon not found at {}, embedding VS_VERSION_INFO only",
             ico_path.display()
         );
-        return;
-    }
+        false
+    };
 
-    // Stage both `.ico` and `.rc` inside OUT_DIR and run the resource compiler
-    // with `current_dir(&out_dir)` so the `.rc` file uses a plain relative
-    // filename (avoiding Windows backslash escaping and path-with-spaces bugs).
-    let staged_ico = out_dir.join("dmrun-client.ico");
-    if let Err(err) = fs::copy(&ico_path, &staged_ico) {
-        println!(
-            "cargo:warning=dmrun-client: failed to stage {}: {err}",
-            ico_path.display()
-        );
-        return;
-    }
-
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let rc_content = build_rc_script(include_icon, &pkg_version);
     let rc_path = out_dir.join("dmrun-client.rc");
-    if let Err(err) = fs::write(&rc_path, "1 ICON \"dmrun-client.ico\"\n") {
+    if let Err(err) = fs::write(&rc_path, rc_content) {
         println!(
             "cargo:warning=dmrun-client: failed to write {}: {err}",
             rc_path.display()
@@ -91,6 +97,73 @@ fn main() {
             );
         }
     }
+}
+
+fn parse_version_quad(pkg_version: &str) -> (u16, u16, u16, u16) {
+    let core = pkg_version.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let parse_part = |s: Option<&str>| -> u16 { s.and_then(|v| v.parse::<u16>().ok()).unwrap_or(0) };
+    (
+        parse_part(parts.next()),
+        parse_part(parts.next()),
+        parse_part(parts.next()),
+        0,
+    )
+}
+
+fn sanitize_rc_ascii(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c.is_ascii_graphic() || c == ' ')
+        .filter(|&c| c != '"' && c != '\\')
+        .collect()
+}
+
+/// Generate a pure-ASCII Win32 `.rc` script compatible with both MSVC `rc.exe`/`llvm-rc`
+/// and GNU/LLVM `windres` (without requiring `#include <winver.h>`).
+fn build_rc_script(include_icon: bool, pkg_version: &str) -> String {
+    let (major, minor, patch, build) = parse_version_quad(pkg_version);
+    let file_version_str = format!("{major}.{minor}.{patch}.{build}");
+    let product_version_raw = sanitize_rc_ascii(pkg_version);
+    let product_version_str = if product_version_raw.is_empty() {
+        format!("{major}.{minor}.{patch}")
+    } else {
+        product_version_raw
+    };
+
+    let mut rc = String::new();
+    if include_icon {
+        rc.push_str("1 ICON \"dmrun-client.ico\"\n\n");
+    }
+    rc.push_str(&format!(
+        "1 VERSIONINFO\n\
+         FILEVERSION {major},{minor},{patch},{build}\n\
+         PRODUCTVERSION {major},{minor},{patch},{build}\n\
+         FILEFLAGSMASK 0x3f\n\
+         FILEFLAGS 0x0\n\
+         FILEOS 0x40004\n\
+         FILETYPE 0x1\n\
+         FILESUBTYPE 0x0\n\
+         BEGIN\n\
+             BLOCK \"StringFileInfo\"\n\
+             BEGIN\n\
+                 BLOCK \"040904B0\"\n\
+                 BEGIN\n\
+                     VALUE \"CompanyName\", \"DMRun\"\n\
+                     VALUE \"FileDescription\", \"DMRun Client\"\n\
+                     VALUE \"FileVersion\", \"{file_version_str}\"\n\
+                     VALUE \"InternalName\", \"dmrun-client\"\n\
+                     VALUE \"OriginalFilename\", \"dmrun-client.exe\"\n\
+                     VALUE \"ProductName\", \"DMRun\"\n\
+                     VALUE \"ProductVersion\", \"{product_version_str}\"\n\
+                 END\n\
+             END\n\
+             BLOCK \"VarFileInfo\"\n\
+             BEGIN\n\
+                 VALUE \"Translation\", 0x0409, 1200\n\
+             END\n\
+         END\n"
+    ));
+    rc
 }
 
 fn windres_candidates(target_arch: &str) -> Vec<PathBuf> {
