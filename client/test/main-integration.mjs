@@ -1130,6 +1130,62 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     game.closeWindow('variables[999]');
   });
 
+  await t.test('TGUI, overlay, and docked iframe hosts never trap parent selection overlays on double-click', () => {
+    for (const rel of ['../index.html', '../src/native-shell.css']) {
+      const css = readFileSync(new URL(rel, import.meta.url), 'utf8');
+      for (const selector of ['\\.win\\s*\\{', '\\.win iframe\\s*\\{', '\\.overlay\\s*\\{', '\\.overlay iframe\\s*\\{', '\\.docked\\s*\\{', '\\.docked iframe\\s*\\{', '#view\\s*\\{']) {
+        assert.match(css, new RegExp(selector + '[^}]*user-select:\\s*none'), `${rel} must disable parent selection on ${selector}`);
+      }
+      assert.match(css, /\.win :is\(input, textarea, \[contenteditable\]\)\s*\{[^}]*user-select:\s*text/, `${rel} must keep skin inputs selectable`);
+    }
+
+    game.browse('window=tgui-window-sel;file=tgui-window-sel.html;titlebar=0;size=320x240', '<main>TGUI</main>');
+    const w = game.windows.get('tgui-window-sel');
+    assert.ok(w, 'expected TGUI window');
+    game.show(w, true);
+
+    const dispatch = (target, type, fields = {}) => {
+      const ev = Object.assign(new Event(type, { cancelable: true }), fields);
+      target.dispatchEvent(ev);
+      return ev;
+    };
+    assert.equal(dispatch(w.frame, 'selectstart').defaultPrevented, true, 'iframe host must cancel selectstart');
+    assert.equal(dispatch(w.box, 'selectstart').defaultPrevented, true, 'window box must cancel selectstart');
+    assert.equal(dispatch(w.frame, 'mousedown', { detail: 2 }).defaultPrevented, true, 'iframe host must cancel multi-click mousedown selection');
+
+    // Programmatic/accidental parent selection covering the iframe clears on dmrunFocus / show,
+    // even when Selection.containsNode returns false (as Chromium does on unselectable iframes).
+    let cleared = 0;
+    let intersectedNode = w.frame;
+    const prevGetSelection = win.getSelection;
+    win.getSelection = () => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      containsNode: () => false,
+      getRangeAt: () => ({ intersectsNode: (node) => node === intersectedNode }),
+      removeAllRanges: () => { cleared++; },
+    });
+    try {
+      frameMessage(w, { dmrunFocus: true });
+      assert.equal(cleared, 1, 'dmrunFocus must clear parent selection intersecting the iframe');
+
+      // Unrelated parent text selection (e.g. chat log in #out) must stay untouched.
+      intersectedNode = get('out');
+      frameMessage(w, { dmrunFocus: true });
+      assert.equal(cleared, 1, 'unrelated parent selection must not be cleared');
+
+      // Reloading a TGUI window replaces the <iframe>; replacement frame must keep selection guards.
+      game.browse('window=tgui-window-sel;file=tgui-window-sel.html;titlebar=0;size=320x240', '<main>TGUI v2</main>');
+      assert.equal(dispatch(w.frame, 'selectstart').defaultPrevented, true, 'replacement iframe must cancel selectstart');
+      intersectedNode = w.frame;
+      game.show(w, true);
+      assert.equal(cleared, 2, 'showing a pooled TGUI window must clear any stale parent selection on its iframe');
+    } finally {
+      win.getSelection = prevGetSelection;
+      game.closeWindow('tgui-window-sel');
+    }
+  });
+
   await t.test('live locale updates toolbar controls, iframe titles, titlebars and minimized windows', () => {
     const { box, frame, closeButton, minimizeButton } = game.windows.get('a');
     const recenter = box.querySelector('.win-bar').children[1];

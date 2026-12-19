@@ -488,6 +488,49 @@ export abstract class InGameShellController {
     return hiddenBrowserGeometry(props, width, height, frameless);
   }
 
+  /**
+   * Clear any parent-document selection that accidentally encompasses an embedded
+   * `<iframe>` (e.g. a double-click hitting the host element during a Chromium
+   * OOPIF surface swap), which otherwise paints a blue active highlight followed
+   * by a stuck grey/white inactive overlay once focus enters the iframe document.
+   * Unrelated chat/panel text selections are left untouched.
+   */
+  protected clearFrameHostSelection(frame: HTMLIFrameElement): void {
+    const sel = this.win.getSelection?.();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+    try {
+      for (let i = 0; i < sel.rangeCount; i++) {
+        const range = sel.getRangeAt?.(i);
+        if (typeof range?.intersectsNode === 'function') {
+          if (range.intersectsNode(frame)) {
+            sel.removeAllRanges();
+            return;
+          }
+        } else if (typeof sel.containsNode === 'function' && sel.containsNode(frame, true)) {
+          sel.removeAllRanges();
+          return;
+        }
+      }
+    } catch { /* detached or synthetic DOM */ }
+  }
+
+  protected guardWindowBoxSelection(box: HTMLElement): void {
+    box.addEventListener('selectstart', (e) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.('input, textarea, [contenteditable]')) return;
+      e.preventDefault();
+    });
+  }
+
+  protected guardFrameHostSelection(frame: HTMLIFrameElement): void {
+    frame.addEventListener('selectstart', (e) => e.preventDefault());
+    frame.addEventListener('mousedown', (e) => {
+      if (e.detail > 1) e.preventDefault();
+      this.clearFrameHostSelection(frame);
+    });
+    frame.addEventListener('focus', () => this.clearFrameHostSelection(frame));
+  }
+
   createOverlay(id: string, control: MapControl): GameWindow {
     const box = this.doc.createElement('div');
     box.className = 'overlay';
@@ -495,6 +538,8 @@ export abstract class InGameShellController {
     const frame = this.doc.createElement('iframe');
     frame.setAttribute('sandbox', 'allow-scripts allow-modals');
     labelControl(frame, id === 'statbrowser' ? 'stat' : 'chat');
+    this.guardWindowBoxSelection(box);
+    this.guardFrameHostSelection(frame);
     box.append(frame);
     this.overlaysEl.append(box);
     const w: GameWindow = { id, box, frame, keep: true, overlay: control };
@@ -532,6 +577,8 @@ export abstract class InGameShellController {
     frame.setAttribute('sandbox', 'allow-scripts allow-modals');
     if (docked === 'chat') frame.allow = 'focus-without-user-activation *';
     labelControl(frame, 'windowContentNamed', { name: id });
+    this.guardWindowBoxSelection(box);
+    this.guardFrameHostSelection(frame);
     box.append(frame);
     (docked === 'stat' ? this.verbsEl : this.outEl).before(box);
     const w: GameWindow = { id, box, frame, docked, wantFocus: skinFlag(this.controlProps(id)?.focus, false) };
@@ -565,6 +612,8 @@ export abstract class InGameShellController {
       box.append(bar);
     }
     this.titleWindow(w, title);
+    this.guardWindowBoxSelection(box);
+    this.guardFrameHostSelection(frame);
     frame.addEventListener('focus', () => { if (!box.inert) this.floating.focus(id); });
     box.append(frame);
     this.doc.body.append(box);
@@ -703,6 +752,7 @@ export abstract class InGameShellController {
       else labelControl(frame, 'windowContent');
       this.frameOutput.delete(oldFrame);
       w.frame = frame;
+      this.guardFrameHostSelection(frame);
       if (w.dragStrip) w.dragStrip.style.display = 'none';
       if (hadFocus) w.wantFocus = true;
       for (const [mapId, m] of this.subMaps) {
@@ -717,6 +767,7 @@ export abstract class InGameShellController {
     // During a Chromium surface swap a trusted click can land on the iframe
     // border, focusing the element without routing keys to the new document.
     if (w.selfManaged) frame.addEventListener('click', event => {
+      this.clearFrameHostSelection(frame);
       if (event.isTrusted && this.doc.hasFocus() && this.doc.activeElement === frame &&
           w.frame === frame && this.shown(w) && !w.box.inert && !frame.inert) {
         frame.contentWindow?.focus();
@@ -1096,6 +1147,7 @@ export abstract class InGameShellController {
     if (w.docked === 'chat') this.updateCommandBar();
     this.syncSubMaps(w);
     if (visible) {
+      this.clearFrameHostSelection(w.frame);
       const state = this.frameOutput.get(w.frame);
       if (state) w.frame.contentWindow?.postMessage({ dmrunSyncSubmaps: true, generation: state.gen }, '*');
       this.focusWindowIfRequested(w);
@@ -1167,6 +1219,7 @@ export abstract class InGameShellController {
     setTimeout(() => {
       if (this.listeners.signal.aborted || this.windows.get(w.id) !== w || !this.shown(w) || w.box.inert || this.isMapOnlyWindow(w)) return;
       if (w.docked) this.host.native ? this.setSidebarCollapsed(false) : revealDockedPanel(w.docked);
+      this.clearFrameHostSelection(w.frame);
       this.floating.focus(w.id);
       if (this.doc.activeElement !== w.frame) w.frame.focus({ preventScroll: true });
       const cur = this.frameOutput.get(w.frame);

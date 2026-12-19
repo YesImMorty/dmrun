@@ -3040,7 +3040,10 @@ class Game extends InGameShellController {
           if (match) this.runCommand(...match);
         }
       }
-      if (e.data.dmrunFocus === true && state && e.data.generation === state.gen && !from.box.inert) this.floating.focus(from.id);
+      if (e.data.dmrunFocus === true && state && e.data.generation === state.gen && !from.box.inert) {
+        this.clearFrameHostSelection(from.frame);
+        this.floating.focus(from.id);
+      }
       if ('dmrunDragZone' in e.data && isDragZonePayload(e.data.dmrunDragZone) && state && e.data.generation === state.gen &&
           from.selfManaged && !from.docked && !from.overlay && !from.utility) {
         this.updateWindowDragStrip(from, e.data.dmrunDragZone);

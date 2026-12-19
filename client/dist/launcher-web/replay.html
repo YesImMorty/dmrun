@@ -164,9 +164,9 @@
   #game { position: fixed; inset: 0; display: none; }
   #game.on { display: flex; }
   #stage { flex: 1; min-width: 0; position: relative; display: grid; place-items: center; overflow: hidden; background: #000; }
-  #view-wrap { position: relative; }
+  #view-wrap { position: relative; user-select: none; -webkit-user-select: none; }
   canvas { image-rendering: pixelated; display: block; }
-  #view { background: #000; }
+  #view { background: #000; user-select: none; -webkit-user-select: none; }
   #view:focus-visible { outline-offset: -2px; }
   #view-feedback { position: absolute; inset: 0; z-index: 4; overflow: hidden; pointer-events: none; container-type: size; }
   .click-pulse { position: absolute; left: 0; top: 0; width: 24px; height: 24px; border-radius: 50%;
@@ -176,7 +176,7 @@
     background: rgb(5 20 33 / .92); color: #eef9ff; font: 11px/1.45 var(--mono); font-variant-numeric: tabular-nums; }
   .drag-ghost { position: fixed; pointer-events: none; z-index: 7; opacity: .48; image-rendering: pixelated; }
   #overlays { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
-  .overlay { position: absolute; pointer-events: auto; }
+  .overlay { position: absolute; pointer-events: auto; user-select: none; -webkit-user-select: none; }
   .overlay.overlay-blur { background: rgb(11 14 20 / .92); }
   .submap { position: absolute; pointer-events: none; image-rendering: pixelated; }
   #maptext { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; overflow: hidden; z-index: 2; contain: layout style;
@@ -186,7 +186,7 @@
   #maptext .mt { position: absolute; overflow: visible; white-space: normal; word-wrap: break-word; }
   /* Game overlay documents default to a light color scheme. A mismatch with
      the shell's dark scheme makes the browser paint an opaque iframe canvas. */
-  .overlay iframe { width: 100%; height: 100%; border: 0; display: block; background: transparent; color-scheme: light; }
+  .overlay iframe { width: 100%; height: 100%; border: 0; display: block; background: transparent; color-scheme: light; user-select: none; -webkit-user-select: none; }
 
   .splitter { touch-action: none; flex: none; background: var(--bg); position: relative; z-index: 2; }
   .splitter::after { content: ""; position: absolute; background: var(--line); transition: background .15s; }
@@ -322,8 +322,8 @@
   #out:focus-visible { outline-offset: -2px; }
   #out { flex: 1; min-width: 0; overflow-y: auto; overflow-x: hidden; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; }
   #out div { padding: 1px 0; }
-  .docked { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
-  .docked iframe { width: 100%; height: 100%; border: 0; display: block; }
+  .docked { flex: 1; min-width: 0; min-height: 0; overflow: hidden; user-select: none; -webkit-user-select: none; }
+  .docked iframe { width: 100%; height: 100%; border: 0; display: block; user-select: none; -webkit-user-select: none; }
   #cmdbar { flex: none; min-width: 0; display: flex; align-items: center; gap: 7px; padding: 8px 10px; border-top: 1px solid var(--line); background: var(--panel); }
   #cmd { flex: 1; min-width: 0; box-sizing: border-box; height: 36px; padding: 0 10px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--line-2); }
   #cmd:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / .15); }
@@ -345,7 +345,8 @@
   #out a { color: var(--accent); }
 
   /* ---------- Windows and dialogs ---------- */
-  .win { position: fixed; left: 0; top: 0; z-index: 10; border-radius: 8px; box-shadow: var(--shadow); }
+  .win { position: fixed; left: 0; top: 0; z-index: 10; border-radius: 8px; box-shadow: var(--shadow); user-select: none; -webkit-user-select: none; }
+  .win :is(input, textarea, [contenteditable]) { user-select: text; -webkit-user-select: text; }
   .win:not(.framed) { background: transparent; box-shadow: none; }
   .win.framed { background: var(--panel); border: 1px solid var(--line-2); overflow: hidden; }
   .skin-window-body { position: relative; overflow: auto; background: #20252d; }
@@ -355,7 +356,7 @@
   .win-bar button { width: 26px; height: 26px; flex: none; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; }
   .win-bar button:hover { background: var(--line-2); color: var(--fg); }
   .win-hidden iframe { pointer-events: none; }
-  .win iframe { display: block; border: 0; background: #fff; color-scheme: light; }
+  .win iframe { display: block; border: 0; background: #fff; color-scheme: light; user-select: none; -webkit-user-select: none; }
   .win:not(.framed) iframe { background: transparent; }
   .win[data-map-only="1"] iframe { background: #000; pointer-events: none; }
   .win[data-map-only="1"] [data-resize-edge="se"] {
@@ -366,7 +367,7 @@
   .win-hidden { opacity: 0; pointer-events: none; }
   .win-utility { display: none; }
   .win.dmrun-drag-source { opacity: .45; transition: opacity 80ms ease; }
-  .tgui-drag-strip { position: absolute; z-index: 2; cursor: move; background: transparent; touch-action: none; user-select: none; }
+  .tgui-drag-strip { position: absolute; z-index: 2; cursor: move; background: transparent; touch-action: none; user-select: none; -webkit-user-select: none; }
   :is(.modal, .modal-closing) { position: fixed; inset: 0; background: rgb(5 7 11 / .78); display: flex; align-items: center; justify-content: center; z-index: 10000; padding: 16px; }
   .modal-closing { pointer-events: none; }
   .modal-box { background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; padding: 20px; min-width: min(340px, 100%); max-width: 520px;

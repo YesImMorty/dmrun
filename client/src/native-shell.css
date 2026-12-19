@@ -281,6 +281,8 @@ body[data-window-frameless="false"] #game {
 .overlay {
   position: absolute;
   pointer-events: auto;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .overlay.overlay-blur {
@@ -296,6 +298,8 @@ body[data-window-frameless="false"] #game {
   display: block;
   background: transparent;
   color-scheme: light;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .submap {
@@ -781,6 +785,8 @@ body[data-window-frameless="false"] #game {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
 }
 /* Keep docked iframes laid out while hidden instead of `display: none`.
  * On Linux WebKitGTK with non-1.0 GTK text-scaling-factor (`gtk-xft-dpi`),
@@ -798,6 +804,8 @@ body[data-window-frameless="false"] #game {
   height: 100%;
   border: 0;
   display: block;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 #cmdbar {
@@ -864,7 +872,10 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
   z-index: 10;
   border-radius: 8px;
   box-shadow: var(--shadow);
+  user-select: none;
+  -webkit-user-select: none;
 }
+.win :is(input, textarea, [contenteditable]) { user-select: text; -webkit-user-select: text; }
 .win:not(.framed) { background: transparent; box-shadow: none; }
 .win.framed { background: var(--panel); border: 1px solid var(--line-2); overflow: hidden; }
 .skin-window-body { position: relative; overflow: auto; background: var(--bg-2); }
@@ -896,7 +907,7 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
   line-height: 1;
 }
 .win-bar button:hover { background: var(--line-2); color: var(--fg); }
-.win iframe { display: block; border: 0; background: #fff; color-scheme: light; }
+.win iframe { display: block; border: 0; background: #fff; color-scheme: light; user-select: none; -webkit-user-select: none; }
 .win:not(.framed) iframe { background: transparent; }
 .win.win-map-only iframe { background: #000; pointer-events: none; }
 .win.win-map-only [data-resize-edge="se"] {
@@ -910,7 +921,7 @@ body:is(.splitting, .floating-drag, .map-dragging) iframe { pointer-events: none
 .win-hidden iframe { pointer-events: none; }
 .win-utility { display: none; }
 .win.dmrun-drag-source { opacity: .45; transition: opacity 80ms ease; }
-.tgui-drag-strip { position: absolute; z-index: 2; cursor: move; background: transparent; touch-action: none; user-select: none; }
+.tgui-drag-strip { position: absolute; z-index: 2; cursor: move; background: transparent; touch-action: none; user-select: none; -webkit-user-select: none; }
 
 .win button[data-skin-control],
 .win input[data-skin-control] {

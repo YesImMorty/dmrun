@@ -3242,6 +3242,7 @@ export class NativeShell extends InGameShellController {
       }
 
       if (e.data.dmrunFocus === true && state && e.data.generation === state.gen && !from.box.inert) {
+        this.clearFrameHostSelection(from.frame);
         this.floating.focus(from.id);
       }
 
