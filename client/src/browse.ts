@@ -287,8 +287,10 @@ var dmrunSubMapTracker = (function () {
     return null;
   }
   function computeVisibleClip(el, r, ancestors) {
-    var vw = (document.documentElement && document.documentElement.clientWidth) || window.innerWidth || 0;
-    var vh = (document.documentElement && document.documentElement.clientHeight) || window.innerHeight || 0;
+    var vw = (Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : 0) ||
+      (document.documentElement && document.documentElement.clientWidth) || 0;
+    var vh = (Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : 0) ||
+      (document.documentElement && document.documentElement.clientHeight) || 0;
     var vl = vw > 0 ? Math.max(0, r.left) : r.left;
     var vt = vh > 0 ? Math.max(0, r.top) : r.top;
     var vr = vw > 0 ? Math.min(vw, r.right) : r.right;
@@ -559,21 +561,121 @@ function dmrunIsHiddenFocusSink(el) {
   var rect = el.getBoundingClientRect();
   return rect.width === 0 && rect.height === 0;
 }
-if (window.__dmrunTgui) (function () {
+if (!window.__dmrunUtility) (function () {
   var styleHost = document.head || document.documentElement;
   if (styleHost && typeof styleHost.appendChild === 'function' && typeof document.createElement === 'function') {
     var style = document.createElement('style');
-    style.textContent = '.Dropdown__menu{overscroll-behavior:contain;}.ImageButton__image img{display:block;}';
+    style.textContent =
+      '@supports not (width: calc(200px / 12px * 1em)){:root{--dropdown-menu-max-height:16.667em !important;--dropdown-entry-line-height:1.333em !important;}}' +
+      '.Floating,.Dropdown__menu,.Dropdown__menu--wrapper,.MenuBar__menu,.Floating .Section__content{overscroll-behavior:contain;}' +
+      'html .Dropdown__menu{max-height:min(var(--dropdown-menu-max-height,16.667em),calc(100vh - 48px));}' +
+      '.ImageButton__image img{display:block;}';
     styleHost.appendChild(style);
   }
-  // Clicking/dragging a Dropdown__menu scrollbar lands on the menu container
-  // itself, which would bubble into Floating's closeAfterInteract onClick.
+  // Clicking/dragging a Dropdown__menu scrollbar or wrapper padding lands
+  // outside any entry, which would bubble into Floating's closeAfterInteract onClick.
   document.addEventListener('click', function (e) {
     var target = e.target;
-    if (typeof Element === 'function' && target instanceof Element && target.classList.contains('Dropdown__menu')) {
+    if (typeof Element === 'function' && target instanceof Element &&
+        (target.classList.contains('Dropdown__menu') || target.classList.contains('Dropdown__menu--wrapper')) &&
+        !(typeof target.closest === 'function' && target.closest('.Dropdown__menu--entry'))) {
       e.stopPropagation();
     }
   }, true);
+  function wheelDeltaPx(delta, mode, pageSize) {
+    if (!delta) return 0;
+    if (mode === 1) return delta * 24;
+    if (mode === 2) return delta * (pageSize || 400);
+    return delta;
+  }
+  function findOpenDropdownMenu() {
+    var roots = [];
+    var tguiRoot = typeof document.getElementById === 'function' ? document.getElementById('tgui-root') : null;
+    if (tguiRoot) roots.push(tguiRoot);
+    roots.push(document);
+    for (var r = 0; r < roots.length; r++) {
+      var root = roots[r];
+      if (!root) continue;
+      if (typeof root.querySelector === 'function') {
+        var explicit = root.querySelector('.Floating.Dropdown__menu--wrapper[data-transition="open"] .Dropdown__menu, .Floating.Dropdown__menu[data-transition="open"]');
+        if (explicit) return explicit;
+      }
+      if (typeof root.querySelectorAll === 'function') {
+        var menus = root.querySelectorAll('.Floating .Dropdown__menu, .Floating.Dropdown__menu');
+        for (var i = menus.length - 1; i >= 0; i--) {
+          var cand = menus[i];
+          var wrap = typeof cand.closest === 'function' ? (cand.closest('.Floating') || cand) : cand;
+          if (cand.hidden || wrap.hidden) continue;
+          if (wrap.getAttribute && wrap.getAttribute('data-transition') === 'closed') continue;
+          if (typeof getComputedStyle === 'function') {
+            var csW = getComputedStyle(wrap);
+            if (csW && (csW.display === 'none' || csW.visibility === 'hidden' || csW.opacity === '0')) continue;
+            if (cand !== wrap) {
+              var csC = getComputedStyle(cand);
+              if (csC && (csC.display === 'none' || csC.visibility === 'hidden' || csC.opacity === '0')) continue;
+            }
+          }
+          return cand;
+        }
+      }
+    }
+    return null;
+  }
+  // Keep wheel scrolling inside Floating popovers / Dropdown menus from chaining
+  // to ancestor scroll containers (which triggers @floating-ui ancestorScroll dismiss),
+  // and forward wheels over an open Dropdown trigger into its open menu.
+  document.addEventListener('wheel', function (e) {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+    var rawTarget = e.target;
+    var target = rawTarget && typeof rawTarget.closest === 'function'
+      ? rawTarget
+      : (rawTarget && rawTarget.parentElement) || null;
+    if (!target || typeof target.closest !== 'function') return;
+    var dy = wheelDeltaPx(e.deltaY, e.deltaMode, window.innerHeight || (document.documentElement && document.documentElement.clientHeight));
+    var dx = wheelDeltaPx(e.deltaX, e.deltaMode, window.innerWidth || (document.documentElement && document.documentElement.clientWidth));
+    if (!dy && !dx) return;
+    var floating = target.closest('.Floating');
+    if (floating) {
+      var canScroll = false;
+      var scrollableRe = /^(?:auto|scroll|overlay)$/;
+      for (var cur = target; cur; cur = cur.parentElement) {
+        if (typeof getComputedStyle === 'function') {
+          var cs = getComputedStyle(cur);
+          var oy = cs ? (cs.overflowY || cs.overflow || '') : '';
+          var ox = cs ? (cs.overflowX || cs.overflow || '') : '';
+          if (dy && scrollableRe.test(oy) && cur.scrollHeight > cur.clientHeight + 1) {
+            if ((dy < 0 && cur.scrollTop > 0) || (dy > 0 && cur.scrollTop + cur.clientHeight < cur.scrollHeight - 1)) {
+              canScroll = true;
+              break;
+            }
+          }
+          if (dx && scrollableRe.test(ox) && cur.scrollWidth > cur.clientWidth + 1) {
+            if ((dx < 0 && cur.scrollLeft > 0) || (dx > 0 && cur.scrollLeft + cur.clientWidth < cur.scrollWidth - 1)) {
+              canScroll = true;
+              break;
+            }
+          }
+        }
+        if (cur === floating) break;
+      }
+      if (!canScroll && typeof e.preventDefault === 'function') e.preventDefault();
+      return;
+    }
+    var trigger = target.closest('.Dropdown__control, .Dropdown__input-wrapper');
+    if (trigger) {
+      var menu = findOpenDropdownMenu();
+      if (menu) {
+        if (dy) {
+          var nextTop = (menu.scrollTop || 0) + dy;
+          var maxScroll = (menu.scrollHeight || 0) - (menu.clientHeight || 0);
+          menu.scrollTop = maxScroll > 0 ? Math.max(0, Math.min(maxScroll, nextTop)) : Math.max(0, nextTop);
+        }
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+      }
+    }
+  }, { passive: false });
+})();
+if (window.__dmrunTgui) (function () {
   // Capture programmatic .focus() targets (e.g. KeyComboModal's 0x0 focusRef
   // div focused while the pooled TGUI window is still hidden), restore focus
   // when the host reveals the window, and protect hidden focus sinks from
@@ -917,8 +1019,10 @@ var dmrunDragZoneTracker = (function () {
     if (typeof titleEl.querySelector === 'function' && titleEl.querySelector('button, input, a, select, textarea, [role="button"]')) return null;
     var tRect = titleEl.getBoundingClientRect();
     var dRect = dragZone.getBoundingClientRect();
-    var maxW = (document.documentElement && document.documentElement.clientWidth) || window.innerWidth || dRect.right;
-    var maxH = (document.documentElement && document.documentElement.clientHeight) || window.innerHeight || dRect.bottom;
+    var maxW = (Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : 0) ||
+      (document.documentElement && document.documentElement.clientWidth) || dRect.right;
+    var maxH = (Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : 0) ||
+      (document.documentElement && document.documentElement.clientHeight) || dRect.bottom;
     var left = Math.max(0, Math.max(dRect.left, tRect.left));
     var right = Math.min(maxW > 0 ? maxW : dRect.right, Math.min(dRect.right, tRect.right));
     var top = Math.max(0, dRect.top);
@@ -1603,11 +1707,80 @@ window.addEventListener('keydown', function (e) {
     if (fCode === 'F5') return true;
     return isTextInputFocused(e);
   }
+  var dmrunZoomable = !window.__dmrunUtility && !window.__dmrunOverlay && !window.__dmrunDockedChat;
+  var dmrunZoom = 1;
+  var dmrunZoomBadge = null;
+  var dmrunZoomTimer = 0;
+  function showZoomBadge() {
+    if (!document.body || typeof document.createElement !== 'function') return;
+    if (!dmrunZoomBadge || !dmrunZoomBadge.isConnected) {
+      dmrunZoomBadge = document.createElement('div');
+      dmrunZoomBadge.setAttribute('data-dmrun-zoom-badge', '1');
+      dmrunZoomBadge.style.cssText =
+        'position:fixed;top:8px;right:8px;pointer-events:none;z-index:2147483647;' +
+        'padding:3px 8px;border-radius:4px;background:rgba(15,18,25,0.86);color:#e6edf3;' +
+        'border:1px solid rgba(255,255,255,0.16);font:600 12px/1.3 system-ui,-apple-system,sans-serif;' +
+        'box-shadow:0 2px 8px rgba(0,0,0,0.35);transition:opacity 180ms ease;opacity:0;';
+      document.body.appendChild(dmrunZoomBadge);
+    }
+    dmrunZoomBadge.textContent = Math.round(dmrunZoom * 100) + '%';
+    dmrunZoomBadge.style.opacity = '1';
+    if (dmrunZoomTimer && typeof clearTimeout === 'function') clearTimeout(dmrunZoomTimer);
+    if (typeof setTimeout === 'function') {
+      dmrunZoomTimer = setTimeout(function () {
+        dmrunZoomTimer = 0;
+        if (dmrunZoomBadge) dmrunZoomBadge.style.opacity = '0';
+      }, 900);
+    }
+  }
+  function setZoom(next) {
+    if (!dmrunZoomable || !document.documentElement) return;
+    var clamped = Math.round(Math.min(2, Math.max(0.5, next)) * 100) / 100;
+    var changed = clamped !== dmrunZoom;
+    dmrunZoom = clamped;
+    document.documentElement.style.zoom = dmrunZoom === 1 ? '' : String(dmrunZoom);
+    showZoomBadge();
+    if (changed) {
+      if (typeof dmrunSubMapTracker === 'object' && dmrunSubMapTracker && typeof dmrunSubMapTracker.schedule === 'function') {
+        dmrunSubMapTracker.schedule();
+      }
+      if (typeof dmrunDragZoneTracker === 'object' && dmrunDragZoneTracker && typeof dmrunDragZoneTracker.schedule === 'function') {
+        dmrunDragZoneTracker.schedule();
+      }
+    }
+  }
+  function adjustZoom(delta) {
+    setZoom(dmrunZoom + delta);
+  }
+  window.addEventListener('wheel', function (e) {
+    if (e.defaultPrevented || !(e.ctrlKey || e.metaKey) || e.altKey) return;
+    if (!dmrunZoomable) {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      return;
+    }
+    if (e.deltaY) {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      adjustZoom(e.deltaY < 0 ? 0.1 : -0.1);
+    }
+  }, { passive: false });
   window.addEventListener('keydown', function (e) {
     var wasPrevented = !!e.defaultPrevented;
     var fCode = fKeyCode(e);
     if (!e.isComposing && e.keyCode !== 229 && isBlockedShortcut(e, fCode)) {
       if (typeof e.preventDefault === 'function') e.preventDefault();
+    }
+    if (dmrunZoomable && !wasPrevented && !e.isComposing && e.keyCode !== 229 && (e.ctrlKey || e.metaKey) && !e.altKey) {
+      var zCode = e.code || '', zKey = e.key || '';
+      if (zCode === 'Equal' || zCode === 'NumpadAdd' || zKey === '+' || zKey === '=') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        adjustZoom(0.1);
+      } else if (zCode === 'Minus' || zCode === 'NumpadSubtract' || zKey === '-' || zKey === '_') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        adjustZoom(-0.1);
+      } else if (zCode === 'Digit0' || zCode === 'Numpad0' || zKey === '0') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        setZoom(1);
+      }
     }
     if (!wasPrevented && !e.isComposing && e.keyCode !== 229 && shouldForwardFKey(e, fCode)) {
       forwarded.add(fCode);

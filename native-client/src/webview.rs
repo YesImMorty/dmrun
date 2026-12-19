@@ -2378,8 +2378,10 @@ pub fn prepare_browse_html_with_base(
         r#"<style id="dmrun-tgui-theme">:root{color-scheme:light;}</style>"#
     };
 
+    let dropdown_style = r#"<style id="dmrun-dropdown-compat">@supports not (width: calc(200px / 12px * 1em)){:root{--dropdown-menu-max-height:16.667em !important;--dropdown-entry-line-height:1.333em !important;}}.Floating,.Dropdown__menu,.Dropdown__menu--wrapper,.MenuBar__menu,.Floating .Section__content{overscroll-behavior:contain;}html .Dropdown__menu{max-height:min(var(--dropdown-menu-max-height,16.667em),calc(100vh - 48px));}.ImageButton__image img{display:block;}</style>"#;
+
     let injection = format!(
-        r##"<meta name="color-scheme" content="light">{base_tag}{theme_style}<script>(function(){{
+        r##"<meta name="color-scheme" content="light">{base_tag}{theme_style}{dropdown_style}<script>(function(){{
 var __winId="{escaped_win_id}";
 var __vp={{x:{vx},y:{vy},w:{vw},h:{vh}}};
 function __post(obj){{
@@ -2693,6 +2695,135 @@ document.addEventListener("submit",function(e){{
     __forwardByondUrl(action+(qs.length?sep+qs.join("&"):""));
   }}
 }},true);
+document.addEventListener("click",function(e){{
+  var t=e.target;
+  if(typeof Element==="function"&&t instanceof Element&&(t.classList.contains("Dropdown__menu")||t.classList.contains("Dropdown__menu--wrapper"))&&!(typeof t.closest==="function"&&t.closest(".Dropdown__menu--entry"))){{
+    e.stopPropagation();
+  }}
+}},true);
+function __wheelPx(d,m,p){{
+  if(!d)return 0;
+  if(m===1)return d*24;
+  if(m===2)return d*(p||400);
+  return d;
+}}
+function __findOpenDropdownMenu(){{
+  var roots=[];
+  var tr=typeof document.getElementById==="function"?document.getElementById("tgui-root"):null;
+  if(tr)roots.push(tr);
+  roots.push(document);
+  for(var r=0;r<roots.length;r++){{
+    var root=roots[r];
+    if(!root)continue;
+    if(typeof root.querySelector==="function"){{
+      var ex=root.querySelector('.Floating.Dropdown__menu--wrapper[data-transition="open"] .Dropdown__menu, .Floating.Dropdown__menu[data-transition="open"]');
+      if(ex)return ex;
+    }}
+    if(typeof root.querySelectorAll==="function"){{
+      var ms=root.querySelectorAll(".Floating .Dropdown__menu, .Floating.Dropdown__menu");
+      for(var i=ms.length-1;i>=0;i--){{
+        var c=ms[i];
+        var w=typeof c.closest==="function"?(c.closest(".Floating")||c):c;
+        if(c.hidden||w.hidden)continue;
+        if(w.getAttribute&&w.getAttribute("data-transition")==="closed")continue;
+        if(typeof getComputedStyle==="function"){{
+          var cw=getComputedStyle(w);
+          if(cw&&(cw.display==="none"||cw.visibility==="hidden"||cw.opacity==="0"))continue;
+          if(c!==w){{
+            var cc=getComputedStyle(c);
+            if(cc&&(cc.display==="none"||cc.visibility==="hidden"||cc.opacity==="0"))continue;
+          }}
+        }}
+        return c;
+      }}
+    }}
+  }}
+  return null;
+}}
+document.addEventListener("wheel",function(e){{
+  if(e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey)return;
+  var raw=e.target;
+  var target=raw&&typeof raw.closest==="function"?raw:(raw&&raw.parentElement)||null;
+  if(!target||typeof target.closest!=="function")return;
+  var dy=__wheelPx(e.deltaY,e.deltaMode,window.innerHeight||(document.documentElement&&document.documentElement.clientHeight));
+  var dx=__wheelPx(e.deltaX,e.deltaMode,window.innerWidth||(document.documentElement&&document.documentElement.clientWidth));
+  if(!dy&&!dx)return;
+  var fl=target.closest(".Floating");
+  if(fl){{
+    var canScroll=false;
+    var re=/^(?:auto|scroll|overlay)$/;
+    for(var cur=target;cur;cur=cur.parentElement){{
+      if(typeof getComputedStyle==="function"){{
+        var cs=getComputedStyle(cur);
+        var oy=cs?(cs.overflowY||cs.overflow||""):"";
+        var ox=cs?(cs.overflowX||cs.overflow||""):"";
+        if(dy&&re.test(oy)&&cur.scrollHeight>cur.clientHeight+1){{
+          if((dy<0&&cur.scrollTop>0)||(dy>0&&cur.scrollTop+cur.clientHeight<cur.scrollHeight-1)){{canScroll=true;break;}}
+        }}
+        if(dx&&re.test(ox)&&cur.scrollWidth>cur.clientWidth+1){{
+          if((dx<0&&cur.scrollLeft>0)||(dx>0&&cur.scrollLeft+cur.clientWidth<cur.scrollWidth-1)){{canScroll=true;break;}}
+        }}
+      }}
+      if(cur===fl)break;
+    }}
+    if(!canScroll&&typeof e.preventDefault==="function")e.preventDefault();
+    return;
+  }}
+  var trig=target.closest(".Dropdown__control, .Dropdown__input-wrapper");
+  if(trig){{
+    var menu=__findOpenDropdownMenu();
+    if(menu){{
+      if(dy){{
+        var nt=(menu.scrollTop||0)+dy;
+        var ms=(menu.scrollHeight||0)-(menu.clientHeight||0);
+        menu.scrollTop=ms>0?Math.max(0,Math.min(ms,nt)):Math.max(0,nt);
+      }}
+      if(typeof e.preventDefault==="function")e.preventDefault();
+    }}
+  }}
+}},{{passive:false}});
+var __zoom=1,__zoomBadge=null,__zoomTimer=0;
+function __showZoomBadge(){{
+  if(!document.body||typeof document.createElement!=="function")return;
+  if(!__zoomBadge||!__zoomBadge.isConnected){{
+    __zoomBadge=document.createElement("div");
+    __zoomBadge.setAttribute("data-dmrun-zoom-badge","1");
+    __zoomBadge.style.cssText="position:fixed;top:8px;right:8px;pointer-events:none;z-index:2147483647;padding:3px 8px;border-radius:4px;background:rgba(15,18,25,0.86);color:#e6edf3;border:1px solid rgba(255,255,255,0.16);font:600 12px/1.3 system-ui,-apple-system,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,0.35);transition:opacity 180ms ease;opacity:0;";
+    document.body.appendChild(__zoomBadge);
+  }}
+  __zoomBadge.textContent=Math.round(__zoom*100)+"%";
+  __zoomBadge.style.opacity="1";
+  if(__zoomTimer&&typeof clearTimeout==="function")clearTimeout(__zoomTimer);
+  if(typeof setTimeout==="function"){{
+    __zoomTimer=setTimeout(function(){{__zoomTimer=0;if(__zoomBadge)__zoomBadge.style.opacity="0";}},900);
+  }}
+}}
+function __setZoom(next){{
+  if(!document.documentElement)return;
+  __zoom=Math.round(Math.min(2,Math.max(0.5,next))*100)/100;
+  document.documentElement.style.zoom=__zoom===1?"":String(__zoom);
+  __showZoomBadge();
+}}
+function __adjustZoom(delta){{__setZoom(__zoom+delta);}}
+window.addEventListener("wheel",function(e){{
+  if(e.defaultPrevented||!(e.ctrlKey||e.metaKey)||e.altKey||!e.deltaY)return;
+  if(typeof e.preventDefault==="function")e.preventDefault();
+  __adjustZoom(e.deltaY<0?0.1:-0.1);
+}},{{passive:false}});
+window.addEventListener("keydown",function(e){{
+  if(e.defaultPrevented||e.isComposing||e.keyCode===229||!(e.ctrlKey||e.metaKey)||e.altKey)return;
+  var c=e.code||"",k=e.key||"";
+  if(c==="Equal"||c==="NumpadAdd"||k==="+"||k==="="){{
+    if(typeof e.preventDefault==="function")e.preventDefault();
+    __adjustZoom(0.1);
+  }}else if(c==="Minus"||c==="NumpadSubtract"||k==="-"||k==="_"){{
+    if(typeof e.preventDefault==="function")e.preventDefault();
+    __adjustZoom(-0.1);
+  }}else if(c==="Digit0"||c==="Numpad0"||k==="0"){{
+    if(typeof e.preventDefault==="function")e.preventDefault();
+    __setZoom(1);
+  }}
+}});
 window.addEventListener("error",function(e){{
   if(e&&typeof e.message==="string"){{
     __post({{type:"log",level:"error",message:e.message+(e.filename?" @"+e.filename+":"+e.lineno:"")}});
@@ -3304,6 +3435,10 @@ mod tests {
         assert!(html.contains("window.dmrunReceive="));
         assert!(html.contains("window.__dmrunWingetReply="));
         assert!(html.contains("window.hubStorage="));
+        assert!(html.contains("@supports not (width: calc(200px / 12px * 1em))"));
+        assert!(html.contains("overscroll-behavior:contain;"));
+        assert!(html.contains("Dropdown__menu--wrapper"));
+        assert!(html.contains("document.documentElement.style.zoom"));
         assert!(html.contains("&&true;"));
         assert!(html.contains(r#"<meta id="tgui:storagecdn" content="" />"#));
 

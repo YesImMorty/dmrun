@@ -2757,6 +2757,11 @@ export class NativeShell extends InGameShellController {
     this.doc.addEventListener('drop', (e) => {
       e.preventDefault();
     }, { signal });
+    // Prevent Ctrl/Meta+Wheel native WebKitGTK/browser zoom on host-shell chrome while letting
+    // TGUI iframes receive and handle their own per-window Ctrl+Wheel zoom.
+    this.doc.addEventListener('wheel', (e) => {
+      if (e.ctrlKey || e.metaKey) e.preventDefault();
+    }, { passive: false, signal });
 
     this.doc.addEventListener('keydown', e => {
       if (this.mode !== 'ingame' || !isSettingsShortcut(e) || this.composing || this.exitConfirmEl ||

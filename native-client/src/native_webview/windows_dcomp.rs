@@ -1298,10 +1298,10 @@ fn modifiers_to_virtual_keys(mods: WebViewModifierKeys) -> COREWEBVIEW2_MOUSE_EV
     if mods.xbutton2 {
         keys = keys | COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_X_BUTTON2;
     }
-    if mods.shift {
+    if mods.shift || unsafe { GetKeyState(i32::from(VK_SHIFT.0)) < 0 } {
         keys = keys | COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_SHIFT;
     }
-    if mods.ctrl {
+    if mods.ctrl || unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 } {
         keys = keys | COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_CONTROL;
     }
     keys

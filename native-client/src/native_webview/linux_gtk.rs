@@ -2004,15 +2004,8 @@ pub fn harden_webkit_webview(webview: &WebView, enable_devtools: bool) {
     webview.connect_print(|_, _| true);
     webview.connect_create(|_, _| None);
 
-    // Block Ctrl+scroll wheel browser zoom.
-    webview.connect_scroll_event(|_wv, ev| {
-        if ev.state().contains(gtk::gdk::ModifierType::CONTROL_MASK) {
-            return gtk::glib::Propagation::Stop;
-        }
-        gtk::glib::Propagation::Proceed
-    });
-
-    // Pin WebView zoom level to 1.0.
+    // Pin WebView zoom level to 1.0 (Ctrl+Wheel is allowed through to DOM so TGUI iframes
+    // can run per-window CSS zoom while `native-shell.ts` prevents zoom on shell chrome).
     webview.connect_zoom_level_notify(|wv| {
         if (wv.zoom_level() - 1.0).abs() > 1e-6 {
             wv.set_zoom_level(1.0);
