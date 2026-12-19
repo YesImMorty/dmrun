@@ -1192,7 +1192,14 @@ impl Drop for LoadedFile {
 }
 
 pub fn invalidate(path: &str) {
-    FILES.with_borrow_mut(|files| { files.remove(path); });
+    let target = Path::new(path);
+    FILES.with_borrow_mut(|files| {
+        files.remove(path);
+        if path.contains('\\') {
+            files.remove(&path.replace('\\', "/"));
+        }
+        files.retain(|name, _| Path::new(name) != target);
+    });
 }
 
 /// Evict both the layout and its decoded pixel slot. DM resource literals may
