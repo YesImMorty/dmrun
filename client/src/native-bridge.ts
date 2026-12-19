@@ -490,11 +490,14 @@ export type HostToShellMsg =
   | { t:'replay_state'; enabled?:boolean; source?:'local' | 'server'; files?:string[];
       replays?:import('./replay-browser.js').ReplayListing[]; message?:string;
       state?:import('./replay-player.js').ReplayState | null;
-      player?:(Partial<import('./replay-player.js').ReplayState> & {
+      player?:(Partial<Omit<import('./replay-player.js').ReplayState, 'minimap'>> & {
         camera?:number[];
         rate?:number;
         round_id?:string | number;
         export_formats?:{id:string; label:string; ext?:string; backend?:string}[];
+        lighting_mode?:import('./replay-player.js').ReplayLightingMode;
+        z_levels?:import('./replay-format.js').ReplayZLevelMeta[];
+        minimap?:import('./replay-format.js').ReplayMinimapData | null;
       }) | null }
   | { t:'replay_export'; event:'progress' | 'done' | 'cancelled' | 'error';
       phase?:'preparing' | 'recording' | 'encoding' | 'finalizing';

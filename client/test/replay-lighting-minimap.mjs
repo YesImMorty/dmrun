@@ -1,0 +1,485 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { JSDOM } from 'jsdom';
+import {
+  decodeReplay,
+  encodeReplay,
+  FLAG_FULL_WORLD,
+} from '../dist/replay-format.js';
+import {
+  EM_MASK_MATRIX,
+  EMISSIVE_RELAY_COLOR,
+  ReplayPlayer,
+  synthesizeReplayPlaneMasters,
+} from '../dist/replay-player.js';
+import {
+  classifyReplayChunksToGrid,
+  decodeBase64Grid,
+  encodeGridToBase64,
+  formatZLevelLabel,
+  hitTestReplayMinimap,
+  inferReplayZLevels,
+  renderReplayMinimap,
+  TERRAIN_BASALT,
+  TERRAIN_DOOR,
+  TERRAIN_EMPTY,
+  TERRAIN_FLOOR,
+  TERRAIN_LAVA,
+  TERRAIN_PLATING,
+  TERRAIN_ROCK,
+  TERRAIN_RWALL,
+  TERRAIN_STRUCTURE,
+  TERRAIN_WALL,
+  TERRAIN_WATER,
+  TERRAIN_WINDOW,
+} from '../dist/replay-minimap.js';
+import { replayHUD } from '../dist/replay-ui.js';
+import { NativeShell } from '../dist/native-shell.js';
+
+test('synthesizeReplayPlaneMasters wires emissive cutout, two-step ambient cutoff modes, and preserves multi-Z negative planes', () => {
+  const atoms = [
+    [1, 10, 10, 0, 'floor', {
+      i: 'icons/turf/floors.dmi', s: 'plating', p: -6,
+      o: [
+        { i: 'icons/effects/lighting_object.dmi', p: 10, l: 0.02 },
+        { i: 'icons/effects/light_overlays/light_160.dmi', p: 11, b: 2 },
+        { i: 'icons/turf/floors/lava_mask.dmi', p: -46, c: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1, 1,0,0,0] },
+        { i: 'icons/effects/gravity_pulse.dmi', p: -45 },
+        // Multi-Z lower world planes (-113 floor, -112 game, -111 wall) must NOT be hidden!
+        { i: 'icons/turf/floors.dmi', s: 'floor', p: -113 },
+        { i: 'icons/mob/human.dmi', s: 'human', p: -112 },
+        { i: 'icons/turf/walls/wall.dmi', s: 'wall', p: -111 },
+        // Multi-Z emissive plane (-46 - 107 = -153) IS emissive!
+        { i: 'icons/effects/glow.dmi', p: -153 },
+      ],
+    }],
+  ];
+
+  // 1. Standard mode (default): ambient cutoff 0.24 + *RENDER_PLANE_EMISSIVE inverse mask.
+  const std = synthesizeReplayPlaneMasters(atoms, 'standard');
+  const plateStd = std.find(s => s[2] === 'replay_lighting_plate');
+  assert.ok(plateStd, 'expected replay_lighting_plate');
+  assert.equal(plateStd[3].b, 4);
+  assert.equal(plateStd[3].a, undefined);
+  assert.equal(plateStd[3].filters?.length, 3);
+  assert.equal(plateStd[3].filters[0].type, 'color');
+  assert.equal(plateStd[3].filters[0].color[16], -0.24);
+  assert.equal(plateStd[3].filters[1].type, 'color');
+  assert.equal(plateStd[3].filters[1].color[16], 0.24);
+  assert.deepEqual(plateStd[3].filters[2], { type: 'alpha', render_source: '*RENDER_PLANE_EMISSIVE', flags: 1 });
+
+  const emMask = std.find(s => s[3].rt === '*RENDER_PLANE_EMISSIVE');
+  assert.ok(emMask, 'expected *RENDER_PLANE_EMISSIVE plane master');
+  assert.deepEqual(emMask[3].c, [...EM_MASK_MATRIX]);
+  const emRelays = std.filter(s => s[2] === 'replay_emissive_relay');
+  assert.equal(emRelays.length, 2, 'both -46 and -153 should relay into *RENDER_PLANE_EMISSIVE');
+  assert.deepEqual(emRelays[0][3].c, [...EMISSIVE_RELAY_COLOR]);
+  assert.equal(emRelays[0][3].p, emMask[3].p);
+
+  // Gravity pulse (-45) stays hidden, while multi-Z world planes (-113, -112, -111) stay visible!
+  assert.ok(std.some(s => s[3].p === -45 && s[3].rt === '*replay_hidden_-45'));
+  assert.ok(!std.some(s => s[3].p === -113), 'multi-Z floor plane -113 must not be hidden');
+  assert.ok(!std.some(s => s[3].p === -112), 'multi-Z game plane -112 must not be hidden');
+  assert.ok(!std.some(s => s[3].p === -111), 'multi-Z wall plane -111 must not be hidden');
+
+  // 2. Nightvision mode: ambient cutoff 0.48 + emissive cutout.
+  const nv = synthesizeReplayPlaneMasters(atoms, 'nightvision');
+  const plateNv = nv.find(s => s[2] === 'replay_lighting_plate');
+  assert.equal(plateNv?.[3].filters?.[0].color[16], -0.48);
+  assert.equal(plateNv?.[3].filters?.[1].color[16], 0.48);
+  assert.deepEqual(plateNv?.[3].filters?.[2], { type: 'alpha', render_source: '*RENDER_PLANE_EMISSIVE', flags: 1 });
+
+  // 3. Fullbright mode: disables lighting darkening (a: 0) while keeping emissives/masks offscreen.
+  const fb = synthesizeReplayPlaneMasters(atoms, 'fullbright');
+  const plateFb = fb.find(s => s[2] === 'replay_lighting_plate');
+  assert.equal(plateFb?.[3].a, 0);
+  assert.equal(plateFb?.[3].filters, undefined);
+  assert.ok(fb.some(s => s[3].p === -46 && s[3].rt === '*replay_emissive_-46'));
+  assert.ok(fb.some(s => s[3].p === -45 && s[3].rt === '*replay_hidden_-45'));
+
+  // Emissive color matrix on non-standard negative plane (e.g. -25) is also recognized as emissive.
+  const customEm = synthesizeReplayPlaneMasters([[2, 5, 5, 0, 'rune', {
+    o: [
+      { i: 'icons/effects/lighting_object.dmi', p: 10 },
+      { i: 'icons/effects/rune.dmi', p: -25, c: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1, 1,1,1,0] },
+    ],
+  }]], 'standard');
+  assert.ok(customEm.some(s => s[3].p === -25 && s[3].rt === '*replay_emissive_-25'));
+  assert.ok(customEm.some(s => s[3].rt === '*RENDER_PLANE_EMISSIVE'));
+});
+
+test('replay-minimap classifies all terrain classes, infers legacy & metadata Z-levels, and hit-tests nested areas/players', () => {
+  const chunks = new Map([
+    ['2/0/0', [
+      [1, 1, 1, 0, 'space', { i: 'icons/turf/space.dmi', s: 'space' }],
+      [2, 2, 1, 0, 'floor', { i: 'icons/turf/floors.dmi', s: 'floor' }],
+      [3, 3, 1, 0, 'plating', { i: 'icons/turf/floors.dmi', s: 'plating' }],
+      [4, 4, 1, 0, 'basalt', { i: 'icons/turf/floors.dmi', s: 'basalt' }],
+      [5, 5, 1, 0, 'wall', { i: 'icons/turf/walls/wall.dmi', s: 'wall', density: 1 }],
+      [6, 6, 1, 0, 'reinforced wall', { i: 'icons/turf/walls/reinforced_wall.dmi', s: 'r_wall', density: 1 }],
+      [7, 7, 1, 0, 'asteroid rock', { i: 'icons/turf/mining.dmi', s: 'rock', density: 1 }],
+      [8, 8, 1, 0, 'floor', { i: 'icons/turf/floors.dmi', s: 'floor' }],
+      [9, 8, 1, 1, 'airlock', { i: 'icons/obj/doors/airlocks/station/public.dmi', density: 1 }],
+      [10, 9, 1, 0, 'floor', { i: 'icons/turf/floors.dmi', s: 'floor' }],
+      [11, 9, 1, 1, 'window', { i: 'icons/obj/smooth_structures/window.dmi', density: 1 }],
+      [12, 10, 1, 0, 'lava', { i: 'icons/turf/floors/lava.dmi', s: 'lava-255' }],
+      [13, 11, 1, 0, 'chasm', { i: 'icons/turf/floors/chasm.dmi', s: 'chasm' }],
+      [14, 12, 1, 0, 'floor', { i: 'icons/turf/floors.dmi', s: 'floor' }],
+      [15, 12, 1, 1, 'console', { i: 'icons/obj/machines/computer.dmi', density: 1 }],
+    ]],
+    ['3/0/0', [
+      [20, 4, 4, 0, 'lava', { i: 'icons/turf/floors/lava.dmi', s: 'lava' }],
+      [21, 5, 4, 0, 'basalt', { i: 'icons/turf/floors.dmi', s: 'basalt' }],
+      [22, 6, 4, 0, 'rock', { i: 'icons/turf/mining.dmi', s: 'rock', density: 1 }],
+    ]],
+  ]);
+
+  const res = classifyReplayChunksToGrid(chunks, 2, 16, 16);
+  assert.equal(res.recorded, true);
+  assert.deepEqual([...res.grid.subarray(0, 12)], [
+    TERRAIN_EMPTY,
+    TERRAIN_FLOOR,
+    TERRAIN_PLATING,
+    TERRAIN_BASALT,
+    TERRAIN_WALL,
+    TERRAIN_RWALL,
+    TERRAIN_ROCK,
+    TERRAIN_DOOR,
+    TERRAIN_WINDOW,
+    TERRAIN_LAVA,
+    TERRAIN_WATER,
+    TERRAIN_STRUCTURE,
+  ]);
+
+  // Base64 round-trip preserves exact bytes.
+  const b64 = encodeGridToBase64(res.grid);
+  assert.deepEqual(decodeBase64Grid(b64, 16 * 16), res.grid);
+
+  // Legacy archive auto-decoding (no header.z_levels).
+  const legacyMobs = [
+    { id: 1, name: 'Admiral', player: true, area: 'Central Command', x: 8, y: 8, z: 1 },
+    { id: 2, name: 'Captain', player: true, area: 'Bridge', x: 10, y: 10, z: 2 },
+    { id: 3, name: 'Doctor', player: true, area: 'Medbay', x: 12, y: 12, z: 2 },
+    { id: 4, name: 'Miner', player: true, area: "Hierophant's Arena", x: 5, y: 5, z: 3 },
+    { id: 5, name: 'Trader', player: true, area: 'Donk Trading Outpost', x: 7, y: 7, z: 4 },
+  ];
+  const legacyZ = inferReplayZLevels(
+    { map_name: 'Kilo Station', max_x: 16, max_y: 16, max_z: 5 },
+    legacyMobs,
+    legacyMobs,
+    chunks,
+  );
+  assert.equal(formatZLevelLabel(legacyZ[0], 'zh-Hans', 1), 'Z1 · 中央司令部 (1人)');
+  assert.equal(legacyZ[1].is_station, true);
+  assert.equal(formatZLevelLabel(legacyZ[1], 'zh-Hans', 2), 'Z2 · 空间站 · Kilo Station (2人)');
+  assert.equal(formatZLevelLabel(legacyZ[2], 'zh-Hans', 1), 'Z3 · 熔岩星 · Lavaland (1人)');
+  assert.equal(legacyZ[2].areas?.[0].is_ruin, true);
+  assert.ok(formatZLevelLabel(legacyZ[3], 'zh-Hans', 1).includes('Donk Trading Outpost'));
+  assert.equal(legacyZ[4].recorded, false);
+  assert.equal(formatZLevelLabel(legacyZ[4], 'zh-Hans', 0), 'Z5 · 未录制');
+  assert.equal(formatZLevelLabel(legacyZ[4], 'en', 0), 'Z5 · Unrecorded');
+
+  // Metadata-enriched archive preserves authoritative names/areas.
+  const enrichedZ = inferReplayZLevels(
+    {
+      map_name: 'DeltaStation',
+      max_x: 100,
+      max_y: 100,
+      max_z: 2,
+      z_levels: [
+        {
+          z: 1,
+          name: 'DeltaStation',
+          is_station: true,
+          recorded: true,
+          areas: [
+            { name: 'Lavaland Wastes', min_x: 10, min_y: 10, max_x: 90, max_y: 90, cx: 50, cy: 50, tiles: 6400 },
+            { name: "Hierophant's Arena", min_x: 40, min_y: 40, max_x: 60, max_y: 60, cx: 50, cy: 50, tiles: 400, is_ruin: true },
+          ],
+        },
+        { z: 2, name: 'Mining', recorded: false },
+      ],
+    },
+    [],
+    [],
+    new Map(),
+  );
+  assert.equal(enrichedZ[0].name, 'DeltaStation');
+  assert.equal(enrichedZ[0].areas?.length, 2);
+  assert.equal(enrichedZ[1].recorded, false);
+
+  // Hit-testing: smallest enclosing area wins over outer zone, and player dot hits within 8px.
+  const hitCenter = hitTestReplayMinimap(140, 140, 280, 280, {
+    z: 1,
+    maxX: 100,
+    maxY: 100,
+    zLevel: enrichedZ[0],
+    mobs: [{ id: 77, name: 'Miner Bob', player: true, x: 50, y: 50, z: 1 }],
+    markers: [{ tick: 12, kind: 'death', label: 'Miner Bob', x: 50, y: 50, z: 1 }],
+  });
+  assert.equal(hitCenter.area?.name, "Hierophant's Arena");
+  assert.equal(hitCenter.player?.id, 77);
+  assert.equal(hitCenter.marker?.kind, 'death');
+});
+
+test('ReplayPlayer handles lighting control, lazy minimap loading, and smart Z landing center', async () => {
+  const header = {
+    round_id: 'r-99',
+    world_name: 'TGStation',
+    map_name: 'Kilo Station',
+    max_x: 64,
+    max_y: 64,
+    max_z: 3,
+    icon_size: 32,
+    tick_lag: 0.5,
+    record_hz: 2,
+    started_unix_ms: 1700000000000,
+  };
+  const bodies = [
+    {
+      keyframe: true,
+      world_time_start: 0,
+      ticks: [{
+        tick: 0,
+        wt: 0,
+        chunks: [
+          {
+            z: 1, cx: 0, cy: 0, base: true,
+            rows: [[1, 5, 5, 0, 'floor', {
+              i: 'icons/turf/floors.dmi',
+              o: [{ i: 'icons/effects/lighting_object.dmi', p: 10 }],
+            }]],
+          },
+          {
+            z: 2, cx: 3, cy: 3, base: true,
+            rows: [
+              [2, 55, 55, 0, 'floor', { i: 'icons/turf/floors.dmi', s: 'floor' }],
+              [3, 56, 55, 0, 'wall', { i: 'icons/turf/walls/wall.dmi', density: 1 }],
+            ],
+          },
+        ],
+        mobs: [
+          { id: 10, name: 'Alice', player: true, area: 'Bridge', x: 55, y: 55, z: 2 },
+        ],
+      }],
+    },
+  ];
+  const arc = await decodeReplay(await encodeReplay(header, FLAG_FULL_WORLD, bodies, true));
+  const views = [];
+  const states = [];
+  const player = new ReplayPlayer(arc, m => { if (m.t === 'view') views.push(m); }, s => states.push(structuredClone(s)));
+  await player.seek(0);
+
+  // Default lighting mode is standard (0.24 cutoff).
+  assert.equal(player.state.lighting_mode, 'standard');
+  assert.equal(views.at(-1).screen.find(s => s[3].p === 10)?.[3].filters?.[0].color[16], -0.24);
+
+  // Switching to fullbright immediately re-emits frame with a: 0.
+  await player.control({ action: 'lighting', mode: 'fullbright' });
+  assert.equal(player.state.lighting_mode, 'fullbright');
+  assert.equal(views.at(-1).screen.find(s => s[3].p === 10)?.[3].a, 0);
+
+  // Minimap control decodes Z2 terrain before jumping!
+  await player.control({ action: 'minimap', z: 2 });
+  assert.equal(player.state.minimap?.z, 2);
+  assert.equal(player.state.minimap?.recorded, true);
+  const grid2 = decodeBase64Grid(player.state.minimap.grid_b64, 64 * 64);
+  assert.equal(grid2[(55 - 1) * 64 + (55 - 1)], TERRAIN_FLOOR);
+  assert.equal(grid2[(55 - 1) * 64 + (56 - 1)], TERRAIN_WALL);
+
+  // Switching to Z2 from empty corner (5,5) auto-centers on Alice / station at (55,55)!
+  await player.control({ action: 'jump', x: 5, y: 5, z: 1 });
+  await player.control({ action: 'z', z: 2 });
+  assert.deepEqual([player.state.x, player.state.y, player.state.z], [55, 55, 2]);
+});
+
+test('replayHUD CSS prevents squished list rows, wires lighting/speed controls, and powers World-Builder Map Navigator', (t) => {
+  const dom = new JSDOM('<!doctype html><html lang="zh-Hans"><body><div id="stage"></div></body></html>', {
+    pretendToBeVisual: true,
+    url: 'http://localhost/',
+  });
+  const { window } = dom;
+  const { document } = window;
+  const savedAbort = Object.getOwnPropertyDescriptor(globalThis, 'AbortController');
+  Object.defineProperty(globalThis, 'AbortController', { configurable: true, writable: true, value: window.AbortController });
+  t.after(() => {
+    if (savedAbort) Object.defineProperty(globalThis, 'AbortController', savedAbort);
+    else delete globalThis.AbortController;
+    dom.window.close();
+  });
+
+  const cmds = [];
+  const hud = replayHUD(document, c => cmds.push(c), 'zh-Hans');
+  const root = document.getElementById('replay-hud');
+  const css = root.querySelector('style').textContent;
+
+  // CSS regression checks for squished text fix & clean bar layout.
+  assert.match(css, /#replay-hud \.drawer-list\{[^}]*min-height:0/);
+  assert.match(css, /#replay-hud \.drawer-list\{[^}]*overscroll-behavior:contain/);
+  assert.match(css, /#replay-hud \.picker-item\{[^}]*flex:0 0 auto/);
+  assert.match(css, /#replay-hud \.picker-item\{[^}]*overflow:visible/);
+  assert.match(css, /#replay-hud \.log-item\{[^}]*flex:0 0 auto/);
+  assert.match(css, /#replay-hud \.log-item\{[^}]*overflow:visible/);
+  assert.doesNotMatch(css, /#replay-hud output\{[^}]*margin-right:auto/);
+
+  const grid = new Uint8Array(100 * 100);
+  grid[(50 - 1) * 100 + (50 - 1)] = TERRAIN_FLOOR;
+  const state = {
+    tick: 10, first: 1, last: 100, playing: false, speed: 1,
+    x: 50, y: 50, z: 2, max_x: 100, max_y: 100, max_z: 3,
+    camera: [50, 50, 2], pov: false,
+    lighting_mode: 'standard',
+    z_levels: [
+      { z: 1, name: 'Central Command', recorded: true },
+      {
+        z: 2, name: 'Kilo Station', is_station: true, recorded: true,
+        areas: [{ name: 'Bridge', min_x: 40, min_y: 40, max_x: 60, max_y: 60, cx: 50, cy: 50, tiles: 400 }],
+      },
+      { z: 3, name: 'Lavaland', recorded: true },
+    ],
+    minimap: { z: 2, max_x: 100, max_y: 100, rev: 1, recorded: true, grid_b64: encodeGridToBase64(grid) },
+    mobs: [{ id: 11, name: 'Alice', player: true, area: 'Bridge', x: 50, y: 50, z: 2 }],
+    markers: [],
+    chat: [],
+  };
+  hud.update(state);
+
+  // Speed selector replaces 6 flat speed buttons.
+  const speedSel = root.querySelector('select.speed-select');
+  assert.ok(speedSel);
+  assert.equal(speedSel.options.length, 6);
+  speedSel.value = '4';
+  speedSel.dispatchEvent(new window.Event('change'));
+  assert.deepEqual(cmds.at(-1), { action: 'speed', speed: 4 });
+
+  // 1-click lighting toggle cycles standard -> nightvision -> fullbright -> standard.
+  const lightBtn = root.querySelector('button.lighting-btn');
+  assert.ok(lightBtn);
+  assert.ok(lightBtn.textContent.includes('标准'));
+  lightBtn.click();
+  assert.deepEqual(cmds.at(-1), { action: 'lighting', mode: 'nightvision' });
+  assert.ok(lightBtn.textContent.includes('夜视'));
+  lightBtn.click();
+  assert.deepEqual(cmds.at(-1), { action: 'lighting', mode: 'fullbright' });
+  assert.ok(lightBtn.textContent.includes('全亮'));
+  lightBtn.click();
+  assert.deepEqual(cmds.at(-1), { action: 'lighting', mode: 'standard' });
+
+  // Decoded Z-level labels in bottom Z selector.
+  const zSel = root.querySelector('select.z-select');
+  assert.ok([...zSel.options].some(o => o.textContent.includes('中央司令部')));
+  assert.ok([...zSel.options].some(o => o.textContent.includes('Kilo Station')));
+  assert.ok([...zSel.options].some(o => o.textContent.includes('Lavaland')));
+
+  // Open 2-column World-Builder Map Navigator drawer & switch preview Z.
+  const pickerBtn = root.querySelector('.picker-btn');
+  pickerBtn.click();
+  const minimapZSel = root.querySelector('select.minimap-z-select');
+  assert.ok(minimapZSel);
+  minimapZSel.value = '3';
+  minimapZSel.dispatchEvent(new window.Event('change'));
+  assert.deepEqual(cmds.at(-1), { action: 'minimap', z: 3 });
+
+  // Switch back to Z2, click empty tile -> jump, click player dot -> follow.
+  minimapZSel.value = '2';
+  minimapZSel.dispatchEvent(new window.Event('change'));
+  const canvas = root.querySelector('canvas.minimap-canvas');
+  canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 280, right: 280, bottom: 280 });
+  // Empty corner tile near top-left (x≈10, y≈90)
+  canvas.dispatchEvent(new window.MouseEvent('pointerdown', { button: 0, clientX: 28, clientY: 28, bubbles: true }));
+  assert.equal(cmds.at(-1).action, 'jump');
+  assert.equal(cmds.at(-1).z, 2);
+  // Release drag, then click directly on Alice at (50, 50) -> center (140, 140)
+  canvas.dispatchEvent(new window.MouseEvent('pointerup', { button: 0, clientX: 28, clientY: 28, bubbles: true }));
+  canvas.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 140, clientY: 140, bubbles: true }));
+  assert.ok(root.querySelector('.minimap-caption').textContent.includes('Bridge'));
+  canvas.dispatchEvent(new window.MouseEvent('pointerdown', { button: 0, clientX: 140, clientY: 140, bubbles: true }));
+  assert.deepEqual(cmds.at(-1), { action: 'follow', mob_id: 11 });
+
+  // renderReplayMinimap gracefully no-ops when 2D context is null (JSDOM).
+  assert.doesNotThrow(() => renderReplayMinimap(canvas, {
+    z: 2, maxX: 100, maxY: 100, rev: 1, recorded: true, grid, locale: 'zh-Hans', mobs: [], markers: [],
+  }));
+
+  hud.dispose();
+});
+
+test('NativeShell forwards lighting_mode, z_levels, minimap and routes lighting/minimap controls to Rust', (t) => {
+  globalThis.__DMRUN_NATIVE_SHELL_NO_AUTO_BOOT__ = true;
+  globalThis.__DMRUN_LAUNCHER_NO_AUTO_BOOT__ = true;
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const rawHtml = readFileSync(resolve(testDir, '../src/native-shell.html'), 'utf8');
+  const html = rawHtml
+    .replace(/<link\b[^>]*rel="stylesheet"[^>]*>/gi, '')
+    .replace(/<script\b[^>]*src="[^"]*"[^>]*><\/script>/gi, '');
+  const dom = new JSDOM(html, { pretendToBeVisual: true, url: 'http://127.0.0.1:4123/native-shell.html?mode=ingame' });
+  const { window } = dom;
+  const saved = {};
+  for (const k of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'HTMLSelectElement', 'Event', 'CustomEvent', 'AbortController', 'localStorage']) {
+    saved[k] = Object.getOwnPropertyDescriptor(globalThis, k);
+    Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: window[k] });
+  }
+  const sent = [];
+  const shell = new NativeShell({ doc: window.document, send: msg => sent.push(msg), autoConnect: false });
+  t.after(() => {
+    shell.dispose();
+    for (const [k, d] of Object.entries(saved)) {
+      if (d) Object.defineProperty(globalThis, k, d);
+      else delete globalThis[k];
+    }
+    dom.window.close();
+  });
+
+  const grid = new Uint8Array(64 * 64);
+  shell.handleHostMessage({
+    t: 'replay_state',
+    player: {
+      tick: 5, first: 1, last: 50, playing: false, speed: 1,
+      camera: [32, 32, 2], max_x: 64, max_y: 64, max_z: 3,
+      mobs: [{ id: 1, name: 'Alice', player: true, x: 32, y: 32, z: 2 }],
+      pov: false,
+      lighting_mode: 'nightvision',
+      z_levels: [
+        { z: 1, name: 'Central Command', recorded: true },
+        { z: 2, name: 'Kilo Station', is_station: true, recorded: true },
+        { z: 3, name: 'Lavaland', recorded: true },
+      ],
+      minimap: { z: 2, max_x: 64, max_y: 64, rev: 1, recorded: true, grid_b64: encodeGridToBase64(grid) },
+    },
+  });
+
+  const hud = window.document.getElementById('replay-hud');
+  assert.ok(hud);
+  const lightBtn = hud.querySelector('button.lighting-btn');
+  assert.equal(lightBtn.dataset.lighting, 'nightvision');
+
+  // Partial tick update from Rust (omitting z_levels & minimap) must preserve prior metadata!
+  shell.handleHostMessage({
+    t: 'replay_state',
+    player: { tick: 6, first: 1, last: 50, playing: true, speed: 1, camera: [33, 32, 2], max_z: 3, mobs: [], pov: false },
+  });
+  const zSel = hud.querySelector('select.z-select');
+  assert.ok([...zSel.options].some(o => o.textContent.includes('Kilo Station')));
+
+  // Clicking lighting button sends { action: 'lighting', mode: 'fullbright' } to Rust.
+  lightBtn.click();
+  assert.deepEqual(sent.at(-1), {
+    t: 'native_action',
+    action: 'replay_control',
+    payload: { action: 'lighting', mode: 'fullbright' },
+  });
+
+  // Opening Map Navigator & changing minimap preview Z sends { action: 'minimap', z: 3 } to Rust.
+  hud.querySelector('.picker-btn').click();
+  const minimapZSel = hud.querySelector('select.minimap-z-select');
+  minimapZSel.value = '3';
+  minimapZSel.dispatchEvent(new window.Event('change'));
+  assert.deepEqual(sent.at(-1), {
+    t: 'native_action',
+    action: 'replay_control',
+    payload: { action: 'minimap', z: 3 },
+  });
+});

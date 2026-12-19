@@ -527,6 +527,7 @@ struct Sample {
     mobs: Vec<Json>,
     events: Vec<(&'static str, Json)>,
     statpanels: Option<Json>,
+    z_levels: Option<Vec<ReplayZLevelMeta>>,
 }
 
 struct Capture {
@@ -544,6 +545,8 @@ struct Capture {
     dead: HashSet<u32>,
     next: f32,
     key: f32,
+    z_levels_captured: bool,
+    z_levels_maxz: i32,
 }
 
 thread_local! {
@@ -1189,7 +1192,14 @@ fn start(vm: &mut Vm) -> Result<()> {
         .map(|r| r.asset_hash.clone())
         .unwrap_or_default();
     let started_ms = now();
-    let header = json!({
+    let ready_at_start =
+        vm.maxz >= 1 && !crate::world::mapping_mode::world_subsystems_initializing(vm);
+    let initial_z_levels = if ready_at_start {
+        collect_replay_z_levels(vm, None)
+    } else {
+        Vec::new()
+    };
+    let mut header = json!({
         "round_id": name,
         "world_name": vm.server_status()["name"],
         "map_name": map,
@@ -1206,6 +1216,18 @@ fn start(vm: &mut Vm) -> Result<()> {
         "include_chat": cfg.include_chat,
         "include_statpanel": cfg.include_statpanel,
     });
+    if !initial_z_levels.is_empty() {
+        let zl_json = Json::Array(z_levels_to_json(&initial_z_levels));
+        if serde_json::to_vec(&zl_json).is_ok_and(|b| b.len() <= 512 * 1024) {
+            header["z_levels"] = zl_json;
+        }
+    }
+    let z_levels_captured_at_start = ready_at_start && !initial_z_levels.is_empty();
+    let z_levels_maxz_at_start = if z_levels_captured_at_start {
+        vm.maxz
+    } else {
+        0
+    };
     let (tx, rx) = mpsc::sync_channel::<Sample>(4);
     // A reserved single terminal slot lets an admin stop even when the sample
     // queue is full. The worker drains accepted samples before the terminal one.
@@ -1409,6 +1431,7 @@ fn start(vm: &mut Vm) -> Result<()> {
 
                 let mut baseline: BTreeMap<(i32, i32, i32), RowMap> = BTreeMap::new();
                 let mut latest: BTreeMap<(i32, i32, i32), RowMap> = BTreeMap::new();
+                let mut latest_z_levels: Vec<ReplayZLevelMeta> = initial_z_levels;
                 let mut batches: Vec<DeltaBatch> = (0..tracks.len()).map(|_| DeltaBatch::new()).collect();
                 let mut last_mobs_json: Vec<Vec<u8>> = vec![Vec::new(); tracks.len()];
                 let mut raw_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
@@ -1419,6 +1442,11 @@ fn start(vm: &mut Vm) -> Result<()> {
 
                 for sample in rx.into_iter().chain(tail) {
                     pending.fetch_sub(1, Relaxed);
+                    if let Some(zl) = sample.z_levels {
+                        if !zl.is_empty() {
+                            latest_z_levels = zl;
+                        }
+                    }
                     let mut delta_ops: Vec<((i32, i32, i32), bool, Option<RowMap>)> =
                         Vec::with_capacity(sample.chunks.len());
                     let mut newly_baselined: HashSet<(i32, i32, i32)> = HashSet::new();
@@ -1734,8 +1762,21 @@ fn start(vm: &mut Vm) -> Result<()> {
                 for (n, (_, writer)) in tracks.iter_mut().enumerate() {
                     batches[n].flush(writer, &mut raw_buf)?;
                 }
+                if !latest_z_levels.is_empty() {
+                    let recorded_zs: HashSet<i32> = baseline
+                        .keys()
+                        .chain(latest.keys())
+                        .map(|&(z, _, _)| z)
+                        .collect();
+                    for meta in &mut latest_z_levels {
+                        meta.recorded = Some(recorded_zs.contains(&meta.z));
+                    }
+                }
                 let mut pending_files = Vec::with_capacity(tracks.len());
-                for (pending, writer) in tracks {
+                for (pending, mut writer) in tracks {
+                    if !latest_z_levels.is_empty() {
+                        writer.set_z_levels(&latest_z_levels);
+                    }
                     writer.finish(now())?.sync_all()?;
                     pending_files.push(pending);
                 }
@@ -1774,10 +1815,169 @@ fn start(vm: &mut Vm) -> Result<()> {
         dead: HashSet::new(),
         next: f32::NEG_INFINITY,
         key: f32::NEG_INFINITY,
+        z_levels_captured: z_levels_captured_at_start,
+        z_levels_maxz: z_levels_maxz_at_start,
     }));
     ACTIVE.store(true, Release);
     marker("round_start", "Round start");
     Ok(())
+}
+
+const MAX_REPLAY_AREAS_PER_Z: usize = 160;
+
+/// Purely read-only summary of every Z-level (`1..=vm.maxz`) with `SSmapping`
+/// names/traits/station flags plus top non-space areas (`min_x..max_x`,
+/// `min_y..max_y`, centroid `(cx, cy)`, tile count, and `is_ruin`).
+pub(crate) fn collect_replay_z_levels(
+    vm: &Vm,
+    active_zs: Option<&HashSet<i32>>,
+) -> Vec<ReplayZLevelMeta> {
+    if vm.maxz < 1 || vm.maxx < 1 || vm.maxy < 1 {
+        return Vec::new();
+    }
+    let station_zs = crate::world::mapping_mode::station_z_levels(vm);
+    let live = crate::world::mapping_mode::live_z_levels(vm, &station_zs);
+
+    struct AreaAcc {
+        min_x: i32,
+        min_y: i32,
+        max_x: i32,
+        max_y: i32,
+        sum_x: i64,
+        sum_y: i64,
+        tiles: u32,
+    }
+
+    let mut out = Vec::with_capacity(live.len());
+    for entry in live {
+        let Some(z) = entry.get("z").and_then(Json::as_i64).map(|v| v as i32) else {
+            continue;
+        };
+        let name = entry
+            .get("name")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let name = if name.is_empty() {
+            format!("Z{z}")
+        } else {
+            name
+        };
+        let traits: Vec<String> = entry
+            .get("traits")
+            .and_then(Json::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Json::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let is_station = entry
+            .get("is_station")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+
+        let mut by_area: HashMap<crate::value::ObjId, AreaAcc> = HashMap::new();
+        for y in 1..=vm.maxy {
+            for x in 1..=vm.maxx {
+                let Some(&turf_id) = vm.grid.get(&(x, y, z)) else {
+                    continue;
+                };
+                let Some(area_id) = vm
+                    .obj(turf_id)
+                    .and_then(|t| t.loc)
+                    .filter(|&aid| vm.obj(aid).is_some_and(|o| o.kind == Kind::Area))
+                else {
+                    continue;
+                };
+                by_area
+                    .entry(area_id)
+                    .and_modify(|acc| {
+                        acc.min_x = acc.min_x.min(x);
+                        acc.min_y = acc.min_y.min(y);
+                        acc.max_x = acc.max_x.max(x);
+                        acc.max_y = acc.max_y.max(y);
+                        acc.sum_x += i64::from(x);
+                        acc.sum_y += i64::from(y);
+                        acc.tiles = acc.tiles.saturating_add(1);
+                    })
+                    .or_insert(AreaAcc {
+                        min_x: x,
+                        min_y: y,
+                        max_x: x,
+                        max_y: y,
+                        sum_x: i64::from(x),
+                        sum_y: i64::from(y),
+                        tiles: 1,
+                    });
+            }
+        }
+
+        let mut areas: Vec<ReplayAreaMeta> = by_area
+            .into_iter()
+            .filter_map(|(aid, acc)| {
+                let obj = vm.obj(aid)?;
+                let path = vm.type_path(obj.ty);
+                let lower = path.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "/area" | "/area/space" | "/area/template_noop" | "/area/space/nearstation"
+                ) {
+                    return None;
+                }
+                let area_name = obj
+                    .vars
+                    .get_sym(sym::NAME)
+                    .and_then(|v| match v {
+                        Value::Text(t) => {
+                            let flat = crate::text::strip_markers(&t.flat());
+                            let trimmed = flat.trim();
+                            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_owned());
+                let is_ruin = lower.contains("/ruin")
+                    || lower.contains("/away")
+                    || lower.contains("/lavaland/surface/outdoors/explor")
+                    || lower.contains("/lavaland/surface/interior")
+                    || lower.contains("/shuttle");
+                let denom = i64::from(acc.tiles.max(1));
+                let cx = ((acc.sum_x / denom) as i32).clamp(acc.min_x, acc.max_x);
+                let cy = ((acc.sum_y / denom) as i32).clamp(acc.min_y, acc.max_y);
+                Some(ReplayAreaMeta {
+                    name: area_name,
+                    min_x: acc.min_x,
+                    min_y: acc.min_y,
+                    max_x: acc.max_x,
+                    max_y: acc.max_y,
+                    cx,
+                    cy,
+                    tiles: acc.tiles,
+                    is_ruin,
+                })
+            })
+            .collect();
+
+        areas.sort_by(|a, b| {
+            b.is_ruin
+                .cmp(&a.is_ruin)
+                .then_with(|| b.tiles.cmp(&a.tiles))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        areas.truncate(MAX_REPLAY_AREAS_PER_Z);
+
+        out.push(ReplayZLevelMeta {
+            z,
+            name,
+            traits,
+            is_station,
+            recorded: active_zs.map(|set| set.contains(&z)),
+            areas,
+        });
+    }
+    out
 }
 
 fn detect_primary_station_z(vm: &Vm) -> i32 {
@@ -2065,6 +2265,28 @@ fn sample(vm: &mut Vm, finishing: bool) {
             PENDING_STAT.take();
             None
         };
+        let need_z_levels = if !c.z_levels_captured {
+            finishing
+                || (vm.maxz >= 1
+                    && !crate::world::mapping_mode::world_subsystems_initializing(vm))
+        } else {
+            (key || finishing)
+                && vm.maxz >= 1
+                && vm.maxz != c.z_levels_maxz
+                && !crate::world::mapping_mode::world_subsystems_initializing(vm)
+        };
+        let sampled_z_levels = if need_z_levels {
+            let active_set: HashSet<i32> = if large_map {
+                c.active_z.iter().copied().collect()
+            } else {
+                (1..=vm.maxz).collect()
+            };
+            let collected = collect_replay_z_levels(vm, Some(&active_set));
+            (!collected.is_empty()).then_some(collected)
+        } else {
+            None
+        };
+        let captured_z_levels_now = sampled_z_levels.is_some();
         CHAT_DEDUP.with_borrow_mut(|s| s.clear());
         let frame = Sample {
             key,
@@ -2075,6 +2297,7 @@ fn sample(vm: &mut Vm, finishing: bool) {
             mobs,
             events: EVENTS.take(),
             statpanels,
+            z_levels: sampled_z_levels,
         };
         c.queued.fetch_add(1, Relaxed);
         let dest = if finishing { &c.terminal } else { &c.tx };
@@ -2084,6 +2307,10 @@ fn sample(vm: &mut Vm, finishing: bool) {
                 for i in removed {
                     c.revisions.remove(&i);
                     c.row_cache.evict(i);
+                }
+                if captured_z_levels_now {
+                    c.z_levels_captured = true;
+                    c.z_levels_maxz = vm.maxz;
                 }
                 if key {
                     c.key = vm.time + 10. * cfg.keyframe_secs as f32;
@@ -2451,6 +2678,225 @@ mod tests {
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
             .collect();
         assert_eq!(dmrecs_after.len(), 1);
+
+        *CONFIG_STATE.write().unwrap() = prev;
+    }
+
+    #[test]
+    fn mark_replay_dirty_bumps_turf_chunk_rev_for_nullspace_vis_contents_lighting() {
+        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("vis_lighting.dme");
+        let src = r#"
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/atom/movable/lighting_object
+	icon = 'lighting_object.dmi'
+	icon_state = "lighting"
+/atom/movable/nested_light
+	icon = 'lighting_object.dmi'
+	icon_state = "inner"
+"#;
+        fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let prev = CONFIG_STATE.write().unwrap().replace(Config {
+            enabled: true,
+            mode: "visual".into(),
+            dir: dir.path().join("replays"),
+            record_hz: 2,
+            ..Config::default()
+        });
+
+        begin(&mut vm).unwrap();
+        assert!(recording());
+
+        let turf_id = *vm.grid.get(&(3, 4, 1)).expect("turf at (3,4,1)");
+        let light_ty = vm.tree.find("/atom/movable/lighting_object").unwrap().index();
+        let light_id = vm
+            .create(light_ty, vec![], Value::Null)
+            .unwrap();
+        assert_eq!(vm.coords(light_id), None, "lighting_object must stay in nullspace");
+        assert!(vm.vis_link_at(turf_id, &Value::Ref(light_id), None));
+
+        // Direct nullspace atom in turf.vis_contents: mutating icon_state and color must bump turf chunk_rev.
+        let rev0 = vm.grid.chunk_rev(1, 0, 0);
+        vm.set_var(&Value::Ref(light_id), "icon_state", Value::str("transparent"))
+            .unwrap();
+        let rev1 = vm.grid.chunk_rev(1, 0, 0);
+        assert!(
+            rev1 > rev0,
+            "mutating icon_state on nullspace vis_contents lighting_object must bump chunk_rev ({rev0} -> {rev1})"
+        );
+
+        vm.set_var(&Value::Ref(light_id), "color", Value::str("#ffaa55"))
+            .unwrap();
+        let rev2 = vm.grid.chunk_rev(1, 0, 0);
+        assert!(
+            rev2 > rev1,
+            "mutating color on nullspace vis_contents lighting_object must bump chunk_rev ({rev1} -> {rev2})"
+        );
+
+        // Nested nullspace -> nullspace -> turf vis_contents + cycle safety.
+        let nested_ty = vm.tree.find("/atom/movable/nested_light").unwrap().index();
+        let nested_id = vm
+            .create(nested_ty, vec![], Value::Null)
+            .unwrap();
+        assert!(vm.vis_link_at(light_id, &Value::Ref(nested_id), None));
+        assert!(vm.vis_link_at(nested_id, &Value::Ref(light_id), None));
+
+        let rev3 = vm.grid.chunk_rev(1, 0, 0);
+        vm.set_var(&Value::Ref(nested_id), "color", Value::str("#33ccff"))
+            .unwrap();
+        let rev4 = vm.grid.chunk_rev(1, 0, 0);
+        assert!(
+            rev4 > rev3,
+            "mutating color on nested cyclic vis_contents atom must terminate and bump chunk_rev ({rev3} -> {rev4})"
+        );
+
+        finish(&mut vm).unwrap();
+        *CONFIG_STATE.write().unwrap() = prev;
+    }
+
+    #[test]
+    fn collect_replay_z_levels_and_archive_roundtrip() {
+        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("zlevels_test.dme");
+        let src = r#"
+/datum/space_level
+	var/name = ""
+	var/z_value = 1
+	var/list/traits = list()
+/datum/controller/subsystem/mapping
+	var/initialized = 1
+	var/list/z_list = list()
+	var/list/z_trait_levels = list()
+var/global/datum/controller/subsystem/mapping/SSmapping
+/area/space
+	name = "Space"
+/area/centcom
+	name = "CentCom"
+/area/command/bridge
+	name = "Bridge"
+/area/ruin/space/derelict
+	name = "Derelict Outpost"
+/turf/open/space
+	icon = 't.dmi'
+	icon_state = "space"
+/turf/open/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/world
+	maxx = 16
+	maxy = 16
+	maxz = 2
+	area = /area/space
+	turf = /turf/open/space
+/world/New()
+	..()
+	SSmapping = new
+	var/datum/space_level/z1 = new
+	z1.name = "CentCom"
+	z1.z_value = 1
+	z1.traits = list("Centcom" = 1)
+	var/datum/space_level/z2 = new
+	z2.name = "MetaStation"
+	z2.z_value = 2
+	z2.traits = list("Station" = 1)
+	SSmapping.z_list = list(z1, z2)
+	SSmapping.z_trait_levels = list("Station" = list(2))
+	var/area/centcom/A1 = new
+	var/area/command/bridge/B = new
+	var/area/ruin/space/derelict/R = new
+	for(var/x in 2 to 5)
+		for(var/y in 2 to 5)
+			var/turf/T = locate(x, y, 1)
+			A1.contents += T
+	for(var/x in 4 to 9)
+		for(var/y in 5 to 8)
+			var/turf/T = locate(x, y, 2)
+			B.contents += T
+	for(var/x in 11 to 13)
+		for(var/y in 11 to 12)
+			var/turf/T = locate(x, y, 2)
+			R.contents += T
+"#;
+        fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let active: HashSet<i32> = [2].into_iter().collect();
+        let collected = collect_replay_z_levels(&vm, Some(&active));
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].z, 1);
+        assert_eq!(collected[0].name, "CentCom");
+        assert!(!collected[0].is_station);
+        assert_eq!(collected[0].recorded, Some(false));
+        assert_eq!(collected[0].areas.len(), 1);
+        assert_eq!(collected[0].areas[0].name, "CentCom");
+        assert_eq!(collected[0].areas[0].tiles, 16);
+
+        assert_eq!(collected[1].z, 2);
+        assert_eq!(collected[1].name, "MetaStation");
+        assert!(collected[1].is_station);
+        assert_eq!(collected[1].recorded, Some(true));
+        assert_eq!(collected[1].areas.len(), 2);
+        // Ruins sort ahead of non-ruin areas.
+        assert_eq!(collected[1].areas[0].name, "Derelict Outpost");
+        assert!(collected[1].areas[0].is_ruin);
+        assert_eq!(collected[1].areas[0].tiles, 6);
+        assert_eq!(collected[1].areas[1].name, "Bridge");
+        assert!(!collected[1].areas[1].is_ruin);
+        assert_eq!(collected[1].areas[1].tiles, 24);
+        assert_eq!(
+            (
+                collected[1].areas[1].min_x,
+                collected[1].areas[1].min_y,
+                collected[1].areas[1].max_x,
+                collected[1].areas[1].max_y
+            ),
+            (4, 5, 9, 8)
+        );
+
+        let replay_dir = dir.path().join("replays");
+        let prev = CONFIG_STATE.write().unwrap().replace(Config {
+            enabled: true,
+            mode: "visual".into(),
+            dir: replay_dir.clone(),
+            record_hz: 2,
+            ..Config::default()
+        });
+
+        begin(&mut vm).unwrap();
+        finish(&mut vm).unwrap();
+
+        let archive_path = fs::read_dir(&replay_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .expect("expected recorded .dmrec file");
+        let mut reader = ReplayArchiveReader::new(File::open(&archive_path).unwrap()).unwrap();
+        reader.verify().unwrap();
+        let hdr_levels = z_levels_from_json(&reader.header["z_levels"]);
+        let idx_levels = z_levels_from_json(&reader.index["z_levels"]);
+        assert_eq!(hdr_levels.len(), 2);
+        assert_eq!(idx_levels.len(), 2);
+        assert_eq!(idx_levels[1].name, "MetaStation");
+        assert!(idx_levels[1].is_station);
+        assert_eq!(idx_levels[1].recorded, Some(true));
+        assert_eq!(idx_levels[1].areas.len(), 2);
 
         *CONFIG_STATE.write().unwrap() = prev;
     }

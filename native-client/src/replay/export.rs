@@ -1482,10 +1482,13 @@ pub fn export_clip_dmrec(
         .and_then(|b| b["ticks"].as_array()?.first()?["wt"].as_f64())
         .unwrap_or(0.0);
     let dur_ms = ((last_wt - first_wt).max(0.0) * 100.0).round() as u64;
-    let clip_header = ReplayArchiveHeader {
+    let mut clip_header = ReplayArchiveHeader {
         ended_unix_ms: Some(archive.header.started_unix_ms.saturating_add(dur_ms)),
         ..archive.header.clone()
     };
+    if clip_header.z_levels.is_empty() && !archive.index.z_levels.is_empty() {
+        clip_header.z_levels = archive.index.z_levels.clone();
+    }
     let bytes = encode(&clip_header, archive.flags, out_bodies)?;
     fs::create_dir_all(out_dir)?;
     let filename = format_clip_filename(&archive.header.round_id, start_tick, end_tick, "dmrec");
@@ -1812,6 +1815,7 @@ mod tests {
             ended_unix_ms: Some(1700000010000),
             asset_base_url: None,
             asset_hash: None,
+            z_levels: Vec::new(),
         };
         let src_bytes = encode(
             &hdr,

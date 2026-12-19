@@ -280,8 +280,10 @@ test('full-world replay pairs O_LIGHTING_VISUAL_PLANE with LIGHTING_PLANE into m
   const olightRelay=screen.find(s=>s[3].rs==='*replay_olight_11');
   assert.deepEqual([lightRelay?.[1], lightRelay?.[3].p, lightRelay?.[3].b, lightRelay?.[3].l], ['1,1', platePlane, 1, 1]);
   assert.deepEqual([olightRelay?.[1], olightRelay?.[3].p, olightRelay?.[3].b, olightRelay?.[3].l], ['1,1', platePlane, 2, 2]);
-  assert.ok(screen.some(s=>s[3].p===-46 && s[3].rt==='*replay_hidden_-46'));
-  assert.ok(screen.some(s=>s[3].p===-153 && s[3].rt==='*replay_hidden_-153'));
+  assert.ok(screen.some(s=>s[3].p===-46 && s[3].rt==='*replay_emissive_-46'));
+  assert.ok(screen.some(s=>s[3].p===-153 && s[3].rt==='*replay_emissive_-153'));
+  assert.ok(screen.some(s=>s[3].rt==='*RENDER_PLANE_EMISSIVE' && Array.isArray(s[3].c)));
+  assert.ok(plateMaster[3].filters?.some(f=>f.type==='alpha' && f.render_source==='*RENDER_PLANE_EMISSIVE' && f.flags===1));
   assert.ok(!screen.some(s=>s[3].p===25), 'above-lighting plane 25 must not be altered');
 
   // Unpaired overlay lighting stays hidden offscreen.

@@ -23,6 +23,7 @@ fn header() -> ReplayArchiveHeader {
         ended_unix_ms: Some(160),
         asset_base_url: None,
         asset_hash: None,
+        z_levels: Vec::new(),
     }
 }
 fn world() -> Vec<u8> {
@@ -220,6 +221,10 @@ fn full_world_replay_synthesizes_valid_u64_plane_masters_and_composite_overlay_l
                 {"i": "icons/effects/light_overlays/light_160.dmi", "p": 11, "b": 2, "c": "#f56275", "a": 180},
                 {"i": "icons/turf/floors/lava_mask.dmi", "s": "lava-255", "p": -46, "c": "#000000"},
                 {"i": "icons/turf/floors/lava_mask.dmi", "s": "lava-255", "p": -153, "c": "#000000"},
+                {"i": "icons/turf/floors.dmi", "s": "plating", "p": -113},
+                {"i": "icons/turf/walls/wall.dmi", "s": "wall", "p": -112},
+                {"i": "icons/obj/structures.dmi", "s": "chair", "p": -111},
+                {"i": "icons/effects/specular_mask.dmi", "s": "mask", "p": -60},
                 {"i": "icons/obj/doors/airlocks/station/overlays.dmi", "s": "unres_1", "p": 25}
             ]
         }
@@ -291,20 +296,62 @@ fn full_world_replay_synthesizes_valid_u64_plane_masters_and_composite_overlay_l
         assert_eq!(olight_relay.app.b, Some(2));
         assert_eq!(olight_relay.app.l, Some(2.0));
 
-        for mask_plane in [-46, -153] {
-            let mask_master = v
+        let plate_filters = plate_master
+            .app
+            .filters
+            .as_ref()
+            .expect("composite lighting plate must carry TG cutoff + emissive alpha mask filters");
+        assert_eq!(plate_filters.len(), 3);
+        assert_eq!(plate_filters[0].filter_type.as_deref(), Some("color"));
+        assert_eq!(plate_filters[1].filter_type.as_deref(), Some("color"));
+        assert_eq!(plate_filters[2].filter_type.as_deref(), Some("alpha"));
+        assert_eq!(
+            plate_filters[2].render_source.as_deref(),
+            Some("*RENDER_PLANE_EMISSIVE")
+        );
+        assert_eq!(plate_filters[2].flags, Some(1));
+
+        let em_plate = v
+            .screen
+            .iter()
+            .find(|s| s.app.rt.as_deref() == Some("*RENDER_PLANE_EMISSIVE"))
+            .expect("missing composite *RENDER_PLANE_EMISSIVE plane master");
+        assert!((em_plate.app.f.unwrap_or(0) & 128) != 0);
+        assert!(em_plate.app.c.is_some(), "emissive plate must carry EM_MASK_MATRIX");
+
+        for em_plane in [-46, -153] {
+            let expected_rt = format!("*replay_emissive_src_{em_plane}");
+            let em_src = v
                 .screen
                 .iter()
-                .find(|s| s.app.p == Some(mask_plane) && (s.app.f.unwrap_or(0) & 128) != 0)
-                .unwrap_or_else(|| panic!("missing hidden mask master for plane {mask_plane}"));
+                .find(|s| s.app.p == Some(em_plane) && (s.app.f.unwrap_or(0) & 128) != 0)
+                .unwrap_or_else(|| panic!("missing emissive src master for plane {em_plane}"));
+            assert_eq!(em_src.app.rt.as_deref(), Some(expected_rt.as_str()));
+            let em_relay = v
+                .screen
+                .iter()
+                .find(|s| s.app.rs.as_deref() == Some(expected_rt.as_str()))
+                .unwrap_or_else(|| panic!("missing emissive relay for plane {em_plane}"));
+            assert_eq!(em_relay.app.p, em_plate.app.p);
+            assert!(em_relay.app.c.is_some(), "emissive relay must carry relay_color matrix");
+        }
+
+        // Multi-Z offset world planes (-113, -112, -111) MUST NOT be dumped into hidden masks!
+        for world_plane in [-113, -112, -111] {
             assert!(
-                mask_master
-                    .app
-                    .rt
-                    .as_deref()
-                    .is_some_and(|rt| rt.starts_with("*replay_hidden_"))
+                !v.screen.iter().any(|s| s.app.p == Some(world_plane)),
+                "multi-Z world plane {world_plane} must not be hidden as a mask"
             );
         }
+
+        // Genuine negative mask plane (-60 with specular_mask icon) remains safely hidden offscreen.
+        let hidden_mask = v
+            .screen
+            .iter()
+            .find(|s| s.app.p == Some(-60) && (s.app.f.unwrap_or(0) & 128) != 0)
+            .expect("missing hidden mask master for genuine mask plane -60");
+        assert_eq!(hidden_mask.app.rt.as_deref(), Some("*replay_hidden_-60"));
+
         assert!(
             !v.screen.iter().any(|s| s.app.p == Some(25)),
             "above-lighting plane 25 must not be hidden or hijacked"
@@ -501,5 +548,285 @@ fn from_base_keyframe_and_row_level_patches_roundtrip() {
         let at1 = p.seek(1).unwrap();
         let mob = view(&at1).atoms.iter().find(|a| a.id == 2).unwrap();
         assert_eq!((mob.x, mob.y), (12, 10));
+    });
+}
+
+#[test]
+fn lighting_modes_switch_cutoffs_nightvision_and_fullbright() {
+    use crate::protocol::{WireColor, WireColorEntry};
+    let lit_tile = json!([
+        301, 16, 16, 0, "floor",
+        {
+            "i": "icons/turf/floors.dmi",
+            "s": "floor",
+            "o": [
+                {"i": "icons/effects/lighting_object.dmi", "p": 10},
+                {"i": "icons/effects/light_overlays/light_160.dmi", "p": 11, "b": 2},
+                {"i": "icons/effects/emissive.dmi", "p": -46, "c": [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1, 1,1,1,0]}
+            ]
+        }
+    ]);
+    let bytes = encode(
+        &header(),
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 1.0,
+            "ticks": [{"tick": 0, "wt": 1.0, "chunks": [{"z": 1, "cx": 0, "cy": 0, "rows": [lit_tile]}]}]
+        })],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        let check_cutoff = |v: &crate::protocol::DecodedView, expected_r: f32| {
+            let plate = v
+                .screen
+                .iter()
+                .find(|s| s.app.b == Some(4) && (s.app.f.unwrap_or(0) & 128) != 0)
+                .expect("missing lighting plate");
+            assert_ne!(plate.app.a, Some(0.0));
+            let filters = plate.app.filters.as_ref().expect("expected cutoff filters");
+            assert_eq!(filters.len(), 3);
+            let Some(WireColor::Matrix(cutdown)) = &filters[0].color else {
+                panic!("expected color matrix on light_cutdown");
+            };
+            let Some(WireColor::Matrix(cutup)) = &filters[1].color else {
+                panic!("expected color matrix on light_cutup");
+            };
+            assert!(matches!(cutdown[16], WireColorEntry::Num(n) if (n + expected_r).abs() < 1e-4));
+            assert!(matches!(cutup[16], WireColorEntry::Num(n) if (n - expected_r).abs() < 1e-4));
+            assert_eq!(filters[2].filter_type.as_deref(), Some("alpha"));
+            assert_eq!(filters[2].render_source.as_deref(), Some("*RENDER_PLANE_EMISSIVE"));
+            assert_eq!(filters[2].flags, Some(1));
+        };
+
+        // Default Standard mode -> r = 0.24
+        let ev_std = p.seek(0).unwrap();
+        assert_eq!(p.status()["lighting_mode"], "standard");
+        check_cutoff(view(&ev_std), 0.24);
+
+        // Nightvision mode -> r = 0.48
+        let ev_nvg = p
+            .control(&json!({"action": "lighting", "mode": "nightvision"}))
+            .unwrap();
+        assert_eq!(p.status()["lighting_mode"], "nightvision");
+        check_cutoff(view(&ev_nvg), 0.48);
+
+        // Fullbright mode -> lighting plate alpha = 0 (no darkening)
+        let ev_full = p
+            .control(&json!({"action": "lighting", "mode": "fullbright"}))
+            .unwrap();
+        assert_eq!(p.status()["lighting_mode"], "fullbright");
+        let full_plate = view(&ev_full)
+            .screen
+            .iter()
+            .find(|s| s.app.b == Some(4) && (s.app.f.unwrap_or(0) & 128) != 0)
+            .expect("missing lighting plate in fullbright");
+        assert_eq!(full_plate.app.a, Some(0.0));
+    });
+}
+
+#[test]
+fn minimap_grid_classifies_all_terrain_bytes_and_previews_other_z() {
+    let mut hdr = header();
+    hdr.max_x = 16;
+    hdr.max_y = 16;
+    hdr.max_z = 2;
+    let z1_rows = json!([
+        [1,  1, 1, 0, "space", {"i": "icons/turf/space.dmi"}],
+        [2,  2, 1, 0, "floor", {"i": "icons/turf/floors.dmi", "s": "floor"}],
+        [3,  3, 1, 0, "plating", {"i": "icons/turf/floors.dmi", "s": "plating"}],
+        [4,  4, 1, 0, "basalt", {"i": "icons/turf/mining.dmi", "s": "basalt"}],
+        [5,  5, 1, 0, "wall", {"i": "icons/turf/walls/wall.dmi", "density": 1, "opacity": 1}],
+        [6,  6, 1, 0, "reinforced wall", {"i": "icons/turf/walls/reinforced_wall.dmi", "density": 1, "opacity": 1}],
+        [7,  7, 1, 0, "asteroid rock", {"i": "icons/turf/walls/mineral_walls.dmi", "density": 1, "opacity": 1}],
+        [8,  8, 1, 0, "floor", {"i": "icons/turf/floors.dmi"}],
+        [9,  8, 1, 1, "airlock", {"i": "icons/obj/doors/airlocks/station/public.dmi", "density": 1}],
+        [10, 9, 1, 0, "plating", {"i": "icons/turf/floors.dmi", "s": "plating"}],
+        [11, 9, 1, 1, "reinforced window", {"i": "icons/obj/smooth_structures/window.dmi", "density": 1}],
+        [12, 10, 1, 0, "lava", {"i": "icons/turf/floors/lava.dmi", "s": "lava"}],
+        [13, 11, 1, 0, "chasm", {"i": "icons/turf/floors/chasm.dmi", "s": "chasm"}],
+        [14, 12, 1, 0, "floor", {"i": "icons/turf/floors.dmi"}],
+        [15, 12, 1, 1, "vending machine", {"i": "icons/obj/vending.dmi", "density": 1, "surface": true}],
+        // Wallmount structure on wall at (5,1) must NOT overwrite standard wall (4).
+        [16, 5, 1, 1, "wall apc", {"i": "icons/obj/power.dmi", "surface": true}],
+        // Mob at (2,1) must NOT overwrite interior floor (1).
+        [17, 2, 1, 2, "Assistant", {"i": "icons/mob/human.dmi"}]
+    ]);
+    let z2_rows = json!([
+        [20, 4, 5, 0, "basalt", {"i": "icons/turf/mining.dmi", "s": "basalt"}],
+        [21, 5, 5, 0, "lava", {"i": "icons/turf/floors/lava.dmi", "s": "lava"}]
+    ]);
+    let bytes = encode(
+        &hdr,
+        FULL_WORLD,
+        [
+            json!({
+                "keyframe": true,
+                "world_time_start": 0.0,
+                "ticks": [{
+                    "tick": 0, "wt": 0.0,
+                    "chunks": [
+                        {"z": 1, "cx": 0, "cy": 0, "base": true, "rows": z1_rows},
+                        {"z": 2, "cx": 0, "cy": 0, "base": true, "rows": z2_rows}
+                    ]
+                }]
+            }),
+            json!({
+                "keyframe": true,
+                "from_base": true,
+                "world_time_start": 1.0,
+                "ticks": [{"tick": 1, "wt": 1.0, "chunks": []}]
+            }),
+        ],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        p.seek(0).unwrap();
+        let st = p.status();
+        let mm = &st["minimap"];
+        assert_eq!(mm["z"], 1);
+        assert_eq!(mm["max_x"], 16);
+        assert_eq!(mm["max_y"], 16);
+        assert_eq!(mm["recorded"], true);
+        let grid = crate::webview_ipc::decode_base64(mm["grid_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(grid.len(), 16 * 16);
+        // Row y=1 => indices 0..12 correspond to x=1..=12!
+        assert_eq!(&grid[0..12], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        let rev1 = mm["rev"].as_u64().unwrap();
+        // Repeat status uses cached rev.
+        assert_eq!(p.status()["minimap"]["rev"].as_u64().unwrap(), rev1);
+
+        // Preview Z2 minimap without moving playback camera off Z1.
+        p.control(&json!({"action": "minimap", "z": 2})).unwrap();
+        assert_eq!(p.camera[2], 1);
+        let st2 = p.status();
+        assert_eq!(st2["minimap"]["z"], 2);
+        assert_eq!(st2["minimap"]["recorded"], true);
+        let grid2 =
+            crate::webview_ipc::decode_base64(st2["minimap"]["grid_b64"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(grid2[((5 - 1) * 16 + (4 - 1)) as usize], 3); // basalt at (4,5)
+        assert_eq!(grid2[((5 - 1) * 16 + (5 - 1)) as usize], 9); // lava at (5,5)
+    });
+}
+
+#[test]
+fn z_level_decoder_metadata_legacy_inference_and_z_auto_jump() {
+    // 1. Legacy archive without header/index z_levels: inferred from mobs[].area, map_name & chunks.
+    let mut legacy_hdr = header();
+    legacy_hdr.map_name = "MetaStation".into();
+    legacy_hdr.max_x = 48;
+    legacy_hdr.max_y = 48;
+    legacy_hdr.max_z = 3;
+    let legacy_bytes = encode(
+        &legacy_hdr,
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 0.0,
+            "ticks": [{
+                "tick": 0, "wt": 0.0,
+                "chunks": [
+                    {"z": 1, "cx": 0, "cy": 0, "rows": [[1, 8, 8, 0, "floor", {"i": "icons/turf/floors.dmi"}]]},
+                    // Z2 has a dense cluster around (40, 40) while (24, 24) is empty space!
+                    {"z": 2, "cx": 2, "cy": 2, "rows": [
+                        [10, 40, 40, 0, "floor", {"i": "icons/turf/floors.dmi"}],
+                        [11, 41, 40, 0, "wall", {"i": "icons/turf/walls/wall.dmi", "density": 1, "opacity": 1}],
+                        [12, 40, 41, 0, "floor", {"i": "icons/turf/floors.dmi"}],
+                        [13, 41, 41, 1, "airlock", {"i": "icons/obj/doors/airlocks/station/public.dmi", "density": 1}]
+                    ]}
+                ],
+                "mobs": [
+                    {"id": 50, "name": "Cap", "player": true, "area": "Bridge", "x": 40, "y": 40, "z": 2},
+                    {"id": 51, "name": "Miner", "player": true, "area": "Lavaland Surface", "x": 10, "y": 10, "z": 3}
+                ]
+            }]
+        })],
+    )
+    .unwrap();
+    with_file(&legacy_bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        p.seek(0).unwrap();
+        let st = p.status();
+        let zls = st["z_levels"].as_array().expect("z_levels array");
+        assert_eq!(zls.len(), 3);
+        assert_eq!(zls[1]["z"], 2);
+        assert_eq!(zls[1]["name"], "MetaStation");
+        assert_eq!(zls[1]["is_station"], true);
+        assert_eq!(zls[1]["recorded"], true);
+        assert_eq!(zls[1]["areas"][0]["name"], "Bridge");
+        assert_eq!(zls[2]["z"], 3);
+        assert_eq!(zls[2]["name"], "Lavaland");
+        assert_eq!(zls[2]["recorded"], false);
+
+        // Camera starts at (24, 24, 1). Switching to Z=2 lands in empty space (24,24),
+        // so `"z"` action MUST auto-jump to the dense cluster around (40, 40)!
+        assert_eq!(p.camera, [24, 24, 1]);
+        p.control(&json!({"action": "z", "z": 2})).unwrap();
+        assert_eq!(p.camera[2], 2);
+        assert!(
+            p.camera[0] >= 39 && p.camera[0] <= 42 && p.camera[1] >= 39 && p.camera[1] <= 42,
+            "expected auto-jump to dense cluster near (40,40), got {:?}",
+            p.camera
+        );
+
+        // Passing explicit x/y with `"z"` action MUST NOT override the caller's coordinates!
+        p.control(&json!({"action": "z", "z": 1, "x": 5, "y": 6})).unwrap();
+        assert_eq!(p.camera, [5, 6, 1]);
+    });
+
+    // 2. Archive WITH explicit z_levels metadata uses it verbatim while syncing `recorded`.
+    let mut rich_hdr = header();
+    rich_hdr.z_levels = vec![
+        ReplayZLevelMeta {
+            z: 1,
+            name: "CentCom".into(),
+            traits: vec!["Centcom".into()],
+            is_station: false,
+            recorded: Some(false),
+            areas: vec![],
+        },
+        ReplayZLevelMeta {
+            z: 2,
+            name: "BoxStation".into(),
+            traits: vec!["Station".into()],
+            is_station: true,
+            recorded: Some(true),
+            areas: vec![ReplayAreaMeta {
+                name: "Arrivals".into(),
+                min_x: 10,
+                min_y: 10,
+                max_x: 14,
+                max_y: 14,
+                cx: 12,
+                cy: 12,
+                tiles: 25,
+                is_ruin: false,
+            }],
+        },
+    ];
+    let rich_bytes = encode(
+        &rich_hdr,
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 0.0,
+            "ticks": [{"tick": 0, "wt": 0.0, "chunks": [{"z": 1, "cx": 0, "cy": 0, "rows": [[1, 4, 4, 0, "floor", {}]]}]}]
+        })],
+    )
+    .unwrap();
+    with_file(&rich_bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        p.seek(0).unwrap();
+        let st = p.status();
+        let zls = st["z_levels"].as_array().unwrap();
+        assert_eq!(zls[0]["name"], "CentCom");
+        // Z1 has live chunks, so recorded upgrades to true!
+        assert_eq!(zls[0]["recorded"], true);
+        assert_eq!(zls[1]["name"], "BoxStation");
+        assert_eq!(zls[1]["is_station"], true);
+        assert_eq!(zls[1]["areas"][0]["name"], "Arrivals");
     });
 }

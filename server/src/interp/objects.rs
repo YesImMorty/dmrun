@@ -590,9 +590,6 @@ impl Vm {
         let Some(o) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) else {
             return;
         };
-        if !o.kind.is_atom() {
-            return;
-        }
         if o.kind == Kind::Area {
             let mut last: Option<(i32, i32, i32)> = None;
             for cid in o.contents.iter() {
@@ -607,8 +604,128 @@ impl Vm {
                     }
                 }
             }
-        } else if let Some(pos) = self.coords(id) {
-            self.grid.bump_chunk_rev(pos);
+            return;
+        }
+        let is_atom = o.kind.is_atom();
+        let has_vis_locs = o.has_vis_locs;
+        let has_vis_image_holders =
+            !self.vis_image_holders.is_empty() && self.vis_image_holders.contains_key(&id);
+        if !is_atom && !has_vis_image_holders {
+            return;
+        }
+        if is_atom {
+            if let Some(pos) = self.coords(id) {
+                self.grid.bump_chunk_rev(pos);
+            }
+        }
+        // Nullspace atoms (e.g. TG's `/atom/movable/lighting_object` attached via
+        // `turf.vis_contents`) and `/image`s attached via `vis_image_holders` have
+        // `coords == None`, and placed atoms can also be mirrored via `vis_contents`.
+        if has_vis_locs || has_vis_image_holders {
+            self.mark_vis_holders_replay_dirty(id);
+        }
+    }
+
+    fn mark_vis_holders_replay_dirty(&mut self, root: ObjId) {
+        // Fast path for the overwhelmingly common single-turf holder case (e.g.
+        // `/atom/movable/lighting_object` in `turf.vis_contents`): zero allocations.
+        if self.vis_image_holders.is_empty() {
+            if let Some(vl) = self.vis_locs_lists.get(&root) {
+                if let Ok(bm) = vl.try_borrow() {
+                    if bm.items.len() == 1 {
+                        if let Some(holder) = bm.items[0].as_ref() {
+                            if let Some(ho) =
+                                self.objs.get(holder.0 as usize).and_then(|o| o.as_deref())
+                            {
+                                if ho.kind == Kind::Turf && !ho.has_vis_locs {
+                                    let pos = ho.xyz;
+                                    drop(bm);
+                                    self.grid.bump_chunk_rev(pos);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const MAX_DEPTH: u8 = 8;
+        const MAX_HOLDERS_VISITED: usize = 65_536;
+        let mut stack: Vec<(ObjId, u8)> = Vec::new();
+        let mut visited: HashSet<ObjId> = HashSet::default();
+        visited.insert(root);
+        let mut last_chunk: Option<(i32, i32, i32)> = None;
+
+        let push_holders = |this: &Vm,
+                            cur: ObjId,
+                            next_depth: u8,
+                            visited: &mut HashSet<ObjId>,
+                            stack: &mut Vec<(ObjId, u8)>| {
+            if let Some(vl) = this.vis_locs_lists.get(&cur) {
+                if let Ok(bm) = vl.try_borrow() {
+                    for item in &bm.items {
+                        if let Some(h) = item.as_ref() {
+                            if visited.len() < MAX_HOLDERS_VISITED && visited.insert(h) {
+                                stack.push((h, next_depth));
+                            }
+                        }
+                    }
+                }
+            }
+            if !this.vis_image_holders.is_empty() {
+                if let Some(holders) = this.vis_image_holders.get(&cur) {
+                    for &h in holders {
+                        if visited.len() < MAX_HOLDERS_VISITED && visited.insert(h) {
+                            stack.push((h, next_depth));
+                        }
+                    }
+                }
+            }
+        };
+
+        push_holders(self, root, 1, &mut visited, &mut stack);
+
+        while let Some((holder, depth)) = stack.pop() {
+            let (h_kind, h_has_vis_locs) =
+                match self.objs.get(holder.0 as usize).and_then(|o| o.as_deref()) {
+                    Some(ho) => {
+                        if ho.kind == Kind::Area {
+                            for cid in ho.contents.iter() {
+                                if let Some(t) =
+                                    self.objs.get(cid.0 as usize).and_then(|t| t.as_deref())
+                                {
+                                    if t.kind == Kind::Turf {
+                                        let pos = t.xyz;
+                                        let ch = (pos.2, (pos.0 - 1) >> 4, (pos.1 - 1) >> 4);
+                                        if last_chunk != Some(ch) {
+                                            last_chunk = Some(ch);
+                                            self.grid.bump_chunk_rev(pos);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        (ho.kind, ho.has_vis_locs)
+                    }
+                    None => continue,
+                };
+            if h_kind != Kind::Area && h_kind.is_atom() {
+                if let Some(pos) = self.coords(holder) {
+                    let ch = (pos.2, (pos.0 - 1) >> 4, (pos.1 - 1) >> 4);
+                    if last_chunk != Some(ch) {
+                        last_chunk = Some(ch);
+                        self.grid.bump_chunk_rev(pos);
+                    }
+                }
+            }
+            if depth < MAX_DEPTH
+                && (h_has_vis_locs
+                    || (!self.vis_image_holders.is_empty()
+                        && self.vis_image_holders.contains_key(&holder)))
+            {
+                push_holders(self, holder, depth + 1, &mut visited, &mut stack);
+            }
         }
     }
 

@@ -198,6 +198,19 @@ impl Browser {
                             send(json!({"action":"z","dz":dz}));
                         }
                     }
+                    let cur_light = s["lighting_mode"].as_str().unwrap_or("standard");
+                    for (mode, zh, en) in [
+                        ("standard", "标准光照", "Std"),
+                        ("nightvision", "夜视", "NVG"),
+                        ("fullbright", "全亮", "Full"),
+                    ] {
+                        if ui
+                            .selectable_label(cur_light == mode, locale.tr(zh, en))
+                            .clicked()
+                        {
+                            send(json!({"action":"lighting","mode":mode}));
+                        }
+                    }
                     egui::ComboBox::from_id_salt("follow")
                         .selected_text(locale.tr("跟随角色", "Follow mob"))
                         .show_ui(ui, |ui| {

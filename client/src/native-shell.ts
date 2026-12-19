@@ -934,11 +934,17 @@ export class NativeShell extends InGameShellController {
         const x = data.x ?? cam?.[0] ?? this.playback?.x;
         const y = data.y ?? cam?.[1] ?? this.playback?.y;
         const hasChat = Array.isArray(data.chat);
+        const lighting_mode = data.lighting_mode ?? this.playback?.lighting_mode;
+        const z_levels = Array.isArray(data.z_levels) ? data.z_levels : this.playback?.z_levels;
+        const minimap = data.minimap !== undefined ? (data.minimap ?? undefined) : this.playback?.minimap;
         this.playback={
           first:0,last:0,tick:0,playing:false,speed:1,pov:false,mobs:[],markers:[],
           chat:this.playback?.chat ?? [], statpanels:this.playback?.statpanels,
           ...data,
           ...(hasChat ? { chat: data.chat } : {}),
+          ...(lighting_mode !== undefined ? { lighting_mode } : {}),
+          ...(z_levels !== undefined ? { z_levels } : {}),
+          ...(minimap !== undefined ? { minimap } : { minimap: undefined }),
           ...(x !== undefined ? { x } : {}),
           ...(y !== undefined ? { y } : {}),
           ...(x !== undefined && y !== undefined ? { camera: [x, y, z] } : {}),
@@ -985,23 +991,27 @@ export class NativeShell extends InGameShellController {
             ? {...c,action:'camera'}
             : c.action==='follow'
               ? {action:'follow',id:c.mob_id}
-              : c.action==='jump'
-                ? {
-                    action:'jump',
-                    ...(c.x !== undefined ? { x: Math.round(c.x) } : {}),
-                    ...(c.y !== undefined ? { y: Math.round(c.y) } : {}),
-                    ...(c.z !== undefined ? { z: Math.round(c.z) } : {}),
-                    ...(c.tick !== undefined ? { tick: Math.round(c.tick) } : {}),
-                  }
-                : c.action==='seek' && (c.x !== undefined || c.y !== undefined || c.z !== undefined)
-                  ? {
-                      action:'seek',
-                      tick: c.tick,
-                      ...(c.x !== undefined ? { x: Math.round(c.x) } : {}),
-                      ...(c.y !== undefined ? { y: Math.round(c.y) } : {}),
-                      ...(c.z !== undefined ? { z: Math.round(c.z) } : {}),
-                    }
-                  : c;
+              : c.action==='lighting'
+                ? {action:'lighting',mode:c.mode}
+                : c.action==='minimap'
+                  ? {action:'minimap',z:Math.round(c.z ?? 1)}
+                  : c.action==='jump'
+                    ? {
+                        action:'jump',
+                        ...(c.x !== undefined ? { x: Math.round(c.x) } : {}),
+                        ...(c.y !== undefined ? { y: Math.round(c.y) } : {}),
+                        ...(c.z !== undefined ? { z: Math.round(c.z) } : {}),
+                        ...(c.tick !== undefined ? { tick: Math.round(c.tick) } : {}),
+                      }
+                    : c.action==='seek' && (c.x !== undefined || c.y !== undefined || c.z !== undefined)
+                      ? {
+                          action:'seek',
+                          tick: c.tick,
+                          ...(c.x !== undefined ? { x: Math.round(c.x) } : {}),
+                          ...(c.y !== undefined ? { y: Math.round(c.y) } : {}),
+                          ...(c.z !== undefined ? { z: Math.round(c.z) } : {}),
+                        }
+                      : c;
           this.send({t:'native_action',action:'replay_control',payload});
           if (c.action==='close') {
             this.replayExportJob = undefined;

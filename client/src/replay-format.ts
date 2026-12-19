@@ -2,6 +2,33 @@ import { deflateSync, inflateSync } from 'fflate';
 import type { Atom, ScreenObj, ServerMsg, ViewDelta, ViewMsg } from './protocol.js';
 
 export const FLAG_FULL_WORLD = 1, FLAG_POV_SINGLE_VIEW = 2, FLAG_HAS_ADMIN_TRACK = 4;
+export interface ReplayAreaMeta {
+  name: string;
+  min_x: number;
+  min_y: number;
+  max_x: number;
+  max_y: number;
+  cx: number;
+  cy: number;
+  tiles: number;
+  is_ruin?: boolean;
+}
+export interface ReplayZLevelMeta {
+  z: number;
+  name: string;
+  traits?: string[];
+  is_station?: boolean;
+  recorded?: boolean;
+  areas?: ReplayAreaMeta[];
+}
+export interface ReplayMinimapData {
+  z: number;
+  max_x: number;
+  max_y: number;
+  rev: number;
+  recorded: boolean;
+  grid_b64: string;
+}
 export interface ReplayArchiveHeader {
   round_id: string | number;
   world_name: string;
@@ -16,6 +43,7 @@ export interface ReplayArchiveHeader {
   ended_unix_ms?: number;
   asset_base_url?: string;
   asset_hash?: string;
+  z_levels?: ReplayZLevelMeta[];
 }
 export interface ReplayMob {
   id: number;
@@ -83,6 +111,7 @@ export interface ReplaySegmentIndex {
 export interface ReplaySeekIndex {
   segments:ReplaySegmentIndex[]; markers:ReplayMarker[]; mobs:ReplayMob[];
   total_ticks:number; duration_ms:number;
+  z_levels?: ReplayZLevelMeta[];
 }
 
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8',{fatal:true});

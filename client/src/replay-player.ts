@@ -1,4 +1,4 @@
-import { DmrbDecoder, type App, type ViewMsg, type ServerMsg, type Atom, type ScreenObj } from './protocol.js';
+import { DmrbDecoder, type App, type AppearanceFilter, type ViewMsg, type ServerMsg, type Atom, type ScreenObj } from './protocol.js';
 import { inflateFrame } from './socket.js';
 import { applyRows, applyPoses, ViewAppearances } from './view-delta.js';
 import {
@@ -8,13 +8,25 @@ import {
   type ReplayTick,
   type ReplayMob,
   type ReplayMarker,
+  type ReplayMinimapData,
   type ReplayStatSnapshot,
+  type ReplayZLevelMeta,
 } from './replay-format.js';
+import {
+  classifyReplayChunksToGrid,
+  encodeGridToBase64,
+  getZLevelLandingPoint,
+  hasNonSpaceAt,
+  inferReplayZLevels,
+  isSpaceAreaName,
+} from './replay-minimap.js';
 import { isRawTguiIpcPayload } from './replay-recorder.js';
 
-export type { ReplayChatItem };
+export type { ReplayChatItem, ReplayMinimapData, ReplayZLevelMeta };
+export type ReplayLightingMode = 'standard' | 'nightvision' | 'fullbright';
+export const REPLAY_LIGHTING_MODES: readonly ReplayLightingMode[] = ['standard', 'nightvision', 'fullbright'];
 export const speeds = [.25,.5,1,2,4,8];
-export type ReplayAction = 'play'|'pause'|'seek'|'jump'|'step'|'speed'|'pan'|'z'|'follow'|'close';
+export type ReplayAction = 'play'|'pause'|'seek'|'jump'|'step'|'speed'|'pan'|'z'|'follow'|'lighting'|'minimap'|'close';
 export type ReplayCommand = {
   action: ReplayAction;
   tick?: number;
@@ -26,6 +38,7 @@ export type ReplayCommand = {
   dy?: number;
   z?: number;
   mob_id?: number;
+  mode?: ReplayLightingMode;
 };
 export interface ReplayState {
   tick: number;
@@ -46,6 +59,9 @@ export interface ReplayState {
   markers: ReplayMarker[];
   chat: ReplayChatItem[];
   statpanels?: ReplayStatSnapshot;
+  lighting_mode?: ReplayLightingMode;
+  z_levels?: ReplayZLevelMeta[];
+  minimap?: ReplayMinimapData;
 }
 export interface ReplayLocation {
   kind: 'area' | 'marker';
@@ -120,8 +136,9 @@ export function deriveReplayLocations(
   markers: readonly ReplayMarker[],
   defaultZ: number,
   formatMarker?: (kind: string, label?: string) => string,
+  zLevels?: readonly ReplayZLevelMeta[],
 ): ReplayLocation[] {
-  const areas = new Map<string, { name: string; z: number; sx: number; sy: number; count: number }>();
+  const areas = new Map<string, { name: string; z: number; sx: number; sy: number; count: number; cx?: number; cy?: number }>();
   for (const m of mobs) {
     const area = m.area?.trim();
     if (!area || !Number.isFinite(m.x) || !Number.isFinite(m.y) || !Number.isFinite(m.z)) continue;
@@ -134,6 +151,18 @@ export function deriveReplayLocations(
       entry.count += 1;
     } else {
       areas.set(key, { name: area, z, sx: m.x, sy: m.y, count: 1 });
+    }
+  }
+  for (const zl of zLevels ?? []) {
+    if (!Number.isFinite(zl.z)) continue;
+    const z = Math.trunc(zl.z);
+    for (const a of zl.areas ?? []) {
+      const areaName = a.name?.trim();
+      if (!areaName || isSpaceAreaName(areaName)) continue;
+      const key = `${z}\0${areaName.toLowerCase()}`;
+      if (!areas.has(key)) {
+        areas.set(key, { name: areaName, z, sx: a.cx, sy: a.cy, count: 0, cx: a.cx, cy: a.cy });
+      }
     }
   }
   const locations: ReplayLocation[] = [];
@@ -155,10 +184,10 @@ export function deriveReplayLocations(
     .map(a => ({
       kind: 'area' as const,
       name: a.name,
-      x: Math.round(a.sx / a.count),
-      y: Math.round(a.sy / a.count),
+      x: a.count > 0 ? Math.round(a.sx / a.count) : Math.round(a.cx ?? a.sx),
+      y: a.count > 0 ? Math.round(a.sy / a.count) : Math.round(a.cy ?? a.sy),
       z: a.z,
-      count: a.count,
+      ...(a.count > 0 ? { count: a.count } : {}),
     }))
     .sort((a, b) => a.z - b.z || a.name.localeCompare(b.name));
   return [...locations, ...areaList];
@@ -207,6 +236,38 @@ const REPLAY_OLIGHT_MASTER_ID_BASE = 0x7FFF_1000;
 const REPLAY_PLATE_MASTER_ID_BASE = 0x7FFF_2000;
 const REPLAY_RELAY_ID_BASE = 0x7FFF_3000;
 const REPLAY_MASK_MASTER_ID_BASE = 0x7FFF_4000;
+const REPLAY_EMISSIVE_MASTER_ID_BASE = 0x7FFF_5000;
+const REPLAY_EMISSIVE_MASK_ID_BASE = 0x7FFF_6000;
+const REPLAY_EMISSIVE_RELAY_ID_BASE = 0x7FFF_7000;
+
+/** TGStation emissive mask matrix: converts RGB emissive intensity into alpha coverage while setting RGB=1. */
+export const EM_MASK_MATRIX: readonly number[] = [
+  0, 0, 0, 1 / 3,
+  0, 0, 0, 1 / 3,
+  0, 0, 0, 1 / 3,
+  0, 0, 0, 0,
+  1, 1, 1, 0,
+];
+
+/** TGStation emissive relay color matrix: merges R and G emissive channels into white while black blockers stay 0. */
+export const EMISSIVE_RELAY_COLOR: readonly number[] = [
+  1, 1, 1, 0,
+  1, 1, 1, 0,
+  0, 0, 0, 0,
+  0, 0, 0, 1,
+  0, 0, 0, 0,
+];
+
+const STANDARD_AMBIENT_FLOOR = 0.24;
+const NIGHTVISION_AMBIENT_FLOOR = 0.48;
+
+function ambientCutoffFilters(floor: number): AppearanceFilter[] {
+  if (floor <= 0) return [];
+  return [
+    { type: 'color', color: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -floor, -floor, -floor, 0] },
+    { type: 'color', color: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, floor, floor, floor, 0] },
+  ];
+}
 
 function isLightingOverlayIcon(iconPath: string | undefined): boolean {
   if (!iconPath) return false;
@@ -226,10 +287,40 @@ function isOverlayLightingIcon(iconPath: string | undefined): boolean {
   return lower.includes('light_overlays') || lower.includes('overlay_light');
 }
 
+function isEmissivePlaneNumber(plane: number): boolean {
+  return plane === -46 || (plane < -46 && ((-46 - plane) % 107 === 0));
+}
+
+function isEmissiveColorMatrix(c: App['c']): boolean {
+  if (!Array.isArray(c) || c.length !== 20) return false;
+  for (let i = 0; i < 20; i++) {
+    if (typeof c[i] !== 'number') return false;
+  }
+  const nums = c as number[];
+  // TG EMISSIVE_COLOR: zeros all RGB inputs (0..14 === 0), preserves alpha (15 >= 0.5),
+  // sets constant R/G/B offset (>= 0.5 in 16..18) with constant alpha offset 0.
+  for (let i = 0; i < 15; i++) {
+    if (Math.abs(nums[i]) > 1e-4) return false;
+  }
+  if (nums[15] < 0.5 || Math.abs(nums[19]) > 1e-4) return false;
+  return nums[16] >= 0.5 || nums[17] >= 0.5 || nums[18] >= 0.5;
+}
+
+function isMaskOnlyIcon(iconPath: string | undefined): boolean {
+  if (!iconPath) return false;
+  const lower = iconPath.toLowerCase();
+  return lower.includes('gravity_pulse')
+    || lower.includes('displace')
+    || lower.includes('shadow_mask')
+    || lower.includes('weather_mask')
+    || lower.includes('specular_mask');
+}
+
 function scanAppearancePlanes(
   app: App | undefined,
   lightingPlanes: Set<number>,
   overlayLightingPlanes: Set<number>,
+  emissivePlanes: Set<number>,
   maskPlanes: Set<number>,
   additivePlanes: Set<number>,
   usedPlanes: Set<number>,
@@ -251,21 +342,28 @@ function scanAppearancePlanes(
       if (lightingPlanes.size < 32) lightingPlanes.add(plane);
     } else if (isOverlayLightingIcon(app.i)) {
       if (overlayLightingPlanes.size < 32) overlayLightingPlanes.add(plane);
-    } else if (plane <= -40) {
-      // Negative emissive / blocker mask planes (e.g. TGStation EMISSIVE_PLANE = -46)
-      // are normally rendered to an offscreen `*render_target` plane master and must not
-      // draw raw black silhouettes onto the visible scene when screen masters are absent.
+    } else if (
+      isEmissivePlaneNumber(plane)
+      || (plane <= -20 && isEmissiveColorMatrix(app.c))
+    ) {
+      if (emissivePlanes.size < 32) emissivePlanes.add(plane);
+    } else if (
+      (plane <= -40 && plane >= -55)
+      || (plane < -55 && (((-45 - plane) % 107 === 0) || isMaskOnlyIcon(app.i)))
+    ) {
+      // Offscreen mask/displacement planes (e.g. TGStation GRAVITY_PULSE_PLANE = -45) stay hidden
+      // offscreen without catching multi-Z offset world planes such as -113, -112, -111.
       if (maskPlanes.size < 32) maskPlanes.add(plane);
     }
   }
   if (Array.isArray(app.o)) {
     for (const child of app.o) {
-      scanAppearancePlanes(child, lightingPlanes, overlayLightingPlanes, maskPlanes, additivePlanes, usedPlanes, plane, depth + 1);
+      scanAppearancePlanes(child, lightingPlanes, overlayLightingPlanes, emissivePlanes, maskPlanes, additivePlanes, usedPlanes, plane, depth + 1);
     }
   }
   if (Array.isArray(app.u)) {
     for (const child of app.u) {
-      scanAppearancePlanes(child, lightingPlanes, overlayLightingPlanes, maskPlanes, additivePlanes, usedPlanes, plane, depth + 1);
+      scanAppearancePlanes(child, lightingPlanes, overlayLightingPlanes, emissivePlanes, maskPlanes, additivePlanes, usedPlanes, plane, depth + 1);
     }
   }
 }
@@ -274,6 +372,7 @@ function scanAtomRowPlanes(
   row: Atom,
   lightingPlanes: Set<number>,
   overlayLightingPlanes: Set<number>,
+  emissivePlanes: Set<number>,
   maskPlanes: Set<number>,
   additivePlanes: Set<number>,
   usedPlanes: Set<number>,
@@ -284,28 +383,38 @@ function scanAtomRowPlanes(
     : undefined;
   const app = row[5];
   if (app && typeof app === 'object') {
-    scanAppearancePlanes(app, lightingPlanes, overlayLightingPlanes, maskPlanes, additivePlanes, usedPlanes, locPlane, 0);
+    scanAppearancePlanes(app, lightingPlanes, overlayLightingPlanes, emissivePlanes, maskPlanes, additivePlanes, usedPlanes, locPlane, 0);
   }
 }
 
-/** Synthesize minimal PLANE_MASTER screen entries for full-world replays that lack recorded
- * screen plane masters, so turf lighting + overlay lighting composite with BLEND_MULTIPLY
- * instead of raw opaque/neon overlays and offscreen emissive/blocker planes stay hidden offscreen. */
+/** Synthesize PLANE_MASTER screen entries for full-world replays that lack recorded screen plane
+ * masters, wiring real TG emissive cutout (`*RENDER_PLANE_EMISSIVE`), two-step ambient cutoff
+ * filters (`standard` / `nightvision` / `fullbright`), and preserving multi-Z world planes. */
 export function synthesizeReplayPlaneMasters(
   atoms: readonly Atom[],
-  knownLightingPlanes?: ReadonlySet<number>,
+  knownLightingPlanesOrMode?: ReadonlySet<number> | ReplayLightingMode,
   knownMaskPlanes?: ReadonlySet<number>,
   knownOverlayLightingPlanes?: ReadonlySet<number>,
   knownAdditivePlanes?: ReadonlySet<number>,
   knownUsedPlanes?: ReadonlySet<number>,
+  knownEmissivePlanes?: ReadonlySet<number>,
+  lightingModeArg?: ReplayLightingMode,
 ): ScreenObj[] {
+  const lightingMode: ReplayLightingMode = typeof knownLightingPlanesOrMode === 'string'
+    ? knownLightingPlanesOrMode
+    : (lightingModeArg ?? 'standard');
+  const knownLightingPlanes = typeof knownLightingPlanesOrMode === 'string'
+    ? undefined
+    : knownLightingPlanesOrMode;
+
   const lightingPlanes = new Set<number>(knownLightingPlanes ?? []);
   const overlayLightingPlanes = new Set<number>(knownOverlayLightingPlanes ?? []);
+  const emissivePlanes = new Set<number>(knownEmissivePlanes ?? []);
   const maskPlanes = new Set<number>(knownMaskPlanes ?? []);
   const additivePlanes = new Set<number>(knownAdditivePlanes ?? []);
   const usedPlanes = new Set<number>(knownUsedPlanes ?? []);
   for (const row of atoms) {
-    scanAtomRowPlanes(row, lightingPlanes, overlayLightingPlanes, maskPlanes, additivePlanes, usedPlanes);
+    scanAtomRowPlanes(row, lightingPlanes, overlayLightingPlanes, emissivePlanes, maskPlanes, additivePlanes, usedPlanes);
   }
   for (const lp of [...lightingPlanes]) {
     const candidate = lp + 1;
@@ -313,13 +422,29 @@ export function synthesizeReplayPlaneMasters(
       overlayLightingPlanes.add(candidate);
     }
   }
-  for (const lp of lightingPlanes) overlayLightingPlanes.delete(lp);
-  for (const p of lightingPlanes) maskPlanes.delete(p);
-  for (const p of overlayLightingPlanes) maskPlanes.delete(p);
+  for (const lp of lightingPlanes) {
+    overlayLightingPlanes.delete(lp);
+    emissivePlanes.delete(lp);
+    maskPlanes.delete(lp);
+  }
+  for (const op of overlayLightingPlanes) {
+    emissivePlanes.delete(op);
+    maskPlanes.delete(op);
+  }
+  for (const ep of emissivePlanes) {
+    maskPlanes.delete(ep);
+  }
 
-  const occupied = new Set<number>([...usedPlanes, ...lightingPlanes, ...overlayLightingPlanes, ...maskPlanes]);
+  const occupied = new Set<number>([
+    ...usedPlanes,
+    ...lightingPlanes,
+    ...overlayLightingPlanes,
+    ...emissivePlanes,
+    ...maskPlanes,
+  ]);
   const sortedLighting = [...lightingPlanes].sort((a, b) => a - b);
   const sortedOverlay = [...overlayLightingPlanes].sort((a, b) => a - b);
+  const sortedEmissive = [...emissivePlanes].sort((a, b) => a - b);
   const sortedMasks = [...maskPlanes].sort((a, b) => a - b);
 
   const paired = new Map<number, number[]>();
@@ -347,9 +472,79 @@ export function synthesizeReplayPlaneMasters(
   let plateSeq = 0;
   let relaySeq = 0;
   let maskSeq = 0;
+  let emissiveSeq = 0;
+  let emMaskSeq = 0;
+  let emRelaySeq = 0;
+
+  const isFullbright = lightingMode === 'fullbright';
+  const ambientFloor = lightingMode === 'nightvision'
+    ? NIGHTVISION_AMBIENT_FLOOR
+    : lightingMode === 'standard'
+      ? STANDARD_AMBIENT_FLOOR
+      : 0;
+
+  // Wire emissive capture planes + `*RENDER_PLANE_EMISSIVE` inverse-cutout mask when lighting is active.
+  let emissiveMaskRt: string | undefined;
+  if (sortedEmissive.length > 0) {
+    const emissiveRts: string[] = [];
+    for (const ep of sortedEmissive) {
+      const emRt = `*replay_emissive_${ep}`;
+      screen.push([
+        REPLAY_EMISSIVE_MASTER_ID_BASE + (++emissiveSeq),
+        'CENTER,CENTER',
+        'replay_emissive_master',
+        { p: ep, f: PLANE_MASTER_FLAG, m: 0, l: 0, rt: emRt },
+      ]);
+      emissiveRts.push(emRt);
+    }
+    if (!isFullbright && sortedLighting.length > 0) {
+      let emMaskPlane = Math.min(...sortedEmissive) - 1;
+      while (occupied.has(emMaskPlane)) emMaskPlane--;
+      occupied.add(emMaskPlane);
+      emissiveMaskRt = '*RENDER_PLANE_EMISSIVE';
+      screen.push([
+        REPLAY_EMISSIVE_MASK_ID_BASE + (++emMaskSeq),
+        'CENTER,CENTER',
+        'replay_emissive_mask',
+        {
+          p: emMaskPlane,
+          f: PLANE_MASTER_FLAG,
+          m: 0,
+          l: 0,
+          rt: emissiveMaskRt,
+          c: [...EM_MASK_MATRIX],
+        },
+      ]);
+      for (let i = 0; i < emissiveRts.length; i++) {
+        screen.push([
+          REPLAY_EMISSIVE_RELAY_ID_BASE + (++emRelaySeq),
+          '1,1',
+          'replay_emissive_relay',
+          {
+            p: emMaskPlane,
+            rs: emissiveRts[i],
+            b: BLEND_DEFAULT,
+            l: 1 + i,
+            m: 0,
+            c: [...EMISSIVE_RELAY_COLOR],
+          },
+        ]);
+      }
+    }
+  }
+
+  const buildLightingFilters = (): AppearanceFilter[] | undefined => {
+    if (isFullbright) return undefined;
+    const filters: AppearanceFilter[] = [...ambientCutoffFilters(ambientFloor)];
+    if (emissiveMaskRt) {
+      filters.push({ type: 'alpha', render_source: emissiveMaskRt, flags: 1 });
+    }
+    return filters.length ? filters : undefined;
+  };
 
   for (const lp of sortedLighting) {
     const ops = paired.get(lp);
+    const filters = buildLightingFilters();
     if (ops && ops.length > 0) {
       let platePlane = Math.max(lp, ...ops) + 1;
       while (occupied.has(platePlane)) platePlane++;
@@ -379,7 +574,15 @@ export function synthesizeReplayPlaneMasters(
         REPLAY_PLATE_MASTER_ID_BASE + (++plateSeq),
         'CENTER,CENTER',
         'replay_lighting_plate',
-        { p: platePlane, f: PLANE_MASTER_FLAG, b: BLEND_MULTIPLY, m: 0, l: 0 },
+        {
+          p: platePlane,
+          f: PLANE_MASTER_FLAG,
+          b: BLEND_MULTIPLY,
+          m: 0,
+          l: 0,
+          ...(isFullbright ? { a: 0 } : {}),
+          ...(filters ? { filters } : {}),
+        },
       ]);
 
       screen.push([
@@ -402,7 +605,15 @@ export function synthesizeReplayPlaneMasters(
         REPLAY_LIGHT_MASTER_ID_BASE + (++lightSeq),
         'CENTER,CENTER',
         'replay_lighting_master',
-        { p: lp, f: PLANE_MASTER_FLAG, b: BLEND_MULTIPLY, m: 0, l: 0 },
+        {
+          p: lp,
+          f: PLANE_MASTER_FLAG,
+          b: BLEND_MULTIPLY,
+          m: 0,
+          l: 0,
+          ...(isFullbright ? { a: 0 } : {}),
+          ...(filters ? { filters } : {}),
+        },
       ]);
     }
   }
@@ -427,30 +638,81 @@ export function synthesizeReplayPlaneMasters(
   return screen;
 }
 
+function applyLightingModeToRecordedMasters(
+  masters: readonly ScreenObj[],
+  mode: ReplayLightingMode,
+): ScreenObj[] {
+  if (mode === 'standard') return masters.slice();
+  return masters.map(([id, loc, name, app]) => {
+    const isPlaneMaster = ((app.f ?? 0) & PLANE_MASTER_FLAG) !== 0;
+    const isLightPlate = isPlaneMaster && (
+      app.b === BLEND_MULTIPLY
+      || app.rt === 'lighting_plane'
+      || !!app.filters?.some(f => f.type === 'alpha' && f.render_source?.includes('RENDER_PLANE_EMISSIVE'))
+    );
+    if (!isLightPlate) return [id, loc, name, app] as ScreenObj;
+    if (mode === 'fullbright') {
+      return [id, loc, name, { ...app, a: 0 }] as ScreenObj;
+    }
+    const existing = app.filters ?? [];
+    const alphaIdx = existing.findIndex(f => f.type === 'alpha');
+    const cutoff = ambientCutoffFilters(NIGHTVISION_AMBIENT_FLOOR);
+    const nextFilters = alphaIdx >= 0
+      ? [...existing.slice(0, alphaIdx), ...cutoff, ...existing.slice(alphaIdx)]
+      : [...existing, ...cutoff];
+    return [id, loc, name, { ...app, filters: nextFilters }] as ScreenObj;
+  });
+}
+
 export class ReplayWorld {
   private chunks = new Map<string,Atom[]>();
+  private zRevs = new Map<number, number>();
+  private worldRev = 0;
   private binary = new DmrbDecoder();
   private appearances = new ViewAppearances();
   private pov?:ViewMsg;
   private screenMasters: ScreenObj[] = [];
   private lightingPlanes = new Set<number>();
   private overlayLightingPlanes = new Set<number>();
+  private emissivePlanes = new Set<number>();
   private maskPlanes = new Set<number>();
   private additivePlanes = new Set<number>();
   private usedPlanes = new Set<number>();
   mobs:ReplayMob[] = [];
   wt = 0;
   constructor(private locked=false) {}
+  private bumpZ(z: number) {
+    const tz = Math.trunc(z);
+    this.zRevs.set(tz, (this.zRevs.get(tz) ?? 0) + 1);
+    this.worldRev++;
+  }
+  getChunkRev(z: number): number {
+    return this.zRevs.get(Math.trunc(z)) ?? 0;
+  }
+  getWorldRev(): number {
+    return this.worldRev;
+  }
+  getChunks(): ReadonlyMap<string, Atom[]> {
+    return this.chunks;
+  }
   seedBase(base: Map<string, Atom[]>) {
     this.chunks.clear();
+    this.zRevs.clear();
+    const touchedZ = new Set<number>();
     for (const [key, rows] of base) {
       this.chunks.set(key, rows);
+      const slash = key.indexOf('/');
+      if (slash > 0) {
+        const z = Number.parseInt(key.slice(0, slash), 10);
+        if (Number.isFinite(z)) touchedZ.add(z);
+      }
       if (!this.screenMasters.length) {
         for (const row of rows) {
           scanAtomRowPlanes(
             row,
             this.lightingPlanes,
             this.overlayLightingPlanes,
+            this.emissivePlanes,
             this.maskPlanes,
             this.additivePlanes,
             this.usedPlanes,
@@ -458,6 +720,7 @@ export class ReplayWorld {
         }
       }
     }
+    for (const z of touchedZ) this.bumpZ(z);
   }
   snapshotChunks(): Map<string, Atom[]> {
     const out = new Map<string, Atom[]>();
@@ -487,6 +750,7 @@ export class ReplayWorld {
       } else this.pov={...v,t:'view'};
       return;
     }
+    const touchedZ = new Set<number>();
     for (const c of t.chunks ?? []) {
       const key = `${c.z}/${c.cx}/${c.cy}`;
       let nextRows: Atom[] | undefined;
@@ -513,6 +777,7 @@ export class ReplayWorld {
         nextRows = merged;
       }
       if (nextRows === undefined) continue;
+      touchedZ.add(c.z);
       if (nextRows.length) {
         this.chunks.set(key, nextRows);
         if (!this.screenMasters.length) {
@@ -522,6 +787,7 @@ export class ReplayWorld {
               row,
               this.lightingPlanes,
               this.overlayLightingPlanes,
+              this.emissivePlanes,
               this.maskPlanes,
               this.additivePlanes,
               this.usedPlanes,
@@ -530,8 +796,9 @@ export class ReplayWorld {
         }
       } else this.chunks.delete(key);
     }
+    for (const z of touchedZ) this.bumpZ(z);
   }
-  slice(cx:number,cy:number,cz:number,rx=8,ry=7,follow?:number):ViewMsg | undefined {
+  slice(cx:number,cy:number,cz:number,rx=8,ry=7,follow?:number,lightingMode:ReplayLightingMode='standard'):ViewMsg | undefined {
     if (this.locked) return this.pov && {...this.pov,wt:this.wt};
     const mob = this.mobs.find(m=>m.id===follow);
     if (mob) { cx=mob.x; cy=mob.y; cz=mob.z; }
@@ -543,7 +810,7 @@ export class ReplayWorld {
       }
     }
     const screen = this.screenMasters.length
-      ? this.screenMasters
+      ? applyLightingModeToRecordedMasters(this.screenMasters, lightingMode)
       : synthesizeReplayPlaneMasters(
           atoms,
           this.lightingPlanes,
@@ -551,6 +818,8 @@ export class ReplayWorld {
           this.overlayLightingPlanes,
           this.additivePlanes,
           this.usedPlanes,
+          this.emissivePlanes,
+          lightingMode,
         );
     return {t:'view',wt:this.wt,eyeId:mob?.id,cx,cy,cz,rx,ry,atoms,screen,pipeline:true};
   }
@@ -566,6 +835,13 @@ export class ReplayPlayer {
   private fraction = 0;
   private busy = false;
   private readonly tickRate:number;
+  private lightingMode: ReplayLightingMode = 'standard';
+  private minimapZ = 1;
+  private minimapRequested = false;
+  private baseChunksAll?: Map<string, Atom[]>;
+  private baseChunksRev = 0;
+  private zLevelsCacheKey = '';
+  private minimapCache = new Map<number, ReplayMinimapData>();
   constructor(readonly archive:ReplayArchive, private emit:(message:ServerMsg)=>void,
     private changed:(state:ReplayState)=>void=()=>{}, private reset:()=>void=()=>{}) {
     const {header,index,flags} = archive;
@@ -577,6 +853,9 @@ export class ReplayPlayer {
     // Local POV frames use a fixed recorder timeline independent of VM pauses.
     this.tickRate=pov ? header.record_hz : Math.min(1000,10/header.tick_lag);
     this.world = new ReplayWorld(pov);
+    const initialZLevels = pov
+      ? undefined
+      : inferReplayZLevels(header, index.mobs, [], this.world.getChunks(), index.z_levels ?? header.z_levels);
     this.state = {
       first,
       last: index.segments.at(-1)!.end_tick,
@@ -594,15 +873,72 @@ export class ReplayPlayer {
       pov,
       markers: index.markers.filter(visible),
       chat: [],
+      lighting_mode: this.lightingMode,
+      ...(initialZLevels ? { z_levels: initialZLevels } : {}),
     };
   }
   get rate(): number {
     return this.tickRate;
   }
+  private getMergedChunks(): ReadonlyMap<string, Atom[]> {
+    const live = this.world.getChunks();
+    if (!this.baseChunksAll || this.baseChunksAll.size === 0) return live;
+    const merged = new Map<string, Atom[]>(this.baseChunksAll);
+    for (const [k, rows] of live) merged.set(k, rows);
+    return merged;
+  }
+  private async ensureAllBaseChunks(): Promise<void> {
+    if (this.state.pov || this.baseChunksAll) return;
+    try {
+      const base = await this.archive.baseChunks(Number.MAX_SAFE_INTEGER);
+      this.baseChunksAll = base;
+      if (base.size > 0) {
+        this.baseChunksRev++;
+        this.zLevelsCacheKey = '';
+        this.minimapCache.clear();
+      }
+    } catch {
+      // Ignore transient range read errors for optional minimap baseline preview.
+    }
+  }
+  private refreshZLevels() {
+    if (this.state.pov) return;
+    const key = `${this.world.getWorldRev()}:${this.baseChunksRev}:${this.world.mobs.length}`;
+    if (key === this.zLevelsCacheKey && this.state.z_levels) return;
+    this.zLevelsCacheKey = key;
+    const { header, index } = this.archive;
+    this.state.z_levels = inferReplayZLevels(
+      header,
+      index.mobs,
+      this.world.mobs,
+      this.getMergedChunks(),
+      index.z_levels ?? header.z_levels,
+    );
+  }
+  getMinimapData(z: number): ReplayMinimapData {
+    const h = this.archive.header;
+    const tz = Math.max(1, Math.min(Math.max(1, h.max_z), Math.round(z)));
+    const rev = this.world.getChunkRev(tz) + this.baseChunksRev * 100_000;
+    const cached = this.minimapCache.get(tz);
+    if (cached && cached.rev === rev) return cached;
+    const classified = classifyReplayChunksToGrid(this.getMergedChunks(), tz, h.max_x, h.max_y);
+    const data: ReplayMinimapData = {
+      z: tz,
+      max_x: h.max_x,
+      max_y: h.max_y,
+      rev,
+      recorded: classified.recorded,
+      grid_b64: encodeGridToBase64(classified.grid),
+    };
+    this.minimapCache.set(tz, data);
+    return data;
+  }
   private draw() {
     const s = this.state;
     s.mobs = this.world.mobs;
-    const view = this.world.slice(this.x,this.y,s.z,8,7,s.follow);
+    s.lighting_mode = this.lightingMode;
+    this.refreshZLevels();
+    const view = this.world.slice(this.x,this.y,s.z,8,7,s.follow,this.lightingMode);
     if (view) {
       s.z = view.cz ?? s.z;
       if (s.follow!==undefined) {this.x=view.cx;this.y=view.cy;}
@@ -614,6 +950,9 @@ export class ReplayPlayer {
       s.x = this.x;
       s.y = this.y;
       s.camera = [this.x, this.y, s.z];
+    }
+    if (!s.pov && this.minimapRequested) {
+      s.minimap = this.getMinimapData(this.minimapZ);
     }
     this.changed(s);
   }
@@ -631,6 +970,7 @@ export class ReplayPlayer {
     }
     if (typeof c.z === 'number' && Number.isFinite(c.z)) {
       s.z = Math.max(1, Math.min(h.max_z, Math.round(c.z)));
+      this.minimapZ = s.z;
       moved = true;
     }
     if (moved) s.follow = undefined;
@@ -691,7 +1031,11 @@ export class ReplayPlayer {
           }
         }
       }
-      if (rebuild) this.reset();
+      if (rebuild) {
+        this.reset();
+        this.minimapCache.clear();
+        this.zLevelsCacheKey = '';
+      }
       this.cursor=cursor;
       this.world=world;
       s.chat=chat.slice(-500);
@@ -731,7 +1075,42 @@ export class ReplayPlayer {
         return this.draw();
       case 'close': ++this.generation; s.playing=false; return;
       case 'follow': s.follow=c.mob_id; return this.draw();
-      case 'z': s.follow=undefined; s.z=Math.max(1,Math.min(h.max_z,c.z ?? 1)); return this.draw();
+      case 'lighting':
+        if (c.mode && REPLAY_LIGHTING_MODES.includes(c.mode)) {
+          this.lightingMode = c.mode;
+          s.lighting_mode = c.mode;
+          return this.draw();
+        }
+        break;
+      case 'minimap': {
+        if (s.pov) break;
+        const targetZ = Math.max(1, Math.min(Math.max(1, h.max_z), Math.round(c.z ?? s.z)));
+        this.minimapZ = targetZ;
+        this.minimapRequested = true;
+        await this.ensureAllBaseChunks();
+        this.refreshZLevels();
+        s.minimap = this.getMinimapData(targetZ);
+        this.changed(s);
+        return;
+      }
+      case 'z': {
+        s.follow=undefined;
+        const targetZ = Math.max(1,Math.min(h.max_z,Math.round(c.z ?? 1)));
+        s.z = targetZ;
+        this.minimapZ = targetZ;
+        if (!s.pov) {
+          this.refreshZLevels();
+          const chunks = this.getMergedChunks();
+          if (!hasNonSpaceAt(chunks, targetZ, this.x, this.y)) {
+            const landing = getZLevelLandingPoint(targetZ, s.z_levels, this.world.mobs, chunks, h.max_x, h.max_y);
+            if (landing) {
+              this.x = landing.x;
+              this.y = landing.y;
+            }
+          }
+        }
+        return this.draw();
+      }
       case 'pan':
         s.follow=undefined;
         this.x=Math.max(1,Math.min(h.max_x,this.x+(c.dx ?? 0)));

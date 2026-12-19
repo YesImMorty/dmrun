@@ -16,6 +16,38 @@ const MAX_META: usize = 16 << 20;
 pub const MAX_SEGMENT: usize = 64 << 20;
 pub type ReplayResult<T> = Result<T, &'static str>;
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReplayAreaMeta {
+    pub name: String,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub cx: i32,
+    pub cy: i32,
+    pub tiles: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_ruin: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReplayZLevelMeta {
+    pub z: i32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traits: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_station: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub areas: Vec<ReplayAreaMeta>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayArchiveHeader {
     pub round_id: Value,
@@ -31,6 +63,8 @@ pub struct ReplayArchiveHeader {
     pub ended_unix_ms: Option<u64>,
     pub asset_base_url: Option<String>,
     pub asset_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z_levels: Vec<ReplayZLevelMeta>,
 }
 
 fn word(bytes: &[u8], offset: usize) -> ReplayResult<u32> {
@@ -104,6 +138,8 @@ pub struct ReplaySeekIndex {
     pub mobs: Vec<Value>,
     pub total_ticks: u32,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z_levels: Vec<ReplayZLevelMeta>,
     #[serde(skip)]
     keyframes: Vec<usize>,
 }
@@ -117,6 +153,8 @@ struct WireIndex {
     mobs: Vec<Value>,
     total_ticks: u32,
     duration_ms: u64,
+    #[serde(default)]
+    z_levels: Vec<ReplayZLevelMeta>,
 }
 
 impl TryFrom<WireIndex> for ReplaySeekIndex {
@@ -140,6 +178,7 @@ impl TryFrom<WireIndex> for ReplaySeekIndex {
             mobs: wire.mobs,
             total_ticks: wire.total_ticks,
             duration_ms: wire.duration_ms,
+            z_levels: wire.z_levels,
             keyframes,
         })
     }

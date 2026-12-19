@@ -430,3 +430,60 @@ fn from_base_keyframe_and_row_level_put_del_patches_roundtrip() {
     let mob = v_mid.atoms.iter().find(|r| r[0] == 2).unwrap();
     assert_eq!((mob[1].as_i64(), mob[2].as_i64()), (Some(4), Some(3)));
 }
+
+#[test]
+fn header_and_seek_index_roundtrip_optional_z_levels_backwards_compat() {
+    let legacy_hdr_bytes = header(FLAG_FULL_WORLD);
+    let (legacy_hdr, _, _) = parse_header(&legacy_hdr_bytes).unwrap();
+    assert!(legacy_hdr.z_levels.is_empty());
+    assert!(serde_json::to_value(&legacy_hdr).unwrap().get("z_levels").is_none());
+
+    let legacy_idx = parse_seek_index(&index(vec![entry(0, 0, 1, true, 0, 40)])).unwrap();
+    assert!(legacy_idx.z_levels.is_empty());
+    assert!(serde_json::to_value(&legacy_idx).unwrap().get("z_levels").is_none());
+
+    let z_levels = vec![ReplayZLevelMeta {
+        z: 2,
+        name: "BoxStation".into(),
+        traits: vec!["Station".into()],
+        is_station: true,
+        recorded: Some(true),
+        areas: vec![ReplayAreaMeta {
+            name: "Bridge".into(),
+            min_x: 10,
+            min_y: 12,
+            max_x: 20,
+            max_y: 22,
+            cx: 15,
+            cy: 17,
+            tiles: 100,
+            is_ruin: false,
+        }],
+    }];
+    let rich_hdr_json = serde_json::to_vec(&json!({
+        "round_id":"A-43","world_name":"World","map_name":"BoxStation",
+        "max_x":64,"max_y":64,"max_z":2,"icon_size":32,"tick_lag":0.5,
+        "record_hz":20,"started_unix_ms":1700000000123u64,"ended_unix_ms":1700000000323u64,
+        "z_levels": z_levels
+    }))
+    .unwrap();
+    let mut raw_hdr = b"DMRREC1\0".to_vec();
+    for n in [1u32, FLAG_FULL_WORLD, rich_hdr_json.len() as u32] {
+        raw_hdr.extend(n.to_le_bytes());
+    }
+    raw_hdr.extend(rich_hdr_json);
+    let (parsed_hdr, _, _) = parse_header(&raw_hdr).unwrap();
+    assert_eq!(parsed_hdr.z_levels, z_levels);
+
+    let rich_idx_bytes = serde_json::to_vec(&json!({
+        "segments":[entry(0, 0, 1, true, 0, 40)],
+        "markers":[],
+        "mobs":[],
+        "total_ticks":1,
+        "duration_ms":200,
+        "z_levels": z_levels
+    }))
+    .unwrap();
+    let parsed_idx = parse_seek_index(&rich_idx_bytes).unwrap();
+    assert_eq!(parsed_idx.z_levels, z_levels);
+}

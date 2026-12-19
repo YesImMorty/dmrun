@@ -44,12 +44,12 @@ impl Playback {
                 let first = p.advance(0.)?;
                 frames.send(Update::Ready(base, p.archive.header.world_name.clone()))?;
                 let markers = p.public_markers();
-                let status = |p: &player::Player| {
+                let status = |p: &mut player::Player| {
                     let mut status = p.status();
                     status["markers"] = markers.clone();
                     status
                 };
-                frames.send(Update::Frame(status(&p), first))?;
+                frames.send(Update::Frame(status(&mut p), first))?;
                 let mut start = Instant::now();
                 let mut deferred = None;
                 loop {
@@ -89,7 +89,7 @@ impl Playback {
                         None => p.advance(dt)?,
                     };
                     if command.is_some() || !events.is_empty() {
-                        frames.send(Update::Frame(status(&p), events))?;
+                        frames.send(Update::Frame(status(&mut p), events))?;
                     }
                 }
             };

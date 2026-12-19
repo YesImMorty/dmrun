@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+pub use dmrun_client_core::replay_player::{ReplayAreaMeta, ReplayZLevelMeta};
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -35,6 +37,8 @@ pub struct ReplayArchiveHeader {
     pub ended_unix_ms: Option<u64>,
     pub asset_base_url: Option<String>,
     pub asset_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z_levels: Vec<ReplayZLevelMeta>,
 }
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Entry {
@@ -64,6 +68,8 @@ pub struct Index {
     pub markers: Vec<Value>,
     #[serde(default)]
     pub mobs: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z_levels: Vec<ReplayZLevelMeta>,
 }
 enum Source {
     Local(File),
@@ -348,6 +354,9 @@ pub(super) fn encode_stream(
     }
     out.extend(h);
     let mut index = Index::default();
+    if !header.z_levels.is_empty() {
+        index.z_levels = header.z_levels.clone();
+    }
     for body in bodies {
         let body = body?;
         let ticks = body["ticks"]

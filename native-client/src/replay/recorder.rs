@@ -380,6 +380,7 @@ impl Recorder {
             ended_unix_ms: Some(end),
             asset_base_url: base,
             asset_hash: None,
+            z_levels: Vec::new(),
         };
         // Expand and re-compress a single tick at a time. Materializing the
         // entire ring as JSON can take gigabytes in a sprite-heavy world.

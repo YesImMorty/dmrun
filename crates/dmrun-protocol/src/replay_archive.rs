@@ -21,6 +21,126 @@ pub type ReplayArchiveHeader = Value;
 pub type ReplaySegmentBody = Value;
 pub type ReplaySeekIndex = Value;
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplayAreaMeta {
+    pub name: String,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub cx: i32,
+    pub cy: i32,
+    pub tiles: u32,
+    pub is_ruin: bool,
+}
+
+impl ReplayAreaMeta {
+    pub fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::with_capacity(9);
+        obj.insert("name".into(), Value::String(self.name.clone()));
+        obj.insert("min_x".into(), self.min_x.into());
+        obj.insert("min_y".into(), self.min_y.into());
+        obj.insert("max_x".into(), self.max_x.into());
+        obj.insert("max_y".into(), self.max_y.into());
+        obj.insert("cx".into(), self.cx.into());
+        obj.insert("cy".into(), self.cy.into());
+        obj.insert("tiles".into(), self.tiles.into());
+        if self.is_ruin {
+            obj.insert("is_ruin".into(), Value::Bool(true));
+        }
+        Value::Object(obj)
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            name: obj.get("name")?.as_str()?.to_owned(),
+            min_x: i32::try_from(obj.get("min_x")?.as_i64()?).ok()?,
+            min_y: i32::try_from(obj.get("min_y")?.as_i64()?).ok()?,
+            max_x: i32::try_from(obj.get("max_x")?.as_i64()?).ok()?,
+            max_y: i32::try_from(obj.get("max_y")?.as_i64()?).ok()?,
+            cx: i32::try_from(obj.get("cx")?.as_i64()?).ok()?,
+            cy: i32::try_from(obj.get("cy")?.as_i64()?).ok()?,
+            tiles: u32::try_from(obj.get("tiles")?.as_u64()?).ok()?,
+            is_ruin: obj.get("is_ruin").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplayZLevelMeta {
+    pub z: i32,
+    pub name: String,
+    pub traits: Vec<String>,
+    pub is_station: bool,
+    pub recorded: Option<bool>,
+    pub areas: Vec<ReplayAreaMeta>,
+}
+
+impl ReplayZLevelMeta {
+    pub fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::with_capacity(6);
+        obj.insert("z".into(), self.z.into());
+        obj.insert("name".into(), Value::String(self.name.clone()));
+        if !self.traits.is_empty() {
+            obj.insert(
+                "traits".into(),
+                Value::Array(self.traits.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        if self.is_station {
+            obj.insert("is_station".into(), Value::Bool(true));
+        }
+        if let Some(recorded) = self.recorded {
+            obj.insert("recorded".into(), Value::Bool(recorded));
+        }
+        if !self.areas.is_empty() {
+            obj.insert(
+                "areas".into(),
+                Value::Array(self.areas.iter().map(ReplayAreaMeta::to_json).collect()),
+            );
+        }
+        Value::Object(obj)
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let traits = obj
+            .get("traits")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let areas = obj
+            .get("areas")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(ReplayAreaMeta::from_json).collect())
+            .unwrap_or_default();
+        Some(Self {
+            z: i32::try_from(obj.get("z")?.as_i64()?).ok()?,
+            name: obj.get("name")?.as_str()?.to_owned(),
+            traits,
+            is_station: obj.get("is_station").and_then(Value::as_bool).unwrap_or(false),
+            recorded: obj.get("recorded").and_then(Value::as_bool),
+            areas,
+        })
+    }
+}
+
+pub fn z_levels_to_json(levels: &[ReplayZLevelMeta]) -> Vec<Value> {
+    levels.iter().map(ReplayZLevelMeta::to_json).collect()
+}
+
+pub fn z_levels_from_json(val: &Value) -> Vec<ReplayZLevelMeta> {
+    val.as_array()
+        .map(|arr| arr.iter().filter_map(ReplayZLevelMeta::from_json).collect())
+        .unwrap_or_default()
+}
+
 fn read<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
     let mut buf = [0; N];
     r.read_exact(&mut buf)?;
@@ -55,6 +175,7 @@ pub struct ReplayArchiveWriter<W> {
     segments: Vec<Value>,
     markers: Vec<Value>,
     mobs: std::collections::BTreeMap<u64, Value>,
+    z_levels: Vec<Value>,
     last: u32,
 }
 impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
@@ -63,6 +184,11 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
     pub fn new(mut out: W, flags: u32, header: ReplayArchiveHeader) -> Result<Self> {
         ensure!(out.seek(SeekFrom::End(0))? == 0, "archive must be empty");
         ensure!(header.is_object() && flags & !7 == 0, "bad header");
+        let z_levels = header
+            .get("z_levels")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let mut bytes = serde_json::to_vec(&header)?;
         let header_len = bytes.len() + 32;
         ensure!(header_len <= MAX_HEADER, "header too large");
@@ -79,8 +205,17 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
             segments: vec![],
             markers: vec![],
             mobs: Default::default(),
+            z_levels,
             last: 0,
         })
+    }
+
+    pub fn set_z_levels(&mut self, levels: &[ReplayZLevelMeta]) {
+        self.z_levels = z_levels_to_json(levels);
+    }
+
+    pub fn set_z_levels_json(&mut self, levels: Vec<Value>) {
+        self.z_levels = levels;
     }
     pub fn write_segment(&mut self, body: &ReplaySegmentBody) -> Result<()> {
         let (start, end) = self.validate(body)?;
@@ -247,7 +382,10 @@ impl<W: Read + Write + Seek> ReplayArchiveWriter<W> {
         self.out.seek(SeekFrom::Start(20))?;
         self.out.write_all(&header)?;
         self.out.seek(SeekFrom::Start(offset))?;
-        let index = json!({"segments":self.segments,"markers":self.markers,"mobs":self.mobs.into_values().collect::<Vec<_>>(),"total_ticks":self.last,"duration_ms":duration_ms});
+        let mut index = json!({"segments":self.segments,"markers":self.markers,"mobs":self.mobs.into_values().collect::<Vec<_>>(),"total_ticks":self.last,"duration_ms":duration_ms});
+        if !self.z_levels.is_empty() {
+            index["z_levels"] = Value::Array(self.z_levels);
+        }
         let bytes = serde_json::to_vec(&index)?;
         ensure!(bytes.len() <= MAX_INDEX, "index too large");
         self.out.write_all(&bytes)?;
@@ -374,15 +512,24 @@ pub fn recover_archive(partial_path: &Path, output_path: &Path) -> Result<Recove
     let segments = &writer.segments;
     ensure!(!segments.is_empty(), "no complete keyframe");
     // A crash between sealing and publication can leave a complete archive.
+    let mut recovered_z_levels: Option<Vec<Value>> = None;
     let complete = if size - good_end >= FOOTER {
         ReplayArchiveReader::new(&mut input).ok().is_some_and(|mut reader| {
-            reader.index["segments"].as_array().is_some_and(|original| {
+            let ok = reader.index["segments"].as_array().is_some_and(|original| {
                 original.len() == segments.len()
                     && original
                         .iter()
                         .zip(segments)
                         .all(|(a, b)| a["byte_len"] == b["byte_len"])
-            }) && reader.verify().is_ok()
+            }) && reader.verify().is_ok();
+            if ok {
+                if let Some(zl) = reader.index.get("z_levels").and_then(Value::as_array) {
+                    if !zl.is_empty() {
+                        recovered_z_levels = Some(zl.clone());
+                    }
+                }
+            }
+            ok
         })
     } else {
         false
@@ -402,6 +549,9 @@ pub fn recover_archive(partial_path: &Path, output_path: &Path) -> Result<Recove
         discarded_tail_bytes: if complete { 0 } else { size - good_end },
         incomplete: !complete,
     };
+    if let Some(zl) = recovered_z_levels {
+        writer.set_z_levels_json(zl);
+    }
     let file = writer.finish(started.checked_add(duration_ms).context("time overflow")?)?;
     file.sync_all()?;
     ReplayArchiveReader::new(file)?.verify()?;
@@ -524,5 +674,87 @@ mod tests {
         assert!(ReplayArchiveReader::new(Cursor::new(&bytes)).unwrap().verify().is_err());
         bytes.truncate(bytes.len() - 1);
         assert!(ReplayArchiveReader::new(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn z_levels_roundtrip_and_legacy_archive_backwards_compat() {
+        let levels = vec![
+            ReplayZLevelMeta {
+                z: 1,
+                name: "CentCom".into(),
+                traits: vec!["Centcom".into()],
+                is_station: false,
+                recorded: Some(false),
+                areas: vec![],
+            },
+            ReplayZLevelMeta {
+                z: 2,
+                name: "MetaStation".into(),
+                traits: vec!["Station".into()],
+                is_station: true,
+                recorded: Some(true),
+                areas: vec![
+                    ReplayAreaMeta {
+                        name: "Bridge".into(),
+                        min_x: 100,
+                        min_y: 110,
+                        max_x: 120,
+                        max_y: 130,
+                        cx: 110,
+                        cy: 120,
+                        tiles: 256,
+                        is_ruin: false,
+                    },
+                    ReplayAreaMeta {
+                        name: "Derelict Shuttle".into(),
+                        min_x: 10,
+                        min_y: 20,
+                        max_x: 24,
+                        max_y: 34,
+                        cx: 17,
+                        cy: 27,
+                        tiles: 80,
+                        is_ruin: true,
+                    },
+                ],
+            },
+        ];
+
+        // 1. Archive with z_levels in header & updated in seek index.
+        let mut w = ReplayArchiveWriter::new(
+            Cursor::new(vec![]),
+            FLAG_FULL_WORLD,
+            json!({"started_unix_ms": 100, "ended_unix_ms": 0, "z_levels": z_levels_to_json(&levels)}),
+        )
+        .unwrap();
+        w.write_segment(&json!({"keyframe":true,"world_time_start":0,"ticks":[{"tick":0,"wt":0}]})).unwrap();
+        let mut updated = levels.clone();
+        updated[0].recorded = Some(true);
+        w.set_z_levels(&updated);
+        let bytes = w.finish(1100).unwrap().into_inner();
+        let mut r = ReplayArchiveReader::new(Cursor::new(&bytes)).unwrap();
+        r.verify().unwrap();
+        assert_eq!(z_levels_from_json(&r.header["z_levels"]), levels);
+        assert_eq!(z_levels_from_json(&r.index["z_levels"]), updated);
+        // Verify skip_serializing_if semantics on wire JSON.
+        assert!(r.index["z_levels"][0].get("is_station").is_none());
+        assert!(r.index["z_levels"][0].get("areas").is_none());
+        assert!(r.index["z_levels"][1]["areas"][0].get("is_ruin").is_none());
+        assert_eq!(r.index["z_levels"][1]["areas"][1]["is_ruin"], true);
+
+        // 2. Legacy archive without z_levels omits the field cleanly and parses empty.
+        let mut legacy = ReplayArchiveWriter::new(
+            Cursor::new(vec![]),
+            FLAG_FULL_WORLD,
+            json!({"started_unix_ms": 100, "ended_unix_ms": 0}),
+        )
+        .unwrap();
+        legacy.write_segment(&json!({"keyframe":true,"world_time_start":0,"ticks":[{"tick":0,"wt":0}]})).unwrap();
+        let legacy_bytes = legacy.finish(500).unwrap().into_inner();
+        let mut lr = ReplayArchiveReader::new(Cursor::new(&legacy_bytes)).unwrap();
+        lr.verify().unwrap();
+        assert!(lr.header.get("z_levels").is_none());
+        assert!(lr.index.get("z_levels").is_none());
+        assert!(z_levels_from_json(&lr.index["z_levels"]).is_empty());
     }
 }

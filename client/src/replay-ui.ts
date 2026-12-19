@@ -2,13 +2,25 @@ import {
   classifyReplayMobs,
   deriveReplayLocations,
   parseReplayCoordQuery,
+  REPLAY_LIGHTING_MODES,
   resolveChatMobCoords,
   speeds,
   type ReplayCommand,
+  type ReplayLightingMode,
   type ReplayLocation,
   type ReplayState,
 } from './replay-player.js';
-import type { ReplayMob } from './replay-format.js';
+import type { ReplayMob, ReplayZLevelMeta } from './replay-format.js';
+import {
+  countPlayersByZ,
+  decodeBase64Grid,
+  formatZLevelLabel,
+  hitTestReplayMinimap,
+  inferReplayZLevels,
+  isSpaceAreaName,
+  renderReplayMinimap,
+  type ReplayMinimapHighlight,
+} from './replay-minimap.js';
 import type { Locale } from './i18n-locales.js';
 import { detectDocumentLocale, formatReplayBytes, replayMarkerLabel, replayText } from './replay-i18n.js';
 import { formatTickTime, type ExportProgress } from './replay-export.js';
@@ -62,7 +74,7 @@ export function replayHUD(
   root.dataset.shellControl='';
   const style=doc.createElement('style');
   style.textContent=`
-#replay-hud{position:fixed;z-index:2147483600;bottom:14px;left:50%;transform:translateX(-50%);width:fit-content;max-width:min(94vw,980px);min-width:min(90vw,360px);box-sizing:border-box;padding:8px 12px 10px;border:1px solid #eab77852;border-radius:14px;background:rgb(11 14 20 / .92);color:#f6f0e5;font:13px/1.45 system-ui;box-shadow:0 12px 40px #0008;pointer-events:auto;user-select:none}
+#replay-hud{position:fixed;z-index:2147483600;bottom:14px;left:50%;transform:translateX(-50%);width:fit-content;max-width:min(96vw,1080px);min-width:min(90vw,360px);box-sizing:border-box;padding:8px 12px 10px;border:1px solid #eab77852;border-radius:14px;background:rgb(11 14 20 / .92);color:#f6f0e5;font:13px/1.45 system-ui;box-shadow:0 12px 40px #0008;pointer-events:auto;user-select:none}
 #replay-hud.dragging{opacity:.92;cursor:grabbing}
 #replay-hud.collapsed{min-width:0;padding:4px 8px;border-radius:999px;background:#101720cc;opacity:.76;transition:opacity .15s}
 #replay-hud.collapsed:hover{opacity:1}
@@ -72,13 +84,19 @@ export function replayHUD(
 #replay-hud .mini-pill output{font-size:12px;margin-right:2px;opacity:.9}
 #replay-hud .bar{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
 #replay-hud :is(button,select){font:inherit;color:inherit;background:#27323f;border:1px solid #fff1;border-radius:16px;padding:4px 9px;cursor:pointer;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#replay-hud select.z-select{max-width:240px}
+#replay-hud select.speed-select{max-width:82px;padding:4px 7px}
 #replay-hud button:hover,#replay-hud button[aria-pressed=true]{background:#ffcd89;color:#201611}
+#replay-hud button.lighting-btn[data-lighting=nightvision]{background:#1b3554;border-color:#5cf2ff66;color:#d6f5ff}
+#replay-hud button.lighting-btn[data-lighting=nightvision]:hover{background:#5cf2ff;color:#081624}
+#replay-hud button.lighting-btn[data-lighting=fullbright]{background:#4f381b;border-color:#ffbf7688;color:#ffe6ba}
+#replay-hud button.lighting-btn[data-lighting=fullbright]:hover{background:#ffcd89;color:#201611}
 #replay-hud .grip{cursor:grab;background:transparent;border:none;padding:3px 5px;opacity:.7;letter-spacing:-1px;touch-action:none}
 #replay-hud .grip:hover{background:#ffffff1a;color:#ffcd89;opacity:1}
 #replay-hud.dragging .grip{cursor:grabbing}
 #replay-hud .mini-pill button{padding:2px 8px;font-size:12px}
-#replay-hud output{font-variant-numeric:tabular-nums;margin-right:auto}
-#replay-hud .coords{font-size:12px;font-variant-numeric:tabular-nums;opacity:.82;padding:2px 7px;border-radius:12px;background:#1d2733;border:1px solid #fff1;cursor:pointer;white-space:nowrap}
+#replay-hud output{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12.5px}
+#replay-hud .coords{font-size:12px;font-variant-numeric:tabular-nums;opacity:.86;padding:3px 8px;border-radius:12px;background:#1d2733;border:1px solid #fff1;cursor:pointer;white-space:nowrap}
 #replay-hud .coords:hover{border-color:#eab77866;color:#ffcd89}
 #replay-hud input[type=range]{width:100%;margin:0;accent-color:#ffbf76;cursor:ew-resize}
 #replay-hud input[type=search]{width:100%;box-sizing:border-box;font:inherit;font-size:12.5px;color:#f6f0e5;background:#192330;border:1px solid #eab77844;border-radius:8px;padding:6px 9px;outline:none;cursor:text;user-select:text}
@@ -111,25 +129,38 @@ export function replayHUD(
 #replay-hud .export-status.err{color:#ff8fa0}
 #replay-hud .export-hint{font-size:11.5px;opacity:.72}
 #replay-hud .drawer{position:absolute;right:0;bottom:calc(100% + 6px);display:flex;flex-direction:column;max-height:min(38vh,340px);overflow:hidden;width:min(430px,88vw);background:#101720f2;border:1px solid #eab77840;border-radius:12px;box-shadow:0 10px 32px #0009;user-select:text}
+#replay-hud .drawer.map-drawer{width:min(760px,94vw);max-height:min(66vh,520px)}
 #replay-hud[data-drawer-pos=below] .drawer{bottom:auto;top:calc(100% + 6px)}
+#replay-hud .map-drawer-body{display:grid;grid-template-columns:minmax(0,1fr) 304px;flex:1 1 auto;min-height:0;overflow:hidden}
+#replay-hud .picker-pane{display:flex;flex-direction:column;min-width:0;min-height:0;border-right:1px solid #ffffff16}
+#replay-hud .minimap-pane{display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:#0c131d;min-width:0;min-height:0}
+#replay-hud .minimap-head{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+#replay-hud .minimap-head select{flex:1 1 auto;min-width:0;max-width:none;font-size:12px;padding:4px 8px;border-radius:10px}
+#replay-hud .minimap-head button{flex:0 0 auto;font-size:11.5px;padding:4px 8px;border-radius:10px;max-width:none}
+#replay-hud .minimap-meta{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px;color:#94a3b8;flex:0 0 auto}
+#replay-hud .minimap-badge{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;font-size:11px;background:#192536;color:#cbd5e1;border:1px solid #ffffff14}
+#replay-hud .minimap-badge.recorded{background:#12332a;color:#8ff3d9;border-color:#2dd4bf44}
+#replay-hud .minimap-canvas-wrap{display:flex;justify-content:center;align-items:center;flex:0 0 auto}
+#replay-hud .minimap-canvas{width:280px;height:280px;max-width:100%;aspect-ratio:1/1;border-radius:8px;border:1px solid #eab77838;background:#070d18;cursor:crosshair;touch-action:none;display:block}
+#replay-hud .minimap-caption{font-size:11.5px;line-height:1.35;color:#cbd5e1;min-height:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
 #replay-hud .drawer-head{display:flex;flex-direction:column;gap:6px;padding:8px 9px 7px;border-bottom:1px solid #ffffff16;background:#141d28cc;flex:0 0 auto}
-#replay-hud .drawer-list{display:flex;flex-direction:column;overflow:auto;flex:1 1 auto;padding:3px 0}
+#replay-hud .drawer-list{display:flex;flex-direction:column;overflow:auto;flex:1 1 auto;min-height:0;overscroll-behavior:contain;padding:3px 0}
 #replay-hud .picker-tabs{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
 #replay-hud .picker-tabs button{padding:2px 8px;font-size:12px;border-radius:12px;max-width:none}
 #replay-hud .picker-tabs .picker-free{margin-left:auto;background:#3a2a1e;border-color:#eab77866;color:#ffd49b}
 #replay-hud .picker-tabs .picker-free:hover{background:#ffcd89;color:#201611}
-#replay-hud .picker-item{display:flex;align-items:center;gap:8px;width:100%;max-width:none;text-align:left;background:transparent;border:none;border-radius:0;padding:6px 10px;white-space:normal}
+#replay-hud .picker-item{flex:0 0 auto;overflow:visible;box-sizing:border-box;min-height:36px;line-height:1.35;display:flex;align-items:center;gap:8px;width:100%;max-width:none;text-align:left;background:transparent;border:none;border-radius:0;padding:6px 10px;white-space:normal}
 #replay-hud .picker-item:hover{background:#2a3748;color:#fff}
 #replay-hud .picker-item.active{background:#eab77829;color:#ffe2b8}
 #replay-hud .picker-item .p-badge{flex:0 0 auto;width:20px;text-align:center;font-size:13px}
 #replay-hud .picker-item .p-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:1px}
 #replay-hud .picker-item .p-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 #replay-hud .picker-item .p-sub{font-size:11.5px;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#replay-hud .picker-item .p-coord{flex:0 0 auto;font-size:11.5px;font-variant-numeric:tabular-nums;opacity:.78;background:#ffffff12;padding:1px 6px;border-radius:999px;white-space:nowrap}
+#replay-hud .picker-item .p-coord{flex:0 0 auto;font-size:11.5px;font-variant-numeric:tabular-nums;opacity:.82;background:#ffffff12;padding:1px 6px;border-radius:999px;white-space:nowrap}
 #replay-hud .picker-item.jump-coord{background:#eab7781c;border-bottom:1px solid #eab77833;color:#ffe0b2}
 #replay-hud .picker-item.jump-coord:hover{background:#ffcd89;color:#201611}
 #replay-hud .picker-btn.following{border-color:#eab77880;background:#2f3a47;color:#ffe0b2}
-#replay-hud .log-item{display:flex;align-items:baseline;gap:6px;width:100%;text-align:left;background:transparent;white-space:normal;max-width:none;border:none;border-radius:0;padding:5px 10px;overflow-wrap:anywhere}
+#replay-hud .log-item{flex:0 0 auto;overflow:visible;box-sizing:border-box;line-height:1.4;display:flex;align-items:baseline;gap:6px;width:100%;text-align:left;background:transparent;white-space:normal;max-width:none;border:none;border-radius:0;padding:5px 10px;overflow-wrap:anywhere}
 #replay-hud .log-item:hover{background:#384455;color:#fff}
 #replay-hud .log-item .log-tick{flex:0 0 auto;font-size:11.5px;font-variant-numeric:tabular-nums;opacity:.68}
 #replay-hud .log-item .log-msg{flex:1 1 auto;min-width:0}
@@ -143,18 +174,28 @@ export function replayHUD(
 #replay-hud .stat-row span:first-child{opacity:.78;flex:0 0 auto}
 #replay-hud .stat-row span:last-child{text-align:right;overflow-wrap:anywhere}
 #replay-hud .compat-select{display:none!important}
+@media (max-width:700px){
+#replay-hud .map-drawer-body{grid-template-columns:1fr;overflow:auto}
+#replay-hud .picker-pane{border-right:none;border-bottom:1px solid #ffffff16;max-height:220px}
+#replay-hud .minimap-canvas{width:min(260px,80vw);height:min(260px,80vw)}
+}
 `;
   root.append(style);
   const el = <K extends keyof HTMLElementTagNameMap>(tag:K, parent:HTMLElement=root)=>{
     const node=doc.createElement(tag); parent.append(node); return node;
   };
 
-  // Drawers: picker, chat log, status panel
+  // Drawers: World-Builder 2-column map navigator / picker, chat log, status panel, export panel
   const pickerBox = el('div');
-  pickerBox.className = 'drawer picker';
+  pickerBox.className = 'drawer picker map-drawer';
   pickerBox.hidden = true;
   pickerBox.style.display = 'none';
-  const pickerHead = el('div', pickerBox);
+  const mapDrawerBody = el('div', pickerBox);
+  mapDrawerBody.className = 'map-drawer-body';
+
+  const pickerPane = el('div', mapDrawerBody);
+  pickerPane.className = 'picker-pane';
+  const pickerHead = el('div', pickerPane);
   pickerHead.className = 'drawer-head';
   const pickerSearch = el('input', pickerHead);
   pickerSearch.type = 'search';
@@ -163,8 +204,35 @@ export function replayHUD(
   pickerSearch.setAttribute('aria-label', tr('pickerAria'));
   const pickerTabs = el('div', pickerHead);
   pickerTabs.className = 'picker-tabs';
-  const pickerList = el('div', pickerBox);
+  const pickerList = el('div', pickerPane);
   pickerList.className = 'drawer-list picker-list';
+
+  const minimapPane = el('div', mapDrawerBody);
+  minimapPane.className = 'minimap-pane';
+  const minimapHead = el('div', minimapPane);
+  minimapHead.className = 'minimap-head';
+  const minimapZSel = el('select', minimapHead);
+  minimapZSel.className = 'minimap-z-select';
+  minimapZSel.dataset.nativeSelect = 'true';
+  minimapZSel.setAttribute('aria-label', tr('minimapPreviewAria'));
+  const minimapCenterBtn = el('button', minimapHead);
+  minimapCenterBtn.type = 'button';
+  minimapCenterBtn.className = 'minimap-center-btn';
+  minimapCenterBtn.textContent = tr('minimapCenterBtn');
+  const minimapMeta = el('div', minimapPane);
+  minimapMeta.className = 'minimap-meta';
+  const minimapRecBadge = el('span', minimapMeta);
+  minimapRecBadge.className = 'minimap-badge';
+  const minimapCountText = el('span', minimapMeta);
+  const minimapCanvasWrap = el('div', minimapPane);
+  minimapCanvasWrap.className = 'minimap-canvas-wrap';
+  const minimapCanvas = el('canvas', minimapCanvasWrap);
+  minimapCanvas.className = 'minimap-canvas';
+  minimapCanvas.width = 280;
+  minimapCanvas.height = 280;
+  const minimapCaption = el('div', minimapPane);
+  minimapCaption.className = 'minimap-caption';
+  minimapCaption.textContent = tr('minimapCaptionIdle');
 
   const log = el('div');
   log.className = 'drawer log';
@@ -236,31 +304,68 @@ export function replayHUD(
   coordsBadge.type='button';
   coordsBadge.className='coords';
   coordsBadge.hidden=true;
-  coordsBadge.onclick=()=>{
+  const openPickerDrawer = () => {
     if (locked) return;
-    panelMode = panelMode === 'picker' ? 'none' : 'picker';
+    const opening = panelMode !== 'picker';
+    panelMode = opening ? 'picker' : 'none';
+    if (opening && latestState) {
+      previewZ = latestState.z;
+      hoveredAreaName = null;
+      hoveredPlayerId = null;
+      hoveredListTarget = null;
+      minimapCaption.textContent = tr('minimapCaptionIdle');
+      if (latestState.minimap?.z !== previewZ) {
+        control({ action: 'minimap', z: previewZ });
+      }
+    }
     syncPanels();
     if (panelMode === 'picker') {
       renderPicker();
+      renderMinimap();
       pickerSearch.focus();
     }
   };
-  const pills=speeds.map(speed=>button(speed+'×',()=>control({action:'speed',speed})));
+  coordsBadge.onclick = openPickerDrawer;
+
+  const speedSel = el('select', bar);
+  speedSel.className = 'speed-select';
+  speedSel.dataset.nativeSelect = 'true';
+  speedSel.setAttribute('aria-label', tr('speedAria'));
+  for (const sp of speeds) {
+    const o = el('option', speedSel);
+    o.value = String(sp);
+    o.textContent = `${sp}×`;
+  }
+  speedSel.value = '1';
+  speedSel.onchange = () => control({ action: 'speed', speed: +speedSel.value });
+
+  let currentLighting: ReplayLightingMode = 'standard';
+  const lightingLabel = (mode: ReplayLightingMode) =>
+    mode === 'nightvision' ? tr('lightingNightvision')
+    : mode === 'fullbright' ? tr('lightingFullbright')
+    : tr('lightingStandard');
+  const lightingBtn = button(lightingLabel(currentLighting), () => {
+    if (locked) return;
+    const idx = REPLAY_LIGHTING_MODES.indexOf(currentLighting);
+    const next = REPLAY_LIGHTING_MODES[(idx + 1) % REPLAY_LIGHTING_MODES.length];
+    currentLighting = next;
+    lightingBtn.textContent = lightingLabel(next);
+    lightingBtn.dataset.lighting = next;
+    control({ action: 'lighting', mode: next });
+  });
+  lightingBtn.className = 'lighting-btn';
+  lightingBtn.dataset.lighting = currentLighting;
+  lightingBtn.title = tr('lightingAria');
+  lightingBtn.setAttribute('aria-label', tr('lightingAria'));
+
   const z=el('select',bar);
+  z.className='z-select';
   // Keep the browser popups above the overlay on both host surfaces.
   z.dataset.nativeSelect='true';
   z.setAttribute('aria-label', tr('zLevelAria'));
   z.onchange=()=>control({action:'z',z:+z.value});
 
-  const pickerBtn=button('🔍 ' + tr('pickerButton'),()=>{
-    if (locked) return;
-    panelMode = panelMode === 'picker' ? 'none' : 'picker';
-    syncPanels();
-    if (panelMode === 'picker') {
-      renderPicker();
-      pickerSearch.focus();
-    }
-  });
+  const pickerBtn=button('🗺 ' + tr('pickerButton'), openPickerDrawer);
   pickerBtn.className='picker-btn';
   pickerBtn.setAttribute('aria-label', tr('pickerAria'));
 
@@ -284,6 +389,14 @@ export function replayHUD(
   let clipCustom = false;
   let exportAbort: AbortController | null = null;
   let exportOpenedInitially = false;
+  let previewZ = 1;
+  let hoveredAreaName: string | null = null;
+  let hoveredPlayerId: number | null = null;
+  let hoveredListTarget: ReplayMinimapHighlight | null = null;
+  let minimapDragging = false;
+  let lastDragTile = '';
+  let decodedGridKey = '';
+  let decodedGrid: Uint8Array | null = null;
 
   const syncPanels = () => {
     const showPicker = !collapsed && !locked && panelMode === 'picker';
@@ -778,22 +891,208 @@ export function replayHUD(
     return '📍';
   }
 
-  function formatCoord(cx: number | undefined, cy: number | undefined, cz: number | undefined): string {
-    if (cx === undefined || cy === undefined || !Number.isFinite(cx) || !Number.isFinite(cy)) return '';
-    return cz !== undefined && Number.isFinite(cz) ? `${Math.trunc(cx)},${Math.trunc(cy)} · Z${Math.trunc(cz)}` : `${Math.trunc(cx)},${Math.trunc(cy)}`;
+  const EMPTY_CHUNK_MAP = new Map<string, never[]>();
+  function resolveZLevels(s: ReplayState): ReplayZLevelMeta[] {
+    if (Array.isArray(s.z_levels) && s.z_levels.length > 0) return s.z_levels;
+    const maxZ = Math.max(1, Math.min(256, Math.trunc(s.max_z || 1)));
+    const inferred = inferReplayZLevels(
+      { map_name: '', max_x: s.max_x ?? 255, max_y: s.max_y ?? 255, max_z: maxZ },
+      s.mobs,
+      s.mobs,
+      EMPTY_CHUNK_MAP,
+    );
+    // Without archive chunk data, avoid falsely marking levels unrecorded.
+    return inferred.map(({ recorded: _r, ...rest }) => rest);
   }
+
+  function formatCoord(cx: number | undefined, cy: number | undefined, cz: number | undefined, zLevels?: readonly ReplayZLevelMeta[]): string {
+    if (cx === undefined || cy === undefined || !Number.isFinite(cx) || !Number.isFinite(cy)) return '';
+    if (cz === undefined || !Number.isFinite(cz)) return `${Math.trunc(cx)},${Math.trunc(cy)}`;
+    const tz = Math.trunc(cz);
+    const zl = zLevels?.find(item => item.z === tz);
+    const shortZ = zl?.name ? `Z${tz} ${zl.name.length > 12 ? zl.name.slice(0, 11) + '…' : zl.name}` : `Z${tz}`;
+    return `${Math.trunc(cx)},${Math.trunc(cy)} · ${shortZ}`;
+  }
+
+  function decodeCurrentMinimapGrid(s: ReplayState, targetZ: number): { grid: Uint8Array | null; rev: number; recorded: boolean } {
+    const mm = s.minimap;
+    if (mm && Math.trunc(mm.z) === Math.trunc(targetZ)) {
+      const key = `${mm.z}:${mm.rev}:${mm.max_x}x${mm.max_y}:${mm.grid_b64.length}`;
+      if (key !== decodedGridKey) {
+        decodedGridKey = key;
+        decodedGrid = mm.grid_b64 ? decodeBase64Grid(mm.grid_b64, mm.max_x * mm.max_y) : null;
+      }
+      return { grid: decodedGrid, rev: mm.rev, recorded: mm.recorded };
+    }
+    const zl = resolveZLevels(s).find(item => item.z === Math.trunc(targetZ));
+    return { grid: null, rev: 0, recorded: zl?.recorded ?? true };
+  }
+
+  function renderMinimap() {
+    const s = latestState;
+    if (!s || locked || panelMode !== 'picker') return;
+    const zLevels = resolveZLevels(s);
+    const maxZ = Math.max(1, s.max_z || 1);
+    previewZ = Math.max(1, Math.min(maxZ, Math.trunc(previewZ || s.z)));
+    const zl = zLevels.find(item => item.z === previewZ);
+    const playersByZ = countPlayersByZ(s.mobs);
+    const pCount = playersByZ.get(previewZ) ?? 0;
+    const areaCount = (zl?.areas ?? []).filter(a => !isSpaceAreaName(a.name)).length;
+    const mm = decodeCurrentMinimapGrid(s, previewZ);
+    const recorded = zl?.recorded !== undefined ? zl.recorded : mm.recorded;
+
+    minimapZSel.value = String(previewZ);
+    minimapCenterBtn.textContent = previewZ !== s.z ? tr('minimapCurrentZBtn') : tr('minimapCenterBtn');
+    minimapRecBadge.textContent = recorded ? tr('minimapRecordedBadge') : tr('minimapUnrecordedBadge');
+    minimapRecBadge.className = 'minimap-badge' + (recorded ? ' recorded' : '');
+    const countParts: string[] = [];
+    if (pCount > 0) countParts.push(tr('players', { n: pCount }));
+    if (areaCount > 0) countParts.push(tr('minimapAreasCount', { n: areaCount }));
+    minimapCountText.textContent = countParts.join(' · ');
+
+    renderReplayMinimap(minimapCanvas, {
+      z: previewZ,
+      maxX: s.minimap && Math.trunc(s.minimap.z) === previewZ ? s.minimap.max_x : (s.max_x ?? 255),
+      maxY: s.minimap && Math.trunc(s.minimap.z) === previewZ ? s.minimap.max_y : (s.max_y ?? 255),
+      rev: mm.rev,
+      recorded,
+      grid: mm.grid,
+      zLevel: zl,
+      locale,
+      mobs: s.mobs,
+      follow: s.follow,
+      markers: s.markers,
+      cameraX: s.x ?? s.camera?.[0],
+      cameraY: s.y ?? s.camera?.[1],
+      cameraZ: s.z,
+      hoveredAreaName,
+      hoveredPlayerId,
+      highlight: hoveredListTarget,
+    });
+  }
+
+  minimapZSel.addEventListener('change', () => {
+    const nextZ = Math.max(1, Number.parseInt(minimapZSel.value, 10) || 1);
+    previewZ = nextZ;
+    hoveredAreaName = null;
+    hoveredPlayerId = null;
+    minimapCaption.textContent = tr('minimapCaptionIdle');
+    control({ action: 'minimap', z: nextZ });
+    renderMinimap();
+  }, { signal: abort.signal });
+
+  minimapCenterBtn.addEventListener('click', () => {
+    const s = latestState;
+    if (!s || locked) return;
+    if (previewZ !== s.z) {
+      previewZ = s.z;
+      hoveredAreaName = null;
+      hoveredPlayerId = null;
+      if (s.minimap?.z !== previewZ) control({ action: 'minimap', z: previewZ });
+      renderMinimap();
+      return;
+    }
+    const zl = resolveZLevels(s).find(item => item.z === previewZ);
+    const named = (zl?.areas ?? []).filter(a => !isSpaceAreaName(a.name));
+    const tx = named[0]?.cx ?? Math.ceil((s.max_x ?? 255) / 2);
+    const ty = named[0]?.cy ?? Math.ceil((s.max_y ?? 255) / 2);
+    control({ action: 'jump', x: tx, y: ty, z: previewZ });
+  }, { signal: abort.signal });
+
+  const minimapHitFromEvent = (ev: MouseEvent) => {
+    const s = latestState;
+    if (!s) return null;
+    const rect = minimapCanvas.getBoundingClientRect();
+    const cw = minimapCanvas.width || 280;
+    const ch = minimapCanvas.height || 280;
+    const cx = rect.width > 0 ? ((ev.clientX - rect.left) / rect.width) * cw : ev.offsetX;
+    const cy = rect.height > 0 ? ((ev.clientY - rect.top) / rect.height) * ch : ev.offsetY;
+    const zl = resolveZLevels(s).find(item => item.z === previewZ);
+    return hitTestReplayMinimap(cx, cy, cw, ch, {
+      z: previewZ,
+      maxX: s.minimap && Math.trunc(s.minimap.z) === previewZ ? s.minimap.max_x : (s.max_x ?? 255),
+      maxY: s.minimap && Math.trunc(s.minimap.z) === previewZ ? s.minimap.max_y : (s.max_y ?? 255),
+      zLevel: zl,
+      mobs: s.mobs,
+      markers: s.markers,
+    });
+  };
+
+  minimapCanvas.addEventListener('pointermove', (ev) => {
+    if (locked || !latestState) return;
+    const hit = minimapHitFromEvent(ev);
+    if (!hit) return;
+    const nextArea = hit.area?.name ?? null;
+    const nextPlayer = hit.player?.id ?? null;
+    const changed = nextArea !== hoveredAreaName || nextPlayer !== hoveredPlayerId;
+    hoveredAreaName = nextArea;
+    hoveredPlayerId = nextPlayer;
+    minimapCanvas.style.cursor = hit.player ? 'pointer' : 'crosshair';
+
+    const parts = [`(${hit.x}, ${hit.y}) · Z${previewZ}`];
+    if (hit.area) parts.push(`${hit.area.is_ruin ? tr('minimapRuinTag') : ''}${hit.area.name}`);
+    if (hit.player) parts.push(`👤 ${hit.player.name || `#${hit.player.id}`}`);
+    else if (hit.marker) parts.push(`${markerGlyph(hit.marker.kind)} ${replayMarkerLabel(locale, hit.marker.kind, hit.marker.label)}`);
+    minimapCaption.textContent = parts.join(' · ');
+
+    if (minimapDragging) {
+      const tileKey = `${hit.x},${hit.y}`;
+      if (tileKey !== lastDragTile) {
+        lastDragTile = tileKey;
+        control({ action: 'jump', x: hit.x, y: hit.y, z: previewZ });
+      }
+    }
+    if (changed) renderMinimap();
+  }, { signal: abort.signal });
+
+  minimapCanvas.addEventListener('pointerleave', () => {
+    if (hoveredAreaName !== null || hoveredPlayerId !== null) {
+      hoveredAreaName = null;
+      hoveredPlayerId = null;
+      renderMinimap();
+    }
+    minimapCaption.textContent = tr('minimapCaptionIdle');
+  }, { signal: abort.signal });
+
+  minimapCanvas.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || locked || !latestState) return;
+    const hit = minimapHitFromEvent(ev);
+    if (!hit) return;
+    if (hit.player) {
+      control({ action: 'follow', mob_id: hit.player.id });
+      return;
+    }
+    minimapDragging = true;
+    lastDragTile = `${hit.x},${hit.y}`;
+    try { minimapCanvas.setPointerCapture?.(ev.pointerId); } catch { /* ignore in JSDOM */ }
+    control({ action: 'jump', x: hit.x, y: hit.y, z: previewZ });
+    ev.preventDefault();
+  }, { signal: abort.signal });
+
+  const endMinimapDrag = (ev: PointerEvent) => {
+    if (!minimapDragging) return;
+    minimapDragging = false;
+    lastDragTile = '';
+    try {
+      if (minimapCanvas.hasPointerCapture?.(ev.pointerId)) minimapCanvas.releasePointerCapture?.(ev.pointerId);
+    } catch { /* ignore */ }
+  };
+  minimapCanvas.addEventListener('pointerup', endMinimapDrag, { signal: abort.signal });
+  minimapCanvas.addEventListener('pointercancel', endMinimapDrag, { signal: abort.signal });
 
   function renderPicker() {
     const s = latestState;
     if (!s || locked) return;
+    const zLevels = resolveZLevels(s);
     const classified = classifyReplayMobs(s.mobs);
-    const locations = deriveReplayLocations(s.mobs, s.markers, s.z, (k, l) => replayMarkerLabel(locale, k, l));
+    const locations = deriveReplayLocations(s.mobs, s.markers, s.z, (k, l) => replayMarkerLabel(locale, k, l), zLevels);
     const pickerKey = JSON.stringify([
       locale,
       pickerTab,
       pickerQuery,
       s.follow ?? null,
       s.z,
+      zLevels.map(zl => [zl.z, zl.name, zl.areas?.length ?? 0]),
       s.mobs.map(m => [m.id, m.name, m.key ?? '', m.player ?? false, m.area ?? '', m.x, m.y, m.z]),
       s.markers.map(m => [m.tick, m.kind, m.label ?? '', m.x ?? null, m.y ?? null, m.z ?? null]),
     ]);
@@ -807,11 +1106,11 @@ export function replayHUD(
     };
 
     const filteredPlayers = classified.players.filter(m =>
-      matchesQuery(m.name, m.key, m.area, formatCoord(m.x, m.y, m.z), m.id));
+      matchesQuery(m.name, m.key, m.area, formatCoord(m.x, m.y, m.z, zLevels), m.id));
     const filteredLocations = locations.filter(loc =>
-      matchesQuery(loc.name, loc.markerKind, formatCoord(loc.x, loc.y, loc.z), loc.tick));
+      matchesQuery(loc.name, loc.markerKind, formatCoord(loc.x, loc.y, loc.z, zLevels), loc.tick));
     const filteredMobs = classified.npcs.filter(m =>
-      matchesQuery(m.name, m.key, m.area, formatCoord(m.x, m.y, m.z), m.id));
+      matchesQuery(m.name, m.key, m.area, formatCoord(m.x, m.y, m.z, zLevels), m.id));
 
     pickerTabs.replaceChildren();
     const tabs: { id: PickerTab; label: string; count: number }[] = [
@@ -842,6 +1141,19 @@ export function replayHUD(
     let rendered = 0;
     const LIMIT = 150;
 
+    const bindHoverHighlight = (row: HTMLButtonElement, target: ReplayMinimapHighlight | null) => {
+      row.addEventListener('pointerenter', () => {
+        hoveredListTarget = target;
+        renderMinimap();
+      });
+      row.addEventListener('pointerleave', () => {
+        if (hoveredListTarget === target) {
+          hoveredListTarget = null;
+          renderMinimap();
+        }
+      });
+    };
+
     const parsedCoords = parseReplayCoordQuery(pickerQuery, s.z, s.max_x, s.max_y, s.max_z);
     if (parsedCoords) {
       const row = el('button', pickerList);
@@ -855,6 +1167,7 @@ export function replayHUD(
       const title = el('span', main);
       title.className = 'p-title';
       title.textContent = tr('pickerJumpCoords', parsedCoords);
+      bindHoverHighlight(row, { x: parsedCoords.x, y: parsedCoords.y, z: parsedCoords.z });
       row.onclick = () => {
         control({ action: 'jump', x: parsedCoords.x, y: parsedCoords.y, z: parsedCoords.z });
         panelMode = 'none';
@@ -888,11 +1201,14 @@ export function replayHUD(
         sub.className = 'p-sub';
         sub.textContent = subParts.join(' · ');
       }
-      const coordText = formatCoord(m.x, m.y, m.z);
+      const coordText = formatCoord(m.x, m.y, m.z, zLevels);
       if (coordText) {
         const coordEl = el('span', row);
         coordEl.className = 'p-coord';
         coordEl.textContent = coordText;
+      }
+      if (Number.isFinite(m.x) && Number.isFinite(m.y) && Number.isFinite(m.z)) {
+        bindHoverHighlight(row, { x: m.x, y: m.y, z: m.z, areaName: m.area, label: m.name });
       }
       row.onclick = () => {
         control({ action: 'follow', mob_id: m.id });
@@ -926,7 +1242,14 @@ export function replayHUD(
       }
       const coordEl = el('span', row);
       coordEl.className = 'p-coord';
-      coordEl.textContent = formatCoord(loc.x, loc.y, loc.z);
+      coordEl.textContent = formatCoord(loc.x, loc.y, loc.z, zLevels);
+      bindHoverHighlight(row, {
+        x: loc.x,
+        y: loc.y,
+        z: loc.z,
+        ...(loc.kind === 'area' ? { areaName: loc.name } : {}),
+        label: loc.name,
+      });
       row.onclick = () => {
         control({
           action: 'jump',
@@ -1075,7 +1398,13 @@ export function replayHUD(
     slider.setAttribute('aria-label', tr('tickAria'));
     stepBack.setAttribute('aria-label', tr('stepBackAria'));
     stepFwd.setAttribute('aria-label', tr('stepForwardAria'));
+    speedSel.setAttribute('aria-label', tr('speedAria'));
+    lightingBtn.textContent = lightingLabel(currentLighting);
+    lightingBtn.title = tr('lightingAria');
+    lightingBtn.setAttribute('aria-label', tr('lightingAria'));
     z.setAttribute('aria-label', tr('zLevelAria'));
+    minimapZSel.setAttribute('aria-label', tr('minimapPreviewAria'));
+    minimapCaption.textContent = tr('minimapCaptionIdle');
     followCompat.setAttribute('aria-label', tr('followMobAria'));
     pickerBtn.setAttribute('aria-label', tr('pickerAria'));
     pickerSearch.placeholder = tr('pickerSearchPlaceholder');
@@ -1124,7 +1453,13 @@ export function replayHUD(
       coordsBadge.textContent = tr('coordsReadout', { x: Math.trunc(camX), y: Math.trunc(camY), z: s.z });
     }
     slider.min=String(s.first);slider.max=String(s.last);slider.value=String(s.tick);
-    pills.forEach((p,i)=>p.setAttribute('aria-pressed',String(s.speed===speeds[i])));
+    speedSel.value = String(speeds.includes(s.speed) ? s.speed : 1);
+    if (s.lighting_mode && REPLAY_LIGHTING_MODES.includes(s.lighting_mode)) {
+      currentLighting = s.lighting_mode;
+    }
+    lightingBtn.textContent = lightingLabel(currentLighting);
+    lightingBtn.dataset.lighting = currentLighting;
+    lightingBtn.hidden = locked;
     z.hidden = pickerBtn.hidden = locked;
     if (locked && panelMode === 'picker') {
       panelMode = 'none';
@@ -1141,22 +1476,31 @@ export function replayHUD(
       pickerBtn.title = tr('pickerFollowing', { name: `#${s.follow}` });
       pickerBtn.classList.add('following');
     } else {
-      pickerBtn.textContent = '🔍 ' + tr('pickerButton');
+      pickerBtn.textContent = '🗺 ' + tr('pickerButton');
       pickerBtn.title = tr('pickerAria');
       pickerBtn.classList.remove('following');
     }
 
-    const mobKey=JSON.stringify([locale,s.max_z,s.mobs.map(m=>[m.id,m.name])]);
+    const zLevels = resolveZLevels(s);
+    const playersByZ = countPlayersByZ(s.mobs);
+    const zLabels = zLevels.map(zl => [zl.z, formatZLevelLabel(zl, locale, playersByZ.get(zl.z))] as const);
+    const mobKey=JSON.stringify([locale,s.max_z,zLabels,s.mobs.map(m=>[m.id,m.name])]);
     if (mobKey!==lastMobs) {
       lastMobs=mobKey;
-      z.replaceChildren();followCompat.replaceChildren();
-      for(let i=1;i<=Math.min(4096,s.max_z);i++) {
-        const o=el('option',z);o.value=String(i);o.textContent=tr('zLevelOption',{z:i});
+      z.replaceChildren();
+      minimapZSel.replaceChildren();
+      followCompat.replaceChildren();
+      for (const [zi, label] of zLabels) {
+        const o=el('option',z);o.value=String(zi);o.textContent=label;
+        const mo=el('option',minimapZSel);mo.value=String(zi);mo.textContent=label;
       }
       const free=el('option',followCompat);free.value='';free.textContent=tr('freeCam');
       for (const m of s.mobs) {const o=el('option',followCompat);o.value=String(m.id);o.textContent=m.name;}
     }
-    z.value=String(s.z);followCompat.value=String(s.follow ?? '');
+    z.value=String(s.z);
+    if (panelMode !== 'picker') previewZ = s.z;
+    minimapZSel.value = String(previewZ);
+    followCompat.value=String(s.follow ?? '');
 
     const markerKey=JSON.stringify([locale,s.markers]);
     if (markerKey!==lastMarkers) {
@@ -1180,7 +1524,10 @@ export function replayHUD(
         b.style.background=m.kind==='death'?'#ff667d':m.kind==='explosion'?'#ffb943':'#5de5c7';
       }
     }
-    if (panelMode === 'picker') renderPicker();
+    if (panelMode === 'picker') {
+      renderPicker();
+      renderMinimap();
+    }
     renderChat(true);
     renderStatBox(s);
     if (exportHooks && !exportOpenedInitially && exportHooks.initialOpen) {

@@ -1,7 +1,7 @@
-use super::archive::{Archive, POV_SINGLE_VIEW, Result};
+use super::archive::{Archive, POV_SINGLE_VIEW, ReplayAreaMeta, ReplayZLevelMeta, Result};
 use crate::protocol::{DecodedView, SessionEvent, StatPanel, ViewAppearances, decode_dmrb_frame};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 const PLANE_MASTER_FLAG: u32 = 128;
 const BLEND_DEFAULT: u8 = 1;
@@ -12,12 +12,82 @@ const REPLAY_OLIGHT_MASTER_ID_BASE: u64 = 0x7FFF_1000;
 const REPLAY_PLATE_MASTER_ID_BASE: u64 = 0x7FFF_2000;
 const REPLAY_RELAY_ID_BASE: u64 = 0x7FFF_3000;
 const REPLAY_MASK_MASTER_ID_BASE: u64 = 0x7FFF_4000;
+const REPLAY_EMISSIVE_MASTER_ID_BASE: u64 = 0x7FFF_5000;
 const MAX_REPLAY_CHAT: usize = 500;
+const MAX_MINIMAP_DIM: i32 = 1024;
+const MAX_MINIMAP_CELLS: usize = 1_048_576;
+
+const EM_MASK_MATRIX: [f64; 20] = [
+    0.0,
+    0.0,
+    0.0,
+    1.0 / 3.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0 / 3.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0 / 3.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    1.0,
+    1.0,
+    0.0,
+];
+
+const EM_RELAY_COLOR: [f64; 20] = [
+    1.0, 1.0, 1.0, 0.0,
+    1.0, 1.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 0.0,
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReplayLightingMode {
+    #[default]
+    Standard,
+    Nightvision,
+    Fullbright,
+}
+
+impl ReplayLightingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Nightvision => "nightvision",
+            Self::Fullbright => "fullbright",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "nightvision" => Some(Self::Nightvision),
+            "fullbright" => Some(Self::Fullbright),
+            _ => None,
+        }
+    }
+
+    fn cutoff_floor(self) -> Option<f64> {
+        match self {
+            Self::Standard => Some(0.24),
+            Self::Nightvision => Some(0.48),
+            Self::Fullbright => None,
+        }
+    }
+}
 
 #[derive(Default, Clone)]
 struct PlaneHints {
     lighting: BTreeSet<i32>,
     overlay_lighting: BTreeSet<i32>,
+    emissive: BTreeSet<i32>,
     masks: BTreeSet<i32>,
     additive: BTreeSet<i32>,
     used: BTreeSet<i32>,
@@ -36,6 +106,40 @@ fn is_aux_lighting_icon(icon: &str) -> bool {
 fn is_overlay_lighting_icon(icon: &str) -> bool {
     let lower = icon.to_ascii_lowercase();
     lower.contains("light_overlays") || lower.contains("overlay_light")
+}
+
+fn is_tg_emissive_plane(p: i32) -> bool {
+    p == -46 || (p < 0 && (-46 - p) % 107 == 0)
+}
+
+fn has_emissive_color_matrix(obj: &serde_json::Map<String, Value>) -> bool {
+    let Some(arr) = obj.get("c").and_then(Value::as_array) else {
+        return false;
+    };
+    if arr.len() != 20 {
+        return false;
+    }
+    let mut nums = [0.0f64; 20];
+    for (dst, item) in nums.iter_mut().zip(arr.iter()) {
+        let Some(n) = item.as_f64().filter(|n| n.is_finite()) else {
+            return false;
+        };
+        *dst = n;
+    }
+    // TG's EMISSIVE_COLOR / EM_BLOCK_COLOR matrices zero all RGB input rows, preserve alpha (m[15]=1),
+    // and set RGB constants in [0, 1] with alpha offset 0.
+    nums[0..15].iter().all(|v| v.abs() < 1e-4)
+        && (nums[15] - 1.0).abs() < 1e-4
+        && nums[19].abs() < 1e-4
+        && nums[16..19].iter().all(|&v| (-1e-4..=1.0001).contains(&v))
+}
+
+fn is_genuine_mask_icon(icon: &str) -> bool {
+    let lower = icon.to_ascii_lowercase();
+    lower.contains("_mask")
+        || lower.contains("blocker")
+        || lower.contains("alphamask")
+        || lower.contains("specular_mask")
 }
 
 fn scan_app_planes(
@@ -74,7 +178,14 @@ fn scan_app_planes(
             if hints.overlay_lighting.len() < 32 {
                 hints.overlay_lighting.insert(p);
             }
-        } else if p <= -40 && hints.masks.len() < 32 {
+        } else if is_tg_emissive_plane(p)
+            || (p <= -20 && has_emissive_color_matrix(obj))
+            || (p < -6 && icon.to_ascii_lowercase().contains("emissive"))
+        {
+            if hints.emissive.len() < 32 {
+                hints.emissive.insert(p);
+            }
+        } else if p < -10 && is_genuine_mask_icon(icon) && hints.masks.len() < 32 {
             hints.masks.insert(p);
         }
     }
@@ -97,7 +208,66 @@ fn scan_atom_row_planes(row: &Value, hints: &mut PlaneHints) {
     }
 }
 
-fn synthesize_replay_plane_masters(atoms: &[Value], known: &PlaneHints) -> Vec<Value> {
+fn build_lighting_filters(lighting_mode: ReplayLightingMode, has_emissive: bool) -> Vec<Value> {
+    let Some(r) = lighting_mode.cutoff_floor() else {
+        return Vec::new();
+    };
+    let mut filters = vec![
+        json!({
+            "type": "color",
+            "color": [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+                -r, -r, -r, 0.0
+            ]
+        }),
+        json!({
+            "type": "color",
+            "color": [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+                r, r, r, 0.0
+            ]
+        }),
+    ];
+    if has_emissive {
+        filters.push(json!({
+            "type": "alpha",
+            "render_source": "*RENDER_PLANE_EMISSIVE",
+            "flags": 1
+        }));
+    }
+    filters
+}
+
+fn apply_lighting_mode_to_screen_masters(screen: &mut [Value], lighting_mode: ReplayLightingMode) {
+    if lighting_mode != ReplayLightingMode::Fullbright {
+        return;
+    }
+    for row in screen.iter_mut() {
+        let Some(app) = row.get_mut(3).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let is_master = app
+            .get("f")
+            .and_then(Value::as_u64)
+            .is_some_and(|f| (f & u64::from(PLANE_MASTER_FLAG)) != 0);
+        let is_multiply = app.get("b").and_then(Value::as_u64) == Some(u64::from(BLEND_MULTIPLY));
+        if is_master && is_multiply {
+            app.insert("a".into(), json!(0));
+        }
+    }
+}
+
+fn synthesize_replay_plane_masters(
+    atoms: &[Value],
+    known: &PlaneHints,
+    lighting_mode: ReplayLightingMode,
+) -> Vec<Value> {
     let mut hints = known.clone();
     for row in atoms {
         scan_atom_row_planes(row, &mut hints);
@@ -114,12 +284,18 @@ fn synthesize_replay_plane_masters(atoms: &[Value], known: &PlaneHints) -> Vec<V
     }
     hints.overlay_lighting.retain(|p| !hints.lighting.contains(p));
     hints
-        .masks
+        .emissive
         .retain(|p| !hints.lighting.contains(p) && !hints.overlay_lighting.contains(p));
+    hints.masks.retain(|p| {
+        !hints.lighting.contains(p)
+            && !hints.overlay_lighting.contains(p)
+            && !hints.emissive.contains(p)
+    });
 
     let mut occupied = hints.used.clone();
     occupied.extend(hints.lighting.iter().copied());
     occupied.extend(hints.overlay_lighting.iter().copied());
+    occupied.extend(hints.emissive.iter().copied());
     occupied.extend(hints.masks.iter().copied());
 
     let mut paired: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
@@ -146,6 +322,60 @@ fn synthesize_replay_plane_masters(atoms: &[Value], known: &PlaneHints) -> Vec<V
     let mut plate_seq = 0u64;
     let mut relay_seq = 0u64;
     let mut mask_seq = 0u64;
+    let mut emissive_seq = 0u64;
+
+    let has_emissive = !hints.emissive.is_empty();
+    if has_emissive {
+        let mut emissive_plate_plane = -47;
+        while occupied.contains(&emissive_plate_plane) {
+            emissive_plate_plane = emissive_plate_plane.saturating_sub(1);
+        }
+        occupied.insert(emissive_plate_plane);
+
+        emissive_seq += 1;
+        screen.push(json!([
+            REPLAY_EMISSIVE_MASTER_ID_BASE + emissive_seq,
+            "CENTER,CENTER",
+            "replay_emissive_plate",
+            {
+                "p": emissive_plate_plane,
+                "f": PLANE_MASTER_FLAG,
+                "m": 0,
+                "l": 0,
+                "rt": "*RENDER_PLANE_EMISSIVE",
+                "c": EM_MASK_MATRIX
+            }
+        ]));
+
+        for (idx, &ep) in hints.emissive.iter().enumerate() {
+            let em_rt = format!("*replay_emissive_src_{ep}");
+            emissive_seq += 1;
+            screen.push(json!([
+                REPLAY_EMISSIVE_MASTER_ID_BASE + emissive_seq,
+                "CENTER,CENTER",
+                "replay_emissive_master",
+                {"p": ep, "f": PLANE_MASTER_FLAG, "m": 0, "l": 0, "rt": em_rt}
+            ]));
+
+            relay_seq += 1;
+            screen.push(json!([
+                REPLAY_RELAY_ID_BASE + relay_seq,
+                "1,1",
+                "replay_emissive_relay",
+                {
+                    "p": emissive_plate_plane,
+                    "rs": em_rt,
+                    "b": BLEND_DEFAULT,
+                    "l": 1 + idx as i32,
+                    "m": 0,
+                    "c": EM_RELAY_COLOR
+                }
+            ]));
+        }
+    }
+
+    let lighting_filters = build_lighting_filters(lighting_mode, has_emissive);
+    let fullbright = lighting_mode == ReplayLightingMode::Fullbright;
 
     for &lp in &hints.lighting {
         if let Some(ops) = paired.get(&lp) {
@@ -179,11 +409,23 @@ fn synthesize_replay_plane_masters(atoms: &[Value], known: &PlaneHints) -> Vec<V
             }
 
             plate_seq += 1;
+            let mut plate_app = json!({
+                "p": plate_plane,
+                "f": PLANE_MASTER_FLAG,
+                "b": BLEND_MULTIPLY,
+                "m": 0,
+                "l": 0
+            });
+            if fullbright {
+                plate_app["a"] = json!(0);
+            } else if !lighting_filters.is_empty() {
+                plate_app["filters"] = Value::Array(lighting_filters.clone());
+            }
             screen.push(json!([
                 REPLAY_PLATE_MASTER_ID_BASE + plate_seq,
                 "CENTER,CENTER",
                 "replay_lighting_plate",
-                {"p": plate_plane, "f": PLANE_MASTER_FLAG, "b": BLEND_MULTIPLY, "m": 0, "l": 0}
+                plate_app
             ]));
 
             relay_seq += 1;
@@ -205,11 +447,23 @@ fn synthesize_replay_plane_masters(atoms: &[Value], known: &PlaneHints) -> Vec<V
             }
         } else {
             light_seq += 1;
+            let mut light_app = json!({
+                "p": lp,
+                "f": PLANE_MASTER_FLAG,
+                "b": BLEND_MULTIPLY,
+                "m": 0,
+                "l": 0
+            });
+            if fullbright {
+                light_app["a"] = json!(0);
+            } else if !lighting_filters.is_empty() {
+                light_app["filters"] = Value::Array(lighting_filters.clone());
+            }
             screen.push(json!([
                 REPLAY_LIGHT_MASTER_ID_BASE + light_seq,
                 "CENTER,CENTER",
                 "replay_lighting_master",
-                {"p": lp, "f": PLANE_MASTER_FLAG, "b": BLEND_MULTIPLY, "m": 0, "l": 0}
+                light_app
             ]));
         }
     }
@@ -235,6 +489,283 @@ fn synthesize_replay_plane_masters(atoms: &[Value], known: &PlaneHints) -> Vec<V
     }
 
     screen
+}
+
+// ============================================================================
+// Minimap Terrain Classifier & Z-Level Decoder
+// ============================================================================
+
+const TERRAIN_EMPTY: u8 = 0;
+const TERRAIN_FLOOR: u8 = 1;
+const TERRAIN_PLATING: u8 = 2;
+const TERRAIN_LAVALAND: u8 = 3;
+const TERRAIN_WALL: u8 = 4;
+const TERRAIN_RWALL: u8 = 5;
+const TERRAIN_ROCK: u8 = 6;
+const TERRAIN_DOOR: u8 = 7;
+const TERRAIN_WINDOW: u8 = 8;
+const TERRAIN_LAVA: u8 = 9;
+const TERRAIN_WATER_CHASM: u8 = 10;
+const TERRAIN_STRUCTURE: u8 = 11;
+
+fn terrain_priority(class: u8) -> u8 {
+    match class {
+        TERRAIN_EMPTY => 0,
+        TERRAIN_FLOOR | TERRAIN_PLATING | TERRAIN_LAVALAND => 1,
+        TERRAIN_LAVA | TERRAIN_WATER_CHASM => 2,
+        TERRAIN_STRUCTURE => 3,
+        TERRAIN_WINDOW => 4,
+        TERRAIN_DOOR => 5,
+        TERRAIN_WALL | TERRAIN_ROCK => 6,
+        TERRAIN_RWALL => 7,
+        _ => 0,
+    }
+}
+
+fn json_truthy(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        _ => false,
+    }
+}
+
+fn classify_replay_atom_terrain(row: &Value) -> u8 {
+    let rank = row.get(3).and_then(Value::as_u64).unwrap_or(1);
+    if rank >= 2 {
+        // Mobs are rendered separately from `status.mobs`, never baked into static terrain.
+        return TERRAIN_EMPTY;
+    }
+    let name = row
+        .get(4)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let app = row.get(5).and_then(Value::as_object);
+    let icon = app
+        .and_then(|a| a.get("i"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let state = app
+        .and_then(|a| a.get("s"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let plane = app
+        .and_then(|a| a.get("p"))
+        .and_then(Value::as_f64)
+        .map(|n| n.trunc() as i32);
+    if app
+        .and_then(|a| a.get("a"))
+        .and_then(Value::as_f64)
+        .is_some_and(|a| a <= 0.0)
+    {
+        return TERRAIN_EMPTY;
+    }
+    if is_lighting_overlay_icon(&icon)
+        || is_overlay_lighting_icon(&icon)
+        || plane.is_some_and(is_tg_emissive_plane)
+    {
+        return TERRAIN_EMPTY;
+    }
+    let dense = json_truthy(app.and_then(|a| a.get("density")));
+    let opaque = json_truthy(app.and_then(|a| a.get("opacity")));
+    let surface = json_truthy(app.and_then(|a| a.get("surface")));
+
+    if rank == 0 {
+        if name.contains("lava")
+            || name.contains("magma")
+            || icon.contains("lava")
+            || state.contains("lava")
+        {
+            return TERRAIN_LAVA;
+        }
+        if name.contains("chasm")
+            || name.contains("abyss")
+            || name.contains("water")
+            || name.contains("ocean")
+            || name.contains("river")
+            || icon.contains("chasm")
+            || icon.contains("water")
+            || state.contains("chasm")
+            || state.contains("abyss")
+            || state.contains("water")
+        {
+            return TERRAIN_WATER_CHASM;
+        }
+        if (icon.contains("space.dmi") && !icon.contains("transit") && !state.contains("transit"))
+            || ((name == "space" || name == "open space" || name == "openspace") && !dense)
+        {
+            return TERRAIN_EMPTY;
+        }
+        if icon.contains("reinforced")
+            || icon.contains("indestructible")
+            || icon.contains("plastitanium")
+            || icon.contains("titanium")
+            || icon.contains("vault")
+            || icon.contains("r_wall")
+            || icon.contains("rwall")
+            || state.starts_with("rwall")
+            || state.starts_with("r_wall")
+            || ((name.contains("reinforced")
+                || name.contains("indestructible")
+                || name.contains("plastitanium")
+                || name.contains("vault")
+                || name.contains("r-wall")
+                || name.contains("rwall"))
+                && (name.contains("wall") || icon.contains("wall") || dense))
+        {
+            return TERRAIN_RWALL;
+        }
+        if (icon.contains("mineral")
+            || icon.contains("asteroid")
+            || (icon.contains("mining") && (dense || opaque))
+            || (icon.contains("rock") && (dense || opaque)))
+            || ((name.contains("asteroid")
+                || name.contains("mineral")
+                || name.contains("rock")
+                || name.contains("mountain")
+                || name.contains("cliff"))
+                && (dense || opaque || icon.contains("wall") || icon.contains("rock") || icon.contains("mining")))
+        {
+            return TERRAIN_ROCK;
+        }
+        if icon.contains("/walls/")
+            || icon.contains("walls.dmi")
+            || icon.contains("wall.dmi")
+            || name.contains("wall")
+            || name.contains("bulkhead")
+            || name.contains("hull")
+            || (dense && opaque)
+        {
+            return TERRAIN_WALL;
+        }
+        if icon.contains("lavaland")
+            || icon.contains("mining")
+            || icon.contains("sand")
+            || icon.contains("desert")
+            || icon.contains("snow")
+            || icon.contains("grass")
+            || icon.contains("dirt")
+            || icon.contains("wasteland")
+            || name.contains("basalt")
+            || name.contains("ash")
+            || name.contains("sand")
+            || name.contains("dirt")
+            || name.contains("grass")
+            || name.contains("snow")
+            || name.contains("asteroid")
+            || name.contains("lavaland")
+            || name.contains("wasteland")
+            || state.contains("basalt")
+            || state.contains("ash")
+            || state.contains("sand")
+        {
+            return TERRAIN_LAVALAND;
+        }
+        if name.contains("plating")
+            || name.contains("catwalk")
+            || name.contains("lattice")
+            || state.contains("plating")
+            || state.contains("catwalk")
+            || state.contains("lattice")
+        {
+            return TERRAIN_PLATING;
+        }
+        return TERRAIN_FLOOR;
+    }
+
+    // rank == 1 (obj / movable)
+    if icon.contains("/doors/")
+        || icon.contains("airlock")
+        || icon.contains("blastdoor")
+        || icon.contains("firedoor")
+        || icon.contains("poddoor")
+        || icon.contains("windoor")
+        || name.contains("airlock")
+        || name.contains("door")
+        || name.contains("firelock")
+        || name.contains("shutter")
+        || name.contains("windoor")
+    {
+        return TERRAIN_DOOR;
+    }
+    if icon.contains("window")
+        || icon.contains("grille")
+        || name.contains("window")
+        || name.contains("grille")
+    {
+        return TERRAIN_WINDOW;
+    }
+    if name.contains("catwalk")
+        || name.contains("lattice")
+        || state.contains("catwalk")
+        || state.contains("lattice")
+    {
+        return TERRAIN_PLATING;
+    }
+    if surface || dense {
+        return TERRAIN_STRUCTURE;
+    }
+    TERRAIN_EMPTY
+}
+
+#[derive(Clone)]
+struct CachedMinimap {
+    z: i32,
+    max_x: i32,
+    max_y: i32,
+    rev: u64,
+    recorded: bool,
+    grid: Vec<u8>,
+    grid_b64: String,
+}
+
+impl CachedMinimap {
+    fn to_json(&self) -> Value {
+        json!({
+            "z": self.z,
+            "max_x": self.max_x,
+            "max_y": self.max_y,
+            "rev": self.rev,
+            "recorded": self.recorded,
+            "grid_b64": self.grid_b64,
+        })
+    }
+}
+
+fn rasterize_minimap_grid<'a>(
+    chunks: impl Iterator<Item = &'a [Value]>,
+    max_x: i32,
+    max_y: i32,
+) -> (Vec<u8>, bool) {
+    let mut grid = vec![0u8; (max_x as usize) * (max_y as usize)];
+    let mut has_chunk = false;
+    for rows in chunks {
+        has_chunk = true;
+        for row in rows {
+            let Some(x) = row.get(1).and_then(Value::as_i64).map(|n| n as i32) else {
+                continue;
+            };
+            let Some(y) = row.get(2).and_then(Value::as_i64).map(|n| n as i32) else {
+                continue;
+            };
+            if x < 1 || x > max_x || y < 1 || y > max_y {
+                continue;
+            }
+            let cls = classify_replay_atom_terrain(row);
+            if cls == TERRAIN_EMPTY {
+                continue;
+            }
+            let idx = ((y - 1) * max_x + (x - 1)) as usize;
+            let cur = grid[idx];
+            if terrain_priority(cls) > terrain_priority(cur) {
+                grid[idx] = cls;
+            }
+        }
+    }
+    (grid, has_chunk)
 }
 
 fn parse_statpanels(v: &Value) -> Option<(Option<String>, Vec<StatPanel>)> {
@@ -279,6 +810,7 @@ fn coord(v: &Value) -> Result<i32> {
 #[derive(Default)]
 struct World {
     chunks: HashMap<(i32, i32, i32), Vec<Value>>,
+    z_revs: HashMap<i32, u64>,
     mobs: Vec<Value>,
     screen_masters: Vec<Value>,
     plane_hints: PlaneHints,
@@ -287,8 +819,14 @@ struct World {
     wt: f64,
 }
 impl World {
-    fn seed_base(&mut self, bases: Vec<((i32, i32, i32), Vec<Value>)>) {
+    fn bump_z(&mut self, z: i32, rev_clock: &mut u64) {
+        *rev_clock = rev_clock.saturating_add(1);
+        self.z_revs.insert(z, *rev_clock);
+    }
+    fn seed_base(&mut self, bases: Vec<((i32, i32, i32), Vec<Value>)>, rev_clock: &mut u64) {
+        let mut touched: HashSet<i32> = HashSet::new();
         for (key, rows) in bases {
+            touched.insert(key.0);
             if rows.is_empty() {
                 self.chunks.remove(&key);
             } else {
@@ -300,8 +838,11 @@ impl World {
                 self.chunks.insert(key, rows);
             }
         }
+        for z in touched {
+            self.bump_z(z, rev_clock);
+        }
     }
-    fn apply_chunk(&mut self, c: &Value) -> Result<()> {
+    fn apply_chunk(&mut self, c: &Value, rev_clock: &mut u64) -> Result<()> {
         let key = (coord(&c["z"])?, coord(&c["cx"])?, coord(&c["cy"])?);
         if c.get("rows").is_some() {
             let rows: Vec<_> = items(&c["rows"]).cloned().collect();
@@ -315,6 +856,7 @@ impl World {
                 }
                 self.chunks.insert(key, rows);
             }
+            self.bump_z(key.0, rev_clock);
             return Ok(());
         }
         let has_put = c.get("put").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
@@ -355,6 +897,7 @@ impl World {
         } else {
             self.chunks.insert(key, merged);
         }
+        self.bump_z(key.0, rev_clock);
         Ok(())
     }
 }
@@ -365,6 +908,7 @@ pub struct Player {
     pub speed: f64,
     pub camera: [i32; 3],
     pub follow: Option<u64>,
+    pub lighting_mode: ReplayLightingMode,
     world: World,
     chat: VecDeque<Value>,
     apps: ViewAppearances,
@@ -373,6 +917,10 @@ pub struct Player {
     rows: Vec<Value>,
     cursor: usize,
     dirty: bool,
+    rev_clock: u64,
+    minimap_z: Option<i32>,
+    minimap_cache: HashMap<i32, CachedMinimap>,
+    z_levels_cache: Option<(u64, Vec<ReplayZLevelMeta>)>,
 }
 impl Player {
     pub fn open(path: &str) -> Result<Self> {
@@ -391,6 +939,7 @@ impl Player {
             speed: 1.,
             camera,
             follow: None,
+            lighting_mode: ReplayLightingMode::Standard,
             world: World::default(),
             chat: VecDeque::new(),
             apps: ViewAppearances::new(),
@@ -399,6 +948,10 @@ impl Player {
             rows: vec![],
             cursor: 0,
             dirty: true,
+            rev_clock: 1,
+            minimap_z: None,
+            minimap_cache: HashMap::new(),
+            z_levels_cache: None,
         })
     }
     pub fn last(&self) -> u32 {
@@ -411,7 +964,470 @@ impl Player {
             (10. / self.archive.header.tick_lag).min(1000.)
         }
     }
-    pub fn status(&self) -> Value {
+
+    fn build_minimap_grid(&mut self, z: i32, allow_archive_base: bool) -> Option<&CachedMinimap> {
+        if self.archive.flags & POV_SINGLE_VIEW != 0 {
+            return None;
+        }
+        let max_x = self.archive.header.max_x.min(MAX_MINIMAP_DIM as u32) as i32;
+        let max_y = self.archive.header.max_y.min(MAX_MINIMAP_DIM as u32) as i32;
+        if max_x <= 0
+            || max_y <= 0
+            || (max_x as usize).saturating_mul(max_y as usize) > MAX_MINIMAP_CELLS
+        {
+            return None;
+        }
+        let cur_rev = self.world.z_revs.get(&z).copied().unwrap_or(0);
+        if let Some(existing) = self.minimap_cache.get(&z) {
+            if existing.rev == cur_rev && (existing.recorded || !allow_archive_base) {
+                return self.minimap_cache.get(&z);
+            }
+        }
+
+        let (mut grid, mut recorded) = rasterize_minimap_grid(
+            self.world
+                .chunks
+                .iter()
+                .filter(|((cz, _, _), _)| *cz == z)
+                .map(|(_, rows)| rows.as_slice()),
+            max_x,
+            max_y,
+        );
+
+        let mut rev = cur_rev;
+        if !recorded
+            && allow_archive_base
+            && self.archive.index.segments.iter().any(|s| s.has_base)
+        {
+            let seg_count = self.archive.index.segments.len();
+            if let Ok(bases) = self.archive.base_chunks(seg_count) {
+                let (base_grid, has_base_on_z) = rasterize_minimap_grid(
+                    bases
+                        .iter()
+                        .filter(|((cz, _, _), _)| *cz == z)
+                        .map(|(_, rows)| rows.as_slice()),
+                    max_x,
+                    max_y,
+                );
+                if has_base_on_z {
+                    grid = base_grid;
+                    recorded = true;
+                    if rev == 0 {
+                        self.rev_clock = self.rev_clock.saturating_add(1);
+                        rev = self.rev_clock;
+                    }
+                }
+            }
+        }
+
+        let grid_b64 = crate::webview_ipc::encode_base64(&grid);
+        self.minimap_cache.insert(
+            z,
+            CachedMinimap {
+                z,
+                max_x,
+                max_y,
+                rev,
+                recorded,
+                grid,
+                grid_b64,
+            },
+        );
+        self.minimap_cache.get(&z)
+    }
+
+    fn infer_z_levels(&self) -> Vec<ReplayZLevelMeta> {
+        let max_z = self.archive.header.max_z.clamp(1, 256) as i32;
+        let live_recorded_zs: HashSet<i32> =
+            self.world.chunks.keys().map(|&(z, _, _)| z).collect();
+
+        // 1. Prefer authoritative archive metadata (index finalized at round end, else header).
+        let source = if !self.archive.index.z_levels.is_empty() {
+            Some(self.archive.index.z_levels.as_slice())
+        } else if !self.archive.header.z_levels.is_empty() {
+            Some(self.archive.header.z_levels.as_slice())
+        } else {
+            None
+        };
+        if let Some(src) = source {
+            let mut by_z: BTreeMap<i32, ReplayZLevelMeta> = BTreeMap::new();
+            for meta in src {
+                let mut m = meta.clone();
+                let has_live = live_recorded_zs.contains(&m.z);
+                m.recorded = Some(m.recorded.unwrap_or(false) || has_live);
+                by_z.insert(m.z, m);
+            }
+            for z in 1..=max_z {
+                by_z.entry(z).or_insert_with(|| ReplayZLevelMeta {
+                    z,
+                    name: format!("Z{z}"),
+                    traits: Vec::new(),
+                    is_station: false,
+                    recorded: Some(live_recorded_zs.contains(&z)),
+                    areas: Vec::new(),
+                });
+            }
+            return by_z.into_values().collect();
+        }
+
+        // 2. Legacy archive fallback: infer from archive/live mobs[].area, header.map_name, and chunks.
+        struct AreaAcc {
+            min_x: i32,
+            min_y: i32,
+            max_x: i32,
+            max_y: i32,
+            sum_x: i64,
+            sum_y: i64,
+            count: u32,
+        }
+        let mut areas_by_z: BTreeMap<i32, BTreeMap<String, AreaAcc>> = BTreeMap::new();
+        for m in self.archive.index.mobs.iter().chain(self.world.mobs.iter()) {
+            let (Some(x), Some(y), Some(z)) = (
+                m.get("x").and_then(Value::as_i64).map(|n| n as i32),
+                m.get("y").and_then(Value::as_i64).map(|n| n as i32),
+                m.get("z").and_then(Value::as_i64).map(|n| n as i32),
+            ) else {
+                continue;
+            };
+            if z < 1 || z > max_z {
+                continue;
+            }
+            let Some(area) = m
+                .get("area")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("space"))
+            else {
+                continue;
+            };
+            areas_by_z
+                .entry(z)
+                .or_default()
+                .entry(area.to_owned())
+                .and_modify(|a| {
+                    a.min_x = a.min_x.min(x);
+                    a.min_y = a.min_y.min(y);
+                    a.max_x = a.max_x.max(x);
+                    a.max_y = a.max_y.max(y);
+                    a.sum_x += i64::from(x);
+                    a.sum_y += i64::from(y);
+                    a.count = a.count.saturating_add(1);
+                })
+                .or_insert(AreaAcc {
+                    min_x: x,
+                    min_y: y,
+                    max_x: x,
+                    max_y: y,
+                    sum_x: i64::from(x),
+                    sum_y: i64::from(y),
+                    count: 1,
+                });
+        }
+
+        // Sample terrain distribution per recorded Z to classify legacy archives without mob areas.
+        let mut terrain_counts: HashMap<i32, [u32; 12]> = HashMap::new();
+        for (&(z, _, _), rows) in &self.world.chunks {
+            let counts = terrain_counts.entry(z).or_insert([0; 12]);
+            for row in rows {
+                let cls = classify_replay_atom_terrain(row) as usize;
+                if cls > 0 && cls < counts.len() {
+                    counts[cls] = counts[cls].saturating_add(1);
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct ZScore {
+            station_hits: u32,
+            centcom_hits: u32,
+            lavaland_hits: u32,
+            transit_hits: u32,
+            ruin_hits: u32,
+            interior_tiles: u32,
+            lavaland_tiles: u32,
+        }
+
+        let mut scores: BTreeMap<i32, ZScore> = BTreeMap::new();
+        for z in 1..=max_z {
+            let mut s = ZScore::default();
+            if let Some(amap) = areas_by_z.get(&z) {
+                for name in amap.keys() {
+                    let l = name.to_ascii_lowercase();
+                    if l.contains("centcom") || l.contains("central command") {
+                        s.centcom_hits += 1;
+                    } else if l.contains("lavaland")
+                        || l.contains("necropolis")
+                        || l.contains("mining")
+                        || l.contains("ash")
+                    {
+                        s.lavaland_hits += 1;
+                    } else if l.contains("transit") || l.contains("hyperspace") {
+                        s.transit_hits += 1;
+                    } else if l.contains("ruin")
+                        || l.contains("derelict")
+                        || l.contains("away")
+                        || l.contains("syndicate")
+                    {
+                        s.ruin_hits += 1;
+                    } else if l.contains("bridge")
+                        || l.contains("medbay")
+                        || l.contains("security")
+                        || l.contains("engineering")
+                        || l.contains("cargo")
+                        || l.contains("science")
+                        || l.contains("hallway")
+                        || l.contains("bar")
+                        || l.contains("kitchen")
+                        || l.contains("arrivals")
+                        || l.contains("departures")
+                        || l.contains("maintenance")
+                        || l.contains("dorm")
+                        || l.contains("chapel")
+                        || l.contains("brig")
+                        || l.contains("atmos")
+                        || l.contains("hydroponics")
+                        || l.contains("robotics")
+                        || l.contains("chemistry")
+                        || l.contains("armory")
+                    {
+                        s.station_hits += 1;
+                    }
+                }
+            }
+            if let Some(c) = terrain_counts.get(&z) {
+                s.interior_tiles = c[TERRAIN_FLOOR as usize]
+                    + c[TERRAIN_WALL as usize]
+                    + c[TERRAIN_RWALL as usize]
+                    + c[TERRAIN_DOOR as usize]
+                    + c[TERRAIN_WINDOW as usize];
+                s.lavaland_tiles = c[TERRAIN_LAVALAND as usize]
+                    + c[TERRAIN_LAVA as usize]
+                    + c[TERRAIN_ROCK as usize];
+            }
+            scores.insert(z, s);
+        }
+
+        let primary_station_z = if max_z == 1 {
+            Some(1)
+        } else {
+            scores
+                .iter()
+                .filter(|(_, s)| s.station_hits > 0 && s.centcom_hits == 0)
+                .max_by_key(|(z, s)| (s.station_hits, s.interior_tiles, std::cmp::Reverse(**z)))
+                .map(|(z, _)| *z)
+                .or_else(|| {
+                    scores
+                        .iter()
+                        .filter(|(z, s)| {
+                            live_recorded_zs.contains(*z)
+                                && s.centcom_hits == 0
+                                && s.lavaland_hits == 0
+                                && s.interior_tiles > s.lavaland_tiles
+                        })
+                        .max_by_key(|(z, s)| (s.interior_tiles, std::cmp::Reverse(**z)))
+                        .map(|(z, _)| *z)
+                })
+        };
+
+        let map_name = self.archive.header.map_name.trim();
+        let mut out = Vec::with_capacity(max_z as usize);
+        for z in 1..=max_z {
+            let s = &scores[&z];
+            let is_station = primary_station_z == Some(z);
+            let mut traits = Vec::new();
+            let name = if is_station {
+                traits.push("Station".into());
+                if !map_name.is_empty() {
+                    map_name.to_owned()
+                } else {
+                    format!("Station (Z{z})")
+                }
+            } else if s.centcom_hits > 0 {
+                traits.push("Centcom".into());
+                "CentCom".into()
+            } else if s.lavaland_hits > 0 || s.lavaland_tiles > s.interior_tiles.saturating_mul(2)
+            {
+                traits.push("Mining".into());
+                "Lavaland".into()
+            } else if s.transit_hits > 0 {
+                traits.push("Transit".into());
+                "Transit".into()
+            } else if s.ruin_hits > 0 {
+                traits.push("Away".into());
+                format!("Ruins / Away (Z{z})")
+            } else if live_recorded_zs.contains(&z) && s.interior_tiles == 0 && s.lavaland_tiles == 0
+            {
+                traits.push("Space".into());
+                format!("Space (Z{z})")
+            } else {
+                format!("Z{z}")
+            };
+
+            let mut areas: Vec<ReplayAreaMeta> = areas_by_z
+                .remove(&z)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(aname, acc)| {
+                    let lower = aname.to_ascii_lowercase();
+                    let is_ruin = lower.contains("ruin")
+                        || lower.contains("derelict")
+                        || lower.contains("shuttle")
+                        || lower.contains("away")
+                        || lower.contains("syndicate");
+                    let denom = i64::from(acc.count.max(1));
+                    let cx = ((acc.sum_x / denom) as i32).clamp(acc.min_x, acc.max_x);
+                    let cy = ((acc.sum_y / denom) as i32).clamp(acc.min_y, acc.max_y);
+                    ReplayAreaMeta {
+                        name: aname,
+                        min_x: acc.min_x,
+                        min_y: acc.min_y,
+                        max_x: acc.max_x,
+                        max_y: acc.max_y,
+                        cx,
+                        cy,
+                        tiles: acc.count,
+                        is_ruin,
+                    }
+                })
+                .collect();
+            areas.sort_by(|a, b| {
+                b.is_ruin
+                    .cmp(&a.is_ruin)
+                    .then_with(|| b.tiles.cmp(&a.tiles))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            areas.truncate(160);
+
+            out.push(ReplayZLevelMeta {
+                z,
+                name,
+                traits,
+                is_station,
+                recorded: Some(live_recorded_zs.contains(&z)),
+                areas,
+            });
+        }
+        out
+    }
+
+    fn resolve_z_levels(&mut self) -> &[ReplayZLevelMeta] {
+        let key = self.rev_clock;
+        if self.z_levels_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let built = self.infer_z_levels();
+            self.z_levels_cache = Some((key, built));
+        }
+        &self.z_levels_cache.as_ref().unwrap().1
+    }
+
+    fn is_camera_in_empty_space(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let Some(mm) = self.build_minimap_grid(z, false) else {
+            return true;
+        };
+        if !mm.recorded || mm.max_x <= 0 || mm.max_y <= 0 {
+            return true;
+        }
+        let x0 = (x - 1).clamp(1, mm.max_x);
+        let x1 = (x + 1).clamp(1, mm.max_x);
+        let y0 = (y - 1).clamp(1, mm.max_y);
+        let y1 = (y + 1).clamp(1, mm.max_y);
+        for ty in y0..=y1 {
+            for tx in x0..=x1 {
+                let idx = ((ty - 1) * mm.max_x + (tx - 1)) as usize;
+                if mm.grid.get(idx).copied().unwrap_or(0) != TERRAIN_EMPTY {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn find_best_landing_spot(&mut self, z: i32) -> Option<(i32, i32)> {
+        // 1. Densest 16x16 non-space chunk in the cached minimap grid for `z`.
+        if let Some(mm) = self.build_minimap_grid(z, false) {
+            if mm.recorded && mm.max_x > 0 && mm.max_y > 0 {
+                let chunks_x = (mm.max_x + 15) / 16;
+                let chunks_y = (mm.max_y + 15) / 16;
+                let mut best_score = 0u64;
+                let mut best_xy: Option<(i32, i32)> = None;
+                for cy in 0..chunks_y {
+                    let y0 = cy * 16 + 1;
+                    let y1 = (y0 + 15).min(mm.max_y);
+                    for cx in 0..chunks_x {
+                        let x0 = cx * 16 + 1;
+                        let x1 = (x0 + 15).min(mm.max_x);
+                        let mut score = 0u64;
+                        let mut sum_x = 0i64;
+                        let mut sum_y = 0i64;
+                        let mut count = 0i64;
+                        for y in y0..=y1 {
+                            let row_off = ((y - 1) * mm.max_x) as usize;
+                            for x in x0..=x1 {
+                                let cls = mm.grid[row_off + (x - 1) as usize];
+                                if cls == TERRAIN_EMPTY {
+                                    continue;
+                                }
+                                let w = match cls {
+                                    TERRAIN_FLOOR
+                                    | TERRAIN_PLATING
+                                    | TERRAIN_WALL
+                                    | TERRAIN_RWALL
+                                    | TERRAIN_DOOR
+                                    | TERRAIN_WINDOW
+                                    | TERRAIN_STRUCTURE => 2,
+                                    _ => 1,
+                                };
+                                score += w;
+                                sum_x += i64::from(x);
+                                sum_y += i64::from(y);
+                                count += 1;
+                            }
+                        }
+                        if score > best_score && count > 0 {
+                            best_score = score;
+                            best_xy = Some(((sum_x / count) as i32, (sum_y / count) as i32));
+                        }
+                    }
+                }
+                if best_xy.is_some() {
+                    return best_xy;
+                }
+            }
+        }
+
+        // 2. Fall back to largest/first known area center on `z`.
+        if let Some(area) = self
+            .resolve_z_levels()
+            .iter()
+            .find(|zl| zl.z == z)
+            .and_then(|zl| zl.areas.first())
+        {
+            return Some((area.cx, area.cy));
+        }
+
+        // 3. Fall back to a mob on `z` (preferring players).
+        let pick_mob = |mobs: &[Value]| -> Option<(i32, i32)> {
+            let mut fallback = None;
+            for m in mobs {
+                if m.get("z").and_then(Value::as_i64) != Some(i64::from(z)) {
+                    continue;
+                }
+                let (Some(x), Some(y)) = (
+                    m.get("x").and_then(Value::as_i64).map(|n| n as i32),
+                    m.get("y").and_then(Value::as_i64).map(|n| n as i32),
+                ) else {
+                    continue;
+                };
+                if m.get("player").and_then(Value::as_bool) == Some(true) {
+                    return Some((x, y));
+                }
+                fallback.get_or_insert((x, y));
+            }
+            fallback
+        };
+        pick_mob(&self.world.mobs).or_else(|| pick_mob(&self.archive.index.mobs))
+    }
+
+    pub fn status(&mut self) -> Value {
         let mut mob_entries: Vec<&Value> = self.world.mobs.iter().collect();
         mob_entries.sort_by_key(|m| {
             let is_player = m.get("player").and_then(Value::as_bool) == Some(true)
@@ -451,6 +1467,15 @@ impl Player {
                 obj
             })
             .collect();
+        let z_levels = serde_json::to_value(self.resolve_z_levels()).unwrap_or_else(|_| json!([]));
+        let (target_minimap_z, allow_base) = match self.minimap_z {
+            Some(z) => (z, true),
+            None => (self.camera[2], false),
+        };
+        let minimap = self
+            .build_minimap_grid(target_minimap_z, allow_base)
+            .map(CachedMinimap::to_json)
+            .unwrap_or(Value::Null);
         json!({
             "playing": self.playing,
             "tick": self.tick,
@@ -468,6 +1493,9 @@ impl Player {
             "pov": self.archive.flags & POV_SINGLE_VIEW != 0,
             "rate": self.tick_rate(),
             "round_id": self.archive.header.round_id,
+            "lighting_mode": self.lighting_mode.as_str(),
+            "z_levels": z_levels,
+            "minimap": minimap,
             "export_formats": super::export::detect_available_formats(),
             "mobs": mobs,
             "chat": self.chat.iter().cloned().collect::<Vec<_>>(),
@@ -535,10 +1563,11 @@ impl Player {
                 }
             }
             for c in items(&t["chunks"]) {
-                w.apply_chunk(c)?;
+                w.apply_chunk(c, &mut self.rev_clock)?;
             }
             if t["mobs"].is_array() {
                 w.mobs = items(&t["mobs"]).cloned().collect();
+                self.rev_clock = self.rev_clock.saturating_add(1);
             }
         }
         if let Some(parsed) = t.get("statpanels").and_then(parse_statpanels) {
@@ -622,9 +1651,11 @@ impl Player {
             }
         }
         let screen = if !self.world.screen_masters.is_empty() {
-            self.world.screen_masters.clone()
+            let mut s = self.world.screen_masters.clone();
+            apply_lighting_mode_to_screen_masters(&mut s, self.lighting_mode);
+            s
         } else {
-            synthesize_replay_plane_masters(&atoms, &self.world.plane_hints)
+            synthesize_replay_plane_masters(&atoms, &self.world.plane_hints, self.lighting_mode)
         };
         let v = json!({"t":"view","cx":x,"cy":y,"cz":z,"rx":7,"ry":7,"wt":self.world.wt,"tl":self.archive.header.tick_lag,"eyeId":self.follow,"atoms":atoms,"screen":screen,"pipeline":true});
         Ok(self.apps.decode_view_json(&v)?)
@@ -633,13 +1664,16 @@ impl Player {
         let target = target.clamp(self.archive.index.segments[0].start_tick, self.last());
         if seek || self.rows.is_empty() {
             self.world = World::default();
+            self.minimap_cache.clear();
+            self.z_levels_cache = None;
+            self.rev_clock = self.rev_clock.saturating_add(1);
             self.chat.clear();
             self.apps = ViewAppearances::new();
             self.segment = self.archive.keyframe(target);
             let seg = self.archive.segment(self.segment)?;
             if seg.from_base {
                 let bases = self.archive.base_chunks(self.segment)?;
-                self.world.seed_base(bases);
+                self.world.seed_base(bases, &mut self.rev_clock);
             }
             self.rows = seg.ticks;
             self.cursor = 0;
@@ -664,10 +1698,13 @@ impl Player {
                 self.cursor = 0;
                 if self.archive.index.segments[self.segment].keyframe {
                     self.world = World::default();
+                    self.minimap_cache.clear();
+                    self.z_levels_cache = None;
+                    self.rev_clock = self.rev_clock.saturating_add(1);
                     self.apps = ViewAppearances::new();
                     if seg.from_base {
                         let bases = self.archive.base_chunks(self.segment)?;
-                        self.world.seed_base(bases);
+                        self.world.seed_base(bases, &mut self.rev_clock);
                     }
                 }
                 continue;
@@ -751,6 +1788,7 @@ impl Player {
         }
         let h = &self.archive.header;
         let mut changed = false;
+        let prev_z = self.camera[2];
         for (i, (key, max)) in [("x", h.max_x), ("y", h.max_y), ("z", h.max_z)]
             .into_iter()
             .enumerate()
@@ -759,6 +1797,9 @@ impl Player {
                 self.camera[i] = n.clamp(1, max.clamp(1, 10_000_000) as i32);
                 changed = true;
             }
+        }
+        if self.camera[2] != prev_z {
+            self.minimap_z = None;
         }
         if changed {
             self.follow = None;
@@ -769,7 +1810,7 @@ impl Player {
     pub fn control(&mut self, c: &Value) -> Result<Vec<SessionEvent>> {
         let action = c["action"].as_str().unwrap_or("");
         if self.archive.flags & POV_SINGLE_VIEW != 0
-            && matches!(action, "camera" | "follow" | "pan" | "z")
+            && matches!(action, "camera" | "follow" | "pan" | "z" | "minimap")
         {
             return Ok(vec![]);
         }
@@ -800,10 +1841,32 @@ impl Player {
             }
             "follow" => {
                 self.follow = c["id"].as_u64().or_else(|| c["mob_id"].as_u64());
+                self.minimap_z = None;
                 self.dirty = true;
+            }
+            "lighting" => {
+                if let Some(mode) = c["mode"].as_str().and_then(ReplayLightingMode::parse) {
+                    if self.lighting_mode != mode {
+                        self.lighting_mode = mode;
+                        self.dirty = true;
+                    }
+                }
+            }
+            "minimap" => {
+                if let Ok(z) = coord(&c["z"]) {
+                    let max_z = self.archive.header.max_z.clamp(1, 10_000_000) as i32;
+                    let clamped = z.clamp(1, max_z);
+                    self.minimap_z = Some(clamped);
+                    let _ = self.build_minimap_grid(clamped, true);
+                }
             }
             "camera" | "pan" | "z" => {
                 self.follow = None;
+                let prev_z = self.camera[2];
+                let explicit_xy = coord(&c["x"]).is_ok()
+                    || coord(&c["y"]).is_ok()
+                    || coord(&c["dx"]).is_ok()
+                    || coord(&c["dy"]).is_ok();
                 let h = &self.archive.header;
                 for (i, (key, d, max)) in [
                     ("x", "dx", h.max_x),
@@ -815,6 +1878,24 @@ impl Player {
                 {
                     let n = coord(&c[key]).unwrap_or(self.camera[i]) + coord(&c[d]).unwrap_or(0);
                     self.camera[i] = n.clamp(1, max.clamp(1, 10_000_000) as i32);
+                }
+                if self.camera[2] != prev_z {
+                    self.minimap_z = None;
+                    if action == "z"
+                        && !explicit_xy
+                        && self.is_camera_in_empty_space(
+                            self.camera[0],
+                            self.camera[1],
+                            self.camera[2],
+                        )
+                    {
+                        if let Some((nx, ny)) = self.find_best_landing_spot(self.camera[2]) {
+                            let max_x = self.archive.header.max_x.clamp(1, 10_000_000) as i32;
+                            let max_y = self.archive.header.max_y.clamp(1, 10_000_000) as i32;
+                            self.camera[0] = nx.clamp(1, max_x);
+                            self.camera[1] = ny.clamp(1, max_y);
+                        }
+                    }
                 }
                 self.dirty = true;
             }
