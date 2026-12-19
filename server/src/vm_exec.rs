@@ -2244,7 +2244,7 @@ impl Vm {
                                 self.gc_truncate_roots(task, stmt_base.0, stmt_base.1, stmt_base.2);
                             }
                             if self.has_gc_pending() {
-                                vtry!(self.collect_garbage());
+                                vtry!(self.collect_garbage_for_tick());
                             }
                         }
                         if let Op::Stmt(loc_idx) | Op::NextStmt(loc_idx) | Op::PopNextStmt(loc_idx) = op {

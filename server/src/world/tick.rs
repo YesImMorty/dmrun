@@ -209,6 +209,12 @@ impl Vm {
             let world = Value::Ref(self.world);
             self.top_level(move |vm| vm.call_proc(world, "Tick", Vec::new(), Value::Null));
         }
+        // Drain any GC backlog deferred by earlier budgeted ticks even on idle ticks.
+        if !self.gc_heap.is_empty() {
+            if let Err(e) = self.collect_garbage_for_tick() {
+                self.report(&e);
+            }
+        }
         let frame_time = self.time;
         self.time += self.clock_tick_lag;
         self.clock_tick += 1;

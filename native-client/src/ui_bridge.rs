@@ -36,6 +36,12 @@ const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UPSTREAM_ASSET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEMORY_ASSETS_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PRE_READY_BUFFER: usize = 4096;
+/// Hard bound on queued active WebSocket outbound messages so a stalled WebView2 process
+/// can never grow the bridge channel unboundedly into an OOM.
+const MAX_WS_OUTBOUND_QUEUE: usize = 2048;
+/// Remaining free-slot threshold below which coalescable high-rate telemetry/status frames
+/// are shed immediately, reserving the upper half of the queue for real UI/chat/control packets.
+const WS_OUTBOUND_TELEMETRY_RESERVE: usize = MAX_WS_OUTBOUND_QUEUE / 2;
 const AUTH_COOKIE_NAME: &str = "dmrun_tok";
 const AUTH_HEADER_NAME: &str = "x-dmrun-token";
 const DISK_CACHE_V2_MAGIC: &[u8; 4] = b"DMC2";
@@ -315,8 +321,9 @@ impl MemoryAssetCache {
 
 struct OutboundState {
     shell_ready: bool,
-    active_tx: Option<mpsc::UnboundedSender<String>>,
+    active_tx: Option<mpsc::Sender<String>>,
     buffered: VecDeque<String>,
+    dropped_backpressure: u64,
 }
 
 impl OutboundState {
@@ -325,15 +332,32 @@ impl OutboundState {
             shell_ready: false,
             active_tx: None,
             buffered: VecDeque::new(),
+            dropped_backpressure: 0,
         }
     }
 
     fn send_or_buffer(&mut self, text: String) {
         if self.shell_ready {
             if let Some(tx) = self.active_tx.as_ref() {
-                match tx.send(text) {
+                if tx.capacity() <= WS_OUTBOUND_TELEMETRY_RESERVE
+                    && is_coalescable_telemetry_json(&text)
+                {
+                    self.dropped_backpressure = self.dropped_backpressure.saturating_add(1);
+                    return;
+                }
+                match tx.try_send(text) {
                     Ok(()) => return,
-                    Err(mpsc::error::SendError(unsent)) => {
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        self.dropped_backpressure = self.dropped_backpressure.saturating_add(1);
+                        if self.dropped_backpressure == 1 || self.dropped_backpressure % 256 == 0 {
+                            tracing::warn!(
+                                "UiBridge WS outbound queue full ({MAX_WS_OUTBOUND_QUEUE}); dropped {} messages under backpressure",
+                                self.dropped_backpressure
+                            );
+                        }
+                        return;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(unsent)) => {
                         // Active sink closed unexpectedly — re-buffer without cloning until shell reconnects.
                         self.shell_ready = false;
                         self.active_tx = None;
@@ -354,7 +378,7 @@ impl OutboundState {
         self.buffered.push_back(text);
     }
 
-    fn attach_ws(&mut self, tx: mpsc::UnboundedSender<String>) {
+    fn attach_ws(&mut self, tx: mpsc::Sender<String>) {
         self.active_tx = Some(tx);
         self.shell_ready = false;
     }
@@ -364,13 +388,26 @@ impl OutboundState {
         let mut flushed = 0usize;
         if let Some(tx) = self.active_tx.as_ref() {
             while let Some(msg) = self.buffered.pop_front() {
-                if let Err(mpsc::error::SendError(unsent)) = tx.send(msg) {
-                    self.buffered.push_front(unsent);
-                    self.shell_ready = false;
-                    self.active_tx = None;
-                    break;
+                if tx.capacity() <= WS_OUTBOUND_TELEMETRY_RESERVE
+                    && is_coalescable_telemetry_json(&msg)
+                {
+                    self.dropped_backpressure = self.dropped_backpressure.saturating_add(1);
+                    continue;
                 }
-                flushed += 1;
+                match tx.try_send(msg) {
+                    Ok(()) => flushed += 1,
+                    Err(mpsc::error::TrySendError::Full(unsent)) => {
+                        self.buffered.push_front(unsent);
+                        self.dropped_backpressure = self.dropped_backpressure.saturating_add(1);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(unsent)) => {
+                        self.buffered.push_front(unsent);
+                        self.shell_ready = false;
+                        self.active_tx = None;
+                        break;
+                    }
+                }
             }
         }
         flushed
@@ -380,7 +417,7 @@ impl OutboundState {
         self.buffered.retain(|msg| !is_session_ui_packet_json(msg));
     }
 
-    fn detach_ws_if_same(&mut self, tx: &mpsc::UnboundedSender<String>) {
+    fn detach_ws_if_same(&mut self, tx: &mpsc::Sender<String>) {
         if self
             .active_tx
             .as_ref()
@@ -390,6 +427,21 @@ impl OutboundState {
             self.shell_ready = false;
         }
     }
+}
+
+/// Returns `true` for high-frequency coalescable telemetry/status packets that may be safely
+/// dropped first whenever the active WebView2 WS outbound queue backs up.
+fn is_coalescable_telemetry_json(raw: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let Some(tag) = val.get("t").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    matches!(
+        tag,
+        "native_telemetry" | "native_status" | "acoustic_pulse" | "native_submap_ops"
+    )
 }
 
 /// Returns `true` for per-session game/UI packets that must be purged from the
@@ -2879,7 +2931,7 @@ async fn handle_ws_upgrade(stream: PrefixedStream, shared: Arc<BridgeShared>) {
     };
 
     let (mut ws_sink, mut ws_stream) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(MAX_WS_OUTBOUND_QUEUE);
 
     {
         shared.outbound.write().attach_ws(out_tx.clone());
@@ -5545,6 +5597,40 @@ mod tests {
                 "native_session_reset".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn outbound_ws_channel_sheds_telemetry_under_backpressure_and_bounds_queue() {
+        let mut out = OutboundState::new();
+        let (tx, mut rx) = mpsc::channel::<String>(MAX_WS_OUTBOUND_QUEUE);
+        out.attach_ws(tx);
+        let _ = out.mark_ready_and_flush();
+
+        // Fill half the queue with real chat messages so remaining capacity hits the telemetry reserve.
+        for i in 0..WS_OUTBOUND_TELEMETRY_RESERVE {
+            out.send_or_buffer(format!(r#"{{"t":"chat","text":"line {i}"}}"#));
+        }
+        // Coalescable telemetry frames are shed immediately while real UI messages still pass.
+        out.send_or_buffer(r#"{"t":"native_telemetry","fps":60}"#.to_string());
+        out.send_or_buffer(r#"{"t":"native_status","ping":10}"#.to_string());
+        out.send_or_buffer(r#"{"t":"acoustic_pulse","sector":1}"#.to_string());
+        assert_eq!(out.dropped_backpressure, 3);
+
+        // Non-telemetry chat messages continue filling the reserved upper half up to MAX_WS_OUTBOUND_QUEUE.
+        for i in 0..WS_OUTBOUND_TELEMETRY_RESERVE {
+            out.send_or_buffer(format!(r#"{{"t":"chat","text":"reserved {i}"}}"#));
+        }
+        assert_eq!(out.dropped_backpressure, 3);
+
+        // Beyond MAX_WS_OUTBOUND_QUEUE, additional frames drop cleanly instead of OOMing.
+        out.send_or_buffer(r#"{"t":"chat","text":"overflow"}"#.to_string());
+        assert_eq!(out.dropped_backpressure, 4);
+
+        let mut drained = 0usize;
+        while rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, MAX_WS_OUTBOUND_QUEUE);
     }
 
     #[test]

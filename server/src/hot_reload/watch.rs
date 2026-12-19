@@ -144,6 +144,7 @@ impl Watch {
             ..Batch::default()
         };
         let mut paths = BTreeMap::new();
+        let is_full_scan = explicit.is_none();
         let force = explicit.is_some();
         if let Some(names) = explicit {
             for name in names {
@@ -369,6 +370,16 @@ impl Watch {
                 }
             }
         }
+        // When a prior structural change latched `needs_reboot_pending`, escalate
+        // any `.dm` source scan (or manual full scan) to a full-tree diff so
+        // reverting the structural change is verified across the entire `.dme` tree
+        // rather than taking the single-file fast path.
+        if !run_full_tree_diff
+            && self.admin.as_ref().is_some_and(|a| a.needs_reboot_pending())
+            && (parse_sources || (!automatic && is_full_scan))
+        {
+            run_full_tree_diff = true;
+        }
         if parse_sources && !run_full_tree_diff {
             let mut fast_slots = Vec::new();
             let mut fast_chains = Vec::new();
@@ -496,6 +507,9 @@ impl Watch {
                         batch.procs = result.slot_patches;
                         batch.hot_chains = result.chain_patches;
                         batch.hot_vars = result.var_patches;
+                        if batch.report.errors.is_empty() {
+                            batch.full_tree_verified = true;
+                        }
                     } else {
                         batch.report.needs_reboot.extend(result.needs_reboot);
                     }

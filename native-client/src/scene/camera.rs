@@ -932,6 +932,10 @@ pub struct HitResult {
     pub ix: i32,
     /// Icon-local Y (`0..icon_h`, 0-based bottom-up; add 1 for BYOND `icon-y`).
     pub iy: i32,
+    /// Visual-space X (`0..vis_w`, 0-based; add 1 for BYOND `vis-x`) when `transform` is applied.
+    pub vx: Option<i32>,
+    /// Visual-space Y (`0..vis_h`, 0-based bottom-up; add 1 for BYOND `vis-y`) when `transform` is applied.
+    pub vy: Option<i32>,
     pub screen: bool,
     pub plane: i32,
     pub layer: f32,
@@ -1723,15 +1727,19 @@ where
             sheet.map_or((32.0, 32.0), |s| (s.meta.width as f32, s.meta.height as f32));
 
         // Transform cursor into icon-local space (+Y up, origin at bottom-left of sprite).
-        let (local_x, local_y) = if let Some(tr) = op.transform {
+        let (local_x, local_y, vx, vy) = if let Some(tr) = op.transform {
             let rel_x = cur_x - (sx + icon_w * 0.5);
             let rel_y = cur_y - (sy + icon_h * 0.5);
             let Some([inv_x, inv_y]) = inverse_point(tr, rel_x, rel_y) else {
                 continue;
             };
-            (inv_x + icon_w * 0.5, inv_y + icon_h * 0.5)
+            let vis_half_w = (tr[0].abs() * icon_w + tr[1].abs() * icon_h) * 0.5;
+            let vis_half_h = (tr[2].abs() * icon_w + tr[3].abs() * icon_h) * 0.5;
+            let vis_x = (cur_x - (sx + icon_w * 0.5 + tr[4] - vis_half_w)).floor() as i32;
+            let vis_y = (cur_y - (sy + icon_h * 0.5 + tr[5] - vis_half_h)).floor() as i32;
+            (inv_x + icon_w * 0.5, inv_y + icon_h * 0.5, Some(vis_x), Some(vis_y))
         } else {
-            (cur_x - sx, cur_y - sy)
+            (cur_x - sx, cur_y - sy, None, None)
         };
 
         if local_x < 0.0 || local_y < 0.0 || local_x >= icon_w || local_y >= icon_h {
@@ -1747,6 +1755,8 @@ where
                     id: target_id,
                     ix,
                     iy,
+                    vx,
+                    vy,
                     screen: op.screen,
                     plane: op.plane,
                     layer: op.layer,
@@ -1804,6 +1814,8 @@ where
                                 id: target_id,
                                 ix,
                                 iy,
+                                vx,
+                                vy,
                                 screen: op.screen,
                                 plane: op.plane,
                                 layer: op.layer,

@@ -8,13 +8,14 @@ impl WgpuCompositor {
         init_width: u32,
         init_height: u32,
     ) -> Self {
-        Self::new_with_memory_tier(
+        Self::new_with_memory_tier_and_vram(
             device,
             queue,
             init_width,
             init_height,
             true,
             GpuMemoryTier::High,
+            Some(crate::render::atlas::MEGA_ATLAS_ULTRA_VRAM_MB),
         )
     }
 
@@ -23,13 +24,14 @@ impl WgpuCompositor {
         init_width: u32,
         init_height: u32,
     ) -> Self {
-        Self::new_with_memory_tier(
+        Self::new_with_memory_tier_and_vram(
             &gpu.device,
             &gpu.queue,
             init_width,
             init_height,
             gpu.supports_view_formats,
             gpu.info.memory_tier(),
+            gpu.info.dedicated_vram_mb,
         )
     }
 
@@ -394,6 +396,26 @@ impl WgpuCompositor {
         init_height: u32,
         supports_view_formats: bool,
         memory_tier: GpuMemoryTier,
+    ) -> Self {
+        Self::new_with_memory_tier_and_vram(
+            device,
+            queue,
+            init_width,
+            init_height,
+            supports_view_formats,
+            memory_tier,
+            None,
+        )
+    }
+
+    pub fn new_with_memory_tier_and_vram(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        init_width: u32,
+        init_height: u32,
+        supports_view_formats: bool,
+        memory_tier: GpuMemoryTier,
+        dedicated_vram_mb: Option<u64>,
     ) -> Self {
         let is_constrained_gpu = memory_tier == GpuMemoryTier::Low;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -778,8 +800,12 @@ impl WgpuCompositor {
             mapped_at_creation: false,
         });
 
-        let atlas_max_layers =
-            max_atlas_layers_for_tier(memory_tier, device.limits().max_texture_array_layers);
+        let atlas_max_layers = max_atlas_layers_for_tier_and_vram(
+            memory_tier,
+            dedicated_vram_mb,
+            device.limits().max_texture_array_layers,
+        );
+        let use_incremental_atlas = memory_tier != GpuMemoryTier::High;
         let mega_atlas = GpuMegaAtlas::new_with_budget(
             device,
             queue,
@@ -788,7 +814,7 @@ impl WgpuCompositor {
             &linear_sampler,
             MEGA_ATLAS_SIZE,
             atlas_max_layers,
-            is_constrained_gpu,
+            use_incremental_atlas,
         );
         let maptext = if memory_tier == GpuMemoryTier::Low {
             MaptextEngine::with_memory_budget(
@@ -859,10 +885,10 @@ impl WgpuCompositor {
             plane_color_staging: vec![0u8; plane_color_buf_bytes],
             nearest_sampler,
             linear_sampler,
-            cached_post_bgs: HashMap::with_capacity(32),
-            cached_post_linear_bgs: HashMap::with_capacity(16),
-            cached_plane_color_bgs: HashMap::with_capacity(16),
-            cached_color_filter_bgs: HashMap::with_capacity(16),
+            cached_post_bgs: BoundedFrameCache::new(MAX_CACHED_POST_BGS),
+            cached_post_linear_bgs: BoundedFrameCache::new(MAX_CACHED_POST_LINEAR_BGS),
+            cached_plane_color_bgs: BoundedFrameCache::new(MAX_CACHED_PLANE_COLOR_BGS),
+            cached_color_filter_bgs: BoundedFrameCache::new(MAX_CACHED_COLOR_FILTER_BGS),
             filter_icon_textures: Vec::new(),
             filter_icon_map: HashMap::new(),
             last_transient_sig: (0, 0, 0),

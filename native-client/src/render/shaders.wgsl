@@ -636,14 +636,17 @@ fn fs_drop_shadow(in: QuadOut) -> @location(0) vec4<f32> {
     let mode = i32(post.p0.w + 0.5);
 
     if (mode == 0) {
-        // Circular alpha dilation prepass with early-exit once fully opaque
-        let r2 = radius * radius;
+        // Circular alpha dilation prepass with early-exit once fully opaque.
+        // Clamped to <= 6 px per pass (<= 113 taps vs 625+ taps) so full-plane dilation
+        // can never exceed Windows' 2s GPU TDR timeout even on integrated/mid-range GPUs.
+        let dilate_r = clamp(radius, 0, 6);
+        let r2 = dilate_r * dilate_r;
         var a = load_alpha_clamped(src_tex, pos, dims);
         if (a >= 0.999) {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
-        for (var dy: i32 = -radius; dy <= radius; dy = dy + 1) {
-            for (var dx: i32 = -radius; dx <= radius; dx = dx + 1) {
+        for (var dy: i32 = -dilate_r; dy <= dilate_r; dy = dy + 1) {
+            for (var dx: i32 = -dilate_r; dx <= dilate_r; dx = dx + 1) {
                 if (dx * dx + dy * dy <= r2) {
                     a = max(a, load_alpha_clamped(src_tex, pos + vec2<i32>(dx, dy), dims));
                     if (a >= 0.999) {

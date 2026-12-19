@@ -1441,6 +1441,10 @@ pub struct Vm {
     /// Objects whose stored references may have been released this statement.
     pub(crate) gc_pending: Vec<ObjId>,
     pub(crate) gc_heap: std::collections::BinaryHeap<ObjId>,
+    /// Tick index and cumulative time spent in budgeted tick GC so a single
+    /// tick never exceeds `GC_TICK_BUDGET` across repeated task/statement calls.
+    pub(crate) gc_budget_tick: u64,
+    pub(crate) gc_budget_spent: std::time::Duration,
     /// Tasks currently running their own Del()/collection chain.
     pub(crate) gc_collecting: HashSet<u64>,
     /// Temporary roots that belong to code running outside a coroutine.

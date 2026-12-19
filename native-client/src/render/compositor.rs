@@ -1,6 +1,8 @@
 use crate::protocol::{App, AppearanceFilter, AtomRow, DecodedView, FlickMsg, WireColor};
 use crate::render::SHADERS_WGSL;
-use crate::render::atlas::{AtlasRegion, GpuMegaAtlas, MEGA_ATLAS_SIZE, max_atlas_layers_for_tier};
+use crate::render::atlas::{
+    AtlasRegion, GpuMegaAtlas, MEGA_ATLAS_SIZE, max_atlas_layers_for_tier_and_vram,
+};
 use crate::render::compute_particles::{GpuParticleSystem, ParticleEmitterDesc};
 use crate::render::filters::{
     build_alpha_mask_uniform, build_blur_uniform, build_color_filter_uniform,
@@ -81,6 +83,189 @@ pub const IGPU_MAX_GROUP_DEPTH: usize = 4;
 const DISCRETE_GPU_MAX_GROUP_DEPTH: usize = 8;
 /// Consecutive frames of excess `plane_targets` before trimming idle slots back to live demand.
 const PLANE_TARGET_SHRINK_FRAMES: u32 = 60;
+/// Hard cap on full-res offscreen `plane_targets` slots on `High` VRAM GPUs.
+pub const MAX_PLANE_TARGETS_HIGH: usize = 24;
+/// Hard cap on full-res offscreen `plane_targets` slots on `Low`/`Standard` VRAM GPUs.
+pub const MAX_PLANE_TARGETS_STANDARD: usize = 12;
+/// Maximum resident BYOND filter `icon=` textures before LRU replacement.
+pub const MAX_FILTER_ICON_TEXTURES: usize = 128;
+/// Hard caps on sampler-bearing `wgpu::BindGroup` caches (sum = 384 << DX12's 2,048-sampler heap limit).
+pub const MAX_CACHED_POST_BGS: usize = 128;
+pub const MAX_CACHED_POST_LINEAR_BGS: usize = 128;
+pub const MAX_CACHED_PLANE_COLOR_BGS: usize = 64;
+pub const MAX_CACHED_COLOR_FILTER_BGS: usize = 64;
+/// Upper bounds on long-session ghost-mode sheet/cell metadata tables.
+pub const MAX_RESOLVED_SHEETS: usize = 4096;
+pub const MAX_SLICED_CELL_CACHE: usize = 4096;
+/// Maximum full-res circular dilation radius for `fs_drop_shadow` (matches WGSL `mode == 0` clamp).
+pub const FULL_RES_MAX_DROP_SHADOW_DILATE_R: u32 = 6;
+/// Minimum scissored pixel area (512×512) at which dilated `drop_shadow` routes through `filter_half_targets`.
+const HALF_RES_DILATE_SCISSOR_AREA_THRESHOLD: u64 = 262_144;
+
+/// Maximum offscreen `plane_targets` slots permitted for the active [`GpuMemoryTier`].
+#[inline]
+pub fn max_plane_targets_for_tier(tier: GpuMemoryTier) -> usize {
+    match tier {
+        GpuMemoryTier::High => MAX_PLANE_TARGETS_HIGH,
+        GpuMemoryTier::Standard | GpuMemoryTier::Low => MAX_PLANE_TARGETS_STANDARD,
+    }
+}
+
+/// Decide whether a `drop_shadow` filter should run on compact `filter_half_targets`
+/// (cutting texel fetches by 16×–64× and preventing Windows GPU TDR on dilated full-plane shadows).
+#[inline]
+pub fn should_use_half_res_drop_shadow(
+    scissor: Option<[u32; 4]>,
+    out_w: u32,
+    out_h: u32,
+    size: f32,
+    dilate_r: u32,
+) -> bool {
+    match scissor {
+        None => dilate_r > 0 || size >= 2.0,
+        Some([_, _, sw, sh]) => {
+            dilate_r > 0
+                && u64::from(sw).saturating_mul(u64::from(sh))
+                    >= HALF_RES_DILATE_SCISSOR_AREA_THRESHOLD
+                && (out_w >= 512 || out_h >= 512)
+        }
+    }
+}
+
+/// Compute safe slot budget for multi-plane `plane_targets` ensuring `total_slots <= max_slots`
+/// while preserving core plane targets first, sprite targets second (without starving group depth),
+/// and mandatory scratch slots last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaneSlotBudget {
+    pub max_slots: usize,
+    /// Exclusive upper bound on slot indices for core plane `render_target` producers (`1..max_plane_slot_end`).
+    pub max_plane_slot_end: usize,
+    /// Exclusive upper bound on slot indices for `*` sprite targets (`1..max_sprite_slot_end`).
+    pub max_sprite_slot_end: usize,
+    pub raw_light_extra: usize,
+}
+
+impl PlaneSlotBudget {
+    pub fn for_tier(tier: GpuMemoryTier, has_raw_light_slot: bool, wants_nested_groups: bool) -> Self {
+        let max_slots = max_plane_targets_for_tier(tier).max(6);
+        let raw_light_extra = usize::from(has_raw_light_slot);
+        // Minimum mandatory scratch slots: 2 filter scratch (`s2`, `s3`) + 3 depth-0 slots + optional raw_light.
+        let min_scratch = 2 + 3 + raw_light_extra;
+        // Reserve room for at least depth 1 (`+3` slots) before handing slots to `*` sprite targets.
+        let pref_scratch = if wants_nested_groups && max_slots >= min_scratch + 4 {
+            min_scratch + 3
+        } else {
+            min_scratch
+        };
+        let max_plane_slot_end = max_slots.saturating_sub(min_scratch).max(1);
+        let max_sprite_slot_end = max_slots.saturating_sub(pref_scratch).max(1);
+        Self {
+            max_slots,
+            max_plane_slot_end,
+            max_sprite_slot_end,
+            raw_light_extra,
+        }
+    }
+
+    /// Finalize `(depth_cap, total_slots)` given the chosen `scratch_base` (`next_slot`).
+    pub fn finalize(&self, scratch_base: usize, max_depth: usize, max_group_depth: usize) -> (usize, usize) {
+        let remaining_for_groups = self
+            .max_slots
+            .saturating_sub(scratch_base + 2 + self.raw_light_extra);
+        let max_fitting_depth = (remaining_for_groups / 3).saturating_sub(1);
+        let depth_cap = max_depth.min(max_group_depth).min(max_fitting_depth);
+        let total_slots = (scratch_base + 2 + (depth_cap + 1) * 3 + self.raw_light_extra)
+            .min(self.max_slots)
+            .max(6);
+        (depth_cap, total_slots)
+    }
+}
+
+/// Frame-stamped bounded cache for GPU `BindGroup`s.
+///
+/// Evicts stale (`last_used_frame < current_frame_id`) entries on overflow so DX12's hard
+/// 2,048-sampler heap can NEVER be exhausted, while guaranteeing entries created in the active
+/// frame (e.g. for deferred `pending_composites` or `prepared_relays`) are never evicted mid-frame.
+pub(super) struct BoundedFrameCache<K: Eq + std::hash::Hash, V> {
+    entries: HashMap<K, (V, u64)>,
+    max_entries: usize,
+}
+
+impl<K: Eq + std::hash::Hash, V> BoundedFrameCache<K, V> {
+    pub(super) fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            entries: HashMap::with_capacity(cap.min(64)),
+            max_entries: cap,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[inline]
+    pub(super) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&K, &mut V) -> bool,
+    {
+        self.entries.retain(|k, (v, _)| f(k, v));
+    }
+
+    /// Refresh an existing entry's frame stamp and return `true` on cache hit.
+    #[inline]
+    pub(super) fn touch(&mut self, key: &K, frame_id: u64) -> bool {
+        if let Some((_, stamp)) = self.entries.get_mut(key) {
+            *stamp = frame_id;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Insert a new entry, evicting stale entries from prior frames when at capacity.
+    pub(super) fn insert(&mut self, key: K, value: V, frame_id: u64) {
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
+            // Retain only entries touched during the active frame; if everything was stale,
+            // this reclaims all stale slots cleanly in one pass without invalidating active-frame BGs.
+            self.entries.retain(|_, (_, stamp)| *stamp == frame_id);
+        }
+        self.entries.insert(key, (value, frame_id));
+    }
+
+    /// Trim cache at frame start (when zero in-frame passes hold key references) if a spike
+    /// frame temporarily exceeded `max_entries`.
+    pub(super) fn prune_at_frame_start(&mut self) {
+        if self.entries.len() > self.max_entries {
+            self.entries.clear();
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V> std::ops::Index<&K> for BoundedFrameCache<K, V> {
+    type Output = V;
+
+    #[inline]
+    fn index(&self, key: &K) -> &Self::Output {
+        &self.entries[key].0
+    }
+}
+
+struct FilterIconEntry {
+    key: String,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    last_used_frame: u64,
+}
 
 /// Physical pixel sub-rectangle of `#stage` inside the host window swapchain
 /// (`x, y` from top-left in physical pixels; `width, height` in physical pixels).
@@ -647,12 +832,13 @@ pub struct WgpuCompositor {
     nearest_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
 
-    // Persistent BindGroup caches keyed by surface slot (0 create_bind_group calls per steady frame!)
-    cached_post_bgs: HashMap<(BgTexKey, BgTexKey), wgpu::BindGroup>,
-    cached_post_linear_bgs: HashMap<(BgTexKey, BgTexKey), wgpu::BindGroup>,
-    cached_plane_color_bgs: HashMap<BgTexKey, wgpu::BindGroup>,
-    cached_color_filter_bgs: HashMap<BgTexKey, wgpu::BindGroup>,
-    filter_icon_textures: Vec<(String, wgpu::Texture, wgpu::TextureView, u32, u32)>,
+    // Persistent bounded BindGroup caches keyed by surface slot (0 create_bind_group calls per
+    // steady frame; capped well below DX12's hard 2,048-slot shader-visible sampler heap!).
+    cached_post_bgs: BoundedFrameCache<(BgTexKey, BgTexKey), wgpu::BindGroup>,
+    cached_post_linear_bgs: BoundedFrameCache<(BgTexKey, BgTexKey), wgpu::BindGroup>,
+    cached_plane_color_bgs: BoundedFrameCache<BgTexKey, wgpu::BindGroup>,
+    cached_color_filter_bgs: BoundedFrameCache<BgTexKey, wgpu::BindGroup>,
+    filter_icon_textures: Vec<FilterIconEntry>,
     filter_icon_map: HashMap<String, usize>,
     last_transient_sig: (u32, u32, usize),
 
@@ -1471,6 +1657,24 @@ impl WgpuCompositor {
         extras: Option<&SceneExtras>,
     ) {
         self.frame_id = self.frame_id.wrapping_add(1);
+        self.cached_post_bgs.prune_at_frame_start();
+        self.cached_post_linear_bgs.prune_at_frame_start();
+        self.cached_plane_color_bgs.prune_at_frame_start();
+        self.cached_color_filter_bgs.prune_at_frame_start();
+        if self.resolved_sheets.len() > MAX_RESOLVED_SHEETS {
+            self.icon_to_sheet.clear();
+            self.resolved_sheets.clear();
+            self.mp_scratch.sliced_cell_cache.clear();
+            self.prepared_static_dirty = true;
+        } else if self.mp_scratch.sliced_cell_cache.len() > MAX_SLICED_CELL_CACHE {
+            let atlas = &self.mega_atlas;
+            self.mp_scratch
+                .sliced_cell_cache
+                .retain(|_, (reg, layer_gen)| atlas.layer_generation(reg.layer) == *layer_gen);
+            if self.mp_scratch.sliced_cell_cache.len() > MAX_SLICED_CELL_CACHE {
+                self.mp_scratch.sliced_cell_cache.clear();
+            }
+        }
         let logical = camera.logical_view_size();
         let _expected_phys =
             logical.to_physical(DpiScale::new(dpi_scale.get() * settings.resolution_scale));
@@ -2867,6 +3071,15 @@ impl WgpuCompositor {
             };
             self.mp_scratch.cell_key_scratch = cell_key;
             let sub_gen = self.mega_atlas.layer_generation(sub_reg.layer);
+            if self.mp_scratch.sliced_cell_cache.len() >= MAX_SLICED_CELL_CACHE {
+                let atlas = &self.mega_atlas;
+                self.mp_scratch
+                    .sliced_cell_cache
+                    .retain(|_, (reg, layer_gen)| atlas.layer_generation(reg.layer) == *layer_gen);
+                if self.mp_scratch.sliced_cell_cache.len() >= MAX_SLICED_CELL_CACHE {
+                    self.mp_scratch.sliced_cell_cache.clear();
+                }
+            }
             self.mp_scratch
                 .sliced_cell_cache
                 .insert((sheet_idx, slot), (sub_reg, sub_gen));
@@ -5101,7 +5314,7 @@ impl WgpuCompositor {
             BgTexKey::FilterIcon(idx) => self
                 .filter_icon_textures
                 .get(idx)
-                .map_or(&self.output_target.view, |(_, _, v, _, _)| v),
+                .map_or(&self.output_target.view, |entry| &entry.view),
             BgTexKey::FilterHalf(idx) => self
                 .filter_half_targets
                 .as_ref()
@@ -5374,7 +5587,7 @@ impl WgpuCompositor {
     }
 
     fn ensure_post_bg(&mut self, device: &wgpu::Device, src: BgTexKey, aux: BgTexKey) {
-        if self.cached_post_bgs.contains_key(&(src, aux)) {
+        if self.cached_post_bgs.touch(&(src, aux), self.frame_id) {
             return;
         }
         let src_view = self.resolve_bg_tex_view(src);
@@ -5388,13 +5601,13 @@ impl WgpuCompositor {
             &self.post_buf,
             "cached_post_bg",
         );
-        self.cached_post_bgs.insert((src, aux), bg);
+        self.cached_post_bgs.insert((src, aux), bg, self.frame_id);
     }
 
     /// Ensure a cached `post_bgl` BindGroup exists for `(src, aux)` using bilinear sampling.
     #[inline]
     fn ensure_post_bg_linear(&mut self, device: &wgpu::Device, src: BgTexKey, aux: BgTexKey) {
-        if self.cached_post_linear_bgs.contains_key(&(src, aux)) {
+        if self.cached_post_linear_bgs.touch(&(src, aux), self.frame_id) {
             return;
         }
         let src_view = self.resolve_bg_tex_view(src);
@@ -5408,13 +5621,14 @@ impl WgpuCompositor {
             &self.post_buf,
             "cached_post_linear_bg",
         );
-        self.cached_post_linear_bgs.insert((src, aux), bg);
+        self.cached_post_linear_bgs
+            .insert((src, aux), bg, self.frame_id);
     }
 
     /// Ensure a cached `plane_color_bgl` BindGroup exists for `src`.
     #[inline]
     fn ensure_plane_color_bg(&mut self, device: &wgpu::Device, src: BgTexKey) {
-        if self.cached_plane_color_bgs.contains_key(&src) {
+        if self.cached_plane_color_bgs.touch(&src, self.frame_id) {
             return;
         }
         let src_view = self.resolve_bg_tex_view(src);
@@ -5425,13 +5639,13 @@ impl WgpuCompositor {
             &self.nearest_sampler,
             &self.plane_color_buf,
         );
-        self.cached_plane_color_bgs.insert(src, bg);
+        self.cached_plane_color_bgs.insert(src, bg, self.frame_id);
     }
 
     /// Ensure a cached `color_filter_bgl` BindGroup exists for `src` (`fs_color_filter` with space).
     #[inline]
     fn ensure_color_filter_bg(&mut self, device: &wgpu::Device, src: BgTexKey) {
-        if self.cached_color_filter_bgs.contains_key(&src) {
+        if self.cached_color_filter_bgs.touch(&src, self.frame_id) {
             return;
         }
         let src_view = self.resolve_bg_tex_view(src);
@@ -5442,11 +5656,13 @@ impl WgpuCompositor {
             &self.nearest_sampler,
             &self.plane_color_buf,
         );
-        self.cached_color_filter_bgs.insert(src, bg);
+        self.cached_color_filter_bgs.insert(src, bg, self.frame_id);
     }
 
     /// Upload a BYOND filter `icon=` image (used by `alpha`, `displace`, `layer` filters) to a
     /// dedicated premultiplied 2D texture and return `(BgTexKey::FilterIcon(idx), [w, h])`.
+    /// Bounded to [`MAX_FILTER_ICON_TEXTURES`] entries with LRU in-place replacement so ghost-mode
+    /// traversal across the entire station never leaks VRAM or exhausts DX12 sampler descriptors.
     fn ensure_filter_icon_texture(
         &mut self,
         device: &wgpu::Device,
@@ -5455,8 +5671,9 @@ impl WgpuCompositor {
         icon: &str,
     ) -> Option<(BgTexKey, [f32; 2])> {
         if let Some(&idx) = self.filter_icon_map.get(icon) {
-            let (_, _, _, w, h) = &self.filter_icon_textures[idx];
-            return Some((BgTexKey::FilterIcon(idx), [*w as f32, *h as f32]));
+            let entry = &mut self.filter_icon_textures[idx];
+            entry.last_used_frame = self.frame_id;
+            return Some((BgTexKey::FilterIcon(idx), [entry.width as f32, entry.height as f32]));
         }
         let sheet = assets.get_or_request(icon)?;
         // Extract the default `""` state frame (or frame 0) when the icon is a DMI sheet.
@@ -5531,9 +5748,47 @@ impl WgpuCompositor {
             },
         );
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let idx = self.filter_icon_textures.len();
-        self.filter_icon_textures
-            .push((icon.to_string(), tex, view, w, h));
+        let new_entry = FilterIconEntry {
+            key: icon.to_string(),
+            _texture: tex,
+            view,
+            width: w,
+            height: h,
+            last_used_frame: self.frame_id,
+        };
+        let idx = if self.filter_icon_textures.len() < MAX_FILTER_ICON_TEXTURES {
+            let idx = self.filter_icon_textures.len();
+            self.filter_icon_textures.push(new_entry);
+            idx
+        } else {
+            // LRU replacement in-place (preferring entries not used during the active frame).
+            let victim_idx = self
+                .filter_icon_textures
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.last_used_frame < self.frame_id)
+                .min_by_key(|(_, e)| e.last_used_frame)
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    self.filter_icon_textures
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.last_used_frame)
+                        .map(|(i, _)| i)
+                })
+                .unwrap_or(0);
+            let old_key = self.filter_icon_textures[victim_idx].key.clone();
+            self.filter_icon_map.remove(&old_key);
+            let victim_bg = BgTexKey::FilterIcon(victim_idx);
+            self.cached_post_bgs
+                .retain(|(a, b), _| *a != victim_bg && *b != victim_bg);
+            self.cached_post_linear_bgs
+                .retain(|(a, b), _| *a != victim_bg && *b != victim_bg);
+            self.cached_plane_color_bgs.retain(|k, _| *k != victim_bg);
+            self.cached_color_filter_bgs.retain(|k, _| *k != victim_bg);
+            self.filter_icon_textures[victim_idx] = new_entry;
+            victim_idx
+        };
         self.filter_icon_map.insert(icon.to_string(), idx);
         Some((BgTexKey::FilterIcon(idx), [w as f32, h as f32]))
     }
@@ -5613,6 +5868,7 @@ impl WgpuCompositor {
     }
 
     fn ensure_plane_targets(&mut self, device: &wgpu::Device, count: usize) {
+        let count = count.clamp(6, max_plane_targets_for_tier(self.memory_tier));
         let w = self.output_target.width;
         let h = self.output_target.height;
         if self
@@ -10529,5 +10785,79 @@ mod tests {
             comp.can_skip_present(&cam, &assets, &settings, &extras, 1350.0, 13.5, dpi),
             "once finite animate() track settles and renders its final frame, idle skipping must engage"
         );
+    }
+
+    #[test]
+    fn plane_target_caps_and_slot_budget_stay_strictly_bounded() {
+        assert_eq!(max_plane_targets_for_tier(GpuMemoryTier::Low), 12);
+        assert_eq!(max_plane_targets_for_tier(GpuMemoryTier::Standard), 12);
+        assert_eq!(max_plane_targets_for_tier(GpuMemoryTier::High), 24);
+
+        for tier in [GpuMemoryTier::Low, GpuMemoryTier::Standard, GpuMemoryTier::High] {
+            for has_raw_light in [false, true] {
+                let budget = PlaneSlotBudget::for_tier(tier, has_raw_light, true);
+                assert!(budget.max_sprite_slot_end <= budget.max_plane_slot_end);
+                let (depth_cap, total_slots) =
+                    budget.finalize(budget.max_plane_slot_end, 16, DISCRETE_GPU_MAX_GROUP_DEPTH);
+                assert!(
+                    total_slots <= budget.max_slots,
+                    "total_slots={total_slots} exceeded cap={} (tier={tier:?})",
+                    budget.max_slots
+                );
+                assert!(
+                    budget.max_plane_slot_end + 2 + (depth_cap + 1) * 3 + budget.raw_light_extra
+                        <= total_slots
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_frame_cache_evicts_stale_entries_while_preserving_active_frame() {
+        let mut cache = BoundedFrameCache::<u32, u32>::new(4);
+        for k in 0..4u32 {
+            cache.insert(k, k * 10, 1);
+        }
+        assert_eq!(cache.len(), 4);
+        assert!(cache.touch(&2, 2));
+        // Inserting on frame 2 evicts stale frame-1 entries (0, 1, 3) while keeping frame-2 entry (2).
+        cache.insert(4, 40, 2);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[&2], 20);
+        assert_eq!(cache[&4], 40);
+
+        // Active-frame inserts past cap never panic or evict same-frame entries mid-frame,
+        // and prune_at_frame_start trims them cleanly on the next frame boundary.
+        for k in 10..16u32 {
+            cache.insert(k, k, 2);
+        }
+        assert_eq!(cache[&2], 20);
+        assert_eq!(cache[&15], 15);
+        cache.prune_at_frame_start();
+        assert!(cache.len() <= 4);
+    }
+
+    #[test]
+    fn drop_shadow_half_res_routing_covers_full_plane_and_large_dilated_targets() {
+        // Full-plane dilated drop shadow MUST route to half-res even when size < 2.0.
+        assert!(should_use_half_res_drop_shadow(None, 1920, 1080, 1.0, 6));
+        assert!(should_use_half_res_drop_shadow(None, 1920, 1080, 4.0, 0));
+        assert!(!should_use_half_res_drop_shadow(None, 1920, 1080, 1.0, 0));
+
+        // Large scissored dilated targets route to half-res; small sprite groups stay crisp full-res.
+        assert!(should_use_half_res_drop_shadow(
+            Some([0, 0, 800, 600]),
+            1920,
+            1080,
+            1.0,
+            8
+        ));
+        assert!(!should_use_half_res_drop_shadow(
+            Some([100, 100, 64, 64]),
+            1920,
+            1080,
+            2.0,
+            4
+        ));
     }
 }

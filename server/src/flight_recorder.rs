@@ -378,7 +378,10 @@ impl Recorder {
                 let accounted_vm_ms: f64 = events
                     .iter()
                     .filter(|(label, _)| {
-                        !label.starts_with("input:") && !label.starts_with("phase:")
+                        !label.starts_with("input:")
+                            && !label.starts_with("phase:")
+                            && !label.starts_with("replay.")
+                            && !label.starts_with("gc.")
                     })
                     .map(|(_, d)| *d)
                     .sum();

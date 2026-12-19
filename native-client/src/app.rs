@@ -27,8 +27,8 @@ use crate::protocol::{
 use crate::render::settings::{AntiAliasingExt, MapScalingExt, gpu_name, sanitize_gpu_preference};
 use crate::render::pipeline::GpuMemoryTier;
 use crate::render::{
-    DISCRETE_GPU_MAX_OUTPUT_DIM, GpuBackendInfo, GpuContext, GraphicsPreset,
-    IGPU_MAX_OUTPUT_DIM, MegaAtlasStats, OccluderRect2D, ParticleEmitterDesc,
+    DISCRETE_GPU_MAX_OUTPUT_DIM, GpuBackendInfo, GpuContext, GpuRecoveryAction, GpuRecoveryState,
+    GraphicsPreset, IGPU_MAX_OUTPUT_DIM, MegaAtlasStats, OccluderRect2D, ParticleEmitterDesc,
     PlaneSpec, PointLight2D, RenderGraphStats, RenderTelemetry, SceneExtras, WgpuCompositor,
 };
 use crate::scene::assets::{DEFAULT_ASSET_RAM_BYTES, LOW_VRAM_ASSET_RAM_BYTES};
@@ -1517,6 +1517,61 @@ struct GpuSurfaceState {
     pending_gpu_frames: Arc<AtomicU32>,
 }
 
+/// Top-level window & WebView host kept alive while a lost GPU device & swapchain are torn down
+/// and awaiting rate-limited recreation after a Windows GPU TDR or DirectComposition fault.
+struct DetachedWindowHost {
+    window: Arc<Window>,
+    native_webview: Option<NativeWebViewHost>,
+    last_surface_size: (u32, u32),
+}
+
+/// Create a `GpuContext` + `wgpu::Surface<'static>` bound either to Windows DirectComposition's
+/// bottom `map_visual` (when `native_webview` provides a composition visual pointer) or to a
+/// standard `winit` window surface.
+fn create_gpu_and_surface_for_window(
+    window: &Arc<Window>,
+    native_webview: Option<&NativeWebViewHost>,
+    gpu_pref: &str,
+) -> Result<(GpuContext, wgpu::Surface<'static>), String> {
+    #[cfg(all(target_os = "windows", feature = "webview"))]
+    if let Some(visual_ptr) = native_webview.and_then(|h| h.map_composition_visual_ptr()) {
+        let instance = GpuContext::create_instance_for_backends(wgpu::Backends::DX12);
+        // SAFETY: `visual_ptr` is owned by `native_webview`, which outlives the returned Surface
+        // (surface is always detached/dropped before `native_webview` is dropped).
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual_ptr))
+        }
+        .map_err(|e| format!("DX12 CompositionVisual surface creation failed: {e}"))?;
+        let gpu = GpuContext::initialize_from_instance_with_preference(
+            instance,
+            Some(&surface),
+            gpu_pref,
+        )?;
+        return Ok((gpu, surface));
+    }
+    #[cfg(not(all(target_os = "windows", feature = "webview")))]
+    let _ = native_webview;
+
+    GpuContext::initialize_for_window_with_preference(Arc::clone(window), gpu_pref)
+}
+
+/// Compute idle event-loop sleep duration for Launcher-only Native WebView mode so an idle
+/// Launcher sitting behind a game window stops spinning at 60 Hz (`16 ms`) while staying
+/// instantaneously responsive to `EventLoopProxy<AppWakeup>` UI/IPC/network wakeups.
+pub(crate) fn compute_launcher_idle_interval(
+    window_focused: bool,
+    window_occluded: bool,
+    has_active_bg_task: bool,
+) -> Duration {
+    if has_active_bg_task {
+        Duration::from_millis(60)
+    } else if window_focused && !window_occluded {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(500)
+    }
+}
+
 /// Submit a command buffer while tracking in-flight GPU frame count non-blockingly via
 /// `queue.on_submitted_work_done`, so heavy GPU contention never blocks the Win32 event loop.
 fn submit_frame_tracked(
@@ -1752,6 +1807,8 @@ pub struct DmrunApp {
     last_os_theme: Option<winit::window::Theme>,
 
     // Window & GPU runtime (created on `resumed`)
+    gpu_recovery: GpuRecoveryState,
+    gpu_recovery_detached: Option<DetachedWindowHost>,
     gpu_state: Option<GpuSurfaceState>,
 }
 
@@ -2008,6 +2065,8 @@ impl DmrunApp {
             cached_gpu_info: GpuBackendInfo::default(),
             cached_webview_backend: webview_caps.backend.as_str().to_string(),
             last_os_theme: None,
+            gpu_recovery: GpuRecoveryState::new(),
+            gpu_recovery_detached: None,
             gpu_state: None,
         };
 
@@ -3272,12 +3331,327 @@ impl DmrunApp {
         // WebView-first desktop architecture: NEVER hide the unified WebView shell for Launcher
         // or Settings — both Launcher and the Settings/Telemetry drawer render inside the WebView
         // so the legacy egui workspace never leaks through.
+        let mut dcomp_failed = false;
         if let Some(state) = self.gpu_state.as_mut() {
             if let Some(host) = state.native_webview.as_mut() {
                 if !host.is_visible() {
                     let _ = host.set_visible(true);
-                    host.commit();
+                    if let Err(err) = host.commit() {
+                        tracing::error!("DirectComposition Commit failed: {err}");
+                        dcomp_failed = true;
+                    }
                 }
+            }
+        }
+        if dcomp_failed {
+            self.gpu_recovery.request_recovery(true);
+        }
+    }
+
+    /// Safely call `surface.configure(...)` ONLY when the GPU device is healthy.
+    /// Returns `false` and schedules safe GPU recovery if the device is lost or becomes lost.
+    fn safe_configure_surface(&mut self, state: &mut GpuSurfaceState) -> bool {
+        if self.gpu_recovery.is_recovery_pending() || state.gpu.is_device_lost() {
+            self.gpu_recovery.request_recovery(false);
+            return false;
+        }
+        state
+            .surface
+            .configure(&state.gpu.device, &state.surface_config);
+        if state.gpu.is_device_lost() {
+            self.gpu_recovery.request_recovery(false);
+            return false;
+        }
+        true
+    }
+
+    /// Commit DirectComposition visual tree changes and flag DComp+GPU recovery on `HRESULT` error.
+    fn safe_dcomp_commit(&mut self, host: &NativeWebViewHost) -> bool {
+        match host.commit() {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!("DirectComposition Commit failed (scheduling recovery): {err}");
+                self.gpu_recovery.request_recovery(true);
+                false
+            }
+        }
+    }
+
+    /// Whether the Launcher-only Native WebView screen has finished presenting its static backdrop
+    /// and can park at low idle frequency with zero DX12 polling until an event arrives.
+    fn is_launcher_gpu_idle(&self, state: &GpuSurfaceState) -> bool {
+        matches!(self.screen, AppScreen::Launcher)
+            && !self.swapchain_dirty
+            && self.static_present_count >= 2
+            && self.pending_initial_reveal.is_none()
+            && state
+                .native_webview
+                .as_ref()
+                .is_some_and(|h| h.is_visible())
+    }
+
+    fn launcher_idle_interval(&self) -> Duration {
+        let has_active_bg_task = self.launch_preflight_in_flight.is_some()
+            || self.updater_quit_at.is_some()
+            || self.pending_launch.is_some();
+        compute_launcher_idle_interval(self.window_focused, self.window_occluded, has_active_bg_task)
+    }
+
+    /// Tear down a lost `GpuContext` + `wgpu::Surface` + `WgpuCompositor` while keeping the top-level
+    /// `winit::Window` and `NativeWebViewHost` alive for safe rate-limited recreation.
+    fn detach_gpu_state_for_recovery(&mut self, old_state: GpuSurfaceState) {
+        let GpuSurfaceState {
+            window,
+            surface,
+            surface_config,
+            gpu,
+            egui,
+            compositor,
+            native_webview,
+            ..
+        } = old_state;
+        if let Some(host) = native_webview.as_ref() {
+            let _ = host.detach_map_visual_content();
+        }
+        drop(compositor);
+        drop(egui);
+        drop(surface);
+        drop(gpu);
+        self.swapchain_resize_debouncer.clear();
+        self.gpu_recovery_detached = Some(DetachedWindowHost {
+            window,
+            native_webview,
+            last_surface_size: (surface_config.width.max(1), surface_config.height.max(1)),
+        });
+    }
+
+    /// Recreate `GpuContext` + `wgpu::Surface` (and optionally rebuild the DirectComposition tree)
+    /// from a detached window host. Leaves `compositor = None` so `WgpuCompositor` rebuilds lazily
+    /// on the next frame with zero server disconnect.
+    fn recover_gpu_device(
+        &mut self,
+        mut detached: DetachedWindowHost,
+        rebuild_dcomp: bool,
+    ) -> Result<GpuSurfaceState, (DetachedWindowHost, String)> {
+        if rebuild_dcomp {
+            if let Some(host) = detached.native_webview.as_mut() {
+                if let Err(err) = host.rebuild_dcomp_tree() {
+                    return Err((
+                        detached,
+                        format!("DirectComposition visual tree rebuild failed: {err}"),
+                    ));
+                }
+            }
+        }
+
+        let gpu_pref = gpu_name(self.config.render.gpu_preference).to_string();
+        let (gpu, surface) = match create_gpu_and_surface_for_window(
+            &detached.window,
+            detached.native_webview.as_ref(),
+            &gpu_pref,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => return Err((detached, err)),
+        };
+
+        let inner = detached.window.inner_size();
+        #[cfg(all(target_os = "windows", feature = "webview"))]
+        let (raw_w, raw_h) =
+            crate::native_webview::windows_dcomp::client_rect_physical_size_for_window(
+                &detached.window,
+            )
+            .unwrap_or((inner.width, inner.height));
+        #[cfg(not(all(target_os = "windows", feature = "webview")))]
+        let (raw_w, raw_h) = (inner.width, inner.height);
+        let width = if raw_w > 0 {
+            raw_w
+        } else {
+            detached.last_surface_size.0.max(1)
+        };
+        let height = if raw_h > 0 {
+            raw_h
+        } else {
+            detached.last_surface_size.1.max(1)
+        };
+
+        let caps = surface.get_capabilities(&gpu.adapter);
+        if caps.formats.is_empty() || caps.alpha_modes.is_empty() {
+            drop(surface);
+            drop(gpu);
+            return Err((
+                detached,
+                "Recreated GPU surface reported no compatible formats/alpha modes".to_string(),
+            ));
+        }
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let present_mode = select_present_mode(
+            &caps.present_modes,
+            effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps),
+        );
+        let present_modes = caps.present_modes;
+        let is_launcher_only = detached.native_webview.is_some()
+            && !self.launch_opts.is_game_window_mode()
+            && matches!(self.screen, AppScreen::Launcher);
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: if is_launcher_only {
+                1
+            } else {
+                desired_frame_latency_for_gpu(gpu.info.is_software())
+            },
+        };
+        surface.configure(&gpu.device, &surface_config);
+        if gpu.is_device_lost() {
+            drop(surface);
+            drop(gpu);
+            return Err((
+                detached,
+                "Recreated GPU device reported device-lost immediately after configure".to_string(),
+            ));
+        }
+        if let Some(host) = detached.native_webview.as_mut() {
+            host.set_map_scale(1.0, 1.0);
+            let _ = host.resize(width, height, self.cached_scale_factor);
+            if let Err(err) = host.commit() {
+                drop(surface);
+                drop(gpu);
+                return Err((detached, format!("DirectComposition Commit after recovery failed: {err}")));
+            }
+        }
+
+        self.cached_gpu_info = gpu.info.clone();
+        self.live_window_phys_size = Some((width, height));
+        self.swapchain_resize_debouncer.clear();
+        self.swapchain_dirty = true;
+        self.static_present_count = 0;
+        self.last_rendered_at = None;
+        self.frame_clock.reset();
+        self.pending_viewport_config = Some(self.effective_viewport_config());
+        if let Some(css) = self.workspace.map_text_style() {
+            self.pending_skin_maptext_style = Some(css);
+        }
+
+        tracing::warn!(
+            "Recovered GPU device cleanly: {} ({}, {}x{}, rebuild_dcomp={rebuild_dcomp})",
+            gpu.info.adapter_name,
+            gpu.info.backend,
+            width,
+            height,
+        );
+
+        Ok(GpuSurfaceState {
+            window: detached.window,
+            surface,
+            surface_config,
+            present_modes,
+            gpu,
+            egui: None,
+            compositor: None,
+            native_webview: detached.native_webview,
+            pending_gpu_frames: Arc::new(AtomicU32::new(0)),
+        })
+    }
+
+    /// Drive non-blocking rate-limited GPU recovery while keeping UI bridge & OS events responsive.
+    fn drive_detached_gpu_recovery(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        now_s: f64,
+        now_ms: f64,
+        time_ds: f64,
+    ) {
+        if let Some(detached) = self.gpu_recovery_detached.as_mut() {
+            if let Some(host) = detached.native_webview.as_mut() {
+                for ev in host.poll_events() {
+                    if let NativeWebViewEvent::ProcessFailed { kind, recreated } = ev {
+                        tracing::error!(
+                            "WebView ProcessFailed during GPU recovery (kind={kind}, recreated={recreated})"
+                        );
+                        self.shell_rehydrate_needed = true;
+                    }
+                }
+                if host.take_dcomp_commit_failed() {
+                    self.gpu_recovery.request_recovery(true);
+                }
+                let _ = host.take_gpu_health_check_needed();
+            }
+        }
+        self.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
+        if self.pending_quit {
+            self.begin_fast_quit(event_loop, None);
+            return;
+        }
+
+        let now = Instant::now();
+        match self.gpu_recovery.next_action(now) {
+            GpuRecoveryAction::Idle => {
+                self.gpu_recovery.request_recovery(false);
+                self.next_redraw_at = Some(now + Duration::from_millis(50));
+            }
+            GpuRecoveryAction::CooldownWait(rem) => {
+                self.next_redraw_at =
+                    Some(now + rem.clamp(Duration::from_millis(50), Duration::from_millis(500)));
+            }
+            GpuRecoveryAction::AttemptNow { rebuild_dcomp } => {
+                let Some(detached) = self.gpu_recovery_detached.take() else {
+                    return;
+                };
+                self.gpu_recovery.mark_attempt_started(now);
+                let attempt_num = self.gpu_recovery.attempts();
+                tracing::warn!(
+                    "Attempting GPU device recovery (attempt {attempt_num}/{}, rebuild_dcomp={rebuild_dcomp})",
+                    GpuRecoveryState::MAX_ATTEMPTS
+                );
+                match self.recover_gpu_device(detached, rebuild_dcomp) {
+                    Ok(new_state) => {
+                        self.gpu_recovery.mark_recovery_succeeded();
+                        new_state.window.request_redraw();
+                        self.gpu_state = Some(new_state);
+                        self.next_redraw_at = Some(Instant::now());
+                        self.toasts.push(
+                            UiLocale::from_code(&self.config.locale)
+                                .tr("显卡驱动已重置，画面已自动恢复", "GPU driver reset detected; renderer recovered"),
+                            ToastSeverity::Warning,
+                            4.0,
+                        );
+                    }
+                    Err((detached, err)) => {
+                        tracing::error!(
+                            "GPU device recovery attempt {attempt_num} failed (will retry after cooldown): {err}"
+                        );
+                        self.gpu_recovery_detached = Some(detached);
+                        self.gpu_recovery.mark_recovery_failed();
+                        self.next_redraw_at = Some(Instant::now() + Duration::from_millis(500));
+                    }
+                }
+            }
+            GpuRecoveryAction::Exhausted => {
+                if self.gpu_recovery.take_exhausted_log_once() {
+                    tracing::error!(
+                        "GPU device recovery exhausted after {} attempts; keeping UI event loop responsive",
+                        GpuRecoveryState::MAX_ATTEMPTS
+                    );
+                    self.toasts.push(
+                        UiLocale::from_code(&self.config.locale).tr(
+                            "显卡设备恢复失败，请重启客户端",
+                            "GPU device recovery failed; please restart client",
+                        ),
+                        ToastSeverity::Error,
+                        8.0,
+                    );
+                }
+                self.next_redraw_at = Some(now + Duration::from_millis(500));
             }
         }
     }
@@ -4194,18 +4568,17 @@ impl DmrunApp {
             if size_changed {
                 state.surface_config.width = w;
                 state.surface_config.height = h;
-                state
-                    .surface
-                    .configure(&state.gpu.device, &state.surface_config);
-                self.swapchain_dirty = true;
-                self.static_present_count = 0;
+                if self.safe_configure_surface(state) {
+                    self.swapchain_dirty = true;
+                    self.static_present_count = 0;
+                }
             }
             if let Some(host) = state.native_webview.as_mut() {
                 host.set_map_scale(1.0, 1.0);
                 let _ = host.resize(w, h, self.cached_scale_factor);
                 // `host.resize()` already commits DirectComposition once controller is ready.
                 if size_changed && !host.is_ready() {
-                    host.commit();
+                    self.safe_dcomp_commit(host);
                 }
             }
         }
@@ -4371,6 +4744,10 @@ impl DmrunApp {
             #[cfg(all(target_os = "windows", feature = "webview"))]
             crate::native_webview::windows_dcomp::hide_window_before_close(&st.window);
             st.window.set_visible(false);
+        } else if let Some(detached) = self.gpu_recovery_detached.as_ref() {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            crate::native_webview::windows_dcomp::hide_window_before_close(&detached.window);
+            detached.window.set_visible(false);
         }
 
         if !self.is_automated_run() {
@@ -4389,6 +4766,9 @@ impl DmrunApp {
 
         if let Some(st) = active_state.as_deref_mut().or(self.gpu_state.as_mut()) {
             let _ = st.native_webview.take();
+        }
+        if let Some(mut detached) = self.gpu_recovery_detached.take() {
+            let _ = detached.native_webview.take();
         }
 
         self.rt.shutdown_bounded();
@@ -4611,9 +4991,10 @@ impl DmrunApp {
                             bridge.send_server_packet(&serde_json::json!({"t":"chat","text":text}));
                         }
                     }
-                    let dispatched_to_webview = control
-                        .as_deref()
-                        .is_some_and(|ctrl| self.webview.dispatch_window_js(ctrl, &text));
+                    let dispatched_to_webview = self.ui_bridge.is_none()
+                        && control
+                            .as_deref()
+                            .is_some_and(|ctrl| self.webview.dispatch_window_js(ctrl, &text));
                     if !dispatched_to_webview {
                         self.workspace.handle_chat_output(control.as_deref(), &text);
                     }
@@ -4641,7 +5022,9 @@ impl DmrunApp {
                             }
                         }
                     }
-                    self.webview.open_or_update(&options, &html);
+                    if self.ui_bridge.is_none() {
+                        self.webview.open_or_update(&options, &html);
+                    }
                 }
                 SessionEvent::BrowseRsc { name, url, data } => {
                     if let Some(bridge) = self.ui_bridge.as_ref() {
@@ -4649,8 +5032,10 @@ impl DmrunApp {
                             let _ = bridge.register_browse_rsc_base64(&name, b64, None);
                         }
                     }
-                    if let Some(v) = url.or(data) {
-                        self.webview.register_resource(name, v);
+                    if self.ui_bridge.is_none() {
+                        if let Some(v) = url.or(data) {
+                            self.webview.register_resource(name, v);
+                        }
                     }
                 }
                 SessionEvent::CacheScope { id, .. } => {
@@ -4658,12 +5043,16 @@ impl DmrunApp {
                     if let Some(bridge) = self.ui_bridge.as_ref() {
                         bridge.set_cache_scope(id.clone());
                     }
-                    self.webview.set_cache_scope(Some(id.clone()));
+                    if self.ui_bridge.is_none() {
+                        self.webview.set_cache_scope(Some(id.clone()));
+                    }
                     self.workspace.set_cache_scope(Some(id));
                 }
                 SessionEvent::FontResource { file, name } => {
                     self.spawn_font_resource_fetch(file.clone(), name.clone());
-                    self.webview.register_font_resource(file, name);
+                    if self.ui_bridge.is_none() {
+                        self.webview.register_font_resource(file, name);
+                    }
                 }
                 SessionEvent::Winset { control, params } => {
                     if control.trim().is_empty() {
@@ -4675,7 +5064,9 @@ impl DmrunApp {
                     } else {
                         self.record_webview_candidate(&control);
                     }
-                    self.webview.apply_winset(&control, &params);
+                    if self.ui_bridge.is_none() {
+                        self.webview.apply_winset(&control, &params);
+                    }
                     self.workspace.handle_winset(&control, &params);
                     self.pending_viewport_config = Some(self.effective_viewport_config());
                     if let Some(css) = self.workspace.map_text_style() {
@@ -4894,7 +5285,9 @@ impl DmrunApp {
                         }
                     } else {
                         self.last_skin_packet = Some(val.clone());
-                        self.webview.apply_skin_defaults(&val);
+                        if self.ui_bridge.is_none() {
+                            self.webview.apply_skin_defaults(&val);
+                        }
                         self.workspace.handle_skin_packet(&val);
                         self.assets.request_skin_fonts(&val);
                         self.pending_viewport_config = Some(self.effective_viewport_config());
@@ -5746,6 +6139,8 @@ impl DmrunApp {
                         id: prev,
                         ix: 16,
                         iy: 16,
+                        vx: None,
+                        vy: None,
                         button: "left",
                         shift,
                         ctrl,
@@ -5762,9 +6157,19 @@ impl DmrunApp {
                     &self.camera,
                     &self.assets,
                 );
-                let (id, ix, iy, is_hud) = hit
-                    .as_ref()
-                    .map_or((0, 16, 16, false), |h| (h.id, h.ix + 1, h.iy + 1, h.screen));
+                let (id, ix, iy, vx, vy, is_hud) = hit.as_ref().map_or(
+                    (0, 16, 16, None, None, false),
+                    |h| {
+                        (
+                            h.id,
+                            h.ix + 1,
+                            h.iy + 1,
+                            h.vx.map(|v| v + 1),
+                            h.vy.map(|v| v + 1),
+                            h.screen,
+                        )
+                    },
+                );
                 if id != self.stage_pointer.hover_id {
                     let prev = self.stage_pointer.hover_id;
                     self.stage_pointer.hover_id = id;
@@ -5774,6 +6179,8 @@ impl DmrunApp {
                             id: prev,
                             ix,
                             iy,
+                            vx,
+                            vy,
                             button: "left",
                             shift,
                             ctrl,
@@ -5786,6 +6193,8 @@ impl DmrunApp {
                             id,
                             ix,
                             iy,
+                            vx,
+                            vy,
                             button: "left",
                             shift,
                             ctrl,
@@ -5829,12 +6238,14 @@ impl DmrunApp {
                     drag.last_target = (id, ix, iy, sl);
                 } else if self
                     .stage_pointer
-                    .should_send_mouse_move(id, ix, iy, is_hud, now_ms)
+                    .should_send_mouse_move(id, vx.unwrap_or(ix), vy.unwrap_or(iy), is_hud, now_ms)
                 {
                     actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseMove {
                         id,
                         ix,
                         iy,
+                        vx,
+                        vy,
                         button: "left",
                         shift,
                         ctrl,
@@ -6106,11 +6517,24 @@ impl DmrunApp {
         if self.quitting {
             return;
         }
+        if self.gpu_recovery_detached.is_some() {
+            self.drive_detached_gpu_recovery(event_loop, now_s, now_ms, time_ds);
+            return;
+        }
         let Some(mut state) = self.gpu_state.take() else {
             return;
         };
         self.render_frame_with_state(event_loop, &mut state, dt, now_s, now_ms, time_ds);
-        if !self.quitting {
+        if self.quitting {
+            return;
+        }
+        if self.gpu_recovery.is_recovery_pending() || state.gpu.is_device_lost() {
+            if state.gpu.is_device_lost() {
+                self.gpu_recovery.request_recovery(false);
+            }
+            self.detach_gpu_state_for_recovery(state);
+            self.drive_detached_gpu_recovery(event_loop, now_s, now_ms, time_ds);
+        } else {
             self.gpu_state = Some(state);
         }
     }
@@ -6128,12 +6552,17 @@ impl DmrunApp {
         self.flush_pending_webview_move_with_state(state);
         let mut window_state_dirty = false;
         let mut need_bounds_sync = false;
+        let mut need_gpu_health_probe = false;
+        let mut dcomp_commit_failed = false;
         if let Some(host) = state.native_webview.as_mut() {
             for ev in host.poll_events() {
                 match ev {
                     NativeWebViewEvent::Ready => {
                         need_bounds_sync = true;
-                        host.commit();
+                        if let Err(err) = host.commit() {
+                            tracing::error!("DirectComposition Commit(ready) failed: {err}");
+                            dcomp_commit_failed = true;
+                        }
                     }
                     NativeWebViewEvent::NavigationCompleted { ok } => {
                         self.initial_webview_nav_completed = true;
@@ -6164,6 +6593,9 @@ impl DmrunApp {
                         tracing::error!(
                             "Native WebView process failed (kind={kind}, recreated={recreated}); releasing held keys and scheduling re-hydration"
                         );
+                        if kind == "gpu_process_exited" {
+                            need_gpu_health_probe = true;
+                        }
                         let mut acts = Vec::new();
                         self.workspace.release_all_keys(&mut acts);
                         self.stage_pointer.cancel_active_button(&mut acts);
@@ -6186,6 +6618,27 @@ impl DmrunApp {
                     }
                 }
             }
+            if host.take_dcomp_commit_failed() {
+                dcomp_commit_failed = true;
+            }
+            if host.take_gpu_health_check_needed() {
+                need_gpu_health_probe = true;
+            }
+        }
+        if dcomp_commit_failed {
+            self.gpu_recovery.request_recovery(true);
+        }
+        if need_gpu_health_probe || state.gpu.is_device_lost() {
+            if state.gpu.is_device_lost() {
+                self.gpu_recovery.request_recovery(dcomp_commit_failed);
+            }
+        }
+        if self.gpu_recovery.is_recovery_pending() {
+            self.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
+            if self.pending_quit {
+                self.begin_fast_quit(event_loop, Some(state));
+            }
+            return;
         }
         if need_bounds_sync {
             self.sync_window_and_webview_bounds(state);
@@ -6304,15 +6757,15 @@ impl DmrunApp {
                     if size_changed {
                         state.surface_config.width = w;
                         state.surface_config.height = h;
-                        state
-                            .surface
-                            .configure(&state.gpu.device, &state.surface_config);
+                        if !self.safe_configure_surface(state) {
+                            return;
+                        }
                     }
                     if let Some(host) = state.native_webview.as_mut() {
                         host.set_map_scale(1.0, 1.0);
                         let _ = host.resize(w, h, self.cached_scale_factor);
-                        if size_changed && !host.is_ready() {
-                            host.commit();
+                        if size_changed && !host.is_ready() && !self.safe_dcomp_commit(host) {
+                            return;
                         }
                     }
                 }
@@ -6344,17 +6797,17 @@ impl DmrunApp {
                     if size_changed {
                         state.surface_config.width = w;
                         state.surface_config.height = h;
-                        state
-                            .surface
-                            .configure(&state.gpu.device, &state.surface_config);
+                        if !self.safe_configure_surface(state) {
+                            return;
+                        }
                         self.swapchain_dirty = true;
                         self.static_present_count = 0;
                     }
                     if let Some(host) = state.native_webview.as_mut() {
                         host.set_map_scale(1.0, 1.0);
                         let _ = host.resize(w, h, self.cached_scale_factor);
-                        if size_changed && !host.is_ready() {
-                            host.commit();
+                        if size_changed && !host.is_ready() && !self.safe_dcomp_commit(host) {
+                            return;
                         }
                     }
                 }
@@ -6366,12 +6819,14 @@ impl DmrunApp {
         ) {
             state.surface_config.width = rw;
             state.surface_config.height = rh;
-            state
-                .surface
-                .configure(&state.gpu.device, &state.surface_config);
+            if !self.safe_configure_surface(state) {
+                return;
+            }
             if let Some(host) = state.native_webview.as_ref() {
                 host.set_map_scale(1.0, 1.0);
-                host.commit();
+                if !self.safe_dcomp_commit(host) {
+                    return;
+                }
             }
             self.swapchain_dirty = true;
             self.static_present_count = 0;
@@ -6384,7 +6839,7 @@ impl DmrunApp {
             self.pending_release_gpu_caches = false;
             if let Some(comp) = state.compositor.as_mut() {
                 comp.release_transient_caches(&state.gpu.device);
-            } else {
+            } else if !state.gpu.is_device_lost() {
                 state.gpu.device.poll(wgpu::Maintain::Poll);
             }
             self.swapchain_dirty = true;
@@ -6398,11 +6853,13 @@ impl DmrunApp {
             );
             if state.surface_config.present_mode != desired_mode {
                 state.surface_config.present_mode = desired_mode;
-                state
-                    .surface
-                    .configure(&state.gpu.device, &state.surface_config);
+                if !self.safe_configure_surface(state) {
+                    return;
+                }
                 if let Some(host) = state.native_webview.as_ref() {
-                    host.commit();
+                    if !self.safe_dcomp_commit(host) {
+                        return;
+                    }
                 }
                 self.swapchain_dirty = true;
                 self.static_present_count = 0;
@@ -6420,7 +6877,9 @@ impl DmrunApp {
         if let Some(host) = state.native_webview.as_mut() {
             if !host.is_visible() {
                 let _ = host.set_visible(true);
-                host.commit();
+                if !self.safe_dcomp_commit(host) {
+                    return;
+                }
             }
         }
 
@@ -6478,7 +6937,7 @@ impl DmrunApp {
                 width: win_w,
                 height: win_h,
             };
-            if self.last_webview_viewport != Some(wv_vp) {
+            if self.ui_bridge.is_none() && self.last_webview_viewport != Some(wv_vp) {
                 self.last_webview_viewport = Some(wv_vp);
                 self.webview.set_viewport(wv_vp);
             }
@@ -6491,8 +6950,26 @@ impl DmrunApp {
             || state.surface_config.height == 0
         {
             self.maybe_reveal_initial_window(state);
-            state.gpu.device.poll(wgpu::Maintain::Poll);
-            self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
+            if state.pending_gpu_frames.load(Ordering::Acquire) > 0 && !state.gpu.is_device_lost() {
+                state.gpu.device.poll(wgpu::Maintain::Poll);
+            }
+            let sleep = if matches!(self.screen, AppScreen::Launcher) {
+                self.launcher_idle_interval()
+            } else {
+                Duration::from_millis(50)
+            };
+            self.next_redraw_at = Some(Instant::now() + sleep);
+            return;
+        }
+
+        // Idle Launcher parking: once the static solid backdrop has presented to all swapchain
+        // buffers, avoid 60 Hz wakeups and skip DX12 `device.poll` completely while no GPU frames
+        // are in flight so an idle Launcher behind a running game stays isolated from GPU contention.
+        if self.is_launcher_gpu_idle(state) {
+            if state.pending_gpu_frames.load(Ordering::Acquire) > 0 && !state.gpu.is_device_lost() {
+                state.gpu.device.poll(wgpu::Maintain::Poll);
+            }
+            self.next_redraw_at = Some(Instant::now() + self.launcher_idle_interval());
             return;
         }
 
@@ -6647,21 +7124,39 @@ impl DmrunApp {
                 // In Launcher mode (and while a newly launched game window awaits its first
                 // server view frame), the transparent WebView covers the chrome; present the
                 // solid backdrop immediately so the window reveals without blocking on DX12
-                // shader compilation, then idle at ~0% GPU until the first view arrives.
+                // shader compilation, then park cleanly at low frequency with zero GPU polling.
                 if !self.swapchain_dirty && self.static_present_count >= 2 {
                     self.maybe_reveal_initial_window(state);
-                    state.gpu.device.poll(wgpu::Maintain::Poll);
-                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                    if state.pending_gpu_frames.load(Ordering::Acquire) > 0
+                        && !state.gpu.is_device_lost()
+                    {
+                        state.gpu.device.poll(wgpu::Maintain::Poll);
+                    }
+                    let sleep = if matches!(self.screen, AppScreen::Launcher) {
+                        self.launcher_idle_interval()
+                    } else {
+                        Duration::from_millis(16)
+                    };
+                    self.next_redraw_at = Some(Instant::now() + sleep);
+                    return;
+                }
+                if state.gpu.is_device_lost() {
+                    self.gpu_recovery.request_recovery(false);
                     return;
                 }
                 let surface_texture = match state.surface.get_current_texture() {
                     Ok(tex) => tex,
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                        state
-                            .surface
-                            .configure(&state.gpu.device, &state.surface_config);
-                        if let Some(host) = state.native_webview.as_ref() {
-                            host.commit();
+                        if state.gpu.is_device_lost() || self.gpu_recovery.record_surface_error() {
+                            self.gpu_recovery.request_recovery(false);
+                            self.maybe_reveal_initial_window_ex(state, true);
+                            self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
+                            return;
+                        }
+                        if self.safe_configure_surface(state) {
+                            if let Some(host) = state.native_webview.as_ref() {
+                                self.safe_dcomp_commit(host);
+                            }
                         }
                         self.swapchain_dirty = true;
                         self.static_present_count = 0;
@@ -6670,14 +7165,28 @@ impl DmrunApp {
                         return;
                     }
                     Err(wgpu::SurfaceError::Timeout) => {
+                        if state.gpu.is_device_lost() || self.gpu_recovery.record_surface_error() {
+                            self.gpu_recovery.request_recovery(false);
+                        }
                         self.maybe_reveal_initial_window_ex(state, true);
-                        self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                        self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
+                        return;
+                    }
+                    Err(wgpu::SurfaceError::OutOfMemory) => {
+                        tracing::error!("Surface acquire OOM in Launcher backdrop; triggering GPU recovery");
+                        state.gpu.mark_device_lost();
+                        self.gpu_recovery.request_recovery(false);
+                        self.maybe_reveal_initial_window_ex(state, true);
+                        self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
                         return;
                     }
                     Err(e) => {
                         tracing::error!("Surface acquire error: {e}");
+                        if state.gpu.is_device_lost() || self.gpu_recovery.record_surface_error() {
+                            self.gpu_recovery.request_recovery(false);
+                        }
                         self.maybe_reveal_initial_window_ex(state, true);
-                        self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                        self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
                         return;
                     }
                 };
@@ -6723,12 +7232,21 @@ impl DmrunApp {
                     &state.pending_gpu_frames,
                 );
                 surface_texture.present();
+                self.gpu_recovery.record_present_success(Instant::now());
                 self.initial_dark_frame_presented = true;
                 self.maybe_reveal_initial_window(state);
                 state.gpu.device.poll(wgpu::Maintain::Poll);
                 self.swapchain_dirty = false;
                 self.static_present_count = self.static_present_count.saturating_add(1);
-                self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                let next_sleep = if matches!(self.screen, AppScreen::Launcher)
+                    && self.static_present_count >= 2
+                    && self.pending_initial_reveal.is_none()
+                {
+                    self.launcher_idle_interval()
+                } else {
+                    Duration::from_millis(16)
+                };
+                self.next_redraw_at = Some(Instant::now() + next_sleep);
                 return;
             }
             let mut freshly_created_compositor = false;
@@ -6824,9 +7342,19 @@ impl DmrunApp {
                 self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
                 return;
             }
+            if state.gpu.is_device_lost() {
+                self.gpu_recovery.request_recovery(false);
+                return;
+            }
             let surface_texture = match state.surface.get_current_texture() {
                 Ok(tex) => tex,
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                    if state.gpu.is_device_lost() || self.gpu_recovery.record_surface_error() {
+                        self.gpu_recovery.request_recovery(false);
+                        self.maybe_reveal_initial_window_ex(state, true);
+                        self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
+                        return;
+                    }
                     self.swapchain_resize_debouncer.clear();
                     if let Some((lw, lh)) = self.live_window_phys_size {
                         if lw > 0 && lh > 0 {
@@ -6834,12 +7362,11 @@ impl DmrunApp {
                             state.surface_config.height = lh;
                         }
                     }
-                    state
-                        .surface
-                        .configure(&state.gpu.device, &state.surface_config);
-                    if let Some(host) = state.native_webview.as_ref() {
-                        host.set_map_scale(1.0, 1.0);
-                        host.commit();
+                    if self.safe_configure_surface(state) {
+                        if let Some(host) = state.native_webview.as_ref() {
+                            host.set_map_scale(1.0, 1.0);
+                            self.safe_dcomp_commit(host);
+                        }
                     }
                     self.swapchain_dirty = true;
                     self.static_present_count = 0;
@@ -6848,14 +7375,28 @@ impl DmrunApp {
                     return;
                 }
                 Err(wgpu::SurfaceError::Timeout) => {
+                    if state.gpu.is_device_lost() || self.gpu_recovery.record_surface_error() {
+                        self.gpu_recovery.request_recovery(false);
+                    }
                     self.maybe_reveal_initial_window_ex(state, true);
-                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
+                    return;
+                }
+                Err(wgpu::SurfaceError::OutOfMemory) => {
+                    tracing::error!("Surface acquire OOM in game frame; triggering GPU recovery");
+                    state.gpu.mark_device_lost();
+                    self.gpu_recovery.request_recovery(false);
+                    self.maybe_reveal_initial_window_ex(state, true);
+                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
                     return;
                 }
                 Err(e) => {
                     tracing::error!("Surface acquire error: {e}");
+                    if state.gpu.is_device_lost() || self.gpu_recovery.record_surface_error() {
+                        self.gpu_recovery.request_recovery(false);
+                    }
                     self.maybe_reveal_initial_window_ex(state, true);
-                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
                     return;
                 }
             };
@@ -6908,6 +7449,7 @@ impl DmrunApp {
                 &state.pending_gpu_frames,
             );
             surface_texture.present();
+            self.gpu_recovery.record_present_success(Instant::now());
             self.initial_dark_frame_presented = true;
             self.maybe_reveal_initial_window(state);
             state.gpu.device.poll(wgpu::Maintain::Poll);
@@ -6947,28 +7489,51 @@ impl DmrunApp {
             .ctx
             .set_zoom_factor(self.config.ui_scale.clamp(0.85, 1.60));
 
+        if state.gpu.is_device_lost() {
+            self.gpu_recovery.request_recovery(false);
+            return;
+        }
         let surface_texture = match state.surface.get_current_texture() {
             Ok(tex) => tex,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                state
-                    .surface
-                    .configure(&state.gpu.device, &state.surface_config);
-                if let Some(host) = state.native_webview.as_ref() {
-                    host.commit();
+                if state.gpu.is_device_lost() || self.gpu_recovery.record_surface_error() {
+                    self.gpu_recovery.request_recovery(false);
+                    self.maybe_reveal_initial_window_ex(state, true);
+                    self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
+                    return;
+                }
+                if self.safe_configure_surface(state) {
+                    if let Some(host) = state.native_webview.as_ref() {
+                        self.safe_dcomp_commit(host);
+                    }
                 }
                 self.maybe_reveal_initial_window_ex(state, true);
                 self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
                 return;
             }
             Err(wgpu::SurfaceError::Timeout) => {
+                if state.gpu.is_device_lost() || self.gpu_recovery.record_surface_error() {
+                    self.gpu_recovery.request_recovery(false);
+                }
                 self.maybe_reveal_initial_window_ex(state, true);
-                self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
+                return;
+            }
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                tracing::error!("Surface acquire OOM in egui fallback; triggering GPU recovery");
+                state.gpu.mark_device_lost();
+                self.gpu_recovery.request_recovery(false);
+                self.maybe_reveal_initial_window_ex(state, true);
+                self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
                 return;
             }
             Err(e) => {
                 tracing::error!("Surface acquire error: {e}");
+                if state.gpu.is_device_lost() || self.gpu_recovery.record_surface_error() {
+                    self.gpu_recovery.request_recovery(false);
+                }
                 self.maybe_reveal_initial_window_ex(state, true);
-                self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                self.next_redraw_at = Some(Instant::now() + Duration::from_millis(50));
                 return;
             }
         };
@@ -7184,6 +7749,7 @@ impl DmrunApp {
             &state.pending_gpu_frames,
         );
         surface_texture.present();
+        self.gpu_recovery.record_present_success(Instant::now());
         self.initial_dark_frame_presented = true;
         self.maybe_reveal_initial_window(state);
         self.last_rendered_at = Some(frame_start);
@@ -7216,14 +7782,13 @@ impl DmrunApp {
             );
             if state.surface_config.present_mode != desired_mode {
                 state.surface_config.present_mode = desired_mode;
-                state
-                    .surface
-                    .configure(&state.gpu.device, &state.surface_config);
-                if let Some(host) = state.native_webview.as_ref() {
-                    host.commit();
+                if self.safe_configure_surface(state) {
+                    if let Some(host) = state.native_webview.as_ref() {
+                        self.safe_dcomp_commit(host);
+                    }
+                    self.frame_clock.reset();
+                    tracing::info!("Updated swapchain present mode to {:?}", desired_mode);
                 }
-                self.frame_clock.reset();
-                tracing::info!("Updated swapchain present mode to {:?}", desired_mode);
             }
             let render_copy = self.config.render.clone();
             let audio_copy = self.config.audio.clone();
@@ -7358,7 +7923,7 @@ impl DmrunApp {
         if let Some(host) = state.native_webview.as_mut() {
             if !host.is_visible() {
                 let _ = host.set_visible(true);
-                host.commit();
+                self.safe_dcomp_commit(host);
             }
         }
     }
@@ -7857,20 +8422,8 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
         let dcomp_result = native_webview
             .as_ref()
             .and_then(|h| h.map_composition_visual_ptr())
-            .map(|visual_ptr| {
-                let instance = GpuContext::create_instance_for_backends(wgpu::Backends::DX12);
-                let surface = unsafe {
-                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
-                        visual_ptr,
-                    ))
-                }
-                .map_err(|e| e.to_string())?;
-                let gpu = GpuContext::initialize_from_instance_with_preference(
-                    instance,
-                    Some(&surface),
-                    &gpu_pref,
-                )?;
-                Ok::<_, String>((gpu, surface))
+            .map(|_| {
+                create_gpu_and_surface_for_window(&window, native_webview.as_ref(), &gpu_pref)
             });
         #[cfg(not(all(target_os = "windows", feature = "webview")))]
         let dcomp_result: Option<Result<(GpuContext, wgpu::Surface<'static>), String>> = None;
@@ -7978,7 +8531,10 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
         };
         surface.configure(&gpu.device, &surface_config);
         if let Some(host) = &native_webview {
-            host.commit();
+            if let Err(err) = host.commit() {
+                tracing::error!("Initial DirectComposition Commit failed: {err}");
+                self.gpu_recovery.request_recovery(true);
+            }
         }
 
         let initial_os_theme = window.theme();
@@ -8325,6 +8881,8 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 self.swapchain_dirty = true;
                 self.static_present_count = 0;
                 self.next_redraw_at = None;
+                let mut need_gpu_recovery = false;
+                let mut need_dcomp_recovery = false;
                 if let Some(state) = self.gpu_state.as_mut() {
                     let inner = state.window.inner_size();
                     #[cfg(all(target_os = "windows", feature = "webview"))]
@@ -8341,14 +8899,26 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                         if size_changed {
                             state.surface_config.width = w;
                             state.surface_config.height = h;
-                            state
-                                .surface
-                                .configure(&state.gpu.device, &state.surface_config);
+                            if self.gpu_recovery.is_recovery_pending() || state.gpu.is_device_lost() {
+                                need_gpu_recovery = true;
+                            } else {
+                                state
+                                    .surface
+                                    .configure(&state.gpu.device, &state.surface_config);
+                                if state.gpu.is_device_lost() {
+                                    need_gpu_recovery = true;
+                                }
+                            }
                         }
                         if let Some(host) = state.native_webview.as_mut() {
                             let _ = host.resize(w, h, scale_factor);
                             if size_changed && !host.is_ready() {
-                                host.commit();
+                                if let Err(err) = host.commit() {
+                                    tracing::error!(
+                                        "DirectComposition Commit(scale_factor) failed: {err}"
+                                    );
+                                    need_dcomp_recovery = true;
+                                }
                             }
                         }
                     }
@@ -8356,6 +8926,9 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                         egui.ctx.set_zoom_factor(self.config.ui_scale);
                     }
                     state.window.request_redraw();
+                }
+                if need_gpu_recovery || need_dcomp_recovery {
+                    self.gpu_recovery.request_recovery(need_dcomp_recovery);
                 }
             }
             WindowEvent::ThemeChanged(theme) => {
@@ -8401,6 +8974,10 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                         state.window.is_maximized(),
                         state.window.fullscreen().is_some(),
                     ));
+                } else if let Some(detached) = self.gpu_recovery_detached.as_mut() {
+                    if new_size.width > 0 && new_size.height > 0 {
+                        detached.last_surface_size = (new_size.width, new_size.height);
+                    }
                 }
                 if let Some((maximized, fullscreen)) = resized_window_state {
                     let state_changed = self.window_maximized != maximized
@@ -8463,8 +9040,20 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
         if now >= due {
             if let Some(state) = self.gpu_state.as_ref() {
                 state.window.request_redraw();
+            } else if let Some(detached) = self.gpu_recovery_detached.as_ref() {
+                detached.window.request_redraw();
             }
-            let wakeup = if matches!(self.screen, AppScreen::Workspace) && self.current_view.is_some() {
+            let launcher_idle = self
+                .gpu_state
+                .as_ref()
+                .is_some_and(|s| self.is_launcher_gpu_idle(s));
+            let wakeup = if self.gpu_recovery_detached.is_some()
+                || self.gpu_recovery.is_recovery_pending()
+            {
+                Duration::from_millis(100)
+            } else if launcher_idle {
+                self.launcher_idle_interval()
+            } else if matches!(self.screen, AppScreen::Workspace) && self.current_view.is_some() {
                 let effective_vsync =
                     effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps);
                 let low_vram = self.cached_gpu_info.is_low_vram();
@@ -12301,6 +12890,8 @@ mod tests {
             id,
             ix: 15,
             iy: 15,
+            vx: None,
+            vy: None,
             screen,
             plane: if screen { 20 } else { 0 },
             layer: 4.0,
@@ -12992,5 +13583,25 @@ mod tests {
         if let Some(bridge) = app.ui_bridge.take() {
             bridge.shutdown();
         }
+    }
+
+    #[test]
+    fn launcher_idle_interval_parks_at_250ms_focused_and_500ms_background() {
+        assert_eq!(
+            compute_launcher_idle_interval(true, false, false),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            compute_launcher_idle_interval(false, false, false),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            compute_launcher_idle_interval(true, true, false),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            compute_launcher_idle_interval(false, false, true),
+            Duration::from_millis(60)
+        );
     }
 }

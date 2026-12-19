@@ -25,7 +25,10 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -297,6 +300,10 @@ const IME_SEND_TIMEOUT_MS: u32 = 50;
 
 const PROCESS_FAILED_WINDOW: Duration = Duration::from_secs(60);
 const PROCESS_FAILED_MAX_RECOVERIES: usize = 6;
+/// Safety upper bound for suppressing synchronous `SendMouseInput`/`MoveFocus` calls while
+/// WebView2 is reloading after a GPU/renderer `ProcessFailed` event (cleared immediately on
+/// `NavigationCompleted` or `finish_composition_setup`).
+const PROCESS_RECOVERY_INPUT_SUPPRESS: Duration = Duration::from_secs(5);
 
 enum PendingContent {
     Url(String),
@@ -304,6 +311,8 @@ enum PendingContent {
 }
 
 struct AsyncWebViewState {
+    dcomp_device: IDCompositionDesktopDevice,
+    ui_visual: IDCompositionVisual,
     env: Option<ICoreWebView2Environment>,
     comp_controller: Option<ICoreWebView2CompositionController>,
     controller: Option<ICoreWebView2Controller>,
@@ -322,6 +331,9 @@ struct AsyncWebViewState {
     enable_devtools: bool,
     ready: bool,
     recovering: bool,
+    input_suppressed_until: Option<Instant>,
+    gpu_health_check_needed: Arc<AtomicBool>,
+    dcomp_commit_failed: Arc<AtomicBool>,
     crash_limiter: ProcessCrashRateLimiter,
     last_system_cursor_id: Option<u32>,
     events: VecDeque<NativeWebViewEvent>,
@@ -331,12 +343,14 @@ struct AsyncWebViewState {
 pub struct WindowsDCompHost {
     hwnd: HWND,
     dcomp_device: IDCompositionDesktopDevice,
-    _dcomp_target: IDCompositionTarget,
+    dcomp_target: Option<IDCompositionTarget>,
     _root_visual: IDCompositionVisual,
     map_visual: IDCompositionVisual,
     map_scale_transform: Option<IDCompositionScaleTransform>,
     last_map_scale: Cell<(u32, u32)>,
     _ui_visual: IDCompositionVisual,
+    gpu_health_check_needed: Arc<AtomicBool>,
+    dcomp_commit_failed: Arc<AtomicBool>,
     state: Rc<RefCell<AsyncWebViewState>>,
 }
 
@@ -446,7 +460,11 @@ impl WindowsDCompHost {
             .initial_url
             .as_deref()
             .and_then(extract_loopback_origin);
+        let gpu_health_check_needed = Arc::new(AtomicBool::new(false));
+        let dcomp_commit_failed = Arc::new(AtomicBool::new(false));
         let state = Rc::new(RefCell::new(AsyncWebViewState {
+            dcomp_device: dcomp_device.clone(),
+            ui_visual: ui_visual.clone(),
             env: None,
             comp_controller: None,
             controller: None,
@@ -465,6 +483,9 @@ impl WindowsDCompHost {
             enable_devtools: config.enable_devtools,
             ready: false,
             recovering: false,
+            input_suppressed_until: None,
+            gpu_health_check_needed: Arc::clone(&gpu_health_check_needed),
+            dcomp_commit_failed: Arc::clone(&dcomp_commit_failed),
             crash_limiter: ProcessCrashRateLimiter::new(
                 PROCESS_FAILED_WINDOW,
                 PROCESS_FAILED_MAX_RECOVERIES,
@@ -474,18 +495,20 @@ impl WindowsDCompHost {
         }));
 
         // 2. Non-blocking WebView2 Environment -> CompositionController creation on STA message loop.
-        start_webview2_environment_creation(hwnd, &state, &ui_visual, &dcomp_device)?;
+        start_webview2_environment_creation(hwnd, &state)?;
 
         let map_scale_transform = unsafe { dcomp_device.CreateScaleTransform().ok() };
         Ok(Self {
             hwnd,
             dcomp_device,
-            _dcomp_target: dcomp_target,
+            dcomp_target: Some(dcomp_target),
             _root_visual: root_visual,
             map_visual,
             map_scale_transform,
             last_map_scale: Cell::new((1.0f32.to_bits(), 1.0f32.to_bits())),
             _ui_visual: ui_visual,
+            gpu_health_check_needed,
+            dcomp_commit_failed,
             state,
         })
     }
@@ -493,6 +516,132 @@ impl WindowsDCompHost {
     /// Raw `IDCompositionVisual*` pointer for `wgpu::SurfaceTargetUnsafe::CompositionVisual`.
     pub fn map_composition_visual_ptr(&self) -> *mut c_void {
         self.map_visual.as_raw()
+    }
+
+    /// Returns `true` (and clears the latch) if WebView2 reported a GPU process exit or
+    /// DirectComposition commit failure warranting an immediate DX12/DComp health check.
+    pub fn take_gpu_health_check_needed(&self) -> bool {
+        self.gpu_health_check_needed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns `true` (and clears the latch) if any `IDCompositionDesktopDevice::Commit()` call
+    /// returned an `HRESULT` error since the last check.
+    pub fn take_dcomp_commit_failed(&self) -> bool {
+        self.dcomp_commit_failed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Detach the bound DX12 swapchain from `map_visual` and reset any live-resize scale
+    /// transform before dropping/recreating the DX12 device after GPU device loss.
+    pub fn detach_map_visual_content(&self) -> Result<(), String> {
+        unsafe {
+            let _ = self.map_visual.SetContent(None::<&IUnknown>);
+            let _ = self
+                .map_visual
+                .SetTransform(None::<&IDCompositionTransform>);
+        }
+        self.last_map_scale
+            .set((1.0f32.to_bits(), 1.0f32.to_bits()));
+        self.commit()
+    }
+
+    /// Rebuild the DirectComposition desktop device, HWND target, and 2-visual tree in place
+    /// after a DWM reset or `Commit()` failure without hiding the top-level HWND.
+    pub fn rebuild_dcomp_tree(&mut self) -> Result<(), String> {
+        let comp_opt = self.state.borrow().comp_controller.clone();
+        if let Some(ref comp) = comp_opt {
+            unsafe {
+                let _ = comp.SetRootVisualTarget(None::<&IUnknown>);
+            }
+        }
+        unsafe {
+            let _ = self.map_visual.SetContent(None::<&IUnknown>);
+        }
+        // Release the existing HWND composition target BEFORE creating a new one for `self.hwnd`
+        // so DirectComposition does not fail with DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED.
+        let _ = self.dcomp_target.take();
+        unsafe {
+            let _ = self.dcomp_device.Commit();
+        }
+
+        let new_dcomp_device: IDCompositionDesktopDevice = unsafe {
+            DCompositionCreateDevice2(None::<&IUnknown>)
+                .map_err(|e| format!("DCompositionCreateDevice2(rebuild) failed: {e}"))?
+        };
+        let new_dcomp_target: IDCompositionTarget = unsafe {
+            new_dcomp_device
+                .CreateTargetForHwnd(self.hwnd, true)
+                .map_err(|e| format!("CreateTargetForHwnd(rebuild) failed: {e}"))?
+        };
+        let root_v2: IDCompositionVisual2 = unsafe {
+            new_dcomp_device
+                .CreateVisual()
+                .map_err(|e| format!("CreateVisual(root, rebuild) failed: {e}"))?
+        };
+        let map_v2: IDCompositionVisual2 = unsafe {
+            new_dcomp_device
+                .CreateVisual()
+                .map_err(|e| format!("CreateVisual(map, rebuild) failed: {e}"))?
+        };
+        let ui_v2: IDCompositionVisual2 = unsafe {
+            new_dcomp_device
+                .CreateVisual()
+                .map_err(|e| format!("CreateVisual(ui, rebuild) failed: {e}"))?
+        };
+        let new_root_visual: IDCompositionVisual = root_v2
+            .cast()
+            .map_err(|e| format!("cast root visual(rebuild) failed: {e}"))?;
+        let new_map_visual: IDCompositionVisual = map_v2
+            .cast()
+            .map_err(|e| format!("cast map visual(rebuild) failed: {e}"))?;
+        let new_ui_visual: IDCompositionVisual = ui_v2
+            .cast()
+            .map_err(|e| format!("cast ui visual(rebuild) failed: {e}"))?;
+
+        unsafe {
+            new_root_visual
+                .AddVisual(&new_map_visual, false, None::<&IDCompositionVisual>)
+                .map_err(|e| format!("AddVisual(map, rebuild) failed: {e}"))?;
+            new_root_visual
+                .AddVisual(&new_ui_visual, true, &new_map_visual)
+                .map_err(|e| format!("AddVisual(ui, rebuild) failed: {e}"))?;
+            new_dcomp_target
+                .SetRoot(&new_root_visual)
+                .map_err(|e| format!("IDCompositionTarget::SetRoot(rebuild) failed: {e}"))?;
+            new_dcomp_device
+                .Commit()
+                .map_err(|e| format!("IDCompositionDesktopDevice::Commit(rebuild) failed: {e}"))?;
+        }
+
+        let new_map_scale_transform = unsafe { new_dcomp_device.CreateScaleTransform().ok() };
+        self.dcomp_device = new_dcomp_device.clone();
+        self.dcomp_target = Some(new_dcomp_target);
+        self._root_visual = new_root_visual;
+        self.map_visual = new_map_visual;
+        self.map_scale_transform = new_map_scale_transform;
+        self.last_map_scale
+            .set((1.0f32.to_bits(), 1.0f32.to_bits()));
+        self._ui_visual = new_ui_visual.clone();
+        self.dcomp_commit_failed.store(false, Ordering::Release);
+
+        {
+            let mut st = self.state.borrow_mut();
+            st.dcomp_device = new_dcomp_device;
+            st.ui_visual = new_ui_visual.clone();
+        }
+
+        if let Some(comp) = comp_opt {
+            let target_unk: IUnknown = new_ui_visual
+                .cast()
+                .map_err(|e| format!("Cast rebuilt ui_visual to IUnknown failed: {e}"))?;
+            unsafe {
+                if let Err(e) = comp.SetRootVisualTarget(&target_unk) {
+                    tracing::warn!("SetRootVisualTarget on rebuilt DComp visual failed: {e}");
+                }
+            }
+            self.commit()?;
+        }
+        tracing::info!("Rebuilt DirectComposition visual tree cleanly");
+        Ok(())
     }
 
     /// Apply a hardware DirectComposition scale transform to the bottom `wgpu` swapchain visual.
@@ -519,7 +668,9 @@ impl WindowsDCompHost {
                     .SetTransform(None::<&IDCompositionTransform>);
             }
             self.last_map_scale.set(key);
-            self.commit();
+            if let Err(err) = self.commit() {
+                tracing::warn!("{err}");
+            }
             return;
         }
         if let Some(ref tx) = self.map_scale_transform {
@@ -531,54 +682,87 @@ impl WindowsDCompHost {
                 let _ = self.map_visual.SetTransform(tx);
             }
             self.last_map_scale.set(key);
-            self.commit();
+            if let Err(err) = self.commit() {
+                tracing::warn!("{err}");
+            }
         }
     }
 
     /// Commit pending DirectComposition visual tree changes (call immediately after `surface.configure`).
-    pub fn commit(&self) {
+    ///
+    /// Propagates `HRESULT` errors and latches `dcomp_commit_failed` so the host can trigger
+    /// clean DirectComposition / DX12 recovery instead of silently ignoring DWM failures.
+    pub fn commit(&self) -> Result<(), String> {
         unsafe {
-            let _ = self.dcomp_device.Commit();
+            self.dcomp_device.Commit().map_err(|e| {
+                self.dcomp_commit_failed.store(true, Ordering::Release);
+                self.gpu_health_check_needed.store(true, Ordering::Release);
+                format!("IDCompositionDesktopDevice::Commit failed: {e}")
+            })
         }
     }
 
     pub fn navigate(&mut self, url: &str) -> Result<(), String> {
-        let mut st = self.state.borrow_mut();
-        st.last_url = Some(url.to_string());
-        if st.allowed_origin.is_none() {
-            st.allowed_origin = extract_loopback_origin(url);
-        }
-        if let Some(wv) = st.webview.clone() {
+        // Clone COM interface and release `RefCell` borrow BEFORE calling into WebView2 so
+        // synchronous re-entrant callbacks (e.g. NavigationStarting) can never panic with BorrowMutError.
+        let wv_opt = {
+            let mut st = self.state.borrow_mut();
+            st.last_url = Some(url.to_string());
+            if st.allowed_origin.is_none() {
+                st.allowed_origin = extract_loopback_origin(url);
+            }
+            if let Some(wv) = st.webview.clone() {
+                Some(wv)
+            } else {
+                st.pending_content = Some(PendingContent::Url(url.to_string()));
+                None
+            }
+        };
+        if let Some(wv) = wv_opt {
             let url_h = HSTRING::from(url);
             unsafe {
                 wv.Navigate(PCWSTR(url_h.as_ptr()))
                     .map_err(|e| format!("ICoreWebView2::Navigate failed: {e}"))?;
             }
-            st.pending_content = None;
-        } else {
-            st.pending_content = Some(PendingContent::Url(url.to_string()));
+            self.state.borrow_mut().pending_content = None;
         }
         Ok(())
     }
 
     pub fn navigate_html(&mut self, html: &str) -> Result<(), String> {
-        let mut st = self.state.borrow_mut();
-        if let Some(wv) = st.webview.clone() {
+        let wv_opt = {
+            let mut st = self.state.borrow_mut();
+            if let Some(wv) = st.webview.clone() {
+                Some(wv)
+            } else {
+                st.pending_content = Some(PendingContent::Html(html.to_string()));
+                None
+            }
+        };
+        if let Some(wv) = wv_opt {
             let html_h = HSTRING::from(html);
             unsafe {
                 wv.NavigateToString(PCWSTR(html_h.as_ptr()))
                     .map_err(|e| format!("ICoreWebView2::NavigateToString failed: {e}"))?;
             }
-            st.pending_content = None;
-        } else {
-            st.pending_content = Some(PendingContent::Html(html.to_string()));
+            self.state.borrow_mut().pending_content = None;
         }
         Ok(())
     }
 
     pub fn eval_js(&mut self, script: &str) -> Result<(), String> {
-        let mut st = self.state.borrow_mut();
-        if let Some(wv) = st.webview.clone() {
+        let wv_opt = {
+            let mut st = self.state.borrow_mut();
+            if let Some(wv) = st.webview.clone() {
+                Some(wv)
+            } else {
+                if st.pending_scripts.len() < 64 {
+                    st.pending_scripts.push_back(script.to_string());
+                }
+                None
+            }
+        };
+        if let Some(wv) = wv_opt {
             let js_h = HSTRING::from(script);
             unsafe {
                 wv.ExecuteScript(
@@ -586,10 +770,6 @@ impl WindowsDCompHost {
                     None::<&ICoreWebView2ExecuteScriptCompletedHandler>,
                 )
                 .map_err(|e| format!("ICoreWebView2::ExecuteScript failed: {e}"))?;
-            }
-        } else {
-            if st.pending_scripts.len() < 64 {
-                st.pending_scripts.push_back(script.to_string());
             }
         }
         Ok(())
@@ -624,7 +804,7 @@ impl WindowsDCompHost {
                     let _ = SetFocus(Some(self.hwnd));
                 }
             }
-            self.commit();
+            self.commit()?;
         }
         Ok(())
     }
@@ -658,14 +838,15 @@ impl WindowsDCompHost {
             unsafe {
                 let _ = ctrl.NotifyParentWindowPositionChanged();
             }
-            self.commit();
+            self.commit()?;
         }
         Ok(())
     }
 
     /// Notify WebView2 that the parent top-level HWND moved (keeps IME/select popups aligned).
     pub fn notify_window_moved(&self) {
-        if let Some(ctrl) = self.state.borrow().controller.clone() {
+        let ctrl = self.state.borrow().controller.clone();
+        if let Some(ctrl) = ctrl {
             unsafe {
                 let _ = ctrl.NotifyParentWindowPositionChanged();
             }
@@ -679,16 +860,21 @@ impl WindowsDCompHost {
         phys_y: f32,
         mods: WebViewModifierKeys,
     ) -> Result<(), String> {
-        let (comp_opt, ctrl_opt, visible, webview_has_focus) = {
+        let (comp_opt, ctrl_opt, visible, webview_has_focus, suppressed) = {
             let st = self.state.borrow();
+            let suppressed = st.recovering
+                || st
+                    .input_suppressed_until
+                    .is_some_and(|until| Instant::now() < until);
             (
                 st.comp_controller.clone(),
                 st.controller.clone(),
                 st.visible,
                 st.webview_has_focus,
+                suppressed,
             )
         };
-        if !visible {
+        if !visible || suppressed {
             return Ok(());
         }
         let Some(comp) = comp_opt else {
@@ -796,11 +982,15 @@ impl WindowsDCompHost {
     }
 
     pub fn forward_focus(&mut self, focused: bool) -> Result<(), String> {
-        let (controller, visible) = {
+        let (controller, visible, suppressed) = {
             let st = self.state.borrow();
-            (st.controller.clone(), st.visible)
+            let suppressed = st.recovering
+                || st
+                    .input_suppressed_until
+                    .is_some_and(|until| Instant::now() < until);
+            (st.controller.clone(), st.visible, suppressed)
         };
-        if focused && visible && self.is_parent_window_foreground() {
+        if focused && visible && !suppressed && self.is_parent_window_foreground() {
             if let Some(ctrl) = controller {
                 unsafe {
                     let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
@@ -1029,8 +1219,6 @@ fn apply_bounds_and_scale(
 fn start_webview2_environment_creation(
     hwnd: HWND,
     state: &Rc<RefCell<AsyncWebViewState>>,
-    ui_visual: &IDCompositionVisual,
-    dcomp_device: &IDCompositionDesktopDevice,
 ) -> Result<(), String> {
     let (user_data_dir, browser_args) = {
         let st = state.borrow();
@@ -1046,13 +1234,12 @@ fn start_webview2_environment_creation(
     let env_opts_iface: ICoreWebView2EnvironmentOptions = env_opts.into();
 
     let state_env = Rc::clone(state);
-    let ui_visual_env = ui_visual.clone();
-    let dcomp_env = dcomp_device.clone();
     let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |hr, env_opt| {
             if let Err(err) = hr {
                 let mut st = state_env.borrow_mut();
                 st.recovering = false;
+                st.input_suppressed_until = None;
                 st.events.push_back(NativeWebViewEvent::Error(format!(
                     "CreateCoreWebView2EnvironmentWithOptions failed: {err}"
                 )));
@@ -1061,6 +1248,7 @@ fn start_webview2_environment_creation(
             let Some(env) = env_opt else {
                 let mut st = state_env.borrow_mut();
                 st.recovering = false;
+                st.input_suppressed_until = None;
                 st.events.push_back(NativeWebViewEvent::Error(
                     "CreateCoreWebView2EnvironmentWithOptions returned null environment".into(),
                 ));
@@ -1073,6 +1261,7 @@ fn start_webview2_environment_creation(
                 Err(err) => {
                     let mut st = state_env.borrow_mut();
                     st.recovering = false;
+                    st.input_suppressed_until = None;
                     st.events.push_back(NativeWebViewEvent::Error(format!(
                         "QueryInterface(ICoreWebView2Environment3) failed: {err}"
                     )));
@@ -1081,14 +1270,13 @@ fn start_webview2_environment_creation(
             };
 
             let state_comp = Rc::clone(&state_env);
-            let ui_visual_comp = ui_visual_env.clone();
-            let dcomp_comp = dcomp_env.clone();
             let comp_handler =
                 CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
                     move |hr2, comp_opt| {
                         if let Err(err) = hr2 {
                             let mut st = state_comp.borrow_mut();
                             st.recovering = false;
+                            st.input_suppressed_until = None;
                             st.events.push_back(NativeWebViewEvent::Error(format!(
                                 "CreateCoreWebView2CompositionController failed: {err}"
                             )));
@@ -1097,20 +1285,16 @@ fn start_webview2_environment_creation(
                         let Some(comp) = comp_opt else {
                             let mut st = state_comp.borrow_mut();
                             st.recovering = false;
+                            st.input_suppressed_until = None;
                             st.events.push_back(NativeWebViewEvent::Error(
                                 "CreateCoreWebView2CompositionController returned null".into(),
                             ));
                             return Ok(());
                         };
-                        if let Err(err) = finish_composition_setup(
-                            hwnd,
-                            &state_comp,
-                            &ui_visual_comp,
-                            &dcomp_comp,
-                            comp,
-                        ) {
+                        if let Err(err) = finish_composition_setup(hwnd, &state_comp, comp) {
                             let mut st = state_comp.borrow_mut();
                             st.recovering = false;
+                            st.input_suppressed_until = None;
                             st.events.push_back(NativeWebViewEvent::Error(err));
                         }
                         Ok(())
@@ -1122,6 +1306,7 @@ fn start_webview2_environment_creation(
                 {
                     let mut st = state_env.borrow_mut();
                     st.recovering = false;
+                    st.input_suppressed_until = None;
                     st.events.push_back(NativeWebViewEvent::Error(format!(
                         "CreateCoreWebView2CompositionController call failed: {err}"
                     )));
@@ -1184,20 +1369,16 @@ fn process_failed_reason_label(reason: COREWEBVIEW2_PROCESS_FAILED_REASON) -> &'
 fn finish_composition_setup(
     hwnd: HWND,
     state: &Rc<RefCell<AsyncWebViewState>>,
-    ui_visual: &IDCompositionVisual,
-    dcomp_device: &IDCompositionDesktopDevice,
     comp: ICoreWebView2CompositionController,
 ) -> Result<(), String> {
     let controller: ICoreWebView2Controller = comp
         .cast()
         .map_err(|e| format!("QueryInterface(ICoreWebView2Controller) failed: {e}"))?;
-    let target_unk: IUnknown = ui_visual
-        .cast()
-        .map_err(|e| format!("Cast ui_visual to IUnknown failed: {e}"))?;
-
-    let (w, h, scale, visible, enable_devtools, pending_content, pending_scripts) = {
+    let (ui_visual, dcomp_device, w, h, scale, visible, enable_devtools, pending_content, pending_scripts) = {
         let mut st = state.borrow_mut();
         (
+            st.ui_visual.clone(),
+            st.dcomp_device.clone(),
             st.width,
             st.height,
             st.scale_factor,
@@ -1207,6 +1388,9 @@ fn finish_composition_setup(
             st.pending_scripts.drain(..).collect::<Vec<_>>(),
         )
     };
+    let target_unk: IUnknown = ui_visual
+        .cast()
+        .map_err(|e| format!("Cast ui_visual to IUnknown failed: {e}"))?;
 
     unsafe {
         comp.SetRootVisualTarget(&target_unk)
@@ -1464,7 +1648,6 @@ fn finish_composition_setup(
 
     // Track navigation completion, re-sync bounds to live GetClientRect, and commit DComp.
     let state_nav = Rc::clone(state);
-    let dcomp_nav = dcomp_device.clone();
     let ctrl_nav = controller.clone();
     let nav_handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
         let ok = args
@@ -1473,16 +1656,22 @@ fn finish_composition_setup(
                 unsafe { a.IsSuccess(&mut success) }.ok().map(|_| success.as_bool())
             })
             .unwrap_or(true);
-        let (cur_w, cur_h, cur_scale) = {
+        let (dcomp_nav, cur_w, cur_h, cur_scale) = {
             let st = state_nav.borrow();
-            (st.width, st.height, st.scale_factor)
+            (st.dcomp_device.clone(), st.width, st.height, st.scale_factor)
         };
         let synced = apply_bounds_and_scale(hwnd, &ctrl_nav, cur_w, cur_h, cur_scale).ok();
-        unsafe {
+        let commit_err = unsafe {
             let _ = ctrl_nav.NotifyParentWindowPositionChanged();
-            let _ = dcomp_nav.Commit();
-        }
+            dcomp_nav.Commit().err()
+        };
         let mut st = state_nav.borrow_mut();
+        st.input_suppressed_until = None;
+        if let Some(err) = commit_err {
+            tracing::warn!("IDCompositionDesktopDevice::Commit(nav_completed) failed: {err}");
+            st.dcomp_commit_failed.store(true, Ordering::Release);
+            st.gpu_health_check_needed.store(true, Ordering::Release);
+        }
         if let Some((nw, nh)) = synced {
             st.width = nw;
             st.height = nh;
@@ -1538,8 +1727,6 @@ fn finish_composition_setup(
     // Auto-recover if WebView2 browser/renderer/GPU process crashes (e.g. Windows TSF/IME or GPU
     // reset) so `ui_visual` never disappears permanently exposing a solid-black border.
     let state_pf = Rc::clone(state);
-    let ui_visual_pf = ui_visual.clone();
-    let dcomp_pf = dcomp_device.clone();
     let pf_handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
         let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
         let mut reason_opt: Option<COREWEBVIEW2_PROCESS_FAILED_REASON> = None;
@@ -1559,6 +1746,14 @@ fn finish_composition_setup(
             .map(process_failed_reason_label)
             .unwrap_or("unknown");
         tracing::error!("WebView2 ProcessFailed (kind={kind_label}, reason={reason_label})");
+
+        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED {
+            // Immediately alert the host to probe DX12 `GetDeviceRemovedReason()` & DComp health.
+            state_pf
+                .borrow()
+                .gpu_health_check_needed
+                .store(true, Ordering::Release);
+        }
 
         let is_reloadable = matches!(
             kind,
@@ -1611,9 +1806,13 @@ fn finish_composition_setup(
 
         let mut reload_ok = false;
         if is_reloadable {
-            let (wv_opt, ctrl_opt, last_url, w, h, scale) = {
-                let st = state_pf.borrow();
+            let (dcomp_pf, wv_opt, ctrl_opt, last_url, w, h, scale) = {
+                let mut st = state_pf.borrow_mut();
+                // Suppress synchronous `SendMouseInput`/`MoveFocus` until reload finishes so
+                // UI-thread mouse forwarding never wedges on a restarting GPU/renderer process.
+                st.input_suppressed_until = Some(Instant::now() + PROCESS_RECOVERY_INPUT_SUPPRESS);
                 (
+                    st.dcomp_device.clone(),
                     sender.or_else(|| st.webview.clone()),
                     st.controller.clone(),
                     st.last_url.clone(),
@@ -1648,8 +1847,13 @@ fn finish_composition_setup(
                             st.height = nh;
                         }
                     }
-                    unsafe {
-                        let _ = dcomp_pf.Commit();
+                    if let Err(err) = unsafe { dcomp_pf.Commit() } {
+                        tracing::warn!(
+                            "IDCompositionDesktopDevice::Commit(process_failed_reload) failed: {err}"
+                        );
+                        let st = state_pf.borrow();
+                        st.dcomp_commit_failed.store(true, Ordering::Release);
+                        st.gpu_health_check_needed.store(true, Ordering::Release);
                     }
                     reload_ok = true;
                     tracing::warn!("WebView2 ProcessFailed({kind_label}): reloaded WebView cleanly");
@@ -1662,15 +1866,17 @@ fn finish_composition_setup(
             tracing::warn!(
                 "WebView2 ProcessFailed({kind_label}): tearing down dead controller and recreating WebView2 environment"
             );
-            let (old_comp, old_ctrl, old_wv, old_env) = {
+            let (dcomp_pf, old_comp, old_ctrl, old_wv, old_env) = {
                 let mut st = state_pf.borrow_mut();
                 st.ready = false;
                 st.webview_has_focus = false;
                 st.recovering = true;
+                st.input_suppressed_until = Some(Instant::now() + PROCESS_RECOVERY_INPUT_SUPPRESS);
                 if st.pending_content.is_none() {
                     st.pending_content = st.last_url.clone().map(PendingContent::Url);
                 }
                 (
+                    st.dcomp_device.clone(),
                     st.comp_controller.take(),
                     st.controller.take(),
                     st.webview.take(),
@@ -1691,16 +1897,22 @@ fn finish_composition_setup(
             }
             drop(old_wv);
             drop(old_env);
-            unsafe {
-                let _ = dcomp_pf.Commit();
+            if let Err(err) = unsafe { dcomp_pf.Commit() } {
+                tracing::warn!(
+                    "IDCompositionDesktopDevice::Commit(process_failed_teardown) failed: {err}"
+                );
+                let st = state_pf.borrow();
+                st.dcomp_commit_failed.store(true, Ordering::Release);
+                st.gpu_health_check_needed.store(true, Ordering::Release);
             }
-            match start_webview2_environment_creation(hwnd, &state_pf, &ui_visual_pf, &dcomp_pf) {
+            match start_webview2_environment_creation(hwnd, &state_pf) {
                 Ok(()) => {
                     recreated = true;
                 }
                 Err(err) => {
                     let mut st = state_pf.borrow_mut();
                     st.recovering = false;
+                    st.input_suppressed_until = None;
                     st.events.push_back(NativeWebViewEvent::Error(format!(
                         "WebView2 recovery after {kind_label} failed: {err}"
                     )));
@@ -1776,6 +1988,7 @@ fn finish_composition_setup(
     st.webview = Some(webview);
     st.ready = true;
     st.recovering = false;
+    st.input_suppressed_until = None;
     st.events.push_back(NativeWebViewEvent::Ready);
     Ok(())
 }

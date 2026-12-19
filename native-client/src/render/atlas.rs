@@ -3,18 +3,21 @@ use std::collections::HashMap;
 
 /// Default Mega-Atlas page resolution (`2048 × 2048` per array layer).
 pub const MEGA_ATLAS_SIZE: u32 = 2048;
-/// Default maximum `Texture2DArray` layer count on high-VRAM discrete GPUs (up to 64 lazy-grown
-/// layers = 256M texels = 1,024 MB VRAM, eliminating LRU thrashing on 307+ DMI scenes).
-pub const MEGA_ATLAS_MAX_LAYERS: u32 = 64;
-/// Mid-range discrete GPU layer cap (32 × 16 MB = 512 MB max VRAM).
-pub const MEGA_ATLAS_MAX_LAYERS_STANDARD: u32 = 32;
-/// Conservative Mega-Atlas layer cap for Integrated GPUs and software adapters (24 × 16 MB =
-/// 384 MB max VRAM instead of 1,024 MB) so 8 GB unified-memory laptops (e.g. Intel Iris Plus
-/// with 3.8 GB shared VRAM) never exhaust shared GPU memory!
-pub const MEGA_ATLAS_MAX_LAYERS_IGPU: u32 = 24;
+/// Ultra-VRAM discrete GPU layer cap (>= 10 GB dedicated VRAM: 48 × 16 MB = 768 MB max VRAM).
+pub const MEGA_ATLAS_MAX_LAYERS_ULTRA: u32 = 48;
+/// Default maximum `Texture2DArray` layer count on high-VRAM discrete GPUs (6-9 GB VRAM:
+/// 36 × 16 MB = 576 MB max VRAM; avoids exponential 1.5 GB dual-allocation TDR spikes!).
+pub const MEGA_ATLAS_MAX_LAYERS: u32 = 36;
+/// Mid-range discrete GPU layer cap (24 × 16 MB = 384 MB max VRAM).
+pub const MEGA_ATLAS_MAX_LAYERS_STANDARD: u32 = 24;
+/// Conservative Mega-Atlas layer cap for Integrated GPUs and software adapters (12 × 16 MB =
+/// 192 MB max VRAM) so shared-memory laptops never exhaust VRAM or trigger TDR!
+pub const MEGA_ATLAS_MAX_LAYERS_IGPU: u32 = 12;
 /// Strict Mega-Atlas layer cap for `GpuMemoryTier::Low` (<= 3 GB VRAM like GTX 960 2 GB,
-/// GTX 1050 2 GB, integrated GPUs, and software adapters: 16 × 16 MB = 256 MB max VRAM!).
-pub const MEGA_ATLAS_MAX_LAYERS_LOW_VRAM: u32 = 16;
+/// GTX 1050 2 GB, integrated GPUs, and software adapters: 12 × 16 MB = 192 MB max VRAM!).
+pub const MEGA_ATLAS_MAX_LAYERS_LOW_VRAM: u32 = 12;
+/// Dedicated VRAM threshold (in MiB) required to unlock the 48-layer Ultra Mega-Atlas cap.
+pub const MEGA_ATLAS_ULTRA_VRAM_MB: u64 = 10_240;
 /// Key prefix identifying ephemeral rasterized BYOND `maptext` textures in the Mega-Atlas.
 pub const EPHEMERAL_MAPTEXT_PREFIX: &str = "__mt__:";
 /// Choose the Mega-Atlas maximum layer budget for the active GPU adapter class.
@@ -27,24 +30,41 @@ pub fn max_atlas_layers_for_gpu(is_integrated_or_software: bool, device_max_laye
     tier_cap.min(device_max_layers).max(1)
 }
 /// Choose the Mega-Atlas maximum layer budget by detected [`crate::render::pipeline::GpuMemoryTier`]:
-/// - `Low` (<= 3 GB VRAM / iGPU / software): `16` layers (`256 MB`)
-/// - `Standard` (mid-range / unknown discrete): `32` layers (`512 MB`)
-/// - `High` (>= 6 GB discrete): `64` layers (`1,024 MB`)
+/// - `Low` (<= 3 GB VRAM / iGPU / software): `12` layers (`192 MB`)
+/// - `Standard` (mid-range / unknown discrete): `24` layers (`384 MB`)
+/// - `High` (>= 6 GB discrete): `36` layers (`576 MB`, or `48` layers / `768 MB` via
+///   [`max_atlas_layers_for_tier_and_vram`] when dedicated VRAM >= 10 GB)
 pub fn max_atlas_layers_for_tier(
     tier: crate::render::pipeline::GpuMemoryTier,
+    device_max_layers: u32,
+) -> u32 {
+    max_atlas_layers_for_tier_and_vram(tier, None, device_max_layers)
+}
+/// Choose the Mega-Atlas maximum layer budget considering both [`crate::render::pipeline::GpuMemoryTier`]
+/// and exact dedicated VRAM (unlocking `48` layers only when dedicated VRAM >= 10 GB).
+pub fn max_atlas_layers_for_tier_and_vram(
+    tier: crate::render::pipeline::GpuMemoryTier,
+    dedicated_vram_mb: Option<u64>,
     device_max_layers: u32,
 ) -> u32 {
     let tier_cap = match tier {
         crate::render::pipeline::GpuMemoryTier::Low => MEGA_ATLAS_MAX_LAYERS_LOW_VRAM,
         crate::render::pipeline::GpuMemoryTier::Standard => MEGA_ATLAS_MAX_LAYERS_STANDARD,
-        crate::render::pipeline::GpuMemoryTier::High => MEGA_ATLAS_MAX_LAYERS,
+        crate::render::pipeline::GpuMemoryTier::High => {
+            if dedicated_vram_mb.is_some_and(|mb| mb >= MEGA_ATLAS_ULTRA_VRAM_MB) {
+                MEGA_ATLAS_MAX_LAYERS_ULTRA
+            } else {
+                MEGA_ATLAS_MAX_LAYERS
+            }
+        }
     };
     tier_cap.min(device_max_layers).max(1)
 }
 /// Compute the next GPU `Texture2DArray` layer capacity when growing past `current`.
 ///
-/// Uses exponential doubling from the tier's initial floor (`8 -> 16 -> 24` on low-VRAM / iGPU
-/// and `16 -> 32 -> 64` on discrete GPUs), reducing copy-reallocations from 9 down to <= 2.
+/// Uses bounded additive incremental growth (`+8` layers on `Low`/`Standard`, `+16` layers on
+/// `High`) instead of exponential doubling (`32 -> 64`), eliminating simultaneous 1.5 GB VRAM
+/// allocation spikes during `grow_gpu_array` that trigger Windows GPU TDR.
 pub fn next_atlas_layer_count(
     current: u32,
     needed: u32,
@@ -52,14 +72,15 @@ pub fn next_atlas_layer_count(
     incremental: bool,
 ) -> u32 {
     let cap = max_layers.max(1);
-    let min_layers = if incremental { 8u32 } else { 16u32 };
-    let target = needed.max(current.saturating_add(1));
-    let mut grown = current
-        .max(min_layers / 2)
-        .saturating_mul(2)
-        .max(min_layers);
+    let step = if incremental { 8u32 } else { 16u32 };
+    let target = needed.max(current.saturating_add(1)).min(cap);
+    let mut grown = if current == 0 {
+        step
+    } else {
+        current.saturating_add(step)
+    };
     while grown < target && grown < cap {
-        grown = grown.saturating_mul(2);
+        grown = grown.saturating_add(step);
     }
     grown.min(cap)
 }
@@ -669,7 +690,7 @@ impl GpuMegaAtlas {
             linear_sampler,
             page_size,
             max_layers,
-            max_layers <= MEGA_ATLAS_MAX_LAYERS_IGPU,
+            max_layers <= MEGA_ATLAS_MAX_LAYERS_STANDARD,
         )
     }
 
@@ -685,7 +706,13 @@ impl GpuMegaAtlas {
         incremental_growth: bool,
     ) -> Self {
         let page_size = page_size.clamp(256, device.limits().max_texture_dimension_2d.min(4096));
-        let max_layers = max_layers.clamp(1, device.limits().max_texture_array_layers.min(MEGA_ATLAS_MAX_LAYERS));
+        let max_layers = max_layers.clamp(
+            1,
+            device
+                .limits()
+                .max_texture_array_layers
+                .min(MEGA_ATLAS_MAX_LAYERS_ULTRA),
+        );
         let initial_layers = if incremental_growth { 8u32 } else { 16u32 }.min(max_layers);
 
         let (texture, view) = create_atlas_array_texture(device, page_size, initial_layers);
@@ -1007,7 +1034,21 @@ impl GpuMegaAtlas {
         linear_sampler: &wgpu::Sampler,
         new_layers: u32,
     ) {
+        if new_layers <= self.gpu_layers {
+            return;
+        }
+        // Reclaim any already-completed earlier submissions before allocating the new array
+        // so transient VRAM never stacks across rapid streaming uploads.
+        device.poll(wgpu::Maintain::Poll);
+
         let page_size = self.allocator.page_size();
+        let new_mb = (u64::from(page_size) * u64::from(page_size) * 4 * u64::from(new_layers))
+            / (1024 * 1024);
+        tracing::info!(
+            "Growing Mega-Atlas GPU Texture2DArray: {} -> {} layers ({page_size}x{page_size}, ~{new_mb} MiB)",
+            self.gpu_layers,
+            new_layers
+        );
         let (new_tex, new_view) = create_atlas_array_texture(device, page_size, new_layers);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("mega_atlas_grow_copy"),
@@ -1052,6 +1093,7 @@ impl GpuMegaAtlas {
         drop(old_view);
         drop(old_tex);
         self.gpu_layers = new_layers;
+        device.poll(wgpu::Maintain::Poll);
     }
 }
 
@@ -1168,32 +1210,50 @@ mod tests {
 
     #[test]
     fn igpu_atlas_layer_cap_bounds_vram_and_grows_incrementally() {
-        // Integrated GPUs cap at 24 layers (384 MB max) instead of 64 layers (1,024 MB).
+        // Integrated GPUs cap at 12 layers (192 MB max) to avoid VRAM spikes & TDR.
         let igpu_cap = max_atlas_layers_for_gpu(true, 2048);
         assert_eq!(igpu_cap, MEGA_ATLAS_MAX_LAYERS_IGPU);
-        assert_eq!(igpu_cap, 24);
+        assert_eq!(igpu_cap, 12);
         assert_eq!(
             u64::from(igpu_cap) * u64::from(MEGA_ATLAS_SIZE) * u64::from(MEGA_ATLAS_SIZE) * 4,
-            384 * 1024 * 1024
+            192 * 1024 * 1024
         );
 
-        // Discrete GPUs retain the full 64-layer budget (respecting device limits).
+        // Discrete GPUs default to 36 layers (576 MB, respecting device limits).
         assert_eq!(max_atlas_layers_for_gpu(false, 2048), MEGA_ATLAS_MAX_LAYERS);
+        assert_eq!(max_atlas_layers_for_gpu(false, 36), 36);
         assert_eq!(max_atlas_layers_for_gpu(false, 16), 16);
-        assert_eq!(max_atlas_layers_for_gpu(true, 16), 16);
+        assert_eq!(max_atlas_layers_for_gpu(true, 8), 8);
 
-        // Low-VRAM / iGPU exponential steps: 8 -> 16 -> 24 (1-2 copy-reallocs instead of 5).
-        assert_eq!(next_atlas_layer_count(4, 5, igpu_cap, true), 8);
-        assert_eq!(next_atlas_layer_count(8, 9, igpu_cap, true), 16);
-        assert_eq!(next_atlas_layer_count(16, 17, igpu_cap, true), 24);
-        assert_eq!(next_atlas_layer_count(24, 25, igpu_cap, true), 24);
-        assert_eq!(next_atlas_layer_count(8, 9, MEGA_ATLAS_MAX_LAYERS_LOW_VRAM, true), 16);
+        // Low / Standard additive incremental steps (+8 layers): 8 -> 12 on Low, 8 -> 16 -> 24 on Standard.
+        assert_eq!(next_atlas_layer_count(4, 5, igpu_cap, true), 12);
+        assert_eq!(next_atlas_layer_count(8, 9, igpu_cap, true), 12);
+        assert_eq!(next_atlas_layer_count(12, 13, igpu_cap, true), 12);
+        assert_eq!(
+            next_atlas_layer_count(8, 9, MEGA_ATLAS_MAX_LAYERS_STANDARD, true),
+            16
+        );
+        assert_eq!(
+            next_atlas_layer_count(16, 17, MEGA_ATLAS_MAX_LAYERS_STANDARD, true),
+            24
+        );
+        assert_eq!(
+            next_atlas_layer_count(24, 25, MEGA_ATLAS_MAX_LAYERS_STANDARD, true),
+            24
+        );
 
-        // Discrete GPU exponential doubling: 16 -> 32 -> 64 (2 copy-reallocs instead of 9).
-        assert_eq!(next_atlas_layer_count(16, 17, 64, false), 32);
-        assert_eq!(next_atlas_layer_count(32, 33, 64, false), 64);
-        assert_eq!(next_atlas_layer_count(64, 65, 64, false), 64);
-        assert_eq!(next_atlas_layer_count(16, 17, 32, false), 32);
+        // High-VRAM additive incremental steps (+16 layers): 16 -> 32 -> 36 (or 48 on >=10 GB VRAM).
+        assert_eq!(next_atlas_layer_count(16, 17, MEGA_ATLAS_MAX_LAYERS, false), 32);
+        assert_eq!(next_atlas_layer_count(32, 33, MEGA_ATLAS_MAX_LAYERS, false), 36);
+        assert_eq!(next_atlas_layer_count(36, 37, MEGA_ATLAS_MAX_LAYERS, false), 36);
+        assert_eq!(
+            next_atlas_layer_count(32, 33, MEGA_ATLAS_MAX_LAYERS_ULTRA, false),
+            48
+        );
+        assert_eq!(
+            next_atlas_layer_count(48, 49, MEGA_ATLAS_MAX_LAYERS_ULTRA, false),
+            48
+        );
     }
 
     #[test]
@@ -1217,24 +1277,34 @@ mod tests {
     }
 
     #[test]
-    fn low_vram_tier_caps_atlas_at_16_layers_and_prunes_ephemeral_maptext_cleanly() {
+    fn low_vram_tier_caps_atlas_at_12_layers_and_prunes_ephemeral_maptext_cleanly() {
         use crate::render::pipeline::GpuMemoryTier;
 
-        // Low-VRAM GPUs (<=3 GB or iGPU) cap at 16 layers (256 MB vs 1,024 MB).
+        // Low-VRAM GPUs (<=3 GB or iGPU) cap at 12 layers (192 MB).
         let low_cap = max_atlas_layers_for_tier(GpuMemoryTier::Low, 2048);
         assert_eq!(low_cap, MEGA_ATLAS_MAX_LAYERS_LOW_VRAM);
-        assert_eq!(low_cap, 16);
+        assert_eq!(low_cap, 12);
         assert_eq!(
             u64::from(low_cap) * u64::from(MEGA_ATLAS_SIZE) * u64::from(MEGA_ATLAS_SIZE) * 4,
-            256 * 1024 * 1024
+            192 * 1024 * 1024
         );
         assert_eq!(
             max_atlas_layers_for_tier(GpuMemoryTier::Standard, 2048),
             MEGA_ATLAS_MAX_LAYERS_STANDARD
         );
+        assert_eq!(MEGA_ATLAS_MAX_LAYERS_STANDARD, 24);
         assert_eq!(
             max_atlas_layers_for_tier(GpuMemoryTier::High, 2048),
             MEGA_ATLAS_MAX_LAYERS
+        );
+        assert_eq!(MEGA_ATLAS_MAX_LAYERS, 36);
+        assert_eq!(
+            max_atlas_layers_for_tier_and_vram(GpuMemoryTier::High, Some(8192), 2048),
+            36
+        );
+        assert_eq!(
+            max_atlas_layers_for_tier_and_vram(GpuMemoryTier::High, Some(12_288), 2048),
+            48
         );
 
         // Ephemeral `__mt__:` maptext entries stay isolated in ephemeral pages and prune cleanly

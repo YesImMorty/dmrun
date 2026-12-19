@@ -1020,6 +1020,10 @@ impl WgpuCompositor {
             }
         }
 
+        let has_raw_light_slot =
+            gi_enabled && settings.smooth_lighting && lighting_plane_id.is_some();
+        let slot_budget =
+            PlaneSlotBudget::for_tier(self.memory_tier, has_raw_light_slot, max_depth > 0);
         let mut next_slot = 1usize;
         let free_slots = &mut mp.free_slots;
         free_slots.clear();
@@ -1038,18 +1042,24 @@ impl WgpuCompositor {
                     .is_some_and(|v| !v.is_empty());
                 let alpha = self.cached_plane_masters.get(&pid).map_or(1.0, |m| m.alpha);
                 if has_items && alpha > 0.0 {
-                    let slot = free_slots.pop().unwrap_or_else(|| {
-                        let s = next_slot;
-                        next_slot += 1;
-                        s
+                    let slot = free_slots.pop().or_else(|| {
+                        if next_slot < slot_budget.max_plane_slot_end {
+                            let s = next_slot;
+                            next_slot += 1;
+                            Some(s)
+                        } else {
+                            None
+                        }
                     });
-                    mp.target_slot_map.insert(pid, slot);
-                    let end_pos = last_use
-                        .get(&pid)
-                        .copied()
-                        .filter(|&e| e >= pos)
-                        .unwrap_or(total_exec);
-                    live_slots.push((slot, end_pos));
+                    if let Some(slot) = slot {
+                        mp.target_slot_map.insert(pid, slot);
+                        let end_pos = last_use
+                            .get(&pid)
+                            .copied()
+                            .filter(|&e| e >= pos)
+                            .unwrap_or(total_exec);
+                        live_slots.push((slot, end_pos));
+                    }
                 }
             }
             // Return slots whose final consumer has now executed.
@@ -1091,19 +1101,20 @@ impl WgpuCompositor {
             .cloned()
             .collect();
         for tname in sprite_target_list {
+            if next_slot >= slot_budget.max_sprite_slot_end {
+                break;
+            }
             // Reserve deterministic per-target slots without publishing them until actually rendered
             // in the current frame; prevents consumers from sampling stale previous-frame contents.
             mp.sprite_target_slots.insert(tname, next_slot);
             next_slot += 1;
         }
         let scratch_base = next_slot;
-        let depth_cap = max_depth.min(self.max_group_depth);
-        // 2 global non-recursive filter scratch slots + 3 disjoint slots per group recursion depth!
-        let total_slots = scratch_base
-            + 2
-            + (depth_cap + 1) * 3
-            + usize::from(gi_enabled && settings.smooth_lighting && lighting_plane_id.is_some());
-        self.ensure_plane_targets(device, total_slots.max(6));
+        // 2 global non-recursive filter scratch slots + 3 disjoint slots per group recursion depth,
+        // strictly bounded by `max_plane_targets_for_tier(self.memory_tier)` (<=12 Low/Standard, <=24 High).
+        let (depth_cap, total_slots) =
+            slot_budget.finalize(scratch_base, max_depth, self.max_group_depth);
+        self.ensure_plane_targets(device, total_slots);
 
         let scene_target_key = if use_world_hud_split {
             BgTexKey::PlaneTarget(0)
@@ -2064,6 +2075,52 @@ impl WgpuCompositor {
         sprite_draw_calls: &mut usize,
     ) -> bool {
         let mut dst_cleared = false;
+        self.execute_plane_items_into(
+            device,
+            queue,
+            encoder,
+            assets,
+            items,
+            dst_slot,
+            &mut dst_cleared,
+            depth,
+            scratch_base,
+            depth_cap,
+            logical_size,
+            use_linear,
+            scissor,
+            mp,
+            post_slot_cursor,
+            color_slot_cursor,
+            draw_calls,
+            sprite_draw_calls,
+        );
+        dst_cleared
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_plane_items_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        assets: &AssetManager,
+        items: &[PlaneDrawItem],
+        dst_slot: usize,
+        dst_cleared_in: &mut bool,
+        depth: usize,
+        scratch_base: usize,
+        depth_cap: usize,
+        logical_size: [f32; 2],
+        use_linear: bool,
+        scissor: Option<[u32; 4]>,
+        mp: &mut MultiPlaneScratch,
+        post_slot_cursor: &mut usize,
+        color_slot_cursor: &mut usize,
+        draw_calls: &mut usize,
+        sprite_draw_calls: &mut usize,
+    ) {
+        let mut dst_cleared = *dst_cleared_in;
         let depth_base = scratch_base + 2;
         let relay_cm_slot = depth_base + depth.min(depth_cap) * 3 + 2;
 
@@ -2540,7 +2597,7 @@ impl WgpuCompositor {
                 }
             }
         }
-        dst_cleared
+        *dst_cleared_in = dst_cleared;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2580,9 +2637,37 @@ impl WgpuCompositor {
             }
         }
         let active_scissor = group_scissor.filter(|&[_, _, sw, sh]| sw > 0 && sh > 0);
-        let child_depth = (depth + 1).min(depth_cap);
         let depth_base = scratch_base + 2;
+        let child_depth = depth + 1;
         let child_base = depth_base + child_depth * 3;
+        // Graceful fallback when `plane_targets` cap limits nested group recursion depth:
+        // inline non-star group items directly into `dst_slot` instead of aliasing or overflowing.
+        if child_depth > depth_cap || child_base + 2 >= self.plane_targets.len() {
+            if group.target.as_deref().is_some_and(|t| t.starts_with('*')) {
+                return;
+            }
+            self.execute_plane_items_into(
+                device,
+                queue,
+                encoder,
+                assets,
+                &group.items,
+                dst_slot,
+                dst_cleared,
+                depth,
+                scratch_base,
+                depth_cap,
+                logical_size,
+                use_linear,
+                active_scissor,
+                mp,
+                post_slot_cursor,
+                color_slot_cursor,
+                draw_calls,
+                sprite_draw_calls,
+            );
+            return;
+        }
         let rendered = self.execute_plane_items(
             device,
             queue,
@@ -3358,11 +3443,11 @@ impl WgpuCompositor {
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_drop_shadow_pipeline(device);
 
-                    // Compact half-logical-res fast path for full-plane soft drop shadows (such as
-                    // TGStation's `*Game world plate` AO `size = 4`): runs the separable Gaussian
-                    // blur on `filter_half_targets` (matching `bloom`), cutting shadow texture loads
-                    // by ~25x-50x while matching logical-pixel blur radius identically across HiDPI!
-                    if dilate_r == 0 && scissor.is_none() && size >= 2.0 {
+                    // Compact half-logical-res fast path for full-plane soft/dilated drop shadows
+                    // (and large scissored dilated targets): runs dilation & separable Gaussian blur
+                    // on `filter_half_targets`, cutting shadow texel fetches by 16x-64x and preventing
+                    // Windows 2s GPU TDR timeouts while matching logical-pixel radius across HiDPI!
+                    if should_use_half_res_drop_shadow(scissor, out_w, out_h, size, dilate_r) {
                         let (hw, hh) = self.ensure_filter_half_targets(device, logical_size);
                         let down_ratio = (hw as f32 / logical_size[0].max(1.0))
                             .min(hh as f32 / logical_size[1].max(1.0))
@@ -3370,85 +3455,294 @@ impl WgpuCompositor {
                         let half_kernel = compute_gaussian_kernel(size * down_ratio);
                         let half0_key = BgTexKey::FilterHalf(0);
                         let half1_key = BgTexKey::FilterHalf(1);
-                        let mut u_h =
-                            build_drop_shadow_uniform(logical_size, f, half_kernel, 3, None);
-                        u_h.p1[1] = 1.0 / (hw.max(1) as f32);
-                        u_h.p1[2] = if out_h > hh.saturating_mul(2) {
-                            0.25 / (hh.max(1) as f32)
-                        } else {
-                            0.0
-                        };
-                        let off_h = self.stage_post_slot(post_slot_cursor, u_h);
-                        self.ensure_post_bg_linear(device, src_key, src_key);
-                        let bg_h = &self.cached_post_linear_bgs[&(src_key, src_key)];
-                        {
-                            let half0_view = &self
-                                .filter_half_targets
-                                .as_ref()
-                                .expect("filter_half_targets ensured")[0]
-                                .view;
-                            let mut rpass =
-                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("dmrun_filter_shadow_half_h"),
-                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: half0_view,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                            store: wgpu::StoreOp::Store,
-                                        },
-                                    })],
-                                    depth_stencil_attachment: None,
-                                    timestamp_writes: None,
-                                    occlusion_query_set: None,
-                                });
-                            rpass.set_pipeline(
-                                self.drop_shadow_pipeline
-                                    .as_ref()
-                                    .expect("drop_shadow_pipeline ensured"),
+                        let blur_out_key = if dilate_r > 0 {
+                            // Step 0: Linearly downsample full-res `src_key` alpha into `half[0]`.
+                            let identity_kernel = crate::render::filters::GaussianKernelParams {
+                                radius: 0,
+                                ratio: 0.0,
+                                total_weight: 1.0,
+                            };
+                            let mut u_down = build_drop_shadow_uniform(
+                                logical_size,
+                                f,
+                                identity_kernel,
+                                3,
+                                None,
                             );
-                            rpass.set_bind_group(0, bg_h, &[off_h]);
-                            rpass.draw(0..4, 0..1);
-                            *draw_calls += 1;
-                        }
+                            u_down.p1[1] = 1.0 / (hw.max(1) as f32);
+                            u_down.p1[2] = if out_h > hh.saturating_mul(2) {
+                                0.25 / (hh.max(1) as f32)
+                            } else {
+                                0.0
+                            };
+                            let off_down = self.stage_post_slot(post_slot_cursor, u_down);
+                            self.ensure_post_bg_linear(device, src_key, src_key);
+                            let bg_down = &self.cached_post_linear_bgs[&(src_key, src_key)];
+                            {
+                                let half0_view = &self
+                                    .filter_half_targets
+                                    .as_ref()
+                                    .expect("filter_half_targets ensured")[0]
+                                    .view;
+                                let mut rpass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("dmrun_filter_shadow_half_downsample"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: half0_view,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(
+                                                        wgpu::Color::TRANSPARENT,
+                                                    ),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                    });
+                                rpass.set_pipeline(
+                                    self.drop_shadow_pipeline
+                                        .as_ref()
+                                        .expect("drop_shadow_pipeline ensured"),
+                                );
+                                rpass.set_bind_group(0, bg_down, &[off_down]);
+                                rpass.draw(0..4, 0..1);
+                                *draw_calls += 1;
+                            }
 
-                        let blur_out_key = if half_kernel.radius > 0 {
-                            self.ensure_blur_pipeline(device);
-                            let off_v = self.stage_post_slot(
+                            // Step 1: Circular alpha dilation on compact `half[0]` -> `half[1]`,
+                            // scaled by `down_ratio` and clamped to <= 6 px (TDR-proof!).
+                            let half_dilate_r = ((dilate_r as f32) * down_ratio)
+                                .round()
+                                .clamp(1.0, FULL_RES_MAX_DROP_SHADOW_DILATE_R as f32)
+                                as u32;
+                            let off_dil = self.stage_post_slot(
                                 post_slot_cursor,
-                                build_blur_uniform([hw as f32, hh as f32], half_kernel, 1),
+                                build_drop_shadow_uniform(
+                                    [hw as f32, hh as f32],
+                                    f,
+                                    half_kernel,
+                                    0,
+                                    Some(half_dilate_r),
+                                ),
                             );
                             self.ensure_post_bg(device, half0_key, half0_key);
-                            let bg_v = &self.cached_post_bgs[&(half0_key, half0_key)];
-                            let half1_view = &self
-                                .filter_half_targets
-                                .as_ref()
-                                .expect("filter_half_targets ensured")[1]
-                                .view;
-                            let mut rpass =
-                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("dmrun_filter_shadow_half_v"),
-                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: half1_view,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                            store: wgpu::StoreOp::Store,
-                                        },
-                                    })],
-                                    depth_stencil_attachment: None,
-                                    timestamp_writes: None,
-                                    occlusion_query_set: None,
-                                });
-                            rpass.set_pipeline(
-                                self.blur_pipeline.as_ref().expect("blur_pipeline ensured"),
-                            );
-                            rpass.set_bind_group(0, bg_v, &[off_v]);
-                            rpass.draw(0..4, 0..1);
-                            *draw_calls += 1;
+                            let bg_dil = &self.cached_post_bgs[&(half0_key, half0_key)];
+                            {
+                                let half1_view = &self
+                                    .filter_half_targets
+                                    .as_ref()
+                                    .expect("filter_half_targets ensured")[1]
+                                    .view;
+                                let mut rpass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("dmrun_filter_shadow_half_dilate"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: half1_view,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(
+                                                        wgpu::Color::TRANSPARENT,
+                                                    ),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                    });
+                                rpass.set_pipeline(
+                                    self.drop_shadow_pipeline
+                                        .as_ref()
+                                        .expect("drop_shadow_pipeline ensured"),
+                                );
+                                rpass.set_bind_group(0, bg_dil, &[off_dil]);
+                                rpass.draw(0..4, 0..1);
+                                *draw_calls += 1;
+                            }
+
+                            // Step 2: Optional separable H/V blur on `half[1]` -> `half[0]` -> `half[1]`.
+                            if half_kernel.radius > 0 {
+                                self.ensure_blur_pipeline(device);
+                                let off_bh = self.stage_post_slot(
+                                    post_slot_cursor,
+                                    build_blur_uniform([hw as f32, hh as f32], half_kernel, 0),
+                                );
+                                self.ensure_post_bg(device, half1_key, half1_key);
+                                let bg_bh = &self.cached_post_bgs[&(half1_key, half1_key)];
+                                {
+                                    let half0_view = &self
+                                        .filter_half_targets
+                                        .as_ref()
+                                        .expect("filter_half_targets ensured")[0]
+                                        .view;
+                                    let mut rpass =
+                                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                            label: Some("dmrun_filter_shadow_half_dil_blur_h"),
+                                            color_attachments: &[Some(
+                                                wgpu::RenderPassColorAttachment {
+                                                    view: half0_view,
+                                                    resolve_target: None,
+                                                    ops: wgpu::Operations {
+                                                        load: wgpu::LoadOp::Clear(
+                                                            wgpu::Color::TRANSPARENT,
+                                                        ),
+                                                        store: wgpu::StoreOp::Store,
+                                                    },
+                                                },
+                                            )],
+                                            depth_stencil_attachment: None,
+                                            timestamp_writes: None,
+                                            occlusion_query_set: None,
+                                        });
+                                    rpass.set_pipeline(
+                                        self.blur_pipeline
+                                            .as_ref()
+                                            .expect("blur_pipeline ensured"),
+                                    );
+                                    rpass.set_bind_group(0, bg_bh, &[off_bh]);
+                                    rpass.draw(0..4, 0..1);
+                                    *draw_calls += 1;
+                                }
+
+                                let off_bv = self.stage_post_slot(
+                                    post_slot_cursor,
+                                    build_blur_uniform([hw as f32, hh as f32], half_kernel, 1),
+                                );
+                                self.ensure_post_bg(device, half0_key, half0_key);
+                                let bg_bv = &self.cached_post_bgs[&(half0_key, half0_key)];
+                                {
+                                    let half1_view = &self
+                                        .filter_half_targets
+                                        .as_ref()
+                                        .expect("filter_half_targets ensured")[1]
+                                        .view;
+                                    let mut rpass =
+                                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                            label: Some("dmrun_filter_shadow_half_dil_blur_v"),
+                                            color_attachments: &[Some(
+                                                wgpu::RenderPassColorAttachment {
+                                                    view: half1_view,
+                                                    resolve_target: None,
+                                                    ops: wgpu::Operations {
+                                                        load: wgpu::LoadOp::Clear(
+                                                            wgpu::Color::TRANSPARENT,
+                                                        ),
+                                                        store: wgpu::StoreOp::Store,
+                                                    },
+                                                },
+                                            )],
+                                            depth_stencil_attachment: None,
+                                            timestamp_writes: None,
+                                            occlusion_query_set: None,
+                                        });
+                                    rpass.set_pipeline(
+                                        self.blur_pipeline
+                                            .as_ref()
+                                            .expect("blur_pipeline ensured"),
+                                    );
+                                    rpass.set_bind_group(0, bg_bv, &[off_bv]);
+                                    rpass.draw(0..4, 0..1);
+                                    *draw_calls += 1;
+                                }
+                            }
                             half1_key
                         } else {
-                            half0_key
+                            let mut u_h =
+                                build_drop_shadow_uniform(logical_size, f, half_kernel, 3, None);
+                            u_h.p1[1] = 1.0 / (hw.max(1) as f32);
+                            u_h.p1[2] = if out_h > hh.saturating_mul(2) {
+                                0.25 / (hh.max(1) as f32)
+                            } else {
+                                0.0
+                            };
+                            let off_h = self.stage_post_slot(post_slot_cursor, u_h);
+                            self.ensure_post_bg_linear(device, src_key, src_key);
+                            let bg_h = &self.cached_post_linear_bgs[&(src_key, src_key)];
+                            {
+                                let half0_view = &self
+                                    .filter_half_targets
+                                    .as_ref()
+                                    .expect("filter_half_targets ensured")[0]
+                                    .view;
+                                let mut rpass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("dmrun_filter_shadow_half_h"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: half0_view,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(
+                                                        wgpu::Color::TRANSPARENT,
+                                                    ),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                    });
+                                rpass.set_pipeline(
+                                    self.drop_shadow_pipeline
+                                        .as_ref()
+                                        .expect("drop_shadow_pipeline ensured"),
+                                );
+                                rpass.set_bind_group(0, bg_h, &[off_h]);
+                                rpass.draw(0..4, 0..1);
+                                *draw_calls += 1;
+                            }
+
+                            if half_kernel.radius > 0 {
+                                self.ensure_blur_pipeline(device);
+                                let off_v = self.stage_post_slot(
+                                    post_slot_cursor,
+                                    build_blur_uniform([hw as f32, hh as f32], half_kernel, 1),
+                                );
+                                self.ensure_post_bg(device, half0_key, half0_key);
+                                let bg_v = &self.cached_post_bgs[&(half0_key, half0_key)];
+                                let half1_view = &self
+                                    .filter_half_targets
+                                    .as_ref()
+                                    .expect("filter_half_targets ensured")[1]
+                                    .view;
+                                let mut rpass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("dmrun_filter_shadow_half_v"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: half1_view,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(
+                                                        wgpu::Color::TRANSPARENT,
+                                                    ),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                    });
+                                rpass.set_pipeline(
+                                    self.blur_pipeline
+                                        .as_ref()
+                                        .expect("blur_pipeline ensured"),
+                                );
+                                rpass.set_bind_group(0, bg_v, &[off_v]);
+                                rpass.draw(0..4, 0..1);
+                                *draw_calls += 1;
+                                half1_key
+                            } else {
+                                half0_key
+                            }
                         };
 
                         let off_comp = self.stage_post_slot(
@@ -3457,7 +3751,7 @@ impl WgpuCompositor {
                         );
                         self.ensure_post_bg_linear(device, blur_out_key, src_key);
                         let (load_op_c, clear_rect_c) =
-                            prepare_slot_clear(&mut mp.slot_dirty_rect, alt, None, out_w, out_h);
+                            prepare_slot_clear(&mut mp.slot_dirty_rect, alt, scissor, out_w, out_h);
                         let clear_pipe_c = clear_rect_c
                             .is_some()
                             .then(|| self.ensure_clear_transparent_pipeline(device));
@@ -3490,6 +3784,11 @@ impl WgpuCompositor {
                                     .as_ref()
                                     .expect("drop_shadow_pipeline ensured"),
                             );
+                            if let Some([sx, sy, sw, sh]) = scissor {
+                                rpass.set_scissor_rect(sx, sy, sw, sh);
+                            } else if clear_rect_c.is_some() {
+                                rpass.set_scissor_rect(0, 0, out_w, out_h);
+                            }
                             rpass.set_bind_group(0, bg_c, &[off_comp]);
                             rpass.draw(0..4, 0..1);
                             *draw_calls += 1;
@@ -3499,12 +3798,21 @@ impl WgpuCompositor {
                     }
 
                     let kernel = compute_gaussian_kernel(size);
+                    // Clamp full-res dilation radius strictly to <= 6 px (matching WGSL `mode == 0`)
+                    // so worst-case dilation never exceeds Windows' 2s GPU TDR timeout.
+                    let full_dilate_r = dilate_r.min(FULL_RES_MAX_DROP_SHADOW_DILATE_R);
 
                     // Optional Pass 0: Circular alpha dilation (`cur` -> `s2`)
-                    let blur_in = if dilate_r > 0 {
+                    let blur_in = if full_dilate_r > 0 {
                         let off_d = self.stage_post_slot(
                             post_slot_cursor,
-                            build_drop_shadow_uniform(logical_size, f, kernel, 0, Some(dilate_r)),
+                            build_drop_shadow_uniform(
+                                logical_size,
+                                f,
+                                kernel,
+                                0,
+                                Some(full_dilate_r),
+                            ),
                         );
                         self.ensure_post_bg(device, src_key, src_key);
                         let (load_op_d, clear_rect_d) =

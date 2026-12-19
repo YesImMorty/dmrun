@@ -552,6 +552,7 @@ thread_local! {
     static LATEST_STAT: RefCell<Option<Json>> = const { RefCell::new(None) };
     static PENDING_STAT: RefCell<Option<Json>> = const { RefCell::new(None) };
     static FINISHING: RefCell<Vec<Worker>> = const { RefCell::new(Vec::new()) };
+    static SEALED_UNTIL_ROUND_END: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
 }
 
 // An unmodified spatial recipient list carries its origin into output().
@@ -1128,11 +1129,8 @@ pub fn recover_pending() -> Result<Json> {
     Ok(json!({"recovered":reports,"skipped":skipped,"errors":errors}))
 }
 
-fn finalize_worker(io: Worker) -> Result<()> {
-    for file in io
-        .join()
-        .map_err(|_| anyhow::anyhow!("visual replay worker panicked"))??
-    {
+fn publish_pending_tracks(pending: Vec<Pending>) -> Result<()> {
+    for file in pending {
         anyhow::ensure!(!file.path.try_exists()?, "archive already exists");
         fs::rename(&file.partial, &file.path)?;
         #[cfg(unix)]
@@ -1142,15 +1140,22 @@ fn finalize_worker(io: Worker) -> Result<()> {
     Ok(())
 }
 
+fn finalize_worker(io: Worker) -> Result<Vec<Pending>> {
+    io.join()
+        .map_err(|_| anyhow::anyhow!("visual replay worker panicked"))?
+}
+
 fn drain_finished_workers() {
-    let mut completed = false;
     FINISHING.with_borrow_mut(|workers| {
         let mut i = 0;
         while i < workers.len() {
             if workers[i].is_finished() {
                 let io = workers.swap_remove(i);
                 match finalize_worker(io) {
-                    Ok(()) => completed = true,
+                    Ok(deferred) if !deferred.is_empty() => {
+                        SEALED_UNTIL_ROUND_END.with_borrow_mut(|s| s.extend(deferred));
+                    }
+                    Ok(_) => {}
                     Err(e) => eprintln!("[replay] finalize failed: {e:#}"),
                 }
             } else {
@@ -1158,11 +1163,6 @@ fn drain_finished_workers() {
             }
         }
     });
-    if completed {
-        if let Some(cfg) = current_config() {
-            prune(&cfg);
-        }
-    }
 }
 
 fn start(vm: &mut Vm) -> Result<()> {
@@ -1732,13 +1732,23 @@ fn start(vm: &mut Vm) -> Result<()> {
                 for (n, (_, writer)) in tracks.iter_mut().enumerate() {
                     batches[n].flush(writer, &mut raw_buf)?;
                 }
-                tracks
-                    .into_iter()
-                    .map(|(pending, writer)| {
-                        writer.finish(now())?.sync_all()?;
-                        Ok(pending)
-                    })
-                    .collect()
+                let mut pending_files = Vec::with_capacity(tracks.len());
+                for (pending, writer) in tracks {
+                    writer.finish(now())?.sync_all()?;
+                    pending_files.push(pending);
+                }
+                let final_cfg = current_config().unwrap_or_else(|| initial_cfg_for_io.clone());
+                if final_cfg.publish_after_round_end {
+                    // Hold sealed .partial tracks (with their advisory locks) until round end
+                    // so mid-round `/admin/replay/stop` never leaks live-round archives via `/api/replays`.
+                    Ok(pending_files)
+                } else {
+                    // Perform blocking rename, directory fsync, and quota pruning
+                    // on the I/O worker thread so the main tick thread never stalls.
+                    publish_pending_tracks(pending_files)?;
+                    prune(&final_cfg);
+                    Ok(Vec::new())
+                }
             })();
             if let Err(ref e) = result {
                 eprintln!("[replay] worker error: {e:#}");
@@ -1811,6 +1821,7 @@ pub fn begin(vm: &mut Vm) -> Result<()> {
 }
 
 pub fn tick(vm: &mut Vm) {
+    let tick_start = crate::flight_recorder::enabled().then(Instant::now);
     drain_finished_workers();
     if let Ok(mut commands) = COMMANDS.try_lock() {
         let q = std::mem::take(&mut *commands);
@@ -1829,6 +1840,9 @@ pub fn tick(vm: &mut Vm) {
     }
     if recording() {
         sample(vm, false);
+    }
+    if let Some(start) = tick_start {
+        crate::flight_recorder::record_slow_span("replay.visual_tick", start.elapsed());
     }
 }
 
@@ -2112,13 +2126,19 @@ pub fn finish(vm: &mut Vm) -> Result<()> {
     tick(vm);
     stop(vm);
     let workers = FINISHING.take();
-    let recorded = !workers.is_empty() || DETERMINISTIC.load(Acquire);
+    let deterministic = DETERMINISTIC.swap(false, AcqRel);
+    let mut deferred = SEALED_UNTIL_ROUND_END.take();
     for io in workers {
-        finalize_worker(io)?;
+        deferred.extend(finalize_worker(io)?);
     }
-    DETERMINISTIC.store(false, Release);
-    if let Some(cfg) = current_config().filter(|_| recorded) {
-        prune(&cfg);
+    let published_deferred = !deferred.is_empty();
+    if published_deferred {
+        publish_pending_tracks(deferred)?;
+    }
+    if deterministic || published_deferred {
+        if let Some(cfg) = current_config() {
+            prune(&cfg);
+        }
     }
     Ok(())
 }
@@ -2214,6 +2234,8 @@ fn prune(cfg: &Config) {
 mod tests {
     use super::*;
 
+    static TEST_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn decodes_browseroutput_and_statbrowser_and_filters_admin_chat() {
         assert!(!is_admin_only_chat(Some("say"), "Alice says, \"Hi\""));
@@ -2272,6 +2294,7 @@ mod tests {
 
     #[test]
     fn list_and_delete_include_recovered_archives() {
+        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "dmrun_replay_list_rec_test_{}_{}",
             std::process::id(),
@@ -2340,5 +2363,84 @@ mod tests {
 
         *CONFIG_STATE.write().unwrap() = prev;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_publishes_and_prunes_off_tick_before_drain() {
+        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let old_archive = dir.path().join("1700000001000-20261217T000001000Z.dmrec");
+        fs::write(&old_archive, b"old-archive-placeholder").unwrap();
+
+        let prev = CONFIG_STATE.write().unwrap().replace(Config {
+            enabled: true,
+            mode: "visual".into(),
+            dir: dir.path().to_path_buf(),
+            record_hz: 2,
+            max_rounds: 1,
+            max_disk_mib: 50,
+            ..Config::default()
+        });
+
+        let ctx = Box::leak(Box::new(dm::Context::default()));
+        let tree = Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins()));
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        begin(&mut vm).unwrap();
+        assert!(recording());
+        stop(&mut vm);
+        assert!(!recording());
+
+        // Wait for the background worker to finish WITHOUT calling drain_finished_workers()
+        // or finish() on the main tick thread.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let done = FINISHING.with_borrow(|w| w.len() == 1 && w[0].is_finished());
+            if done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            FINISHING.with_borrow(|w| w.len() == 1 && w[0].is_finished()),
+            "visual replay worker did not finish in time"
+        );
+
+        // Before drain_finished_workers() runs on the tick thread, the new archive must
+        // already be renamed into place and the old archive pruned by the worker thread.
+        let dmrecs: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .collect();
+        assert_eq!(dmrecs.len(), 1, "expected 1 published dmrec after worker prune, got {dmrecs:?}");
+        assert!(!old_archive.exists(), "old archive should have been pruned on worker thread");
+        let pending_entries: Vec<PathBuf> = fs::read_dir(dir.path().join(".pending"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(pending_entries.is_empty(), "no partial or lock files should remain: {pending_entries:?}");
+
+        // Tick-side drain simply reaps the finished JoinHandle with zero blocking FS work.
+        drain_finished_workers();
+        assert!(FINISHING.with_borrow(|w| w.is_empty()));
+
+        // finish() also waits cleanly for an active recording to finalize end-to-end.
+        begin(&mut vm).unwrap();
+        finish(&mut vm).unwrap();
+        assert!(!recording());
+        assert!(FINISHING.with_borrow(|w| w.is_empty()));
+        let dmrecs_after: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .collect();
+        assert_eq!(dmrecs_after.len(), 1);
+
+        *CONFIG_STATE.write().unwrap() = prev;
     }
 }

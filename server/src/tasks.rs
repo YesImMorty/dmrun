@@ -386,7 +386,7 @@ impl Vm {
             self.report(&e);
         }
         drop(roots);
-        if let Err(e) = self.collect_garbage() {
+        if let Err(e) = self.collect_garbage_for_tick() {
             self.report(&e);
         }
         completed
@@ -502,7 +502,7 @@ impl Vm {
         if let Some(Err(e)) = result {
             self.report(&e);
         }
-        if let Err(e) = self.collect_garbage() {
+        if let Err(e) = self.collect_garbage_for_tick() {
             self.report(&e);
         }
         completed
@@ -561,6 +561,9 @@ impl Vm {
             }
             self.tick_start = Instant::now();
             self.resume_sleeper(task, self.current_turn());
+        }
+        if let Err(e) = self.collect_garbage() {
+            self.report(&e);
         }
     }
 

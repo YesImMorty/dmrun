@@ -808,7 +808,8 @@ fn post_hub_claim(
     let req = agent
         .post(claim_url)
         .set("Content-Type", "application/json")
-        .set("Accept", "application/json");
+        .set("Accept", "application/json")
+        .set("Connection", "close");
     match req.send_string(&payload.to_string()) {
         Ok(resp) => {
             let body = resp
@@ -852,26 +853,45 @@ fn post_hub_heartbeat(
     token: Option<&str>,
     payload: &serde_json::Value,
 ) -> std::result::Result<u16, String> {
-    let mut req = agent
-        .post(heartbeat_url)
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json");
-    if let Some(tok) = token {
-        req = req.set("Authorization", &format!("Bearer {tok}"));
-    }
-    match req.send_string(&payload.to_string()) {
-        Ok(resp) => Ok(resp.status()),
-        Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
-            let brief = body.trim();
-            if brief.is_empty() {
-                Err(format!("HTTP {code}"))
-            } else {
-                Err(format!("HTTP {code}: {}", &brief[..brief.floor_char_boundary(160.min(brief.len()))]))
+    use std::io::Read as _;
+    let body_str = payload.to_string();
+    for attempt in 0..2 {
+        let mut req = agent
+            .post(heartbeat_url)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .set("Connection", "close");
+        if let Some(tok) = token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        match req.send_string(&body_str) {
+            Ok(resp) => {
+                let status = resp.status();
+                let _ = std::io::copy(&mut resp.into_reader().take(4096), &mut std::io::sink());
+                return Ok(status);
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let body = resp.into_string().unwrap_or_default();
+                let brief = body.trim();
+                return if brief.is_empty() {
+                    Err(format!("HTTP {code}"))
+                } else {
+                    Err(format!(
+                        "HTTP {code}: {}",
+                        &brief[..brief.floor_char_boundary(160.min(brief.len()))]
+                    ))
+                };
+            }
+            Err(ureq::Error::Transport(err)) => {
+                if attempt == 0 {
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                return Err(format!("transport error: {err}"));
             }
         }
-        Err(ureq::Error::Transport(err)) => Err(format!("transport error: {err}")),
     }
+    unreachable!()
 }
 
 fn build_hub_agent(url: &str, timeout: Duration) -> ureq::Agent {
@@ -880,6 +900,8 @@ fn build_hub_agent(url: &str, timeout: Duration) -> ureq::Agent {
         .and_then(|u| u.host_str().map(str::to_owned))
         .is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]");
     let mut builder = ureq::AgentBuilder::new()
+        .max_idle_connections(0)
+        .max_idle_connections_per_host(0)
         .timeout_connect(timeout)
         .timeout_read(timeout)
         .timeout_write(timeout)

@@ -78,6 +78,7 @@ pub(crate) struct Admin {
     pub skin: RwLock<String>,
     config: RwLock<HotReloadConfig>,
     armed: AtomicBool,
+    needs_reboot_pending: AtomicBool,
     watched_files: AtomicUsize,
     rsc_rev: AtomicU64,
     skin_rev: AtomicU64,
@@ -127,6 +128,14 @@ impl Admin {
 
     pub(super) fn set_watched_files(&self, count: usize) {
         self.watched_files.store(count, Ordering::Relaxed);
+    }
+
+    pub(super) fn needs_reboot_pending(&self) -> bool {
+        self.needs_reboot_pending.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_needs_reboot_pending(&self, pending: bool) {
+        self.needs_reboot_pending.store(pending, Ordering::Release);
     }
 
     pub fn status(&self, status: &mut Value) {
@@ -221,6 +230,7 @@ struct Batch {
     arm: bool,
     reboot: bool,
     is_scan: bool,
+    full_tree_verified: bool,
     errors_cleared: bool,
     started_at: Option<Instant>,
     watched_files: Option<usize>,
@@ -238,6 +248,7 @@ impl Batch {
             && !self.refresh_clients
             && !self.arm
             && !self.reboot
+            && !self.full_tree_verified
             && !self.errors_cleared
             && self.report.errors.is_empty()
             && self.report.needs_reboot.is_empty()
@@ -294,6 +305,7 @@ impl Runtime {
                     .to_string(),
             ),
             armed: false.into(),
+            needs_reboot_pending: false.into(),
             watched_files: AtomicUsize::new(initial_watched),
             rsc_rev: 0.into(),
             skin_rev: 0.into(),
@@ -629,6 +641,10 @@ impl Runtime {
         report.needs_reboot.dedup();
         if !report.needs_reboot.is_empty() {
             self.needs_reboot_pending = true;
+            self.admin.set_needs_reboot_pending(true);
+        } else if batch.full_tree_verified && can_apply && report.errors.is_empty() {
+            self.needs_reboot_pending = false;
+            self.admin.set_needs_reboot_pending(false);
         }
         report.warnings.extend(
             report
@@ -957,13 +973,31 @@ mod tests {
         );
         assert!(runtime.needs_reboot_pending());
 
-        // 3. Subsequent clean reload keeps needs_reboot_pending latched until reboot.
+        // 3. Reloading an unrelated asset while the structural change is still on disk
+        //    must keep needs_reboot_pending latched true (no full-tree verification).
+        std::fs::write(
+            dir.path().join("art.dmi"),
+            include_bytes!("../../tests/native/equipment.dmi"),
+        )
+        .unwrap();
+        let asset = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["art.dmi".into()])));
+        assert_eq!(asset["ok"], true, "{asset}");
+        assert_eq!(asset["assets_reloaded"], 1);
+        assert!(
+            runtime.needs_reboot_pending(),
+            "unrelated asset reload must not clear needs_reboot_pending"
+        );
+
+        // 4. Reverting the structural change triggers full-tree verification and clears needs_reboot_pending.
         std::fs::write(dir.path().join("game.dm"), base_src("v3", "")).unwrap();
         let after = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
         assert_eq!(after["ok"], true, "{after}");
         assert!(after["needs_reboot"].as_array().unwrap().is_empty());
         assert_eq!(eval_val(&mut vm), "v3");
-        assert!(runtime.needs_reboot_pending());
+        assert!(
+            !runtime.needs_reboot_pending(),
+            "clean full-tree reload after reverting structural change should clear needs_reboot_pending"
+        );
     }
 
     fn eval_global(vm: &mut Vm, proc_name: &str) -> String {
@@ -1304,7 +1338,7 @@ var/datum/animal/dog/dog_pet
         assert!(!r4["errors"].as_array().unwrap().is_empty(), "{r4}");
         assert_eq!(eval_val(&mut vm), "v1");
 
-        // 5. Fix .dme and make a clean edit -> reloads cleanly while needs_reboot_pending stays latched.
+        // 5. Fix .dme and make a clean edit -> reloads cleanly and clears needs_reboot_pending.
         std::fs::write(&dme, "#include \"game.dm\"\n").unwrap();
         std::fs::write(
             dir.path().join("game.dm"),
@@ -1315,6 +1349,6 @@ var/datum/animal/dog/dog_pet
         assert_eq!(r5["ok"], true, "{r5}");
         assert!(r5["needs_reboot"].as_array().unwrap().is_empty(), "{r5}");
         assert_eq!(eval_val(&mut vm), "v_clean");
-        assert!(runtime.needs_reboot_pending());
+        assert!(!runtime.needs_reboot_pending());
     }
 }

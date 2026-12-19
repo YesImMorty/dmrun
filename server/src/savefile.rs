@@ -2468,6 +2468,16 @@ impl Vm {
         Ok(())
     }
 
+    /// True while at least one currently open `/savefile` handle points to a
+    /// read-only stock binary tree that has received in-memory mutations.
+    /// Once all handles to that tree close, its volatile data is already gone.
+    pub(crate) fn has_live_volatile_binary_savefiles(&self) -> bool {
+        self.ext.sf.handles.values().any(|h| {
+            let d = h.data.borrow();
+            d.read_only_binary && d.binary_mutation_warned.get()
+        })
+    }
+
     pub(crate) fn defer_savefile_exit(&mut self, reboot: bool) -> bool {
         let Some(task) = self.gc_task() else { return false };
         if let Some((owner, _)) = self.ext.sf.deferred_exit { return owner == task; }
@@ -4172,5 +4182,41 @@ mod tests {
         vm.savefile_closed(id2);
         vm.flush_savefiles(true).unwrap();
         assert!(!dummy.exists());
+    }
+
+    #[test]
+    fn live_volatile_binary_savefile_tracks_open_dirty_handles_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.sav");
+        std::fs::write(&path, STOCK).unwrap();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let arg = Value::str(path.to_str().unwrap());
+
+        assert!(!vm.has_live_volatile_binary_savefiles());
+
+        // Opening and reading a stock binary savefile without mutating is not volatile.
+        let h1 = ObjId(401);
+        let h2 = ObjId(402);
+        vm.savefile_open(h1, std::slice::from_ref(&arg)).unwrap();
+        vm.savefile_open(h2, std::slice::from_ref(&arg)).unwrap();
+        let _ = vm.savefile_read(h1, Some("probe")).unwrap();
+        assert!(!vm.has_live_volatile_binary_savefiles());
+
+        // Mutating h1 marks the shared in-memory tree dirty.
+        vm.savefile_write(h1, Some("alpha"), &Value::Num(1.0)).unwrap();
+        assert!(vm.has_live_volatile_binary_savefiles());
+
+        // Closing h1 while h2 still shares the same dirty tree keeps it live.
+        vm.savefile_closed(h1);
+        assert!(vm.has_live_volatile_binary_savefiles());
+
+        // Closing the final handle drops the volatile tree so it is no longer live.
+        vm.savefile_closed(h2);
+        assert!(!vm.has_live_volatile_binary_savefiles());
     }
 }

@@ -280,6 +280,9 @@ impl Vm {
             _ => "left",
         };
         let mut params = format!("icon-x={};icon-y={};{button}=1;button={button}", msg["ix"].as_i64().unwrap_or(16), msg["iy"].as_i64().unwrap_or(16));
+        if let (Some(vx), Some(vy)) = (msg["vx"].as_i64(), msg["vy"].as_i64()) {
+            params += &format!(";vis-x={vx};vis-y={vy}");
+        }
         for m in ["shift", "ctrl", "alt"] {
             if msg[m].as_bool() == Some(true) {
                 params += &format!(";{m}=1");

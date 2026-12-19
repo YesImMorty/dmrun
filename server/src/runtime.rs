@@ -728,6 +728,10 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     apply_pending_reboot_status(&mut status_val, staged_bin_pending, dm_needs_reboot);
                     *status.lock().unwrap() = status_val.to_string();
                 }
+                // Run visual replay sampling inside the tick window before finalizing
+                // `work_done` and `flight_recorder` so any `replay.visual_tick` slow span
+                // (>2ms) is captured in incident reports instead of cleared next tick.
+                replay_visual::tick(vm);
                 let work_done = (timing || trace_ticks || trace_phases).then(Instant::now);
                 let phases = timing.then(|| {
                     let vm_work = tick_done.unwrap() - input_done.unwrap();
@@ -756,9 +760,9 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                         steady && !paused_idle && !mapping.paused && !net::admission::swapping(),
                     );
                 }
-                // Run warm-standby polling and visual replay sampling inside the tick window
-                // (after simulation & player views, before sleeping to `start + tick`) so they
-                // use idle tick slack instead of stretching tick cadence and causing time dilation.
+                // Run warm-standby polling inside the tick window (after simulation &
+                // player views, before sleeping to `start + tick`) so it uses idle tick
+                // slack instead of stretching tick cadence and causing time dilation.
                 planner.poll_with_vm(vm);
                 if standby::take_swap_request() {
                     vm.flush_extension_audit();
@@ -767,7 +771,6 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
                     }
                     standby::request_reboot();
                 }
-                replay_visual::tick(vm);
                 if trace_ticks {
                     let end = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)

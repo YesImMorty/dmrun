@@ -9,11 +9,16 @@
 //! self-references and cycles.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::fast::HashMap;
 use crate::generator::Gen;
 use crate::interp::{Frame, Kind, Place, PointerTarget, RtResult, Sym, Vm, sym, tflags};
 use crate::value::{ListRef, ObjId, Value};
+
+/// Per-tick GC time budget so mass-deletion storms spread cleanly across
+/// ticks instead of causing >50ms frame spikes.
+pub(crate) const GC_TICK_BUDGET: Duration = Duration::from_millis(8);
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) enum GcListMode {
@@ -554,6 +559,7 @@ impl Census {
     }
 
     fn new(vm: &Vm) -> Self {
+        let census_start = crate::flight_recorder::enabled().then(Instant::now);
         let mut census = Self {
             counts: vec![0; vm.objs.len()],
             expr_counts: HashMap::default(),
@@ -657,6 +663,9 @@ impl Census {
         census.expr_roots(&vm.active_roots);
         for roots in vm.gc_task_roots.values() {
             census.expr_roots(roots);
+        }
+        if let Some(start) = census_start {
+            crate::flight_recorder::record_slow_span("gc.census_rebuild", start.elapsed());
         }
         census
     }
@@ -1499,6 +1508,48 @@ impl Vm {
     /// Collect candidates whose last reference was released. Del() can sleep:
     /// remaining candidates stay on `Vm::gc_heap` so other tasks continue normally.
     pub fn collect_garbage(&mut self) -> RtResult<()> {
+        self.collect_garbage_inner(None)
+    }
+
+    /// Collect pending refcount-zero candidates up to `budget`, always making
+    /// forward progress on at least one candidate before yielding remaining
+    /// items on `Vm::gc_heap` to subsequent ticks.
+    pub(crate) fn collect_garbage_budgeted(&mut self, budget: Duration) -> RtResult<()> {
+        self.collect_garbage_inner(Some(budget))
+    }
+
+    /// Tick-loop GC entry point: caps cumulative GC work within a single live
+    /// tick (`tick_count > 0`) to [`GC_TICK_BUDGET`] while keeping boot
+    /// (`tick_count == 0`) and explicit `collect_garbage()` calls unbounded.
+    pub(crate) fn collect_garbage_for_tick(&mut self) -> RtResult<()> {
+        if !self.has_gc_pending() {
+            return Ok(());
+        }
+        if self.tick_count == 0 {
+            return self.collect_garbage();
+        }
+        let tick = self.tick_count;
+        if self.gc_budget_tick != tick {
+            self.gc_budget_tick = tick;
+            self.gc_budget_spent = Duration::ZERO;
+        }
+        let Some(remaining) = GC_TICK_BUDGET.checked_sub(self.gc_budget_spent).filter(|d| !d.is_zero()) else {
+            if !self.gc_pending.is_empty() {
+                self.gc_heap.extend(self.gc_pending.drain(..));
+            }
+            return Ok(());
+        };
+        let start = Instant::now();
+        let res = self.collect_garbage_budgeted(remaining);
+        // Del() may sleep across ticks; only charge elapsed time when still on
+        // the same tick so sleeping time is never billed against a later tick.
+        if self.tick_count == tick {
+            self.gc_budget_spent = self.gc_budget_spent.saturating_add(start.elapsed());
+        }
+        res
+    }
+
+    fn collect_garbage_inner(&mut self, budget: Option<Duration>) -> RtResult<()> {
         self.verify_gc_snapshot();
         let task = self.gc_task_key();
         if !self.has_gc_pending() || !self.gc_collecting.insert(task) {
@@ -1506,6 +1557,7 @@ impl Vm {
         }
         let _gc_prof = (!self.standby_mode).then(crate::profiler::enter_gc);
         let mut deferred = DeferredCensus::new(self);
+        let start = budget.map(|_| Instant::now());
         let result = (|| {
             if self.gc_heap.is_empty() && self.gc_pending.len() == 1 {
                 let id = self.gc_pending.pop().unwrap();
@@ -1514,9 +1566,16 @@ impl Vm {
                         self.gc_pending.push(id);
                         return Err(error);
                     }
+                    if self.has_gc_pending()
+                        && matches!((budget, start), (Some(limit), Some(t0)) if t0.elapsed() >= limit)
+                    {
+                        self.gc_heap.extend(self.gc_pending.drain(..));
+                        return Ok(());
+                    }
                 }
             }
-            while self.has_gc_pending() {
+            let mut processed = 0usize;
+            'drain: while self.has_gc_pending() {
                 if !self.gc_pending.is_empty() {
                     self.gc_heap.extend(self.gc_pending.drain(..));
                 }
@@ -1524,13 +1583,21 @@ impl Vm {
                     while self.gc_heap.peek() == Some(&id) {
                         self.gc_heap.pop();
                     }
+                    let mut deleted = false;
                     if self.gc_eligible(id) && self.gc_count(id) == 0 && self.gc_expr_count(id) == 0 {
                         if let Err(error) = self.delete(id) {
                             self.gc_heap.push(id);
                             return Err(error);
                         }
+                        deleted = true;
                         if !self.gc_pending.is_empty() {
                             self.gc_heap.extend(self.gc_pending.drain(..));
+                        }
+                    }
+                    processed += 1;
+                    if let (Some(limit), Some(t0)) = (budget, start) {
+                        if (deleted || processed % 64 == 0) && t0.elapsed() >= limit {
+                            break 'drain;
                         }
                     }
                 }
@@ -1572,5 +1639,62 @@ mod count_tests {
         assert_eq!(counts.count(c), 1);
         assert!(counts.release(c));
         assert!(counts.snapshot().is_empty());
+    }
+
+    #[test]
+    fn budgeted_gc_stops_after_budget_and_resumes_cleanly_on_next_tick() {
+        let ctx = Box::leak(Box::new(dm::Context::default()));
+        let tree = Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins()));
+        let mut vm = Vm::new(ctx, tree, std::path::PathBuf::from("."), Default::default());
+        let datum_ty = vm.find_type("/datum").unwrap();
+
+        let mut ids = Vec::new();
+        for _ in 0..32 {
+            let id = vm.instantiate(datum_ty).unwrap();
+            ids.push(id);
+        }
+        // Build census once, then queue all 32 unreferenced datums as GC candidates.
+        let _ = vm.reference_count(ids[0]);
+        assert!(vm.gc_counts.is_some());
+        for &id in &ids {
+            vm.gc_queue_candidate(id);
+        }
+        assert!(vm.has_gc_pending());
+
+        // Zero budget makes forward progress (>= 1 deleted) and leaves remaining items on gc_heap.
+        let deleted_before = vm.deleted_count;
+        vm.collect_garbage_budgeted(Duration::ZERO).unwrap();
+        assert!(
+            vm.deleted_count > deleted_before,
+            "budgeted GC must always make forward progress"
+        );
+        assert!(
+            vm.has_gc_pending() && !vm.gc_heap.is_empty(),
+            "budgeted GC should pause with remaining candidates queued on gc_heap"
+        );
+        assert!(
+            vm.gc_counts.is_some(),
+            "pausing on budget must preserve cached GC census"
+        );
+
+        // Once a tick's budget is exhausted, collect_garbage_for_tick defers until next tick.
+        vm.tick_count = 1;
+        vm.gc_budget_tick = 1;
+        vm.gc_budget_spent = GC_TICK_BUDGET;
+        let deleted_mid = vm.deleted_count;
+        vm.collect_garbage_for_tick().unwrap();
+        assert_eq!(
+            vm.deleted_count, deleted_mid,
+            "exhausted tick budget must defer remaining gc_heap until next tick"
+        );
+        assert!(vm.has_gc_pending());
+
+        // Advancing to the next tick resets the tick budget and drains the rest cleanly.
+        vm.tick_count = 2;
+        vm.collect_garbage_for_tick().unwrap();
+        assert!(!vm.has_gc_pending());
+        for id in ids {
+            assert!(vm.obj(id).is_none(), "object {id:?} should be collected");
+        }
     }
 }

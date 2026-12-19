@@ -9,6 +9,14 @@ const WORK_IN_FLIGHT_GRACE_SECS: u64 = 10;
 pub(super) struct IdleReboot {
     since: Option<Instant>,
     serial: u64,
+    volatile_deferred: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolatileDeferral {
+    Proceed,
+    DeferAndLog,
+    DeferSilent,
 }
 
 impl IdleReboot {
@@ -28,10 +36,12 @@ impl IdleReboot {
     ) -> (bool, bool) {
         if player_busy || auto_reboot_idle_secs == 0 || !update_pending {
             self.since = None;
+            self.volatile_deferred = false;
             return (false, false);
         }
         if serial != self.serial || !idle || verifying || !queue_empty {
             self.since = None;
+            self.volatile_deferred = false;
             self.serial = serial;
         }
         if !idle || verifying || !queue_empty {
@@ -51,6 +61,20 @@ impl IdleReboot {
         (armed_now, ready)
     }
 
+    fn check_volatile_deferral(&mut self, has_live_volatile: bool) -> VolatileDeferral {
+        if has_live_volatile {
+            if !self.volatile_deferred {
+                self.volatile_deferred = true;
+                VolatileDeferral::DeferAndLog
+            } else {
+                VolatileDeferral::DeferSilent
+            }
+        } else {
+            self.volatile_deferred = false;
+            VolatileDeferral::Proceed
+        }
+    }
+
     pub fn poll(
         &mut self,
         vm: &mut interp::Vm,
@@ -64,6 +88,7 @@ impl IdleReboot {
         let update_pending = staged_bin_pending || dm_needs_reboot;
         if player_busy || auto_reboot_idle_secs == 0 || !update_pending {
             self.since = None;
+            self.volatile_deferred = false;
             return;
         }
         let (serial, idle, verifying) = net::admission::snapshot();
@@ -85,10 +110,17 @@ impl IdleReboot {
             );
         }
         if ready && !shutdown::requested() {
-            if metrics::global().binary_savefile_warnings() > 0 {
-                self.since = None;
-                eprintln!("[dmrun] idle reboot deferred: memory-only binary savefile changes");
-            } else if vm.flush_savefiles_at_exit().is_err() {
+            match self.check_volatile_deferral(vm.has_live_volatile_binary_savefiles()) {
+                VolatileDeferral::DeferAndLog => {
+                    eprintln!(
+                        "[dmrun] idle reboot deferred: open memory-only binary savefile handle(s); waiting for handles to close"
+                    );
+                    return;
+                }
+                VolatileDeferral::DeferSilent => return,
+                VolatileDeferral::Proceed => {}
+            }
+            if vm.flush_savefiles_at_exit().is_err() {
                 // An idle update is optional. Keep the pending writes alive
                 // and wait another full idle interval before retrying.
                 self.since = Some(Instant::now());
@@ -98,9 +130,16 @@ impl IdleReboot {
                 || !net::admission::close_if_idle(serial)
             {
                 self.since = None;
+                self.volatile_deferred = false;
             } else {
                 // close_if_idle already fenced admission atomically.
                 net::probe().set_shutting_down();
+                let historical_warnings = metrics::global().binary_savefile_warnings();
+                if historical_warnings > 0 {
+                    eprintln!(
+                        "[dmrun] idle reboot proceeding: {historical_warnings} historical read-only binary savefile warning(s) occurred with no open handles remaining (set DMRUN_BINARY_SAVEFILE_SIDECARS=1 to persist stock binary savefile mutations)"
+                    );
+                }
                 eprintln!(
                     "[dmrun] idle server ({auto_reboot_idle_secs}s with 0 players) has pending update (staged_binary={staged_bin_pending}, hot_reload_needs_reboot={dm_needs_reboot}): rebooting cleanly"
                 );
@@ -196,5 +235,122 @@ mod tests {
         );
         assert!(!ready_player);
         assert!(r.since.is_none());
+    }
+
+    #[test]
+    fn live_volatile_binary_savefile_defers_once_without_rearming_and_proceeds_after_close() {
+        const STOCK: &[u8] = include_bytes!("../../../tests/savefile/stock-516.1689.sav");
+        let tmp = tempfile::tempdir().unwrap();
+        let sav = tmp.path().join("legacy.sav");
+        std::fs::write(&sav, STOCK).unwrap();
+
+        let mut vm = interp::Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let arg = value::Value::str(sav.to_str().unwrap());
+        let handle = value::ObjId(501);
+        vm.savefile_open(handle, std::slice::from_ref(&arg)).unwrap();
+        vm.savefile_write(handle, Some("dirty"), &value::Value::Num(1.0)).unwrap();
+        assert!(vm.has_live_volatile_binary_savefiles());
+
+        let mut r = IdleReboot::default();
+        let t0 = Instant::now();
+        let (armed, ready) = r.advance_timer(t0, false, false, true, 180, 1, true, false, true);
+        assert!(armed);
+        assert!(!ready);
+
+        // At 180s, live dirty read-only binary handle defers and logs once, keeping `since`.
+        let (armed_180, ready_180) = r.advance_timer(
+            t0 + Duration::from_secs(180),
+            false,
+            false,
+            true,
+            180,
+            1,
+            true,
+            false,
+            true,
+        );
+        assert!(!armed_180);
+        assert!(ready_180);
+        assert_eq!(
+            r.check_volatile_deferral(vm.has_live_volatile_binary_savefiles()),
+            VolatileDeferral::DeferAndLog
+        );
+        assert!(r.since.is_some(), "deferral must not reset idle timer");
+
+        // Subsequent ticks neither re-arm nor re-log while the handle stays open.
+        for extra_secs in [181, 360, 540] {
+            let (armed_n, ready_n) = r.advance_timer(
+                t0 + Duration::from_secs(extra_secs),
+                false,
+                false,
+                true,
+                180,
+                1,
+                true,
+                false,
+                true,
+            );
+            assert!(!armed_n, "must not re-arm timer at +{extra_secs}s");
+            assert!(ready_n);
+            assert_eq!(
+                r.check_volatile_deferral(vm.has_live_volatile_binary_savefiles()),
+                VolatileDeferral::DeferSilent,
+                "must stay silent while still deferred at +{extra_secs}s"
+            );
+        }
+
+        // Closing the handle drops the volatile data; the very next tick proceeds cleanly
+        // even though historical binary_savefile_warnings() > 0.
+        vm.savefile_closed(handle);
+        assert!(!vm.has_live_volatile_binary_savefiles());
+        assert!(metrics::global().binary_savefile_warnings() > 0);
+        let (armed_after, ready_after) = r.advance_timer(
+            t0 + Duration::from_secs(541),
+            false,
+            false,
+            true,
+            180,
+            1,
+            true,
+            false,
+            true,
+        );
+        assert!(!armed_after);
+        assert!(ready_after);
+        assert_eq!(
+            r.check_volatile_deferral(vm.has_live_volatile_binary_savefiles()),
+            VolatileDeferral::Proceed
+        );
+        assert!(!r.volatile_deferred);
+
+        // Player activity resets both `since` and `volatile_deferred`.
+        let h2 = value::ObjId(502);
+        vm.savefile_open(h2, std::slice::from_ref(&arg)).unwrap();
+        vm.savefile_write(h2, Some("dirty2"), &value::Value::Num(2.0)).unwrap();
+        assert_eq!(
+            r.check_volatile_deferral(vm.has_live_volatile_binary_savefiles()),
+            VolatileDeferral::DeferAndLog
+        );
+        assert!(r.volatile_deferred);
+        let (_, ready_busy) = r.advance_timer(
+            t0 + Duration::from_secs(542),
+            true,
+            false,
+            true,
+            180,
+            1,
+            true,
+            false,
+            true,
+        );
+        assert!(!ready_busy);
+        assert!(r.since.is_none());
+        assert!(!r.volatile_deferred);
+        vm.savefile_closed(h2);
     }
 }

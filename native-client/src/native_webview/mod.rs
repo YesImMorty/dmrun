@@ -612,11 +612,50 @@ impl NativeWebViewHost {
     }
 
     /// Commit pending DirectComposition visual tree changes (required after `wgpu::Surface::configure`).
-    pub fn commit(&self) {
+    pub fn commit(&self) -> Result<(), String> {
         match &self.inner {
             #[cfg(all(target_os = "windows", feature = "webview"))]
             NativeWebViewInner::Windows(w) => w.commit(),
-            NativeWebViewInner::Stub(_) => {}
+            NativeWebViewInner::Stub(_) => Ok(()),
+        }
+    }
+
+    /// Returns `true` (and clears the latch) if the platform WebView reported a GPU process exit
+    /// or composition failure warranting an immediate GPU device health check.
+    pub fn take_gpu_health_check_needed(&self) -> bool {
+        match &self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.take_gpu_health_check_needed(),
+            NativeWebViewInner::Stub(_) => false,
+        }
+    }
+
+    /// Returns `true` (and clears the latch) if DirectComposition `Commit()` failed since the
+    /// last poll (indicating a DWM reset or composition device loss).
+    pub fn take_dcomp_commit_failed(&self) -> bool {
+        match &self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.take_dcomp_commit_failed(),
+            NativeWebViewInner::Stub(_) => false,
+        }
+    }
+
+    /// Detach the bound swapchain from the DirectComposition map visual prior to dropping a lost
+    /// GPU device and recreating the DX12 swapchain.
+    pub fn detach_map_visual_content(&self) -> Result<(), String> {
+        match &self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.detach_map_visual_content(),
+            NativeWebViewInner::Stub(_) => Ok(()),
+        }
+    }
+
+    /// Rebuild the underlying DirectComposition visual tree after a DWM / `Commit()` failure.
+    pub fn rebuild_dcomp_tree(&mut self) -> Result<(), String> {
+        match &mut self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.rebuild_dcomp_tree(),
+            NativeWebViewInner::Stub(_) => Ok(()),
         }
     }
 
@@ -861,7 +900,7 @@ mod tests {
             .unwrap();
         host.forward_focus(true).unwrap();
         host.notify_window_moved();
-        host.commit();
+        host.commit().unwrap();
         assert!(host.poll_events().is_empty());
     }
 

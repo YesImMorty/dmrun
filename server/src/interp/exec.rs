@@ -68,7 +68,7 @@ impl Vm {
             let executed = match executed {
                 Ok(flow) if self.has_gc_pending() => {
                     let before = self.deleted_count;
-                    self.collect_garbage().map(|()| {
+                    self.collect_garbage_for_tick().map(|()| {
                         if self.returned_to_deleted_src(f, before) { Flow::Return } else { flow }
                     })
                 }

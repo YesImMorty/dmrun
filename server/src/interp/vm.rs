@@ -50,6 +50,8 @@ impl Vm {
             vis_image_holders: HashMap::default(),
             gc_pending: Vec::new(),
             gc_heap: std::collections::BinaryHeap::new(),
+            gc_budget_tick: 0,
+            gc_budget_spent: std::time::Duration::ZERO,
             gc_collecting: HashSet::default(),
             gc_roots: Default::default(),
             gc_task_roots: HashMap::default(),

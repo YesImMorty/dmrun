@@ -1386,6 +1386,10 @@ pub enum ClientPacket {
         id: u64,
         ix: i32,
         iy: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vx: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vy: Option<i32>,
         button: &'static str,
         shift: bool,
         ctrl: bool,
@@ -1397,6 +1401,10 @@ pub enum ClientPacket {
         id: u64,
         ix: i32,
         iy: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vx: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vy: Option<i32>,
         button: &'static str,
         shift: bool,
         ctrl: bool,
@@ -1408,6 +1416,10 @@ pub enum ClientPacket {
         id: u64,
         ix: i32,
         iy: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vx: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vy: Option<i32>,
         button: &'static str,
         shift: bool,
         ctrl: bool,

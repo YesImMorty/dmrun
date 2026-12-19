@@ -741,7 +741,12 @@ impl MaptextEngine {
             return None;
         }
 
-        let fonts = self.ensure_fonts(scale);
+        let scale_clamped = scale.clamp(1.0, 4.0);
+        let glyph_atlas_size = self.glyph_atlas_size;
+        let fonts = self.ensure_fonts(scale_clamped);
+        // Reset epaint's glyph atlas cleanly once >80% full and flush stale galley cache entries
+        // so long CJK/runechat sessions never overflow the glyph atlas or leak galley RAM.
+        fonts.begin_pass(scale_clamped, glyph_atlas_size);
         let galley = fonts.layout_job(job);
         let font_img = fonts.image();
         let fw = font_img.width();

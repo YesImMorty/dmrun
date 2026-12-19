@@ -13,7 +13,7 @@ pub mod sprite_particles;
 pub use atlas::{
     ATLAS_GUTTER_PX, AtlasAllocOutcome, AtlasRegion, GpuMegaAtlas, MEGA_ATLAS_MAX_LAYERS,
     MEGA_ATLAS_MAX_LAYERS_IGPU, MEGA_ATLAS_SIZE, MegaAtlasStats, ShelfAtlasAllocator,
-    max_atlas_layers_for_gpu, next_atlas_layer_count,
+    max_atlas_layers_for_gpu, max_atlas_layers_for_tier_and_vram, next_atlas_layer_count,
 };
 pub use compositor::{
     DEFAULT_MAX_FPS, DISCRETE_GPU_MAX_OUTPUT_DIM, GraphicsPreset, IGPU_MAX_GROUP_DEPTH,
@@ -31,8 +31,9 @@ pub use maptext::{
     RasterizedMaptext, parse_maptext_html,
 };
 pub use pipeline::{
-    ColorFilterUniformRaw, ColorMatrixGpu, GpuBackendInfo, GpuContext, PostUniformRaw,
-    SpriteInstanceCompact, SpriteInstanceRaw, ViewportUniformRaw, pack_rgba8_unorm,
+    ColorFilterUniformRaw, ColorMatrixGpu, GpuBackendInfo, GpuContext, GpuRecoveryAction,
+    GpuRecoveryState, PostUniformRaw, SpriteInstanceCompact, SpriteInstanceRaw, ViewportUniformRaw,
+    pack_rgba8_unorm,
 };
 pub use radiance_cascades::{
     OccluderRect2D, PointLight2D, RC_CASCADE_ATLAS_SIZE, RC_CASCADE_LEVELS, RC_SCENE_SIZE,

@@ -415,8 +415,10 @@ class Game extends InGameShellController {
   private fogGridSurface?: GPUSurface;
   private fogGridKey = '';
   private readonly atomRows = new WeakMap<ViewMsg, ReadonlyMap<number, Atom>>();
-  /** The object under the pointer (MouseEntered/MouseExited). */
+  /** The object under the pointer (MouseEntered/MouseExited/MouseMove). */
   private hovered = 0;
+  private lastMoveSent?: [number, number, number, number | undefined, number | undefined];
+  private lastMoveSendMs = -Infinity;
   private hoverPoint?: Pick<MouseEvent, 'clientX' | 'clientY' | 'shiftKey' | 'ctrlKey' | 'altKey'>;
   private hoverGeometryChanged = false;
   private hoverCoalesced = false;
@@ -2521,6 +2523,13 @@ class Game extends InGameShellController {
       const point = op.transform ? inversePoint(op.transform, x - left - w / 2, y - bottom - h / 2) : [x - left - w / 2, y - bottom - h / 2];
       if (!point) continue;
       const ix = Math.floor(point[0] + w / 2), iy = Math.floor(point[1] + h / 2);
+      let visX: number | undefined, visY: number | undefined;
+      if (op.transform) {
+        const visHalfW = (Math.abs(op.transform[0]) * w + Math.abs(op.transform[1]) * h) / 2;
+        const visHalfH = (Math.abs(op.transform[2]) * w + Math.abs(op.transform[3]) * h) / 2;
+        visX = Math.floor(x - (left + w / 2 + op.transform[4] - visHalfW));
+        visY = Math.floor(y - (bottom + h / 2 + op.transform[5] - visHalfH));
+      }
       const id = op.hitId ?? op.id;
       const hit = () => {
         let reportX = ix, reportY = iy;
@@ -2538,7 +2547,7 @@ class Game extends InGameShellController {
             if (local) { reportX = Math.floor(local[0] + hw); reportY = Math.floor(local[1] + hh); }
           }
         }
-        return { op, ops, id, ix: reportX, iy: reportY, grabX: mx - left, grabY: my - bottom, now: scene?.now ?? this.frameNow };
+        return { op, ops, id, ix: reportX, iy: reportY, vx: visX, vy: visY, grabX: mx - left, grabY: my - bottom, now: scene?.now ?? this.frameNow };
       };
       if (ix < 0 || iy < 0 || ix >= w || iy >= h) continue;
       if (op.mo === 2) return hit();
@@ -2563,12 +2572,31 @@ class Game extends InGameShellController {
     const inside = mx >= 0 && my >= 0 && mx < this.canvas.width && my < this.canvas.height;
     const h = inside ? this.hit(point, canvasPoint) : null;
     const id = h?.id ?? 0;
-    if (id === this.hovered) return;
-    const base = { ix: (h?.ix ?? 15) + 1, iy: (h?.iy ?? 15) + 1,
+    const ix = (h?.ix ?? 15) + 1;
+    const iy = (h?.iy ?? 15) + 1;
+    const vis = h?.vx !== undefined && h?.vy !== undefined ? { vx: h.vx + 1, vy: h.vy + 1 } : {};
+    const base = { ix, iy, ...vis,
       shift: point.shiftKey, ctrl: point.ctrlKey, alt: point.altKey, sl: screenLoc(mx, my) };
-    if (this.hovered) this.send({ t: 'mouse_exited', id: this.hovered, ...base });
-    if (id) this.send({ t: 'mouse_entered', id, ...base });
-    this.hovered = id;
+    if (id !== this.hovered) {
+      if (this.hovered) this.send({ t: 'mouse_exited', id: this.hovered, ...base });
+      if (id) this.send({ t: 'mouse_entered', id, ...base });
+      this.hovered = id;
+      this.lastMoveSent = id ? [id, ix, iy, vis.vx, vis.vy] : undefined;
+      this.lastMoveSendMs = performance.now();
+      return;
+    }
+    if (!id) return;
+    const prev = this.lastMoveSent;
+    if (prev && prev[0] === id && prev[1] === ix && prev[2] === iy && prev[3] === vis.vx && prev[4] === vis.vy) return;
+    const now = performance.now();
+    const minInterval = h?.op.screen ? 33 : 100;
+    if (now - this.lastMoveSendMs < minInterval) {
+      this.hoverPending = true;
+      return;
+    }
+    this.lastMoveSendMs = now;
+    this.lastMoveSent = [id, ix, iy, vis.vx, vis.vy];
+    this.send({ t: 'mouse_move', id, ...base });
   }
 
   /** Send a click as BYOND reports it: icon-x/y, button, modifiers, screen-loc. */
@@ -2584,7 +2612,8 @@ class Game extends InGameShellController {
         return this.feedbackPosition(h.op.screen ? mx : mx + wx - x, h.op.screen ? my : my + wy - y);
       });
     }
-    this.send({ t: 'click', id: h.id, ix: h.ix + 1, iy: h.iy + 1, button, shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, sl, double });
+    const vis = h.vx !== undefined && h.vy !== undefined ? { vx: h.vx + 1, vy: h.vy + 1 } : {};
+    this.send({ t: 'click', id: h.id, ix: h.ix + 1, iy: h.iy + 1, ...vis, button, shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, sl, double });
   }
 
   private feedbackPosition(x: number, y: number): [number, number] {
@@ -2607,7 +2636,8 @@ class Game extends InGameShellController {
     const h = inside ? this.hit(ev) : null;
     const [mx, my] = this.canvasPoint(ev);
     const sl = screenLoc(mx, my);
-    this.send({ t, id: h?.id ?? 0, ix: (h?.ix ?? 15) + 1, iy: (h?.iy ?? 15) + 1, button, shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, sl });
+    const vis = h?.vx !== undefined && h?.vy !== undefined ? { vx: h.vx + 1, vy: h.vy + 1 } : {};
+    this.send({ t, id: h?.id ?? 0, ix: (h?.ix ?? 15) + 1, iy: (h?.iy ?? 15) + 1, ...vis, button, shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, sl });
     return h;
   }
 
@@ -2851,6 +2881,7 @@ class Game extends InGameShellController {
     this.canvas.addEventListener('mouseleave', () => {
       if (this.hovered) this.send({ t: 'mouse_exited', id: this.hovered, ix: 16, iy: 16 });
       this.hovered = 0;
+      this.lastMoveSent = undefined;
       this.hoverPoint = undefined;
       this.hoverCoalesced = false;
       this.hoverPending = false;

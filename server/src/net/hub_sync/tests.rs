@@ -744,3 +744,141 @@ heartbeat_secs = 60
         assert_eq!(events[3].2["online"], false);
     }
 }
+
+#[test]
+fn hub_heartbeat_sends_connection_close_drains_body_and_retries_once_on_transport_error() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = pos + 4;
+                while buf.len() < body_start + content_len {
+                    let m = stream.read(&mut chunk).unwrap();
+                    if m == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..m]);
+                }
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let hb_url = format!("{base_url}/api/v1/servers/heartbeat");
+    let claim_url = format!("{base_url}/api/v1/servers/claim");
+
+    let seen_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_headers);
+    let server = thread::spawn(move || {
+        // 1. Heartbeat attempt 1: abruptly close socket -> ureq::Error::Transport.
+        let (mut s1, _) = listener.accept().unwrap();
+        seen_clone.lock().unwrap().push(read_http_request(&mut s1));
+        drop(s1);
+
+        // 2. Heartbeat retry attempt 2: respond 200 OK with body so client drains cleanly.
+        let (mut s2, _) = listener.accept().unwrap();
+        seen_clone.lock().unwrap().push(read_http_request(&mut s2));
+        let body = r#"{"ok":true,"drained":"yes"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s2.write_all(resp.as_bytes()).unwrap();
+        s2.flush().unwrap();
+        drop(s2);
+
+        // 3. HTTP 503 status error -> must NOT be retried (only 1 connection).
+        let (mut s3, _) = listener.accept().unwrap();
+        seen_clone.lock().unwrap().push(read_http_request(&mut s3));
+        let err_body = "temporarily unavailable";
+        let resp3 = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        s3.write_all(resp3.as_bytes()).unwrap();
+        s3.flush().unwrap();
+        drop(s3);
+
+        // 4-5. Persistent transport failure -> retries exactly once (2 connections), then returns Err.
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            seen_clone.lock().unwrap().push(read_http_request(&mut s));
+            drop(s);
+        }
+
+        // 6. Claim request -> also sends Connection: close.
+        let (mut s6, _) = listener.accept().unwrap();
+        seen_clone.lock().unwrap().push(read_http_request(&mut s6));
+        let claim_body = r#"{"server_token":"tok-close-test"}"#;
+        let resp6 = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            claim_body.len(),
+            claim_body
+        );
+        s6.write_all(resp6.as_bytes()).unwrap();
+        s6.flush().unwrap();
+        drop(s6);
+    });
+
+    let agent = build_hub_agent(&hb_url, Duration::from_secs(3));
+    let payload = serde_json::json!({"id": "hb-test", "online": true});
+
+    // Transport drop on attempt 1 recovers on retry attempt 2.
+    let status = post_hub_heartbeat(&agent, &hb_url, Some("tok"), &payload).unwrap();
+    assert_eq!(status, 200);
+
+    // HTTP status error is NOT retried.
+    let err_503 = post_hub_heartbeat(&agent, &hb_url, Some("tok"), &payload).unwrap_err();
+    assert!(err_503.starts_with("HTTP 503"), "unexpected error: {err_503}");
+
+    // Two consecutive transport drops fail after single retry.
+    let err_transport = post_hub_heartbeat(&agent, &hb_url, Some("tok"), &payload).unwrap_err();
+    assert!(
+        err_transport.starts_with("transport error:"),
+        "unexpected error: {err_transport}"
+    );
+
+    // Claim also sends Connection: close and parses server_token cleanly.
+    let claimed = post_hub_claim(&agent, &claim_url, &payload)
+        .ok()
+        .expect("claim should succeed");
+    assert_eq!(claimed, "tok-close-test");
+
+    server.join().unwrap();
+
+    let requests = seen_headers.lock().unwrap();
+    assert_eq!(requests.len(), 6, "expected 2 (retry) + 1 (503) + 2 (fail) + 1 (claim) requests");
+    for (idx, req) in requests.iter().enumerate() {
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            lower.contains("\r\nconnection: close\r\n"),
+            "request #{idx} missing Connection: close header:\n{req}"
+        );
+    }
+}

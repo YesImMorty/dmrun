@@ -1,3 +1,9 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
 use bytemuck::{Pod, Zeroable};
 
 /// Coarse GPU VRAM / memory budget classification used to size Mega-Atlas layers,
@@ -470,6 +476,189 @@ pub struct PostUniformRaw {
     pub color: [f32; 4],
 }
 
+/// Choose `wgpu::MemoryHints` for the detected [`GpuMemoryTier`].
+/// Both `Low` and `Standard` tiers use `MemoryUsage` so DX12 `gpu_allocator` carves
+/// compact blocks instead of 256 MiB performance heaps that risk VRAM exhaustion & TDR.
+pub fn memory_hints_for_tier(tier: GpuMemoryTier) -> wgpu::MemoryHints {
+    match tier {
+        GpuMemoryTier::Low | GpuMemoryTier::Standard => wgpu::MemoryHints::MemoryUsage,
+        GpuMemoryTier::High => wgpu::MemoryHints::Performance,
+    }
+}
+
+/// Returns `true` if an uncaptured `wgpu::Error` indicates device loss, OOM, or an internal
+/// driver fault requiring safe GPU device recovery rather than continuing to submit work.
+pub fn is_fatal_uncaptured_gpu_error(err: &wgpu::Error) -> bool {
+    match err {
+        wgpu::Error::OutOfMemory { .. } | wgpu::Error::Internal { .. } => true,
+        wgpu::Error::Validation { description, .. } => {
+            let lower = description.to_ascii_lowercase();
+            lower.contains("device is lost")
+                || lower.contains("device lost")
+                || lower.contains("device removed")
+                || lower.contains("device_removed")
+                || lower.contains("device_hung")
+                || lower.contains("device_reset")
+        }
+    }
+}
+
+/// Action returned by [`GpuRecoveryState::next_action`] telling the UI event loop whether to
+/// recreate the GPU device immediately, wait out a non-blocking cooldown while continuing to
+/// pump OS messages, or stay safely parked after exhausting recovery attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuRecoveryAction {
+    Idle,
+    AttemptNow { rebuild_dcomp: bool },
+    CooldownWait(Duration),
+    Exhausted,
+}
+
+/// Rate-limited state machine governing GPU device-lost / swapchain / DirectComposition recovery
+/// so the Win32 UI thread NEVER loops into `surface.configure` on a dead DX12 device or stalls
+/// Windows' message pump ("Not Responding").
+#[derive(Debug, Clone)]
+pub struct GpuRecoveryState {
+    consecutive_surface_errors: u32,
+    last_attempt: Option<Instant>,
+    attempts: u32,
+    recovery_needed: bool,
+    dcomp_rebuild_needed: bool,
+    exhausted_logged: bool,
+    stable_presents_since_recovery: u32,
+}
+
+impl Default for GpuRecoveryState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuRecoveryState {
+    pub const SURFACE_ERROR_THRESHOLD: u32 = 2;
+    pub const BASE_COOLDOWN: Duration = Duration::from_millis(500);
+    pub const MAX_COOLDOWN: Duration = Duration::from_millis(4000);
+    pub const MAX_ATTEMPTS: u32 = 8;
+    const STABLE_PRESENTS_TO_RESET: u32 = 60;
+
+    pub const fn new() -> Self {
+        Self {
+            consecutive_surface_errors: 0,
+            last_attempt: None,
+            attempts: 0,
+            recovery_needed: false,
+            dcomp_rebuild_needed: false,
+            exhausted_logged: false,
+            stable_presents_since_recovery: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_recovery_pending(&self) -> bool {
+        self.recovery_needed
+    }
+
+    #[inline]
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    #[inline]
+    pub fn consecutive_surface_errors(&self) -> u32 {
+        self.consecutive_surface_errors
+    }
+
+    /// Record a `SurfaceError::Lost | Outdated | Timeout` acquisition failure.
+    /// Returns `true` when the failure threshold is reached and full GPU recovery is triggered.
+    pub fn record_surface_error(&mut self) -> bool {
+        self.consecutive_surface_errors = self.consecutive_surface_errors.saturating_add(1);
+        self.stable_presents_since_recovery = 0;
+        if self.consecutive_surface_errors >= Self::SURFACE_ERROR_THRESHOLD {
+            self.recovery_needed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Request a full GPU device recovery (and optional DirectComposition visual-tree rebuild).
+    pub fn request_recovery(&mut self, rebuild_dcomp: bool) {
+        self.recovery_needed = true;
+        self.dcomp_rebuild_needed |= rebuild_dcomp;
+        self.stable_presents_since_recovery = 0;
+    }
+
+    /// Record a clean frame presentation. Resets consecutive surface errors immediately and
+    /// clears accumulated recovery attempts once rendering has remained stable.
+    pub fn record_present_success(&mut self, now: Instant) {
+        self.consecutive_surface_errors = 0;
+        if self.attempts > 0 {
+            self.stable_presents_since_recovery =
+                self.stable_presents_since_recovery.saturating_add(1);
+            let elapsed_ok = self
+                .last_attempt
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5));
+            if self.stable_presents_since_recovery >= Self::STABLE_PRESENTS_TO_RESET || elapsed_ok {
+                self.attempts = 0;
+                self.exhausted_logged = false;
+                self.stable_presents_since_recovery = 0;
+            }
+        }
+    }
+
+    fn current_cooldown(&self) -> Duration {
+        let shift = self.attempts.saturating_sub(1).min(3);
+        let mul = 1u32 << shift;
+        Self::BASE_COOLDOWN.saturating_mul(mul).min(Self::MAX_COOLDOWN)
+    }
+
+    /// Decide whether recovery should run right now, wait for cooldown, or halt after max attempts.
+    pub fn next_action(&self, now: Instant) -> GpuRecoveryAction {
+        if !self.recovery_needed {
+            return GpuRecoveryAction::Idle;
+        }
+        if self.attempts >= Self::MAX_ATTEMPTS {
+            return GpuRecoveryAction::Exhausted;
+        }
+        if let Some(last) = self.last_attempt {
+            let cooldown = self.current_cooldown();
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < cooldown {
+                return GpuRecoveryAction::CooldownWait(cooldown - elapsed);
+            }
+        }
+        GpuRecoveryAction::AttemptNow {
+            rebuild_dcomp: self.dcomp_rebuild_needed,
+        }
+    }
+
+    pub fn mark_attempt_started(&mut self, now: Instant) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_attempt = Some(now);
+    }
+
+    pub fn mark_recovery_succeeded(&mut self) {
+        self.recovery_needed = false;
+        self.dcomp_rebuild_needed = false;
+        self.consecutive_surface_errors = 0;
+        self.stable_presents_since_recovery = 0;
+    }
+
+    pub fn mark_recovery_failed(&mut self) {
+        self.recovery_needed = true;
+    }
+
+    /// Returns `true` once when transitioning into the exhausted state so callers log once.
+    pub fn take_exhausted_log_once(&mut self) -> bool {
+        if self.exhausted_logged {
+            false
+        } else {
+            self.exhausted_logged = true;
+            true
+        }
+    }
+}
+
 /// Native `wgpu` runtime context auto-selecting Vulkan / DX12 / Metal / OpenGL with
 /// resilient multi-tier fallback across discrete GPUs, integrated GPUs, OpenGL, and software.
 pub struct GpuContext {
@@ -479,6 +668,8 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub info: GpuBackendInfo,
     pub supports_view_formats: bool,
+    pub device_lost: Arc<AtomicBool>,
+    pub uncaptured_gpu_error: Arc<AtomicBool>,
 }
 
 impl GpuContext {
@@ -617,13 +808,9 @@ impl GpuContext {
     fn try_request_device(
         adapter: &wgpu::Adapter,
         memory_tier: GpuMemoryTier,
-    ) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    ) -> Result<(wgpu::Device, wgpu::Queue, Arc<AtomicBool>, Arc<AtomicBool>), String> {
         let adapter_limits = adapter.limits();
-        let memory_hints = if memory_tier == GpuMemoryTier::Low {
-            wgpu::MemoryHints::MemoryUsage
-        } else {
-            wgpu::MemoryHints::Performance
-        };
+        let memory_hints = memory_hints_for_tier(memory_tier);
         let candidates = [
             (
                 "DMRun Native GPU Device",
@@ -654,7 +841,44 @@ impl GpuContext {
                 },
                 None,
             )) {
-                Ok(pair) => return Ok(pair),
+                Ok((device, queue)) => {
+                    let device_lost = Arc::new(AtomicBool::new(false));
+                    let uncaptured_gpu_error = Arc::new(AtomicBool::new(false));
+
+                    let lost_cb_flag = Arc::clone(&device_lost);
+                    device.set_device_lost_callback(move |reason, message| {
+                        let was_lost = lost_cb_flag.swap(true, Ordering::AcqRel);
+                        if !was_lost {
+                            match reason {
+                                wgpu::DeviceLostReason::Destroyed => {
+                                    tracing::info!("GPU device destroyed: {message}");
+                                }
+                                wgpu::DeviceLostReason::Unknown => {
+                                    tracing::error!(
+                                        "GPU device lost (TDR / driver reset): {message}"
+                                    );
+                                }
+                            }
+                        }
+                    });
+
+                    let err_cb_flag = Arc::clone(&uncaptured_gpu_error);
+                    let err_lost_flag = Arc::clone(&device_lost);
+                    device.on_uncaptured_error(Box::new(move |err| {
+                        err_cb_flag.store(true, Ordering::Release);
+                        if is_fatal_uncaptured_gpu_error(&err) {
+                            if !err_lost_flag.swap(true, Ordering::AcqRel) {
+                                tracing::error!(
+                                    "Uncaptured fatal GPU error (flagging device lost for recovery): {err}"
+                                );
+                            }
+                        } else {
+                            tracing::error!("Uncaptured GPU error: {err}");
+                        }
+                    }));
+
+                    return Ok((device, queue, device_lost, uncaptured_gpu_error));
+                }
                 Err(e) => {
                     tracing::debug!("request_device('{label}') failed: {e}");
                     last_err = Some(e);
@@ -678,7 +902,8 @@ impl GpuContext {
         let mut info = GpuBackendInfo::from_adapter_info(&adapter_info);
         info.dedicated_vram_mb = query_dedicated_vram_mb(adapter_info.vendor, adapter_info.device);
         let mem_tier = info.memory_tier();
-        let (device, queue) = Self::try_request_device(&adapter, mem_tier)?;
+        let (device, queue, device_lost, uncaptured_gpu_error) =
+            Self::try_request_device(&adapter, mem_tier)?;
         let supports_view_formats = adapter
             .get_downlevel_capabilities()
             .flags
@@ -717,6 +942,8 @@ impl GpuContext {
             queue,
             info,
             supports_view_formats,
+            device_lost,
+            uncaptured_gpu_error,
         })
     }
 
@@ -1146,6 +1373,54 @@ impl GpuContext {
         ))
     }
 
+    /// Returns `true` if this GPU device has been lost (via `set_device_lost_callback`,
+    /// fatal uncaptured error, or proactively via DX12 `ID3D12Device::GetDeviceRemovedReason()`
+    /// on Windows).
+    ///
+    /// Callers MUST check this BEFORE calling `surface.get_current_texture()` or
+    /// `surface.configure(...)` so a post-TDR DX12 device never wedges the UI thread inside
+    /// `wgpu`'s `Maintain::Wait` or `wait_for_present_queue_idle`.
+    pub fn is_device_lost(&self) -> bool {
+        if self.device_lost.load(Ordering::Acquire) {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let removed_reason: Option<String> = unsafe {
+                self.device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
+                    hal_dev.and_then(|dev| {
+                        // SAFETY: `dev.raw_device()` is a live `ID3D12Device` held under wgpu's
+                        // HAL read lock for the duration of this closure.
+                        unsafe { dev.raw_device().GetDeviceRemovedReason() }
+                            .err()
+                            .map(|e| e.to_string())
+                    })
+                })
+            };
+            if let Some(reason) = removed_reason {
+                if !self.device_lost.swap(true, Ordering::AcqRel) {
+                    tracing::error!(
+                        "DX12 ID3D12Device::GetDeviceRemovedReason detected GPU removal/TDR: {reason}"
+                    );
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Manually latch `device_lost` (e.g. after `SurfaceError::OutOfMemory` or repeated faults).
+    #[inline]
+    pub fn mark_device_lost(&self) {
+        self.device_lost.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if any uncaptured `wgpu::Error` has been observed on this device.
+    #[inline]
+    pub fn has_uncaptured_gpu_error(&self) -> bool {
+        self.uncaptured_gpu_error.load(Ordering::Acquire)
+    }
+
     /// Verify that the selected adapter is a hardware `DiscreteGpu` (used by `--require-discrete-gpu`).
     pub fn require_discrete_gpu(&self) -> Result<(), String> {
         if self.info.is_discrete_gpu() {
@@ -1368,5 +1643,121 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn memory_hints_use_memory_usage_for_low_and_standard_tiers() {
+        assert!(matches!(
+            memory_hints_for_tier(GpuMemoryTier::Low),
+            wgpu::MemoryHints::MemoryUsage
+        ));
+        assert!(matches!(
+            memory_hints_for_tier(GpuMemoryTier::Standard),
+            wgpu::MemoryHints::MemoryUsage
+        ));
+        assert!(matches!(
+            memory_hints_for_tier(GpuMemoryTier::High),
+            wgpu::MemoryHints::Performance
+        ));
+    }
+
+    #[test]
+    fn fatal_uncaptured_gpu_error_classification() {
+        let oom = wgpu::Error::OutOfMemory {
+            source: Box::new(std::io::Error::other("oom")),
+        };
+        assert!(is_fatal_uncaptured_gpu_error(&oom));
+
+        let internal = wgpu::Error::Internal {
+            source: Box::new(std::io::Error::other("internal")),
+            description: "DXGI_ERROR_DEVICE_REMOVED".into(),
+        };
+        assert!(is_fatal_uncaptured_gpu_error(&internal));
+
+        let lost_validation = wgpu::Error::Validation {
+            source: Box::new(std::io::Error::other("val")),
+            description: "Device is lost".into(),
+        };
+        assert!(is_fatal_uncaptured_gpu_error(&lost_validation));
+
+        let benign_validation = wgpu::Error::Validation {
+            source: Box::new(std::io::Error::other("val")),
+            description: "Scissor rect out of bounds".into(),
+        };
+        assert!(!is_fatal_uncaptured_gpu_error(&benign_validation));
+    }
+
+    #[test]
+    fn gpu_recovery_state_machine_enforces_threshold_backoff_and_reset() {
+        let mut st = GpuRecoveryState::new();
+        let t0 = Instant::now();
+        assert_eq!(st.next_action(t0), GpuRecoveryAction::Idle);
+
+        // Single transient surface error does not immediately force full device recreation.
+        assert!(!st.record_surface_error());
+        assert_eq!(st.consecutive_surface_errors(), 1);
+        assert_eq!(st.next_action(t0), GpuRecoveryAction::Idle);
+
+        // Second consecutive surface error triggers full GPU recovery.
+        assert!(st.record_surface_error());
+        assert_eq!(
+            st.next_action(t0),
+            GpuRecoveryAction::AttemptNow {
+                rebuild_dcomp: false
+            }
+        );
+
+        // Failed attempt enforces 500ms base cooldown with exponential backoff.
+        st.mark_attempt_started(t0);
+        st.mark_recovery_failed();
+        assert!(matches!(
+            st.next_action(t0 + Duration::from_millis(100)),
+            GpuRecoveryAction::CooldownWait(_)
+        ));
+        // Requesting DComp rebuild latches the rebuild flag across cooldown.
+        st.request_recovery(true);
+        assert_eq!(
+            st.next_action(t0 + Duration::from_millis(500)),
+            GpuRecoveryAction::AttemptNow {
+                rebuild_dcomp: true
+            }
+        );
+
+        // Second attempt failed -> 1000ms cooldown.
+        let t1 = t0 + Duration::from_millis(500);
+        st.mark_attempt_started(t1);
+        st.mark_recovery_failed();
+        assert!(matches!(
+            st.next_action(t1 + Duration::from_millis(750)),
+            GpuRecoveryAction::CooldownWait(_)
+        ));
+        assert_eq!(
+            st.next_action(t1 + Duration::from_millis(1000)),
+            GpuRecoveryAction::AttemptNow {
+                rebuild_dcomp: true
+            }
+        );
+
+        // Successful recovery clears flags, and stable presents reset the attempt counter.
+        st.mark_recovery_succeeded();
+        assert_eq!(st.next_action(t1 + Duration::from_millis(1000)), GpuRecoveryAction::Idle);
+        st.record_present_success(t1 + Duration::from_secs(6));
+        assert_eq!(st.attempts(), 0);
+
+        // Exhausting MAX_ATTEMPTS halts retries cleanly instead of spinning forever.
+        st.request_recovery(false);
+        let mut now = t1 + Duration::from_secs(10);
+        for _ in 0..GpuRecoveryState::MAX_ATTEMPTS {
+            assert!(matches!(
+                st.next_action(now),
+                GpuRecoveryAction::AttemptNow { .. }
+            ));
+            st.mark_attempt_started(now);
+            st.mark_recovery_failed();
+            now += Duration::from_secs(5);
+        }
+        assert_eq!(st.next_action(now), GpuRecoveryAction::Exhausted);
+        assert!(st.take_exhausted_log_once());
+        assert!(!st.take_exhausted_log_once());
     }
 }
