@@ -2,7 +2,7 @@
 
 [package]
 name = "dmrun-client"
-version = "0.1.50"
+version = "0.1.51"
 edition = "2024"
 description = "Cross-platform native Rust desktop client for DMRun / Space Station 13"
 license = "MIT"
