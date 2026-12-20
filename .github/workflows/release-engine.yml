@@ -147,7 +147,7 @@ jobs:
           prev_web = (prev or {}).get("components", {}).get("web_client")
           prev_eng = (prev or {}).get("components", {}).get("engine", {}).get("linux-x86_64")
 
-          if channel == "stable" or force_web == "true":
+          if force_web == "true":
               build_web = True
           elif not prev_web or prev_web.get("filename") not in existing_assets:
               build_web = True
@@ -155,7 +155,7 @@ jobs:
               files = changed_since(prev_web.get("commit", ""))
               build_web = True if files is None else any(web_re.match(f) for f in files)
 
-          if channel == "stable" or force_eng == "true":
+          if force_eng == "true":
               build_engine = True
           elif not prev_eng or prev_eng.get("filename") not in existing_assets:
               build_engine = True
