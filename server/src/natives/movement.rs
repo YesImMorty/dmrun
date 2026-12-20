@@ -101,9 +101,16 @@ impl Vm {
     }
 
     /// Collect atoms within `(rx, ry)` of `center` using pure line-of-sight
-    /// (without the individual `SEE_MOBS`/`SEE_OBJS`/`SEE_TURFS` wall bypass).
-    fn atoms_in_pure_los(&self, center: ObjId, rx: i32, ry: i32, exclude_center: bool) -> Vec<ObjId> {
-        let Some(origin) = self.obj(center) else { return Vec::new() };
+    /// (without the individual `SEE_MOBS`/`SEE_OBJS`/`SEE_TURFS` wall bypass),
+    /// returning the cached LOS grid so oversized checks never recompute LOS.
+    fn atoms_in_pure_los_with_los(
+        &self,
+        center: ObjId,
+        rx: i32,
+        ry: i32,
+        exclude_center: bool,
+    ) -> (Vec<ObjId>, Option<std::rc::Rc<[bool]>>) {
+        let Some(origin) = self.obj(center) else { return (Vec::new(), None) };
         let mut out = Vec::new();
         if !exclude_center && origin.kind != Kind::Turf {
             origin.contents.extend_into(&mut out);
@@ -115,11 +122,11 @@ impl Vm {
             if let Some(obj) = self.obj(parent) {
                 out.extend(obj.contents.iter().filter(|id| !exclude_center || *id != center));
             }
-            return out;
+            return (out, None);
         }
         let Some((cx, cy, cz)) = self.coords(center) else {
             if !exclude_center { out.push(center); }
-            return out;
+            return (out, None);
         };
         let seen = self.line_of_sight(cx, cy, cz, rx, ry);
         let in_sight = |x: i32, y: i32| seen[((y - cy + ry) * (2 * rx + 1) + (x - cx + rx)) as usize];
@@ -154,7 +161,7 @@ impl Vm {
                 if x != cx || y != cy { add_turf(x, y); }
             }
         }
-        out
+        (out, Some(seen))
     }
 
     #[inline]
@@ -297,12 +304,12 @@ impl Vm {
 
         if info_a.oversized || info_b.oversized {
             let core_a = if info_a.oversized {
-                super::pixel_ops::shrunk_core_aabb(self.atom_spatial_aabb(ca, ax, ay, tw, th), tw, th)
+                super::pixel_ops::shrunk_core_aabb(self.atom_fast_bounds_aabb(ca, ax, ay, tw, th), tw, th)
             } else {
                 [ax, ay, ax, ay]
             };
             let core_b = if info_b.oversized {
-                super::pixel_ops::shrunk_core_aabb(self.atom_spatial_aabb(cb, bx, by, tw, th), tw, th)
+                super::pixel_ops::shrunk_core_aabb(self.atom_fast_bounds_aabb(cb, bx, by, tw, th), tw, th)
             } else {
                 [bx, by, bx, by]
             };
@@ -382,8 +389,9 @@ impl Vm {
     }
 
     /// Append any oversized atoms on `center`'s Z-level whose transformed AABB overlaps
-    /// the query pixel rectangle `[center_px - rx*tw - tw/2 .. center_px + rx*tw + tw/2]`.
-    /// Fast-paths with zero allocations when no oversized atoms exist on `cz`.
+    /// the query pixel rectangle `[center_px - rx*tw - tw/2 .. center_px + rx*tw + tw/2]`
+    /// and were NOT already added when scanning their center turf.
+    /// Zero allocations when no qualifying out-of-box/occluded-center oversized atoms exist.
     fn append_oversized_spatial(
         &self,
         name: &str,
@@ -391,6 +399,7 @@ impl Vm {
         rx: i32,
         ry: i32,
         exclude_center: bool,
+        existing_los: Option<&[bool]>,
         atoms: &mut Vec<ObjId>,
     ) {
         if self.ext.oversized_entries.is_empty()
@@ -411,7 +420,8 @@ impl Vm {
             }
             loc.xyz
         };
-        if !self.ext.oversized_chunks.get(&cz).is_some_and(|m| !m.is_empty()) {
+        let Some(z_chunks) = self.ext.oversized_chunks.get(&cz) else { return };
+        if z_chunks.is_empty() {
             return;
         }
 
@@ -437,11 +447,6 @@ impl Vm {
         let max_tx = (qx2 / tw + 1.5).ceil().clamp(-100_000_000.0, 100_000_000.0) as i32;
         let max_ty = (qy2 / th + 1.5).ceil().clamp(-100_000_000.0, 100_000_000.0) as i32;
 
-        let candidates = self.collect_oversized_in_tile_aabb(cz, min_tx, min_ty, max_tx, max_ty);
-        if candidates.is_empty() {
-            return;
-        }
-
         let is_hearers = matches!(name, "hearers" | "ohearers");
         let is_view = matches!(name, "view" | "oview");
         let center_is_mob = origin.kind == Kind::Mob;
@@ -461,37 +466,71 @@ impl Vm {
             (0, 0.0, false)
         };
 
-        let mut seen_los: Option<std::rc::Rc<[bool]>> = None;
-        let mut existing: Option<crate::fast::HashSet<ObjId>> = None;
         let width = 2 * rx + 1;
+        let mut computed_los: Option<std::rc::Rc<[bool]>> = None;
+        let mut existing: Option<crate::fast::HashSet<ObjId>> = None;
 
-        for id in candidates {
+        let mut visit = |id: ObjId| {
             if exclude_center && id == center {
-                continue;
+                return;
             }
-            let Some(obj) = self.obj(id) else { continue };
+            let Some(&entry) = self.ext.oversized_entries.get(&id) else { return };
+            if !entry.overlaps_tile_aabb(min_tx, min_ty, max_tx, max_ty) {
+                return;
+            }
+            // Fast-skip: if the atom's center turf was ALREADY visited by the grid scan,
+            // it is already present in `atoms` (or intentionally filtered out by visibility/kind).
+            let center_in_grid = (entry.x - cx).abs() <= rx && (entry.y - cy).abs() <= ry;
+            if center_in_grid {
+                if !need_los {
+                    return;
+                }
+                if let Some(los) = existing_los.or_else(|| computed_los.as_deref()) {
+                    let idx = ((entry.y - cy + ry) * width + (entry.x - cx + rx)) as usize;
+                    if los[idx] {
+                        return;
+                    }
+                }
+            }
+
+            let Some(obj) = self.obj(id) else { return };
+            if !obj.kind.is_movable() {
+                return;
+            }
+            let Some(loc_id) = obj.loc else { return };
+            if !self.obj(loc_id).is_some_and(|l| l.kind == Kind::Turf && l.xyz.2 == cz) {
+                return;
+            }
             if is_hearers {
                 if obj.kind != Kind::Mob {
-                    continue;
+                    return;
                 }
             } else if is_view && center_is_mob {
                 if !self.mob_can_see_atom(center, id, sight, see_invis) {
-                    continue;
+                    return;
                 }
             } else if self.atom_invisibility(id) > 100.0 {
-                continue;
+                return;
             }
 
-            let Some(&entry) = self.ext.oversized_entries.get(&id) else { continue };
             let ax = f64::from(entry.x - 1) * tw + super::pixel_ops::obj_num(obj, sym::STEP_X);
             let ay = f64::from(entry.y - 1) * th + super::pixel_ops::obj_num(obj, sym::STEP_Y);
-            let aabb = self.atom_spatial_aabb(id, ax, ay, tw, th);
+            let aabb = self.atom_fast_bounds_aabb(id, ax, ay, tw, th);
             if !super::pixel_ops::boxes_overlap(query_rect, aabb) {
-                continue;
+                return;
             }
 
             if need_los {
-                let los = seen_los.get_or_insert_with(|| self.line_of_sight(cx, cy, cz, rx, ry));
+                let los: &[bool] = match existing_los {
+                    Some(l) => l,
+                    None => computed_los.get_or_insert_with(|| self.line_of_sight(cx, cy, cz, rx, ry)),
+                };
+                if center_in_grid {
+                    let idx = ((entry.y - cy + ry) * width + (entry.x - cx + rx)) as usize;
+                    if los[idx] {
+                        return;
+                    }
+                }
                 let ox1 = aabb[0].max(qx1);
                 let oy1 = aabb[1].max(qy1);
                 let ox2 = aabb[2].min(qx2);
@@ -517,7 +556,7 @@ impl Vm {
                     }
                 }
                 if !any_visible {
-                    continue;
+                    return;
                 }
             }
 
@@ -530,6 +569,41 @@ impl Vm {
             if !already_present {
                 atoms.push(id);
             }
+        };
+
+        let q_min_cx = min_tx >> 4;
+        let q_max_cx = max_tx >> 4;
+        let q_min_cy = min_ty >> 4;
+        let q_max_cy = max_ty >> 4;
+        let span_cx = i64::from(q_max_cx) - i64::from(q_min_cx) + 1;
+        let span_cy = i64::from(q_max_cy) - i64::from(q_min_cy) + 1;
+        let query_chunk_count = span_cx.saturating_mul(span_cy);
+
+        if query_chunk_count > (z_chunks.len() as i64).saturating_mul(2).max(16) {
+            if let Some(z_set) = self.ext.oversized_by_z.get(&cz) {
+                for &id in z_set {
+                    visit(id);
+                }
+            }
+        } else {
+            let multi_chunk_query = q_min_cx != q_max_cx || q_min_cy != q_max_cy;
+            let mut seen_multi: Option<crate::fast::HashSet<ObjId>> = None;
+            for cy_chunk in q_min_cy..=q_max_cy {
+                for cx_chunk in q_min_cx..=q_max_cx {
+                    let Some(bucket) = z_chunks.get(&(cx_chunk, cy_chunk)) else { continue };
+                    for &id in bucket {
+                        if multi_chunk_query
+                            && self.ext.oversized_entries.get(&id).is_some_and(|e| e.spans_multiple_chunks())
+                        {
+                            let set = seen_multi.get_or_insert_with(crate::fast::HashSet::default);
+                            if !set.insert(id) {
+                                continue;
+                            }
+                        }
+                        visit(id);
+                    }
+                }
+            }
         }
     }
 
@@ -539,7 +613,7 @@ impl Vm {
             "range" | "orange" => {
                 let mut atoms = self.atoms_in_view(center, rx, ry, exclude_center, false);
                 atoms.retain(|&x| self.atom_invisibility(x) <= 100.0);
-                self.append_oversized_spatial(name, center, rx, ry, exclude_center, &mut atoms);
+                self.append_oversized_spatial(name, center, rx, ry, exclude_center, None, &mut atoms);
                 atoms
             }
             "view" | "oview" => {
@@ -551,25 +625,25 @@ impl Vm {
                     let see_invis = self.mob_see_invisible(center);
                     let bypass_los = (sight & SIGHT_SEE_THRU != 0)
                         || (sight & SIGHT_SEE_ALL_MATTER == SIGHT_SEE_ALL_MATTER);
-                    let mut atoms = if bypass_los {
-                        self.atoms_in_view(center, rx, ry, exclude_center, false)
+                    let (mut atoms, los) = if bypass_los {
+                        (self.atoms_in_view(center, rx, ry, exclude_center, false), None)
                     } else {
-                        self.atoms_in_pure_los(center, rx, ry, exclude_center)
+                        self.atoms_in_pure_los_with_los(center, rx, ry, exclude_center)
                     };
                     atoms.retain(|&x| self.mob_can_see_atom(center, x, sight, see_invis));
-                    self.append_oversized_spatial(name, center, rx, ry, exclude_center, &mut atoms);
+                    self.append_oversized_spatial(name, center, rx, ry, exclude_center, los.as_deref(), &mut atoms);
                     atoms
                 } else {
-                    let mut atoms = self.atoms_in_pure_los(center, rx, ry, exclude_center);
+                    let (mut atoms, los) = self.atoms_in_pure_los_with_los(center, rx, ry, exclude_center);
                     atoms.retain(|&x| self.atom_invisibility(x) <= 100.0);
-                    self.append_oversized_spatial(name, center, rx, ry, exclude_center, &mut atoms);
+                    self.append_oversized_spatial(name, center, rx, ry, exclude_center, los.as_deref(), &mut atoms);
                     atoms
                 }
             }
             "hearers" | "ohearers" => {
-                let mut atoms = self.atoms_in_pure_los(center, rx, ry, exclude_center);
+                let (mut atoms, los) = self.atoms_in_pure_los_with_los(center, rx, ry, exclude_center);
                 atoms.retain(|&x| self.obj(x).is_some_and(|o| o.kind == Kind::Mob));
-                self.append_oversized_spatial(name, center, rx, ry, exclude_center, &mut atoms);
+                self.append_oversized_spatial(name, center, rx, ry, exclude_center, los.as_deref(), &mut atoms);
                 atoms
             }
             "viewers" | "oviewers" => {
@@ -657,27 +731,57 @@ impl Vm {
     pub fn step_dir_to(&self, p: (i32, i32, i32), q: (i32, i32, i32), min: i32, blocks: &dyn Fn(&Vm, ObjId) -> bool) -> Option<i32> {
         type C = (i32, i32, i32);
         let cheb = |a: C, b: C| (a.0 - b.0).abs().max((a.1 - b.1).abs());
+        let euclid = |a: C| (a.0 - q.0).pow(2) + (a.1 - q.1).pow(2);
+        let neighbors = |c: C| [1, 2, 4, 8, 5, 6, 9, 10].map(|d| (d, crate::world::dir_offset(d))).map(move |(d, (dx, dy))| (d, (c.0 + dx, c.1 + dy, c.2)));
+        let adjacent = neighbors(p).map(|(dir, n)| {
+            (dir, n, self.grid.get(&n).map(|t| blocks(self, *t)))
+        });
+
+        // O(1) fast path: one step directly enters the goal area (cheb(n, q) <= min).
+        if cheb(p, q) <= min + 1 {
+            if let Some((_, _, d)) = adjacent
+                .iter()
+                .filter(|(_, n, blocked)| cheb(*n, q) <= min && blocked.is_some_and(|b| !b || *n == q))
+                .map(|(d, n, _)| (0i32, euclid(*n), *d))
+                .min()
+            {
+                return Some(d);
+            }
+        }
+
         // Distances to the goal area, searched backward from it.
+        // Stop as soon as BFS reaches depth >= best_adj_dist (no later neighbor can ever
+        // tie the shortest path), and bound search nodes so unreachable targets cannot flood
+        // the entire Z-level every tick.
+        const MAX_STEP_DIR_NODES: usize = 2048;
         let mut dist: HashMap<C, i32> = HashMap::default();
         let mut queue = std::collections::VecDeque::new();
+        let mut best_adj_dist: Option<i32> = None;
+        let is_valid_adj = |c: C| {
+            adjacent.iter().any(|(_, n, blocked)| *n == c && blocked.is_some_and(|b| !b || c == q))
+        };
         for dx in -min..=min {
             for dy in -min..=min {
                 let c = (q.0 + dx, q.1 + dy, q.2);
                 let Some(&t) = self.grid.get(&c) else { continue };
                 if c == q || !blocks(self, t) {
                     dist.insert(c, 0);
+                    if is_valid_adj(c) {
+                        best_adj_dist = Some(0);
+                    }
                     queue.push_back(c);
                 }
             }
         }
-        let neighbors = |c: C| [1, 2, 4, 8, 5, 6, 9, 10].map(|d| (d, crate::world::dir_offset(d))).map(move |(d, (dx, dy))| (d, (c.0 + dx, c.1 + dy, c.2)));
-        let adjacent = neighbors(p).map(|(dir, n)| {
-            (dir, n, self.grid.get(&n).map(|t| blocks(self, *t)))
-        });
-        let limit = cheb(p, q) + 64;
+        let limit = (cheb(p, q) + 24).min(64);
         while let Some(c) = queue.pop_front() {
             let d = dist[&c];
-            if adjacent.iter().all(|(_, n, blocked)| *blocked != Some(false) || dist.contains_key(n)) {
+            if let Some(bd) = best_adj_dist {
+                if d >= bd {
+                    break;
+                }
+            }
+            if dist.len() >= MAX_STEP_DIR_NODES {
                 break;
             }
             for (_, n) in neighbors(c) {
@@ -688,11 +792,14 @@ impl Vm {
                 if n != p && blocks(self, t) {
                     continue;
                 }
-                dist.insert(n, d + 1);
+                let nd = d + 1;
+                dist.insert(n, nd);
+                if is_valid_adj(n) {
+                    best_adj_dist = Some(best_adj_dist.map_or(nd, |b| b.min(nd)));
+                }
                 queue.push_back(n);
             }
         }
-        let euclid = |a: C| (a.0 - q.0).pow(2) + (a.1 - q.1).pow(2);
         let best = adjacent.into_iter()
             .filter(|(_, n, blocked)| blocked.is_some_and(|blocked| !blocked || *n == q))
             .filter_map(|(d, n, _)| dist.get(&n).map(|k| (*k, euclid(n), d)))
@@ -710,19 +817,21 @@ impl Vm {
         type C = (i32, i32, i32);
         let cheb = |a: C, b: C| (a.0 - b.0).abs().max((a.1 - b.1).abs());
         let near = |c: C| cheb(c, q) <= min;
+        let max_nodes = if partial { 1024 } else { 20000 };
+        let max_radius = if partial { 24 } else { 64 };
         let mut prev: HashMap<C, (C, i32)> = HashMap::default();
         let mut queue = std::collections::VecDeque::from([p]);
         prev.insert(p, (p, 0));
         let mut found = near(p).then_some(p);
         let mut closest = (cheb(p, q), p);
         'search: while let Some(c) = queue.pop_front() {
-            if found.is_some() || prev.len() > 20000 {
+            if found.is_some() || prev.len() >= max_nodes {
                 break;
             }
             for dir in [1, 2, 4, 8, 5, 6, 9, 10] {
                 let Some(t) = self.step_turf(c, dir) else { continue };
                 let Some(n) = self.coords(t) else { continue };
-                if prev.contains_key(&n) || cheb(n, p) > 64 {
+                if prev.contains_key(&n) || cheb(n, p) > max_radius {
                     continue;
                 }
                 if blocks(self, t) && n != q {

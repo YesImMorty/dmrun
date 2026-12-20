@@ -748,9 +748,10 @@ impl Vm {
         )
     }
 
-    /// Compute an atom's world-pixel AABB `[x1, y1, x2, y2]` centered at carrier pixel
-    /// coordinates `(cx, cy)` on a tile grid of size `(tw, th)`.
-    pub(crate) fn atom_spatial_aabb(&self, id: ObjId, cx: f64, cy: f64, tw: f64, th: f64) -> [f64; 4] {
+    /// Fast world-pixel AABB `[x1, y1, x2, y2]` for hot spatial queries (`get_dist`, `range`/`view`)
+    /// using cached icon dimensions, `bound_width/height`, `pixel_x/y`, and `transform` with zero
+    /// DMI alpha-mask lookups or allocations.
+    pub(crate) fn atom_fast_bounds_aabb(&self, id: ObjId, cx: f64, cy: f64, tw: f64, th: f64) -> [f64; 4] {
         let half_tw = tw * 0.5;
         let half_th = th * 0.5;
         let Some(obj) = self.obj(id) else {
@@ -780,19 +781,6 @@ impl Vm {
             return transform_aabb([cx, cy], [lx1, ly1, lx1 + bw, ly1 + bh], mat, 512.0);
         }
         let (px, py) = self.atom_pixel_offset(id);
-        if let Some(mask) = self.atom_alpha_mask(id) {
-            if let Some([bx1, by1, bx2, by2]) = mask.bbox {
-                let hw = f64::from(mask.w) * 0.5;
-                let hh = f64::from(mask.h) * 0.5;
-                let pivot_x = cx - half_tw + hw + px;
-                let pivot_y = cy - half_th + hh + py;
-                let lx1 = f64::from(bx1 - 1) - hw;
-                let ly1 = f64::from(by1 - 1) - hh;
-                let lx2 = f64::from(bx2) - hw;
-                let ly2 = f64::from(by2) - hh;
-                return transform_aabb([pivot_x, pivot_y], [lx1, ly1, lx2, ly2], mat, 512.0);
-            }
-        }
         let (iw, ih) = obj
             .vars
             .get_sym(sym::ICON)
@@ -1051,73 +1039,6 @@ impl Vm {
                     self.obj(loc_id).is_some_and(|l| l.kind == Kind::Turf && l.xyz.2 == z)
                 })
         })
-    }
-
-    /// Read-only spatial query for live turf-direct oversized movables on `z` whose
-    /// cached tile reach overlaps `[min_tx..=max_tx, min_ty..=max_ty]`.
-    pub(crate) fn collect_oversized_in_tile_aabb(
-        &self,
-        z: i32,
-        min_tx: i32,
-        min_ty: i32,
-        max_tx: i32,
-        max_ty: i32,
-    ) -> Vec<ObjId> {
-        let mut out = Vec::new();
-        if min_tx > max_tx || min_ty > max_ty || self.ext.oversized_entries.is_empty() {
-            return out;
-        }
-        let Some(z_chunks) = self.ext.oversized_chunks.get(&z) else {
-            return out;
-        };
-        if z_chunks.is_empty() {
-            return out;
-        }
-
-        let q_min_cx = min_tx >> 4;
-        let q_max_cx = max_tx >> 4;
-        let q_min_cy = min_ty >> 4;
-        let q_max_cy = max_ty >> 4;
-        let span_cx = i64::from(q_max_cx) - i64::from(q_min_cx) + 1;
-        let span_cy = i64::from(q_max_cy) - i64::from(q_min_cy) + 1;
-        let query_chunk_count = span_cx.saturating_mul(span_cy);
-
-        if query_chunk_count > (z_chunks.len() as i64).saturating_mul(2).max(16) {
-            if let Some(z_set) = self.ext.oversized_by_z.get(&z) {
-                for &id in z_set {
-                    let Some(&entry) = self.ext.oversized_entries.get(&id) else { continue };
-                    if entry.overlaps_tile_aabb(min_tx, min_ty, max_tx, max_ty)
-                        && self.is_live_turf_movable_on_z(id, z)
-                    {
-                        out.push(id);
-                    }
-                }
-            }
-        } else {
-            let multi_chunk_query = q_min_cx != q_max_cx || q_min_cy != q_max_cy;
-            let mut seen_multi: Option<crate::fast::HashSet<ObjId>> = None;
-            for cy in q_min_cy..=q_max_cy {
-                for cx in q_min_cx..=q_max_cx {
-                    let Some(bucket) = z_chunks.get(&(cx, cy)) else { continue };
-                    for &id in bucket {
-                        let Some(&entry) = self.ext.oversized_entries.get(&id) else { continue };
-                        if !entry.overlaps_tile_aabb(min_tx, min_ty, max_tx, max_ty) {
-                            continue;
-                        }
-                        if multi_chunk_query && entry.spans_multiple_chunks() {
-                            let set = seen_multi.get_or_insert_with(crate::fast::HashSet::default);
-                            if !set.insert(id) {
-                                continue;
-                            }
-                        }
-                        if self.is_live_turf_movable_on_z(id, z) {
-                            out.push(id);
-                        }
-                    }
-                }
-            }
-        }
-        out
     }
 
     /// `dmrun_native_oversized_atoms(z)`
