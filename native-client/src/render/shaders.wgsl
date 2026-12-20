@@ -1127,10 +1127,6 @@ fn fs_present_stage(in: QuadOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c.rgb, 1.0);
 }
 
-fn fog_ign_world(world_px: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(world_px, vec2<f32>(0.06711056, 0.00583715))));
-}
-
 fn trace_fog_ray(eye_center: vec2<f32>, dest: vec2<f32>, fog_dims: vec2<i32>, turf_only: bool) -> f32 {
     let box_min = vec2<f32>(0.001, 0.001);
     let box_max = vec2<f32>(fog_dims) - vec2<f32>(0.001, 0.001);
@@ -1218,72 +1214,115 @@ fn eye_aperture_origin(
 ) -> vec2<f32> {
     let box_min = vec2<f32>(0.001, 0.001);
     let box_max = vec2<f32>(fog_dims) - vec2<f32>(0.001, 0.001);
-    let p = clamp(eye_center + offset, box_min, box_max);
+    var p = clamp(eye_center + offset, box_min, box_max);
     let c = clamp(vec2<i32>(floor(p)), vec2<i32>(0), fog_dims - vec2<i32>(1));
-    let c_val = textureLoad(aux_tex, c, 0);
-    if (select(c_val.r, c_val.g, turf_only) > 0.5) {
-        return eye_center;
-    }
+    let cell_min = min(eye_center, vec2<f32>(eye_cell) + vec2<f32>(0.02, 0.02));
+    let cell_max = max(eye_center, vec2<f32>(eye_cell) + vec2<f32>(0.98, 0.98));
+    var block_x = false;
+    var block_y = false;
     if (c.x != eye_cell.x) {
         let cx_val = textureLoad(aux_tex, vec2<i32>(c.x, eye_cell.y), 0);
         if (select(cx_val.r, cx_val.g, turf_only) > 0.5) {
-            return eye_center;
+            p.x = clamp(p.x, cell_min.x, cell_max.x);
+            block_x = true;
         }
     }
     if (c.y != eye_cell.y) {
         let cy_val = textureLoad(aux_tex, vec2<i32>(eye_cell.x, c.y), 0);
         if (select(cy_val.r, cy_val.g, turf_only) > 0.5) {
-            return eye_center;
+            p.y = clamp(p.y, cell_min.y, cell_max.y);
+            block_y = true;
+        }
+    }
+    let c2 = clamp(vec2<i32>(floor(p)), vec2<i32>(0), fog_dims - vec2<i32>(1));
+    if (c2.x != eye_cell.x || c2.y != eye_cell.y) {
+        let c_val = textureLoad(aux_tex, c2, 0);
+        if (select(c_val.r, c_val.g, turf_only) > 0.5) {
+            p = select(eye_center, clamp(p, cell_min, cell_max), !block_x && !block_y);
         }
     }
     return p;
 }
 
+/// Deterministic, noise-free 1D transverse aperture quadrature with adaptive binary edge refinement.
+/// Eliminates stochastic IGN grain completely while achieving sub-8-bit smooth penumbras in ~13 rays.
 fn sample_soft_fog_vis(
     eye_center: vec2<f32>,
     eye_cell: vec2<i32>,
     dest: vec2<f32>,
     fog_dims: vec2<i32>,
-    angle_offset: f32,
-    samples: i32,
+    refine_steps: i32,
     turf_only: bool,
 ) -> f32 {
-    let ap_r = 0.34;
-    // Fast 4-ray aperture envelope early-out: >85% of pixels are either fully lit in open
-    // rooms or fully occluded behind solid walls. Only penumbra boundaries trace all rays!
-    if (samples >= 8) {
-        let o0 = eye_aperture_origin(eye_center, eye_cell, fog_dims, vec2<f32>(ap_r, 0.0), turf_only);
-        let o1 = eye_aperture_origin(eye_center, eye_cell, fog_dims, vec2<f32>(-ap_r, 0.0), turf_only);
-        let o2 = eye_aperture_origin(eye_center, eye_cell, fog_dims, vec2<f32>(0.0, ap_r), turf_only);
-        let o3 = eye_aperture_origin(eye_center, eye_cell, fog_dims, vec2<f32>(0.0, -ap_r), turf_only);
-        let h0 = trace_fog_ray(o0, dest, fog_dims, turf_only);
-        let h1 = trace_fog_ray(o1, dest, fog_dims, turf_only);
-        let h2 = trace_fog_ray(o2, dest, fog_dims, turf_only);
-        let h3 = trace_fog_ray(o3, dest, fog_dims, turf_only);
-        let h_sum = h0 + h1 + h2 + h3;
-        if (h_sum >= 3.99) {
-            return 1.0;
-        }
-        if (h_sum <= 0.01 && trace_fog_ray(eye_center, dest, fog_dims, turf_only) <= 0.01) {
-            return 0.0;
-        }
+    let to_dest = dest - eye_center;
+    let dist = length(to_dest);
+    if (dist < 1e-4) {
+        return 1.0;
     }
+    let perp = vec2<f32>(-to_dest.y, to_dest.x) * (0.34 / dist);
+
+    // Coarse 3-probe early-out across the full unobstructed transverse aperture.
+    let v0 = trace_fog_ray(eye_aperture_origin(eye_center, eye_cell, fog_dims, perp * -0.96, turf_only), dest, fog_dims, turf_only);
+    let v4 = trace_fog_ray(eye_center, dest, fog_dims, turf_only);
+    let v8 = trace_fog_ray(eye_aperture_origin(eye_center, eye_cell, fog_dims, perp *  0.96, turf_only), dest, fog_dims, turf_only);
+    if (v0 >= 0.999 && v4 >= 0.999 && v8 >= 0.999) {
+        return 1.0;
+    }
+
+    // Refine coarse grid to 5 knots (reused directly by the 8-interval quadrature below).
+    let v2 = trace_fog_ray(eye_aperture_origin(eye_center, eye_cell, fog_dims, perp * -0.48, turf_only), dest, fog_dims, turf_only);
+    let v6 = trace_fog_ray(eye_aperture_origin(eye_center, eye_cell, fog_dims, perp *  0.48, turf_only), dest, fog_dims, turf_only);
+    if (v0 <= 0.001 && v2 <= 0.001 && v4 <= 0.001 && v6 <= 0.001 && v8 <= 0.001) {
+        return 0.0;
+    }
+    let max_dev = max(max(abs(v0 - v4), abs(v8 - v4)), max(abs(v2 - v4), abs(v6 - v4)));
+    if (max_dev <= 0.025) {
+        return 0.05 * (v0 + v8) + 0.25 * (v2 + v6) + 0.40 * v4;
+    }
+
+    let v1 = trace_fog_ray(eye_aperture_origin(eye_center, eye_cell, fog_dims, perp * -0.72, turf_only), dest, fog_dims, turf_only);
+    let v3 = trace_fog_ray(eye_aperture_origin(eye_center, eye_cell, fog_dims, perp * -0.24, turf_only), dest, fog_dims, turf_only);
+    let v5 = trace_fog_ray(eye_aperture_origin(eye_center, eye_cell, fog_dims, perp *  0.24, turf_only), dest, fog_dims, turf_only);
+    let v7 = trace_fog_ray(eye_aperture_origin(eye_center, eye_cell, fog_dims, perp *  0.72, turf_only), dest, fog_dims, turf_only);
+
+    var knots = array<f32, 9>(v0, v1, v2, v3, v4, v5, v6, v7, v8);
+    var weights = array<f32, 8>(0.02056, 0.08189, 0.16667, 0.23088, 0.23088, 0.16667, 0.08189, 0.02056);
+
     var vis_sum = 0.0;
-    var w_sum = 0.0;
-    let f_samples = f32(samples);
-    for (var i: i32 = 0; i < samples; i = i + 1) {
-        let r_norm = sqrt((f32(i) + 0.5) / f_samples);
-        let theta = f32(i) * 2.39996323 + angle_offset;
-        let off = vec2<f32>(cos(theta), sin(theta)) * (ap_r * r_norm);
-        let orig = eye_aperture_origin(eye_center, eye_cell, fog_dims, off, turf_only);
-        let w = exp(-2.25 * r_norm * r_norm);
-        vis_sum = vis_sum + trace_fog_ray(orig, dest, fog_dims, turf_only) * w;
-        w_sum = w_sum + w;
+    var refined: i32 = 0;
+    for (var k: i32 = 0; k < 8; k = k + 1) {
+        var va = knots[k];
+        var vb = knots[k + 1];
+        var seg_vis = 0.5 * (va + vb);
+        if (abs(va - vb) > 0.03 && refined < 2) {
+            refined = refined + 1;
+            var a = -0.96 + 0.24 * f32(k);
+            var b = a + 0.24;
+            var acc = 0.0;
+            var span = 1.0;
+            for (var r: i32 = 0; r < refine_steps; r = r + 1) {
+                let mid = 0.5 * (a + b);
+                let orig = eye_aperture_origin(eye_center, eye_cell, fog_dims, perp * mid, turf_only);
+                let vm = trace_fog_ray(orig, dest, fog_dims, turf_only);
+                span = span * 0.5;
+                if (abs(vm - va) <= abs(vb - vm)) {
+                    acc = acc + span * 0.5 * (va + vm);
+                    a = mid;
+                    va = vm;
+                } else {
+                    acc = acc + span * 0.5 * (vm + vb);
+                    b = mid;
+                    vb = vm;
+                }
+            }
+            seg_vis = acc + span * 0.5 * (va + vb);
+        }
+        vis_sum = vis_sum + seg_vis * weights[k];
     }
-    return vis_sum / max(w_sum, 1e-4);
+    return clamp(vis_sum, 0.0, 1.0);
 }
 
-fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_rays: i32, wall_rays: i32) -> f32 {
+fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_refine: i32, wall_refine: i32) -> f32 {
     let fog_dims = max(vec2<i32>(i32(post.p0.z + 0.5), i32(post.p0.w + 0.5)), vec2<i32>(1));
     let tile_px = max(post.p1.y, 1.0);
 
@@ -1297,9 +1336,6 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_rays: i32, wall_rays: i32) ->
 
     let eye_center = post.p0.xy;
     let eye_cell = clamp(vec2<i32>(floor(eye_center)), vec2<i32>(0), fog_dims - vec2<i32>(1));
-    // World-locked IGN angle prevents shimmer/swimming while camera glides smoothly!
-    let world_px = floor(grid_pos * tile_px);
-    let angle_offset = fog_ign_world(world_px) * 6.28318530718;
 
     var raw_vis = 1.0;
     if (target_cell.x == eye_cell.x && target_cell.y == eye_cell.y) {
@@ -1313,8 +1349,7 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_rays: i32, wall_rays: i32) ->
             eye_cell,
             grid_pos,
             fog_dims,
-            angle_offset,
-            open_rays,
+            open_refine,
             true,
         );
     } else if (target_turf_opaque) {
@@ -1349,14 +1384,14 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_rays: i32, wall_rays: i32) ->
                 traced_grid_pos = true;
                 w_vis = max(
                     w_vis,
-                    sample_soft_fog_vis(eye_center, eye_cell, grid_pos, fog_dims, angle_offset, wall_rays, false),
+                    sample_soft_fog_vis(eye_center, eye_cell, grid_pos, fog_dims, wall_refine, false),
                 );
             } else {
                 let fx = f32(target_cell.x) + select(1.02, -0.02, sx < 0);
                 let fy = clamp(grid_pos.y, f32(target_cell.y) + 0.05, f32(target_cell.y) + 0.95);
                 w_vis = max(
                     w_vis,
-                    sample_soft_fog_vis(eye_center, eye_cell, vec2<f32>(fx, fy), fog_dims, angle_offset, wall_rays, false),
+                    sample_soft_fog_vis(eye_center, eye_cell, vec2<f32>(fx, fy), fog_dims, wall_refine, false),
                 );
             }
         }
@@ -1365,7 +1400,7 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_rays: i32, wall_rays: i32) ->
                 if (!traced_grid_pos) {
                     w_vis = max(
                         w_vis,
-                        sample_soft_fog_vis(eye_center, eye_cell, grid_pos, fog_dims, angle_offset, wall_rays, false),
+                        sample_soft_fog_vis(eye_center, eye_cell, grid_pos, fog_dims, wall_refine, false),
                     );
                 }
             } else {
@@ -1373,7 +1408,7 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_rays: i32, wall_rays: i32) ->
                 let fy = f32(target_cell.y) + select(1.02, -0.02, sy < 0);
                 w_vis = max(
                     w_vis,
-                    sample_soft_fog_vis(eye_center, eye_cell, vec2<f32>(fx, fy), fog_dims, angle_offset, wall_rays, false),
+                    sample_soft_fog_vis(eye_center, eye_cell, vec2<f32>(fx, fy), fog_dims, wall_refine, false),
                 );
             }
         }
@@ -1383,11 +1418,11 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_rays: i32, wall_rays: i32) ->
                 let d_data = textureLoad(aux_tex, d_cell, 0);
                 if (d_data.g <= 0.5) {
                     if (d_data.r > 0.5) {
-                        w_vis = sample_soft_fog_vis(eye_center, eye_cell, grid_pos, fog_dims, angle_offset, wall_rays, false);
+                        w_vis = sample_soft_fog_vis(eye_center, eye_cell, grid_pos, fog_dims, wall_refine, false);
                     } else {
                         let fx = f32(target_cell.x) + select(1.02, -0.02, sx < 0);
                         let fy = f32(target_cell.y) + select(1.02, -0.02, sy < 0);
-                        w_vis = sample_soft_fog_vis(eye_center, eye_cell, vec2<f32>(fx, fy), fog_dims, angle_offset, wall_rays, false);
+                        w_vis = sample_soft_fog_vis(eye_center, eye_cell, vec2<f32>(fx, fy), fog_dims, wall_refine, false);
                     }
                 }
             }
@@ -1399,8 +1434,7 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_rays: i32, wall_rays: i32) ->
             eye_cell,
             grid_pos,
             fog_dims,
-            angle_offset,
-            open_rays,
+            open_refine,
             false,
         );
     }
@@ -1425,23 +1459,26 @@ fn shade_fog_pixel(base: vec4<f32>, soft_vis: f32, fog_mode: i32) -> vec4<f32> {
     return vec4<f32>(shaded_rgb, out_a);
 }
 
-/// Pass 2A: Compact half-logical-res soft-ray visibility mask (`~300x240` instead of 2.5K/4K HiDPI).
-/// Cuts DDA raymarching pixel invocations by 40x–100x while hardware bilinear filtering in Pass 2B
-/// smooths penumbra grain cleanly!
+/// Pass 2A: Full-logical-res (capped <=1024px) noise-free deterministic soft-ray visibility mask.
 @fragment
 fn fs_fog_vis_mask(in: QuadOut) -> @location(0) vec4<f32> {
-    let soft_vis = eval_fog_soft_visibility(in.uv, 12, 8);
+    let soft_vis = eval_fog_soft_visibility(in.uv, 5, 4);
     return vec4<f32>(soft_vis, soft_vis, soft_vis, 1.0);
 }
 
 /// Pass 2B: Full-resolution fog composite reading bit-exact scene texels via `textureLoad` and
-/// bilinearly upsampled visibility from `aux_tex` (`FogVis`) in <0.05 ms.
+/// smoothstep-UV bilinearly upsampled visibility from `aux_tex` (`FogVis`) in <0.05 ms.
 @fragment
 fn fs_fog_composite(in: QuadOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(src_tex, 0));
     let pos = clamp(vec2<i32>(floor(in.pos.xy)), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
     let base = textureLoad(src_tex, pos, 0);
-    let soft_vis = clamp(textureSample(aux_tex, post_samp, in.uv).r, 0.0, 1.0);
+    let vis_dims = vec2<f32>(textureDimensions(aux_tex, 0));
+    let vis_p = in.uv * vis_dims - 0.5;
+    let vis_f = fract(vis_p);
+    let vis_sf = vis_f * vis_f * (3.0 - 2.0 * vis_f);
+    let vis_uv = (floor(vis_p) + vis_sf + 0.5) / vis_dims;
+    let soft_vis = clamp(textureSample(aux_tex, post_samp, vis_uv).r, 0.0, 1.0);
     let fog_mode = i32(post.p1.x + 0.5);
     return shade_fog_pixel(base, soft_vis, fog_mode);
 }
@@ -1451,7 +1488,7 @@ fn fs_fog_composite(in: QuadOut) -> @location(0) vec4<f32> {
 fn fs_fog_of_war(in: QuadOut) -> @location(0) vec4<f32> {
     let base = textureSample(src_tex, post_samp, in.uv);
     let fog_mode = i32(post.p1.x + 0.5);
-    let soft_vis = eval_fog_soft_visibility(in.uv, 12, 8);
+    let soft_vis = eval_fog_soft_visibility(in.uv, 5, 4);
     return shade_fog_pixel(base, soft_vis, fog_mode);
 }
 

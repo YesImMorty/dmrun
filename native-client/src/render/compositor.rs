@@ -6017,12 +6017,12 @@ impl WgpuCompositor {
         }
     }
 
-    /// Fast 2-pass Soft-Ray GPU 2D DDA Fog-of-War:
-    /// - Pass 1 (`fs_fog_vis_mask`): evaluates 12-ray Vogel disk DDA with 4-ray coarse early-out
-    ///   into a compact half-logical-res `fog_vis_target` (`~300x240`, ~40x–100x fewer pixels
-    ///   than 2.5K/4K HiDPI output!).
+    /// Fast 2-pass noise-free Soft-Ray GPU 2D DDA Fog-of-War:
+    /// - Pass 1 (`fs_fog_vis_mask`): evaluates deterministic 1D transverse aperture quadrature with
+    ///   adaptive binary edge refinement and 3/5-ray early-out into a full-logical-res `fog_vis_target`
+    ///   (capped <=1024px, still far smaller than 2.5K/4K HiDPI output while keeping crisp 1:1 tile edges).
     /// - Pass 2 (`fs_fog_composite`): full-res composite reading bit-exact scene texels via
-    ///   `textureLoad` and hardware bilinearly upsampled soft visibility from `fog_vis_target`.
+    ///   `textureLoad` and smoothstep-UV bilinearly upsampled soft visibility from `fog_vis_target`.
     #[allow(clippy::too_many_arguments)]
     fn encode_two_pass_fog(
         &mut self,
@@ -6050,9 +6050,11 @@ impl WgpuCompositor {
             0.0
         };
 
-        // Ensure compact half-logical-res visibility target (e.g. 304x240 for 19x15 view, <=512px).
-        let vis_w = (logical_size[0] * 0.5).round().clamp(64.0, 512.0) as u32;
-        let vis_h = (logical_size[1] * 0.5).round().clamp(64.0, 512.0) as u32;
+        // Ensure full-logical-res visibility target (1:1 with logical game pixels, capped <=1024px).
+        let max_dim = logical_size[0].max(logical_size[1]).max(1.0);
+        let mask_scale = (1024.0 / max_dim).min(1.0);
+        let vis_w = (logical_size[0] * mask_scale).round().clamp(64.0, 1024.0) as u32;
+        let vis_h = (logical_size[1] * mask_scale).round().clamp(64.0, 1024.0) as u32;
         let need_vis_alloc = match &self.fog_vis_target {
             Some(t) => t.width != vis_w || t.height != vis_h,
             None => true,

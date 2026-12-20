@@ -332,10 +332,6 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
   return unpremul(textureSample(srcTex, samp, in.uv), u.i0.z != 0);
 }
 
-fn fog_ign_world(worldPx: vec2<f32>) -> f32 {
-  return fract(52.9829189 * fract(dot(worldPx, vec2<f32>(0.06711056, 0.00583715))));
-}
-
 fn trace_fog_ray(eyeCenter: vec2<f32>, dest: vec2<f32>, fogDims: vec2<i32>, turfOnly: bool, softMovable: bool) -> f32 {
   let boxMin = vec2<f32>(0.001);
   let boxMax = vec2<f32>(fogDims) - vec2<f32>(0.001);
@@ -398,54 +394,106 @@ fn trace_fog_ray(eyeCenter: vec2<f32>, dest: vec2<f32>, fogDims: vec2<i32>, turf
 fn eye_aperture_origin(eyeCenter: vec2<f32>, eyeCell: vec2<i32>, fogDims: vec2<i32>, offset: vec2<f32>, turfOnly: bool) -> vec2<f32> {
   let boxMin = vec2<f32>(0.001);
   let boxMax = vec2<f32>(fogDims) - vec2<f32>(0.001);
-  let p = clamp(eyeCenter + offset, boxMin, boxMax);
+  var p = clamp(eyeCenter + offset, boxMin, boxMax);
   let c = clamp(vec2<i32>(floor(p)), vec2<i32>(0), fogDims - vec2<i32>(1));
-  let cData = textureLoad(dstTex, c, 0);
-  if (select(cData.r, cData.g, turfOnly) > 0.5) { return eyeCenter; }
+  let cellMin = min(eyeCenter, vec2<f32>(eyeCell) + vec2<f32>(0.02));
+  let cellMax = max(eyeCenter, vec2<f32>(eyeCell) + vec2<f32>(0.98));
+  var blockX = false;
+  var blockY = false;
   if (c.x != eyeCell.x) {
     let cxData = textureLoad(dstTex, vec2<i32>(c.x, eyeCell.y), 0);
-    if (select(cxData.r, cxData.g, turfOnly) > 0.5) { return eyeCenter; }
+    if (select(cxData.r, cxData.g, turfOnly) > 0.5) {
+      p.x = clamp(p.x, cellMin.x, cellMax.x);
+      blockX = true;
+    }
   }
   if (c.y != eyeCell.y) {
     let cyData = textureLoad(dstTex, vec2<i32>(eyeCell.x, c.y), 0);
-    if (select(cyData.r, cyData.g, turfOnly) > 0.5) { return eyeCenter; }
+    if (select(cyData.r, cyData.g, turfOnly) > 0.5) {
+      p.y = clamp(p.y, cellMin.y, cellMax.y);
+      blockY = true;
+    }
+  }
+  let c2 = clamp(vec2<i32>(floor(p)), vec2<i32>(0), fogDims - vec2<i32>(1));
+  if (c2.x != eyeCell.x || c2.y != eyeCell.y) {
+    let cData = textureLoad(dstTex, c2, 0);
+    if (select(cData.r, cData.g, turfOnly) > 0.5) {
+      p = select(eyeCenter, clamp(p, cellMin, cellMax), !blockX && !blockY);
+    }
   }
   return p;
 }
 
+// Deterministic, noise-free 1D transverse aperture quadrature with adaptive binary edge refinement.
+// Eliminates stochastic IGN grain completely while achieving sub-8-bit smooth penumbras in ~13 rays.
 fn sample_soft_fog_vis(
   eyeCenter: vec2<f32>,
   eyeCell: vec2<i32>,
   dest: vec2<f32>,
   fogDims: vec2<i32>,
-  angleOffset: f32,
-  samples: i32,
+  refineSteps: i32,
   turfOnly: bool,
   softMovable: bool,
 ) -> f32 {
-  let apR = 0.34;
-  // Fast 4-probe outer-aperture test: ~90% of pixels are completely lit or completely
-  // occluded and can return immediately without tracing the full Vogel disk.
-  let p0 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, vec2<f32>( apR,  0.0), turfOnly), dest, fogDims, turfOnly, softMovable);
-  let p1 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, vec2<f32>(-apR,  0.0), turfOnly), dest, fogDims, turfOnly, softMovable);
-  let p2 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, vec2<f32>( 0.0,  apR), turfOnly), dest, fogDims, turfOnly, softMovable);
-  let p3 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, vec2<f32>( 0.0, -apR), turfOnly), dest, fogDims, turfOnly, softMovable);
-  if (p0 >= 0.999 && p1 >= 0.999 && p2 >= 0.999 && p3 >= 0.999) { return 1.0; }
-  if (p0 <= 0.001 && p1 <= 0.001 && p2 <= 0.001 && p3 <= 0.001) { return 0.0; }
-  let outerW = 0.0527;
-  var visSum = (p0 + p1 + p2 + p3) * outerW;
-  var wSum = 4.0 * outerW;
-  let fSamples = f32(samples);
-  for (var i: i32 = 0; i < samples; i++) {
-    let rNorm = sqrt((f32(i) + 0.5) / fSamples);
-    let theta = f32(i) * 2.39996323 + angleOffset;
-    let off = vec2<f32>(cos(theta), sin(theta)) * (apR * rNorm);
-    let orig = eye_aperture_origin(eyeCenter, eyeCell, fogDims, off, turfOnly);
-    let w = exp(-2.25 * rNorm * rNorm);
-    visSum += trace_fog_ray(orig, dest, fogDims, turfOnly, softMovable) * w;
-    wSum += w;
+  let toDest = dest - eyeCenter;
+  let dist = length(toDest);
+  if (dist < 1e-4) { return 1.0; }
+  let perp = vec2<f32>(-toDest.y, toDest.x) * (0.34 / dist);
+
+  // Coarse 3-probe early-out across the full unobstructed transverse aperture (exact for >=1-tile occluders).
+  let v0 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, perp * -0.96, turfOnly), dest, fogDims, turfOnly, softMovable);
+  let v4 = trace_fog_ray(eyeCenter, dest, fogDims, turfOnly, softMovable);
+  let v8 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, perp *  0.96, turfOnly), dest, fogDims, turfOnly, softMovable);
+  if (v0 >= 0.999 && v4 >= 0.999 && v8 >= 0.999) { return 1.0; }
+
+  // Refine coarse grid to 5 knots (reused directly by the 8-interval quadrature below).
+  let v2 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, perp * -0.48, turfOnly), dest, fogDims, turfOnly, softMovable);
+  let v6 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, perp *  0.48, turfOnly), dest, fogDims, turfOnly, softMovable);
+  if (v0 <= 0.001 && v2 <= 0.001 && v4 <= 0.001 && v6 <= 0.001 && v8 <= 0.001) { return 0.0; }
+  let maxDev = max(max(abs(v0 - v4), abs(v8 - v4)), max(abs(v2 - v4), abs(v6 - v4)));
+  if (maxDev <= 0.025) {
+    return 0.05 * (v0 + v8) + 0.25 * (v2 + v6) + 0.40 * v4;
   }
-  return visSum / max(wSum, 1e-4);
+
+  let v1 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, perp * -0.72, turfOnly), dest, fogDims, turfOnly, softMovable);
+  let v3 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, perp * -0.24, turfOnly), dest, fogDims, turfOnly, softMovable);
+  let v5 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, perp *  0.24, turfOnly), dest, fogDims, turfOnly, softMovable);
+  let v7 = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, perp *  0.72, turfOnly), dest, fogDims, turfOnly, softMovable);
+
+  var knots = array<f32, 9>(v0, v1, v2, v3, v4, v5, v6, v7, v8);
+  var weights = array<f32, 8>(0.02056, 0.08189, 0.16667, 0.23088, 0.23088, 0.16667, 0.08189, 0.02056);
+
+  var visSum = 0.0;
+  var refined: i32 = 0;
+  for (var k: i32 = 0; k < 8; k++) {
+    var va = knots[k];
+    var vb = knots[k + 1];
+    var segVis = 0.5 * (va + vb);
+    if (abs(va - vb) > 0.03 && refined < 2) {
+      refined += 1;
+      var a = -0.96 + 0.24 * f32(k);
+      var b = a + 0.24;
+      var acc = 0.0;
+      var span = 1.0;
+      for (var r: i32 = 0; r < refineSteps; r++) {
+        let mid = 0.5 * (a + b);
+        let vm = trace_fog_ray(eye_aperture_origin(eyeCenter, eyeCell, fogDims, perp * mid, turfOnly), dest, fogDims, turfOnly, softMovable);
+        span *= 0.5;
+        if (abs(vm - va) <= abs(vb - vm)) {
+          acc += span * 0.5 * (va + vm);
+          a = mid;
+          va = vm;
+        } else {
+          acc += span * 0.5 * (vm + vb);
+          b = mid;
+          vb = vm;
+        }
+      }
+      segVis = acc + span * 0.5 * (va + vb);
+    }
+    visSum += segVis * weights[k];
+  }
+  return clamp(visSum, 0.0, 1.0);
 }
 
 @fragment
@@ -617,13 +665,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       out = disp;
     }
   } else if (op == 12) {
-    // 2-pass wall-clipped circular Vogel-disk soft-aperture 2D DDA Fog of War:
-    //   mode == 0: compute half-logical-res visibility mask (dstTex = fogGrid -> fogVisSurface)
-    //   mode == 1: bilinearly upsample visibility mask (dstTex = fogVisSurface) over world plate (srcTex)
+    // 2-pass noise-free deterministic 1D-transverse + binary-refined 2D DDA Fog of War:
+    //   mode == 0: compute full-logical-res (capped <=1024px) visibility mask (dstTex = fogGrid -> fogVisSurface)
+    //   mode == 1: smoothstep-UV bilinear upsample of visibility mask (dstTex = fogVisSurface) over world plate (srcTex)
     let fogMode = i32(u.f1.z);
     if (mode == 1) {
       let col = unpremul(textureSampleLevel(srcTex, samp, in.uv, 0.0), srcPremul);
-      let vis = textureSampleLevel(dstTex, linSamp, in.uv, 0.0).r;
+      let visDims = vec2<f32>(textureDimensions(dstTex, 0));
+      let visP = in.uv * visDims - 0.5;
+      let visF = fract(visP);
+      let visSf = visF * visF * (3.0 - 2.0 * visF);
+      let visUv = (floor(visP) + visSf + 0.5) / visDims;
+      let vis = clamp(textureSampleLevel(dstTex, linSamp, visUv, 0.0).r, 0.0, 1.0);
       if (fogMode == 1) {
         let luma = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         let cool = mix(col.rgb, vec3<f32>(luma * 0.56, luma * 0.70, luma * 0.90), 0.74);
@@ -636,8 +689,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       }
     } else {
       let fogDims = vec2<i32>(i32(u.f1.x), i32(u.f1.y));
-      let penumbraSamples = max(4, i32(u.f1.w));
-      let wallSamples = min(penumbraSamples, 8);
+      let refineSteps = clamp(i32(u.f1.w), 3, 5);
+      let wallRefineSteps = min(refineSteps, 4);
       let logicalDims = select(dims, u.bounds.xy, u.bounds.x > 0.0 && u.bounds.y > 0.0);
       let gridPos = (in.uv * logicalDims - u.f0.zw) / 32.0;
       let targetCell = clamp(vec2<i32>(floor(gridPos)), vec2<i32>(0), fogDims - vec2<i32>(1));
@@ -648,8 +701,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
       var rawVis = 1.0;
       let eyeCell = clamp(vec2<i32>(floor(eyeCenter)), vec2<i32>(0), fogDims - vec2<i32>(1));
-      // World-locked IGN angle keeps penumbra grain locked to half-res world texels with zero camera-glide shimmer.
-      let angleOffset = fog_ign_world(floor(gridPos * 16.0)) * 6.28318530718;
       if (targetCell.x == eyeCell.x && targetCell.y == eyeCell.y) {
         rawVis = 1.0;
       } else if (targetTurfOpaque) {
@@ -659,34 +710,59 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let sy = select(select(0, 1, eyeCenter.y >= f32(targetCell.y + 1)), -1, eyeCenter.y <= f32(targetCell.y));
         let nxCell = targetCell + vec2<i32>(sx, 0);
         let nyCell = targetCell + vec2<i32>(0, sy);
-        let openX = sx != 0 && nxCell.x >= 0 && nxCell.x < fogDims.x && textureLoad(dstTex, nxCell, 0).r <= 0.5;
-        let openY = sy != 0 && nyCell.y >= 0 && nyCell.y < fogDims.y && textureLoad(dstTex, nyCell, 0).r <= 0.5;
+        let nxInBounds = sx != 0 && nxCell.x >= 0 && nxCell.x < fogDims.x;
+        let nyInBounds = sy != 0 && nyCell.y >= 0 && nyCell.y < fogDims.y;
+        var nxData = vec4<f32>(1.0);
+        if (nxInBounds) { nxData = textureLoad(dstTex, nxCell, 0); }
+        var nyData = vec4<f32>(1.0);
+        if (nyInBounds) { nyData = textureLoad(dstTex, nyCell, 0); }
+        let openX = nxInBounds && nxData.g <= 0.5;
+        let openY = nyInBounds && nyData.g <= 0.5;
         var wVis = 0.0;
+        var tracedGridPos = false;
         if (openX) {
-          let fx = f32(targetCell.x) + select(1.02, -0.02, sx < 0);
-          let fy = clamp(gridPos.y, f32(targetCell.y) + 0.05, f32(targetCell.y) + 0.95);
-          wVis = sample_soft_fog_vis(eyeCenter, eyeCell, vec2<f32>(fx, fy), fogDims, angleOffset, wallSamples, false, false);
+          if (nxData.r > 0.5) {
+            tracedGridPos = true;
+            wVis = sample_soft_fog_vis(eyeCenter, eyeCell, gridPos, fogDims, wallRefineSteps, false, false);
+          } else {
+            let fx = f32(targetCell.x) + select(1.02, -0.02, sx < 0);
+            let fy = clamp(gridPos.y, f32(targetCell.y) + 0.05, f32(targetCell.y) + 0.95);
+            wVis = sample_soft_fog_vis(eyeCenter, eyeCell, vec2<f32>(fx, fy), fogDims, wallRefineSteps, false, false);
+          }
         }
         if (openY && wVis < 0.999) {
-          let fx = clamp(gridPos.x, f32(targetCell.x) + 0.05, f32(targetCell.x) + 0.95);
-          let fy = f32(targetCell.y) + select(1.02, -0.02, sy < 0);
-          wVis = max(wVis, sample_soft_fog_vis(eyeCenter, eyeCell, vec2<f32>(fx, fy), fogDims, angleOffset, wallSamples, false, false));
+          if (nyData.r > 0.5) {
+            if (!tracedGridPos) {
+              wVis = max(wVis, sample_soft_fog_vis(eyeCenter, eyeCell, gridPos, fogDims, wallRefineSteps, false, false));
+            }
+          } else {
+            let fx = clamp(gridPos.x, f32(targetCell.x) + 0.05, f32(targetCell.x) + 0.95);
+            let fy = f32(targetCell.y) + select(1.02, -0.02, sy < 0);
+            wVis = max(wVis, sample_soft_fog_vis(eyeCenter, eyeCell, vec2<f32>(fx, fy), fogDims, wallRefineSteps, false, false));
+          }
         }
         if (!openX && !openY && sx != 0 && sy != 0) {
           let dCell = targetCell + vec2<i32>(sx, sy);
-          if (dCell.x >= 0 && dCell.x < fogDims.x && dCell.y >= 0 && dCell.y < fogDims.y && textureLoad(dstTex, dCell, 0).r <= 0.5) {
-            let fx = f32(targetCell.x) + select(1.02, -0.02, sx < 0);
-            let fy = f32(targetCell.y) + select(1.02, -0.02, sy < 0);
-            wVis = sample_soft_fog_vis(eyeCenter, eyeCell, vec2<f32>(fx, fy), fogDims, angleOffset, wallSamples, false, false);
+          if (dCell.x >= 0 && dCell.x < fogDims.x && dCell.y >= 0 && dCell.y < fogDims.y) {
+            let dData = textureLoad(dstTex, dCell, 0);
+            if (dData.g <= 0.5) {
+              if (dData.r > 0.5) {
+                wVis = sample_soft_fog_vis(eyeCenter, eyeCell, gridPos, fogDims, wallRefineSteps, false, false);
+              } else {
+                let fx = f32(targetCell.x) + select(1.02, -0.02, sx < 0);
+                let fy = f32(targetCell.y) + select(1.02, -0.02, sy < 0);
+                wVis = sample_soft_fog_vis(eyeCenter, eyeCell, vec2<f32>(fx, fy), fogDims, wallRefineSteps, false, false);
+              }
+            }
           }
         }
         rawVis = wVis;
       } else if (targetOpaque) {
         // Movable-opaque cell (smoke, closed airlocks, shutters): trace LOS against solid walls (G)
         // so spreading smoke clouds stay full and billowing while staying dark behind solid walls.
-        rawVis = sample_soft_fog_vis(eyeCenter, eyeCell, gridPos, fogDims, angleOffset, penumbraSamples, true, false);
+        rawVis = sample_soft_fog_vis(eyeCenter, eyeCell, gridPos, fogDims, refineSteps, true, false);
       } else {
-        rawVis = sample_soft_fog_vis(eyeCenter, eyeCell, gridPos, fogDims, angleOffset, penumbraSamples, false, true);
+        rawVis = sample_soft_fog_vis(eyeCenter, eyeCell, gridPos, fogDims, refineSteps, false, true);
       }
       let vis = mix(rawVis, smoothstep(0.0, 1.0, rawVis), 0.35);
       out = vec4<f32>(vis, vis, vis, 1.0);

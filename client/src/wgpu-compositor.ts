@@ -1530,13 +1530,14 @@ export class WebGPUCompositor implements GPUBackend {
   fogOfWar(target: GPUSurface, source: GPUSurface, fog: import('./gpu-types.js').GPUFogSpec): void {
     const logicalW = fog.logicalWidth ?? source.width;
     const logicalH = fog.logicalHeight ?? source.height;
-    const maskW = Math.max(1, Math.ceil(logicalW / 2));
-    const maskH = Math.max(1, Math.ceil(logicalH / 2));
+    const maskScale = Math.min(1, 1024 / Math.max(1, logicalW, logicalH));
+    const maskW = Math.max(1, Math.round(logicalW * maskScale));
+    const maskH = Math.max(1, Math.round(logicalH * maskScale));
     if (!this.fogVisSurface || this.fogVisSurface.width !== maskW || this.fogVisSurface.height !== maskH) {
       if (this.fogVisSurface) this.destroy(this.fogVisSurface);
       this.fogVisSurface = this.create(maskW, maskH);
     }
-    // Pass 1: trace soft-aperture DDA visibility into a half-logical-res mask.
+    // Pass 1: trace full-logical-res (capped <=1024px) noise-free deterministic visibility mask.
     this.paramFloats.fill(0);
     this.paramFloats[20] = logicalW;
     this.paramFloats[21] = logicalH;
@@ -1547,9 +1548,9 @@ export class WebGPUCompositor implements GPUBackend {
     this.paramFloats[40] = fog.cols;
     this.paramFloats[41] = fog.rows;
     this.paramFloats[42] = fog.mode;
-    this.paramFloats[43] = this.gpuInfo.tier === 'discrete' ? 12 : 4;
+    this.paramFloats[43] = 5;
     this.runFilter(this.fogVisSurface, source as WGPUSurface, fog.grid as WGPUSurface, 12, 0, 1);
-    // Pass 2: bilinearly sample the half-res visibility mask over the full-res world plate.
+    // Pass 2: smoothstep-UV bilinear upsample of the visibility mask over the full-res world plate.
     this.runFilter(target as WGPUSurface, source as WGPUSurface, this.fogVisSurface, 12, 1, 1);
   }
 
