@@ -1385,8 +1385,9 @@ impl Vm {
             snap.ext2_lights_key = None;
             return (None, changed);
         }
+        let carrier = self.eye_turf_carrier(eye.id);
         let q4 = |key| {
-            self.obj(eye.id)
+            carrier
                 .and_then(|o| o.vars.get_sym(key))
                 .and_then(Value::as_num)
                 .map_or(0, |n| (n * 16.).round() as i32)
@@ -1813,7 +1814,7 @@ impl Vm {
         let eye_cy = (eye_y.floor() as i32).clamp(0, height - 1);
         let mut origins = Vec::with_capacity(9);
         origins.push((eye_x, eye_y));
-        const APERTURE_R: f32 = 0.20;
+        const APERTURE_R: f32 = 0.36;
         const APERTURE_DR: f32 = APERTURE_R * std::f32::consts::FRAC_1_SQRT_2;
         for (dx, dy) in [
             (APERTURE_R, 0.0), (-APERTURE_R, 0.0), (0.0, APERTURE_R), (0.0, -APERTURE_R),
@@ -2142,12 +2143,7 @@ impl Vm {
                 let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
                 let perspective = self.client_perspective(client);
                 let origin = if eye == mob || perspective & 1 != 0 { Some(center) } else { self.coords(mob) };
-                let eye_step = self.obj(eye)
-                    .filter(|o| o.kind.is_movable() && o.loc.is_some_and(|loc| self.obj(loc).is_some_and(|o| o.kind == Kind::Turf)))
-                    .map_or([0, 0], |o| {
-                        let (sx, sy, ..) = self.atom_bounds_i32(o);
-                        [sx, sy]
-                    });
+                let eye_step = self.eye_step(eye);
                 // Pre-warm edge_guard visual LOS when the eye has a sub-tile step so
                 // living/moving players never compute synchronous LOS on the main thread.
                 let [sx, sy] = eye_step.map(i32::signum);
@@ -2513,12 +2509,7 @@ impl Vm {
         self.atoms_in_bounds_positioned(eye, -rx + min_dx, rx + max_dx, -ry + min_dy, ry + max_dy, atoms);
         let pipeline = crate::appearance::render_pipeline();
         let shade_enabled = self.clients.get(&client).is_some_and(|c| c.out.sight_shade());
-        let eye_step = self.obj(eye)
-            .filter(|o| o.kind.is_movable() && o.loc.is_some_and(|loc| self.obj(loc).is_some_and(|o| o.kind == Kind::Turf)))
-            .map_or([0, 0], |o| {
-                let (sx, sy, ..) = self.atom_bounds_i32(o);
-                [sx, sy]
-            });
+        let eye_step = self.eye_step(eye);
         let sight = self.eye_sight(client, mob, eye, center, los_rx, los_ry, shade_enabled && pipeline, eye_step, [0, 0]);
         if !matches!(sight, EyeSight::All) { atoms.retain(|&(id, x, y, _)| sight.sees(self, id, x, y)); }
         Some((mob, center, (rx, ry)))
@@ -3122,6 +3113,37 @@ impl Vm {
         if c.out.send(msg).is_ok() {
             snapshot.last_cursor = Some(cursor.map(str::to_owned));
         }
+    }
+
+    /// Walk up a movable eye's containment chain until its immediate turf carrier
+    /// (matching `pixel_ops::atom_carrier_and_turf`) so nested eyes (e.g. inside a
+    /// bodybag inside a carried crate/locker) inherit their turf carrier's smooth
+    /// `step_x`/`step_y`.
+    fn eye_turf_carrier(&self, eye: ObjId) -> Option<&Obj> {
+        let mut cur = eye;
+        for _ in 0..64 {
+            let o = self.obj(cur)?;
+            if !o.kind.is_movable() {
+                return None;
+            }
+            let loc_id = o.loc?;
+            let loc = self.obj(loc_id)?;
+            if loc.kind == Kind::Turf {
+                return Some(o);
+            }
+            if !loc.kind.is_movable() {
+                return None;
+            }
+            cur = loc_id;
+        }
+        None
+    }
+
+    fn eye_step(&self, eye: ObjId) -> [i32; 2] {
+        self.eye_turf_carrier(eye).map_or([0, 0], |o| {
+            let (sx, sy, ..) = self.atom_bounds_i32(o);
+            [sx, sy]
+        })
     }
 
     fn view_window(&self, client: ObjId) -> Option<(ObjId, ObjId, (i32, i32, i32), (i32, i32))> {
@@ -4663,12 +4685,7 @@ impl Vm {
             z,
             mount: None,
             glide: self.obj(eye).map_or(0.0, wire_glide).to_bits(),
-            step: self.obj(eye)
-                .filter(|o| o.kind.is_movable() && o.loc.is_some_and(|loc| self.obj(loc).is_some_and(|o| o.kind == Kind::Turf)))
-                .map_or([0, 0], |o| {
-                    let (sx, sy, ..) = self.atom_bounds_i32(o);
-                    [sx, sy]
-                }),
+            step: self.eye_step(eye),
             pixel: eye_pixel_bits,
         };
         let time = Some(view_now);
@@ -4943,12 +4960,7 @@ impl Vm {
         let eye_pixel_bits = self.client_eye_pixel_bits(client);
         let client_anim = self.serialize_client_anim(client, view_now);
         let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
-        let mut eye_state = Eye { id: eye, mob, z, mount: None, glide: self.obj(eye).map_or(0.0, wire_glide).to_bits(), step: self.obj(eye)
-            .filter(|o| o.kind.is_movable() && o.loc.is_some_and(|loc| self.obj(loc).is_some_and(|o| o.kind == Kind::Turf)))
-            .map_or([0, 0], |o| {
-                let (sx, sy, ..) = self.atom_bounds_i32(o);
-                [sx, sy]
-            }), pixel: eye_pixel_bits };
+        let mut eye_state = Eye { id: eye, mob, z, mount: None, glide: self.obj(eye).map_or(0.0, wire_glide).to_bits(), step: self.eye_step(eye), pixel: eye_pixel_bits };
         let time = Some(view_now);
         let view_binary = self.clients[&client].out.view_binary();
         let supports_sight_turf = self.clients[&client].out.supports_sight_turf();

@@ -728,6 +728,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (nyInBounds) { nyData = textureLoad(dstTex, nyCell, 0); }
         let openX = nxInBounds && nxData.g <= 0.5;
         let openY = nyInBounds && nyData.g <= 0.5;
+        let hasClearFace = (openX && nxData.r <= 0.5) || (openY && nyData.r <= 0.5);
         var wVis = 0.0;
         var tracedGridPos = false;
         if (openX) {
@@ -751,18 +752,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             wVis = max(wVis, sample_soft_fog_vis(eyeCenter, eyeCell, vec2<f32>(fx, fy), fogDims, wallRefineSteps, false, false));
           }
         }
-        if (!openX && !openY && sx != 0 && sy != 0) {
+        if (!hasClearFace && sx != 0 && sy != 0 && wVis < 0.999) {
           let dCell = targetCell + vec2<i32>(sx, sy);
           if (dCell.x >= 0 && dCell.x < fogDims.x && dCell.y >= 0 && dCell.y < fogDims.y) {
             let dData = textureLoad(dstTex, dCell, 0);
-            if (dData.g <= 0.5) {
-              if (dData.r > 0.5) {
-                wVis = sample_soft_fog_vis(eyeCenter, eyeCell, gridPos, fogDims, wallRefineSteps, false, false);
-              } else {
-                let fx = f32(targetCell.x) + select(1.02, -0.02, sx < 0);
-                let fy = f32(targetCell.y) + select(1.02, -0.02, sy < 0);
-                wVis = sample_soft_fog_vis(eyeCenter, eyeCell, vec2<f32>(fx, fy), fogDims, wallRefineSteps, false, false);
-              }
+            if (dData.r <= 0.5 && dData.g <= 0.5) {
+              let fx = f32(targetCell.x) + select(1.02, -0.02, sx < 0);
+              let fy = f32(targetCell.y) + select(1.02, -0.02, sy < 0);
+              let diagVis = sample_soft_fog_vis(eyeCenter, eyeCell, vec2<f32>(fx, fy), fogDims, wallRefineSteps, false, false);
+              wVis = max(wVis, diagVis);
             }
           }
         }

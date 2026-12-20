@@ -4994,6 +4994,35 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(toastHost.children.some(n => n.id === 'gpu-fallback-toast'), false, 'toast must only display once');
   });
 
+  await t.test('dynamic winset titlebar=true adds a closeable framed titlebar to a frameless TGUI window (BSOD recovery)', () => {
+    game.browse('window=tgui-window-bsod;file=tgui-window-bsod.html;titlebar=0', '<html><body><div id="FatalError"></div></body></html>');
+    game.winset('tgui-window-bsod', { 'is-visible': 'true', 'on-close': 'uiclose tgui-window-bsod', title: 'IDC-27' });
+    const w = game.findWindow('tgui-window-bsod');
+    assert.ok(w);
+    assert.equal(w.box.classList.contains('framed'), false);
+    assert.equal(w.box.querySelector('.win-bar'), null);
+
+    // TGUI FatalError BSOD dynamically requests titlebar=true so the user can close it.
+    game.winset('tgui-window-bsod', { titlebar: 'true', size: '600x600' });
+    assert.equal(w.box.classList.contains('framed'), true);
+    assert.ok(w.box.querySelector('.win-bar'));
+    assert.ok(w.closeButton);
+    assert.equal(w.closeButton.hidden, false);
+
+    // Restoring titlebar=false cleanly returns the TGUI window to frameless mode.
+    game.winset('tgui-window-bsod', { titlebar: 'false' });
+    assert.equal(w.box.classList.contains('framed'), false);
+    assert.equal(w.box.querySelector('.win-bar'), null);
+
+    // Re-enabling via clientWinset (exact Byond.winset path) and clicking close destroys the window and notifies uiclose.
+    game.clientWinset('tgui-window-bsod.titlebar=true');
+    assert.equal(w.box.classList.contains('framed'), true);
+    const beforeSent = ws.sent.length;
+    w.closeButton.onclick();
+    assert.equal(!!game.findWindow('tgui-window-bsod'), false);
+    assert.ok(ws.sent.slice(beforeSent).some(m => m.t === 'command' && m.text === 'uiclose tgui-window-bsod'));
+  });
+
   await t.test('RTT uses the matching echo and disconnect releases input and cursor', st => {
     const rtt = st.mock.method(game.devtools, 'setNetworkRtt');
     const cursor = st.mock.method(game.mapCursor, 'set');

@@ -106,11 +106,9 @@ fn frame(vm: &mut Vm, client: ObjId) -> Frame {
     }
     let eye = vm.obj(client).unwrap().vars.get_sym(sym::EYE).and_then(Value::as_ref).unwrap_or(mob);
     let mut eye_step = [0, 0];
-    if let Some(o) = vm.obj(eye).filter(|o| o.kind.is_movable()) {
-        if o.loc.and_then(|id| vm.obj(id)).is_some_and(|loc| loc.kind == Kind::Turf) {
-            for (step, key) in eye_step.iter_mut().zip([sym::STEP_X, sym::STEP_Y]) {
-                *step = o.vars.get_sym(key).and_then(Value::as_num).unwrap_or(0.0) as i32;
-            }
+    if let Some(o) = vm.eye_turf_carrier(eye) {
+        for (step, key) in eye_step.iter_mut().zip([sym::STEP_X, sym::STEP_Y]) {
+            *step = o.vars.get_sym(key).and_then(Value::as_num).unwrap_or(0.0) as i32;
         }
     }
     Frame {
@@ -5090,4 +5088,83 @@ fn ext2_sight_solid_opaque_excludes_opaque_movables_and_always_emits_wt() {
 
     let _ = ws_json.close(None);
     let _ = ws_bin.close(None);
+}
+
+#[test]
+fn nested_carrier_eye_inherits_turf_carrier_step_and_step_frac() {
+    use dmrun_protocol::binary_view::decode_view_frame;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{atomic::AtomicU64, Arc};
+    use std::time::Duration;
+    use tungstenite::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("nested_eye_step.dme");
+    std::fs::write(
+        &dme,
+        r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/obj/bodybag
+/obj/crate
+/mob/carrier
+/mob/Login()
+    ..()
+    loc = locate(3, 3, 1)
+"#,
+    )
+    .unwrap();
+
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+
+    let (events, recv) = channel();
+    let addr = (0..5)
+        .find_map(|_| {
+            let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            crate::net::spawn_ws(addr, events.clone(), Arc::new(AtomicU64::new(1)))
+                .ok()
+                .map(|_| addr)
+        })
+        .expect("loopback listener");
+    let timeout = Duration::from_secs(4);
+    let stream = TcpStream::connect_timeout(&addr, timeout).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let mut ws = tungstenite::client(format!("ws://{addr}/?key=Nested&view=bin&ext2=1"), stream)
+        .unwrap()
+        .0;
+    let crate::net::NetEvent::Connect { login, out, .. } = recv.recv_timeout(timeout).unwrap() else {
+        panic!("expected connect");
+    };
+    let client = vm.connect(&login, out);
+    let player = vm.client_mob(client).unwrap();
+
+    // Nest player -> bodybag -> crate -> carrier -> turf(3, 3, 1) with fractional step_x/step_y on carrier.
+    let turf = *vm.grid.get(&(3, 3, 1)).unwrap();
+    let carrier = vm.instantiate(vm.find_type("/mob/carrier").unwrap()).unwrap();
+    let crate_obj = vm.instantiate(vm.find_type("/obj/crate").unwrap()).unwrap();
+    let bodybag = vm.instantiate(vm.find_type("/obj/bodybag").unwrap()).unwrap();
+    vm.relocate(carrier, Some(turf));
+    vm.relocate(crate_obj, Some(carrier));
+    vm.relocate(bodybag, Some(crate_obj));
+    vm.relocate(player, Some(bodybag));
+    vm.set_var(&Value::Ref(carrier), "step_x", Value::Num(12.25)).unwrap();
+    vm.set_var(&Value::Ref(carrier), "step_y", Value::Num(4.5)).unwrap();
+
+    assert_eq!(vm.eye_step(player), [12, 4]);
+
+    vm.send_views();
+    let frame = loop {
+        if let Message::Binary(b) = ws.read().unwrap() {
+            if b.starts_with(b"DMRB") {
+                break decode_view_frame(&b).unwrap();
+            }
+        }
+    };
+    assert_eq!(frame.extras.eye_step, Some([12, 4]));
+    assert_eq!(frame.extras.eye_step_frac, Some([196, 72]));
+    let _ = ws.close(None);
 }

@@ -266,10 +266,27 @@ pub fn compute_step_glide_with_authority(
     }
 
     // Preserve collinear residual momentum along active movement axes (continuing or reversing
-    // along X/Y, including NE -> E heading adjustments), while zeroing orthogonal remnants on
-    // 90-degree turns so corners never cut diagonally or rubber-band.
-    let keep_x = prev_active.is_some() && dx_tiles.abs() > 1e-4;
-    let keep_y = prev_active.is_some() && dy_tiles.abs() > 1e-4;
+    // along X/Y, including NE -> E heading adjustments). On sub-tile steps (e.g. corner-funneling
+    // `(dx, nudge_y) -> (dx, 0)`), also preserve visible orthogonal residuals (`0.5..=12px`) so
+    // in-flight perpendicular glide drains smoothly instead of snapping to 0 on a single frame,
+    // while still zeroing sub-pixel dust and orthogonal remnants on genuine full-tile 90-degree turns.
+    const MIN_SUBTILE_ORTHO_RESIDUAL_PX: f32 = 0.5;
+    const MAX_SUBTILE_ORTHO_RESIDUAL_PX: f32 = 12.0;
+    let sub_tile = dist_tiles < 0.95;
+    let active_x = dx_tiles.abs() > 1e-4;
+    let active_y = dy_tiles.abs() > 1e-4;
+    let keep_x = prev_active.is_some()
+        && (active_x
+            || (sub_tile
+                && active_y
+                && prev_rem[0].abs() >= MIN_SUBTILE_ORTHO_RESIDUAL_PX
+                && prev_rem[0].abs() <= MAX_SUBTILE_ORTHO_RESIDUAL_PX));
+    let keep_y = prev_active.is_some()
+        && (active_y
+            || (sub_tile
+                && active_x
+                && prev_rem[1].abs() >= MIN_SUBTILE_ORTHO_RESIDUAL_PX
+                && prev_rem[1].abs() <= MAX_SUBTILE_ORTHO_RESIDUAL_PX));
     let max_offset = if fast_step { 2.0 * tile } else { 1.5 * tile };
     let ox =
         (dx_tiles * tile + if keep_x { prev_rem[0] } else { 0.0 }).clamp(-max_offset, max_offset);
@@ -280,7 +297,6 @@ pub fn compute_step_glide_with_authority(
     }
 
     let distance = f64::from(dist_tiles * tile);
-    let sub_tile = dist_tiles < 0.95;
     let prev_dist = previous.map_or(0.0, |p| f64::from(p.dx.abs().max(p.dy.abs()) * tile));
     let same_direction = previous.is_some_and(|p| {
         same_axis_dir(dx_tiles, p.dx)
@@ -323,7 +339,12 @@ pub fn compute_step_glide_with_authority(
     // a smooth jitter reserve so 20-35 ms WAN arrival jitter never stalls the stride.
     let total_dist = f64::from(ox.abs().max(oy.abs()));
     let prior_dist = f64::from(
-        (if keep_x { prev_rem[0].abs() } else { 0.0 }).max(if keep_y {
+        (if prev_active.is_some() && active_x {
+            prev_rem[0].abs()
+        } else {
+            0.0
+        })
+        .max(if prev_active.is_some() && active_y {
             prev_rem[1].abs()
         } else {
             0.0
@@ -1373,5 +1394,63 @@ mod tests {
         )
         .expect("pixel nudge");
         assert!(nudge.curved && nudge.pixel_only);
+    }
+
+    #[test]
+    fn sub_tile_corner_funnel_preserves_small_orthogonal_residual_while_full_tile_turn_drops_it() {
+        // 1. Corner-funneling: Tick 1 diagonal sub-tile step `(10, -6)` px (`dx = 10/32, dy = -6/32`),
+        //    followed at 50% progress by cardinal `(10, 0)` px. The in-flight `-3px` Y residual must
+        //    drain smoothly instead of snapping to 0 on a single frame.
+        let tick1 =
+            compute_step_glide_with_authority(None, 10.0 / 32.0, -6.0 / 32.0, 10.0, 50.0, 0.0, Some(0.0))
+                .expect("funnel diagonal step");
+        let mid_t = tick1.duration_ms * 0.5;
+        let rem = tick1.sample(mid_t);
+        assert!((rem[0] - 5.0).abs() < 1e-3 && (rem[1] + 3.0).abs() < 1e-3, "rem={rem:?}");
+
+        let tick2 = compute_step_glide_with_authority(
+            Some(tick1),
+            10.0 / 32.0,
+            0.0,
+            10.0,
+            50.0,
+            mid_t,
+            Some(50.0),
+        )
+        .expect("cardinal clear-corner step");
+        assert!(
+            (tick2.oy - rem[1]).abs() < 1e-3 && (tick2.oy + 3.0).abs() < 1e-3,
+            "must preserve in-flight -3px Y residual instead of snapping to 0, got oy={}",
+            tick2.oy
+        );
+        assert!((tick2.ox - (10.0 + rem[0])).abs() < 1e-3);
+        assert_eq!(tick2.sample(mid_t + tick2.duration_ms), [0.0, 0.0]);
+
+        // 2. Large (>12px) orthogonal residual from a full-tile move is still dropped on a sub-tile turn.
+        let big = compute_step_glide_with_authority(None, 1.0, 0.0, 8.0, 50.0, 0.0, Some(0.0)).unwrap();
+        let big_t = big.duration_ms * 0.4; // rem_x = 19.2px > 12px
+        assert!(big.sample(big_t)[0].abs() > 12.0);
+        let small_y =
+            compute_step_glide_with_authority(Some(big), 0.0, 10.0 / 32.0, 10.0, 50.0, big_t, Some(50.0))
+                .unwrap();
+        assert!(
+            small_y.ox.abs() < 1e-4,
+            "large >12px orthogonal residual should drop, got ox={}",
+            small_y.ox
+        );
+
+        // 3. Full-tile 90-degree turn `(32, 0)` -> `(0, 32)` cleanly zeroes orthogonal X residual.
+        let full_x = compute_step_glide_with_authority(None, 1.0, 0.0, 32.0, 50.0, 0.0, Some(0.0)).unwrap();
+        let turn_t = full_x.duration_ms * 0.75; // rem_x = 8px <= 12px, but next step is full tile
+        assert!(full_x.sample(turn_t)[0].abs() <= 12.0);
+        let full_y =
+            compute_step_glide_with_authority(Some(full_x), 0.0, 1.0, 32.0, 50.0, turn_t, Some(50.0))
+                .unwrap();
+        assert!(
+            full_y.ox.abs() < 1e-4,
+            "full-tile 90-degree turn must zero orthogonal X residual, got ox={}",
+            full_y.ox
+        );
+        assert!((full_y.oy - 32.0).abs() < 1e-3);
     }
 }

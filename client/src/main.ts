@@ -4656,10 +4656,10 @@ class Game extends InGameShellController {
       const eyeGlide = eyeId === undefined ? undefined : this.glides.get(eyeId);
       const [egx, egy] = eyeId === undefined ? ZERO_OFFSET : this.pose(eyeId, now);
       const [esx, esy] = curView.eyeStep ?? [0, 0];
-      // Quantize fog eye coordinates to 1/8 tile (4px) so micro sub-pixel wobble
-      // does not rebuild the fog visibility pass every frame.
-      fogEyeX = Math.round((curView.rx + 0.5 + (esx + egx) / TILE) * 8) / 8;
-      fogEyeY = Math.round((curView.ry + 0.5 + (esy + egy) / TILE) * 8) / 8;
+      // Quantize fog eye coordinates to 1/32 tile (1px, matching TILE and snapPixel) so
+      // stationary frames still hit the fog visibility cache while moving shadows glide smoothly.
+      fogEyeX = Math.round((curView.rx + 0.5 + (esx + egx) / TILE) * 32) / 32;
+      fogEyeY = Math.round((curView.ry + 0.5 + (esy + egy) / TILE) * 32) / 32;
       const xrayFogMode = gpuFogActive ? fogMode : 0;
       if (fogPlateId !== undefined && (sightFlags & (SEE_MOBS | SEE_OBJS | SEE_TURFS)) !== 0 &&
           (xrayFogMode === 0 || (sightFlags & SEE_MOBS) !== 0)) {
@@ -4743,7 +4743,7 @@ class Game extends InGameShellController {
         if (curView && srcId === fogPlateId && !overscanPlanes.has(op.plane)) {
           if (gpuFogActive) {
             const padKey = overscanPlanes.has(srcId) ? 'os' : `${cx},${cy}`;
-            node.local += `|fog=${fogMode}:${fogEyeX.toFixed(3)},${fogEyeY.toFixed(3)}:${curView.sightShade}:${curView.sightOpaque}:${curView.sightSolidOpaque ?? curView.sightTurfOpaque ?? ''}:${padKey}`;
+            node.local += `|fog=${fogMode}:${fogEyeX.toFixed(4)},${fogEyeY.toFixed(4)}:${curView.sightShade}:${curView.sightOpaque}:${curView.sightSolidOpaque ?? curView.sightTurfOpaque ?? ''}:${padKey}`;
           }
           if (xrayRootOps.length) {
             const xrPhase = op === this.phaseRelay ? this.cameraPhase : undefined;

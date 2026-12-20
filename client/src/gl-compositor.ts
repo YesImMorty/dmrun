@@ -828,6 +828,7 @@ export class GLCompositor implements GPUBackend {
               vec4 nyData = nyInBounds ? texelFetch(dst, nyCell, 0) : vec4(1.0);
               bool openX = nxInBounds && nxData.g <= 0.5;
               bool openY = nyInBounds && nyData.g <= 0.5;
+              bool hasClearFace = (openX && nxData.r <= 0.5) || (openY && nyData.r <= 0.5);
               float wVis = 0.0;
               bool tracedGridPos = false;
               if (openX) {
@@ -851,18 +852,15 @@ export class GLCompositor implements GPUBackend {
                   wVis = max(wVis, sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, wallRefineSteps, false, false));
                 }
               }
-              if (!openX && !openY && sx != 0 && sy != 0) {
+              if (!hasClearFace && sx != 0 && sy != 0 && wVis < 0.999) {
                 ivec2 dCell = targetCell + ivec2(sx, sy);
                 if (dCell.x >= 0 && dCell.x < fogDims.x && dCell.y >= 0 && dCell.y < fogDims.y) {
                   vec4 dData = texelFetch(dst, dCell, 0);
-                  if (dData.g <= 0.5) {
-                    if (dData.r > 0.5) {
-                      wVis = sampleSoftFogVis(eyeCenter, eyeCell, gridPos, fogDims, wallRefineSteps, false, false);
-                    } else {
-                      float fx = float(targetCell.x) + (sx < 0 ? -0.02 : 1.02);
-                      float fy = float(targetCell.y) + (sy < 0 ? -0.02 : 1.02);
-                      wVis = sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, wallRefineSteps, false, false);
-                    }
+                  if (dData.r <= 0.5 && dData.g <= 0.5) {
+                    float fx = float(targetCell.x) + (sx < 0 ? -0.02 : 1.02);
+                    float fy = float(targetCell.y) + (sy < 0 ? -0.02 : 1.02);
+                    float diagVis = sampleSoftFogVis(eyeCenter, eyeCell, vec2(fx, fy), fogDims, wallRefineSteps, false, false);
+                    wVis = max(wVis, diagVis);
                   }
                 }
               }

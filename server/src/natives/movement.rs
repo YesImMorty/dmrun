@@ -586,6 +586,15 @@ impl Vm {
         }))
     }
 
+    /// Dense turfs and dense structures/doors block pathfinding even for non-dense
+    /// movers (such as station bots and critters with `density = 0`), matching `get_steps_to`.
+    fn path_blocks(&self, turf: ObjId, mover: ObjId) -> bool {
+        self.is_dense(turf)
+            || self
+                .obj(turf)
+                .is_some_and(|o| o.contents.iter().any(|c| c != mover && self.is_dense(c)))
+    }
+
     pub(crate) fn ext_steps(&mut self, f: &mut Frame, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         Ok(Some(match name {
             "get_step_towards" | "step_towards" | "get_step_to" | "step_to" | "get_step_away" | "step_away" => {
@@ -604,7 +613,7 @@ impl Vm {
                         if p.2 != q.2 || dist <= min {
                             None
                         } else {
-                            let blocks = |vm: &Vm, t: ObjId| vm.blocker(t, id).is_some();
+                            let blocks = |vm: &Vm, t: ObjId| vm.path_blocks(t, id);
                             self.step_dir_to(p, q, min, &blocks)
                         }
                     }
@@ -622,11 +631,11 @@ impl Vm {
                                 let start = rand_below(8) as usize;
                                 (0..8)
                                     .map(|i| DIRS[(start + i) % 8])
-                                    .find(|d| self.step_turf(p, *d).is_some_and(|t| self.blocker(t, id).is_none()))
+                                    .find(|d| self.step_turf(p, *d).is_some_and(|t| !self.path_blocks(t, id)))
                             } else {
                                 [0.0, -45.0, 45.0, -90.0, 90.0].iter()
                                     .map(|turn| turn_dir(away, *turn))
-                                    .find(|d| self.step_turf(p, *d).is_some_and(|t| self.blocker(t, id).is_none()))
+                                    .find(|d| self.step_turf(p, *d).is_some_and(|t| !self.path_blocks(t, id)))
                             }
                         }
                     }
@@ -656,7 +665,7 @@ impl Vm {
                 if p.2 != q.2 {
                     return Ok(Some(Value::Null));
                 }
-                let blocks = |vm: &Vm, t: ObjId| vm.is_dense(t) || vm.obj(t).is_some_and(|o| o.contents.iter().any(|c| c != mover && vm.is_dense(c)));
+                let blocks = |vm: &Vm, t: ObjId| vm.path_blocks(t, mover);
                 let dirs = self.path_search(p, q, min, &blocks, false).unwrap_or_default();
                 Value::list(dirs.into_iter().map(|d| Value::Num(d as f32)).collect())
             }
@@ -761,4 +770,98 @@ impl Vm {
         }))
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_vm(root: &std::path::Path, code: &str) -> Vm {
+        let dme = root.join("movement_test.dme");
+        std::fs::write(&dme, code).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, root.to_path_buf(), Default::default());
+        vm.boot(&[]).unwrap();
+        vm
+    }
+
+    fn call_global(vm: &mut Vm, name: &str, args: &[Value]) -> Value {
+        let mut f = Frame::new(Value::Null, Value::Null);
+        vm.native_global_pos(&mut f, name, args).unwrap()
+    }
+
+    #[test]
+    fn non_dense_mob_get_step_to_and_away_route_around_walls_and_dense_doors() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 7
+    maxy = 7
+    maxz = 1
+/turf/wall
+    density = 1
+/obj/door
+    density = 1
+/mob/bot
+    density = 0
+"#,
+        );
+
+        // Build a wall column at x=4, y=1..=5 leaving a gap at (4, 6).
+        for y in 1..=5 {
+            let t = *vm.grid.get(&(4, y, 1)).unwrap();
+            vm.set_var(&Value::Ref(t), "density", Value::Num(1.0)).unwrap();
+        }
+        let bot_ty = vm.find_type("/mob/bot").unwrap();
+        let bot = vm.instantiate(bot_ty).unwrap();
+        let start = *vm.grid.get(&(3, 3, 1)).unwrap();
+        let goal = *vm.grid.get(&(6, 3, 1)).unwrap();
+        vm.relocate(bot, Some(start));
+        assert!(!vm.is_dense(bot), "bot must be non-dense (density = 0)");
+
+        // 1. get_step_to routes around the solid wall instead of stepping into (4, 3).
+        let step1 = call_global(&mut vm, "get_step_to", &[Value::Ref(bot), Value::Ref(goal)])
+            .as_ref()
+            .expect("expected turf step");
+        let step1_xyz = vm.coords(step1).unwrap();
+        assert!(
+            !vm.is_dense(step1),
+            "non-dense bot must not step into dense wall turf at {step1_xyz:?}"
+        );
+        assert_eq!(step1_xyz.1, 4, "bot should route north toward the gap at (4, 6), got {step1_xyz:?}");
+
+        // 2. Dense structure/door on an open turf also blocks non-dense bots.
+        let door_turf = *vm.grid.get(&(4, 6, 1)).unwrap();
+        let door_ty = vm.find_type("/obj/door").unwrap();
+        let door = vm.instantiate(door_ty).unwrap();
+        vm.relocate(door, Some(door_turf));
+        // Now only (4, 7) is open; move bot right next to the closed door at (3, 6).
+        let by_door = *vm.grid.get(&(3, 6, 1)).unwrap();
+        let beyond_door = *vm.grid.get(&(5, 6, 1)).unwrap();
+        vm.relocate(bot, Some(by_door));
+        let door_step = call_global(&mut vm, "get_step_to", &[Value::Ref(bot), Value::Ref(beyond_door)])
+            .as_ref()
+            .expect("expected route around closed dense door");
+        assert_ne!(
+            door_step, door_turf,
+            "non-dense bot must route around dense door instead of stepping onto it"
+        );
+        assert_eq!(vm.coords(door_step), Some((4, 7, 1)));
+
+        // 3. get_step_away also avoids dense walls when fleeing for a non-dense bot.
+        // Bot at (3, 3), threat at (2, 3) -> directly away is EAST (4, 3) which is a wall,
+        // so it must turn aside to an open turf instead of (4, 3).
+        vm.relocate(bot, Some(start));
+        let threat = *vm.grid.get(&(2, 3, 1)).unwrap();
+        let away = call_global(&mut vm, "get_step_away", &[Value::Ref(bot), Value::Ref(threat)])
+            .as_ref()
+            .expect("expected flee step");
+        assert!(
+            !vm.is_dense(away),
+            "non-dense bot fleeing with get_step_away must not step into dense wall {:?}",
+            vm.coords(away)
+        );
+    }
 }

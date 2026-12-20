@@ -1390,6 +1390,7 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_refine: i32, wall_refine: i32
         }
         let open_x = nx_in_bounds && nx_data.g <= 0.5;
         let open_y = ny_in_bounds && ny_data.g <= 0.5;
+        let has_clear_face = (open_x && nx_data.r <= 0.5) || (open_y && ny_data.r <= 0.5);
         var w_vis = 0.0;
         var traced_grid_pos = false;
         if (open_x) {
@@ -1408,7 +1409,7 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_refine: i32, wall_refine: i32
                 );
             }
         }
-        if (open_y) {
+        if (open_y && w_vis < 0.999) {
             if (ny_data.r > 0.5) {
                 if (!traced_grid_pos) {
                     w_vis = max(
@@ -1425,18 +1426,15 @@ fn eval_fog_soft_visibility(in_uv: vec2<f32>, open_refine: i32, wall_refine: i32
                 );
             }
         }
-        if (!open_x && !open_y && sx != 0 && sy != 0) {
+        if (!has_clear_face && sx != 0 && sy != 0 && w_vis < 0.999) {
             let d_cell = target_cell + vec2<i32>(sx, sy);
             if (d_cell.x >= 0 && d_cell.x < fog_dims.x && d_cell.y >= 0 && d_cell.y < fog_dims.y) {
                 let d_data = textureLoad(aux_tex, d_cell, 0);
-                if (d_data.g <= 0.5) {
-                    if (d_data.r > 0.5) {
-                        w_vis = sample_soft_fog_vis(eye_center, eye_cell, grid_pos, fog_dims, wall_refine, false);
-                    } else {
-                        let fx = f32(target_cell.x) + select(1.02, -0.02, sx < 0);
-                        let fy = f32(target_cell.y) + select(1.02, -0.02, sy < 0);
-                        w_vis = sample_soft_fog_vis(eye_center, eye_cell, vec2<f32>(fx, fy), fog_dims, wall_refine, false);
-                    }
+                if (d_data.r <= 0.5 && d_data.g <= 0.5) {
+                    let fx = f32(target_cell.x) + select(1.02, -0.02, sx < 0);
+                    let fy = f32(target_cell.y) + select(1.02, -0.02, sy < 0);
+                    let diag_vis = sample_soft_fog_vis(eye_center, eye_cell, vec2<f32>(fx, fy), fog_dims, wall_refine, false);
+                    w_vis = max(w_vis, diag_vis);
                 }
             }
         }

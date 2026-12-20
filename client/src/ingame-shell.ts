@@ -600,17 +600,7 @@ export abstract class InGameShellController {
     box.tabIndex = -1;
     const options = skinWindowOptions(props);
     w.canClose = options.canClose;
-    if (titlebar) {
-      const bar = this.doc.createElement('div');
-      bar.className = 'win-bar';
-      bar.append(this.doc.createElement('span'));
-      w.minimizeButton = windowButton('−', 'windowMinimize', () => this.floating.minimize(id));
-      w.closeButton = windowButton('×', 'windowClose', () => this.closeWindow(id, true));
-      w.minimizeButton.hidden = !options.canMinimize;
-      w.closeButton.hidden = !options.canClose;
-      bar.append(windowButton('+', 'windowRecenter', () => this.centerWindow(w)), w.minimizeButton, w.closeButton);
-      box.append(bar);
-    }
+    if (titlebar) this.attachWindowTitlebar(w, options);
     this.titleWindow(w, title);
     this.guardWindowBoxSelection(box);
     this.guardFrameHostSelection(frame);
@@ -900,11 +890,45 @@ export abstract class InGameShellController {
     if (this.floating.activeId === w.id) this.updateFramelessActions(w.id);
   }
 
+  protected attachWindowTitlebar(w: GameWindow, options: ReturnType<typeof skinWindowOptions>): void {
+    if (w.box.querySelector('.win-bar')) return;
+    const bar = this.doc.createElement('div');
+    bar.className = 'win-bar';
+    const label = this.doc.createElement('span');
+    label.textContent = w.title || w.id;
+    bar.append(label);
+    w.minimizeButton = windowButton('−', 'windowMinimize', () => this.floating.minimize(w.id));
+    w.closeButton = windowButton('×', 'windowClose', () => this.closeWindow(w.id, true));
+    w.minimizeButton.hidden = !options.canMinimize;
+    w.closeButton.hidden = !options.canClose;
+    bar.append(windowButton('+', 'windowRecenter', () => this.centerWindow(w)), w.minimizeButton, w.closeButton);
+    if (w.frame.parentElement === w.box && typeof w.box.prepend === 'function') w.box.prepend(bar);
+    else if (w.frame.parentElement === w.box && typeof w.frame.before === 'function') w.frame.before(bar);
+    else w.box.append(bar);
+    w.box.classList.add('framed');
+  }
+
+  protected setWindowTitlebar(w: GameWindow, titlebar: boolean, props: Record<string, string>): void {
+    const hasBar = !!w.box.querySelector('.win-bar');
+    if (titlebar === hasBar && titlebar === w.box.classList.contains('framed')) return;
+    const options = skinWindowOptions(props);
+    if (titlebar) {
+      this.attachWindowTitlebar(w, options);
+    } else {
+      w.box.querySelector('.win-bar')?.remove();
+      w.box.classList.remove('framed');
+      w.minimizeButton = undefined;
+      w.closeButton = undefined;
+    }
+    this.registerWindow(w, props);
+  }
+
   protected registerWindow(w: GameWindow, props: Record<string, string>): void {
     const { id, box, frame } = w;
     const titlebar = box.querySelector<HTMLElement>('.win-bar') ?? undefined;
     const { canResize, canMinimize } = skinWindowOptions(props);
-    w.chrome = w.selfManaged ? undefined : { width: box.offsetWidth - frame.offsetWidth, height: box.offsetHeight - frame.offsetHeight };
+    const framelessSelfManaged = w.selfManaged && !titlebar;
+    w.chrome = framelessSelfManaged ? undefined : { width: box.offsetWidth - frame.offsetWidth, height: box.offsetHeight - frame.offsetHeight };
     const bounds = this.floating.getPreferredBounds(id) ??
       { x: box.offsetLeft, y: box.offsetTop, width: box.offsetWidth, height: box.offsetHeight };
     this.floating.register(id, bounds, {
@@ -912,7 +936,7 @@ export abstract class InGameShellController {
       titlebar,
       canResize,
       canMinimize,
-      selfManaged: w.selfManaged,
+      selfManaged: framelessSelfManaged,
       fitViewport: true,
       visible: this.shown(w),
       applyBounds: (b) => this.applyWindowBounds(w, b),
@@ -1397,6 +1421,9 @@ export abstract class InGameShellController {
     }
 
     const options = skinWindowOptions(p);
+    if (!w.docked && !w.overlay && !w.utility && p.titlebar !== undefined) {
+      this.setWindowTitlebar(w, skinFlag(p.titlebar, false), props);
+    }
     if (p['can-resize'] !== undefined || p.can_resize !== undefined) {
       this.floating.setCanResize(w.id, this.isMapOnlyWindow(w) ? true : options.canResize);
     }

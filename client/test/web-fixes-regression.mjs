@@ -736,4 +736,21 @@ test('web client fixes #194 drone flicker, smoke FoW protocol/shaders/fallback, 
       'explicit map_format=0 must keep traditional TOPDOWN_MAP layer-only order');
     game.mapFormat = undefined;
   });
+
+  await t.test('Fix 8 (Batch 3 FoW 1px eye quantization & airlock doorframe wall-corner lighting)', () => {
+    const mainSource = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+    const glSource = readFileSync(new URL('../src/gl-compositor.ts', import.meta.url), 'utf8');
+    assert.ok(mainSource.includes('Math.round((curView.rx + 0.5 + (esx + egx) / TILE) * 32) / 32'),
+      'Web FoW eyeX must quantize at 1/32 tile (1px) rather than 1/8 tile (4px)');
+    assert.ok(mainSource.includes('Math.round((curView.ry + 0.5 + (esy + egy) / TILE) * 32) / 32'),
+      'Web FoW eyeY must quantize at 1/32 tile (1px) rather than 1/8 tile (4px)');
+    assert.ok(glSource.includes('bool hasClearFace = (openX && nxData.r <= 0.5) || (openY && nyData.r <= 0.5);'),
+      'GLSL FoW must distinguish clear cardinal faces from opaque-movable neighbors');
+    assert.ok(glSource.includes('if (!hasClearFace && sx != 0 && sy != 0 && wVis < 0.999)'),
+      'GLSL FoW must allow diagonal corner fallback for walls flanking closed opaque airlocks');
+    assert.ok(COMPOSITE_WGSL.includes('let hasClearFace = (openX && nxData.r <= 0.5) || (openY && nyData.r <= 0.5);'),
+      'WGSL FoW must distinguish clear cardinal faces from opaque-movable neighbors');
+    assert.ok(COMPOSITE_WGSL.includes('if (!hasClearFace && sx != 0 && sy != 0 && wVis < 0.999)'),
+      'WGSL FoW must allow diagonal corner fallback for walls flanking closed opaque airlocks');
+  });
 });

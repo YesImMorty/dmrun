@@ -183,7 +183,7 @@ impl Vm {
             }
             return Ok(self.type_var_default_opt(t, sym)?.unwrap_or(Value::Null));
         }
-        if declared.is_some() {
+        if declared.is_some() || matches!(base, Value::Null) {
             Ok(Value::Null)
         } else {
             err(format!("{}::{name} on a non-type value", base.type_name()))

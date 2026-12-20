@@ -448,3 +448,33 @@ test('trajectoryGlide holds constant linear velocity for Bresenham pixel mobs an
   const nudge = trajectoryGlide(undefined, -8 / 32, 0, 8, 50, 100, 100, true);
   assert.ok(nudge && nudge.curved && nudge.pixelOnly);
 });
+
+test('sub-tile corner-funneling preserves small orthogonal glide residual while full-tile 90° turns drop it', () => {
+  // 1. Sub-tile diagonal (10, -6) px followed at 50% progress by cardinal (10, 0) px:
+  //    preserves the in-flight -3px Y residual instead of snapping it to 0 on a single frame.
+  const tick1 = stepGlide(undefined, 10 / 32, -6 / 32, 160, 50, 0, 0);
+  const midT = tick1.ms * 0.5;
+  const rem = glideAt(tick1, midT);
+  assert(Math.abs(rem[0] - 5) < 1e-6 && Math.abs(rem[1] + 3) < 1e-6, `unexpected mid residual: ${rem}`);
+
+  const tick2 = stepGlide(tick1, 10 / 32, 0, 160, 50, midT, 50);
+  assert(Math.abs(tick2.oy - rem[1]) < 1e-6 && Math.abs(tick2.oy + 3) < 1e-6,
+    `expected preserved -3px Y residual, got oy=${tick2.oy}`);
+  assert(Math.abs(tick2.ox - (10 + rem[0])) < 1e-6);
+  assert.deepEqual(glideAt(tick2, midT + tick2.ms), [0, 0]);
+
+  // 2. Large (>12px) orthogonal residual still drops on a sub-tile turn.
+  const big = stepGlide(undefined, 1, 0, 200, 50, 0, 0);
+  const bigT = big.ms * 0.4; // rem_x = 19.2px > 12px
+  assert(Math.abs(glideAt(big, bigT)[0]) > 12);
+  const smallY = stepGlide(big, 0, 10 / 32, 160, 50, bigT, 50);
+  assert.equal(smallY.ox, 0);
+
+  // 3. Full-tile 90° turn (32, 0) -> (0, 32) cleanly drops orthogonal X residual even when <= 12px.
+  const fullX = stepGlide(undefined, 1, 0, 50, 50, 0, 0);
+  const turnT = fullX.ms * 0.75; // rem_x = 8px <= 12px
+  assert(Math.abs(glideAt(fullX, turnT)[0]) <= 12);
+  const fullY = stepGlide(fullX, 0, 1, 50, 50, turnT, 50);
+  assert.equal(fullY.ox, 0);
+  assert.equal(fullY.oy, 32);
+});

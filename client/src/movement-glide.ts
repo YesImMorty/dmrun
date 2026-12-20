@@ -18,6 +18,8 @@ export interface StepGlide extends Glide {
 }
 
 export const MAX_THROW_GLIDE_TILES = 8;
+const MIN_SUBTILE_ORTHO_RESIDUAL_PX = 0.5;
+const MAX_SUBTILE_ORTHO_RESIDUAL_PX = 12;
 
 /** Smoothly glide a thrown atom across multiple tiles when DM `glide_size > 0`. */
 export function throwGlide(
@@ -46,14 +48,21 @@ export function throwGlide(
 export function stepGlide(previous: StepGlide | undefined, dx: number, dy: number,
   tileMs: number, tickMs: number, now: number, authorityTime?: number): StepGlide {
   const distance = Math.max(Math.abs(dx), Math.abs(dy)) * TILE;
+  const subTile = distance < .95 * TILE;
   const base = Math.min(MAX_STEP_INTERVAL_MS, Math.max(tickMs, tileMs * distance / TILE));
   const elapsed = previous ? Math.max(0, now - previous.t0) : Infinity;
   const remaining = previous ? Math.max(0, 1 - elapsed / previous.ms) : 0;
   const limit = (tileMs <= tickMs * 1.25 ? 2 : 1.5) * TILE;
   const [rx, ry] = glideAt(previous, now);
+  const activeX = Math.abs(dx) > 1e-4;
+  const activeY = Math.abs(dy) > 1e-4;
+  // On sub-tile steps (e.g. corner-funneling `(dx, nudge_y) -> (dx, 0)`), let visible in-flight
+  // orthogonal residual glide (0.5..=12px) drain smoothly instead of snapping to 0 on a single frame.
+  const keepX = activeX || (subTile && activeY && Math.abs(rx) >= MIN_SUBTILE_ORTHO_RESIDUAL_PX && Math.abs(rx) <= MAX_SUBTILE_ORTHO_RESIDUAL_PX);
+  const keepY = activeY || (subTile && activeX && Math.abs(ry) >= MIN_SUBTILE_ORTHO_RESIDUAL_PX && Math.abs(ry) <= MAX_SUBTILE_ORTHO_RESIDUAL_PX);
   const offset = (d: number, prior: number) => Math.max(-limit, Math.min(limit, d * TILE + prior));
-  const ox = offset(dx, dx ? rx : 0), oy = offset(dy, dy ? ry : 0);
-  const priorDist = Math.max(dx ? Math.abs(rx) : 0, dy ? Math.abs(ry) : 0);
+  const ox = offset(dx, keepX ? rx : 0), oy = offset(dy, keepY ? ry : 0);
+  const priorDist = Math.max(activeX ? Math.abs(rx) : 0, activeY ? Math.abs(ry) : 0);
   const sameHeading = previous && Math.sign(previous.dx) === Math.sign(dx) && Math.sign(previous.dy) === Math.sign(dy);
   const totalDist = Math.max(Math.abs(ox), Math.abs(oy));
   const nominalSpeed = TILE / Math.max(1, tileMs);
@@ -99,7 +108,7 @@ export function stepGlide(previous: StepGlide | undefined, dx: number, dy: numbe
   const stable = distance === TILE && prevDist === TILE && Math.abs(interval - (authorityInterval ?? 0)) <= .5;
   const speed = learnedCadence && (stable || Math.abs(confirmed - nominalSpeed) > nominalSpeed * .15) ? confirmed : nominalSpeed;
   const everyTick = interval <= tickMs + 1;
-  const pixel = distance < .95 * TILE && everyTick;
+  const pixel = subTile && everyTick;
   const reserve = tickMs * (pixel ? .6 : everyTick ? .35 : interval > base + cushion ? .125 : .25);
   const extra = pixel ? tickMs * .75 : everyTick ? tickMs * .65 : !learnedCadence ? cushion
     : Math.abs(interval - base) > cushion ? reserve : Math.min(tickMs, interval * .5, reserve + early);
