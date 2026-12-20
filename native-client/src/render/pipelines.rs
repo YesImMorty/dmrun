@@ -919,6 +919,7 @@ impl WgpuCompositor {
             last_egui_filter: None,
             fog_tex: None,
             fog_vis_target: None,
+            fog_vis_cache_key: None,
             fog_uploaded_rev: 0,
             fog_data_rev: 0,
             frame_id: 0,

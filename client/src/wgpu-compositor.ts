@@ -113,6 +113,7 @@ export class WebGPUCompositor implements GPUBackend {
   private filterRegions?: SurfaceBounds[];
   private regionBloomGlow?: WGPUSurface;
   private fogVisSurface?: WGPUSurface;
+  private fogVisKey = '';
   private activeFilter?: LocalFilterEntry;
   private spriteBgl: GPUBindGroupLayout;
   private compBgl: GPUBindGroupLayout;
@@ -1530,26 +1531,37 @@ export class WebGPUCompositor implements GPUBackend {
   fogOfWar(target: GPUSurface, source: GPUSurface, fog: import('./gpu-types.js').GPUFogSpec): void {
     const logicalW = fog.logicalWidth ?? source.width;
     const logicalH = fog.logicalHeight ?? source.height;
-    const maskScale = Math.min(1, 1024 / Math.max(1, logicalW, logicalH));
+    const isDiscrete = this.gpuInfo.tier === 'discrete';
+    const baseScale = isDiscrete ? 0.75 : 0.5;
+    const maxDim = isDiscrete ? 768 : 512;
+    const maskScale = Math.min(baseScale, maxDim / Math.max(1, logicalW, logicalH));
     const maskW = Math.max(1, Math.round(logicalW * maskScale));
     const maskH = Math.max(1, Math.round(logicalH * maskScale));
     if (!this.fogVisSurface || this.fogVisSurface.width !== maskW || this.fogVisSurface.height !== maskH) {
       if (this.fogVisSurface) this.destroy(this.fogVisSurface);
       this.fogVisSurface = this.create(maskW, maskH);
+      this.fogVisKey = '';
     }
-    // Pass 1: trace full-logical-res (capped <=1024px) noise-free deterministic visibility mask.
+    const padY = fog.padY ?? fog.padPx;
+    const nextVisKey = fog.gridVersion
+      ? `${fog.gridVersion}|${maskW}x${maskH}|${logicalW}x${logicalH}|${fog.cols}x${fog.rows}|${fog.mode}|${fog.eyeX.toFixed(4)},${fog.eyeY.toFixed(4)}|${fog.padPx.toFixed(2)},${padY.toFixed(2)}`
+      : '';
     this.paramFloats.fill(0);
     this.paramFloats[20] = logicalW;
     this.paramFloats[21] = logicalH;
     this.paramFloats[36] = fog.eyeX;
     this.paramFloats[37] = fog.eyeY;
     this.paramFloats[38] = fog.padPx;
-    this.paramFloats[39] = fog.padY ?? fog.padPx;
+    this.paramFloats[39] = padY;
     this.paramFloats[40] = fog.cols;
     this.paramFloats[41] = fog.rows;
     this.paramFloats[42] = fog.mode;
-    this.paramFloats[43] = 5;
-    this.runFilter(this.fogVisSurface, source as WGPUSurface, fog.grid as WGPUSurface, 12, 0, 1);
+    this.paramFloats[43] = 4;
+    // Pass 1: trace deterministic noise-free visibility mask (skipped when grid & camera are unchanged).
+    if (!nextVisKey || this.fogVisKey !== nextVisKey) {
+      this.runFilter(this.fogVisSurface, source as WGPUSurface, fog.grid as WGPUSurface, 12, 0, 1);
+      this.fogVisKey = nextVisKey;
+    }
     // Pass 2: smoothstep-UV bilinear upsample of the visibility mask over the full-res world plate.
     this.runFilter(target as WGPUSurface, source as WGPUSurface, this.fogVisSurface, 12, 1, 1);
   }
@@ -1673,6 +1685,7 @@ export class WebGPUCompositor implements GPUBackend {
     if (this.fogVisSurface) {
       this.fogVisSurface.tex.destroy();
       this.fogVisSurface = undefined;
+      this.fogVisKey = '';
     }
     this.dummyTex.destroy();
     this.vertexBuffer.destroy();

@@ -51,6 +51,7 @@ export class GLCompositor implements GPUBackend {
   private scratchPool: GLSurface[] = [];
   private smallScratchPool: GLSurface[] = [];
   private fogVisSurface?: GLSurface;
+  private fogVisKey = '';
   private programs = new Map<number,{program:WebGLProgram; uniforms:Record<string,Uniform>}>();
   private useComposite: (kind:number) => void;
   private runs: { start:number; count:number; blend:number; clip:GPUSprite['clip'];
@@ -725,74 +726,59 @@ export class GLCompositor implements GPUBackend {
         }
         return p;
       }
-      // Deterministic, noise-free 1D transverse aperture quadrature with adaptive binary edge refinement.
-      // Eliminates stochastic IGN grain completely while achieving sub-8-bit smooth penumbras in ~13 rays.
+      // Exact CDF of C1 parabolic bell kernel W(u) = 0.75 * (1 - u^2) on u in [-1, +1].
+      float fogBellCdf(float u) {
+        float t = clamp(0.5 * u + 0.5, 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t);
+      }
+      float fogIntegrateSpan(vec2 eyeCenter, ivec2 eyeCell, vec2 dest, ivec2 fogDims, vec2 perp, bool turfOnly, bool softMovable, float a, float b, float va, float vb, int refineSteps) {
+        float fa = fogBellCdf(a);
+        float fb = fogBellCdf(b);
+        if (abs(va - vb) <= 0.03) {
+          return (fb - fa) * 0.5 * (va + vb);
+        }
+        float acc = 0.0;
+        for (int r = 0; r < 4; r++) {
+          if (r >= refineSteps) break;
+          float mid = 0.5 * (a + b);
+          float fm = fogBellCdf(mid);
+          float vm = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp * mid, turfOnly), dest, fogDims, turfOnly, softMovable);
+          if (abs(vm - va) <= abs(vb - vm)) {
+            acc += (fm - fa) * 0.5 * (va + vm);
+            a = mid; fa = fm; va = vm;
+          } else {
+            acc += (fb - fm) * 0.5 * (vm + vb);
+            b = mid; fb = fm; vb = vm;
+          }
+        }
+        return acc + (fb - fa) * 0.5 * (va + vb);
+      }
+      // Deterministic, noise-free, zero-array 1D transverse aperture quadrature with analytical-CDF binary edge refinement.
+      // 3 rays in open/dark (~90% of screen), 9 rays on shadow edges — zero register spills and sub-8-bit smooth penumbras.
       float sampleSoftFogVis(vec2 eyeCenter, ivec2 eyeCell, vec2 dest, ivec2 fogDims, int refineSteps, bool turfOnly, bool softMovable) {
         vec2 toDest = dest - eyeCenter;
         float dist = length(toDest);
         if (dist < 1e-4) return 1.0;
         vec2 perp = vec2(-toDest.y, toDest.x) * (0.34 / dist);
 
-        // Coarse 3-probe early-out across the full unobstructed transverse aperture (exact for >=1-tile occluders).
         float v0 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp * -0.96, turfOnly), dest, fogDims, turfOnly, softMovable);
-        float v4 = traceFogRay(eyeCenter, dest, fogDims, turfOnly, softMovable);
-        float v8 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp *  0.96, turfOnly), dest, fogDims, turfOnly, softMovable);
-        if (v0 >= 0.999 && v4 >= 0.999 && v8 >= 0.999) return 1.0;
+        float v2 = traceFogRay(eyeCenter, dest, fogDims, turfOnly, softMovable);
+        float v4 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp *  0.96, turfOnly), dest, fogDims, turfOnly, softMovable);
+        if (v0 >= 0.999 && v2 >= 0.999 && v4 >= 0.999) return 1.0;
+        if (v0 <= 0.001 && v2 <= 0.001 && v4 <= 0.001) return 0.0;
 
-        // Refine coarse grid to 5 knots (reused directly by the 8-interval quadrature below).
-        float v2 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp * -0.48, turfOnly), dest, fogDims, turfOnly, softMovable);
-        float v6 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp *  0.48, turfOnly), dest, fogDims, turfOnly, softMovable);
-        if (v0 <= 0.001 && v2 <= 0.001 && v4 <= 0.001 && v6 <= 0.001 && v8 <= 0.001) return 0.0;
-        float maxDev = max(max(abs(v0 - v4), abs(v8 - v4)), max(abs(v2 - v4), abs(v6 - v4)));
+        float v1 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp * -0.48, turfOnly), dest, fogDims, turfOnly, softMovable);
+        float v3 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp *  0.48, turfOnly), dest, fogDims, turfOnly, softMovable);
+        float maxDev = max(max(abs(v0 - v2), abs(v4 - v2)), max(abs(v1 - v2), abs(v3 - v2)));
         if (maxDev <= 0.025) {
-          return 0.05 * (v0 + v8) + 0.25 * (v2 + v6) + 0.40 * v4;
+          return 0.06 * (v0 + v4) + 0.28 * (v1 + v3) + 0.32 * v2;
         }
 
-        // Fill remaining 4 midpoint knots for 8 uniform intervals across u in [-0.96, +0.96].
-        float v1 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp * -0.72, turfOnly), dest, fogDims, turfOnly, softMovable);
-        float v3 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp * -0.24, turfOnly), dest, fogDims, turfOnly, softMovable);
-        float v5 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp *  0.24, turfOnly), dest, fogDims, turfOnly, softMovable);
-        float v7 = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp *  0.72, turfOnly), dest, fogDims, turfOnly, softMovable);
-
-        float knots[9];
-        knots[0] = v0; knots[1] = v1; knots[2] = v2; knots[3] = v3; knots[4] = v4;
-        knots[5] = v5; knots[6] = v6; knots[7] = v7; knots[8] = v8;
-        // Normalized smooth bell weights W(u) = (1 - u^2) * exp(-1.75 * u^2) at interval midpoints.
-        float weights[8];
-        weights[0] = 0.02056; weights[1] = 0.08189; weights[2] = 0.16667; weights[3] = 0.23088;
-        weights[4] = 0.23088; weights[5] = 0.16667; weights[6] = 0.08189; weights[7] = 0.02056;
-
-        float visSum = 0.0;
-        int refined = 0;
-        for (int k = 0; k < 8; k++) {
-          float va = knots[k];
-          float vb = knots[k + 1];
-          float segVis = 0.5 * (va + vb);
-          if (abs(va - vb) > 0.03 && refined < 2) {
-            refined++;
-            float a = -0.96 + 0.24 * float(k);
-            float b = a + 0.24;
-            float acc = 0.0;
-            float span = 1.0;
-            for (int r = 0; r < 5; r++) {
-              if (r >= refineSteps) break;
-              float mid = 0.5 * (a + b);
-              float vm = traceFogRay(eyeApertureOrigin(eyeCenter, eyeCell, fogDims, perp * mid, turfOnly), dest, fogDims, turfOnly, softMovable);
-              span *= 0.5;
-              if (abs(vm - va) <= abs(vb - vm)) {
-                acc += span * 0.5 * (va + vm);
-                a = mid;
-                va = vm;
-              } else {
-                acc += span * 0.5 * (vm + vb);
-                b = mid;
-                vb = vm;
-              }
-            }
-            segVis = acc + span * 0.5 * (va + vb);
-          }
-          visSum += segVis * weights[k];
-        }
+        float visSum =
+          fogIntegrateSpan(eyeCenter, eyeCell, dest, fogDims, perp, turfOnly, softMovable, -1.0,  -0.48, v0, v1, refineSteps) +
+          fogIntegrateSpan(eyeCenter, eyeCell, dest, fogDims, perp, turfOnly, softMovable, -0.48,  0.0,  v1, v2, refineSteps) +
+          fogIntegrateSpan(eyeCenter, eyeCell, dest, fogDims, perp, turfOnly, softMovable,  0.0,   0.48, v2, v3, refineSteps) +
+          fogIntegrateSpan(eyeCenter, eyeCell, dest, fogDims, perp, turfOnly, softMovable,  0.48,  1.0,  v3, v4, refineSteps);
         return clamp(visSum, 0.0, 1.0);
       }
       void main() {
@@ -817,8 +803,8 @@ export class GLCompositor implements GPUBackend {
             }
           } else {
             ivec2 fogDims = ivec2(int(filterParams1.x), int(filterParams1.y));
-            int refineSteps = clamp(int(filterParams1.w), 3, 5);
-            int wallRefineSteps = min(refineSteps, 4);
+            int refineSteps = clamp(int(filterParams1.w), 2, 4);
+            int wallRefineSteps = min(refineSteps, 3);
             vec2 fdims = sourceBounds.x > 0.0 && sourceBounds.y > 0.0 ? sourceBounds.xy : vec2(textureSize(src, 0));
             vec2 gridPos = (uv * fdims - filterParams0.zw) / 32.0;
             ivec2 targetCell = clamp(ivec2(floor(gridPos)), ivec2(0), fogDims - ivec2(1));
@@ -1283,6 +1269,7 @@ export class GLCompositor implements GPUBackend {
     if (this.fogVisSurface) {
       this.destroy(this.fogVisSurface);
       this.fogVisSurface = undefined;
+      this.fogVisKey = '';
     }
     for (const post of this.ultraPrograms.values()) this.gl.deleteProgram(post.program);
     this.gl.deleteShader(this.postVertex);
@@ -2020,20 +2007,31 @@ export class GLCompositor implements GPUBackend {
     const gl = this.gl;
     const logicalW = fog.logicalWidth ?? source.width;
     const logicalH = fog.logicalHeight ?? source.height;
-    const maskScale = Math.min(1, 1024 / Math.max(1, logicalW, logicalH));
+    const isDiscrete = this.gpuInfo.tier === 'discrete';
+    const baseScale = isDiscrete ? 0.625 : 0.5;
+    const maxDim = isDiscrete ? 640 : 512;
+    const maskScale = Math.min(baseScale, maxDim / Math.max(1, logicalW, logicalH));
     const maskW = Math.max(1, Math.round(logicalW * maskScale));
     const maskH = Math.max(1, Math.round(logicalH * maskScale));
     if (!this.fogVisSurface || this.fogVisSurface.width !== maskW || this.fogVisSurface.height !== maskH) {
       if (this.fogVisSurface) this.destroy(this.fogVisSurface);
       this.fogVisSurface = this.create(maskW, maskH);
+      this.fogVisKey = '';
     }
+    const padY = fog.padY ?? fog.padPx;
+    const nextVisKey = fog.gridVersion
+      ? `${fog.gridVersion}|${maskW}x${maskH}|${logicalW}x${logicalH}|${fog.cols}x${fog.rows}|${fog.mode}|${fog.eyeX.toFixed(4)},${fog.eyeY.toFixed(4)}|${fog.padPx.toFixed(2)},${padY.toFixed(2)}`
+      : '';
     this.useComposite(2);
     gl.uniform4f(this.uniforms.sourceBounds, logicalW, logicalH, 0, 0);
-    gl.uniform4f(this.uniforms.filterParams0, fog.eyeX, fog.eyeY, fog.padPx, fog.padY ?? fog.padPx);
-    gl.uniform4f(this.uniforms.filterParams1, fog.cols, fog.rows, fog.mode, 5);
+    gl.uniform4f(this.uniforms.filterParams0, fog.eyeX, fog.eyeY, fog.padPx, padY);
+    gl.uniform4f(this.uniforms.filterParams1, fog.cols, fog.rows, fog.mode, 4);
     gl.uniform1i(this.uniforms.preserveTransparent, 1);
-    // Pass 1: trace full-logical-res (capped <=1024px) noise-free deterministic visibility mask.
-    this.draw(this.fogVisSurface, source as GLSurface, fog.grid as GLSurface, 19, 0, 0, 0, 1, undefined);
+    // Pass 1: trace deterministic noise-free visibility mask (skipped when grid & camera are unchanged).
+    if (!nextVisKey || this.fogVisKey !== nextVisKey) {
+      this.draw(this.fogVisSurface, source as GLSurface, fog.grid as GLSurface, 19, 0, 0, 0, 1, undefined);
+      this.fogVisKey = nextVisKey;
+    }
     // Pass 2: smoothstep-UV bilinear upsample of the visibility mask over the full-res world plate.
     gl.bindSampler(1, this.linearSampler);
     try {

@@ -900,6 +900,7 @@ pub struct WgpuCompositor {
     last_egui_filter: Option<wgpu::FilterMode>,
     fog_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     fog_vis_target: Option<OffscreenTarget>,
+    fog_vis_cache_key: Option<(u64, u32, u32, [u32; 2], [u32; 2], [u32; 2], u32)>,
     fog_uploaded_rev: u64,
     fog_data_rev: u64,
     frame_id: u64,
@@ -1089,6 +1090,7 @@ impl WgpuCompositor {
         self.mp_scratch.sliced_cell_cache.clear();
         self.fog_tex = None;
         self.fog_vis_target = None;
+        self.fog_vis_cache_key = None;
         self.fog_uploaded_rev = 0;
         self.radiance_cascades = None;
         self.reset_round();
@@ -6050,11 +6052,16 @@ impl WgpuCompositor {
             0.0
         };
 
-        // Ensure full-logical-res visibility target (1:1 with logical game pixels, capped <=1024px).
+        // Tiered visibility mask target (0.5x <=512px on constrained GPUs, 0.75x <=768px on discrete GPUs).
         let max_dim = logical_size[0].max(logical_size[1]).max(1.0);
-        let mask_scale = (1024.0 / max_dim).min(1.0);
-        let vis_w = (logical_size[0] * mask_scale).round().clamp(64.0, 1024.0) as u32;
-        let vis_h = (logical_size[1] * mask_scale).round().clamp(64.0, 1024.0) as u32;
+        let (base_scale, max_cap) = if self.is_constrained_gpu {
+            (0.5_f32, 512.0_f32)
+        } else {
+            (0.75_f32, 768.0_f32)
+        };
+        let mask_scale = (max_cap / max_dim).min(base_scale);
+        let vis_w = (logical_size[0] * mask_scale).round().clamp(64.0, max_cap) as u32;
+        let vis_h = (logical_size[1] * mask_scale).round().clamp(64.0, max_cap) as u32;
         let need_vis_alloc = match &self.fog_vis_target {
             Some(t) => t.width != vis_w || t.height != vis_h,
             None => true,
@@ -6066,6 +6073,7 @@ impl WgpuCompositor {
                 vis_w,
                 vis_h,
             ));
+            self.fog_vis_cache_key = None;
             self.cached_post_bgs.clear();
             self.cached_post_linear_bgs.clear();
         }
@@ -6081,28 +6089,40 @@ impl WgpuCompositor {
             },
         );
 
-        // Pass 1: Compact soft-ray visibility mask (`Fog` -> `FogVis`).
-        self.ensure_post_bg(device, BgTexKey::Fog, BgTexKey::Fog);
-        let bg_mask = &self.cached_post_bgs[&(BgTexKey::Fog, BgTexKey::Fog)];
-        if let Some(vis_target) = self.fog_vis_target.as_ref() {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("dmrun_fog_vis_mask_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &vis_target.view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            rpass.set_pipeline(&self.fog_vis_pipeline);
-            rpass.set_bind_group(0, bg_mask, &[offset]);
-            rpass.draw(0..4, 0..1);
-            *draw_calls += 1;
+        let vis_cache_key = (
+            self.fog_uploaded_rev,
+            vis_w,
+            vis_h,
+            [logical_size[0].to_bits(), logical_size[1].to_bits()],
+            [q_cam[0].to_bits(), q_cam[1].to_bits()],
+            [eye_tile[0].to_bits(), eye_tile[1].to_bits()],
+            fog_mode.to_bits(),
+        );
+        // Pass 1: Compact noise-free soft-ray visibility mask (`Fog` -> `FogVis`), skipped when unchanged.
+        if self.fog_vis_cache_key != Some(vis_cache_key) {
+            self.ensure_post_bg(device, BgTexKey::Fog, BgTexKey::Fog);
+            let bg_mask = &self.cached_post_bgs[&(BgTexKey::Fog, BgTexKey::Fog)];
+            if let Some(vis_target) = self.fog_vis_target.as_ref() {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dmrun_fog_vis_mask_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &vis_target.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rpass.set_pipeline(&self.fog_vis_pipeline);
+                rpass.set_bind_group(0, bg_mask, &[offset]);
+                rpass.draw(0..4, 0..1);
+                *draw_calls += 1;
+                self.fog_vis_cache_key = Some(vis_cache_key);
+            }
         }
 
         // Pass 2: Full-res scene + hardware-bilinear soft visibility composite (`src_key`, `FogVis` -> `dst_key`).

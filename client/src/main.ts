@@ -5273,6 +5273,7 @@ class Game extends InGameShellController {
             if (gpuFogActive && curView && srcId === fogPlateId && !os && this.fogGridSurface) {
               fog = {
                 grid: this.fogGridSurface,
+                gridVersion: this.fogGridKey,
                 eyeX: fogEyeX,
                 eyeY: fogEyeY,
                 padPx: srcOs ? OVERSCAN : this.snapPixel(this.cameraOffset[0],0),

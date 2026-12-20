@@ -676,19 +676,21 @@ test('web client fixes #194 drone flicker, smoke FoW protocol/shaders/fallback, 
     game.layout(detachedView);
     assert.equal(game.drawsEye, false, 'detached observer without drawn eye must set drawsEye=false');
 
-    // 2) Both WebGPU (WGSL) and WebGL2 (GLSL) FoW shaders use noise-free deterministic 1D transverse
-    //    aperture quadrature with 3/5-probe early-out, full-logical-res (<=1024px) mask, and smoothstep-UV Pass 2.
+    // 2) Both WebGPU (WGSL) and WebGL2 (GLSL) FoW shaders use noise-free zero-array analytical-CDF
+    //    1D transverse quadrature with 3-probe early-out, tiered mask resolution, Pass-1 caching, and smoothstep-UV Pass 2.
     const glSource = readFileSync(new URL('../src/gl-compositor.ts', import.meta.url), 'utf8');
     const wgpuCompSource = readFileSync(new URL('../src/wgpu-compositor.ts', import.meta.url), 'utf8');
     assert.ok(COMPOSITE_WGSL.includes('if (mode == 1)'), 'WGSL FoW must support Pass 2 smoothstep-UV bilinear composite (mode == 1)');
     assert.ok(COMPOSITE_WGSL.includes('textureSampleLevel(dstTex, linSamp, visUv, 0.0).r'), 'WGSL FoW Pass 2 must smoothstep-UV bilinearly sample visibility mask');
-    assert.ok(COMPOSITE_WGSL.includes('v0 >= 0.999 && v4 >= 0.999 && v8 >= 0.999'), 'WGSL FoW must early-out fully lit pixels');
+    assert.ok(COMPOSITE_WGSL.includes('v0 >= 0.999 && v2 >= 0.999 && v4 >= 0.999'), 'WGSL FoW must early-out fully lit pixels in 3 rays');
+    assert.ok(COMPOSITE_WGSL.includes('fn fog_bell_cdf('), 'WGSL FoW must use zero-array analytical-CDF quadrature');
     assert.ok(!COMPOSITE_WGSL.includes('fog_ign_world'), 'WGSL FoW must not inject stochastic IGN noise into penumbras');
-    assert.ok(wgpuCompSource.includes('Math.min(1, 1024 / Math.max(1, logicalW, logicalH))'), 'WebGPUCompositor.fogOfWar must trace full-logical-res (<=1024px) visibility mask');
+    assert.ok(wgpuCompSource.includes('this.fogVisKey !== nextVisKey'), 'WebGPUCompositor.fogOfWar must cache Pass 1 when camera & grid are unchanged');
     assert.ok(glSource.includes('if (mode == 1)'), 'GLSL FoW must support Pass 2 smoothstep-UV bilinear composite (mode == 1)');
-    assert.ok(glSource.includes('v0 >= 0.999 && v4 >= 0.999 && v8 >= 0.999'), 'GLSL FoW must early-out fully lit pixels');
+    assert.ok(glSource.includes('v0 >= 0.999 && v2 >= 0.999 && v4 >= 0.999'), 'GLSL FoW must early-out fully lit pixels in 3 rays');
+    assert.ok(glSource.includes('float fogBellCdf('), 'GLSL FoW must use zero-array analytical-CDF quadrature');
     assert.ok(!glSource.includes('fogIgnWorld'), 'GLSL FoW must not inject stochastic IGN noise into penumbras');
-    assert.ok(glSource.includes('Math.min(1, 1024 / Math.max(1, logicalW, logicalH))'), 'GLCompositor.fogOfWar must trace full-logical-res (<=1024px) visibility mask');
+    assert.ok(glSource.includes('this.fogVisKey !== nextVisKey'), 'GLCompositor.fogOfWar must cache Pass 1 when camera & grid are unchanged');
   });
 
   await t.test('Fix 7 (Feedback #206 SIDE_MAP Depth Sorting): explicit map_format and TOPDOWN_LAYER inference sort southern structures in front of northern mobs', () => {
