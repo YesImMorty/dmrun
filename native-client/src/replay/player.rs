@@ -873,9 +873,61 @@ fn coord(v: &Value) -> Result<i32> {
     }
     Ok(n as i32)
 }
+
+/// Identifies hidden underfloor pipes/cables serialized by older server replays before
+/// invisibility filtering (`invisibility = INVISIBILITY_MAXIMUM (100)`, `alpha = 128`,
+/// `plane <= -5`). Exposed pipes/vents use full alpha (255 / omitted) and stay visible.
+pub(crate) fn is_hidden_underfloor_replay_row(row: &Value) -> bool {
+    if row.get(3).and_then(Value::as_i64) != Some(1) {
+        return false;
+    }
+    let Some(app) = row.get(5).and_then(Value::as_object) else {
+        return false;
+    };
+    if app.get("a").and_then(Value::as_f64) != Some(128.0) {
+        return false;
+    }
+    let Some(plane) = app.get("p").and_then(Value::as_f64).filter(|p| p.is_finite()) else {
+        return false;
+    };
+    if (plane.trunc() as i32) > -5 {
+        return false;
+    }
+    let Some(icon) = app.get("i").and_then(Value::as_str) else {
+        return false;
+    };
+    let lower = icon.to_ascii_lowercase().replace('\\', "/");
+    lower.contains("pipes_n_cables/")
+        || lower.contains("/pipes/")
+        || lower.contains("/cables/")
+        || lower.contains("subfloor")
+        || lower.contains("disposal")
+}
+
+fn relocate_replay_row(row: &Value, x: i32, y: i32) -> Value {
+    if row.get(1).and_then(Value::as_i64) == Some(i64::from(x))
+        && row.get(2).and_then(Value::as_i64) == Some(i64::from(y))
+    {
+        return row.clone();
+    }
+    let mut copy = row.clone();
+    if let Some(arr) = copy.as_array_mut() {
+        if arr.len() > 2 {
+            arr[1] = json!(x);
+            arr[2] = json!(y);
+        }
+        if let Some(app) = arr.get_mut(5).and_then(Value::as_object_mut) {
+            app.remove("step");
+        }
+    }
+    copy
+}
+
 #[derive(Default)]
 struct World {
     chunks: HashMap<(i32, i32, i32), Vec<Value>>,
+    mob_rows: HashMap<u64, HashMap<(i32, i32, i32), Value>>,
+    recently_deleted_mobs: HashMap<u64, ((i32, i32, i32), Value)>,
     z_revs: HashMap<i32, u64>,
     mobs: Vec<Value>,
     screen_masters: Vec<Value>,
@@ -889,7 +941,55 @@ impl World {
         *rev_clock = rev_clock.saturating_add(1);
         self.z_revs.insert(z, *rev_clock);
     }
+    fn remove_mob_from_chunk(&mut self, id: u64, key: (i32, i32, i32)) {
+        if let Some(by_chunk) = self.mob_rows.get_mut(&id) {
+            if let Some(prev) = by_chunk.remove(&key) {
+                if by_chunk.is_empty() {
+                    self.mob_rows.remove(&id);
+                    self.recently_deleted_mobs.insert(id, (key, prev));
+                }
+            }
+        }
+    }
+    fn put_mob_in_chunk(&mut self, key: (i32, i32, i32), row: &Value) {
+        if row.get(3).and_then(Value::as_i64) != Some(2) {
+            return;
+        }
+        let Some(id) = row.get(0).and_then(Value::as_u64) else {
+            return;
+        };
+        self.mob_rows
+            .entry(id)
+            .or_default()
+            .insert(key, row.clone());
+        self.recently_deleted_mobs.remove(&id);
+    }
+    fn replace_chunk_mobs(
+        &mut self,
+        key: (i32, i32, i32),
+        prev_rows: Option<&[Value]>,
+        next_rows: Option<&[Value]>,
+    ) {
+        if let Some(prev) = prev_rows {
+            for r in prev {
+                if r.get(3).and_then(Value::as_i64) == Some(2) {
+                    if let Some(id) = r.get(0).and_then(Value::as_u64) {
+                        self.remove_mob_from_chunk(id, key);
+                    }
+                }
+            }
+        }
+        if let Some(next) = next_rows {
+            for r in next {
+                if r.get(3).and_then(Value::as_i64) == Some(2) {
+                    self.put_mob_in_chunk(key, r);
+                }
+            }
+        }
+    }
     fn seed_base(&mut self, bases: Vec<((i32, i32, i32), Vec<Value>)>, rev_clock: &mut u64) {
+        self.mob_rows.clear();
+        self.recently_deleted_mobs.clear();
         let mut touched: HashSet<i32> = HashSet::new();
         for (key, rows) in bases {
             touched.insert(key.0);
@@ -900,6 +1000,9 @@ impl World {
                     for row in &rows {
                         scan_atom_row_planes(row, &mut self.plane_hints);
                     }
+                }
+                for row in &rows {
+                    self.put_mob_in_chunk(key, row);
                 }
                 self.chunks.insert(key, rows);
             }
@@ -912,9 +1015,9 @@ impl World {
         let key = (coord(&c["z"])?, coord(&c["cx"])?, coord(&c["cy"])?);
         if c.get("rows").is_some() {
             let rows: Vec<_> = items(&c["rows"]).cloned().collect();
-            if rows.is_empty() {
-                self.chunks.remove(&key);
-            } else {
+            let prev = self.chunks.remove(&key);
+            self.replace_chunk_mobs(key, prev.as_deref(), if rows.is_empty() { None } else { Some(&rows) });
+            if !rows.is_empty() {
                 if self.screen_masters.is_empty() {
                     for row in &rows {
                         scan_atom_row_planes(row, &mut self.plane_hints);
@@ -944,12 +1047,14 @@ impl World {
         if let Some(del_arr) = c.get("del").and_then(Value::as_array) {
             for id in del_arr.iter().filter_map(Value::as_u64) {
                 by_id.remove(&id);
+                self.remove_mob_from_chunk(id, key);
             }
         }
         for row in items(&c["put"]) {
             if self.screen_masters.is_empty() {
                 scan_atom_row_planes(row, &mut self.plane_hints);
             }
+            self.put_mob_in_chunk(key, row);
             if let Some(id) = row.get(0).and_then(Value::as_u64) {
                 by_id.insert(id, row.clone());
             } else {
@@ -973,6 +1078,7 @@ pub struct Player {
     pub playing: bool,
     pub speed: f64,
     pub camera: [i32; 3],
+    camera_frac: [f64; 2],
     pub follow: Option<u64>,
     pub lighting_mode: ReplayLightingMode,
     world: World,
@@ -1004,6 +1110,7 @@ impl Player {
             playing: true,
             speed: 1.,
             camera,
+            camera_frac: [f64::from(camera[0]), f64::from(camera[1])],
             follow: None,
             lighting_mode: ReplayLightingMode::Standard,
             world: World::default(),
@@ -1696,24 +1803,119 @@ impl Player {
         if self.archive.flags & POV_SINGLE_VIEW != 0 {
             return self.world.pov.clone().ok_or("Missing POV snapshot".into());
         }
+        let free_cam = self.follow.is_none();
         if let Some(m) = self
             .follow
             .and_then(|id| self.world.mobs.iter().find(|m| m["id"] == id))
         {
-            self.camera = [coord(&m["x"])?, coord(&m["y"])?, coord(&m["z"])?];
+            let nx = coord(&m["x"])?;
+            let ny = coord(&m["y"])?;
+            let nz = coord(&m["z"])?;
+            self.camera = [nx, ny, nz];
+            self.camera_frac = [f64::from(nx), f64::from(ny)];
         }
         let [x, y, z] = self.camera;
+        let sub_x = if free_cam {
+            ((self.camera_frac[0] - f64::from(x)) * 32.0).round() as i32
+        } else {
+            0
+        };
+        let sub_y = if free_cam {
+            ((self.camera_frac[1] - f64::from(y)) * 32.0).round() as i32
+        } else {
+            0
+        };
+        let span_x: u32 = 7 + u32::from(sub_x != 0);
+        let span_y: u32 = 7 + u32::from(sub_y != 0);
         let chunk = |c: i32| (c - 1).div_euclid(16);
+        let mut tracked_mobs: HashMap<u64, (i32, i32, i32)> = HashMap::new();
+        for m in &self.world.mobs {
+            let Some(id) = m.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let is_player = m.get("player").and_then(Value::as_bool) == Some(true)
+                || m.get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| !k.trim().is_empty());
+            if is_player || self.follow == Some(id) {
+                if let (Ok(mx), Ok(my), Ok(mz)) = (coord(&m["x"]), coord(&m["y"]), coord(&m["z"])) {
+                    tracked_mobs.insert(id, (mx, my, mz));
+                }
+            }
+        }
+        let mut placed_tracked: HashMap<u64, (usize, bool)> = HashMap::new();
         let mut atoms = vec![];
-        for cy in chunk(y - 7)..=chunk(y + 7) {
-            for cx in chunk(x - 7)..=chunk(x + 7) {
+        for cy in chunk(y - span_y as i32)..=chunk(y + span_y as i32) {
+            for cx in chunk(x - span_x as i32)..=chunk(x + span_x as i32) {
                 if let Some(rows) = self.world.chunks.get(&(z, cx, cy)) {
                     for row in rows {
-                        if coord(&row[1])?.abs_diff(x) <= 7 && coord(&row[2])?.abs_diff(y) <= 7 {
-                            atoms.push(row.clone());
+                        let rx = coord(&row[1])?;
+                        let ry = coord(&row[2])?;
+                        if rx.abs_diff(x) > span_x || ry.abs_diff(y) > span_y {
+                            continue;
                         }
+                        if is_hidden_underfloor_replay_row(row) {
+                            continue;
+                        }
+                        if row.get(3).and_then(Value::as_i64) == Some(2) {
+                            if let Some(id) = row.get(0).and_then(Value::as_u64) {
+                                if let Some(&(mx, my, mz)) = tracked_mobs.get(&id) {
+                                    if mz != z
+                                        || mx.abs_diff(x) > span_x
+                                        || my.abs_diff(y) > span_y
+                                    {
+                                        continue;
+                                    }
+                                    let exact = rx == mx && ry == my;
+                                    if let Some(&mut (idx, ref mut prev_exact)) =
+                                        placed_tracked.get_mut(&id)
+                                    {
+                                        if exact && !*prev_exact {
+                                            atoms[idx] = row.clone();
+                                            *prev_exact = true;
+                                        }
+                                        continue;
+                                    }
+                                    placed_tracked.insert(id, (atoms.len(), exact));
+                                    atoms.push(if exact {
+                                        row.clone()
+                                    } else {
+                                        relocate_replay_row(row, mx, my)
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                        atoms.push(row.clone());
                     }
                 }
+            }
+        }
+        for (&id, &(mx, my, mz)) in &tracked_mobs {
+            if mz != z || mx.abs_diff(x) > span_x || my.abs_diff(y) > span_y {
+                continue;
+            }
+            if placed_tracked.contains_key(&id) {
+                continue;
+            }
+            let fallback = if let Some(by_chunk) = self.world.mob_rows.get(&id) {
+                by_chunk
+                    .iter()
+                    .find(|((cz, _, _), _)| *cz == z)
+                    .or_else(|| by_chunk.iter().next())
+                    .map(|(_, r)| r)
+            } else if let Some((from_key, row)) = self.world.recently_deleted_mobs.get(&id) {
+                let target_key = (mz, chunk(mx), chunk(my));
+                if *from_key != target_key {
+                    Some(row)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(row) = fallback {
+                atoms.push(relocate_replay_row(row, mx, my));
             }
         }
         let screen = if !self.world.screen_masters.is_empty() {
@@ -1723,7 +1925,10 @@ impl Player {
         } else {
             synthesize_replay_plane_masters(&atoms, &self.world.plane_hints, self.lighting_mode)
         };
-        let v = json!({"t":"view","cx":x,"cy":y,"cz":z,"rx":7,"ry":7,"wt":self.world.wt,"tl":self.archive.header.tick_lag,"eyeId":self.follow,"atoms":atoms,"screen":screen,"pipeline":true});
+        let mut v = json!({"t":"view","cx":x,"cy":y,"cz":z,"rx":7,"ry":7,"wt":self.world.wt,"tl":self.archive.header.tick_lag,"eyeId":self.follow,"atoms":atoms,"screen":screen,"pipeline":true});
+        if free_cam && (sub_x != 0 || sub_y != 0) {
+            v["eyeStep"] = json!([sub_x, sub_y]);
+        }
         Ok(self.apps.decode_view_json(&v)?)
     }
     fn advance_to(&mut self, target: u32, seek: bool) -> Result<Vec<SessionEvent>> {
@@ -1861,6 +2066,9 @@ impl Player {
         {
             if let Ok(n) = coord(&c[key]) {
                 self.camera[i] = n.clamp(1, max.clamp(1, 10_000_000) as i32);
+                if i < 2 {
+                    self.camera_frac[i] = f64::from(self.camera[i]);
+                }
                 changed = true;
             }
         }
@@ -1929,22 +2137,36 @@ impl Player {
             "camera" | "pan" | "z" => {
                 self.follow = None;
                 let prev_z = self.camera[2];
-                let explicit_xy = coord(&c["x"]).is_ok()
-                    || coord(&c["y"]).is_ok()
-                    || coord(&c["dx"]).is_ok()
-                    || coord(&c["dy"]).is_ok();
+                let explicit_xy = c.get("x").and_then(Value::as_f64).is_some()
+                    || c.get("y").and_then(Value::as_f64).is_some()
+                    || c.get("dx").and_then(Value::as_f64).is_some()
+                    || c.get("dy").and_then(Value::as_f64).is_some();
                 let h = &self.archive.header;
                 for (i, (key, d, max)) in [
                     ("x", "dx", h.max_x),
                     ("y", "dy", h.max_y),
-                    ("z", "dz", h.max_z),
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    let n = coord(&c[key]).unwrap_or(self.camera[i]) + coord(&c[d]).unwrap_or(0);
-                    self.camera[i] = n.clamp(1, max.clamp(1, 10_000_000) as i32);
+                    let max_f = f64::from(max.clamp(1, 10_000_000) as i32);
+                    let base = c
+                        .get(key)
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(self.camera_frac[i]);
+                    let delta = c
+                        .get(d)
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0);
+                    let next = (base + delta).clamp(1.0, max_f);
+                    self.camera_frac[i] = next;
+                    self.camera[i] = next.round() as i32;
                 }
+                let max_z = h.max_z.clamp(1, 10_000_000) as i32;
+                let next_z = coord(&c["z"]).unwrap_or(self.camera[2]) + coord(&c["dz"]).unwrap_or(0);
+                self.camera[2] = next_z.clamp(1, max_z);
                 if self.camera[2] != prev_z {
                     self.minimap_z = None;
                     if action == "z"
@@ -1960,6 +2182,7 @@ impl Player {
                             let max_y = self.archive.header.max_y.clamp(1, 10_000_000) as i32;
                             self.camera[0] = nx.clamp(1, max_x);
                             self.camera[1] = ny.clamp(1, max_y);
+                            self.camera_frac = [f64::from(self.camera[0]), f64::from(self.camera[1])];
                         }
                     }
                 }

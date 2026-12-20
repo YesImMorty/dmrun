@@ -100,15 +100,36 @@ impl Browser {
         let mut send = |v| out.push(action("replay_control", v));
         if !s.is_null() && s["pov"] != true && !ctx.wants_keyboard_input() {
             use egui::Key::*;
-            for (a, b, dx, dy) in [
-                (W, ArrowUp, 0, 1),
-                (S, ArrowDown, 0, -1),
-                (A, ArrowLeft, -1, 0),
-                (D, ArrowRight, 1, 0),
-            ] {
-                if ctx.input(|i| i.key_pressed(a) || i.key_pressed(b)) {
-                    send(json!({"action":"camera","dx":dx,"dy":dy}));
+            let (vx, vy, shift, dt) = ctx.input(|i| {
+                let mut vx = 0.0f64;
+                let mut vy = 0.0f64;
+                if i.key_down(W) || i.key_down(ArrowUp) {
+                    vy += 1.0;
                 }
+                if i.key_down(S) || i.key_down(ArrowDown) {
+                    vy -= 1.0;
+                }
+                if i.key_down(A) || i.key_down(ArrowLeft) {
+                    vx -= 1.0;
+                }
+                if i.key_down(D) || i.key_down(ArrowRight) {
+                    vx += 1.0;
+                }
+                (vx, vy, i.modifiers.shift, f64::from(i.stable_dt).clamp(0.001, 0.05))
+            });
+            if vx != 0.0 || vy != 0.0 {
+                let norm = if vx != 0.0 && vy != 0.0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
+                let speed = if shift { 22.0 } else { 10.0 };
+                send(json!({
+                    "action": "camera",
+                    "dx": vx * norm * speed * dt,
+                    "dy": vy * norm * speed * dt
+                }));
+                ctx.request_repaint();
             }
             let origin = ctx.input(|i| i.pointer.press_origin());
             let on_map = origin.zip(map).is_some_and(|(p, rect)| {
@@ -121,12 +142,9 @@ impl Browser {
                 self.drag = [0.; 2];
             } else if on_map {
                 let d = ctx.input(|i| i.pointer.delta());
-                self.drag[0] -= d.x;
-                self.drag[1] += d.y;
-                let [dx, dy] = self.drag.map(|n| (n / 32.) as i32);
-                if dx != 0 || dy != 0 {
-                    self.drag[0] -= dx as f32 * 32.;
-                    self.drag[1] -= dy as f32 * 32.;
+                let dx = -f64::from(d.x) / 32.0;
+                let dy = f64::from(d.y) / 32.0;
+                if dx.abs() >= 1.0 / 64.0 || dy.abs() >= 1.0 / 64.0 {
                     send(json!({"action":"camera","dx":dx,"dy":dy}));
                 }
             }

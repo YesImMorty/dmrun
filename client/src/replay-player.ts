@@ -226,6 +226,41 @@ function visible(value:unknown) {
   const v = value as {vis?:string | number; admin?:boolean};
   return !v.admin && (v.vis == null || v.vis === 0 || String(v.vis).toLowerCase()==='public');
 }
+
+/** Identifies hidden underfloor pipes/cables serialized by older server replays before
+ * invisibility filtering (`invisibility = INVISIBILITY_MAXIMUM (100)`, `alpha = 128`,
+ * `plane <= -5`). Exposed pipes/vents use full alpha (255 / omitted) and stay visible. */
+export function isHiddenUnderfloorReplayRow(row: Atom): boolean {
+  if (row[3] !== 1) return false;
+  const app = row[5];
+  if (!app || typeof app !== 'object' || app.a !== 128) return false;
+  const plane = typeof app.p === 'number' && Number.isFinite(app.p) ? Math.trunc(app.p) : undefined;
+  if (plane === undefined || plane > -5) return false;
+  const icon = typeof app.i === 'string' ? app.i.toLowerCase().replace(/\\/g, '/') : '';
+  if (!icon) return false;
+  return icon.includes('pipes_n_cables/')
+    || icon.includes('/pipes/')
+    || icon.includes('/cables/')
+    || icon.includes('subfloor')
+    || icon.includes('disposal');
+}
+
+function stripReplayRowStep(app: App): App {
+  if (!app || typeof app !== 'object' || !app.step) return app;
+  const copy = { ...app };
+  delete copy.step;
+  return copy;
+}
+
+function relocateReplayAtom(row: Atom, x: number, y: number): Atom {
+  if (row[1] === x && row[2] === y) return row;
+  const copy = row.slice() as Atom;
+  copy[1] = x;
+  copy[2] = y;
+  copy[5] = stripReplayRowStep(row[5]);
+  return copy;
+}
+
 const chunk = (v:number)=>Math.floor((v-1)/16);
 const PLANE_MASTER_FLAG = 128;
 const BLEND_DEFAULT = 1;
@@ -680,6 +715,8 @@ function applyLightingModeToRecordedMasters(
 
 export class ReplayWorld {
   private chunks = new Map<string,Atom[]>();
+  private mobRows = new Map<number, Map<string, Atom>>();
+  private recentlyDeletedMobs = new Map<number, { fromKey: string; row: Atom }>();
   private zRevs = new Map<number, number>();
   private worldRev = 0;
   private binary = new DmrbDecoder();
@@ -695,6 +732,40 @@ export class ReplayWorld {
   mobs:ReplayMob[] = [];
   wt = 0;
   constructor(private locked=false) {}
+  private removeMobFromChunk(id: number, key: string) {
+    const byChunk = this.mobRows.get(id);
+    if (!byChunk) return;
+    const prev = byChunk.get(key);
+    if (!prev) return;
+    byChunk.delete(key);
+    if (byChunk.size === 0) {
+      this.mobRows.delete(id);
+      this.recentlyDeletedMobs.set(id, { fromKey: key, row: prev });
+    }
+  }
+  private putMobInChunk(key: string, row: Atom) {
+    if (row[3] !== 2) return;
+    const id = row[0];
+    let byChunk = this.mobRows.get(id);
+    if (!byChunk) {
+      byChunk = new Map<string, Atom>();
+      this.mobRows.set(id, byChunk);
+    }
+    byChunk.set(key, row);
+    this.recentlyDeletedMobs.delete(id);
+  }
+  private replaceChunkMobs(key: string, prevRows: Atom[] | undefined, nextRows: Atom[] | undefined) {
+    if (prevRows) {
+      for (const r of prevRows) {
+        if (r[3] === 2) this.removeMobFromChunk(r[0], key);
+      }
+    }
+    if (nextRows) {
+      for (const r of nextRows) {
+        if (r[3] === 2) this.putMobInChunk(key, r);
+      }
+    }
+  }
   private bumpZ(z: number) {
     const tz = Math.trunc(z);
     this.zRevs.set(tz, (this.zRevs.get(tz) ?? 0) + 1);
@@ -711,10 +782,15 @@ export class ReplayWorld {
   }
   seedBase(base: Map<string, Atom[]>) {
     this.chunks.clear();
+    this.mobRows.clear();
+    this.recentlyDeletedMobs.clear();
     this.zRevs.clear();
     const touchedZ = new Set<number>();
     for (const [key, rows] of base) {
       this.chunks.set(key, rows);
+      for (const r of rows) {
+        if (r[3] === 2) this.putMobInChunk(key, r);
+      }
       const slash = key.indexOf('/');
       if (slash > 0) {
         const z = Number.parseInt(key.slice(0, slash), 10);
@@ -767,11 +843,13 @@ export class ReplayWorld {
     const touchedZ = new Set<number>();
     for (const c of t.chunks ?? []) {
       const key = `${c.z}/${c.cx}/${c.cy}`;
+      const prevRows = this.chunks.get(key);
       let nextRows: Atom[] | undefined;
       if (Array.isArray(c.rows)) {
         nextRows = c.rows;
+        this.replaceChunkMobs(key, prevRows, nextRows);
       } else if (c.put?.length || c.del?.length) {
-        const prev = this.chunks.get(key) ?? [];
+        const prev = prevRows ?? [];
         const delSet = c.del?.length ? new Set(c.del) : undefined;
         const putMap = new Map<number, Atom>();
         for (const r of c.put ?? []) putMap.set(r[0], r);
@@ -789,6 +867,14 @@ export class ReplayWorld {
         }
         for (const r of putMap.values()) merged.push(r);
         nextRows = merged;
+        if (c.del?.length) {
+          for (const id of c.del) this.removeMobFromChunk(id, key);
+        }
+        if (c.put?.length) {
+          for (const r of c.put) {
+            if (r[3] === 2) this.putMobInChunk(key, r);
+          }
+        }
       }
       if (nextRows === undefined) continue;
       touchedZ.add(c.z);
@@ -812,15 +898,81 @@ export class ReplayWorld {
     }
     for (const z of touchedZ) this.bumpZ(z);
   }
-  slice(cx:number,cy:number,cz:number,rx=8,ry=7,follow?:number,lightingMode:ReplayLightingMode='standard'):ViewMsg | undefined {
+  slice(
+    cx:number,
+    cy:number,
+    cz:number,
+    rx=8,
+    ry=7,
+    follow?:number,
+    lightingMode:ReplayLightingMode='standard',
+    padX=0,
+    padY=0,
+  ):ViewMsg | undefined {
     if (this.locked) return this.pov && {...this.pov,wt:this.wt};
     const mob = this.mobs.find(m=>m.id===follow);
     if (mob) { cx=mob.x; cy=mob.y; cz=mob.z; }
+    const spanX = rx + Math.max(0, padX);
+    const spanY = ry + Math.max(0, padY);
+    const trackedMobs = new Map<number, ReplayMob>();
+    for (const m of this.mobs) {
+      if (m.player === true || !!(m.key && m.key.trim()) || m.id === follow) {
+        trackedMobs.set(m.id, m);
+      }
+    }
+    const placedTracked = new Map<number, { idx: number; exact: boolean }>();
     const atoms:Atom[] = [];
-    for (let y=chunk(cy-ry); y<=chunk(cy+ry); y++) for (let x=chunk(cx-rx); x<=chunk(cx+rx); x++) {
+    for (let y=chunk(cy-spanY); y<=chunk(cy+spanY); y++) for (let x=chunk(cx-spanX); x<=chunk(cx+spanX); x++) {
       const rows = this.chunks.get([cz,x,y].join('/'));
       if (rows) for (const row of rows) {
-        if (Math.abs(row[1]-cx)<=rx && Math.abs(row[2]-cy)<=ry && visible(row)) atoms.push(row);
+        if (Math.abs(row[1]-cx)>spanX || Math.abs(row[2]-cy)>spanY || !visible(row)) continue;
+        if (isHiddenUnderfloorReplayRow(row)) continue;
+        const tm = row[3] === 2 ? trackedMobs.get(row[0]) : undefined;
+        if (tm) {
+          // Reconcile stale/duplicated player mob rows from older budget-starved replays with
+          // authoritative per-tick `mobs` coordinates so characters never freeze or double up.
+          if (tm.z !== cz || Math.abs(tm.x - cx) > spanX || Math.abs(tm.y - cy) > spanY) {
+            continue;
+          }
+          const exact = row[1] === tm.x && row[2] === tm.y;
+          const prev = placedTracked.get(tm.id);
+          if (prev) {
+            if (exact && !prev.exact) {
+              atoms[prev.idx] = row;
+              prev.exact = true;
+            }
+            continue;
+          }
+          placedTracked.set(tm.id, { idx: atoms.length, exact });
+          atoms.push(exact ? row : relocateReplayAtom(row, tm.x, tm.y));
+          continue;
+        }
+        atoms.push(row);
+      }
+    }
+    for (const tm of trackedMobs.values()) {
+      if (tm.z !== cz || Math.abs(tm.x - cx) > spanX || Math.abs(tm.y - cy) > spanY) continue;
+      if (placedTracked.has(tm.id)) continue;
+      let fallback: Atom | undefined;
+      const byChunk = this.mobRows.get(tm.id);
+      if (byChunk && byChunk.size > 0) {
+        const zPrefix = `${cz}/`;
+        for (const [ck, row] of byChunk) {
+          if (ck.startsWith(zPrefix)) {
+            fallback = row;
+            break;
+          }
+        }
+        if (!fallback) fallback = byChunk.values().next().value;
+      } else {
+        const deleted = this.recentlyDeletedMobs.get(tm.id);
+        const targetKey = `${tm.z}/${chunk(tm.x)}/${chunk(tm.y)}`;
+        if (deleted && deleted.fromKey !== targetKey) {
+          fallback = deleted.row;
+        }
+      }
+      if (fallback && visible(fallback)) {
+        atoms.push(relocateReplayAtom(fallback, tm.x, tm.y));
       }
     }
     const screen = this.screenMasters.length
@@ -949,21 +1101,46 @@ export class ReplayPlayer {
   }
   private draw() {
     const s = this.state;
+    const h = this.archive.header;
     s.mobs = this.world.mobs;
     s.lighting_mode = this.lightingMode;
     this.refreshZLevels();
-    const view = this.world.slice(this.x,this.y,s.z,8,7,s.follow,this.lightingMode);
+    const tileX = Math.max(1, Math.min(h.max_x, Math.round(this.x)));
+    const tileY = Math.max(1, Math.min(h.max_y, Math.round(this.y)));
+    const freeCam = s.follow === undefined && !s.pov;
+    const subX = freeCam ? Math.round((this.x - tileX) * 32) : 0;
+    const subY = freeCam ? Math.round((this.y - tileY) * 32) : 0;
+    const view = this.world.slice(
+      tileX,
+      tileY,
+      s.z,
+      8,
+      7,
+      s.follow,
+      this.lightingMode,
+      subX !== 0 ? 1 : 0,
+      subY !== 0 ? 1 : 0,
+    );
     if (view) {
       s.z = view.cz ?? s.z;
-      if (s.follow!==undefined) {this.x=view.cx;this.y=view.cy;}
-      s.x = this.x;
-      s.y = this.y;
-      s.camera = [this.x, this.y, s.z];
-      this.emit({...view,tl:view.tl ?? this.archive.header.tick_lag});
+      if (s.follow !== undefined) {
+        this.x = view.cx;
+        this.y = view.cy;
+      }
+      const outX = s.follow !== undefined ? view.cx : tileX;
+      const outY = s.follow !== undefined ? view.cy : tileY;
+      s.x = outX;
+      s.y = outY;
+      s.camera = [outX, outY, s.z];
+      const msg: ViewMsg = { ...view, tl: view.tl ?? h.tick_lag };
+      if (freeCam && (subX !== 0 || subY !== 0)) {
+        msg.eyeStep = [subX, subY];
+      }
+      this.emit(msg);
     } else {
-      s.x = this.x;
-      s.y = this.y;
-      s.camera = [this.x, this.y, s.z];
+      s.x = tileX;
+      s.y = tileY;
+      s.camera = [tileX, tileY, s.z];
     }
     if (!s.pov && this.minimapRequested) {
       s.minimap = this.getMinimapData(this.minimapZ);
@@ -1046,6 +1223,7 @@ export class ReplayPlayer {
         }
       }
       if (rebuild) {
+        this.fraction = 0;
         this.reset();
         this.minimapCache.clear();
         this.zLevelsCacheKey = '';
@@ -1115,21 +1293,27 @@ export class ReplayPlayer {
         if (!s.pov) {
           this.refreshZLevels();
           const chunks = this.getMergedChunks();
-          if (!hasNonSpaceAt(chunks, targetZ, this.x, this.y)) {
+          if (!hasNonSpaceAt(chunks, targetZ, Math.round(this.x), Math.round(this.y))) {
             const landing = getZLevelLandingPoint(targetZ, s.z_levels, this.world.mobs, chunks, h.max_x, h.max_y);
             if (landing) {
               this.x = landing.x;
               this.y = landing.y;
             }
+          } else {
+            this.x = Math.round(this.x);
+            this.y = Math.round(this.y);
           }
         }
         return this.draw();
       }
-      case 'pan':
+      case 'pan': {
         s.follow=undefined;
-        this.x=Math.max(1,Math.min(h.max_x,this.x+(c.dx ?? 0)));
-        this.y=Math.max(1,Math.min(h.max_y,this.y+(c.dy ?? 0)));
+        const dx = typeof c.dx === 'number' && Number.isFinite(c.dx) ? c.dx : 0;
+        const dy = typeof c.dy === 'number' && Number.isFinite(c.dy) ? c.dy : 0;
+        this.x=Math.max(1,Math.min(h.max_x,this.x+dx));
+        this.y=Math.max(1,Math.min(h.max_y,this.y+dy));
         return this.draw();
+      }
     }
     this.changed(s);
   }

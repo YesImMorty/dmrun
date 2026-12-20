@@ -12,6 +12,7 @@ import {
 import {
   EM_MASK_MATRIX,
   EMISSIVE_RELAY_COLOR,
+  isHiddenUnderfloorReplayRow,
   ReplayPlayer,
   synthesizeReplayPlaneMasters,
 } from '../dist/replay-player.js';
@@ -565,4 +566,167 @@ test('NativeShell forwards lighting_mode, z_levels, minimap and routes lighting/
     action: 'replay_control',
     payload: { action: 'minimap', z: 3 },
   });
+});
+
+test('ReplayPlayer filters legacy underfloor pipes, reconciles lagging/deleted player mobs, and supports smooth fractional pan', async () => {
+  // 1. Legacy underfloor pipe/cable filtering (a=128 on floor plane <= -5 vs exposed pipes).
+  const hiddenCable = [101, 20, 20, 1, 'power cable', { i: 'icons/obj/pipes_n_cables/layer_cable.dmi', s: 'l2', p: -6, a: 128 }];
+  const hiddenPipe = [102, 20, 20, 1, 'scrubber pipe', { i: 'icons/obj/pipes_n_cables/!pipes_bitmask.dmi', s: '6_2', p: -6, a: 128 }];
+  const exposedPipe = [103, 20, 20, 1, 'exposed pipe', { i: 'icons/obj/pipes_n_cables/!pipes_bitmask.dmi', s: '6_2', p: -6 }];
+  const floorTile = [104, 20, 20, 0, 'floor', { i: 'icons/turf/floors.dmi', s: 'floor', p: -6 }];
+  assert.equal(isHiddenUnderfloorReplayRow(hiddenCable), true);
+  assert.equal(isHiddenUnderfloorReplayRow(hiddenPipe), true);
+  assert.equal(isHiddenUnderfloorReplayRow(exposedPipe), false);
+  assert.equal(isHiddenUnderfloorReplayRow(floorTile), false);
+
+  // 2. Stale chunk + chunk-boundary deletion reconciliation + smooth fractional pan.
+  const heroRow = [500, 15, 20, 2, 'Lyra Q', { i: 'icons/mob/human/human.dmi', s: 'body', p: -4, step: [8, -4] }];
+  const lockerMob = [501, 12, 20, 2, 'Hider', { i: 'icons/mob/human/human.dmi', s: 'body', p: -4 }];
+  const hdr = {
+    round_id: 'r-reconcile', map_name: 'Pubby', max_x: 64, max_y: 64, max_z: 2,
+    icon_size: 32, tick_lag: 0.5, record_hz: 2, started_unix_ms: 0, ended_unix_ms: 0,
+    asset_base_url: '', asset_hash: '', include_chat: true, include_statpanel: false,
+  };
+  const bytes = await encodeReplay(hdr, FLAG_FULL_WORLD, [
+    {
+      keyframe: true,
+      world_time_start: 0,
+      ticks: [{
+        tick: 0, wt: 0,
+        chunks: [{ z: 1, cx: 0, cy: 1, rows: [floorTile, hiddenCable, hiddenPipe, exposedPipe, heroRow, lockerMob] }],
+        mobs: [
+          { id: 500, name: 'Lyra Q', player: true, x: 15, y: 20, z: 1 },
+          { id: 501, name: 'Hider', player: true, x: 12, y: 20, z: 1 },
+        ],
+      }],
+    },
+    {
+      keyframe: false,
+      world_time_start: 5,
+      ticks: [
+        // Tick 1: Lyra Q moved to (18, 20) (chunk 1/1/1) in `mobs`, while chunk 1/0/1 is stale (hero still at 15,20).
+        {
+          tick: 1, wt: 5,
+          mobs: [
+            { id: 500, name: 'Lyra Q', player: true, x: 18, y: 20, z: 1 },
+            { id: 501, name: 'Hider', player: true, x: 12, y: 20, z: 1 },
+          ],
+        },
+        // Tick 2: Chunk 1/0/1 deletes both hero (crossed into unscanned chunk 1/1/1) and Hider (entered locker on same chunk 1/0/1).
+        {
+          tick: 2, wt: 10,
+          chunks: [{ z: 1, cx: 0, cy: 1, del: [500, 501] }],
+          mobs: [
+            { id: 500, name: 'Lyra Q', player: true, x: 19, y: 20, z: 1 },
+            { id: 501, name: 'Hider', player: true, x: 12, y: 20, z: 1 },
+          ],
+        },
+      ],
+    },
+  ]);
+  const arc = await decodeReplay(bytes);
+  const views = [];
+  const player = new ReplayPlayer(arc, (m) => { if (m.t === 'view') views.push(m); });
+  await player.seek(0);
+  await player.control({ action: 'follow', mob_id: 500 });
+  const v0 = views.at(-1);
+  assert.equal(v0.atoms.some(a => a[0] === 101 || a[0] === 102), false, 'underfloor pipes/cables must be hidden');
+  assert.equal(v0.atoms.some(a => a[0] === 103), true, 'exposed pipe must stay visible');
+
+  await player.seek(1);
+  const v1 = views.at(-1);
+  const lyra1 = v1.atoms.filter(a => a[0] === 500);
+  assert.equal(lyra1.length, 1);
+  assert.deepEqual([lyra1[0][1], lyra1[0][2]], [18, 20], 'stale chunk hero must reconcile to live mob coords');
+  assert.equal(lyra1[0][5].step, undefined, 'reconciled stale hero must strip outdated step offset');
+
+  await player.seek(2);
+  const v2 = views.at(-1);
+  const lyra2 = v2.atoms.filter(a => a[0] === 500);
+  assert.equal(lyra2.length, 1, 'boundary-deleted hero must still be projected into unscanned destination chunk');
+  assert.deepEqual([lyra2[0][1], lyra2[0][2]], [19, 20]);
+  assert.equal(v2.atoms.some(a => a[0] === 501), false, 'same-chunk deleted mob (inside locker) must NOT be projected');
+
+  // 3. Smooth fractional pan updates sub-tile eyeStep without discrete tile snap.
+  await player.control({ action: 'pan', dx: 0.25, dy: -0.25 });
+  const vPan = views.at(-1);
+  assert.equal(vPan.eyeId, undefined);
+  assert.equal(vPan.cx, 19);
+  assert.equal(vPan.cy, 20);
+  assert.deepEqual(vPan.eyeStep, [8, -8]);
+});
+
+test('replayHUD drives continuous smooth WASD panning via rAF without OS key-repeat stutter', (t) => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="stage"></div></body></html>', { pretendToBeVisual: true });
+  const { window } = dom;
+  const { document } = window;
+  const prevAbort = Object.getOwnPropertyDescriptor(globalThis, 'AbortController');
+  Object.defineProperty(globalThis, 'AbortController', { configurable: true, writable: true, value: window.AbortController });
+  const rafQueue = [];
+  let nextRaf = 1;
+  let fakeNow = 1000;
+  window.performance.now = () => fakeNow;
+  window.requestAnimationFrame = (cb) => {
+    const id = nextRaf++;
+    rafQueue.push({ id, cb });
+    return id;
+  };
+  window.cancelAnimationFrame = (id) => {
+    const idx = rafQueue.findIndex(item => item.id === id);
+    if (idx >= 0) rafQueue.splice(idx, 1);
+  };
+  const flushRaf = (dtMs) => {
+    fakeNow += dtMs;
+    const batch = rafQueue.splice(0, rafQueue.length);
+    for (const item of batch) item.cb(fakeNow);
+  };
+
+  const cmds = [];
+  const hud = replayHUD(document, c => cmds.push(c), 'zh-Hans');
+  t.after(() => {
+    hud.dispose();
+    if (prevAbort) Object.defineProperty(globalThis, 'AbortController', prevAbort);
+    else delete globalThis.AbortController;
+    dom.window.close();
+  });
+  hud.update({
+    tick: 10, first: 0, last: 100, playing: false, speed: 1,
+    x: 20, y: 20, z: 1, max_x: 64, max_y: 64, max_z: 2,
+    mobs: [], markers: [], chat: [], pov: false,
+  });
+
+  // Press D once -> immediate smooth first-frame pan; OS key repeats are ignored.
+  document.body.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyD', key: 'd', bubbles: true, cancelable: true }));
+  assert.equal(cmds.length, 1);
+  assert.equal(cmds[0].action, 'pan');
+  assert.ok(cmds[0].dx > 0 && cmds[0].dx < 1, 'initial pan should be smooth fractional step');
+  assert.equal(cmds[0].dy, 0);
+
+  document.body.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyD', key: 'd', repeat: true, bubbles: true, cancelable: true }));
+  assert.equal(cmds.length, 1, 'OS key repeat must not emit extra discrete jumps');
+
+  // Holding D + W produces smooth diagonal rAF steps, stops cleanly on keyup/blur.
+  document.body.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyW', key: 'w', bubbles: true, cancelable: true }));
+  flushRaf(16);
+  const diag = cmds.at(-1);
+  assert.equal(diag.action, 'pan');
+  assert.ok(diag.dx > 0 && diag.dy > 0, 'diagonal W+D must pan both axes smoothly');
+  assert.ok(Math.abs(diag.dx - diag.dy) < 1e-6);
+
+  // Release keys -> loop halts completely.
+  document.body.dispatchEvent(new window.KeyboardEvent('keyup', { code: 'KeyD', key: 'd', bubbles: true }));
+  document.body.dispatchEvent(new window.KeyboardEvent('keyup', { code: 'KeyW', key: 'w', bubbles: true }));
+  const countAfterRelease = cmds.length;
+  flushRaf(16);
+  assert.equal(cmds.length, countAfterRelease);
+
+  // Clicking timeline range slider must NOT block subsequent WASD panning.
+  const slider = document.querySelector('#replay-hud input[type="range"]');
+  slider.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyA', key: 'a', bubbles: true, cancelable: true }));
+  assert.equal(cmds.at(-1).action, 'pan');
+  assert.ok(cmds.at(-1).dx < 0);
+  window.dispatchEvent(new window.Event('blur'));
+  const countAfterBlur = cmds.length;
+  flushRaf(16);
+  assert.equal(cmds.length, countAfterBlur);
 });

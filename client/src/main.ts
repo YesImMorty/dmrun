@@ -1096,6 +1096,12 @@ class Game extends InGameShellController {
     this.sounds.play({file:''});
     this.clearGlides();
     this.flicks.clear();
+    this.cameraOffset = [0, 0];
+    this.followCameraOffset = [0, 0];
+    this.cameraPhase = [0, 0];
+    this.camera.setCenter(NaN, 0, true);
+    this.departingAtoms = [];
+    this.priorPick = undefined;
     this.view=null;
     this.layoutDirty = false;
     this.lastPipelineOps=null;

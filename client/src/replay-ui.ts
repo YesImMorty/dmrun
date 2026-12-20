@@ -320,6 +320,7 @@ export function replayHUD(
     }
     syncPanels();
     if (panelMode === 'picker') {
+      clearHeldPan();
       renderPicker();
       renderMinimap();
       pickerSearch.focus();
@@ -792,7 +793,64 @@ export function replayHUD(
   view?.addEventListener('resize', clampPosition, { signal: abort.signal });
 
   const pan=(dx:number,dy:number)=>{if (!locked) control({action:'pan',dx,dy});};
+  const PAN_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD']);
+  const PAN_SPEED_TILES_PER_SEC = 10;
+  const PAN_FAST_SPEED_TILES_PER_SEC = 22;
+  const heldPan = new Set<string>();
+  let panShift = false;
+  let panRafId = 0;
+  let panLastTs = 0;
+  const nowMs = () => view?.performance?.now?.() ?? Date.now();
+  const stopPanLoop = () => {
+    if (panRafId && view?.cancelAnimationFrame) {
+      view.cancelAnimationFrame(panRafId);
+    }
+    panRafId = 0;
+    panLastTs = 0;
+  };
+  const clearHeldPan = () => {
+    heldPan.clear();
+    panShift = false;
+    stopPanLoop();
+  };
+  const stepHeldPan = (dtSec: number) => {
+    if (locked || heldPan.size === 0) {
+      clearHeldPan();
+      return;
+    }
+    let vx = (heldPan.has('KeyD') ? 1 : 0) - (heldPan.has('KeyA') ? 1 : 0);
+    let vy = (heldPan.has('KeyW') ? 1 : 0) - (heldPan.has('KeyS') ? 1 : 0);
+    if (vx === 0 && vy === 0) return;
+    if (vx !== 0 && vy !== 0) {
+      vx *= Math.SQRT1_2;
+      vy *= Math.SQRT1_2;
+    }
+    const speed = panShift ? PAN_FAST_SPEED_TILES_PER_SEC : PAN_SPEED_TILES_PER_SEC;
+    pan(vx * speed * dtSec, vy * speed * dtSec);
+  };
+  const tickPanLoop = (ts: number) => {
+    panRafId = 0;
+    if (locked || heldPan.size === 0) {
+      clearHeldPan();
+      return;
+    }
+    const dtSec = panLastTs > 0 ? Math.min(0.05, Math.max(0.001, (ts - panLastTs) / 1000)) : 1 / 60;
+    panLastTs = ts;
+    stepHeldPan(dtSec);
+    if (heldPan.size > 0 && !locked && view?.requestAnimationFrame) {
+      panRafId = view.requestAnimationFrame(tickPanLoop);
+    }
+  };
+  const ensurePanLoop = () => {
+    if (panRafId || locked || heldPan.size === 0 || !view?.requestAnimationFrame) return;
+    panLastTs = nowMs();
+    panRafId = view.requestAnimationFrame(tickPanLoop);
+  };
   doc.addEventListener('keydown',e=>{
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      panShift = true;
+      return;
+    }
     if (e.code === 'Escape' && panelMode !== 'none') {
       panelMode = 'none';
       syncPanels();
@@ -800,7 +858,16 @@ export function replayHUD(
       return;
     }
     const tgt = e.target as HTMLElement | null;
-    if (tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.tagName === 'SELECT' || tgt.isContentEditable)) return;
+    const isTextControl = !!(
+      tgt
+      && (
+        (tgt.tagName === 'INPUT' && (tgt as HTMLInputElement).type !== 'range' && (tgt as HTMLInputElement).type !== 'checkbox')
+        || tgt.tagName === 'TEXTAREA'
+        || tgt.tagName === 'SELECT'
+        || tgt.isContentEditable
+      )
+    );
+    if (isTextControl) return;
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.code === 'KeyH') {
       e.preventDefault();
@@ -817,12 +884,38 @@ export function replayHUD(
       }
       return;
     }
-    if (root.contains(e.target as Node)) return;
-    const i=['KeyW','KeyA','KeyS','KeyD'].indexOf(e.code);
-    if (i<0 && e.code!=='Space') return;
+    const isPanKey = PAN_KEYS.has(e.code);
+    if (!isPanKey && e.code !== 'Space') return;
+    if (!isPanKey && root.contains(e.target as Node)) return;
     e.preventDefault();e.stopImmediatePropagation();
-    if (i<0) {if (!e.repeat) play.click();} else pan([0,-1,0,1][i],[1,0,-1,0][i]);
+    if (!isPanKey) {
+      if (!e.repeat) play.click();
+      return;
+    }
+    panShift = e.shiftKey;
+    if (e.repeat || locked) return;
+    const wasIdle = heldPan.size === 0;
+    heldPan.add(e.code);
+    if (wasIdle) {
+      // Immediate first frame step removes OS key-repeat delay while keeping taps crisp.
+      stepHeldPan(1 / 60);
+    }
+    ensurePanLoop();
   },{capture:true,signal:abort.signal});
+  doc.addEventListener('keyup', e => {
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      panShift = false;
+      return;
+    }
+    if (!PAN_KEYS.has(e.code)) return;
+    heldPan.delete(e.code);
+    if (heldPan.size === 0) stopPanLoop();
+  }, { capture: true, signal: abort.signal });
+  view?.addEventListener('blur', clearHeldPan, { signal: abort.signal });
+  doc.addEventListener('visibilitychange', () => {
+    if (doc.hidden) clearHeldPan();
+  }, { signal: abort.signal });
+  abort.signal.addEventListener('abort', clearHeldPan);
   let x=0,y=0;
   stage?.addEventListener('pointerdown',e=>{
     if (locked) return;
@@ -833,8 +926,12 @@ export function replayHUD(
   stage?.addEventListener('pointermove',e=>{
     if (!stage.hasPointerCapture(e.pointerId)) return;
     const unit=Math.max(12,stage.clientWidth/17);
-    const dx=Math.trunc((x-e.clientX)/unit), dy=Math.trunc((e.clientY-y)/unit);
-    if (dx||dy) {pan(dx,dy);x-=dx*unit;y+=dy*unit;}
+    const dx=(x-e.clientX)/unit, dy=(e.clientY-y)/unit;
+    if (Math.abs(dx) >= 1 / 64 || Math.abs(dy) >= 1 / 64) {
+      pan(dx,dy);
+      x=e.clientX;
+      y=e.clientY;
+    }
   },{signal:abort.signal});
   doc.body.append(root);
   let lastMarkers='',lastChat='',lastMobs='',lastStat='',lastPicker='';

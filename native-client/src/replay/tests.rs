@@ -1087,3 +1087,87 @@ fn z_level_decoder_metadata_legacy_inference_and_z_auto_jump() {
         assert_eq!(zls[1]["areas"][0]["name"], "Arrivals");
     });
 }
+
+#[test]
+fn replay_hides_legacy_underfloor_pipes_reconciles_mobs_and_pans_smoothly() {
+    let mut hdr = header();
+    hdr.round_id = "r-native-reconcile".into();
+    hdr.max_x = 64;
+    hdr.max_y = 64;
+    hdr.max_z = 2;
+    let bytes = encode(
+        &hdr,
+        FULL_WORLD,
+        [
+            json!({
+                "keyframe": true,
+                "world_time_start": 0.0,
+                "ticks": [{
+                    "tick": 0,
+                    "wt": 0.0,
+                    "chunks": [{
+                        "z": 1, "cx": 0, "cy": 1,
+                        "rows": [
+                            [101, 15, 20, 1, "power cable", {"i": "icons/obj/pipes_n_cables/layer_cable.dmi", "s": "l2", "p": -6, "a": 128}],
+                            [102, 15, 20, 1, "exposed pipe", {"i": "icons/obj/pipes_n_cables/!pipes_bitmask.dmi", "s": "6_2", "p": -6}],
+                            [500, 15, 20, 2, "Lyra Q", {"i": "icons/mob/human/human.dmi", "s": "body", "p": -4, "step": [6, -4]}],
+                            [501, 12, 20, 2, "Hider", {"i": "icons/mob/human/human.dmi", "s": "body", "p": -4}]
+                        ]
+                    }],
+                    "mobs": [
+                        {"id": 500, "name": "Lyra Q", "player": true, "x": 15, "y": 20, "z": 1},
+                        {"id": 501, "name": "Hider", "player": true, "x": 12, "y": 20, "z": 1}
+                    ]
+                }]
+            }),
+            json!({
+                "keyframe": false,
+                "world_time_start": 5.0,
+                "ticks": [
+                    {
+                        "tick": 1,
+                        "wt": 5.0,
+                        "mobs": [
+                            {"id": 500, "name": "Lyra Q", "player": true, "x": 18, "y": 20, "z": 1},
+                            {"id": 501, "name": "Hider", "player": true, "x": 12, "y": 20, "z": 1}
+                        ]
+                    },
+                    {
+                        "tick": 2,
+                        "wt": 10.0,
+                        "chunks": [{"z": 1, "cx": 0, "cy": 1, "del": [500, 501]}],
+                        "mobs": [
+                            {"id": 500, "name": "Lyra Q", "player": true, "x": 19, "y": 20, "z": 1},
+                            {"id": 501, "name": "Hider", "player": true, "x": 12, "y": 20, "z": 1}
+                        ]
+                    }
+                ]
+            }),
+        ],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        p.seek(0).unwrap();
+        let ev0 = p.control(&json!({"action": "follow", "id": 500})).unwrap();
+        let v0 = view(&ev0);
+        assert!(!v0.atoms.iter().any(|a| a.id == 101), "hidden underfloor cable must be filtered");
+        assert!(v0.atoms.iter().any(|a| a.id == 102), "exposed pipe must stay visible");
+
+        let ev1 = p.seek(1).unwrap();
+        let v1 = view(&ev1);
+        let hero1 = v1.atoms.iter().find(|a| a.id == 500).expect("hero reconciled on tick 1");
+        assert_eq!((hero1.x, hero1.y), (18, 20));
+
+        let ev2 = p.seek(2).unwrap();
+        let v2 = view(&ev2);
+        let hero2 = v2.atoms.iter().find(|a| a.id == 500).expect("boundary-deleted hero projected");
+        assert_eq!((hero2.x, hero2.y), (19, 20));
+        assert!(!v2.atoms.iter().any(|a| a.id == 501), "same-chunk deleted mob must not be projected");
+
+        let ev_pan = p.control(&json!({"action": "pan", "dx": 0.25, "dy": -0.25})).unwrap();
+        let v_pan = view(&ev_pan);
+        assert_eq!((v_pan.cx, v_pan.cy), (19, 20));
+        assert_eq!(v_pan.eye_step, Some([8.0, -8.0]));
+    });
+}

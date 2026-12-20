@@ -6358,6 +6358,12 @@ impl ReplayRowCache {
                 } else {
                     self.atoms.push(t);
                 }
+                // Spectator/replay visibility threshold: preserve normal atoms (0),
+                // lighting overlays (INVISIBILITY_LIGHTING = 20), revenants (50), and
+                // observer ghosts (INVISIBILITY_OBSERVER = 60), while omitting hidden
+                // underfloor pipes/cables (INVISIBILITY_MAXIMUM = 100), admin-hidden
+                // atoms (INVISIBILITY_ADMIN = 61), and abstract helpers (101).
+                const REPLAY_MAX_INVISIBILITY: f32 = 60.0;
                 for i in 0..self.atoms.len() {
                     let id = self.atoms[i];
                     let Some(o) = vm.obj(id) else { continue };
@@ -6367,6 +6373,14 @@ impl ReplayRowCache {
                         Kind::Mob => 2,
                         _ => continue,
                     };
+                    if rank != 0
+                        && o.vars
+                            .get_sym(sym::INVISIBILITY)
+                            .and_then(Value::as_num)
+                            .is_some_and(|inv| inv > REPLAY_MAX_INVISIBILITY)
+                    {
+                        continue;
+                    }
                     let placement = Placement::World {
                         x,
                         y,

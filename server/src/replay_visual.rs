@@ -7,7 +7,7 @@
 //! legacy `Stat()`), sounds, flicks, and timeline markers.
 use crate::{
     interp::{sym, Kind, Sym, Vm},
-    value::Value,
+    value::{ObjId, Value},
     world,
 };
 use anyhow::{Context, Result};
@@ -542,6 +542,7 @@ struct Capture {
     stat_sym: Option<Sym>,
     active_z: BTreeSet<i32>,
     scan_cursor: usize,
+    player_chunks: HashMap<ObjId, (i32, i32, i32)>,
     dead: HashSet<u32>,
     next: f32,
     key: f32,
@@ -1812,6 +1813,7 @@ fn start(vm: &mut Vm) -> Result<()> {
         stat_sym,
         active_z: BTreeSet::new(),
         scan_cursor: 0,
+        player_chunks: HashMap::new(),
         dead: HashSet::new(),
         next: f32::NEG_INFINITY,
         key: f32::NEG_INFINITY,
@@ -2136,23 +2138,110 @@ fn sample(vm: &mut Vm, finishing: bool) {
         let mut updates = Vec::new();
         let mut chunks = Vec::new();
         let sample_start = Instant::now();
-        const MAX_SAMPLE_BUDGET: Duration = Duration::from_millis(2);
+        let sample_budget = if key {
+            Duration::from_millis(6)
+        } else {
+            Duration::from_millis(4)
+        };
 
-        if total_active_chunks > 0 && per_z > 0 && chunks_x > 0 {
-            let start_idx = if large_map {
-                c.scan_cursor % total_active_chunks
-            } else {
-                0
-            };
-            let mut visited = 0usize;
-            while visited < total_active_chunks {
-                let idx = (start_idx + visited) % total_active_chunks;
-                visited += 1;
-                let z = z_list[idx / per_z];
-                let rem = idx % per_z;
-                let cy = (rem / chunks_x as usize) as i32;
-                let cx = (rem % chunks_x as usize) as i32;
-                let i = (z, cx, cy);
+        if total_active_chunks > 0 && per_z > 0 && chunks_x > 0 && chunks_y > 0 {
+            let mut visited_chunks: HashSet<(i32, i32, i32)> = HashSet::new();
+            let mut tier1_chunks: Vec<(i32, i32, i32)> = Vec::new();
+            let mut tier2_chunks: Vec<(i32, i32, i32)> = Vec::new();
+            let mut next_player_chunks: HashMap<ObjId, (i32, i32, i32)> = HashMap::new();
+
+            let record_player_target =
+                |target: ObjId,
+                 coords: (i32, i32, i32),
+                 prev_map: &HashMap<ObjId, (i32, i32, i32)>,
+                 next_map: &mut HashMap<ObjId, (i32, i32, i32)>,
+                 t1: &mut Vec<(i32, i32, i32)>,
+                 t2: &mut Vec<(i32, i32, i32)>| {
+                    let (x, y, z) = coords;
+                    if !(1..=vm.maxz).contains(&z) || (large_map && !c.active_z.contains(&z)) {
+                        return;
+                    }
+                    let cx = (x - 1).div_euclid(16).clamp(0, chunks_x - 1);
+                    let cy = (y - 1).div_euclid(16).clamp(0, chunks_y - 1);
+                    let ch = (z, cx, cy);
+                    if let Some(&old_ch) = prev_map.get(&target) {
+                        if old_ch != ch {
+                            t1.push(old_ch);
+                        }
+                    }
+                    t1.push(ch);
+                    next_map.insert(target, ch);
+                    for dy in -1..=1 {
+                        let ny = cy + dy;
+                        if !(0..chunks_y).contains(&ny) {
+                            continue;
+                        }
+                        for dx in -1..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx = cx + dx;
+                            if (0..chunks_x).contains(&nx) {
+                                t2.push((z, nx, ny));
+                            }
+                        }
+                    }
+                };
+
+            for &client_id in vm.clients.keys() {
+                if let Some(co) = vm.obj(client_id) {
+                    let mob = co.vars.get_sym(sym::MOB).and_then(Value::as_ref);
+                    let eye = co.vars.get_sym(sym::EYE).and_then(Value::as_ref);
+                    if let Some(m) = mob {
+                        if let Some(coords) = vm.coords(m) {
+                            record_player_target(
+                                m,
+                                coords,
+                                &c.player_chunks,
+                                &mut next_player_chunks,
+                                &mut tier1_chunks,
+                                &mut tier2_chunks,
+                            );
+                        }
+                    }
+                    if let Some(e) = eye {
+                        if Some(e) != mob {
+                            if let Some(coords) = vm.coords(e) {
+                                record_player_target(
+                                    e,
+                                    coords,
+                                    &c.player_chunks,
+                                    &mut next_player_chunks,
+                                    &mut tier1_chunks,
+                                    &mut tier2_chunks,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Any player mob that left the active map or disconnected still gets its
+            // previous chunk rescanned promptly so no stale body lingers behind.
+            for (&old_id, &old_ch) in &c.player_chunks {
+                if !next_player_chunks.contains_key(&old_id) {
+                    let (oz, ocx, ocy) = old_ch;
+                    if (1..=vm.maxz).contains(&oz)
+                        && (0..chunks_x).contains(&ocx)
+                        && (0..chunks_y).contains(&ocy)
+                    {
+                        tier1_chunks.push(old_ch);
+                    }
+                }
+            }
+            c.player_chunks = next_player_chunks;
+
+            // Tier 1: Always capture dirty chunks containing active players (and any chunk a
+            // player just left) unconditionally so player sprites stay synchronized with `mobs`
+            // and never freeze, vanish, or duplicate across chunk boundaries.
+            for i @ (z, cx, cy) in tier1_chunks {
+                if !visited_chunks.insert(i) {
+                    continue;
+                }
                 let rev = vm.grid.chunk_rev(z, cx, cy);
                 if c.revisions.get(&i) == Some(&rev) {
                     continue;
@@ -2162,7 +2251,59 @@ fn sample(vm: &mut Vm, finishing: bool) {
                     chunks.push(Chunk { i, rows });
                 }
                 updates.push((i, rev));
-                if large_map && !finishing && sample_start.elapsed() >= MAX_SAMPLE_BUDGET {
+            }
+
+            // Tier 2: Capture dirty chunks in the immediate 3x3 neighborhood around players
+            // while sample budget remains.
+            for i @ (z, cx, cy) in tier2_chunks {
+                if large_map && !finishing && sample_start.elapsed() >= sample_budget {
+                    break;
+                }
+                if !visited_chunks.insert(i) {
+                    continue;
+                }
+                let rev = vm.grid.chunk_rev(z, cx, cy);
+                if c.revisions.get(&i) == Some(&rev) {
+                    continue;
+                }
+                let rows = c.row_cache.replay_rows(vm, z, cx, cy, large_map);
+                if !large_map || !rows.is_empty() || c.revisions.contains_key(&i) {
+                    chunks.push(Chunk { i, rows });
+                }
+                updates.push((i, rev));
+            }
+
+            // Tier 3: Round-robin background sweep across the rest of the active Z-levels.
+            let start_idx = if large_map {
+                c.scan_cursor % total_active_chunks
+            } else {
+                0
+            };
+            let mut visited = 0usize;
+            while visited < total_active_chunks {
+                if large_map && !finishing && sample_start.elapsed() >= sample_budget {
+                    break;
+                }
+                let idx = (start_idx + visited) % total_active_chunks;
+                visited += 1;
+                let z = z_list[idx / per_z];
+                let rem = idx % per_z;
+                let cy = (rem / chunks_x as usize) as i32;
+                let cx = (rem % chunks_x as usize) as i32;
+                let i = (z, cx, cy);
+                if !visited_chunks.insert(i) {
+                    continue;
+                }
+                let rev = vm.grid.chunk_rev(z, cx, cy);
+                if c.revisions.get(&i) == Some(&rev) {
+                    continue;
+                }
+                let rows = c.row_cache.replay_rows(vm, z, cx, cy, large_map);
+                if !large_map || !rows.is_empty() || c.revisions.contains_key(&i) {
+                    chunks.push(Chunk { i, rows });
+                }
+                updates.push((i, rev));
+                if large_map && !finishing && sample_start.elapsed() >= sample_budget {
                     break;
                 }
             }
@@ -2899,5 +3040,96 @@ var/global/datum/controller/subsystem/mapping/SSmapping
         assert_eq!(idx_levels[1].areas.len(), 2);
 
         *CONFIG_STATE.write().unwrap() = prev;
+    }
+
+    #[test]
+    fn replay_rows_filter_hidden_underfloor_invisibility_and_track_player_chunks() {
+        let _guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("invis_replay.dme");
+        let src = r#"
+/world
+	maxx = 40
+	maxy = 20
+	maxz = 1
+/obj/normal_box
+	name = "crate"
+	icon = 't.dmi'
+	icon_state = "crate"
+	invisibility = 0
+/obj/lighting_ov
+	name = "lighting"
+	icon = 't.dmi'
+	icon_state = "light"
+	invisibility = 20
+/mob/ghost_obs
+	name = "ghost"
+	icon = 't.dmi'
+	icon_state = "ghost"
+	invisibility = 60
+/obj/admin_hidden
+	name = "admin_marker"
+	icon = 't.dmi'
+	icon_state = "marker"
+	invisibility = 61
+/obj/underfloor_pipe
+	name = "power cable"
+	icon = 't.dmi'
+	icon_state = "cable"
+	invisibility = 100
+	alpha = 128
+/obj/abstract_ctrl
+	name = "ctrl"
+	icon = 't.dmi'
+	icon_state = "ctrl"
+	invisibility = 101
+/mob/player_hero
+	name = "Hero"
+	icon = 't.dmi'
+	icon_state = "hero"
+	key = "hero"
+/world/New()
+	..()
+	new /obj/normal_box(locate(4, 4, 1))
+	new /obj/lighting_ov(locate(4, 4, 1))
+	new /mob/ghost_obs(locate(4, 4, 1))
+	new /obj/admin_hidden(locate(4, 4, 1))
+	new /obj/underfloor_pipe(locate(4, 4, 1))
+	new /obj/abstract_ctrl(locate(4, 4, 1))
+	new /mob/player_hero(locate(15, 4, 1))
+"#;
+        fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let rows = crate::world::view::replay_rows(&mut vm, 1, 0, 0, false);
+        let names: Vec<String> = rows
+            .iter()
+            .filter_map(|r| serde_json::from_str::<Json>(r).ok())
+            .filter_map(|v| v.get(4).and_then(Json::as_str).map(str::to_owned))
+            .collect();
+        assert!(names.iter().any(|n| n == "crate"), "normal obj must be captured: {names:?}");
+        assert!(names.iter().any(|n| n == "lighting"), "INVISIBILITY_LIGHTING (20) must be captured: {names:?}");
+        assert!(names.iter().any(|n| n == "ghost"), "INVISIBILITY_OBSERVER (60) must be captured: {names:?}");
+        assert!(names.iter().any(|n| n == "Hero"), "player mob must be captured: {names:?}");
+        assert!(!names.iter().any(|n| n == "admin_marker"), "INVISIBILITY_ADMIN (61) must be skipped: {names:?}");
+        assert!(!names.iter().any(|n| n == "power cable"), "INVISIBILITY_MAXIMUM (100) pipe/cable must be skipped: {names:?}");
+        assert!(!names.iter().any(|n| n == "ctrl"), "INVISIBILITY_ABSTRACT (101) must be skipped: {names:?}");
+
+        // Exposing the pipe (invisibility 100 -> 0) makes it appear on the next replay capture.
+        let pipe_id = vm.world_by_kind[Kind::Obj as usize]
+            .iter()
+            .find(|&id| vm.obj(id).is_some_and(|o| vm.type_path(o.ty) == "/obj/underfloor_pipe"))
+            .expect("pipe obj");
+        vm.gc_assign_own_sym(pipe_id, sym::INVISIBILITY, Value::Num(0.0));
+        let rows_after = crate::world::view::replay_rows(&mut vm, 1, 0, 0, false);
+        let names_after: Vec<String> = rows_after
+            .iter()
+            .filter_map(|r| serde_json::from_str::<Json>(r).ok())
+            .filter_map(|v| v.get(4).and_then(Json::as_str).map(str::to_owned))
+            .collect();
+        assert!(names_after.iter().any(|n| n == "power cable"), "exposed pipe (invisibility=0) must be captured: {names_after:?}");
     }
 }
