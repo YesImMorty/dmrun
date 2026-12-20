@@ -60,11 +60,13 @@ impl Vm {
             "dmrun_pixel_movement_enabled" => {
                 if let [Value::Text(probe)] = a {
                     if probe.as_str() == "pixel_ops_version" {
-                        return Ok(Value::Num(3.0));
+                        return Ok(Value::Num(4.0));
                     }
                 }
                 return Ok(Value::bool(crate::world::player_pixel_movement_enabled()));
             }
+            "dmrun_grid_dist" => return Ok(self.native_grid_dist(a)),
+            "dmrun_grid_dir" => return Ok(self.native_grid_dir(a)),
             "dmrun_native_icon_alpha_box" => return Ok(self.native_icon_alpha_box(a)),
             "dmrun_native_atom_transform_box" => return Ok(self.native_atom_transform_box(a)),
             "dmrun_native_sprite_box_overlap" => return Ok(self.native_sprite_box_overlap(a)),

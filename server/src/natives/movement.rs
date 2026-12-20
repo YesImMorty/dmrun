@@ -19,6 +19,13 @@ struct RandomStep {
     pixels: Option<(ObjId, i32, i32)>,
 }
 
+struct CarrierSpatialInfo {
+    step_x: f64,
+    step_y: f64,
+    needs_pixel: bool,
+    oversized: bool,
+}
+
 /// Positive angles turn counterclockwise in whole 45-degree steps.
 pub fn turn_dir(dir: i32, angle: f32) -> i32 {
     match COMPASS.iter().position(|d| *d == dir) {
@@ -150,12 +157,389 @@ impl Vm {
         out
     }
 
+    #[inline]
+    fn tile_size_f64(&self) -> (f64, f64) {
+        let tw = if self.icon_size.0 > 0 { f64::from(self.icon_size.0) } else { 32.0 };
+        let th = if self.icon_size.1 > 0 { f64::from(self.icon_size.1) } else { 32.0 };
+        (tw, th)
+    }
+
+    fn carrier_spatial_info(&self, id: ObjId, tw: f64, th: f64) -> CarrierSpatialInfo {
+        let Some(obj) = self.obj(id) else {
+            return CarrierSpatialInfo {
+                step_x: 0.0,
+                step_y: 0.0,
+                needs_pixel: false,
+                oversized: false,
+            };
+        };
+        if !obj.kind.is_movable() {
+            return CarrierSpatialInfo {
+                step_x: 0.0,
+                step_y: 0.0,
+                needs_pixel: false,
+                oversized: false,
+            };
+        }
+        let step_x = super::pixel_ops::obj_num(obj, sym::STEP_X);
+        let step_y = super::pixel_ops::obj_num(obj, sym::STEP_Y);
+        let has_step = step_x != 0.0 || step_y != 0.0;
+
+        let bw = obj
+            .vars
+            .get_sym(sym::BOUND_WIDTH)
+            .and_then(Value::as_num)
+            .filter(|v| v.is_finite())
+            .map_or(tw, f64::from);
+        let bh = obj
+            .vars
+            .get_sym(sym::BOUND_HEIGHT)
+            .and_then(Value::as_num)
+            .filter(|v| v.is_finite())
+            .map_or(th, f64::from);
+        let multi_bounds = bw > tw || bh > th;
+
+        let mut mat_oversized = false;
+        if let Some(v) = obj.vars.get_sym(sym::TRANSFORM) {
+            if self.is_matrix(v) {
+                let m = self.mat_of(v.as_ref().unwrap());
+                let sx = f64::from(m[0]).hypot(f64::from(m[3]));
+                let sy = f64::from(m[1]).hypot(f64::from(m[4]));
+                if sx > 1.01 || sy > 1.01 || f64::from(m[2]).abs() > 16.0 || f64::from(m[5]).abs() > 16.0 {
+                    mat_oversized = true;
+                }
+            }
+        }
+
+        let icon_oversized = !self.ext.oversized_entries.is_empty()
+            && self.ext.oversized_entries.contains_key(&id)
+            && obj
+                .vars
+                .get_sym(sym::ICON)
+                .and_then(|v| self.icon_val_size_fast(v))
+                .is_some_and(|(w, h)| f64::from(w) > tw || f64::from(h) >= th * 2.0);
+
+        let oversized = mat_oversized || multi_bounds || icon_oversized;
+        let needs_pixel = has_step || oversized;
+        CarrierSpatialInfo {
+            step_x,
+            step_y,
+            needs_pixel,
+            oversized,
+        }
+    }
+
+    /// Explicit grid-only escape hatch: classic tile Chebyshev distance even for pixel-shifted movables.
+    pub(crate) fn native_grid_dist(&self, a: &[Value]) -> Value {
+        match (
+            arg(a, 0).as_ref().and_then(|x| self.coords(x)),
+            arg(a, 1).as_ref().and_then(|x| self.coords(x)),
+        ) {
+            (Some(p), Some(q)) => Value::Num(((p.0 - q.0).abs()).max((p.1 - q.1).abs()) as f32),
+            _ => Value::Num(-1.0),
+        }
+    }
+
+    /// Explicit grid-only escape hatch: classic tile `dir_between` even for pixel-shifted movables.
+    pub(crate) fn native_grid_dir(&self, a: &[Value]) -> Value {
+        match (
+            arg(a, 0).as_ref().and_then(|x| self.coords(x)),
+            arg(a, 1).as_ref().and_then(|x| self.coords(x)),
+        ) {
+            (Some(p), Some(q)) => Value::Num(crate::world::dir_between(p, q) as f32),
+            _ => Value::Num(0.0),
+        }
+    }
+
+    /// Pixel- & oversized-aware `get_dist(A, B)` with strict turf-vs-turf and zero-offset fast paths.
+    pub(crate) fn native_get_dist(&self, a: &[Value]) -> Value {
+        let (Some(id_a), Some(id_b)) = (arg(a, 0).as_ref(), arg(a, 1).as_ref()) else {
+            return Value::Num(-1.0);
+        };
+        let (Some(oa), Some(ob)) = (self.obj(id_a), self.obj(id_b)) else {
+            return Value::Num(-1.0);
+        };
+        if oa.kind == Kind::Turf && ob.kind == Kind::Turf {
+            let (p, q) = (oa.xyz, ob.xyz);
+            return Value::Num((p.0 - q.0).abs().max((p.1 - q.1).abs()) as f32);
+        }
+        if !crate::world::player_pixel_movement_enabled() {
+            return self.native_grid_dist(a);
+        }
+        let (Some((ca, p)), Some((cb, q))) = (
+            self.atom_carrier_and_turf(id_a),
+            self.atom_carrier_and_turf(id_b),
+        ) else {
+            return Value::Num(-1.0);
+        };
+        if id_a == id_b || ca == cb {
+            return Value::Num(0.0);
+        }
+        let grid_dist = (p.0 - q.0).abs().max((p.1 - q.1).abs()) as f32;
+        if p.2 != q.2 {
+            return Value::Num(grid_dist);
+        }
+
+        let (tw, th) = self.tile_size_f64();
+        let info_a = self.carrier_spatial_info(ca, tw, th);
+        let info_b = self.carrier_spatial_info(cb, tw, th);
+        if !info_a.needs_pixel && !info_b.needs_pixel {
+            return Value::Num(grid_dist);
+        }
+
+        let ax = f64::from(p.0 - 1) * tw + info_a.step_x;
+        let ay = f64::from(p.1 - 1) * th + info_a.step_y;
+        let bx = f64::from(q.0 - 1) * tw + info_b.step_x;
+        let by = f64::from(q.1 - 1) * th + info_b.step_y;
+
+        let center_cheb = (ax - bx).abs().max((ay - by).abs());
+        let mut eff_px = center_cheb;
+
+        if info_a.oversized || info_b.oversized {
+            let core_a = if info_a.oversized {
+                super::pixel_ops::shrunk_core_aabb(self.atom_spatial_aabb(ca, ax, ay, tw, th), tw, th)
+            } else {
+                [ax, ay, ax, ay]
+            };
+            let core_b = if info_b.oversized {
+                super::pixel_ops::shrunk_core_aabb(self.atom_spatial_aabb(cb, bx, by, tw, th), tw, th)
+            } else {
+                [bx, by, bx, by]
+            };
+            let edge_cheb = super::pixel_ops::aabb_cheb_dist(core_a, core_b);
+            eff_px = edge_cheb.min(center_cheb);
+        }
+
+        let tiles = if eff_px <= 0.0 {
+            0.0
+        } else {
+            ((eff_px + (tw * 0.5 - 0.001)) / tw).floor()
+        };
+        Value::Num(tiles as f32)
+    }
+
+    /// Pixel-aware `get_dir(A, B)` with strict turf-vs-turf and zero-offset fast paths.
+    pub(crate) fn native_get_dir(&self, a: &[Value]) -> Value {
+        let (Some(id_a), Some(id_b)) = (arg(a, 0).as_ref(), arg(a, 1).as_ref()) else {
+            return Value::Num(0.0);
+        };
+        let (Some(oa), Some(ob)) = (self.obj(id_a), self.obj(id_b)) else {
+            return Value::Num(0.0);
+        };
+        if oa.kind == Kind::Turf && ob.kind == Kind::Turf {
+            return Value::Num(crate::world::dir_between(oa.xyz, ob.xyz) as f32);
+        }
+        if !crate::world::player_pixel_movement_enabled() {
+            return self.native_grid_dir(a);
+        }
+        let (Some((ca, p)), Some((cb, q))) = (
+            self.atom_carrier_and_turf(id_a),
+            self.atom_carrier_and_turf(id_b),
+        ) else {
+            return Value::Num(0.0);
+        };
+        if p.2 != q.2 {
+            return Value::Num(crate::world::dir_between(p, q) as f32);
+        }
+        let (sa_x, sa_y) = self
+            .obj(ca)
+            .filter(|o| o.kind.is_movable())
+            .map_or((0.0, 0.0), |o| {
+                (
+                    super::pixel_ops::obj_num(o, sym::STEP_X),
+                    super::pixel_ops::obj_num(o, sym::STEP_Y),
+                )
+            });
+        let (sb_x, sb_y) = self
+            .obj(cb)
+            .filter(|o| o.kind.is_movable())
+            .map_or((0.0, 0.0), |o| {
+                (
+                    super::pixel_ops::obj_num(o, sym::STEP_X),
+                    super::pixel_ops::obj_num(o, sym::STEP_Y),
+                )
+            });
+        if sa_x == 0.0 && sa_y == 0.0 && sb_x == 0.0 && sb_y == 0.0 {
+            return Value::Num(crate::world::dir_between(p, q) as f32);
+        }
+        let (tw, th) = self.tile_size_f64();
+        let dx = f64::from(q.0 - p.0) * tw + sb_x - sa_x;
+        let dy = f64::from(q.1 - p.1) * th + sb_y - sa_y;
+        if dx == 0.0 && dy == 0.0 {
+            return Value::Num(0.0);
+        }
+        const OCTANT_RATIO: f64 = 2.4142135;
+        let adx = dx.abs();
+        let ady = dy.abs();
+        let dir = if adx > ady * OCTANT_RATIO {
+            if dx > 0.0 { 4 } else { 8 }
+        } else if ady > adx * OCTANT_RATIO {
+            if dy > 0.0 { 1 } else { 2 }
+        } else {
+            (if dx > 0.0 { 4 } else { 8 }) | (if dy > 0.0 { 1 } else { 2 })
+        };
+        Value::Num(dir as f32)
+    }
+
+    /// Append any oversized atoms on `center`'s Z-level whose transformed AABB overlaps
+    /// the query pixel rectangle `[center_px - rx*tw - tw/2 .. center_px + rx*tw + tw/2]`.
+    /// Fast-paths with zero allocations when no oversized atoms exist on `cz`.
+    fn append_oversized_spatial(
+        &self,
+        name: &str,
+        center: ObjId,
+        rx: i32,
+        ry: i32,
+        exclude_center: bool,
+        atoms: &mut Vec<ObjId>,
+    ) {
+        if self.ext.oversized_entries.is_empty()
+            || rx < 0
+            || ry < 0
+            || !crate::world::player_pixel_movement_enabled()
+        {
+            return;
+        }
+        let Some(origin) = self.obj(center) else { return };
+        let (cx, cy, cz) = if origin.kind == Kind::Turf {
+            origin.xyz
+        } else {
+            let Some(loc_id) = origin.loc else { return };
+            let Some(loc) = self.obj(loc_id) else { return };
+            if loc.kind != Kind::Turf {
+                return;
+            }
+            loc.xyz
+        };
+        if !self.ext.oversized_chunks.get(&cz).is_some_and(|m| !m.is_empty()) {
+            return;
+        }
+
+        let (tw, th) = self.tile_size_f64();
+        let (sa_x, sa_y) = if origin.kind.is_movable() {
+            (
+                super::pixel_ops::obj_num(origin, sym::STEP_X),
+                super::pixel_ops::obj_num(origin, sym::STEP_Y),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let center_px = f64::from(cx - 1) * tw + sa_x;
+        let center_py = f64::from(cy - 1) * th + sa_y;
+        let qx1 = center_px - f64::from(rx) * tw - tw * 0.5;
+        let qy1 = center_py - f64::from(ry) * th - th * 0.5;
+        let qx2 = center_px + f64::from(rx) * tw + tw * 0.5;
+        let qy2 = center_py + f64::from(ry) * th + th * 0.5;
+        let query_rect = [qx1, qy1, qx2, qy2];
+
+        let min_tx = (qx1 / tw + 0.5).floor().clamp(-100_000_000.0, 100_000_000.0) as i32;
+        let min_ty = (qy1 / th + 0.5).floor().clamp(-100_000_000.0, 100_000_000.0) as i32;
+        let max_tx = (qx2 / tw + 1.5).ceil().clamp(-100_000_000.0, 100_000_000.0) as i32;
+        let max_ty = (qy2 / th + 1.5).ceil().clamp(-100_000_000.0, 100_000_000.0) as i32;
+
+        let candidates = self.collect_oversized_in_tile_aabb(cz, min_tx, min_ty, max_tx, max_ty);
+        if candidates.is_empty() {
+            return;
+        }
+
+        let is_hearers = matches!(name, "hearers" | "ohearers");
+        let is_view = matches!(name, "view" | "oview");
+        let center_is_mob = origin.kind == Kind::Mob;
+        let (sight, see_invis, need_los) = if is_view {
+            if center_is_mob {
+                let sight = self.mob_sight_flags(center);
+                let see_invis = self.mob_see_invisible(center);
+                let bypass_los = (sight & SIGHT_SEE_THRU != 0)
+                    || (sight & SIGHT_SEE_ALL_MATTER == SIGHT_SEE_ALL_MATTER);
+                (sight, see_invis, !bypass_los)
+            } else {
+                (0, 0.0, true)
+            }
+        } else if is_hearers {
+            (0, 0.0, true)
+        } else {
+            (0, 0.0, false)
+        };
+
+        let mut seen_los: Option<std::rc::Rc<[bool]>> = None;
+        let mut existing: Option<crate::fast::HashSet<ObjId>> = None;
+        let width = 2 * rx + 1;
+
+        for id in candidates {
+            if exclude_center && id == center {
+                continue;
+            }
+            let Some(obj) = self.obj(id) else { continue };
+            if is_hearers {
+                if obj.kind != Kind::Mob {
+                    continue;
+                }
+            } else if is_view && center_is_mob {
+                if !self.mob_can_see_atom(center, id, sight, see_invis) {
+                    continue;
+                }
+            } else if self.atom_invisibility(id) > 100.0 {
+                continue;
+            }
+
+            let Some(&entry) = self.ext.oversized_entries.get(&id) else { continue };
+            let ax = f64::from(entry.x - 1) * tw + super::pixel_ops::obj_num(obj, sym::STEP_X);
+            let ay = f64::from(entry.y - 1) * th + super::pixel_ops::obj_num(obj, sym::STEP_Y);
+            let aabb = self.atom_spatial_aabb(id, ax, ay, tw, th);
+            if !super::pixel_ops::boxes_overlap(query_rect, aabb) {
+                continue;
+            }
+
+            if need_los {
+                let los = seen_los.get_or_insert_with(|| self.line_of_sight(cx, cy, cz, rx, ry));
+                let ox1 = aabb[0].max(qx1);
+                let oy1 = aabb[1].max(qy1);
+                let ox2 = aabb[2].min(qx2);
+                let oy2 = aabb[3].min(qy2);
+                let mut tx_lo = ((ox1 / tw + 0.5).floor() as i32 + 1).clamp(cx - rx, cx + rx);
+                let mut tx_hi = ((ox2 / tw + 1.5).ceil() as i32 - 1).clamp(cx - rx, cx + rx);
+                if tx_lo > tx_hi {
+                    std::mem::swap(&mut tx_lo, &mut tx_hi);
+                }
+                let mut ty_lo = ((oy1 / th + 0.5).floor() as i32 + 1).clamp(cy - ry, cy + ry);
+                let mut ty_hi = ((oy2 / th + 1.5).ceil() as i32 - 1).clamp(cy - ry, cy + ry);
+                if ty_lo > ty_hi {
+                    std::mem::swap(&mut ty_lo, &mut ty_hi);
+                }
+                let mut any_visible = false;
+                'los: for ty in ty_lo..=ty_hi {
+                    let row = (ty - cy + ry) * width;
+                    for tx in tx_lo..=tx_hi {
+                        if los[(row + (tx - cx + rx)) as usize] {
+                            any_visible = true;
+                            break 'los;
+                        }
+                    }
+                }
+                if !any_visible {
+                    continue;
+                }
+            }
+
+            let already_present = if atoms.len() <= 32 && existing.is_none() {
+                atoms.contains(&id)
+            } else {
+                let set = existing.get_or_insert_with(|| atoms.iter().copied().collect());
+                !set.insert(id)
+            };
+            if !already_present {
+                atoms.push(id);
+            }
+        }
+    }
+
     fn spatial_query(&self, name: &str, center: ObjId, rx: i32, ry: i32) -> Vec<ObjId> {
         let exclude_center = name.starts_with('o');
         match name {
             "range" | "orange" => {
                 let mut atoms = self.atoms_in_view(center, rx, ry, exclude_center, false);
                 atoms.retain(|&x| self.atom_invisibility(x) <= 100.0);
+                self.append_oversized_spatial(name, center, rx, ry, exclude_center, &mut atoms);
                 atoms
             }
             "view" | "oview" => {
@@ -173,16 +557,19 @@ impl Vm {
                         self.atoms_in_pure_los(center, rx, ry, exclude_center)
                     };
                     atoms.retain(|&x| self.mob_can_see_atom(center, x, sight, see_invis));
+                    self.append_oversized_spatial(name, center, rx, ry, exclude_center, &mut atoms);
                     atoms
                 } else {
                     let mut atoms = self.atoms_in_pure_los(center, rx, ry, exclude_center);
                     atoms.retain(|&x| self.atom_invisibility(x) <= 100.0);
+                    self.append_oversized_spatial(name, center, rx, ry, exclude_center, &mut atoms);
                     atoms
                 }
             }
             "hearers" | "ohearers" => {
                 let mut atoms = self.atoms_in_pure_los(center, rx, ry, exclude_center);
                 atoms.retain(|&x| self.obj(x).is_some_and(|o| o.kind == Kind::Mob));
+                self.append_oversized_spatial(name, center, rx, ry, exclude_center, &mut atoms);
                 atoms
             }
             "viewers" | "oviewers" => {
@@ -474,14 +861,8 @@ impl Vm {
 
     pub(crate) fn global_movement(&mut self, f: &mut Frame, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         Ok(Some(match name {
-            "get_dist" => match (arg(&a, 0).as_ref().and_then(|x| self.coords(x)), arg(&a, 1).as_ref().and_then(|x| self.coords(x))) {
-                (Some(p), Some(q)) => Value::Num(((p.0 - q.0).abs()).max((p.1 - q.1).abs()) as f32),
-                _ => Value::Num(-1.0),
-            },
-            "get_dir" => match (arg(&a, 0).as_ref().and_then(|x| self.coords(x)), arg(&a, 1).as_ref().and_then(|x| self.coords(x))) {
-                (Some(p), Some(q)) => Value::Num(crate::world::dir_between(p, q) as f32),
-                _ => Value::Num(0.0),
-            },
+            "get_dist" => self.native_get_dist(a),
+            "get_dir" => self.native_get_dir(a),
             "get_step" => self.native_get_step(a),
             "step_rand" => {
                 let Some(id) = a.first().and_then(Value::as_ref) else {
@@ -863,5 +1244,463 @@ mod tests {
             "non-dense bot fleeing with get_step_away must not step into dense wall {:?}",
             vm.coords(away)
         );
+    }
+
+    fn list_refs(v: &Value) -> Vec<ObjId> {
+        let Value::List(l) = v else { panic!("expected list, got {v:?}") };
+        l.borrow().items.iter().map(|x| x.as_ref().expect("expected ref")).collect()
+    }
+
+    #[test]
+    fn pixel_aware_get_dist_boundaries_turf_parity_scaling_wall_mount_and_escape_hatch() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 12
+    maxy = 12
+    maxz = 2
+/mob/actor
+/obj/prop
+/obj/item
+/obj/wide_door
+    bound_width = 64
+    bound_height = 32
+"#,
+        );
+        let dist = |vm: &mut Vm, a: ObjId, b: ObjId| {
+            call_global(vm, "get_dist", &[Value::Ref(a), Value::Ref(b)]).as_num().unwrap()
+        };
+        let gdist = |vm: &mut Vm, a: ObjId, b: ObjId| {
+            call_global(vm, "dmrun_grid_dist", &[Value::Ref(a), Value::Ref(b)]).as_num().unwrap()
+        };
+
+        let t33 = *vm.grid.get(&(3, 3, 1)).unwrap();
+        let t43 = *vm.grid.get(&(4, 3, 1)).unwrap();
+        let t53 = *vm.grid.get(&(5, 3, 1)).unwrap();
+
+        let mob_ty = vm.find_type("/mob/actor").unwrap();
+        let prop_ty = vm.find_type("/obj/prop").unwrap();
+        let item_ty = vm.find_type("/obj/item").unwrap();
+
+        let a = vm.instantiate(mob_ty).unwrap();
+        let b = vm.instantiate(mob_ty).unwrap();
+        let unplaced = vm.instantiate(item_ty).unwrap();
+        assert_eq!(dist(&mut vm, a, unplaced), -1.0);
+        assert_eq!(gdist(&mut vm, a, unplaced), -1.0);
+        assert_eq!(dist(&mut vm, unplaced, unplaced), -1.0);
+
+        // 1. Turf-vs-turf strict grid parity even when movables on those turfs have large step_x/y.
+        vm.relocate(a, Some(t33));
+        vm.relocate(b, Some(t43));
+        vm.set_var(&Value::Ref(a), "step_x", Value::Num(-15.0)).unwrap();
+        vm.set_var(&Value::Ref(a), "step_y", Value::Num(-15.0)).unwrap();
+        vm.set_var(&Value::Ref(b), "step_x", Value::Num(15.0)).unwrap();
+        vm.set_var(&Value::Ref(b), "step_y", Value::Num(15.0)).unwrap();
+        assert_eq!(dist(&mut vm, t33, t33), 0.0);
+        assert_eq!(dist(&mut vm, t33, t43), 1.0);
+        assert_eq!(dist(&mut vm, t33, t53), 2.0);
+
+        // 2. Opposite far edges of adjacent tiles (62px apart) -> get_dist == 2, dmrun_grid_dist == 1!
+        assert_eq!(dist(&mut vm, a, b), 2.0);
+        assert_eq!(gdist(&mut vm, a, b), 1.0);
+
+        // 3. Exact boundary tests (tw = 32):
+        //    0..=16px -> 0, 17..=48px -> 1, 49..=80px -> 2, exact multiples k*32 -> k.
+        vm.relocate(a, Some(t33));
+        vm.relocate(b, Some(t33));
+        vm.set_var(&Value::Ref(a), "step_y", Value::Num(0.0)).unwrap();
+        vm.set_var(&Value::Ref(b), "step_y", Value::Num(0.0)).unwrap();
+        // 16px on same turf -> 0
+        vm.set_var(&Value::Ref(a), "step_x", Value::Num(-8.0)).unwrap();
+        vm.set_var(&Value::Ref(b), "step_x", Value::Num(8.0)).unwrap();
+        assert_eq!(dist(&mut vm, a, b), 0.0);
+        assert_eq!(gdist(&mut vm, a, b), 0.0);
+        // 17px on same turf -> 1 (grid_dist still 0!)
+        vm.set_var(&Value::Ref(b), "step_x", Value::Num(9.0)).unwrap();
+        assert_eq!(dist(&mut vm, a, b), 1.0);
+        assert_eq!(gdist(&mut vm, a, b), 0.0);
+
+        // Adjacent tiles (3,3) and (4,3):
+        vm.relocate(b, Some(t43));
+        // 48px seam-straddle melee reach -> 1!
+        vm.set_var(&Value::Ref(a), "step_x", Value::Num(-8.0)).unwrap();
+        vm.set_var(&Value::Ref(b), "step_x", Value::Num(8.0)).unwrap();
+        assert_eq!(dist(&mut vm, a, b), 1.0);
+        // 49px -> 2!
+        vm.set_var(&Value::Ref(a), "step_x", Value::Num(-9.0)).unwrap();
+        assert_eq!(dist(&mut vm, a, b), 2.0);
+        assert_eq!(gdist(&mut vm, a, b), 1.0);
+
+        // Exact multiples (0, 32, 64, 96) with equal non-zero step offsets -> 0, 1, 2, 3.
+        for k in 0..=3 {
+            let tk = *vm.grid.get(&(3 + k, 3, 1)).unwrap();
+            vm.relocate(b, Some(tk));
+            vm.set_var(&Value::Ref(a), "step_x", Value::Num(6.0)).unwrap();
+            vm.set_var(&Value::Ref(b), "step_x", Value::Num(6.0)).unwrap();
+            assert_eq!(dist(&mut vm, a, b), k as f32, "exact multiple k={k}");
+        }
+
+        // Contained item inherits its carrier's pixel position and has distance 0 to its carrier.
+        let held = vm.instantiate(item_ty).unwrap();
+        vm.relocate(held, Some(a));
+        assert_eq!(dist(&mut vm, a, held), 0.0);
+        vm.relocate(b, Some(t43));
+        vm.set_var(&Value::Ref(a), "step_x", Value::Num(-15.0)).unwrap();
+        vm.set_var(&Value::Ref(b), "step_x", Value::Num(15.0)).unwrap();
+        assert_eq!(dist(&mut vm, held, b), 2.0);
+
+        // Cross-Z preserves classic XY Chebyshev fallback cleanly.
+        let t43_z2 = *vm.grid.get(&(4, 3, 2)).unwrap();
+        vm.relocate(b, Some(t43_z2));
+        assert_eq!(dist(&mut vm, a, b), 1.0);
+
+        // 4. Oversized 4x transform AABB edge distance vs normal mob.
+        let giant = vm.instantiate(prop_ty).unwrap();
+        let t63 = *vm.grid.get(&(6, 3, 1)).unwrap();
+        vm.relocate(giant, Some(t63));
+        let scale4 = vm.new_matrix([4.0, 0.0, 0.0, 0.0, 4.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(giant), "transform", scale4).unwrap();
+        vm.set_var(&Value::Ref(a), "step_x", Value::Num(0.0)).unwrap();
+        vm.set_var(&Value::Ref(a), "step_y", Value::Num(0.0)).unwrap();
+        // Giant at (6,3) with 4x scale has body [cx-64..cx+64], shrunk core [cx-48..cx+48]:
+        //   x=5 (32px from center, inside body) -> 0
+        //   x=4 (64px from center, touching edge, 16px core gap) -> 0
+        //   x=3 (96px from center, 48px core gap) -> 1 (while grid_dist == 3!)
+        //   x=2 (128px from center, 80px core gap) -> 2
+        //   x=1 (160px from center, 112px core gap) -> 3
+        let expected_giant = [(5, 0.0), (4, 0.0), (3, 1.0), (2, 2.0), (1, 3.0)];
+        for (px, exp) in expected_giant {
+            let t = *vm.grid.get(&(px, 3, 1)).unwrap();
+            vm.relocate(a, Some(t));
+            assert_eq!(dist(&mut vm, a, giant), exp, "4x giant from x={px}");
+        }
+        vm.relocate(a, Some(t33));
+        assert_eq!(gdist(&mut vm, a, giant), 3.0);
+
+        // 5. Scaled-down (0.5x) mob uses center distance so adjacent tile stays 1 (not 2).
+        let tiny = vm.instantiate(mob_ty).unwrap();
+        vm.relocate(tiny, Some(t43));
+        let scale_half = vm.new_matrix([0.5, 0.0, 0.0, 0.0, 0.5, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(tiny), "transform", scale_half).unwrap();
+        vm.relocate(a, Some(t33));
+        assert_eq!(dist(&mut vm, a, tiny), 1.0);
+
+        // 6. Multi-tile bound_width=64 door occupying (5,3) and (6,3).
+        let door = vm.instantiate(vm.find_type("/obj/wide_door").unwrap()).unwrap();
+        vm.relocate(door, Some(t53));
+        vm.relocate(a, Some(t63));
+        assert_eq!(dist(&mut vm, a, door), 0.0);
+        let t73 = *vm.grid.get(&(7, 3, 1)).unwrap();
+        vm.relocate(a, Some(t73));
+        assert_eq!(dist(&mut vm, a, door), 1.0);
+        let t83 = *vm.grid.get(&(8, 3, 1)).unwrap();
+        vm.relocate(a, Some(t83));
+        assert_eq!(dist(&mut vm, a, door), 2.0);
+
+        // 7. Wall-mounted fixtures (|pixel_y| >= 20, e.g. APC on (5,5) mounted on north wall (5,6))
+        //    must NOT leak get_dist <= 1 to players standing behind the wall at (5,7), while keeping
+        //    normal 0/1 reach on the mounting room side.
+        let apc = vm.instantiate(prop_ty).unwrap();
+        let t55 = *vm.grid.get(&(5, 5, 1)).unwrap();
+        let t54 = *vm.grid.get(&(5, 4, 1)).unwrap();
+        let t56 = *vm.grid.get(&(5, 6, 1)).unwrap();
+        let t57 = *vm.grid.get(&(5, 7, 1)).unwrap();
+        vm.relocate(apc, Some(t55));
+        vm.set_var(&Value::Ref(apc), "pixel_y", Value::Num(24.0)).unwrap();
+        vm.relocate(a, Some(t55));
+        assert_eq!(dist(&mut vm, a, apc), 0.0);
+        vm.relocate(a, Some(t54));
+        assert_eq!(dist(&mut vm, a, apc), 1.0);
+        vm.relocate(a, Some(t56));
+        assert_eq!(dist(&mut vm, a, apc), 1.0);
+        vm.relocate(a, Some(t57));
+        assert_eq!(dist(&mut vm, a, apc), 2.0);
+        assert_eq!(gdist(&mut vm, a, apc), 2.0);
+    }
+
+    #[test]
+    fn pixel_aware_get_dir_subtile_octants_turf_parity_and_escape_hatch() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 10
+    maxy = 10
+    maxz = 2
+/mob/actor
+"#,
+        );
+        let dir = |vm: &mut Vm, a: ObjId, b: ObjId| {
+            call_global(vm, "get_dir", &[Value::Ref(a), Value::Ref(b)]).as_num().unwrap() as i32
+        };
+        let gdir = |vm: &mut Vm, a: ObjId, b: ObjId| {
+            call_global(vm, "dmrun_grid_dir", &[Value::Ref(a), Value::Ref(b)]).as_num().unwrap() as i32
+        };
+
+        let mob_ty = vm.find_type("/mob/actor").unwrap();
+        let a = vm.instantiate(mob_ty).unwrap();
+        let b = vm.instantiate(mob_ty).unwrap();
+
+        let t11 = *vm.grid.get(&(1, 1, 1)).unwrap();
+        let t52 = *vm.grid.get(&(5, 2, 1)).unwrap();
+        let t44 = *vm.grid.get(&(4, 4, 1)).unwrap();
+
+        // 1. Turf-vs-turf and zero-offset movables preserve classic BYOND dir_between (NE=5 for (1,1)->(5,2)).
+        vm.relocate(a, Some(t11));
+        vm.relocate(b, Some(t52));
+        assert_eq!(dir(&mut vm, t11, t52), 5);
+        assert_eq!(dir(&mut vm, a, b), 5);
+        assert_eq!(gdir(&mut vm, a, b), 5);
+
+        // Even when movables on turfs have step offsets, turf-vs-turf stays strictly classic grid.
+        vm.set_var(&Value::Ref(a), "step_x", Value::Num(2.0)).unwrap();
+        assert_eq!(dir(&mut vm, t11, t52), 5);
+        // Meanwhile pixel-shifted movables use octant boundaries (dx=126, dy=32 -> EAST=4),
+        // while dmrun_grid_dir returns classic NORTHEAST=5.
+        assert_eq!(dir(&mut vm, a, b), 4);
+        assert_eq!(gdir(&mut vm, a, b), 5);
+
+        // 2. Same-turf sub-tile direction returns true bearing instead of 0.
+        vm.relocate(a, Some(t44));
+        vm.relocate(b, Some(t44));
+        let same_turf_cases = [
+            ((-8.0, 0.0), (8.0, 0.0), 4),   // EAST
+            ((8.0, 0.0), (-8.0, 0.0), 8),   // WEST
+            ((0.0, -8.0), (0.0, 8.0), 1),   // NORTH
+            ((0.0, 8.0), (0.0, -8.0), 2),   // SOUTH
+            ((-6.0, -6.0), (6.0, 6.0), 5),  // NORTHEAST
+            ((6.0, 6.0), (-6.0, -6.0), 10), // SOUTHWEST
+            ((-6.0, 6.0), (6.0, -6.0), 6),  // SOUTHEAST
+            ((6.0, -6.0), (-6.0, 6.0), 9),  // NORTHWEST
+            ((5.0, 5.0), (5.0, 5.0), 0),    // exact same pixel -> 0
+        ];
+        for ((ax, ay), (bx, by), expected) in same_turf_cases {
+            vm.set_var(&Value::Ref(a), "step_x", Value::Num(ax)).unwrap();
+            vm.set_var(&Value::Ref(a), "step_y", Value::Num(ay)).unwrap();
+            vm.set_var(&Value::Ref(b), "step_x", Value::Num(bx)).unwrap();
+            vm.set_var(&Value::Ref(b), "step_y", Value::Num(by)).unwrap();
+            assert_eq!(dir(&mut vm, a, b), expected, "same-turf ({ax},{ay})->({bx},{by})");
+            assert_eq!(gdir(&mut vm, a, b), 0, "dmrun_grid_dir same-turf must be 0");
+        }
+
+        // 3. Octant boundaries (tan(22.5 deg) = 1 / 2.4142135):
+        //    (dx=25, dy=10) -> EAST (4); (dx=24, dy=10) -> NORTHEAST (5)
+        //    (dx=10, dy=25) -> NORTH (1); (dx=10, dy=24) -> NORTHEAST (5)
+        let octant_cases = [
+            ((-12.0, -5.0), (13.0, 5.0), 4),    // dx=25, dy=10 -> EAST
+            ((-12.0, -5.0), (12.0, 5.0), 5),    // dx=24, dy=10 -> NORTHEAST
+            ((-5.0, -12.0), (5.0, 13.0), 1),    // dx=10, dy=25 -> NORTH
+            ((-5.0, -12.0), (5.0, 12.0), 5),    // dx=10, dy=24 -> NORTHEAST
+            ((12.0, 5.0), (-13.0, -5.0), 8),    // dx=-25, dy=-10 -> WEST
+            ((12.0, 5.0), (-12.0, -5.0), 10),   // dx=-24, dy=-10 -> SOUTHWEST
+        ];
+        for ((ax, ay), (bx, by), expected) in octant_cases {
+            vm.set_var(&Value::Ref(a), "step_x", Value::Num(ax)).unwrap();
+            vm.set_var(&Value::Ref(a), "step_y", Value::Num(ay)).unwrap();
+            vm.set_var(&Value::Ref(b), "step_x", Value::Num(bx)).unwrap();
+            vm.set_var(&Value::Ref(b), "step_y", Value::Num(by)).unwrap();
+            assert_eq!(dir(&mut vm, a, b), expected, "octant ({ax},{ay})->({bx},{by})");
+        }
+
+        // 4. All 8 exact grid neighbor directions with equal non-zero step offsets match classic BYOND.
+        vm.set_var(&Value::Ref(a), "step_x", Value::Num(4.0)).unwrap();
+        vm.set_var(&Value::Ref(a), "step_y", Value::Num(-4.0)).unwrap();
+        vm.set_var(&Value::Ref(b), "step_x", Value::Num(4.0)).unwrap();
+        vm.set_var(&Value::Ref(b), "step_y", Value::Num(-4.0)).unwrap();
+        for d in [1, 2, 4, 8, 5, 6, 9, 10] {
+            let (ox, oy) = crate::world::dir_offset(d);
+            let nt = *vm.grid.get(&(4 + ox, 4 + oy, 1)).unwrap();
+            vm.relocate(b, Some(nt));
+            assert_eq!(dir(&mut vm, a, b), d, "grid dir {d}");
+        }
+
+        // 5. Cross-Z falls back to classic dir_between.
+        let t52_z2 = *vm.grid.get(&(5, 2, 2)).unwrap();
+        vm.relocate(a, Some(t11));
+        vm.relocate(b, Some(t52_z2));
+        assert_eq!(dir(&mut vm, a, b), 5);
+    }
+
+    #[test]
+    fn spatial_query_includes_oversized_atoms_with_dedup_los_invisibility_and_kinds() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 15
+    maxy = 15
+    maxz = 2
+/mob/viewer
+/mob/giant_mob
+/obj/giant_obj
+/obj/held_item
+/obj/wide_door
+    bound_width = 64
+    bound_height = 32
+"#,
+        );
+        let query = |vm: &mut Vm, name: &str, dist: f32, center: ObjId| {
+            list_refs(&call_global(vm, name, &[Value::Num(dist), Value::Ref(center)]))
+        };
+        let count_of = |list: &[ObjId], target: ObjId| list.iter().filter(|&&id| id == target).count();
+
+        let t55 = *vm.grid.get(&(5, 5, 1)).unwrap();
+        let t85 = *vm.grid.get(&(8, 5, 1)).unwrap();
+        let t58 = *vm.grid.get(&(5, 8, 1)).unwrap();
+        let t13_5 = *vm.grid.get(&(13, 5, 1)).unwrap();
+        let t85_z2 = *vm.grid.get(&(8, 5, 2)).unwrap();
+
+        let viewer = vm.instantiate(vm.find_type("/mob/viewer").unwrap()).unwrap();
+        let g_mob = vm.instantiate(vm.find_type("/mob/giant_mob").unwrap()).unwrap();
+        let g_obj = vm.instantiate(vm.find_type("/obj/giant_obj").unwrap()).unwrap();
+        let g_far = vm.instantiate(vm.find_type("/mob/giant_mob").unwrap()).unwrap();
+        let g_z2 = vm.instantiate(vm.find_type("/mob/giant_mob").unwrap()).unwrap();
+        let held = vm.instantiate(vm.find_type("/obj/held_item").unwrap()).unwrap();
+
+        vm.relocate(viewer, Some(t55));
+        vm.relocate(g_mob, Some(t85));
+        vm.relocate(g_obj, Some(t58));
+        vm.relocate(g_far, Some(t13_5));
+        vm.relocate(g_z2, Some(t85_z2));
+        vm.relocate(held, Some(viewer));
+
+        // Before scaling: centers at (8,5) and (5,8) are 3 tiles away -> NOT in range(1).
+        assert_eq!(count_of(&query(&mut vm, "range", 1.0, viewer), g_mob), 0);
+        assert_eq!(count_of(&query(&mut vm, "range", 1.0, viewer), g_obj), 0);
+
+        // Apply 4x transform (body half-extent = 64px = 2 tiles -> reaches from (8,5) into (6,5) inside range(1)!).
+        let scale4 = vm.new_matrix([4.0, 0.0, 0.0, 0.0, 4.0, 0.0]).unwrap();
+        for id in [g_mob, g_obj, g_far, g_z2] {
+            vm.set_var(&Value::Ref(id), "transform", scale4.clone()).unwrap();
+        }
+
+        // 1. range(1) & orange(1) include overlapping 4x giants, exclude far and other-Z giants, with no duplicates.
+        for qname in ["range", "orange", "view", "oview"] {
+            let res = query(&mut vm, qname, 1.0, viewer);
+            assert_eq!(count_of(&res, g_mob), 1, "{qname}(1) must include overlapping 4x mob once");
+            assert_eq!(count_of(&res, g_obj), 1, "{qname}(1) must include overlapping 4x obj once");
+            assert_eq!(count_of(&res, g_far), 0, "{qname}(1) must exclude non-overlapping far 4x mob");
+            assert_eq!(count_of(&res, g_z2), 0, "{qname}(1) must exclude other-Z 4x mob");
+        }
+
+        // 2. hearers(1) & ohearers(1) include 4x mob only (never obj).
+        for qname in ["hearers", "ohearers"] {
+            let res = query(&mut vm, qname, 1.0, viewer);
+            assert_eq!(count_of(&res, g_mob), 1, "{qname}(1) must include overlapping 4x mob");
+            assert_eq!(count_of(&res, g_obj), 0, "{qname}(1) must exclude 4x obj");
+        }
+
+        // 3. exclude_center and deduplication when center IS the oversized atom or already within rx.
+        assert_eq!(count_of(&query(&mut vm, "orange", 1.0, g_mob), g_mob), 0);
+        assert_eq!(count_of(&query(&mut vm, "oview", 1.0, g_mob), g_mob), 0);
+        assert_eq!(count_of(&query(&mut vm, "ohearers", 1.0, g_mob), g_mob), 0);
+        assert_eq!(count_of(&query(&mut vm, "range", 1.0, g_mob), g_mob), 1);
+        assert_eq!(count_of(&query(&mut vm, "range", 4.0, viewer), g_mob), 1, "already-in-grid giant must not duplicate");
+
+        // 4. Invisibility rules: invisibility > 100 excluded from range/view; invisibility = 50 obeys see_invisible in view, still in hearers.
+        vm.set_var(&Value::Ref(g_obj), "invisibility", Value::Num(101.0)).unwrap();
+        assert_eq!(count_of(&query(&mut vm, "range", 1.0, viewer), g_obj), 0);
+        assert_eq!(count_of(&query(&mut vm, "view", 1.0, viewer), g_obj), 0);
+
+        vm.set_var(&Value::Ref(g_mob), "invisibility", Value::Num(50.0)).unwrap();
+        assert_eq!(count_of(&query(&mut vm, "range", 1.0, viewer), g_mob), 1);
+        assert_eq!(count_of(&query(&mut vm, "view", 1.0, viewer), g_mob), 0);
+        assert_eq!(count_of(&query(&mut vm, "hearers", 1.0, viewer), g_mob), 1);
+        vm.set_var(&Value::Ref(viewer), "see_invisible", Value::Num(50.0)).unwrap();
+        assert_eq!(count_of(&query(&mut vm, "view", 1.0, viewer), g_mob), 1);
+        vm.set_var(&Value::Ref(g_mob), "invisibility", Value::Num(0.0)).unwrap();
+
+        // 5. Contained center must NOT pull in outside oversized atoms.
+        assert_eq!(count_of(&query(&mut vm, "range", 1.0, held), g_mob), 0);
+        assert_eq!(count_of(&query(&mut vm, "view", 1.0, held), g_mob), 0);
+
+        // 6. LOS occlusion: opaque wall column at x=6 blocks view/hearers for a 3x giant at (8,5) (body on x=7..=9),
+        //    while range() ignores LOS and SEE_THRU bypasses LOS in view().
+        let scale3 = vm.new_matrix([3.0, 0.0, 0.0, 0.0, 3.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(g_mob), "transform", scale3).unwrap();
+        for y in 1..=15 {
+            let wall = *vm.grid.get(&(6, y, 1)).unwrap();
+            vm.set_var(&Value::Ref(wall), "opacity", Value::Num(1.0)).unwrap();
+        }
+        assert_eq!(count_of(&query(&mut vm, "range", 2.0, viewer), g_mob), 1, "range ignores walls");
+        assert_eq!(count_of(&query(&mut vm, "view", 2.0, viewer), g_mob), 0, "view respects opaque wall LOS");
+        assert_eq!(count_of(&query(&mut vm, "hearers", 2.0, viewer), g_mob), 0, "hearers respects opaque wall LOS");
+        vm.set_var(&Value::Ref(viewer), "sight", Value::Num(SIGHT_SEE_THRU as f32)).unwrap();
+        assert_eq!(count_of(&query(&mut vm, "view", 2.0, viewer), g_mob), 1, "SEE_THRU bypasses wall LOS");
+
+        // 7. Multi-tile bound_width=64 door stays deduplicated against bound_locs.
+        let door = vm.instantiate(vm.find_type("/obj/wide_door").unwrap()).unwrap();
+        vm.relocate(door, Some(*vm.grid.get(&(4, 5, 1)).unwrap()));
+        assert_eq!(count_of(&query(&mut vm, "range", 3.0, viewer), door), 1);
+    }
+
+    #[test]
+    fn v4_spatial_builtins_work_in_tree_walker_and_bytecode_vm() {
+        for bytecode in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dme = root.path().join("v4_spatial_vm.dme");
+            std::fs::write(
+                &dme,
+                r#"
+/world
+    maxx = 12
+    maxy = 12
+    maxz = 1
+/mob/actor
+/obj/giant
+/var/global/res_ver
+/var/global/res_dist_px
+/var/global/res_dist_grid
+/var/global/res_dir_px
+/var/global/res_dir_grid
+/var/global/res_giant_in_range
+/var/global/res_giant_in_orange
+/var/global/res_giant_dist
+/world/New()
+    res_ver = dmrun_pixel_movement_enabled("pixel_ops_version")
+    var/mob/actor/A = new(locate(3, 3, 1))
+    var/mob/actor/B = new(locate(4, 3, 1))
+    A.step_x = -15
+    B.step_x = 15
+    res_dist_px = get_dist(A, B)
+    res_dist_grid = dmrun_grid_dist(A, B)
+    B.loc = locate(3, 3, 1)
+    A.step_x = -8
+    B.step_x = 8
+    res_dir_px = get_dir(A, B)
+    res_dir_grid = dmrun_grid_dir(A, B)
+    A.step_x = 0
+    var/obj/giant/G = new(locate(6, 3, 1))
+    var/matrix/M = matrix()
+    M.Scale(4)
+    G.transform = M
+    res_giant_in_range = (G in range(1, A))
+    res_giant_in_orange = (G in orange(1, A))
+    res_giant_dist = get_dist(A, G)
+"#,
+            )
+            .unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, root.path().to_path_buf(), Default::default());
+            vm.vm_enabled = bytecode;
+            vm.boot(&[]).unwrap();
+
+            let mut num = |name: &str| {
+                let sym = vm.syms.get(name).unwrap();
+                vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
+            };
+            assert_eq!(num("res_ver"), 4.0, "bytecode={bytecode}");
+            assert_eq!(num("res_dist_px"), 2.0, "bytecode={bytecode}");
+            assert_eq!(num("res_dist_grid"), 1.0, "bytecode={bytecode}");
+            assert_eq!(num("res_dir_px"), 4.0, "bytecode={bytecode}");
+            assert_eq!(num("res_dir_grid"), 0.0, "bytecode={bytecode}");
+            assert_eq!(num("res_giant_in_range"), 1.0, "bytecode={bytecode}");
+            assert_eq!(num("res_giant_in_orange"), 1.0, "bytecode={bytecode}");
+            assert_eq!(num("res_giant_dist"), 1.0, "bytecode={bytecode}");
+        }
     }
 }

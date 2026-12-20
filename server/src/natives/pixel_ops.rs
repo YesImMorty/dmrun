@@ -22,7 +22,7 @@ pub(crate) fn mat_is_oversized(m: Mat) -> bool {
 }
 
 #[inline]
-fn obj_num(o: &Obj, sym: Sym) -> f64 {
+pub(crate) fn obj_num(o: &Obj, sym: Sym) -> f64 {
     o.vars
         .get_sym(sym)
         .and_then(Value::as_num)
@@ -39,8 +39,41 @@ fn arg_finite_f64(a: &[Value], i: usize) -> Option<f64> {
 }
 
 #[inline]
-fn boxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+pub(crate) fn boxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+/// Shrink an AABB inward by half a tile `(tw/2, th/2)` clamped to its center,
+/// converting a visual/bounds AABB into the tile-center-equivalent core box so
+/// touching 1x1 tiles measure `tw` pixels apart while oversized bodies expand
+/// their core continuously past 1x1.
+#[inline]
+pub(crate) fn shrunk_core_aabb(aabb: [f64; 4], tw: f64, th: f64) -> [f64; 4] {
+    let cx = (aabb[0] + aabb[2]) * 0.5;
+    let cy = (aabb[1] + aabb[3]) * 0.5;
+    let ehw = ((aabb[2] - aabb[0]) * 0.5 - tw * 0.5).max(0.0);
+    let ehh = ((aabb[3] - aabb[1]) * 0.5 - th * 0.5).max(0.0);
+    [cx - ehw, cy - ehh, cx + ehw, cy + ehh]
+}
+
+/// Chebyshev (L-infinity) edge-to-edge gap between two axis-aligned boxes (`0.0` when overlapping).
+#[inline]
+pub(crate) fn aabb_cheb_dist(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let dx = if b[0] > a[2] {
+        b[0] - a[2]
+    } else if a[0] > b[2] {
+        a[0] - b[2]
+    } else {
+        0.0
+    };
+    let dy = if b[1] > a[3] {
+        b[1] - a[3]
+    } else if a[1] > b[3] {
+        a[1] - b[3]
+    } else {
+        0.0
+    };
+    dx.max(dy)
 }
 
 #[inline]
@@ -665,7 +698,7 @@ impl Vm {
 
     /// Walk up an atom's containment chain (up to 8 hops, matching `dmrun_pixel_carrier`)
     /// to find `(carrier_id, turf_xyz)`.
-    fn atom_carrier_and_turf(&self, id: ObjId) -> Option<(ObjId, (i32, i32, i32))> {
+    pub(crate) fn atom_carrier_and_turf(&self, id: ObjId) -> Option<(ObjId, (i32, i32, i32))> {
         let o = self.obj(id)?;
         if !o.kind.is_atom() || o.kind == Kind::Area {
             return None;
@@ -707,12 +740,69 @@ impl Vm {
         Some((f64::from(tx - 1) * 32.0 + sx, f64::from(ty - 1) * 32.0 + sy))
     }
 
-    fn atom_pixel_offset(&self, id: ObjId) -> (f64, f64) {
+    pub(crate) fn atom_pixel_offset(&self, id: ObjId) -> (f64, f64) {
         let Some(o) = self.obj(id) else { return (0.0, 0.0) };
         (
             obj_num(o, sym::PIXEL_X) + obj_num(o, sym::PIXEL_W),
             obj_num(o, sym::PIXEL_Y) + obj_num(o, sym::PIXEL_Z),
         )
+    }
+
+    /// Compute an atom's world-pixel AABB `[x1, y1, x2, y2]` centered at carrier pixel
+    /// coordinates `(cx, cy)` on a tile grid of size `(tw, th)`.
+    pub(crate) fn atom_spatial_aabb(&self, id: ObjId, cx: f64, cy: f64, tw: f64, th: f64) -> [f64; 4] {
+        let half_tw = tw * 0.5;
+        let half_th = th * 0.5;
+        let Some(obj) = self.obj(id) else {
+            return [cx - half_tw, cy - half_th, cx + half_tw, cy + half_th];
+        };
+        if obj.kind == Kind::Turf {
+            return [cx - half_tw, cy - half_th, cx + half_tw, cy + half_th];
+        }
+        let mat = self.atom_transform_mat(id);
+        let bw = obj
+            .vars
+            .get_sym(sym::BOUND_WIDTH)
+            .and_then(Value::as_num)
+            .filter(|v| v.is_finite())
+            .map_or(tw, f64::from);
+        let bh = obj
+            .vars
+            .get_sym(sym::BOUND_HEIGHT)
+            .and_then(Value::as_num)
+            .filter(|v| v.is_finite())
+            .map_or(th, f64::from);
+        if bw > tw || bh > th {
+            let bx = obj_num(obj, sym::BOUND_X);
+            let by = obj_num(obj, sym::BOUND_Y);
+            let lx1 = -half_tw + bx;
+            let ly1 = -half_th + by;
+            return transform_aabb([cx, cy], [lx1, ly1, lx1 + bw, ly1 + bh], mat, 512.0);
+        }
+        let (px, py) = self.atom_pixel_offset(id);
+        if let Some(mask) = self.atom_alpha_mask(id) {
+            if let Some([bx1, by1, bx2, by2]) = mask.bbox {
+                let hw = f64::from(mask.w) * 0.5;
+                let hh = f64::from(mask.h) * 0.5;
+                let pivot_x = cx - half_tw + hw + px;
+                let pivot_y = cy - half_th + hh + py;
+                let lx1 = f64::from(bx1 - 1) - hw;
+                let ly1 = f64::from(by1 - 1) - hh;
+                let lx2 = f64::from(bx2) - hw;
+                let ly2 = f64::from(by2) - hh;
+                return transform_aabb([pivot_x, pivot_y], [lx1, ly1, lx2, ly2], mat, 512.0);
+            }
+        }
+        let (iw, ih) = obj
+            .vars
+            .get_sym(sym::ICON)
+            .and_then(|v| self.icon_val_size_fast(v))
+            .map_or((tw, th), |(w, h)| (f64::from(w).max(tw), f64::from(h).max(th)));
+        let hw = iw * 0.5;
+        let hh = ih * 0.5;
+        let pivot_x = cx - half_tw + hw + px;
+        let pivot_y = cy - half_th + hh + py;
+        transform_aabb([pivot_x, pivot_y], [-hw, -hh, hw, hh], mat, 512.0)
     }
 
     fn atom_alpha_mask(&self, id: ObjId) -> Option<std::rc::Rc<AlphaMask>> {
@@ -963,6 +1053,73 @@ impl Vm {
         })
     }
 
+    /// Read-only spatial query for live turf-direct oversized movables on `z` whose
+    /// cached tile reach overlaps `[min_tx..=max_tx, min_ty..=max_ty]`.
+    pub(crate) fn collect_oversized_in_tile_aabb(
+        &self,
+        z: i32,
+        min_tx: i32,
+        min_ty: i32,
+        max_tx: i32,
+        max_ty: i32,
+    ) -> Vec<ObjId> {
+        let mut out = Vec::new();
+        if min_tx > max_tx || min_ty > max_ty || self.ext.oversized_entries.is_empty() {
+            return out;
+        }
+        let Some(z_chunks) = self.ext.oversized_chunks.get(&z) else {
+            return out;
+        };
+        if z_chunks.is_empty() {
+            return out;
+        }
+
+        let q_min_cx = min_tx >> 4;
+        let q_max_cx = max_tx >> 4;
+        let q_min_cy = min_ty >> 4;
+        let q_max_cy = max_ty >> 4;
+        let span_cx = i64::from(q_max_cx) - i64::from(q_min_cx) + 1;
+        let span_cy = i64::from(q_max_cy) - i64::from(q_min_cy) + 1;
+        let query_chunk_count = span_cx.saturating_mul(span_cy);
+
+        if query_chunk_count > (z_chunks.len() as i64).saturating_mul(2).max(16) {
+            if let Some(z_set) = self.ext.oversized_by_z.get(&z) {
+                for &id in z_set {
+                    let Some(&entry) = self.ext.oversized_entries.get(&id) else { continue };
+                    if entry.overlaps_tile_aabb(min_tx, min_ty, max_tx, max_ty)
+                        && self.is_live_turf_movable_on_z(id, z)
+                    {
+                        out.push(id);
+                    }
+                }
+            }
+        } else {
+            let multi_chunk_query = q_min_cx != q_max_cx || q_min_cy != q_max_cy;
+            let mut seen_multi: Option<crate::fast::HashSet<ObjId>> = None;
+            for cy in q_min_cy..=q_max_cy {
+                for cx in q_min_cx..=q_max_cx {
+                    let Some(bucket) = z_chunks.get(&(cx, cy)) else { continue };
+                    for &id in bucket {
+                        let Some(&entry) = self.ext.oversized_entries.get(&id) else { continue };
+                        if !entry.overlaps_tile_aabb(min_tx, min_ty, max_tx, max_ty) {
+                            continue;
+                        }
+                        if multi_chunk_query && entry.spans_multiple_chunks() {
+                            let set = seen_multi.get_or_insert_with(crate::fast::HashSet::default);
+                            if !set.insert(id) {
+                                continue;
+                            }
+                        }
+                        if self.is_live_turf_movable_on_z(id, z) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// `dmrun_native_oversized_atoms(z)`
     /// `dmrun_native_oversized_atoms(z, min_tx, min_ty, max_tx, max_ty)`
     pub(crate) fn native_oversized_atoms(&mut self, a: &[Value]) -> Value {
@@ -1180,7 +1337,7 @@ mod tests {
         };
         let expected_enabled = Value::bool(crate::world::player_pixel_movement_enabled());
         assert_eq!(get(&mut vm, "probe_zero").as_num(), expected_enabled.as_num());
-        assert_eq!(get(&mut vm, "probe_ver").as_num(), Some(3.0));
+        assert_eq!(get(&mut vm, "probe_ver").as_num(), Some(4.0));
         assert_eq!(get(&mut vm, "probe_other").as_num(), expected_enabled.as_num());
     }
 
@@ -1900,7 +2057,7 @@ mod tests {
                 let sym = vm.syms.get(name).unwrap();
                 vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
             };
-            assert_eq!(num("res_ver"), 3.0, "bytecode={bytecode}");
+            assert_eq!(num("res_ver"), 4.0, "bytecode={bytecode}");
             assert_eq!(num("res_alpha_w"), 9.0, "bytecode={bytecode}");
             assert_eq!(num("res_box_x1"), -5.0, "bytecode={bytecode}");
             assert_eq!(num("res_overlap_hit"), 1.0, "bytecode={bytecode}");
