@@ -1158,7 +1158,10 @@ fn trace_fog_ray(eye_center: vec2<f32>, dest: vec2<f32>, fog_dims: vec2<i32>, tu
         select(f32(cell.x), f32(cell.x + 1), d.x >= 0.0),
         select(f32(cell.y), f32(cell.y + 1), d.y >= 0.0),
     );
-    var t_max = abs((next_edge - orig) * inv_d);
+    var t_max = vec2<f32>(
+        select(1e6, abs((next_edge.x - orig.x) * inv_d.x), abs(d.x) > 1e-5),
+        select(1e6, abs((next_edge.y - orig.y) * inv_d.y), abs(d.y) > 1e-5),
+    );
     var t_cur = 0.0;
     var has_mov_hit = false;
     var mov_exit_t = 0.0;

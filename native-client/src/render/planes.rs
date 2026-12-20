@@ -4034,6 +4034,9 @@ impl WgpuCompositor {
                     cur = alt;
                 }
                 "outline" => {
+                    if f.size.is_some_and(|s| !s.is_finite() || s <= 0.0) {
+                        continue;
+                    }
                     let offset = self
                         .stage_post_slot(post_slot_cursor, build_outline_uniform(logical_size, f));
                     let src_key = BgTexKey::PlaneTarget(cur);

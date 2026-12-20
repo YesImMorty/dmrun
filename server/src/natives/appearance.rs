@@ -491,11 +491,26 @@ impl Vm {
         let mut pos = 0;
         for (name, value) in args {
             match name.as_deref() {
-                Some("time") => time = value.as_num().unwrap_or(0.0),
-                Some("loop") => loops = value.as_num().unwrap_or(1.0) as i32,
-                Some("easing") => easing = value.as_num().unwrap_or(0.0) as i32,
-                Some("flags") => flags = value.as_num().unwrap_or(0.0) as i32,
-                Some("delay") => delay = value.as_num().unwrap_or(0.0),
+                Some("time") => {
+                    time = value.as_num().unwrap_or(0.0);
+                    pos = pos.max(1);
+                }
+                Some("loop") => {
+                    loops = value.as_num().unwrap_or(1.0) as i32;
+                    pos = pos.max(2);
+                }
+                Some("easing") => {
+                    easing = value.as_num().unwrap_or(0.0) as i32;
+                    pos = pos.max(3);
+                }
+                Some("flags") => {
+                    flags = value.as_num().unwrap_or(0.0) as i32;
+                    pos = pos.max(4);
+                }
+                Some("delay") => {
+                    delay = value.as_num().unwrap_or(0.0);
+                    pos = pos.max(5);
+                }
                 Some("tag" | "command" | "space") => {}
                 Some(name) => changes.push((name.to_owned(), value)),
                 None if pos == 0 && target.is_none() && value.as_ref().is_some() => target = Some(value),
@@ -983,5 +998,43 @@ mod tests {
                 "vm={vm_enabled}"
             );
         }
+    }
+
+    #[test]
+    fn animate_positional_after_named_does_not_clobber_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("animate_named_pos.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+/mob/Login()
+    ..()
+    loc = locate(3, 3, 1)
+    animate(src, alpha = 255, time = 2, 129)
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let login = crate::net::Login {
+            key: "Animator".into(),
+            locale: "en".into(),
+            address: "127.0.0.1".into(),
+            token: String::new(),
+            cid: String::new(),
+            view_delta: false,
+        };
+        let client = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+        let mob = vm.get_var(&Value::Ref(client), "mob").unwrap().as_ref().unwrap();
+        let tracks = vm.ext.animations.get(&mob).expect("mob animation track");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].steps.len(), 1);
+        assert_eq!(tracks[0].steps[0].time, 2.0);
     }
 }

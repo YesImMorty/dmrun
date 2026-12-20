@@ -4208,7 +4208,12 @@ class Game extends InGameShellController {
       const list = planeOps.get(op.plane);
       if (list) list.push(op);
       else planeOps.set(op.plane, [op]);
-      if (op.target) spriteTargets.set(op.target, op);
+      if (op.target) {
+        const prev = spriteTargets.get(op.target);
+        if (!prev || prev.id === op.id || op.alpha > 0 || prev.alpha <= 0) {
+          spriteTargets.set(op.target, op);
+        }
+      }
       if (op.groupAnchor && op.group !== undefined) groupAnchors.set(op.group, op);
       // Only filters, named sources and unsupported blend modes require frame-local validation.
       if (op.filters?.length || op.source || gpuBlendFallback(op.blend)) checks.push(op);
@@ -4463,7 +4468,7 @@ class Game extends InGameShellController {
           if (typeof val === 'number' && !Number.isFinite(val)) delete (clone as Record<string, unknown>)[k];
         }
         if (clone.type === 'outline') {
-          clone.size = Math.min(16, Math.max(0, Math.ceil(clampNum(clone.size, 1, 16, 1))));
+          clone.size = Math.min(16, Math.max(0, Math.ceil(clampNum(clone.size, 0, 16, 1))));
           if (clone.size <= 0) continue;
         } else if (clone.type === 'drop_shadow') {
           clone.size = clampNum(clone.size, 0, 32, 0);
@@ -5173,13 +5178,17 @@ class Game extends InGameShellController {
           const gpuFilters = compiled.get(op.filters);
           const innerOps: GPUPlaneOperation[] = [];
           if (op.source && (targets.has(op.source) || (synthIds.has(op.source) && planes.has(synthIds.get(op.source)!)))) {
+            const isPlaneTarget = targets.has(op.source);
             const srcId = targets.get(op.source) ?? synthIds.get(op.source)!;
+            const srcPlane = planes.get(srcId);
             const colors = op.colors.map(colorMatrix).filter((m): m is Matrix => m !== null);
-            const unpanX = !overscanPlanes.has(srcId) && os ? OVERSCAN - this.snapPixel(this.cameraOffset[0],0) - phaseX : 0;
-            const unpanY = !overscanPlanes.has(srcId) && os ? OVERSCAN - this.snapPixel(this.cameraOffset[1],1) - phaseY : 0;
+            const unpanX = isPlaneTarget && !overscanPlanes.has(srcId) && os ? OVERSCAN - this.snapPixel(this.cameraOffset[0],0) - phaseX : 0;
+            const unpanY = isPlaneTarget && !overscanPlanes.has(srcId) && os ? OVERSCAN - this.snapPixel(this.cameraOffset[1],1) - phaseY : 0;
             innerOps.push({
               type: 'relay',
               source: srcId,
+              width: isPlaneTarget ? undefined : srcPlane?.width,
+              height: isPlaneTarget ? undefined : srcPlane?.height,
               blend: 0,
               colors,
               alpha: op.alpha,
@@ -5230,8 +5239,9 @@ class Game extends InGameShellController {
             srcId = synthIds.get(op.source);
           }
           if (srcId !== undefined && planes.has(srcId)) {
+            const isPlaneTarget = targets.has(op.source);
             const [rx, ry] = opBox(op, os);
-            const off = targets.has(op.source) ? undefined : synthOffsets.get(op.source);
+            const off = isPlaneTarget ? undefined : synthOffsets.get(op.source);
             const offX = off?.[0] ?? 0, offY = off?.[1] ?? 0;
             const ic = icon(op.icon);
             const srcPlane = planes.get(srcId)!;
@@ -5248,26 +5258,31 @@ class Game extends InGameShellController {
             let relayX = rx - ox + offX, relayY = ry - oy + offY;
             let relayW: number | undefined, relayH: number | undefined;
             let uv: [number, number, number, number] | undefined;
-            if (srcOs && os) {
-              relayX = -ox; relayY = -oy;
-              relayW = w + 2 * OVERSCAN; relayH = h + 2 * OVERSCAN;
-            } else if (srcOs && !os) {
-              const panX = this.snapPixel(this.cameraOffset[0],0) + (phase?.[0] ?? 0);
-              const panY = this.snapPixel(this.cameraOffset[1],1) + (phase?.[1] ?? 0);
-              const osW = w + 2 * OVERSCAN, osH = h + 2 * OVERSCAN;
-              relayX = -ox; relayY = -oy;
-              relayW = w; relayH = h;
-              uv = [(OVERSCAN - panX) / osW, (OVERSCAN - panY) / osH, (OVERSCAN - panX + w) / osW, (OVERSCAN - panY + h) / osH];
-            } else if (!srcOs && os) {
-              const panX = this.snapPixel(this.cameraOffset[0],0) + phaseX;
-              const panY = this.snapPixel(this.cameraOffset[1],1) + phaseY;
-              relayX = (op.abs ? op.abs[0] + op.px : 0) + OVERSCAN - panX - ox + offX;
-              relayY = (op.abs ? op.abs[1] + op.py : 0) + OVERSCAN - panY - oy + offY;
-              relayW = srcPlane.width ?? w;
-              relayH = srcPlane.height ?? h;
-            } else if (phase) {
-              const u = -phase[0] / w, v = -phase[1] / h;
-              uv = [u, v, 1 + u, 1 + v];
+            if (isPlaneTarget) {
+              if (srcOs && os) {
+                relayX = -ox; relayY = -oy;
+                relayW = w + 2 * OVERSCAN; relayH = h + 2 * OVERSCAN;
+              } else if (srcOs && !os) {
+                const panX = this.snapPixel(this.cameraOffset[0],0) + (phase?.[0] ?? 0);
+                const panY = this.snapPixel(this.cameraOffset[1],1) + (phase?.[1] ?? 0);
+                const osW = w + 2 * OVERSCAN, osH = h + 2 * OVERSCAN;
+                relayX = -ox; relayY = -oy;
+                relayW = w; relayH = h;
+                uv = [(OVERSCAN - panX) / osW, (OVERSCAN - panY) / osH, (OVERSCAN - panX + w) / osW, (OVERSCAN - panY + h) / osH];
+              } else if (!srcOs && os) {
+                const panX = this.snapPixel(this.cameraOffset[0],0) + phaseX;
+                const panY = this.snapPixel(this.cameraOffset[1],1) + phaseY;
+                relayX = (op.abs ? op.abs[0] + op.px : 0) + OVERSCAN - panX - ox + offX;
+                relayY = (op.abs ? op.abs[1] + op.py : 0) + OVERSCAN - panY - oy + offY;
+                relayW = srcPlane.width ?? w;
+                relayH = srcPlane.height ?? h;
+              } else if (phase) {
+                const u = -phase[0] / w, v = -phase[1] / h;
+                uv = [u, v, 1 + u, 1 + v];
+              }
+            } else {
+              relayW = srcPlane.width;
+              relayH = srcPlane.height;
             }
             let fog: GPUFogSpec | undefined;
             if (gpuFogActive && curView && srcId === fogPlateId && !os && this.fogGridSurface) {

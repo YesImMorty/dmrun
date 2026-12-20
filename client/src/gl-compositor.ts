@@ -658,7 +658,10 @@ export class GLCompositor implements GPUBackend {
         vec2 invD = vec2(abs(d.x) > 1e-5 ? 1.0 / d.x : 1e6, abs(d.y) > 1e-5 ? 1.0 / d.y : 1e6);
         vec2 tDelta = abs(invD);
         vec2 nextEdge = vec2(d.x >= 0.0 ? float(c.x + 1) : float(c.x), d.y >= 0.0 ? float(c.y + 1) : float(c.y));
-        vec2 tMax = abs((nextEdge - orig) * invD);
+        vec2 tMax = vec2(
+          abs(d.x) > 1e-5 ? abs((nextEdge.x - orig.x) * invD.x) : 1e6,
+          abs(d.y) > 1e-5 ? abs((nextEdge.y - orig.y) * invD.y) : 1e6
+        );
         int movableState = 0;
         float movableExitT = 0.0;
         for (int s = 0; s < 64; s++) {

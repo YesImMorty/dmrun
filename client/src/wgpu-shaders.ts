@@ -354,7 +354,10 @@ fn trace_fog_ray(eyeCenter: vec2<f32>, dest: vec2<f32>, fogDims: vec2<i32>, turf
     select(f32(c.x), f32(c.x + 1), d.x >= 0.0),
     select(f32(c.y), f32(c.y + 1), d.y >= 0.0)
   );
-  var tMax = abs((nextEdge - orig) * invD);
+  var tMax = vec2<f32>(
+    select(1e6, abs((nextEdge.x - orig.x) * invD.x), abs(d.x) > 1e-5),
+    select(1e6, abs((nextEdge.y - orig.y) * invD.y), abs(d.y) > 1e-5)
+  );
   var movableState: i32 = 0;
   var movableExitT: f32 = 0.0;
   for (var s = 0; s < 64; s++) {

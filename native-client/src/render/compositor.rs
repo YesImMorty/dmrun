@@ -7814,6 +7814,9 @@ fn compute_group_logical_aabb(
         match kind {
             "color" | "alpha" => {}
             "outline" => {
+                if f.size.is_some_and(|s| !s.is_finite() || s <= 0.0) {
+                    continue;
+                }
                 let pad = f.size.unwrap_or(1.0).abs().clamp(1.0, 16.0);
                 post_box[0] -= pad;
                 post_box[1] -= pad;
