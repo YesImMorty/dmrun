@@ -22,13 +22,17 @@ import { messages } from "./messages.ts";
 export const DICT = Object.fromEntries(LOCALES.map(locale => [locale, Object.create(null)])) as
   Record<Language, Record<string, string>>;
 DICT.zh = DICT["zh-Hans"];
-for (const line of messages.split("\n")) {
-  const [key, zh, en, hant, ...extra] = line.split("|");
-  DICT.zh[key] = zh;
-  DICT.en[key] = en || zh;
-  DICT["zh-Hant"][key] = hant || zh;
-  LOCALES.slice(3).forEach((locale, i) => DICT[locale][key] = extra[i] || DICT.en[key]);
+export function addMessages(raw: string) {
+  for (const line of raw.split("\n")) {
+    if (!line) continue;
+    const [key, zh, en, hant, ...extra] = line.split("|");
+    DICT.zh[key] = zh;
+    DICT.en[key] = en || zh;
+    DICT["zh-Hant"][key] = hant || zh;
+    LOCALES.slice(3).forEach((locale, i) => DICT[locale][key] = extra[i] || DICT.en[key]);
+  }
 }
+addMessages(messages);
 export let language: Locale = "zh-Hans";
 export function setLanguage(value: Language) { language = normalizeLanguage(value); }
 export function t(key: string, params: Record<string, string | number> = {}) {

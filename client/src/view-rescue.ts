@@ -49,7 +49,7 @@ interface RequestLease {
   pending: boolean;
 }
 
-const MAX_BYTES = 48 * 1024;
+const MAX_BYTES = 128 * 1024;
 const REQUEST_INTERVAL = 42;
 export const requestTimeout = (rtt: number) => Math.max(160, rtt * 1.5 + 80);
 const RECENT_RESCUE = 1600;

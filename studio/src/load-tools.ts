@@ -1,16 +1,15 @@
 import { api, buildApiUrl, buildAtelierImageUrl, HttpError, withBridgeToken } from "./api";
 import type { Context } from "./context";
-import { t } from "./i18n";
+import { addMessages, t } from "./i18n";
 import * as ui from "./ui";
 import { imports } from "./views/overview";
 import { withBrowse } from "./browse";
 
 // Use a classic script for the optional workbench so file:// previews and
 // embedded WebViews can load it without module CORS or a second API session.
-const services = { ...ui, t, api, buildApiUrl, HttpError, withBridgeToken, buildAtelierImageUrl, imports, withBrowse };
+const services = { ...ui, addMessages, t, api, buildApiUrl, HttpError, withBridgeToken, buildAtelierImageUrl, imports, withBrowse };
 type ToolView = "developer" | "atelier" | "access";
 type Tools = Record<ToolView, (ctx: Context) => void> & {
-  configuration: typeof import("./views/settings").configuration;
   roundControls: typeof import("./views/rounds").roundControls;
   liveOps: typeof import("./views/live-ops").liveOps;
   demoTransport: typeof import("./demo").demoTransport;

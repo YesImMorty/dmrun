@@ -1430,15 +1430,12 @@ impl Vm {
                 if prev.ack_seq == ack_seq && prev.eye_step_frac == eye_step_frac {
                     return (Some(std::sync::Arc::clone(prev)), false);
                 }
-                let step_changed = prev.eye_step_frac != eye_step_frac;
                 let mut next = (**prev).clone();
                 next.ack_seq = ack_seq;
                 next.eye_step_frac = eye_step_frac;
                 let arc = std::sync::Arc::new(next);
                 snap.ext2 = Some(std::sync::Arc::clone(&arc));
-                // Do not force-send a full ext2 frame (64 lights + sight_solid_opaque)
-                // solely for a rejected-move `ack_seq` bump when nothing visually changed.
-                return (Some(arc), step_changed);
+                return (Some(arc), true);
             }
         }
 
@@ -1620,20 +1617,12 @@ impl Vm {
         };
         snap.ext2_opaque_key = Some(opaque_key);
         snap.ext2_lights_key = Some(lights_key);
-        let visual_changed = match snap.ext2.as_deref() {
-            Some(prev) => {
-                prev.eye_step_frac != extra.eye_step_frac
-                    || prev.sight_solid_opaque != extra.sight_solid_opaque
-                    || prev.visible_lights != extra.visible_lights
-            }
-            None => true,
-        };
-        if !visual_changed && snap.ext2.as_deref().is_some_and(|p| p.ack_seq == extra.ack_seq) {
+        if snap.ext2.as_deref() == Some(&extra) {
             return (snap.ext2.clone(), false);
         }
         let arc = std::sync::Arc::new(extra);
         snap.ext2 = Some(std::sync::Arc::clone(&arc));
-        (Some(arc), visual_changed)
+        (Some(arc), true)
     }
 
     /// A view size as half extents: 7 -> (7, 7), "19x15" -> (9, 7).
@@ -7926,22 +7915,24 @@ fn ext2_rejected_move_ack_seq_does_not_force_send_and_fast_solid_opaque_matches_
     assert_eq!(got_solid.nibbles, nibbles);
     assert_eq!(got_solid.bytes, expected);
 
-    // Simulate a rejected move that bumped last_input_seq without moving the mob or changing the world.
+    // A rejected move that bumps last_input_seq must still acknowledge `ack_seq` so client
+    // movement prediction reconciles blocked steps immediately while reusing cached ext2 fields.
     vm.clients.get_mut(&client).unwrap().last_input_seq = Some(42);
     vm.send_views();
-    assert_eq!(
-        vm.clients[&client].binary_seq, seq1,
-        "rejected-move ack_seq bump alone must not force-send a full ext2 packet"
-    );
-    assert_eq!(
-        vm.clients[&client].last_snapshot.as_ref().unwrap().ext2.as_ref().unwrap().ack_seq,
-        Some(42),
-    );
+    assert_eq!(vm.clients[&client].binary_seq, seq1 + 1);
+    let ext2 = vm.clients[&client].last_snapshot.as_ref().unwrap().ext2.as_ref().unwrap();
+    assert_eq!(ext2.ack_seq, Some(42));
+    assert_eq!(ext2.sight_solid_opaque.as_ref().unwrap().bytes, expected);
+    assert_eq!(ext2.visible_lights.len(), 1);
+
+    // Repeating send_views with unchanged ack_seq & world must NOT send a duplicate frame.
+    vm.send_views();
+    assert_eq!(vm.clients[&client].binary_seq, seq1 + 1);
 
     // On the next real change, the emitted delta carries ack_seq=42 plus full sight_solid_opaque & lights!
     vm.gc_assign_own_sym(lamp, sym::ICON_STATE, Value::str("lamp_dim"));
     vm.send_views();
-    assert_eq!(vm.clients[&client].binary_seq, seq1 + 1);
+    assert_eq!(vm.clients[&client].binary_seq, seq1 + 2);
     let ext3 = vm.clients[&client].last_snapshot.as_ref().unwrap().ext2.as_ref().unwrap();
     assert_eq!(ext3.ack_seq, Some(42));
     assert_eq!(ext3.sight_solid_opaque.as_ref().unwrap().bytes, expected);

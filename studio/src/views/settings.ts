@@ -1,9 +1,10 @@
 import { studioPath } from "../paths.ts";
+import { api } from "../api";
 import type { Context } from "../context";
 import type { ConfigFile, Instance } from "../types";
+import { t } from "../i18n";
 import {
   action,
-  api,
   area,
   badge,
   btn,
@@ -21,11 +22,10 @@ import {
   segment,
   select,
   stack,
-  t,
   toast,
   toggle,
-  withBrowse,
-} from "../tools-host";
+} from "../ui";
+import { withBrowse } from "../browse";
 import { computeLineDiff } from "../pixel-core";
 import { standardConfigs } from "../samples";
 
@@ -196,6 +196,8 @@ export function configuration(
     grid(
       field("auth_mode", auth),
       field("hotWatchInterval", hotInterval),
+      text("bind_addr"),
+      text("http_port"),
     ),
     tagField("defines"),
   );
@@ -209,8 +211,6 @@ export function configuration(
         "name",
         "dme_path",
         "worktree_dir",
-        "bind_addr",
-        "http_port",
         "byond_native_port",
         "byond_topic_port",
         "public_url",

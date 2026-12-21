@@ -33,9 +33,10 @@ import { fleetCard, imports } from "./overview";
 import { withBrowse } from "../browse";
 import { consoleView } from "./console";
 import { drawRelease, live, needsReview } from "./release";
+import { configuration } from "./settings";
 
 const recent = new Map<string, Sync>();
-let active = "liveOps";
+let active = "git";
 
 function createWithBrowse(ctx: Context, preset?: string) {
   ctx.create(preset);
@@ -156,9 +157,9 @@ export function operator(ctx: Context) {
     ? btn("newInstance", () => createWithBrowse(ctx), "text-btn")
     : "";
 
-  const actions = row(start, deploy, prepare, cancel, prewarm, rollback, game, restart, stop, addInst);
+  const actions = row(start, deploy, prepare, cancel, prewarm, rollback, game, restart, stop);
   actions.classList.add("instance-actions");
-  const headerBar = el("div", "op-header", el("div", "op-title", el("h1", "", i.name), state, extBadge), actions);
+  const headerBar = el("div", "op-header", el("div", "op-title", el("h1", "", i.name), state, extBadge, addInst), actions);
 
   const telemetry = el("section", "release");
   const warning = el("div", "badge amber", t("noProbe"), btn("refresh", refreshStatus));
@@ -296,18 +297,7 @@ export function operator(ctx: Context) {
         }
       });
     } else if (key === "engine") {
-      const signal = zone.signal;
-      body.replaceChildren(muted(t("loading")));
-      run(async () => {
-        try {
-          const tools = await loadTools();
-          if (signal.aborted) return;
-          body.replaceChildren();
-          settingsGuard = tools.configuration(ctx, i!, path, body, signal);
-        } catch (error) {
-          if (!signal.aborted) body.replaceChildren(muted(String(error)));
-        }
-      });
+      settingsGuard = configuration(ctx, i!, path, body, zone.signal);
     } else {
       run(() => consoleView(i!, path, body, zone.signal));
     }

@@ -3,7 +3,6 @@ overview|生态总览|Overview|生態總覽|概要|개요|Обзор|Resumen
 operator|服主台|Operator|服主臺|運営|운영|Оператор|Operador
 developer|开发者台|Developer|開發者臺|開発|개발|Разработка|Desarrollo
 world|世界建造|World builder|世界建造|ワールド建築|월드 건축|Строительство|Construcción
-editRegion|在此建造|Build here|在此建造|ここで建築|여기서 건축|Строить здесь|Construir aquí
 atelier|绘图师工坊|Atelier|繪圖師工坊|アトリエ|아틀리에|Ателье|Taller
 online|已连接|Connected|已連接|接続済|연결됨|В сети|Conectado
 demo|演示预览|Offline demo|演示預覽|デモ|데모|Демо|Demo
@@ -51,7 +50,6 @@ copy|复制|Copy|復制
 copied|已复制|Copied|已復制
 loading|加载中…|Loading…|加載中…
 none|暂无记录|No records|暂無记录
-selectInstance|目标实例|Target instance|目標實例
 remove|删除|Delete|刪除
 confirmDelete|删除实例 {name}？|Delete instance {name}?|刪除實例 {name}？
 confirm|确认|Confirm|確认
@@ -62,7 +60,6 @@ clear|清空|Clear
 enabled|已启用|Enabled|已啟用
 disabled|已关闭|Disabled|已關閉
 missing|未检测到|Unavailable
-detected|已检测到|Detected
 pending|待处理|Pending
 running|运行中|Running
 stopped|已停止|Stopped
@@ -85,7 +82,6 @@ liveReady|下回合已在内存中就绪|Live standby ready
 standbyDisabled|此实例未启用回合待命。|Warm standby is disabled on this instance.
 recording|录制中|Recording
 liveReplay|本回合录制|Round recording
-roundTick|回合 Tick {n}|Round tick {n}
 replayDropped|丢弃 {n}|Dropped {n}
 startReplay|开始录制|Start recording
 stopReplay|停止录制|Stop recording
@@ -96,35 +92,7 @@ unpublished|回放发布未开启或服务器版本不支持。|Replay publishin
 downloadReplay|下载 .dmrec|Download .dmrec
 watchReplay|在客户端观看|Watch in Client
 copyReplay|复制回放链接|Copy replay URL
-roundQueued|已提交请求|Request accepted
-unsupportedRound|此功能需要更新版本的 dmrun 服务器。|Upgrade the dmrun server to use this feature.
 replays|工作区回放|Workspace Replays
-recoverPartial|恢复中断录制|Recover Partial|恢復中斷錄製
-recoverTarget|恢复 {name} 中所有未锁定的录制|Recover all unlocked recordings on {name}
-recoverOffline|请选择运行中的实例来恢复录制。|Select a running instance to recover recordings.
-recoveryResult|已恢复 {n} · 已跳过 {skip} · 失败 {errors}|Recovered {n} · Skipped {skip} · Failed {errors}
-lostTail|录制不完整，丢弃末尾 {size}|Incomplete recording, discarded {size} at the end
-blackbox|飞行记录器 · 黑匣子|Flight Recorder · Blackbox|飛行記錄器 · 黑匣子
-captureBlackbox|捕获黑匣子|Capture Blackbox|擷取黑匣子
-captureUnavailable|飞行记录器已停用或正在捕获。|Flight recorder is disabled or a capture is pending.
-incidentGone|事件已不可用，请刷新列表。|Incident unavailable. Refresh the list.
-emptyStacks|无调用栈。捕获时需开启性能采样。|No stacks recorded. Start profiling before capture.
-clientsCount|{n} 个客户端|{n} clients|{n} 個用戶端
-spikeBudget|耗时 / 预算|Spike / budget|耗時 / 預算
-tickHistory|历史 Tick|Tick history|歷史 Tick
-objectsCount|{n} 个对象|{n} objects
-listsCount|{n} 个列表|{n} lists
-gcQueue|GC 待处理 {pending} · 回收中 {active}|GC pending {pending} · collecting {active}
-heapSummary|堆内存摘要|Heap summary|堆記憶體摘要
-hotProcedures|热点过程|Hot procedures|熱點程序
-markers|{n} 个标记|{n} markers
-oneMarker|1 个标记|1 marker
-exitCode|退出码 {n}|Exit code {n}
-verifyReplay|验证确定性|Verify Determinism
-verifyingReplay|正在验证…|Verifying…
-verifyPass|验证通过|Passed
-verifyFail|验证失败|Failed
-verifyTimeout|验证超时|Timed out
 rollback|回退版本|Roll back
 game|打开游戏|Open game|打開游戏
 git|Git 与定时更新|Git & scheduling|Git 与定時更新
@@ -193,77 +161,42 @@ waiting|等待数据|Awaiting data|等待數据
 hot|实时热重载|Hot reload|實時熱重載|ホットリロード|핫 리로드|Перезагрузка|Recarga
 reload|立即热重载|Reload now|立即熱重載|再読込|다시 로드|Обновить|Recargar
 watch|文件监听|File watcher
-watched_files|监听文件|Watched files
-reload_count|重载次数|Reloads|重載次數
-failed_reload_count|失败次数|Failed reloads|失败次數
-last_reload_ms|上次重载|Last reload|上次重載
-total_procs_reloaded|累计过程|Total procs
-total_assets_reloaded|累计资源|Total assets
 changes|变更文件|Changed files
-procs|重新编译的过程|Recompiled procs|重新編譯的过程
 errors|编译诊断|Diagnostics|編譯診斷
-profile|实时性能剖析器|Live proc profiler|實時性能剖析器|プロファイラ|프로파일러|Профилер|Perfilador
 sample|开始采样|Start capture|開始采样
-analyze|停止并分析|Stop & analyze
-trace|下载 Chrome Trace JSON|Download Chrome Trace JSON|下載 Chrome Trace JSON
-sampling|正在采样|Recording
 idle|空闲|Idle
-calls|{n} 次调用|{n} calls|{n} 次調用
 preset|示例|Preset
 tools|IDE 工具链|IDE toolchain
-vscode|复制 VS Code 配置|Copy VS Code settings|復制 VS Code 配置
 dmi|DMI 像素与动画|DMI pixels & animation|DMI 像素与動畫|DMI 編集|DMI 편집|DMI|DMI
 gags|GAGS 灰度调色|GAGS palette|GAGS 灰度調色|GAGS 配色|GAGS 팔레트|GAGS|GAGS
 dmm|DMM 地图速览|DMM map inspector|DMM 地圖速覽|DMM マップ|DMM 맵|DMM|DMM
 paths|资源文件|Asset files
-newDmi|新建 DMI|Create DMI
 states|状态|States|状態
-newState|新增状态|Add state|新增状態
-stateName|状态名|State name|状態名
 path|路径|Path
 width|宽度|Width|寬度
 height|高度|Height
 dirs|方向|Directions
 frames|帧数|Frames|幀數
-zoom|缩放|Zoom
 grid|像素网格|Pixel grid|像素網格
-onion|洋葱皮|Onion skin
-pencil|铅笔 (B)|Pencil (B)
-eraser|橡皮 (E)|Eraser (E)
 fill|填充 (G)|Flood fill (G)
-dropper|吸色 (I)|Eyedropper (I)
 mirror|水平镜像 (M)|Mirror X (M)|水平鏡像 (M)
 color|颜色|Color|顏色
 undo|撤销|Undo
 redo|重做|Redo
 animation|动画预览|Animation preview|動畫預覽
 play|播放|Play
-stopPlay|暂停|Pause
 rewind|往返播放|Rewind
 delay|帧延迟 (ds)|Frame delay (ds)|幀延迟 (ds)
-addFrame|添加帧|Add frame|添加幀
-delFrame|移除帧|Remove frame|移除幀
 frame|帧 {n}|Frame {n}|幀 {n}
-saveDmi|保存 .dmi|Save .dmi
 push|保存并热推|Save & hot-push|保存并熱推
-pushSent|已保存并请求热推至 {name}|Saved and requested hot-push to {name}|已保存并请求熱推至 {name}
-random|随机配色|Random palette
 layers|图层追踪|Layer trace|圖层追踪
-palette|调色板|Palette|調色板
 level|Z 层|Z level
-legend|区域图例|Area legend|區域圖例
 tile|图块详情|Tile inspector|圖块详情
-mapSearch|查找预制体路径|Search prefab paths|查找預制体路径
-hits|匹配 {n} 项|{n} matches|匹配 {n} 項
-noAssets|没有匹配的资源|No matching assets
-tileHint|点击地图或搜索结果查看图块。|Select a tile or a search result.|点击地圖或搜索结果查看圖块。
 status|状态|Status|状態
 preview|预览|Preview|預覽
 editor|像素画布|Pixel canvas|像素畫布
-duplicate|名称已存在|Name already exists
 invalid|输入无效|Invalid input|输入無效
 error|请求失败|Request failed
-blankState|默认状态|Default state|默认状態
 openFleet|查看全部|View all
 templateDesc|从 GitHub 部署|Deploy from GitHub
 signout|清除令牌|Clear token
@@ -272,8 +205,6 @@ locked|需要令牌|Token required
 rsc_rev|rsc_rev
 skin_rev|skin_rev
 client_rev|client_rev
-top_procs|DM 过程|DM procs
-top_natives|原生调用|Native calls|原生調用
 INFO|信息|INFO
 WARN|警告|WARN
 ERROR|错误|ERROR|錯误
@@ -281,7 +212,6 @@ turf|地块|Turf
 area|区域|Area|區域
 mob|生物|Mob
 obj|物体|Object
-partialPush|文件已保存，热推失败 · {error}|File saved, hot-push failed · {error}|文件已保存，熱推失败 · {error}
 release|发布状态|Deployment|發佈狀態|デプロイ|배포 상태|Развёртывание|Despliegue
 currentVer|当前版本|Current|當前版本|現在|현재|Сейчас|Actual
 candidateVer|候选版本|Candidate|候選版本|候補|후보|Кандидат|Candidata

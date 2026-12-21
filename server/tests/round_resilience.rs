@@ -524,9 +524,25 @@ fn join_and_recover(n: usize) {
                 serde_json::json!({"t":"rescue_get","from":seq,"grace":0}).to_string(),
             ))
             .unwrap();
-            let packet = next_json(pair, "rescue_packet");
-            assert_eq!(packet["seq"], seq);
-            assert!(packet["packet"]["dmrb_b64"].as_str().unwrap().starts_with("RE1SQ"));
+            let raw = loop {
+                match pair.read().unwrap() {
+                    Message::Binary(b) => break b,
+                    Message::Text(text) => {
+                        let packet: Value = serde_json::from_str(&text).unwrap();
+                        if packet["t"] == "rescue_packet" {
+                            assert_eq!(packet["seq"], seq);
+                            assert!(packet["packet"]["dmrb_b64"].as_str().unwrap().starts_with("RE1SQ"));
+                            break Vec::new();
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            if !raw.is_empty() {
+                assert!(raw.starts_with(b"DMRB"));
+                let frame = dmrun_protocol::binary_view::decode_view_frame(&raw).unwrap();
+                assert_eq!(frame.header.seq, seq);
+            }
             recovered += 1;
         }
     }
