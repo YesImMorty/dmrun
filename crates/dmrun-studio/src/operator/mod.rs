@@ -250,6 +250,10 @@ impl OperatorManager {
         self.supervisor.managed_child_count()
     }
 
+    pub fn managed_children_busy(&self) -> bool {
+        self.supervisor.managed_children_busy()
+    }
+
     pub fn has_active_deployment_job(&self) -> bool {
         self.supervisor.has_active_deployment_lock()
     }
@@ -276,6 +280,7 @@ impl OperatorManager {
     /// - Polls live telemetry every ~3 seconds for running instances
     /// - Checks due auto-pull schedules every ~30 seconds
     fn background_loop(self: Arc<Self>) {
+        self.supervisor.start_auto_start_instances();
         let mut last_telemetry = Instant::now() - Duration::from_secs(10);
         let mut last_autopull_check = Instant::now();
         while !self.shutdown.load(Ordering::Relaxed) {
@@ -407,7 +412,12 @@ impl OperatorManager {
                     rec.config.branch
                 ),
             );
-            let sync = lock_checkout(&live, true).and_then(|_checkout| {
+            let lock_res = if rec.config.external_managed {
+                lock_checkout(&live, true)
+            } else {
+                self.supervisor.live_workspace(&rec.config)
+            };
+            let sync = lock_res.and_then(|_checkout| {
                 git::fast_forward_live_worktree(&live, &rec.config.repo_url, &rec.config.branch)
             });
             let now = now_ms();

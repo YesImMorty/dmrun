@@ -28,7 +28,7 @@ mod prewarm;
 use release::{Binary, Plan};
 
 const MAX_LOG_LINES: usize = 2_000;
-const STOP_GRACE_MS: u64 = 5_000;
+const STOP_GRACE_MS: u64 = 12_000;
 
 /// One log line stored in an instance's ring buffer and broadcast over SSE.
 #[derive(Clone, Debug, Serialize)]
@@ -246,6 +246,72 @@ impl Supervisor {
         self.processes.lock().unwrap().len()
     }
 
+    /// True if any running managed child process has connected players, pending saves,
+    /// an active deploy, or lacks fresh idle telemetry (making a Studio self-restart unsafe).
+    pub fn managed_children_busy(&self) -> bool {
+        let ids: Vec<String> = self.processes.lock().unwrap().keys().cloned().collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let now = now_ms();
+        for id in ids {
+            let Some(rec) = self.store.get(&id) else {
+                return true;
+            };
+            if rec.runtime.pending_deploy {
+                return true;
+            }
+            let Some(tele) = rec.runtime.telemetry.as_ref() else {
+                return true;
+            };
+            if !tele.online
+                || !tele.ready
+                || tele.players > 0
+                || tele.admission_idle == Some(false)
+                || tele.save_warnings.unwrap_or(0) > 0
+                || now.saturating_sub(tele.sampled_at_ms) > 20_000
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Start all non-external instances configured with `auto_start: true` on Studio boot.
+    pub fn start_auto_start_instances(self: &Arc<Self>) {
+        for rec in self.store.list_records() {
+            if self.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            if rec.config.external_managed || !rec.config.auto_start {
+                continue;
+            }
+            let phase = rec.runtime.deployment.phase.as_str();
+            if phase == "interrupted"
+                || phase == "prepared_offline"
+                || rec.runtime.deployment.blocked.as_deref() == Some("rollback_blocked")
+            {
+                self.push_studio_log(
+                    &rec.config.id,
+                    format!("auto-start skipped: deployment state '{phase}' requires operator review"),
+                );
+                continue;
+            }
+            if self.is_running(&rec.config.id) {
+                continue;
+            }
+            match self.start(&rec.config.id) {
+                Ok(pid) => {
+                    eprintln!("[studio] auto-started instance '{}' (pid={pid})", rec.config.id);
+                }
+                Err(err) => {
+                    eprintln!("[studio] auto-start failed for '{}': {err:#}", rec.config.id);
+                    self.push_studio_log(&rec.config.id, format!("auto-start failed: {err:#}"));
+                }
+            }
+        }
+    }
+
     /// True if any instance currently has an active git-sync, prewarm, or deployment job.
     pub fn has_active_deployment_lock(&self) -> bool {
         let locks: Vec<Arc<Mutex<()>>> = self.deployments.lock().unwrap().values().cloned().collect();
@@ -362,7 +428,10 @@ impl Supervisor {
             .env("DMRUN_STUDIO_ORPHAN_POLICY", if launch.auto_restart { "serve" } else { "drain" });
         // Pin natural reboots to the managed version. A role symlink changing
         // under a running Studio child must not bypass its verification gate.
+        // Remove DMRUN_REBOOT_EXIT_CODE so Unix `world.Reboot()` uses clean `exec()`
+        // rather than exiting with a supervisor-only code.
         cmd.env("DMRUN_REBOOT_EXE", dmrun_bin)
+            .env_remove("DMRUN_REBOOT_EXIT_CODE")
             .env("DMRUN_DEPLOY_CHANNEL", PROTOCOL)
             .env_remove("DMRUN_DEPLOY_HOLD");
         if let Some(plan) = hold { cmd.env("DMRUN_DEPLOY_HOLD", plan.to_string()); }
@@ -1561,6 +1630,7 @@ mod tests {
             hub_url: "https://hub.dmrun.org".into(),
             hub_public_key: "abc123".into(),
             admin_token: "adm-secret".into(),
+            auto_start: false,
             auto_restart: true,
             external_managed: false,
             systemd_unit: None,

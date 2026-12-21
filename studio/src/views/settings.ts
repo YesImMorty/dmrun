@@ -94,7 +94,7 @@ export function configuration(
   function flag(key: keyof Instance, labelKey?: string, defaultVal = false) {
     const startVal = Boolean(i[key] ?? defaultVal);
     const check = toggle(
-      labelKey ?? (key === "auto_restart" ? key : "flag_" + key),
+      labelKey ?? (key === "auto_restart" || key === "auto_start" ? key : "flag_" + key),
       startVal,
       () => onDirtyCheck(),
     );
@@ -181,6 +181,7 @@ export function configuration(
         "hot_reload",
         "hot_reload_watch",
         "no_cache",
+        "auto_start",
         "auto_restart",
       ] as const).map((k) => flag(k)),
     ),

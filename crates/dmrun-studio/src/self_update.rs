@@ -240,8 +240,8 @@ impl SelfUpdater {
         platform_update_busy: bool,
     ) -> Vec<&'static str> {
         let mut reasons = Vec::new();
-        if operator.managed_child_count() > 0 {
-            reasons.push("managed_children_running");
+        if operator.managed_children_busy() {
+            reasons.push("managed_players_online");
         }
         if operator.has_active_deployment_job() {
             reasons.push("deployment_job_active");

@@ -158,6 +158,7 @@ public_url|公开 URL|Public URL|公開 URL
 runtime|运行参数|Runtime options|运行參數
 defines|宏定义 (-D)|Defines (-D)
 add|添加|Add
+auto_start|随 Studio 自启|Auto-start on boot|隨 Studio 自啟
 auto_restart|崩溃自动重启|Auto restart|崩溃自動重啟
 auth_mode|身份验证|Authentication|身份驗证
 community|社区信息|Community|社區信息

@@ -146,6 +146,8 @@ pub struct InstanceConfig {
     #[serde(default)]
     pub admin_token: String,
     #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
     pub auto_restart: bool,
     /// True when the instance process is managed externally (e.g. systemd) and attached to Studio.
     #[serde(default)]
@@ -415,6 +417,8 @@ pub struct CreateInstanceRequest {
     #[serde(default)]
     pub admin_token: Option<String>,
     #[serde(default)]
+    pub auto_start: Option<bool>,
+    #[serde(default)]
     pub auto_restart: Option<bool>,
     #[serde(default)]
     pub external_managed: Option<bool>,
@@ -467,6 +471,7 @@ pub struct UpdateInstanceRequest {
     pub hub_url: Option<String>,
     pub hub_public_key: Option<String>,
     pub admin_token: Option<String>,
+    pub auto_start: Option<bool>,
     pub auto_restart: Option<bool>,
     pub external_managed: Option<bool>,
     pub systemd_unit: Option<Option<String>>,
@@ -849,6 +854,7 @@ impl Store {
             hub_url: req.hub_url.unwrap_or_default(),
             hub_public_key: req.hub_public_key.unwrap_or_default(),
             admin_token: req.admin_token.unwrap_or_default(),
+            auto_start: req.auto_start.unwrap_or(false),
             auto_restart: req.auto_restart.unwrap_or(false),
             external_managed: req.external_managed.unwrap_or(false),
             systemd_unit: req
@@ -1034,6 +1040,9 @@ impl Store {
         }
         if let Some(v) = patch.admin_token {
             rec.config.admin_token = v;
+        }
+        if let Some(v) = patch.auto_start {
+            rec.config.auto_start = v;
         }
         if let Some(v) = patch.auto_restart {
             rec.config.auto_restart = v;

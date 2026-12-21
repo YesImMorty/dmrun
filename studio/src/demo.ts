@@ -35,6 +35,7 @@ function instance(id: string, name: string): Instance {
     hub_url: "",
     hub_public_key: "",
     admin_token: "",
+    auto_start: true,
     auto_restart: true,
     extra_args: [],
     extra_env: {},

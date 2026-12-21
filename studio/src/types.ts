@@ -283,6 +283,7 @@ export interface Instance {
   hub_url: string;
   hub_public_key: string;
   admin_token: string;
+  auto_start?: boolean;
   auto_restart: boolean;
   external_managed?: boolean;
   systemd_unit?: string | null;

@@ -2254,6 +2254,17 @@ pub fn cli_main() -> anyhow::Result<()> {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
+            let dmrun_bin = arg_value("--dmrun-bin")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    game_active_link
+                        .as_ref()
+                        .map(|dir| {
+                            dir.join(if cfg!(windows) { "dmrun.exe" } else { "dmrun" })
+                        })
+                        .filter(|p| p.is_file())
+                })
+                .or_else(|| std::env::current_exe().ok());
             dmrun_studio::run(dmrun_studio::StudioConfig {
                 bind,
                 http_port,
@@ -2263,7 +2274,7 @@ pub fn cli_main() -> anyhow::Result<()> {
                 web_dir,
                 token,
                 no_auth,
-                dmrun_bin: std::env::current_exe().ok(),
+                dmrun_bin,
                 atelier_handler: None,
                 self_update: dmrun_studio::self_update::SelfUpdateConfig {
                     reboot_exe,
