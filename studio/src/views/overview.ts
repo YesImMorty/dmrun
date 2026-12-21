@@ -1,25 +1,52 @@
 import type { Context } from "../context";
 import { presets } from "../context";
 import { t } from "../i18n";
-import { action, badge, btn, el, field, modal, mono, muted, poll, row, select, stack, toast, toggle } from "../ui";
+import {
+  action,
+  badge,
+  btn,
+  disclosure,
+  el,
+  field,
+  modal,
+  mono,
+  muted,
+  poll,
+  row,
+  select,
+  stack,
+  toast,
+  toggle,
+} from "../ui";
 import type { Instance, PlatformUpdateInfo } from "../types";
 import { api, withBridgeToken } from "../api";
 import { live, needsReview } from "./release";
+
 export const personas = ["operator", "developer", "atelier"] as const;
+
 export function fleetCard(i: Instance, open: () => void) {
   const b = action("", open, "fleet-card");
   const tele = live(i.runtime);
+  const metaParts = [
+    i.branch,
+    i.runtime.git_commit?.slice(0, 7) ?? "—",
+    ":" + i.http_port,
+    tele && Number.isFinite(tele.tick_lag_ms) ? tele.tick_lag_ms.toFixed(0) + "ms" : "",
+  ].filter(Boolean);
   b.append(
     el("span", "dot " + (i.runtime.state === "running" && tele?.ready !== false && tele ? "live" : "")),
     stack(
-      el("strong", "", i.name),
-      needsReview(i.runtime) && badge(t("interrupted"), "amber"),
-      mono(i.branch + " · " + (i.runtime.git_commit?.slice(0, 7) ?? "—") + " · :" + i.http_port),
+      row(
+        el("strong", "", i.name),
+        needsReview(i.runtime) && badge(t("interrupted"), "amber"),
+      ),
+      mono(metaParts.join(" · ")),
     ),
-    el("span", "fleet-count", mono(tele?.players), muted(t("players"))),
+    el("span", "fleet-count", mono(tele?.players ?? "—"), muted(t("players"))),
   );
   return b;
 }
+
 export function imports(ctx: Context) {
   return stack(
     ...Object.keys(presets).map((key, i) => {
@@ -39,38 +66,51 @@ export function imports(ctx: Context) {
     }),
   );
 }
+
 export function overview(ctx: Context) {
   const counts = [mono(""), mono("")];
   function totals(fleet: Instance[]) {
-    const running = fleet.filter(i => i.runtime.state === "running");
-    const unknown = fleet.some(i => needsReview(i.runtime) || i.runtime.state === "deploying");
+    const running = fleet.filter((i) => i.runtime.state === "running");
+    const unknown = fleet.some((i) => needsReview(i.runtime) || i.runtime.state === "deploying");
     counts[0].textContent = unknown ? "—" : String(running.length).padStart(2, "0");
-    counts[1].textContent = unknown || running.some(i => !live(i.runtime)) ? "—" :
-      String(running.reduce((n, i) => n + live(i.runtime)!.players, 0)).padStart(2, "0");
+    counts[1].textContent = unknown || running.some((i) => !live(i.runtime))
+      ? "—"
+      : String(running.reduce((n, i) => n + live(i.runtime)!.players, 0)).padStart(2, "0");
   }
   totals(ctx.instances);
+
   const health = badge(t(api.demo ? "demo" : "health"), api.demo ? "amber" : "ok");
   health.title = [t(api.demo ? "demo" : "health"), ctx.info.version, ctx.info.workspace_root]
     .filter(Boolean).join(" · ");
+
   const hero = el(
     "section",
     "hero",
     el(
       "div",
       "hero-content",
-      health,
-      el("h1", "", t("hero")),
-      el("p", "", t("deck")),
-      ctx.can("manage_instances") && action("＋ " + t("newServer"), () => ctx.create(), "primary"),
       el(
         "div",
-        "hero-stats",
-        ...["runningCount", "players"].map((key, i) =>
-          row(el("b", "", counts[i]), el("span", "", t(key)))
+        "hero-copy",
+        row(health),
+        el("h1", "", t("hero")),
+        el("p", "", t("deck")),
+      ),
+      el(
+        "div",
+        "hero-right",
+        el(
+          "div",
+          "hero-stats",
+          ...["runningCount", "players"].map((key, i) =>
+            el("div", "hero-stat", el("b", "", counts[i]), el("span", "", t(key)))
+          ),
         ),
+        ctx.can("manage_instances") && action("＋ " + t("newServer"), () => ctx.create(), "primary"),
       ),
     ),
   );
+
   const allowedPersonas = personas.filter((k) =>
     k === "developer" ? ctx.can("use_developer") : k === "atelier" ? ctx.can("use_atelier") : true
   );
@@ -94,19 +134,24 @@ export function overview(ctx: Context) {
       return b;
     }),
   );
+
+  const records = stack();
   const fleet = el(
     "section",
-    "overview-panel",
+    "overview-panel stack",
     row(el("h2", "", t("fleet")), btn("openFleet", () => ctx.navigate("operator"), "text-btn")),
-    stack(),
+    records,
   );
-  const records = fleet.lastElementChild!;
+
   function update(items: Instance[]) {
     totals(items);
     records.replaceChildren(
       ...items.map((i) => fleetCard(i, () => ctx.navigate("operator", i.id))),
     );
-    if (!items.length) records.append(muted(t("emptyFleet")));
+    if (!items.length) {
+      records.append(muted(t("emptyFleet")));
+      if (ctx.can("manage_instances")) records.append(imports(ctx));
+    }
   }
   update(ctx.instances);
   poll(ctx.signal, 5000, async () => {
@@ -115,19 +160,24 @@ export function overview(ctx: Context) {
     if (!records.contains(document.activeElement)) update(items);
     else totals(items);
   });
+
+  const hasPlatformUpdate = !api.demo && Boolean(ctx.info.platform_update?.configured);
+  const rightCol = hasPlatformUpdate
+    ? platformUpdatePanel(ctx)
+    : ctx.can("manage_instances") && ctx.instances.length > 0
+    ? el("section", "overview-panel stack", el("h2", "", t("templates")), imports(ctx))
+    : false;
+
   ctx.root.append(
     hero,
-    el("section", "workspace-section", el("h2", "section-title", t("workspaces")), cards),
+    cards,
     el(
       "div",
-      "overview-bottom",
+      rightCol ? "overview-bottom" : "overview-bottom single-col",
       fleet,
-      ctx.can("manage_instances") && el("section", "overview-panel", el("h2", "", t("templates")), imports(ctx)),
+      rightCol,
     ),
   );
-  if (!api.demo && ctx.info.platform_update?.configured) {
-    ctx.root.append(platformUpdatePanel(ctx));
-  }
 }
 
 function confirmAction(titleKey: string, text: string, onConfirm: () => Promise<void>) {
@@ -163,7 +213,6 @@ function fmtTs(ms?: number | null) {
 
 function platformUpdatePanel(ctx: Context) {
   const section = el("section", "overview-panel stack");
-  section.style.marginTop = "16px";
   const isOwner = ctx.can("manage_access");
   let current: PlatformUpdateInfo = ctx.info.platform_update!;
   const body = stack();
@@ -227,34 +276,39 @@ function platformUpdatePanel(ctx: Context) {
 
     const items = stack();
 
-    // Web client status row
     const webStatus = !web.configured
       ? badge(t("platformNotConfigured"), "")
       : web.update_available
       ? badge(t("platformHasUpdate"), "amber")
       : badge(t("platformUpToDate"), "ok");
     items.append(
-      row(
-        el("strong", "", t("platformWebClient")),
-        webStatus,
-        mono(`${fmtShortVer(web.installed)} → ${fmtShortVer(web.available)}`),
-        isOwner && web.configured && !pu.busy && action(
-          t("platformApplyWeb"),
-          () => trigger("studio/platform-update/apply", { target: "web_client", async: true }),
-          web.update_available ? "primary" : "",
+      el(
+        "div",
+        "pu-item",
+        row(
+          el("strong", "", t("platformWebClient")),
+          webStatus,
+          mono(`${fmtShortVer(web.installed)} → ${fmtShortVer(web.available)}`),
         ),
-        isOwner && web.can_rollback && !pu.busy && action(
-          t("platformRollback"),
-          () => confirmAction(
-            "platformRollback",
-            t("platformRollbackWebConfirm"),
-            () => trigger("studio/platform-update/rollback", { target: "web_client" }),
+        row(
+          isOwner && web.configured && !pu.busy && action(
+            t("platformApplyWeb"),
+            () => trigger("studio/platform-update/apply", { target: "web_client", async: true }),
+            web.update_available ? "primary" : "",
+          ),
+          isOwner && web.can_rollback && !pu.busy && action(
+            t("platformRollback"),
+            () => confirmAction(
+              "platformRollback",
+              t("platformRollbackWebConfirm"),
+              () => trigger("studio/platform-update/rollback", { target: "web_client" }),
+            ),
+            "text-btn",
           ),
         ),
       ),
     );
 
-    // Engine & Studio status row
     const engStatus = !eng.configured
       ? badge(t("platformNotConfigured"), "")
       : eng.update_available
@@ -262,30 +316,35 @@ function platformUpdatePanel(ctx: Context) {
       : badge(t("platformUpToDate"), "ok");
     const activeBase = eng.game_active_target?.split(/[\\/]/).pop() ?? "";
     items.append(
-      row(
-        el("strong", "", t("platformEngine")),
-        engStatus,
-        mono(
-          `${fmtShortVer(eng.installed) !== "—" ? fmtShortVer(eng.installed) : (activeBase || "—")} → ${fmtShortVer(eng.available)}`,
+      el(
+        "div",
+        "pu-item",
+        row(
+          el("strong", "", t("platformEngine")),
+          engStatus,
+          mono(
+            `${fmtShortVer(eng.installed) !== "—" ? fmtShortVer(eng.installed) : (activeBase || "—")} → ${fmtShortVer(eng.available)}`,
+          ),
         ),
-        isOwner && eng.configured && !pu.busy && action(
-          t("platformApplyEngine"),
-          () => trigger("studio/platform-update/apply", { target: "engine", async: true }),
-          eng.update_available ? "primary" : "",
-        ),
-        isOwner && eng.can_rollback && !pu.busy && action(
-          t("platformRollback"),
-          () => confirmAction(
-            "platformRollback",
-            t("platformRollbackEngineConfirm"),
-            () => trigger("studio/platform-update/rollback", { target: "engine" }),
+        row(
+          isOwner && eng.configured && !pu.busy && action(
+            t("platformApplyEngine"),
+            () => trigger("studio/platform-update/apply", { target: "engine", async: true }),
+            eng.update_available ? "primary" : "",
+          ),
+          isOwner && eng.can_rollback && !pu.busy && action(
+            t("platformRollback"),
+            () => confirmAction(
+              "platformRollback",
+              t("platformRollbackEngineConfirm"),
+              () => trigger("studio/platform-update/rollback", { target: "engine" }),
+            ),
+            "text-btn",
           ),
         ),
       ),
     );
-    if (eng.configured) {
-      items.append(muted(t("platformEngineNote")));
-    }
+    if (eng.configured) items.append(muted(t("platformEngineNote")));
 
     const controls: (Node | string | false)[] = [];
     if (isOwner) {
@@ -313,23 +372,31 @@ function platformUpdatePanel(ctx: Context) {
       pollSel.onchange = () => void savePolicy({ poll_interval_secs: Number(pollSel.value) });
 
       controls.push(
-        row(
-          field("platformUpdateChannel", chSel),
-          field("platformPollInterval", pollSel),
-          web.configured && toggle("platformAutoWeb", pu.auto_apply_web_client, (checked) =>
-            void savePolicy({ auto_apply_web_client: checked }),
+        el(
+          "div",
+          "stack pu-controls",
+          row(
+            field("platformUpdateChannel", chSel),
+            field("platformPollInterval", pollSel),
+            !pu.busy && action(
+              t("platformUpdateCheck"),
+              () => trigger("studio/platform-update/check", { apply: false, async: false }),
+            ),
+            !pu.busy && (web.update_available || eng.update_available) && action(
+              t("platformUpdateApplyAll"),
+              () => trigger("studio/platform-update/apply", { target: "all", async: true }),
+              "primary",
+            ),
           ),
-          eng.configured && toggle("platformAutoEngine", pu.auto_apply_engine, (checked) =>
-            void savePolicy({ auto_apply_engine: checked }),
-          ),
-          !pu.busy && action(
-            t("platformUpdateCheck"),
-            () => trigger("studio/platform-update/check", { apply: false, async: false }),
-          ),
-          !pu.busy && (web.update_available || eng.update_available) && action(
-            t("platformUpdateApplyAll"),
-            () => trigger("studio/platform-update/apply", { target: "all", async: true }),
-            "primary",
+          el(
+            "div",
+            "toggle-row",
+            web.configured && toggle("platformAutoWeb", pu.auto_apply_web_client, (checked) =>
+              void savePolicy({ auto_apply_web_client: checked }),
+            ),
+            eng.configured && toggle("platformAutoEngine", pu.auto_apply_engine, (checked) =>
+              void savePolicy({ auto_apply_engine: checked }),
+            ),
           ),
         ),
       );
@@ -339,23 +406,22 @@ function platformUpdatePanel(ctx: Context) {
     const detailLine = pu.busy && pu.detail ? muted(pu.detail) : false;
 
     const historyBox = pu.history?.length
-      ? stack(
-          muted(t("platformHistory")),
-          ...pu.history.slice(0, 4).map((ev) =>
-            row(
-              badge(ev.ok ? "OK" : "ERR", ev.ok ? "ok" : "bad"),
-              mono(fmtTs(ev.ts_ms)),
-              mono(`${ev.kind}/${ev.target}`),
-              muted(ev.message),
-            ),
-          ),
-        )
+      ? disclosure(
+        `${t("platformHistory")} (${pu.history.length})`,
+        false,
+        ...pu.history.slice(0, 6).map((ev) =>
+          row(
+            badge(ev.ok ? "OK" : "ERR", ev.ok ? "ok" : "bad"),
+            mono(fmtTs(ev.ts_ms)),
+            mono(`${ev.kind}/${ev.target}`),
+            muted(ev.message),
+          )
+        ),
+      )
       : false;
 
     const nodes: (Node | string)[] = [head, items];
-    for (const c of controls) {
-      if (c) nodes.push(c);
-    }
+    for (const c of controls) if (c) nodes.push(c);
     if (detailLine) nodes.push(detailLine);
     if (errLine) nodes.push(errLine);
     if (historyBox) nodes.push(historyBox);

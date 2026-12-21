@@ -1,5 +1,5 @@
 import {
-  action, api, badge, btn, buildApiUrl, confirmModal, copy, el, grid, HttpError, input, mono,
+  action, api, badge, btn, buildApiUrl, confirmModal, copy, disclosure, el, grid, HttpError, input, mono,
   muted, panel, row, run, select, stack, t, toast, toggle, withBridgeToken,
 } from "../tools-host";
 import { byteSize, replayLinks, replaySummary, standbyKey } from "../replays";
@@ -288,8 +288,9 @@ export function roundControls(
     await Promise.allSettled([status(), list()]);
   }, "primary");
 
-  const replaySettingsBox = stack(
-    el("h4", "", rt("replaySettings")),
+  const replaySettingsBox = disclosure(
+    rt("replaySettings"),
+    false,
     el("div", "toggle-row", cfgEnabled, cfgPublish, cfgChat, cfgStat),
     grid(
       rField("replayHz", cfgHz),
@@ -659,12 +660,11 @@ export function roundControls(
       "roundControls",
       controls,
       storageMeter,
-      replaySettingsBox,
       row(el("h4", "", t("archives")), btn("refresh", list, "text-btn")),
       archives,
+      replaySettingsBox,
     ),
-    hotReloadPanel,
-    blackbox(path, signal),
+    el("div", canHot ? "rounds-grid" : "stack", hotReloadPanel, blackbox(path, signal)),
   );
   function update(sample?: Telemetry) {
     const raw = sample?.raw_status;

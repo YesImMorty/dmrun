@@ -230,22 +230,26 @@ export function access(ctx: Context) {
     }, "primary");
 
     root.append(
-      panel(
-        "",
-        el("h2", "", ac("issueTitle")),
-        grid(
-          el("label", "field", el("span", "", ac("label")), labelIn),
-          el("label", "field", el("span", "", ac("role")), roleSel),
-          el("label", "field", el("span", "", ac("expiry")), expSel),
+      el(
+        "div",
+        "access-grid",
+        panel(
+          "",
+          el("h3", "", ac("issueTitle")),
+          grid(
+            el("label", "field", el("span", "", ac("label")), labelIn),
+            el("label", "field", el("span", "", ac("role")), roleSel),
+            el("label", "field", el("span", "", ac("expiry")), expSel),
+          ),
+          roleHint,
+          el("div", "field", el("span", "", ac("scope")), scopeBox),
+          row(issueBtn),
         ),
-        roleHint,
-        el("div", "field", el("span", "", ac("scope")), scopeBox),
-        row(issueBtn),
-      ),
-      panel(
-        "",
-        row(el("h2", "", ac("tokensTitle")), btn("refresh", loadTokens)),
-        tokenList,
+        panel(
+          "",
+          el("div", "row panel-head", el("h3", "", ac("tokensTitle")), btn("refresh", loadTokens, "text-btn")),
+          tokenList,
+        ),
       ),
     );
 
@@ -345,7 +349,7 @@ export function access(ctx: Context) {
   }
 
   // --- Audit Log Viewer (Owner + Operator) ---
-  const auditList = stack();
+  const auditList = el("div", "stack audit-scroll");
   const fRole = select([["", ac("allRoles")], ...ROLE_LIST.map((r) => [r, roleLabel(r)] as const)], "");
   const fInst = select([["", ac("allInstances")], ...ctx.instances.map((i) => [i.id, i.name] as const)], "");
   const fQuery = input("", "search");
@@ -396,8 +400,10 @@ export function access(ctx: Context) {
     root.append(
       panel(
         "",
-        row(el("h2", "", ac("auditTitle")), btn("refresh", loadAudit)),
-        grid(
+        el("div", "row panel-head", el("h3", "", ac("auditTitle")), btn("refresh", loadAudit, "text-btn")),
+        el(
+          "div",
+          "form-grid-3",
           el("label", "field", el("span", "", ac("filterRole")), fRole),
           el("label", "field", el("span", "", ac("filterInst")), fInst),
           el("label", "field", el("span", "", ac("filterQuery")), fQuery),

@@ -1,7 +1,7 @@
 import type { DemoTransport } from "./api.ts";
 import type { ConfigEntry, Hot, Incident, Instance, Profile } from "./types.ts";
 import { presets } from "./context.ts";
-import { snippets, standardConfigs } from "./samples.ts";
+import { standardConfigs } from "./samples.ts";
 import { demoAtelier } from "./demo-atelier.ts";
 import { t } from "./i18n.ts";
 
@@ -200,7 +200,7 @@ export const demoTransport: DemoTransport = (path, { method = "GET", query = {},
     const session = sessions.get(id)!;
     if (path.endsWith("toolchain")) {
       return Object.fromEntries(
-        ["dmrun-lsp", "dmrun-dap", "dmrun-pack", "./dm", "BYOND 516"].map(
+        ["dmrun-lsp", "dmrun-dap", "dmrun-pack", "./dm"].map(
           (k) => [k, { available: true }],
         ),
       );
@@ -219,20 +219,6 @@ export const demoTransport: DemoTransport = (path, { method = "GET", query = {},
       return { traceEvents: [{ ph: "X", name: "world.tick", pid: 1, tid: 1, ts: 0, dur: 12800 }] };
     }
     if (path.includes("/profile/")) return { ...profile, active: session.active };
-    if (path === "dev/repro") {
-      const i = Object.values(snippets).indexOf(String(b.code).trim());
-      const out = ["42", "Engineering", "1,1,1"][i];
-      return {
-        ok: i >= 0,
-        matched: i >= 0,
-        byond_available: true,
-        dmrun_stdout: out ?? "",
-        byond_stdout: out ?? "",
-        dmrun_ms: 7,
-        byond_ms: 42,
-        error: i < 0 ? t("sampleOnly") : undefined,
-      };
-    }
   }
   const [, id, ...suffix] = path.split("/"), op = suffix.join("/");
   const i = fleet.find((i) => i.id === decodeURIComponent(id));

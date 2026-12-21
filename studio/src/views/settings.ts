@@ -1,15 +1,15 @@
 import { studioPath } from "../paths.ts";
 import type { Context } from "../context";
 import type { ConfigFile, Instance } from "../types";
-import { api } from "../api";
-import { t } from "../i18n";
 import {
   action,
+  api,
   area,
+  badge,
   btn,
+  disclosure,
   el,
   field,
-  form,
   grid,
   input,
   modal,
@@ -21,9 +21,11 @@ import {
   segment,
   select,
   stack,
+  t,
   toast,
   toggle,
-} from "../ui";
+  withBrowse,
+} from "../tools-host";
 import { computeLineDiff } from "../pixel-core";
 import { standardConfigs } from "../samples";
 
@@ -57,38 +59,7 @@ function tags(values: string[], change: (values: string[]) => void) {
   };
   entry.onblur = add;
   display();
-  return stack(chips, row(entry, btn("add", add)));
-}
-export function withBrowse(
-  ctx: Context,
-  n: HTMLInputElement,
-  kind: "file" | "folder",
-  extensions?: string[],
-) {
-  if (api.demo || (ctx.info as { local_picker?: boolean }).local_picker === false) return n;
-  const b = btn("browse", async () => {
-    try {
-      const r = await api.request<{
-        cancelled?: boolean;
-        path?: string;
-        relative_path?: string | null;
-        in_workspace?: boolean;
-      }>("system/pick-path", { method: "POST", body: { kind, extensions } });
-      if (!r.cancelled && r.path) {
-        n.value = studioPath(kind === "file" && r.in_workspace && r.relative_path ? r.relative_path : r.path);
-      }
-    } catch (e) {
-      const s = (e as { status?: number }).status;
-      if (s === 403 || s === 501) {
-        b.hidden = true;
-        toast(t("pickerUnavailable"), true);
-      } else throw e;
-    }
-  });
-  const r = row();
-  n.before(r);
-  r.append(n, b);
-  return r;
+  return stack(chips, el("div", "row tag-entry", entry, btn("add", add)));
 }
 
 export function configuration(
@@ -99,12 +70,17 @@ export function configuration(
   signal: AbortSignal,
 ) {
   const getters: Record<string, () => unknown> = {};
+  const resetters: (() => void)[] = [];
+  let onDirtyCheck = () => {};
+
   function text(key: keyof Instance, type = "text") {
-    const port = key.endsWith("_port"), value = String(i[key] ?? "");
+    const port = key.endsWith("_port"), initVal = String(i[key] ?? "");
     const filePath = key === "dme_path" || key === "worktree_dir";
-    const n = port ? numeric(value, 1, 65535) : input(filePath ? studioPath(value) : value, type);
+    const startVal = filePath ? studioPath(initVal) : initVal;
+    const n = port ? numeric(startVal, 1, 65535) : input(startVal, type);
     n.required = ["name", "http_port", "dme_path", "bind_addr"].includes(key);
     getters[key] = () => port ? (n.value ? n.valueAsNumber : null) : filePath ? studioPath(n.value) : n.value;
+    resetters.push(() => { n.value = startVal; });
     return field(
       key,
       key === "dme_path"
@@ -114,24 +90,48 @@ export function configuration(
         : n,
     );
   }
+
   function flag(key: keyof Instance, labelKey?: string, defaultVal = false) {
+    const startVal = Boolean(i[key] ?? defaultVal);
     const check = toggle(
       labelKey ?? (key === "auto_restart" ? key : "flag_" + key),
-      Boolean(i[key] ?? defaultVal),
+      startVal,
+      () => onDirtyCheck(),
     );
-    getters[key] = () => check.querySelector("input")!.checked;
+    const box = check.querySelector("input")!;
+    getters[key] = () => box.checked;
+    resetters.push(() => { box.checked = startVal; });
+    if (key === "auto_restart" && i.external_managed) {
+      return el(
+        "span",
+        "ext-flag-wrap",
+        check,
+        badge(t("systemdManagedRestart", { unit: i.systemd_unit || "systemd" }), "ok"),
+      );
+    }
     return check;
   }
+
   function tagField(key: "defines" | "server_tags") {
-    let value = i[key];
+    let value = [...i[key]];
+    const holder = el("div");
+    const renderTags = () => {
+      holder.replaceChildren(
+        tags(value, (next) => {
+          value = next;
+          onDirtyCheck();
+        }),
+      );
+    };
+    renderTags();
     getters[key] = () => value;
-    return field(
-      key,
-      tags(value, (next) => {
-        value = next;
-      }),
-    );
+    resetters.push(() => {
+      value = [...i[key]];
+      renderTags();
+    });
+    return field(key, holder);
   }
+
   const auth = select(["legacy", "pubkey", "email", "email-verify", "sso"], i.auth_mode),
     hotInterval = select(
       [250, 500, 1000, 2000, 5000].map((n) => [String(n), n + " ms"] as const),
@@ -139,102 +139,212 @@ export function configuration(
     ),
     extra = area(i.extra_args.join("\n"));
   getters.hot_reload_interval_ms = () => Number(hotInterval.value) || 500;
+  resetters.push(() => {
+    auth.value = i.auth_mode;
+    auth.dispatchEvent(new Event("change"));
+    hotInterval.value = String(i.hot_reload_interval_ms ?? 500);
+    hotInterval.dispatchEvent(new Event("change"));
+    extra.value = i.extra_args.join("\n");
+  });
+
   const env = stack();
   function envRow(k = "", v = "") {
     const a = input(k), b = input(v);
     a.setAttribute("aria-label", t("key"));
     b.setAttribute("aria-label", t("value"));
-    const r = row(a, b, btn("remove", () => r.remove()));
+    const r = row(a, b, btn("remove", () => {
+      r.remove();
+      onDirtyCheck();
+    }));
     env.append(r);
   }
-  Object.entries(i.extra_env).forEach(([k, v]) => envRow(k, v));
-  const settings=form("save", [
-    panel(
-      "network",
-      grid(
-        ...([
-          "name",
-          "dme_path",
-          "worktree_dir",
-          "bind_addr",
-          "http_port",
-          "byond_native_port",
-          "byond_topic_port",
-          "public_url",
-        ] as const).map((k) => text(k)),
-      ),
+  function loadEnv() {
+    env.replaceChildren();
+    Object.entries(i.extra_env).forEach(([k, v]) => envRow(k, v));
+  }
+  loadEnv();
+  resetters.push(loadEnv);
+
+  const extBanner = i.external_managed
+    ? el("div", "info-callout", t("externalRuntimeNote", { unit: i.systemd_unit || "systemd" }))
+    : false;
+
+  const runtimePanel = panel(
+    "runtime",
+    extBanner,
+    el(
+      "div",
+      "toggle-row",
+      ...([
+        "lenient",
+        "fast_init",
+        "hot_reload",
+        "hot_reload_watch",
+        "no_cache",
+        "auto_restart",
+      ] as const).map((k) => flag(k)),
     ),
-    panel(
-      "runtime",
-      row(
-        ...([
-          "lenient",
-          "fast_init",
-          "hot_reload",
-          "hot_reload_watch",
-          "no_cache",
-          "auto_restart",
-        ] as const).map((k) => flag(k)),
-      ),
-      row(
-        flag("replay_enabled", "replayEnabled", true),
-        flag("replay_publish", "replayPublish", true),
-        flag("replay_include_chat", "replayIncludeChat", true),
-        flag("replay_include_statpanel", "replayIncludeStatpanel", true),
-      ),
-      tagField("defines"),
-      grid(
-        field("auth_mode", auth),
-        field("hotWatchInterval", hotInterval),
-        field("extra_args", extra),
-      ),
-      el("h4", "", t("extra_env")),
-      env,
-      btn("add", () => envRow()),
+    el(
+      "div",
+      "toggle-row",
+      flag("replay_enabled", "replayEnabled", true),
+      flag("replay_publish", "replayPublish", true),
+      flag("replay_include_chat", "replayIncludeChat", true),
+      flag("replay_include_statpanel", "replayIncludeStatpanel", true),
     ),
-    panel(
-      "community",
-      grid(
-        ...([
-          "server_name",
-          "server_desc",
-          "server_region",
-          "hub_url",
-          "hub_public_key",
-          "admin_token",
-        ] as const).map((k) => text(k, k === "admin_token" ? "password" : "text")),
-        tagField("server_tags"),
-      ),
+    grid(
+      field("auth_mode", auth),
+      field("hotWatchInterval", hotInterval),
     ),
-  ], async () => {
+    tagField("defines"),
+  );
+
+  const advancedBox = disclosure(
+    t("advancedSettings"),
+    false,
+    el("h4", "", t("network")),
+    grid(
+      ...([
+        "name",
+        "dme_path",
+        "worktree_dir",
+        "bind_addr",
+        "http_port",
+        "byond_native_port",
+        "byond_topic_port",
+        "public_url",
+      ] as const).map((k) => text(k)),
+    ),
+    el("h4", "", t("community")),
+    grid(
+      ...([
+        "server_name",
+        "server_desc",
+        "server_region",
+        "hub_url",
+        "hub_public_key",
+        "admin_token",
+      ] as const).map((k) => text(k, k === "admin_token" ? "password" : "text")),
+      tagField("server_tags"),
+    ),
+    field("extra_args", extra),
+    el("h4", "", t("extra_env")),
+    env,
+    btn("add", () => {
+      envRow();
+      onDirtyCheck();
+    }),
+  );
+
+  const saveLabel = el("span", "save-bar-label");
+  const discardBtn = btn("discardChanges", () => {
+    resetters.forEach((fn) => fn());
+    onDirtyCheck();
+  });
+  const submitBtn = el("button", "primary", t("save"));
+  submitBtn.type = "submit";
+  const saveBar = el(
+    "div",
+    "save-bar",
+    saveLabel,
+    row(discardBtn, submitBtn),
+  );
+  saveBar.hidden = true;
+
+  const settings = el("form", "stack settings-form", runtimePanel, advancedBox, saveBar);
+  if (!ctx.can("manage_git")) settings.hidden = true;
+
+  function values() {
+    const body = Object.fromEntries(Object.entries(getters).map(([k, get]) => [k, get()]));
+    body.auth_mode = auth.value;
+    body.extra_args = extra.value.split("\n").filter(Boolean);
+    body.extra_env = Object.fromEntries(
+      Array.from(env.children)
+        .map((r) => Array.from(r.querySelectorAll("input"), (n) => n.value))
+        .filter(([key]) => key),
+    );
+    return body;
+  }
+
+  let initial = values();
+
+  function diffBody() {
     const body = values();
     if (!ctx.can("manage_instances")) {
       for (const s of ["admin_token", "webhook_secret", "extra_env", "extra_args", "worktree_dir"]) {
         delete body[s];
       }
     }
-    // Narrow patches allow a stopped legacy instance to repair a port conflict
-    // and avoid sending unchanged settings from a stale page.
-    for (const key of Object.keys(body)) if (JSON.stringify(body[key]) === JSON.stringify(initial[key])) delete body[key];
-    if(Object.keys(body).length) await api.request(path, { method: "PUT", body });
-    await ctx.refresh();
-    toast(t("saved"));
-  });
-  if (!ctx.can("manage_git")) settings.hidden = true;
-  function values(){
-    const body = Object.fromEntries(Object.entries(getters).map(([k, get]) => [k, get()]));
-    body.auth_mode = auth.value;
-    body.extra_args = extra.value.split("\n").filter(Boolean);
-    body.extra_env = Object.fromEntries(
-      Array.from(env.children).map((r) => Array.from(r.querySelectorAll("input"), (n) => n.value))
-        .filter(([key]) => key),
-    );
+    for (const key of Object.keys(body)) {
+      if (JSON.stringify(body[key]) === JSON.stringify(initial[key])) delete body[key];
+    }
     return body;
   }
-  const initial = values();
+
+  let saving = false;
+  function syncDirty() {
+    const count = Object.keys(diffBody()).length;
+    saveBar.hidden = count === 0;
+    if (count > 0) {
+      saveLabel.replaceChildren(
+        el("span", "save-bar-dot"),
+        t("unsavedCount", { n: count }),
+      );
+    }
+  }
+  onDirtyCheck = syncDirty;
+
+  settings.addEventListener("input", syncDirty);
+  settings.addEventListener("change", syncDirty);
+
+  async function saveChanges() {
+    if (saving || settings.hidden) return;
+    if (!settings.reportValidity()) return;
+    const body = diffBody();
+    if (!Object.keys(body).length) {
+      syncDirty();
+      return;
+    }
+    saving = true;
+    submitBtn.disabled = discardBtn.disabled = true;
+    try {
+      await api.request(path, { method: "PUT", body });
+      initial = values();
+      syncDirty();
+      await ctx.refresh();
+      toast(t("saved"));
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), true);
+    } finally {
+      saving = false;
+      submitBtn.disabled = discardBtn.disabled = false;
+    }
+  }
+
+  settings.onsubmit = (e) => {
+    e.preventDefault();
+    void saveChanges();
+  };
+
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && !settings.hidden && Object.keys(diffBody()).length) {
+        e.preventDefault();
+        void saveChanges();
+      }
+    },
+    { signal },
+  );
+
   root.append(settings);
   if (ctx.can("read_configs")) run(() => configFiles(ctx, path, root, signal));
+
+  return {
+    hasUnsaved: () => !settings.hidden && Object.keys(diffBody()).length > 0,
+  };
 }
+
 async function configFiles(ctx: Context, path: string, root: HTMLElement, signal: AbortSignal) {
   const files = await api.request<{ path: string; exists?: boolean }[]>(path + "/configs", {
     signal,
@@ -257,14 +367,29 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
       });
     if (n !== seq || signal.aborted) return;
     let draft = source.raw, mode = "visual";
-    const editor = stack(), tabs = el("div");
+    const editor = stack(), tabs = el("div"), filterIn = input("", "search");
+    filterIn.placeholder = t("search") + "…";
+    filterIn.style.maxWidth = "260px";
+
+    function applyFilter() {
+      const q = filterIn.value.trim().toLowerCase();
+      for (const child of editor.children) {
+        if (!(child instanceof HTMLElement)) continue;
+        const txt = (child.dataset.cfgKey || child.textContent || "").toLowerCase();
+        child.hidden = Boolean(q) && !txt.includes(q);
+      }
+    }
+    filterIn.oninput = applyFilter;
+
     function draw(key: string) {
       mode = key;
       tabs.replaceChildren(segment(["visual", "raw"], mode, draw));
+      filterIn.hidden = mode === "raw";
       editor.replaceChildren();
       if (mode === "raw") {
         const raw = area(draft);
         raw.setAttribute("aria-label", t("raw"));
+        raw.style.minHeight = "260px";
         raw.oninput = () => {
           draft = raw.value;
         };
@@ -291,63 +416,72 @@ async function configFiles(ctx: Context, path: string, root: HTMLElement, signal
               control.setCustomValidity(t("invalid"));
             }
           };
-          editor.append(field(k, control));
+          const rowField = field(k, control);
+          rowField.dataset.cfgKey = k;
+          editor.append(rowField);
         }
         if (!Object.keys(record).length) draw("raw");
+        else applyFilter();
       } else {
         const lines = draft.split("\n");
-        for (let n = 0; n < lines.length; n++) {
-          const match = /^(\s*)([^#\s]\S*)(\s*)(.*)$/.exec(lines[n]);
+        for (let idx = 0; idx < lines.length; idx++) {
+          const match = /^(\s*)([^#\s]\S*)(\s*)(.*)$/.exec(lines[idx]);
           if (!match) continue;
           const control = input(match[4]);
           control.oninput = () => {
-            lines[n] = match[1] + match[2] +
+            lines[idx] = match[1] + match[2] +
               (control.value ? (match[3] || " ") + control.value : "");
             draft = lines.join("\n");
           };
-          editor.append(field(match[2], control));
+          const rowField = field(match[2], control);
+          rowField.dataset.cfgKey = match[2] + " " + match[4];
+          editor.append(rowField);
         }
         if (!editor.children.length) draw("raw");
+        else applyFilter();
       }
     }
+
     body.replaceChildren(
-      tabs,
+      row(tabs, filterIn),
       editor,
-      ...(ctx.can("edit_configs") ? [btn("previewDiff", () => {
-        for (const control of editor.querySelectorAll("input")) {
-          if (!control.reportValidity()) return;
-        }
-        const diff = computeLineDiff(source.raw, draft);
-        const pre = el(
-          "pre",
-          "diff",
-          ...diff.map((l) =>
-            el(
-              "div",
-              l.kind,
-              (l.kind === "add" ? "+" : l.kind === "remove" ? "-" : " ") + " " + l.text,
-            )
-          ),
-        );
-        const d = modal(
-          "previewDiff",
-          pre,
-          muted(t("backupHint")),
-          btn("save", async () => {
-            const result = await api.request<{ backup_path?: string }>(path + "/configs/file", {
-              method: "PUT",
-              body: { path: file, raw: draft },
-              wrap: "result",
-              signal,
-            });
-            d.close();
-            toast(result.backup_path ? t("backup", { path: result.backup_path }) : t("saved"));
-            if (!known) files.push({ path: file, exists: true });
-            else known.exists = true;
-            await load();
-          }, "primary"),
-        );
-      })] : []),
+      ...(ctx.can("edit_configs")
+        ? [btn("previewDiff", () => {
+          for (const control of editor.querySelectorAll("input")) {
+            if (!control.reportValidity()) return;
+          }
+          const diff = computeLineDiff(source.raw, draft);
+          const pre = el(
+            "pre",
+            "diff",
+            ...diff.map((l) =>
+              el(
+                "div",
+                l.kind,
+                (l.kind === "add" ? "+" : l.kind === "remove" ? "-" : " ") + " " + l.text,
+              )
+            ),
+          );
+          const d = modal(
+            "previewDiff",
+            pre,
+            muted(t("backupHint")),
+            btn("save", async () => {
+              const result = await api.request<{ backup_path?: string }>(path + "/configs/file", {
+                method: "PUT",
+                body: { path: file, raw: draft },
+                wrap: "result",
+                signal,
+              });
+              d.close();
+              toast(result.backup_path ? t("backup", { path: result.backup_path }) : t("saved"));
+              if (!known) files.push({ path: file, exists: true });
+              else known.exists = true;
+              await load();
+            }, "primary"),
+          );
+        }, "primary")]
+        : []),
     );
     draw(mode);
   }

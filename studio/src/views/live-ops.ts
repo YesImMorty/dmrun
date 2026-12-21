@@ -1,5 +1,5 @@
 import {
-  action, api, badge, btn, confirmModal, el, grid, input, modal, mono, muted,
+  action, api, badge, btn, confirmModal, disclosure, el, grid, input, modal, mono, muted,
   numeric, panel, poll, row, run, stack, t, toast,
 } from "../tools-host";
 import type { Context } from "../context";
@@ -79,7 +79,7 @@ function extractPlayers(raw: unknown): OnlinePlayer[] {
 }
 
 export function liveOps(ctx: Context, instance: Instance, path: string, signal: AbortSignal) {
-  const wrap = stack();
+  const wrap = el("div", "live-grid");
   const canPlayers = ctx.can("view_players");
   const canOperate = ctx.can("operate_instance");
   const canCapture = ctx.can("capture_incidents");
@@ -91,12 +91,78 @@ export function liveOps(ctx: Context, instance: Instance, path: string, signal: 
 
   let loadVvObject: ((id: number) => Promise<void>) | undefined;
 
-  // --- 1. Live Online Players ---
+  // --- 1. Quick Round & World Controls (top full-width action bar) ---
+  if (canOperate || canCapture) {
+    const quickRow = row();
+    if (canOperate) {
+      quickRow.append(
+        action(lo("armUpgrade"), async () => {
+          if (!await confirmModal(lo("armConfirm"), { signal })) return;
+          await api.request(path + "/arm-upgrade", { method: "POST", signal });
+          toast(t("done"));
+        }, "primary"),
+        action(lo("prewarmNext"), async () => {
+          await api.request(path + "/prewarm-next-round", { method: "POST", signal });
+          toast(t("done"));
+        }),
+        action(lo("reboot"), async () => {
+          if (!await confirmModal(lo("rebootConfirm"), { danger: true, signal })) return;
+          await api.request(path + "/reboot", { method: "POST", signal });
+          toast(t("done"));
+        }, "danger"),
+      );
+    }
+    if (canCapture) {
+      quickRow.append(
+        action(lo("captureIncident"), async () => {
+          await api.request(path + "/incidents/capture", { method: "POST", signal });
+          toast(t("done"));
+        }),
+      );
+    }
+
+    const snapIn = input("manual");
+    snapIn.placeholder = lo("snapshotName");
+    snapIn.style.maxWidth = "170px";
+    const snapRow = canOperate
+      ? row(
+        snapIn,
+        action(lo("snapshotSave"), async () => {
+          await api.request(path + "/snapshot/save", {
+            method: "POST",
+            body: { name: snapIn.value.trim() || "manual" },
+            signal,
+          });
+          toast(t("done"));
+        }),
+        action(lo("snapshotRestore"), async () => {
+          const name = snapIn.value.trim() || "manual";
+          if (!await confirmModal(lo("snapshotRestoreConfirm", { name }), { danger: true, signal })) return;
+          await api.request(path + "/snapshot/restore", {
+            method: "POST",
+            body: { name },
+            signal,
+          });
+          toast(t("done"));
+        }, "danger"),
+      )
+      : "";
+
+    const quickPanel = panel(
+      "",
+      el("div", "row panel-head", el("h3", "", lo("quickTitle")), snapRow),
+      quickRow,
+    );
+    quickPanel.classList.add("span-full");
+    wrap.append(quickPanel);
+  }
+
+  // --- 2. Live Online Players ---
   if (canPlayers) {
     const countBadge = badge("0", "ok");
     const search = input("", "search");
     search.placeholder = lo("playersSearch");
-    const listEl = stack();
+    const listEl = el("div", "stack vv-list");
     let cached: OnlinePlayer[] = [];
 
     function renderPlayers() {
@@ -118,7 +184,7 @@ export function liveOps(ctx: Context, instance: Instance, path: string, signal: 
           const pos = p.x != null && p.y != null ? `(${p.x}, ${p.y}, ${p.z ?? 1})` : "";
           return el(
             "div",
-            "record live-player-row",
+            "live-player-row",
             row(
               el("strong", "", String(p.key || p.ckey || "—")),
               p.ckey && p.key && p.ckey !== p.key ? mono(String(p.ckey)) : "",
@@ -151,79 +217,13 @@ export function liveOps(ctx: Context, instance: Instance, path: string, signal: 
     wrap.append(
       panel(
         "",
-        row(el("h2", "", lo("playersTitle")), countBadge, btn("refresh", refreshPlayers)),
+        el("div", "row panel-head", row(el("h3", "", lo("playersTitle")), countBadge), btn("refresh", refreshPlayers, "text-btn")),
         search,
         listEl,
       ),
     );
     run(refreshPlayers);
     poll(signal, 8000, refreshPlayers);
-  }
-
-  // --- 2. Quick Round & World Controls ---
-  if (canOperate || canCapture) {
-    const quickRow = row();
-    if (canOperate) {
-      quickRow.append(
-        action(lo("reboot"), async () => {
-          if (!await confirmModal(lo("rebootConfirm"), { danger: true, signal })) return;
-          await api.request(path + "/reboot", { method: "POST", signal });
-          toast(t("done"));
-        }, "danger"),
-        action(lo("armUpgrade"), async () => {
-          if (!await confirmModal(lo("armConfirm"), { signal })) return;
-          await api.request(path + "/arm-upgrade", { method: "POST", signal });
-          toast(t("done"));
-        }, "primary"),
-        action(lo("prewarmNext"), async () => {
-          await api.request(path + "/prewarm-next-round", { method: "POST", signal });
-          toast(t("done"));
-        }),
-      );
-    }
-    if (canCapture) {
-      quickRow.append(
-        action(lo("captureIncident"), async () => {
-          await api.request(path + "/incidents/capture", { method: "POST", signal });
-          toast(t("done"));
-        }),
-      );
-    }
-
-    const snapIn = input("manual");
-    snapIn.placeholder = lo("snapshotName");
-    const snapRow = canOperate
-      ? row(
-        snapIn,
-        action(lo("snapshotSave"), async () => {
-          await api.request(path + "/snapshot/save", {
-            method: "POST",
-            body: { name: snapIn.value.trim() || "manual" },
-            signal,
-          });
-          toast(t("done"));
-        }),
-        action(lo("snapshotRestore"), async () => {
-          const name = snapIn.value.trim() || "manual";
-          if (!await confirmModal(lo("snapshotRestoreConfirm", { name }), { danger: true, signal })) return;
-          await api.request(path + "/snapshot/restore", {
-            method: "POST",
-            body: { name },
-            signal,
-          });
-          toast(t("done"));
-        }, "danger"),
-      )
-      : "";
-
-    wrap.append(
-      panel(
-        "",
-        el("h2", "", lo("quickTitle")),
-        quickRow,
-        snapRow,
-      ),
-    );
   }
 
   // --- 3. Live Profiler ---
@@ -275,7 +275,7 @@ export function liveOps(ctx: Context, instance: Instance, path: string, signal: 
     wrap.append(
       panel(
         "",
-        row(el("h2", "", lo("profilerTitle")), profStatus, btn("refresh", refreshProfileStatus)),
+        el("div", "row panel-head", row(el("h3", "", lo("profilerTitle")), profStatus), btn("refresh", refreshProfileStatus, "text-btn")),
         grid(
           el("label", "field", el("span", "", lo("profTicks")), ticksIn),
           el("label", "field", el("span", "", lo("profSecs")), secsIn),
@@ -334,7 +334,7 @@ export function liveOps(ctx: Context, instance: Instance, path: string, signal: 
     const oidIn = numeric("", 1, 999999999);
     const filterIn = input("", "search");
     filterIn.placeholder = lo("vvFilter");
-    const vvOut = stack(muted(lo("vvEmpty")));
+    const vvOut = el("div", "stack vv-list", muted(lo("vvEmpty")));
     let lastObjId = 0;
     let lastVars: { key: string; value: string }[] = [];
     let lastObjHeader = "";
@@ -405,71 +405,86 @@ export function liveOps(ctx: Context, instance: Instance, path: string, signal: 
       if (lastObjId > 0) renderVars();
     };
 
-    wrap.append(
-      panel(
-        "",
-        el("h2", "", lo("vvTitle")),
-        row(
-          el("label", "field", el("span", "", "X"), xIn),
-          el("label", "field", el("span", "", "Y"), yIn),
-          el("label", "field", el("span", "", "Z"), zIn),
-          action(lo("vvTileBtn"), async () => {
-            vvOut.replaceChildren(muted(t("loading")));
-            const res = await api.request<Record<string, unknown>>(path + "/vv/tile", {
-              query: { x: xIn.valueAsNumber || 1, y: yIn.valueAsNumber || 1, z: zIn.valueAsNumber || 1 },
-              signal,
-            });
-            if (signal.aborted) return;
-            const list: Record<string, unknown>[] = [];
-            for (const key of ["turf", "area"]) {
-              if (res[key] && typeof res[key] === "object") list.push(res[key] as Record<string, unknown>);
+    const xField = el("label", "field vv-coord", el("span", "", "X"), xIn);
+    const yField = el("label", "field vv-coord", el("span", "", "Y"), yIn);
+    const zField = el("label", "field vv-coord", el("span", "", "Z"), zIn);
+    const oidField = el("label", "field vv-oid", el("span", "", "Object ID"), oidIn);
+    const srchWrap = el("div", "vv-search", filterIn);
+
+    const vvPanel = panel(
+      "",
+      el("h3", "", lo("vvTitle")),
+      el(
+        "div",
+        "vv-controls",
+        xField,
+        yField,
+        zField,
+        action(lo("vvTileBtn"), async () => {
+          vvOut.replaceChildren(muted(t("loading")));
+          const res = await api.request<Record<string, unknown>>(path + "/vv/tile", {
+            query: { x: xIn.valueAsNumber || 1, y: yIn.valueAsNumber || 1, z: zIn.valueAsNumber || 1 },
+            signal,
+          });
+          if (signal.aborted) return;
+          const list: Record<string, unknown>[] = [];
+          for (const key of ["turf", "area"]) {
+            if (res[key] && typeof res[key] === "object") list.push(res[key] as Record<string, unknown>);
+          }
+          for (const key of ["contents", "atoms", "objs", "mobs", "items"]) {
+            if (Array.isArray(res[key])) {
+              for (const item of res[key] as Record<string, unknown>[]) list.push(item);
             }
-            for (const key of ["contents", "atoms", "objs", "mobs", "items"]) {
-              if (Array.isArray(res[key])) {
-                for (const item of res[key] as Record<string, unknown>[]) list.push(item);
-              }
-            }
-            if (!list.length) {
-              vvOut.replaceChildren(mono(JSON.stringify(res, null, 2)));
-              return;
-            }
-            vvOut.replaceChildren(
-              ...list.map((item) => {
-                const oid = Number(item.id ?? item.ref_id ?? 0);
-                return el(
-                  "div",
-                  "record",
-                  row(
-                    mono(`#${oid}`),
-                    el("strong", "", String(item.name ?? "")),
-                    mono(String(item.type ?? item.path ?? "")),
-                    oid > 0 ? action(lo("vvObjBtn"), () => loadVvObject?.(oid), "text-btn") : "",
-                  ),
-                );
-              }),
-            );
-          }),
-        ),
-        row(
-          el("label", "field", el("span", "", "Object ID"), oidIn),
-          action(lo("vvObjBtn"), () => {
-            if (oidIn.valueAsNumber > 0) return loadVvObject?.(oidIn.valueAsNumber);
-          }, "primary"),
-          filterIn,
-        ),
-        vvOut,
+          }
+          if (!list.length) {
+            vvOut.replaceChildren(mono(JSON.stringify(res, null, 2)));
+            return;
+          }
+          vvOut.replaceChildren(
+            ...list.map((item) => {
+              const oid = Number(item.id ?? item.ref_id ?? 0);
+              return el(
+                "div",
+                "record",
+                row(
+                  mono(`#${oid}`),
+                  el("strong", "", String(item.name ?? "")),
+                  mono(String(item.type ?? item.path ?? "")),
+                  oid > 0 ? action(lo("vvObjBtn"), () => loadVvObject?.(oid), "text-btn") : "",
+                ),
+              );
+            }),
+          );
+        }),
+        oidField,
+        action(lo("vvObjBtn"), () => {
+          if (oidIn.valueAsNumber > 0) return loadVvObject?.(oidIn.valueAsNumber);
+        }, "primary"),
+        srchWrap,
       ),
+      vvOut,
     );
+    vvPanel.classList.add("span-full");
+    wrap.append(vvPanel);
   }
 
   // --- 5. Config Backup History & 1-Click Restore ---
   if (canReadCfg) {
     const backupList = stack(muted(t("loading")));
+    const backupBox = disclosure(
+      lo("backupsTitle"),
+      false,
+      row(btn("refresh", () => loadBackups(), "text-btn")),
+      backupList,
+    );
+    backupBox.classList.add("span-full");
+    const summaryEl = backupBox.querySelector("summary")!;
 
     async function loadBackups() {
       const res = await api.request<{ backups: ConfigBackup[] }>(path + "/configs/backups", { signal });
       if (signal.aborted) return;
       const items = res.backups ?? [];
+      summaryEl.textContent = `${lo("backupsTitle")}${items.length ? ` (${items.length})` : ""}`;
       if (!items.length) {
         backupList.replaceChildren(muted(lo("backupsEmpty")));
         return;
@@ -513,13 +528,7 @@ export function liveOps(ctx: Context, instance: Instance, path: string, signal: 
       );
     }
 
-    wrap.append(
-      panel(
-        "",
-        row(el("h2", "", lo("backupsTitle")), btn("refresh", loadBackups)),
-        backupList,
-      ),
-    );
+    wrap.append(backupBox);
     run(loadBackups);
   }
 

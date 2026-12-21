@@ -32,7 +32,7 @@ templates|快速导入|Quick import|快速導入
 fleet|实例舰队|Active fleet|實例艦隊|フリート|인스턴스|Флот|Flota
 enter|进入工作台|Open workspace|进入工作臺
 operatorDesc|管理实例、同步仓库与回合部署|Manage instances, Git sync and round deployments|管理實例、同步仓库与回合部署
-developerDesc|热重载、性能剖析与 BYOND 差异测试|Hot reload, profiling and BYOND comparisons|熱重載、性能剖析与 BYOND 差異测试
+developerDesc|实时热重载、性能剖析与黑匣子调试|Hot reload, profiling & blackbox debugging|實時熱重載、效能剖析與黑匣子除錯
 atelierDesc|编辑 DMI 动画、调色与地图检查|Edit DMI animations, palettes and maps|編辑 DMI 動畫、調色与地圖检查
 nova|NovaSector / TGstation 模板|TGstation / NovaSector
 splurt|TGstation 模板|TGstation server
@@ -207,18 +207,9 @@ trace|下载 Chrome Trace JSON|Download Chrome Trace JSON|下載 Chrome Trace JS
 sampling|正在采样|Recording
 idle|空闲|Idle
 calls|{n} 次调用|{n} calls|{n} 次調用
-lab|BYOND 516 差异实验室|BYOND 516 diff lab|BYOND 516 差異實驗室|BYOND 比較|BYOND 비교|BYOND тест|Lab BYOND
-code|DM 代码|DM code
 preset|示例|Preset
-arithmetic|算术|Arithmetic
-list|列表|Lists
-coords|坐标|Coordinates|坐標
-compare|对比运行|Run comparison
-matched|输出一致|Match
-mismatch|输出有差异|Difference|输出有差異
 tools|IDE 工具链|IDE toolchain
 vscode|复制 VS Code 配置|Copy VS Code settings|復制 VS Code 配置
-sampleOnly|演示模式支持内置示例。|The offline runner supports the built-in examples.
 dmi|DMI 像素与动画|DMI pixels & animation|DMI 像素与動畫|DMI 編集|DMI 편집|DMI|DMI
 gags|GAGS 灰度调色|GAGS palette|GAGS 灰度調色|GAGS 配色|GAGS 팔레트|GAGS|GAGS
 dmm|DMM 地图速览|DMM map inspector|DMM 地圖速覽|DMM マップ|DMM 맵|DMM|DMM
@@ -404,4 +395,12 @@ platformRollbackWebConfirm|确定将 Web 客户端回退到上一版本吗？|Ro
 platformRollbackEngineConfirm|确定将 DMRun 引擎与 Studio 软链回退到上一版本吗？|Roll back DMRun engine & Studio links to previous release?|確定將 DMRun 引擎與 Studio 軟鏈回退到上一版本嗎？
 platformEngineNote|新引擎将在空服或本局结束后自动切换，不中断当前回合。|New engine activates cleanly at round end or when idle.|新引擎將在空服或本局結束後自動切換，不中斷當前回合。
 platformLastCheck|上次检查：{time}|Last check: {time}|上次檢查：{time}
-platformHistory|最近更新记录|Recent update events|最近更新紀錄`;
+platformHistory|最近更新记录|Recent update events|最近更新紀錄
+unsavedCount|有 {n} 项未保存修改|{n} unsaved change(s)|有 {n} 項未儲存修改
+discardChanges|放弃修改|Discard|放棄修改
+unsavedConfirm|当前配置有未保存修改，确定放弃并离开吗？|Discard unsaved configuration changes?|目前設定有未儲存修改，確定放棄並離開嗎？
+systemdManagedRestart|由 systemd ({unit}) 托管|Managed by systemd ({unit})|由 systemd ({unit}) 託管
+externalRuntimeNote|当前实例由外部 systemd 服务 ({unit}) 托管：进程启停与崩溃重启由系统服务负责，热更新、回放与配置文件可在此直接修改生效。|Externally managed by systemd ({unit}): lifecycle & crash restart are controlled by systemd; hot reload, replays & configs apply here.|目前實例由外部 systemd 服務 ({unit}) 託管：進程啟停與崩潰重啟由系統服務負責，熱更新、回放與設定檔可在此直接修改生效。
+advancedSettings|网络、社区与高级参数|Network, community & advanced|網路、社群與進階參數
+copyLogs|复制日志|Copy logs|複製日誌
+levelFilter|日志级别|Level|日誌級別`;

@@ -1,12 +1,10 @@
 import {
   api,
-  area,
   badge,
   btn,
   copy,
   el,
   field,
-  grid,
   imports,
   mono,
   muted,
@@ -20,11 +18,9 @@ import {
   toast,
 } from "../tools-host";
 import type { Context } from "../context";
-import type { Hot, LocalReplay, Profile, RecoveryReport, Repro, Verification } from "../types";
+import type { Hot, LocalReplay, Profile, RecoveryReport, Verification } from "../types";
 import { blackbox, phaseChart, roundError } from "./blackbox";
 import { byteSize, replayBadge, replaySummary } from "../replays";
-import { computeLineDiff } from "../pixel-core";
-import { snippets } from "../samples";
 
 function profileReport(p: Profile) {
   const { total, bar, labels } = phaseChart(p.phases_ms);
@@ -33,8 +29,9 @@ function profileReport(p: Profile) {
   for (
     const [key, items] of [["top_procs", p.top_procs], ["top_natives", p.top_natives]] as const
   ) {
+    if (!items?.length) continue;
     report.append(el("h4", "mono", t(key)));
-    for (const r of [...(items ?? [])].sort((a, b) => b.share_pct - a.share_pct)) {
+    for (const r of [...items].sort((a, b) => b.share_pct - a.share_pct)) {
       const line = el("i");
       line.style.width = Math.max(0, Math.min(100, r.share_pct)) + "%";
       report.append(
@@ -55,106 +52,59 @@ function profileReport(p: Profile) {
   }
   return report;
 }
-type WireRepro = Repro & {
-  match?: boolean;
-  dmrun_log?: string;
-  byond_log?: string;
-  dmrun_stderr?: string;
-  byond_stderr?: string;
-  diff_lines?: string[];
-};
-function lab(signal: AbortSignal) {
-  const preset = select(Object.keys(snippets)),
-    editor = area(snippets.arithmetic),
-    result = stack();
-  preset.onchange = () => {
-    editor.value = snippets[preset.value as keyof typeof snippets];
-  };
-  async function compare() {
-    const r = await api.request<WireRepro>("dev/repro", {
-      method: "POST",
-      body: { code: editor.value, vs_byond: true, ticks: 2 },
-      wrap: "result",
-      allowFailure: true,
-      signal,
-    });
-    const a = r.dmrun_stdout ?? r.dmrun_log ?? "", b = r.byond_stdout ?? r.byond_log ?? "";
-    const diff = computeLineDiff(a, b);
-    const side = (key: string, ms: number, skip: string) =>
-      stack(
-        row(mono(key), muted((ms ?? "—") + " ms")),
-        el(
-          "pre",
-          "diff",
-          ...diff.filter((l) => l.kind !== skip).map((l) => el("div", l.kind, l.text || " ")),
-        ),
-      );
-    const match = r.matched ?? r.match;
-    result.replaceChildren(
-      badge(
-        t(r.byond_available === false ? "missing" : match ? "matched" : "mismatch"),
-        match ? "ok" : "bad",
-      ),
-      grid(side("DMRun", r.dmrun_ms, "add"), side("BYOND 516", r.byond_ms, "remove")),
-    );
-    for (const msg of [r.error, r.dmrun_stderr, r.byond_stderr]) {
-      if (msg) result.append(el("pre", "diagnostic", msg));
-    }
-  }
-  if (api.demo) run(compare);
-  return panel(
-    "lab",
-    field("preset", preset),
-    field("code", editor),
-    btn("compare", compare, "primary"),
-    result,
-  );
-}
+
 async function toolchain(root: HTMLElement, signal: AbortSignal) {
   const tools = await api.request<
     Record<string, { available?: boolean; path?: string; version?: string } | string[]>
   >("dev/toolchain", { signal, wrap: "toolchain" });
+  root.replaceChildren();
   for (
     const [label, key] of [
       ["dmrun-lsp", "dmrun_lsp"],
       ["dmrun-dap", "dmrun_dap"],
       ["dmrun-pack", "dmrun_pack"],
       ["./dm", "dm_cli"],
-      ["BYOND 516", "byond"],
     ]
   ) {
     const data = tools[key] ?? tools[label],
       ok = Array.isArray(data) ? data.length > 0 : data?.available;
-    const b = badge(t(ok ? "detected" : "missing"), ok ? "ok" : "");
-    const line = row(mono(label), b);
-    root.append(line);
-    line.title = Array.isArray(data) ? data.join("\n") : data?.path ?? data?.version ?? "";
+    const b = badge(`${label} · ${t(ok ? "detected" : "missing")}`, ok ? "ok" : "");
+    b.title = Array.isArray(data) ? data.join("\n") : data?.path ?? data?.version ?? "";
+    root.append(b);
   }
 }
+
 function replayPanel(signal: AbortSignal, path: string, target?: string) {
   const list = el("div", "replay-list"), report = stack();
   report.setAttribute("role", "status");
   const recover = btn("recoverPartial", async () => {
     report.replaceChildren(muted(t("loading")));
     try {
-      // The managed server owns the recording directory and skips active writers.
       const result = await api.request<RecoveryReport>(path + "/replay/recover", { method: "POST", signal });
       const { recovered, skipped, errors } = result;
       report.replaceChildren(
-        badge(t("recoveryResult", { n: recovered.length, skip: skipped, errors: errors.length }),
-          errors.length || skipped ? "amber" : "ok"),
-        ...recovered.map(r => row(mono(r.name), r.incomplete &&
-          muted(t("lostTail", { size: byteSize(r.discarded_tail_bytes) })))),
-        ...errors.map(r => el("span", "bad mono", r.name + " · " + r.error)),
+        badge(
+          t("recoveryResult", { n: recovered.length, skip: skipped, errors: errors.length }),
+          errors.length || skipped ? "amber" : "ok",
+        ),
+        ...recovered.map((r) =>
+          row(
+            mono(r.name),
+            r.incomplete && muted(t("lostTail", { size: byteSize(r.discarded_tail_bytes) })),
+          )
+        ),
+        ...errors.map((r) => el("span", "bad mono", r.name + " · " + r.error)),
       );
       await refresh();
     } catch (e) {
       if (!signal.aborted) report.replaceChildren(el("span", "bad", roundError(e)));
     }
   }, "primary");
-  const recovery = target ? row(recover, muted(t("recoverTarget", { name: target }))) :
-    muted(t("recoverOffline"));
+  const recovery = target
+    ? row(recover, muted(t("recoverTarget", { name: target })))
+    : muted(t("recoverOffline"));
   recovery.hidden = true;
+
   function render(item: LocalReplay) {
     const visual = item.kind === "visual";
     const details = [visual ? replaySummary(item) : byteSize(item.size_bytes)];
@@ -171,11 +121,18 @@ function replayPanel(signal: AbortSignal, path: string, target?: string) {
         output.replaceChildren(badge(t("verifyingReplay"), "amber"));
         try {
           const result = await api.request<Verification>("dev/replays/verify", {
-            method: "POST", body: { path: item.path }, signal, allowFailure: true,
+            method: "POST",
+            body: { path: item.path },
+            signal,
+            allowFailure: true,
           });
           const state = result.timed_out ? "verifyTimeout" : result.passed ? "verifyPass" : "verifyFail";
-          output.replaceChildren(row(badge(t(state), result.passed ? "ok" : "bad"),
-            mono(result.elapsed_ms + " ms · " + t("exitCode", { n: result.exit_code }))));
+          output.replaceChildren(
+            row(
+              badge(t(state), result.passed ? "ok" : "bad"),
+              mono(result.elapsed_ms + " ms · " + t("exitCode", { n: result.exit_code })),
+            ),
+          );
           const text = [result.stdout, result.stderr].filter(Boolean).join("\n");
           if (text) output.append(el("pre", "", text));
         } catch (e) {
@@ -185,6 +142,7 @@ function replayPanel(signal: AbortSignal, path: string, target?: string) {
     }
     return el("div", "detail", summary, output);
   }
+
   let version = 0;
   async function refresh() {
     const request = ++version;
@@ -193,7 +151,7 @@ function replayPanel(signal: AbortSignal, path: string, target?: string) {
     try {
       const items = await api.request<LocalReplay[]>("dev/replays", { signal, wrap: "replays" });
       if (request !== version) return;
-      recovery.hidden = !items.some(item => item.status === "partial");
+      recovery.hidden = !items.some((item) => item.status === "partial");
       list.replaceChildren(...items.map(render));
       if (!items.length) list.append(muted(t("none")));
     } catch (e) {
@@ -201,53 +159,66 @@ function replayPanel(signal: AbortSignal, path: string, target?: string) {
     }
   }
   run(refresh);
-  return panel("replays", recovery, report, list, btn("refresh", refresh));
+  const p = panel("", el("div", "row panel-head", el("h3", "", t("replays")), btn("refresh", refresh, "text-btn")), recovery, report, list);
+  p.classList.add("span-full");
+  return p;
 }
+
 export function developer(ctx: Context) {
-  const { signal } = ctx, target = select(ctx.instances.map((i) => [i.id, i.name]), ctx.selected);
+  const { signal } = ctx;
+  const target = select(ctx.instances.map((i) => [i.id, i.name]), ctx.selected);
   target.onchange = () => ctx.navigate("developer", target.value);
-  if (ctx.embedded) ctx.root.append(row(field("selectInstance", target)));
-  else ctx.root.append(row(el("h1", "", t("developer")), field("selectInstance", target)));
-  const columns = el("div", "dev-grid"), tools = stack();
+  const targetWrap = ctx.instances.length > 1
+    ? field("selectInstance", target)
+    : ctx.instances.length === 1
+    ? badge(ctx.instances[0].name, "ok")
+    : "";
+  if (ctx.embedded) {
+    if (targetWrap) ctx.root.append(row(targetWrap));
+  } else {
+    ctx.root.append(row(el("h1", "", t("developer")), targetWrap));
+  }
+
+  const columns = el("div", "dev-grid");
   const path = "instances/" + encodeURIComponent(ctx.selected);
   ctx.root.append(columns);
-  if (!ctx.selected) columns.append(panel("newInstance", muted(t("emptyFleet")), imports(ctx)));
-  else {
+
+  if (!ctx.selected) {
+    columns.append(panel("newInstance", muted(t("emptyFleet")), imports(ctx)));
+  } else {
     const query = { instance: ctx.selected, instance_id: ctx.selected },
       body = { instance_id: ctx.selected };
-    const hot = stack(), prof = stack(), status = badge(t("waiting"));
+    const hot = stack(), prof = stack(), status = badge(t("waiting")), hotState = badge(t("waiting"));
     let updating = false;
+
     async function refreshHot() {
       const h = await api.request<Hot>("dev/hot-reload", { signal, query, wrap: "status" });
+      hotState.className = "badge " + (h.enabled ? "ok" : "");
+      hotState.textContent = t(h.enabled ? "enabled" : "disabled") + " · " + t("watch") + " " +
+        t(h.watch ? "enabled" : "disabled");
       const metrics = el("div", "stat-grid");
       for (
         const k of [
           "watched_files",
           "reload_count",
           "failed_reload_count",
-          "rsc_rev",
-          "skin_rev",
-          "client_rev",
           "last_reload_ms",
           "total_procs_reloaded",
           "total_assets_reloaded",
         ] as const
       ) {
-        metrics.append(el("div", "stat", muted(t(k)), mono(h[k])));
+        metrics.append(el("div", "stat", muted(t(k)), mono(h[k] ?? 0)));
       }
-      hot.replaceChildren(
-        row(
-          badge(t(h.enabled ? "enabled" : "disabled"), "ok"),
-          muted(t("watch") + " · " + t(h.watch ? "enabled" : "disabled")),
-        ),
-        metrics,
-      );
+      const revs = muted(`rsc#${h.rsc_rev ?? 0} · skin#${h.skin_rev ?? 0} · client#${h.client_rev ?? 0}`);
+      hot.replaceChildren(metrics, revs);
       for (
-        const [key, values] of [["changes", h.last_changed_files], ["procs", h.recompiled_procs], [
-          "errors",
-          h.errors,
-        ]] as const
+        const [key, values] of [
+          ["changes", h.last_changed_files],
+          ["procs", h.recompiled_procs],
+          ["errors", h.errors],
+        ] as const
       ) {
+        if (!values?.length) continue;
         hot.append(
           el(
             "div",
@@ -255,20 +226,21 @@ export function developer(ctx: Context) {
             muted(t(key)),
             el(
               "pre",
-              "",
-              values?.length
-                ? values.map((v) => typeof v === "string" ? v : JSON.stringify(v)).join("\n")
-                : t("none"),
+              key === "errors" ? "diagnostic" : "",
+              values.map((v) => typeof v === "string" ? v : JSON.stringify(v)).join("\n"),
             ),
           ),
         );
       }
     }
+
     async function statusPoll() {
       const s = await api.request<Profile>("dev/profile/status", { signal, query, wrap: "status" });
+      status.className = "badge " + (s.active ? "amber" : "ok");
       status.textContent = t(s.active ? "sampling" : "idle");
       if (s.phases_ms && !prof.childElementCount) prof.append(profileReport(s));
     }
+
     const stop = (format: string) =>
       api.request<Profile & { traceEvents?: unknown[] }>("dev/profile/stop", {
         method: "POST",
@@ -277,19 +249,29 @@ export function developer(ctx: Context) {
         signal,
         wrap: format === "json" ? "summary" : "trace",
       });
+
     columns.append(
       panel(
-        "hot",
+        "",
+        el(
+          "div",
+          "row panel-head",
+          row(el("h3", "", t("hot")), hotState),
+          btn("reload", async () => {
+            await api.request("dev/hot-reload", { method: "POST", body, signal });
+            await refreshHot();
+            toast(t("reload") + " · " + t("done"));
+          }, "primary"),
+        ),
         hot,
-        btn("reload", async () => {
-          await api.request("dev/hot-reload", { method: "POST", body, signal });
-          await refreshHot();
-          toast(t("reload") + " · " + t("done"));
-        }, "primary"),
       ),
       panel(
-        "profile",
-        status,
+        "",
+        el(
+          "div",
+          "row panel-head",
+          row(el("h3", "", t("profile")), status),
+        ),
         row(
           btn("sample", async () => {
             await api.request("dev/profile/start", {
@@ -298,7 +280,7 @@ export function developer(ctx: Context) {
               signal,
             });
             await statusPoll();
-          }),
+          }, "primary"),
           btn("analyze", async () => {
             const p = await stop("json");
             prof.replaceChildren(profileReport(p));
@@ -320,6 +302,7 @@ export function developer(ctx: Context) {
         prof,
       ),
     );
+
     async function update() {
       if (updating) return;
       updating = true;
@@ -336,27 +319,36 @@ export function developer(ctx: Context) {
     run(update);
     poll(signal, 5000, update);
   }
-  const running = ctx.instances.find(i => i.id === ctx.selected && i.runtime.state === "running");
-  if (running) columns.append(blackbox(path, signal));
-  columns.append(
-    replayPanel(signal, path, running?.name),
-    lab(signal),
-    panel(
-      "tools",
-      tools,
+
+  const running = ctx.instances.find((i) => i.id === ctx.selected && i.runtime.state === "running");
+  if (running) {
+    const bb = blackbox(path, signal);
+    bb.classList.add("span-full");
+    columns.append(bb);
+  }
+  columns.append(replayPanel(signal, path, running?.name));
+
+  const pills = el("div", "toolchain-pills", muted(t("loading")));
+  ctx.root.append(
+    el(
+      "div",
+      "toolchain-bar",
+      row(el("strong", "", t("tools")), pills),
       btn("vscode", () =>
-        copy(JSON.stringify(
-          {
-            "dmrun.studioUrl": location.protocol === "file:"
-              ? "http://127.0.0.1:8400"
-              : location.origin,
-            "dmrun.lspPath": "dmrun-lsp",
-            "dmrun.defines": ["CBT"],
-          },
-          null,
-          2,
-        ))),
+        copy(
+          JSON.stringify(
+            {
+              "dmrun.studioUrl": location.protocol === "file:"
+                ? "http://127.0.0.1:8400"
+                : location.origin,
+              "dmrun.lspPath": "dmrun-lsp",
+              "dmrun.defines": ["CBT"],
+            },
+            null,
+            2,
+          ),
+        )),
     ),
   );
-  run(() => toolchain(tools, signal));
+  run(() => toolchain(pills, signal));
 }

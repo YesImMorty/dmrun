@@ -138,5 +138,10 @@ export function blackbox(path: string, signal: AbortSignal) {
   }, "primary");
   run(refresh);
   poll(signal, 15000, async () => { if (!capture.hidden) await refresh(); });
-  return panel("blackbox", row(capture, btn("refresh", refresh, "text-btn")), list, details);
+  return panel(
+    "",
+    el("div", "row panel-head", el("h3", "", t("blackbox")), row(capture, btn("refresh", refresh, "text-btn"))),
+    list,
+    details,
+  );
 }

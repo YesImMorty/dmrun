@@ -26,7 +26,12 @@ export const mono = (value: unknown) => el("span", "mono", String(value ?? "—"
 export const muted = (text: string) => el("small", "muted", text);
 export const badge = (text: string, tone = "") => el("span", "badge " + tone, text);
 export const panel = (key: string, ...items: Child[]) =>
-  el("section", "panel stack", el("h3", "", t(key)), ...items);
+  el("section", "panel stack", key ? el("h3", "", t(key)) : false, ...items);
+export function disclosure(label: string, open: boolean, ...items: Child[]) {
+  const d = el("details", "disclosure", el("summary", "", label), el("div", "disclosure-body stack", ...items));
+  d.open = open;
+  return d;
+}
 export function toast(message: string, error = false) {
   const item = el("div", "toast " + (error ? "bad" : ""), message);
   item.setAttribute("role", error ? "alert" : "status");
