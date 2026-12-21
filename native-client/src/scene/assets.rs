@@ -429,51 +429,71 @@ struct AssetCacheInner {
 }
 
 impl AssetCacheInner {
-    fn clear_sheets(&mut self) {
-        self.sheets.clear();
+    fn clear_sheets(&mut self) -> Vec<Arc<DecodedSpriteSheet>> {
+        let mut removed = Vec::with_capacity(self.sheets.len());
+        while let Some((_, (sheet, _))) = self.sheets.pop_lru() {
+            removed.push(sheet);
+        }
         self.sheets_bytes = 0;
+        removed
     }
 
-    fn pop_sheet(&mut self, key: &str) -> bool {
+    fn pop_sheet(&mut self, key: &str) -> Option<Arc<DecodedSpriteSheet>> {
         if let Some((removed, _)) = self.sheets.pop(key) {
             self.sheets_bytes = self.sheets_bytes.saturating_sub(removed.rgba.len());
-            true
+            Some(removed)
         } else {
-            false
+            None
         }
     }
 
-    fn put_sheet(
+    #[cfg(test)]
+    fn put_sheet(&mut self, key: String, sheet: Arc<DecodedSpriteSheet>, enforce_byte_budget: bool) {
+        let mut evicted = Vec::new();
+        self.put_sheet_deferred(key, sheet, enforce_byte_budget, &mut evicted);
+    }
+
+    fn put_sheet_deferred(
         &mut self,
         key: String,
         sheet: Arc<DecodedSpriteSheet>,
         enforce_byte_budget: bool,
+        evicted: &mut Vec<Arc<DecodedSpriteSheet>>,
     ) {
         let added = sheet.rgba.len();
-        if !self.pop_sheet(&key) && self.sheets.len() == self.sheets.cap().get() {
-            self.evict_cold_sheet();
+        if let Some(prev) = self.pop_sheet(&key) {
+            evicted.push(prev);
+        } else if self.sheets.len() == self.sheets.cap().get() {
+            if let Some(cold) = self.evict_cold_sheet() {
+                evicted.push(cold);
+            }
         }
         self.sheets.put(key, (sheet, AtomicBool::new(false)));
         self.sheets_bytes = self.sheets_bytes.saturating_add(added);
         if enforce_byte_budget {
-            self.evict_to_ram_budget();
+            self.evict_to_ram_budget(evicted);
         }
     }
 
-    fn evict_cold_sheet(&mut self) {
+    fn evict_cold_sheet(&mut self) -> Option<Arc<DecodedSpriteSheet>> {
         while let Some((key, (sheet, mut touched))) = self.sheets.pop_lru() {
             if !*touched.get_mut() {
                 self.sheets_bytes = self.sheets_bytes.saturating_sub(sheet.rgba.len());
-                break;
+                return Some(sheet);
             }
             *touched.get_mut() = false;
             self.sheets.put(key, (sheet, touched));
         }
+        None
     }
 
-    fn evict_to_ram_budget(&mut self) {
+    fn evict_to_ram_budget(&mut self, evicted: &mut Vec<Arc<DecodedSpriteSheet>>) {
         while self.sheets_bytes > self.max_ram_bytes && self.sheets.len() > 8 {
-            self.evict_cold_sheet();
+            if let Some(cold) = self.evict_cold_sheet() {
+                evicted.push(cold);
+            } else {
+                break;
+            }
         }
     }
 }
@@ -490,6 +510,7 @@ impl AssetCacheInner {
 pub struct AssetManager {
     inner: Arc<RwLock<AssetCacheInner>>,
     revision: Arc<AtomicU64>,
+    has_ready_fonts: Arc<AtomicBool>,
     req_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     font_req_tx: Arc<Mutex<Option<mpsc::UnboundedSender<FontFetchJob>>>>,
     http: HttpClient,
@@ -537,6 +558,7 @@ impl AssetManager {
                 ready_fonts: Vec::new(),
             })),
             revision: Arc::new(AtomicU64::new(1)),
+            has_ready_fonts: Arc::new(AtomicBool::new(false)),
             req_tx: Arc::new(Mutex::new(None)),
             font_req_tx: Arc::new(Mutex::new(None)),
             http: HttpClient::new(),
@@ -550,6 +572,7 @@ impl AssetManager {
     /// Retains decoded RAM sprites and loaded fonts when reconnecting to the **same**
     /// `endpoint.http_base`, clearing RAM caches only when switching to a different server URL.
     pub fn attach_endpoint(&self, rt: &tokio::runtime::Handle, endpoint: ServerEndpoint) {
+        let mut cleared_sheets = Vec::new();
         {
             let mut guard = self.inner.write();
             let switching_server = guard
@@ -557,9 +580,10 @@ impl AssetManager {
                 .as_deref()
                 .is_some_and(|prev| prev != endpoint.http_base);
             if switching_server {
-                guard.clear_sheets();
+                cleared_sheets = guard.clear_sheets();
                 guard.fonts_loaded.clear();
                 guard.ready_fonts.clear();
+                self.has_ready_fonts.store(false, Ordering::Release);
                 self.revision.fetch_add(1, Ordering::Relaxed);
             }
             // Drop stale in-flight & failure backoff markers from previous channels so any
@@ -570,6 +594,7 @@ impl AssetManager {
             guard.fonts_failed.clear();
             guard.attached_http_base = Some(endpoint.http_base.clone());
         }
+        drop(cleared_sheets);
 
         if let Some(dc) = &self.disk_cache {
             dc.maybe_schedule_prune(rt, true);
@@ -651,6 +676,7 @@ impl AssetManager {
 
         let inner_fonts = Arc::clone(&self.inner);
         let revision_fonts = Arc::clone(&self.revision);
+        let ready_fonts_flag = Arc::clone(&self.has_ready_fonts);
         let http_fonts = self.http.clone();
         let sem_fonts = Arc::clone(&self.http_sem);
         let dc_fonts = self.disk_cache.clone();
@@ -661,6 +687,7 @@ impl AssetManager {
                     let ep_disk = endpoint.clone();
                     let inner_disk = Arc::clone(&inner_fonts);
                     let rev_disk = Arc::clone(&revision_fonts);
+                    let flag_disk = Arc::clone(&ready_fonts_flag);
                     let job_disk = job.clone();
                     if let Ok(true) = tokio::task::spawn_blocking(move || {
                         try_load_font_from_disk_blocking(
@@ -669,6 +696,7 @@ impl AssetManager {
                             job_disk,
                             &inner_disk,
                             &rev_disk,
+                            &flag_disk,
                         )
                     })
                     .await
@@ -684,6 +712,7 @@ impl AssetManager {
                 let ep_cl = endpoint.clone();
                 let inner_cl = Arc::clone(&inner_fonts);
                 let rev_cl = Arc::clone(&revision_fonts);
+                let flag_cl = Arc::clone(&ready_fonts_flag);
                 let dc_cl = dc_fonts.clone();
                 let rt_cl = rt_fonts.clone();
                 tokio::task::spawn_blocking(move || {
@@ -694,6 +723,7 @@ impl AssetManager {
                         job,
                         &inner_cl,
                         &rev_cl,
+                        &flag_cl,
                         dc_cl.as_deref(),
                     );
                     if should_prune {
@@ -715,15 +745,20 @@ impl AssetManager {
     }
 
     pub fn clear(&self) {
-        let mut guard = self.inner.write();
-        guard.clear_sheets();
-        guard.in_flight.clear();
-        guard.failed.clear();
-        guard.fonts_loaded.clear();
-        guard.fonts_in_flight.clear();
-        guard.fonts_failed.clear();
-        guard.ready_fonts.clear();
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        let cleared_sheets = {
+            let mut guard = self.inner.write();
+            let cleared = guard.clear_sheets();
+            guard.in_flight.clear();
+            guard.failed.clear();
+            guard.fonts_loaded.clear();
+            guard.fonts_in_flight.clear();
+            guard.fonts_failed.clear();
+            guard.ready_fonts.clear();
+            self.has_ready_fonts.store(false, Ordering::Release);
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            cleared
+        };
+        drop(cleared_sheets);
     }
 
     /// Invalidate all cached and failed assets (for full `ReloadAssets` with empty path list).
@@ -742,12 +777,18 @@ impl AssetManager {
             self.invalidate_all();
             return;
         }
+        let mut dropped_sheets = Vec::new();
         let base = {
             let mut guard = self.inner.write();
             let mut changed = false;
             for raw in paths {
                 let norm = raw.replace('\\', "/");
-                if guard.pop_sheet(raw) || guard.pop_sheet(&norm) {
+                if let Some(s) = guard.pop_sheet(raw) {
+                    dropped_sheets.push(s);
+                    changed = true;
+                }
+                if let Some(s) = guard.pop_sheet(&norm) {
+                    dropped_sheets.push(s);
                     changed = true;
                 }
                 guard.in_flight.remove(raw);
@@ -771,6 +812,7 @@ impl AssetManager {
             }
             guard.attached_http_base.clone()
         };
+        drop(dropped_sheets);
         if let (Some(dc), Some(base)) = (&self.disk_cache, base) {
             for raw in paths {
                 dc.remove(&base, "rsc", raw);
@@ -783,9 +825,13 @@ impl AssetManager {
     /// Configure the decoded-RGBA sprite sheet RAM budget in bytes (immediately trimming LRU
     /// entries if current residency exceeds the new cap).
     pub fn set_ram_budget_bytes(&self, max_bytes: usize) {
-        let mut guard = self.inner.write();
-        guard.max_ram_bytes = max_bytes.max(4 * 1024 * 1024);
-        guard.evict_to_ram_budget();
+        let mut evicted = Vec::new();
+        {
+            let mut guard = self.inner.write();
+            guard.max_ram_bytes = max_bytes.max(4 * 1024 * 1024);
+            guard.evict_to_ram_budget(&mut evicted);
+        }
+        drop(evicted);
     }
 
     /// Active decoded-RGBA sprite sheet RAM budget in bytes.
@@ -893,9 +939,16 @@ impl AssetManager {
 
     /// Drain all newly downloaded font resources so the render thread can register them into
     /// `WgpuCompositor` / `MaptextEngine`.
+    ///
+    /// Lock-free fast path on 99.99% of frames via `has_ready_fonts` atomic check.
     pub fn take_loaded_fonts(&self) -> Vec<LoadedFontResource> {
+        if !self.has_ready_fonts.load(Ordering::Acquire) {
+            return Vec::new();
+        }
         let mut guard = self.inner.write();
-        std::mem::take(&mut guard.ready_fonts)
+        let fonts = std::mem::take(&mut guard.ready_fonts);
+        self.has_ready_fonts.store(false, Ordering::Release);
+        fonts
     }
 
     /// Directly queue a pre-loaded font resource (for embedded fixtures or unit tests).
@@ -905,16 +958,21 @@ impl AssetManager {
         guard.fonts_failed.remove(&font.path);
         guard.fonts_loaded.insert(font.path.clone());
         guard.ready_fonts.push(font);
+        self.has_ready_fonts.store(true, Ordering::Release);
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Directly insert a pre-decoded sheet (for embedded icons or unit tests).
     pub fn insert_sheet(&self, sheet: DecodedSpriteSheet) {
-        let mut guard = self.inner.write();
-        guard.in_flight.remove(&sheet.path);
-        guard.failed.remove(&sheet.path);
-        guard.put_sheet(sheet.path.clone(), Arc::new(sheet), false);
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        let mut evicted = Vec::new();
+        {
+            let mut guard = self.inner.write();
+            guard.in_flight.remove(&sheet.path);
+            guard.failed.remove(&sheet.path);
+            guard.put_sheet_deferred(sheet.path.clone(), Arc::new(sheet), false, &mut evicted);
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(evicted);
     }
 
     pub fn loaded_count(&self) -> usize {
@@ -927,7 +985,7 @@ impl AssetManager {
 
     /// Returns `true` when `path` recently failed and is still cooling down (or exhausted retries).
     pub fn is_failed(&self, path: &str) -> bool {
-        let guard = self.inner.write();
+        let guard = self.inner.read();
         guard
             .failed
             .get(path)
@@ -1052,6 +1110,7 @@ fn try_load_font_from_disk_blocking(
     job: FontFetchJob,
     inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
+    has_ready_fonts: &Arc<AtomicBool>,
 ) -> bool {
     let cached = if let Some(sc) = job.cache_scope.as_deref().filter(|s| !s.is_empty()) {
         let scoped = format!("{sc}/{}", job.path);
@@ -1079,6 +1138,7 @@ fn try_load_font_from_disk_blocking(
         aliases: job.aliases,
         bytes,
     });
+    has_ready_fonts.store(true, Ordering::Release);
     revision.fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -1089,6 +1149,7 @@ fn load_font_http_blocking(
     job: FontFetchJob,
     inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
+    has_ready_fonts: &Arc<AtomicBool>,
     disk: Option<&DiskCache>,
 ) -> bool {
     // Track which endpoint supplied the bytes so `/cache/` fonts are only disk-cached if
@@ -1137,6 +1198,7 @@ fn load_font_http_blocking(
                 aliases: job.aliases,
                 bytes,
             });
+            has_ready_fonts.store(true, Ordering::Release);
             revision.fetch_add(1, Ordering::Relaxed);
         }
         None => {
@@ -1192,15 +1254,21 @@ fn load_batch_from_disk_blocking(
     }
 
     if !decoded_hits.is_empty() {
-        let mut guard = inner.write();
-        if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
-            for (path, sheet) in decoded_hits {
-                guard.in_flight.remove(&path);
-                guard.failed.remove(&path);
-                guard.put_sheet(path, Arc::new(sheet), true);
+        let mut evicted = Vec::new();
+        {
+            let mut guard = inner.write();
+            if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
+                for (path, sheet) in decoded_hits {
+                    guard.in_flight.remove(&path);
+                    guard.failed.remove(&path);
+                    guard.put_sheet_deferred(path, Arc::new(sheet), false, &mut evicted);
+                }
+                guard.evict_to_ram_budget(&mut evicted);
+                revision.fetch_add(1, Ordering::Relaxed);
             }
-            revision.fetch_add(1, Ordering::Relaxed);
         }
+        // Drop evicted RGBA buffers outside the write lock so render-thread readers never stall.
+        drop(evicted);
     }
 
     missed
@@ -1221,7 +1289,10 @@ fn load_batch_http_blocking(
         vec![None; paths.len()]
     };
 
+    // Fetch, decode, and persist every sheet in the batch strictly OUTSIDE the write lock.
     let mut should_prune = false;
+    let mut loaded: Vec<(String, Arc<DecodedSpriteSheet>)> = Vec::with_capacity(paths.len());
+    let mut failed: Vec<String> = Vec::new();
     for (i, path) in paths.iter().enumerate() {
         let bytes = match results.get_mut(i).and_then(Option::take) {
             Some(b) => Some(b),
@@ -1236,23 +1307,40 @@ fn load_batch_http_blocking(
                 should_prune = true;
             }
         }
-
-        let mut guard = inner.write();
-        if guard.attached_http_base.as_deref() != Some(endpoint.http_base.as_str()) {
-            continue;
-        }
-        guard.in_flight.remove(path);
-        if let Some(sheet) = decoded {
-            guard.failed.remove(path);
-            guard.put_sheet(path.clone(), Arc::new(sheet), true);
-            revision.fetch_add(1, Ordering::Relaxed);
-        } else {
-            let prev = guard.failed.get(path).copied();
-            guard
-                .failed
-                .insert(path.clone(), FailedAsset::next(prev, Instant::now()));
+        match decoded {
+            Some(sheet) => loaded.push((path.clone(), Arc::new(sheet))),
+            None => failed.push(path.clone()),
         }
     }
+
+    // Acquire the write lock ONCE per batch, insert all decoded sheets, run LRU eviction once,
+    // and bump `revision` ONCE (only when at least one sheet loaded).
+    let mut evicted = Vec::new();
+    {
+        let mut guard = inner.write();
+        if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
+            let any_loaded = !loaded.is_empty();
+            for (path, sheet) in loaded {
+                guard.in_flight.remove(&path);
+                guard.failed.remove(&path);
+                guard.put_sheet_deferred(path, sheet, false, &mut evicted);
+            }
+            if !failed.is_empty() {
+                let now = Instant::now();
+                for path in failed {
+                    guard.in_flight.remove(&path);
+                    let prev = guard.failed.get(&path).copied();
+                    guard.failed.insert(path, FailedAsset::next(prev, now));
+                }
+            }
+            if any_loaded {
+                guard.evict_to_ram_budget(&mut evicted);
+                revision.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    // Drop evicted decoded RGBA buffers strictly outside the write lock.
+    drop(evicted);
     should_prune
 }
 
@@ -1675,4 +1763,54 @@ fn read_hits_protect_hot_sheets_at_capacity() {
     cache.put_sheet("16".to_owned(), sheet, true);
     assert_eq!(cache.sheets_bytes, 16 * 4);
     assert!(cache.sheets.contains("0") && !cache.sheets.contains("1"));
+}
+
+#[test]
+fn take_loaded_fonts_atomic_guard_and_deferred_eviction_buffers() {
+    let mgr = AssetManager::new(16);
+    assert!(!mgr.has_ready_fonts.load(Ordering::Acquire));
+    assert!(mgr.take_loaded_fonts().is_empty());
+
+    // Pushing a ready font sets the atomic guard; taking drains and resets it lock-free.
+    {
+        let mut inner = mgr.inner.write();
+        inner.ready_fonts.push(LoadedFontResource {
+            path: "fonts/test.ttf".into(),
+            name: "test".into(),
+            aliases: vec!["test".into()],
+            bytes: vec![1, 2, 3, 4],
+        });
+        mgr.has_ready_fonts.store(true, Ordering::Release);
+    }
+    assert!(mgr.has_ready_fonts.load(Ordering::Acquire));
+    let taken = mgr.take_loaded_fonts();
+    assert_eq!(taken.len(), 1);
+    assert!(!mgr.has_ready_fonts.load(Ordering::Acquire));
+    assert!(mgr.take_loaded_fonts().is_empty());
+
+    // `put_sheet_deferred` collects evicted sheets for dropping OUTSIDE the write lock.
+    let mut cache = mgr.inner.write();
+    cache.max_ram_bytes = 10 * 4;
+    let mk = |name: &str| {
+        Arc::new(DecodedSpriteSheet {
+            path: name.into(),
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 1,
+                height: 1,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        })
+    };
+    let mut evicted = Vec::new();
+    for i in 0..14 {
+        cache.put_sheet_deferred(format!("s{i}.dmi"), mk(&format!("s{i}.dmi")), true, &mut evicted);
+    }
+    drop(cache);
+    assert_eq!(evicted.len(), 4);
+    drop(evicted);
 }

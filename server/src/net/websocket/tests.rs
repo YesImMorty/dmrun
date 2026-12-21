@@ -463,7 +463,7 @@ fn telemetry_does_not_pin_views_or_starve_recovery() {
         out.send_view_msg(true, "delta".into()).unwrap();
         out.send(r#"{"t":"clock"}"#.into()).unwrap();
     }
-    assert_eq!(writer.pending_views(), 6);
+    assert_eq!(writer.pending_views(), MAX_PENDING_VIEWS);
     out.send_view_msg(true, "over".into()).unwrap();
     assert_eq!(writer.pending_views(), 0);
     assert!(out.waiting_for_full());
@@ -471,7 +471,7 @@ fn telemetry_does_not_pin_views_or_starve_recovery() {
     assert!(out.take_needs_full_resync());
     out.send_view_msg(false, "baseline".into()).unwrap();
     assert!(!writer.waiting_for_full());
-    for _ in 0..6 {
+    for _ in 0..MAX_PENDING_VIEWS {
         assert_eq!(drain_one(&writer), r#"{"t":"clock"}"#);
     }
     assert_eq!(drain_one(&writer), r#"{"t":"server_stats"}"#);

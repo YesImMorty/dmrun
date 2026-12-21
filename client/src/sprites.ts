@@ -391,12 +391,37 @@ const tinted = new Map<string, HTMLCanvasElement>();
 const tintVersions = new WeakMap<HTMLImageElement, number>();
 let nextTintVersion = 0;
 let revision = 0;
+let frameRevision = 0;
+let deferredRev = 0;
 const assetRevisions = new Map<string, number>();
+const deferredHistory: Array<{ rev: number; path: string }> = [];
 export function assetRevision(path?: string): number {
   return path === undefined ? revision : assetRevisions.get(path) ?? 0;
 }
+export function deferredUploadRevision(): number {
+  return deferredRev;
+}
+export function recentDeferredPaths(sinceRev: number): string[] {
+  const out: string[] = [];
+  for (let i = deferredHistory.length - 1; i >= 0; i--) {
+    const entry = deferredHistory[i];
+    if (entry.rev <= sinceRev) break;
+    out.push(entry.path);
+  }
+  return out;
+}
 export function invalidateSpriteFrame(path: string) {
-  assetRevisions.set(path, ++revision);
+  const next = Math.max(revision, frameRevision) + 1;
+  revision = frameRevision = next;
+  assetRevisions.set(path, next);
+}
+export function invalidateDeferredUpload(path: string) {
+  const next = Math.max(revision, frameRevision) + 1;
+  frameRevision = next;
+  assetRevisions.set(path, next);
+  deferredRev++;
+  deferredHistory.push({ rev: deferredRev, path });
+  if (deferredHistory.length > 512) deferredHistory.splice(0, deferredHistory.length - 256);
 }
 export type RawPixels = { width: number; height: number; data: Uint8Array };
 export const rawPixels = new Map<HTMLImageElement, RawPixels | null>();

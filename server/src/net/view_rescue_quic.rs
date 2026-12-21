@@ -15,7 +15,7 @@ use tokio::{
 use wtransport::endpoint::IncomingSession;
 use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig, VarInt};
 
-use super::view_rescue::{self, AuxSlot, Control, Feed, Lookup, IDLE, POLL_INTERVAL, WAIT};
+use super::view_rescue::{self, AuxSlot, Control, Feed, Lookup, RescuePayload, IDLE, POLL_INTERVAL, WAIT};
 
 const PATH: &str = "/dmrun-view-quic";
 const MAX_CONTROL: usize = 512;
@@ -339,13 +339,24 @@ async fn session(
     Ok(())
 }
 
-async fn send_packet(connection: &Connection, packet: String, generation: Option<u32>) -> Result<()> {
+async fn send_packet(connection: &Connection, packet: RescuePayload, generation: Option<u32>) -> Result<()> {
     let shards = generation
         .zip(connection.max_datagram_size())
         .and_then(|(generation, budget)| {
-            let prefix = r#"{"t":"rescue_packet","seq":"#;
-            let (seq, _) = packet.strip_prefix(prefix)?.split_once(',')?;
-            super::view_rescue_datagram::encode(generation, seq.parse().ok()?, &packet, budget, true)
+            let seq = match &packet {
+                RescuePayload::Text(text) => {
+                    let prefix = r#"{"t":"rescue_packet","seq":"#;
+                    let (seq, _) = text.strip_prefix(prefix)?.split_once(',')?;
+                    seq.parse().ok()?
+                }
+                RescuePayload::Binary(bytes) => {
+                    if !bytes.starts_with(b"DMRB") {
+                        return None;
+                    }
+                    u32::from_le_bytes(bytes.get(6..10)?.try_into().ok()?)
+                }
+            };
+            super::view_rescue_datagram::encode(generation, seq, packet.as_bytes(), budget, true)
         });
     if shards.is_some_and(|items| items.into_iter().all(|shard| connection.send_datagram(shard).is_ok())) {
         return Ok(());
@@ -390,8 +401,8 @@ async fn bridge(
     );
     let socket = timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(upstream)).await??;
     let config = WebSocketConfig {
-        max_message_size: Some(48 * 1024),
-        max_frame_size: Some(48 * 1024),
+        max_message_size: Some(view_rescue::MAX_PACKET),
+        max_frame_size: Some(view_rescue::MAX_PACKET),
         ..Default::default()
     };
     let mut request = format!("ws://{upstream}/ws?rescue=aux&quic=1").into_client_request()?;
@@ -451,12 +462,18 @@ async fn bridge(
                 Some(Ok(Message::Text(packet))) => match super::message_type(&packet).as_deref() {
                     Some("rescue_packet") if active.len() < MAX_STREAMS => {
                         let conn = connection.clone();
-                        active.spawn(async move { let _ = send_packet(&conn, packet, generation).await; });
+                        active.spawn(async move { let _ = send_packet(&conn, RescuePayload::Text(packet), generation).await; });
                     }
                     Some("rescue_packet") => {}
                     Some("rescue_miss") => write_control(connection,&mut writer, &packet).await?,
                     _ => bail!("Invalid loopback response"),
                 },
+                Some(Ok(Message::Binary(packet))) if packet.starts_with(b"DMRB") && packet.len() >= 10 => {
+                    if active.len() < MAX_STREAMS {
+                        let conn = connection.clone();
+                        active.spawn(async move { let _ = send_packet(&conn, RescuePayload::Binary(packet), generation).await; });
+                    }
+                }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => ws.flush().await?,
                 _ => break,
             },

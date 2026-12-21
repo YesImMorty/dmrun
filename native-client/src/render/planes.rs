@@ -262,12 +262,22 @@ struct InlineSpriteTarget {
     origin_xy: [f32; 2],
 }
 
+#[derive(Default)]
+pub(super) struct InlineTargetScratch {
+    non_inlineable: HashSet<String>,
+    pub(super) producer_counts: HashMap<String, usize>,
+    candidates: HashMap<String, InlineSpriteTarget>,
+    pids: Vec<i32>,
+}
+
 fn collect_filter_source_names_in_items(items: &[PlaneDrawItem], out: &mut HashSet<String>) {
     for item in items {
         if let PlaneDrawItem::Group(g) = item {
             for f in &g.filters {
                 if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
-                    out.insert(rs.to_string());
+                    if !out.contains(rs) {
+                        out.insert(rs.to_string());
+                    }
                 }
             }
             collect_filter_source_names_in_items(&g.items, out);
@@ -282,7 +292,11 @@ fn count_sprite_target_producers_in_items(
     for item in items {
         if let PlaneDrawItem::Group(g) = item {
             if let Some(rt) = g.target.as_deref().filter(|s| !s.is_empty()) {
-                *counts.entry(rt.to_string()).or_insert(0) += 1;
+                if let Some(c) = counts.get_mut(rt) {
+                    *c += 1;
+                } else {
+                    counts.insert(rt.to_string(), 1);
+                }
             }
             count_sprite_target_producers_in_items(&g.items, counts);
         }
@@ -424,16 +438,41 @@ fn build_inlined_relay_instance(
     }
 }
 
-fn rewrite_inlined_items(
-    items: Vec<PlaneDrawItem>,
+#[inline]
+fn push_coalesced_plane_item(out: &mut Vec<PlaneDrawItem>, item: PlaneDrawItem) {
+    if let PlaneDrawItem::Sprites {
+        blend_bucket,
+        range,
+    } = &item
+    {
+        if range.start >= range.end {
+            return;
+        }
+        if let Some(PlaneDrawItem::Sprites {
+            blend_bucket: last_b,
+            range: last_r,
+        }) = out.last_mut()
+        {
+            if *last_b == *blend_bucket && last_r.end == range.start {
+                last_r.end = range.end;
+                return;
+            }
+        }
+    }
+    out.push(item);
+}
+
+fn rewrite_inlined_items_in_place(
+    items: &mut Vec<PlaneDrawItem>,
     inline_targets: &HashMap<String, InlineSpriteTarget>,
     top_level: bool,
     instances: &mut Vec<SpriteInstanceCompact>,
     cms: &mut Vec<ColorMatrixGpu>,
     rewrote: &mut bool,
-) -> Vec<PlaneDrawItem> {
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
+) {
+    let old = std::mem::take(items);
+    items.reserve(old.len());
+    for item in old {
         match item {
             PlaneDrawItem::Group(mut g) => {
                 if top_level {
@@ -442,22 +481,22 @@ fn rewrite_inlined_items(
                             *rewrote = true;
                             if !tname.starts_with('*') {
                                 for child in g.items {
-                                    out.push(child);
+                                    push_coalesced_plane_item(items, child);
                                 }
                             }
                             continue;
                         }
                     }
                 }
-                g.items = rewrite_inlined_items(
-                    g.items,
+                rewrite_inlined_items_in_place(
+                    &mut g.items,
                     inline_targets,
                     false,
                     instances,
                     cms,
                     rewrote,
                 );
-                out.push(PlaneDrawItem::Group(g));
+                items.push(PlaneDrawItem::Group(g));
             }
             PlaneDrawItem::Relay {
                 source_target,
@@ -472,7 +511,7 @@ fn rewrite_inlined_items(
                 if let Some(&cand) = inline_targets.get(&source_target) {
                     *rewrote = true;
                     if alpha > 0.0 {
-                        out.push(build_inlined_relay_instance(
+                        let inlined = build_inlined_relay_instance(
                             cand,
                             blend,
                             alpha,
@@ -481,10 +520,11 @@ fn rewrite_inlined_items(
                             transform,
                             instances,
                             cms,
-                        ));
+                        );
+                        push_coalesced_plane_item(items, inlined);
                     }
                 } else {
-                    out.push(PlaneDrawItem::Relay {
+                    items.push(PlaneDrawItem::Relay {
                         source_target,
                         blend,
                         alpha,
@@ -496,55 +536,7 @@ fn rewrite_inlined_items(
                     });
                 }
             }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn compact_plane_items_into(
-    items: &mut Vec<PlaneDrawItem>,
-    src_instances: &[SpriteInstanceCompact],
-    dst_instances: &mut Vec<SpriteInstanceCompact>,
-) {
-    let old = std::mem::take(items);
-    items.reserve(old.len());
-    for item in old {
-        match item {
-            PlaneDrawItem::Sprites {
-                blend_bucket,
-                range,
-            } => {
-                let start = dst_instances.len() as u32;
-                let s = range.start as usize;
-                let e = (range.end as usize).min(src_instances.len());
-                if s < e {
-                    dst_instances.extend_from_slice(&src_instances[s..e]);
-                }
-                let end = dst_instances.len() as u32;
-                if start == end {
-                    continue;
-                }
-                if let Some(PlaneDrawItem::Sprites {
-                    blend_bucket: last_b,
-                    range: last_r,
-                }) = items.last_mut()
-                {
-                    if *last_b == blend_bucket && last_r.end == start {
-                        last_r.end = end;
-                        continue;
-                    }
-                }
-                items.push(PlaneDrawItem::Sprites {
-                    blend_bucket,
-                    range: start..end,
-                });
-            }
-            PlaneDrawItem::Group(mut g) => {
-                compact_plane_items_into(&mut g.items, src_instances, dst_instances);
-                items.push(PlaneDrawItem::Group(g));
-            }
-            other => items.push(other),
+            other => push_coalesced_plane_item(items, other),
         }
     }
 }
@@ -552,34 +544,48 @@ fn compact_plane_items_into(
 /// Inline single-sprite `render_target` groups (such as TGStation emissive blockers `[0x...]`
 /// and `*space_overlay_target0` starlight tiles) directly into instanced `SpriteInstanceCompact`
 /// batches whenever no plane/group filter samples them and every consumer relay can fold its
-/// transform/color/alpha/blend bit-exactly. Eliminates dozens of full-viewport offscreen
-/// textures, clears, snapshot passes, and unscissored full-screen transformed relay draws!
-fn inline_simple_sprite_targets_impl(
+/// transform/color/alpha/blend bit-exactly.
+///
+/// Reuses persistent scratch maps/sets and appends rewritten relay instances in-place (coalescing
+/// contiguous ranges directly without copying all 10k untouched `scratch_instances`!).
+pub(super) fn inline_simple_sprite_targets_impl(
     cached_plane_masters: &HashMap<i32, Arc<PlaneMasterInfo>>,
     plane_items: &mut HashMap<i32, Vec<PlaneDrawItem>>,
     instances: &mut Vec<SpriteInstanceCompact>,
-    compact_instances: &mut Vec<SpriteInstanceCompact>,
-    hud_blend_runs: &mut Vec<(u8, Range<u32>)>,
     cms: &mut Vec<ColorMatrixGpu>,
+    scratch: &mut InlineTargetScratch,
 ) -> bool {
-    let mut non_inlineable: HashSet<String> = HashSet::new();
+    scratch.non_inlineable.clear();
+    scratch.producer_counts.clear();
+    scratch.candidates.clear();
+    scratch.pids.clear();
+
+    for items in plane_items.values() {
+        count_sprite_target_producers_in_items(items, &mut scratch.producer_counts);
+    }
+    // Fast-path: if no plane defines a single-sprite render target group, skip immediately!
+    if scratch.producer_counts.is_empty() {
+        return false;
+    }
+
     for pm in cached_plane_masters.values() {
         if let Some(rt) = pm.render_target.as_deref().filter(|s| !s.is_empty()) {
-            non_inlineable.insert(rt.to_string());
+            if !scratch.non_inlineable.contains(rt) {
+                scratch.non_inlineable.insert(rt.to_string());
+            }
         }
         for f in &pm.filters {
             if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
-                non_inlineable.insert(rs.to_string());
+                if !scratch.non_inlineable.contains(rs) {
+                    scratch.non_inlineable.insert(rs.to_string());
+                }
             }
         }
     }
-    let mut producer_counts: HashMap<String, usize> = HashMap::new();
     for items in plane_items.values() {
-        collect_filter_source_names_in_items(items, &mut non_inlineable);
-        count_sprite_target_producers_in_items(items, &mut producer_counts);
+        collect_filter_source_names_in_items(items, &mut scratch.non_inlineable);
     }
 
-    let mut candidates: HashMap<String, InlineSpriteTarget> = HashMap::new();
     for items in plane_items.values() {
         for item in items {
             let PlaneDrawItem::Group(g) = item else {
@@ -588,7 +594,9 @@ fn inline_simple_sprite_targets_impl(
             let Some(tname) = g.target.as_deref().filter(|s| !s.is_empty()) else {
                 continue;
             };
-            if non_inlineable.contains(tname) || producer_counts.get(tname).copied() != Some(1) {
+            if scratch.non_inlineable.contains(tname)
+                || scratch.producer_counts.get(tname).copied() != Some(1)
+            {
                 continue;
             }
             let is_star = tname.starts_with('*');
@@ -613,7 +621,7 @@ fn inline_simple_sprite_targets_impl(
             {
                 let base_blend = *blend_bucket & !BLEND_BUCKET_FORCE_NEAREST;
                 if base_blend <= max_base_bucket && range.end == range.start.saturating_add(1) {
-                    candidates.insert(
+                    scratch.candidates.insert(
                         tname.to_string(),
                         InlineSpriteTarget {
                             src_idx: range.start,
@@ -625,69 +633,46 @@ fn inline_simple_sprite_targets_impl(
             }
         }
     }
-    if candidates.is_empty() {
+    if scratch.candidates.is_empty() {
         return false;
     }
 
     for items in plane_items.values() {
-        validate_inline_relays_in_items(items, &mut candidates, instances);
-        if candidates.is_empty() {
+        validate_inline_relays_in_items(items, &mut scratch.candidates, instances);
+        if scratch.candidates.is_empty() {
             return false;
         }
     }
 
     let mut rewrote = false;
-    let mut pids: Vec<i32> = plane_items.keys().copied().collect();
-    pids.sort_unstable();
-    for &pid in &pids {
-        if let Some(items) = plane_items.remove(&pid) {
-            let updated = rewrite_inlined_items(
+    scratch.pids.extend(plane_items.keys().copied());
+    scratch.pids.sort_unstable();
+    for &pid in &scratch.pids {
+        if let Some(items) = plane_items.get_mut(&pid) {
+            rewrite_inlined_items_in_place(
                 items,
-                &candidates,
+                &scratch.candidates,
                 true,
                 instances,
                 cms,
                 &mut rewrote,
             );
-            plane_items.insert(pid, updated);
         }
     }
-    if !rewrote {
-        return false;
-    }
-
-    compact_instances.clear();
-    compact_instances.reserve(instances.len());
-    for &pid in &pids {
-        if let Some(items) = plane_items.get_mut(&pid) {
-            compact_plane_items_into(items, instances, compact_instances);
-        }
-    }
-    for (_, range) in hud_blend_runs.iter_mut() {
-        let start = compact_instances.len() as u32;
-        let s = range.start as usize;
-        let e = (range.end as usize).min(instances.len());
-        if s < e {
-            compact_instances.extend_from_slice(&instances[s..e]);
-        }
-        *range = start..(compact_instances.len() as u32);
-    }
-    std::mem::swap(instances, compact_instances);
-    true
+    rewrote
 }
 
 impl WgpuCompositor {
     pub(super) fn inline_simple_sprite_targets(&mut self) {
-        let mut compact = std::mem::take(&mut self.mp_scratch.compact_instances);
+        let mut scratch = std::mem::take(&mut self.mp_scratch.inline_scratch);
         inline_simple_sprite_targets_impl(
             &self.cached_plane_masters,
             &mut self.scratch_plane_items,
             &mut self.scratch_instances,
-            &mut compact,
-            &mut self.scratch_hud_blend_runs,
             &mut self.scratch_cms,
+            &mut scratch,
         );
-        self.mp_scratch.compact_instances = compact;
+        self.mp_scratch.inline_scratch = scratch;
     }
 
     fn ensure_clear_transparent_pipeline(&mut self, device: &wgpu::Device) -> wgpu::RenderPipeline {
@@ -4684,8 +4669,7 @@ mod tests {
             dummy_sprite(96.0, 64.0),  // 2: world sprite after blocker
             dummy_sprite(0.0, 0.0),    // 3: `*space_overlay_target0` starlight producer
         ];
-        let mut compact = Vec::new();
-        let mut hud_runs = Vec::new();
+        let mut scratch = InlineTargetScratch::default();
         let mut cms = vec![ColorMatrixGpu::identity()];
         let blocker_cm = ColorMatrixGpu {
             cm0: [0.0; 4],
@@ -4768,9 +4752,8 @@ mod tests {
             &masters,
             &mut plane_items,
             &mut instances,
-            &mut compact,
-            &mut hud_runs,
             &mut cms,
+            &mut scratch,
         ));
 
         // Plane -4 merged all 3 sprites into 1 contiguous instanced draw!
@@ -4814,8 +4797,7 @@ mod tests {
             }),
         );
         let mut instances = vec![dummy_sprite(0.0, 0.0)];
-        let mut compact = Vec::new();
-        let mut hud_runs = Vec::new();
+        let mut scratch = InlineTargetScratch::default();
         let mut cms = vec![ColorMatrixGpu::identity()];
         let mut plane_items: HashMap<i32, Vec<PlaneDrawItem>> = HashMap::new();
         plane_items.insert(
@@ -4837,9 +4819,8 @@ mod tests {
             &masters,
             &mut plane_items,
             &mut instances,
-            &mut compact,
-            &mut hud_runs,
             &mut cms,
+            &mut scratch,
         ));
         assert!(matches!(plane_items[&1][0], PlaneDrawItem::Group(_)));
     }

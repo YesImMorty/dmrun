@@ -258,8 +258,8 @@ pub struct ViewSnapshot {
     opacity_revision: u64,
     // Outer None means the connection has never been sent a cursor.
     last_cursor: Option<Option<String>>,
-    known_appearances: Vec<dictionary::Tag>,
-    known_layers: Vec<dictionary::Tag>,
+    known_appearances: dictionary::SlotTable,
+    known_layers: dictionary::SlotTable,
     hud_valid: std::cell::RefCell<Option<HudWatch>>,
     ext2: Option<std::sync::Arc<dmrun_protocol::binary_view::ViewExtras>>,
     ext2_opaque_key: Option<(i32, i32, i32, i32, i32, u64)>,
@@ -1430,18 +1430,21 @@ impl Vm {
                 if prev.ack_seq == ack_seq && prev.eye_step_frac == eye_step_frac {
                     return (Some(std::sync::Arc::clone(prev)), false);
                 }
+                let step_changed = prev.eye_step_frac != eye_step_frac;
                 let mut next = (**prev).clone();
                 next.ack_seq = ack_seq;
                 next.eye_step_frac = eye_step_frac;
                 let arc = std::sync::Arc::new(next);
                 snap.ext2 = Some(std::sync::Arc::clone(&arc));
-                return (Some(arc), true);
+                // Do not force-send a full ext2 frame (64 lights + sight_solid_opaque)
+                // solely for a rejected-move `ack_seq` bump when nothing visually changed.
+                return (Some(arc), step_changed);
             }
         }
 
         // Reuse packed `sight_solid_opaque` BitMask across ticks whenever viewport & Z opacity
         // are unchanged; otherwise pack directly from `snap.sight_turf_opaque` (already sampled
-        // during LOS for the exact same `(cx, cy, z, rx, ry)` viewport) or fall back to grid scan.
+        // during LOS for the exact same `(cx, cy, z, rx, ry)` viewport) or fast SoA row packing.
         let sight_solid_opaque = if snap.ext2_opaque_key == Some(opaque_key) {
             snap.ext2.as_ref().and_then(|e| e.sight_solid_opaque.clone())
         } else {
@@ -1474,15 +1477,14 @@ impl Vm {
                     bytes[byte_idx] = b;
                 }
             } else {
-                let mut i = 0usize;
-                for y in h.cy - h.ry..=h.cy + h.ry {
-                    for x in h.cx - h.rx..=h.cx + h.rx {
-                        if self.grid.opacity_at((x, y, eye.z)) & super::grid::OPACITY_TURF_BIT != 0 {
-                            bytes[i >> 3] |= 1u8 << (i & 7);
-                        }
-                        i += 1;
-                    }
-                }
+                self.grid.pack_turf_opaque_rect(
+                    eye.z,
+                    h.cx - h.rx,
+                    h.cx + h.rx,
+                    h.cy - h.ry,
+                    h.cy + h.ry,
+                    &mut bytes,
+                );
             }
             BitMask { nibbles, bytes }
         });
@@ -1618,12 +1620,20 @@ impl Vm {
         };
         snap.ext2_opaque_key = Some(opaque_key);
         snap.ext2_lights_key = Some(lights_key);
-        if snap.ext2.as_deref() == Some(&extra) {
+        let visual_changed = match snap.ext2.as_deref() {
+            Some(prev) => {
+                prev.eye_step_frac != extra.eye_step_frac
+                    || prev.sight_solid_opaque != extra.sight_solid_opaque
+                    || prev.visible_lights != extra.visible_lights
+            }
+            None => true,
+        };
+        if !visual_changed && snap.ext2.as_deref().is_some_and(|p| p.ack_seq == extra.ack_seq) {
             return (snap.ext2.clone(), false);
         }
         let arc = std::sync::Arc::new(extra);
         snap.ext2 = Some(std::sync::Arc::clone(&arc));
-        (Some(arc), true)
+        (Some(arc), visual_changed)
     }
 
     /// A view size as half extents: 7 -> (7, 7), "19x15" -> (9, 7).
@@ -2140,6 +2150,9 @@ impl Vm {
                 }
                 let see_all_atoms = (flags & SEE_THRU != 0)
                     || (flags & (SEE_MOBS | SEE_OBJS | SEE_TURFS)) == (SEE_MOBS | SEE_OBJS | SEE_TURFS);
+                if see_all_atoms {
+                    continue;
+                }
                 let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
                 let perspective = self.client_perspective(client);
                 let origin = if eye == mob || perspective & 1 != 0 { Some(center) } else { self.coords(mob) };
@@ -2153,9 +2166,6 @@ impl Vm {
                     if guard_sight {
                         enqueue_visual(cache, &mut jobs, (cx, cy, z, rx + sx.abs(), ry + sy.abs()));
                     }
-                }
-                if see_all_atoms {
-                    continue;
                 }
                 let Some((ox, oy, oz)) = origin.filter(|&(x, y, oz)| oz == z && (x - cx).abs() <= 2 * los_rx && (y - cy).abs() <= 2 * los_ry) else {
                     continue;
@@ -2747,12 +2757,51 @@ impl Vm {
                     c.force_full |= c.out.take_needs_full_resync();
                     return c.force_full;
                 }
+                // Avoid emitting a duplicate same-`wt` view packet at end-of-tick when
+                // this observer already received an early view on the same tick and its
+                // eye has not moved again (nor was a full resync requested).
+                if selected.is_none()
+                    && !c.force_full
+                    && c.early_observer_sent_tick == Some(self.tick_count)
+                {
+                    if let Some((eye_id, mob_id, cx, cy, z, rx, ry, step, pixel)) =
+                        c.last_snapshot.as_ref().and_then(|snap| {
+                            snap.eye.map(|old| {
+                                (
+                                    old.id,
+                                    old.mob,
+                                    snap.header.cx,
+                                    snap.header.cy,
+                                    old.z,
+                                    snap.header.rx,
+                                    snap.header.ry,
+                                    old.step,
+                                    old.pixel,
+                                )
+                            })
+                        })
+                    {
+                        let _ = c;
+                        let eye_unchanged = self.view_window(*id).is_some_and(|(cmob, ceye, ccenter, cext)| {
+                            cmob == mob_id
+                                && ceye == eye_id
+                                && ccenter == (cx, cy, z)
+                                && cext == (rx, ry)
+                                && self.eye_step(ceye) == step
+                                && self.client_eye_pixel_bits(*id) == pixel
+                        });
+                        if eye_unchanged {
+                            return false;
+                        }
+                    }
+                }
+                let c = self.clients.get_mut(id).unwrap();
                 if c.last_snapshot.is_none() && selected.is_none() && c.out.is_browser_socket(){
                     if remaining==0{return false}
                     remaining-=1;
                 }
                 let pending = c.out.pending_views();
-                let eye_snap = (pending == 2).then(|| {
+                let eye_snap = (2..=5).contains(&pending).then(|| {
                     c.last_snapshot.as_ref().and_then(|snap| {
                         snap.eye.map(|old| (old.id, snap.header.cx, snap.header.cy, old.z, old.step))
                     })
@@ -2770,7 +2819,11 @@ impl Vm {
                         self.coords(eye_id) != Some((cx, cy, z)) || cur_step != step
                     });
                     if eye_moved {
-                        return true;
+                        return if pending <= 3 {
+                            true
+                        } else {
+                            self.tick_count.wrapping_add(u64::from(id.0)) % 2 == 0
+                        };
                     }
                 }
                 paced(pending,self.tick_count.wrapping_add(u64::from(id.0)))
@@ -2814,7 +2867,7 @@ impl Vm {
                             cy + los_ry + 2,
                             opacity_rev,
                         );
-                        if pass.clients.len() > 1 && chunk_fanout::chunk_fanout_enabled() {
+                        if chunk_fanout::chunk_fanout_enabled() {
                             pass.chunks.hint_viewport(z, cx - rx + min_dx, cx + rx + max_dx, cy - ry + min_dy, cy + ry + max_dy);
                         }
                         if let Some((mx, my, mz)) = mob_coords {
@@ -3044,7 +3097,10 @@ impl Vm {
                         self.send_native_view(client, &mut pass.appearances);
                     } else {
                         let start = measure.then(Instant::now);
-                        self.send_view(client, pass.cameras[i], pass, &budget, syms, icon_size);
+                        let sent = self.send_view(client, pass.cameras[i], pass, &budget, syms, icon_size);
+                        if selected.is_some() && sent {
+                            self.clients.get_mut(&client).unwrap().early_observer_sent_tick = Some(self.tick_count);
+                        }
                         self.send_map_cursor(client, syms.mouse_pointer_icon);
                         if let Some(start) = start {
                             let cost = start.elapsed() + Duration::from_micros(100);
@@ -3060,8 +3116,17 @@ impl Vm {
             }
             pass.multi_turfs.clear();
             pass.multi_turf_chunks.clear();
-            pass.tiles.clear();
-            pass.chunks.clear();
+            if selected.is_some() {
+                // Early single-client observer subpass: advance per-pass validation epochs
+                // without evicting other clients' cached chunks, tiles, or world rows.
+                pass.tiles.finish_subpass();
+                pass.chunks.finish_subpass();
+                pass.builder.finish_subpass();
+            } else {
+                pass.tiles.clear();
+                pass.chunks.clear();
+                pass.builder.finish_pass();
+            }
             pass.transitions.clear();
             pass.windows.clear();
             pass.transition_bytes = 0;
@@ -3071,7 +3136,6 @@ impl Vm {
             pass.perim_scan.clear();
             pass.mob_dir_lights.clear();
             pass.scratch.clear();
-            pass.builder.finish_pass();
             pass.builder.inputs.clear();
             if pass.builder.buf.capacity() > 1024 * 1024 { pass.builder.buf = String::new(); }
         }
@@ -3809,11 +3873,12 @@ impl Vm {
             let (cx_hi, _) = super::grid::tile_to_chunk(right);
             let num_cx = (cx_hi - cx_lo + 1) as usize;
             const MAX_BAND_CHUNKS: usize = 6;
-            if share_strips && chunk_fanout::chunk_fanout_enabled() && num_cx <= MAX_BAND_CHUNKS {
+            if chunk_fanout::chunk_fanout_enabled() && num_cx <= MAX_BAND_CHUNKS {
                 s.light_candidates_complete = true;
                 let (cy_lo, _) = super::grid::tile_to_chunk(bottom);
                 let (cy_hi, _) = super::grid::tile_to_chunk(top);
                 let see_bits = see.to_bits();
+                let fill_all = matches!(sight, EyeSight::All);
                 let global_light_rev = crate::interp::current_light_rev();
                 for chunk_y in cy_lo..=cy_hi {
                     let cy_origin = super::grid::chunk_origin(chunk_y);
@@ -3872,6 +3937,7 @@ impl Vm {
                                 see_bits,
                                 icon_size,
                             };
+                            let chunk_light_rev = self.grid.chunk_light_rev(z, chunk_x, chunk_y);
                             band_chunks[ci] = pass.chunks.get_or_populate(
                                 self,
                                 &mut pass.tiles,
@@ -3881,6 +3947,10 @@ impl Vm {
                                 client,
                                 key,
                                 needed_mask,
+                                fill_all,
+                                global_light_rev,
+                                chunk_light_rev,
+                                &mut pass.ty_default_light,
                                 budget,
                             );
                         }
@@ -3987,7 +4057,7 @@ impl Vm {
                                 for a in &mut tile.atoms {
                                     if a.multi && !s.multi.insert(a.id) { continue; }
                                     let self_visible = a.id == mob && sight.sees_self() && a.invisibility <= 100.0;
-                                    if !(a.invisibility <= 0.0 || a.invisibility <= see || self_visible) { continue; }
+                                    if a.invisibility >= 101.0 || !(a.invisibility <= 0.0 || a.invisibility <= see || self_visible) { continue; }
                                     if (!tile_full || a.multi) && !sight.sees_atom(a.id, a.kind, a.x, a.y) { continue; }
                                     if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
                                         if let Some(o) = self.obj(row.id) {
@@ -4091,7 +4161,7 @@ impl Vm {
                             for a in &mut tile.atoms {
                                 if a.multi && !s.multi.insert(a.id) { continue; }
                                 let self_visible = a.id == mob && sight.sees_self() && a.invisibility <= 100.0;
-                                if !(a.invisibility <= 0.0 || a.invisibility <= see || self_visible) { continue; }
+                                if a.invisibility >= 101.0 || !(a.invisibility <= 0.0 || a.invisibility <= see || self_visible) { continue; }
                                 if (!tile_full || a.multi) && !sight.sees_atom(a.id, a.kind, a.x, a.y) { continue; }
                                 if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
                                     incoming.push(row);
@@ -4186,7 +4256,7 @@ impl Vm {
                     if a.kind != Kind::Obj {
                         continue;
                     }
-                    if !(a.invisibility <= 0.0 || a.invisibility <= see) {
+                    if a.invisibility >= 101.0 || !(a.invisibility <= 0.0 || a.invisibility <= see) {
                         continue;
                     }
                     let Some(obj) = self.obj(a.id) else { continue };
@@ -4318,7 +4388,8 @@ impl Vm {
                 && self.obj(eye).is_some_and(|o| o.cell_step));
         if edge_guard && guard_sight && !matches!(sight, EyeSight::None) && (sx != 0 || sy != 0) {
             let (lx, ly) = (rx + sx.abs(), ry + sy.abs());
-            let los = self.visual_line_of_sight_seen(cx, cy, z, lx, ly);
+            let los = (!matches!(sight, EyeSight::All))
+                .then(|| self.visual_line_of_sight_seen(cx, cy, z, lx, ly));
             let direct_sight_flags = self.obj(mob).filter(|o| eye == mob && o.kind == Kind::Mob)
                 .and_then(|o| o.vars.get_sym(sym::SIGHT)).and_then(Value::as_num).unwrap_or(0.0) as i32;
             // Both permissions reveal terrain behind opacity. SEE_THRU also grants
@@ -4327,13 +4398,15 @@ impl Vm {
             let light = syms.ty_lighting_object;
             let mut append = |x: i32, y: i32| {
                 if (left..=right).contains(&x) && (bottom..=top).contains(&y) { return; }
-                let index = ((y - cy + ly) * (2 * lx + 1) + x - cx + lx) as usize;
-                let visible = los[index];
+                let visible = los.as_deref().map_or(true, |los| {
+                    let index = ((y - cy + ly) * (2 * lx + 1) + x - cx + lx) as usize;
+                    los[index]
+                });
                 if !visible && !see_obscured_terrain { return; }
                 let Some(tile) = pass.tiles.at(self, (x, y, z)) else { return };
                 let tile_pass = tile.pass();
                 for a in &mut tile.atoms {
-                    if (!visible && a.rank != 0) || a.multi || !(a.invisibility <= 0.0 || a.invisibility <= see)
+                    if (!visible && a.rank != 0) || a.multi || a.invisibility >= 101.0 || !(a.invisibility <= 0.0 || a.invisibility <= see)
                         || a.rank != 0 && !light.is_some_and(|ty| self.obj(a.id).is_some_and(|o| o.ty == ty)) {
                         continue;
                     }
@@ -4675,7 +4748,7 @@ impl Vm {
         if window.is_some() {
             // Preserve `Rc::ptr_eq` Transition sharing for identical public windows.
             drop(transport);
-            self.send_view(client, camera, pass, budget, syms, icon_size);
+            let _ = self.send_view(client, camera, pass, budget, syms, icon_size);
             return false;
         }
         let (los_rx, los_ry) = expanded_los_extent((rx, ry), shift);
@@ -4953,9 +5026,9 @@ impl Vm {
         true
     }
 
-    fn send_view(&mut self, client: ObjId, camera: Option<Camera>, pass: &mut ViewPass, budget: &Rc<Budget>, syms: ViewSyms, icon_size: (u16, u16)) {
+    fn send_view(&mut self, client: ObjId, camera: Option<Camera>, pass: &mut ViewPass, budget: &Rc<Budget>, syms: ViewSyms, icon_size: (u16, u16)) -> bool {
         let transport = self.clients[&client].out.view_start();
-        let Some(Camera { mob, eye, center: center @ (cx, cy, z), extent: (rx, ry), shift, public }) = camera else { return };
+        let Some(Camera { mob, eye, center: center @ (cx, cy, z), extent: (rx, ry), shift, public }) = camera else { return false };
         let view_now = self.caches.view_time.unwrap_or(self.time);
         let eye_pixel_bits = self.client_eye_pixel_bits(client);
         let client_anim = self.serialize_client_anim(client, view_now);
@@ -5017,7 +5090,7 @@ impl Vm {
             snap.header = t.header;
             snap.atoms = t.after.clone();
             c.last_snapshot = Some(snap);
-            return;
+            return t.wire.is_some();
         }
         let pipeline = crate::appearance::render_pipeline();
         let prev_eye_delta = snap.eye
@@ -5244,6 +5317,7 @@ impl Vm {
         snap.client_anim = client_anim;
         snap.header = header;
         c.last_snapshot = Some(snap);
+        should_send
     }
 }
 
@@ -7264,8 +7338,9 @@ fn precompute_los_parallel_warms_perimeter_and_edge_guard_and_skips_ghosts() {
     let (c_step, m_step) = mk("SteppingLiving", (8, 8), 0, 8);
     // Viewer with SEE_OBJS: bypasses perimeter LOS in collect_perimeter, no step.
     let (c_see_objs, m_see_objs) = mk("SeeObjsViewer", (8, 10), SEE_OBJS, 0);
-    // Ghost with SEE_MOBS|SEE_OBJS|SEE_TURFS|SEE_SELF, stationary: needs NO LOS at all.
-    let (c_ghost, m_ghost) = mk("GhostViewer", (8, 12), SEE_MOBS | SEE_OBJS | SEE_TURFS | SEE_SELF, 0);
+    // Ghost with SEE_MOBS|SEE_OBJS|SEE_TURFS|SEE_SELF, stepping sub-tile (`step_x = 8`): needs NO LOS at all,
+    // including skipping edge_guard LOS!
+    let (c_ghost, m_ghost) = mk("GhostViewer", (8, 12), SEE_MOBS | SEE_OBJS | SEE_TURFS | SEE_SELF, 8);
     // Living viewer in all-clear space: cached trivially without Rayon.
     let (c_clear, m_clear) = mk("ClearViewer", (24, 24), 0, 0);
 
@@ -7297,12 +7372,23 @@ fn precompute_los_parallel_warms_perimeter_and_edge_guard_and_skips_ghosts() {
         assert!(cache.visual_results.peek(&(8, 8, 1, 4, 3)).is_some(), "edge_guard LOS must be precomputed");
         // SEE_OBJS viewer skips perimeter expanded LOS.
         assert!(cache.visual_results.peek(&(8, 10, 1, 4, 4)).is_none(), "SEE_OBJS viewer must not waste perimeter LOS");
-        // Ghost with SEE_MOBS|SEE_OBJS|SEE_TURFS skips all LOS.
+        // Ghost with SEE_MOBS|SEE_OBJS|SEE_TURFS skips all LOS, including edge_guard LOS when stepping!
         assert!(cache.visual_results.peek(&(8, 12, 1, 3, 3)).is_none(), "ghost must not precompute main LOS");
         assert!(cache.visual_results.peek(&(8, 12, 1, 4, 4)).is_none(), "ghost must not precompute perimeter LOS");
+        assert!(cache.visual_results.peek(&(8, 12, 1, 4, 3)).is_none(), "stepping ghost must not precompute edge_guard LOS");
         // All-clear living player is cached directly as all-true.
         let clear_entry = cache.visual_results.peek(&(24, 24, 1, 4, 4)).expect("all-clear perimeter cached");
         assert!(clear_entry.seen.iter().all(|&v| v), "all-clear LOS must be all-visible");
+    });
+
+    // Running a full view pass for the stepping ghost must ALSO never populate edge_guard LOS on main thread.
+    vm.send_views_for(Some(c_ghost));
+    LOS_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        assert!(
+            cache.visual_results.peek(&(8, 12, 1, 4, 3)).is_none(),
+            "stepping EyeSight::All ghost must skip edge_guard LOS in collect_view_inputs"
+        );
     });
 }
 
@@ -7477,4 +7563,442 @@ fn replay_row_cache_matches_cold_replay_rows_and_reuses_unchanged_handles() {
         "mutated mob must produce a fresh row Handle"
     );
     assert!(mob_handle_2.json.contains("\"dead\""));
+}
+
+#[test]
+fn early_observer_view_preserves_server_caches_and_skips_duplicate_same_wt_packet() {
+    let src = r#"
+/world
+	maxx = 32
+	maxy = 32
+	maxz = 1
+	view = 3
+	turf = /turf/floor
+	mob = /mob/crew
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/prop
+	icon = 't.dmi'
+	icon_state = "prop_a"
+/mob/crew
+	icon = 't.dmi'
+	icon_state = "crew"
+/mob/dead/observer
+	icon = 't.dmi'
+	icon_state = "ghost"
+	sight = 28
+	see_invisible = 100
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("early_obs_cache.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let prop = vm.instantiate(vm.find_type("/obj/prop").unwrap()).unwrap();
+    vm.relocate(prop, Some(*vm.grid.get(&(24, 24, 1)).unwrap()));
+
+    let mk = |vm: &mut Vm, key: &str| {
+        let login = crate::net::Login {
+            key: key.into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: key.into(),
+            address: "127.0.0.1".into(),
+            view_delta: true,
+        };
+        vm.connect(&login, crate::net::WsOut::test_browser_full())
+    };
+    // Living player at (6, 6) in chunk (0, 0); ghost observer at (24, 24) in chunk (1, 1).
+    let c_crew = mk(&mut vm, "CrewP1");
+    let m_crew = vm.client_mob(c_crew).unwrap();
+    vm.relocate(m_crew, Some(*vm.grid.get(&(6, 6, 1)).unwrap()));
+
+    let c_ghost = mk(&mut vm, "GhostG1");
+    let m_ghost = vm.instantiate(vm.find_type("/mob/dead/observer").unwrap()).unwrap();
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(24, 24, 1)).unwrap()));
+    vm.set_var(&Value::Ref(c_ghost), "mob", Value::Ref(m_ghost)).unwrap();
+
+    // Tick 1: warm server caches for both clients.
+    vm.tick_count = 1;
+    vm.send_views();
+    for c in vm.clients.values() {
+        c.out.clear_test_views();
+    }
+    let chunks_after_t1 = vm.caches.view_pass.as_ref().unwrap().chunks.len();
+    assert!(chunks_after_t1 >= 2, "both crew and ghost chunks should be cached");
+    let crew_reval_1 = vm.caches.view_pass.as_ref().unwrap().chunks.stats.cross_pass_revalidations;
+    let ghost_seq_1 = vm.clients[&c_ghost].binary_seq;
+
+    // Tick 2: ghost takes an early observer step mid-tick!
+    vm.tick_count = 2;
+    vm.time += vm.tick_lag();
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(25, 24, 1)).unwrap()));
+    assert!(vm.publish_observer_view(c_ghost, m_ghost, Some(4)));
+    vm.clients[&c_ghost].out.clear_test_views();
+    let ghost_seq_early = vm.clients[&c_ghost].binary_seq;
+    assert_eq!(ghost_seq_early, ghost_seq_1 + 1, "early observer view must emit one packet");
+    assert_eq!(vm.clients[&c_ghost].early_observer_sent_tick, Some(2));
+    // Crew's chunks from Tick 1 MUST still be cached (not wiped by early observer subpass)!
+    assert!(
+        vm.caches.view_pass.as_ref().unwrap().chunks.len() >= chunks_after_t1,
+        "early observer subpass must not evict other clients' cached chunks"
+    );
+
+    // Mutate prop in ghost's viewport AFTER the early view, BEFORE end-of-tick 2.
+    vm.gc_assign_own_sym(prop, sym::ICON_STATE, Value::str("prop_b"));
+    // Leave crew's chunk untouched so crew revalidates cross-pass!
+    vm.send_views();
+    for c in vm.clients.values() {
+        c.out.clear_test_views();
+    }
+    let crew_reval_2 = vm.caches.view_pass.as_ref().unwrap().chunks.stats.cross_pass_revalidations;
+    assert!(
+        crew_reval_2 > crew_reval_1,
+        "crew must hit cross_pass_revalidations after ghost early view (no mid-tick cache wipe)"
+    );
+    // Ghost did NOT move again in Tick 2 -> must NOT receive a duplicate same-wt packet!
+    assert_eq!(
+        vm.clients[&c_ghost].binary_seq, ghost_seq_early,
+        "observer must not receive a duplicate same-wt packet at end-of-tick when eye did not move again"
+    );
+
+    // Tick 3: non-moved mutation ("prop_b") MUST arrive cleanly on the next tick!
+    vm.tick_count = 3;
+    vm.time += vm.tick_lag();
+    vm.send_views();
+    for c in vm.clients.values() {
+        c.out.clear_test_views();
+    }
+    assert_eq!(vm.clients[&c_ghost].binary_seq, ghost_seq_early + 1);
+    let ghost_snap = vm.clients[&c_ghost].last_snapshot.as_ref().unwrap();
+    assert!(
+        ghost_snap.atoms.order.iter().any(|r| r.id == prop && r.json.contains("prop_b")),
+        "mid-tick mutation skipped at end-of-tick 2 must arrive cleanly on tick 3"
+    );
+
+    // Tick 4: if the observer moves AGAIN in the same tick after an early view, end-of-tick MUST send it!
+    vm.tick_count = 4;
+    vm.time += vm.tick_lag();
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(26, 24, 1)).unwrap()));
+    assert!(vm.publish_observer_view(c_ghost, m_ghost, Some(4)));
+    vm.clients[&c_ghost].out.clear_test_views();
+    let seq_after_early_4 = vm.clients[&c_ghost].binary_seq;
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(27, 24, 1)).unwrap()));
+    vm.send_views();
+    assert_eq!(
+        vm.clients[&c_ghost].binary_seq,
+        seq_after_early_4 + 1,
+        "second eye move within the same tick must still publish at end-of-tick"
+    );
+}
+
+#[test]
+fn ghost_single_client_chunk_fanout_fill_all_abstract_guard_and_two_slot_tile_cache() {
+    let src = r##"
+/world
+	maxx = 32
+	maxy = 32
+	maxz = 1
+	view = 3
+	turf = /turf/floor
+	mob = /mob/crew
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/abstract_marker
+	name = "abstract"
+	invisibility = 101
+/obj/ghost_only
+	icon = 't.dmi'
+	icon_state = "ectoplasm"
+	invisibility = 60
+/obj/lamp
+	icon = 't.dmi'
+	icon_state = "lamp"
+	var/light_on = 1
+	var/light_power = 2
+	var/light_range = 4
+	var/light_color = "#ff8844"
+/mob/crew
+	icon = 't.dmi'
+	icon_state = "crew"
+	see_invisible = 25
+/mob/dead/observer
+	icon = 't.dmi'
+	icon_state = "ghost"
+	sight = 28
+	see_invisible = 101
+"##;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("ghost_caching.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let marker = vm.instantiate(vm.find_type("/obj/abstract_marker").unwrap()).unwrap();
+    vm.relocate(marker, Some(*vm.grid.get(&(6, 6, 1)).unwrap()));
+    let ecto = vm.instantiate(vm.find_type("/obj/ghost_only").unwrap()).unwrap();
+    vm.relocate(ecto, Some(*vm.grid.get(&(6, 6, 1)).unwrap()));
+    let lamp = vm.instantiate(vm.find_type("/obj/lamp").unwrap()).unwrap();
+    vm.relocate(lamp, Some(*vm.grid.get(&(7, 6, 1)).unwrap()));
+
+    // Solo 1-client ghost server (`pass.clients.len() == 1`).
+    let login_g = crate::net::Login {
+        key: "SoloGhost".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "g1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let c_ghost = vm.connect(&login_g, crate::net::WsOut::test_browser_full());
+    let m_ghost = vm.instantiate(vm.find_type("/mob/dead/observer").unwrap()).unwrap();
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(5, 6, 1)).unwrap()));
+    vm.set_var(&Value::Ref(c_ghost), "mob", Value::Ref(m_ghost)).unwrap();
+
+    vm.send_views();
+    vm.clients[&c_ghost].out.clear_test_views();
+    {
+        let pass = vm.caches.view_pass.as_ref().unwrap();
+        assert!(pass.chunks.len() > 0, "solo 1-client server must use ChunkFanoutCache");
+        let snap = vm.clients[&c_ghost].last_snapshot.as_ref().unwrap();
+        assert!(!snap.atoms.index.contains_key(&marker), "INVISIBILITY_ABSTRACT marker must never emit");
+        assert!(snap.atoms.index.contains_key(&ecto), "ghost must see invisibility=60 atom");
+        assert_eq!(snap.ext2.as_ref().unwrap().visible_lights.len(), 1, "lamp must be found via light_candidates");
+    }
+
+    // Move inside chunk (0, 0) from (5,6) to (6,6): surgical rebuild must preserve the lamp's lights_cache entry!
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(6, 6, 1)).unwrap()));
+    vm.send_views();
+    vm.clients[&c_ghost].out.clear_test_views();
+    assert_eq!(
+        vm.clients[&c_ghost].last_snapshot.as_ref().unwrap().ext2.as_ref().unwrap().visible_lights.len(),
+        1,
+        "surgical chunk rebuild must preserve lights_cache for reused tiles"
+    );
+
+    // Chunk (0, 0) covers x=1..=16 and chunk (1, 0) covers x=17..=32.
+    // With view=3, at x=14 the viewport (x=11..=17) enters leading-edge chunk (1, 0) for the first time
+    // and pre-populates all 256 tiles via fill_all=true.
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(14, 6, 1)).unwrap()));
+    vm.send_views();
+    vm.clients[&c_ghost].out.clear_test_views();
+    let stats_pan0 = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    let reval_pan0 = stats_pan0.cross_pass_revalidations;
+    let rebuilds_pan0 = stats_pan0.rebuilds;
+    // Now pan ghost x=15 (x=12..=18), x=16 (x=13..=19): m_ghost stays in chunk (0, 0), so chunk (0, 0)
+    // rebuilds on ghost move while leading-edge chunk (1, 0) MUST cross-pass revalidate with 0 rebuilds!
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(15, 6, 1)).unwrap()));
+    vm.send_views();
+    vm.clients[&c_ghost].out.clear_test_views();
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(16, 6, 1)).unwrap()));
+    vm.send_views();
+    vm.clients[&c_ghost].out.clear_test_views();
+    let stats_pan2 = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    assert!(
+        stats_pan2.cross_pass_revalidations >= reval_pan0 + 2,
+        "leading-edge chunk (1,0) must cross-pass revalidate as EyeSight::All ghost pans into it: before={stats_pan0:?} after={stats_pan2:?}"
+    );
+    assert!(
+        stats_pan2.rebuilds <= rebuilds_pan0 + 2,
+        "only the ghost's own chunk (0,0) should rebuild per step, not leading-edge chunk (1,0): before={stats_pan0:?} after={stats_pan2:?}"
+    );
+
+    // Now add a living crew mob (`see_invisible = 25`) overlapping tile (6, 6) with the ghost (`see_invisible = 101`).
+    let login_c = crate::net::Login {
+        key: "LivingOverlap".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "c1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let c_crew = vm.connect(&login_c, crate::net::WsOut::test_browser_full());
+    let m_crew = vm.client_mob(c_crew).unwrap();
+    vm.relocate(m_crew, Some(*vm.grid.get(&(6, 7, 1)).unwrap()));
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(6, 5, 1)).unwrap()));
+    vm.send_views();
+    for c in vm.clients.values() {
+        c.out.clear_test_views();
+    }
+    vm.send_views();
+    for c in vm.clients.values() {
+        c.out.clear_test_views();
+    }
+    let crew_snap = vm.clients[&c_crew].last_snapshot.as_ref().unwrap();
+    let ghost_snap = vm.clients[&c_ghost].last_snapshot.as_ref().unwrap();
+    assert!(!crew_snap.atoms.index.contains_key(&ecto), "living mob must not see invisibility=60 atom");
+    assert!(ghost_snap.atoms.index.contains_key(&ecto), "ghost must see invisibility=60 atom");
+    // Stationary pass with both overlapping clients must hit cross_pass_revalidations with 0 rebuilds!
+    let st_a = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    vm.send_views();
+    let st_b = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    assert_eq!(st_b.rebuilds, st_a.rebuilds, "overlapping ghost and living mob must not thrash caches");
+    assert!(st_b.cross_pass_revalidations > st_a.cross_pass_revalidations);
+}
+
+#[test]
+fn ext2_rejected_move_ack_seq_does_not_force_send_and_fast_solid_opaque_matches_grid() {
+    let src = r##"
+/world
+	maxx = 12
+	maxy = 12
+	maxz = 1
+	view = 3
+	turf = /turf/floor
+	mob = /mob/dead/observer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/turf/wall
+	icon = 't.dmi'
+	icon_state = "wall"
+	opacity = 1
+/obj/lamp
+	icon = 't.dmi'
+	icon_state = "lamp"
+	var/light_on = 1
+	var/light_power = 2
+	var/light_range = 4
+	var/light_color = "#ffffff"
+/mob/dead/observer
+	icon = 't.dmi'
+	icon_state = "ghost"
+	sight = 28
+	see_invisible = 100
+"##;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("ext2_ack_and_pack.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let wall_ty = vm.find_type("/turf/wall").unwrap();
+    for pos in [(1, 1), (2, 4), (4, 2), (5, 5)] {
+        let _ = vm.create(wall_ty, vec![(None, Value::Ref(*vm.grid.get(&(pos.0, pos.1, 1)).unwrap()))], Value::Null);
+    }
+    let lamp = vm.instantiate(vm.find_type("/obj/lamp").unwrap()).unwrap();
+    vm.relocate(lamp, Some(*vm.grid.get(&(3, 3, 1)).unwrap()));
+
+    let login = crate::net::Login {
+        key: "Ext2Ghost".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::test_browser_full());
+    let mob = vm.client_mob(client).unwrap();
+    // Stand near (2, 2) so the 7x7 viewport includes OOB negative/zero coordinates AND interior walls.
+    vm.relocate(mob, Some(*vm.grid.get(&(2, 2, 1)).unwrap()));
+
+    vm.send_views();
+    let seq1 = vm.clients[&client].binary_seq;
+    let snap1 = vm.clients[&client].last_snapshot.as_ref().unwrap();
+    assert!(snap1.sight_turf_opaque.is_none(), "EyeSight::All ghost takes pack_turf_opaque_rect path");
+    let ext1 = snap1.ext2.as_ref().expect("ghost must still receive ext2 for GI2D");
+    let got_solid = ext1.sight_solid_opaque.as_ref().expect("ghost must keep sight_solid_opaque for GI2D");
+    assert_eq!(ext1.visible_lights.len(), 1);
+
+    // Verify fast pack_turf_opaque_rect matches per-tile opacity_at bit-for-bit including OOB cells.
+    let h = snap1.header;
+    let total = ((2 * h.rx + 1) * (2 * h.ry + 1)) as usize;
+    let nibbles = total.div_ceil(4) as u32;
+    let mut expected = vec![0u8; (nibbles as usize).div_ceil(2)];
+    let mut idx = 0usize;
+    for y in h.cy - h.ry..=h.cy + h.ry {
+        for x in h.cx - h.rx..=h.cx + h.rx {
+            if vm.grid.opacity_at((x, y, 1)) & super::grid::OPACITY_TURF_BIT != 0 {
+                expected[idx >> 3] |= 1u8 << (idx & 7);
+            }
+            idx += 1;
+        }
+    }
+    assert_eq!(got_solid.nibbles, nibbles);
+    assert_eq!(got_solid.bytes, expected);
+
+    // Simulate a rejected move that bumped last_input_seq without moving the mob or changing the world.
+    vm.clients.get_mut(&client).unwrap().last_input_seq = Some(42);
+    vm.send_views();
+    assert_eq!(
+        vm.clients[&client].binary_seq, seq1,
+        "rejected-move ack_seq bump alone must not force-send a full ext2 packet"
+    );
+    assert_eq!(
+        vm.clients[&client].last_snapshot.as_ref().unwrap().ext2.as_ref().unwrap().ack_seq,
+        Some(42),
+    );
+
+    // On the next real change, the emitted delta carries ack_seq=42 plus full sight_solid_opaque & lights!
+    vm.gc_assign_own_sym(lamp, sym::ICON_STATE, Value::str("lamp_dim"));
+    vm.send_views();
+    assert_eq!(vm.clients[&client].binary_seq, seq1 + 1);
+    let ext3 = vm.clients[&client].last_snapshot.as_ref().unwrap().ext2.as_ref().unwrap();
+    assert_eq!(ext3.ack_seq, Some(42));
+    assert_eq!(ext3.sight_solid_opaque.as_ref().unwrap().bytes, expected);
+    assert_eq!(ext3.visible_lights.len(), 1);
+}
+
+#[test]
+fn moving_eye_pacing_grace_holds_full_rate_through_pending_three() {
+    let src = r#"
+/world
+	maxx = 16
+	maxy = 16
+	maxz = 1
+	view = 2
+	turf = /turf/floor
+	mob = /mob/dead/observer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/mob/dead/observer
+	icon = 't.dmi'
+	icon_state = "ghost"
+	sight = 28
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("moving_pace.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let login = crate::net::Login {
+        key: "PaceGhost".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "p1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::test_browser_full());
+    let mob = vm.client_mob(client).unwrap();
+    vm.relocate(mob, Some(*vm.grid.get(&(4, 4, 1)).unwrap()));
+
+    // Without draining the BrowserOut queue, each send_views() adds 1 pending view.
+    // Tick 1 -> pending becomes 1; Tick 2 -> pending=2; Tick 3 -> pending=3; Tick 4 (moving!) -> pending=4!
+    for (step, x) in (4..=7).enumerate() {
+        vm.tick_count = (step as u64) * 2 + 1; // odd ticks so stationary paced(2..=3, odd) would drop!
+        vm.relocate(mob, Some(*vm.grid.get(&(x, 4, 1)).unwrap()));
+        vm.send_views();
+        assert_eq!(
+            vm.clients[&client].out.pending_views(),
+            step + 1,
+            "moving eye must sustain full 20Hz through pending <= 3 (step={step})"
+        );
+    }
+    // At pending == 4, moving eye steps down to half rate (not immediately quarter rate)
+    // and never triggers a full-resync drop until exceeding MAX_PENDING_VIEWS (12).
+    assert!(!vm.clients[&client].out.waiting_for_full());
 }

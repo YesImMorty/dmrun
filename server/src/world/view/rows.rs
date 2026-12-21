@@ -1043,6 +1043,7 @@ pub(super) struct Builder {
     indices: Vec<u32>,
     world: Vec<WorldRow>,
     pass: u64,
+    full_pass: u64,
     surface_types: Option<(usize, [Option<dm::objtree::NodeIndex>; 3])>,
     // Bound the search to one candidate per rank and bucket. Interleaved
     // turf and object types need not evict each other on every tile.
@@ -1056,6 +1057,7 @@ struct WorldRow {
     placement: Placement,
     locale: Locale,
     pass: u64,
+    full_pass: u64,
     simple: Option<proof::Stamp>,
     icon_size: (u16, u16),
 }
@@ -1128,11 +1130,19 @@ impl Builder {
         tys
     }
 
+    /// Advance the in-pass epoch after an early single-client observer subpass
+    /// without evicting other clients' cached world rows.
+    pub fn finish_subpass(&mut self) {
+        self.world_examples = Default::default();
+        self.pass = self.pass.checked_add(1).expect("view pass overflow");
+    }
+
     pub fn finish_pass(&mut self) {
         self.world_examples = Default::default();
+        let finished_full = self.full_pass;
         let mut index = 0;
         self.world.retain(|entry| {
-            let keep = entry.pass == self.pass;
+            let keep = entry.full_pass == finished_full;
             if keep {
                 self.indices[entry.row.id.0 as usize] = index;
                 index += 1;
@@ -1140,6 +1150,7 @@ impl Builder {
             keep
         });
         self.pass = self.pass.checked_add(1).expect("view pass overflow");
+        self.full_pass = self.full_pass.checked_add(1).expect("view full_pass overflow");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1163,6 +1174,7 @@ impl Builder {
             if e.placement == placement && e.icon_size == icon_size && e.locale == locale {
                 if e.pass == self.pass || (e.simple == Some(stamp) && stamp.reusable()) {
                     e.pass = self.pass;
+                    e.full_pass = self.full_pass;
                     return Some(e.row.clone());
                 }
                 // Fast validation for turfs with lighting_object/area lists and
@@ -1174,6 +1186,7 @@ impl Builder {
                     })
                 {
                     e.pass = self.pass;
+                    e.full_pass = self.full_pass;
                     return Some(e.row.clone());
                 }
             }
@@ -1215,6 +1228,7 @@ impl Builder {
                 placement,
                 locale,
                 pass: self.pass,
+                full_pass: self.full_pass,
                 simple,
                 icon_size,
             };
@@ -1576,8 +1590,8 @@ pub(super) fn message(
 
 pub(super) struct CompactView<'a> {
     pub table: &'a dictionary::Dictionary,
-    pub known: &'a mut Vec<dictionary::Tag>,
-    pub layers: Option<&'a mut Vec<dictionary::Tag>>,
+    pub known: &'a mut dictionary::SlotTable,
+    pub layers: Option<&'a mut dictionary::SlotTable>,
     pub runs: Option<(&'a str, &'a str)>,
     pub poses: Option<&'a [PoseDelta]>,
 }
@@ -1632,10 +1646,13 @@ pub(super) fn encode(
     let compact = encoding.is_some();
     let runs = encoding.as_ref().and_then(|c| c.runs);
     let poses = encoding.as_ref().and_then(|c| c.poses).unwrap_or(&[]);
-    if delta.is_none() {
-        if let Some(c) = &mut encoding {
-            c.known.fill([0, 0]);
-            if let Some(layers) = &mut c.layers { layers.fill([0, 0]); }
+    if let Some(c) = &mut encoding {
+        if delta.is_none() {
+            c.known.reset();
+            if let Some(layers) = &mut c.layers { layers.reset(); }
+        } else {
+            c.known.begin_frame();
+            if let Some(layers) = &mut c.layers { layers.begin_frame(); }
         }
     }
     let mut joined = |out: &mut String, rows: &[Handle], ids: bool| {
@@ -1707,10 +1724,13 @@ pub(super) unsafe fn encode_wire(
     let compact = encoding.is_some();
     let runs = encoding.as_ref().and_then(|c| c.runs);
     let poses = encoding.as_ref().and_then(|c| c.poses).unwrap_or(&[]);
-    if delta.is_none() {
-        if let Some(c) = &mut encoding {
-            c.known.fill([0, 0]);
-            if let Some(layers) = &mut c.layers { layers.fill([0, 0]); }
+    if let Some(c) = &mut encoding {
+        if delta.is_none() {
+            c.known.reset();
+            if let Some(layers) = &mut c.layers { layers.reset(); }
+        } else {
+            c.known.begin_frame();
+            if let Some(layers) = &mut c.layers { layers.begin_frame(); }
         }
     }
     let (tag, cap) = if delta.is_some() {

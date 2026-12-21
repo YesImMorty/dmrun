@@ -87,8 +87,8 @@ impl Encoder {
     }
 
     // Called only between complete sync-flushes, with no buffered input.
-    pub(super) fn adapt(&mut self, backlog: usize, players: usize) {
-        let level = if backlog == 0 && players >= 64 { 1 } else { 4 };
+    pub(super) fn adapt(&mut self, backlog: usize, players: usize, payload_len: usize) {
+        let level = if backlog > 0 || players >= 32 || payload_len >= 16_384 { 1 } else { 4 };
         if level == self.level {
             return;
         }
@@ -180,12 +180,12 @@ mod tests {
                     .collect()
             };
             for index in 0..1025 {
-                deflate.adapt(index % 2, 200);
                 let text = format!(
                     r#"{{"row":{},"name":"{}"}}"#,
                     index,
                     if index == 999 { large.clone() } else { "界".repeat(75) }
                 );
+                deflate.adapt(index % 2, if index % 3 == 0 { 32 } else { 1 }, text.len());
                 let mut frame = Vec::new();
                 deflate
                     .frames(&text, |chunk, first, last| {
@@ -206,5 +206,28 @@ mod tests {
                 assert_eq!(output, text.as_bytes());
             }
         }
+    }
+
+    #[test]
+    fn adapt_uses_fast_level_on_backlog_crowd_or_large_payload() {
+        let mut enc = Encoder::new().unwrap();
+        assert_eq!(enc.level, 4);
+        // Uncongested, low population, small payload stays at level 4.
+        enc.adapt(0, 1, 512);
+        assert_eq!(enc.level, 4);
+        // Any backlog immediately drops to fast level 1 (never level 4 under congestion).
+        enc.adapt(1, 1, 512);
+        assert_eq!(enc.level, 1);
+        // Back to idle + small restores level 4.
+        enc.adapt(0, 16, 2048);
+        assert_eq!(enc.level, 4);
+        // Crowd >= 32 uses fast level 1.
+        enc.adapt(0, 32, 512);
+        assert_eq!(enc.level, 1);
+        enc.adapt(0, 10, 512);
+        assert_eq!(enc.level, 4);
+        // Large payload >= 16 KiB uses fast level 1 even solo with zero backlog.
+        enc.adapt(0, 1, 16_384);
+        assert_eq!(enc.level, 1);
     }
 }

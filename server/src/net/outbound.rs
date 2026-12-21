@@ -8,7 +8,7 @@ use std::fmt::Write;
 use super::CLOSE;
 
 pub(super) const MAX_PENDING_VIEW_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const MAX_PENDING_VIEWS: usize = 6;
+pub(super) const MAX_PENDING_VIEWS: usize = 12;
 pub(super) const MAX_PENDING_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PENDING_EVENTS: usize = 1024;
 /// Maximum bulk UI payload bytes flushed in a single batch so views and

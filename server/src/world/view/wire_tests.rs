@@ -2552,13 +2552,13 @@ fn bench_s2_soa_chunked_binary() {
 
         // --- Full Frame Comparison ---
         let full_json_raw = rows::message(header0, &atoms0, &screen0, None);
-        let mut j_known = Vec::new();
-        let mut j_layers = Vec::new();
+        let mut j_known = dictionary::SlotTable::default();
+        let mut j_layers = dictionary::SlotTable::default();
         let t_jf = Instant::now();
         let mut full_json_compact = String::new();
         for _ in 0..bench_iters {
-            j_known.fill([0, 0]);
-            j_layers.fill([0, 0]);
+            j_known.reset();
+            j_layers.reset();
             full_json_compact = rows::encode(
                 header0,
                 &atoms0,

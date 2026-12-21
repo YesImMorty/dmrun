@@ -1163,21 +1163,71 @@ fn compare_hit_root_ops(a: &DrawOp, b: &DrawOp, side_map: bool) -> Ordering {
     compare_draw_ops(a, b)
 }
 
-/// Cached depth-sorted hit-test op builder keyed by `(view_rev, anim.flick_rev())`.
+/// Returns `true` when an appearance (or any nested overlay/underlay) has a transform,
+/// animation tracks, or pixel offset exceeding ±1 tile (`> 32px`), so it must be placed
+/// in `HitTestCache::wide_atom_indices` rather than a fixed local tile bucket.
+fn app_needs_wide_hit_bucket(app: &App, acc_px: f32, acc_py: f32) -> bool {
+    if app.tr.is_some() || app.an.as_ref().is_some_and(|t| !t.is_empty()) {
+        return true;
+    }
+    let px = acc_px + app.x.unwrap_or(0.0) + app.w.unwrap_or(0.0);
+    let py = acc_py + app.y.unwrap_or(0.0) + app.z.unwrap_or(0.0);
+    if px.abs() > 32.0 || py.abs() > 32.0 {
+        return true;
+    }
+    if let Some(o) = &app.o {
+        if o.iter().any(|c| app_needs_wide_hit_bucket(c, px, py)) {
+            return true;
+        }
+    }
+    if let Some(u) = &app.u {
+        if u.iter().any(|c| app_needs_wide_hit_bucket(c, px, py)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cached spatial tile-bucketed hit-test engine keyed by `(view_rev, anim.flick_rev())`.
 ///
-/// Partitions static atoms/screen elements (flattened and sorted once per view revision) from
-/// the small subset of animated/flicking atoms. [`HitTestCache::hit_test`] tests the dynamic
-/// and static partitions independently without cloning or re-sorting 3,000–5,000 static
-/// `DrawOp`s on every pointer move, while staying bit-identical to
+/// Instead of flattening and sorting all 2,500–6,000 `view.atoms` on every 20 Hz server tick,
+/// [`HitTestCache::hit_test`] indexes atoms into a flat O(N) tile grid (zero flattening) and
+/// flattens/sorts ONLY the small local neighborhood around the cursor tile (plus HUD screen
+/// elements and any wide/transformed/animated atoms), staying bit-identical to
 /// `hit_test(&build_hit_test_ops_with_anim(...), ...)`.
 #[derive(Default)]
 pub struct HitTestCache {
-    cached_key: Option<(u64, u64)>,
+    /// Revision key `(view_rev, flick_rev)` for the coarse spatial tile index + screen HUD cache.
+    spatial_key: Option<(u64, u64)>,
+    grid_min_x: i32,
+    grid_min_y: i32,
+    grid_w: usize,
+    grid_h: usize,
+    bucket_heads: Vec<u32>,
+    bucket_next: Vec<u32>,
+    wide_atom_indices: Vec<usize>,
+    screen_static_ops: Vec<DrawOp>,
+    screen_dynamic_entries: Vec<DynamicHitEntry>,
+    screen_base_seq: u64,
+    /// Local tile neighborhood `(cursor_tx, cursor_ty)` currently materialized into `local_*`.
+    local_tile_key: Option<(i32, i32)>,
+    local_candidate_indices: Vec<usize>,
+    local_static_ops: Vec<DrawOp>,
+    local_static_root_indices: Vec<usize>,
+    local_dynamic_entries: Vec<DynamicHitEntry>,
+    local_ordered_dynamic_ops: Vec<DrawOp>,
+    local_dynamic_root_indices: Vec<usize>,
+    local_dynamic_group_anchors: HashMap<u64, usize>,
+    local_dynamic_time_key: Option<(i64, i64)>,
+    /// Precomputed `KEEP_TOGETHER` group anchor map for the active static op slice
+    /// (populated for the active local tile window in `hit_test` and full scene in `get_ops`).
+    static_group_anchors: HashMap<u64, usize>,
+    /// Lazy full-viewport op cache built ONLY if a caller invokes `get_ops(...)`.
+    full_cached_key: Option<(u64, u64)>,
     cached_dynamic_time_key: Option<(i64, i64)>,
     cached_combined_time_key: Option<(i64, i64)>,
     static_ops: Vec<DrawOp>,
     static_root_indices: Vec<usize>,
-    static_group_anchors: HashMap<u64, usize>,
     dynamic_entries: Vec<DynamicHitEntry>,
     ordered_dynamic_ops: Vec<DrawOp>,
     dynamic_root_indices: Vec<usize>,
@@ -1189,6 +1239,9 @@ pub struct HitTestCache {
     rebuild_count: u64,
     map_format: Option<i32>,
     cached_side_map: bool,
+    /// Extra negative tile reach learned when oversized (`> 128px`) sprites are observed.
+    extra_neg_reach_x: i32,
+    extra_neg_reach_y: i32,
 }
 
 impl HitTestCache {
@@ -1199,14 +1252,35 @@ impl HitTestCache {
     pub fn set_map_format(&mut self, format: Option<i32>) {
         if self.map_format != format {
             self.map_format = format;
-            self.cached_key = None;
+            self.spatial_key = None;
+            self.local_tile_key = None;
+            self.local_dynamic_time_key = None;
+            self.full_cached_key = None;
             self.cached_dynamic_time_key = None;
             self.cached_combined_time_key = None;
         }
     }
 
     pub fn clear(&mut self) {
-        self.cached_key = None;
+        self.spatial_key = None;
+        self.grid_w = 0;
+        self.grid_h = 0;
+        self.bucket_heads.clear();
+        self.bucket_next.clear();
+        self.wide_atom_indices.clear();
+        self.screen_static_ops.clear();
+        self.screen_dynamic_entries.clear();
+        self.screen_base_seq = 1;
+        self.local_tile_key = None;
+        self.local_candidate_indices.clear();
+        self.local_static_ops.clear();
+        self.local_static_root_indices.clear();
+        self.local_dynamic_entries.clear();
+        self.local_ordered_dynamic_ops.clear();
+        self.local_dynamic_root_indices.clear();
+        self.local_dynamic_group_anchors.clear();
+        self.local_dynamic_time_key = None;
+        self.full_cached_key = None;
         self.cached_dynamic_time_key = None;
         self.cached_combined_time_key = None;
         self.map_format = None;
@@ -1222,19 +1296,308 @@ impl HitTestCache {
         self.dynamic_plane_modes = false;
         self.cached_dynamic_plane_modes.clear();
         self.ordered_ops.clear();
+        self.extra_neg_reach_x = 0;
+        self.extra_neg_reach_y = 0;
     }
 
-    /// Number of full static partition rebuilds performed so far (useful for tests/diagnostics).
+    /// Number of spatial index rebuilds performed so far (useful for tests/diagnostics).
     #[inline]
     pub fn rebuild_count(&self) -> u64 {
         self.rebuild_count
     }
 
-    fn ensure_static(&mut self, view: &DecodedView, view_rev: u64, anim: &AnimationState) {
+    /// Build the lightweight O(N) tile-bucket spatial index + HUD screen cache once per
+    /// `(view_rev, flick_rev)` with ZERO flattening of `view.atoms`.
+    fn ensure_spatial_index(&mut self, view: &DecodedView, view_rev: u64, anim: &AnimationState) {
         let key = (view_rev, anim.flick_rev());
-        if self.cached_key != Some(key) {
-            self.rebuild_static(view, anim);
-            self.cached_key = Some(key);
+        if self.spatial_key == Some(key) {
+            return;
+        }
+        self.rebuild_count = self.rebuild_count.wrapping_add(1);
+        self.spatial_key = Some(key);
+        self.local_tile_key = None;
+        self.local_dynamic_time_key = None;
+        self.full_cached_key = None;
+        self.cached_dynamic_time_key = None;
+        self.cached_combined_time_key = None;
+
+        let side_map = self
+            .map_format
+            .map_or_else(|| infer_side_map(view), |mf| mf == SIDE_MAP);
+        self.cached_side_map = side_map;
+
+        // Build zero-allocation intrusive linked-list tile buckets sized to viewport + margin.
+        let margin = 2i32;
+        self.grid_min_x = view.cx.saturating_sub(view.rx).saturating_sub(margin);
+        self.grid_min_y = view.cy.saturating_sub(view.ry).saturating_sub(margin);
+        self.grid_w = (2 * view.rx.max(1) + 1 + 2 * margin).max(1) as usize;
+        self.grid_h = (2 * view.ry.max(1) + 1 + 2 * margin).max(1) as usize;
+        let total_cells = self.grid_w.saturating_mul(self.grid_h);
+        self.bucket_heads.clear();
+        self.bucket_heads.resize(total_cells, u32::MAX);
+        self.bucket_next.clear();
+        self.bucket_next.resize(view.atoms.len(), u32::MAX);
+        self.wide_atom_indices.clear();
+
+        for (idx, atom) in view.atoms.iter().enumerate() {
+            let needs_wide = anim.has_standalone_for(atom.id)
+                || app_needs_wide_hit_bucket(
+                    &atom.app,
+                    atom.anchor_x.unwrap_or(0.0),
+                    atom.anchor_y.unwrap_or(0.0),
+                );
+            if !needs_wide {
+                let gx = atom.x - self.grid_min_x;
+                let gy = atom.y - self.grid_min_y;
+                if gx >= 0 && gy >= 0 && (gx as usize) < self.grid_w && (gy as usize) < self.grid_h {
+                    let cell = (gy as usize) * self.grid_w + (gx as usize);
+                    self.bucket_next[idx] = self.bucket_heads[cell];
+                    self.bucket_heads[cell] = idx as u32;
+                    continue;
+                }
+            }
+            self.wide_atom_indices.push(idx);
+        }
+
+        // Flatten the tiny HUD `view.screen` list and compute plane hit modes once per view_rev.
+        self.screen_static_ops.clear();
+        self.screen_dynamic_entries.clear();
+        self.static_plane_modes.clear();
+        self.dynamic_plane_modes = false;
+        self.cached_dynamic_plane_modes.clear();
+
+        const ATOM_SEQ_STRIDE: u64 = 4096;
+        let mut screen_seq = (view.atoms.len() as u64 + 2).saturating_mul(ATOM_SEQ_STRIDE);
+        self.screen_base_seq = screen_seq;
+        let mut maptext = Vec::new();
+        let cols = 2 * view.rx.max(1) + 1;
+        let rows = 2 * view.ry.max(1) + 1;
+        for scr in &view.screen {
+            if is_secondary_map_screen_loc(&scr.screen_loc) {
+                continue;
+            }
+            let flags = scr.app.f.unwrap_or(0);
+            if (flags & PLANE_MASTER) != 0 {
+                if app_has_any_tracks(&scr.app) {
+                    self.dynamic_plane_modes = true;
+                }
+                continue;
+            }
+            if scr.app.rs.as_deref().is_some_and(|s| !s.is_empty()) && app_has_any_tracks(&scr.app)
+            {
+                self.dynamic_plane_modes = true;
+            }
+            let positions = parse_screen_positions(&scr.screen_loc, cols, rows);
+            if positions.is_empty() {
+                continue;
+            }
+            let is_dynamic = app_has_any_tracks(&scr.app)
+                || anim.has_flick_for(scr.id)
+                || anim.has_standalone_for(scr.id);
+            let screen_app = Arc::clone(&scr.app);
+            for abs in positions {
+                let fake_atom = AtomRow {
+                    id: scr.id,
+                    x: 0,
+                    y: 0,
+                    rank: 2,
+                    name: scr.name.clone(),
+                    app: Arc::clone(&screen_app),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                };
+                if is_dynamic {
+                    self.screen_dynamic_entries.push(DynamicHitEntry {
+                        atom: fake_atom,
+                        abs: Some(abs),
+                        base_seq: screen_seq,
+                    });
+                    screen_seq = screen_seq.saturating_add(ATOM_SEQ_STRIDE);
+                } else {
+                    flatten_atom_animated(
+                        &fake_atom,
+                        &mut self.screen_static_ops,
+                        &mut maptext,
+                        &mut screen_seq,
+                        Some(abs),
+                        None,
+                    );
+                }
+            }
+        }
+        if !self.dynamic_plane_modes {
+            self.static_plane_modes = compute_plane_hit_modes(view, None);
+            apply_plane_hit_modes(&mut self.screen_static_ops, &self.static_plane_modes);
+        }
+    }
+
+    /// Materialize flattened & sorted static ops ONLY for the local tile neighborhood around
+    /// `(cursor_tx, cursor_ty)` + `wide_atom_indices` + cached `screen_static_ops`.
+    fn ensure_local_window(
+        &mut self,
+        view: &DecodedView,
+        anim: &AnimationState,
+        cursor_tx: i32,
+        cursor_ty: i32,
+    ) {
+        if self.local_tile_key == Some((cursor_tx, cursor_ty)) {
+            return;
+        }
+        self.local_tile_key = Some((cursor_tx, cursor_ty));
+        self.local_dynamic_time_key = None;
+
+        // Default [-3..=2] covers 32x32/64x64 with ±32px offset + 1-tile glide and 128x128
+        // sprites at px=0; automatically expands if a >128px sheet is ever observed.
+        let neg_x = 3 + self.extra_neg_reach_x;
+        let neg_y = 3 + self.extra_neg_reach_y;
+        let pos_x = 2;
+        let pos_y = 2;
+
+        self.local_candidate_indices.clear();
+        self.local_candidate_indices
+            .extend_from_slice(&self.wide_atom_indices);
+        if self.grid_w > 0 && self.grid_h > 0 {
+            let min_gx = (cursor_tx - neg_x - self.grid_min_x).clamp(0, self.grid_w as i32) as usize;
+            let max_gx =
+                (cursor_tx + pos_x - self.grid_min_x + 1).clamp(0, self.grid_w as i32) as usize;
+            let min_gy = (cursor_ty - neg_y - self.grid_min_y).clamp(0, self.grid_h as i32) as usize;
+            let max_gy =
+                (cursor_ty + pos_y - self.grid_min_y + 1).clamp(0, self.grid_h as i32) as usize;
+            for gy in min_gy..max_gy {
+                let row_base = gy * self.grid_w;
+                for gx in min_gx..max_gx {
+                    let mut cur = self.bucket_heads[row_base + gx];
+                    while cur != u32::MAX {
+                        let idx = cur as usize;
+                        self.local_candidate_indices.push(idx);
+                        cur = self.bucket_next[idx];
+                    }
+                }
+            }
+        }
+        // Ascending atom index order preserves exact BYOND `seq` tie-breaking parity.
+        self.local_candidate_indices.sort_unstable();
+
+        self.local_static_ops.clear();
+        self.local_static_root_indices.clear();
+        self.local_dynamic_entries.clear();
+        self.local_ordered_dynamic_ops.clear();
+        self.local_dynamic_root_indices.clear();
+        self.local_dynamic_group_anchors.clear();
+
+        let side_map = self.cached_side_map;
+        let mut maptext = Vec::new();
+        const ATOM_SEQ_STRIDE: u64 = 4096;
+
+        for &atom_idx in &self.local_candidate_indices {
+            let atom = &view.atoms[atom_idx];
+            let mut seq = (atom_idx as u64 + 1).saturating_mul(ATOM_SEQ_STRIDE);
+            let is_dynamic = (side_map && atom.rank > 0)
+                || app_has_any_tracks(&atom.app)
+                || anim.has_flick_for(atom.id)
+                || anim.has_standalone_for(atom.id);
+            if is_dynamic {
+                self.local_dynamic_entries.push(DynamicHitEntry {
+                    atom: atom.clone(),
+                    abs: None,
+                    base_seq: seq,
+                });
+            } else {
+                flatten_atom_with_side_map(
+                    atom,
+                    &mut self.local_static_ops,
+                    &mut maptext,
+                    &mut seq,
+                    None,
+                    None,
+                    side_map,
+                );
+            }
+        }
+
+        if !self.dynamic_plane_modes {
+            apply_plane_hit_modes(&mut self.local_static_ops, &self.static_plane_modes);
+        }
+        self.local_static_ops
+            .extend(self.screen_static_ops.iter().cloned());
+        self.local_dynamic_entries
+            .extend(self.screen_dynamic_entries.iter().cloned());
+
+        let raw_local = std::mem::take(&mut self.local_static_ops);
+        self.local_static_ops = order_grouped_ops(raw_local);
+        collect_group_anchors(&self.local_static_ops, &mut self.static_group_anchors);
+        if !self.local_dynamic_entries.is_empty() || self.dynamic_plane_modes {
+            self.local_static_root_indices = compute_root_indices(&self.local_static_ops);
+        }
+    }
+
+    fn ensure_local_dynamic(
+        &mut self,
+        view: &DecodedView,
+        anim: &AnimationState,
+        world_time: f64,
+        now_sec: f64,
+        camera: Option<(&CameraFollow, f64)>,
+    ) {
+        let wt_milli = (world_time * 1000.0).round() as i64;
+        let now_milli = (now_sec * 1000.0).round() as i64;
+        let time_key = (
+            wt_milli,
+            camera.map_or(!now_milli, |(_, ms)| ms.round() as i64),
+        );
+        if self.local_dynamic_time_key == Some(time_key) {
+            return;
+        }
+
+        let anim_ctx = FlattenAnimCtx {
+            world_time,
+            now_sec,
+            anim,
+        };
+        let side_map = self.cached_side_map;
+        let mut dyn_ops = Vec::with_capacity(self.local_dynamic_entries.len().saturating_mul(2));
+        let mut maptext = Vec::new();
+        for entry in &self.local_dynamic_entries {
+            let mut seq = entry.base_seq;
+            crate::scene::flatten::flatten_atom_with_side_map_glide(
+                &entry.atom,
+                &mut dyn_ops,
+                &mut maptext,
+                &mut seq,
+                entry.abs,
+                Some(anim_ctx),
+                side_map,
+                camera
+                    .filter(|_| side_map && entry.abs.is_none())
+                    .map_or(0., |(cam, t)| cam.atom_offset(entry.atom.id, t)[1]),
+            );
+        }
+        if self.dynamic_plane_modes {
+            self.cached_dynamic_plane_modes = compute_plane_hit_modes(view, Some(anim_ctx));
+            apply_plane_hit_modes(&mut dyn_ops, &self.cached_dynamic_plane_modes);
+        } else {
+            self.cached_dynamic_plane_modes.clear();
+            apply_plane_hit_modes(&mut dyn_ops, &self.static_plane_modes);
+        }
+        self.local_ordered_dynamic_ops = order_grouped_ops(dyn_ops);
+        self.local_dynamic_root_indices = compute_root_indices(&self.local_ordered_dynamic_ops);
+        collect_group_anchors(
+            &self.local_ordered_dynamic_ops,
+            &mut self.local_dynamic_group_anchors,
+        );
+        self.local_dynamic_time_key = Some(time_key);
+    }
+
+    fn ensure_full_static(&mut self, view: &DecodedView, view_rev: u64, anim: &AnimationState) {
+        self.ensure_spatial_index(view, view_rev, anim);
+        let key = (view_rev, anim.flick_rev());
+        if self.full_cached_key != Some(key) {
+            self.rebuild_full_static(view, anim);
+            self.full_cached_key = Some(key);
             self.cached_dynamic_time_key = None;
             self.cached_combined_time_key = None;
         }
@@ -1295,10 +1658,11 @@ impl HitTestCache {
         time_key
     }
 
-    /// Zero-clone partitioned hit-test matching `hit_test(&build_hit_test_ops_with_anim(...), ...)`.
+    /// Spatial tile-bucketed hit-test matching `hit_test(&build_hit_test_ops_with_anim(...), ...)`.
     ///
-    /// Tests the small dynamic partition first, then early-stops the pre-sorted static partition
-    /// as soon as static ops fall below any dynamic hit, without cloning or re-sorting static ops.
+    /// Indexes `view.atoms` into coarse tile buckets in O(N) with zero flattening, then flattens
+    /// and depth-sorts ONLY the small tile neighborhood around `cursor_logical` (plus HUD screen
+    /// elements and any wide/transformed/animated atoms).
     #[allow(clippy::too_many_arguments)]
     pub fn hit_test<F>(
         &mut self,
@@ -1316,94 +1680,127 @@ impl HitTestCache {
     where
         F: FnMut(&str) -> Option<Arc<DecodedSpriteSheet>>,
     {
-        self.ensure_static(view, view_rev, anim);
+        self.ensure_spatial_index(view, view_rev, anim);
 
-        if self.dynamic_entries.is_empty() && !self.dynamic_plane_modes {
-            let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
-            return hit_test_slice_with_rank(
-                &self.static_ops,
-                None,
-                Some(&self.static_group_anchors),
-                None,
-                None,
-                self.cached_side_map,
-                camera,
-                cursor_logical,
-                now_ms,
-                time_ds,
-                &mut sheet_cache,
-                &mut sheet_lookup,
-            )
-            .map(|(hit, _)| hit);
-        }
+        let tile = TILE_LOGICAL.get();
+        let cam_off = camera.camera_offset_at(now_ms, time_ds);
+        let cursor_tx = ((cursor_logical.x.get() + cam_off.x.get()) / tile).floor() as i32
+            + (camera.cx - camera.rx);
+        let cursor_ty = ((cursor_logical.y.get() + cam_off.y.get()) / tile).floor() as i32
+            + (camera.cy - camera.ry);
+        self.ensure_local_window(view, anim, cursor_tx, cursor_ty);
 
-        self.ensure_dynamic(view, anim, world_time, now_sec, Some((camera, now_ms)));
-        let static_plane_override = self
-            .dynamic_plane_modes
-            .then_some(&self.cached_dynamic_plane_modes);
-
-        let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
-        let dyn_hit = if !self.ordered_dynamic_ops.is_empty() {
-            hit_test_slice_with_rank(
-                &self.ordered_dynamic_ops,
-                Some(&self.dynamic_root_indices),
-                Some(&self.dynamic_group_anchors),
-                None,
-                None,
-                self.cached_side_map,
-                camera,
-                cursor_logical,
-                now_ms,
-                time_ds,
-                &mut sheet_cache,
-                &mut sheet_lookup,
-            )
-        } else {
-            None
-        };
-
-        let dyn_root_op = dyn_hit
-            .as_ref()
-            .map(|(_, root_idx)| &self.ordered_dynamic_ops[*root_idx]);
-        let static_hit = if !self.static_ops.is_empty() {
-            hit_test_slice_with_rank(
-                &self.static_ops,
-                Some(&self.static_root_indices),
-                Some(&self.static_group_anchors),
-                static_plane_override,
-                dyn_root_op,
-                self.cached_side_map,
-                camera,
-                cursor_logical,
-                now_ms,
-                time_ds,
-                &mut sheet_cache,
-                &mut sheet_lookup,
-            )
-        } else {
-            None
-        };
-
-        match (static_hit, dyn_hit) {
-            (Some((sh, s_root)), Some((dh, d_root))) => {
-                if compare_hit_root_ops(
-                    &self.static_ops[s_root],
-                    &self.ordered_dynamic_ops[d_root],
-                    self.cached_side_map,
-                ) == Ordering::Greater
-                {
-                    Some(sh)
-                } else {
-                    Some(dh)
-                }
+        let mut observed_reach_x = self.extra_neg_reach_x;
+        let mut observed_reach_y = self.extra_neg_reach_y;
+        let mut tracked_lookup = |path: &str| -> Option<Arc<DecodedSpriteSheet>> {
+            let sheet = sheet_lookup(path);
+            if let Some(ref s) = sheet {
+                let extra_x = ((s.meta.width.saturating_add(31) / 32) as i32)
+                    .saturating_sub(4)
+                    .max(0);
+                let extra_y = ((s.meta.height.saturating_add(31) / 32) as i32)
+                    .saturating_sub(4)
+                    .max(0);
+                observed_reach_x = observed_reach_x.max(extra_x);
+                observed_reach_y = observed_reach_y.max(extra_y);
             }
-            (Some((sh, _)), None) => Some(sh),
-            (None, Some((dh, _))) => Some(dh),
-            (None, None) => None,
+            sheet
+        };
+
+        let result = if self.local_dynamic_entries.is_empty() && !self.dynamic_plane_modes {
+            let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
+            hit_test_slice_with_rank(
+                &self.local_static_ops,
+                None,
+                Some(&self.static_group_anchors),
+                None,
+                None,
+                self.cached_side_map,
+                camera,
+                cursor_logical,
+                now_ms,
+                time_ds,
+                &mut sheet_cache,
+                &mut tracked_lookup,
+            )
+            .map(|(hit, _)| hit)
+        } else {
+            self.ensure_local_dynamic(view, anim, world_time, now_sec, Some((camera, now_ms)));
+            let static_plane_override = self
+                .dynamic_plane_modes
+                .then_some(&self.cached_dynamic_plane_modes);
+
+            let mut sheet_cache: HashMap<&str, Option<Arc<DecodedSpriteSheet>>> = HashMap::new();
+            let dyn_hit = if !self.local_ordered_dynamic_ops.is_empty() {
+                hit_test_slice_with_rank(
+                    &self.local_ordered_dynamic_ops,
+                    Some(&self.local_dynamic_root_indices),
+                    Some(&self.local_dynamic_group_anchors),
+                    None,
+                    None,
+                    self.cached_side_map,
+                    camera,
+                    cursor_logical,
+                    now_ms,
+                    time_ds,
+                    &mut sheet_cache,
+                    &mut tracked_lookup,
+                )
+            } else {
+                None
+            };
+
+            let dyn_root_op = dyn_hit
+                .as_ref()
+                .map(|(_, root_idx)| &self.local_ordered_dynamic_ops[*root_idx]);
+            let static_hit = if !self.local_static_ops.is_empty() {
+                hit_test_slice_with_rank(
+                    &self.local_static_ops,
+                    Some(&self.local_static_root_indices),
+                    Some(&self.static_group_anchors),
+                    static_plane_override,
+                    dyn_root_op,
+                    self.cached_side_map,
+                    camera,
+                    cursor_logical,
+                    now_ms,
+                    time_ds,
+                    &mut sheet_cache,
+                    &mut tracked_lookup,
+                )
+            } else {
+                None
+            };
+
+            match (static_hit, dyn_hit) {
+                (Some((sh, s_root)), Some((dh, d_root))) => {
+                    if compare_hit_root_ops(
+                        &self.local_static_ops[s_root],
+                        &self.local_ordered_dynamic_ops[d_root],
+                        self.cached_side_map,
+                    ) == Ordering::Greater
+                    {
+                        Some(sh)
+                    } else {
+                        Some(dh)
+                    }
+                }
+                (Some((sh, _)), None) => Some(sh),
+                (None, Some((dh, _))) => Some(dh),
+                (None, None) => None,
+            }
+        };
+
+        if observed_reach_x > self.extra_neg_reach_x || observed_reach_y > self.extra_neg_reach_y {
+            self.extra_neg_reach_x = observed_reach_x;
+            self.extra_neg_reach_y = observed_reach_y;
+            self.local_tile_key = None;
         }
+        result
     }
 
-    /// Return cached depth-sorted hit-test `DrawOp`s matching `build_hit_test_ops_with_anim`.
+    /// Return cached full-viewport depth-sorted hit-test `DrawOp`s matching
+    /// `build_hit_test_ops_with_anim`. Built lazily only when explicitly requested.
     pub fn get_ops(
         &mut self,
         view: &DecodedView,
@@ -1412,7 +1809,7 @@ impl HitTestCache {
         world_time: f64,
         now_sec: f64,
     ) -> &[DrawOp] {
-        self.ensure_static(view, view_rev, anim);
+        self.ensure_full_static(view, view_rev, anim);
 
         if self.dynamic_entries.is_empty() && !self.dynamic_plane_modes {
             return &self.static_ops;
@@ -1436,8 +1833,7 @@ impl HitTestCache {
         &self.ordered_ops
     }
 
-    fn rebuild_static(&mut self, view: &DecodedView, anim: &AnimationState) {
-        self.rebuild_count = self.rebuild_count.wrapping_add(1);
+    fn rebuild_full_static(&mut self, view: &DecodedView, anim: &AnimationState) {
         self.static_ops.clear();
         self.static_root_indices.clear();
         self.static_group_anchors.clear();
@@ -1445,15 +1841,9 @@ impl HitTestCache {
         self.ordered_dynamic_ops.clear();
         self.dynamic_root_indices.clear();
         self.dynamic_group_anchors.clear();
-        self.static_plane_modes.clear();
-        self.dynamic_plane_modes = false;
-        self.cached_dynamic_plane_modes.clear();
         self.ordered_ops.clear();
 
-        let side_map = self
-            .map_format
-            .map_or_else(|| infer_side_map(view), |mf| mf == SIDE_MAP);
-        self.cached_side_map = side_map;
+        let side_map = self.cached_side_map;
         let mut maptext = Vec::new();
         let mut seq = 1u64;
         const DYNAMIC_SEQ_STRIDE: u64 = 4096;
@@ -1483,74 +1873,19 @@ impl HitTestCache {
             }
         }
 
-        let cols = 2 * view.rx.max(1) + 1;
-        let rows = 2 * view.ry.max(1) + 1;
-        for scr in &view.screen {
-            if is_secondary_map_screen_loc(&scr.screen_loc) {
-                continue;
-            }
-            let flags = scr.app.f.unwrap_or(0);
-            if (flags & PLANE_MASTER) != 0 {
-                if app_has_any_tracks(&scr.app) {
-                    self.dynamic_plane_modes = true;
-                }
-                continue;
-            }
-            if scr.app.rs.as_deref().is_some_and(|s| !s.is_empty()) && app_has_any_tracks(&scr.app)
-            {
-                self.dynamic_plane_modes = true;
-            }
-            let positions = parse_screen_positions(&scr.screen_loc, cols, rows);
-            if positions.is_empty() {
-                continue;
-            }
-            let is_dynamic = app_has_any_tracks(&scr.app)
-                || anim.has_flick_for(scr.id)
-                || anim.has_standalone_for(scr.id);
-            let screen_app = Arc::clone(&scr.app);
-            for abs in positions {
-                let fake_atom = AtomRow {
-                    id: scr.id,
-                    x: 0,
-                    y: 0,
-                    rank: 2,
-                    name: scr.name.clone(),
-                    app: Arc::clone(&screen_app),
-                    glide: None,
-                    loc: None,
-                    anchor_x: None,
-                    anchor_y: None,
-                    loc_mouse: None,
-                    loc_plane: None,
-                };
-                if is_dynamic {
-                    self.dynamic_entries.push(DynamicHitEntry {
-                        atom: fake_atom,
-                        abs: Some(abs),
-                        base_seq: seq,
-                    });
-                    seq = seq.saturating_add(DYNAMIC_SEQ_STRIDE);
-                } else {
-                    flatten_atom_animated(
-                        &fake_atom,
-                        &mut self.static_ops,
-                        &mut maptext,
-                        &mut seq,
-                        Some(abs),
-                        None,
-                    );
-                }
-            }
-        }
-
         if !self.dynamic_plane_modes {
-            self.static_plane_modes = compute_plane_hit_modes(view, None);
             apply_plane_hit_modes(&mut self.static_ops, &self.static_plane_modes);
         }
+        self.static_ops
+            .extend(self.screen_static_ops.iter().cloned());
+        self.dynamic_entries
+            .extend(self.screen_dynamic_entries.iter().cloned());
 
         let raw_static = std::mem::take(&mut self.static_ops);
         self.static_ops = order_grouped_ops(raw_static);
-        collect_group_anchors(&self.static_ops, &mut self.static_group_anchors);
+        if self.local_tile_key.is_none() {
+            collect_group_anchors(&self.static_ops, &mut self.static_group_anchors);
+        }
         if !self.dynamic_entries.is_empty() || self.dynamic_plane_modes {
             self.static_root_indices = compute_root_indices(&self.static_ops);
         }
@@ -3863,5 +4198,151 @@ mod tests {
         assert!(snap.atom_positions.is_empty());
         assert!(snap.next_atom_positions.is_empty());
         assert!(snap.prev_atoms.is_empty());
+    }
+
+    #[test]
+    fn hit_test_cache_tile_buckets_match_full_scene_and_skip_full_flatten() {
+        let mut view = empty_view(50, 50, 10, 10);
+        let mut next_id = 100u64;
+        for ty in 40..=60 {
+            for tx in 40..=60 {
+                view.atoms.push(AtomRow {
+                    id: next_id,
+                    x: tx,
+                    y: ty,
+                    rank: 0,
+                    name: format!("floor_{tx}_{ty}").into(),
+                    app: Arc::new(App {
+                        i: Some("turf.dmi".into()),
+                        p: Some(-2),
+                        l: Some(2.0),
+                        ..Default::default()
+                    }),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                });
+                next_id += 1;
+            }
+        }
+        // Oversized 64x64 sprite at (50, 50) extending across neighbor tiles.
+        view.atoms.push(AtomRow {
+            id: 9001,
+            x: 50,
+            y: 50,
+            rank: 1,
+            name: "big_mech".into(),
+            app: Arc::new(App {
+                i: Some("mech64.dmi".into()),
+                p: Some(0),
+                l: Some(4.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        // Far-shifted pixel_x atom (wide bucket) anchored at (48, 50) shifted +128px onto (52, 50).
+        view.atoms.push(AtomRow {
+            id: 9002,
+            x: 48,
+            y: 50,
+            rank: 1,
+            name: "wide_beam".into(),
+            app: Arc::new(App {
+                i: Some("turf.dmi".into()),
+                p: Some(0),
+                l: Some(4.5),
+                x: Some(128.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        // HUD screen element at bottom-left tile (1, 1).
+        view.screen.push(ScreenObjRow {
+            id: 9500,
+            screen_loc: "1,1".into(),
+            name: "hud_btn".into(),
+            app: Arc::new(App {
+                i: Some("turf.dmi".into()),
+                p: Some(40),
+                l: Some(20.0),
+                ..Default::default()
+            }),
+        });
+
+        let mut cam = CameraFollow::new(false);
+        cam.on_view(&view, 0.0);
+        let turf_sheet = Arc::new(DecodedSpriteSheet {
+            path: "turf.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255u8; 32 * 32 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+        let mech_sheet = Arc::new(DecodedSpriteSheet {
+            path: "mech64.dmi".into(),
+            width: 64,
+            height: 64,
+            rgba: vec![255u8; 64 * 64 * 4],
+            meta: DmiMetadata {
+                version: "4.0".into(),
+                width: 64,
+                height: 64,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        });
+        let lookup = |icon: &str| {
+            if icon == "mech64.dmi" {
+                Some(Arc::clone(&mech_sheet))
+            } else {
+                Some(Arc::clone(&turf_sheet))
+            }
+        };
+
+        let anim = AnimationState::default();
+        let full_ops = build_hit_test_ops_with_anim(&view, &anim, 0.0, 0.0);
+        let mut cache = HitTestCache::new();
+
+        // Viewport origin is (40, 40) -> tile (tx, ty) starts at ((tx-40)*32, (ty-40)*32).
+        for &(px, py) in &[
+            (16.0, 16.0),   // HUD button at screen_loc 1,1 (beats floor 40,40)
+            (336.0, 336.0), // tile (50,50) center -> hits big_mech
+            (368.0, 368.0), // tile (51,51) corner -> still covered by 64x64 big_mech!
+            (400.0, 336.0), // tile (52,50) center -> hits wide_beam from (48,50) +128px!
+            (100.0, 100.0), // regular floor tile
+            (600.0, 500.0), // far corner floor tile
+        ] {
+            let probe = LogicalVec2::new(px, py);
+            let fast = cache.hit_test(&view, 7, &anim, 0.0, 0.0, &cam, probe, 0.0, 0.0, lookup);
+            let exact = hit_test(&full_ops, &cam, probe, 0.0, 0.0, lookup);
+            assert_eq!(fast, exact, "tile-bucketed hit_test mismatch at ({px}, {py})");
+        }
+        assert!(
+            cache.static_ops.is_empty(),
+            "hover hit_test must NEVER run full-viewport static flatten"
+        );
+        assert!(
+            !cache.wide_atom_indices.is_empty(),
+            "far pixel_x offset atom must be indexed in wide_atom_indices"
+        );
     }
 }

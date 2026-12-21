@@ -405,6 +405,24 @@ impl AcousticGrid {
     }
 
     pub fn from_view(view: &DecodedView) -> Self {
+        Self::from_view_with_sig(view).0
+    }
+
+    /// Build both `AcousticGrid` and its `AcousticGridSignature` in a single pass over `view.atoms`.
+    fn from_view_with_sig(view: &DecodedView) -> (Self, AcousticGridSignature) {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+        #[inline]
+        fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h ^= 0xFF;
+            h.wrapping_mul(FNV_PRIME)
+        }
+
         let (cx, cy, rx, ry) = (view.cx, view.cy, view.rx, view.ry);
         let mut grid = acoustics::AcousticGrid::from_masks(
             cx,
@@ -415,11 +433,36 @@ impl AcousticGrid {
             view.sight_opaque.as_deref(),
             None,
         );
+
+        let cols = (2 * i64::from(rx) + 1).max(1) as usize;
+        let rows = (2 * i64::from(ry) + 1).max(1) as usize;
+        let expected_hex = cols.saturating_mul(rows).div_ceil(4);
+        let effective_opaque = view
+            .sight_turf_opaque
+            .as_deref()
+            .filter(|h| h.len() == expected_hex)
+            .or(view.sight_opaque.as_deref());
+        let (sight_opaque_len, sight_opaque_hash) = match effective_opaque {
+            Some(hex) => (hex.len(), mix_bytes(FNV_OFFSET, hex.as_bytes())),
+            None => (0, 0),
+        };
+
+        let mut tile_count = 0usize;
+        let mut turf_hash = FNV_OFFSET;
         // The wire view supplies space as ordinary turf appearances.
-        for atom in view.atoms.iter().filter(|atom| atom.rank == 0) {
+        for atom in &view.atoms {
+            if atom.rank != 0 {
+                continue;
+            }
+            tile_count += 1;
             let name = atom.name.as_ref();
             let icon = atom.app.i.as_deref().unwrap_or("");
             let state = atom.app.s.as_deref().unwrap_or("");
+            turf_hash = mix_bytes(turf_hash, &atom.x.to_le_bytes());
+            turf_hash = mix_bytes(turf_hash, &atom.y.to_le_bytes());
+            turf_hash = mix_bytes(turf_hash, name.as_bytes());
+            turf_hash = mix_bytes(turf_hash, icon.as_bytes());
+            turf_hash = mix_bytes(turf_hash, state.as_bytes());
 
             if is_space_turf(name, icon, state) {
                 grid.set_vacuum(atom.x, atom.y, true);
@@ -427,13 +470,26 @@ impl AcousticGrid {
                 grid.set_opaque(atom.x, atom.y, true);
             }
         }
-        Self {
+        let sig = AcousticGridSignature {
             cx,
             cy,
             rx,
             ry,
-            grid,
-        }
+            sight_opaque_len,
+            sight_opaque_hash,
+            tile_count,
+            turf_hash,
+        };
+        (
+            Self {
+                cx,
+                cy,
+                rx,
+                ry,
+                grid,
+            },
+            sig,
+        )
     }
 }
 
@@ -1901,6 +1957,8 @@ pub struct AudioHost {
     next_ephemeral_channel: i32,
     acoustic_grid: Option<AcousticGrid>,
     last_acoustic_grid_sig: Option<AcousticGridSignature>,
+    pending_acoustic_view: Option<Arc<DecodedView>>,
+    acoustic_grid_dirty: bool,
     telemetry: AcousticTelemetry,
 
     // Async `/rsc/` fetching, bounded 48 MiB unified LRU RAM cache, and persistent 256 MiB disk cache
@@ -1969,6 +2027,8 @@ impl AudioHost {
             next_ephemeral_channel: 10_000,
             acoustic_grid: None,
             last_acoustic_grid_sig: None,
+            pending_acoustic_view: None,
+            acoustic_grid_dirty: false,
             telemetry: AcousticTelemetry::default(),
             rt: None,
             endpoint: None,
@@ -2039,6 +2099,8 @@ impl AudioHost {
         self.stop_all();
         self.acoustic_grid = None;
         self.last_acoustic_grid_sig = None;
+        self.pending_acoustic_view = None;
+        self.acoustic_grid_dirty = false;
         self.in_flight.clear();
         self.failed_files.clear();
         self.logged_unsupported_trackers.clear();
@@ -2154,6 +2216,7 @@ impl AudioHost {
             }
             next_cue.channel = chan_id;
             next_cue.wait = false;
+            self.ensure_acoustic_grid();
             let acoustics = compute_cue_acoustics(self.acoustic_grid.as_ref(), &next_cue, mixer);
             self.start_channel_cue(&next_cue, mixer, acoustics);
             return true;
@@ -2920,14 +2983,55 @@ impl AudioHost {
         self.channels.values().collect()
     }
 
-    /// Update the visible wall-opacity & vacuum grid from the latest `DecodedView`,
-    /// skipping redundant rebuilds when the acoustic layout signature is unchanged.
-    pub fn update_acoustic_grid(&mut self, view: &DecodedView) {
-        let sig = AcousticGridSignature::from_view(view);
-        if self.acoustic_grid.is_some() && self.last_acoustic_grid_sig == Some(sig) {
+    /// Record the latest `Arc<DecodedView>` for lazy `AcousticGrid` reconstruction.
+    ///
+    /// Does O(1) work at 20 Hz (zero turf scanning or hashing) until a spatial `SoundCue`
+    /// actually needs acoustic evaluation.
+    pub fn set_acoustic_view(&mut self, view: Arc<DecodedView>) {
+        self.pending_acoustic_view = Some(view);
+        self.acoustic_grid_dirty = true;
+    }
+
+    /// Materialize the pending `AcousticGrid` lazily right before spatial cue evaluation.
+    #[inline]
+    fn ensure_acoustic_grid(&mut self) {
+        if !self.acoustic_grid_dirty {
             return;
         }
-        let grid = AcousticGrid::from_view(view);
+        self.acoustic_grid_dirty = false;
+        if let Some(view) = self.pending_acoustic_view.take() {
+            self.update_acoustic_grid(&view);
+        }
+    }
+
+    /// Update the visible wall-opacity & vacuum grid from the latest `DecodedView`,
+    /// checking `(cx, cy, rx, ry)` mismatch before scanning turfs and skipping redundant
+    /// rebuilds when the acoustic layout signature is unchanged.
+    pub fn update_acoustic_grid(&mut self, view: &DecodedView) {
+        self.pending_acoustic_view = None;
+        self.acoustic_grid_dirty = false;
+        // Fast-path: when viewport bounds `(cx, cy, rx, ry)` match the previous grid,
+        // verify the layout signature before rebuilding. When the camera moved, skip the
+        // pre-scan entirely and build `(grid, sig)` in a single pass over `view.atoms`.
+        let same_bounds = self.acoustic_grid.is_some()
+            && self.last_acoustic_grid_sig.is_some_and(|prev| {
+                prev.cx == view.cx
+                    && prev.cy == view.cy
+                    && prev.rx == view.rx
+                    && prev.ry == view.ry
+            });
+        if same_bounds {
+            let sig = AcousticGridSignature::from_view(view);
+            if self.last_acoustic_grid_sig == Some(sig) {
+                return;
+            }
+            let grid = AcousticGrid::from_view(view);
+            self.telemetry.listener_in_vacuum = grid.is_vacuum(grid.cx, grid.cy);
+            self.acoustic_grid = Some(grid);
+            self.last_acoustic_grid_sig = Some(sig);
+            return;
+        }
+        let (grid, sig) = AcousticGrid::from_view_with_sig(view);
         self.telemetry.listener_in_vacuum = grid.is_vacuum(grid.cx, grid.cy);
         self.acoustic_grid = Some(grid);
         self.last_acoustic_grid_sig = Some(sig);
@@ -2938,6 +3042,8 @@ impl AudioHost {
         self.telemetry.listener_in_vacuum = grid.is_vacuum(grid.cx, grid.cy);
         self.acoustic_grid = Some(grid);
         self.last_acoustic_grid_sig = None;
+        self.pending_acoustic_view = None;
+        self.acoustic_grid_dirty = false;
     }
 
     pub fn acoustic_grid(&self) -> Option<&AcousticGrid> {
@@ -2976,6 +3082,11 @@ impl AudioHost {
             return SpatialAcousticParams::clear();
         }
 
+        let is_spatial_cue =
+            classify_sound_bus(cue) != AudioBus::Music && (cue.x != 0.0 || cue.y != 0.0 || cue.z != 0.0);
+        if is_spatial_cue || is_update {
+            self.ensure_acoustic_grid();
+        }
         let acoustics = compute_cue_acoustics(self.acoustic_grid.as_ref(), cue, mixer);
         if cue.x != 0.0 || cue.y != 0.0 || cue.z != 0.0 {
             self.telemetry.last_params = acoustics;
@@ -3333,6 +3444,12 @@ impl AudioEngine for AudioHost {
             self.focus_gain_current = target;
         }
         let focus_gain = self.focus_gain_current;
+        if self.channels.values().any(|ch| {
+            classify_sound_bus(&ch.cue) != AudioBus::Music
+                && (ch.cue.x != 0.0 || ch.cue.y != 0.0 || ch.cue.z != 0.0)
+        }) {
+            self.ensure_acoustic_grid();
+        }
         let grid = self.acoustic_grid.as_ref();
         for ch in self.channels.values_mut() {
             let updated_acoustics = compute_cue_acoustics(grid, &ch.cue, mixer);
@@ -4260,5 +4377,76 @@ mod tests {
         host.set_window_focused(true, &mixer);
         assert!(host.is_window_focused());
         assert!((host.channels.get(&42).unwrap().effective_gain - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn acoustic_grid_builds_lazily_only_on_spatial_cue_and_tracks_viewport_moves() {
+        let mk_view_with_wall = |cx: i32, cy: i32| DecodedView {
+            is_delta: false,
+            mob_id: None,
+            eye_id: None,
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: Some("800".into()),
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            // 3x3 grid centered at (cx, cy): bit 3 -> (cx-1, cy) is a solid turf wall.
+            sight_turf_opaque: Some("800".into()),
+            sight_flags: 0,
+            cx,
+            cy,
+            cz: Some(1),
+            rx: 1,
+            ry: 1,
+            wt: None,
+            tl: 0.5,
+            pipeline: true,
+            atoms: Vec::new(),
+            screen: Vec::new(),
+        };
+
+        let mut host = AudioHost::with_disk_cache_dir(None, 0);
+        let mixer = AudioMixerConfig::default();
+
+        // 20 Hz view updates must NOT eagerly scan turfs when no spatial cue is active.
+        host.set_acoustic_view(Arc::new(mk_view_with_wall(10, 10)));
+        assert!(host.acoustic_grid().is_none());
+
+        // Non-positional UI/music cues must also keep AcousticGrid unbuilt.
+        let non_spatial = SoundCue {
+            file: Some("sound/music/title.ogg".into()),
+            channel: 1,
+            volume: 80.0,
+            ..SoundCue::default()
+        };
+        host.handle_cue(&non_spatial, &mixer);
+        assert!(host.acoustic_grid().is_none());
+
+        // A spatial cue at (-2, 0) behind the wall at x=9 triggers lazy build & detects occlusion.
+        let spatial = SoundCue {
+            file: Some("sound/weapons/laser.ogg".into()),
+            channel: 2,
+            volume: 100.0,
+            x: -2.0,
+            y: 0.0,
+            z: 0.0,
+            ..SoundCue::default()
+        };
+        let params = host.handle_spatial_cue(&spatial, &mixer);
+        assert!(host.acoustic_grid().is_some());
+        assert_eq!(host.acoustic_grid().unwrap().cx, 10);
+        assert!(params.walls_occluded >= 1);
+
+        // Moving the viewport marks dirty lazily; next spatial cue rebuilds to new (cx, cy).
+        host.set_acoustic_view(Arc::new(mk_view_with_wall(20, 20)));
+        assert_eq!(host.acoustic_grid().unwrap().cx, 10);
+        let _ = host.handle_spatial_cue(&spatial, &mixer);
+        assert_eq!(host.acoustic_grid().unwrap().cx, 20);
     }
 }

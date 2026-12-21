@@ -1684,7 +1684,7 @@ pub struct DmrunApp {
     // Live game session & engines
     active_endpoint: Option<ServerEndpoint>,
     ws: Option<WsHandle>,
-    current_view: Option<DecodedView>,
+    current_view: Option<Arc<DecodedView>>,
     view_rev: u64,
     camera: CameraFollow,
     assets: AssetManager,
@@ -2084,7 +2084,7 @@ impl DmrunApp {
             let (view, extras) =
                 build_synthetic_station_scene(&app.assets, sprite_count, particle_count);
             app.camera.on_view(&view, 0.0);
-            app.current_view = Some(view);
+            app.current_view = Some(Arc::new(view));
             app.view_rev = app.view_rev.wrapping_add(1);
             app.screen = AppScreen::Workspace;
             app.workspace.server_title = "Synthetic Station 3A Stress".to_string();
@@ -2153,7 +2153,7 @@ impl DmrunApp {
             let (view, extras) =
                 build_synthetic_station_scene(&app.assets, sprite_count, particle_count);
             app.camera.on_view(&view, 0.0);
-            app.current_view = Some(view);
+            app.current_view = Some(Arc::new(view));
             app.view_rev = app.view_rev.wrapping_add(1);
             app.screen = AppScreen::Workspace;
             app.bench = Some(BenchmarkDriver::new(frames, Some(extras)));
@@ -2413,7 +2413,7 @@ impl DmrunApp {
                     &gpu.device,
                     &gpu.queue,
                     &mut encoder,
-                    app.current_view.as_ref(),
+                    app.current_view.as_deref(),
                     &app.camera,
                     &app.assets,
                     &app.config.render,
@@ -2444,7 +2444,7 @@ impl DmrunApp {
             let samples = compositor.benchmark_radiance_cascades_ms(
                 &gpu.device,
                 &gpu.queue,
-                app.current_view.as_ref(),
+                app.current_view.as_deref(),
                 &app.camera,
                 &app.config.render,
                 now_ms,
@@ -2461,7 +2461,7 @@ impl DmrunApp {
                 &gpu.device,
                 &gpu.queue,
                 &mut enc,
-                app.current_view.as_ref(),
+                app.current_view.as_deref(),
                 &app.camera,
                 &app.assets,
                 &app.config.render,
@@ -2661,7 +2661,7 @@ impl DmrunApp {
         for flick in self.pending_flicks.drain(..) {
             compositor.apply_flick_with_assets(
                 &flick,
-                self.current_view.as_ref(),
+                self.current_view.as_deref(),
                 &self.assets,
                 now_s,
             );
@@ -2892,7 +2892,7 @@ impl DmrunApp {
         // Populate realistic synthetic station GPU scene.
         let (view, extras) = build_synthetic_station_scene(&app.assets, 900, 1024);
         app.camera.on_view(&view, 0.0);
-        app.current_view = Some(view);
+        app.current_view = Some(Arc::new(view));
         app.view_rev = app.view_rev.wrapping_add(1);
 
         // Populate realistic TG/SPLURT `.dmf` top buttons, rich CSS+icon chat, and categorized verbs.
@@ -3023,7 +3023,7 @@ impl DmrunApp {
                 &gpu.device,
                 &gpu.queue,
                 &mut encoder,
-                app.current_view.as_ref(),
+                app.current_view.as_deref(),
                 &app.camera,
                 &app.assets,
                 &app.config.render,
@@ -3048,7 +3048,7 @@ impl DmrunApp {
                     &gpu_info,
                     &telemetry,
                     Some(map_tex_id),
-                    app.current_view.as_ref(),
+                    app.current_view.as_deref(),
                     &app.camera,
                     &app.assets,
                     &mut app.webview,
@@ -4977,9 +4977,6 @@ impl DmrunApp {
                         &next_edge_forget,
                     );
                     self.workspace.set_server_tl(view.tl);
-                    self.audio.update_acoustic_grid(&view);
-                    self.settings_drawer
-                        .set_acoustic_telemetry(self.audio.acoustic_telemetry());
                     let logical = self.camera.logical_view_size();
                     let vm = (
                         logical.x.get().round().max(32.0) as u32,
@@ -4998,7 +4995,11 @@ impl DmrunApp {
                     }
                     let has_submap_colon =
                         view.screen.iter().any(|s| s.screen_loc.as_bytes().contains(&b':'));
-                    self.current_view = Some(*view);
+                    let view_arc = Arc::new(*view);
+                    self.audio.set_acoustic_view(Arc::clone(&view_arc));
+                    self.settings_drawer
+                        .set_acoustic_telemetry(self.audio.acoustic_telemetry());
+                    self.current_view = Some(view_arc);
                     self.view_rev = self.view_rev.wrapping_add(1);
                     if self.had_submaps || has_submap_colon {
                         self.submaps_dirty = true;
@@ -5255,12 +5256,6 @@ impl DmrunApp {
                     self.server_tl = tl;
                     self.pending_clock_sync = Some((wt, tl, ev_now_ms));
                     self.camera.sync_clock(wt, ev_now_ms);
-                    if let Some(view) = self.current_view.as_mut() {
-                        view.wt = Some(wt);
-                        if tl.is_finite() && tl > 0.0 {
-                            view.tl = tl;
-                        }
-                    }
                     if tl.is_finite() && tl > 0.0 {
                         self.workspace.server_tl = tl;
                     }
@@ -6172,7 +6167,7 @@ impl DmrunApp {
             "enter" | "move" => {
                 let hit = cached_hit(
                     &mut self.hit_test_cache,
-                    self.current_view.as_ref(),
+                    self.current_view.as_deref(),
                     self.view_rev,
                     &self.camera,
                     &self.assets,
@@ -6308,7 +6303,7 @@ impl DmrunApp {
                 self.stage_pointer.popup_press = wants_menu;
                 let hit = cached_hit(
                     &mut self.hit_test_cache,
-                    self.current_view.as_ref(),
+                    self.current_view.as_deref(),
                     self.view_rev,
                     &self.camera,
                     &self.assets,
@@ -6379,7 +6374,7 @@ impl DmrunApp {
                     }
                 }
                 let down_hit_is_actor = hit.as_ref().is_some_and(|h| {
-                    StagePointerState::is_world_actor_hit(h, self.current_view.as_ref())
+                    StagePointerState::is_world_actor_hit(h, self.current_view.as_deref())
                 });
                 let (id, ix, iy) = hit.map_or((0, 16, 16), |h| (h.id, h.ix + 1, h.iy + 1));
                 let bname = btn_name(button);
@@ -6413,7 +6408,7 @@ impl DmrunApp {
                 }
                 let hit = cached_hit(
                     &mut self.hit_test_cache,
-                    self.current_view.as_ref(),
+                    self.current_view.as_deref(),
                     self.view_rev,
                     &self.camera,
                     &self.assets,
@@ -6423,7 +6418,7 @@ impl DmrunApp {
                     x,
                     y,
                     hit.as_ref(),
-                    self.current_view.as_ref(),
+                    self.current_view.as_deref(),
                 );
                 let (id, ix, iy) = hit.map_or((0, 16, 16), |h| (h.id, h.ix + 1, h.iy + 1));
                 self.stage_pointer.finish_button_up_with_click_override(
@@ -6447,7 +6442,7 @@ impl DmrunApp {
             "wheel" => {
                 let hit = cached_hit(
                     &mut self.hit_test_cache,
-                    self.current_view.as_ref(),
+                    self.current_view.as_deref(),
                     self.view_rev,
                     &self.camera,
                     &self.assets,
@@ -7440,7 +7435,7 @@ impl DmrunApp {
                 &state.gpu.device,
                 &state.gpu.queue,
                 &mut encoder,
-                self.current_view.as_ref(),
+                self.current_view.as_deref(),
                 &self.camera,
                 &self.assets,
                 &self.config.render,
@@ -7601,7 +7596,7 @@ impl DmrunApp {
                 &state.gpu.device,
                 &state.gpu.queue,
                 &mut encoder,
-                self.current_view.as_ref(),
+                self.current_view.as_deref(),
                 &self.camera,
                 &self.assets,
                 &self.config.render,
@@ -7654,7 +7649,7 @@ impl DmrunApp {
                         &gpu_info,
                         &telemetry,
                         map_tex_id,
-                        self.current_view.as_ref(),
+                        self.current_view.as_deref(),
                         &self.camera,
                         &self.assets,
                         &mut self.webview,
@@ -8058,7 +8053,7 @@ impl DmrunApp {
                 &state.gpu.device,
                 &state.gpu.queue,
                 &mut encoder,
-                self.current_view.as_ref(),
+                self.current_view.as_deref(),
                 &self.camera,
                 &self.assets,
                 &self.config.render,
@@ -8117,7 +8112,7 @@ impl DmrunApp {
             let samples = comp.benchmark_radiance_cascades_ms(
                 &state.gpu.device,
                 &state.gpu.queue,
-                self.current_view.as_ref(),
+                self.current_view.as_deref(),
                 &self.camera,
                 &self.config.render,
                 now_ms,
@@ -8137,7 +8132,7 @@ impl DmrunApp {
                 &state.gpu.device,
                 &state.gpu.queue,
                 &mut enc,
-                self.current_view.as_ref(),
+                self.current_view.as_deref(),
                 &self.camera,
                 &self.assets,
                 &self.config.render,
@@ -8275,6 +8270,8 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 let now_s = (now - self.start_instant).as_secs_f64();
                 let now_ms = now_s * 1000.0;
                 let time_ds = self.current_time_ds(now_ms, now_s);
+                let should_wake_render =
+                    self.next_redraw_at.is_none() || self.static_present_count > 0;
                 if let Some(mut state) = self.gpu_state.take() {
                     self.drain_ui_bridge_events(
                         state.compositor.as_mut(),
@@ -8288,18 +8285,26 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                             host.switch_ime_to_alphanumeric();
                         }
                     }
-                    state.window.request_redraw();
+                    if should_wake_render {
+                        state.window.request_redraw();
+                    }
                     self.gpu_state = Some(state);
                 } else {
                     self.drain_ui_bridge_events(None, now_ms, now_s, time_ds);
                 }
-                self.next_redraw_at = None;
+                if should_wake_render {
+                    self.next_redraw_at = None;
+                }
             }
             AppWakeup::SessionView => {
                 self.session_wake_queued.store(false, Ordering::Release);
-                self.next_redraw_at = None;
-                if let Some(state) = self.gpu_state.as_ref() {
-                    state.window.request_redraw();
+                // Respect active frame-pacing deadlines while actively rendering; only wake
+                // immediately when idle-skipping (`static_present_count > 0`) or unscheduled.
+                if self.next_redraw_at.is_none() || self.static_present_count > 0 {
+                    self.next_redraw_at = None;
+                    if let Some(state) = self.gpu_state.as_ref() {
+                        state.window.request_redraw();
+                    }
                 }
             }
         }
@@ -9956,7 +9961,7 @@ impl HeadlessAgentRuntime {
                 &self.gpu.device,
                 &self.gpu.queue,
                 &mut encoder,
-                self.app.current_view.as_ref(),
+                self.app.current_view.as_deref(),
                 &self.app.camera,
                 &self.app.assets,
                 &self.app.config.render,
@@ -10014,7 +10019,7 @@ impl HeadlessAgentRuntime {
                         &gpu_info,
                         &telemetry,
                         map_tex_id,
-                        self.app.current_view.as_ref(),
+                        self.app.current_view.as_deref(),
                         &self.app.camera,
                         &self.app.assets,
                         &mut self.app.webview,
@@ -10513,7 +10518,7 @@ impl HeadlessAgentRuntime {
                     self.app.config.ui_scale,
                     &self.gpu.info,
                     &self.compositor.telemetry,
-                    self.app.current_view.as_ref(),
+                    self.app.current_view.as_deref(),
                     &self.app.camera,
                     &self.app.webview,
                     &self.app.known_webview_ids,
@@ -10594,7 +10599,7 @@ impl HeadlessAgentRuntime {
                 }
 
                 let player = build_player_info(
-                    self.app.current_view.as_ref(),
+                    self.app.current_view.as_deref(),
                     &self.app.camera,
                     self.app.view_rev,
                     self.app.server_wt,
@@ -10640,7 +10645,7 @@ impl HeadlessAgentRuntime {
                     }
                 }
                 let player = build_player_info(
-                    self.app.current_view.as_ref(),
+                    self.app.current_view.as_deref(),
                     &self.app.camera,
                     self.app.view_rev,
                     self.app.server_wt,
@@ -10803,7 +10808,7 @@ impl HeadlessAgentRuntime {
                 }
 
                 let player = build_player_info(
-                    self.app.current_view.as_ref(),
+                    self.app.current_view.as_deref(),
                     &self.app.camera,
                     self.app.view_rev,
                     self.app.server_wt,
@@ -12601,7 +12606,7 @@ mod tests {
         app.workspace.set_server_tl(view.tl);
         app.workspace
             .handle_key_down("W", false, false, false, 1., &mut Vec::new());
-        app.current_view = Some(view);
+        app.current_view = Some(Arc::new(view));
         app.stage_pointer.hover_id = 99;
         app.pending_animates.push(serde_json::json!({"id":1}));
         let count = app.assets.loaded_count();

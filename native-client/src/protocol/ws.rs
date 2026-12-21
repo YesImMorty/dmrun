@@ -866,19 +866,27 @@ async fn run_ws_loop(
                             }
                         }
 
-                        match inflater.decode_frame_bytes(&bin) {
+                        match inflater.decode_frame_slice(&bin) {
                             Ok(bytes) => {
                                 // Also support `DMRB` frames tunneled inside persistent DEFLATE stream.
-                                if is_dmrb_frame(&bytes) {
-                                    match decode_dmrb_frame(&bytes, &mut appearances) {
+                                if is_dmrb_frame(bytes) {
+                                    match decode_dmrb_frame(bytes, &mut appearances) {
                                         Ok(view) => {
                                             binary_view_active.store(true, Ordering::Relaxed);
+                                            let inflated_len = bytes.len();
+                                            let keyframe_bytes = if !view.is_delta
+                                                && capture.load(Ordering::Relaxed)
+                                            {
+                                                Some(Arc::<[u8]>::from(bytes))
+                                            } else {
+                                                None
+                                            };
                                             let _ = ev_tx.send(SessionEvent::TrafficBytes {
                                                 wire_bytes: wire_len,
-                                                inflated_bytes: bytes.len(),
+                                                inflated_bytes: inflated_len,
                                             }).await;
-                                            if !view.is_delta && capture.load(Ordering::Relaxed){
-                                                let _=ev_tx.send(SessionEvent::PovKeyframe(Arc::from(&bytes[..]))).await;
+                                            if let Some(kf) = keyframe_bytes {
+                                                let _ = ev_tx.send(SessionEvent::PovKeyframe(kf)).await;
                                             }
                                             let _ = ev_tx.send_at(recv_at, SessionEvent::View(Box::new(view))).await;
                                             publish_view_edges(&appearances, &last_edges, &ev_tx).await;
@@ -901,8 +909,8 @@ async fn run_ws_loop(
                                         }
                                     }
                                 }
-                                match String::from_utf8(bytes) {
-                                    Ok(s) => (s, wire_len),
+                                match std::str::from_utf8(bytes) {
+                                    Ok(s) => (s.to_owned(), wire_len),
                                     Err(e) => {
                                         let _ = ev_tx.send(SessionEvent::Disconnected(format!(
                                             "Invalid UTF-8 in DEFLATE frame: {e}"

@@ -428,6 +428,9 @@ export class GLPlaneGraph {
   setAdaptiveFast(enabled: boolean): void {
     this.ultra.adaptiveFast = enabled;
   }
+  setRapidMotion(enabled: boolean): void {
+    this.ultra.rapidMotion = enabled;
+  }
   private packedLights = new Set<GPUSurface>();
   private lightInputs = new Map<number, GPUSurface>();
   private emissivePlanes = new Set<number>();
@@ -454,7 +457,7 @@ export class GLPlaneGraph {
     return smooth ? this.smoothText(result, true) : result;
   }
 
-  private worldPass(input: GPUSurface, light?: GPUSurface, worldRevision?: string, id?: number, skipSmaa = false): GPUSurface {
+  private worldPass(input: GPUSurface, light?: GPUSurface, worldRevision?: string, id?: number, skipSmaa = false, lightRevision?: string): GPUSurface {
     const webglFast = this.gpu.kind === 'webgl' && this.ultra.adaptiveFast;
     this.ultra.walls = this.wallGrid(id);
     const size = id === undefined ? undefined : this.padded.get(id);
@@ -477,7 +480,7 @@ export class GLPlaneGraph {
     }
     if (runShade) {
       const cached = worldRevision !== undefined
-        ? this.ultra.cachedShade(source, light, this.quality, worldRevision, () => this.takeFor(source.width, source.height)) : undefined;
+        ? this.ultra.cachedShade(source, light, this.quality, worldRevision, () => this.takeFor(source.width, source.height), lightRevision) : undefined;
       let next: GPUSurface;
       if (cached) next = cached;
       else {
@@ -1089,7 +1092,7 @@ export class GLPlaneGraph {
         const cached = grades.get(light);
         if (cached) image = cached;
         else {
-          image = this.worldPass(source, light, version !== undefined && lamp !== undefined ? `relay/${version}/${lamp}` : undefined, operation.source, deferSmaa);
+          image = this.worldPass(source, light, version !== undefined && lamp !== undefined ? `relay/${version}/${lamp}` : undefined, operation.source, deferSmaa, lamp);
           grades.set(light, image);
           if (image !== source) this.pinnedGrades.add(image);
         }
@@ -1465,7 +1468,7 @@ export class GLPlaneGraph {
       };
       const finishWorld = () => {
         if (worldPrefix) {
-          const enhanced = this.worldPass(output, worldLight, plateVersion('prefix'));
+          const enhanced = this.worldPass(output, worldLight, plateVersion('prefix'), undefined, false, lightRevision);
           if (enhanced !== output) this.release(output);
           output = enhanced;
           worldPrefix = false;
@@ -1482,7 +1485,7 @@ export class GLPlaneGraph {
         this.gpu.sprites(premultiplied, foreground.map(sprite => ({ ...sprite, width, height })));
         this.gpu.unpremultiply(straight, premultiplied);
         this.release(premultiplied);
-        const enhanced = this.worldPass(straight, worldLight, plateVersion('foreground'));
+        const enhanced = this.worldPass(straight, worldLight, plateVersion('foreground'), undefined, false, lightRevision);
         if (enhanced !== straight) this.release(straight);
         composite(enhanced, 0, true);
         this.release(enhanced);

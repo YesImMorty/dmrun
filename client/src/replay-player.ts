@@ -14,11 +14,13 @@ import {
 } from './replay-format.js';
 import {
   classifyReplayChunksToGrid,
+  computeReplayChunkStatsByZ,
   encodeGridToBase64,
   getZLevelLandingPoint,
   hasNonSpaceAt,
   inferReplayZLevels,
   isSpaceAreaName,
+  type ReplayZChunkStats,
 } from './replay-minimap.js';
 import { isRawTguiIpcPayload } from './replay-recorder.js';
 
@@ -719,6 +721,10 @@ export class ReplayWorld {
   private recentlyDeletedMobs = new Map<number, { fromKey: string; row: Atom }>();
   private zRevs = new Map<number, number>();
   private worldRev = 0;
+  private baseSeedRev = 0;
+  private chunkCountByZ = new Map<number, number>();
+  private recordedZKey = '';
+  private recordedZDirty = false;
   private binary = new DmrbDecoder();
   private appearances = new ViewAppearances();
   private pov?:ViewMsg;
@@ -777,6 +783,29 @@ export class ReplayWorld {
   getWorldRev(): number {
     return this.worldRev;
   }
+  getBaseSeedRev(): number {
+    return this.baseSeedRev;
+  }
+  getRecordedZKey(): string {
+    if (this.recordedZDirty) {
+      const zs: number[] = [];
+      for (const [z, count] of this.chunkCountByZ) {
+        if (count > 0) zs.push(z);
+      }
+      zs.sort((a, b) => a - b);
+      this.recordedZKey = zs.join(',');
+      this.recordedZDirty = false;
+    }
+    return this.recordedZKey;
+  }
+  private adjustChunkCount(z: number, delta: number) {
+    const tz = Math.trunc(z);
+    const prev = this.chunkCountByZ.get(tz) ?? 0;
+    const next = Math.max(0, prev + delta);
+    if (next === 0) this.chunkCountByZ.delete(tz);
+    else this.chunkCountByZ.set(tz, next);
+    if ((prev === 0) !== (next === 0)) this.recordedZDirty = true;
+  }
   getChunks(): ReadonlyMap<string, Atom[]> {
     return this.chunks;
   }
@@ -785,6 +814,9 @@ export class ReplayWorld {
     this.mobRows.clear();
     this.recentlyDeletedMobs.clear();
     this.zRevs.clear();
+    this.chunkCountByZ.clear();
+    this.recordedZDirty = true;
+    this.baseSeedRev++;
     const touchedZ = new Set<number>();
     for (const [key, rows] of base) {
       this.chunks.set(key, rows);
@@ -794,7 +826,10 @@ export class ReplayWorld {
       const slash = key.indexOf('/');
       if (slash > 0) {
         const z = Number.parseInt(key.slice(0, slash), 10);
-        if (Number.isFinite(z)) touchedZ.add(z);
+        if (Number.isFinite(z)) {
+          touchedZ.add(z);
+          if (rows.length > 0) this.adjustChunkCount(z, 1);
+        }
       }
       if (!this.screenMasters.length) {
         for (const row of rows) {
@@ -878,8 +913,10 @@ export class ReplayWorld {
       }
       if (nextRows === undefined) continue;
       touchedZ.add(c.z);
+      const hadRows = !!(prevRows && prevRows.length > 0);
       if (nextRows.length) {
         this.chunks.set(key, nextRows);
+        if (!hadRows) this.adjustChunkCount(c.z, 1);
         if (!this.screenMasters.length) {
           const toScan = Array.isArray(c.rows) ? nextRows : (c.put ?? []);
           for (const row of toScan) {
@@ -894,7 +931,10 @@ export class ReplayWorld {
             );
           }
         }
-      } else this.chunks.delete(key);
+      } else {
+        this.chunks.delete(key);
+        if (hadRows) this.adjustChunkCount(c.z, -1);
+      }
     }
     for (const z of touchedZ) this.bumpZ(z);
   }
@@ -991,6 +1031,8 @@ export class ReplayWorld {
   }
 }
 
+const EMPTY_CHUNK_MAP: ReadonlyMap<string, readonly Atom[]> = new Map();
+
 export class ReplayPlayer {
   readonly state:ReplayState;
   private world:ReplayWorld;
@@ -1006,6 +1048,9 @@ export class ReplayPlayer {
   private minimapRequested = false;
   private baseChunksAll?: Map<string, Atom[]>;
   private baseChunksRev = 0;
+  private zChunkStats?: ReadonlyMap<number, ReplayZChunkStats>;
+  private zChunkStatsKey = '';
+  private lastZLevelMobs?: readonly ReplayMob[];
   private zLevelsCacheKey = '';
   private minimapCache = new Map<number, ReplayMinimapData>();
   constructor(readonly archive:ReplayArchive, private emit:(message:ServerMsg)=>void,
@@ -1060,6 +1105,7 @@ export class ReplayPlayer {
       this.baseChunksAll = base;
       if (base.size > 0) {
         this.baseChunksRev++;
+        this.zChunkStatsKey = '';
         this.zLevelsCacheKey = '';
         this.minimapCache.clear();
       }
@@ -1069,16 +1115,29 @@ export class ReplayPlayer {
   }
   private refreshZLevels() {
     if (this.state.pov) return;
-    const key = `${this.world.getWorldRev()}:${this.baseChunksRev}:${this.world.mobs.length}`;
-    if (key === this.zLevelsCacheKey && this.state.z_levels) return;
-    this.zLevelsCacheKey = key;
+    const statsKey = `${this.baseChunksRev}:${this.world.getBaseSeedRev()}:${this.world.getRecordedZKey()}`;
+    const liveMobs = this.world.mobs;
+    if (statsKey === this.zLevelsCacheKey && liveMobs === this.lastZLevelMobs && this.state.z_levels) return;
     const { header, index } = this.archive;
+    const existing = index.z_levels ?? header.z_levels;
+    if (statsKey !== this.zChunkStatsKey || !this.zChunkStats) {
+      const maxZ = Math.max(1, Math.min(256, Math.trunc(header.max_z || 1)));
+      const provided = new Map<number, ReplayZLevelMeta>();
+      for (const zl of existing ?? []) {
+        if (Number.isFinite(zl.z) && zl.z >= 1) provided.set(Math.trunc(zl.z), zl);
+      }
+      this.zChunkStats = computeReplayChunkStatsByZ(this.getMergedChunks(), maxZ, provided);
+      this.zChunkStatsKey = statsKey;
+    }
+    this.zLevelsCacheKey = statsKey;
+    this.lastZLevelMobs = liveMobs;
     this.state.z_levels = inferReplayZLevels(
       header,
       index.mobs,
-      this.world.mobs,
-      this.getMergedChunks(),
-      index.z_levels ?? header.z_levels,
+      liveMobs,
+      EMPTY_CHUNK_MAP,
+      existing,
+      this.zChunkStats,
     );
   }
   getMinimapData(z: number): ReplayMinimapData {

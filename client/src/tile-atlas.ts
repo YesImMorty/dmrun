@@ -13,7 +13,7 @@ function chunkCrc(bytes: Uint8Array, start: number, end: number): number {
 
 const PNG = 0x89504e47, IHDR = 0x49484452, IDAT = 0x49444154, IEND = 0x49454e44;
 const bandCache = new Map<string, Uint8Array>();
-const MAX_BAND_CACHE = 8 * 1024 * 1024;
+const MAX_BAND_CACHE = 32 * 1024 * 1024;
 let nextId = 0, resident = 0;
 export const tileAtlases = new WeakMap<HTMLImageElement, TileAtlas>();
 

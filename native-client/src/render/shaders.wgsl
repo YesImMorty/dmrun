@@ -2084,7 +2084,7 @@ struct RadianceCompositeUniform {
     camera_px: vec2<f32>,
     time_s: f32,
     beams: u32,
-    pad: vec2<f32>,
+    gi_uv_offset: vec2<f32>,
 }
 
 @group(0) @binding(0) var rc_comp_scene: texture_2d<f32>;
@@ -2127,7 +2127,9 @@ fn fs_radiance_composite(in: QuadOut) -> @location(0) vec4<f32> {
     let base = textureSample(rc_comp_scene, rc_comp_samp, in.uv);
     let straight = unpremul(base);
     let base_lin = srgb_to_linear(straight.rgb);
-    let gi_ao = sample_cascade0_gi_ao(vec2<f32>(in.uv.x, 1.0 - in.uv.y));
+    let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    let gi_uv = clamp(uv + rc_comp_u.gi_uv_offset, vec2<f32>(0.0), vec2<f32>(1.0));
+    let gi_ao = sample_cascade0_gi_ao(gi_uv);
     let intensity = clamp(rc_comp_u.gi_intensity, 0., 1.5);
     let ao_strength = saturate(intensity);
     let local_ao = mix(1.0, mix(0.84, 1.0, smoothstep(0.15, 0.85, gi_ao.a)), ao_strength);
@@ -2135,11 +2137,11 @@ fn fs_radiance_composite(in: QuadOut) -> @location(0) vec4<f32> {
     let bounce = base_lin * max(gi_ao.rgb, vec3<f32>(0.)) * intensity * (0.25 + 0.75 * headroom);
     let emissive_alpha=textureSampleLevel(emissive_tex,rc_comp_samp,in.uv,0.).a;
     let ao=mix(local_ao,1.,emissive_alpha);
-    let uv = vec2<f32>(in.uv.x,1.-in.uv.y);
     var lit=base_lin*ao+min(bounce,headroom)*(1.-emissive_alpha);
     if (rc_comp_u.beams != 0u) {
         // Nearest load prevents penumbra filtering from leaking into a blocked cell.
-        let cell = vec2<i32>(uv * vec2<f32>(textureDimensions(shadow_tex)));
+        let sdims = textureDimensions(shadow_tex);
+        let cell = clamp(vec2<i32>(gi_uv * vec2<f32>(sdims)), vec2<i32>(0), max(vec2<i32>(sdims) - vec2<i32>(1), vec2<i32>(0)));
         let beam_rgb = textureLoad(shadow_tex,cell,0).gba;
         if (any(beam_rgb > vec3<f32>(0.))) {
             let world = rc_comp_u.camera_px + (uv - 0.5) * rc_comp_u.logical_size;

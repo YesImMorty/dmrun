@@ -140,6 +140,13 @@ pub struct ViewAppearances {
     current_screen: Vec<ScreenObjRow>,
     last_edge_guard: Vec<u64>,
     last_edge_forget: Vec<[i32; 2]>,
+    // Reusable delta reconstruction scratch buffers (zero 4k-entry HashMap/Vec churn at 20 Hz!).
+    scratch_indices: HashMap<u64, usize>,
+    scratch_atom_pool: Vec<Option<AtomRow>>,
+    scratch_atom_next: Vec<AtomRow>,
+    scratch_screen_pool: Vec<Option<ScreenObjRow>>,
+    scratch_screen_next: Vec<ScreenObjRow>,
+    scratch_poses_by_id: HashMap<u64, PoseDelta>,
 }
 
 impl Default for ViewAppearances {
@@ -159,6 +166,12 @@ impl ViewAppearances {
             current_screen: Vec::new(),
             last_edge_guard: Vec::new(),
             last_edge_forget: Vec::new(),
+            scratch_indices: HashMap::new(),
+            scratch_atom_pool: Vec::new(),
+            scratch_atom_next: Vec::new(),
+            scratch_screen_pool: Vec::new(),
+            scratch_screen_next: Vec::new(),
+            scratch_poses_by_id: HashMap::new(),
         }
     }
 
@@ -250,11 +263,23 @@ impl ViewAppearances {
     ) -> Result<(), DeltaError> {
         self.atom_ids = expand_order(&self.atom_ids, atom_runs, atom_order)?;
         self.screen_ids = expand_order(&self.screen_ids, screen_runs, screen_order)?;
-        let merged_atoms =
-            apply_owned_rows(&mut self.current_atoms, changed_atoms, &self.atom_ids)?;
-        self.current_atoms = apply_poses(merged_atoms, poses);
-        self.current_screen =
-            apply_owned_rows(&mut self.current_screen, changed_screen, &self.screen_ids)?;
+        apply_owned_rows_with_scratch(
+            &mut self.current_atoms,
+            changed_atoms,
+            &self.atom_ids,
+            &mut self.scratch_indices,
+            &mut self.scratch_atom_pool,
+            &mut self.scratch_atom_next,
+        )?;
+        apply_poses_in_place(&mut self.current_atoms, poses, &mut self.scratch_poses_by_id);
+        apply_owned_rows_with_scratch(
+            &mut self.current_screen,
+            changed_screen,
+            &self.screen_ids,
+            &mut self.scratch_indices,
+            &mut self.scratch_screen_pool,
+            &mut self.scratch_screen_next,
+        )?;
         Ok(())
     }
 
@@ -322,12 +347,24 @@ impl ViewAppearances {
             self.current_atoms = decoded_atoms;
             self.current_screen = decoded_screen;
         } else {
-            let merged_atoms =
-                apply_owned_rows(&mut self.current_atoms, decoded_atoms, &self.atom_ids)?;
+            apply_owned_rows_with_scratch(
+                &mut self.current_atoms,
+                decoded_atoms,
+                &self.atom_ids,
+                &mut self.scratch_indices,
+                &mut self.scratch_atom_pool,
+                &mut self.scratch_atom_next,
+            )?;
             let poses = parse_poses(msg.get("poses"))?;
-            self.current_atoms = apply_poses(merged_atoms, &poses);
-            self.current_screen =
-                apply_owned_rows(&mut self.current_screen, decoded_screen, &self.screen_ids)?;
+            apply_poses_in_place(&mut self.current_atoms, &poses, &mut self.scratch_poses_by_id);
+            apply_owned_rows_with_scratch(
+                &mut self.current_screen,
+                decoded_screen,
+                &self.screen_ids,
+                &mut self.scratch_indices,
+                &mut self.scratch_screen_pool,
+                &mut self.scratch_screen_next,
+            )?;
         }
 
         let edge_guard = parse_u64_array(msg.get("edgeGuard"));
@@ -677,11 +714,14 @@ pub fn apply_rows<T: HasObjectId + Clone>(
         .collect()
 }
 
-fn apply_owned_rows<T: HasObjectId + Clone>(
+fn apply_owned_rows_with_scratch<T: HasObjectId + Clone>(
     previous: &mut Vec<T>,
     changes: Vec<T>,
     order: &[u64],
-) -> Result<Vec<T>, DeltaError> {
+    indices: &mut HashMap<u64, usize>,
+    pool: &mut Vec<Option<T>>,
+    next: &mut Vec<T>,
+) -> Result<(), DeltaError> {
     // Most pose-only and small in-place appearance deltas preserve row order.
     let same_order = previous.len() == order.len()
         && previous
@@ -690,10 +730,9 @@ fn apply_owned_rows<T: HasObjectId + Clone>(
             .all(|(r, &id)| r.object_id() == id);
     if same_order {
         if changes.is_empty() {
-            return Ok(std::mem::take(previous));
+            return Ok(());
         }
         if changes.len() <= 16 {
-            let mut out = std::mem::take(previous);
             // Deduplicate `changes` keeping the last row per ID (matches HashMap::insert).
             let mut dedup: Vec<T> = Vec::with_capacity(changes.len());
             for ch in changes {
@@ -704,46 +743,77 @@ fn apply_owned_rows<T: HasObjectId + Clone>(
                     dedup.push(ch);
                 }
             }
-            for row in &mut out {
+            for row in previous.iter_mut() {
                 let rid = row.object_id();
                 if let Some(ch) = dedup.iter().find(|r| r.object_id() == rid) {
                     *row = ch.clone();
                 }
             }
-            return Ok(out);
+            return Ok(());
         }
     }
     // Index before draining so malformed frames leave the previous rows intact.
-    let mut indices = HashMap::with_capacity(previous.len() + changes.len());
+    indices.clear();
+    let total_entries = previous.len().saturating_add(changes.len());
+    if indices.capacity() < total_entries {
+        indices.reserve(total_entries - indices.capacity());
+    }
     for (i, row) in previous.iter().chain(&changes).enumerate() {
         indices.insert(row.object_id(), i);
     }
     for id in order {
         if !indices.contains_key(id) {
+            indices.clear();
             return Err(DeltaError::UnknownObjectId(*id));
         }
     }
-    let mut next: Vec<T> = Vec::with_capacity(order.len());
-    let mut rows: Vec<_> = previous.drain(..).chain(changes).map(Some).collect();
+    pool.clear();
+    if pool.capacity() < total_entries {
+        pool.reserve(total_entries - pool.capacity());
+    }
+    pool.extend(previous.drain(..).chain(changes).map(Some));
+    next.clear();
+    if next.capacity() < order.len() {
+        next.reserve(order.len() - next.capacity());
+    }
+    let pool_len = pool.len();
     for id in order {
         let i = indices.get_mut(id).unwrap();
-        let row = if *i >= rows.len() {
-            next[*i - rows.len()].clone()
+        let row = if *i >= pool_len {
+            next[*i - pool_len].clone()
         } else {
-            rows[*i].take().unwrap()
+            pool[*i].take().unwrap()
         };
-        *i = rows.len() + next.len();
+        *i = pool_len + next.len();
         next.push(row);
     }
-    Ok(next)
+    pool.clear();
+    indices.clear();
+    std::mem::swap(previous, next);
+    next.clear();
+    Ok(())
 }
 
-/// Apply compact `PoseDelta` movement updates to unchanged appearances, preserving
-/// base `pixel_x` / `pixel_y` relative to previous `step`, matching `applyPoses`
-/// in `client/src/view-delta.ts`.
-pub fn apply_poses(mut atoms: Vec<AtomRow>, poses: &[PoseDelta]) -> Vec<AtomRow> {
+#[cfg(test)]
+fn apply_owned_rows<T: HasObjectId + Clone>(
+    previous: &mut Vec<T>,
+    changes: Vec<T>,
+    order: &[u64],
+) -> Result<Vec<T>, DeltaError> {
+    let mut indices = HashMap::new();
+    let mut pool = Vec::new();
+    let mut next = Vec::new();
+    apply_owned_rows_with_scratch(previous, changes, order, &mut indices, &mut pool, &mut next)?;
+    Ok(std::mem::take(previous))
+}
+
+fn apply_poses_in_place(
+    atoms: &mut [AtomRow],
+    poses: &[PoseDelta],
+    by_id: &mut HashMap<u64, PoseDelta>,
+) {
     if poses.is_empty() {
-        return atoms;
+        return;
     }
     let apply_one = |row: &mut AtomRow, p: PoseDelta| {
         let pose = dmrun_client_core::view_delta::apply_pose_delta(
@@ -765,19 +835,31 @@ pub fn apply_poses(mut atoms: Vec<AtomRow>, poses: &[PoseDelta]) -> Vec<AtomRow>
         row.glide = pose.glide;
     };
     if poses.len() <= 8 {
-        for row in &mut atoms {
+        for row in atoms.iter_mut() {
             if let Some(&p) = poses.iter().rfind(|p| p.id == row.id) {
                 apply_one(row, p);
             }
         }
-        return atoms;
+        return;
     }
-    let by_id: HashMap<u64, PoseDelta> = poses.iter().copied().map(|p| (p.id, p)).collect();
-    for row in &mut atoms {
+    by_id.clear();
+    for &p in poses {
+        by_id.insert(p.id, p);
+    }
+    for row in atoms.iter_mut() {
         if let Some(&p) = by_id.get(&row.id) {
             apply_one(row, p);
         }
     }
+    by_id.clear();
+}
+
+/// Apply compact `PoseDelta` movement updates to unchanged appearances, preserving
+/// base `pixel_x` / `pixel_y` relative to previous `step`, matching `applyPoses`
+/// in `client/src/view-delta.ts`.
+pub fn apply_poses(mut atoms: Vec<AtomRow>, poses: &[PoseDelta]) -> Vec<AtomRow> {
+    let mut by_id = HashMap::new();
+    apply_poses_in_place(&mut atoms, poses, &mut by_id);
     atoms
 }
 
@@ -1021,5 +1103,59 @@ mod tests {
         assert_eq!((posed[2].x, posed[2].y, posed[2].app.d), (7, 8, Some(4)));
         assert_eq!(posed[2].glide, Some(12.0));
         assert_eq!(posed[2].app.step, Some([4.0, -2.0]));
+    }
+
+    #[test]
+    fn view_appearances_reuses_scratch_buffers_across_order_changing_deltas() {
+        let mut state = ViewAppearances::new();
+        let full = serde_json::json!({
+            "t": "view",
+            "cx": 10, "cy": 10, "rx": 5, "ry": 5,
+            "atoms": [
+                [1, 10, 10, 0, "a", { "i": "turf.dmi" }],
+                [2, 11, 10, 0, "b", { "i": "turf.dmi" }],
+                [3, 12, 10, 2, "ghost", { "i": "mob.dmi" }]
+            ],
+            "screen": [
+                [100, "1,1", "hud1", { "i": "turf.dmi" }]
+            ]
+        });
+        let v1 = state.decode_view_json(&full).expect("full view");
+        assert_eq!(v1.atoms.len(), 3);
+
+        // Order-changing delta drops id=1, adds id=4, and moves id=3 via poses.
+        let d1 = serde_json::json!({
+            "t": "view_delta",
+            "cx": 11, "cy": 10, "rx": 5, "ry": 5,
+            "atom_order": [2, 3, 4],
+            "atoms": [[4, 13, 10, 0, "d", { "i": "turf.dmi" }]],
+            "poses": [[3, 13, 10, 0.0, 0.0, 4, 8.0]],
+            "screen_order": [100],
+            "screen": []
+        });
+        let v2 = state.decode_view_json(&d1).expect("delta 1");
+        let ids2: Vec<u64> = v2.atoms.iter().map(|a| a.id).collect();
+        assert_eq!(ids2, vec![2, 3, 4]);
+        assert_eq!((v2.atoms[1].x, v2.atoms[1].app.d), (13, Some(4)));
+        assert!(state.scratch_indices.capacity() > 0);
+        assert!(state.scratch_atom_pool.capacity() > 0);
+        let idx_cap = state.scratch_indices.capacity();
+
+        // Second order-changing delta reuses existing scratch capacity without reallocating!
+        let d2 = serde_json::json!({
+            "t": "view_delta",
+            "cx": 12, "cy": 10, "rx": 5, "ry": 5,
+            "atom_order": [4, 2, 3],
+            "atoms": [],
+            "poses": [[3, 14, 10, 2.0, -1.0, 4, 8.0]],
+            "screen_order": [100],
+            "screen": []
+        });
+        let v3 = state.decode_view_json(&d2).expect("delta 2");
+        let ids3: Vec<u64> = v3.atoms.iter().map(|a| a.id).collect();
+        assert_eq!(ids3, vec![4, 2, 3]);
+        assert_eq!(v3.atoms[2].x, 14);
+        assert_eq!(v3.atoms[2].app.step, Some([2.0, -1.0]));
+        assert_eq!(state.scratch_indices.capacity(), idx_cap);
     }
 }

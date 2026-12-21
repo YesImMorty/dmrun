@@ -33,6 +33,69 @@ export function sameItems<T>(items: readonly T[], previous?: readonly T[]): bool
   return true;
 }
 
+function sameStructValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a === undefined || b === undefined) return false;
+  const ta = typeof a;
+  if (ta !== typeof b) return false;
+  if (ta === 'number') return !Number.isFinite(a as number) && !Number.isFinite(b as number);
+  if (ta !== 'object') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameStructValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const oa = a as Record<string, unknown>;
+  const ob = b as Record<string, unknown>;
+  let countA = 0;
+  for (const k in oa) {
+    if (!Object.prototype.hasOwnProperty.call(oa, k) || k === 'seq' || k === 'stackSeq') continue;
+    const va = oa[k];
+    if (va === undefined || typeof va === 'function' || typeof va === 'symbol') continue;
+    countA++;
+    const vb = ob[k];
+    if (vb === undefined || typeof vb === 'function' || typeof vb === 'symbol') return false;
+    if (!sameStructValue(va, vb)) return false;
+  }
+  let countB = 0;
+  for (const k in ob) {
+    if (!Object.prototype.hasOwnProperty.call(ob, k) || k === 'seq' || k === 'stackSeq') continue;
+    const vb = ob[k];
+    if (vb === undefined || typeof vb === 'function' || typeof vb === 'symbol') continue;
+    countB++;
+  }
+  return countA === countB;
+}
+
+/** Zero-allocation structural comparator for DrawOps, matching `drawOpKey`
+ * semantics (ignoring layout-local `seq` and `stackSeq`). */
+export function sameDrawOp(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  if (a === b) return true;
+  if (a.id !== b.id || a.tx !== b.tx || a.ty !== b.ty || a.px !== b.px || a.py !== b.py
+      || a.icon !== b.icon || a.state !== b.state || a.dir !== b.dir
+      || a.plane !== b.plane || a.layer !== b.layer || a.sub !== b.sub
+      || a.alpha !== b.alpha || a.blend !== b.blend
+      || a.source !== b.source || a.target !== b.target
+      || a.mo !== b.mo || a.hitId !== b.hitId || a.screen !== b.screen
+      || a.group !== b.group || a.parentGroup !== b.parentGroup || a.groupAnchor !== b.groupAnchor
+      || a.sideY !== b.sideY || a.sidePhysY !== b.sidePhysY || a.sideRow !== b.sideRow
+      || a.oneShot !== b.oneShot || a.particleSurface !== b.particleSurface || a.submapRoot !== b.submapRoot) {
+    return false;
+  }
+  if (a.colors !== b.colors && !sameStructValue(a.colors, b.colors)) return false;
+  if (a.transform !== b.transform && !sameStructValue(a.transform, b.transform)) return false;
+  if (a.abs !== b.abs && !sameStructValue(a.abs, b.abs)) return false;
+  if (a.filters !== b.filters && !sameStructValue(a.filters, b.filters)) return false;
+  if (a.hitOrigin !== b.hitOrigin && !sameStructValue(a.hitOrigin, b.hitOrigin)) return false;
+  if (a.playback !== b.playback && !sameStructValue(a.playback, b.playback)) return false;
+  if (a.clip !== b.clip && !sameStructValue(a.clip, b.clip)) return false;
+  if (a.grid !== b.grid && !sameStructValue(a.grid, b.grid)) return false;
+  if (a.pOrigin !== b.pOrigin && !sameStructValue(a.pOrigin, b.pOrigin)) return false;
+  if (a.pCorners !== b.pCorners && !sameStructValue(a.pCorners, b.pCorners)) return false;
+  return true;
+}
+
 const OP_KEY_SYM = Symbol('opKey');
 
 /** Numeric timeline slots retain their identity between samples. */

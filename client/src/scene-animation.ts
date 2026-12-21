@@ -2,8 +2,9 @@
 // Static atoms and the plane/layer sort are independent of timeline sampling.
 import { invalidateOpKey } from './render-cache.js';
 import { appearanceEnd, animatesOnly, sample } from './animate.js';
+import { sideMapOffsetRow } from './layer.js';
 import type { App, Atom } from './protocol.js';
-import { FLOAT_PLANE, flatten, flattenState, type DrawOp, type MaptextOp } from './sprites.js';
+import { FLOAT_PLANE, flatten, flattenState, TILE, type DrawOp, type MaptextOp } from './sprites.js';
 
 export interface AnimationBinding {
   end: number;
@@ -12,25 +13,85 @@ export interface AnimationBinding {
 
 const offsets = ['x', 'w', 'y', 'z'];
 const numericKeys = [...offsets, 'a', 'tr', 'c'];
-const sideMapKeys = ['x', 'w', 'z', 'a', 'tr', 'c'];
-function supported(app: App, plane: number, sideMap: boolean, lockedSideY = false): boolean {
-  const keys = sideMap && !lockedSideY ? sideMapKeys : numericKeys;
-  if (app.particles || !animatesOnly(app.an, keys)) return false;
+
+function yRange(app: App): [number, number] | null {
+  const baseY = app.y ?? 0;
+  if (!app.an?.length) return [baseY, baseY];
+  let hasY = false;
+  let minBase = Infinity, maxBase = -Infinity;
+  let parallelMinDelta = 0, parallelMaxDelta = 0;
+  let sawBaseY = false;
+  for (const track of app.an) {
+    let trackMin = Infinity, trackMax = -Infinity;
+    let firstY: number | undefined;
+    let hasTrackY = false;
+    let overshoot = false;
+    for (const step of track.st) {
+      const curve = step.e & 63;
+      const stepOvershoot = curve === 5 || curve === 6; // elastic / back
+      for (const [key, from, to] of step.v) {
+        if (key !== 'y') continue;
+        if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to)) return null;
+        hasY = true;
+        hasTrackY = true;
+        if (firstY === undefined) firstY = from;
+        if (from < trackMin) trackMin = from;
+        if (from > trackMax) trackMax = from;
+        if (to < trackMin) trackMin = to;
+        if (to > trackMax) trackMax = to;
+        if (stepOvershoot) overshoot = true;
+      }
+    }
+    if (!hasTrackY) continue;
+    if (overshoot) {
+      const pad = (trackMax - trackMin) * 0.5;
+      trackMin -= pad;
+      trackMax += pad;
+    }
+    if (track.parallel || track.mode === 'parallel') {
+      const ref = firstY!;
+      parallelMinDelta += Math.min(0, trackMin - ref);
+      parallelMaxDelta += Math.max(0, trackMax - ref);
+    } else {
+      sawBaseY = true;
+      if (trackMin < minBase) minBase = trackMin;
+      if (trackMax > maxBase) maxBase = trackMax;
+    }
+  }
+  if (!hasY) return [baseY, baseY];
+  const lo = (sawBaseY ? Math.min(baseY, minBase) : baseY) + parallelMinDelta;
+  const hi = (sawBaseY ? Math.max(baseY, maxBase) : baseY) + parallelMaxDelta;
+  return [lo, hi];
+}
+
+function supported(app: App, plane: number, sideMap: boolean, lockedSideY = false, minAccum = 0, maxAccum = 0, top = true): boolean {
+  if (app.particles || !animatesOnly(app.an, numericKeys)) return false;
+  let nextMin = minAccum, nextMax = maxAccum;
+  if (sideMap && !lockedSideY) {
+    const range = yRange(app);
+    if (!range) return false;
+    const stepY = top ? (app.step?.[1] ?? 0) : 0;
+    nextMin = minAccum + range[0] - stepY;
+    nextMax = maxAccum + range[1] - stepY;
+    if (sideMapOffsetRow(0, nextMin) !== sideMapOffsetRow(0, nextMax)) return false;
+  }
   const pl = app.p === undefined || app.p <= FLOAT_PLANE ? plane : app.p;
   const keepTogether = ((app.f ?? 0) & 32) !== 0;
+  const openGroup = !!app.filters?.length || (keepTogether && ((app.o?.length ?? 0) > 0 || (app.u?.length ?? 0) > 0 || !!app.mt || !!app.particles));
   const childOk = (child: App) => {
     const planeChange = child.p !== undefined && child.p > FLOAT_PLANE && child.p !== pl;
     const keepApart = ((child.f ?? 0) & 64) !== 0;
     const detached = keepApart || planeChange;
-    const childLockedSideY = !detached && (lockedSideY || keepTogether);
-    return supported(child, pl, sideMap, childLockedSideY);
+    const multiTileOffset = !openGroup && !lockedSideY && Math.abs(child.y ?? 0) >= TILE;
+    const childLockedSideY = !detached && !multiTileOffset && (lockedSideY || keepTogether);
+    return supported(child, pl, sideMap, childLockedSideY, nextMin, nextMax, false);
   };
   return (app.o ?? []).every(childOk) && (app.u ?? []).every(childOk);
 }
 
 // Colors can contain matrices; compare their small numeric arrays without
 // serializing a string per sprite per frame.
-function sameValue(a: unknown, b: unknown): boolean {
+export function sameValue(a: unknown, b: unknown): boolean {
   return a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
     a.every((value, i) => sameValue(value, b[i])));
 }
@@ -50,7 +111,7 @@ function sameFilter(a: unknown, b: unknown): boolean {
   return true;
 }
 
-function sameFilters(a: readonly unknown[] | undefined, b: readonly unknown[] | undefined): boolean {
+export function sameFilters(a: readonly unknown[] | undefined, b: readonly unknown[] | undefined): boolean {
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (!sameFilter(a[i], b[i])) return false;
@@ -89,9 +150,11 @@ export function bindAnimation(row: Atom, end: number, time: number | null, seque
   pos: [number, number] | undefined, sprites: DrawOp[], hits: DrawOp[] | undefined,
   texts: MaptextOp[], sideMap = false): AnimationBinding | undefined {
   const app = row[5];
-  // Under SIDE_MAP, animating pixel_y (`y`) changes physical sideY / sideRow depth
-  // sorting for map atoms; fall back to structural re-layout so plane order stays accurate.
-  if (!supported(app, row[11] ?? 0, sideMap && !pos)) return;
+  // Under SIDE_MAP, animating pixel_y (`y`) only requires structural re-layout
+  // when keyframes can cross a sideMapOffsetRow bucket boundary; small bobbing
+  // (e.g. ghost pixel_y in [0, 2]) stays on the fast in-place binding.
+  const anchorY = row[9] ?? 0;
+  if (!supported(app, row[11] ?? 0, sideMap && !pos, false, anchorY, anchorY, true)) return;
   const onlyRootOffsets = app.an && animatesOnly(app.an, offsets)
     && !(app.filters?.some(f => f.an?.length))
     && !(app.o ?? []).some(child => appearanceEnd(child) > -Infinity)

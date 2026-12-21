@@ -563,6 +563,7 @@ impl PreparedDmiAnim {
 
 enum PreparedStaticKind {
     GroupAnchor {
+        cached_op_idx: usize,
         gid: u64,
         parent_group: Option<u64>,
         id: u64,
@@ -580,6 +581,7 @@ enum PreparedStaticKind {
         icon_size: Option<[f32; 2]>,
     },
     Sprite {
+        cached_op_idx: usize,
         id: u64,
         icon: String,
         state: String,
@@ -618,6 +620,15 @@ enum PreparedStaticKind {
         alpha: f32,
         composed_cm: Option<ColorRun>,
         transform: Option<Affine2D>,
+        group: Option<u64>,
+    },
+    /// Static sprite awaiting streaming DMI sheet download (resolved in-place on `assets_rev`).
+    PendingSprite {
+        cached_op_idx: usize,
+        group: Option<u64>,
+    },
+    /// Static sprite whose DMI sheet loaded without the requested `icon_state` (draws nothing).
+    Empty {
         group: Option<u64>,
     },
 }
@@ -754,8 +765,8 @@ struct MultiPlaneScratch {
     slot_dirty_rect: Vec<Option<Option<[u32; 4]>>>,
     /// Batched visible plane composites targeting `scene_target_key` (`(src_slot, pipe_idx, uniform_off)`).
     pending_scene_composites: Vec<(usize, usize, u32)>,
-    /// Reusable instance compaction buffer when simple sprite-target groups/relays are inlined.
-    compact_instances: Vec<SpriteInstanceCompact>,
+    /// Reusable scratch maps/sets for zero-copy `inline_simple_sprite_targets`.
+    inline_scratch: planes::InlineTargetScratch,
     /// Zero-copy identity relay aliases (`pid -> root_src_pid`) resolved before liveness coloring.
     identity_aliases: HashMap<i32, i32>,
 }
@@ -900,7 +911,7 @@ pub struct WgpuCompositor {
     last_egui_filter: Option<wgpu::FilterMode>,
     fog_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     fog_vis_target: Option<OffscreenTarget>,
-    fog_vis_cache_key: Option<(u64, u32, u32, [u32; 2], [u32; 2], [u32; 2], u32)>,
+    fog_vis_cache_key: Option<(u64, u32, u32, [u32; 2], [i32; 2], [i32; 2], u32)>,
     fog_uploaded_rev: u64,
     fog_data_rev: u64,
     frame_id: u64,
@@ -955,13 +966,23 @@ pub struct WgpuCompositor {
     // Pre-resolved static sprite table & sheet cache (eliminates 3,915+ String HashMap lookups/frame!)
     prepared_static_dirty: bool,
     prepared_static_ops: Vec<PreparedStaticOp>,
+    unresolved_static_indices: Vec<usize>,
     prepared_dmi_anim_indices: Vec<usize>,
     prepared_used_layers: Vec<u32>,
     last_frame_used_layers_mask: u64,
     resolved_sheets: Vec<ResolvedSheet>,
+    free_sheet_slots: Vec<usize>,
     icon_to_sheet: HashMap<String, usize>,
     last_assets_rev: u64,
     last_atlas_evictions: u64,
+
+    // Per-view_rev cached flattened static departing-edge atoms (avoids 60-240 Hz re-flattening!)
+    cached_departing_key: Option<(u64, u64, bool)>,
+    cached_departing_assets_rev: u64,
+    cached_static_departing_ops: Vec<DrawOp>,
+    cached_static_departing_keys: Vec<OpSortKey>,
+    cached_static_departing_maptext: Vec<MaptextOp>,
+    cached_dynamic_departing_atoms: Vec<(AtomRow, u64)>,
 
     // Compiled Render Graph cache & Static-Frame GPU Skip cache
     cached_graph_key: Option<GraphCacheKey>,
@@ -1057,8 +1078,11 @@ impl WgpuCompositor {
     /// Clear cached GPU icon/filter textures (called on `ServerPacket::ReloadAssets`).
     pub fn invalidate_assets(&mut self) {
         self.mega_atlas.invalidate_all();
+        let _ = self.mega_atlas.take_evicted_layers();
         self.icon_to_sheet.clear();
         self.resolved_sheets.clear();
+        self.free_sheet_slots.clear();
+        self.unresolved_static_indices.clear();
         self.mp_scratch.sliced_cell_cache.clear();
         self.prepared_used_layers.clear();
         self.last_frame_used_layers_mask = 0;
@@ -1087,6 +1111,8 @@ impl WgpuCompositor {
         self.filter_icon_map.clear();
         self.icon_to_sheet.clear();
         self.resolved_sheets.clear();
+        self.free_sheet_slots.clear();
+        self.unresolved_static_indices.clear();
         self.mp_scratch.sliced_cell_cache.clear();
         self.fog_tex = None;
         self.fog_vis_target = None;
@@ -1108,6 +1134,9 @@ impl WgpuCompositor {
         self.fog_uploaded_rev = 0;
         self.rc_grid.cached = None;
         self.rc_grid.cached_cpu_key = None;
+        self.rc_grid.cached_gi_view_key = None;
+        self.rc_grid.cached_gi_time_ms = 0.0;
+        self.rc_grid.cached_gi_camera_px = [0.0, 0.0];
         self.animate_dust = false;
         self.reuse_static_gi = false;
         if let Some(rc) = self.radiance_cascades.as_ref() {
@@ -1117,12 +1146,19 @@ impl WgpuCompositor {
         self.cached_static_maptext.clear();
         self.cached_particle_anchors.clear();
         self.cached_dynamic_atoms.clear();
+        self.cached_departing_key = None;
+        self.cached_departing_assets_rev = 0;
+        self.cached_static_departing_ops.clear();
+        self.cached_static_departing_keys.clear();
+        self.cached_static_departing_maptext.clear();
+        self.cached_dynamic_departing_atoms.clear();
         self.cached_base_plane_masters.clear();
         self.cached_anim_plane_masters.clear();
         self.cached_plane_masters.clear();
         self.cached_plane_specs.clear();
         self.cached_fog_grid = None;
         self.prepared_static_ops.clear();
+        self.unresolved_static_indices.clear();
         self.mp_scratch.prepared_static_units.clear();
         self.mp_scratch.prepared_static_unit_order.clear();
         self.prepared_dmi_anim_indices.clear();
@@ -1696,6 +1732,7 @@ impl WgpuCompositor {
         if self.resolved_sheets.len() > MAX_RESOLVED_SHEETS {
             self.icon_to_sheet.clear();
             self.resolved_sheets.clear();
+            self.free_sheet_slots.clear();
             self.mp_scratch.sliced_cell_cache.clear();
             self.prepared_static_dirty = true;
         } else if self.mp_scratch.sliced_cell_cache.len() > MAX_SLICED_CELL_CACHE {
@@ -1723,29 +1760,44 @@ impl WgpuCompositor {
         let cam_off = camera.camera_offset_at(now_ms, world_time);
 
         // 2. Rebuild retained static/dynamic split ONLY when the 20Hz view revision, flick set,
-        //    or fog setting changes (always fresh when `incoming_view_rev == 0`).
+        //    or effective FogGrid requirement changes (always fresh when `incoming_view_rev == 0`).
+        //    Skip `build_fog_grid` for x-ray ghosts when neither `smooth_lighting` nor `radiance_cascades` is on.
+        let want_fog_grid = settings.smooth_lighting
+            || settings.radiance_cascades
+            || (settings.fog_of_war && !view.is_some_and(|v| is_full_xray(v.sight_flags)));
         let need_rebuild_ops = self.incoming_view_rev == 0
             || self.incoming_view_rev != self.cached_view_rev
             || self.cached_flick_rev != cur_flick_rev
-            || self.cached_fog_setting != settings.fog_of_war;
+            || self.cached_fog_setting != want_fog_grid;
 
         if need_rebuild_ops {
-            self.rebuild_view_partition(view, camera, settings.fog_of_war, cur_flick_rev);
+            self.rebuild_view_partition(view, camera, want_fog_grid, cur_flick_rev);
         }
 
-        // 3. Rebuild pre-resolved static sprite table ONLY when view/assets/atlas evictions changed!
-        //    When the view itself did not change (e.g. streaming asset download), pre-touch live
-        //    atlas layers BEFORE uploading so active visible sheets are never LRU-evicted.
+        // 3. Maintain pre-resolved static sprite table:
+        //    - Full rebuild only when `prepared_static_dirty` (new 20 Hz view / flick / full clear).
+        //    - Selective per-layer eviction when Mega-Atlas evicted specific layer(s).
+        //    - Incremental O(unresolved) resolution when `assets_rev` bumped during streaming HTTP downloads!
         if !need_rebuild_ops {
             self.touch_active_atlas_layers();
         }
         let assets_rev = assets.revision();
         let atlas_evictions_before = self.mega_atlas.evictions();
-        if self.prepared_static_dirty
-            || assets_rev != self.last_assets_rev
-            || atlas_evictions_before != self.last_atlas_evictions
-        {
+        if self.prepared_static_dirty {
             self.rebuild_prepared_static(device, queue, assets, assets_rev, None);
+        } else if atlas_evictions_before != self.last_atlas_evictions {
+            let (evicted_all, evicted_mask) = self.mega_atlas.take_evicted_layers();
+            self.invalidate_evicted_atlas_layers(evicted_all, evicted_mask);
+            self.last_atlas_evictions = atlas_evictions_before;
+            if evicted_all
+                || !self.resolve_unresolved_static_ops(device, queue, assets, assets_rev)
+            {
+                self.rebuild_prepared_static(device, queue, assets, assets_rev, None);
+            }
+        } else if assets_rev != self.last_assets_rev {
+            if !self.resolve_unresolved_static_ops(device, queue, assets, assets_rev) {
+                self.rebuild_prepared_static(device, queue, assets, assets_rev, None);
+            }
         }
         let evictions_after_static = self.mega_atlas.evictions();
         let eph_evictions_after_static = self.mega_atlas.ephemeral_evictions();
@@ -1832,23 +1884,97 @@ impl WgpuCompositor {
         self.refresh_active_plane_masters(world_time);
 
         // 7. Incrementally flatten ONLY animated/flicked atoms (typically 0..50 out of 3,915!),
-        //    departing smooth-camera edge atoms (turfs, lighting, walls, maptext), and live
-        //    cursor overlay ops (e.g. translucent drag-and-drop sprite ghosts).
+        //    cache flattened static departing-edge atoms ONCE per `view_rev` (avoiding 60–240 Hz
+        //    re-flattening of 100–400 edge atoms during glides!), and append live cursor overlays.
         self.scratch_dynamic_ops.clear();
         self.scratch_dynamic_maptext.clear();
         self.scratch_dynamic_keys.clear();
-        let departing_atoms = camera.departing_atoms(now_ms);
-        if !self.cached_dynamic_atoms.is_empty()
-            || !departing_atoms.is_empty()
-            || has_extra_overlays
-        {
+        let has_active_glides = camera.has_active_glides(now_ms);
+        let departing_atoms = if has_active_glides {
+            camera.departing_atoms(now_ms)
+        } else {
+            &[]
+        };
+        let side_map = self.cached_side_map;
+        let use_cached_departing = if !departing_atoms.is_empty() {
+            let dep_key = (self.incoming_view_rev, cur_flick_rev, side_map);
+            if self.incoming_view_rev == 0 || self.cached_departing_key != Some(dep_key) {
+                self.cached_static_departing_ops.clear();
+                self.cached_static_departing_keys.clear();
+                self.cached_static_departing_maptext.clear();
+                self.cached_dynamic_departing_atoms.clear();
+                let mut static_dep_raw = Vec::with_capacity(departing_atoms.len().saturating_mul(2));
+                let mut dep_seq = u64::MAX / 2;
+                for dep_atom in departing_atoms {
+                    let is_dep_dynamic = app_has_any_tracks(&dep_atom.app)
+                        || self.anim.has_flick_for(dep_atom.id)
+                        || self.anim.has_standalone_for(dep_atom.id)
+                        || (side_map && camera.has_vertical_glide(dep_atom.id));
+                    if is_dep_dynamic {
+                        let base_seq = dep_seq;
+                        dep_seq = dep_seq.saturating_add(1024);
+                        self.cached_dynamic_departing_atoms
+                            .push((dep_atom.clone(), base_seq));
+                    } else {
+                        flatten_atom_with_side_map(
+                            dep_atom,
+                            &mut static_dep_raw,
+                            &mut self.cached_static_departing_maptext,
+                            &mut dep_seq,
+                            None,
+                            None,
+                            side_map,
+                        );
+                    }
+                }
+                let ordered_static_dep = if side_map {
+                    order_grouped_ops_baseline(static_dep_raw)
+                } else {
+                    order_grouped_ops(static_dep_raw)
+                };
+                compute_root_sort_keys(&ordered_static_dep, &mut self.cached_static_departing_keys);
+                for op in &ordered_static_dep {
+                    if !op.icon.is_empty() && op.source.is_none() {
+                        self.resolve_sheet_index(device, queue, assets, &op.icon);
+                    }
+                }
+                self.cached_static_departing_ops = ordered_static_dep;
+                self.cached_departing_key = (self.incoming_view_rev != 0).then_some(dep_key);
+                self.cached_departing_assets_rev = assets_rev;
+            } else if self.cached_departing_assets_rev != assets_rev {
+                for i in 0..self.cached_static_departing_ops.len() {
+                    let missing_icon = {
+                        let op = &self.cached_static_departing_ops[i];
+                        if !op.icon.is_empty()
+                            && op.source.is_none()
+                            && !self.icon_to_sheet.contains_key(&op.icon)
+                        {
+                            Some(op.icon.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(icon) = missing_icon {
+                        self.resolve_sheet_index(device, queue, assets, &icon);
+                    }
+                }
+                self.cached_departing_assets_rev = assets_rev;
+            }
+            true
+        } else {
+            false
+        };
+
+        let has_live_dyn = !self.cached_dynamic_atoms.is_empty()
+            || (use_cached_departing && !self.cached_dynamic_departing_atoms.is_empty())
+            || has_extra_overlays;
+        if has_live_dyn {
             let anim_ctx = FlattenAnimCtx {
                 world_time,
                 now_sec,
                 anim: &self.anim,
             };
             let mut tmp_ops = std::mem::take(&mut self.scratch_dynamic_ops);
-            let side_map = self.cached_side_map;
             for entry in &self.cached_dynamic_atoms {
                 let mut seq = entry.base_seq;
                 let glide_y = if side_map && entry.abs.is_none() {
@@ -1867,9 +1993,9 @@ impl WgpuCompositor {
                     glide_y,
                 );
             }
-            if !departing_atoms.is_empty() {
-                let mut dep_seq = u64::MAX / 2;
-                for dep_atom in departing_atoms {
+            if use_cached_departing {
+                for (dep_atom, base_seq) in &self.cached_dynamic_departing_atoms {
+                    let mut seq = *base_seq;
                     let glide_y = if side_map {
                         camera.atom_offset(dep_atom.id, now_ms)[1]
                     } else {
@@ -1879,7 +2005,7 @@ impl WgpuCompositor {
                         dep_atom,
                         &mut tmp_ops,
                         &mut self.scratch_dynamic_maptext,
-                        &mut dep_seq,
+                        &mut seq,
                         None,
                         Some(anim_ctx),
                         side_map,
@@ -1897,16 +2023,55 @@ impl WgpuCompositor {
             } else {
                 order_grouped_ops(tmp_ops)
             };
-            // Compute root-anchor sort keys for dynamic ops so grouped ops merge atomically.
-            compute_root_sort_keys(&ordered_dyn, &mut self.scratch_dynamic_keys);
-            // Ensure dynamic & departing sprites' sheets are uploaded into the Mega-Atlas.
+            // Ensure newly flattened dynamic sprites' sheets are uploaded into the Mega-Atlas.
             for op in &ordered_dyn {
                 if !op.icon.is_empty() && op.source.is_none() {
                     self.resolve_sheet_index(device, queue, assets, &op.icon);
                 }
             }
-            self.scratch_dynamic_ops = ordered_dyn;
+            if use_cached_departing && !self.cached_static_departing_ops.is_empty() {
+                // Merge two pre-sorted streams (dynamic ops + cached static departing ops) in O(D + S_dep)
+                // without re-flattening or re-sorting static departing atoms!
+                let mut dyn_keys = Vec::with_capacity(ordered_dyn.len());
+                compute_root_sort_keys(&ordered_dyn, &mut dyn_keys);
+                let total = ordered_dyn.len() + self.cached_static_departing_ops.len();
+                let mut merged_ops = Vec::with_capacity(total);
+                let mut merged_keys = Vec::with_capacity(total);
+                let mut di = 0usize;
+                let mut si = 0usize;
+                let s_ops = &self.cached_static_departing_ops;
+                let s_keys = &self.cached_static_departing_keys;
+                let mut dyn_iter = ordered_dyn.into_iter();
+                let mut cur_d = dyn_iter.next();
+                while cur_d.is_some() || si < s_ops.len() {
+                    let take_dyn = match (&cur_d, si < s_ops.len()) {
+                        (Some(_), false) => true,
+                        (None, true) => false,
+                        (Some(_), true) => {
+                            dyn_keys[di].cmp_depth(&s_keys[si]) != Ordering::Greater
+                        }
+                        (None, false) => break,
+                    };
+                    if take_dyn {
+                        merged_ops.push(cur_d.take().unwrap());
+                        merged_keys.push(dyn_keys[di]);
+                        di += 1;
+                        cur_d = dyn_iter.next();
+                    } else {
+                        merged_ops.push(s_ops[si].clone());
+                        merged_keys.push(s_keys[si]);
+                        si += 1;
+                    }
+                }
+                self.scratch_dynamic_ops = merged_ops;
+                self.scratch_dynamic_keys = merged_keys;
+            } else {
+                compute_root_sort_keys(&ordered_dyn, &mut self.scratch_dynamic_keys);
+                self.scratch_dynamic_ops = ordered_dyn;
+            }
         }
+        let use_direct_cached_departing =
+            !has_live_dyn && use_cached_departing && !self.cached_static_departing_ops.is_empty();
 
         // 7b. Rasterize active `maptext` ops (runechat, screentips, HUD counters) into Mega-Atlas
         //     at actual `output_target` texel density (capped <= 3x so HiDPI stays sharp without bloat).
@@ -1920,7 +2085,7 @@ impl WgpuCompositor {
         } else {
             1.
         };
-        self.prepare_frame_maptext(device, queue, camera, now_ms, maptext_dpr);
+        self.prepare_frame_maptext(device, queue, camera, now_ms, maptext_dpr, use_cached_departing);
 
         // 7c. Step BYOND sprite-based particle emitters & upload referenced particle sprites.
         let mut sprite_particles_active =
@@ -1940,7 +2105,12 @@ impl WgpuCompositor {
         // 9. Decide whether this frame needs real multi-plane SS13 composition or 1-Draw-Call fast path
         //    BEFORE syncing `transient_pool`: multi-plane SS13 renders via `plane_targets`, so
         //    allocating `transient_pool` in multi-plane mode would waste 10–20 full-screen textures!
-        let has_dynamic_groups_or_targets = self.scratch_dynamic_ops.iter().any(|op| {
+        let active_dyn_slice = if use_direct_cached_departing {
+            self.cached_static_departing_ops.as_slice()
+        } else {
+            self.scratch_dynamic_ops.as_slice()
+        };
+        let has_dynamic_groups_or_targets = active_dyn_slice.iter().any(|op| {
             op.group_anchor
                 || op.source.is_some()
                 || op.target.is_some()
@@ -1982,8 +2152,13 @@ impl WgpuCompositor {
 
         if need_compile_graph {
             let mut plane_specs = self.cached_plane_specs.clone();
-            if !self.scratch_dynamic_ops.is_empty() {
-                augment_plane_specs(&mut plane_specs, &self.scratch_dynamic_ops);
+            let active_dyn_for_graph = if use_direct_cached_departing {
+                self.cached_static_departing_ops.as_slice()
+            } else {
+                self.scratch_dynamic_ops.as_slice()
+            };
+            if !active_dyn_for_graph.is_empty() {
+                augment_plane_specs(&mut plane_specs, active_dyn_for_graph);
             }
             if let Some(ex) = extras {
                 if !ex.extra_planes.is_empty() {
@@ -2046,19 +2221,33 @@ impl WgpuCompositor {
             time_ds,
             needs_plane_pipeline,
             split_world_hud,
+            use_direct_cached_departing,
         );
 
         // 11b. Mid-frame Mega-Atlas eviction consistency guard:
         //      `queue.write_texture` flushes before this frame's render passes, so if a dynamic/sliced/
         //      maptext/particle upload evicted an atlas layer referenced by an earlier instance in
-        //      `scratch_instances`, rebuild & re-pack once so the GPU NEVER samples overwritten pixels!
+        //      `scratch_instances`, selectively invalidate ONLY the evicted layer(s) and re-resolve!
         let frame_evicted = self.mega_atlas.evictions() != evictions_after_static
             || self.mega_atlas.ephemeral_evictions() != eph_evictions_after_static;
         if frame_evicted {
             if self.has_stale_packed_instance() {
-                self.prepared_static_dirty = true;
-                self.rebuild_prepared_static(device, queue, assets, assets_rev, Some(camera));
-                self.prepare_frame_maptext(device, queue, camera, now_ms, maptext_dpr);
+                let (evicted_all, evicted_mask) = self.mega_atlas.take_evicted_layers();
+                self.invalidate_evicted_atlas_layers(evicted_all, evicted_mask);
+                let resolved_incrementally = !evicted_all
+                    && self.resolve_unresolved_static_ops(device, queue, assets, assets_rev);
+                if !resolved_incrementally {
+                    self.prepared_static_dirty = true;
+                    self.rebuild_prepared_static(device, queue, assets, assets_rev, Some(camera));
+                }
+                self.prepare_frame_maptext(
+                    device,
+                    queue,
+                    camera,
+                    now_ms,
+                    maptext_dpr,
+                    use_cached_departing,
+                );
                 sprite_particles_active = self.prepare_frame_sprite_particles(
                     device, queue, camera, assets, now_ms, time_ds,
                 );
@@ -2072,6 +2261,7 @@ impl WgpuCompositor {
                     time_ds,
                     needs_plane_pipeline,
                     split_world_hud,
+                    use_direct_cached_departing,
                 );
                 // Hard safety net: if a single pathological frame's working set exceeded `max_layers`
                 // even after retry, neutralize any evicted instance to the transparent fallback tile
@@ -2081,7 +2271,15 @@ impl WgpuCompositor {
                 }
             }
             if self.mega_atlas.evictions() != self.last_atlas_evictions {
-                self.prepared_static_dirty = true;
+                let (evicted_all, evicted_mask) = self.mega_atlas.take_evicted_layers();
+                self.invalidate_evicted_atlas_layers(evicted_all, evicted_mask);
+                if evicted_all || !self.unresolved_static_indices.is_empty() {
+                    self.prepared_static_dirty = true;
+                } else {
+                    // Only off-screen sheets from a previous room were evicted; zero live static
+                    // ops were affected so no next-frame full rebuild is required!
+                    self.last_atlas_evictions = self.mega_atlas.evictions();
+                }
             }
         }
 
@@ -2747,7 +2945,7 @@ impl WgpuCompositor {
                 }
             }
 
-            {
+            if fog_of_war {
                 let solid = v.solid_mask();
                 build_fog_grid(
                     v.sight_shade.as_deref(),
@@ -2756,6 +2954,8 @@ impl WgpuCompositor {
                     v.rx,
                     v.ry,
                 )
+            } else {
+                None
             }
         } else {
             None
@@ -2820,6 +3020,11 @@ impl WgpuCompositor {
         self.cached_view_rev = self.incoming_view_rev;
         self.cached_flick_rev = cur_flick_rev;
         self.cached_fog_setting = fog_of_war;
+        self.cached_departing_key = None;
+        self.cached_static_departing_ops.clear();
+        self.cached_static_departing_keys.clear();
+        self.cached_static_departing_maptext.clear();
+        self.cached_dynamic_departing_atoms.clear();
         self.prepared_static_dirty = true;
         if self.scratch_plane_items.len() > 256 {
             self.scratch_plane_items.clear();
@@ -2877,6 +3082,90 @@ impl WgpuCompositor {
             }
         }
         neutralized
+    }
+
+    /// Selectively purge ONLY `ResolvedSheet`, `icon_to_sheet`, `sliced_cell_cache`, and
+    /// `prepared_static_ops` entries belonging to evicted Mega-Atlas layer(s) instead of
+    /// nuking 100% of resident atlas metadata on every LRU eviction!
+    fn invalidate_evicted_atlas_layers(&mut self, evicted_all: bool, evicted_mask: u64) {
+        if evicted_all {
+            self.icon_to_sheet.clear();
+            self.resolved_sheets.clear();
+            self.free_sheet_slots.clear();
+            self.mp_scratch.sliced_cell_cache.clear();
+            self.fallback_particle_dot_uploaded = false;
+            self.prepared_static_dirty = true;
+            return;
+        }
+        let atlas = &self.mega_atlas;
+        let is_evicted_layer = |layer: u32, layer_gen: u64| -> bool {
+            (layer < 64 && (evicted_mask & (1u64 << layer)) != 0)
+                || atlas.layer_generation(layer) != layer_gen
+        };
+
+        // 1. Purge only sliced cells residing on evicted layer(s).
+        self.mp_scratch
+            .sliced_cell_cache
+            .retain(|_, (reg, layer_gen)| !is_evicted_layer(reg.layer, *layer_gen));
+
+        // 2. Purge only non-sliced sheets residing on evicted layer(s) from `icon_to_sheet`,
+        //    recycling their `resolved_sheets` slot indices without shifting unaffected sheets.
+        let resolved = &self.resolved_sheets;
+        let free_slots = &mut self.free_sheet_slots;
+        self.icon_to_sheet.retain(|_, &mut idx| {
+            let entry = &resolved[idx];
+            if !entry.sliced && is_evicted_layer(entry.region.layer, entry.region_gen) {
+                free_slots.push(idx);
+                false
+            } else {
+                true
+            }
+        });
+
+        // 3. Re-check fallback particle dot only if it was evicted.
+        if self.fallback_particle_dot_uploaded
+            && self.mega_atlas.peek(FALLBACK_PARTICLE_DOT_KEY).is_none()
+        {
+            self.fallback_particle_dot_uploaded = false;
+        }
+
+        // 4. Mark ONLY `prepared_static_ops` entries on evicted layer(s) as `PendingSprite`
+        //    so unaffected ops (~95% of the scene) stay untouched!
+        let mut invalidated_any_anim = false;
+        for (idx, op) in self.prepared_static_ops.iter_mut().enumerate() {
+            if let PreparedStaticKind::Sprite {
+                cached_op_idx,
+                atlas_layer,
+                atlas_gen,
+                group,
+                oversized_sheet: false,
+                ..
+            } = &op.kind
+            {
+                if is_evicted_layer(*atlas_layer, *atlas_gen) {
+                    let c_idx = *cached_op_idx;
+                    let grp = *group;
+                    op.kind = PreparedStaticKind::PendingSprite {
+                        cached_op_idx: c_idx,
+                        group: grp,
+                    };
+                    if !self.unresolved_static_indices.contains(&idx) {
+                        self.unresolved_static_indices.push(idx);
+                    }
+                    invalidated_any_anim = true;
+                }
+            }
+        }
+        if invalidated_any_anim {
+            let ops_ref = &self.prepared_static_ops;
+            self.prepared_dmi_anim_indices
+                .retain(|&idx| matches!(ops_ref.get(idx).map(|o| &o.kind), Some(PreparedStaticKind::Sprite { .. })));
+            self.last_frame_sig = None;
+        }
+        if evicted_mask != 0 {
+            self.prepared_used_layers
+                .retain(|&layer| layer >= 64 || (evicted_mask & (1u64 << layer)) == 0);
+        }
     }
 
     /// Resolve an icon path into `self.resolved_sheets`.
@@ -2968,13 +3257,12 @@ impl WgpuCompositor {
             let g = self.mega_atlas.layer_generation(r.layer);
             (r, g)
         };
-        let idx = self.resolved_sheets.len();
         let has_movement_states = sheet
             .meta
             .states
             .keys()
             .any(|k| k.starts_with(MOVEMENT_STATE_PREFIX));
-        self.resolved_sheets.push(ResolvedSheet {
+        let resolved_entry = ResolvedSheet {
             width: sheet.width,
             height: sheet.height,
             meta: sheet.meta.clone(),
@@ -2982,7 +3270,19 @@ impl WgpuCompositor {
             region_gen,
             sliced,
             has_movement_states,
-        });
+        };
+        let idx = loop {
+            if let Some(slot) = self.free_sheet_slots.pop() {
+                if slot < self.resolved_sheets.len() {
+                    self.resolved_sheets[slot] = resolved_entry;
+                    break slot;
+                }
+            } else {
+                let next = self.resolved_sheets.len();
+                self.resolved_sheets.push(resolved_entry);
+                break next;
+            }
+        };
         self.icon_to_sheet.insert(icon.to_string(), idx);
         Some(idx)
     }
@@ -3147,6 +3447,7 @@ impl WgpuCompositor {
         camera: &CameraFollow,
         now_ms: f64,
         dpr: f32,
+        include_cached_departing: bool,
     ) {
         self.scratch_ready_maptext.clear();
         let ephemeral_cap = if self.memory_tier == GpuMemoryTier::Low {
@@ -3156,7 +3457,13 @@ impl WgpuCompositor {
         };
         self.mega_atlas
             .prune_ephemeral_maptext(ephemeral_cap, self.frame_id);
-        let total = self.cached_static_maptext.len() + self.scratch_dynamic_maptext.len();
+        let dep_mt_len = if include_cached_departing {
+            self.cached_static_departing_maptext.len()
+        } else {
+            0
+        };
+        let total =
+            self.cached_static_maptext.len() + dep_mt_len + self.scratch_dynamic_maptext.len();
         if total == 0 {
             return;
         }
@@ -3170,6 +3477,7 @@ impl WgpuCompositor {
 
         let Self {
             cached_static_maptext,
+            cached_static_departing_maptext,
             scratch_dynamic_maptext,
             maptext,
             mega_atlas,
@@ -3181,8 +3489,15 @@ impl WgpuCompositor {
             ..
         } = self;
 
+        let dep_slice: &[MaptextOp] = if include_cached_departing {
+            cached_static_departing_maptext.as_slice()
+        } else {
+            &[]
+        };
+
         for mt in cached_static_maptext
             .iter()
+            .chain(dep_slice.iter())
             .chain(scratch_dynamic_maptext.iter())
         {
             if mt.alpha <= 0.0 || mt.html.trim().is_empty() {
@@ -3461,6 +3776,409 @@ impl WgpuCompositor {
         self.sprite_particles.active_particle_count()
     }
 
+    /// Bake a single static `DrawOp` (whose sheet is resident at `sheet_idx`) into a
+    /// `PreparedStaticKind` (`Sprite` or `Empty` when the DMI omits the requested `icon_state`).
+    /// Returns `(kind, needs_dmi_anim_tracking, used_atlas_layer)`.
+    #[allow(clippy::too_many_arguments)]
+    fn bake_static_sprite_kind(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &AssetManager,
+        cached_op_idx: usize,
+        sheet_idx: usize,
+        fallback_region: AtlasRegion,
+        fallback_gen: u64,
+        cell_key_buf: &mut String,
+        move_key_buf: &mut String,
+    ) -> (PreparedStaticKind, bool, Option<u32>) {
+        use std::fmt::Write as _;
+
+        let (
+            op_id,
+            op_icon,
+            op_state,
+            op_dir,
+            op_tx,
+            op_ty,
+            op_px,
+            op_py,
+            op_abs,
+            op_transform,
+            op_alpha,
+            op_blend,
+            op_group,
+            op_target,
+            tint_rgba,
+            color_matrix,
+        ) = {
+            let op = &self.cached_static_ops[cached_op_idx];
+            let (tint, cm) = prebake_sprite_color(&op.colors);
+            (
+                op.id,
+                op.icon.clone(),
+                op.state.clone(),
+                op.dir,
+                op.tx,
+                op.ty,
+                op.px,
+                op.py,
+                op.abs,
+                op.transform,
+                op.alpha,
+                op.blend,
+                op.group,
+                op.target.clone(),
+                tint,
+                cm,
+            )
+        };
+
+        let mut has_movement_state = false;
+        let mut has_finite_loop = false;
+        let (
+            sw,
+            sh,
+            region,
+            region_gen,
+            sliced_sheet,
+            has_states,
+            icon_w,
+            icon_h,
+            st_info,
+        ) = {
+            let entry = &self.resolved_sheets[sheet_idx];
+            if entry.meta.states.is_empty() {
+                (
+                    entry.width.max(1),
+                    entry.height.max(1),
+                    entry.region,
+                    entry.region_gen,
+                    entry.sliced,
+                    false,
+                    entry.width.max(1),
+                    entry.height.max(1),
+                    None,
+                )
+            } else {
+                if entry.has_movement_states {
+                    move_key_buf.clear();
+                    move_key_buf.push_str(MOVEMENT_STATE_PREFIX);
+                    move_key_buf.push_str(&op_state);
+                    has_movement_state = entry.meta.states.contains_key(move_key_buf.as_str());
+                }
+                let Some(st) = lookup_state(&entry.meta, &op_state, false) else {
+                    // BYOND missing icon_state on a DMI with declared states draws nothing!
+                    return (PreparedStaticKind::Empty { group: op_group }, false, None);
+                };
+                let delays = if !entry.sliced && st.frames > 1 {
+                    Some(st.delays.clone())
+                } else {
+                    None
+                };
+                (
+                    entry.width.max(1),
+                    entry.height.max(1),
+                    entry.region,
+                    entry.region_gen,
+                    entry.sliced,
+                    true,
+                    entry.meta.width.max(1),
+                    entry.meta.height.max(1),
+                    Some((
+                        st.dirs,
+                        st.frames,
+                        st.first_frame,
+                        st.rewind,
+                        st.loop_count,
+                        delays,
+                    )),
+                )
+            }
+        };
+
+        let mut oversized_sheet = false;
+        let (atlas_layer, atlas_gen, static_uv, size, dmi_anim) = if !has_states {
+            (
+                region.layer,
+                region_gen,
+                [region.u0, region.v0, region.u1, region.v1],
+                [sw as f32, sh as f32],
+                None,
+            )
+        } else {
+            let (st_dirs, st_frames, st_first_frame, st_rewind, st_loop_count, st_delays) =
+                st_info.unwrap();
+            has_finite_loop = st_loop_count > 0;
+            let cols = (sw / icon_w).max(1) as usize;
+            let dir_slot = dir_to_slot(op_dir, st_dirs);
+            if sliced_sheet {
+                if st_frames <= 1 && !has_movement_state && !has_finite_loop {
+                    let slot = st_first_frame + dir_slot;
+                    let col = (slot % cols) as u32;
+                    let row = (slot / cols) as u32;
+                    cell_key_buf.clear();
+                    let _ = write!(cell_key_buf, "{op_icon}#cell:{slot}");
+                    let baked = if let Some(hit) =
+                        self.mega_atlas.get_region(cell_key_buf, self.frame_id)
+                    {
+                        Some(hit)
+                    } else if let Some(sheet) = assets.get_or_request(&op_icon) {
+                        Some(self.mega_atlas.ensure_uploaded_subrect(
+                            device,
+                            queue,
+                            &self.atlas_tex_bgl,
+                            &self.nearest_sampler,
+                            &self.linear_sampler,
+                            cell_key_buf,
+                            sheet.width,
+                            sheet.height,
+                            &sheet.rgba,
+                            col * icon_w,
+                            row * icon_h,
+                            icon_w,
+                            icon_h,
+                            self.frame_id,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(sub_reg) = baked {
+                        let sub_gen = self.mega_atlas.layer_generation(sub_reg.layer);
+                        (
+                            sub_reg.layer,
+                            sub_gen,
+                            [sub_reg.u0, sub_reg.v0, sub_reg.u1, sub_reg.v1],
+                            [icon_w as f32, icon_h as f32],
+                            None,
+                        )
+                    } else {
+                        oversized_sheet = true;
+                        (
+                            fallback_region.layer,
+                            fallback_gen,
+                            [
+                                fallback_region.u0,
+                                fallback_region.v0,
+                                fallback_region.u1,
+                                fallback_region.v1,
+                            ],
+                            [icon_w as f32, icon_h as f32],
+                            None,
+                        )
+                    }
+                } else {
+                    oversized_sheet = true;
+                    (
+                        fallback_region.layer,
+                        fallback_gen,
+                        [
+                            fallback_region.u0,
+                            fallback_region.v0,
+                            fallback_region.u1,
+                            fallback_region.v1,
+                        ],
+                        [icon_w as f32, icon_h as f32],
+                        None,
+                    )
+                }
+            } else if st_frames <= 1 {
+                let slot = st_first_frame + dir_slot;
+                let col = (slot % cols) as u32;
+                let row = (slot / cols) as u32;
+                let x0 = (col * icon_w) as f32;
+                let y0 = (row * icon_h) as f32;
+                let local = [
+                    x0 / sw as f32,
+                    y0 / sh as f32,
+                    (x0 + icon_w as f32) / sw as f32,
+                    (y0 + icon_h as f32) / sh as f32,
+                ];
+                (
+                    region.layer,
+                    region_gen,
+                    region.sub_uv(local),
+                    [icon_w as f32, icon_h as f32],
+                    None,
+                )
+            } else {
+                let delays = st_delays.unwrap_or_default();
+                let n = st_frames;
+                let seq_len = if st_rewind && n > 2 { 2 * n - 2 } else { n };
+                let mut total_delay = 0.0f64;
+                for k in 0..seq_len {
+                    let fi = if k < n { k } else { 2 * n - 2 - k };
+                    total_delay += f64::from(delays.get(fi).copied().unwrap_or(1.0).max(0.1));
+                }
+                let anim = PreparedDmiAnim {
+                    sheet_w: sw as f32,
+                    sheet_h: sh as f32,
+                    icon_w,
+                    icon_h,
+                    cols,
+                    first_frame: st_first_frame,
+                    dirs: st_dirs,
+                    dir_slot,
+                    frames: st_frames,
+                    rewind: st_rewind,
+                    loop_count: st_loop_count,
+                    delays,
+                    total_delay,
+                    region,
+                };
+                let uv0 = anim.uv_at(0.0, None);
+                (
+                    region.layer,
+                    region_gen,
+                    uv0,
+                    [icon_w as f32, icon_h as f32],
+                    Some(Box::new(anim)),
+                )
+            }
+        };
+
+        let used_layer = (!oversized_sheet && atlas_layer < 64).then_some(atlas_layer);
+        let [a, b, c, d, e, f] = op_transform.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let needs_anim_track =
+            dmi_anim.is_some() || oversized_sheet || has_movement_state || has_finite_loop;
+        (
+            PreparedStaticKind::Sprite {
+                cached_op_idx,
+                id: op_id,
+                icon: op_icon,
+                state: op_state,
+                dir: op_dir,
+                tx: op_tx,
+                ty: op_ty,
+                px: op_px,
+                py: op_py,
+                abs: op_abs,
+                affine_abcd: [a, b, d, e],
+                affine_cf: [c, f],
+                tint_rgba,
+                color_matrix,
+                atlas_layer,
+                atlas_gen,
+                static_uv,
+                size,
+                alpha_bits: op_alpha.clamp(0.0, 1.0).to_bits(),
+                blend_bucket: blend_mode_pipeline_index(op_blend),
+                group: op_group,
+                target: op_target,
+                dmi_anim,
+                has_movement_state,
+                has_finite_loop,
+                oversized_sheet,
+            },
+            needs_anim_track,
+            used_layer,
+        )
+    }
+
+    /// Incrementally resolve ONLY `self.unresolved_static_indices` when `assets_rev` advances
+    /// (or after selective per-layer eviction) without re-running the 4-pass 6k–12k op rebuild.
+    ///
+    /// Returns `false` if a Mega-Atlas eviction occurred during incremental resolution so the
+    /// caller can fall back cleanly to `rebuild_prepared_static`.
+    fn resolve_unresolved_static_ops(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &AssetManager,
+        assets_rev: u64,
+    ) -> bool {
+        if self.unresolved_static_indices.is_empty() {
+            self.last_assets_rev = assets_rev;
+            return true;
+        }
+        let evictions_before = self.mega_atlas.evictions();
+        let fallback_region = self.mega_atlas.fallback_region();
+        let fallback_gen = self.mega_atlas.layer_generation(fallback_region.layer);
+        let mut cell_key_buf = String::with_capacity(96);
+        let mut move_key_buf = String::with_capacity(64);
+        let mut still_unresolved = Vec::new();
+        let mut resolved_any = false;
+        let pending = std::mem::take(&mut self.unresolved_static_indices);
+
+        for prep_idx in pending {
+            let Some(op_slot) = self.prepared_static_ops.get(prep_idx) else {
+                continue;
+            };
+            match &op_slot.kind {
+                PreparedStaticKind::GroupAnchor {
+                    cached_op_idx,
+                    icon_size,
+                    ..
+                } => {
+                    if icon_size.is_some() {
+                        continue;
+                    }
+                    let c_idx = *cached_op_idx;
+                    let icon = self.cached_static_ops[c_idx].icon.clone();
+                    if icon.is_empty() {
+                        continue;
+                    }
+                    if self.resolve_sheet_index(device, queue, assets, &icon).is_some() {
+                        let new_size = self.lookup_icon_cell_size(&icon);
+                        if let PreparedStaticKind::GroupAnchor { icon_size, .. } =
+                            &mut self.prepared_static_ops[prep_idx].kind
+                        {
+                            *icon_size = new_size;
+                        }
+                        resolved_any = true;
+                    } else {
+                        still_unresolved.push(prep_idx);
+                    }
+                }
+                PreparedStaticKind::PendingSprite { cached_op_idx, .. } => {
+                    let c_idx = *cached_op_idx;
+                    let icon = self.cached_static_ops[c_idx].icon.clone();
+                    let Some(sheet_idx) = self.resolve_sheet_index(device, queue, assets, &icon)
+                    else {
+                        still_unresolved.push(prep_idx);
+                        continue;
+                    };
+                    let (new_kind, needs_anim, used_layer) = self.bake_static_sprite_kind(
+                        device,
+                        queue,
+                        assets,
+                        c_idx,
+                        sheet_idx,
+                        fallback_region,
+                        fallback_gen,
+                        &mut cell_key_buf,
+                        &mut move_key_buf,
+                    );
+                    self.prepared_static_ops[prep_idx].kind = new_kind;
+                    if needs_anim && !self.prepared_dmi_anim_indices.contains(&prep_idx) {
+                        self.prepared_dmi_anim_indices.push(prep_idx);
+                    }
+                    if let Some(layer) = used_layer {
+                        if !self.prepared_used_layers.contains(&layer) {
+                            self.prepared_used_layers.push(layer);
+                        }
+                    }
+                    resolved_any = true;
+                }
+                _ => {}
+            }
+        }
+
+        self.unresolved_static_indices = still_unresolved;
+
+        // If any sheet upload triggered a Mega-Atlas layer eviction, fall back cleanly to
+        // full `rebuild_prepared_static` so no already-baked op references an evicted page!
+        if self.mega_atlas.evictions() != evictions_before {
+            return false;
+        }
+
+        self.last_assets_rev = assets_rev;
+        if resolved_any {
+            self.last_frame_sig = None;
+        }
+        true
+    }
+
     /// Pre-resolve all static `DrawOp`s into a cache-friendly flat table (`prepared_static_ops`),
     /// preserving `KEEP_TOGETHER` / filtered `GroupAnchor`s, single-sprite `*` targets, and relays.
     fn rebuild_prepared_static(
@@ -3496,16 +4214,11 @@ impl WgpuCompositor {
         };
         use std::fmt::Write as _;
 
-        // Only Mega-Atlas LRU layer evictions invalidate existing `AtlasRegion` indices.
-        // Normal `assets_rev` increments during streaming HTTP downloads ONLY add new sheets;
-        // explicit hot-reload invalidations go through `invalidate_assets()`, which already
-        // clears `mega_atlas`, `filter_icon_textures`, and `cached_post_bgs`. Avoiding wholesale
-        // clears on every streaming download eliminates 300+ redundant DX12 rebuilds!
+        // Selectively invalidate ONLY evicted Mega-Atlas layer(s) rather than clearing 100%
+        // of resident sheets and sliced cells.
         if self.mega_atlas.evictions() != self.last_atlas_evictions {
-            self.icon_to_sheet.clear();
-            self.resolved_sheets.clear();
-            self.mp_scratch.sliced_cell_cache.clear();
-            self.fallback_particle_dot_uploaded = false;
+            let (evicted_all, evicted_mask) = self.mega_atlas.take_evicted_layers();
+            self.invalidate_evicted_atlas_layers(evicted_all, evicted_mask);
         }
 
         let ops_len = self.cached_static_ops.len();
@@ -3609,35 +4322,58 @@ impl WgpuCompositor {
             }
 
             // Phase D: Bake static ops into `prepared_static_ops`, recording each op's exact
-            // `atlas_gen` captured at region-resolution time.
+            // `atlas_gen` captured at region-resolution time and tracking any unresolved icons
+            // in `unresolved_static_indices` for O(unresolved) incremental streaming resolution!
             self.prepared_static_ops.clear();
             self.prepared_static_ops.reserve(ops_len);
+            self.unresolved_static_indices.clear();
             self.prepared_dmi_anim_indices.clear();
             layers_seen = 0;
             let fallback_region = self.mega_atlas.fallback_region();
             let fallback_gen = self.mega_atlas.layer_generation(fallback_region.layer);
 
-            for (i, op) in self.cached_static_ops.iter().enumerate() {
-                if outside(op) || (op.alpha <= 0.0 && !op.group_anchor) {
+            for i in 0..ops_len {
+                let (skip, plane, overlap_key, is_anchor, has_source, icon_empty, op_group) = {
+                    let op = &self.cached_static_ops[i];
+                    if outside(op) || (op.alpha <= 0.0 && !op.group_anchor) {
+                        (true, 0, draw_op_overlap_key(op, 0.0), false, false, true, None)
+                    } else {
+                        (
+                            false,
+                            op.plane,
+                            draw_op_overlap_key(op, 0.0),
+                            op.group_anchor,
+                            op.source.is_some(),
+                            op.icon.is_empty(),
+                            op.group,
+                        )
+                    }
+                };
+                if skip {
                     continue;
                 }
                 let sort_key = static_keys[i];
-                let overlap_key = draw_op_overlap_key(op, 0.0);
-                if op.group_anchor {
-                    let Some(gid) = op.group else {
+                if is_anchor {
+                    let Some(gid) = op_group else {
                         continue;
                     };
-                    let composed_cm = ColorRun::parse(&op.colors);
-                    let icon_size = if !op.icon.is_empty() {
-                        self.lookup_icon_cell_size(&op.icon)
+                    let icon_size = if !icon_empty {
+                        self.lookup_icon_cell_size(&self.cached_static_ops[i].icon)
                     } else {
                         None
                     };
+                    let op = &self.cached_static_ops[i];
+                    let composed_cm = ColorRun::parse(&op.colors);
+                    let out_idx = self.prepared_static_ops.len();
+                    if !icon_empty && icon_size.is_none() {
+                        self.unresolved_static_indices.push(out_idx);
+                    }
                     self.prepared_static_ops.push(PreparedStaticOp {
-                        plane: op.plane,
+                        plane,
                         sort_key,
                         overlap_key,
                         kind: PreparedStaticKind::GroupAnchor {
+                            cached_op_idx: i,
                             gid,
                             parent_group: op.parent_group,
                             id: op.id,
@@ -3657,10 +4393,12 @@ impl WgpuCompositor {
                     });
                     continue;
                 }
-                if let Some(rs) = &op.source {
+                if has_source {
+                    let op = &self.cached_static_ops[i];
+                    let rs = op.source.clone().unwrap();
                     let composed_cm = ColorRun::parse(&op.colors);
                     self.prepared_static_ops.push(PreparedStaticOp {
-                        plane: op.plane,
+                        plane,
                         sort_key,
                         overlap_key,
                         kind: PreparedStaticKind::Relay {
@@ -3670,7 +4408,7 @@ impl WgpuCompositor {
                             px: op.px,
                             py: op.py,
                             abs: op.abs,
-                            source_target: rs.clone(),
+                            source_target: rs,
                             blend: op.blend,
                             alpha: op.alpha,
                             composed_cm,
@@ -3680,264 +4418,53 @@ impl WgpuCompositor {
                     });
                     continue;
                 }
-                if op.icon.is_empty() {
+                if icon_empty {
                     continue;
                 }
 
-                let mut has_movement_state = false;
-                let mut has_finite_loop = false;
-                let Some(&sheet_idx) = self.icon_to_sheet.get(&op.icon) else {
-                    // Icon is either failed or still being fetched over HTTP (the prefetch loop
-                    // above already called `resolve_sheet_index` -> `assets.get_or_request`).
-                    // Skip drawing until loaded (`assets.revision()` triggers rebuild) instead of
-                    // painting an opaque placeholder square over live tiles.
+                let Some(&sheet_idx) = self.icon_to_sheet.get(&self.cached_static_ops[i].icon) else {
+                    // Icon is still streaming over HTTP — keep an exact-order placeholder slot
+                    // so `resolve_unresolved_static_ops` fills it in-place in O(1) when it arrives!
+                    let out_idx = self.prepared_static_ops.len();
+                    self.unresolved_static_indices.push(out_idx);
+                    self.prepared_static_ops.push(PreparedStaticOp {
+                        plane,
+                        sort_key,
+                        overlap_key,
+                        kind: PreparedStaticKind::PendingSprite {
+                            cached_op_idx: i,
+                            group: op_group,
+                        },
+                    });
                     continue;
                 };
-                let (
-                    sw,
-                    sh,
-                    region,
-                    region_gen,
-                    sliced_sheet,
-                    has_states,
-                    icon_w,
-                    icon_h,
-                    st_info,
-                ) = {
-                    let entry = &self.resolved_sheets[sheet_idx];
-                    if entry.meta.states.is_empty() {
-                        (
-                            entry.width.max(1),
-                            entry.height.max(1),
-                            entry.region,
-                            entry.region_gen,
-                            entry.sliced,
-                            false,
-                            entry.width.max(1),
-                            entry.height.max(1),
-                            None,
-                        )
-                    } else {
-                        if entry.has_movement_states {
-                            move_key_buf.clear();
-                            move_key_buf.push_str(MOVEMENT_STATE_PREFIX);
-                            move_key_buf.push_str(&op.state);
-                            has_movement_state = entry.meta.states.contains_key(&move_key_buf);
-                        }
-                        let Some(st) = lookup_state(&entry.meta, &op.state, false) else {
-                            // BYOND missing icon_state on a DMI with declared states draws nothing!
-                            continue;
-                        };
-                        let delays = if !entry.sliced && st.frames > 1 {
-                            Some(st.delays.clone())
-                        } else {
-                            None
-                        };
-                        (
-                            entry.width.max(1),
-                            entry.height.max(1),
-                            entry.region,
-                            entry.region_gen,
-                            entry.sliced,
-                            true,
-                            entry.meta.width.max(1),
-                            entry.meta.height.max(1),
-                            Some((
-                                st.dirs,
-                                st.frames,
-                                st.first_frame,
-                                st.rewind,
-                                st.loop_count,
-                                delays,
-                            )),
-                        )
-                    }
-                };
-                let mut oversized_sheet = false;
-                let (atlas_layer, atlas_gen, static_uv, size, dmi_anim) = if !has_states {
-                    (
-                        region.layer,
-                        region_gen,
-                        [region.u0, region.v0, region.u1, region.v1],
-                        [sw as f32, sh as f32],
-                        None,
-                    )
-                } else {
-                    let (st_dirs, st_frames, st_first_frame, st_rewind, st_loop_count, st_delays) =
-                        st_info.unwrap();
-                    has_finite_loop = st_loop_count > 0;
-                    let cols = (sw / icon_w).max(1) as usize;
-                    let dir_slot = dir_to_slot(op.dir, st_dirs);
-                    if sliced_sheet {
-                        if st_frames <= 1 && !has_movement_state && !has_finite_loop {
-                            // Bake single-frame static cell from huge/sparse DMI sheet directly into
-                            // Mega-Atlas once per view revision — zero per-frame lookup overhead!
-                            let slot = st_first_frame + dir_slot;
-                            let col = (slot % cols) as u32;
-                            let row = (slot / cols) as u32;
-                            cell_key_buf.clear();
-                            let _ = write!(&mut cell_key_buf, "{}#cell:{slot}", op.icon);
-                            let baked = if let Some(hit) =
-                                self.mega_atlas.get_region(&cell_key_buf, self.frame_id)
-                            {
-                                Some(hit)
-                            } else if let Some(sheet) = assets.get_or_request(&op.icon) {
-                                Some(self.mega_atlas.ensure_uploaded_subrect(
-                                    device,
-                                    queue,
-                                    &self.atlas_tex_bgl,
-                                    &self.nearest_sampler,
-                                    &self.linear_sampler,
-                                    &cell_key_buf,
-                                    sheet.width,
-                                    sheet.height,
-                                    &sheet.rgba,
-                                    col * icon_w,
-                                    row * icon_h,
-                                    icon_w,
-                                    icon_h,
-                                    self.frame_id,
-                                ))
-                            } else {
-                                None
-                            };
-                            if let Some(sub_reg) = baked {
-                                let sub_gen = self.mega_atlas.layer_generation(sub_reg.layer);
-                                (
-                                    sub_reg.layer,
-                                    sub_gen,
-                                    [sub_reg.u0, sub_reg.v0, sub_reg.u1, sub_reg.v1],
-                                    [icon_w as f32, icon_h as f32],
-                                    None,
-                                )
-                            } else {
-                                oversized_sheet = true;
-                                (
-                                    fallback_region.layer,
-                                    fallback_gen,
-                                    [
-                                        fallback_region.u0,
-                                        fallback_region.v0,
-                                        fallback_region.u1,
-                                        fallback_region.v1,
-                                    ],
-                                    [icon_w as f32, icon_h as f32],
-                                    None,
-                                )
-                            }
-                        } else {
-                            // Animated/movement cell from huge sheet resolved per-frame via `ensure_uploaded_subrect`.
-                            oversized_sheet = true;
-                            (
-                                fallback_region.layer,
-                                fallback_gen,
-                                [
-                                    fallback_region.u0,
-                                    fallback_region.v0,
-                                    fallback_region.u1,
-                                    fallback_region.v1,
-                                ],
-                                [icon_w as f32, icon_h as f32],
-                                None,
-                            )
-                        }
-                    } else if st_frames <= 1 {
-                        let slot = st_first_frame + dir_slot;
-                        let col = (slot % cols) as u32;
-                        let row = (slot / cols) as u32;
-                        let x0 = (col * icon_w) as f32;
-                        let y0 = (row * icon_h) as f32;
-                        let local = [
-                            x0 / sw as f32,
-                            y0 / sh as f32,
-                            (x0 + icon_w as f32) / sw as f32,
-                            (y0 + icon_h as f32) / sh as f32,
-                        ];
-                        (
-                            region.layer,
-                            region_gen,
-                            region.sub_uv(local),
-                            [icon_w as f32, icon_h as f32],
-                            None,
-                        )
-                    } else {
-                        let delays = st_delays.unwrap_or_default();
-                        let n = st_frames;
-                        let seq_len = if st_rewind && n > 2 { 2 * n - 2 } else { n };
-                        let mut total_delay = 0.0f64;
-                        for k in 0..seq_len {
-                            let fi = if k < n { k } else { 2 * n - 2 - k };
-                            total_delay += f64::from(
-                                delays.get(fi).copied().unwrap_or(1.0).max(0.1),
-                            );
-                        }
-                        let anim = PreparedDmiAnim {
-                            sheet_w: sw as f32,
-                            sheet_h: sh as f32,
-                            icon_w,
-                            icon_h,
-                            cols,
-                            first_frame: st_first_frame,
-                            dirs: st_dirs,
-                            dir_slot,
-                            frames: st_frames,
-                            rewind: st_rewind,
-                            loop_count: st_loop_count,
-                            delays,
-                            total_delay,
-                            region,
-                        };
-                        let uv0 = anim.uv_at(0.0, None);
-                        (
-                            region.layer,
-                            region_gen,
-                            uv0,
-                            [icon_w as f32, icon_h as f32],
-                            Some(Box::new(anim)),
-                        )
-                    }
-                };
 
-                if atlas_layer < 64 && !oversized_sheet {
-                    layers_seen |= 1u64 << atlas_layer;
+                let (kind, needs_anim, used_layer) = self.bake_static_sprite_kind(
+                    device,
+                    queue,
+                    assets,
+                    i,
+                    sheet_idx,
+                    fallback_region,
+                    fallback_gen,
+                    &mut cell_key_buf,
+                    &mut move_key_buf,
+                );
+                if matches!(kind, PreparedStaticKind::Empty { .. }) {
+                    continue;
                 }
-                let [a, b, c, d, e, f] = op.transform.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-                let (tint_rgba, color_matrix) = prebake_sprite_color(&op.colors);
+                if let Some(layer) = used_layer {
+                    layers_seen |= 1u64 << layer;
+                }
                 let out_idx = self.prepared_static_ops.len();
-                if dmi_anim.is_some() || oversized_sheet || has_movement_state || has_finite_loop {
+                if needs_anim {
                     self.prepared_dmi_anim_indices.push(out_idx);
                 }
                 self.prepared_static_ops.push(PreparedStaticOp {
-                    plane: op.plane,
+                    plane,
                     sort_key,
                     overlap_key,
-                    kind: PreparedStaticKind::Sprite {
-                        id: op.id,
-                        icon: op.icon.clone(),
-                        state: op.state.clone(),
-                        dir: op.dir,
-                        tx: op.tx,
-                        ty: op.ty,
-                        px: op.px,
-                        py: op.py,
-                        abs: op.abs,
-                        affine_abcd: [a, b, d, e],
-                        affine_cf: [c, f],
-                        tint_rgba,
-                        color_matrix,
-                        atlas_layer,
-                        atlas_gen,
-                        static_uv,
-                        size,
-                        alpha_bits: op.alpha.clamp(0.0, 1.0).to_bits(),
-                        blend_bucket: blend_mode_pipeline_index(op.blend),
-                        group: op.group,
-                        target: op.target.clone(),
-                        dmi_anim,
-                        has_movement_state,
-                        has_finite_loop,
-                        oversized_sheet,
-                    },
+                    kind,
                 });
             }
 
@@ -3945,6 +4472,7 @@ impl WgpuCompositor {
             // (e.g., an `ensure_uploaded_subrect` eviction invalidating an earlier base sheet or cell!).
             let evictions_after_pass = self.mega_atlas.evictions();
             if evictions_after_pass != evictions_before_pass {
+                let (evicted_all, evicted_mask) = self.mega_atlas.take_evicted_layers();
                 if self.fallback_particle_dot_uploaded
                     && self.mega_atlas.peek(FALLBACK_PARTICLE_DOT_KEY).is_none()
                 {
@@ -3963,10 +4491,9 @@ impl WgpuCompositor {
                 });
                 if any_stale {
                     if attempt < 2 {
-                        self.icon_to_sheet.clear();
-                        self.resolved_sheets.clear();
-                        self.mp_scratch.sliced_cell_cache.clear();
-                        self.fallback_particle_dot_uploaded = false;
+                        // Selectively purge ONLY the evicted layer(s) before retrying so the
+                        // remaining ~95% of resident sheets stay cached across retries!
+                        self.invalidate_evicted_atlas_layers(evicted_all, evicted_mask);
                         continue;
                     }
                     // Pathological single-view overflow (> max_layers): neutralize stale entries to
@@ -4113,6 +4640,7 @@ impl WgpuCompositor {
         time_ds: f64,
         needs_plane_pipeline: bool,
         split_world_hud: bool,
+        use_direct_cached_departing: bool,
     ) {
         self.scratch_instances.clear();
         self.scratch_instance_gens.clear();
@@ -4160,10 +4688,19 @@ impl WgpuCompositor {
         }
         ungrouped_extras.sort_by(|a, b| a.sort_key().cmp_depth(&b.sort_key()));
 
-        // Departing smooth-camera edge atoms were already flattened, sheet-indexed, and
-        // merged into `self.scratch_dynamic_ops` (+ maptext) in step 7 above.
-        let dyn_ops_vec = std::mem::take(&mut self.scratch_dynamic_ops);
-        let dyn_keys_vec = std::mem::take(&mut self.scratch_dynamic_keys);
+        // Departing smooth-camera edge atoms were already cached per `view_rev` (zero re-flatten!)
+        // and either read directly from `cached_static_departing_ops` or merged with dynamic ops.
+        let (dyn_ops_vec, dyn_keys_vec) = if use_direct_cached_departing {
+            (
+                std::mem::take(&mut self.cached_static_departing_ops),
+                std::mem::take(&mut self.cached_static_departing_keys),
+            )
+        } else {
+            (
+                std::mem::take(&mut self.scratch_dynamic_ops),
+                std::mem::take(&mut self.scratch_dynamic_keys),
+            )
+        };
         let dyn_ops_slice: &[DrawOp] = &dyn_ops_vec;
         let dyn_keys_slice: &[OpSortKey] = &dyn_keys_vec;
 
@@ -4432,13 +4969,16 @@ impl WgpuCompositor {
             ($si:expr) => {{
                 let si: usize = $si;
                 let plane = self.prepared_static_ops[si].plane;
-                // Handle GroupAnchor, Relay, or Sprite from `prepared_static_ops[si]`.
+                // Handle GroupAnchor, Relay, Sprite, or skipped Pending/Empty from `prepared_static_ops[si]`.
                 let op_tag = match &self.prepared_static_ops[si].kind {
                     PreparedStaticKind::GroupAnchor { .. } => 0u8,
                     PreparedStaticKind::Relay { .. } => 1u8,
                     PreparedStaticKind::Sprite { .. } => 2u8,
+                    PreparedStaticKind::PendingSprite { .. }
+                    | PreparedStaticKind::Empty { .. } => 3u8,
                 };
                 match op_tag {
+                        3 => {}
                         0 => {
                             if needs_plane_pipeline {
                                 if let PreparedStaticKind::GroupAnchor {
@@ -4457,6 +4997,7 @@ impl WgpuCompositor {
                                     filters,
                                     target,
                                     icon_size,
+                                    ..
                                 } = &self.prepared_static_ops[si].kind
                                 {
                                     let gid = *gid;
@@ -5284,8 +5825,13 @@ impl WgpuCompositor {
         self.group_stack = group_stack;
         let _ = fallback_region;
         self.last_frame_used_layers_mask = frame_layers_mask;
-        self.scratch_dynamic_ops = dyn_ops_vec;
-        self.scratch_dynamic_keys = dyn_keys_vec;
+        if use_direct_cached_departing {
+            self.cached_static_departing_ops = dyn_ops_vec;
+            self.cached_static_departing_keys = dyn_keys_vec;
+        } else {
+            self.scratch_dynamic_ops = dyn_ops_vec;
+            self.scratch_dynamic_keys = dyn_keys_vec;
+        }
         self.dmi_timelines.end_frame_prune();
     }
 
@@ -5376,6 +5922,7 @@ impl WgpuCompositor {
         if self.reuse_static_gi {
             if let Some(mut cached) = self.rc_grid.cached.take() {
                 cached.time_ms = now_ms;
+                cached.gi_uv_offset = [0.0, 0.0];
                 cached.reuse_static_gi = true;
                 return cached;
             }
@@ -5386,6 +5933,12 @@ impl WgpuCompositor {
         let extra_occluders = extras.map_or(&[][..], |ex| ex.extra_occluders.as_slice());
         let has_glides = camera.has_active_glides(now_ms);
         let logical = camera.logical_view_size();
+        let lw = logical.x.get().max(1.0);
+        let lh = logical.y.get().max(1.0);
+        let current_camera_px = [
+            camera.cx as f32 * 32.0 + offset.camera[0],
+            camera.cy as f32 * 32.0 + offset.camera[1],
+        ];
 
         let mix = |h: &mut u64, v: u64| {
             *h ^= v;
@@ -5401,11 +5954,92 @@ impl WgpuCompositor {
             mix(&mut occ_hash, occ.y1.to_bits() as u64);
         }
 
+        let mut extra_lights_hash = 0xcbf2_9ce4_8422_2325u64;
+        mix(&mut extra_lights_hash, extra_lights.len() as u64);
+        for l in extra_lights {
+            mix(
+                &mut extra_lights_hash,
+                ((l.uv[0].to_bits() as u64) << 32) | l.uv[1].to_bits() as u64,
+            );
+            mix(&mut extra_lights_hash, l.radius_uv.to_bits() as u64);
+            mix(
+                &mut extra_lights_hash,
+                ((l.color[0].to_bits() as u64) << 32) | l.color[1].to_bits() as u64,
+            );
+            mix(
+                &mut extra_lights_hash,
+                ((l.color[2].to_bits() as u64) << 32) | l.intensity.to_bits() as u64,
+            );
+        }
+
         let has_solid_opaque = view.is_some_and(|v| v.sight_solid_opaque.is_some());
         let can_cache_keys = self.incoming_view_rev != 0;
 
+        // Tile-snapped view key `(view_rev, fog_rev, cx, cy, z, logical, extras)` used to throttle
+        // moving GI recomputation to <= 30 Hz during 60–240 Hz sub-pixel glides while world-anchoring
+        // the cached cascade via `gi_uv_offset` in `fs_radiance_composite`!
+        let gi_view_key = {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            mix(&mut h, u64::from(view.is_some()));
+            mix(&mut h, self.cached_view_rev);
+            mix(&mut h, self.fog_data_rev);
+            mix(
+                &mut h,
+                ((camera.cx as u32 as u64) << 32) | (camera.cy as u32 as u64),
+            );
+            mix(
+                &mut h,
+                ((camera.rx as u32 as u64) << 32) | (camera.ry as u32 as u64),
+            );
+            mix(&mut h, camera.cz.map_or(u64::MAX, |z| z as u32 as u64));
+            mix(
+                &mut h,
+                ((lw.to_bits() as u64) << 32) | lh.to_bits() as u64,
+            );
+            mix(&mut h, occ_hash);
+            mix(&mut h, extra_lights_hash);
+            mix(&mut h, u64::from(settings.volumetric_beams));
+            h
+        };
+
+        // During high-FPS sub-pixel camera glides within the same 20 Hz view_rev & tile,
+        // reuse the cached GI cascade up to 33.3 ms (~30 Hz) and apply exact sub-pixel UV
+        // reprojection in `fs_radiance_composite` (0 CPU grid build, 0 of 14+ GPU compute passes!).
+        const GLIDE_GI_THROTTLE_MS: f64 = 33.3;
+        const GLIDE_GI_MAX_DRIFT_PX: f32 = 24.0;
+        if can_cache_keys
+            && has_glides
+            && self.rc_grid.cached_gi_view_key == Some(gi_view_key)
+            && now_ms >= self.rc_grid.cached_gi_time_ms
+            && (now_ms - self.rc_grid.cached_gi_time_ms) < GLIDE_GI_THROTTLE_MS
+        {
+            let dpx = [
+                current_camera_px[0] - self.rc_grid.cached_gi_camera_px[0],
+                current_camera_px[1] - self.rc_grid.cached_gi_camera_px[1],
+            ];
+            if dpx[0].abs() <= GLIDE_GI_MAX_DRIFT_PX && dpx[1].abs() <= GLIDE_GI_MAX_DRIFT_PX {
+                if let Some(mut cached) = self.rc_grid.cached.take() {
+                    cached.time_ms = now_ms;
+                    cached.volumetric_beams = settings.volumetric_beams;
+                    cached.dust_density = settings.dust_density;
+                    cached.camera_px = current_camera_px;
+                    cached.gi_uv_offset = [dpx[0] / lw, dpx[1] / lh];
+                    cached.reuse_static_gi = true;
+                    return cached;
+                }
+            }
+        }
+
+        // Quantize camera offset to the 256×256 SDF texel grid so sub-texel glide steps never
+        // unnecessarily trigger 8 JFA `cs_build_sdf` compute passes.
+        let rc_dim = crate::render::radiance_cascades::RC_SCENE_SIZE as f32;
+        let sdf_cam_q = [
+            (offset.camera[0] * rc_dim / lw).round() as i32,
+            (offset.camera[1] * rc_dim / lh).round() as i32,
+        ];
+
         // SDF depends only on wall occluders (`fog_grid` + fallback wall atoms when
-        // `sight_solid_opaque.is_none()` + `extra_occluders`), camera offset, and viewport size.
+        // `sight_solid_opaque.is_none()` + `extra_occluders`), quantized camera offset, and viewport size.
         let sdf_key = if can_cache_keys && (has_solid_opaque || !has_glides) {
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             mix(&mut h, u64::from(view.is_some()));
@@ -5430,11 +6064,11 @@ impl WgpuCompositor {
             }
             mix(
                 &mut h,
-                ((offset.camera[0].to_bits() as u64) << 32) | offset.camera[1].to_bits() as u64,
+                ((sdf_cam_q[0] as u32 as u64) << 32) | (sdf_cam_q[1] as u32 as u64),
             );
             mix(
                 &mut h,
-                ((logical.x.get().to_bits() as u64) << 32) | logical.y.get().to_bits() as u64,
+                ((lw.to_bits() as u64) << 32) | lh.to_bits() as u64,
             );
             mix(&mut h, occ_hash);
             Some(h)
@@ -5442,37 +6076,15 @@ impl WgpuCompositor {
             None
         };
 
-        // Full CPU scene grid (`rgba` + `lights`) also depends on `cached_view_rev`,
-        // camera coordinates/z, `!has_glides`, and `extra_lights`.
+        // Full CPU scene grid (`rgba` + `lights`) depends on tile-snapped view key + quantized
+        // camera offset (and `!has_glides` so moving handheld lights update when throttled tick fires).
         let scene_key = if can_cache_keys && !has_glides {
             let mut h = sdf_key.unwrap_or(0xcbf2_9ce4_8422_2325u64);
-            mix(&mut h, u64::from(view.is_some()));
-            mix(&mut h, self.cached_view_rev);
+            mix(&mut h, gi_view_key);
             mix(
                 &mut h,
-                ((camera.cx as u32 as u64) << 32) | (camera.cy as u32 as u64),
+                ((offset.camera[0].to_bits() as u64) << 32) | offset.camera[1].to_bits() as u64,
             );
-            mix(
-                &mut h,
-                ((camera.rx as u32 as u64) << 32) | (camera.ry as u32 as u64),
-            );
-            mix(&mut h, camera.cz.map_or(u64::MAX, |z| z as u32 as u64));
-            mix(&mut h, extra_lights.len() as u64);
-            for l in extra_lights {
-                mix(
-                    &mut h,
-                    ((l.uv[0].to_bits() as u64) << 32) | l.uv[1].to_bits() as u64,
-                );
-                mix(&mut h, l.radius_uv.to_bits() as u64);
-                mix(
-                    &mut h,
-                    ((l.color[0].to_bits() as u64) << 32) | l.color[1].to_bits() as u64,
-                );
-                mix(
-                    &mut h,
-                    ((l.color[2].to_bits() as u64) << 32) | l.intensity.to_bits() as u64,
-                );
-            }
             Some(h)
         } else {
             None
@@ -5484,9 +6096,13 @@ impl WgpuCompositor {
                     cached.time_ms = now_ms;
                     cached.volumetric_beams = settings.volumetric_beams;
                     cached.dust_density = settings.dust_density;
+                    cached.gi_uv_offset = [0.0, 0.0];
                     cached.reuse_static_gi = false;
                     cached.scene_key = Some(sk);
                     cached.sdf_key = sdf_key;
+                    self.rc_grid.cached_gi_time_ms = now_ms;
+                    self.rc_grid.cached_gi_camera_px = current_camera_px;
+                    self.rc_grid.cached_gi_view_key = Some(gi_view_key);
                     return cached;
                 }
             }
@@ -5503,9 +6119,13 @@ impl WgpuCompositor {
         );
         grid.volumetric_beams = settings.volumetric_beams;
         grid.dust_density = settings.dust_density;
+        grid.gi_uv_offset = [0.0, 0.0];
         grid.scene_key = scene_key;
         grid.sdf_key = sdf_key;
         self.rc_grid.cached_cpu_key = scene_key;
+        self.rc_grid.cached_gi_time_ms = now_ms;
+        self.rc_grid.cached_gi_camera_px = current_camera_px;
+        self.rc_grid.cached_gi_view_key = can_cache_keys.then_some(gi_view_key);
         grid
     }
 
@@ -6078,12 +6698,26 @@ impl WgpuCompositor {
             self.cached_post_linear_bgs.clear();
         }
 
+        // Quantize `q_cam` and `eye_tile` cleanly to 0.25 logical px (well below 1 FogVis texel
+        // of 1.33–2.0 logical px) so -0.0/+0.0 and tiny sub-quarter-pixel float jitter never
+        // trigger redundant Pass-1 soft-ray DDA invalidations!
+        let q_cam_q = [
+            (q_cam[0] * 4.0).round() as i32,
+            (q_cam[1] * 4.0).round() as i32,
+        ];
+        let eye_q = [
+            (eye_tile[0] * 128.0).round() as i32,
+            (eye_tile[1] * 128.0).round() as i32,
+        ];
+        let fog_cam = [q_cam_q[0] as f32 * 0.25, q_cam_q[1] as f32 * 0.25];
+        let fog_eye = [eye_q[0] as f32 / 128.0, eye_q[1] as f32 / 128.0];
+
         let offset = self.stage_post_slot(
             post_slot_cursor,
             PostUniformRaw {
                 logical_size,
-                offset_xy: [-q_cam[0], -q_cam[1]],
-                p0: [eye_tile[0], eye_tile[1], fcols_f, frows_f],
+                offset_xy: [-fog_cam[0], -fog_cam[1]],
+                p0: [fog_eye[0], fog_eye[1], fcols_f, frows_f],
                 p1: [fog_mode, 32.0, 0.0, 0.0],
                 color: [1.0; 4],
             },
@@ -6094,8 +6728,8 @@ impl WgpuCompositor {
             vis_w,
             vis_h,
             [logical_size[0].to_bits(), logical_size[1].to_bits()],
-            [q_cam[0].to_bits(), q_cam[1].to_bits()],
-            [eye_tile[0].to_bits(), eye_tile[1].to_bits()],
+            q_cam_q,
+            eye_q,
             fog_mode.to_bits(),
         );
         // Pass 1: Compact noise-free soft-ray visibility mask (`Fog` -> `FogVis`), skipped when unchanged.
@@ -6429,9 +7063,10 @@ fn extract_prepared_static_units(ops: &[PreparedStaticOp], out: &mut Vec<StaticU
             PreparedStaticKind::GroupAnchor {
                 gid, parent_group, ..
             } => (true, Some(*gid), *parent_group),
-            PreparedStaticKind::Sprite { group, .. } | PreparedStaticKind::Relay { group, .. } => {
-                (false, *group, None)
-            }
+            PreparedStaticKind::Sprite { group, .. }
+            | PreparedStaticKind::Relay { group, .. }
+            | PreparedStaticKind::PendingSprite { group, .. }
+            | PreparedStaticKind::Empty { group } => (false, *group, None),
         };
         let belongs_to_open_unit = if open_stack.is_empty() {
             false
@@ -6998,71 +7633,131 @@ fn try_inline_trivial_group(
     }
 
     let is_std_src_over = |b: u8| b == 0 || b == BLEND_BUCKET_FORCE_NEAREST;
+    let is_pure_translation = |[ga, gb, _, gd, ge, _]: [f32; 6]| -> bool {
+        (ga - 1.0).abs() <= 1e-5
+            && gb.abs() <= 1e-5
+            && gd.abs() <= 1e-5
+            && (ge - 1.0).abs() <= 1e-5
+    };
+    let apply_group_transform_to_inst =
+        |inst: &mut SpriteInstanceCompact, pivot: [f32; 2], tr: [f32; 6]| {
+            let [ga, gb, gc, gd, ge, gf] = tr;
+            if is_pure_translation(tr) {
+                inst.pos_size[0] += gc;
+                inst.pos_size[1] += gf;
+                if inst.clip_rect[2] > inst.clip_rect[0] && inst.clip_rect[3] > inst.clip_rect[1] {
+                    inst.clip_rect[0] += gc;
+                    inst.clip_rect[1] += gf;
+                    inst.clip_rect[2] += gc;
+                    inst.clip_rect[3] += gf;
+                }
+                return;
+            }
+            let [sa, sb, sd, se] = inst.affine_abcd;
+            let [x, y, w, h] = inst.pos_size;
+            let cx = x + w * 0.5;
+            let cy = y + h * 0.5;
+            let dx = cx - pivot[0];
+            let dy = cy - pivot[1];
+            let new_cx = pivot[0] + (ga * dx + gb * dy) + gc;
+            let new_cy = pivot[1] + (gd * dx + ge * dy) + gf;
+            inst.pos_size[0] = new_cx - w * 0.5;
+            inst.pos_size[1] = new_cy - h * 0.5;
+            inst.affine_abcd = [
+                ga * sa + gb * sd,
+                ga * sb + gb * se,
+                gd * sa + ge * sd,
+                gd * sb + ge * se,
+            ];
+        };
+    let inst_cm_stages = |inst: &SpriteInstanceCompact| -> usize {
+        if inst.cm_index > 0 {
+            ((inst.cm_index >> 20) as usize) + 1
+        } else if inst.tint_rgba != 0xFFFF_FFFF {
+            1
+        } else {
+            0
+        }
+    };
+    let append_cm_run_to_inst =
+        |inst: &mut SpriteInstanceCompact, run: &[ColorMatrixGpu], cms: &mut Vec<ColorMatrixGpu>| {
+            let start = (cms.len() as u32) + 1;
+            let mut count = 0u32;
+            if inst.cm_index > 0 {
+                let src_start = ((inst.cm_index & 0xFFFFF) - 1) as usize;
+                let src_len = ((inst.cm_index >> 20) as usize) + 1;
+                for k in 0..src_len {
+                    let existing = cms[src_start + k];
+                    cms.push(existing);
+                    count += 1;
+                }
+            } else if inst.tint_rgba != 0xFFFF_FFFF {
+                cms.push(tint_rgba_to_cm(inst.tint_rgba));
+                count += 1;
+            }
+            for &cm in run {
+                cms.push(cm);
+                count += 1;
+            }
+            if count > 0 {
+                inst.tint_rgba = 0xFFFF_FFFF;
+                inst.cm_index = start | ((count - 1) << 20);
+            }
+        };
 
     // 1-sprite group fast path: no child-to-child overlap exists, so `alpha`, `transform`,
-    // `blend`, and `ColorRun::One` can fold directly into the single `SpriteInstanceCompact`.
+    // `blend`, and `composed_cm` (`ColorRun::One` or `ColorRun::Many`) fold directly into
+    // the single `SpriteInstanceCompact` (0 extra RenderPasses!).
     if group.items.len() == 1 {
         if let PlaneDrawItem::Sprites {
             blend_bucket,
             range,
         } = &group.items[0]
         {
-            if range.end == range.start.saturating_add(1) && is_std_src_over(*blend_bucket) {
+            let base_blend = *blend_bucket & !BLEND_BUCKET_FORCE_NEAREST;
+            // Inside a fresh transparent group target (`dst == 0`), both BLEND_NORMAL (0) and
+            // BLEND_ADD (1) write identical premultiplied pixels (`src + 0 == src`).
+            if range.end == range.start.saturating_add(1) && base_blend <= 1 {
                 let idx = range.start as usize;
                 if let Some(inst) = instances.get(idx) {
                     let has_clip = inst.clip_rect[2] > inst.clip_rect[0]
                         && inst.clip_rect[3] > inst.clip_rect[1];
-                    let transform_ok = group.transform.is_none() || !has_clip;
+                    let transform_ok = match group.transform {
+                        None => true,
+                        Some(tr) => !has_clip || is_pure_translation(tr),
+                    };
                     let child_alpha = f32::from_bits(inst.alpha_bits);
                     let color_ok = match &group.composed_cm {
                         None => true,
-                        Some(ColorRun::Many(_)) => false,
-                        Some(ColorRun::One(cm)) => {
-                            // Never inline non-zero alpha offset (which would paint empty pixels
-                            // across the group scissor rect), and only fold `cm` ahead of
-                            // `child_alpha` when `child_alpha == 1` or `cm` commutes with alpha.
-                            cm.cm_offset[3].abs() <= 1e-5
-                                && inst.cm_index == 0
-                                && (child_alpha >= 0.999 || cm_commutes_with_alpha(cm))
+                        Some(run) => {
+                            let slice = run.as_slice();
+                            inst_cm_stages(inst) + slice.len() <= 4096
+                                && slice.iter().all(|cm| {
+                                    // Never inline non-zero alpha offset (which would paint empty
+                                    // pixels across the group scissor rect), and only fold `cm`
+                                    // ahead of `child_alpha` when `child_alpha == 1` or `cm`
+                                    // commutes with alpha.
+                                    cm.cm_offset[3].abs() <= 1e-5
+                                        && (child_alpha >= 0.999 || cm_commutes_with_alpha(cm))
+                                })
                         }
                     };
                     if transform_ok && color_ok {
                         let inst = &mut instances[idx];
-                        if let Some(ColorRun::One(cm)) = &group.composed_cm {
-                            if inst.tint_rgba == 0xFFFF_FFFF {
-                                let cm_idx = (cms.len() as u32) + 1;
-                                cms.push(*cm);
-                                inst.cm_index = cm_idx;
-                            } else {
-                                let start = (cms.len() as u32) + 1;
-                                cms.push(tint_rgba_to_cm(inst.tint_rgba));
-                                cms.push(*cm);
-                                inst.tint_rgba = 0xFFFF_FFFF;
-                                inst.cm_index = start | (1u32 << 20);
-                            }
+                        if let Some(run) = &group.composed_cm {
+                            append_cm_run_to_inst(inst, run.as_slice(), cms);
                         }
-                        if let Some([ga, gb, gc, gd, ge, gf]) = group.transform {
-                            let [sa, sb, sd, se] = inst.affine_abcd;
-                            let [x, y, w, h] = inst.pos_size;
-                            let cx = x + w * 0.5;
-                            let cy = y + h * 0.5;
-                            let dx = cx - group.pivot[0];
-                            let dy = cy - group.pivot[1];
-                            let new_cx = group.pivot[0] + (ga * dx + gb * dy) + gc;
-                            let new_cy = group.pivot[1] + (gd * dx + ge * dy) + gf;
-                            inst.pos_size[0] = new_cx - w * 0.5;
-                            inst.pos_size[1] = new_cy - h * 0.5;
-                            inst.affine_abcd = [
-                                ga * sa + gb * sd,
-                                ga * sb + gb * se,
-                                gd * sa + ge * sd,
-                                gd * sb + ge * se,
-                            ];
+                        if let Some(tr) = group.transform {
+                            apply_group_transform_to_inst(inst, group.pivot, tr);
                         }
-                        let combined_alpha = (child_alpha * group.alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                        let combined_alpha =
+                            (child_alpha * group.alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
                         inst.alpha_bits = combined_alpha.to_bits();
                         let force_nearest = *blend_bucket & BLEND_BUCKET_FORCE_NEAREST;
-                        if let PlaneDrawItem::Sprites { blend_bucket: b, .. } = &mut group.items[0] {
+                        if let PlaneDrawItem::Sprites {
+                            blend_bucket: b, ..
+                        } = &mut group.items[0]
+                        {
                             *b = blend_mode_pipeline_index(group.blend) | force_nearest;
                         }
                         return true;
@@ -7072,45 +7767,101 @@ fn try_inline_trivial_group(
         }
     }
 
-    if group.transform.is_some() || group.blend >= 2 || group.alpha < 0.999 {
+    if group.blend >= 2 || group.alpha < 0.999 {
         return false;
     }
     match &group.composed_cm {
         None => {
-            // Only inline when every direct child uses standard src-over blending (so nested
-            // BLEND_ADD / BLEND_MULTIPLY overlays still isolate inside the group alpha if any).
-            let all_std_src_over = group.items.iter().all(|it| match it {
-                PlaneDrawItem::Sprites { blend_bucket, .. } => is_std_src_over(*blend_bucket),
-                PlaneDrawItem::Group(_) | PlaneDrawItem::Relay { .. } => false,
-            });
-            all_std_src_over
+            if let Some(tr) = group.transform {
+                let pure_tr = is_pure_translation(tr);
+                let can_transform_all = group.items.iter().all(|it| match it {
+                    PlaneDrawItem::Sprites {
+                        blend_bucket,
+                        range,
+                    } => {
+                        is_std_src_over(*blend_bucket)
+                            && range.clone().all(|idx| {
+                                instances.get(idx as usize).is_some_and(|s| {
+                                    pure_tr
+                                        || !(s.clip_rect[2] > s.clip_rect[0]
+                                            && s.clip_rect[3] > s.clip_rect[1])
+                                })
+                            })
+                    }
+                    PlaneDrawItem::Group(_) | PlaneDrawItem::Relay { .. } => false,
+                });
+                if !can_transform_all {
+                    return false;
+                }
+                for it in &group.items {
+                    if let PlaneDrawItem::Sprites { range, .. } = it {
+                        for idx in range.clone() {
+                            apply_group_transform_to_inst(
+                                &mut instances[idx as usize],
+                                group.pivot,
+                                tr,
+                            );
+                        }
+                    }
+                }
+                true
+            } else {
+                // Src-over with `alpha >= 0.999`, identity transform, and no color matrix is
+                // strictly associative across standard src-over sprites, src-over relays, and
+                // nested src-over non-target groups!
+                group.items.iter().all(|it| match it {
+                    PlaneDrawItem::Sprites { blend_bucket, .. } => is_std_src_over(*blend_bucket),
+                    PlaneDrawItem::Relay { blend, .. } => *blend <= 1,
+                    PlaneDrawItem::Group(cg) => cg.blend <= 1 && cg.target.is_none(),
+                })
+            }
         }
         Some(ColorRun::Many(_)) => false,
         Some(ColorRun::One(cm)) => {
             if !is_pure_linear_rgb_tint_cm(cm) {
                 return false;
             }
+            let pure_tr = group.transform.map_or(true, is_pure_translation);
             let can_distribute = group.items.iter().all(|it| match it {
                 PlaneDrawItem::Sprites {
                     blend_bucket,
                     range,
                 } => {
                     is_std_src_over(*blend_bucket)
-                        && range
-                            .clone()
-                            .all(|idx| instances.get(idx as usize).is_some_and(|s| s.cm_index == 0))
+                        && range.clone().all(|idx| {
+                            instances.get(idx as usize).is_some_and(|s| {
+                                inst_cm_stages(s) + 1 <= 4096
+                                    && (pure_tr
+                                        || !(s.clip_rect[2] > s.clip_rect[0]
+                                            && s.clip_rect[3] > s.clip_rect[1]))
+                            })
+                        })
                 }
                 PlaneDrawItem::Group(_) | PlaneDrawItem::Relay { .. } => false,
             });
             if !can_distribute {
                 return false;
             }
-            let cm_idx = (cms.len() as u32) + 1;
-            cms.push(*cm);
+            let mut shared_cm_idx: Option<u32> = None;
+            let tr_opt = group.transform;
+            let pivot = group.pivot;
             for it in &group.items {
                 if let PlaneDrawItem::Sprites { range, .. } = it {
                     for idx in range.clone() {
-                        instances[idx as usize].cm_index = cm_idx;
+                        let inst = &mut instances[idx as usize];
+                        if inst.cm_index == 0 && inst.tint_rgba == 0xFFFF_FFFF {
+                            let cm_idx = *shared_cm_idx.get_or_insert_with(|| {
+                                let slot = (cms.len() as u32) + 1;
+                                cms.push(*cm);
+                                slot
+                            });
+                            inst.cm_index = cm_idx;
+                        } else {
+                            append_cm_run_to_inst(inst, &[*cm], cms);
+                        }
+                        if let Some(tr) = tr_opt {
+                            apply_group_transform_to_inst(inst, pivot, tr);
+                        }
                     }
                 }
             }
@@ -9134,6 +9885,7 @@ mod tests {
                 vis_y: 320.0,
             },
             kind: PreparedStaticKind::Sprite {
+                cached_op_idx: 0,
                 id,
                 icon: icon.to_string(),
                 state: state.to_string(),
@@ -9480,6 +10232,8 @@ mod tests {
             );
             self.icon_to_sheet.clear();
             self.resolved_sheets.clear();
+            self.free_sheet_slots.clear();
+            self.unresolved_static_indices.clear();
             self.prepared_static_ops.clear();
             self.mp_scratch.prepared_static_units.clear();
             self.mp_scratch.prepared_static_unit_order.clear();
@@ -10412,6 +11166,7 @@ mod tests {
                 let overlap_key = draw_op_overlap_key(op, 0.0);
                 let kind = if op.group_anchor {
                     PreparedStaticKind::GroupAnchor {
+                        cached_op_idx: i,
                         gid: op.group.unwrap(),
                         parent_group: op.parent_group,
                         id: op.id,
@@ -10430,6 +11185,7 @@ mod tests {
                     }
                 } else {
                     PreparedStaticKind::Sprite {
+                        cached_op_idx: i,
                         id: op.id,
                         icon: op.icon.clone(),
                         state: op.state.clone(),
@@ -10502,6 +11258,8 @@ mod tests {
                                 expanded.push(state.clone());
                             }
                             PreparedStaticKind::Relay { .. } => expanded.push("relay".into()),
+                            PreparedStaticKind::PendingSprite { .. }
+                            | PreparedStaticKind::Empty { .. } => {}
                         }
                     }
                 }
@@ -11237,5 +11995,359 @@ mod tests {
             2.0,
             4
         ));
+    }
+
+    #[test]
+    fn try_inline_trivial_group_handles_multi_sprite_affine_and_single_sprite_color_chain() {
+        let tint_red = ColorMatrixGpu::from_byond_matrix(&[
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.5, 0.0, 0.0,
+            0.0, 0.0, 0.5, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 0.0,
+        ]);
+        let tint_blue = ColorMatrixGpu::from_byond_matrix(&[
+            0.5, 0.0, 0.0, 0.0,
+            0.0, 0.5, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 0.0,
+        ]);
+
+        // 1. Single-sprite group with existing non-white `tint_rgba`, `ColorRun::Many`,
+        //    `clip_rect`, and pure translation -> inlines & chains sprite tint + 2 group matrices!
+        let mut s_instances = vec![SpriteInstanceCompact {
+            pos_size: [10.0, 20.0, 32.0, 32.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            affine_abcd: [1.0, 0.0, 0.0, 1.0],
+            clip_rect: [10.0, 20.0, 26.0, 36.0],
+            tint_rgba: crate::render::pipeline::pack_rgba8_unorm(0.8, 0.9, 1.0, 1.0),
+            atlas_layer: 0,
+            cm_index: 0,
+            alpha_bits: 1.0f32.to_bits(),
+        }];
+        let mut s_cms = Vec::new();
+        let mut s_group = PlaneGroupItem {
+            alpha: 0.6,
+            blend: 0,
+            composed_cm: Some(ColorRun::Many(vec![tint_red, tint_blue].into())),
+            transform: Some([1.0, 0.0, 5.0, 0.0, 1.0, -3.0]),
+            pivot: [16.0, 16.0],
+            origin_xy: [0.0, 0.0],
+            filters: Vec::new(),
+            target: None,
+            items: vec![PlaneDrawItem::Sprites {
+                blend_bucket: 0,
+                range: 0..1,
+            }],
+        };
+        assert!(try_inline_trivial_group(&mut s_group, &mut s_instances, &mut s_cms));
+        // 1 converted tint_rgba matrix + 2 group matrices = 3 chained matrices (start=1, count-1=2).
+        assert_eq!(s_cms.len(), 3);
+        assert_eq!(s_instances[0].cm_index & 0x000F_FFFF, 1);
+        assert_eq!((s_instances[0].cm_index >> 20) + 1, 3);
+        assert_eq!(s_instances[0].tint_rgba, 0xFFFF_FFFF);
+        assert_eq!(s_instances[0].pos_size, [15.0, 17.0, 32.0, 32.0]);
+        assert_eq!(s_instances[0].clip_rect, [15.0, 17.0, 31.0, 33.0]);
+        assert!((f32::from_bits(s_instances[0].alpha_bits) - 0.6).abs() < 1e-5);
+
+        // 2. Multi-sprite opaque (`alpha >= 0.999`) group with rotation + translation around pivot
+        //    and linear RGB tint inlines both sprites directly into parent pass!
+        let mut m_instances = vec![
+            SpriteInstanceCompact {
+                pos_size: [32.0, 0.0, 32.0, 32.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                affine_abcd: [1.0, 0.0, 0.0, 1.0],
+                clip_rect: [0.0; 4],
+                tint_rgba: 0xFFFF_FFFF,
+                atlas_layer: 0,
+                cm_index: 0,
+                alpha_bits: 1.0f32.to_bits(),
+            },
+            SpriteInstanceCompact {
+                pos_size: [0.0, 32.0, 32.0, 32.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                affine_abcd: [1.0, 0.0, 0.0, 1.0],
+                clip_rect: [0.0; 4],
+                tint_rgba: 0xFFFF_FFFF,
+                atlas_layer: 0,
+                cm_index: 0,
+                alpha_bits: 1.0f32.to_bits(),
+            },
+        ];
+        let mut m_cms = Vec::new();
+        let mut m_group = PlaneGroupItem {
+            alpha: 1.0,
+            blend: 0,
+            composed_cm: Some(ColorRun::One(tint_red)),
+            transform: Some([0.0, -1.0, 4.0, 1.0, 0.0, -2.0]),
+            pivot: [16.0, 16.0],
+            origin_xy: [0.0, 0.0],
+            filters: Vec::new(),
+            target: None,
+            items: vec![PlaneDrawItem::Sprites {
+                blend_bucket: 0,
+                range: 0..2,
+            }],
+        };
+        assert!(try_inline_trivial_group(&mut m_group, &mut m_instances, &mut m_cms));
+        assert_eq!(m_cms.len(), 1);
+        assert_eq!(m_instances[0].affine_abcd, [0.0, -1.0, 1.0, 0.0]);
+        assert_eq!(m_instances[1].affine_abcd, [0.0, -1.0, 1.0, 0.0]);
+        assert_eq!(m_instances[0].cm_index, 1);
+        assert_eq!(m_instances[1].cm_index, 1);
+    }
+
+    #[test]
+    fn inline_simple_sprite_targets_reuses_scratch_and_avoids_copying_untouched_instances() {
+        let mut scratch = planes::InlineTargetScratch::default();
+        let masters = HashMap::new();
+        let mk_inst = |x: f32| SpriteInstanceCompact {
+            pos_size: [x, 0.0, 32.0, 32.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            affine_abcd: [1.0, 0.0, 0.0, 1.0],
+            clip_rect: [0.0; 4],
+            tint_rgba: 0xFFFF_FFFF,
+            atlas_layer: 0,
+            cm_index: 0,
+            alpha_bits: 1.0f32.to_bits(),
+        };
+
+        // 100 untouched sprites in plane 0 + 1 simple target producer in plane 1 + 1 relay in plane 2.
+        let mut instances: Vec<SpriteInstanceCompact> = (0..101).map(|i| mk_inst(i as f32)).collect();
+        let mut cms = Vec::new();
+        let mut plane_items: HashMap<i32, Vec<PlaneDrawItem>> = HashMap::new();
+        plane_items.insert(
+            0,
+            vec![PlaneDrawItem::Sprites {
+                blend_bucket: 0,
+                range: 0..100,
+            }],
+        );
+        plane_items.insert(
+            1,
+            vec![PlaneDrawItem::Group(Box::new(PlaneGroupItem {
+                alpha: 1.0,
+                blend: 0,
+                composed_cm: None,
+                transform: None,
+                pivot: [16.0, 16.0],
+                origin_xy: [0.0, 0.0],
+                filters: Vec::new(),
+                target: Some("*simple_star".into()),
+                items: vec![PlaneDrawItem::Sprites {
+                    blend_bucket: 0,
+                    range: 100..101,
+                }],
+            }))],
+        );
+        plane_items.insert(
+            2,
+            vec![PlaneDrawItem::Relay {
+                source_target: "*simple_star".into(),
+                blend: 0,
+                alpha: 0.5,
+                composed_cm: None,
+                offset_xy: [12.0, -4.0],
+                pivot: [16.0, 16.0],
+                transform: None,
+                is_fullscreen: false,
+            }],
+        );
+
+        let rewrote = planes::inline_simple_sprite_targets_impl(
+            &masters,
+            &mut plane_items,
+            &mut instances,
+            &mut cms,
+            &mut scratch,
+        );
+        assert!(rewrote);
+        // Untouched 0..100 range stays untouched in place; producer group removed; relay rewritten to 101..102!
+        assert!(matches!(
+            plane_items[&0].as_slice(),
+            [PlaneDrawItem::Sprites {
+                blend_bucket: 0,
+                range
+            }] if *range == (0..100)
+        ));
+        assert!(plane_items[&1].is_empty());
+        assert_eq!(instances.len(), 102);
+        assert!((instances[101].pos_size[0] - 112.0).abs() < 1e-4);
+        assert!((instances[101].pos_size[1] - (-4.0)).abs() < 1e-4);
+        assert!((f32::from_bits(instances[101].alpha_bits) - 0.5).abs() < 1e-5);
+        assert!(scratch.producer_counts.capacity() > 0);
+        // Second call with no remaining targets short-circuits cleanly without modifying instances.
+        assert!(!planes::inline_simple_sprite_targets_impl(
+            &masters,
+            &mut plane_items,
+            &mut instances,
+            &mut cms,
+            &mut scratch,
+        ));
+        assert_eq!(instances.len(), 102);
+    }
+
+    #[test]
+    fn incremental_asset_resolution_selective_layer_eviction_and_xray_fog_skip() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 160, 160);
+        let assets = AssetManager::new(16);
+
+        let mk_sheet = |path: &str, rgb: [u8; 3]| crate::scene::DecodedSpriteSheet {
+            path: path.to_string(),
+            width: 32,
+            height: 32,
+            rgba: [rgb[0], rgb[1], rgb[2], 255].repeat(32 * 32),
+            meta: crate::scene::DmiMetadata {
+                version: "4.0".to_string(),
+                width: 32,
+                height: 32,
+                states: Default::default(),
+                total_frames: 1,
+            },
+        };
+        assets.insert_sheet(mk_sheet("icons/turf/loaded.dmi", [40, 160, 80]));
+
+        let mut view = make_test_view(
+            10,
+            10,
+            vec![
+                AtomRow {
+                    id: 1,
+                    x: 10,
+                    y: 10,
+                    rank: 0,
+                    name: "floor".into(),
+                    app: Arc::new(App {
+                        i: Some("icons/turf/loaded.dmi".into()),
+                        p: Some(-2),
+                        l: Some(2.0),
+                        ..Default::default()
+                    }),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                },
+                AtomRow {
+                    id: 2,
+                    x: 11,
+                    y: 10,
+                    rank: 0,
+                    name: "pending_wall".into(),
+                    app: Arc::new(App {
+                        i: Some("icons/turf/streaming.dmi".into()),
+                        p: Some(-2),
+                        l: Some(2.1),
+                        ..Default::default()
+                    }),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                },
+            ],
+            Vec::new(),
+        );
+        // Full X-ray ghost sight flags (SEE_TURFS | SEE_OBJS | SEE_MOBS).
+        view.sight_flags = 4 | 8 | 16;
+
+        let mut cam = CameraFollow::new(false);
+        cam.on_view(&view, 0.0);
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = true;
+        settings.smooth_lighting = false;
+        settings.radiance_cascades = false;
+        let dpi = DpiScale::new(1.0);
+
+        // Frame 1: `loaded.dmi` bakes into Sprite; `streaming.dmi` stays PendingSprite; FogGrid skipped!
+        comp.notify_view_revision(1);
+        let mut enc1 = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        comp.render_scene_with_extras(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc1,
+            Some(&view),
+            &cam,
+            &assets,
+            &settings,
+            dpi,
+            0.0,
+            0.0,
+            None,
+        );
+        gpu.queue.submit(Some(enc1.finish()));
+        assert!(
+            comp.cached_fog_grid.is_none(),
+            "x-ray ghost without smooth_lighting/GI must skip FogGrid rebuild"
+        );
+        assert_eq!(comp.unresolved_static_indices.len(), 1);
+        assert!(comp.icon_to_sheet.contains_key("icons/turf/loaded.dmi"));
+        assert!(!comp.icon_to_sheet.contains_key("icons/turf/streaming.dmi"));
+
+        // Frame 2: `streaming.dmi` arrives (assets_rev bumps, view_rev unchanged -> incremental resolve!).
+        assets.insert_sheet(mk_sheet("icons/turf/streaming.dmi", [200, 60, 60]));
+        let mut enc2 = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        comp.render_scene_with_extras(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc2,
+            Some(&view),
+            &cam,
+            &assets,
+            &settings,
+            dpi,
+            16.0,
+            0.16,
+            None,
+        );
+        gpu.queue.submit(Some(enc2.finish()));
+        assert!(
+            comp.unresolved_static_indices.is_empty(),
+            "incremental resolution must resolve pending op on assets_rev bump"
+        );
+        assert!(comp.icon_to_sheet.contains_key("icons/turf/streaming.dmi"));
+        assert_eq!(
+            comp.prepared_static_ops
+                .iter()
+                .filter(|op| matches!(op.kind, PreparedStaticKind::Sprite { .. }))
+                .count(),
+            2
+        );
+
+        // Selective per-layer eviction: mark op[1] + its sheet on synthetic layer 5, evict ONLY layer 5,
+        // and verify op[0] & `loaded.dmi` stay resident & baked without full rebuild!
+        let streaming_slot = comp.icon_to_sheet["icons/turf/streaming.dmi"];
+        comp.resolved_sheets[streaming_slot].region.layer = 5;
+        if let PreparedStaticKind::Sprite { atlas_layer, .. } = &mut comp.prepared_static_ops[1].kind {
+            *atlas_layer = 5;
+        }
+        comp.invalidate_evicted_atlas_layers(false, 1u64 << 5);
+        assert!(
+            !comp.prepared_static_dirty,
+            "selective single-layer eviction must not force full prepared_static_dirty rebuild"
+        );
+        assert!(comp.icon_to_sheet.contains_key("icons/turf/loaded.dmi"));
+        assert!(!comp.icon_to_sheet.contains_key("icons/turf/streaming.dmi"));
+        assert!(matches!(
+            comp.prepared_static_ops[0].kind,
+            PreparedStaticKind::Sprite { .. }
+        ));
+        assert!(matches!(
+            comp.prepared_static_ops[1].kind,
+            PreparedStaticKind::PendingSprite { .. }
+        ));
+        assert_eq!(comp.unresolved_static_indices, vec![1]);
     }
 }

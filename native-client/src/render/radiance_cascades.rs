@@ -69,6 +69,9 @@ pub struct RadianceSceneGrid {
     pub volumetric_beams: bool,
     pub dust_density: f32,
     pub(super) reuse_static_gi: bool,
+    /// Normalized UV shift `(cur_camera_px - cached_gi_camera_px) / logical_size` for
+    /// world-anchored reuse of cached GI cascades during sub-pixel camera glides.
+    pub(super) gi_uv_offset: [f32; 2],
     /// Optional content key for `rgba` (explicit lights + wall occluders); when unchanged
     /// across frames, GPU `scene_tex` upload is skipped.
     pub(super) scene_key: Option<u64>,
@@ -116,7 +119,7 @@ pub struct RadianceCompositeUniform {
     pub camera_px: [f32; 2],
     pub time_s: f32,
     pub beams: u32,
-    pub _pad: [f32; 2],
+    pub gi_uv_offset: [f32; 2],
 }
 
 /// Build the `256 × 256` scene emissive & opacity grid directly from a live `DecodedView`
@@ -154,6 +157,9 @@ pub(super) struct SceneGridScratch {
     accum: Vec<[f32; 4]>,
     pub cached: Option<RadianceSceneGrid>,
     pub cached_cpu_key: Option<u64>,
+    pub cached_gi_view_key: Option<u64>,
+    pub cached_gi_time_ms: f64,
+    pub cached_gi_camera_px: [f32; 2],
 }
 
 impl SceneGridScratch {
@@ -515,6 +521,7 @@ impl SceneGridScratch {
             volumetric_beams: false,
             dust_density: 1.,
             reuse_static_gi: false,
+            gi_uv_offset: [0.0, 0.0],
             scene_key: None,
             sdf_key: None,
             camera_px: [
@@ -1756,7 +1763,7 @@ impl RadianceCascadesPass {
             camera_px: grid.camera_px,
             time_s: (grid.time_ms * 0.001) as f32,
             beams: u32::from(has_active_beams),
-            _pad: [0.0; 2],
+            gi_uv_offset: grid.gi_uv_offset,
         };
         queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
 

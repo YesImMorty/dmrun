@@ -92,53 +92,113 @@ export function expandOrder(previous: number[], runs: (number | [number, number]
   return next;
 }
 
+type RowTuple = [number, ...unknown[]];
+
+/** Lightweight immutable overlay over a base row Map so small pose or in-place
+ * delta updates avoid cloning a 5,000-entry Map while keeping prior snapshots intact. */
+class OverlayRowMap<T extends RowTuple> implements ReadonlyMap<number, T> {
+  constructor(readonly base: Map<number, T>, readonly overrides: Map<number, T>) {}
+  get size(): number { return this.base.size; }
+  has(key: number): boolean { return this.overrides.has(key) || this.base.has(key); }
+  get(key: number): T | undefined { return this.overrides.get(key) ?? this.base.get(key); }
+  *entries(): MapIterator<[number, T]> {
+    for (const [k, v] of this.base) yield [k, this.overrides.get(k) ?? v];
+  }
+  keys(): MapIterator<number> { return this.base.keys(); }
+  *values(): MapIterator<T> {
+    for (const [k, v] of this.base) yield this.overrides.get(k) ?? v;
+  }
+  [Symbol.iterator](): MapIterator<[number, T]> { return this.entries(); }
+  forEach(callbackfn: (value: T, key: number, map: ReadonlyMap<number, T>) => void, thisArg?: unknown): void {
+    for (const [k, v] of this.base) callbackfn.call(thisArg, this.overrides.get(k) ?? v, k, this);
+  }
+}
+
+function patchRowIndex<T extends RowTuple>(
+  prev: ReadonlyMap<number, T>,
+  updates: Map<number, T>,
+): ReadonlyMap<number, T> {
+  if (prev instanceof OverlayRowMap) {
+    if (prev.overrides.size + updates.size <= 64) {
+      const merged = new Map(prev.overrides);
+      let allInBase = true;
+      for (const [id, row] of updates) {
+        if (!prev.base.has(id)) { allInBase = false; break; }
+        merged.set(id, row);
+      }
+      if (allInBase) return new OverlayRowMap(prev.base, merged);
+    }
+    const flat = new Map<number, T>();
+    for (const [k, v] of prev.base) flat.set(k, prev.overrides.get(k) ?? v);
+    for (const [id, row] of updates) flat.set(id, row);
+    return flat;
+  }
+  if (prev instanceof Map && updates.size <= 64) {
+    let allInBase = true;
+    for (const id of updates.keys()) {
+      if (!prev.has(id)) { allInBase = false; break; }
+    }
+    if (allInBase) return new OverlayRowMap(prev, updates);
+  }
+  const flat = new Map(prev);
+  for (const [id, row] of updates) flat.set(id, row);
+  return flat;
+}
+
 const canonicalOrders = new WeakMap<object, readonly number[]>();
-const rowIndices = new WeakMap<readonly [number, ...unknown[]][], Map<number, [number, ...unknown[]]>>();
+const rowIndices = new WeakMap<readonly RowTuple[], ReadonlyMap<number, RowTuple>>();
 
 /** Shared per-array `id -> row` index so delta application, departing-edge
  * pruning, hover hit-testing, and moving-light resolution never rebuild
  * redundant 3,000-entry Maps/Sets on every ghost step. */
 export function atomRowMap(atoms: readonly Atom[]): ReadonlyMap<number, Atom> {
-  let map = rowIndices.get(atoms) as Map<number, Atom> | undefined;
+  let map = rowIndices.get(atoms) as ReadonlyMap<number, Atom> | undefined;
   if (!map) {
-    map = new Map<number, Atom>();
-    for (let i = 0; i < atoms.length; i++) map.set(atoms[i][0], atoms[i]);
-    rowIndices.set(atoms, map);
+    const built = new Map<number, Atom>();
+    for (let i = 0; i < atoms.length; i++) built.set(atoms[i][0], atoms[i]);
+    rowIndices.set(atoms, built);
+    map = built;
   }
   return map;
 }
 
 // Reconstruct an ordered view from changed rows and the server's current ID
 // order. A missing ID means the stream did not start with a full view.
-export function applyRows<T extends [number, ...unknown[]]>(previous: T[], changes: T[], order: number[]): T[] {
+export function applyRows<T extends RowTuple>(previous: T[], changes: T[], order: number[]): T[] {
   const known = canonicalOrders.get(previous);
   if (known && (known === order || (order.length === known.length && order.every((id, i) => id === known[i])))) {
     if (!changes.length) return previous;
     const changed = new Map<number, T>();
-    for (const row of changes) changed.set(row[0], row);
-    const next = previous.map(row => changed.get(row[0]) ?? row);
-    canonicalOrders.set(next, order);
-    const prevMap = rowIndices.get(previous);
-    if (prevMap) {
-      const nextMap = new Map(prevMap);
-      for (const [id, row] of changed) nextMap.set(id, row);
-      rowIndices.set(next, nextMap);
+    for (let i = 0; i < changes.length; i++) changed.set(changes[i][0], changes[i]);
+    const next = previous.slice();
+    for (let i = 0; i < next.length; i++) {
+      const replacement = changed.get(next[i][0]);
+      if (replacement !== undefined) next[i] = replacement;
     }
+    canonicalOrders.set(next, order);
+    const prevMap = rowIndices.get(previous) as ReadonlyMap<number, T> | undefined;
+    if (prevMap) rowIndices.set(next, patchRowIndex(prevMap, changed));
     return next;
   }
-  const prevMap = rowIndices.get(previous);
-  const rows = prevMap ? new Map(prevMap) : new Map<number, [number, ...unknown[]]>();
-  if (!prevMap) {
-    for (let i = 0; i < previous.length; i++) rows.set(previous[i][0], previous[i]);
+  let baseMap = rowIndices.get(previous);
+  if (!baseMap) {
+    const built = new Map<number, RowTuple>();
+    for (let i = 0; i < previous.length; i++) built.set(previous[i][0], previous[i]);
+    if (previous.length >= 64) rowIndices.set(previous, built);
+    baseMap = built;
   }
-  for (let i = 0; i < changes.length; i++) rows.set(changes[i][0], changes[i]);
+  let changesMap: Map<number, T> | undefined;
+  if (changes.length) {
+    changesMap = new Map<number, T>();
+    for (let i = 0; i < changes.length; i++) changesMap.set(changes[i][0], changes[i]);
+  }
   const next = new Array<T>(order.length);
   const trackIndex = order.length >= 64;
-  const nextMap = trackIndex ? new Map<number, [number, ...unknown[]]>() : undefined;
+  const nextMap = trackIndex ? new Map<number, RowTuple>() : undefined;
   let identical = order.length === previous.length;
   for (let i = 0; i < order.length; i++) {
     const id = order[i];
-    const row = rows.get(id) as T | undefined;
+    const row = (changesMap?.get(id) ?? baseMap.get(id)) as T | undefined;
     if (!row) throw new Error(`view delta references unknown object ${id}`);
     next[i] = row;
     if (nextMap) nextMap.set(id, row);
@@ -156,15 +216,22 @@ export function applyRows<T extends [number, ...unknown[]]>(previous: T[], chang
 
 export function applyPoses(atoms: Atom[], poses: PoseDelta[] | undefined): Atom[] {
   if (!poses?.length) return atoms;
+  const prevMap = rowIndices.get(atoms) as ReadonlyMap<number, Atom> | undefined;
   const byId = new Map<number, PoseDelta>();
-  for (const p of poses) byId.set(p[0], p);
-  let changed = false;
-  const prevMap = rowIndices.get(atoms);
-  const nextMap = prevMap ? new Map(prevMap) : undefined;
-  const next = atoms.map((row) => {
+  let anyMatch = !prevMap;
+  for (let i = 0; i < poses.length; i++) {
+    const p = poses[i];
+    byId.set(p[0], p);
+    if (!anyMatch && prevMap!.has(p[0])) anyMatch = true;
+  }
+  if (!anyMatch) return atoms;
+  let next: Atom[] | undefined;
+  const updates = prevMap ? new Map<number, Atom>() : undefined;
+  for (let i = 0; i < atoms.length; i++) {
+    const row = atoms[i];
     const p = byId.get(row[0]);
-    if (!p) return row;
-    changed = true;
+    if (!p) continue;
+    if (!next) next = atoms.slice();
     const [, x, y, sx, sy, dir, glide] = p;
     const oldApp = row[5] ?? {};
     const oldStep = oldApp.step ?? [0, 0];
@@ -178,16 +245,16 @@ export function applyPoses(atoms: Atom[], poses: PoseDelta[] | undefined): Atom[
     const updated: Atom = [row[0], x, y, row[3], row[4], app];
     if (row.length > 7) {
       updated[6] = glide;
-      for (let i = 7; i < row.length; i++) (updated as unknown[])[i] = (row as unknown[])[i];
+      for (let j = 7; j < row.length; j++) (updated as unknown[])[j] = (row as unknown[])[j];
     } else if (glide !== 0) {
       updated[6] = glide;
     }
-    if (nextMap) nextMap.set(updated[0], updated);
-    return updated;
-  });
-  if (!changed) return atoms;
+    next[i] = updated;
+    if (updates) updates.set(updated[0], updated);
+  }
+  if (!next) return atoms;
   const known = canonicalOrders.get(atoms);
   if (known) canonicalOrders.set(next, known);
-  if (nextMap) rowIndices.set(next, nextMap);
+  if (prevMap && updates) rowIndices.set(next, patchRowIndex(prevMap, updates));
   return next;
 }

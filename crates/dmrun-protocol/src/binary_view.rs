@@ -298,6 +298,270 @@ pub struct BinaryApp {
     pub extra_json: Option<String>,
 }
 
+impl BinaryApp {
+    /// Deterministic, zero-allocation structural hash across all appearance fields.
+    ///
+    /// Normalizes `-0.0` to `+0.0` so equal `BinaryApp` values always hash identically.
+    pub fn hash_canonical<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+
+        #[inline]
+        fn hash_f32<H: std::hash::Hasher>(v: f32, state: &mut H) {
+            let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+            bits.hash(state);
+        }
+
+        #[inline]
+        fn hash_opt_str<H: std::hash::Hasher>(tag: u8, s: &Option<String>, state: &mut H) {
+            if let Some(s) = s {
+                tag.hash(state);
+                s.len().hash(state);
+                state.write(s.as_bytes());
+            }
+        }
+
+        #[inline]
+        fn hash_opt_f32<H: std::hash::Hasher>(tag: u8, v: Option<f32>, state: &mut H) {
+            if let Some(v) = v {
+                tag.hash(state);
+                hash_f32(v, state);
+            }
+        }
+
+        #[inline]
+        fn hash_layers<H: std::hash::Hasher>(tag: u8, list: &Option<Vec<LayerRef>>, state: &mut H) {
+            if let Some(layers) = list {
+                tag.hash(state);
+                layers.len().hash(state);
+                for layer in layers {
+                    match layer {
+                        LayerRef::Slot(s) => {
+                            0u8.hash(state);
+                            s.hash(state);
+                        }
+                        LayerRef::Define(s, inner) => {
+                            1u8.hash(state);
+                            s.hash(state);
+                            inner.hash_canonical(state);
+                        }
+                        LayerRef::Inline(inner) => {
+                            2u8.hash(state);
+                            inner.hash_canonical(state);
+                        }
+                    }
+                }
+            }
+        }
+
+        let Self {
+            icon,
+            icon_state,
+            dir,
+            layer,
+            plane,
+            pixel_x,
+            pixel_y,
+            alpha,
+            color,
+            appearance_flags,
+            blend_mode,
+            overlays,
+            underlays,
+            underlays_before_overlays,
+            step,
+            pixel_w,
+            pixel_z,
+            render_source,
+            render_target,
+            transform,
+            mouse_opacity,
+            maptext,
+            maptext_w,
+            maptext_h,
+            maptext_x,
+            maptext_y,
+            surface,
+            oid,
+            vi,
+            filters_json,
+            anim_tracks_json,
+            anim_slice_json,
+            particles_json,
+            extra_json,
+        } = self;
+
+        hash_opt_str(1, icon, state);
+        hash_opt_str(2, icon_state, state);
+        if let Some(d) = dir {
+            3u8.hash(state);
+            d.hash(state);
+        }
+        hash_opt_f32(4, *layer, state);
+        hash_opt_f32(5, *plane, state);
+        hash_opt_f32(6, *pixel_x, state);
+        hash_opt_f32(7, *pixel_y, state);
+        hash_opt_f32(8, *alpha, state);
+        if let Some(c) = color {
+            9u8.hash(state);
+            match c {
+                ColorSpec::Rgb(rgb) => {
+                    0u8.hash(state);
+                    rgb.hash(state);
+                }
+                ColorSpec::Text(s) => {
+                    1u8.hash(state);
+                    s.len().hash(state);
+                    state.write(s.as_bytes());
+                }
+                ColorSpec::Matrix(m) => {
+                    2u8.hash(state);
+                    m.len().hash(state);
+                    for &v in m {
+                        hash_f32(v, state);
+                    }
+                }
+            }
+        }
+        if let Some(f) = appearance_flags {
+            10u8.hash(state);
+            f.hash(state);
+        }
+        if let Some(b) = blend_mode {
+            11u8.hash(state);
+            b.hash(state);
+        }
+        if *underlays_before_overlays {
+            12u8.hash(state);
+            hash_layers(13, underlays, state);
+            hash_layers(14, overlays, state);
+        } else {
+            hash_layers(14, overlays, state);
+            hash_layers(13, underlays, state);
+        }
+        if let Some(st) = step {
+            15u8.hash(state);
+            st.hash(state);
+        }
+        hash_opt_f32(16, *pixel_w, state);
+        hash_opt_f32(17, *pixel_z, state);
+        hash_opt_str(18, render_source, state);
+        hash_opt_str(19, render_target, state);
+        if let Some(tr) = transform {
+            20u8.hash(state);
+            for &v in tr {
+                hash_f32(v, state);
+            }
+        }
+        hash_opt_f32(21, *mouse_opacity, state);
+        hash_opt_str(22, maptext, state);
+        hash_opt_f32(23, *maptext_w, state);
+        hash_opt_f32(24, *maptext_h, state);
+        hash_opt_f32(25, *maptext_x, state);
+        hash_opt_f32(26, *maptext_y, state);
+        if *surface {
+            27u8.hash(state);
+        }
+        if let Some(v) = oid {
+            28u8.hash(state);
+            v.hash(state);
+        }
+        if let Some(v) = vi {
+            29u8.hash(state);
+            v.hash(state);
+        }
+        hash_opt_str(30, filters_json, state);
+        hash_opt_str(31, anim_tracks_json, state);
+        hash_opt_str(32, anim_slice_json, state);
+        hash_opt_str(33, particles_json, state);
+        hash_opt_str(34, extra_json, state);
+    }
+
+    /// Zero-allocation approximate serialized JSON byte length for layer-table sizing thresholds.
+    pub fn approx_json_len(&self) -> usize {
+        #[inline]
+        fn str_len(key_len: usize, s: &Option<String>) -> usize {
+            s.as_ref().map_or(0, |s| key_len + 6 + s.len())
+        }
+        #[inline]
+        fn num_len(key_len: usize, present: bool) -> usize {
+            if present { key_len + 8 } else { 0 }
+        }
+        let mut len = 2usize; // "{}"
+        len += str_len(1, &self.icon);
+        len += str_len(1, &self.icon_state);
+        len += num_len(1, self.dir.is_some());
+        len += num_len(1, self.layer.is_some());
+        len += num_len(1, self.plane.is_some());
+        len += num_len(1, self.pixel_x.is_some());
+        len += num_len(1, self.pixel_y.is_some());
+        len += num_len(1, self.alpha.is_some());
+        if let Some(c) = &self.color {
+            len += match c {
+                ColorSpec::Rgb(_) => 14,
+                ColorSpec::Text(s) => 7 + s.len(),
+                ColorSpec::Matrix(m) => 7 + m.len() * 6,
+            };
+        }
+        len += num_len(1, self.appearance_flags.is_some());
+        len += num_len(1, self.blend_mode.is_some());
+        if let Some(list) = &self.overlays {
+            len += 6;
+            for l in list {
+                len += match l {
+                    LayerRef::Slot(_) => 5,
+                    LayerRef::Define(_, inner) | LayerRef::Inline(inner) => inner.approx_json_len() + 1,
+                };
+            }
+        }
+        if let Some(list) = &self.underlays {
+            len += 6;
+            for l in list {
+                len += match l {
+                    LayerRef::Slot(_) => 5,
+                    LayerRef::Define(_, inner) | LayerRef::Inline(inner) => inner.approx_json_len() + 1,
+                };
+            }
+        }
+        if self.step.is_some() {
+            len += 15;
+        }
+        len += num_len(1, self.pixel_w.is_some());
+        len += num_len(1, self.pixel_z.is_some());
+        len += str_len(2, &self.render_source);
+        len += str_len(2, &self.render_target);
+        if self.transform.is_some() {
+            len += 36;
+        }
+        len += num_len(1, self.mouse_opacity.is_some());
+        len += str_len(2, &self.maptext);
+        len += num_len(2, self.maptext_w.is_some());
+        len += num_len(2, self.maptext_h.is_some());
+        len += num_len(2, self.maptext_x.is_some());
+        len += num_len(2, self.maptext_y.is_some());
+        if self.surface {
+            len += 15;
+        }
+        len += num_len(3, self.oid.is_some());
+        len += num_len(2, self.vi.is_some());
+        if let Some(s) = &self.filters_json {
+            len += 11 + s.len();
+        }
+        if let Some(s) = &self.anim_tracks_json {
+            len += 6 + s.len();
+        }
+        if let Some(s) = &self.anim_slice_json {
+            len += 6 + s.len();
+        }
+        if let Some(s) = &self.particles_json {
+            len += 13 + s.len();
+        }
+        if let Some(s) = &self.extra_json {
+            len += s.len();
+        }
+        len
+    }
+}
+
 /// Upfront table entry binding a `u16` slot ID to a `BinaryApp` definition.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppTableDef {
@@ -3878,4 +4142,38 @@ fn ext2_is_a_strict_optional_tail() {
         encode_view_frame(&decode_view_frame(&old).unwrap(), EncodeOptions::raw()),
         old
     );
+}
+
+#[test]
+fn binary_app_hash_canonical_normalizes_zero_and_distinguishes_fields() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+
+    let hash_of = |app: &BinaryApp| {
+        let mut h = DefaultHasher::new();
+        app.hash_canonical(&mut h);
+        h.finish()
+    };
+
+    let a = BinaryApp {
+        icon: Some("icons/mob/human.dmi".into()),
+        icon_state: Some("armor".into()),
+        layer: Some(-0.0),
+        plane: Some(0.0),
+        color: Some(ColorSpec::Rgb([255, 128, 0])),
+        ..Default::default()
+    };
+    let mut b = a.clone();
+    b.layer = Some(0.0);
+    assert_eq!(a, b);
+    assert_eq!(hash_of(&a), hash_of(&b), "-0.0 and +0.0 must hash identically");
+    assert!((24..=2048).contains(&a.approx_json_len()));
+
+    let mut c = a.clone();
+    c.icon_state = Some("armor_alt".into());
+    assert_ne!(hash_of(&a), hash_of(&c));
+
+    let mut d = a.clone();
+    d.surface = true;
+    assert_ne!(hash_of(&a), hash_of(&d));
 }

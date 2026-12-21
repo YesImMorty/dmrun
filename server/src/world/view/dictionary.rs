@@ -14,8 +14,108 @@ use std::hash::BuildHasher;
 pub(super) const SLOTS: usize = 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024;
 pub(super) const LAYER_SLOTS: usize = 2048;
+pub(super) const WAYS: usize = 4;
 
 pub(super) type Tag = [u64; 2];
+
+/// Per-client 4-way set-associative LRU appearance / layer slot table.
+///
+/// Uses the exact wire-safe slot bounds (`0..1024` for appearances, `0..2048` for layers)
+/// enforced by both web and native clients, grouping slots into 256 / 512 4-way sets
+/// (`4 * 16 = 64 B` = one cache line per set). Evicting the minimum-epoch way within a set
+/// automatically prefers empty slots, then least-recently-used slots from prior frames, and
+/// only reuses a slot touched in the current frame if all 4 ways collided in the same frame.
+#[derive(Clone, Default)]
+pub(super) struct SlotTable {
+    tags: Vec<Tag>,
+    epochs: Vec<u32>,
+    clock: u32,
+}
+
+impl SlotTable {
+    #[inline]
+    pub(super) fn ensure_len(&mut self, slots: usize) {
+        if self.tags.is_empty() {
+            debug_assert!(slots % WAYS == 0);
+            self.tags.resize(slots, [0, 0]);
+            self.epochs.resize(slots, 0);
+            self.clock = 1;
+        }
+    }
+
+    #[inline]
+    pub(super) fn reset(&mut self) {
+        self.tags.fill([0, 0]);
+        self.epochs.fill(0);
+        self.clock = 1;
+    }
+
+    #[inline]
+    pub(super) fn begin_frame(&mut self) {
+        if self.clock > 0xF000_0000 {
+            for e in &mut self.epochs {
+                if *e != 0 {
+                    *e = 1;
+                }
+            }
+            self.clock = 2;
+        }
+    }
+
+    #[inline]
+    pub(super) fn lookup(&mut self, st: SlotTag) -> Option<u16> {
+        let base = usize::from(st.slot) & !(WAYS - 1);
+        for way in 0..WAYS {
+            let idx = base + way;
+            if self.tags[idx] == st.tag {
+                self.clock = self.clock.wrapping_add(1).max(2);
+                self.epochs[idx] = self.clock;
+                return Some(idx as u16);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, st: SlotTag) -> u16 {
+        let base = usize::from(st.slot) & !(WAYS - 1);
+        let mut victim = base;
+        let mut best_epoch = self.epochs[base];
+        if best_epoch != 0 {
+            for way in 1..WAYS {
+                let idx = base + way;
+                let e = self.epochs[idx];
+                if e < best_epoch {
+                    best_epoch = e;
+                    victim = idx;
+                    if e == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        self.clock = self.clock.wrapping_add(1).max(2);
+        self.tags[victim] = st.tag;
+        self.epochs[victim] = self.clock;
+        victim as u16
+    }
+
+    /// Look up `st` in its 4-way set; returns `(slot, true)` on hit or inserts into the LRU
+    /// victim way and returns `(slot, false)` on miss.
+    #[inline]
+    pub(super) fn lookup_or_insert(&mut self, st: SlotTag) -> (u16, bool) {
+        if let Some(hit) = self.lookup(st) {
+            (hit, true)
+        } else {
+            (self.insert(st), false)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_all_empty(&self) -> bool {
+        self.tags.iter().all(|&t| t == [0, 0])
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SlotTag {
@@ -208,47 +308,71 @@ impl Dictionary {
         }
     }
 
+    /// Deterministic, zero-allocation slot + 128-bit tag computed directly from a parsed
+    /// `BinaryApp` without allocating a JSON DOM or string buffer.
+    /// Returns `None` when the approximate serialized layer size falls outside `24..=2048`.
+    #[inline]
+    pub(super) fn binary_layer_slot_tag(
+        &self,
+        app: &dmrun_protocol::binary_view::BinaryApp,
+    ) -> Option<SlotTag> {
+        use std::hash::Hasher;
+        let approx_len = app.approx_json_len();
+        if !(24..=2048).contains(&approx_len) {
+            return None;
+        }
+        let mut hs = self.slot_hasher.build_hasher();
+        let mut ha = self.tag_a.build_hasher();
+        let mut hb = self.tag_b.build_hasher();
+        app.hash_canonical(&mut hs);
+        app.hash_canonical(&mut ha);
+        app.hash_canonical(&mut hb);
+        let len_mix = (approx_len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // Pin the preferred home slot to way 0 of its 4-way set (`slot & !3`).
+        let home_slot = ((hs.finish() as usize % LAYER_SLOTS) & !(WAYS - 1)) as u16;
+        Some(SlotTag {
+            slot: home_slot,
+            tag: [ha.finish() | 1, hb.finish() ^ len_mix],
+        })
+    }
+
     pub fn write(
         &self,
         out: &mut String,
         row: &WireRow,
-        known: &mut Vec<Tag>,
-        known_layers: Option<&mut Vec<Tag>>,
+        known: &mut SlotTable,
+        known_layers: Option<&mut SlotTable>,
     ) {
         let appearance = &row.json[row.appearance.clone()];
         if !(8..=MAX_ENTRY_BYTES).contains(&appearance.len()) {
             out.push_str(&row.json);
             return;
         }
-        if known.is_empty() {
-            known.resize(SLOTS, [0, 0]);
-        }
+        known.ensure_len(SLOTS);
         let st = *row.slot_tag.get_or_init(|| self.slot_tag(appearance));
-        let slot = usize::from(st.slot);
         out.push_str(&row.json[..row.appearance.start]);
-        if known[slot] == st.tag {
-            push_u32(out, u32::from(st.slot));
+        let (slot, hit) = known.lookup_or_insert(st);
+        if hit {
+            push_u32(out, u32::from(slot));
         } else {
-            known[slot] = st.tag;
             out.push('[');
-            push_u32(out, u32::from(st.slot));
+            push_u32(out, u32::from(slot));
             out.push(',');
             let mut end = 0;
             if let Some(known_l) = known_layers.filter(|_| appearance.len() >= 256) {
                 let spans = row.layers.get_or_init(|| scan_layers(appearance, self));
-                if !spans.is_empty() && known_l.is_empty() {
-                    known_l.resize(LAYER_SLOTS, [0, 0]);
+                if !spans.is_empty() {
+                    known_l.ensure_len(LAYER_SLOTS);
                 }
                 for layer in spans.iter() {
                     let (start, next) = (usize::from(layer.start), usize::from(layer.end));
                     out.push_str(&appearance[end..start]);
-                    let lslot = usize::from(layer.slot);
-                    if known_l[lslot] == layer.tag {
-                        push_u32(out, u32::from(layer.slot));
+                    let (lslot, lhit) = known_l.lookup_or_insert(SlotTag { slot: layer.slot, tag: layer.tag });
+                    if lhit {
+                        push_u32(out, u32::from(lslot));
                     } else {
-                        known_l[lslot] = layer.tag;
                         out.push('[');
-                        push_u32(out, u32::from(layer.slot));
+                        push_u32(out, u32::from(lslot));
                         out.push(',');
                         out.push_str(&appearance[start..next]);
                         out.push(']');
@@ -281,8 +405,8 @@ mod tests {
         let mut row = super::super::rows::test_row(ObjId(1), format!("[1,{body}]"));
         Rc::get_mut(&mut row).unwrap().wire.appearance = 3..3 + body.len();
         let table = Dictionary::default();
-        let mut known = Vec::new();
-        let mut known_layers = Vec::new();
+        let mut known = SlotTable::default();
+        let mut known_layers = SlotTable::default();
         let mut wire = String::new();
         table.write(&mut wire, &row.wire, &mut known, Some(&mut known_layers));
         let decoded: serde_json::Value = serde_json::from_str(&wire).unwrap();
@@ -293,7 +417,7 @@ mod tests {
         assert_eq!(app["o"][0], slot);
         assert_eq!(decoded[1][2], 1);
         wire.clear();
-        known.fill([0, 0]);
+        known.reset();
         table.write(&mut wire, &row.wire, &mut known, None);
         let legacy: serde_json::Value = serde_json::from_str(&wire).unwrap();
         assert_eq!(legacy[1][1]["o"][0], coat);
@@ -307,30 +431,42 @@ mod tests {
             let mut row = super::super::rows::test_row(ObjId(1), format!("[1,{body}]"));
             let r = Rc::get_mut(&mut row).unwrap();
             r.wire.appearance = 3..3 + body.len();
-            // Two unequal appearances forced onto the same slot.
+            // Force all appearances into the same 4-way set (set 4 -> slots 16..20).
             let _ = r.wire.slot_tag.set(SlotTag { slot: 17, tag: table.tag(body) });
             row
         };
         let a = row(r#"{"layer":2}"#);
         let b = row(r#"{"layer":3}"#);
-        let mut alice = Vec::new();
-        let mut bob = Vec::new();
-        let encode = |r: &super::super::rows::Handle, known: &mut Vec<Tag>| {
+        let c = row(r#"{"layer":4}"#);
+        let d = row(r#"{"layer":5}"#);
+        let e = row(r#"{"layer":6}"#);
+        let mut alice = SlotTable::default();
+        let mut bob = SlotTable::default();
+        let encode = |r: &super::super::rows::Handle, known: &mut SlotTable| {
             let mut text = String::new();
             table.write(&mut text, &r.wire, known, None);
             text
         };
-        let def_a = r#"[1,[17,{"layer":2}]]"#;
-        let def_b = r#"[1,[17,{"layer":3}]]"#;
-        assert_eq!(encode(&a, &mut alice), def_a);
-        assert_eq!(encode(&a, &mut alice), "[1,17]");
-        assert_eq!(encode(&a, &mut bob), def_a);
-        assert_eq!(encode(&b, &mut bob), def_b);
-        // Independent per-client slots: Bob's collision on slot 17 does NOT evict Alice's slot 17!
-        assert_eq!(encode(&a, &mut alice), "[1,17]");
-        assert_eq!(encode(&b, &mut alice), def_b);
-        assert_eq!(encode(&a, &mut bob), def_a);
-        bob.fill([0, 0]);
-        assert_eq!(encode(&a, &mut bob), def_a);
+        // 4 colliding items fill the 4 ways (16, 17, 18, 19) with zero evictions!
+        assert_eq!(encode(&a, &mut alice), r#"[1,[16,{"layer":2}]]"#);
+        assert_eq!(encode(&a, &mut alice), "[1,16]");
+        assert_eq!(encode(&a, &mut bob), r#"[1,[16,{"layer":2}]]"#);
+        assert_eq!(encode(&b, &mut bob), r#"[1,[17,{"layer":3}]]"#);
+        assert_eq!(encode(&c, &mut bob), r#"[1,[18,{"layer":4}]]"#);
+        assert_eq!(encode(&d, &mut bob), r#"[1,[19,{"layer":5}]]"#);
+        // All 4 ways hit on Bob without thrashing.
+        assert_eq!(encode(&a, &mut bob), "[1,16]");
+        assert_eq!(encode(&b, &mut bob), "[1,17]");
+        // Independent per-client tables: Bob's inserts never touch Alice.
+        assert_eq!(encode(&a, &mut alice), "[1,16]");
+        assert_eq!(encode(&b, &mut alice), r#"[1,[17,{"layer":3}]]"#);
+        // 5th colliding item on Bob evicts the LRU way (`c` in slot 18, since `a` and `b` were touched after `c`).
+        assert_eq!(encode(&e, &mut bob), r#"[1,[18,{"layer":6}]]"#);
+        assert_eq!(encode(&a, &mut bob), "[1,16]");
+        assert_eq!(encode(&b, &mut bob), "[1,17]");
+        assert_eq!(encode(&d, &mut bob), "[1,19]");
+        assert_eq!(encode(&e, &mut bob), "[1,18]");
+        bob.reset();
+        assert_eq!(encode(&a, &mut bob), r#"[1,[16,{"layer":2}]]"#);
     }
 }

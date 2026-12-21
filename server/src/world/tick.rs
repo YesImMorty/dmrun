@@ -537,7 +537,7 @@ mod tests {
         out.send(barrier.clone()).unwrap();
         let mut byte = [0];
         assert_eq!(ws.get_ref().peek(&mut byte).unwrap(), 1);
-        for frame in 0..25 {
+        for frame in 0..50 {
             if frame==6{
                 assert!(out.pending_views()<6,"slow client must coalesce before overflow");
                 assert!(!out.waiting_for_full());
@@ -560,7 +560,7 @@ mod tests {
         let full = read_view(&mut ws);
         assert_eq!(full["t"], "view");
         let row = full["atoms"].as_array().unwrap().iter().find(|row| row[0] == tile.0).unwrap();
-        assert_eq!(row[4], "queued floor 24");
+        assert_eq!(row[4], "queued floor 49");
 
         rename(&mut vm, "after resync");
         vm.tick();

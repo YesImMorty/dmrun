@@ -444,6 +444,49 @@ export function countPlayersByZ(mobs: readonly ReplayMob[]): Map<number, number>
   return byZ;
 }
 
+export interface ReplayZChunkStats {
+  chunks: number;
+  nonSpace: number;
+  lava: number;
+  basaltRock: number;
+  station: number;
+}
+
+/** Collect lightweight per-Z terrain statistics once per structural map/chunk
+ * change instead of rescanning every chunk on every live replay tick. Skips
+ * turf classification for Z-levels whose authoritative metadata already supplies
+ * a non-generic name. */
+export function computeReplayChunkStatsByZ(
+  chunks: ReadonlyMap<string, readonly Atom[]>,
+  maxZ: number,
+  provided?: ReadonlyMap<number, ReplayZLevelMeta>,
+): Map<number, ReplayZChunkStats> {
+  const chunkStatsByZ = new Map<number, ReplayZChunkStats>();
+  for (const [key, rows] of chunks) {
+    const slash = key.indexOf('/');
+    if (slash <= 0) continue;
+    const z = Number.parseInt(key.slice(0, slash), 10);
+    if (!Number.isFinite(z) || z < 1 || z > maxZ) continue;
+    let st = chunkStatsByZ.get(z);
+    if (!st) chunkStatsByZ.set(z, st = { chunks: 0, nonSpace: 0, lava: 0, basaltRock: 0, station: 0 });
+    if (rows.length > 0) st.chunks++;
+    const auth = provided?.get(z);
+    const authName = (auth?.name ?? '').trim();
+    if (authName && !GENERIC_Z_NAME_RE.test(authName)) continue;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row[3] !== 0) continue; // turf stats suffice for fast Z classification
+      const cls = classifyAtomTerrain(row);
+      if (cls === TERRAIN_EMPTY) continue;
+      st.nonSpace++;
+      if (cls === TERRAIN_LAVA) st.lava++;
+      else if (cls === TERRAIN_BASALT || cls === TERRAIN_ROCK) st.basaltRock++;
+      else st.station++;
+    }
+  }
+  return chunkStatsByZ;
+}
+
 /** Merge authoritative header/index `z_levels` with live mob counts and smart auto-decoding
  * for legacy `.dmrec` files that lack explicit `z_levels` metadata. */
 export function inferReplayZLevels(
@@ -452,6 +495,7 @@ export function inferReplayZLevels(
   liveMobs: readonly ReplayMob[],
   chunks: ReadonlyMap<string, readonly Atom[]>,
   existingZLevels?: readonly ReplayZLevelMeta[],
+  precomputedChunkStats?: ReadonlyMap<number, ReplayZChunkStats>,
 ): ReplayZLevelMeta[] {
   const maxZ = Math.max(1, Math.min(256, Math.trunc(header.max_z || 1)));
   const maxX = Math.max(1, Math.trunc(header.max_x || 255));
@@ -475,33 +519,7 @@ export function inferReplayZLevels(
     list.push(m);
   }
 
-  // Track which Z-levels have chunks recorded and collect lightweight tile statistics.
-  const chunkStatsByZ = new Map<number, {
-    chunks: number;
-    nonSpace: number;
-    lava: number;
-    basaltRock: number;
-    station: number;
-  }>();
-  for (const [key, rows] of chunks) {
-    const slash = key.indexOf('/');
-    if (slash <= 0) continue;
-    const z = Number.parseInt(key.slice(0, slash), 10);
-    if (!Number.isFinite(z) || z < 1 || z > maxZ) continue;
-    let st = chunkStatsByZ.get(z);
-    if (!st) chunkStatsByZ.set(z, st = { chunks: 0, nonSpace: 0, lava: 0, basaltRock: 0, station: 0 });
-    if (rows.length > 0) st.chunks++;
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (row[3] !== 0) continue; // turf stats suffice for fast Z classification
-      const cls = classifyAtomTerrain(row);
-      if (cls === TERRAIN_EMPTY) continue;
-      st.nonSpace++;
-      if (cls === TERRAIN_LAVA) st.lava++;
-      else if (cls === TERRAIN_BASALT || cls === TERRAIN_ROCK) st.basaltRock++;
-      else st.station++;
-    }
-  }
+  const chunkStatsByZ = precomputedChunkStats ?? computeReplayChunkStatsByZ(chunks, maxZ, provided);
 
   const mapName = (header.map_name ?? '').trim();
   const result: ReplayZLevelMeta[] = [];

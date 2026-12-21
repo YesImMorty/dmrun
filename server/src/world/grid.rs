@@ -669,6 +669,51 @@ impl TurfGrid {
         any_nonzero_u8(&level.turf_opacity[row_base + (x0 as usize - 1)..row_base + (x1 as usize - 1)])
     }
 
+    /// Pack `OPACITY_TURF_BIT` across `[x_lo..=x_hi, y_lo..=y_hi]` on `z` directly
+    /// into a row-major little-endian bitmask (`out_bytes` must be zero-initialized).
+    ///
+    /// Performs a single `level(z)` lookup and scans contiguous SoA opacity row slices,
+    /// skipping all-clear rows via SIMD `any_nonzero_u8`.
+    pub fn pack_turf_opaque_rect(
+        &self,
+        z: i32,
+        x_lo: i32,
+        x_hi: i32,
+        y_lo: i32,
+        y_hi: i32,
+        out_bytes: &mut [u8],
+    ) {
+        if x_lo > x_hi || y_lo > y_hi {
+            return;
+        }
+        let Some(level) = self.level(z) else { return };
+        let cy0 = y_lo.max(1);
+        let cy1 = y_hi.min(level.used_maxy as i32);
+        let cx0 = x_lo.max(1);
+        let cx1 = x_hi.min(level.used_maxx as i32);
+        if cy0 > cy1 || cx0 > cx1 {
+            return;
+        }
+        let row_width = (x_hi - x_lo + 1) as usize;
+        let x_pad = (cx0 - x_lo) as usize;
+        let x_start = (cx0 as usize) - 1;
+        let x_end = cx1 as usize;
+        for y in cy0..=cy1 {
+            let row_base = ((y as usize) - 1) << level.stride_shift;
+            let row = &level.turf_opacity[row_base + x_start..row_base + x_end];
+            if !any_nonzero_u8(row) {
+                continue;
+            }
+            let bit_base = ((y - y_lo) as usize) * row_width + x_pad;
+            for (dx, &bits) in row.iter().enumerate() {
+                if bits & OPACITY_TURF_BIT != 0 {
+                    let i = bit_base + dx;
+                    out_bytes[i >> 3] |= 1u8 << (i & 7);
+                }
+            }
+        }
+    }
+
     /// SIMD-accelerated scan returning `true` if any tile in `(z, y, x_range)` is dense.
     #[inline]
     pub fn any_dense_in_row(&self, z: i32, y: i32, x_range: Range<i32>) -> bool {

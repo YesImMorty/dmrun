@@ -37,6 +37,7 @@ impl std::error::Error for DeflateError {}
 /// LZ77 dictionary persists across messages for the lifetime of the socket.
 pub struct SyncDeflateDecoder {
     inner: Decompress,
+    scratch_out: Vec<u8>,
 }
 
 impl Default for SyncDeflateDecoder {
@@ -49,12 +50,14 @@ impl SyncDeflateDecoder {
     pub fn new() -> Self {
         Self {
             inner: Decompress::new(false),
+            scratch_out: Vec::new(),
         }
     }
 
     /// Inflate a single binary frame `[len_be: u32][raw_deflate_sync_bytes...]`
-    /// into raw UTF-8 JSON bytes while keeping the LZ77 dictionary intact.
-    pub fn decode_frame_bytes(&mut self, frame: &[u8]) -> Result<Vec<u8>, DeflateError> {
+    /// into the decoder's reusable scratch buffer, avoiding per-frame allocation
+    /// and zero-fill in steady state while keeping the LZ77 dictionary intact.
+    pub fn decode_frame_slice(&mut self, frame: &[u8]) -> Result<&[u8], DeflateError> {
         if frame.len() < 4 {
             return Err(DeflateError::FrameTooShort);
         }
@@ -63,23 +66,41 @@ impl SyncDeflateDecoder {
             return Err(DeflateError::InvalidUncompressedLength(expected_len));
         }
 
+        // Trim oversized scratch capacity after rare multi-MB keyframes while retaining
+        // warm steady-state capacity for normal delta frames.
+        const MAX_WARM_SCRATCH_BYTES: usize = 2 * 1024 * 1024;
+        const TRIM_TARGET_BYTES: usize = 512 * 1024;
+        if self.scratch_out.capacity() > MAX_WARM_SCRATCH_BYTES
+            && expected_len <= TRIM_TARGET_BYTES
+        {
+            self.scratch_out.truncate(TRIM_TARGET_BYTES);
+            self.scratch_out.shrink_to(TRIM_TARGET_BYTES);
+        }
+        if self.scratch_out.len() < expected_len {
+            if self.scratch_out.capacity() < expected_len {
+                let target = expected_len
+                    .next_power_of_two()
+                    .max(16 * 1024)
+                    .min(MAX_DEFLATE_FRAME_BYTES);
+                self.scratch_out.reserve(target.saturating_sub(self.scratch_out.len()));
+            }
+            self.scratch_out.resize(expected_len, 0);
+        }
+
         let payload = &frame[4..];
-        let mut out = Vec::with_capacity(expected_len);
+        let mut written = 0usize;
         let mut consumed = 0usize;
 
-        while out.len() < expected_len {
+        while written < expected_len {
             let before_in = self.inner.total_in();
             let before_out = self.inner.total_out();
-            let remaining_out = expected_len - out.len();
-            // Reserve exact remaining bytes so decompress_vec can write directly without over-reading
+            // Bound output slice strictly to `expected_len` so decompress never over-reads
             // into a subsequent logical frame.
-            let old_len = out.len();
-            out.resize(old_len + remaining_out, 0);
             let status = self
                 .inner
                 .decompress(
                     &payload[consumed..],
-                    &mut out[old_len..],
+                    &mut self.scratch_out[written..expected_len],
                     FlushDecompress::Sync,
                 )
                 .map_err(|e| DeflateError::DecompressFailed(e.to_string()))?;
@@ -87,21 +108,21 @@ impl SyncDeflateDecoder {
             let delta_in = (self.inner.total_in() - before_in) as usize;
             let delta_out = (self.inner.total_out() - before_out) as usize;
             consumed += delta_in;
-            out.truncate(old_len + delta_out);
+            written += delta_out;
 
-            if out.len() == expected_len {
+            if written == expected_len {
                 break;
             }
             if delta_in == 0 && delta_out == 0 {
                 return Err(DeflateError::TruncatedFrame {
                     expected: expected_len,
-                    got: out.len(),
+                    got: written,
                 });
             }
-            if status == Status::StreamEnd && out.len() < expected_len {
+            if status == Status::StreamEnd && written < expected_len {
                 return Err(DeflateError::TruncatedFrame {
                     expected: expected_len,
-                    got: out.len(),
+                    got: written,
                 });
             }
         }
@@ -126,13 +147,21 @@ impl SyncDeflateDecoder {
             }
         }
 
-        Ok(out)
+        Ok(&self.scratch_out[..expected_len])
+    }
+
+    /// Inflate a single binary frame `[len_be: u32][raw_deflate_sync_bytes...]`
+    /// into owned raw UTF-8 JSON bytes while keeping the LZ77 dictionary intact.
+    pub fn decode_frame_bytes(&mut self, frame: &[u8]) -> Result<Vec<u8>, DeflateError> {
+        self.decode_frame_slice(frame).map(|s| s.to_vec())
     }
 
     /// Inflate a single binary frame into a UTF-8 JSON string.
     pub fn decode_frame_text(&mut self, frame: &[u8]) -> Result<String, DeflateError> {
-        let bytes = self.decode_frame_bytes(frame)?;
-        String::from_utf8(bytes).map_err(|e| DeflateError::InvalidUtf8(e.to_string()))
+        let bytes = self.decode_frame_slice(frame)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|e| DeflateError::InvalidUtf8(e.to_string()))
     }
 }
 
@@ -176,5 +205,42 @@ impl SyncDeflateEncoder {
             }
         }
         frame
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_deflate_decoder_reuses_scratch_buffer_across_frames() {
+        let mut enc = SyncDeflateEncoder::new();
+        let mut dec = SyncDeflateDecoder::new();
+
+        let p1 = b"{\"t\":\"view\",\"atoms\":[[1,10,10,0,\"floor\",0]]}";
+        let p2 = b"{\"t\":\"view_delta\",\"atoms\":[[2,11,10,1,\"wall\",1]]}";
+        let p3 = b"{\"t\":\"view_delta\",\"atoms\":[[3,12,10,2,\"ghost\",2]]}";
+
+        let f1 = enc.encode_frame(p1);
+        let f2 = enc.encode_frame(p2);
+        let f3 = enc.encode_frame(p3);
+
+        let ptr1 = {
+            let s1 = dec.decode_frame_slice(&f1).expect("frame 1");
+            assert_eq!(s1, p1);
+            s1.as_ptr()
+        };
+        let ptr2 = {
+            let s2 = dec.decode_frame_slice(&f2).expect("frame 2");
+            assert_eq!(s2, p2);
+            s2.as_ptr()
+        };
+        let ptr3 = {
+            let s3 = dec.decode_frame_slice(&f3).expect("frame 3");
+            assert_eq!(s3, p3);
+            s3.as_ptr()
+        };
+        assert_eq!(ptr1, ptr2, "steady-state frames must reuse persistent scratch_out");
+        assert_eq!(ptr2, ptr3, "steady-state frames must reuse persistent scratch_out");
     }
 }

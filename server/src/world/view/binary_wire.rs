@@ -98,15 +98,15 @@ impl CachedWireBinary {
 #[derive(Default)]
 pub(super) struct BinaryClientState {
     pub seq: u32,
-    pub known_appearances: Vec<dictionary::Tag>,
-    pub known_layers: Vec<dictionary::Tag>,
+    pub known_appearances: dictionary::SlotTable,
+    pub known_layers: dictionary::SlotTable,
 }
 
 impl BinaryClientState {
     #[inline]
     pub fn reset(&mut self) {
-        self.known_appearances.fill([0, 0]);
-        self.known_layers.fill([0, 0]);
+        self.known_appearances.reset();
+        self.known_layers.reset();
     }
 }
 
@@ -336,16 +336,17 @@ impl LayerTemplate {
         for (underlay, list) in lists {
             for (index, layer) in list.iter().flatten().enumerate() {
                 let LayerRef::Inline(inner) = layer else { continue };
-                // Keep the canonical JSON tag used by the shared collision protocol.
-                let key = binary_view::app_to_json(inner).to_string();
-                if (24..=2048).contains(&key.len()) {
-                    bindings.push((underlay, index, dict.layer_slot_tag(&key)));
+                // Hash the parsed BinaryApp directly (zero JSON DOM / string allocation).
+                if let Some(st) = dict.binary_layer_slot_tag(inner) {
+                    bindings.push((underlay, index, st));
                 }
             }
         }
         if bindings.is_empty() { return None; }
         let mut app = base.clone();
         for &(underlay, index, tag) in &bindings {
+            // Pre-bake way 0 (`tag.slot` is already aligned to set base) so the
+            // common no-collision path borrows `&template.app` with zero cloning.
             Self::list(&mut app, underlay)[index] = LayerRef::Slot(tag.slot);
         }
         Some(Box::new(Self { app, bindings }))
@@ -423,38 +424,46 @@ fn resolve_deferred<'a>(
         return Some(DeferredRef::InlineCached(app));
     }
     let st = *row.slot_tag.get_or_init(|| dict.slot_tag(appearance));
-    let slot = usize::from(st.slot);
-    if state.known_appearances[slot] == st.tag {
-        slot_touched[slot] = true;
-        return Some(DeferredRef::Slot(st.slot));
+    if let Some(hit_slot) = state.known_appearances.lookup(st) {
+        slot_touched[usize::from(hit_slot)] = true;
+        return Some(DeferredRef::Slot(hit_slot));
     }
     let base_app = cached.parsed_app(row)?;
-    state.known_appearances[slot] = st.tag;
+    let app_slot = state.known_appearances.insert(st);
+    let slot = usize::from(app_slot);
     let mut app = base_app;
     let mut inline = std::mem::replace(&mut slot_touched[slot], true);
     let mut private = None;
     if appearance.len() >= 256 && (base_app.overlays.is_some() || base_app.underlays.is_some()) {
         if let Some(template) = cached.layers.get_or_init(|| LayerTemplate::build(base_app, dict)) {
             app = &template.app;
-            if state.known_layers.is_empty() {
-                state.known_layers.resize(LAYER_SLOTS, [0, 0]);
-            }
+            state.known_layers.ensure_len(LAYER_SLOTS);
             for &(underlay, index, tag) in &template.bindings {
-                let i = usize::from(tag.slot);
+                let (assigned_slot, hit) = state.known_layers.lookup_or_insert(tag);
+                let i = usize::from(assigned_slot);
                 inline |= inline_layer_dirty[i];
                 let touched = std::mem::replace(&mut layer_slot_touched[i], true);
-                if state.known_layers[i] == tag.tag { continue; }
-                state.known_layers[i] = tag.tag;
+                if hit {
+                    if assigned_slot != tag.slot {
+                        let copy = private.get_or_insert_with(|| app.clone());
+                        LayerTemplate::list(copy, underlay)[index] = LayerRef::Slot(assigned_slot);
+                    }
+                    continue;
+                }
                 let list = if underlay { &base_app.underlays } else { &base_app.overlays };
                 let LayerRef::Inline(inner) = &list.as_ref().unwrap()[index] else { unreachable!() };
                 if !touched {
-                    layer_defs.push(BorrowedAppTableDef { slot: tag.slot, app: inner });
+                    layer_defs.push(BorrowedAppTableDef { slot: assigned_slot, app: inner });
+                    if assigned_slot != tag.slot {
+                        let copy = private.get_or_insert_with(|| app.clone());
+                        LayerTemplate::list(copy, underlay)[index] = LayerRef::Slot(assigned_slot);
+                    }
                 } else {
-                    // Hoisting an overwrite would change earlier rows. Keep the
-                    // definition in wire order and pin subsequent users inline.
+                    // All 4 ways in this layer set were already touched in this frame:
+                    // keep the definition in wire order and pin subsequent users inline.
                     inline_layer_dirty[i] = true;
                     let copy = private.get_or_insert_with(|| app.clone());
-                    LayerTemplate::list(copy, underlay)[index] = LayerRef::Define(tag.slot, inner.clone());
+                    LayerTemplate::list(copy, underlay)[index] = LayerRef::Define(assigned_slot, inner.clone());
                 }
             }
         }
@@ -462,12 +471,12 @@ fn resolve_deferred<'a>(
     if let Some(copy) = private {
         let idx = owned_apps.len();
         owned_apps.push(copy);
-        Some(DeferredRef::DefineOwned(st.slot, idx))
+        Some(DeferredRef::DefineOwned(app_slot, idx))
     } else if inline {
-        Some(DeferredRef::DefineCached(st.slot, app))
+        Some(DeferredRef::DefineCached(app_slot, app))
     } else {
-        app_defs.push(BorrowedAppTableDef { slot: st.slot, app });
-        Some(DeferredRef::Slot(st.slot))
+        app_defs.push(BorrowedAppTableDef { slot: app_slot, app });
+        Some(DeferredRef::Slot(app_slot))
     }
 }
 
@@ -546,6 +555,9 @@ pub(super) unsafe fn encode_wire_binary_with_anim(
     let is_delta = delta.is_some();
     if !is_delta {
         state.reset();
+    } else {
+        state.known_appearances.begin_frame();
+        state.known_layers.begin_frame();
     }
     state.seq = state.seq.wrapping_add(1);
 
@@ -553,8 +565,8 @@ pub(super) unsafe fn encode_wire_binary_with_anim(
     let mut layer_slot_touched = [false; LAYER_SLOTS];
     let mut inline_layer_dirty = [false; LAYER_SLOTS];
     let use_dict = extras_in.compact_dict;
-    if use_dict && state.known_appearances.is_empty() {
-        state.known_appearances.resize(APP_SLOTS, [0, 0]);
+    if use_dict {
+        state.known_appearances.ensure_len(APP_SLOTS);
     }
 
     let WireScratch {
@@ -1050,15 +1062,17 @@ mod tests {
             plane: Some(-32767.0),
             ..Default::default()
         };
-        let gold_s = app_to_json(&make_overlay_app("icons/mob/actions/backgrounds.dmi", "ab_goldborder")).to_string();
-        let target_lslot = dict.layer_slot_tag(&gold_s).slot;
+        let target_lslot = dict
+            .binary_layer_slot_tag(&make_overlay_app("icons/mob/actions/backgrounds.dmi", "ab_goldborder"))
+            .expect("ab_goldborder within layer size bounds")
+            .slot;
 
-        // Find a distinct human overlay state that hashes to the exact same layer slot as `ab_goldborder`.
+        // Find a distinct human overlay state that hashes to the exact same 4-way layer set as `ab_goldborder`.
         let mob_ov_state = (0..100_000u32)
             .find_map(|k| {
                 let st = format!("armor_plate_{k}");
-                let s = app_to_json(&make_overlay_app("icons/mob/human.dmi", &st)).to_string();
-                (dict.layer_slot_tag(&s).slot == target_lslot).then_some(st)
+                let candidate = make_overlay_app("icons/mob/human.dmi", &st);
+                (dict.binary_layer_slot_tag(&candidate).map(|t| t.slot) == Some(target_lslot)).then_some(st)
             })
             .expect("expected colliding human overlay state for target layer slot");
 
@@ -1414,7 +1428,7 @@ mod tests {
         );
         // Slot table must not have been poisoned with an un-emitted tag.
         assert!(
-            bad_state.known_appearances.iter().all(|&t| t == [0, 0]),
+            bad_state.known_appearances.is_all_empty(),
             "failed parsed_app must never poison state.known_appearances"
         );
         let mut bad_dec = BinaryViewStreamDecoder::default();
@@ -1471,5 +1485,87 @@ mod tests {
         // transfer_client clears last_snapshot for a clean full resync, but must NEVER reset binary_seq!
         assert!(vm.clients[&client].last_snapshot.is_none());
         assert_eq!(vm.clients[&client].binary_seq, 42);
+    }
+
+    #[test]
+    fn four_way_lru_eliminates_set_collisions_and_five_way_overflow_stays_ordered() {
+        let dict = dictionary::Dictionary::default();
+        let make_row = |id: u32, state: &str, forced_slot: u16| -> Handle {
+            let app = format!(r#"{{"i":"turf.dmi","s":"{state}"}}"#);
+            let json = format!(r#"[{id},2,2,0,"floor",{app}]"#);
+            let app_start = json.find('{').unwrap();
+            let app_end = json.rfind('}').unwrap() + 1;
+            let row = WireRow::test_stub(ObjId(id), &json, app_start..app_end);
+            let _ = row.slot_tag.set(dictionary::SlotTag {
+                slot: forced_slot,
+                tag: dict.tag(&app),
+            });
+            std::rc::Rc::new(super::rows::Row::test_from_wire(row))
+        };
+
+        // 4 distinct appearances forced into the same 4-way set (set 10 -> slots 40..44).
+        let rows4: Vec<Handle> = (0..4)
+            .map(|i| make_row(10 + i, &format!("lit_turf_{i}"), 41))
+            .collect();
+        let header = Header { cx: 2, cy: 2, rx: 3, ry: 3, tl: 0.5_f32.to_bits(), pipeline: true };
+        let eye = Eye { id: ObjId(1), mob: ObjId(1), z: 1, step: [0, 0], glide: 0, mount: None, pixel: [0, 0] };
+        let empty_guard = crate::fast::HashSet::default();
+        let extras = || BinaryViewExtras {
+            ext2: None,
+            eye,
+            time: Some(1.0),
+            edge_guard: &empty_guard,
+            edge_forget: &[],
+            sight_shade: None,
+            sight_opaque: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            trace_move: None,
+            compact_dict: true,
+        };
+
+        let mut state = BinaryClientState::default();
+        let mut dec = BinaryViewStreamDecoder::default();
+
+        // Frame 1 (Full): all 4 colliding appearances fit into the 4 ways (40..44) with 0 inline overwrites.
+        let pkt1 = encode_view_binary(
+            header, (32, 32), &rows4, &[], None,
+            OrderUpdate::Unchanged, OrderUpdate::Unchanged, &[],
+            extras(), &dict, &mut state, EncodeOptions::raw(),
+        );
+        let f1 = decode_view_frame(&pkt1).unwrap();
+        assert_eq!(f1.app_defs.len(), 4, "all 4 colliding apps should be hoisted into distinct ways");
+        assert!(f1.app_defs.iter().all(|d| (40..44).contains(&d.slot)));
+        let r1 = dec.apply(&f1).unwrap();
+        assert_eq!(r1.atoms.len(), 4);
+
+        // Frame 2 (Delta re-emitting all 4 rows): 100% cache hits -> 0 app_defs and all AppRef::Slot!
+        let pkt2 = encode_view_binary(
+            header, (32, 32), &rows4, &[], Some((&rows4, &[])),
+            OrderUpdate::Unchanged, OrderUpdate::Unchanged, &[],
+            extras(), &dict, &mut state, EncodeOptions::raw(),
+        );
+        let f2 = decode_view_frame(&pkt2).unwrap();
+        assert!(f2.app_defs.is_empty(), "all 4 ways must hit with 0 evictions");
+        assert!(f2.atoms.iter().all(|a| matches!(a.app, AppRef::Slot(s) if (40..44).contains(&s))));
+        let r2 = dec.apply(&f2).unwrap();
+        for i in 0..4 {
+            assert_eq!(r2.atoms[i].app.icon_state.as_deref(), Some(format!("lit_turf_{i}").as_str()));
+        }
+
+        // Frame 3 (Delta with a 5th colliding appearance in the same frame): stays inline in wire order!
+        let mut rows5 = rows4.clone();
+        rows5.push(make_row(14, "lit_turf_4", 41));
+        let pkt3 = encode_view_binary(
+            header, (32, 32), &rows5, &[], Some((&rows5, &[])),
+            OrderUpdate::Full(vec![10, 11, 12, 13, 14]), OrderUpdate::Unchanged, &[],
+            extras(), &dict, &mut state, EncodeOptions::raw(),
+        );
+        let f3 = decode_view_frame(&pkt3).unwrap();
+        assert!(matches!(f3.atoms[4].app, AppRef::Define(s, _) if (40..44).contains(&s)));
+        let r3 = dec.apply(&f3).unwrap();
+        for i in 0..5 {
+            assert_eq!(r3.atoms[i].app.icon_state.as_deref(), Some(format!("lit_turf_{i}").as_str()));
+        }
     }
 }

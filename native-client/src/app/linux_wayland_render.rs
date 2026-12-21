@@ -415,13 +415,6 @@ fn wayland_render_thread_main(
                 } => {
                     compositor.sync_clock_at(wt, tl, anchored_ms);
                     camera.sync_clock(wt, anchored_ms);
-                    if let Some(v) = current_view.as_mut() {
-                        let vm = Arc::make_mut(v);
-                        vm.wt = Some(wt);
-                        if tl.is_finite() && tl > 0.0 {
-                            vm.tl = tl;
-                        }
-                    }
                 }
                 WaylandCompositorCmd::SyncReplayClock { time_ds, tl } => {
                     compositor.anim_mut().sync_clock(time_ds, tl);
@@ -719,14 +712,6 @@ fn wayland_render_thread_main(
         let mut static_skip_hit = false;
 
         if should_draw {
-            let render_now_ms = frame_clock.at(now_ms);
-            let render_ds = if let Some(rt) = replay_time_ds {
-                rt
-            } else if let Some((wt, anchored_ms)) = server_wt_anchor {
-                wt + ((render_now_ms - anchored_ms).max(0.0) / 100.0)
-            } else {
-                render_now_ms / 100.0
-            };
             let render_dt = now
                 .saturating_duration_since(last_render)
                 .as_secs_f32()
@@ -762,32 +747,28 @@ fn wayland_render_thread_main(
                 live_extras.extra_overlay_ops = ops.clone();
             }
 
-            let mut encoder = gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("dmrun_linux_wayland_frame"),
-                });
-            let t_render = perf_debug.then(Instant::now);
             compositor.notify_view_revision(view_rev);
-            compositor.render_scene_with_extras(
-                &gpu.device,
-                &gpu.queue,
-                &mut encoder,
-                current_view.as_deref(),
-                &camera,
-                &assets,
-                &render_settings,
-                DpiScale::new(effective_scale as f32),
-                render_now_ms,
-                render_ds,
-                Some(&live_extras),
-            );
-            if let Some(t0) = t_render {
-                sum_render_us = sum_render_us.saturating_add(t0.elapsed().as_micros() as u64);
-            }
-
-            if compositor.telemetry.frame_cache_hit && !surface_dirty && revealed {
-                drop(encoder);
+            let preflight_ds = if let Some(rt) = replay_time_ds {
+                rt
+            } else if let Some((wt, anchored_ms)) = server_wt_anchor {
+                wt + ((now_ms - anchored_ms).max(0.0) / 100.0)
+            } else {
+                now_ms / 100.0
+            };
+            // Check `can_skip_present` BEFORE acquiring a swapchain texture, creating a
+            // `CommandEncoder`, or calling `render_scene_with_extras`!
+            if !surface_dirty
+                && revealed
+                && compositor.can_skip_present(
+                    &camera,
+                    &assets,
+                    &render_settings,
+                    &live_extras,
+                    now_ms,
+                    preflight_ds,
+                    DpiScale::new(effective_scale as f32),
+                )
+            {
                 // Strictly idempotent bare frame callback (never floods Wayland socket!).
                 clock.commit_bare_frame_callback();
                 static_skip_hit = true;
@@ -807,6 +788,8 @@ fn wayland_render_thread_main(
                     }
                 }
             } else {
+                // Acquire swapchain image FIRST, then sample `frame_clock.at(...)` AFTER
+                // `get_current_texture()` returns so any compositor wait never skews glide motion!
                 let t_acq = perf_debug.then(Instant::now);
                 let tex_res = surface.get_current_texture();
                 if let Some(t0) = t_acq {
@@ -815,6 +798,43 @@ fn wayland_render_thread_main(
                 }
                 match tex_res {
                     Ok(frame) => {
+                        let post_acq_ms = Instant::now()
+                            .saturating_duration_since(start_instant)
+                            .as_secs_f64()
+                            * 1000.0;
+                        let render_now_ms = frame_clock.at(post_acq_ms);
+                        let render_ds = if let Some(rt) = replay_time_ds {
+                            rt
+                        } else if let Some((wt, anchored_ms)) = server_wt_anchor {
+                            wt + ((render_now_ms - anchored_ms).max(0.0) / 100.0)
+                        } else {
+                            render_now_ms / 100.0
+                        };
+
+                        let mut encoder = gpu
+                            .device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("dmrun_linux_wayland_frame"),
+                            });
+                        let t_render = perf_debug.then(Instant::now);
+                        compositor.render_scene_with_extras(
+                            &gpu.device,
+                            &gpu.queue,
+                            &mut encoder,
+                            current_view.as_deref(),
+                            &camera,
+                            &assets,
+                            &render_settings,
+                            DpiScale::new(effective_scale as f32),
+                            render_now_ms,
+                            render_ds,
+                            Some(&live_extras),
+                        );
+                        if let Some(t0) = t_render {
+                            sum_render_us =
+                                sum_render_us.saturating_add(t0.elapsed().as_micros() as u64);
+                        }
+
                         let t_sub = perf_debug.then(Instant::now);
                         let view = frame
                             .texture

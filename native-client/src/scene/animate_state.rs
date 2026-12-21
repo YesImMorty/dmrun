@@ -14,6 +14,7 @@ use dmrun_client_core::animate::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Default fallback duration (seconds) for a `flick()` when DMI metadata is not yet loaded.
 pub const DEFAULT_FLICK_DURATION_SEC: f64 = 0.6;
@@ -202,10 +203,10 @@ impl AnimationState {
         now_ms: f64,
         fallback_time_ds: f64,
     ) -> f64 {
-        if view_tl.is_finite() && view_tl > 0.0 {
-            self.tick_lag = view_tl;
-        }
         if self.explicit_clock {
+            if view_tl.is_finite() && view_tl > 0.0 {
+                self.tick_lag = view_tl;
+            }
             return self.world_time;
         }
         if let Some(wt) = view_wt.filter(|w| w.is_finite()) {
@@ -229,6 +230,9 @@ impl AnimationState {
             self.world_time = base_wt + elapsed_ds;
             self.world_time
         } else {
+            if view_tl.is_finite() && view_tl > 0.0 {
+                self.tick_lag = view_tl;
+            }
             self.world_time = fallback_time_ds;
             fallback_time_ds
         }
@@ -536,21 +540,54 @@ pub fn protocol_slice_to_core(val: &Value) -> Option<CoreAnimSlice> {
     })
 }
 
-/// Sample an `App`'s `an` (and optional `as` slice) at `world_time` (deciseconds).
-pub fn sample_app_at(app: &App, world_time: f64) -> Option<SampledAnim> {
+/// Fetch or lazily parse an `App`'s cached `CoreAnimTrack` slice once.
+#[inline]
+fn cached_app_core_tracks(app: &App) -> Option<std::borrow::Cow<'_, [CoreAnimTrack]>> {
     let tracks = app.an.as_deref()?;
     if tracks.is_empty() {
         return None;
     }
-    let core_tracks = protocol_tracks_to_core(tracks);
-    let slice = app.anim_slice.as_ref().and_then(protocol_slice_to_core);
+    Some(
+        app.cached_an
+            .get_or_init(tracks, || Arc::from(protocol_tracks_to_core(tracks))),
+    )
+}
+
+/// Fetch or lazily parse an `App`'s cached `CoreAnimSlice` once.
+#[inline]
+fn cached_app_core_slice(app: &App) -> Option<CoreAnimSlice> {
+    let raw = app.anim_slice.as_ref()?;
+    app.cached_slice.get_or_init(|| protocol_slice_to_core(raw))
+}
+
+/// Fetch or lazily parse an `AppearanceFilter`'s cached `CoreAnimTrack` slice once.
+#[inline]
+fn cached_filter_core_tracks(filter: &AppearanceFilter) -> Option<std::borrow::Cow<'_, [CoreAnimTrack]>> {
+    let tracks = filter.an.as_deref()?;
+    if tracks.is_empty() {
+        return None;
+    }
+    Some(
+        filter
+            .cached_an
+            .get_or_init(tracks, || Arc::from(protocol_tracks_to_core(tracks))),
+    )
+}
+
+/// Sample an `App`'s `an` (and optional `as` slice) at `world_time` (deciseconds).
+///
+/// Pre-parses `CoreAnimTrack`s once into `app.cached_an` (`OnceLock<Arc<[CoreAnimTrack]>>`)
+/// so steady-state 60–240 Hz frames do zero `serde_json::Value` parsing or `Vec` allocations.
+pub fn sample_app_at(app: &App, world_time: f64) -> Option<SampledAnim> {
+    let core_tracks = cached_app_core_tracks(app)?;
+    let slice = cached_app_core_slice(app);
     let base_offsets = AnimBaseOffsets {
         x: app.x.unwrap_or(0.0),
         y: app.y.unwrap_or(0.0),
         w: app.w.unwrap_or(0.0),
         z: app.z.unwrap_or(0.0),
     };
-    sample_tracks(&core_tracks, world_time, slice, Some(base_offsets))
+    sample_tracks(core_tracks.as_ref(), world_time, slice, Some(base_offsets))
 }
 
 /// Sample pre-converted `CoreAnimTrack`s with an `App`'s baseline pixel offsets.
@@ -581,14 +618,10 @@ pub fn sampled_color_to_wire(c: &AnimColor) -> WireColor {
 
 /// Sample active `animate(filter, ...)` tracks for a single appearance filter at `world_time`.
 pub fn sample_filter_at(filter: &AppearanceFilter, world_time: f64) -> AppearanceFilter {
-    let Some(tracks) = filter.an.as_deref() else {
+    let Some(core_tracks) = cached_filter_core_tracks(filter) else {
         return filter.clone();
     };
-    if tracks.is_empty() {
-        return filter.clone();
-    }
-    let core_tracks = protocol_tracks_to_core(tracks);
-    let Some(raw) = sample_tracks_raw(&core_tracks, world_time, None, None) else {
+    let Some(raw) = sample_tracks_raw(core_tracks.as_ref(), world_time, None, None) else {
         return filter.clone();
     };
     let mut out = filter.clone();
@@ -718,7 +751,7 @@ fn track_list_active(tracks: &[AnimTrack], world_time: f64) -> bool {
 pub fn app_has_active_animation(app: &App, world_time: f64) -> bool {
     if let Some(tracks) = app.an.as_deref() {
         if !tracks.is_empty() {
-            let slice = app.anim_slice.as_ref().and_then(protocol_slice_to_core);
+            let slice = cached_app_core_slice(app);
             if let Some(sl) = slice {
                 let loops = if sl.loops == 0 { 1 } else { sl.loops };
                 let end = if loops > 0 {
@@ -989,5 +1022,44 @@ mod tests {
         check(15.0, "#ff0033c8", 200.0);
         check(22.5, "#ff003364", 100.0);
         check(30.0, "#ff003300", 0.0);
+    }
+
+    #[test]
+    fn cached_core_tracks_reuse_once_lock_and_detect_struct_update_replacement() {
+        let mk_track = |to_x: f32| AnimTrack {
+            s: 0.0,
+            l: Some(1),
+            st: vec![AnimStep {
+                t: 10.0,
+                e: 0,
+                f: Some(0),
+                v: vec![serde_json::json!(["x", 0.0, to_x])],
+            }],
+            parallel: None,
+            mode: None,
+        };
+        let app = App {
+            i: Some("mob.dmi".into()),
+            an: Some(vec![mk_track(20.0)]),
+            ..Default::default()
+        };
+        let unsampled_clone = app.clone();
+
+        // First sample populates `cached_an`; second sample reuses exact same slice pointer!
+        let s1 = sample_app_at(&app, 5.0).expect("sampled at t=5");
+        assert!((s1.pixel_x.unwrap() - 10.0).abs() < 1e-4);
+        assert_eq!(app, unsampled_clone, "CachedCoreTracks must stay PartialEq-transparent");
+
+        let ptr1 = cached_app_core_tracks(&app).unwrap().as_ptr();
+        let ptr2 = cached_app_core_tracks(&app).unwrap().as_ptr();
+        assert_eq!(ptr1, ptr2, "repeated sampling must reuse cached CoreAnimTrack slice");
+
+        // Replacing `an` via struct-update (`..app`) after sampling must NOT serve stale tracks!
+        let replaced = App {
+            an: Some(vec![mk_track(100.0)]),
+            ..app
+        };
+        let s_replaced = sample_app_at(&replaced, 5.0).expect("sampled replaced app");
+        assert!((s_replaced.pixel_x.unwrap() - 50.0).abs() < 1e-4);
     }
 }

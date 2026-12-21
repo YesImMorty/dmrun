@@ -19,9 +19,9 @@ static MAX_PEERS: LazyLock<usize> = LazyLock::new(|| {
         .clamp(1, 1024)
 });
 const MAX_UNPAIRED: usize = 128;
-const MAX_PACKET: usize = 48 * 1024;
-const MAX_REPLY_BYTES: usize = 96 * 1024;
-const MAX_HISTORY_BYTES: usize = 64 * 1024;
+pub(super) const MAX_PACKET: usize = 128 * 1024;
+const MAX_REPLY_BYTES: usize = 256 * 1024;
+const MAX_HISTORY_BYTES: usize = 512 * 1024;
 const HISTORY: usize = 24;
 const FRESH: Duration = Duration::from_millis(1000);
 const PAIR_TTL: Duration = Duration::from_secs(8);
@@ -135,9 +135,42 @@ impl Drop for Offer {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RescuePayload {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl RescuePayload {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Text(s) => s.len(),
+            Self::Binary(b) => b.len(),
+        }
+    }
+
+    #[inline]
+    #[cfg(feature = "view-quic")]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(s) => s.as_bytes(),
+            Self::Binary(b) => b.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_ws_message(self) -> Message {
+        match self {
+            Self::Text(s) => Message::Text(s),
+            Self::Binary(b) => Message::Binary(b),
+        }
+    }
+}
+
 pub(super) struct Record {
     seq: u32,
-    packet: Option<String>,
+    packet: Option<RescuePayload>,
     moving_view: bool,
     flushed: Instant,
 }
@@ -147,14 +180,7 @@ pub(super) fn binary(bytes: &[u8], flushed: Instant, moving_view: bool) -> Optio
         return None;
     }
     let seq = u32::from_le_bytes(bytes.get(6..10)?.try_into().ok()?);
-    let packet = (bytes.len() <= MAX_PACKET)
-        .then(|| {
-            format!(
-                r#"{{"t":"rescue_packet","seq":{seq},"packet":{{"t":"dmrb","dmrb_b64":"{}"}}}}"#,
-                crate::natives::encoding::base64(bytes)
-            )
-        })
-        .filter(|p| p.len() <= MAX_PACKET);
+    let packet = (bytes.len() <= MAX_PACKET).then(|| RescuePayload::Binary(bytes.to_vec()));
     Some(Record {
         seq,
         packet,
@@ -172,19 +198,24 @@ pub(super) fn wrap(seq: u32, mut packet: String, start: Instant, keep: bool, mov
     let eligible = is_view || matches!(kind.as_deref(), Some("clock" | "stats"|"server_stats"));
     packet.insert_str(0, &prefix);
     packet.push('}');
-    let record = Record { seq, packet: eligible.then(|| packet.clone()), moving_view: is_view && moving, flushed: start };
+    let record = Record {
+        seq,
+        packet: eligible.then(|| RescuePayload::Text(packet.clone())),
+        moving_view: is_view && moving,
+        flushed: start,
+    };
     (packet, record)
 }
 
 impl Feed {
     pub(super) fn commit(&self, batch: impl IntoIterator<Item = Record>, flushed: Instant) {
         let mut records = self.history.lock().unwrap();
-        let mut bytes = records.iter().filter_map(|r| r.packet.as_ref()).map(String::len).sum::<usize>();
+        let mut bytes = records.iter().filter_map(|r| r.packet.as_ref()).map(RescuePayload::len).sum::<usize>();
         for mut packet in batch {
-            bytes += packet.packet.as_ref().map_or(0, String::len);
+            bytes += packet.packet.as_ref().map_or(0, RescuePayload::len);
             while records.len() == HISTORY || bytes > MAX_HISTORY_BYTES {
                 let old = records.pop_front().unwrap();
-                bytes -= old.packet.as_ref().map_or(0, String::len);
+                bytes -= old.packet.as_ref().map_or(0, RescuePayload::len);
             }
             packet.flushed = flushed;
             records.push_back(packet);
@@ -200,7 +231,7 @@ impl Feed {
         }
     }
 
-    pub(super) fn take_push(&self, last_seq: &mut u32, now: Instant) -> Vec<String> {
+    pub(super) fn take_push(&self, last_seq: &mut u32, now: Instant) -> Vec<RescuePayload> {
         let records = self.history.lock().unwrap();
         let mut bytes = 0usize;
         let mut replies = Vec::new();
@@ -238,8 +269,8 @@ impl Feed {
         for record in records.iter().skip_while(|record| record.seq < from) {
             if record.seq != next || now.duration_since(record.flushed) > FRESH { break; }
             let Some(packet) = &record.packet else { break; };
+            if replies.len() == 3 || (!replies.is_empty() && bytes + packet.len() > MAX_REPLY_BYTES) { break; }
             bytes += packet.len();
-            if bytes > MAX_REPLY_BYTES || replies.len() == 3 { break; }
             replies.push(packet.clone());
             // Deliver one movement view at a time. Preceding stationary
             // views and read-only events must arrive in the same order.
@@ -257,7 +288,7 @@ pub(super) enum Lookup {
     WaitUntil(Instant),
     Miss,
     Barrier,
-    Ready(Vec<String>),
+    Ready(Vec<RescuePayload>),
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -350,7 +381,7 @@ pub(super) fn serve<S: Read + Write>(mut ws: WebSocket<S>, address: IpAddr, mut 
                 match reply {
                     Lookup::Ready(packets) => {
                         last_pushed = last_pushed.max(seq + packets.len().saturating_sub(1) as u32);
-                        if packets.into_iter().try_for_each(|pkt| ws.write(Message::Text(pkt))).and_then(|()| ws.flush()).is_err() { break; }
+                        if packets.into_iter().try_for_each(|pkt| ws.write(pkt.into_ws_message())).and_then(|()| ws.flush()).is_err() { break; }
                         pending = None;
                     }
                     Lookup::Pending | Lookup::WaitUntil(_) if now < expires => {
@@ -374,7 +405,7 @@ pub(super) fn serve<S: Read + Write>(mut ws: WebSocket<S>, address: IpAddr, mut 
                         pending = None;
                         pair.armed.store(false, Ordering::Release);
                     }
-                    if packets.into_iter().try_for_each(|pkt| ws.write(Message::Text(pkt))).and_then(|()| ws.flush()).is_err() { break; }
+                    if packets.into_iter().try_for_each(|pkt| ws.write(pkt.into_ws_message())).and_then(|()| ws.flush()).is_err() { break; }
                 }
             }
         }
@@ -414,6 +445,7 @@ mod tests {
         ];
         let (expected, records): (Vec<_>, Vec<_>) = game_packets.into_iter().enumerate()
             .map(|(index, packet)| wrap(index as u32 + 1, packet.into(), now, true, true)).unzip();
+        let expected: Vec<_> = expected.into_iter().map(RescuePayload::Text).collect();
         assert_eq!(feed.lookup(1, now, Duration::ZERO), Lookup::Pending);
         feed.commit(records, now);
         assert_eq!(feed.lookup(1, now, Duration::ZERO), Lookup::Ready(expected[..1].to_vec()));
@@ -432,15 +464,15 @@ mod tests {
         feed.commit((1..=4).map(|seq| wrap(seq, view.into(), now, true, seq >= 3).1), now);
         let Lookup::Ready(packets) = feed.lookup(1, now, Duration::ZERO) else { panic!("missing history") };
         assert_eq!(packets.len(), 3);
-        assert_eq!(packets[2], wrap(3, view.into(), now, true, true).0);
+        assert_eq!(packets[2], RescuePayload::Text(wrap(3, view.into(), now, true, true).0));
     }
 
     #[test]
     fn rescue_history_never_skips_a_missing_or_oversized_view() {
         let now = Instant::now();
         let feed = feed(now);
-        let view = format!(r#"{{"t":"view_delta","rows":"{}"}}"#, "x".repeat(15 * 1024));
-        let long_view = format!(r#"{{"t":"view_delta","rows":"{}"}}"#, "x".repeat(48 * 1024));
+        let view = format!(r#"{{"t":"view_delta","rows":"{}"}}"#, "x".repeat(120 * 1024));
+        let long_view = format!(r#"{{"t":"view_delta","rows":"{}"}}"#, "x".repeat(MAX_PACKET));
         feed.commit((1..=5).map(|seq| wrap(seq, view.clone(), now, true, true).1), now);
         assert_eq!(feed.lookup(1, now, Duration::ZERO), Lookup::Miss);
         assert!(matches!(feed.lookup(2, now, Duration::ZERO), Lookup::Ready(packets) if packets.len() == 1));
@@ -473,10 +505,11 @@ mod tests {
 }
 
 #[test]
-fn binary_history_uses_dmrb_sequence() {
+fn binary_history_uses_dmrb_sequence_and_stores_raw_bytes() {
     let now = Instant::now();
     let mut packet = b"DMRB\x01\x01".to_vec();
     packet.extend(4321u32.to_le_bytes());
+    packet.resize(96 * 1024, 0x5a);
     let record = binary(&packet, now, true).unwrap();
     let offer = Offer::new(binding("binary"), true).unwrap();
     offer.feed.commit([record], now);
@@ -486,7 +519,5 @@ fn binary_history_uses_dmrb_sequence() {
     else {
         panic!()
     };
-    let env: serde_json::Value = serde_json::from_str(&res[0]).unwrap();
-    assert_eq!(env["seq"], 4321);
-    assert_eq!(env["packet"]["dmrb_b64"], crate::natives::encoding::base64(&packet));
+    assert_eq!(res, vec![RescuePayload::Binary(packet)]);
 }

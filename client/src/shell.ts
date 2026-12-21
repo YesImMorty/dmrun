@@ -3641,8 +3641,10 @@ function renderMetrics() {
   if (badge.textContent !== badgeText) badge.textContent = badgeText;
   const latency = $('player-rtt');
   if (latency.textContent !== rtt) latency.textContent = rtt;
-  latency.className = `latency ${level}`;
-  latency.title = level === 'unknown' ? rtt : `${text(levels[level])} · ${rtt}`;
+  const latencyClass = `latency ${level}`;
+  if (latency.className !== latencyClass) latency.className = latencyClass;
+  const latencyTitle = level === 'unknown' ? rtt : `${text(levels[level])} · ${rtt}`;
+  if (latency.title !== latencyTitle) latency.title = latencyTitle;
   const reasons: Record<CanvasFallbackReason, TextKey> = {
     gpu_unavailable: 'canvasGpuUnavailable', software_webgl: 'canvasSoftwareWebGL',
     unsupported_scene: 'canvasUnsupportedScene',
@@ -3660,23 +3662,34 @@ function renderMetrics() {
     : gpu?.tier === 'software' ? text('gpuSoftware')
     : gpu?.tier === 'integrated' ? text('gpuIntegrated') : '';
   const diagnostics = $('gpu-diagnostics');
-  const info = $('active-gpu');
-  const tip = $('gpu-guidance');
   const webgpu = metrics.webgpuStatus;
-  const selection = $('webgpu-status');
   const reason = webgpu && webgpu.state !== 'ready' ? 'WebGPU · ' + webgpuStatusText(webgpu) : '';
-  diagnostics.hidden = !gpu && !reason && !guidance;
-  if (selection.textContent !== reason) selection.textContent = reason;
-  selection.hidden = !reason;
-  $('retry-webgpu').hidden = !webgpu || webgpu.state === 'pending' || webgpu.state === 'ready';
-  if (info.textContent !== gpuLabel) info.textContent = gpuLabel;
-  if (tip.textContent !== guidance) tip.textContent = guidance;
-  tip.hidden = !guidance;
+  const hideDiagnostics = !gpu && !reason && !guidance;
+  const wasHidden = diagnostics.hidden;
+  if (wasHidden !== hideDiagnostics) diagnostics.hidden = hideDiagnostics;
   const tier = gpu?.tier ?? 'unknown';
-  if (diagnostics.dataset.tier !== tier) diagnostics.dataset.tier = tier;
+  if (!hideDiagnostics || !wasHidden) {
+    const info = $('active-gpu');
+    const tip = $('gpu-guidance');
+    const selection = $('webgpu-status');
+    const retryBtn = $('retry-webgpu');
+    if (selection.textContent !== reason) selection.textContent = reason;
+    const hideSelection = !reason;
+    if (selection.hidden !== hideSelection) selection.hidden = hideSelection;
+    const hideRetry = !webgpu || webgpu.state === 'pending' || webgpu.state === 'ready';
+    if (retryBtn.hidden !== hideRetry) retryBtn.hidden = hideRetry;
+    if (info.textContent !== gpuLabel) info.textContent = gpuLabel;
+    if (tip.textContent !== guidance) tip.textContent = guidance;
+    const hideTip = !guidance;
+    if (tip.hidden !== hideTip) tip.hidden = hideTip;
+    if (diagnostics.dataset.tier !== tier) diagnostics.dataset.tier = tier;
+  }
   if (badge.dataset.tier !== tier) badge.dataset.tier = tier;
-  badge.title = [label, text('drawRateHint'), gpuLabel, guidance, reason].filter(Boolean).join('\n');
-  badge.setAttribute('aria-label', badge.title);
+  const badgeTitle = [label, text('drawRateHint'), gpuLabel, guidance, reason].filter(Boolean).join('\n');
+  if (badge.title !== badgeTitle) {
+    badge.title = badgeTitle;
+    badge.setAttribute('aria-label', badgeTitle);
+  }
   renderPerformanceHud();
 }
 

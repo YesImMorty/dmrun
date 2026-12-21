@@ -199,6 +199,7 @@ fn dedup_icon_resources(src: &[(ObjId, ResourceFile)]) -> Vec<(ObjId, ResourceFi
 
 struct ChunkEntry {
     pass: u64,
+    full_pass: u64,
     grid_chunk_rev: u64,
     content_rev: u64,
     /// Cross-pass chunk witness covering all populated tiles in `payload`.
@@ -457,6 +458,7 @@ pub(super) struct ChunkFanoutCache {
     /// Used on cold clear chunks to build the full visible union ONCE for all viewers.
     viewport_hints: HashMap<(i32, i32, i32), [u16; CHUNK_SIZE]>,
     pass: u64,
+    full_pass: u64,
     pub stats: ChunkStats,
 }
 
@@ -489,12 +491,20 @@ impl ChunkFanoutCache {
         }
     }
 
-    /// Evict chunks untouched during the finished pass and advance the pass counter.
-    pub fn clear(&mut self) {
-        let finished = self.pass;
-        self.chunks.retain(|_, entry| entry.pass == finished);
+    /// Advance the in-pass epoch after an early single-client observer subpass
+    /// without evicting other clients' cached chunks.
+    pub fn finish_subpass(&mut self) {
         self.viewport_hints.clear();
         self.pass = self.pass.checked_add(1).expect("chunk fanout pass overflow");
+    }
+
+    /// Evict chunks untouched during the finished full tick pass and advance both counters.
+    pub fn clear(&mut self) {
+        let finished_full = self.full_pass;
+        self.chunks.retain(|_, entry| entry.full_pass == finished_full);
+        self.viewport_hints.clear();
+        self.pass = self.pass.checked_add(1).expect("chunk fanout pass overflow");
+        self.full_pass = self.full_pass.checked_add(1).expect("chunk fanout full_pass overflow");
     }
 
     #[allow(dead_code)]
@@ -506,11 +516,12 @@ impl ChunkFanoutCache {
     ///
     /// - Fast path 1 (in-pass hit): `entry.pass == self.pass` and `populated_mask` already covers
     ///   `needed_mask` -> O(1) `Rc::clone` with zero VM inspection.
-    /// - Fast path 2 (cross-pass flat witness hit): chunk was populated on the previous pass,
+    /// - Fast path 2 (cross-pass flat witness hit): chunk was populated on a previous pass,
     ///   `populated_mask` covers `needed_mask`, and `validate_flat` succeeds -> O(chunk) sequential
     ///   check, reuses the exact same `Rc<ChunkPayload>` with zero rebuild.
-    /// - Rebuild path: refreshes ONLY dirty or newly requested tiles (surgically reusing unchanged
-    ///   tiles' `Handle`s from the previous payload!), builds ONE `Rc<ChunkPayload>` for all viewers.
+    /// - Rebuild / expansion path: when `fill_all` is true (`EyeSight::All`), pre-populates the
+    ///   full 16×16 chunk once so panning ghosts never rebuild on every leading-edge step; also
+    ///   surgically reuses unchanged tiles and preserves `lights_cache` entries for reused tiles!
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_populate(
         &mut self,
@@ -522,26 +533,37 @@ impl ChunkFanoutCache {
         client: ObjId,
         key: ChunkKey,
         needed_mask: [u16; CHUNK_SIZE],
+        fill_all: bool,
+        global_light_rev: u64,
+        chunk_light_rev: u64,
+        ty_default_light: &mut Vec<(usize, bool)>,
         budget: &Rc<Budget>,
     ) -> Option<Rc<ChunkPayload>> {
         if mask_is_empty(&needed_mask) {
             return None;
         }
         let pass = self.pass;
+        let full_pass = self.full_pass;
 
         // Fast path 1 & 2: existing cache entry already covers `needed_mask`.
+        let mut prev_tiles_valid = false;
         if let Some(entry) = self.chunks.get_mut(&key) {
-            if entry.pass == pass && masks_cover(&entry.payload.populated_mask, &needed_mask) {
-                self.stats.in_pass_hits += 1;
-                return Some(Rc::clone(&entry.payload));
-            }
-            if entry.pass != pass
-                && masks_cover(&entry.payload.populated_mask, &needed_mask)
-                && entry.validate_flat(vm, multi_turfs, chunk_has_multi, &mut builder.inputs)
-            {
-                entry.pass = pass;
-                self.stats.cross_pass_revalidations += 1;
-                return Some(Rc::clone(&entry.payload));
+            let covered = masks_cover(&entry.payload.populated_mask, &needed_mask);
+            if entry.pass == pass {
+                if covered {
+                    entry.full_pass = full_pass;
+                    self.stats.in_pass_hits += 1;
+                    return Some(Rc::clone(&entry.payload));
+                }
+                prev_tiles_valid = true;
+            } else if entry.validate_flat(vm, multi_turfs, chunk_has_multi, &mut builder.inputs) {
+                if covered {
+                    entry.pass = pass;
+                    entry.full_pass = full_pass;
+                    self.stats.cross_pass_revalidations += 1;
+                    return Some(Rc::clone(&entry.payload));
+                }
+                prev_tiles_valid = true;
             }
         } else if self.chunks.len() >= MAX_CHUNKS {
             return None;
@@ -550,7 +572,23 @@ impl ChunkFanoutCache {
         // Rebuild / grow chunk payload cleanly on demand.
         self.stats.rebuilds += 1;
         let prev = self.chunks.remove(&key);
-        let entry = self.build_entry(vm, tiles, builder, multi_turfs, chunk_has_multi, client, key, needed_mask, budget, prev);
+        let entry = self.build_entry(
+            vm,
+            tiles,
+            builder,
+            multi_turfs,
+            chunk_has_multi,
+            client,
+            key,
+            needed_mask,
+            fill_all,
+            prev_tiles_valid,
+            global_light_rev,
+            chunk_light_rev,
+            ty_default_light,
+            budget,
+            prev,
+        );
         let payload = Rc::clone(&entry.payload);
         self.chunks.insert(key, entry);
         Some(payload)
@@ -567,38 +605,46 @@ impl ChunkFanoutCache {
         client: ObjId,
         key: ChunkKey,
         needed_mask: [u16; CHUNK_SIZE],
+        fill_all: bool,
+        prev_tiles_valid: bool,
+        global_light_rev: u64,
+        chunk_light_rev: u64,
+        ty_default_light: &mut Vec<(usize, bool)>,
         budget: &Rc<Budget>,
         prev: Option<ChunkEntry>,
     ) -> ChunkEntry {
         let pass = self.pass;
+        let full_pass = self.full_pass;
         let grid_chunk_rev = vm.grid.view_chunk_rev(key.z, key.cx, key.cy);
         let base_x = chunk_origin(key.cx);
         let base_y = chunk_origin(key.cy);
         let see = f32::from_bits(key.see_bits);
 
-        // Union previous populated mask (from same pass or immediately preceding pass) with newly
-        // requested mask so dirty-chunk rebuilds materialize the hall ONCE for all 50–400 viewers.
-        // On cold clear chunks (no opaque tiles), also include the pass's viewport union hint so
-        // even Tick 0 builds each clear chunk literally once!
-        let mut target_mask = needed_mask;
-        if let Some(ref old) = prev {
-            if old.pass == pass || old.pass.saturating_add(1) == pass {
-                for ly in 0..CHUNK_SIZE {
-                    target_mask[ly] |= old.payload.populated_mask[ly];
+        // For `EyeSight::All` (unoccluded ghosts), pre-populate all in-bounds tiles of the
+        // 16×16 chunk once so panning across the chunk hits Fast Path 1/2 with 0 rebuilds.
+        // Otherwise union previous populated mask (from same or preceding full tick) and
+        // viewport hints on clear chunks.
+        let mut target_mask = if fill_all { [0xFFFF; CHUNK_SIZE] } else { needed_mask };
+        if !fill_all {
+            if let Some(ref old) = prev {
+                if old.full_pass == full_pass || old.full_pass.saturating_add(1) == full_pass {
+                    for ly in 0..CHUNK_SIZE {
+                        target_mask[ly] |= old.payload.populated_mask[ly];
+                    }
                 }
             }
-        }
-        if vm.grid.chunk_has_opaque(key.z, key.cx, key.cy, vm.opacity_rev) == Some(false) {
-            if let Some(hint) = self.viewport_hints.get(&(key.z, key.cx, key.cy)) {
-                for ly in 0..CHUNK_SIZE {
-                    target_mask[ly] |= hint[ly];
+            if vm.grid.chunk_has_opaque(key.z, key.cx, key.cy, vm.opacity_rev) == Some(false) {
+                if let Some(hint) = self.viewport_hints.get(&(key.z, key.cx, key.cy)) {
+                    for ly in 0..CHUNK_SIZE {
+                        target_mask[ly] |= hint[ly];
+                    }
                 }
             }
         }
 
         // Check whether previous entry's global flat deps (lists/children/interned) are intact so
         // surgical tile reuse can skip per-tile dep checks on unchanged flat tiles.
-        let prev_deps_all_ok = prev.as_ref().is_some_and(|old| old.chunk_deps_ok(vm));
+        let prev_deps_all_ok = prev_tiles_valid || prev.as_ref().is_some_and(|old| old.chunk_deps_ok(vm));
 
         let mut rows_out: Vec<Handle> = Vec::with_capacity(
             prev.as_ref().map_or(256, |p| p.payload.rows.len().max(64)),
@@ -606,6 +652,8 @@ impl ChunkFanoutCache {
         let mut row_starts = [0u32; CHUNK_SIZE];
         let mut tile_ends = [[0u32; CHUNK_SIZE]; CHUNK_SIZE];
         let mut multi_mask = [0u16; CHUNK_SIZE];
+        let mut reused_mask = [0u16; CHUNK_SIZE];
+        let mut built_non_multi_mask = [0u16; CHUNK_SIZE];
 
         let mut flat_valid = grid_chunk_rev != 0;
         let mut tile_lists: Vec<Rc<Cell<bool>>> = Vec::new();
@@ -652,9 +700,19 @@ impl ChunkFanoutCache {
                 // Surgical reuse: if this tile existed in `prev` and is completely untouched,
                 // reuse its retained `Handle`s directly without invoking `Tiles`/`Builder`.
                 let reused = prev.as_ref().is_some_and(|old| {
+                    let local_idx = ly * CHUNK_SIZE + lx;
+                    if prev_tiles_valid
+                        && (old.payload.populated_mask[ly] & bit) != 0
+                        && (old.payload.multi_mask[ly] & bit) == 0
+                        && old.tile_witness_idx[local_idx] != u16::MAX
+                        && old.turf_witnesses[usize::from(old.tile_witness_idx[local_idx])].turf_id == turf_id
+                    {
+                        return true;
+                    }
                     old.tile_reusable(vm, &mut builder.inputs, multi_turfs, has_multi_chunk, ly, lx, turf_id, prev_deps_all_ok)
                 });
                 if reused {
+                    reused_mask[ly] |= bit;
                     let old = prev.as_ref().unwrap();
                     let old_rows = old.payload.tile_rows(ly, lx).unwrap();
                     rows_out.extend_from_slice(old_rows);
@@ -758,6 +816,7 @@ impl ChunkFanoutCache {
                         budget,
                     );
                     rows_out.extend_from_slice(drawn);
+                    built_non_multi_mask[ly] |= bit;
 
                     // Record per-tile witness for future cross-pass chunk validation & surgical reuse.
                     let mut recorded_witness = false;
@@ -814,7 +873,7 @@ impl ChunkFanoutCache {
                                         });
                                         recorded_witness = true;
                                     }
-                                } else if !tile.drawn_has_omitted
+                                } else if !tile.drawn_has_omitted()
                                     && non_flat_tiles.len() < MAX_NON_FLAT_TILES_PER_CHUNK
                                 {
                                     // Visible-only non-flat tile (e.g. animated atom or Proof::Graph):
@@ -862,7 +921,7 @@ impl ChunkFanoutCache {
 
         let content_rev = prev.as_ref().map_or(1, |p| p.content_rev.wrapping_add(1).max(1));
         // Reuse previous Rc<ChunkPayload> if masks, offsets, and every Handle pointer match identically.
-        let payload = if let Some(old) = prev.filter(|p| {
+        let payload = if let Some(old) = prev.as_ref().filter(|p| {
             p.payload.populated_mask == target_mask
                 && p.payload.multi_mask == multi_mask
                 && p.payload.row_starts == row_starts
@@ -870,8 +929,65 @@ impl ChunkFanoutCache {
                 && p.payload.rows.len() == rows_out.len()
                 && p.payload.rows.iter().zip(rows_out.iter()).all(|(a, b)| Rc::ptr_eq(a, b))
         }) {
-            old.payload
+            Rc::clone(&old.payload)
         } else {
+            // Preserve `lights_cache` entries for surgically reused tiles and incrementally
+            // scan only freshly built non-multi tiles in exact row-major `(ly, lx)` order.
+            let lights_cache = prev
+                .as_ref()
+                .and_then(|old| {
+                    let old_cache = old.payload.lights_cache.borrow();
+                    if global_light_rev == 0
+                        || old_cache.0 != global_light_rev
+                        || old_cache.1 != chunk_light_rev
+                    {
+                        return None;
+                    }
+                    let old_entries = old_cache.2.as_slice();
+                    let mut merged = Vec::with_capacity(old_entries.len().max(8));
+                    let mut old_idx = 0usize;
+                    for ly in 0..CHUNK_SIZE {
+                        let mut active = (reused_mask[ly] | built_non_multi_mask[ly]) & !multi_mask[ly];
+                        while active != 0 {
+                            let lx = active.trailing_zeros() as usize;
+                            let bit = 1u16 << lx;
+                            active &= active - 1;
+                            let key_pos = (ly as u8, lx as u8);
+                            while old_idx < old_entries.len()
+                                && (old_entries[old_idx].0, old_entries[old_idx].1) < key_pos
+                            {
+                                old_idx += 1;
+                            }
+                            if (reused_mask[ly] & bit) != 0 {
+                                while old_idx < old_entries.len()
+                                    && (old_entries[old_idx].0, old_entries[old_idx].1) == key_pos
+                                {
+                                    merged.push(old_entries[old_idx]);
+                                    old_idx += 1;
+                                }
+                            } else {
+                                let start = if lx == 0 {
+                                    row_starts[ly]
+                                } else {
+                                    tile_ends[ly][lx - 1]
+                                } as usize;
+                                let end = tile_ends[ly][lx] as usize;
+                                for row in &rows_out[start..end] {
+                                    if let Some(o) = vm.obj(row.id) {
+                                        if o.kind == Kind::Mob
+                                            || super::eval_obj_has_light_power(o, ty_default_light)
+                                        {
+                                            merged.push((ly as u8, lx as u8, row.id));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(std::cell::RefCell::new((global_light_rev, chunk_light_rev, merged)))
+                })
+                .unwrap_or_else(|| std::cell::RefCell::new((0, 0, Vec::new())));
+
             Rc::new(ChunkPayload {
                 key,
                 grid_chunk_rev,
@@ -881,12 +997,13 @@ impl ChunkFanoutCache {
                 row_starts,
                 tile_ends,
                 rows: rows_out.into_boxed_slice(),
-                lights_cache: std::cell::RefCell::new((0, 0, Vec::new())),
+                lights_cache,
             })
         };
 
         ChunkEntry {
             pass,
+            full_pass,
             grid_chunk_rev,
             content_rev,
             flat_valid,

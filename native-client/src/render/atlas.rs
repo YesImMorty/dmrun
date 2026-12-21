@@ -668,6 +668,8 @@ pub struct GpuMegaAtlas {
     bind_group_linear: wgpu::BindGroup,
     fallback_region: AtlasRegion,
     revision: u64,
+    evicted_layers_mask: u64,
+    evicted_all_layers: bool,
     cell_scratch: Vec<u8>,
     gutter_scratch: Vec<u8>,
 }
@@ -747,6 +749,8 @@ impl GpuMegaAtlas {
                 v1: 3.0 / page_size as f32,
             },
             revision: 1,
+            evicted_layers_mask: 0,
+            evicted_all_layers: false,
             cell_scratch: Vec::new(),
             gutter_scratch: Vec::new(),
         };
@@ -817,9 +821,27 @@ impl GpuMegaAtlas {
         self.allocator.layer_generation(layer)
     }
 
+    /// Drain the durable Mega-Atlas layers evicted since the last drain.
+    /// Returns `(evicted_all, layer_bitmask)` where bit `L` indicates layer `L` was evicted.
+    #[inline]
+    pub fn take_evicted_layers(&mut self) -> (bool, u64) {
+        let all = self.evicted_all_layers;
+        let mask = self.evicted_layers_mask;
+        self.evicted_all_layers = false;
+        self.evicted_layers_mask = 0;
+        (all, mask)
+    }
+
+    /// Inspect currently pending evicted durable layers without draining.
+    #[inline]
+    pub fn peek_evicted_layers(&self) -> (bool, u64) {
+        (self.evicted_all_layers, self.evicted_layers_mask)
+    }
+
     /// Invalidate all uploaded sprite & maptext entries while preserving the layer-0 fallback tile.
     pub fn invalidate_all(&mut self) {
         self.allocator.clear_non_fallback();
+        self.evicted_all_layers = true;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -967,9 +989,20 @@ impl GpuMegaAtlas {
                 (width.max(1), height.max(1), None)
             };
 
+        let evictions_before = self.allocator.evictions();
         let Some(outcome) = self.allocator.allocate(key, eff_w, eff_h, frame_id) else {
             return self.fallback_region;
         };
+        if self.allocator.evictions() != evictions_before {
+            match outcome.evicted_layer {
+                Some(layer) if layer < 64 => {
+                    self.evicted_layers_mask |= 1u64 << layer;
+                }
+                _ => {
+                    self.evicted_all_layers = true;
+                }
+            }
+        }
 
         // Grow GPU Texture2DArray layers if allocator expanded past `self.gpu_layers`.
         let needed_layers = self.allocator.active_layers();

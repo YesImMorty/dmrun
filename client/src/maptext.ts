@@ -388,7 +388,9 @@ export function maptextRasterScale(displayScale: number, pixelated = false): num
 
 /** A render target must retain text texels through every downstream consumer. */
 export function maptextSurfaceNodes(
-  nodes: ReadonlyMap<string, { sources: readonly string[] }>, textNodes: ReadonlySet<string>,
+  nodes: ReadonlyMap<string, { sources: readonly string[] }>,
+  textNodes: ReadonlySet<string>,
+  blocked?: ReadonlySet<string>,
 ): Set<string> {
   const consumers = new Map<string, string[]>();
   for (const [id, node] of nodes) {
@@ -398,9 +400,14 @@ export function maptextSurfaceNodes(
       consumers.set(source, list);
     }
   }
-  const result = new Set(textNodes);
+  const result = new Set<string>();
+  for (const id of textNodes) {
+    if (!blocked?.has(id)) result.add(id);
+  }
   for (const id of result) {
-    for (const consumer of consumers.get(id) ?? []) result.add(consumer);
+    for (const consumer of consumers.get(id) ?? []) {
+      if (!blocked?.has(consumer)) result.add(consumer);
+    }
   }
   return result;
 }
@@ -753,14 +760,56 @@ export class MaptextLayer {
   private rasters = new RasterCache(MAX_RASTERS, MAX_RASTER_BYTES);
   private colored = new RasterCache(MAX_COLORED, MAX_COLORED_BYTES);
   private pending = new Set<string>();
+  private everFailed = false;
+  private frameBudgetActive = false;
+  private frameBudgetMs = Infinity;
+  private frameBudgetCount = Infinity;
+  private frameBudgetStart = 0;
+  private frameRasterCount = 0;
+  private deferredRaster = false;
 
   setDisplayScale(displayScale: number): void {
     this.displayScale = displayScale;
   }
 
+  getDisplayScale(): number {
+    return this.displayScale;
+  }
+
+  beginFrame(budgeted: boolean, maxMs = 3, maxCount = 6): void {
+    this.frameBudgetActive = budgeted;
+    this.frameBudgetMs = budgeted ? maxMs : Infinity;
+    this.frameBudgetCount = budgeted ? maxCount : Infinity;
+    this.frameBudgetStart = budgeted ? performance.now() : 0;
+    this.frameRasterCount = 0;
+    this.deferredRaster = false;
+  }
+
+  endFrame(): boolean {
+    this.frameBudgetActive = false;
+    const hadDeferred = this.deferredRaster;
+    this.deferredRaster = false;
+    if (hadDeferred) revision++;
+    return hadDeferred;
+  }
+
+  hasDomItems(): boolean {
+    return this.items.size > 0;
+  }
+
+  hasFailedRasters(): boolean {
+    return this.everFailed;
+  }
+
+  hasRaster(item: MaptextRasterRequest): boolean {
+    if (this.rasterFontRevision !== fontRevision) return false;
+    return !!this.rasters.get(this.rasterKey(item))?.raster;
+  }
+
   constructor(private root: HTMLDivElement, private sanitize: (html: string) => DocumentFragment) {}
 
   update(list: MaptextItem[], rasterizePixels = false) {
+    if (list.length === 0 && this.items.size === 0) return;
     const seen = new Set<string>();
     const changed: MaptextItem[] = [];
     const pixels = rasterizePixels && pixelFamilies.size > 0;
@@ -851,12 +900,21 @@ export class MaptextLayer {
     if (this.rasterFontRevision !== fontRevision) {
       this.rasters.clear();
       this.colored.clear();
+      this.everFailed = false;
       this.rasterFontRevision = fontRevision;
     }
     const key = this.rasterKey(item);
     let entry = this.rasters.get(key);
     if (!entry) {
       if (this.pending.has(key)) return null;
+      if (this.frameBudgetActive && (
+        this.frameRasterCount >= this.frameBudgetCount
+        || (this.frameRasterCount > 0 && performance.now() - this.frameBudgetStart >= this.frameBudgetMs)
+      )) {
+        this.deferredRaster = true;
+        return null;
+      }
+      if (this.frameBudgetActive) this.frameRasterCount++;
       const fast = this.rasterFast(item);
       if (fast) {
         entry = { raster: fast };
@@ -1245,6 +1303,7 @@ export class MaptextLayer {
       entry.raster = { canvas, x: -measure.pad, y: -measure.pad, width: cw, height: ch, pixelated };
     } catch (error) {
       entry.failed = true;
+      this.everFailed = true;
       console.warn('maptext rasterization failed; drawing it unfiltered on the DOM layer', error);
     } finally {
       probe.remove();

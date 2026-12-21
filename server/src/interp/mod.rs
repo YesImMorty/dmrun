@@ -1139,6 +1139,7 @@ pub struct ClientConn {
     pub last_snapshot: Option<crate::world::view::ViewSnapshot>,
     pub spare_snapshot: Option<crate::world::view::ViewSnapshot>,
     pub(crate) early_observer_view_tick: Option<u64>,
+    pub(crate) early_observer_sent_tick: Option<u64>,
     pub(crate) early_observer_view_order: Option<u64>,
     pub(crate) input_observer_view_cost: Option<std::time::Duration>,
     pub(crate) move_trace_seq: u32,

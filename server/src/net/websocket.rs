@@ -317,9 +317,8 @@ fn ws_session<S: Read + Write>(mut ws: tungstenite::WebSocket<S>, query: String,
                 let start = Instant::now();
                 numbered |= rescue.as_ref().is_some_and(|offer| offer.feed.paired.load(Ordering::Acquire));
                 let keep = rescue.as_ref().is_some_and(|offer| offer.feed.attached.load(Ordering::Acquire));
-                if let Some(codec)=codec.as_mut(){
-                    codec.adapt(outbound.pending_views()+usize::from(outbound.in_flight_bytes()>128*1024),admission::population());
-                }
+                let backlog = outbound.pending_views() + usize::from(outbound.in_flight_bytes() > 128 * 1024);
+                let players = admission::population();
                 let written = batch.drain(..).try_for_each(|message| {
                     match message.payload {
                         payload @ (outbound::Payload::Text(_) | outbound::Payload::Shared(_)) => {
@@ -332,6 +331,9 @@ fn ws_session<S: Read + Write>(mut ws: tungstenite::WebSocket<S>, query: String,
                             } else {
                                 raw_text
                             };
+                            if let Some(codec) = codec.as_mut() {
+                                codec.adapt(backlog, players, text.len());
+                            }
                             if let Some(view) = message.view {
                                 let write_start = Instant::now();
                                 let mut encoded = write_start;
@@ -353,6 +355,9 @@ fn ws_session<S: Read + Write>(mut ws: tungstenite::WebSocket<S>, query: String,
                             }
                             if keep {
                                 if let Some(record)=view_rescue::binary(&bytes,start,message.moving){replay.push(record);}
+                            }
+                            if let Some(codec) = codec.as_mut() {
+                                codec.adapt(backlog, players, bytes.len());
                             }
                             let write_start=Instant::now();
                             let mut encoded=write_start;

@@ -71,6 +71,8 @@ export class GLCompositor implements GPUBackend {
   private fboChecked = false;
   private spriteBuffer: WebGLBuffer;
   private recordTexture: WebGLTexture;
+  private recordRing: { texture: WebGLTexture; allocatedCap: number }[] = [];
+  private recordRingIndex = 0;
   private recordCap = 256;
   private recordCount = 0;
   private recordUploadedRows = 0;
@@ -1110,16 +1112,24 @@ export class GLCompositor implements GPUBackend {
     }
     this.bindSpriteInstanceBase(0);
     gl.bindVertexArray(null);
-    const recordTexture = gl.createTexture();
-    if (!recordTexture) throw new Error('Cannot allocate sprite record texture');
-    this.recordTexture = recordTexture;
-    gl.activeTexture(gl.TEXTURE0 + this.textureSlots);
-    gl.bindTexture(gl.TEXTURE_2D, recordTexture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, RECORD_TEX_WIDTH, this.recordCap / RECORD_ROW_RECORDS, 0, gl.RGBA, gl.FLOAT, null);
+    this.recordRing = [];
+    for (let i = 0; i < 3; i++) {
+      const tex = gl.createTexture();
+      if (!tex) throw new Error('Cannot allocate sprite record texture');
+      gl.activeTexture(gl.TEXTURE0 + this.textureSlots);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      if (i === 0) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, RECORD_TEX_WIDTH, this.recordCap / RECORD_ROW_RECORDS, 0, gl.RGBA, gl.FLOAT, null);
+      }
+      this.recordRing.push({ texture: tex, allocatedCap: i === 0 ? this.recordCap : 0 });
+    }
+    this.recordRingIndex = 0;
+    this.recordTexture = this.recordRing[0].texture;
+    gl.bindTexture(gl.TEXTURE_2D, this.recordTexture);
     this.recordTexAllocated = true;
     gl.activeTexture(gl.TEXTURE0);
     gl.useProgram(spriteProgram);
@@ -1211,15 +1221,24 @@ export class GLCompositor implements GPUBackend {
     // Keep color-matrix rows persistent in recordTexture across frames (up to 64 rows = 320 KB)
     // so dense scenes (e.g. Lavaland + Persistence Ship lighting_objects) do not wipe & re-upload
     // every 1-2s.
+    const rotateRecordTexture = () => {
+      if (!this.recordRing?.length) return;
+      this.recordRingIndex = (this.recordRingIndex + 1) % this.recordRing.length;
+      const slot = this.recordRing[this.recordRingIndex];
+      this.recordTexture = slot.texture;
+      this.recordTexAllocated = slot.allocatedCap === this.recordCap;
+      this.recordUploadedRows = 0;
+    };
     if (this.recordCount >= 4096) {
+      rotateRecordTexture();
       this.recordCount = 0;
       this.recordUploadedRows = 0;
       this.clipResetCount = -1;
       this.matrixIds?.clear();
     } else if (this.clipResetCount >= 0) {
       const keep = this.clipResetCount;
+      rotateRecordTexture();
       this.recordCount = keep;
-      this.recordUploadedRows = Math.min(this.recordUploadedRows, keep >> 6);
       this.clipResetCount = -1;
       if (this.matrixIds) {
         for (const [m, idx] of this.matrixIds) {
@@ -1279,7 +1298,12 @@ export class GLCompositor implements GPUBackend {
     this.gl.deleteVertexArray(this.quadVao); this.gl.deleteBuffer(this.buffer); for (const pass of this.programs.values()) this.gl.deleteProgram(pass.program);
     this.gl.deleteVertexArray(this.spriteVao);
     this.gl.deleteBuffer(this.spriteBuffer);
-    this.gl.deleteTexture(this.recordTexture);
+    if (this.recordRing?.length) {
+      for (const slot of this.recordRing) this.gl.deleteTexture(slot.texture);
+      this.recordRing = [];
+    } else {
+      this.gl.deleteTexture(this.recordTexture);
+    }
     this.gl.deleteProgram(this.spriteProgram);
     this.gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
@@ -1545,12 +1569,13 @@ export class GLCompositor implements GPUBackend {
     gl.activeTexture(gl.TEXTURE0 + this.textureSlots);
     gl.bindTexture(gl.TEXTURE_2D, this.recordTexture);
     gl.bindSampler(this.textureSlots, null);
-    if (this.recordCount > recordStart || (this.recordCount > 0 && !this.recordTexAllocated)) {
-      const endRows = (this.recordCount + RECORD_ROW_RECORDS - 1) >> 6;
+    const endRows = (this.recordCount + RECORD_ROW_RECORDS - 1) >> 6;
+    if (this.recordCount > 0 && (this.recordCount > recordStart || !this.recordTexAllocated || endRows > this.recordUploadedRows)) {
       if (endRows > 0) {
         if (!this.recordTexAllocated) {
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, RECORD_TEX_WIDTH, this.recordCap / RECORD_ROW_RECORDS, 0, gl.RGBA, gl.FLOAT, null);
           this.recordTexAllocated = true;
+          if (this.recordRing?.length) this.recordRing[this.recordRingIndex].allocatedCap = this.recordCap;
           this.recordUploadedRows = 0;
         }
         const startRow = this.recordUploadedRows;

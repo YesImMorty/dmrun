@@ -794,12 +794,16 @@ impl DmrunApp {
                     let (mw, mh) = app.stage_rect.map_or((width, height), |sr| {
                         (sr.w.max(64.) as u32, sr.h.max(64.) as u32)
                     });
-                    ws.update_viewport(ViewportMetrics {
-                        map_width: mw,
-                        map_height: mh,
-                        window_width: width,
-                        window_height: height,
-                    });
+                    let ws_vp_key = (mw, mh, width, height);
+                    if app.last_ws_viewport != Some(ws_vp_key) {
+                        app.last_ws_viewport = Some(ws_vp_key);
+                        ws.update_viewport(ViewportMetrics {
+                            map_width: mw,
+                            map_height: mh,
+                            window_width: width,
+                            window_height: height,
+                        });
+                    }
                 }
                 app.drain_network_events(now_ms);
                 app.poll_web_launcher_bg();
@@ -972,7 +976,7 @@ impl DmrunApp {
                         for flick in app.pending_flicks.drain(..) {
                             local_anim.apply_flick_with_assets(
                                 &flick,
-                                app.current_view.as_ref(),
+                                app.current_view.as_deref(),
                                 &app.assets,
                                 now_s,
                             );
@@ -1052,7 +1056,7 @@ impl DmrunApp {
                             *last_sent_smooth_camera = app.camera.smooth_camera;
                             cmds.push(WaylandCompositorCmd::SetView {
                                 view_rev: app.view_rev,
-                                view: app.current_view.clone().map(Arc::new),
+                                view: app.current_view.as_ref().map(Arc::clone),
                                 camera: app.camera.clone_for_render(),
                             });
                         } else if *last_sent_smooth_camera != app.camera.smooth_camera {
@@ -1257,7 +1261,7 @@ impl DmrunApp {
                                 &gpu.device,
                                 &gpu.queue,
                                 &mut encoder,
-                                app.current_view.as_ref(),
+                                app.current_view.as_deref(),
                                 &app.camera,
                                 &app.assets,
                                 &app.config.render,

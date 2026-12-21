@@ -17,6 +17,25 @@ interface MaterialCache {
   frame: number;
   surface: GPUSurface;
   shadows?: GPUSurface;
+  sharedShadows?: GPUSurface;
+  sharedShadowsSize?: string;
+  sharedShadowsKey?: string;
+}
+
+interface SdfCacheEntry {
+  version: string;
+  name: string;
+  surface: GPUSurface;
+}
+
+interface GiFieldCacheEntry {
+  structuralKey: string;
+  exactKey: string;
+  time: number;
+  surface: GPUSurface;
+  beams?: GPUSurface;
+  beamsKey?: string;
+  hasBeams: boolean;
 }
 
 export function hasBeams(q: GraphicsQuality, lights?: import('./protocol.js').VisibleLight[]): boolean {
@@ -28,10 +47,14 @@ export class UltraWorld {
   walls?: import('./gpu-types.js').WallGrid;
   packedLight = false;
   adaptiveFast = false;
+  rapidMotion = false;
   lighting?: import('./gpu-types.js').LightingFrame;
   plane?: number;
   private prior?: { x:number; y:number; key:string; frame:number; field:GPUSurface };
   private lamps?: GPUSurface;
+  private sdfCache = new Map<string, SdfCacheEntry>();
+  private giCache = new Map<string, GiFieldCacheEntry>();
+  private giBeamsKeys = new Map<string, string>();
 
   // Three RGBA8 texels per emitter. Coordinates are signed Q4 map pixels.
   private emitters(plate: GPUSurface, transform: readonly number[]) {
@@ -100,12 +123,13 @@ export class UltraWorld {
 
   /** Return the finished GI texture, including its full-resolution edge-aware
    * reconstruction. Pin every returned plate until all relays have submitted. */
-  cachedShade(world: GPUSurface, light: GPUSurface | undefined, quality: GraphicsQuality, worldRevision: string, take?: () => GPUSurface): GPUSurface | undefined {
+  cachedShade(world: GPUSurface, light: GPUSurface | undefined, quality: GraphicsQuality, worldRevision: string, take?: () => GPUSurface, lightRevision?: string): GPUSurface | undefined {
     const beams = hasBeams(quality, this.lighting?.lights);
     const resolve = (entry: MaterialCache) => {
-      if (!entry.shadows) return entry.surface;
+      const shadows = entry.shadows ?? entry.sharedShadows;
+      if (!shadows) return entry.surface;
       const output = take?.() ?? this.buffer('air', world.width, world.height);
-      this.scatter(output, entry.surface, entry.shadows, quality);
+      this.scatter(output, entry.surface, shadows, quality);
       return output;
     };
     const l = this.lighting;
@@ -115,8 +139,12 @@ export class UltraWorld {
     const key = [worldRevision, quality.gi2d, beams, world.width, world.height, !!light, quality.giQuality, quality.giIntensity, this.adaptiveFast, this.walls?.version, lightingKey, this.packedLight].join('|');
     const hit = this.shaded.find(entry => entry.key === key);
     if (hit) {
-      hit.frame = this.frame;
-      return resolve(hit);
+      if (!hit.sharedShadows || (hit.sharedShadowsSize !== undefined && this.giBeamsKeys.get(hit.sharedShadowsSize) === hit.sharedShadowsKey
+          && this.buffers.get(`giBeams:${hit.sharedShadowsSize}`) === hit.sharedShadows)) {
+        hit.frame = this.frame;
+        return resolve(hit);
+      }
+      hit.key = '';
     }
     const pixels = world.width * world.height;
     // Cap retained RGBA8 plates at 64 MiB. Excess uses the graph scratch pool.
@@ -127,8 +155,9 @@ export class UltraWorld {
     if (!spare && atLimit) return undefined;
     const surface = spare?.surface ?? this.gpu.create(world.width, world.height);
     const entry: MaterialCache = spare ?? { key, frame: this.frame, surface };
+    entry.sharedShadows = entry.sharedShadowsSize = entry.sharedShadowsKey = undefined;
     try {
-      this.shade(surface, world, light, quality, entry);
+      this.shade(surface, world, light, quality, entry, lightRevision);
     } catch (error) {
       if (spare) spare.key = '';
       else { this.gpu.destroy(surface); if (entry.shadows) this.gpu.destroy(entry.shadows); }
@@ -145,7 +174,7 @@ export class UltraWorld {
       [w,h,x-dx,y-dy], this.elapsedSeconds);
   }
 
-  shade(target: GPUSurface, world: GPUSurface, light: GPUSurface | undefined, quality: GraphicsQuality, cache?: MaterialCache): void {
+  shade(target: GPUSurface, world: GPUSurface, light: GPUSurface | undefined, quality: GraphicsQuality, cache?: MaterialCache, lightRevision?: string): void {
     const webgl = this.gpu.kind === 'webgl' && !this.gpu.cascades;
     const beams = !(webgl && this.adaptiveFast) && hasBeams(quality, this.lighting?.lights);
     const fast = quality.gi2d && (quality.giQuality === 'fast' || (webgl && this.adaptiveFast));
@@ -156,6 +185,51 @@ export class UltraWorld {
         ? Math.max(2, world.width / 384, world.height / 384)
         : 2;
     const width = Math.ceil(world.width / divisor), height = Math.ceil(world.height / divisor);
+    const sizeKey = `${width}x${height}`;
+    const transform = this.lighting?.transform ?? this.walls?.transform ?? [world.width,world.height,0,0] as const;
+    const l = this.lighting;
+    const lightsSig = l?.lightsKey ?? (l?.lights?.length ? l.lights.map(e => e.join(',')).join(';') : '');
+    const giCacheKey = sizeKey;
+    const structuralKey = [
+      this.plane ?? '', width, height, fast, this.adaptiveFast, quality.giQuality, quality.giIntensity,
+      this.packedLight, !!light, this.walls?.version ?? '',
+      l?.z ?? '', l?.solid ?? '', transform[0], transform[1], transform[2], transform[3],
+    ].join('|');
+    const exactKey = `${structuralKey}|o=${l ? `${l.origin[0]},${l.origin[1]}` : ''}|l=${lightsSig}|lr=${lightRevision ?? ''}|b=${beams}`;
+
+    // Reuse the denoised low-res GI radiance field across sub-pixel glide frames
+    // (and within a 33ms / 30Hz cadence window during rapid motion) and run
+    // only the single full-res PostPass.Material pass against fresh world pixels.
+    if (cache && quality.gi2d && this.lighting) {
+      const cachedGi = this.giCache.get(giCacheKey);
+      const giAlive = !!(cachedGi && this.buffers.get(`giShaded:${sizeKey}`) === cachedGi.surface);
+      const beamsAlive = !beams || !!(cachedGi?.hasBeams && cachedGi.beams
+        && this.buffers.get(`giBeams:${sizeKey}`) === cachedGi.beams
+        && this.giBeamsKeys.get(sizeKey) === cachedGi.beamsKey);
+      const exactHit = !!(cachedGi && giAlive && beamsAlive && cachedGi.exactKey === exactKey);
+      const cadenceHit = !!(this.rapidMotion && cachedGi && giAlive && beamsAlive
+        && cachedGi.structuralKey === structuralKey
+        && cachedGi.hasBeams === beams
+        && this.elapsedSeconds >= cachedGi.time
+        && this.elapsedSeconds - cachedGi.time < 0.033);
+      if (exactHit || cadenceHit) {
+        const shaded = this.buffer('giShaded', width, height);
+        if (cache.shadows) {
+          this.gpu.destroy(cache.shadows);
+          cache.shadows = undefined;
+        }
+        if (beams && cachedGi!.beams) {
+          cache.sharedShadows = this.buffer('giBeams', width, height);
+          cache.sharedShadowsSize = sizeKey;
+          cache.sharedShadowsKey = cachedGi!.beamsKey;
+        } else {
+          cache.sharedShadows = cache.sharedShadowsSize = cache.sharedShadowsKey = undefined;
+        }
+        this.gpu.post(target, world, shaded, PostPass.Material, Number(quality.gi2d && !!this.walls) | (Number(fast) << 1), quality.giIntensity);
+        return;
+      }
+    }
+
     const flags = Number(quality.gi2d) | (Number(fast) << 2);
     let plate = this.buffer('plate', width, height);
     this.gpu.post(plate, world, light ?? world, PostPass.Plate, Number(!!light) | (Number(this.packedLight) << 1), divisor / 2);
@@ -166,30 +240,53 @@ export class UltraWorld {
     }
     let distance = plate;
     if (quality.gi2d || beams) {
-      let front = this.buffer('seeds', width, height), back = this.buffer('jumps', width, height);
-      this.gpu.post(front, plate, plate, PostPass.Seed);
-      for (const stride of floodSteps(width, height)) {
-        this.gpu.post(back, front, front, PostPass.Flood, stride);
-        const swap = front; front = back; back = swap;
+      // Cache JFA SDF independently by (walls.version, width, height): walls on an
+      // overscanned plate only change on tile steps, skipping Seed + N*Flood on sub-pixel glides.
+      const wallVer = this.walls?.version;
+      const sdfHit = wallVer !== undefined ? this.sdfCache.get(sizeKey) : undefined;
+      if (sdfHit && sdfHit.version === wallVer && this.buffers.get(`${sdfHit.name}:${sizeKey}`) === sdfHit.surface) {
+        distance = this.buffer(sdfHit.name, width, height);
+      } else {
+        let frontName = 'seeds', backName = 'jumps';
+        let front = this.buffer(frontName, width, height), back = this.buffer(backName, width, height);
+        this.gpu.post(front, plate, plate, PostPass.Seed);
+        for (const stride of floodSteps(width, height)) {
+          this.gpu.post(back, front, front, PostPass.Flood, stride);
+          const swap = front; front = back; back = swap;
+          const swapName = frontName; frontName = backName; backName = swapName;
+        }
+        distance = front;
+        if (wallVer !== undefined) this.sdfCache.set(sizeKey, { version: wallVer, name: frontName, surface: distance });
+        else this.sdfCache.delete(sizeKey);
       }
-      distance = front;
     }
-    const transform = this.lighting?.transform ?? this.walls?.transform ?? [world.width,world.height,0,0] as const;
     const tile = 32 * width / transform[0];
     const x = (this.lighting?.origin[0] ?? 0) - transform[2], y = (this.lighting?.origin[1] ?? 0) - transform[3];
     const key = [this.plane,width,height,this.lighting?.z,transform[0],transform[1]].join('|');
     const prior = this.prior;
     const shift = prior && prior.key === key && prior.frame < this.frame && Math.hypot(x-prior.x,y-prior.y) < 96
       ? [(x-prior.x)/transform[0],(y-prior.y)/transform[1]] : undefined;
-    if (cache?.shadows && (!beams || cache.shadows.width !== width || cache.shadows.height !== height)) {
+    if (cache?.shadows) {
       this.gpu.destroy(cache.shadows);
       cache.shadows = undefined;
     }
     let visibility: GPUSurface | undefined;
+    let beamsKey: string | undefined;
     if (beams) {
       const {table,count} = this.emitters(plate,transform);
-      visibility = cache ? (cache.shadows ??= this.gpu.create(width,height,true)) : this.buffer('visibility',width,height);
+      if (cache) {
+        visibility = this.buffer('giBeams', width, height);
+        beamsKey = `${sizeKey}|${this.walls?.version ?? ''}|${l ? `${l.origin[0]},${l.origin[1]}` : ''}|${transform.join(',')}|${lightsSig}`;
+        this.giBeamsKeys.set(sizeKey, beamsKey);
+        cache.sharedShadows = visibility;
+        cache.sharedShadowsSize = sizeKey;
+        cache.sharedShadowsKey = beamsKey;
+      } else {
+        visibility = this.buffer('visibility',width,height);
+      }
       this.gpu.post(visibility,distance,table,PostPass.Direct,count,tile,transform);
+    } else if (cache) {
+      cache.sharedShadows = cache.sharedShadowsSize = cache.sharedShadowsKey = undefined;
     }
     if (!quality.gi2d && beams && visibility) {
       if (cache) this.gpu.post(target, world, world, PostPass.Upscale);
@@ -208,32 +305,54 @@ export class UltraWorld {
       current = this.buffer('temporal',width,height);
       this.gpu.post(current,field,prior.field,PostPass.Reproject,0,1,[shift[0],shift[1],0,0]);
     }
+    const hasCarve = quality.gi2d && !!this.walls;
+    const hasProtect = this.packedLight && !!light;
+    const giTarget = cache && quality.gi2d && this.lighting ? this.buffer('giShaded', width, height) : undefined;
     // The reconstruction is stride 1. Two additional à-trous passes work
     // on the sparse stochastic transport, before applying crisp visibility.
-    this.gpu.post(smooth, current, plate, PostPass.Bilateral,1);
-    let denoised = smooth;
+    const extraBilateral = quality.gi2d && (light || this.walls) && !this.gpu.cascades;
+    const runB2 = extraBilateral && (!fast || !this.adaptiveFast);
+    const runB4 = extraBilateral && !fast;
+    const finalBilateralTarget = giTarget && !hasCarve && !hasProtect ? giTarget : undefined;
+    const b1Target = !runB2 && finalBilateralTarget ? finalBilateralTarget : smooth;
+    this.gpu.post(b1Target, current, plate, PostPass.Bilateral, 1);
+    let denoised = b1Target;
     if (quality.gi2d && (light || this.walls)) {
       if (!this.gpu.cascades) {
-        if (!fast) {
-          this.gpu.post(field,smooth,plate,PostPass.Bilateral,2);
-          this.gpu.post(smooth,field,plate,PostPass.Bilateral,4);
-        } else if (!this.adaptiveFast) {
-          this.gpu.post(field,smooth,plate,PostPass.Bilateral,2);
-          denoised = field;
+        if (runB4) {
+          this.gpu.post(field, b1Target, plate, PostPass.Bilateral, 2);
+          const b4Target = finalBilateralTarget ?? smooth;
+          this.gpu.post(b4Target, field, plate, PostPass.Bilateral, 4);
+          denoised = b4Target;
+        } else if (runB2) {
+          const b2Target = finalBilateralTarget ?? field;
+          this.gpu.post(b2Target, b1Target, plate, PostPass.Bilateral, 2);
+          denoised = b2Target;
         }
       }
       this.prior = {x,y,key,frame:this.frame,field:denoised};
     } else this.prior = undefined;
     let shaded = denoised;
-    if (quality.gi2d && this.walls) {
-      const carved = denoised === field ? smooth : field;
+    if (hasCarve) {
+      const carved = giTarget && !hasProtect ? giTarget : (denoised === field ? smooth : field);
       this.gpu.post(carved,denoised,denoised,PostPass.Carve,0,quality.giIntensity);
       shaded = carved;
     }
-    if (this.packedLight && light) {
-      const protectedField = this.buffer('protected',width,height);
-      this.gpu.post(protectedField,shaded,light,PostPass.Protect);
+    if (hasProtect) {
+      const protectedField = giTarget ?? this.buffer('protected',width,height);
+      this.gpu.post(protectedField,shaded,light!,PostPass.Protect);
       shaded = protectedField;
+    }
+    if (cache && quality.gi2d && this.lighting && giTarget) {
+      this.giCache.set(giCacheKey, {
+        structuralKey,
+        exactKey,
+        time: this.elapsedSeconds,
+        surface: shaded,
+        beams: beams ? visibility : undefined,
+        beamsKey,
+        hasBeams: beams,
+      });
     }
     const base = beams && !cache ? this.buffer('material',world.width,world.height) : target;
     this.gpu.post(base, world, shaded, PostPass.Material, Number(quality.gi2d && !!this.walls) | (Number(fast) << 1), quality.giIntensity);
@@ -264,6 +383,9 @@ export class UltraWorld {
   dispose(): void {
     for (const value of this.buffers.values()) this.gpu.destroy(value);
     this.buffers.clear();
+    this.sdfCache.clear();
+    this.giCache.clear();
+    this.giBeamsKeys.clear();
     if (this.lamps) this.gpu.destroy(this.lamps);
     this.lamps = this.prior = undefined;
     for (const entry of this.shaded) {

@@ -924,6 +924,7 @@ fn handle_snapshot_restore(
             conn.last_stat.clear();
             conn.stat_ids.clear();
             conn.early_observer_view_tick = None;
+            conn.early_observer_sent_tick = None;
             conn.early_observer_view_order = None;
             conn.move_trace = None;
             if let Some(native) = conn.native.as_mut() {
@@ -2804,6 +2805,7 @@ fn reset_client_view_caches(vm: &mut Vm, client_id: ObjId) {
         conn.last_stat.clear();
         conn.stat_ids.clear();
         conn.early_observer_view_tick = None;
+        conn.early_observer_sent_tick = None;
         conn.early_observer_view_order = None;
         conn.move_trace = None;
     }

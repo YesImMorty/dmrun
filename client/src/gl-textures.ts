@@ -2,7 +2,7 @@ import { cacheKey } from './render-cache.js';
 import { bandPixelsFlipped, cropCanvas } from './tile-atlas.js';
 import { trySurfaceUploadPixels, type SurfacePixels } from './sight-shade.js';
 import { colorMatrix, type Color } from './color.js';
-import { icon, rawPixels, invalidateSpriteFrame } from './sprites.js';
+import { icon, rawPixels, invalidateDeferredUpload } from './sprites.js';
 import type { GPUBackend, GPUSprite, GPUSurface, GPUTextureRegion } from './gpu-types.js';
 
 export type GLSurface = GPUSurface;
@@ -76,6 +76,14 @@ function atlasBucket(size: number): number {
   return 512;
 }
 
+const MAX_FLIP_SCRATCH_BYTES = 4 * 1024 * 1024;
+let flipScratch = new Uint8Array(0);
+function getFlipScratch(bytes: number): Uint8Array {
+  if (bytes > MAX_FLIP_SCRATCH_BYTES) return new Uint8Array(bytes);
+  if (flipScratch.length < bytes) flipScratch = new Uint8Array(Math.max(bytes, flipScratch.length * 2));
+  return flipScratch.subarray(0, bytes);
+}
+
 function binaryAlpha(pixels: ArrayLike<number>): boolean {
   for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 0 && pixels[i] !== 255) return false;
   return true;
@@ -128,8 +136,9 @@ export class GLTextures {
   }
   endFrame(): void {
     // Incomplete planes and their dependent relays must be retried even if the
-    // next frame has exactly the same view and animation state.
-    for (const path of this.deferred) invalidateSpriteFrame(path);
+    // next frame has exactly the same view and animation state. Avoid bumping the
+    // global structural assetRevision() so warm leaf caches, staticRows, and gpuPlan survive.
+    for (const path of this.deferred) invalidateDeferredUpload(path);
     this.deferred.clear();
     if (this.bytes <= this.limit) return;
     for (const [key, entry] of this.entries) {
@@ -442,7 +451,7 @@ export class GLTextures {
       let crop: HTMLCanvasElement | undefined;
       let isBinary = false;
       if (raw) {
-        flipped = new Uint8Array(aw * ah * 4);
+        flipped = getFlipScratch(aw * ah * 4);
         const stride = iw * 4, row = aw * 4;
         for (let y = 0; y < ah; y++) {
           const from = (ay + y) * stride + ax * 4;
@@ -463,7 +472,7 @@ export class GLTextures {
           // triggers 10-27ms ANGLE/Mesa cross-context sync stalls on Intel iGPUs.
           const imgData = typeof cropCtx.getImageData === 'function' ? cropCtx.getImageData(0, 0, aw, ah) : null;
           if (imgData && imgData.data.length === aw * ah * 4) {
-            flipped = new Uint8Array(aw * ah * 4);
+            flipped = getFlipScratch(aw * ah * 4);
             const row = aw * 4;
             for (let y = 0; y < ah; y++) {
               const from = y * row;

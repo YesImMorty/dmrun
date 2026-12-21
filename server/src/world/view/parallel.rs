@@ -264,8 +264,8 @@ pub(super) struct Phase2Job {
     // Owned client state moved in for Phase 2 and moved back in Phase 3.
     pub atom_index: HashMap<ObjId, usize>,
     pub screen_index: HashMap<ObjId, usize>,
-    pub known_appearances: Vec<dictionary::Tag>,
-    pub known_layers: Vec<dictionary::Tag>,
+    pub known_appearances: dictionary::SlotTable,
+    pub known_layers: dictionary::SlotTable,
     pub binary_seq: u32,
     pub edge_guard: crate::fast::HashSet<ObjId>,
     pub edge_forget: Vec<(i32, i32)>,

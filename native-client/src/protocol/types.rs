@@ -1,6 +1,90 @@
+use dmrun_client_core::animate::{CoreAnimSlice, CoreAnimTrack};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Lazily pre-parsed `CoreAnimTrack` cache attached to `App` and `AppearanceFilter`.
+///
+/// Transparent to `PartialEq` / `Debug` / `serde` so `sample_app_at` and `sample_filter_at`
+/// parse JSON `AnimTrack`s at most once per appearance instead of allocating at 60–240 Hz.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct CachedCoreTracks(OnceLock<(usize, usize, Arc<[CoreAnimTrack]>)>);
+
+impl CachedCoreTracks {
+    #[inline]
+    pub(crate) fn get_or_init<'a, F>(&'a self, raw: &[AnimTrack], f: F) -> std::borrow::Cow<'a, [CoreAnimTrack]>
+    where
+        F: FnOnce() -> Arc<[CoreAnimTrack]>,
+    {
+        let key_ptr = raw.as_ptr() as usize;
+        let key_len = raw.len();
+        if let Some((cached_ptr, cached_len, tracks)) = self.0.get() {
+            if *cached_ptr == key_ptr && *cached_len == key_len {
+                return std::borrow::Cow::Borrowed(tracks.as_ref());
+            }
+            // Fallback only if a caller replaced `an` via struct-update (`..other`) or mutation after sampling.
+            return std::borrow::Cow::Owned(f().to_vec());
+        }
+        let (_, _, tracks) = self.0.get_or_init(|| (key_ptr, key_len, f()));
+        std::borrow::Cow::Borrowed(tracks.as_ref())
+    }
+}
+
+impl Clone for CachedCoreTracks {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for CachedCoreTracks {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for CachedCoreTracks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CachedCoreTracks")
+    }
+}
+
+/// Lazily pre-parsed `CoreAnimSlice` cache attached to `App`.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct CachedCoreSlice(OnceLock<Option<CoreAnimSlice>>);
+
+impl CachedCoreSlice {
+    #[inline]
+    pub(crate) fn get_or_init<F>(&self, f: F) -> Option<CoreAnimSlice>
+    where
+        F: FnOnce() -> Option<CoreAnimSlice>,
+    {
+        *self.0.get_or_init(f)
+    }
+}
+
+impl Clone for CachedCoreSlice {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for CachedCoreSlice {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for CachedCoreSlice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CachedCoreSlice")
+    }
+}
 
 /// Leniently interpret a JSON integer or finite JSON float (as emitted by DM's `push_json_f32`)
 /// as an `i64`.
@@ -440,6 +524,9 @@ pub struct AppearanceFilter {
     pub factor: Option<f32>,
     #[serde(default)]
     pub an: Option<Vec<AnimTrack>>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub cached_an: CachedCoreTracks,
 }
 
 /// Animation track / step definitions (`app.an`, `app.as`).
@@ -569,6 +656,14 @@ pub struct App {
     /// Underlays.
     #[serde(default)]
     pub u: Option<Vec<App>>,
+    /// Lazily pre-parsed `an` animation tracks (zero JSON parsing/allocations per render frame).
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub cached_an: CachedCoreTracks,
+    /// Lazily pre-parsed `anim_slice` metadata.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub cached_slice: CachedCoreSlice,
 }
 
 /// Decoded world atom row from `view.atoms` / `view_delta.atoms`.
