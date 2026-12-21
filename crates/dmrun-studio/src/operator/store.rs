@@ -11,7 +11,7 @@ use crate::auth::generate_hex_token;
 
 const STATE_FILE_NAME: &str = "studio-state.json";
 
-pub const VALID_DEPLOY_MODES: &[&str] = &["manual", "round_end", "immediate"];
+pub const VALID_DEPLOY_MODES: &[&str] = &["hot_reload", "round_end", "immediate", "manual"];
 pub const VALID_AUTH_MODES: &[&str] = &["legacy", "pubkey", "email", "email-verify", "sso"];
 
 fn default_branch() -> String {
@@ -762,9 +762,13 @@ impl Store {
             }
             None => slugify_id(&name),
         };
-        let auto_deploy_mode = req
-            .auto_deploy_mode
-            .unwrap_or_else(default_deploy_mode);
+        let auto_deploy_mode = req.auto_deploy_mode.unwrap_or_else(|| {
+            if req.external_managed.unwrap_or(false) {
+                "hot_reload".to_string()
+            } else {
+                default_deploy_mode()
+            }
+        });
         validate_deploy_mode(&auto_deploy_mode)?;
         let auth_mode = req.auth_mode.unwrap_or_else(default_auth_mode);
         validate_auth_mode(&auth_mode)?;

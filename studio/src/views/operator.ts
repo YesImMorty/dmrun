@@ -333,7 +333,13 @@ function git(
       ),
       String(i.auto_pull_interval_mins),
     );
-  const mode = select(["manual", "round_end", "immediate"], i.auto_deploy_mode),
+  const modeOptions = i.external_managed
+    ? (["hot_reload", "manual"] as const)
+    : (["hot_reload", "round_end", "immediate", "manual"] as const);
+  const initialMode = i.external_managed && i.auto_deploy_mode !== "manual"
+    ? "hot_reload"
+    : i.auto_deploy_mode;
+  const mode = select(modeOptions, initialMode),
     secret = input(i.webhook_secret, "password");
   const hook = new URL(
     i.webhook_path || path,
@@ -343,6 +349,7 @@ function git(
   hookInput.readOnly = true;
 
   const policyForm = form("savePolicy", [
+    i.external_managed ? el("div", "info-callout", t("externalGitHint")) : false,
     grid(
       field("repo_url", withBrowse(ctx, repo, "folder")),
       field("branch", branch),
@@ -374,7 +381,16 @@ function git(
       auto_deploy_mode: mode.value,
     };
     if (ctx.can("manage_instances")) body.webhook_secret = secret.value;
-    await api.request(path, { method: "PUT", body });
+    try {
+      await api.request(path, { method: "PUT", body });
+    } catch (e) {
+      if (body.auto_deploy_mode === "hot_reload" && e instanceof HttpError && e.status === 400) {
+        body.auto_deploy_mode = "round_end";
+        await api.request(path, { method: "PUT", body });
+      } else {
+        throw e;
+      }
+    }
     await ctx.refresh();
     toast(t("saved"));
   });

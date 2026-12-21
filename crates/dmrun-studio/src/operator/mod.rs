@@ -388,11 +388,21 @@ impl OperatorManager {
             bail!("instance '{instance_id}' has no repo_url configured");
         }
         let live = self.store.resolve_worktree_dir(&rec.config);
-        if rec.config.external_managed {
+        let live_hot_reload_sync = rec.config.external_managed
+            || (rec.config.auto_deploy_mode == "hot_reload"
+                && rec.config.hot_reload
+                && self.supervisor.is_running(instance_id)
+                && rec.test_merges.iter().all(|m| !m.enabled));
+        if live_hot_reload_sync {
+            let kind = if rec.config.external_managed {
+                "externally managed"
+            } else {
+                "hot-reload"
+            };
             self.supervisor.push_studio_log(
                 instance_id,
                 format!(
-                    "syncing externally managed live worktree {} (branch={})",
+                    "syncing {kind} live worktree {} (branch={})",
                     live.display(),
                     rec.config.branch
                 ),
@@ -655,19 +665,29 @@ impl OperatorManager {
             bail!("deployment cancelled because an enabled test merge failed");
         }
         if let Some(rec) = self.store.get(instance_id) {
-            if rec.config.external_managed {
+            if rec.config.external_managed
+                || (mode == "hot_reload"
+                    && rec.config.hot_reload
+                    && self.supervisor.is_running(instance_id)
+                    && rec.test_merges.iter().all(|m| !m.enabled))
+            {
+                let prefix = if rec.config.external_managed {
+                    "externally managed deploy complete"
+                } else {
+                    "hot-reload deploy complete"
+                };
                 let message = match (&sync_res, rec.config.hot_reload) {
                     (Some(s), true) if !s.changed_files.is_empty() => format!(
-                        "externally managed deploy complete: {} (live hot-reload triggered)",
+                        "{prefix}: {} (live hot-reload triggered)",
                         s.message
                     ),
                     (Some(s), false) if !s.changed_files.is_empty() => format!(
-                        "externally managed deploy complete: {} (hot-reload disabled)",
+                        "{prefix}: {} (hot-reload disabled)",
                         s.message
                     ),
-                    (Some(s), _) => format!("externally managed deploy complete: {}", s.message),
+                    (Some(s), _) => format!("{prefix}: {}", s.message),
                     (None, _) => {
-                        "externally managed instance has no repo_url configured".to_string()
+                        "instance has no repo_url configured".to_string()
                     }
                 };
                 return Ok(DeployResult {
@@ -706,7 +726,7 @@ impl OperatorManager {
                     ),
                 })
             }
-            "round_end" | "immediate" => {
+            "round_end" | "immediate" | "hot_reload" => {
                 if running {
                     let arm = self.supervisor.arm_upgrade_locked(instance_id)?;
                     Ok(DeployResult {

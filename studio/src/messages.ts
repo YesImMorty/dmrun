@@ -135,6 +135,7 @@ interval|定时拉取周期|Pull interval|定時拉取周期
 minutes|每 {n} 分钟|Every {n} min
 hours|每 {n} 小时|Every {n} h|每 {n} 小時
 manual|手动|Manual|手動
+hot_reload|热更新（不重启）|Hot reload (live)|熱更新（不重啟）
 round_end|回合结束|Round end
 immediate|立即|Immediate
 deployMode|部署模式|Deployment mode
@@ -403,4 +404,5 @@ systemdManagedRestart|由 systemd ({unit}) 托管|Managed by systemd ({unit})|�
 externalRuntimeNote|当前实例由外部 systemd 服务 ({unit}) 托管：进程启停与崩溃重启由系统服务负责，热更新、回放与配置文件可在此直接修改生效。|Externally managed by systemd ({unit}): lifecycle & crash restart are controlled by systemd; hot reload, replays & configs apply here.|目前實例由外部 systemd 服務 ({unit}) 託管：進程啟停與崩潰重啟由系統服務負責，熱更新、回放與設定檔可在此直接修改生效。
 advancedSettings|网络、社区与高级参数|Network, community & advanced|網路、社群與進階參數
 copyLogs|复制日志|Copy logs|複製日誌
-levelFilter|日志级别|Level|日誌級別`;
+levelFilter|日志级别|Level|日誌級別
+externalGitHint|外部托管实例：拉取更新后将直接原地同步并触发实时热更新，不会等待回合结束或重启进程。|External systemd instance: pulls fast-forward in place and trigger live hot reload without waiting for round end or restarting.|外部託管實例：拉取更新後將直接原地同步並觸發即時熱更新，不會等待回合結束或重啟進程。`;
