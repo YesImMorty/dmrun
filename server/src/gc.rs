@@ -756,9 +756,10 @@ impl Census {
             // Registered frames remain at stable addresses until unregistered.
             census.frame(vm, unsafe { &*live.ptr });
         }
-        for (a, b) in vm.mouse_down.values() {
+        for (a, b, c) in vm.mouse_down.values() {
             census.value(vm, a);
             census.value(vm, b);
+            census.value(vm, c);
         }
         if let Some(dot) = &vm.suspend_dot {
             census.value(vm, dot);

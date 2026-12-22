@@ -641,6 +641,9 @@ pub struct App {
     /// Visual-contents click target ID.
     #[serde(default, deserialize_with = "de_opt_u64")]
     pub vi: Option<u64>,
+    /// Visual-contents movable glide speed (`px/tick`, `0` = auto, `-1` = `NO_STEPS`).
+    #[serde(default, deserialize_with = "de_lenient_opt_f32")]
+    pub gs: Option<f32>,
     /// `maptext_width`, `maptext_height`, `maptext_x`, `maptext_y`.
     #[serde(default)]
     pub mw: Option<f32>,
@@ -1431,6 +1434,8 @@ pub enum ClientPacket {
         alt: bool,
         sl: String,
         double: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
     },
     #[serde(rename = "mouse_down")]
     MouseDown {
@@ -1442,6 +1447,8 @@ pub enum ClientPacket {
         ctrl: bool,
         alt: bool,
         sl: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
     },
     #[serde(rename = "mouse_drag")]
     MouseDrag {
@@ -1453,6 +1460,8 @@ pub enum ClientPacket {
         ctrl: bool,
         alt: bool,
         sl: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
     },
     #[serde(rename = "mouse_drop")]
     MouseDrop {
@@ -1464,6 +1473,8 @@ pub enum ClientPacket {
         ctrl: bool,
         alt: bool,
         sl: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
     },
     #[serde(rename = "mouse_up")]
     MouseUp {
@@ -1475,6 +1486,8 @@ pub enum ClientPacket {
         ctrl: bool,
         alt: bool,
         sl: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
     },
     #[serde(rename = "mouse_entered")]
     MouseEntered {
@@ -1490,6 +1503,8 @@ pub enum ClientPacket {
         ctrl: bool,
         alt: bool,
         sl: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
     },
     #[serde(rename = "mouse_exited")]
     MouseExited {
@@ -1505,6 +1520,8 @@ pub enum ClientPacket {
         ctrl: bool,
         alt: bool,
         sl: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
     },
     #[serde(rename = "mouse_move")]
     MouseMove {
@@ -1520,6 +1537,8 @@ pub enum ClientPacket {
         ctrl: bool,
         alt: bool,
         sl: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
     },
     #[serde(rename = "mouse_wheel")]
     MouseWheel {
@@ -1532,6 +1551,8 @@ pub enum ClientPacket {
         ctrl: bool,
         alt: bool,
         sl: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
     },
     #[serde(rename = "cmd")]
     Cmd { verb: String, arg: String },

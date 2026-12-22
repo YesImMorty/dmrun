@@ -265,6 +265,194 @@ impl Vm {
         names.sort();
         self.send(client, json!({ "t": "verbs", "list": names }));
     }
+
+    /// Compare two entries in an atom/client `.verbs` list under BYOND's set semantics.
+    pub(crate) fn verb_entry_eq(&self, a: &Value, b: &Value) -> bool {
+        if a.dm_eq(b) {
+            return true;
+        }
+        if let (Value::ProcRef(pa), Value::ProcRef(pb)) = (a, b) {
+            if let (Some(ta), Some(tb)) = (pa.ty, pb.ty) {
+                if pa.global == pb.global && !pa.name.is_empty() && pa.name == pb.name {
+                    return self.resolve_verb_entry(ta, &pa.name).0 == self.resolve_verb_entry(tb, &pb.name).0;
+                }
+            }
+        }
+        false
+    }
+
+    /// Deduplicate an iterator of verb entries preserving first-seen order.
+    pub(crate) fn verb_dedup_values(&self, iter: impl IntoIterator<Item = Value>) -> Vec<Value> {
+        let mut out: Vec<Value> = Vec::new();
+        for item in iter {
+            if matches!(item, Value::Null) {
+                continue;
+            }
+            if !out.iter().any(|existing| self.verb_entry_eq(existing, &item)) {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    fn verb_flatten_arg(&self, value: &Value) -> Vec<Value> {
+        match value {
+            Value::List(o) => {
+                if o.borrow().contents_of().is_some() {
+                    self.list_items_vec(o)
+                } else {
+                    o.borrow().items.to_vec()
+                }
+            }
+            other => vec![other.clone()],
+        }
+    }
+
+    /// Append items from `value` to a `.verbs` list without introducing duplicates.
+    pub(crate) fn verb_list_add_unique(&mut self, target: &ListRef, value: &Value) {
+        if matches!(value, Value::List(o) if Rc::ptr_eq(target, o)) {
+            return;
+        }
+        let mode = self.gc_list_mode(target);
+        let incoming = self.verb_flatten_arg(value);
+        let to_add: Vec<Value> = {
+            let existing = target.borrow();
+            let mut acc: Vec<Value> = Vec::new();
+            for item in incoming {
+                if matches!(item, Value::Null) {
+                    continue;
+                }
+                if existing.items.iter().any(|e| self.verb_entry_eq(e, &item))
+                    || acc.iter().any(|e| self.verb_entry_eq(e, &item))
+                {
+                    continue;
+                }
+                acc.push(item);
+            }
+            acc
+        };
+        if to_add.is_empty() {
+            return;
+        }
+        for item in &to_add {
+            self.gc_retain_in_mode(target, mode, item);
+        }
+        target.borrow_mut().items.extend(to_add);
+    }
+
+    /// Insert items into a `.verbs` list at `at` without introducing duplicates.
+    /// Returns the insertion index after the last inserted item (0-based).
+    pub(crate) fn verb_list_insert_unique(&mut self, target: &ListRef, at: usize, args: &[Value]) -> usize {
+        let mode = self.gc_list_mode(target);
+        let mut flattened = Vec::new();
+        for a in args {
+            flattened.extend(self.verb_flatten_arg(a));
+        }
+        let to_insert: Vec<Value> = {
+            let existing = target.borrow();
+            let mut acc: Vec<Value> = Vec::new();
+            for item in flattened {
+                if matches!(item, Value::Null) {
+                    continue;
+                }
+                if existing.items.iter().any(|e| self.verb_entry_eq(e, &item))
+                    || acc.iter().any(|e| self.verb_entry_eq(e, &item))
+                {
+                    continue;
+                }
+                acc.push(item);
+            }
+            acc
+        };
+        let pos = at.min(target.borrow().items.len());
+        if to_insert.is_empty() {
+            return pos;
+        }
+        for item in &to_insert {
+            self.gc_retain_in_mode(target, mode, item);
+        }
+        let count = to_insert.len();
+        target.borrow_mut().items.insert_many(pos, to_insert);
+        pos + count
+    }
+
+    /// Remove all matching verb entries from a `.verbs` list. Returns whether any entry was removed.
+    pub(crate) fn verb_list_remove_all(&mut self, target: &ListRef, value: &Value) -> bool {
+        let mode = self.gc_list_mode(target);
+        let tracked = mode != crate::gc::GcListMode::None;
+        let targets = self.verb_flatten_arg(value);
+        if targets.is_empty() {
+            return false;
+        }
+        let mut released = Vec::new();
+        let mut removed_any = false;
+        let current = target.borrow().items.to_vec();
+        let mut kept: Vec<Value> = Vec::with_capacity(current.len());
+        for item in current {
+            if targets.iter().any(|t| self.verb_entry_eq(&item, t)) {
+                removed_any = true;
+                if tracked && item.is_gc() {
+                    released.push(item);
+                }
+            } else {
+                kept.push(item);
+            }
+        }
+        if removed_any {
+            target.borrow_mut().items = kept.into();
+            for old in released {
+                self.gc_release_in_mode(mode, &old);
+            }
+        }
+        removed_any
+    }
+
+    /// Retain only verb entries present in `value` (`verbs &= rhs`).
+    pub(crate) fn verb_list_retain_only(&mut self, target: &ListRef, value: &Value) {
+        if matches!(value, Value::List(o) if Rc::ptr_eq(target, o)) {
+            return;
+        }
+        let mode = self.gc_list_mode(target);
+        let tracked = mode != crate::gc::GcListMode::None;
+        let keep_set = self.verb_flatten_arg(value);
+        let current = target.borrow().items.to_vec();
+        let mut kept = Vec::with_capacity(current.len());
+        let mut released = Vec::new();
+        for item in current {
+            if keep_set.iter().any(|k| self.verb_entry_eq(&item, k)) {
+                kept.push(item);
+            } else if tracked && item.is_gc() {
+                released.push(item);
+            }
+        }
+        target.borrow_mut().items = kept.into();
+        for old in released {
+            self.gc_release_in_mode(mode, &old);
+        }
+    }
+
+    /// Toggle verb entries in `value` (`verbs ^= rhs`), preserving set uniqueness.
+    pub(crate) fn verb_list_xor(&mut self, target: &ListRef, value: &Value) {
+        let rhs = self.verb_dedup_values(self.verb_flatten_arg(value));
+        let mut to_add = Vec::new();
+        let mut to_remove = Vec::new();
+        {
+            let existing = target.borrow();
+            for item in rhs {
+                if existing.items.iter().any(|e| self.verb_entry_eq(e, &item)) {
+                    to_remove.push(item);
+                } else {
+                    to_add.push(item);
+                }
+            }
+        }
+        if !to_remove.is_empty() {
+            self.verb_list_remove_all(target, &Value::list(to_remove));
+        }
+        if !to_add.is_empty() {
+            self.verb_list_add_unique(target, &Value::list(to_add));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -313,5 +501,69 @@ mod tests {
         list_ref.borrow_mut().items.retain(|v| !matches!(v, Value::ProcRef(pr) if &*pr.name == "North_Step"));
         assert_eq!(vm.find_object_verb(mob, "walk north"), None);
         assert_eq!(vm.find_object_verb(mob, "say").map(|(n, _)| n), Some("say".to_string()));
+    }
+
+    #[test]
+    fn verbs_list_deduplicates_on_add_and_removes_cleanly_on_deadmin() {
+        let mut vm = vm_for(r#"
+/client/proc/__avd_deadmin()
+    set name = "卸任管理员"
+    set category = "Admin"
+    return "deadmin"
+
+/client/proc/__avd_ban()
+    set name = "封禁面板"
+    set category = "Admin"
+    return "ban"
+
+/client/proc/readmin()
+    set name = "重新担任管理员"
+    set category = "Admin"
+    return "readmin"
+
+/client/proc/test_double_add_then_single_remove()
+    // Simulate client/New(): associate() adds admin verbs, then line 585 calls add_admin_verbs() a second time.
+    var/list/admin_verbs = list(/client/proc/__avd_deadmin, /client/proc/__avd_ban)
+    verbs += admin_verbs
+    verbs += admin_verbs
+    verbs.Add(/client/proc/__avd_deadmin)
+    verbs.Insert(1, /client/proc/__avd_ban)
+    var/count_after_double_add = length(verbs)
+    // Simulate deadmin / auto_deadmin_on_ready_or_latejoin(): single removal pass.
+    verbs -= /client/proc/__avd_deadmin
+    verbs -= list(/client/proc/__avd_ban)
+    verbs += /client/proc/readmin
+    return list(count_after_double_add, length(verbs), (/client/proc/__avd_deadmin in verbs), (/client/proc/__avd_ban in verbs), (/client/proc/readmin in verbs))
+
+/client/proc/test_assign_and_remove_dedup()
+    verbs = list(/client/proc/__avd_deadmin, /client/proc/__avd_deadmin, /client/proc/__avd_ban)
+    var/after_assign = length(verbs)
+    verbs.Remove(/client/proc/__avd_deadmin)
+    return list(after_assign, length(verbs), (/client/proc/__avd_deadmin in verbs))
+"#);
+        let client_ty = vm.find_type("/client").unwrap();
+        let client = vm.instantiate(client_ty).unwrap();
+
+        let res = vm.call_proc(Value::Ref(client), "test_double_add_then_single_remove", Vec::new(), Value::Null).unwrap();
+        let Value::List(out) = res else { panic!("expected list") };
+        let items = out.borrow().items.to_vec();
+        assert_eq!(items[0].as_num(), Some(2.0), "double += / Add / Insert on client.verbs must not duplicate entries");
+        assert_eq!(items[1].as_num(), Some(1.0), "single -= must leave only readmin");
+        assert_eq!(items[2].as_num(), Some(0.0), "__avd_deadmin must be completely removed after one -=");
+        assert_eq!(items[3].as_num(), Some(0.0), "__avd_ban must be completely removed after one -=");
+        assert_eq!(items[4].as_num(), Some(1.0), "readmin must remain present");
+
+        // Command dispatch must no longer find the removed deadmin verb, preventing non-admin dynamic invoke crashes.
+        assert_eq!(vm.find_object_verb(client, "卸任管理员"), None);
+        assert_eq!(vm.find_object_verb(client, "封禁面板"), None);
+        assert_eq!(vm.find_object_verb(client, "重新担任管理员").map(|(n, _)| n), Some("readmin".to_string()));
+
+        // Assignment `C.verbs = list(A, A, B)` also deduplicates and preserves set semantics on subsequent .Remove().
+        let res2 = vm.call_proc(Value::Ref(client), "test_assign_and_remove_dedup", Vec::new(), Value::Null).unwrap();
+        let Value::List(out2) = res2 else { panic!("expected list") };
+        let items2 = out2.borrow().items.to_vec();
+        assert_eq!(items2[0].as_num(), Some(2.0));
+        assert_eq!(items2[1].as_num(), Some(1.0));
+        assert_eq!(items2[2].as_num(), Some(0.0));
     }
 }

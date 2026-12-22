@@ -13,7 +13,8 @@ import { compositionGuard, isCompositionKey } from './input.js';
 import { orderGroupedDrawOps, sortDrawOps } from './layer.js';
 import { MapCursor } from './map-cursor.js';
 import { decodeInlineImages, loadFonts, maptextStyle, setMaptextCss, skinFontFaces, tooltipFontFaces } from './maptext.js';
-import { type ShellToHostMsg, type SubmapBatch } from './native-bridge.js';
+import { type ShellToHostMsg, type SubmapBatch, type SubmapMouseMsg } from './native-bridge.js';
+import { MAX_STEP_INTERVAL_MS, trajectoryGlide, type StepGlide } from './movement-glide.js';
 import { buildPromptList } from './prompt-list.js';
 import type { App, Atom, ServerMsg } from './protocol.js';
 import { safeStyle, sanitize } from './sanitize.js';
@@ -27,12 +28,12 @@ import {
 } from './skin.js';
 import { SkinWindows } from './skin-windows.js';
 import {
-  assetRevision, blendMode, failedIcon, flatten, frameIndex, icon, icons, opFrameIndex, TILE, tint, type DrawOp,
+  alphaAt, assetRevision, blendMode, failedIcon, flatten, frameIndex, icon, icons, opFrameIndex, TILE, tint, type DrawOp,
   type LoadedIcon,
 } from './sprites.js';
 import { drawSubmapFrame, submapClip, withSurfaceClip } from './submap-renderer.js';
-import { withTransform } from './transform.js';
-import { subMapFitBox } from './view.js';
+import { inversePoint, withTransform } from './transform.js';
+import { glideAt, subMapFitBox } from './view.js';
 import { nameRestoreButton, windowButton, windowRestoreButton } from './window-chrome.js';
 import { FloatingWindowManager, type WindowBounds } from './window-manager.js';
 
@@ -42,6 +43,10 @@ export interface GameWindow extends Win {
   id: string;
   title?: string;
   browseSize?: string;
+  clonedFrom?: string;
+  mapPopupSized?: boolean;
+  userResized?: boolean;
+  gamePlaced?: boolean;
   restoreButton?: HTMLButtonElement;
   minimizeButton?: HTMLButtonElement;
   closeButton?: HTMLButtonElement;
@@ -141,6 +146,51 @@ export class NativeGameHostAdapter extends GameHost implements InGameHostAdapter
 }
 
 type SubFrame = { op: DrawOp; ic: LoadedIcon; sx: number; sy: number; x: number; y: number };
+interface SubmapHitFrame {
+  ops: DrawOp[];
+  anchors: Map<number, DrawOp>;
+  frames: Map<DrawOp, SubFrame>;
+  offsets: Map<number, [number, number]>;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  scale: number;
+  ox: number;
+  oy: number;
+  tile: number;
+  now: number;
+}
+interface SubmapHitResult {
+  op: DrawOp;
+  id: number;
+  ix: number;
+  iy: number;
+  vx?: number;
+  vy?: number;
+  sl: string;
+}
+interface SubmapGlideState {
+  lastOps?: DrawOp[];
+  turfs: Map<number, [number, number]>;
+  movables: Map<number, [number, number]>;
+  glides: Map<number, StepGlide>;
+}
+interface SubmapPressState {
+  mapId: string;
+  pointerId: number;
+  button: 'left' | 'right' | 'middle';
+  startX: number;
+  startY: number;
+  dragging: boolean;
+  lastDragMs: number;
+  lastTargetId: number;
+  downHit: SubmapHitResult | null;
+}
+
+function submapMouseButton(button: number): 'left' | 'right' | 'middle' {
+  return button === 2 ? 'right' : button === 1 ? 'middle' : 'left';
+}
 
 /** Shared DMF/TGUI state. The host owns transport, input focus and scene rendering. */
 export abstract class InGameShellController {
@@ -166,7 +216,22 @@ export abstract class InGameShellController {
   protected scheduleSubmapDraw() {}
   protected mapHardwareMode() { return true; }
   protected whenWingetReady(controls:string[], props:string[], reply:()=>void) { reply(); }
-  protected submapMoving(id:number, now:number) { return false; }
+  protected submapMoving(id: number, now: number, mapId?: string): boolean {
+    if (mapId) {
+      const g = this.subGlides.get(mapId)?.glides.get(id);
+      if (g && now < g.t0 + g.ms + 50) return true;
+    }
+    return false;
+  }
+  protected submapTiming(): { tickMs: number; authorityTime?: number } {
+    return { tickMs: 50 };
+  }
+  protected wantsMapContextMenu(_e: MouseEvent): boolean {
+    return false;
+  }
+  protected sendSubmapMouse(msg: SubmapMouseMsg): void {
+    this.send(msg);
+  }
   protected paintSubmap?: (ctx: CanvasRenderingContext2D, ops: DrawOp[], frames: SubFrame[], subAnchors: Map<number,DrawOp>, x0:number, y1:number) => void;
   protected readonly floating: FloatingWindowManager;
   protected readonly verbMenu: ContextMenu;
@@ -178,6 +243,12 @@ export abstract class InGameShellController {
   readonly subMaps = new Map<string, SubMap>();
   readonly subBatches = new Map<string, SubmapBatch>();
   protected readonly subMapBg = new Map<string, string>();
+  protected readonly subGlides = new Map<string, SubmapGlideState>();
+  protected readonly subHitFrames = new Map<string, SubmapHitFrame>();
+  protected readonly subHover = new Map<string, { id: number; lastMoveMs: number; lastIx: number; lastIy: number }>();
+  protected submapPress: SubmapPressState | null = null;
+  protected lastSubmapClick?: { mapId: string; id: number; button: 'left' | 'right' | 'middle'; x: number; y: number; time: number };
+  protected submapPopupPress = false;
   protected readonly frameOutput = new WeakMap<HTMLIFrameElement, FrameState>();
   protected activeIframeDrag?: IframeMoveDragHandle;
   protected readonly subFrames = new WeakMap<SubMap, { ops?: DrawOp[]; assets: number; width: number; height: number; bg: string; indices?: number[] }>();
@@ -258,6 +329,7 @@ export abstract class InGameShellController {
       id => { this.updateCenterWindowsButton(); this.updateFramelessActions(id); });
     this.verbMenu = new ContextMenu(this.viewEl,(id,proc,holder) => host.selectVerb(id,proc,holder));
     this.mapCursor = new MapCursor(css => { this.viewEl.style.cursor = css; });
+    this.bindGlobalSubmapPointer(signal);
   }
 
   protected installInspector(source: ConstructorParameters<typeof DevTools>[1], quic?: ConstructorParameters<typeof DevTools>[2]) {
@@ -926,7 +998,9 @@ export abstract class InGameShellController {
   protected registerWindow(w: GameWindow, props: Record<string, string>): void {
     const { id, box, frame } = w;
     const titlebar = box.querySelector<HTMLElement>('.win-bar') ?? undefined;
-    const { canResize, canMinimize } = skinWindowOptions(props);
+    const { canResize: skinCanResize, canMinimize } = skinWindowOptions(props);
+    const mapOnly = this.isMapOnlyWindow(w) && !w.docked && !w.overlay && !w.selfManaged;
+    const canResize = mapOnly ? true : skinCanResize;
     const framelessSelfManaged = w.selfManaged && !titlebar;
     w.chrome = framelessSelfManaged ? undefined : { width: box.offsetWidth - frame.offsetWidth, height: box.offsetHeight - frame.offsetHeight };
     const bounds = this.floating.getPreferredBounds(id) ??
@@ -936,10 +1010,12 @@ export abstract class InGameShellController {
       titlebar,
       canResize,
       canMinimize,
+      minSize: mapOnly ? { width: 124, height: 124 } : undefined,
       selfManaged: framelessSelfManaged,
       fitViewport: true,
       visible: this.shown(w),
       applyBounds: (b) => this.applyWindowBounds(w, b),
+      onUserResize: () => { w.userResized = true; },
       onMinimizedChange: (minimized, hadFocus) => {
         if (minimized) {
           if (this.activeIframeDrag?.windowId === id) this.activeIframeDrag.stop(true);
@@ -1137,6 +1213,7 @@ export abstract class InGameShellController {
     const main = def?.elems.find((e) => e.type?.toUpperCase() === 'MAIN');
     if (!main || this.windows.has(id)) return;
     const w = this.createWindow(id, main.title ?? '', skinWindowOptions(main).titlebar, main, id.startsWith('tgui-window-'), false);
+    w.clonedFrom = src.toLowerCase();
     w.keep = true;
     this.show(w, false);
     const [x, y] = (main.size ?? '').split('x').map(Number);
@@ -1304,6 +1381,7 @@ export abstract class InGameShellController {
         }
       }
       w.placed = true;
+      w.gamePlaced = true;
     }
     this.setWindowBounds(w, change);
   }
@@ -1457,7 +1535,8 @@ export abstract class InGameShellController {
       const visible = this.visibleControl(id) ?? (wasUtility ? !!this.frameOutput.get(w.frame) : this.shown(w));
       this.show(w, visible);
       if (visible && !w.utility && !w.placed && !w.overlay) this.centerWindow(w);
-      if (!wasShown && visible && !w.docked && !w.overlay && !w.utility && !w.box.inert && !this.isMapOnlyWindow(w) && p.focus === undefined) {
+      if (!wasShown && visible && !w.docked && !w.overlay && !w.utility && !w.box.inert &&
+          !this.isMapOnlyWindow(w) && !(w.clonedFrom === 'popupwindow' && !this.frameOutput.has(w.frame)) && p.focus === undefined) {
         w.wantFocus = true;
       }
     }
@@ -1778,9 +1857,13 @@ export abstract class InGameShellController {
     this.windows.delete(id);
     for (const [mapId, m] of this.subMaps) {
       if (m.parent === id) {
+        if (this.submapPress?.mapId === mapId) this.cancelSubmapPress();
         m.canvas.remove();
         this.subMaps.delete(mapId);
         this.subMapBg.delete(mapId);
+        this.subGlides.delete(mapId);
+        this.subHitFrames.delete(mapId);
+        this.subHover.delete(mapId);
       }
     }
     this.updateCenterWindowsButton();
@@ -1834,9 +1917,13 @@ export abstract class InGameShellController {
     const key = id.toLowerCase();
     let m = this.subMaps.get(key);
     if (isDetachedParent(p.parent)) {
+      if (this.submapPress?.mapId === key) this.cancelSubmapPress();
       m?.canvas.remove();
       this.subMaps.delete(key);
       this.subMapBg.delete(key);
+      this.subGlides.delete(key);
+      this.subHitFrames.delete(key);
+      this.subHover.delete(key);
       return;
     }
     const parent = p.parent ? this.browserControlId(p.parent) : m?.parent;
@@ -1848,6 +1935,7 @@ export abstract class InGameShellController {
       canvas.dataset.mapId = key;
       m = { parent, canvas, pos: [0, 0], size: [0, 0] };
       this.subMaps.set(key, m);
+      this.bindSubMapCanvasInput(key, m);
     }
     m.parent = parent;
     if (p.pos) {
@@ -1871,10 +1959,478 @@ export abstract class InGameShellController {
     }
     if (this.isMapOnlyWindow(w) && !w.docked && !w.overlay && !w.selfManaged) {
       this.floating.setCanResize(w.id, true);
+      this.floating.setMinSize(w.id, { width: 124, height: 124 });
+      if (!w.mapPopupSized && !w.userResized) {
+        const pref = this.floating.getPreferredBounds(w.id);
+        const reqW = m.size[0] > 0 ? m.size[0] : (pref ? Math.max(0, pref.width - (w.chrome?.width ?? 0)) : 0);
+        const reqH = m.size[1] > 0 ? m.size[1] : (pref ? Math.max(0, pref.height - (w.chrome?.height ?? 0)) : 0);
+        if (reqW > 0 && reqH > 0) {
+          w.mapPopupSized = true;
+          const viewRect = !this.host.native ? this.viewEl.getBoundingClientRect() : null;
+          const stageRect = this.stageEl.getBoundingClientRect();
+          const mapW = viewRect && viewRect.width > 0
+            ? viewRect.width
+            : (stageRect.width > 0 ? stageRect.width : Math.round((this.win.innerWidth || 1280) * 0.65));
+          const mapH = viewRect && viewRect.height > 0
+            ? viewRect.height
+            : (stageRect.height > 0 ? stageRect.height : (this.win.innerHeight || 720));
+          const maxW = Math.max(240, Math.round(mapW * 0.5));
+          const maxH = Math.max(240, Math.round(mapH * 0.5));
+          const scale = Math.min(1, maxW / reqW, maxH / reqH);
+          if (scale < 1) {
+            const targetW = Math.max(124, Math.round(reqW * scale));
+            const targetH = Math.max(124, Math.round(reqH * scale));
+            this.resizeWindow(w, targetW, targetH);
+            if (!w.gamePlaced && this.shown(w)) this.centerWindow(w);
+          }
+        }
+      }
     }
     this.syncSubMaps(w);
     this.updateWindowInput(w, this.shown(w));
     this.scheduleSubmapDraw();
+  }
+
+  protected cancelSubmapPress(): void {
+    const press = this.submapPress;
+    if (!press) return;
+    this.submapPress = null;
+    this.sendSubmapMouse({
+      t: 'submap_mouse',
+      kind: 'mouse_up',
+      control: press.mapId,
+      id: 0,
+      ix: 16,
+      iy: 16,
+      button: press.button,
+      shift: false,
+      ctrl: false,
+      alt: false,
+      sl: '',
+    });
+  }
+
+  protected bindGlobalSubmapPointer(signal: AbortSignal): void {
+    this.win.addEventListener('pointermove', (e) => {
+      const press = this.submapPress;
+      if (!press || e.pointerId !== press.pointerId) return;
+      if (!press.dragging) {
+        if (Math.hypot(e.clientX - press.startX, e.clientY - press.startY) < (press.button === 'left' ? 6 : 3)) return;
+        press.dragging = true;
+      }
+      const now = performance.now();
+      const h = this.hitSubMap(press.mapId, e);
+      const id = h?.id ?? 0;
+      if (id !== press.lastTargetId || now - press.lastDragMs >= 1000 / 30) {
+        press.lastDragMs = now;
+        press.lastTargetId = id;
+        this.sendSubmapMouse({
+          t: 'submap_mouse',
+          kind: 'mouse_drag',
+          control: press.mapId,
+          id,
+          ix: (h?.ix ?? 15) + 1,
+          iy: (h?.iy ?? 15) + 1,
+          ...(h?.vx !== undefined && h?.vy !== undefined && { vx: h.vx + 1, vy: h.vy + 1 }),
+          button: press.button,
+          shift: e.shiftKey,
+          ctrl: e.ctrlKey,
+          alt: e.altKey,
+          sl: h?.sl ?? this.submapScreenLoc(press.mapId, e),
+        });
+      }
+    }, { signal });
+
+    this.win.addEventListener('pointerup', (e) => {
+      const press = this.submapPress;
+      if (!press || e.pointerId !== press.pointerId) return;
+      const button = submapMouseButton(e.button);
+      if (button !== press.button) return;
+      this.submapPress = null;
+      const h = this.hitSubMap(press.mapId, e);
+      const sl = h?.sl ?? this.submapScreenLoc(press.mapId, e);
+      const base = {
+        control: press.mapId,
+        id: h?.id ?? 0,
+        ix: (h?.ix ?? 15) + 1,
+        iy: (h?.iy ?? 15) + 1,
+        ...(h?.vx !== undefined && h?.vy !== undefined && { vx: h.vx + 1, vy: h.vy + 1 }),
+        button,
+        shift: e.shiftKey,
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        sl,
+      };
+      if (press.dragging) {
+        this.sendSubmapMouse({ t: 'submap_mouse', kind: 'mouse_drop', ...base });
+        this.sendSubmapMouse({ t: 'submap_mouse', kind: 'mouse_up', ...base });
+        return;
+      }
+      this.sendSubmapMouse({ t: 'submap_mouse', kind: 'mouse_up', ...base });
+      // Preserve a non-drag click on a moving movable when it glides out from under a nearly stationary cursor.
+      let clickHit = h;
+      if (press.downHit && press.downHit.op.glide !== undefined
+          && Math.hypot(e.clientX - press.startX, e.clientY - press.startY) <= 5
+          && (!h || h.op.glide === undefined)) {
+        clickHit = press.downHit;
+      }
+      if (!clickHit || !clickHit.id) return;
+      const now = performance.now();
+      const prev = this.lastSubmapClick;
+      const isDouble = !!prev && prev.mapId === press.mapId && prev.button === button
+        && now - prev.time <= 500
+        && (prev.id === clickHit.id || Math.hypot(e.clientX - prev.x, e.clientY - prev.y) <= 8);
+      if (isDouble) {
+        this.lastSubmapClick = undefined;
+      } else {
+        this.lastSubmapClick = { mapId: press.mapId, id: clickHit.id, button, x: e.clientX, y: e.clientY, time: now };
+      }
+      const clickPayload = {
+        control: press.mapId,
+        id: clickHit.id,
+        ix: clickHit.ix + 1,
+        iy: clickHit.iy + 1,
+        ...(clickHit.vx !== undefined && clickHit.vy !== undefined && { vx: clickHit.vx + 1, vy: clickHit.vy + 1 }),
+        button,
+        shift: e.shiftKey,
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        sl: clickHit.sl,
+      };
+      this.sendSubmapMouse({ t: 'submap_mouse', kind: 'click', ...clickPayload, double: false });
+      if (isDouble) {
+        this.sendSubmapMouse({ t: 'submap_mouse', kind: 'click', ...clickPayload, double: true });
+      }
+    }, { signal });
+
+    this.win.addEventListener('pointercancel', (e) => {
+      if (this.submapPress?.pointerId === e.pointerId) this.cancelSubmapPress();
+    }, { signal });
+
+    this.win.addEventListener('blur', () => {
+      if (this.submapPress) this.cancelSubmapPress();
+    }, { signal });
+  }
+
+  protected bindSubMapCanvasInput(mapId: string, m: SubMap): void {
+    const { signal } = this.listeners;
+    const activeParent = (): GameWindow | null => {
+      if (this.subMaps.get(mapId) !== m) return null;
+      const w = this.windows.get(m.parent);
+      if (!w || w.box.inert || !this.shown(w) || !this.isMapOnlyWindow(w)) return null;
+      return w;
+    };
+
+    m.canvas.addEventListener('pointerdown', (e) => {
+      const w = activeParent();
+      if (!w || e.button > 2) return;
+      this.floating.focus(w.id);
+      this.focusMap();
+      e.preventDefault();
+      const wantsMenu = e.button === 2 && this.wantsMapContextMenu(e);
+      this.submapPopupPress = wantsMenu;
+      if (wantsMenu) {
+        const h = this.hitSubMap(mapId, e);
+        this.sendSubmapMouse({
+          t: 'submap_mouse',
+          kind: 'context_menu',
+          control: mapId,
+          id: h?.id ?? 0,
+          ix: (h?.ix ?? 15) + 1,
+          iy: (h?.iy ?? 15) + 1,
+          x: Math.round(e.clientX),
+          y: Math.round(e.clientY),
+        });
+        return;
+      }
+      if (this.submapPress) return;
+      const button = submapMouseButton(e.button);
+      const h = this.hitSubMap(mapId, e);
+      const sl = h?.sl ?? this.submapScreenLoc(mapId, e);
+      this.submapPress = {
+        mapId,
+        pointerId: e.pointerId,
+        button,
+        startX: e.clientX,
+        startY: e.clientY,
+        dragging: false,
+        lastDragMs: -Infinity,
+        lastTargetId: h?.id ?? 0,
+        downHit: h,
+      };
+      this.sendSubmapMouse({
+        t: 'submap_mouse',
+        kind: 'mouse_down',
+        control: mapId,
+        id: h?.id ?? 0,
+        ix: (h?.ix ?? 15) + 1,
+        iy: (h?.iy ?? 15) + 1,
+        ...(h?.vx !== undefined && h?.vy !== undefined && { vx: h.vx + 1, vy: h.vy + 1 }),
+        button,
+        shift: e.shiftKey,
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        sl,
+      });
+    }, { signal });
+
+    m.canvas.addEventListener('pointermove', (e) => {
+      if (!activeParent() || this.submapPress) return;
+      const h = this.hitSubMap(mapId, e);
+      const id = h?.id ?? 0;
+      const ix = (h?.ix ?? 15) + 1;
+      const iy = (h?.iy ?? 15) + 1;
+      const sl = h?.sl ?? this.submapScreenLoc(mapId, e);
+      const hover = this.subHover.get(mapId) ?? { id: 0, lastMoveMs: -Infinity, lastIx: -1, lastIy: -1 };
+      const now = performance.now();
+      const base = {
+        control: mapId,
+        ix,
+        iy,
+        ...(h?.vx !== undefined && h?.vy !== undefined && { vx: h.vx + 1, vy: h.vy + 1 }),
+        button: 'left' as const,
+        shift: e.shiftKey,
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        sl,
+      };
+      if (id !== hover.id) {
+        if (hover.id) this.sendSubmapMouse({ t: 'submap_mouse', kind: 'mouse_exited', id: hover.id, ...base });
+        if (id) this.sendSubmapMouse({ t: 'submap_mouse', kind: 'mouse_entered', id, ...base });
+        this.subHover.set(mapId, { id, lastMoveMs: now, lastIx: ix, lastIy: iy });
+      } else if (id && (ix !== hover.lastIx || iy !== hover.lastIy) && now - hover.lastMoveMs >= 100) {
+        this.sendSubmapMouse({ t: 'submap_mouse', kind: 'mouse_move', id, ...base });
+        hover.lastMoveMs = now;
+        hover.lastIx = ix;
+        hover.lastIy = iy;
+      }
+    }, { signal });
+
+    m.canvas.addEventListener('pointerleave', () => {
+      const hover = this.subHover.get(mapId);
+      if (hover?.id) {
+        this.sendSubmapMouse({
+          t: 'submap_mouse',
+          kind: 'mouse_exited',
+          control: mapId,
+          id: hover.id,
+          ix: 16,
+          iy: 16,
+          button: 'left',
+          shift: false,
+          ctrl: false,
+          alt: false,
+          sl: '',
+        });
+      }
+      this.subHover.delete(mapId);
+    }, { signal });
+
+    m.canvas.addEventListener('contextmenu', (e) => {
+      if (!activeParent()) return;
+      e.preventDefault();
+      this.submapPopupPress = false;
+    }, { signal });
+
+    m.canvas.addEventListener('wheel', (e) => {
+      if (!activeParent()) return;
+      e.preventDefault();
+      const h = this.hitSubMap(mapId, e);
+      const dx = e.deltaX > 0 ? 120 : e.deltaX < 0 ? -120 : 0;
+      const dy = e.deltaY < 0 ? 120 : e.deltaY > 0 ? -120 : 0;
+      this.sendSubmapMouse({
+        t: 'submap_mouse',
+        kind: 'mouse_wheel',
+        control: mapId,
+        id: h?.id ?? 0,
+        ix: (h?.ix ?? 15) + 1,
+        iy: (h?.iy ?? 15) + 1,
+        dx,
+        dy,
+        shift: e.shiftKey,
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        sl: h?.sl ?? this.submapScreenLoc(mapId, e),
+      });
+    }, { passive: false, signal });
+  }
+
+  protected submapWorldPoint(mapId: string, ev: { clientX: number; clientY: number }): { hf: SubmapHitFrame; wx: number; wy: number; sl: string } | null {
+    const m = this.subMaps.get(mapId);
+    const hf = this.subHitFrames.get(mapId);
+    if (!m || !hf || !(hf.scale > 0)) return null;
+    const rect = m.canvas.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+    const cx = (ev.clientX - rect.left) * (m.canvas.width / rect.width);
+    const cy = (ev.clientY - rect.top) * (m.canvas.height / rect.height);
+    const wx = hf.x0 + (cx - hf.ox) / hf.scale;
+    const wy = hf.y1 - (cy - hf.oy) / hf.scale;
+    if (wx < hf.x0 || wx >= hf.x1 || wy < hf.y0 || wy >= hf.y1) return null;
+    const relX = wx - hf.x0;
+    const relY = wy - hf.y0;
+    const tx = Math.floor(relX / hf.tile) + 1;
+    const px = Math.floor(relX - (tx - 1) * hf.tile) + 1;
+    const ty = Math.floor(relY / hf.tile) + 1;
+    const py = Math.floor(relY - (ty - 1) * hf.tile) + 1;
+    return { hf, wx, wy, sl: `${mapId}:${tx}:${px},${ty}:${py}` };
+  }
+
+  protected submapScreenLoc(mapId: string, ev: { clientX: number; clientY: number }): string {
+    return this.submapWorldPoint(mapId, ev)?.sl ?? `${mapId}:1:16,1:16`;
+  }
+
+  hitSubMap(mapId: string, ev: { clientX: number; clientY: number }): SubmapHitResult | null {
+    const pt = this.submapWorldPoint(mapId, ev);
+    if (!pt) return null;
+    const { hf, wx, wy, sl } = pt;
+    const { ops, anchors, frames, offsets, tile, now } = hf;
+    const inGroup = (groupId: number, mo: number): [number, number] | null => {
+      let gx = wx, gy = wy;
+      const parents: DrawOp[] = [];
+      for (let g = anchors.get(groupId); g; g = g.parentGroup !== undefined ? anchors.get(g.parentGroup) : undefined) {
+        parents.push(g);
+      }
+      for (const g of parents.reverse()) {
+        if (g.target?.startsWith('*') || (!g.alpha && mo === 1)) return null;
+        if (!g.transform) continue;
+        const off = g.hitId !== undefined ? offsets.get(g.hitId) : undefined;
+        const left = (g.abs?.[0] ?? g.tx * tile) + g.px + (off?.[0] ?? 0);
+        const bottom = (g.abs?.[1] ?? g.ty * tile) + g.py + (off?.[1] ?? 0);
+        const meta = icons.get(g.icon)?.meta;
+        const cx = left + (meta?.w ?? tile) / 2;
+        const cy = bottom + (meta?.h ?? tile) / 2;
+        const p = inversePoint(g.transform, gx - cx, gy - cy);
+        if (!p) return null;
+        gx = p[0] + cx;
+        gy = p[1] + cy;
+      }
+      return [gx, gy];
+    };
+
+    for (let i = ops.length - 1; i >= 0; i--) {
+      const op = ops[i];
+      if (op.groupAnchor || op.particleSurface || op.mo === 0 || op.target?.startsWith('*')) continue;
+      const frame = frames.get(op);
+      const ic = frame?.ic ?? (op.icon ? icon(op.icon) : null);
+      const w = ic?.meta.w ?? tile;
+      const h = ic?.meta.h ?? tile;
+      const off = op.hitId !== undefined ? offsets.get(op.hitId) : undefined;
+      const left = frame ? frame.x : (op.abs?.[0] ?? op.tx * tile) + op.px + (off?.[0] ?? 0);
+      const bottom = frame ? frame.y : (op.abs?.[1] ?? op.ty * tile) + op.py + (off?.[1] ?? 0);
+      let x = wx, y = wy;
+      if (op.group !== undefined) {
+        const p = inGroup(op.group, op.mo);
+        if (!p) continue;
+        [x, y] = p;
+      }
+      const local = op.transform ? inversePoint(op.transform, x - left - w / 2, y - bottom - h / 2) : [x - left - w / 2, y - bottom - h / 2];
+      if (!local) continue;
+      const ix = Math.floor(local[0] + w / 2);
+      const iy = Math.floor(local[1] + h / 2);
+      if (ix < 0 || iy < 0 || ix >= w || iy >= h) continue;
+      let vx: number | undefined, vy: number | undefined;
+      if (op.transform) {
+        const visHalfW = (Math.abs(op.transform[0]) * w + Math.abs(op.transform[1]) * h) / 2;
+        const visHalfH = (Math.abs(op.transform[3]) * w + Math.abs(op.transform[4]) * h) / 2;
+        vx = Math.floor(x - (left + w / 2 + op.transform[2] - visHalfW));
+        vy = Math.floor(y - (bottom + h / 2 + op.transform[5] - visHalfH));
+      }
+      const targetId = op.hitId ?? op.id;
+      if (!targetId) continue;
+      if (op.mo === 2) return { op, id: targetId, ix, iy, vx, vy, sl };
+      if (!ic || op.alpha === 0) continue;
+      const st = ic.meta.states[op.state] ?? ic.meta.states[''];
+      if (!st) continue;
+      const sx = frame ? frame.sx + ix : (opFrameIndex(st, op, now, false, this.submapMoving(targetId, now, mapId)) % ic.meta.cols) * w + ix;
+      const sy = (frame ? frame.sy : Math.floor(opFrameIndex(st, op, now, false, this.submapMoving(targetId, now, mapId)) / ic.meta.cols) * h) + (h - 1 - iy);
+      if (alphaAt(ic.img, sx, sy, op.colors) > 0) {
+        return { op, id: targetId, ix, iy, vx, vy, sl };
+      }
+    }
+    return null;
+  }
+
+  protected syncSubmapGlides(
+    id: string,
+    rawOps: DrawOp[],
+    ops: readonly DrawOp[],
+    tile: number,
+    now: number,
+    tickMs: number,
+    authorityTime?: number,
+  ): { offsets: Map<number, [number, number]>; active: boolean } {
+    let state = this.subGlides.get(id);
+    if (!state) {
+      state = { turfs: new Map(), movables: new Map(), glides: new Map() };
+      this.subGlides.set(id, state);
+    }
+    if (state.lastOps !== rawOps) {
+      const nextTurfs = new Map<number, [number, number]>();
+      const nextMovables = new Map<number, { x: number; y: number; glide: number }>();
+      for (const op of ops) {
+        if (op.groupAnchor || op.hitId === undefined || !op.glideAnchor) continue;
+        if (op.glide === undefined) {
+          if (!nextTurfs.has(op.hitId)) nextTurfs.set(op.hitId, op.glideAnchor);
+        } else if (!nextMovables.has(op.hitId)) {
+          nextMovables.set(op.hitId, { x: op.glideAnchor[0], y: op.glideAnchor[1], glide: op.glide });
+        }
+      }
+      let camDx = 0;
+      let camDy = 0;
+      let cameraJumped = false;
+      if (state.turfs.size > 0 && nextTurfs.size > 0) {
+        let matched = false;
+        for (const [tid, pos] of nextTurfs) {
+          const prev = state.turfs.get(tid);
+          if (prev) {
+            camDx = pos[0] - prev[0];
+            camDy = pos[1] - prev[1];
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) cameraJumped = true;
+      }
+      if (cameraJumped || !nextMovables.size) {
+        state.glides.clear();
+      } else if (state.movables.size > 0) {
+        for (const [hid, cur] of nextMovables) {
+          if (cur.glide < 0) {
+            state.glides.delete(hid);
+            continue;
+          }
+          const prev = state.movables.get(hid);
+          if (!prev) continue;
+          const dx = ((prev[0] + camDx) - cur.x) / tile;
+          const dy = ((prev[1] + camDy) - cur.y) / tile;
+          if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) continue;
+          const g = trajectoryGlide(state.glides.get(hid), dx, dy, cur.glide, tickMs, now, authorityTime, false);
+          if (g) state.glides.set(hid, g);
+          else state.glides.delete(hid);
+        }
+        for (const [hid, g] of state.glides) {
+          const keep = g.authorityTime === undefined ? g.ms : Math.max(g.ms, MAX_STEP_INTERVAL_MS);
+          if (!nextMovables.has(hid) || now - g.t0 >= keep + tickMs * 2) state.glides.delete(hid);
+        }
+      }
+      state.lastOps = rawOps;
+      state.turfs = nextTurfs;
+      state.movables = new Map();
+      for (const [hid, cur] of nextMovables) state.movables.set(hid, [cur.x, cur.y]);
+    }
+
+    const offsets = new Map<number, [number, number]>();
+    let active = false;
+    for (const [hid, g] of state.glides) {
+      const [gx, gy] = glideAt(g, now);
+      if (Math.abs(gx) >= 0.05 || Math.abs(gy) >= 0.05) {
+        offsets.set(hid, [gx, gy]);
+        active = true;
+      } else if (now < g.t0 + g.ms) {
+        active = true;
+      }
+    }
+    return { offsets, active };
   }
 
   drawSubMaps(now = performance.now(), animationChanged = false): boolean {
@@ -1888,10 +2444,12 @@ export abstract class InGameShellController {
       const { width, height } = m.canvas;
       const bg = this.subMapBackground(id);
       const last = this.subFrames.get(m);
-      if (!animationChanged && last && !last.indices && last.ops === rawOps && last.assets === assets && last.width === width && last.height === height && last.bg === bg) {
-        continue;
-      }
       if (!rawOps?.length) {
+        this.subGlides.delete(id);
+        this.subHitFrames.delete(id);
+        if (!animationChanged && last && !last.indices && last.ops === rawOps && last.assets === assets && last.width === width && last.height === height && last.bg === bg) {
+          continue;
+        }
         this.subFrames.delete(m);
         const ctx = m.canvas.getContext('2d');
         if (!ctx) continue;
@@ -1909,8 +2467,6 @@ export abstract class InGameShellController {
       }
 
       const tile = batch?.iconSize || TILE;
-      let stable = true;
-      let hasAnimated = false;
       let order = this.subOrders.get(rawOps);
       if (!order) {
         const presentAnchors = new Map(rawOps.filter((op) => op.groupAnchor).map((op) => [op.group!, op]));
@@ -1931,7 +2487,18 @@ export abstract class InGameShellController {
       }
 
       const { ops, subAnchors } = order;
-      const frames: { op: DrawOp; ic: LoadedIcon; sx: number; sy: number; x: number; y: number }[] = [];
+      const timing = this.submapTiming();
+      const tickMs = batch?.tickMs ?? timing.tickMs;
+      const authorityTime = batch?.worldTime !== undefined ? batch.worldTime * 100 : timing.authorityTime;
+      const { offsets: subOffsets, active: subGliding } = this.syncSubmapGlides(id, rawOps, ops, tile, now, tickMs, authorityTime);
+      if (subGliding) needMoreFrames = true;
+      if (!subGliding && !animationChanged && last && !last.indices && last.ops === rawOps && last.assets === assets && last.width === width && last.height === height && last.bg === bg) {
+        continue;
+      }
+
+      let stable = !subGliding;
+      let hasAnimated = false;
+      const frames: SubFrame[] = [];
       const frameIndices: number[] = [];
       let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
       let [fx0, fy0, fx1, fy1] = [Infinity, Infinity, -Infinity, -Infinity];
@@ -1956,12 +2523,14 @@ export abstract class InGameShellController {
             hasAnimated = true;
             needMoreFrames = true;
           }
-          const idx = opFrameIndex(st, op, now, true, !op.screen && this.submapMoving(op.id,now));
+          const targetId = op.hitId ?? op.id;
+          const idx = opFrameIndex(st, op, now, true, this.submapMoving(targetId, now, id));
           frameIndices.push(idx);
           const { cols } = ic.meta;
           ({ w, h } = ic.meta);
-          const x = (op.abs?.[0] ?? op.tx * tile) + op.px;
-          const y = (op.abs?.[1] ?? op.ty * tile) + op.py;
+          const off = op.hitId !== undefined ? subOffsets.get(op.hitId) : undefined;
+          const x = (op.abs?.[0] ?? op.tx * tile) + op.px + (off?.[0] ?? 0);
+          const y = (op.abs?.[1] ?? op.ty * tile) + op.py + (off?.[1] ?? 0);
           frames.push({ op, ic, sx: (idx % cols) * w, sy: Math.floor(idx / cols) * h, x, y });
           fx0 = Math.min(fx0, Math.floor(x / tile) * tile);
           fy0 = Math.min(fy0, Math.floor(y / tile) * tile);
@@ -1979,7 +2548,7 @@ export abstract class InGameShellController {
         y1 = Math.max(y1, Math.ceil((by + fitH) / tile) * tile);
       }
       if (!(x1 > x0 && y1 > y0)) [x0, y0, x1, y1] = [fx0, fy0, fx1, fy1];
-      if (!animationChanged && stable && last && last.ops === rawOps && last.assets === assets
+      if (!subGliding && !animationChanged && stable && last && last.ops === rawOps && last.assets === assets
           && last.width === width && last.height === height && last.bg === bg
           && last.indices && last.indices.length === frameIndices.length) {
         let same = true;
@@ -2001,11 +2570,16 @@ export abstract class InGameShellController {
         ctx.clearRect(0, 0, width, height);
       }
       if (stable) this.subFrames.set(m, { ops: rawOps, assets, width, height, bg, indices: hasAnimated ? frameIndices : undefined });
-      if (!frames.length || !(x1 > x0 && y1 > y0)) continue;
+      if (!frames.length || !(x1 > x0 && y1 > y0)) {
+        this.subHitFrames.delete(id);
+        continue;
+      }
 
       const scale = Math.min(width / (x1 - x0), height / (y1 - y0));
       const ox = (width - (x1 - x0) * scale) / 2;
       const oy = (height - (y1 - y0) * scale) / 2;
+      const frameOf = new Map(frames.map((f) => [f.op, f]));
+      this.subHitFrames.set(id, { ops, anchors: subAnchors, frames: frameOf, offsets: subOffsets, x0, y0, x1, y1, scale, ox, oy, tile, now });
       ctx.imageSmoothingEnabled = false;
       ctx.setTransform(scale, 0, 0, scale, ox, oy);
       ctx.save();
@@ -2017,7 +2591,6 @@ export abstract class InGameShellController {
           this.paintSubmap(ctx, ops, frames, subAnchors, x0, y1);
           continue;
         }
-        const frameOf = new Map(frames.map((f) => [f.op, f]));
 
         for (let index = 0; index < ops.length;) {
           const op = ops[index];
@@ -2405,8 +2978,8 @@ export abstract class InGameShellController {
       if (!f) continue;
       const { w, h } = f.ic.meta;
       const image = tint(f.ic.img, f.sx, f.sy, w, h, member.colors);
-      const x = (member.abs?.[0] ?? member.tx * tile) + member.px - x0;
-      const y = y1 - ((member.abs?.[1] ?? member.ty * tile) + member.py) - h;
+      const x = f.x - x0;
+      const y = y1 - f.y - h;
       items.push({ op: member, image, x, y, w, h });
       left = Math.min(left, Math.floor(x));
       top = Math.min(top, Math.floor(y));

@@ -11,6 +11,8 @@ export interface SubmapBatch {
   width: number;
   height: number;
   iconSize: number;
+  tickMs?: number;
+  worldTime?: number;
 }
 
 export type ThemeMode = 'dark' | 'light' | 'system';
@@ -608,6 +610,27 @@ export type NativeActionKind =
   | 'check_update'
   | 'install_update';
 
+export interface SubmapMouseMsg {
+  t: 'submap_mouse';
+  kind: 'click' | 'mouse_down' | 'mouse_up' | 'mouse_drag' | 'mouse_drop' | 'mouse_entered' | 'mouse_exited' | 'mouse_move' | 'mouse_wheel' | 'context_menu';
+  control: string;
+  id: number;
+  ix: number;
+  iy: number;
+  vx?: number;
+  vy?: number;
+  button?: 'left' | 'right' | 'middle';
+  shift?: boolean;
+  ctrl?: boolean;
+  alt?: boolean;
+  sl?: string;
+  double?: boolean;
+  dx?: number;
+  dy?: number;
+  x?: number;
+  y?: number;
+}
+
 export type ShellToHostMsg =
   | { t: 'inspect'; id: number }
   | { t: 'telemetry' }
@@ -615,6 +638,7 @@ export type ShellToHostMsg =
   | StageRectMsg
   | { t: 'stage_focus'; focused: boolean }
   | MapPointerMsg
+  | SubmapMouseMsg
   | MapKeyMsg
   | { t: 'topic'; href: string; window?: string }
   | { t: 'command'; text: string }

@@ -726,6 +726,129 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     game.closeWindow('camera_1984');
   });
 
+  await t.test('AI multicam popups cap initial size to <=50% main map, allow compact resize, click-through with control, smooth mob glide, and snap remote AI eye jumps (#264, #238)', async st => {
+    const view = get('view');
+    const prevViewRect = view.getBoundingClientRect;
+    view.getBoundingClientRect = () => ({ left: 0, top: 0, width: 720, height: 720, right: 720, bottom: 720 });
+    const floorPath = 'submap-floor-264.dmi';
+    const mobPath = 'submap-mob-264.dmi';
+    const floorImg = { width: 32, height: 32, naturalWidth: 32, naturalHeight: 32 };
+    const mobImg = { width: 32, height: 32, naturalWidth: 32, naturalHeight: 32 };
+    rawPixels.set(floorImg, { data: new Uint8Array(32 * 32 * 4).fill(255), width: 32, height: 32 });
+    rawPixels.set(mobImg, { data: new Uint8Array(32 * 32 * 4).fill(255), width: 32, height: 32 });
+    icons.set(floorPath, { img: floorImg, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    icons.set(mobPath, { img: mobImg, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, f: 1, d: 1 } } } });
+    st.after(() => {
+      view.getBoundingClientRect = prevViewRect;
+      icons.delete(floorPath);
+      icons.delete(mobPath);
+      rawPixels.delete(floorImg);
+      rawPixels.delete(mobImg);
+    });
+
+    game.skin = {
+      windows: {
+        popupwindow: {
+          elems: [{ id: 'popupwindow', type: 'MAIN', title: '1984', size: '120x120', titlebar: 'true', 'can-resize': 'false' }],
+        },
+      },
+    };
+    const popId = 'camera-[0x2001]';
+    const mapId = 'camera-[0x2001]_map';
+    game.winclone('popupwindow', popId);
+    game.winset(popId, { title: '1984', size: '640x640', 'is-visible': 'true' });
+    game.winset(mapId, { parent: popId, type: 'map', size: '640x640', anchor1: '0,0', anchor2: '640,640' });
+    const sub = game.subMaps.get(mapId);
+    assert.ok(sub);
+    // 1. Oversized 640x640 popup must compactly default to <= 50% of 720x720 main map (360x360).
+    assert.equal(sub.canvas.width, 360);
+    assert.equal(sub.canvas.height, 360);
+    // Must allow free shrinking down to 124x124.
+    game.floating.resize(popId, 'se', -236, -236);
+    assert.equal(sub.canvas.width, 124);
+    assert.equal(sub.canvas.height, 124);
+    game.floating.resize(popId, 'se', 100, 100); // back to 224x224 (scale = 1.0 for 7x7)
+    assert.equal(sub.canvas.width, 224);
+    assert.equal(sub.canvas.height, 224);
+
+    // 2. Smooth mob glide interpolation inside secondary map (#264-4).
+    const draws = [];
+    const mockCtx = {
+      fillStyle: '',
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      imageSmoothingEnabled: false,
+      clearRect: () => {},
+      fillRect: () => {},
+      setTransform: () => {},
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      rect: () => {},
+      clip: () => {},
+      drawImage: (img, _sx, _sy, _sw, _sh, dx, dy) => draws.push({ img, dx, dy }),
+    };
+    sub.canvas.getContext = () => mockCtx;
+    sub.canvas.getBoundingClientRect = () => ({ left: 100, top: 100, width: 224, height: 224, right: 324, bottom: 324 });
+    const makeFrame = (mobPx) => [
+      { id: 90, icon: floorPath, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 0, tx: 0, ty: 0, px: 0, py: 0, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, hitId: 1001, glideAnchor: [0, 0], screen: true },
+      { id: 90, icon: floorPath, state: '', dir: 2, plane: 0, layer: 2, sub: 0, seq: 1, tx: 0, ty: 0, px: 192, py: 192, alpha: 1, colors: [], blend: 0, abs: [192, 192], mo: 1, hitId: 1002, glideAnchor: [192, 192], screen: true },
+      { id: 90, icon: mobPath, state: '', dir: 2, plane: 0, layer: 4, sub: 0, seq: 2, tx: 0, ty: 0, px: mobPx, py: 96, alpha: 1, colors: [], blend: 0, abs: [0, 0], mo: 1, hitId: 2002, glide: 8, glideAnchor: [mobPx, 96], screen: true },
+    ];
+    game.subOps = new Map([[mapId, makeFrame(64)]]);
+    game.drawSubMaps(1000);
+    // Move mob 1 tile east (64 -> 96) at t = 1050ms; mid-glide at t = 1100ms must draw between 64 and 96!
+    draws.length = 0;
+    game.subOps = new Map([[mapId, makeFrame(96)]]);
+    const stillGliding = game.drawSubMaps(1050);
+    assert.equal(stillGliding, true, 'active mob glide inside AI multicam must request animation frames');
+    const midDraws = [];
+    draws.length = 0;
+    game.drawSubMaps(1120);
+    for (const d of draws) if (d.img === mobImg) midDraws.push(d.dx);
+    assert.ok(midDraws.length === 1 && midDraws[0] > 64 && midDraws[0] < 96, `mob inside multicam must glide smoothly between 64 and 96, got ${midDraws}`);
+    // Settle completely at t = 2000ms.
+    game.drawSubMaps(2000);
+
+    // 3. Click and double-click inside multicam .submap canvas hits mob (2002) and turf (1001) with exact control (#264-3).
+    ws.sent.length = 0;
+    // Mob sits at world x=[96..128], y=[96..128] inside 224x224 => canvas x=112, canvas y=224-112=112 => client=(212, 212).
+    const firePointer = (type, clientX, clientY, button = 0) => {
+      const ev = Object.assign(new Event(type), { clientX, clientY, button, pointerId: 7, shiftKey: false, ctrlKey: false, altKey: false });
+      (type === 'pointerdown' ? sub.canvas : window).dispatchEvent(ev);
+    };
+    firePointer('pointerdown', 212, 212, 0);
+    firePointer('pointerup', 212, 212, 0);
+    const firstClick = ws.sent.find(m => m.t === 'click' && !m.double);
+    assert.ok(firstClick, 'clicking inside multicam popup must send click packet');
+    assert.equal(firstClick.id, 2002);
+    assert.equal(firstClick.control, mapId);
+    assert.ok(firstClick.sl.startsWith(`${mapId}:`));
+    // Second click within 500ms fires paired DblClick with control=mapId.
+    ws.sent.length = 0;
+    firePointer('pointerdown', 212, 212, 0);
+    firePointer('pointerup', 212, 212, 0);
+    const dblClick = ws.sent.find(m => m.t === 'click' && m.double === true);
+    assert.ok(dblClick, 'double-clicking inside multicam popup must send DblClick packet');
+    assert.equal(dblClick.id, 2002);
+    assert.equal(dblClick.control, mapId);
+    game.closeWindow(popId);
+
+    // 4. Remote AI camera eye snaps 2-tile jumps immediately and clamps slow stride on 1-tile steps (#264 comments).
+    const aiView = (cx, cy, wt, eyeGlide) => ({
+      t: 'view', mobId: 100, eyeId: 200, eyeGlide, cx, cy, rx: 7, ry: 7, cz: 1, tl: 0.5, wt,
+      atoms: [[1, cx, cy, 0, 'floor', { i: floorPath }]], screen: [],
+    });
+    const v0 = aiView(50, 50, 10, 4);
+    const vJump = aiView(52, 50, 10.5, 4);
+    game.startGlides(v0, vJump, 500);
+    assert.equal(game.glides.has(200), false, '2-tile remote AI eye jump must snap immediately');
+    const vStep = aiView(53, 50, 11, 4);
+    game.startGlides(vJump, vStep, 550);
+    const eyeGlide = game.glides.get(200);
+    assert.ok(eyeGlide && eyeGlide.ms <= 160, `remote AI eye 1-tile follow must clamp slow stride >= 16px/tick (got ${eyeGlide?.ms}ms)`);
+  });
+
   await t.test('tiny, hidden and off-screen utility browsers do not interrupt map input', async () => {
     const view = get('view');
     view.focus();
@@ -4473,6 +4596,28 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
       assert.deepEqual([maskCalls[0].x, maskCalls[0].y], [5, 7]);
       // Iconless group anchor stays at authored (3, -2) (no-op).
       assert.deepEqual([maskCalls[1].x, maskCalls[1].y], [3, -2]);
+
+      // 1d) Feedback #264-1: AI holopad hologram (`makeHologram()`) with `*HoloScanline 0` sprite
+      // render_target overlay on GAME_PLANE (-4) masking a KEEP_TOGETHER hologram on ABOVE_GAME_PLANE (-3).
+      game.masters.clear();
+      game.maptexts = [];
+      game.view = { cx: 3, cy: 2, rx: 3, ry: 2, pipeline: true, atoms: [], screen: [] };
+      const holoFilters = [
+        { type: 'color', color: [125 / 255, 0, 0, 0, 0, 180 / 255, 0, 0, 0, 0, 225 / 255, 0, 0, 0, 0, 127 / 255, 0, 0, 0, 0], space: 0 },
+        { type: 'alpha', render_source: '*HoloScanline 0', x: 0, y: 0, flags: 0 },
+      ];
+      game.ops = [
+        { id: 500, tx: 3, ty: 2, px: 0, py: 0, plane: -4, layer: 2, sub: 0, seq: 1, icon: outlinePath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], target: '*HoloScanline 0' },
+        { id: 500, tx: 3, ty: 2, px: 0, py: 0, plane: -3, layer: 5, sub: 0, seq: 2, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], target: 'HOLOGRAM 0', group: 50, groupAnchor: true, filters: holoFilters },
+        { id: 500, tx: 3, ty: 2, px: 0, py: 0, plane: -3, layer: 5, sub: 0, seq: 3, icon: displayPath, state: '', dir: 2, alpha: 1, blend: 0, colors: [], group: 50 },
+      ];
+      maskCalls.length = 0;
+      assert.equal(game.drawGPUPipeline(15), true);
+      assert.equal(maskCalls.length, 1, 'holopad *HoloScanline 0 alpha mask must execute');
+      assert.deepEqual(maskCalls[0], { tw: 32, th: 32, mw: 32, mh: 32, x: 0, y: 0, inverse: false });
+      // Tile (3, 2) maps to [96..128, 64..96] in the 224x160 viewport; interior [100..123, 78..89] must be visible!
+      assert.equal(alphaAtYUp(presented, 112, 82), 255, 'AI holopad hologram interior must remain visible on Web GPU');
+      assert.equal(alphaAtYUp(presented, 97, 82), 0, 'masked-out scanline border must be clipped on Web GPU');
       game.masters.clear();
       game.disposeGpu();
     }

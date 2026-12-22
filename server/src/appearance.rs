@@ -1328,7 +1328,8 @@ impl Vm {
                         push_json_f32(out, d);
                     }
                 }
-                let owns_input = vis.is_some() && o.kind.is_movable() && flags & VIS_INHERIT_ID == 0;
+                let owns_input =
+                    vis.is_some() && (o.kind.is_movable() || o.kind == Kind::Turf) && flags & VIS_INHERIT_ID == 0;
                 if owns_input {
                     write_field(out, start_len, "vi");
                     out.push_str(&id.0.to_string());
@@ -1357,6 +1358,15 @@ impl Vm {
                     out.push(',');
                     push_json_f32(out, step[1]);
                     out.push(']');
+                }
+                if vis.is_some_and(|v| v.from_turf) && o.kind.is_movable() {
+                    let glide = if matches!(o.vars.get_sym(sym::ANIMATE_MOVEMENT), Some(Value::Num(0.0))) {
+                        -1.0
+                    } else {
+                        num(sym::GLIDE_SIZE).unwrap_or(0.0).max(0.0)
+                    };
+                    write_field(out, start_len, "gs");
+                    push_json_f32(out, glide);
                 }
                 for (k, key) in [
                     (sym::LAYER, "l"),
@@ -1900,6 +1910,11 @@ mod tests {
 /obj/item
     icon = 'item.dmi'
     icon_state = "box"
+    glide_size = 8
+/obj/static_item
+    icon = 'item.dmi'
+    icon_state = "static"
+    animate_movement = 0
 /obj/screen/cam
     icon = 'cam.dmi'
 /obj/layer
@@ -1912,7 +1927,10 @@ mod tests {
     ..()
     var/turf/t1 = new /turf/floor(locate(2, 2, 1))
     var/turf/t2 = new /turf/floor(locate(4, 3, 1))
-    new /obj/item(t2)
+    var/obj/item/it = new /obj/item(t2)
+    it.tag = "item"
+    var/obj/static_item/st = new /obj/static_item(t2)
+    st.tag = "static"
     var/obj/screen/cam/c = new()
     c.tag = "cam"
     c.vis_contents = list(t1, t2)
@@ -1925,11 +1943,16 @@ mod tests {
         let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
         vm.boot(&[]).unwrap();
         let cam = vm.tags["cam"];
+        let item = vm.tags["item"];
+        let static_item = vm.tags["static"];
+        let t1 = *vm.grid.get(&(2, 2, 1)).unwrap();
+        let t2 = *vm.grid.get(&(4, 3, 1)).unwrap();
         let json = vm.appearance_json(&Value::Ref(cam), None, 0).unwrap();
         let o = json["o"].as_array().unwrap();
-        assert!(o.iter().any(|c| c["i"] == "floor.dmi" && c["x"].is_null() && c["y"].is_null()));
-        assert!(o.iter().any(|c| c["i"] == "floor.dmi" && c["x"] == 64.0 && c["y"] == 32.0));
-        assert!(o.iter().any(|c| c["i"] == "item.dmi" && c["x"] == 64.0 && c["y"] == 32.0));
+        assert!(o.iter().any(|c| c["i"] == "floor.dmi" && c["x"].is_null() && c["y"].is_null() && c["vi"] == t1.0));
+        assert!(o.iter().any(|c| c["i"] == "floor.dmi" && c["x"] == 64.0 && c["y"] == 32.0 && c["vi"] == t2.0));
+        assert!(o.iter().any(|c| c["i"] == "item.dmi" && c["s"] == "box" && c["x"] == 64.0 && c["y"] == 32.0 && c["vi"] == item.0 && c["gs"] == 8.0));
+        assert!(o.iter().any(|c| c["i"] == "item.dmi" && c["s"] == "static" && c["vi"] == static_item.0 && c["gs"] == -1.0));
         assert!(o.iter().any(|c| c["i"] == "space.dmi" && c["an"].is_array()));
     }
 
@@ -2231,5 +2254,95 @@ mod tests {
         assert_eq!(back["o"][1]["filters"][0]["icon"], "completion_mask.dmi");
         assert_eq!(back["o"][1]["filters"][0]["y"], -40.0);
         assert_eq!(back["o"][1]["filters"][0]["an"][0]["st"][0]["v"][0], json!(["y", -56.0, -40.0]));
+    }
+
+    #[test]
+    fn ai_holopad_make_hologram_serializes_color_alpha_mask_scanline_and_emissive_glow() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("holopad_hologram.dme");
+        std::fs::write(&dme, r##"
+/atom
+    plane = -4
+
+/atom/movable/render_step_emissive
+    layer = -1
+    plane = -46
+    appearance_flags = 104
+
+/obj/effect/overlay/holo_pad_hologram
+    appearance_flags = 32
+
+/world/New()
+    ..()
+    var/mutable_appearance/work_off = new()
+    work_off.icon = 'ai.dmi'
+    work_off.icon_state = "default"
+    work_off.plane = -32767
+
+    var/obj/effect/overlay/holo_pad_hologram/H = new()
+    H.tag = "holo"
+    H.icon = work_off.icon
+    H.icon_state = work_off.icon_state
+    H.overlays = work_off.overlays.Copy()
+
+    var/color_value = rgb(125, 180, 225, 0.5 * 255)
+    var/list/c_args = list("type" = "color", "color" = color_value, "name" = "HOLO: Color and Transparent")
+    var/atom/movable/scanline = new()
+    scanline.icon = 'effects.dmi'
+    scanline.icon_state = "scanline"
+    scanline.appearance_flags |= 8
+    scanline.render_target = "*HoloScanline 0"
+    var/list/a_args = list("type" = "alpha", "render_source" = scanline.render_target, "name" = "HOLO: Scanline")
+    H.filters = list(filter(arglist(c_args)), filter(arglist(a_args)))
+    H.overlays += list(scanline)
+    del(scanline)
+
+    H.render_target = "HOLOGRAM 0"
+    var/atom/movable/render_step_emissive/glow = new()
+    glow.render_source = H.render_target
+    var/mutable_appearance/glow_app = new(glow)
+    H.overlays += list(glow_app)
+    H.layer = 5
+    H.plane = -3
+"##).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let holo = vm.tags["holo"];
+        let json = vm.appearance_json(&Value::Ref(holo), None, 0).unwrap();
+
+        assert_eq!(json["i"], "ai.dmi");
+        assert_eq!(json["s"], "default");
+        assert_eq!(json["p"], -3.0);
+        assert_eq!(json["rt"], "HOLOGRAM 0");
+
+        let filters = json["filters"].as_array().expect("hologram filters emitted");
+        assert_eq!(filters.len(), 2);
+        assert_eq!(filters[0]["type"], "color");
+        let mat = filters[0]["color"].as_array().expect("expanded 20-element color matrix");
+        assert_eq!(mat.len(), 20);
+        assert!((mat[0].as_f64().unwrap() - 125.0 / 255.0).abs() < 1e-3);
+        assert!((mat[5].as_f64().unwrap() - 180.0 / 255.0).abs() < 1e-3);
+        assert!((mat[10].as_f64().unwrap() - 225.0 / 255.0).abs() < 1e-3);
+        assert!((mat[15].as_f64().unwrap() - 127.0 / 255.0).abs() < 1e-3);
+        assert_eq!(filters[1]["type"], "alpha");
+        assert_eq!(filters[1]["render_source"], "*HoloScanline 0");
+
+        let overlays = json["o"].as_array().expect("scanline and emissive glow overlays emitted");
+        assert_eq!(overlays.len(), 2);
+        assert_eq!(overlays[0]["i"], "effects.dmi");
+        assert_eq!(overlays[0]["s"], "scanline");
+        assert_eq!(overlays[0]["p"], -4.0);
+        assert_eq!(overlays[0]["rt"], "*HoloScanline 0");
+        assert_eq!(overlays[1]["p"], -46.0);
+        assert_eq!(overlays[1]["rs"], "HOLOGRAM 0");
+
+        // Verify DMRB binary_view round-trips every hologram field losslessly.
+        let bin = dmrun_protocol::binary_view::app_from_json(&json).unwrap();
+        let back = dmrun_protocol::binary_view::app_to_json(&bin);
+        assert_eq!(back["rt"], "HOLOGRAM 0");
+        assert_eq!(back["filters"][1]["render_source"], "*HoloScanline 0");
+        assert_eq!(back["o"][0]["rt"], "*HoloScanline 0");
+        assert_eq!(back["o"][1]["rs"], "HOLOGRAM 0");
     }
 }

@@ -362,9 +362,10 @@ impl Vm {
             self.gc_queue_candidate(m);
             self.top_level(move |vm| vm.call_proc(Value::Ref(m), "Logout", Vec::new(), Value::Ref(m)));
         }
-        if let Some((a, b)) = self.mouse_down.remove(&client) {
+        if let Some((a, b, c)) = self.mouse_down.remove(&client) {
             self.gc_release(&a);
             self.gc_release(&b);
+            self.gc_release(&c);
         }
     }
 

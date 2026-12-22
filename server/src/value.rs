@@ -669,6 +669,7 @@ enum ListOwner {
     ClientImages,
     Vars,
     Savedir,
+    Verbs,
     #[default]
     None,
 }
@@ -908,6 +909,8 @@ impl DmList {
     pub fn set_vars_of(&mut self, id: ObjId) { self.set_owner(ListOwner::Vars, id); }
     pub fn savedir_of(&self) -> Option<ObjId> { self.owner(ListOwner::Savedir) }
     pub fn set_savedir_of(&mut self, id: ObjId) { self.set_owner(ListOwner::Savedir, id); }
+    pub fn verbs_of(&self) -> Option<ObjId> { self.owner(ListOwner::Verbs) }
+    pub fn set_verbs_of(&mut self, id: ObjId) { self.set_owner(ListOwner::Verbs, id); }
     pub fn args_of(&self) -> Option<u64> { self.extra.as_ref().and_then(|e| e.args_of) }
     pub fn set_args_of(&mut self, frame: u64) {
         self.extra.get_or_insert_with(Default::default).args_of = Some(frame);

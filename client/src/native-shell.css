@@ -310,6 +310,35 @@ body[data-window-frameless="false"] #game {
   background: #000;
 }
 
+.win[data-map-only="1"] .submap,
+.win.win-map-only .submap {
+  pointer-events: auto;
+  z-index: 1;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.win[data-map-only="1"] > [data-resize-edge="se"]::after,
+.win.win-map-only > [data-resize-edge="se"]::after {
+  content: "";
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid rgb(255 255 255 / .45);
+  border-bottom: 2px solid rgb(255 255 255 / .45);
+  pointer-events: none;
+  opacity: .55;
+  transition: opacity .15s;
+}
+
+.win[data-map-only="1"]:hover > [data-resize-edge="se"]::after,
+.win.win-map-only:hover > [data-resize-edge="se"]::after {
+  opacity: 1;
+}
+
 #performance-hud {
   position: absolute;
   inset: auto auto 8px 8px;

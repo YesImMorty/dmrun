@@ -191,9 +191,45 @@ pub fn filter_origin_shift(
     }
 }
 
+/// Compute `origin_shift` for `alpha` / `displace` filters reading a sprite-local `render_source`.
+///
+/// Unlike full-viewport plane targets, sprite render targets occupy a full-viewport `PlaneTarget`
+/// texture centered at `src_pivot` (e.g. `[16, 16]` for a 32×32 `*`-prefixed target shifted to
+/// `[0, 0]`, or `[sx + 16, sy + 16]` for a non-`*` sprite target at `[sx, sy]`). Aligns
+/// `src_pivot` onto the consumer's center (`filter_origin`, or viewport center for plane filters).
+#[inline]
+pub fn sprite_source_filter_shift(
+    logical_size: [f32; 2],
+    filter_origin: Option<[f32; 2]>,
+    src_pivot: [f32; 2],
+) -> [f32; 2] {
+    let dst_center = filter_origin.unwrap_or([logical_size[0] * 0.5, logical_size[1] * 0.5]);
+    [dst_center[0] - src_pivot[0], dst_center[1] - src_pivot[1]]
+}
+
+/// Compute `origin_shift` for `layer` filters reading a sprite-local `render_source`,
+/// preserving rotation/scale around `src_pivot` in `fs_layer_filter`.
+#[inline]
+pub fn sprite_source_layer_shift(
+    logical_size: [f32; 2],
+    filter_origin: Option<[f32; 2]>,
+    src_pivot: [f32; 2],
+    transform: Option<Affine2D>,
+) -> [f32; 2] {
+    let dst_center = filter_origin.unwrap_or([logical_size[0] * 0.5, logical_size[1] * 0.5]);
+    let half = [logical_size[0] * 0.5, logical_size[1] * 0.5];
+    let [a, b, _c, d, e, _f] = transform.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let vx = src_pivot[0] - half[0];
+    let vy = src_pivot[1] - half[1];
+    [
+        (dst_center[0] - half[0]) - (a * vx + b * vy),
+        (dst_center[1] - half[1]) - (d * vx + e * vy),
+    ]
+}
+
 /// Build `PostUniformRaw` for `alpha` mask filter (`fs_alpha_mask`).
-/// Pass `origin_shift` for `icon=` masks so sprite-local masks center on `group.pivot`,
-/// and `[0.0, 0.0]` for viewport-aligned `render_source` masks.
+/// Pass `origin_shift` for `icon=` masks, `sprite_source_filter_shift` for sprite-local
+/// `render_source` masks, and `[0.0, 0.0]` for viewport-aligned plane `render_source` masks.
 pub fn build_alpha_mask_uniform(
     logical_size: [f32; 2],
     f: &AppearanceFilter,
@@ -504,6 +540,86 @@ mod tests {
             build_directional_blur_uniform(logical, &f_xy, 2, shift).offset_xy,
             [4.0, -6.0]
         );
+    }
+
+    #[test]
+    fn sprite_render_source_alpha_mask_aligns_star_scanline_onto_hologram_position() {
+        // Reproduces TianGuan13 `/atom/proc/makeHologram()` on a 480x480 viewport:
+        // - `*HoloScanline 0` (32x32) is shifted to [0..32, 0..32] in its offscreen slot (`src_pivot = [16, 16]`).
+        // - `holo_pad_hologram` (32x32) stands at [240..272, 180..212] (`filter_origin = Some([256, 196])`).
+        let logical = [480.0, 480.0];
+        let src_pivot = [16.0, 16.0];
+        let holo_origin = [240.0, 180.0];
+        let holo_pivot = [holo_origin[0] + 16.0, holo_origin[1] + 16.0];
+        let f = AppearanceFilter {
+            filter_type: Some("alpha".into()),
+            render_source: Some("*HoloScanline 0".into()),
+            ..Default::default()
+        };
+
+        let shift = sprite_source_filter_shift(logical, Some(holo_pivot), src_pivot);
+        assert_eq!(shift, [240.0, 180.0]);
+        let u = build_alpha_mask_uniform(logical, &f, logical, shift);
+        assert_eq!(u.offset_xy, [240.0, 180.0]);
+
+        // Mirror `fs_alpha_mask` WGSL coordinate math:
+        //   center_shift = (logical_size - mask_size) * 0.5
+        //   mask_px = logical_px - center_shift - offset_xy
+        let sample_mask_px = |offset_xy: [f32; 2], logical_px: [f32; 2]| -> [f32; 2] {
+            let center_shift = [
+                (u.logical_size[0] - u.p0[2]) * 0.5,
+                (u.logical_size[1] - u.p0[3]) * 0.5,
+            ];
+            [
+                logical_px[0] - center_shift[0] - offset_xy[0],
+                logical_px[1] - center_shift[1] - offset_xy[1],
+            ]
+        };
+
+        // Every pixel inside the hologram [240..272, 180..212] maps 1:1 onto `*HoloScanline 0` [0..32, 0..32].
+        assert_eq!(sample_mask_px(u.offset_xy, [240.5, 180.5]), [0.5, 0.5]);
+        assert_eq!(sample_mask_px(u.offset_xy, [256.0, 196.0]), [16.0, 16.0]);
+        assert_eq!(sample_mask_px(u.offset_xy, [271.5, 211.5]), [31.5, 31.5]);
+
+        // Oversized 64x64 hologram centers the 32x32 scanline on its [hx+32, hy+32] center.
+        let shift_64 = sprite_source_filter_shift(logical, Some([272.0, 212.0]), src_pivot);
+        assert_eq!(shift_64, [256.0, 196.0]);
+        assert_eq!(sample_mask_px(shift_64, [272.0, 212.0]), [16.0, 16.0]);
+
+        // Non-star sprite target at [100, 50] (`src_pivot = [116, 66]`) aligns onto hologram at [240, 180].
+        let shift_nonstar = sprite_source_filter_shift(logical, Some(holo_pivot), [116.0, 66.0]);
+        assert_eq!(shift_nonstar, [140.0, 130.0]);
+        assert_eq!(sample_mask_px(shift_nonstar, [240.5, 180.5]), [100.5, 50.5]);
+
+        // Plane-level consumer (`filter_origin = None`) centers the sprite target on viewport center.
+        let shift_plane = sprite_source_filter_shift(logical, None, src_pivot);
+        assert_eq!(shift_plane, [224.0, 224.0]);
+        assert_eq!(sample_mask_px(shift_plane, [240.0, 240.0]), [16.0, 16.0]);
+
+        // Rotated `layer` filter on a sprite target preserves `src_pivot` at `holo_pivot` in `fs_layer_filter`.
+        let rot90 = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0];
+        let layer_shift = sprite_source_layer_shift(logical, Some(holo_pivot), src_pivot, Some(rot90));
+        let fl = AppearanceFilter {
+            filter_type: Some("layer".into()),
+            render_source: Some("*HoloScanline 0".into()),
+            transform: Some(rot90),
+            ..Default::default()
+        };
+        let ul = build_layer_filter_uniform(logical, &fl, logical, layer_shift);
+        // Mirror `fs_layer_filter`:
+        //   center = logical_size * 0.5 + offset_xy
+        //   local = inv * (logical_px - center) + layer_size * 0.5
+        let layer_local = |logical_px: [f32; 2]| -> [f32; 2] {
+            let center = [logical[0] * 0.5 + ul.offset_xy[0], logical[1] * 0.5 + ul.offset_xy[1]];
+            let rel = [logical_px[0] - center[0], logical_px[1] - center[1]];
+            [
+                ul.p0[0] * rel[0] + ul.p0[1] * rel[1] + ul.p1[0] * 0.5,
+                ul.p0[2] * rel[0] + ul.p0[3] * rel[1] + ul.p1[1] * 0.5,
+            ]
+        };
+        assert_eq!(layer_local(holo_pivot), src_pivot);
+        // Stepping +4 in X on destination rotates to -4 in Y on source (inv of 90° CCW).
+        assert_eq!(layer_local([holo_pivot[0] + 4.0, holo_pivot[1]]), [16.0, 12.0]);
     }
 }
 

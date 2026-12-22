@@ -179,6 +179,13 @@
   .overlay { position: absolute; pointer-events: auto; user-select: none; -webkit-user-select: none; }
   .overlay.overlay-blur { background: rgb(11 14 20 / .92); }
   .submap { position: absolute; pointer-events: none; image-rendering: pixelated; }
+  .win[data-map-only="1"] .submap, .win.win-map-only .submap { pointer-events: auto; z-index: 1; user-select: none; -webkit-user-select: none; touch-action: none; }
+  .win[data-map-only="1"] > [data-resize-edge="se"]::after, .win.win-map-only > [data-resize-edge="se"]::after {
+    content: ""; position: absolute; right: 2px; bottom: 2px; width: 8px; height: 8px;
+    border-right: 2px solid rgb(255 255 255 / .45); border-bottom: 2px solid rgb(255 255 255 / .45);
+    pointer-events: none; opacity: .55; transition: opacity .15s;
+  }
+  .win[data-map-only="1"]:hover > [data-resize-edge="se"]::after, .win.win-map-only:hover > [data-resize-edge="se"]::after { opacity: 1; }
   #maptext { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; overflow: hidden; z-index: 2; contain: layout style;
     font: 6pt "Grand9K Pixel", "Microsoft YaHei UI", "Noto Sans CJK SC", "PingFang SC", monospace;
     color: #fff; line-height: 1; -webkit-font-smoothing: antialiased; }

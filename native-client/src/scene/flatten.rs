@@ -237,6 +237,8 @@ pub struct DrawOp {
     pub abs: Option<[f32; 2]>,
     pub mouse_opacity: u8,
     pub hit_id: Option<u64>,
+    pub glide: Option<f32>,
+    pub glide_anchor: Option<[f32; 2]>,
     pub screen: bool,
     pub filters: Option<Vec<AppearanceFilter>>,
     pub group: Option<u64>,
@@ -300,6 +302,8 @@ struct LayerCtx {
 struct HitCtx {
     id: Option<u64>,
     opacity: u8,
+    glide: Option<f32>,
+    anchor: Option<[f32; 2]>,
 }
 
 /// Returns `true` when any non-detached descendant overlay/underlay belonging to this
@@ -718,6 +722,8 @@ pub fn flatten_atom_with_side_map_glide(
                 abs,
                 mouse_opacity: 1,
                 hit_id: None,
+                glide: None,
+                glide_anchor: None,
                 screen: abs.is_some(),
                 filters: filters.clone(),
                 group: Some(gid),
@@ -743,10 +749,13 @@ pub fn flatten_atom_with_side_map_glide(
         };
 
         let pass_mouse_relay = (flags & PASS_MOUSE) != 0 && app.rs.is_some();
+        let hit_anchor = abs.map(|[ax, ay]| [ax + x, ay + y]);
         let hit = if pass_mouse_relay {
             HitCtx {
                 id: None,
                 opacity: 0,
+                glide: None,
+                anchor: None,
             }
         } else {
             match (parent_hit, app.vi) {
@@ -762,6 +771,8 @@ pub fn flatten_atom_with_side_map_glide(
                     HitCtx {
                         id: ph.id,
                         opacity: if app.m == Some(0) || visual_child { 0 } else { ph.opacity },
+                        glide: ph.glide,
+                        anchor: ph.anchor,
                     }
                 }
                 (_, vi) => HitCtx {
@@ -771,6 +782,8 @@ pub fn flatten_atom_with_side_map_glide(
                         Some(0) => 0,
                         Some(_) => app.m.unwrap_or(1),
                     },
+                    glide: app.gs,
+                    anchor: vi.and(hit_anchor),
                 },
             }
         };
@@ -952,6 +965,8 @@ pub fn flatten_atom_with_side_map_glide(
                 abs,
                 mouse_opacity: hit.opacity,
                 hit_id: hit.id,
+                glide: hit.glide,
+                glide_anchor: hit.anchor,
                 screen: abs.is_some(),
                 filters: if open_group { None } else { filters },
                 group: group_id,
@@ -1134,6 +1149,12 @@ pub struct SubmapDrawOp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub abs: Option<[f32; 2]>,
     pub mo: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glide: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glide_anchor: Option<[f32; 2]>,
     pub screen: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filters: Option<Vec<AppearanceFilter>>,
@@ -1177,6 +1198,9 @@ impl From<&DrawOp> for SubmapDrawOp {
             transform: op.transform,
             abs: op.abs,
             mo: op.mouse_opacity,
+            hit_id: op.hit_id,
+            glide: op.glide,
+            glide_anchor: op.glide_anchor,
             screen: op.screen,
             filters: op.filters.clone(),
             group: op.group,
@@ -1195,6 +1219,10 @@ pub struct SubmapBatch {
     pub width: f32,
     pub height: f32,
     pub icon_size: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tick_ms: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_time: Option<f64>,
 }
 
 struct SubmapParts<'a> {
@@ -1350,7 +1378,7 @@ pub fn extract_submap_batches(
         let visible_ops: Vec<DrawOp> = filtered
             .into_iter()
             .filter(|op| op.group.is_none() || group_visible(op.group))
-            .filter(|op| op.group_anchor || !op.icon.is_empty())
+            .filter(|op| op.group_anchor || !op.icon.is_empty() || op.mouse_opacity == 2)
             .collect();
 
         let ordered = order_grouped_ops(visible_ops);
@@ -1413,6 +1441,8 @@ pub fn extract_submap_batches(
                 width,
                 height,
                 icon_size: 32,
+                tick_ms: None,
+                world_time: None,
             },
         );
     }
@@ -1425,7 +1455,14 @@ pub fn extract_submap_batches_from_view(
     view: &DecodedView,
     anim_ctx: Option<FlattenAnimCtx<'_>>,
 ) -> HashMap<String, SubmapBatch> {
-    extract_submap_batches(&view.screen, anim_ctx)
+    let mut batches = extract_submap_batches(&view.screen, anim_ctx);
+    let tick_ms = (view.tl * 100.0).clamp(16.0, 250.0) as f32;
+    let world_time = view.wt.filter(|w| w.is_finite());
+    for batch in batches.values_mut() {
+        batch.tick_ms = Some(tick_ms);
+        batch.world_time = world_time;
+    }
+    batches
 }
 
 // ---------------------------------------------------------------------------
@@ -1811,6 +1848,8 @@ impl DragGhostState {
                 abs: Some(origin),
                 mouse_opacity: 0,
                 hit_id: None,
+                glide: None,
+                glide_anchor: None,
                 screen: true,
                 filters: None,
                 group: Some(DRAG_GHOST_GROUP_ID),
@@ -2696,5 +2735,97 @@ mod tests {
         let wpos = |state: &str| wood_ordered.iter().position(|o| !o.group_anchor && o.state == state).unwrap();
         assert!(wpos("wood_n") < wpos("hourglass"));
         assert!(wpos("wood_s") < wpos("hourglass"));
+    }
+
+    #[test]
+    fn extract_submap_batches_from_view_preserves_hit_id_glide_anchor_and_timing() {
+        let popup_app = App {
+            i: Some("cam.dmi".into()),
+            o: Some(vec![
+                // Turf in vis_contents with its own vi and no gs
+                App {
+                    i: Some("floor.dmi".into()),
+                    s: Some("tile".into()),
+                    vi: Some(1001),
+                    x: Some(32.0),
+                    y: Some(64.0),
+                    ..Default::default()
+                },
+                // Human mob with iconless root + overlay clothing carrying gs=8.0
+                App {
+                    vi: Some(2002),
+                    gs: Some(8.0),
+                    x: Some(32.0),
+                    y: Some(64.0),
+                    o: Some(vec![App {
+                        i: Some("mob.dmi".into()),
+                        s: Some("jumpsuit".into()),
+                        x: Some(2.0),
+                        y: Some(4.0),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                // Iconless mouse_opacity=2 clickable hitbox
+                App {
+                    vi: Some(3003),
+                    m: Some(2),
+                    x: Some(0.0),
+                    y: Some(0.0),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let view = DecodedView {
+            is_delta: false,
+            mob_id: Some(100),
+            eye_id: Some(200),
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx: 10,
+            cy: 10,
+            cz: Some(1),
+            rx: 7,
+            ry: 7,
+            wt: Some(123.5),
+            tl: 0.5,
+            pipeline: true,
+            atoms: Vec::new(),
+            screen: vec![ScreenObjRow {
+                id: 900,
+                screen_loc: "camera-[0x2001]_map:1,1".into(),
+                name: "cam".into(),
+                app: Arc::new(popup_app),
+            }],
+        };
+        let batches = extract_submap_batches_from_view(&view, None);
+        let batch = batches
+            .get("camera-[0x2001]_map")
+            .expect("multicam batch extracted");
+        assert_eq!(batch.tick_ms, Some(50.0));
+        assert_eq!(batch.world_time, Some(123.5));
+
+        let turf_op = batch.ops.iter().find(|o| o.hit_id == Some(1001)).expect("turf hit_id preserved");
+        assert_eq!(turf_op.glide, None);
+        assert_eq!(turf_op.glide_anchor, Some([32.0, 64.0]));
+
+        let mob_op = batch.ops.iter().find(|o| o.hit_id == Some(2002)).expect("mob overlay hit_id preserved");
+        assert_eq!(mob_op.glide, Some(8.0));
+        assert_eq!(mob_op.glide_anchor, Some([32.0, 64.0]), "overlay inherits mob root anchor, not overlay px/py");
+
+        let box_op = batch.ops.iter().find(|o| o.hit_id == Some(3003)).expect("iconless mo=2 hitbox preserved");
+        assert_eq!(box_op.mo, 2);
     }
 }

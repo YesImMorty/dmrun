@@ -247,6 +247,54 @@ pub(super) fn assign_referenced_plane_slots(
     next_slot
 }
 
+/// Assign dedicated offscreen slots to live referenced sprite `render_target`s, prioritizing
+/// filter-referenced targets (e.g. `makeHologram()`'s `*HoloScanline` alpha mask) so they are
+/// never starved by `max_sprite_slot_end` when multi-Z plane targets fill the tier soft cap.
+fn assign_sprite_target_slots(
+    mp: &mut MultiPlaneScratch,
+    slot_budget: PlaneSlotBudget,
+    mut next_slot: usize,
+) -> usize {
+    let filter_slot_end = slot_budget
+        .max_plane_slot_end
+        .saturating_sub(3)
+        .max(slot_budget.max_sprite_slot_end);
+    let mut filter_targets: Vec<String> = Vec::new();
+    let mut relay_targets: Vec<String> = Vec::new();
+    for tname in &mp.sprite_target_names {
+        if !mp.referenced_source_names.contains(tname.as_str())
+            || !mp
+                .target_to_plane
+                .get(tname.as_str())
+                .is_some_and(|pid| mp.live.contains(pid))
+        {
+            continue;
+        }
+        if mp.filter_referenced_source_names.contains(tname.as_str()) {
+            filter_targets.push(tname.clone());
+        } else {
+            relay_targets.push(tname.clone());
+        }
+    }
+    for tname in filter_targets {
+        if next_slot >= filter_slot_end {
+            break;
+        }
+        // Reserve deterministic per-target slots without publishing them until actually rendered
+        // in the current frame; prevents consumers from sampling stale previous-frame contents.
+        mp.sprite_target_slots.insert(tname, next_slot);
+        next_slot += 1;
+    }
+    for tname in relay_targets {
+        if next_slot >= slot_budget.max_sprite_slot_end {
+            break;
+        }
+        mp.sprite_target_slots.insert(tname, next_slot);
+        next_slot += 1;
+    }
+    next_slot
+}
+
 struct PreparedDirectRelay {
     direct_fullscreen: bool,
     pipe_idx: usize,
@@ -827,8 +875,10 @@ impl WgpuCompositor {
         mp.rendered_nonempty.clear();
         mp.named_target_slots.clear();
         mp.named_target_origins.clear();
+        mp.named_target_pivots.clear();
         mp.sprite_target_names.clear();
         mp.referenced_source_names.clear();
+        mp.filter_referenced_source_names.clear();
         mp.sprite_target_slots.clear();
         mp.rendered_sprite_targets.clear();
         mp.slot_dirty_rect.clear();
@@ -1142,36 +1192,18 @@ impl WgpuCompositor {
         for &pid in &mp.live {
             if let Some(items) = self.scratch_plane_items.get(&pid) {
                 collect_referenced_source_names_in_items(items, &mut mp.referenced_source_names);
+                collect_filter_source_names_in_items(items, &mut mp.filter_referenced_source_names);
             }
             if let Some(pm) = self.cached_plane_masters.get(&pid) {
                 for f in &pm.filters {
                     if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
                         mp.referenced_source_names.insert(rs.to_string());
+                        mp.filter_referenced_source_names.insert(rs.to_string());
                     }
                 }
             }
         }
-        let sprite_target_list: Vec<String> = mp
-            .sprite_target_names
-            .iter()
-            .filter(|tname| {
-                mp.referenced_source_names.contains(tname.as_str())
-                    && mp
-                        .target_to_plane
-                        .get(tname.as_str())
-                        .is_some_and(|pid| mp.live.contains(pid))
-            })
-            .cloned()
-            .collect();
-        for tname in sprite_target_list {
-            if next_slot >= slot_budget.max_sprite_slot_end {
-                break;
-            }
-            // Reserve deterministic per-target slots without publishing them until actually rendered
-            // in the current frame; prevents consumers from sampling stale previous-frame contents.
-            mp.sprite_target_slots.insert(tname, next_slot);
-            next_slot += 1;
-        }
+        next_slot = assign_sprite_target_slots(&mut mp, slot_budget, next_slot);
         let scratch_base = next_slot;
         // 2 global non-recursive filter scratch slots + 3 disjoint slots per group recursion depth
         // (+ optional `raw_light`), soft-capped by tier (24 Low / 28 Standard / 36 High) and
@@ -1621,6 +1653,66 @@ impl WgpuCompositor {
             let pm = self.cached_plane_masters.get(&pid).cloned();
             let mut pm_alpha = pm.as_ref().map_or(1.0, |m| m.alpha);
             if pm_alpha <= 0.0 {
+                // Even when a plane master is muted (`alpha == 0`), populate any live `*` sprite
+                // render targets hosted on it (e.g. `makeHologram()`'s `*HoloScanline` overlay)
+                // so consumers on visible planes still find their alpha mask populated.
+                let has_pending_star = self.scratch_plane_items.get(&pid).is_some_and(|items| {
+                    items.iter().any(|it| {
+                        matches!(it, PlaneDrawItem::Group(g) if g.target.as_deref().is_some_and(|t| {
+                            t.starts_with('*')
+                                && mp.sprite_target_slots.contains_key(t)
+                                && !mp.rendered_sprite_targets.contains(t)
+                        }))
+                    })
+                });
+                if has_pending_star {
+                    if pending_composites.iter().any(|&(s, _, _)| s >= scratch_base) {
+                        self.flush_pending_scene_composites(
+                            encoder,
+                            scene_target_key,
+                            scene_cleared,
+                            &mut pending_composites,
+                            draw_calls,
+                        );
+                    }
+                    let plane_items = self
+                        .scratch_plane_items
+                        .get_mut(&pid)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
+                    let depth_base = scratch_base + 2;
+                    let mut dummy_cleared = false;
+                    for item in &plane_items {
+                        if let PlaneDrawItem::Group(group) = item {
+                            if group.target.as_deref().is_some_and(|t| {
+                                t.starts_with('*')
+                                    && mp.sprite_target_slots.contains_key(t)
+                                    && !mp.rendered_sprite_targets.contains(t)
+                            }) {
+                                self.execute_group_item(
+                                    device,
+                                    queue,
+                                    encoder,
+                                    assets,
+                                    group,
+                                    depth_base,
+                                    &mut dummy_cleared,
+                                    0,
+                                    scratch_base,
+                                    depth_cap,
+                                    logical_size,
+                                    use_linear,
+                                    mp,
+                                    post_slot_cursor,
+                                    color_slot_cursor,
+                                    draw_calls,
+                                    sprite_draw_calls,
+                                );
+                            }
+                        }
+                    }
+                    self.scratch_plane_items.insert(pid, plane_items);
+                }
                 continue;
             }
             let replay = mp.referenced_targets.contains(&pid) && !mp.evaluated.insert(pid);
@@ -1639,6 +1731,7 @@ impl WgpuCompositor {
                     {
                         mp.named_target_slots.insert(rt.clone(), slot);
                         mp.named_target_origins.insert(rt.clone(), [0.0, 0.0]);
+                        mp.named_target_pivots.remove(rt);
                     }
                 }
                 continue;
@@ -2077,6 +2170,7 @@ impl WgpuCompositor {
                     {
                         mp.named_target_slots.insert(rt.clone(), ds);
                         mp.named_target_origins.insert(rt.clone(), [0.0, 0.0]);
+                        mp.named_target_pivots.remove(rt);
                     }
                 }
 
@@ -2301,17 +2395,11 @@ impl WgpuCompositor {
                                 self.ensure_post_bg(device, src_key, src_key);
                                 (offset, false)
                             } else {
-                                let eff_pivot = if mp.named_target_origins.contains_key(source_target)
-                                    && !mp.target_to_plane.get(source_target).is_some_and(|pid| {
-                                        self.cached_plane_masters
-                                            .get(pid)
-                                            .and_then(|m| m.render_target.as_deref())
-                                            == Some(source_target.as_str())
-                                    }) {
-                                    [src_origin[0] + 16.0, src_origin[1] + 16.0]
-                                } else {
-                                    *pivot
-                                };
+                                let eff_pivot = mp
+                                    .named_target_pivots
+                                    .get(source_target)
+                                    .copied()
+                                    .unwrap_or(*pivot);
                                 let u = build_transformed_relay_uniform_aa(
                                     logical_size,
                                     delta,
@@ -2579,18 +2667,11 @@ impl WgpuCompositor {
                         rpass.draw(0..4, 0..1);
                         *draw_calls += 1;
                     } else {
-                        let eff_pivot = if mp.named_target_origins.contains_key(source_target)
-                            && !mp.target_to_plane.get(source_target).is_some_and(|pid| {
-                                self.cached_plane_masters
-                                    .get(pid)
-                                    .and_then(|m| m.render_target.as_deref())
-                                    == Some(source_target.as_str())
-                            }) {
-                            // Sprite target pivot around its source origin + 16px
-                            [src_origin[0] + 16.0, src_origin[1] + 16.0]
-                        } else {
-                            *pivot
-                        };
+                        let eff_pivot = mp
+                            .named_target_pivots
+                            .get(source_target)
+                            .copied()
+                            .unwrap_or(*pivot);
                         let u = build_transformed_relay_uniform_aa(
                             logical_size,
                             delta,
@@ -3057,6 +3138,12 @@ impl WgpuCompositor {
                 mp.named_target_slots.insert(tname.clone(), tslot);
                 mp.named_target_origins
                     .insert(tname.clone(), group.origin_xy);
+                let published_pivot = match group.transform {
+                    Some(tr) => [group.pivot[0] + tr[2], group.pivot[1] + tr[5]],
+                    None => group.pivot,
+                };
+                mp.named_target_pivots
+                    .insert(tname.clone(), published_pivot);
                 if is_star_target {
                     mp.rendered_sprite_targets.insert(tname.clone());
                 }
@@ -3288,17 +3375,28 @@ impl WgpuCompositor {
                 "alpha" => {
                     let flags = f.flags.unwrap_or(0);
                     let inverse = (flags & 1) != 0;
-                    let (mask_res, is_icon_source): (Option<(BgTexKey, [f32; 2])>, bool) =
+                    let (mask_res, mask_shift): (Option<(BgTexKey, [f32; 2])>, [f32; 2]) =
                         if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
+                            let shift = mp
+                                .named_target_pivots
+                                .get(rs)
+                                .copied()
+                                .map_or([0.0, 0.0], |src_pivot| {
+                                    sprite_source_filter_shift(
+                                        logical_size,
+                                        filter_origin,
+                                        src_pivot,
+                                    )
+                                });
                             (
                                 resolve_named_target_slot(mp, rs)
                                     .map(|slot| (BgTexKey::PlaneTarget(slot), logical_size)),
-                                false,
+                                shift,
                             )
                         } else if let Some(icon) = f.icon.as_deref().filter(|s| !s.is_empty()) {
                             (
                                 self.ensure_filter_icon_texture(device, queue, assets, icon),
-                                true,
+                                origin_shift,
                             )
                         } else {
                             continue;
@@ -3308,11 +3406,6 @@ impl WgpuCompositor {
                             return None;
                         }
                         continue;
-                    };
-                    let mask_shift = if is_icon_source {
-                        origin_shift
-                    } else {
-                        [0.0, 0.0]
                     };
                     let offset = self.stage_post_slot(
                         post_slot_cursor,
@@ -4283,28 +4376,34 @@ impl WgpuCompositor {
                     cur = alt;
                 }
                 "displace" => {
-                    let (mask_res, is_icon_source): (Option<(BgTexKey, [f32; 2])>, bool) =
+                    let (mask_res, mask_shift): (Option<(BgTexKey, [f32; 2])>, [f32; 2]) =
                         if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
+                            let shift = mp
+                                .named_target_pivots
+                                .get(rs)
+                                .copied()
+                                .map_or([0.0, 0.0], |src_pivot| {
+                                    sprite_source_filter_shift(
+                                        logical_size,
+                                        filter_origin,
+                                        src_pivot,
+                                    )
+                                });
                             (
                                 resolve_named_target_slot(mp, rs)
                                     .map(|slot| (BgTexKey::PlaneTarget(slot), logical_size)),
-                                false,
+                                shift,
                             )
                         } else if let Some(icon) = f.icon.as_deref().filter(|s| !s.is_empty()) {
                             (
                                 self.ensure_filter_icon_texture(device, queue, assets, icon),
-                                true,
+                                origin_shift,
                             )
                         } else {
-                            (None, false)
+                            (None, [0.0, 0.0])
                         };
                     let Some((mask_key, mask_size)) = mask_res else {
                         continue;
-                    };
-                    let mask_shift = if is_icon_source {
-                        origin_shift
-                    } else {
-                        [0.0, 0.0]
                     };
                     let offset = self.stage_post_slot(
                         post_slot_cursor,
@@ -4482,28 +4581,35 @@ impl WgpuCompositor {
                     cur = alt;
                 }
                 "layer" => {
-                    let (layer_res, is_icon_source): (Option<(BgTexKey, [f32; 2])>, bool) =
+                    let (layer_res, layer_shift): (Option<(BgTexKey, [f32; 2])>, [f32; 2]) =
                         if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
+                            let shift = mp
+                                .named_target_pivots
+                                .get(rs)
+                                .copied()
+                                .map_or([0.0, 0.0], |src_pivot| {
+                                    sprite_source_layer_shift(
+                                        logical_size,
+                                        filter_origin,
+                                        src_pivot,
+                                        f.transform,
+                                    )
+                                });
                             (
                                 resolve_named_target_slot(mp, rs)
                                     .map(|slot| (BgTexKey::PlaneTarget(slot), logical_size)),
-                                false,
+                                shift,
                             )
                         } else if let Some(icon) = f.icon.as_deref().filter(|s| !s.is_empty()) {
                             (
                                 self.ensure_filter_icon_texture(device, queue, assets, icon),
-                                true,
+                                origin_shift,
                             )
                         } else {
-                            (None, false)
+                            (None, [0.0, 0.0])
                         };
                     let Some((layer_key, layer_size)) = layer_res else {
                         continue;
-                    };
-                    let layer_shift = if is_icon_source {
-                        origin_shift
-                    } else {
-                        [0.0, 0.0]
                     };
                     let offset = self.stage_post_slot(
                         post_slot_cursor,
@@ -4823,5 +4929,85 @@ mod tests {
             &mut scratch,
         ));
         assert!(matches!(plane_items[&1][0], PlaneDrawItem::Group(_)));
+    }
+
+    #[test]
+    fn assign_sprite_target_slots_prioritizes_filter_masks_past_low_tier_soft_cap() {
+        let budget = PlaneSlotBudget::for_tier(GpuMemoryTier::Low, true, true);
+        let mut mp = MultiPlaneScratch::default();
+        mp.live.insert(-4);
+        mp.live.insert(-3);
+        mp.sprite_target_names.insert("*HoloScanline 0".into());
+        mp.sprite_target_names.insert("HOLOGRAM 0".into());
+        mp.target_to_plane.insert("*HoloScanline 0".into(), -4);
+        mp.target_to_plane.insert("HOLOGRAM 0".into(), -3);
+        mp.referenced_source_names.insert("*HoloScanline 0".into());
+        mp.referenced_source_names.insert("HOLOGRAM 0".into());
+        mp.filter_referenced_source_names
+            .insert("*HoloScanline 0".into());
+
+        // Even when multi-Z plane targets already reached `max_sprite_slot_end`, the alpha-mask
+        // sprite target `*HoloScanline 0` must still receive a slot while leaving room for depth >= 1.
+        let next = assign_sprite_target_slots(&mut mp, budget, budget.max_sprite_slot_end);
+        assert_eq!(
+            mp.sprite_target_slots.get("*HoloScanline 0").copied(),
+            Some(budget.max_sprite_slot_end),
+            "filter-referenced *HoloScanline 0 must not be starved by tier soft cap"
+        );
+        assert!(
+            !mp.sprite_target_slots.contains_key("HOLOGRAM 0"),
+            "relay-only target stays bounded by tier soft cap"
+        );
+        let (depth_cap, total_slots) = budget.finalize(next, 2, 4);
+        assert!(depth_cap >= 1);
+        assert!(total_slots <= budget.hard_ceiling);
+    }
+
+    #[test]
+    fn compute_group_logical_aabb_excludes_star_offscreen_child_targets() {
+        let instances = vec![
+            dummy_sprite(0.0, 0.0),     // `*HoloScanline 0` shifted to [0..32, 0..32]
+            dummy_sprite(240.0, 180.0), // `holo_pad_hologram` at [240..272, 180..212]
+        ];
+        let holo_group = PlaneGroupItem {
+            alpha: 1.0,
+            blend: 0,
+            composed_cm: None,
+            transform: None,
+            pivot: [256.0, 196.0],
+            filters: vec![AppearanceFilter {
+                filter_type: Some("alpha".into()),
+                render_source: Some("*HoloScanline 0".into()),
+                ..Default::default()
+            }],
+            target: Some("HOLOGRAM 0".into()),
+            origin_xy: [240.0, 180.0],
+            items: vec![
+                PlaneDrawItem::Sprites {
+                    blend_bucket: 0,
+                    range: 1..2,
+                },
+                PlaneDrawItem::Group(Box::new(PlaneGroupItem {
+                    alpha: 1.0,
+                    blend: 0,
+                    composed_cm: None,
+                    transform: None,
+                    pivot: [16.0, 16.0],
+                    filters: Vec::new(),
+                    target: Some("*HoloScanline 0".into()),
+                    origin_xy: [0.0, 0.0],
+                    items: vec![PlaneDrawItem::Sprites {
+                        blend_bucket: 0,
+                        range: 0..1,
+                    }],
+                })),
+            ],
+        };
+        // `compute_group_logical_aabb` pads by 2px (`[240-2, 180-2, 272+2, 212+2]`); if `*HoloScanline 0`
+        // at `[0..32, 0..32]` were not excluded, `min_x/min_y` would collapse to `-2.0`.
+        assert_eq!(
+            compute_group_logical_aabb(&holo_group, &instances),
+            Some([238.0, 178.0, 274.0, 214.0])
+        );
     }
 }

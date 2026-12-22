@@ -93,6 +93,7 @@ export interface FloatingWindowOptions {
   /** Bounds are outer CSS pixels. Use this to size an iframe and post its new box. */
   applyBounds?: (bounds: WindowBounds) => void;
   onMinimizedChange?: (minimized: boolean, hadFocus: boolean) => void;
+  onUserResize?: () => void;
 }
 
 interface FloatingWindow {
@@ -388,8 +389,12 @@ export class FloatingWindowManager {
     target.addEventListener('pointermove', (event) => {
       if (!drag || drag.pointer !== event.pointerId) return;
       const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
-      if (edge) this.resize(id, edge, dx, dy, drag.bounds);
-      else this.move(id, drag.bounds.x + dx, drag.bounds.y + dy);
+      if (edge) {
+        entry.options.onUserResize?.();
+        this.resize(id, edge, dx, dy, drag.bounds);
+      } else {
+        this.move(id, drag.bounds.x + dx, drag.bounds.y + dy);
+      }
     }, { signal });
     for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) {
       target.addEventListener(type, (event) => { if (drag?.pointer === event.pointerId) stop(); }, { signal });
@@ -400,6 +405,11 @@ export class FloatingWindowManager {
   setCanMinimize(id: string, canMinimize: boolean) {
     const entry = this.windows.get(id);
     if (entry) entry.options.canMinimize = canMinimize;
+  }
+
+  setMinSize(id: string, minSize: WindowViewport) {
+    const entry = this.windows.get(id);
+    if (entry) entry.options.minSize = { ...minSize };
   }
 
   isMinimized(id: string): boolean { return this.windows.get(id)?.minimized ?? false; }

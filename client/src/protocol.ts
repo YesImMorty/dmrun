@@ -61,6 +61,7 @@ export interface App {
   surface?: true; // world object eligible for a previously visible surface snapshot
   oid?: number; // visual-contents object that owns this particle stream
   vi?: number; // click ID for visual contents (0 is click-through)
+  gs?: number; // glide_size for movable visual contents inside turfs (-1 = NO_STEPS, 0 = auto)
   mw?: number; mh?: number; mx?: number; my?: number; // maptext box, when not 32x32 at 0,0
   o?: App[];
   u?: App[];

@@ -203,9 +203,10 @@ impl Census {
                 self.value(value);
             }
         }
-        for (source, location) in vm.mouse_down.values() {
+        for (source, location, control) in vm.mouse_down.values() {
             self.value(source);
             self.value(location);
+            self.value(control);
         }
         vm.ext.byond_api.visit_roots(|value| self.value(value));
         for generator in vm.ext.generators.values() {

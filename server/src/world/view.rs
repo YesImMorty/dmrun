@@ -2792,21 +2792,28 @@ impl Vm {
                 let pending = c.out.pending_views();
                 let eye_snap = (2..=5).contains(&pending).then(|| {
                     c.last_snapshot.as_ref().and_then(|snap| {
-                        snap.eye.map(|old| (old.id, snap.header.cx, snap.header.cy, old.z, old.step))
+                        snap.eye.map(|old| (old.mob, old.id, snap.header.cx, snap.header.cy, old.z, old.step))
                     })
                 });
                 let _ = c;
                 if let Some(snap_eye) = eye_snap {
-                    let eye_moved = snap_eye.is_none_or(|(eye_id, cx, cy, z, step)| {
-                        let Some(o) = self.obj(eye_id) else { return true };
-                        let cur_step = if o.kind.is_movable() {
-                            let (sx, sy, ..) = self.atom_bounds_i32(o);
-                            [sx, sy]
-                        } else {
-                            [0, 0]
-                        };
-                        self.coords(eye_id) != Some((cx, cy, z)) || cur_step != step
-                    });
+                    let (eye_moved, eye_jumped) = match snap_eye {
+                        None => (true, true),
+                        Some((old_mob, old_eye, old_cx, old_cy, old_z, old_step)) => {
+                            if let Some((cur_mob, cur_eye, (cur_cx, cur_cy, cur_z), _)) = self.view_window(*id) {
+                                let cur_step = self.eye_step(cur_eye);
+                                let switched = cur_mob != old_mob || cur_eye != old_eye || cur_z != old_z;
+                                let jumped = switched || (cur_cx - old_cx).abs() > 1 || (cur_cy - old_cy).abs() > 1;
+                                let moved = jumped || cur_cx != old_cx || cur_cy != old_cy || cur_step != old_step;
+                                (moved, jumped)
+                            } else {
+                                (true, true)
+                            }
+                        }
+                    };
+                    if eye_jumped {
+                        return true;
+                    }
                     if eye_moved {
                         return if pending <= 3 {
                             true

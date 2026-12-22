@@ -946,6 +946,9 @@ impl Vm {
                 if sym == sym::FILTERS {
                     if let Value::List(r) = &l { r.borrow_mut().set_filters_of(id); }
                 }
+                if sym == sym::VERBS {
+                    if let Value::List(r) = &l { r.borrow_mut().set_verbs_of(id); }
+                }
                 self.gc_retain(&l);
                 let old = self.obj_mut(id).unwrap().vars.insert_sym(sym, l.clone());
                 if let Some(old) = old {
@@ -983,11 +986,27 @@ impl Vm {
                     }
                 }
             }
+            if sym == sym::VERBS && special_list {
+                if let Value::List(list) = v {
+                    if list.borrow().verbs_of().is_none() {
+                        let items = self.verb_dedup_values(list.borrow().items.iter().cloned());
+                        let copy = Value::list(items);
+                        if let Value::List(r) = &copy { r.borrow_mut().set_verbs_of(id); }
+                        self.gc_retain(&copy);
+                        let old = self.obj_mut(id).unwrap().vars.insert_sym(sym, copy.clone());
+                        if let Some(old) = old {
+                            self.gc_release(&old);
+                        }
+                        return Ok(copy);
+                    }
+                }
+            }
             return Ok(self.live(v.clone()));
         }
         if sym == sym::VERBS && (kind.is_atom() || kind == Kind::Client) {
             // BYOND's verbs list starts with the verbs the type defines.
             let l = self.type_verbs_list(o.ty);
+            if let Value::List(r) = &l { r.borrow_mut().set_verbs_of(id); }
             self.gc_retain(&l);
             self.obj_mut(id).unwrap().vars.insert_sym(sym, l.clone());
             return Ok(l);
@@ -1252,6 +1271,14 @@ impl Vm {
                 if sym == sym::FILTERS {
                     let copy = self.assign_filters(&l)?;
                     if let Value::List(r) = &copy { r.borrow_mut().set_filters_of(id); }
+                    copy
+                } else if sym == sym::VERBS {
+                    let items = match &l {
+                        Value::List(r) => self.verb_dedup_values(r.borrow().items.iter().cloned()),
+                        _ => Vec::new(),
+                    };
+                    let copy = Value::list(items);
+                    if let Value::List(r) = &copy { r.borrow_mut().set_verbs_of(id); }
                     copy
                 } else { l }
             }

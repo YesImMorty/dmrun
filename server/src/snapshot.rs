@@ -2264,6 +2264,11 @@ fn restore_heap_into_vm(
         for &(s_idx, ref sv) in &snap_obj.own_vars {
             let s = restorer.sym(vm, s_idx)?;
             let val = restorer.decode_value(vm, &heap.pointers, sv, &mut visiting)?;
+            if s == sym::VERBS && (kind.is_atom() || kind == Kind::Client) {
+                if let Value::List(list) = &val {
+                    list.borrow_mut().set_verbs_of(id);
+                }
+            }
             vars.insert_sym(s, val);
         }
         let mut contents = ObjContents::default();

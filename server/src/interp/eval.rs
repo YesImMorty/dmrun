@@ -686,7 +686,7 @@ impl Vm {
                 self.append_client_display_list(l, &r)?;
                 return Ok(cur);
             }
-            let (args_proxy, contents_owner, appearances_owner, is_filters, is_vis) = {
+            let (args_proxy, contents_owner, appearances_owner, is_filters, is_vis, is_verbs) = {
                 let lb = l.borrow();
                 (
                     lb.args_of().is_some(),
@@ -694,6 +694,7 @@ impl Vm {
                     lb.appearances(),
                     lb.filters_of().is_some(),
                     lb.vis_contents_of().is_some() || lb.vis_locs_of().is_some(),
+                    lb.verbs_of().is_some(),
                 )
             };
             if is_vis {
@@ -785,6 +786,24 @@ impl Vm {
                 self.bump_appearance_rev_for_list(l);
                 return Ok(cur);
             }
+            if is_verbs {
+                match op {
+                    AssignOp::AddAssign | AssignOp::BitOrAssign => {
+                        self.verb_list_add_unique(l, &r);
+                    }
+                    AssignOp::SubAssign => {
+                        self.verb_list_remove_all(l, &r);
+                    }
+                    AssignOp::BitAndAssign => {
+                        self.verb_list_retain_only(l, &r);
+                    }
+                    AssignOp::BitXorAssign => {
+                        self.verb_list_xor(l, &r);
+                    }
+                    _ => return err("unsupported list assignment operator"),
+                }
+                return Ok(cur);
+            }
             let mode = self.gc_list_mode(l);
             let tracked = mode != crate::gc::GcListMode::None;
             let mut released = Vec::new();
@@ -831,6 +850,9 @@ impl Vm {
                     };
                     let mut lm = l.borrow_mut();
                     for (i, value) in items {
+                        if lm.contains(&i) {
+                            continue;
+                        }
                         if let Some(value) = value {
                             self.gc_retain_in_mode(l, mode, &value);
                             if let Some(old) = lm.assoc.insert(i.key(), value) {

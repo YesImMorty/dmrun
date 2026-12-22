@@ -292,7 +292,7 @@ export function subMapOps(screen: ScreenObj[], append = flatten): Map<string, Dr
     for (const [oid, loc, name, app] of objs) {
       // A top-level FLOAT_PLANE is the lowest plane (Nova's preview background).
       const top = app.p === undefined || app.p <= FLOAT_PLANE ? { ...app, p: FLOAT_PLANE + 1 } : app;
-      for (const pos of screenPositions(loc, 15, 15)) append([oid, 0, 0, 3, name, top], ops, seq, pos, undefined, true);
+      for (const pos of screenPositions(loc, 15, 15)) append([oid, 0, 0, 3, name, top], ops, seq, pos, ops, true);
     }
     const kept = ops.filter((op) => !op.source && !op.target?.startsWith('*') && visible(op.plane));
     // Preserve camera grids, including a single screen_loc range. Only an

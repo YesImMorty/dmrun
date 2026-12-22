@@ -42,6 +42,7 @@ pub(super) struct StagePointerState {
     pub(super) last_click_ms: f64,
     pub(super) last_click_id: u64,
     pub(super) last_click_btn: i32,
+    pub(super) last_click_pos: Option<(f64, f64)>,
 }
 
 impl StagePointerState {
@@ -80,6 +81,7 @@ impl StagePointerState {
     /// followed by `DblClick`. SS13's `/mob/proc/DblClickOn()` is a no-op that relies on `Click`
     /// firing on every press, and double-click pairs reset after the second click so rapid 3rd/4th
     /// clicks (e.g. syringe injections / drinking) are never swallowed.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_click_packets(
         &mut self,
@@ -95,18 +97,45 @@ impl StagePointerState {
         now_ms: f64,
         actions: &mut Vec<WorkspaceAction>,
     ) {
+        self.push_click_packets_at(
+            id, ix, iy, button_num, button_name, shift, ctrl, alt, sl, None, now_ms, actions,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_click_packets_at(
+        &mut self,
+        id: u64,
+        ix: i32,
+        iy: i32,
+        button_num: i32,
+        button_name: &'static str,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        sl: &str,
+        click_pos: Option<(f64, f64)>,
+        now_ms: f64,
+        actions: &mut Vec<WorkspaceAction>,
+    ) {
+        let same_spot = match (click_pos, self.last_click_pos) {
+            (Some((x1, y1)), Some((x0, y0))) => (x1 - x0).hypot(y1 - y0) <= 8.0,
+            _ => false,
+        };
         let is_double = id != 0
-            && id == self.last_click_id
+            && (id == self.last_click_id || same_spot)
             && button_num == self.last_click_btn
-            && (now_ms - self.last_click_ms) <= 400.0;
+            && (now_ms - self.last_click_ms) <= 500.0;
         if is_double {
             self.last_click_ms = f64::NEG_INFINITY;
             self.last_click_id = 0;
             self.last_click_btn = -1;
+            self.last_click_pos = None;
         } else {
             self.last_click_ms = now_ms;
             self.last_click_id = id;
             self.last_click_btn = button_num;
+            self.last_click_pos = click_pos;
         }
         actions.push(WorkspaceAction::SendPacket(ClientPacket::Click {
             id,
@@ -118,6 +147,7 @@ impl StagePointerState {
             alt,
             sl: sl.to_string(),
             double: false,
+            control: None,
         }));
         if is_double {
             actions.push(WorkspaceAction::SendPacket(ClientPacket::Click {
@@ -130,6 +160,7 @@ impl StagePointerState {
                 alt,
                 sl: sl.to_string(),
                 double: true,
+                control: None,
             }));
         }
     }
@@ -148,6 +179,7 @@ impl StagePointerState {
                 ctrl: false,
                 alt: false,
                 sl: String::new(),
+                control: None,
             }));
         }
     }
@@ -280,6 +312,7 @@ impl StagePointerState {
                 ctrl,
                 alt,
                 sl: sl.clone(),
+                control: None,
             }));
             actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseUp {
                 id,
@@ -290,6 +323,7 @@ impl StagePointerState {
                 ctrl,
                 alt,
                 sl,
+                control: None,
             }));
         } else {
             actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseUp {
@@ -301,9 +335,10 @@ impl StagePointerState {
                 ctrl,
                 alt,
                 sl: sl.clone(),
+                control: None,
             }));
             let (cid, cix, ciy, csl) = click_override.unwrap_or((id, ix, iy, sl));
-            self.push_click_packets(
+            self.push_click_packets_at(
                 cid,
                 cix,
                 ciy,
@@ -313,6 +348,7 @@ impl StagePointerState {
                 ctrl,
                 alt,
                 &csl,
+                Some((active.start_x, active.start_y)),
                 now_ms,
                 actions,
             );
@@ -334,6 +370,7 @@ impl Default for StagePointerState {
             last_click_ms: f64::NEG_INFINITY,
             last_click_id: 0,
             last_click_btn: -1,
+            last_click_pos: None,
         }
     }
 }

@@ -195,13 +195,34 @@ class Game extends InGameShellController {
   focusMap() { focusGameControl('view'); }
   setSidebarWidth(width:number) { setSkinSidebarWidth(width); this.fitCanvas(); }
   setSidebarCollapsed(closed:boolean) { if (!closed) revealDockedPanel('chat'); }
-  protected submapMoving(id:number, now:number) { return this.isAtomMoving(id,now); }
+  protected submapMoving(id: number, now: number, mapId?: string) {
+    return super.submapMoving(id, now, mapId) || this.isAtomMoving(id, now);
+  }
+  protected submapTiming() {
+    return {
+      tickMs: Math.max(1, (this.view?.tl ?? 0.5) * 100),
+      authorityTime: this.view?.wt !== undefined ? this.view.wt * 100 : undefined,
+    };
+  }
+  protected wantsMapContextMenu(e: MouseEvent) {
+    return !this.bridge && this.popupMenusEnabled && (e.shiftKey || !skinFlag(this.skinWinget('map', 'right-click'), false));
+  }
+  protected sendSubmapMouse(msg: import('./native-bridge.js').SubmapMouseMsg) {
+    if (msg.kind === 'context_menu') {
+      this.send({ t: 'context_menu', request: this.verbMenu.begin(), id: msg.id, x: msg.x ?? 0, y: msg.y ?? 0 });
+      return;
+    }
+    const { t: _t, kind, ...rest } = msg;
+    this.send({ t: kind, ...rest });
+  }
   protected paintSubmap: NonNullable<InGameShellController['paintSubmap']> = (ctx, ops, frames, subAnchors, x0, y1) => {
         const frameOf = new Map(frames.map((frame) => [frame.op, frame]));
-        const place = (op: DrawOp, _sw: number, sh: number): [number, number] => [
-          (op.abs?.[0] ?? 0) + op.px - x0,
-          y1 - ((op.abs?.[1] ?? 0) + op.py) - sh,
-        ];
+        const place = (op: DrawOp, _sw: number, sh: number): [number, number] => {
+          const frame = frameOf.get(op);
+          const fx = frame ? frame.x : (op.abs?.[0] ?? 0) + op.px;
+          const fy = frame ? frame.y : (op.abs?.[1] ?? 0) + op.py;
+          return [fx - x0, y1 - fy - sh];
+        };
         const imageFor = (op: DrawOp) => {
           const frame = frameOf.get(op);
           if (!frame) return null;
@@ -1861,13 +1882,15 @@ class Game extends InGameShellController {
   /** Move adjacent atoms at their DM glide speed, and keep the eye on the same glide. */
   startGlides(old: ViewMsg | null, next: ViewMsg, now = performance.now()) {
     const tickMs = Math.max(1, (next.tl ?? 1) * 100);
+    const pixelEye = old?.eyeStep !== undefined || next.eyeStep !== undefined;
+    const isRemoteTileEye = next.eyeId !== undefined && next.mobId !== undefined && next.eyeId !== next.mobId && !pixelEye;
+    const maxCenterStep = isRemoteTileEye ? 1 : 4;
     let snap = this.camera.setCenter(next.cx * TILE, next.cy * TILE,
       !old || old.rx !== next.rx || old.ry !== next.ry || old.eyeId !== next.eyeId || old.mobId !== next.mobId || old.cz !== next.cz ||
       !old.atoms.length || !next.atoms.length ||
-      Math.max(Math.abs(next.cx - old.cx), Math.abs(next.cy - old.cy)) > 4);
+      Math.max(Math.abs(next.cx - old.cx), Math.abs(next.cy - old.cy)) > maxCenterStep);
     const [sx, sy] = next.eyeStep ?? [0, 0];
     if (!snap && this.settings.display.pixelMovement) {
-      const pixelEye = old?.eyeStep !== undefined || next.eyeStep !== undefined;
       const before = old ? this.glidePositions(old, pixelEye) : undefined;
       const after = this.glidePositions(next, pixelEye);
       for (const [id, g] of this.glides) {
@@ -1879,15 +1902,19 @@ class Game extends InGameShellController {
       for (const [id, a] of after) {
         if (id === mount) continue;
         // NO_STEPS atoms animate their own pixel offsets.
-        const speed = a[6] ?? (id === targetEyeId ? next.eyeGlide : undefined) ?? 0;
+        const isEye = targetEyeId !== undefined && id === targetEyeId;
+        let speed = a[6] ?? (isEye ? next.eyeGlide : undefined) ?? 0;
         if (speed < 0) { this.deleteGlide(id); continue; }
+        if (isEye && isRemoteTileEye) {
+          if (speed <= 0) { this.deleteGlide(id); continue; }
+          if (speed < 16) speed = 16;
+        }
         const p = before?.get(id);
         if (!p || p === a) continue;
         const [px, py] = (p[7] === undefined ? p[5]?.step : undefined) ?? [0, 0];
         const [ax, ay] = (a[7] === undefined ? a[5]?.step : undefined) ?? [0, 0];
         let dx = (p[1] - a[1]) + (px - ax) / TILE, dy = (p[2] - a[2]) + (py - ay) / TILE;
         const worldMoved = Math.abs(dx) >= 1e-4 || Math.abs(dy) >= 1e-4;
-        const isEye = targetEyeId !== undefined && id === targetEyeId;
         const useTrajectory = !isEye && a[3] > 0 && a[7] === undefined;
         const oldVisPx = (p[5]?.x ?? 0) + (p[5]?.w ?? 0) - px;
         const oldVisPy = (p[5]?.y ?? 0) + (p[5]?.z ?? 0) - py;
@@ -3059,12 +3086,25 @@ class Game extends InGameShellController {
     window.addEventListener('contextmenu', () => {
       if (this.mousePress?.button === 'left') this.cancelMousePress();
     }, true);
+    let lastCanvasClick: { id: number; time: number; x: number; y: number; firedDouble: boolean } | undefined;
     this.canvas.addEventListener('click', (e) => {
-      if (this.suppressClick) { this.suppressClick = false; return; }
+      if (this.suppressClick) { this.suppressClick = false; lastCanvasClick = undefined; return; }
+      const h = this.hit(e);
       this.sendClick(e, 'left');
+      const now = performance.now();
+      const hitId = h?.id ?? 0;
+      const prev = lastCanvasClick;
+      if (hitId && prev && !prev.firedDouble && now - prev.time <= 500
+          && (prev.id === hitId || Math.hypot(e.clientX - prev.x, e.clientY - prev.y) <= 8)) {
+        this.sendClick(e, 'left', true);
+        lastCanvasClick = { id: hitId, time: now, x: e.clientX, y: e.clientY, firedDouble: true };
+      } else {
+        lastCanvasClick = { id: hitId, time: now, x: e.clientX, y: e.clientY, firedDouble: false };
+      }
     });
     this.canvas.addEventListener('dblclick', (e) => {
       if (this.suppressDblClick) { this.suppressDblClick = false; return; }
+      if (lastCanvasClick?.firedDouble && performance.now() - lastCanvasClick.time < 50) return;
       this.sendClick(e, 'left', true);
     });
     this.canvas.addEventListener('contextmenu', (e) => {

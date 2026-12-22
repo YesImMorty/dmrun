@@ -349,6 +349,36 @@ impl Vm {
                 _ => {}
             }
         }
+        if l.borrow().verbs_of().is_some() {
+            match name {
+                "Add" => {
+                    for a in &args {
+                        self.verb_list_add_unique(l, a);
+                    }
+                    return Ok(Value::Null);
+                }
+                "Insert" => {
+                    let len = l.borrow().items.len();
+                    let index = num(&args, 0, 1.0) as i64;
+                    if index > len as i64 + 1 {
+                        return err("list index out of bounds");
+                    }
+                    let at = if index <= 0 { len } else { index as usize - 1 };
+                    let pos = self.verb_list_insert_unique(l, at, &args[1..]);
+                    return Ok(Value::Num((pos + 1) as f32));
+                }
+                "Remove" => {
+                    let mut any = false;
+                    for a in &args {
+                        if self.verb_list_remove_all(l, a) {
+                            any = true;
+                        }
+                    }
+                    return Ok(Value::bool(any));
+                }
+                _ => {}
+            }
+        }
         let result = match name {
             "Add" => {
                 for a in &args {

@@ -98,6 +98,7 @@ pub enum AppWakeup {
     UiBridge,
     SessionView,
     LauncherBg,
+    CompositorReady,
 }
 
 /// Returns `true` for unresolved IME/dead key labels (`""`, `"Process"`, `"Unidentified"`, `"Dead"`)
@@ -1546,6 +1547,20 @@ impl EguiFallbackState {
     }
 }
 
+/// Handle to an off-thread `WgpuCompositor` pipeline compilation task (`dmrun-compositor-init`).
+/// Automatically signals cancellation on drop (fast-quit or GPU device-lost teardown) so a stale
+/// compositor built on an old `wgpu::Device` can never race or stall shutdown.
+struct PendingCompositorInit {
+    rx: std::sync::mpsc::Receiver<(WgpuCompositor, Duration)>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for PendingCompositorInit {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 struct GpuSurfaceState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -1556,6 +1571,7 @@ struct GpuSurfaceState {
     /// saving ~100–150 MB RAM/VRAM in normal Native WebView mode.
     egui: Option<EguiFallbackState>,
     compositor: Option<WgpuCompositor>,
+    pending_compositor: Option<PendingCompositorInit>,
     native_webview: Option<NativeWebViewHost>,
     pending_gpu_frames: Arc<AtomicU32>,
 }
@@ -1769,6 +1785,7 @@ pub struct DmrunApp {
     ui_bridge: Option<UiBridgeHandle>,
     ui_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     session_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    compositor_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     ui_wake_queued: Arc<AtomicBool>,
     session_wake_queued: Arc<AtomicBool>,
     bg_wake_queued: Arc<AtomicBool>,
@@ -2065,6 +2082,7 @@ impl DmrunApp {
             ui_bridge: None,
             ui_wake_cb: None,
             session_wake_cb: None,
+            compositor_wake_cb: None,
             ui_wake_queued: Arc::new(AtomicBool::new(false)),
             session_wake_queued: Arc::new(AtomicBool::new(false)),
             bg_wake_queued: Arc::new(AtomicBool::new(false)),
@@ -2322,6 +2340,10 @@ impl DmrunApp {
                 let _ = bg_proxy.send_event(AppWakeup::LauncherBg);
             }
         });
+        let comp_proxy = wake_proxy.clone();
+        let comp_wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = comp_proxy.send_event(AppWakeup::CompositorReady);
+        });
         let session_queued = Arc::clone(&app.session_wake_queued);
         let session_wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if !session_queued.swap(true, Ordering::AcqRel) {
@@ -2330,6 +2352,7 @@ impl DmrunApp {
         });
         app.set_wake_callbacks(Some(ui_wake_cb), Some(session_wake_cb));
         app.set_launcher_bg_wake_callback(Some(bg_wake_cb));
+        app.set_compositor_wake_callback(Some(comp_wake_cb));
         event_loop
             .run_app(&mut app)
             .map_err(|e| format!("Event loop exited with error: {e}"))?;
@@ -3415,6 +3438,123 @@ impl DmrunApp {
         self.web_launcher.bg_tx.set_wake_callback(bg_wake);
     }
 
+    pub(crate) fn set_compositor_wake_callback(
+        &mut self,
+        comp_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.compositor_wake_cb = comp_wake;
+    }
+
+    /// Spawn background shader/pipeline compilation (`dmrun-compositor-init`, 8 MiB stack for Naga)
+    /// so `WgpuCompositor` never blocks the Win32 `winit` UI message pump (eliminates Windows
+    /// `(Not Responding)` ghost windows on DX12/WARP/slow GPUs).
+    fn start_background_compositor_init(&self, state: &mut GpuSurfaceState) {
+        if state.compositor.is_some()
+            || state.pending_compositor.is_some()
+            || state.gpu.is_device_lost()
+        {
+            return;
+        }
+        let device = state.gpu.device.clone();
+        let queue = state.gpu.queue.clone();
+        let supports_view_formats = state.gpu.supports_view_formats;
+        let memory_tier = state.gpu.info.memory_tier();
+        let dedicated_vram_mb = state.gpu.info.dedicated_vram_mb;
+        let device_lost = Arc::clone(&state.gpu.device_lost);
+        let init_width = state.surface_config.width.max(480);
+        let init_height = state.surface_config.height.max(480);
+        let surface_format = state.surface_config.format;
+        let wake_cb = self.compositor_wake_cb.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx_bg = tx.clone();
+
+        let spawn_res = std::thread::Builder::new()
+            .name("dmrun-compositor-init".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let build_start = Instant::now();
+                let Some(comp) = WgpuCompositor::new_for_background_init(
+                    &device,
+                    &queue,
+                    init_width,
+                    init_height,
+                    supports_view_formats,
+                    memory_tier,
+                    dedicated_vram_mb,
+                    surface_format,
+                    &cancel_bg,
+                    &device_lost,
+                ) else {
+                    return;
+                };
+                if cancel_bg.load(Ordering::Acquire) || device_lost.load(Ordering::Acquire) {
+                    return;
+                }
+                let build_dur = build_start.elapsed();
+                if tx_bg.send((comp, build_dur)).is_ok() {
+                    if let Some(cb) = wake_cb {
+                        cb();
+                    }
+                }
+            });
+
+        match spawn_res {
+            Ok(_join) => {
+                state.pending_compositor = Some(PendingCompositorInit { rx, cancel });
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to spawn dmrun-compositor-init background thread ({err}); falling back to synchronous init"
+                );
+                let build_start = Instant::now();
+                let mut comp = WgpuCompositor::new_for_gpu(&state.gpu, init_width, init_height);
+                comp.prewarm_interactive_pipelines(&state.gpu.device, surface_format);
+                let _ = tx.send((comp, build_start.elapsed()));
+                state.pending_compositor = Some(PendingCompositorInit { rx, cancel });
+            }
+        }
+    }
+
+    /// Non-blockingly poll the background `dmrun-compositor-init` channel and install the ready
+    /// `WgpuCompositor` onto `state`, flushing queued updates and logging `compositor_ready`.
+    fn poll_background_compositor_init(
+        &mut self,
+        state: &mut GpuSurfaceState,
+        now_s: f64,
+        time_ds: f64,
+    ) -> bool {
+        let recv_res = match state.pending_compositor.as_ref() {
+            Some(pending) => pending.rx.try_recv(),
+            None => return false,
+        };
+        match recv_res {
+            Ok((mut comp, build_dur)) => {
+                state.pending_compositor = None;
+                if let Some(sr) = self.stage_rect {
+                    comp.set_stage_viewport(
+                        sr.phys_x.max(0) as u32,
+                        sr.phys_y.max(0) as u32,
+                        sr.phys_w,
+                        sr.phys_h,
+                    );
+                }
+                self.log_compositor_ready_milestone(build_dur);
+                self.flush_compositor_updates(&mut comp, now_s, time_ds);
+                state.compositor = Some(comp);
+                self.swapchain_dirty = true;
+                self.static_present_count = 0;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.pending_compositor = None;
+                false
+            }
+        }
+    }
+
     fn start_ui_bridge_if_needed(&mut self) -> Result<&UiBridgeHandle, String> {
         if self.ui_bridge.is_none() {
             let remote = self.active_endpoint.as_ref().map(|e| e.http_base.clone());
@@ -3563,12 +3703,14 @@ impl DmrunApp {
             gpu,
             egui,
             compositor,
+            pending_compositor,
             native_webview,
             ..
         } = old_state;
         if let Some(host) = native_webview.as_ref() {
             let _ = host.detach_map_visual_content();
         }
+        drop(pending_compositor);
         drop(compositor);
         drop(egui);
         drop(surface);
@@ -3714,6 +3856,7 @@ impl DmrunApp {
             gpu,
             egui: None,
             compositor: None,
+            pending_compositor: None,
             native_webview: detached.native_webview,
             pending_gpu_frames: Arc::new(AtomicU32::new(0)),
         })
@@ -4983,6 +5126,7 @@ impl DmrunApp {
         self.pending_initial_reveal = None;
 
         if let Some(st) = active_state.as_deref_mut().or(self.gpu_state.as_mut()) {
+            let _ = st.pending_compositor.take();
             #[cfg(all(target_os = "windows", feature = "webview"))]
             crate::native_webview::windows_dcomp::hide_window_before_close(&st.window);
             st.window.set_visible(false);
@@ -5950,6 +6094,180 @@ impl DmrunApp {
                         );
                     }
                 }
+                UiBridgeEvent::SubmapMouse {
+                    kind,
+                    control,
+                    id,
+                    ix,
+                    iy,
+                    vx,
+                    vy,
+                    button,
+                    shift,
+                    ctrl,
+                    alt,
+                    sl,
+                    double,
+                    dx,
+                    dy,
+                    x,
+                    y,
+                } => {
+                    let button_name: &'static str = match button.as_str() {
+                        "right" => "right",
+                        "middle" => "middle",
+                        _ => "left",
+                    };
+                    let control = (!control.is_empty()).then_some(control);
+                    match kind.as_str() {
+                        "click" => {
+                            ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::Click {
+                                id,
+                                ix,
+                                iy,
+                                button: button_name,
+                                shift,
+                                ctrl,
+                                alt,
+                                sl,
+                                double,
+                                control,
+                            }));
+                        }
+                        "mouse_down" => {
+                            ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseDown {
+                                id,
+                                ix,
+                                iy,
+                                button: button_name,
+                                shift,
+                                ctrl,
+                                alt,
+                                sl,
+                                control,
+                            }));
+                        }
+                        "mouse_up" => {
+                            ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseUp {
+                                id,
+                                ix,
+                                iy,
+                                button: button_name,
+                                shift,
+                                ctrl,
+                                alt,
+                                sl,
+                                control,
+                            }));
+                        }
+                        "mouse_drag" => {
+                            ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseDrag {
+                                id,
+                                ix,
+                                iy,
+                                button: button_name,
+                                shift,
+                                ctrl,
+                                alt,
+                                sl,
+                                control,
+                            }));
+                        }
+                        "mouse_drop" => {
+                            ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseDrop {
+                                id,
+                                ix,
+                                iy,
+                                button: button_name,
+                                shift,
+                                ctrl,
+                                alt,
+                                sl,
+                                control,
+                            }));
+                        }
+                        "mouse_entered" => {
+                            ws_actions.push(WorkspaceAction::SendPacket(
+                                ClientPacket::MouseEntered {
+                                    id,
+                                    ix,
+                                    iy,
+                                    vx,
+                                    vy,
+                                    button: button_name,
+                                    shift,
+                                    ctrl,
+                                    alt,
+                                    sl,
+                                    control,
+                                },
+                            ));
+                        }
+                        "mouse_exited" => {
+                            ws_actions.push(WorkspaceAction::SendPacket(
+                                ClientPacket::MouseExited {
+                                    id,
+                                    ix,
+                                    iy,
+                                    vx,
+                                    vy,
+                                    button: button_name,
+                                    shift,
+                                    ctrl,
+                                    alt,
+                                    sl,
+                                    control,
+                                },
+                            ));
+                        }
+                        "mouse_move" => {
+                            ws_actions.push(WorkspaceAction::SendPacket(ClientPacket::MouseMove {
+                                id,
+                                ix,
+                                iy,
+                                vx,
+                                vy,
+                                button: button_name,
+                                shift,
+                                ctrl,
+                                alt,
+                                sl,
+                                control,
+                            }));
+                        }
+                        "mouse_wheel" => {
+                            ws_actions.push(WorkspaceAction::SendPacket(
+                                ClientPacket::MouseWheel {
+                                    id,
+                                    dx,
+                                    dy,
+                                    ix,
+                                    iy,
+                                    shift,
+                                    ctrl,
+                                    alt,
+                                    sl,
+                                    control,
+                                },
+                            ));
+                        }
+                        "context_menu" => {
+                            let req = self.stage_pointer.next_context_menu_req;
+                            self.stage_pointer.next_context_menu_req =
+                                self.stage_pointer.next_context_menu_req.wrapping_add(1);
+                            ws_actions.push(WorkspaceAction::SendPacket(
+                                ClientPacket::ContextMenuRequest {
+                                    request: req,
+                                    id,
+                                    tile: None,
+                                    x,
+                                    y,
+                                },
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 UiBridgeEvent::MapKey {
                     kind,
                     code,
@@ -6383,6 +6701,7 @@ impl DmrunApp {
                         ctrl,
                         alt,
                         sl,
+                        control: None,
                     }));
                 }
             }
@@ -6423,6 +6742,7 @@ impl DmrunApp {
                             ctrl,
                             alt,
                             sl: sl.clone(),
+                            control: None,
                         }));
                     }
                     if id != 0 {
@@ -6437,6 +6757,7 @@ impl DmrunApp {
                             ctrl,
                             alt,
                             sl: sl.clone(),
+                            control: None,
                         }));
                     }
                 }
@@ -6470,6 +6791,7 @@ impl DmrunApp {
                             ctrl,
                             alt,
                             sl: sl.clone(),
+                            control: None,
                         }));
                     }
                     drag.last_target = (id, ix, iy, sl);
@@ -6488,6 +6810,7 @@ impl DmrunApp {
                         ctrl,
                         alt,
                         sl,
+                        control: None,
                     }));
                 }
             }
@@ -6609,6 +6932,7 @@ impl DmrunApp {
                     ctrl,
                     alt,
                     sl: sl.clone(),
+                    control: None,
                 }));
                 self.stage_pointer.active_button = Some(ActiveStageButton {
                     button_num: button,
@@ -6681,6 +7005,7 @@ impl DmrunApp {
                     ctrl,
                     alt,
                     sl,
+                    control: None,
                 }));
             }
             _ => {}
@@ -7352,15 +7677,31 @@ impl DmrunApp {
             .as_ref()
             .is_some_and(|h| h.is_visible())
         {
+            let is_benchmark =
+                self.bench.is_some() || self.launch_opts.benchmark_frames.is_some();
+            if matches!(self.screen, AppScreen::Workspace) && !is_benchmark {
+                self.poll_background_compositor_init(state, now_s, time_ds);
+                if state.compositor.is_none() {
+                    self.start_background_compositor_init(state);
+                }
+            }
             let awaiting_first_view = Self::should_defer_workspace_compositor(
                 matches!(self.screen, AppScreen::Workspace),
                 state.compositor.is_some(),
                 self.current_view.is_some(),
-                self.bench.is_some() || self.launch_opts.benchmark_frames.is_some(),
+                is_benchmark,
                 self.pending_initial_reveal.is_some(),
                 self.revealed_frame_presented,
             );
-            if matches!(self.screen, AppScreen::Launcher) || awaiting_first_view {
+            let awaiting_initial_reveal = matches!(self.screen, AppScreen::Workspace)
+                && !is_benchmark
+                && (self.pending_initial_reveal.is_some() || !self.revealed_frame_presented);
+            let awaiting_bg_compositor = matches!(self.screen, AppScreen::Workspace)
+                && !is_benchmark
+                && state.compositor.is_none();
+            let awaiting_workspace_ready =
+                awaiting_first_view || awaiting_initial_reveal || awaiting_bg_compositor;
+            if matches!(self.screen, AppScreen::Launcher) || awaiting_workspace_ready {
                 // In Launcher mode (and while a newly launched game window is still hidden or
                 // has not yet presented its first visible dark frame / awaits its first server
                 // view), the transparent WebView covers the chrome; present the solid backdrop
@@ -7446,7 +7787,7 @@ impl DmrunApp {
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("dmrun_launcher_frame_encoder"),
                         });
-                let clear_color = if awaiting_first_view {
+                let clear_color = if awaiting_workspace_ready {
                     wgpu::Color::BLACK
                 } else {
                     wgpu::Color {
@@ -7487,12 +7828,13 @@ impl DmrunApp {
                 if self.maybe_reveal_initial_window(state) {
                     return;
                 }
-                if awaiting_first_view
+                if awaiting_workspace_ready
                     && self.revealed_frame_presented
                     && self.current_view.is_some()
+                    && state.compositor.is_some()
                 {
-                    // Visible dark frame has now been presented and the first server view is
-                    // already ready — trigger lazy compositor initialization on the very next tick.
+                    // Visible dark frame has now been presented, first server view arrived, and
+                    // background compositor init is ready — render the first game frame immediately.
                     self.next_redraw_at = Some(Instant::now());
                     state.window.request_redraw();
                     return;
@@ -7741,6 +8083,14 @@ impl DmrunApp {
             return;
         }
 
+        let is_benchmark = self.bench.is_some() || self.launch_opts.benchmark_frames.is_some();
+        if matches!(self.screen, AppScreen::Workspace) && !is_benchmark {
+            self.poll_background_compositor_init(state, now_s, time_ds);
+            if state.compositor.is_none() {
+                self.start_background_compositor_init(state);
+            }
+        }
+
         let egui_state = state.egui.get_or_insert_with(|| {
             EguiFallbackState::new(
                 &state.window,
@@ -7824,63 +8174,59 @@ impl DmrunApp {
                 });
 
         // 1. Render offscreen GPU scene into zero-copy egui TextureId (Launcher / Settings / legacy fallback).
-        // Defer `WgpuCompositor::new_for_gpu()` until the window is revealed AND has presented at
-        // least one visible loading frame so the DComp->egui fallback never stalls invisibly.
+        // Interactive windows build `WgpuCompositor` asynchronously on `dmrun-compositor-init` so
+        // the Win32/winit UI thread never blocks on shader compilation; benchmarks stay synchronous.
         let defer_egui_compositor = Self::should_defer_workspace_compositor(
             matches!(self.screen, AppScreen::Workspace),
             state.compositor.is_some(),
             self.current_view.is_some(),
-            self.bench.is_some() || self.launch_opts.benchmark_frames.is_some(),
+            is_benchmark,
             self.pending_initial_reveal.is_some(),
             self.revealed_frame_presented,
         );
         let map_tex_id = if matches!(self.screen, AppScreen::Workspace) && !defer_egui_compositor {
-            let mut freshly_created_compositor = false;
-            let mut compositor_build_dur = None;
-            let comp = state.compositor.get_or_insert_with(|| {
-                freshly_created_compositor = true;
+            if is_benchmark && state.compositor.is_none() {
                 let build_start = Instant::now();
-                let c = WgpuCompositor::new_for_gpu(
+                let mut c = WgpuCompositor::new_for_gpu(
                     &state.gpu,
                     state.surface_config.width.max(480),
                     state.surface_config.height.max(480),
                 );
-                compositor_build_dur = Some(build_start.elapsed());
-                c
-            });
-            if let Some(dur) = compositor_build_dur {
-                self.log_compositor_ready_milestone(dur);
+                self.log_compositor_ready_milestone(build_start.elapsed());
+                self.flush_compositor_updates(&mut c, now_s, time_ds);
+                state.compositor = Some(c);
             }
-            if freshly_created_compositor {
-                self.flush_compositor_updates(comp, now_s, time_ds);
-            }
-            self.flush_pending_animations(comp, sim_dt as f64, now_s);
+            if let Some(comp) = state.compositor.as_mut() {
+                self.flush_pending_animations(comp, sim_dt as f64, now_s);
 
-            let logical = self.camera.logical_view_size();
-            let scale = DpiScale::new(dpi_scale.get() * self.config.render.resolution_scale);
-            let phys = logical.to_physical(scale);
-            let linear_present = self.config.render.anti_aliasing.enabled();
-            let tex_id = comp.ensure_viewport_texture(
-                &state.gpu.device,
-                &mut egui_state.renderer,
-                phys,
-                linear_present,
-            );
-            comp.notify_view_revision(self.view_rev);
-            comp.render_scene_with_extras(
-                &state.gpu.device,
-                &state.gpu.queue,
-                &mut encoder,
-                self.current_view.as_deref(),
-                &self.camera,
-                &self.assets,
-                &self.config.render,
-                dpi_scale,
-                render_now_ms,
-                render_time_ds,
-                Some(&live_extras),
-            );
-            Some(tex_id)
+                let logical = self.camera.logical_view_size();
+                let scale = DpiScale::new(dpi_scale.get() * self.config.render.resolution_scale);
+                let phys = logical.to_physical(scale);
+                let linear_present = self.config.render.anti_aliasing.enabled();
+                let tex_id = comp.ensure_viewport_texture(
+                    &state.gpu.device,
+                    &mut egui_state.renderer,
+                    phys,
+                    linear_present,
+                );
+                comp.notify_view_revision(self.view_rev);
+                comp.render_scene_with_extras(
+                    &state.gpu.device,
+                    &state.gpu.queue,
+                    &mut encoder,
+                    self.current_view.as_deref(),
+                    &self.camera,
+                    &self.assets,
+                    &self.config.render,
+                    dpi_scale,
+                    render_now_ms,
+                    render_time_ds,
+                    Some(&live_extras),
+                );
+                Some(tex_id)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -8604,6 +8950,22 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     }
                 }
             }
+            AppWakeup::CompositorReady => {
+                // Background `dmrun-compositor-init` finished compiling core pipelines; install
+                // the compositor immediately with 0 ms polling delay and schedule an instant redraw.
+                let now = Instant::now();
+                let now_s = (now - self.start_instant).as_secs_f64();
+                let now_ms = now_s * 1000.0;
+                let time_ds = self.current_time_ds(now_ms, now_s);
+                if let Some(mut state) = self.gpu_state.take() {
+                    let installed = self.poll_background_compositor_init(&mut state, now_s, time_ds);
+                    if installed {
+                        self.next_redraw_at = None;
+                        state.window.request_redraw();
+                    }
+                    self.gpu_state = Some(state);
+                }
+            }
         }
     }
 
@@ -8936,7 +9298,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
         );
 
         window.request_redraw();
-        self.gpu_state = Some(GpuSurfaceState {
+        let mut gpu_state = GpuSurfaceState {
             window,
             surface,
             surface_config,
@@ -8944,9 +9306,17 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             gpu,
             egui,
             compositor,
+            pending_compositor: None,
             native_webview,
             pending_gpu_frames: Arc::new(AtomicU32::new(0)),
-        });
+        };
+        // In interactive Workspace / `--game-window` mode, kick off background shader compilation
+        // immediately on `dmrun-compositor-init` so pipeline compilation overlaps with WebView2
+        // warmup and initial dark reveal without EVER blocking the Win32/winit UI thread.
+        if defer_compositor && matches!(self.screen, AppScreen::Workspace) {
+            self.start_background_compositor_init(&mut gpu_state);
+        }
+        self.gpu_state = Some(gpu_state);
         self.push_window_state();
         self.push_settings_state();
     }
@@ -13658,6 +14028,21 @@ mod tests {
         assert_eq!(emit(&mut ptr, &mut actions, 450.0), vec![false, true]);
         // Click 5 (1000 ms, slow click): normal Click only.
         assert_eq!(emit(&mut ptr, &mut actions, 1000.0), vec![false]);
+
+        // Spatial tolerance within 500ms: if a moving overlay/decal shifts target ID at the same spot (<= 8px),
+        // the 2nd click must still reliably pair a DblClick!
+        actions.clear();
+        ptr.push_click_packets_at(42, 16, 16, 0, "left", false, false, false, "8:16,8:16", Some((200.0, 200.0)), 2000.0, &mut actions);
+        assert_eq!(actions.len(), 1);
+        actions.clear();
+        ptr.push_click_packets_at(99, 17, 16, 0, "left", false, false, false, "8:17,8:16", Some((203.0, 202.0)), 2450.0, &mut actions);
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                WorkspaceAction::SendPacket(ClientPacket::Click { id: 99, double: false, control: None, .. }),
+                WorkspaceAction::SendPacket(ClientPacket::Click { id: 99, double: true, control: None, .. }),
+            ]
+        ));
     }
 
     #[test]

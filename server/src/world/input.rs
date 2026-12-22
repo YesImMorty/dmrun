@@ -189,24 +189,49 @@ impl Vm {
                 None
             }
         };
-        let root = if in_world(id) {
-            id
+        let (root, vis_turf_loc) = if in_world(id) {
+            (id, None)
         } else {
             let obj = self.obj(id)?;
             let flags = obj.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
-            if !obj.kind.is_movable() || flags & crate::appearance::VIS_INHERIT_ID != 0
+            let is_world_turf = obj.kind == Kind::Turf && self.grid.get(&obj.xyz) == Some(&id);
+            if (!obj.kind.is_movable() && !is_world_turf)
+                || flags & crate::appearance::VIS_INHERIT_ID != 0
                 || obj.vars.get_sym(sym::MOUSE_OPACITY).and_then(Value::as_num) == Some(0.0)
             {
                 return None;
             }
             let published = self.clients.get(&client)?;
-            self.mouse_visual_root(id, crate::appearance::MAX_DEPTH, &|parent| {
+            let is_root = |parent: ObjId| {
                 on_hud(parent)
                     || (published.view_contains(parent) && in_world(parent) && self.visible_to(mob, parent))
                     || image_anchor(parent).is_some()
-            })?
+            };
+            if let Some(root) = self.mouse_visual_root(id, crate::appearance::MAX_DEPTH, &is_root) {
+                (root, is_world_turf.then_some(id))
+            } else if obj.kind.is_movable() {
+                // Movables standing on a turf shown inside a secondary map's `vis_contents`
+                // (e.g. AI multi-cam popup windows) inherit clickability from that turf's
+                // visual container when visible (`invisibility <= 0`, not `VIS_HIDE`).
+                if flags & crate::appearance::VIS_HIDE != 0
+                    || obj.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0) > 0.0
+                {
+                    return None;
+                }
+                let turf_id = obj.loc?;
+                let turf = self.obj(turf_id)?;
+                if turf.kind != Kind::Turf || self.grid.get(&turf.xyz) != Some(&turf_id) {
+                    return None;
+                }
+                let root = self.mouse_visual_root(turf_id, crate::appearance::MAX_DEPTH, &is_root)?;
+                (root, Some(turf_id))
+            } else {
+                return None;
+            }
         };
-        let loc = if on_hud(root) {
+        let loc = if let Some(turf_id) = vis_turf_loc {
+            Value::Ref(turf_id)
+        } else if on_hud(root) {
             Value::Null
         } else if let Some((anchor, is_hud)) = image_anchor(root) {
             if is_hud {
@@ -246,16 +271,17 @@ impl Vm {
         }
         let obj = self.obj(child)?;
         let flags = obj.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
-        if matches!(obj.kind, Kind::Turf | Kind::Area) || flags & crate::appearance::VIS_HIDE != 0
+        if obj.kind == Kind::Area || flags & crate::appearance::VIS_HIDE != 0
             || obj.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).is_some_and(|n| n >= 101.0)
         {
             return None;
         }
         let parents = self.vis_locs_lists.get(&child)?.borrow();
+        let scan_limit = if obj.kind == Kind::Turf { 512 } else { crate::appearance::MAX_LAYERS };
         for parent in parents.items.iter().filter_map(Value::as_ref) {
             let Some(parent_obj) = self.obj(parent) else { continue };
             let visible_child = self.vis_contents_lists.get(&parent).is_some_and(|list| {
-                list.borrow().items.iter().filter_map(Value::as_ref).take(crate::appearance::MAX_LAYERS).any(|id| id == child)
+                list.borrow().items.iter().filter_map(Value::as_ref).take(scan_limit).any(|id| id == child)
             });
             if !visible_child {
                 continue;
@@ -289,10 +315,28 @@ impl Vm {
             }
         }
         if let Some(sl) = msg["sl"].as_str() {
-            let sl: String = sl.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | ',' | '-' | '+')).take(40).collect();
+            let sl: String = sl
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | ',' | '-' | '+' | '_' | '.' | '[' | ']'))
+                .take(96)
+                .collect();
             params += &format!(";screen-loc={sl}");
         }
         params
+    }
+
+    fn mouse_control(msg: &serde_json::Value) -> Value {
+        if let Some(raw) = msg["control"].as_str() {
+            let clean: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
+                .take(96)
+                .collect();
+            if !clean.is_empty() {
+                return Value::str(&clean);
+            }
+        }
+        Value::str("mapwindow.map")
     }
 
     /// Everything a client sends goes through here; treat it as hostile.
@@ -592,12 +636,13 @@ impl Vm {
                 // Clicks require a visible atom or this client's own HUD.
                 let Some((object @ Value::Ref(_), location)) = self.mouse_target(client, mob, id) else { return };
                 let params = Self::mouse_params(&msg);
+                let control = Self::mouse_control(&msg);
                 let kind = if msg["double"].as_bool() == Some(true) { "DblClick" } else { "Click" };
                 (
                     Value::Ref(client),
                     None,
                     kind.into(),
-                    vec![(None, object), (None, location), (None, Value::str("mapwindow.map")), (None, Value::str(&params))],
+                    vec![(None, object), (None, location), (None, control), (None, Value::str(&params))],
                 )
             }
             Some("mouse_wheel") => {
@@ -606,6 +651,7 @@ impl Vm {
                 let dx = msg["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy = msg["dy"].as_f64().unwrap_or(0.0) as f32;
                 let params = Self::mouse_params(&msg);
+                let control = Self::mouse_control(&msg);
                 (
                     Value::Ref(client),
                     None,
@@ -615,7 +661,7 @@ impl Vm {
                         (None, Value::Num(dx)),
                         (None, Value::Num(dy)),
                         (None, location),
-                        (None, Value::str("mapwindow.map")),
+                        (None, control),
                         (None, Value::str(&params)),
                     ],
                 )
@@ -631,24 +677,29 @@ impl Vm {
                     None => return,
                 };
                 let params = Self::mouse_params(&msg);
-                let control = Value::str("mapwindow.map");
+                let control = Self::mouse_control(&msg);
                 if kind == "mouse_down" {
                     self.gc_retain(&object);
                     self.gc_retain(&location);
-                    if let Some((old_object, old_location)) = self.mouse_down.insert(client, (object.clone(), location.clone())) {
+                    self.gc_retain(&control);
+                    if let Some((old_object, old_location, old_control)) =
+                        self.mouse_down.insert(client, (object.clone(), location.clone(), control.clone()))
+                    {
                         self.gc_release(&old_object);
                         self.gc_release(&old_location);
+                        self.gc_release(&old_control);
                     }
                 }
                 let (name, args) = if kind == "mouse_drag" || kind == "mouse_drop" {
-                    let Some((src, src_loc)) = self.mouse_down.get(&client).cloned() else { return };
+                    let Some((src, src_loc, src_ctrl)) = self.mouse_down.get(&client).cloned() else { return };
                     let name = if kind == "mouse_drag" { "MouseDrag" } else { "MouseDrop" };
-                    (name, vec![src, object, src_loc, location, control.clone(), control, Value::str(&params)])
+                    (name, vec![src, object, src_loc, location, src_ctrl, control, Value::str(&params)])
                 } else {
                     if kind == "mouse_up" {
-                        if let Some((old_object, old_location)) = self.mouse_down.remove(&client) {
+                        if let Some((old_object, old_location, old_control)) = self.mouse_down.remove(&client) {
                             self.gc_release(&old_object);
                             self.gc_release(&old_location);
+                            self.gc_release(&old_control);
                         }
                     }
                     let name = if kind == "mouse_down" { "MouseDown" } else { "MouseUp" };
@@ -662,12 +713,13 @@ impl Vm {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
                 let Some((object, location)) = self.mouse_target(client, mob, id) else { return };
                 let params = Self::mouse_params(&msg);
+                let control = Self::mouse_control(&msg);
                 let name = match kind {
                     "mouse_entered" => "MouseEntered",
                     "mouse_exited" => "MouseExited",
                     _ => "MouseMove",
                 };
-                let args = vec![object, location, Value::str("mapwindow.map"), Value::str(&params)];
+                let args = vec![object, location, control, Value::str(&params)];
                 (Value::Ref(client), None, name.into(), args.into_iter().map(|v| (None, v)).collect())
             }
             // A legacy info panel tab picked: client.statpanel.
@@ -2277,5 +2329,134 @@ world/maxz = 1
         );
         let log2 = vm.get_var(&Value::Ref(mob), "speak_log").unwrap();
         assert_eq!(vm.flat(&log2).as_ref(), "player");
+    }
+
+    #[test]
+    fn secondary_map_multicam_clicks_reach_offscreen_turfs_and_contents_with_control() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 40
+    maxy = 40
+    maxz = 1
+/turf/floor
+    icon = 'floor.dmi'
+    var/dbl_hits = 0
+    var/last_ctrl = ""
+    var/last_loc_ok = 0
+    var/last_params = ""
+    DblClick(location, control, params)
+        dbl_hits++
+        last_ctrl = control
+        last_loc_ok = (location == src)
+        last_params = params
+/obj/airlock
+    icon = 'door.dmi'
+    var/clicks = 0
+    var/last_ctrl = ""
+    var/last_loc_ok = 0
+    Click(location, control, params)
+        clicks++
+        last_ctrl = control
+        last_loc_ok = (location == loc)
+/obj/ghost_marker
+    icon = 'door.dmi'
+    invisibility = 60
+    var/clicks = 0
+    Click(location, control, params)
+        clicks++
+/obj/screen/cam_view
+    icon = 'cam.dmi'
+    screen_loc = "camera-[0x2001]_map:1,1"
+/mob
+    icon = 'mob.dmi'
+    Login()
+        loc = locate(2, 2, 1)
+/world/New()
+    ..()
+    var/turf/t = new /turf/floor(locate(35, 35, 1))
+    var/obj/airlock/d = new /obj/airlock(t)
+    d.tag = "door"
+    var/obj/ghost_marker/g = new /obj/ghost_marker(t)
+    g.tag = "hidden"
+"#);
+        let login = |vm: &mut Vm, key: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let client = vm.connect(
+                &Login {
+                    key: key.into(),
+                    locale: "en".into(),
+                    token: String::new(),
+                    cid: String::new(),
+                    address: "127.0.0.1".into(),
+                    view_delta: false,
+                },
+                crate::net::WsOut::from_channel(tx),
+            );
+            (client, rx)
+        };
+        let (ai_client, _rx) = login(&mut vm, "AI");
+        let (other_client, _rx2) = login(&mut vm, "Other");
+        let ai_mob = vm.client_mob(ai_client).unwrap();
+
+        // Off-viewport remote room at (35, 35, 1) — well outside AI's main viewport at (2, 2, 1).
+        let remote_turf = *vm.grid.get(&(35, 35, 1)).unwrap();
+        let door = vm.tags["door"];
+        let hidden = vm.tags["hidden"];
+        let popup = vm.instantiate(vm.find_type("/obj/screen/cam_view").unwrap()).unwrap();
+        vm.set_var(&Value::Ref(ai_client), "screen", Value::list(vec![Value::Ref(popup)])).unwrap();
+        assert!(vm.vis_link_at(popup, &Value::Ref(remote_turf), None));
+        vm.send_views();
+
+        // Double-click remote turf via secondary map control.
+        let ctrl = "camera-[0x2001]_map";
+        let sl = "camera-[0x2001]_map:4:16,4:12";
+        vm.handle_input(
+            ai_client,
+            &json!({
+                "t": "click",
+                "id": remote_turf.0,
+                "ix": 16,
+                "iy": 12,
+                "button": "left",
+                "control": ctrl,
+                "sl": sl,
+                "double": true
+            })
+            .to_string(),
+        );
+        assert_eq!(vm.get_var(&Value::Ref(remote_turf), "dbl_hits").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(remote_turf), "last_loc_ok").unwrap().as_num(), Some(1.0));
+        let last_ctrl = vm.get_var(&Value::Ref(remote_turf), "last_ctrl").unwrap();
+        assert_eq!(vm.flat(&last_ctrl).as_ref(), ctrl);
+        let last_params = vm.get_var(&Value::Ref(remote_turf), "last_params").unwrap();
+        assert!(vm.flat(&last_params).contains(&format!("screen-loc={sl}")));
+
+        // Single-click remote airlock standing on that turf via secondary map control.
+        vm.handle_input(
+            ai_client,
+            &json!({
+                "t": "click",
+                "id": door.0,
+                "ix": 14,
+                "iy": 18,
+                "button": "left",
+                "ctrl": true,
+                "control": ctrl,
+                "sl": sl,
+                "double": false
+            })
+            .to_string(),
+        );
+        assert_eq!(vm.get_var(&Value::Ref(door), "clicks").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(door), "last_loc_ok").unwrap().as_num(), Some(1.0));
+        let door_ctrl = vm.get_var(&Value::Ref(door), "last_ctrl").unwrap();
+        assert_eq!(vm.flat(&door_ctrl).as_ref(), ctrl);
+
+        // Unauthorized other client and invisible atom on that turf must both be rejected.
+        vm.handle_input(other_client, &json!({"t": "click", "id": door.0, "control": ctrl}).to_string());
+        vm.handle_input(ai_client, &json!({"t": "click", "id": hidden.0, "control": ctrl}).to_string());
+        assert_eq!(vm.get_var(&Value::Ref(door), "clicks").unwrap().as_num(), Some(1.0));
+        assert_eq!(vm.get_var(&Value::Ref(hidden), "clicks").unwrap().as_num(), Some(0.0));
+        assert!(vm.mouse_target(ai_client, ai_mob, hidden).is_none());
     }
 }

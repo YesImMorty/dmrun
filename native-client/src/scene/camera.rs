@@ -382,7 +382,16 @@ impl CameraFollow {
         // tiles, cross-Z, eye switch, or NO_STEPS = -1) snapping immediately.
         let same_eye_same_z =
             view.cz == self.cz && self.eye_id == view.eye_id && self.mob_id == view.mob_id;
-        let max_smooth_step = if same_eye_same_z {
+        // Remote tile-stepped eyes (e.g. AI `/mob/camera/ai_eye`) snap immediately on any
+        // multi-tile jump (double-click / camera jump) instead of gliding 2-4 tiles slowly.
+        let is_remote_tile_eye = view.eye_id.is_some()
+            && view.mob_id.is_some()
+            && view.eye_id != view.mob_id
+            && new_eye_step == [0.0, 0.0]
+            && self.eye_step == [0.0, 0.0];
+        let max_smooth_step = if is_remote_tile_eye {
+            1
+        } else if same_eye_same_z {
             if eye_fast_glide { 4 } else { 3 }
         } else if eye_fast_glide {
             2
@@ -453,9 +462,18 @@ impl CameraFollow {
             let has_anim = atom.app.an.as_ref().is_some_and(|tracks| !tracks.is_empty());
             let is_eye = target_eye_id == Some(atom.id);
             if !snap && mount_id != Some(atom.id) {
-                let glide_size = atom.glide
+                let raw_glide = atom.glide
                     .or(if is_eye { view.eye_glide } else { None })
                     .unwrap_or(0.0);
+                let glide_size = if is_eye && is_remote_tile_eye {
+                    if raw_glide <= 0.0 {
+                        -1.0
+                    } else {
+                        raw_glide.max(16.0)
+                    }
+                } else {
+                    raw_glide
+                };
                 if glide_size < 0.0 {
                     // BYOND NO_STEPS (-1): snap immediately (ghosts, projectiles, etc.).
                     self.atom_glides.remove(&atom.id);
@@ -553,16 +571,30 @@ impl CameraFollow {
                 let dx = (prev_cx - view.cx) as f32 + (prev_eye_step[0] - new_eye_step[0]) / tile;
                 let dy = (prev_cy - view.cy) as f32 + (prev_eye_step[1] - new_eye_step[1]) / tile;
                 if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
-                    let glide_size = view.eye_glide.unwrap_or(0.0);
-                    self.eye_glide = compute_step_glide_with_authority(
-                        self.eye_glide,
-                        dx,
-                        dy,
-                        glide_size,
-                        tick_ms,
-                        now_ms,
-                        authority_time_ms,
-                    );
+                    let raw_glide = view.eye_glide.unwrap_or(0.0);
+                    if is_remote_tile_eye && raw_glide <= 0.0 {
+                        // Remote tile-stepped camera eyes with unset/zero glide snap immediately
+                        // rather than lagging ~450 ms on a fallback 4 px/tick synthetic glide.
+                        self.eye_glide = None;
+                    } else {
+                        // When a slow pixel-movement stride (e.g. 3..8 px/tick) is mirrored onto
+                        // a whole-tile remote camera eye, enforce a responsive floor (>= 16 px/tick)
+                        // so 1-tile AI follow steps track crisply instead of lagging 0.5-1.0 s.
+                        let glide_size = if is_remote_tile_eye && raw_glide > 0.0 && raw_glide < 16.0 {
+                            16.0
+                        } else {
+                            raw_glide
+                        };
+                        self.eye_glide = compute_step_glide_with_authority(
+                            self.eye_glide,
+                            dx,
+                            dy,
+                            glide_size,
+                            tick_ms,
+                            now_ms,
+                            authority_time_ms,
+                        );
+                    }
                 } else if self.eye_glide.is_some_and(|g| {
                     now_ms - g.t0_ms
                         > g.duration_ms + dmrun_client_core::glide::MAX_STEP_INTERVAL_MS
@@ -4352,6 +4384,68 @@ mod tests {
         assert!(
             !cache.wide_atom_indices.is_empty(),
             "far pixel_x offset atom must be indexed in wide_atom_indices"
+        );
+    }
+
+    #[test]
+    fn remote_ai_eye_snaps_jumps_and_clamps_slow_pixel_stride() {
+        let mk_ai_view = |cx: i32, cy: i32, wt: f64, eye_glide: Option<f32>| -> DecodedView {
+            let mut v = empty_view(cx, cy, 7, 7);
+            v.cz = Some(1);
+            v.tl = 0.5;
+            v.wt = Some(wt);
+            v.mob_id = Some(100);
+            v.eye_id = Some(200);
+            v.eye_glide = eye_glide;
+            // Omitted AI eye (invisibility = 60): only world turfs appear in view.atoms.
+            v.atoms.push(AtomRow {
+                id: ((cy as u64) << 16) | (cx as u64),
+                x: cx,
+                y: cy,
+                rank: 0,
+                name: "floor".into(),
+                app: Arc::new(App::default()),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+            v
+        };
+
+        // 1. Multi-tile double-click jump (2 tiles) on remote tile eye must snap immediately.
+        let mut jump_cam = CameraFollow::new(true);
+        jump_cam.on_view(&mk_ai_view(50, 50, 10.0, Some(8.0)), 0.0);
+        jump_cam.on_view(&mk_ai_view(52, 50, 10.5, Some(8.0)), 50.0);
+        assert!(
+            !jump_cam.has_active_glides(50.0),
+            "2-tile jump on remote AI eye must snap immediately"
+        );
+        assert_eq!(jump_cam.camera_offset(50.0).x.get(), 0.0);
+
+        // 2. 1-tile remote AI eye step with unset/zero glide snaps immediately (no 450ms synthetic lag).
+        let mut zero_cam = CameraFollow::new(true);
+        zero_cam.on_view(&mk_ai_view(50, 50, 10.0, None), 0.0);
+        zero_cam.on_view(&mk_ai_view(51, 50, 10.5, Some(0.0)), 50.0);
+        assert!(
+            zero_cam.eye_glide.is_none() && !zero_cam.has_active_glides(50.0),
+            "remote AI eye with zero/unset glide must not synthesize a slow 4px/tick glide"
+        );
+        assert_eq!(zero_cam.camera_offset(50.0).x.get(), 0.0);
+
+        // 3. 1-tile remote AI follow step with copied pixel-movement stride (4 px/tick) clamps >= 16 px/tick.
+        let mut follow_cam = CameraFollow::new(true);
+        follow_cam.on_view(&mk_ai_view(50, 50, 10.0, Some(4.0)), 0.0);
+        follow_cam.on_view(&mk_ai_view(51, 50, 10.5, Some(4.0)), 50.0);
+        let g = follow_cam
+            .eye_glide
+            .expect("1-tile follow step with positive glide should still glide crisply");
+        assert!(
+            g.duration_ms <= 160.0,
+            "clamped remote AI eye glide must finish crisply (~100-120ms), got {}ms",
+            g.duration_ms
         );
     }
 }

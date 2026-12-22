@@ -1560,8 +1560,8 @@ pub struct Vm {
     pub(crate) var_inits: HashMap<NodeIndex, Rc<Vec<VarInit>>>,
     pub(crate) type_defaults: HashMap<NodeIndex, Rc<TypeDefaults>>,
     pub clients: HashMap<ObjId, ClientConn>,
-    /// Source object and location captured when each client presses a mouse button.
-    pub(crate) mouse_down: HashMap<ObjId, (Value, Value)>,
+    /// Source object, location, and control captured when each client presses a mouse button.
+    pub(crate) mouse_down: HashMap<ObjId, (Value, Value, Value)>,
     pub catalogs: HashMap<String, Catalog>,
     pub rsc_root: PathBuf,
     warned: HashSet<String>,

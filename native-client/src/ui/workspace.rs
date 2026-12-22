@@ -3423,6 +3423,7 @@ impl MapTarget {
                 ctrl,
                 alt,
                 sl,
+                control: None,
             },
             MousePhase::Drag => ClientPacket::MouseDrag {
                 id,
@@ -3433,6 +3434,7 @@ impl MapTarget {
                 ctrl,
                 alt,
                 sl,
+                control: None,
             },
             MousePhase::Drop => ClientPacket::MouseDrop {
                 id,
@@ -3443,6 +3445,7 @@ impl MapTarget {
                 ctrl,
                 alt,
                 sl,
+                control: None,
             },
             MousePhase::Up => ClientPacket::MouseUp {
                 id,
@@ -3453,6 +3456,7 @@ impl MapTarget {
                 ctrl,
                 alt,
                 sl,
+                control: None,
             },
             MousePhase::Click(double) => ClientPacket::Click {
                 id,
@@ -3464,6 +3468,7 @@ impl MapTarget {
                 alt,
                 sl,
                 double,
+                control: None,
             },
             MousePhase::Wheel(delta) => {
                 let ticks = |v: f32| if v == 0. { 0. } else { 120. * v.signum() };
@@ -3477,6 +3482,7 @@ impl MapTarget {
                     sl,
                     dx: ticks(-delta.x),
                     dy: ticks(delta.y),
+                    control: None,
                 }
             }
         })

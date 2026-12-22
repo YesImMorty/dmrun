@@ -139,9 +139,19 @@ impl<'a> Menu<'a> {
         if root_visible(id) {
             return true;
         }
-        obj.kind.is_movable()
+        if (obj.kind.is_movable() || obj.kind == Kind::Turf)
             && vm.vis_locs_lists.contains_key(&id)
             && vm.mouse_visual_root(id, crate::appearance::MAX_DEPTH, &root_visible).is_some()
+        {
+            return true;
+        }
+        obj.kind.is_movable()
+            && obj.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0) <= 0.0
+            && obj.loc.is_some_and(|turf_id| {
+                vm.obj(turf_id).is_some_and(|t| t.kind == Kind::Turf && vm.grid.get(&t.xyz) == Some(&turf_id))
+                    && vm.vis_locs_lists.contains_key(&turf_id)
+                    && vm.mouse_visual_root(turf_id, crate::appearance::MAX_DEPTH, &root_visible).is_some()
+            })
     }
 
     fn allows(&mut self, scope: Scope, id: ObjId) -> bool {

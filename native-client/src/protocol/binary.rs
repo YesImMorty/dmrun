@@ -772,7 +772,8 @@ fn write_app(
     let complex_mask = u8::from(app.filters.is_some()) * COMPLEX_FILTERS
         | u8::from(app.an.is_some()) * COMPLEX_ANIM_TRACKS
         | u8::from(app.anim_slice.is_some()) * COMPLEX_ANIM_SLICE
-        | u8::from(app.particles.is_some()) * COMPLEX_PARTICLES;
+        | u8::from(app.particles.is_some()) * COMPLEX_PARTICLES
+        | u8::from(app.gs.is_some()) * COMPLEX_EXTRA;
     if complex_mask != 0 {
         ext |= EXT_COMPLEX;
     }
@@ -925,6 +926,10 @@ fn write_app(
             }
             if let Some(p) = &app.particles {
                 let s = serde_json::to_string(p).map_err(|e| format!("encode particles: {e}"))?;
+                write_var_u32(out, pool.intern(&s));
+            }
+            if let Some(gs) = app.gs {
+                let s = serde_json::json!({ "gs": gs }).to_string();
                 write_var_u32(out, pool.intern(&s));
             }
         }
@@ -1832,7 +1837,16 @@ fn read_app(
                 }
             }
             if (cm & COMPLEX_EXTRA) != 0 {
-                let _extra = resolve_str(pool, cur.read_var_u32()?)?;
+                let raw = resolve_str(pool, cur.read_var_u32()?)?;
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(gs) = map
+                        .get("gs")
+                        .and_then(Value::as_f64)
+                        .filter(|f| f.is_finite())
+                    {
+                        app.gs = Some(gs as f32);
+                    }
+                }
             }
         }
     }

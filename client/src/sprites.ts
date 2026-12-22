@@ -55,6 +55,10 @@ export interface DrawOp {
   /** mouse_opacity of the atom this sprite belongs to. */
   mo: number;
   hitId?: number;
+  /** Glide speed (px/tick) for movable visual contents inside secondary-map turfs. */
+  glide?: number;
+  /** Root position of `hitId` in secondary-map logical pixels (invariant to child overlay pixel_x/y). */
+  glideAnchor?: [number, number];
   hitOrigin?: { dx: number; dy: number; icon: string; transform?: Transform; group?: number };
   screen: boolean;
   playback?: SpritePlayback;
@@ -151,7 +155,7 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
   const BAND = 200;
   type StackRef = { seq: number };
   type Ctx = { layer: number; sub: number; scale: number; stack: StackRef };
-  type Hit = { id?: number; opacity: number; x: number; y: number; icon: string; transform?: Transform; group?: number };
+  type Hit = { id?: number; opacity: number; glide?: number; x: number; y: number; icon: string; transform?: Transform; group?: number };
   const hasNonDefaultBlendChild = (parent: App, parentPlane: number): boolean => {
     const visit = (children: readonly App[] | undefined): boolean => {
       if (!children) return false;
@@ -266,11 +270,12 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
         (b === 2 && ((app.f ?? 0) & LIGHT_RESET) === LIGHT_RESET)))
     );
     const hit: Hit = passMouseRelay
-      ? { id: app.vi, opacity: 0, x, y, icon: sprite.icon, transform: memberTransform, group: groupId }
+      ? { id: app.vi, opacity: 0, glide: undefined, x, y, icon: sprite.icon, transform: memberTransform, group: groupId }
       : parentHit && app.vi === undefined
         ? (app.m === 0 || visualChild ? { ...parentHit, opacity: 0 } : parentHit)
         : {
             id: app.vi, opacity: app.vi === undefined ? mo : app.vi ? app.m ?? 1 : 0,
+            glide: app.gs,
             x, y, icon: sprite.icon, transform: memberTransform, group: groupId,
           };
     const childStack = keepTogether ? groupStack : groups;
@@ -323,6 +328,8 @@ export function flatten(atom: Atom, ops: DrawOp[], seq: { n: number }, abs?: [nu
       sprites.push({ id, ...sprite, dir: d, plane: pl, layer: here.layer, stackSeq: here.stack.seq, sub: here.sub, seq: seq.n++, tx, ty, px: x, py: y, sideY: sy, sidePhysY: sp, sideRow: sr,
         alpha: memberAlpha, colors: memberColors, blend: openGroup ? 0 : b, source: app.rs, target: openGroup ? undefined : app.rt, transform: memberTransform,
         abs, mo: opacity, hitId: hit.id,
+        ...(hit.glide !== undefined && { glide: hit.glide }),
+        ...(hit.id !== undefined && abs && { glideAnchor: [abs[0] + hit.x, abs[1] + hit.y] as [number, number] }),
         hitOrigin: hit === parentHit ? { dx: x - hit.x, dy: y - hit.y, icon: hit.icon, transform: hit.transform, group: hit.group } : undefined,
         screen: !!abs, filters: openGroup ? undefined : filters, group: groupId });
       if (secondaryMap && top && abs) sprites[sprites.length - 1].submapRoot = true;

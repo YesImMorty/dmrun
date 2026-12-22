@@ -234,6 +234,121 @@ impl WgpuCompositor {
         ));
     }
 
+    pub(super) fn ensure_fog_vis_pipeline(&mut self, device: &wgpu::Device) {
+        if self.fog_vis_pipeline.is_none() {
+            self.fog_vis_pipeline = Some(Self::create_post_pipeline(
+                device,
+                &self.post_layout,
+                &self.shader_module,
+                "fog_vis_pipeline",
+                "fs_fog_vis_mask",
+            ));
+        }
+    }
+
+    pub(super) fn ensure_fog_composite_pipeline(&mut self, device: &wgpu::Device) {
+        if self.fog_composite_pipeline.is_none() {
+            self.fog_composite_pipeline = Some(Self::create_post_pipeline(
+                device,
+                &self.post_layout,
+                &self.shader_module,
+                "fog_composite_pipeline",
+                "fs_fog_composite",
+            ));
+        }
+    }
+
+    pub(super) fn ensure_present_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+    ) {
+        if self.present_pipelines.contains_key(&surface_format) {
+            return;
+        }
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("present_stage_pipeline"),
+            layout: Some(&self.post_layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader_module,
+                entry_point: Some("vs_quad"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader_module,
+                entry_point: Some("fs_present_stage"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        self.present_pipelines.insert(surface_format, pipe);
+    }
+
+    /// Pre-compile interactive Frame #1 presentation & plane-clear pipelines (used on the
+    /// background `dmrun-compositor-init` thread so Frame #1 never stalls synchronously inside
+    /// `present_to_surface_view()` or `ensure_clear_transparent_pipeline()`).
+    pub fn prewarm_interactive_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+    ) {
+        self.ensure_present_pipeline(device, surface_format);
+        self.ensure_clear_transparent_pipeline_entry(device);
+    }
+
+    fn ensure_clear_transparent_pipeline_entry(&mut self, device: &wgpu::Device) {
+        self.world_pipelines
+            .entry("fs_clear_transparent")
+            .or_insert_with(|| {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("dmrun_clear_transparent_layout"),
+                    bind_group_layouts: &[],
+                    push_constant_ranges: &[],
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("dmrun_clear_transparent_pipeline"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader_module,
+                        entry_point: Some("vs_quad"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader_module,
+                        entry_point: Some("fs_clear_transparent"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: TARGET_FORMAT,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
+                })
+            });
+    }
+
     pub(super) fn ensure_blur_pipeline(&mut self, device: &wgpu::Device) {
         if self.blur_pipeline.is_none() {
             self.blur_pipeline = Some(Self::create_post_pipeline(
@@ -417,6 +532,83 @@ impl WgpuCompositor {
         memory_tier: GpuMemoryTier,
         dedicated_vram_mb: Option<u64>,
     ) -> Self {
+        Self::new_with_memory_tier_and_vram_inner(
+            device,
+            queue,
+            init_width,
+            init_height,
+            supports_view_formats,
+            memory_tier,
+            dedicated_vram_mb,
+            None,
+        )
+        .expect("uncancelled WgpuCompositor initialization must succeed")
+    }
+
+    /// Background-thread constructor with cooperative cancellation (`cancel` / `device_lost`) and
+    /// eager prewarming of `present_stage_pipeline` (`surface_format`) and `fs_clear_transparent`,
+    /// keeping the Win32/winit UI message pump 100% unblocked during shader compilation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_background_init(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        init_width: u32,
+        init_height: u32,
+        supports_view_formats: bool,
+        memory_tier: GpuMemoryTier,
+        dedicated_vram_mb: Option<u64>,
+        surface_format: wgpu::TextureFormat,
+        cancel: &std::sync::atomic::AtomicBool,
+        device_lost: &std::sync::atomic::AtomicBool,
+    ) -> Option<Self> {
+        let should_abort = || {
+            cancel.load(std::sync::atomic::Ordering::Acquire)
+                || device_lost.load(std::sync::atomic::Ordering::Acquire)
+        };
+        let mut comp = Self::new_with_memory_tier_and_vram_inner(
+            device,
+            queue,
+            init_width,
+            init_height,
+            supports_view_formats,
+            memory_tier,
+            dedicated_vram_mb,
+            Some((cancel, device_lost)),
+        )?;
+        if should_abort() {
+            return None;
+        }
+        comp.ensure_present_pipeline(device, surface_format);
+        if should_abort() {
+            return None;
+        }
+        comp.ensure_clear_transparent_pipeline_entry(device);
+        if should_abort() {
+            return None;
+        }
+        Some(comp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_memory_tier_and_vram_inner(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        init_width: u32,
+        init_height: u32,
+        supports_view_formats: bool,
+        memory_tier: GpuMemoryTier,
+        dedicated_vram_mb: Option<u64>,
+        abort_flags: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicBool)>,
+    ) -> Option<Self> {
+        let should_abort = || {
+            abort_flags.is_some_and(|(cancel, lost)| {
+                cancel.load(std::sync::atomic::Ordering::Acquire)
+                    || lost.load(std::sync::atomic::Ordering::Acquire)
+            })
+        };
+        if should_abort() {
+            return None;
+        }
         let is_constrained_gpu = memory_tier == GpuMemoryTier::Low;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("DMRun 3A Compositor WGSL"),
@@ -601,36 +793,43 @@ impl WgpuCompositor {
 
         let blend_states = Self::BLEND_STATES;
 
-        let atlas_pipelines = blend_states.map(|blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("mega_atlas_sprite_pipeline"),
-                layout: Some(&atlas_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_sprite_atlas"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
+        let mut atlas_pipelines_vec = Vec::with_capacity(blend_states.len());
+        for blend in blend_states {
+            if should_abort() {
+                return None;
+            }
+            atlas_pipelines_vec.push(device.create_render_pipeline(
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("mega_atlas_sprite_pipeline"),
+                    layout: Some(&atlas_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_sprite_atlas"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_sprite_atlas"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: TARGET_FORMAT,
+                            blend: Some(blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_sprite_atlas"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: TARGET_FORMAT,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            })
-        });
+            ));
+        }
+        let atlas_pipelines: [wgpu::RenderPipeline; 5] = atlas_pipelines_vec.try_into().ok()?;
 
         let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("post_pipeline_layout"),
@@ -638,41 +837,52 @@ impl WgpuCompositor {
             push_constant_ranges: &[],
         });
 
-        let plane_composite_pipelines = blend_states.map(|blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("plane_hw_composite_pipeline"),
-                layout: Some(&post_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_quad"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
+        let mut plane_composite_vec = Vec::with_capacity(blend_states.len());
+        for blend in blend_states {
+            if should_abort() {
+                return None;
+            }
+            plane_composite_vec.push(device.create_render_pipeline(
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("plane_hw_composite_pipeline"),
+                    layout: Some(&post_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_quad"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_composite"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: TARGET_FORMAT,
+                            blend: Some(blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_composite"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: TARGET_FORMAT,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            })
-        });
+            ));
+        }
+        let plane_composite_pipelines: [wgpu::RenderPipeline; 5] =
+            plane_composite_vec.try_into().ok()?;
 
-        // Only eagerly compile the 15 core pipelines required on every standard frame
-        // (5 atlas + 5 plane_composite + composite + alpha_mask + fog_vis + fog_composite + plane_color).
-        // The remaining 18 filter & transformed-relay pipelines compile lazily on first use,
-        // slashing DX12 cold-start shader compilation time by >50%.
+        // Only eagerly compile the 13 core pipelines required on every standard frame
+        // (5 atlas + 5 plane_composite + composite + alpha_mask + plane_color).
+        // Fog-of-war (`fog_vis`, `fog_composite`) and the 18 filter / transformed-relay pipelines
+        // compile lazily on first use, so players with `fog_of_war == false` pay 0 ms for FoW.
+        if should_abort() {
+            return None;
+        }
         let composite_pipeline = Self::create_post_pipeline(
             device,
             &post_layout,
@@ -680,6 +890,9 @@ impl WgpuCompositor {
             "composite_pipeline",
             "fs_composite",
         );
+        if should_abort() {
+            return None;
+        }
         let alpha_mask_pipeline = Self::create_post_pipeline(
             device,
             &post_layout,
@@ -687,26 +900,15 @@ impl WgpuCompositor {
             "alpha_mask_pipeline",
             "fs_alpha_mask",
         );
-        let fog_vis_pipeline = Self::create_post_pipeline(
-            device,
-            &post_layout,
-            &shader,
-            "fog_vis_pipeline",
-            "fs_fog_vis_mask",
-        );
-        let fog_composite_pipeline = Self::create_post_pipeline(
-            device,
-            &post_layout,
-            &shader,
-            "fog_composite_pipeline",
-            "fs_fog_composite",
-        );
 
         let plane_color_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("plane_color_pipeline_layout"),
             bind_group_layouts: &[&plane_color_bgl],
             push_constant_ranges: &[],
         });
+        if should_abort() {
+            return None;
+        }
         let plane_color_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("plane_color_pipeline"),
             layout: Some(&plane_color_layout),
@@ -843,7 +1045,10 @@ impl WgpuCompositor {
         let output_target =
             create_offscreen_target(device, "dmrun_viewport_out", w, h, supports_view_formats);
 
-        Self {
+        if should_abort() {
+            return None;
+        }
+        Some(Self {
             shader_module: shader,
             atlas_pipelines,
             plane_composite_pipelines,
@@ -851,8 +1056,8 @@ impl WgpuCompositor {
             composite_pipeline,
             alpha_mask_pipeline,
             rays_pipeline: None,
-            fog_vis_pipeline,
-            fog_composite_pipeline,
+            fog_vis_pipeline: None,
+            fog_composite_pipeline: None,
             plane_color_pipeline,
             color_filter_pipeline: None,
             blur_pipeline: None,
@@ -989,6 +1194,6 @@ impl WgpuCompositor {
             gtk_target: None,
             egui_texture_id: None,
             telemetry: RenderTelemetry::default(),
-        }
+        })
     }
 }

@@ -9,7 +9,8 @@ use crate::render::filters::{
     build_directional_blur_uniform, build_displace_uniform, build_drop_shadow_uniform,
     build_layer_filter_uniform, build_outline_uniform, build_rays_uniform, build_ripple_uniform,
     build_transformed_relay_uniform_aa, build_wave_uniform, compute_gaussian_kernel,
-    filter_origin_shift, parse_bloom_threshold,
+    filter_origin_shift, parse_bloom_threshold, sprite_source_filter_shift,
+    sprite_source_layer_shift,
 };
 use crate::render::maptext::{
     DEFAULT_MAPTEXT_CACHE_BYTES, DEFAULT_MAPTEXT_GLYPH_ATLAS_SIZE, LOW_VRAM_MAPTEXT_CACHE_BYTES,
@@ -737,8 +738,14 @@ struct MultiPlaneScratch {
     rendered_nonempty: HashMap<i32, usize>,
     named_target_slots: HashMap<String, usize>,
     named_target_origins: HashMap<String, [f32; 2]>,
+    /// Logical pivot (center) of rendered **sprite** `render_target`s inside their offscreen slot.
+    /// Plane-master render targets are absent from this map so filters distinguish full-viewport
+    /// plane targets from sprite-local targets (such as `makeHologram()`'s `*HoloScanline`).
+    named_target_pivots: HashMap<String, [f32; 2]>,
     sprite_target_names: BTreeSet<String>,
     referenced_source_names: HashSet<String>,
+    /// Live `render_source` names referenced by plane/group filters (`alpha`, `displace`, `layer`).
+    filter_referenced_source_names: HashSet<String>,
     sprite_target_slots: HashMap<String, usize>,
     rendered_sprite_targets: HashSet<String>,
     /// Top-level root units (single op or contiguous `KEEP_TOGETHER` / filtered group tree)
@@ -835,8 +842,8 @@ pub struct WgpuCompositor {
     composite_pipeline: wgpu::RenderPipeline,
     alpha_mask_pipeline: wgpu::RenderPipeline,
     rays_pipeline: Option<wgpu::RenderPipeline>,
-    fog_vis_pipeline: wgpu::RenderPipeline,
-    fog_composite_pipeline: wgpu::RenderPipeline,
+    fog_vis_pipeline: Option<wgpu::RenderPipeline>,
+    fog_composite_pipeline: Option<wgpu::RenderPipeline>,
     plane_color_pipeline: wgpu::RenderPipeline,
     color_filter_pipeline: Option<wgpu::RenderPipeline>,
     blur_pipeline: Option<wgpu::RenderPipeline>,
@@ -1263,37 +1270,7 @@ impl WgpuCompositor {
             compute_stage_present_rect([clamped_x, clamped_y, clamped_w, clamped_h], logical, &cfg)
         };
 
-        if !self.present_pipelines.contains_key(&surface_format) {
-            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("present_stage_pipeline"),
-                layout: Some(&self.post_layout),
-                vertex: wgpu::VertexState {
-                    module: &self.shader_module,
-                    entry_point: Some("vs_quad"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.shader_module,
-                    entry_point: Some("fs_present_stage"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            });
-            self.present_pipelines.insert(surface_format, pipe);
-        }
+        self.ensure_present_pipeline(device, surface_format);
 
         let out_w = self.output_target.width.max(1);
         let out_h = self.output_target.height.max(1);
@@ -4829,8 +4806,18 @@ impl WgpuCompositor {
                 // alpha == 1.0: drawing children directly into the parent/plane instanced batch
                 // is mathematically bit-identical and avoids 2 full-viewport offscreen passes per atom!
                 let inlined = try_inline_trivial_group(&mut frame.group, instances, cms);
-                let dst_items: &mut Vec<PlaneDrawItem> = if let Some(parent) = stack.last_mut() {
-                    &mut parent.group.items
+                let is_star_group = frame
+                    .group
+                    .target
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with('*'));
+                let dst_items: &mut Vec<PlaneDrawItem> = if !is_star_group {
+                    if let Some(parent) = stack.last_mut() {
+                        &mut parent.group.items
+                    } else {
+                        planes_seen.insert(frame.plane);
+                        plane_items.entry(frame.plane).or_default()
+                    }
                 } else {
                     planes_seen.insert(frame.plane);
                     plane_items.entry(frame.plane).or_default()
@@ -4883,6 +4870,7 @@ impl WgpuCompositor {
                                 .push(($blend_bucket, $idx..($idx + 1)));
                         }
                     } else if let Some(rt_name) = $target {
+                        let is_star_rt = rt_name.starts_with('*');
                         let wrap_size: [f32; 2] = $size;
                         let wrap = PlaneGroupItem {
                             alpha: 1.0,
@@ -4901,8 +4889,18 @@ impl WgpuCompositor {
                                 range: $idx..($idx + 1),
                             }],
                         };
-                        if let Some(top) = group_stack.last_mut() {
-                            top.group.items.push(PlaneDrawItem::Group(Box::new(wrap)));
+                        // Hoist `*` offscreen sprite targets to plane top-level so Pass 0 renders
+                        // them before same-plane `KEEP_TOGETHER` parents evaluate their filters
+                        // without consuming nested group recursion depth.
+                        if !is_star_rt {
+                            if let Some(top) = group_stack.last_mut() {
+                                top.group.items.push(PlaneDrawItem::Group(Box::new(wrap)));
+                            } else {
+                                self.scratch_plane_items
+                                    .entry(pl)
+                                    .or_default()
+                                    .push(PlaneDrawItem::Group(Box::new(wrap)));
+                            }
                         } else {
                             self.scratch_plane_items
                                 .entry(pl)
@@ -6734,9 +6732,12 @@ impl WgpuCompositor {
         );
         // Pass 1: Compact noise-free soft-ray visibility mask (`Fog` -> `FogVis`), skipped when unchanged.
         if self.fog_vis_cache_key != Some(vis_cache_key) {
+            self.ensure_fog_vis_pipeline(device);
             self.ensure_post_bg(device, BgTexKey::Fog, BgTexKey::Fog);
             let bg_mask = &self.cached_post_bgs[&(BgTexKey::Fog, BgTexKey::Fog)];
-            if let Some(vis_target) = self.fog_vis_target.as_ref() {
+            if let (Some(vis_target), Some(fog_vis_pipe)) =
+                (self.fog_vis_target.as_ref(), self.fog_vis_pipeline.as_ref())
+            {
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("dmrun_fog_vis_mask_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -6751,7 +6752,7 @@ impl WgpuCompositor {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                rpass.set_pipeline(&self.fog_vis_pipeline);
+                rpass.set_pipeline(fog_vis_pipe);
                 rpass.set_bind_group(0, bg_mask, &[offset]);
                 rpass.draw(0..4, 0..1);
                 *draw_calls += 1;
@@ -6760,9 +6761,14 @@ impl WgpuCompositor {
         }
 
         // Pass 2: Full-res scene + hardware-bilinear soft visibility composite (`src_key`, `FogVis` -> `dst_key`).
+        self.ensure_fog_composite_pipeline(device);
         self.ensure_post_bg_linear(device, src_key, BgTexKey::FogVis);
         let bg_comp = &self.cached_post_linear_bgs[&(src_key, BgTexKey::FogVis)];
         let dst_view = self.resolve_bg_tex_view(dst_key);
+        let fog_comp_pipe = self
+            .fog_composite_pipeline
+            .as_ref()
+            .expect("fog_composite_pipeline initialized");
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("dmrun_fog_composite_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -6777,7 +6783,7 @@ impl WgpuCompositor {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        rpass.set_pipeline(&self.fog_composite_pipeline);
+        rpass.set_pipeline(fog_comp_pipe);
         rpass.set_bind_group(0, bg_comp, &[offset]);
         rpass.draw(0..4, 0..1);
         *draw_calls += 1;
@@ -8523,6 +8529,11 @@ fn compute_group_logical_aabb(
             }
             PlaneDrawItem::Relay { .. } => return None,
             PlaneDrawItem::Group(child) => {
+                // `*` offscreen child targets never composite into their parent group and sit at
+                // `[0, 0]`; exclude them so they do not bloat the parent's scissor rect.
+                if child.target.as_deref().is_some_and(|t| t.starts_with('*')) {
+                    continue;
+                }
                 let child_box = compute_group_logical_aabb(child, instances)?;
                 if child_box[2] > child_box[0] && child_box[3] > child_box[1] {
                     union_aabb(&mut raw, child_box);
@@ -12349,5 +12360,382 @@ mod tests {
             PreparedStaticKind::PendingSprite { .. }
         ));
         assert_eq!(comp.unresolved_static_indices, vec![1]);
+    }
+
+    #[test]
+    fn ai_holopad_hologram_renders_blue_scanlined_figure_with_star_overlay_alpha_mask() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet("floor.dmi", 32, 32, [20, 20, 20, 255]));
+        assets.insert_sheet(make_solid_sheet("ai_holo.dmi", 32, 32, [255, 255, 255, 255]));
+        // Build a 32x32 scanline sheet: even rows opaque (alpha=255), odd rows transparent (alpha=0).
+        let mut scan_px = vec![0u8; 32 * 32 * 4];
+        for y in 0..32 {
+            if y % 2 == 0 {
+                for x in 0..32 {
+                    let i = (y * 32 + x) * 4;
+                    scan_px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let mut scan_states = HashMap::new();
+        scan_states.insert(
+            "scanline".to_string(),
+            crate::scene::dmi::DmiState {
+                name: "scanline".to_string(),
+                dirs: 1,
+                frames: 1,
+                delays: vec![1.0],
+                rewind: false,
+                loop_count: 0,
+                movement: false,
+                first_frame: 0,
+            },
+        );
+        assets.insert_sheet(crate::scene::DecodedSpriteSheet {
+            path: "effects.dmi".to_string(),
+            width: 32,
+            height: 32,
+            rgba: scan_px,
+            meta: crate::scene::dmi::DmiMetadata {
+                version: "4.0".to_string(),
+                width: 32,
+                height: 32,
+                states: scan_states,
+                total_frames: 1,
+            },
+        });
+
+        // Center tile (1,1) maps to logical [32..64, 32..64], NOT [0..32, 0..32]!
+        // Before the sprite render_source alignment fix, `*HoloScanline 0` rendered at [0..32, 0..32]
+        // while `fs_alpha_mask` sampled [32..64, 32..64] (alpha == 0), erasing the entire hologram.
+        let holo_color = WireColor::Matrix(
+            [
+                125.0 / 255.0, 0.0, 0.0, 0.0,
+                0.0, 180.0 / 255.0, 0.0, 0.0,
+                0.0, 0.0, 225.0 / 255.0, 0.0,
+                0.0, 0.0, 0.0, 127.0 / 255.0,
+                0.0, 0.0, 0.0, 0.0,
+            ]
+            .into_iter()
+            .map(crate::protocol::WireColorEntry::Num)
+            .collect(),
+        );
+        let hologram = AtomRow {
+            id: 500,
+            x: 1,
+            y: 1,
+            rank: 2,
+            name: "AI".into(),
+            app: Arc::new(App {
+                i: Some("ai_holo.dmi".into()),
+                s: Some("".into()),
+                l: Some(5.0),
+                p: Some(-3),
+                f: Some(32), // KEEP_TOGETHER
+                rt: Some("HOLOGRAM 0".into()),
+                filters: Some(vec![
+                    AppearanceFilter {
+                        filter_type: Some("color".into()),
+                        color: Some(holo_color),
+                        space: Some(0),
+                        ..Default::default()
+                    },
+                    AppearanceFilter {
+                        filter_type: Some("alpha".into()),
+                        render_source: Some("*HoloScanline 0".into()),
+                        ..Default::default()
+                    },
+                ]),
+                o: Some(vec![App {
+                    i: Some("effects.dmi".into()),
+                    s: Some("scanline".into()),
+                    l: Some(2.0),
+                    p: Some(-4),
+                    f: Some(8), // RESET_TRANSFORM
+                    rt: Some("*HoloScanline 0".into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let mut floor = make_tile_atom(1, 1, 1, "floor.dmi", None);
+        Arc::make_mut(&mut floor.app).p = Some(-4);
+        let mut view = make_3x3_view(vec![floor, hologram]);
+        view.pipeline = true;
+        view.screen.push(test_master(App {
+            p: Some(-4),
+            ..Default::default()
+        }));
+        view.screen.push(test_master(App {
+            p: Some(-3),
+            ..Default::default()
+        }));
+
+        let (w, h, rgba) = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view,
+            1,
+            &mut CameraFollow::new(false),
+            &assets,
+            &RenderSettings::default(),
+            0.0,
+            0.0,
+        );
+        // Inspect center tile [32..64, 32..64]: scanline-on rows must show blue-tinted hologram
+        // blended over the [20, 20, 20] floor (B > G > R >> 20), while scanline-off rows stay [20, 20, 20].
+        assert_eq!((w, h), (96, 96));
+        let mut lit_rows = 0usize;
+        let mut dark_rows = 0usize;
+        for y in 32..64 {
+            let i = ((y * w + 48) * 4) as usize;
+            let [r, g, b, _a] = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
+            if b > 80 && b > g && g > r && r > 40 {
+                lit_rows += 1;
+            } else if r.abs_diff(20) <= 2 && g.abs_diff(20) <= 2 && b.abs_diff(20) <= 2 {
+                dark_rows += 1;
+            }
+        }
+        assert_eq!(lit_rows, 16, "expected 16 visible blue scanline rows on hologram");
+        assert_eq!(dark_rows, 16, "expected 16 masked-out scanline gap rows on hologram");
+    }
+
+    #[test]
+    fn fog_wgsl_has_single_trace_fog_ray_call_site_to_prevent_fxc_inlining_explosion() {
+        // DX12 FXC SM 5.1 inlines all HLSL functions and unrolls constant loops.
+        // Multiple syntactic call sites to `sample_soft_fog_vis` / `trace_fog_ray` exploded
+        // `fs_fog_vis_mask` into ~127 copies of the 64-step DDA loop (196s compile freeze!).
+        let count_calls = |ident: &str| -> usize {
+            let def_pat = format!("fn {ident}(");
+            let call_pat = format!("{ident}(");
+            let total = SHADERS_WGSL.matches(&call_pat).count();
+            let defs = SHADERS_WGSL.matches(&def_pat).count();
+            assert_eq!(defs, 1, "expected exactly 1 definition of `{ident}`");
+            total.saturating_sub(defs)
+        };
+        assert_eq!(
+            count_calls("trace_fog_ray"),
+            1,
+            "trace_fog_ray must have exactly 1 syntactic call site in shaders.wgsl"
+        );
+        assert_eq!(
+            count_calls("eye_aperture_origin"),
+            1,
+            "eye_aperture_origin must have exactly 1 syntactic call site in shaders.wgsl"
+        );
+        assert_eq!(
+            count_calls("sample_soft_fog_vis"),
+            1,
+            "sample_soft_fog_vis must have exactly 1 syntactic call site in shaders.wgsl"
+        );
+        assert!(
+            !SHADERS_WGSL.contains("fn fog_integrate_span("),
+            "fog_integrate_span must remain folded into sample_soft_fog_vis single-call loop"
+        );
+    }
+
+    #[test]
+    fn fog_pipelines_compile_lazily_and_background_init_prewarms_and_cancels() {
+        use std::sync::atomic::AtomicBool;
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+
+        // 1. Standard construction must keep fog pipelines lazy (`None`) so `fog_of_war == false`
+        //    pays 0 ms for FoW shader compilation.
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 160, 160);
+        assert!(comp.fog_vis_pipeline.is_none());
+        assert!(comp.fog_composite_pipeline.is_none());
+
+        // 2. Rendering a `fog_of_war == false` frame must NOT compile FoW pipelines.
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet("fow_tile.dmi", 32, 32, [210, 210, 210, 255]));
+        let mut atoms = Vec::new();
+        let cols = 5usize;
+        let rows = 5usize;
+        let mut opaque_nibbles = vec![0u8; (cols * rows).div_ceil(4)];
+        let mut turf_nibbles = vec![0u8; (cols * rows).div_ceil(4)];
+        let set_bit = |nibbles: &mut [u8], tx: usize, ty: usize| {
+            let idx = ty * cols + tx;
+            nibbles[idx >> 2] |= 1u8 << (idx & 3);
+        };
+        // Wall at (3, 1..=3), movable-opaque smoke at (1, 2), eye at (2, 2).
+        for wy in 1..=3 {
+            set_bit(&mut opaque_nibbles, 3, wy);
+            set_bit(&mut turf_nibbles, 3, wy);
+        }
+        set_bit(&mut opaque_nibbles, 1, 2); // movable-opaque only (smoke)
+        let mut next_id = 1u64;
+        for ty in 0..5i32 {
+            for tx in 0..5i32 {
+                atoms.push(make_tile_atom(next_id, tx, ty, "fow_tile.dmi", None));
+                next_id += 1;
+            }
+        }
+        let to_hex = |n: &[u8]| -> String {
+            n.iter()
+                .map(|&v| char::from_digit(u32::from(v), 16).unwrap())
+                .collect()
+        };
+        let view = DecodedView {
+            is_delta: false,
+            mob_id: None,
+            eye_id: None,
+            eye_step: Some([0.0, 0.0]),
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: Some(to_hex(&opaque_nibbles)),
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: Some(to_hex(&turf_nibbles)),
+            sight_flags: 0,
+            cx: 2,
+            cy: 2,
+            cz: Some(1),
+            rx: 2,
+            ry: 2,
+            wt: Some(0.0),
+            tl: 0.5,
+            pipeline: false,
+            atoms,
+            screen: vec![],
+        };
+        let mut cam = CameraFollow::new(false);
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = false;
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 0.0, 0.0);
+        assert!(
+            comp.fog_vis_pipeline.is_none() && comp.fog_composite_pipeline.is_none(),
+            "fog pipelines must stay uncompiled when fog_of_war == false"
+        );
+
+        // 3. First `fog_of_war == true` frame compiles both pipelines lazily and shades correctly:
+        //    eye (2,2), smoke tile (1,2), and front wall face (3,2) stay lit; occluded (4,2) is dark.
+        settings.fog_of_war = true;
+        let (w, h, rgba) = render_and_readback_rgba(
+            &gpu,
+            &mut comp,
+            &view,
+            2,
+            &mut cam,
+            &assets,
+            &settings,
+            16.0,
+            0.0,
+        );
+        assert!(comp.fog_vis_pipeline.is_some());
+        assert!(comp.fog_composite_pipeline.is_some());
+        let sample = |tx: i32, ty: i32| -> [u8; 4] {
+            let u = (tx as f32 + 0.5) / 5.0;
+            let v = 1.0 - (ty as f32 + 0.5) / 5.0;
+            let px = ((u * w as f32) as u32).min(w - 1);
+            let py = ((v * h as f32) as u32).min(h - 1);
+            let o = ((py * w + px) * 4) as usize;
+            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+        };
+        let eye_px = sample(2, 2);
+        let smoke_px = sample(1, 2);
+        let wall_px = sample(3, 2);
+        let occluded_px = sample(4, 2);
+        assert!(eye_px[0] > 140, "eye tile must stay lit; got {eye_px:?}");
+        assert!(smoke_px[0] > 140, "movable-opaque smoke tile must stay visible; got {smoke_px:?}");
+        assert!(wall_px[0] > 100, "front-facing solid wall tile must stay visible; got {wall_px:?}");
+        assert!(occluded_px[0] < 35, "tile behind solid wall must be occluded; got {occluded_px:?}");
+
+        // 4. Background init respects cancel / device_lost immediately and prewarms present + clear.
+        let cancelled = AtomicBool::new(true);
+        let not_lost = AtomicBool::new(false);
+        assert!(
+            WgpuCompositor::new_for_background_init(
+                &gpu.device,
+                &gpu.queue,
+                160,
+                160,
+                gpu.supports_view_formats,
+                gpu.info.memory_tier(),
+                gpu.info.dedicated_vram_mb,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                &cancelled,
+                &not_lost,
+            )
+            .is_none(),
+            "cancelled background init must abort immediately"
+        );
+        let not_cancelled = AtomicBool::new(false);
+        let lost = AtomicBool::new(true);
+        assert!(
+            WgpuCompositor::new_for_background_init(
+                &gpu.device,
+                &gpu.queue,
+                160,
+                160,
+                gpu.supports_view_formats,
+                gpu.info.memory_tier(),
+                gpu.info.dedicated_vram_mb,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                &not_cancelled,
+                &lost,
+            )
+            .is_none(),
+            "device-lost background init must abort immediately"
+        );
+
+        let dev = gpu.device.clone();
+        let queue = gpu.queue.clone();
+        let svf = gpu.supports_view_formats;
+        let tier = gpu.info.memory_tier();
+        let vram = gpu.info.dedicated_vram_mb;
+        let bg_comp = std::thread::Builder::new()
+            .name("dmrun-compositor-init-test".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let c = AtomicBool::new(false);
+                let l = AtomicBool::new(false);
+                WgpuCompositor::new_for_background_init(
+                    &dev,
+                    &queue,
+                    160,
+                    160,
+                    svf,
+                    tier,
+                    vram,
+                    wgpu::TextureFormat::Bgra8UnormSrgb,
+                    &c,
+                    &l,
+                )
+            })
+            .expect("spawn bg init test thread")
+            .join()
+            .expect("join bg init test thread")
+            .expect("bg init must succeed when not cancelled");
+        assert!(
+            bg_comp
+                .present_pipelines
+                .contains_key(&wgpu::TextureFormat::Bgra8UnormSrgb),
+            "background init must prewarm present_stage_pipeline for the swapchain format"
+        );
+        assert!(
+            bg_comp.world_pipelines.contains_key("fs_clear_transparent"),
+            "background init must prewarm fs_clear_transparent pipeline"
+        );
+        assert!(
+            bg_comp.fog_vis_pipeline.is_none() && bg_comp.fog_composite_pipeline.is_none(),
+            "background init must keep fog pipelines lazy"
+        );
     }
 }

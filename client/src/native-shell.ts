@@ -38,7 +38,7 @@ import {
   warmRejoinPlan, watchWarmRound, admissionNotice, pausedRetryMessage, type AdmissionNotice, showLastFrame, clampSidebarWidth, labelControl,
   latencyLevel, setLocale, text, type InputMode,
 } from './shell.js';
-import { parseWinsetParams, skinCommandLines, skinControlDefaults, type Skin } from './skin.js';
+import { parseWinsetParams, skinCommandLines, skinControlDefaults, skinFlag, type Skin } from './skin.js';
 import { invalidateSprites, TILE } from './sprites.js';
 
 export { NativeBridge, bridgeWsUrl, readBridgeToken } from './native-bridge.js';
@@ -3421,6 +3421,10 @@ export class NativeShell extends InGameShellController {
   }
 
   // ---------- Secondary maps (<ByondUi type="map"> / character_preview_map) ----------
+
+  protected wantsMapContextMenu(e: MouseEvent): boolean {
+    return this.popupMenusEnabled && (e.shiftKey || !skinFlag(this.skinWinget('map', 'right-click'), false));
+  }
 
   handleSubmapOps(maps: Record<string, SubmapBatch>): void {
     this.subBatches.clear();
