@@ -4155,3 +4155,55 @@ test('Workshop remote switcher, Operator fleet World Builder attach, and embedde
   );
   assert.equal(document.getElementById('dm-studio-embed-workspace')?.textContent, 'studio.spacestation14cn.com');
 });
+
+test('native play button shows instant launching feedback and resets on completion toast or auth modal', (t) => {
+  const { document } = setupDom(t);
+  const sent = [];
+  const app = new LauncherApp({
+    doc: document,
+    mount: document.getElementById('mount'),
+    locale: 'zh-Hans',
+    heroRotateIntervalMs: 0,
+    adapter: new NativeLauncherAdapter((msg) => sent.push(msg)),
+  });
+  t.after(() => app.dispose());
+
+  app.applyLauncherState({
+    t: 'launcher_state',
+    directory: {
+      servers: [
+        { id: 's1', name: 'TG Station CN', address: 'https://tg.example.org', online: true, players: 42 },
+      ],
+    },
+  });
+
+  const heroBtn = document.getElementById('dm-hero-play');
+  assert.ok(heroBtn);
+  assert.equal(heroBtn.textContent, '进入空间站');
+  assert.equal(heroBtn.dataset.launching, 'false');
+
+  heroBtn.click();
+  assert.equal(heroBtn.textContent, '正在启动…');
+  assert.equal(heroBtn.dataset.launching, 'true');
+  assert.equal(heroBtn.getAttribute('aria-busy'), 'true');
+  assert.ok(heroBtn.classList.contains('is-launching'));
+  assert.ok(sent.some((m) => m.action === 'launcher_launch_game' && m.payload?.address === 'https://tg.example.org'));
+
+  // Progress info toasts keep the launching feedback active while preflight / passport exchange run.
+  app.showToast('正在连接站点…', 'info', 4000);
+  assert.equal(heroBtn.textContent, '正在启动…');
+  assert.equal(heroBtn.dataset.launching, 'true');
+
+  // Completion toast resets the button cleanly.
+  app.showToast('已启动独立游戏窗口：TG Station CN', 'success', 3500);
+  assert.equal(heroBtn.textContent, '进入空间站');
+  assert.equal(heroBtn.dataset.launching, 'false');
+  assert.equal(heroBtn.getAttribute('aria-busy'), null);
+
+  // Clicking again and receiving an auth prompt also resets launching state.
+  heroBtn.click();
+  assert.equal(heroBtn.textContent, '正在启动…');
+  app.applyAuthFeedback({ address: 'https://tg.example.org', message: '请先登录', isError: false, openModal: true });
+  assert.equal(heroBtn.textContent, '进入空间站');
+  assert.equal(heroBtn.dataset.launching, 'false');
+});

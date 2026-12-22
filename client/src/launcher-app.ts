@@ -327,6 +327,8 @@ export class LauncherApp {
   private readonly toastEl: HTMLDivElement;
   private toastTimer: ReturnType<typeof setTimeout> | undefined;
   private probeToast?: { endpoint: string; previous?: ServerProbeItem };
+  private launchingAddress: string | null = null;
+  private launchingResetTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(options: LauncherAppOptions) {
     this.options = options;
@@ -1382,6 +1384,9 @@ export class LauncherApp {
       this.hideToast();
     }
     if (this.directProbePending && this.getProbeFor(this.directProbePending)) this.directProbePending = '';
+    if (this.launchingAddress && next.ssoPending) {
+      this.clearLaunchingState();
+    }
     this.render(true);
     if (loaded && previous.loading && this.recoveringDirectory) this.showToast(this.t('dirRecovered'), 'success');
     if (!next.directory?.loading) this.recoveringDirectory = Boolean(next.directory?.error);
@@ -1556,6 +1561,9 @@ export class LauncherApp {
 
   showToast(message: string, severity: ToastSeverity = 'info', ttlMs = 4200): void {
     this.probeToast = undefined;
+    if (this.launchingAddress && severity !== 'info') {
+      this.clearLaunchingState();
+    }
     this.toastEl.replaceChildren();
     const msg = this.doc.createElement('span');
     msg.className = 'dm-ltoast-text';
@@ -1660,6 +1668,9 @@ export class LauncherApp {
   }
 
   applyAuthFeedback(msg: LauncherAuthFeedbackMsg): void {
+    if (msg.openModal || msg.isError) {
+      this.clearLaunchingState();
+    }
     const formatted = this.formatAuthFeedbackMessage(msg);
     if (msg.closeModal) {
       if (this.authModalAddress !== null) {
@@ -1686,6 +1697,7 @@ export class LauncherApp {
   }
 
   openAuthModal(address: string): void {
+    this.clearLaunchingState();
     const target = normalizeHttpBase(address) || address.trim();
     this.openMenu = null;
     this.quickOpen = false;
@@ -1869,6 +1881,63 @@ export class LauncherApp {
     return admissionClosed(this.getProbeFor(address)) ? address : undefined;
   }
 
+  private normalizeLaunchKey(address: string): string {
+    return normalizeHttpBase(address) || address.trim();
+  }
+
+  private isAddressLaunching(address: string): boolean {
+    if (!this.launchingAddress) return false;
+    const key = this.normalizeLaunchKey(address);
+    return !!key && key === this.launchingAddress;
+  }
+
+  private beginLaunchingState(address: string): void {
+    if (this.adapter.mode !== 'native') return;
+    const key = this.normalizeLaunchKey(address);
+    if (!key) return;
+    this.launchingAddress = key;
+    clearTimeout(this.launchingResetTimer);
+    this.launchingResetTimer = setTimeout(() => {
+      if (!this.disposed) this.clearLaunchingState();
+    }, 8000);
+    this.syncLaunchingButtons();
+  }
+
+  private clearLaunchingState(): void {
+    clearTimeout(this.launchingResetTimer);
+    this.launchingResetTimer = undefined;
+    if (this.launchingAddress === null) return;
+    this.launchingAddress = null;
+    this.syncLaunchingButtons();
+  }
+
+  private syncLaunchingButtons(): void {
+    if (this.adapter.mode !== 'native') return;
+    const heroBtn = this.bodyEl.querySelector<HTMLButtonElement>('#dm-hero-play');
+    if (heroBtn && heroBtn.dataset.stationAddress && heroBtn.dataset.closedEndpoint !== 'true') {
+      const launching = this.isAddressLaunching(heroBtn.dataset.stationAddress);
+      const txtEl = heroBtn.querySelector<HTMLElement>('.dm-hero-play-label');
+      if (txtEl) {
+        txtEl.textContent = launching ? this.t('launching') : this.t('playStation');
+      }
+      heroBtn.classList.toggle('is-launching', launching);
+      heroBtn.dataset.launching = launching ? 'true' : 'false';
+      if (launching) heroBtn.setAttribute('aria-busy', 'true');
+      else heroBtn.removeAttribute('aria-busy');
+    }
+    const cardBtns = this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-station-action="play-native"]');
+    for (const btn of cardBtns) {
+      const addr = btn.dataset.stationAddress;
+      if (!addr || btn.dataset.closedEndpoint === 'true') continue;
+      const launching = this.isAddressLaunching(addr);
+      btn.textContent = this.t(launching ? 'launching' : 'play');
+      btn.classList.toggle('is-launching', launching);
+      btn.dataset.launching = launching ? 'true' : 'false';
+      if (launching) btn.setAttribute('aria-busy', 'true');
+      else btn.removeAttribute('aria-busy');
+    }
+  }
+
   // Recheck current state even for a focused palette item held across host updates.
   // A refresh must never queue a login, even if the next probe says the server opened.
   private launchOrRefresh(opts: Parameters<LauncherHostAdapter['launchGame']>[0], refresh?: string): void {
@@ -1889,6 +1958,7 @@ export class LauncherApp {
       this.adapter.probeServer(endpoint);
       return;
     }
+    this.beginLaunchingState(opts.address);
     this.adapter.launchGame(opts);
   }
 
@@ -2791,11 +2861,27 @@ export class LauncherApp {
       playBtn.id = 'dm-hero-play';
       playBtn.type = 'button';
       playBtn.className = 'dm-btn dm-btn-primary dm-hero-cta';
+      playBtn.dataset.stationAddress = heroStation.httpBase || heroStation.address;
+      playBtn.dataset.closedEndpoint = heroStation.closedEndpoint ? 'true' : 'false';
+      const heroLaunching =
+        this.adapter.mode === 'native' &&
+        !heroStation.closedEndpoint &&
+        this.isAddressLaunching(heroStation.httpBase || heroStation.address);
       const playIco = this.doc.createElement('span');
       playIco.style.display = 'inline-flex';
       this.setIcon(playIco, heroStation.closedEndpoint ? ICONS.refresh : ICONS.play);
       const playTxt = this.doc.createElement('span');
-      playTxt.textContent = heroStation.closedEndpoint ? this.t('refresh') : this.adapter.mode === 'web' ? this.t('playBrowser') : this.t('playStation');
+      playTxt.className = 'dm-hero-play-label';
+      playTxt.textContent = heroStation.closedEndpoint
+        ? this.t('refresh')
+        : this.adapter.mode === 'web'
+          ? this.t('playBrowser')
+          : heroLaunching
+            ? this.t('launching')
+            : this.t('playStation');
+      playBtn.classList.toggle('is-launching', heroLaunching);
+      playBtn.dataset.launching = heroLaunching ? 'true' : 'false';
+      if (heroLaunching) playBtn.setAttribute('aria-busy', 'true');
       playBtn.append(playIco, playTxt);
       if (this.adapter.mode === 'web' && !heroStation.webUrl && !heroStation.closedEndpoint) {
         playBtn.disabled = true;
@@ -4131,6 +4217,7 @@ export class LauncherApp {
       setIcon: (el, svg) => this.setIcon(el, svg),
       openAuthModal: address => this.openAuthModal(address),
       launch: (opts, refresh) => this.launchOrRefresh(opts, refresh),
+      isLaunching: station => this.isAddressLaunching(station.httpBase || station.address),
       select: (station, pin) => {
         this.selectedAddress = station.httpBase || station.address;
         if (pin) {
@@ -7142,6 +7229,7 @@ export class LauncherApp {
     this.stopHeroRotation();
     this.adapter.dispose?.();
     clearTimeout(this.toastTimer);
+    clearTimeout(this.launchingResetTimer);
     this.listeners.abort();
     this.root.remove();
   }

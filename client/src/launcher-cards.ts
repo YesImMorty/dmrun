@@ -13,6 +13,7 @@ export interface CardContext {
   openAuthModal: (address: string) => void;
   launch: (opts: Parameters<LauncherHostAdapter['launchGame']>[0], refresh?: string) => void;
   select: (station: UnifiedStation, pin: boolean) => void;
+  isLaunching?: (station: UnifiedStation) => boolean;
 }
 
 const rendered = new WeakMap<HTMLElement, string>();
@@ -51,6 +52,17 @@ export function syncStationCards(
     card.classList.toggle('selected', current);
     if (current) card.setAttribute('aria-current', 'true');
     else card.removeAttribute('aria-current');
+    if (!ribbon && view.adapter.mode === 'native') {
+      const playBtn = card.querySelector<HTMLButtonElement>('[data-station-action="play-native"]');
+      if (playBtn && !st.closedEndpoint) {
+        const launching = view.isLaunching?.(st) ?? false;
+        playBtn.textContent = view.t(launching ? 'launching' : 'play');
+        playBtn.classList.toggle('is-launching', launching);
+        playBtn.dataset.launching = launching ? 'true' : 'false';
+        if (launching) playBtn.setAttribute('aria-busy', 'true');
+        else playBtn.removeAttribute('aria-busy');
+      }
+    }
     if (card !== cursor) parent.insertBefore(card, cursor);
     cursor = card.nextElementSibling;
   }
@@ -237,8 +249,15 @@ export function buildStationCard(view: CardContext, st: UnifiedStation): HTMLEle
     }
     const playB = view.doc.createElement('button');
     playB.type = 'button';
+    playB.dataset.stationAction = 'play-native';
+    playB.dataset.stationAddress = st.httpBase || st.address;
+    playB.dataset.closedEndpoint = st.closedEndpoint ? 'true' : 'false';
     playB.className = 'dm-btn dm-btn-primary dm-btn-sm';
-    playB.textContent = view.t(st.closedEndpoint ? 'refresh' : 'play');
+    const launching = !st.closedEndpoint && (view.isLaunching?.(st) ?? false);
+    playB.textContent = view.t(st.closedEndpoint ? 'refresh' : launching ? 'launching' : 'play');
+    playB.classList.toggle('is-launching', launching);
+    playB.dataset.launching = launching ? 'true' : 'false';
+    if (launching) playB.setAttribute('aria-busy', 'true');
     playB.addEventListener('click', () => {
       view.select(st, false);
       view.launch({ address: st.address, title: st.name }, st.closedEndpoint);

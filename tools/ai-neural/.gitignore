@@ -1,0 +1,7 @@
+checkpoints/*.pt
+checkpoints/*.onnx
+checkpoints/*.onnx.data
+checkpoints/*.json
+data/
+__pycache__/
+*.pyc

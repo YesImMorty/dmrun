@@ -1820,6 +1820,18 @@ impl WebViewHost {
         self.apply_winset_opts(trimmed_ctrl, &opts);
     }
 
+    fn emit_escape_menu_lifecycle(&self, key: &str, opened: bool) {
+        let wire_id = self
+            .windows
+            .get(key)
+            .and_then(|w| extract_tgui_window_id_meta(&w.prepared_html))
+            .unwrap_or_else(|| "escape_menu".to_string());
+        let action = if opened { "opened" } else { "closed" };
+        let _ = self.ipc_tx.send(WebViewAction::Topic(format!(
+            "?tgui=1&window_id={wire_id}&type=action&payload=%7B%22action%22%3A%22{action}%22%7D"
+        )));
+    }
+
     fn apply_winset_opts(&mut self, control: &str, opts: &HashMap<String, String>) {
         let lower = control.trim().to_ascii_lowercase();
         let leaf = lower.rsplit('.').next().unwrap_or(&lower).to_string();
@@ -1889,6 +1901,12 @@ impl WebViewHost {
             self.ensure_companion_started();
         }
         if !self.is_native_host_active() {
+            // In egui fallback / headless mode there is no JS `EscapeMenu.tsx` runtime to send
+            // `action: "opened"` / `"closed"` back to `/datum/escape_menu`, which would leave
+            // `SSescape_menu` paused and `serverTime`/`shiftTime` frozen at initial connect time.
+            if prev_visible != new_visible && is_escape_menu_id(&target_key) {
+                self.emit_escape_menu_lifecycle(&target_key, new_visible);
+            }
             return;
         }
 
@@ -1921,6 +1939,8 @@ impl WebViewHost {
 
     pub fn close_window(&mut self, id: &str) -> Option<WebViewAction> {
         let key = self.resolve_window_key(id).unwrap_or_else(|| id.to_string());
+        let was_hosted = self.native_hosted_windows.contains(&key);
+        let was_visible = self.windows.get(&key).is_some_and(|w| w.visible);
         let result = if let Some(w) = self.windows.get_mut(&key) {
             w.visible = false;
             if let Some(cmd) = w.on_close_command.clone().filter(|s| !s.trim().is_empty()) {
@@ -1937,6 +1957,9 @@ impl WebViewHost {
         } else {
             None
         };
+        if was_visible && !was_hosted && is_escape_menu_id(&key) {
+            self.emit_escape_menu_lifecycle(&key, false);
+        }
         self.pending_js.remove(&key);
         self.tgui_ready_sent.remove(&key.to_ascii_lowercase());
         self.explicit_visibility.remove(&key.to_ascii_lowercase());
@@ -2049,6 +2072,12 @@ pub fn is_full_size_lobby_id(id: &str) -> bool {
     let lower = id.trim().to_ascii_lowercase();
     let leaf = lower.rsplit('.').next().unwrap_or(&lower);
     matches!(leaf, "title_browser" | "nova_title_browser" | "escape_menu")
+}
+
+fn is_escape_menu_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit('.').next().unwrap_or(&lower);
+    leaf == "escape_menu"
 }
 
 fn resolve_window_dimensions(requested: Option<(f32, f32)>, full_size_lobby: bool) -> (f32, f32) {
@@ -3797,5 +3826,78 @@ mod tests {
         let w1 = wv.get("tgui-window-1").unwrap();
         assert_eq!(w1.tgui_interface.as_deref(), Some("HotkeysHelp"));
         assert_eq!(w1.title, "HotkeysHelp");
+    }
+
+    #[test]
+    fn escape_menu_fallback_emits_opened_and_closed_lifecycle_and_refreshes_time() {
+        let mut wv = WebViewHost::new();
+        wv.open_or_update(
+            "window=escape_menu;titlebar=0",
+            r#"<html><head><meta id="tgui:windowId" content="escape_menu" /><script src="tgui-escape-menu.bundle.js"></script></head><body></body></html>"#,
+        );
+        let _ = wv.drain_actions();
+
+        // Initial connect-time `init` arrives while hidden.
+        assert!(wv.dispatch_window_js(
+            "escape_menu:update",
+            r#"{"type":"init","payload":{"stationName":"天关13","serverTime":"15:47:21","shiftTime":"02:00:26"}}"#
+        ));
+        assert!(!wv.is_window_visible("escape_menu"));
+        assert!(wv.drain_actions().is_empty());
+
+        // Opening escape_menu in fallback mode MUST notify `/datum/escape_menu` (`action: "opened"`)
+        // so `send_init()` + `START_PROCESSING(SSescape_menu)` refresh `serverTime`/`shiftTime`!
+        wv.apply_winset("mapwindow.escape_menu", "is-visible=true");
+        assert!(wv.is_window_visible("escape_menu"));
+        assert_eq!(
+            wv.drain_actions(),
+            vec![WebViewAction::Topic(
+                "?tgui=1&window_id=escape_menu&type=action&payload=%7B%22action%22%3A%22opened%22%7D"
+                    .into()
+            )]
+        );
+
+        // Repeated `is-visible=true` while already open must not spam duplicate `opened`.
+        wv.apply_winset("mapwindow.escape_menu", "is-visible=true");
+        assert!(wv.drain_actions().is_empty());
+
+        // Live `state` tick updates `serverTime` & `shiftTime` without resetting static keys.
+        assert!(wv.dispatch_window_js(
+            "escape_menu:update",
+            r#"{"type":"state","payload":{"serverTime":"16:17:20","shiftTime":"02:30:25"}}"#
+        ));
+        let data = wv.get("escape_menu").unwrap().tgui_data.as_ref().unwrap();
+        assert_eq!(data["stationName"], "天关13");
+        assert_eq!(data["serverTime"], "16:17:20");
+        assert_eq!(data["shiftTime"], "02:30:25");
+
+        // Closing via `close_window` emits `action: "closed"` so `SSescape_menu` stops ticking.
+        let _ = wv.close_window("escape_menu");
+        assert!(!wv.is_window_visible("escape_menu"));
+        assert_eq!(
+            wv.drain_actions(),
+            vec![WebViewAction::Topic(
+                "?tgui=1&window_id=escape_menu&type=action&payload=%7B%22action%22%3A%22closed%22%7D"
+                    .into()
+            )]
+        );
+
+        // Re-opening and closing via `.winset is-visible=false` also emits `opened` then `closed`.
+        wv.apply_winset("mapwindow.escape_menu", "is-visible=true");
+        assert_eq!(
+            wv.drain_actions(),
+            vec![WebViewAction::Topic(
+                "?tgui=1&window_id=escape_menu&type=action&payload=%7B%22action%22%3A%22opened%22%7D"
+                    .into()
+            )]
+        );
+        wv.apply_winset("mapwindow.escape_menu", "is-visible=false");
+        assert_eq!(
+            wv.drain_actions(),
+            vec![WebViewAction::Topic(
+                "?tgui=1&window_id=escape_menu&type=action&payload=%7B%22action%22%3A%22closed%22%7D"
+                    .into()
+            )]
+        );
     }
 }

@@ -642,6 +642,15 @@ body:is([data-launcher-mode="web"], [data-native-mode]) {
   border-color: transparent;
   filter: brightness(1.08);
 }
+.dm-btn-primary.is-launching {
+  filter: brightness(0.95);
+  cursor: progress;
+  animation: dm-launch-pulse 1.1s ease-in-out infinite;
+}
+@keyframes dm-launch-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.78; }
+}
 .dm-launcher-root :is(button, [role="button"], a):focus-visible {
   outline: 2px solid var(--accent-warm);
   outline-offset: 2px;

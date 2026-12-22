@@ -180,7 +180,7 @@ impl DmrunApp {
             }
         }
         match DesktopSsoListener::start_with_origins(self.rt.handle(), &ep.http_base, &origins) {
-            Ok(listener) => {
+            Ok(mut listener) => {
                 let url = if let Some(p) = &provider {
                     listener.build_provider_url(p, &ep.http_base, sso_action)
                 } else {
@@ -194,7 +194,24 @@ impl DmrunApp {
                     prev_listener.cancel();
                 }
                 if !self.is_automated_run() {
-                    Self::open_url_in_os_browser(&url);
+                    if let Err(err) = Self::open_external_url(&url) {
+                        tracing::warn!(
+                            "open_external_url({url}) failed during desktop SSO handoff: {err}"
+                        );
+                        listener.cancel();
+                        self.emit_toast(
+                            format!(
+                                "{} {err}",
+                                locale.tr(
+                                    "无法打开系统浏览器完成登录：",
+                                    "Failed to open system browser for sign-in:",
+                                )
+                            ),
+                            ToastSeverity::Error,
+                            6.0,
+                        );
+                        return false;
+                    }
                 }
                 self.web_launcher.sso = Some((addr.to_string(), active_provider_id, listener));
                 let toast_msg = if let Some(reused) = auto_reused_label {
@@ -426,6 +443,7 @@ impl DmrunApp {
                         || (!has_cached_session
                             && self.lookup_server_probe(address, &ep.http_base).is_none()))
                 {
+                    let locale = UiLocale::from_code(&self.config.locale);
                     let norm_key = normalize_http_base_key(&ep.http_base);
                     let duplicate =
                         self.launch_preflight_in_flight
@@ -434,9 +452,22 @@ impl DmrunApp {
                                 k == &norm_key && at.elapsed() < Duration::from_secs(4)
                             });
                     if duplicate {
+                        self.emit_toast(
+                            locale.tr(
+                                "正在连接站点，请稍候…",
+                                "Connecting to station, please wait...",
+                            ),
+                            ToastSeverity::Info,
+                            3.0,
+                        );
                         return;
                     }
                     self.launch_preflight_in_flight = Some((norm_key, Instant::now()));
+                    self.emit_toast(
+                        locale.tr("正在连接站点…", "Connecting to station..."),
+                        ToastSeverity::Info,
+                        4.0,
+                    );
                     let tx = self.web_launcher.bg_tx.clone();
                     let addr_owned = address.to_string();
                     let http_base_owned = ep.http_base.clone();
@@ -479,12 +510,41 @@ impl DmrunApp {
                             .filter(|s| !s.is_empty() && decode_hub_passport_summary(s).is_some())
                             .map(str::to_string)
                         {
+                            let locale = UiLocale::from_code(&self.config.locale);
+                            let norm_key = normalize_http_base_key(&ep.http_base);
+                            let duplicate = self
+                                .passport_exchange_in_flight
+                                .as_ref()
+                                .is_some_and(|(k, at)| {
+                                    k == &norm_key && at.elapsed() < Duration::from_secs(10)
+                                });
+                            if duplicate {
+                                self.emit_toast(
+                                    locale.tr(
+                                        "正在验证通行证，请稍候…",
+                                        "Verifying passport, please wait...",
+                                    ),
+                                    ToastSeverity::Info,
+                                    3.0,
+                                );
+                                return;
+                            }
+                            self.passport_exchange_in_flight = Some((norm_key, Instant::now()));
+                            self.emit_toast(
+                                locale.tr("正在验证通行证…", "Verifying passport..."),
+                                ToastSeverity::Info,
+                                5.0,
+                            );
                             let tx = self.web_launcher.bg_tx.clone();
                             let addr_owned = address.to_string();
                             let player_owned = player_name.map(str::to_string);
                             let title_owned = title.map(str::to_string);
                             self.rt.spawn_blocking(move || {
-                                let http = HttpClient::new();
+                                let http = HttpClient::with_timeouts(
+                                    Duration::from_secs(3),
+                                    Duration::from_secs(6),
+                                    Duration::from_secs(6),
+                                );
                                 let res = http
                                     .auth_passport_exchange(&ep, &passport)
                                     .map(|s| (s.key, s.session_token));
@@ -673,6 +733,12 @@ impl DmrunApp {
                 );
                 let mut cmd = std::process::Command::new(&exe);
                 cmd.args(&args);
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
                 if pass_stdin {
                     cmd.stdin(std::process::Stdio::piped());
                 } else {
@@ -753,6 +819,12 @@ impl DmrunApp {
         };
         let args = build_replay_window_args(path, asset_base_url, &self.launch_opts);
         let mut cmd = std::process::Command::new(&exe);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -795,6 +867,12 @@ impl DmrunApp {
             }
         };
         let mut cmd = std::process::Command::new(exe);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         #[cfg(all(target_os = "linux", feature = "webview"))]
         if crate::native_webview::linux_gtk::auto_forced_webkit_shm() {
             cmd.env_remove("WEBKIT_DMABUF_RENDERER_FORCE_SHM");

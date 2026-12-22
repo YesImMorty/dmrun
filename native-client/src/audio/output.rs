@@ -71,13 +71,9 @@ impl Output {
 
     pub(super) fn new() -> Self {
         let mut out = Self::idle(Instant::now());
-        // Preserve synchronous first use for normal devices, cap a slow open.
-        let rx = open();
-        match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(result) => out.complete(result, Instant::now()),
-            Err(mpsc::RecvTimeoutError::Timeout) => out.opening = Some(rx),
-            Err(_) => out.failed("audio thread exited", Instant::now()),
-        }
+        // Never block window startup waiting on slow/VM audio driver enumeration;
+        // `poll()` attaches the stream as soon as the background probe completes.
+        out.opening = Some(open());
         out
     }
 

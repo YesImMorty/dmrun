@@ -979,6 +979,11 @@ impl AssetManager {
         self.inner.read().sheets.len()
     }
 
+    /// Returns `true` when `path` currently has an active background decode/download in flight.
+    pub fn is_in_flight(&self, path: &str) -> bool {
+        !path.is_empty() && self.inner.read().in_flight.contains(path)
+    }
+
     pub fn loaded_font_count(&self) -> usize {
         self.inner.read().fonts_loaded.len()
     }

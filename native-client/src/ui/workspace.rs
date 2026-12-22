@@ -6,7 +6,8 @@ use crate::scene::{
     hit_test,
 };
 use crate::ui::chat_html::{
-    ChatEntry, ChatSegment, parse_chat_html, parse_chat_segments, sanitize_ballot_glyphs,
+    ChatEntry, ChatSegment, parse_chat_html, parse_chat_segments, parse_css_color,
+    sanitize_ballot_glyphs,
 };
 use crate::ui::motion::{AnimatedTabPill, SmoothCollapse};
 use crate::ui::skin_controls::{ClientSkinTree, SkinControlAction};
@@ -59,6 +60,8 @@ pub struct WorkspaceState {
 
     // Chat + command bar + history
     pub chat: VecDeque<ChatEntry>,
+    /// Monotonic count of chat entries ever pushed in this session (survives `MAX_CHAT_LINES` eviction).
+    pub chat_total_count: usize,
     pub command_input: String,
     pub active_chat_channel: String,
     pub unread_chat_count: usize,
@@ -87,6 +90,7 @@ pub struct WorkspaceState {
     last_map_mouse_px: [i32; 2],
     last_map_size_px: [i32; 2],
     last_map_rect: Option<Rect>,
+    last_stage_rect: Option<Rect>,
     pending_webview_winsets: Vec<(String, String)>,
     pub tgui_chat_ready: bool,
     recent_chat_dedup: VecDeque<(bool, String)>,
@@ -124,6 +128,7 @@ impl WorkspaceState {
             show_perf_hud: false,
             developer_mode: false,
             chat: VecDeque::with_capacity(MAX_CHAT_LINES),
+            chat_total_count: 0,
             command_input: String::new(),
             active_chat_channel: "say".into(),
             unread_chat_count: 0,
@@ -146,6 +151,7 @@ impl WorkspaceState {
             last_map_mouse_px: [0, 0],
             last_map_size_px: [480, 480],
             last_map_rect: None,
+            last_stage_rect: None,
             pending_webview_winsets: Vec::new(),
             tgui_chat_ready: false,
             recent_chat_dedup: VecDeque::with_capacity(MAX_CHAT_DEDUP),
@@ -171,12 +177,14 @@ impl WorkspaceState {
         self.total_inflated_bytes = 0;
         self.active_drag = None;
         self.last_map_rect = None;
+        self.last_stage_rect = None;
         self.images = WorkspaceImages::default();
         self.browse_documents.clear();
         self.http_origin = None;
         self.cache_scope = None;
         self.verb_categories.clear();
         self.chat.clear();
+        self.chat_total_count = 0;
         self.command_input.clear();
         self.active_chat_channel = "say".into();
         self.unread_chat_count = 0;
@@ -811,6 +819,29 @@ impl WorkspaceState {
         self.push_chat_entry(ChatEntry::system(text, color));
     }
 
+    /// Monotonic total chat messages received in this session (never shrinks on ring-buffer eviction).
+    pub fn chat_total(&self) -> usize {
+        self.chat_total_count.max(self.chat.len())
+    }
+
+    /// Sorted list of keys currently held down (via `.dmf` skin macros or direct movement fallback).
+    pub fn held_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .held_macros
+            .keys()
+            .chain(self.held_move_keys.keys())
+            .cloned()
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// True when any movement or skin macro key is currently held down.
+    pub fn has_held_keys(&self) -> bool {
+        !self.held_move_keys.is_empty() || !self.held_macros.is_empty()
+    }
+
     fn push_chat_entry(&mut self, entry: ChatEntry) {
         if self.active_tab != SideTab::Chat || !self.dock_collapse.open {
             self.unread_chat_count = self.unread_chat_count.saturating_add(1);
@@ -819,6 +850,7 @@ impl WorkspaceState {
             self.chat.pop_front();
         }
         self.chat.push_back(entry);
+        self.chat_total_count = self.chat_total_count.saturating_add(1);
     }
 
     /// Render the complete in-game workspace and collect outbound gameplay/UI actions.
@@ -1100,6 +1132,7 @@ impl WorkspaceState {
             .show(ctx, |ui| {
                 let avail = ui.available_rect_before_wrap();
                 self.last_viewport_logical = avail.size();
+                self.last_stage_rect = Some(avail);
                 let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
 
                 if let Some(tex_id) = map_texture {
@@ -1246,6 +1279,12 @@ impl WorkspaceState {
                     self.draw_perf_hud(ui, avail, fps, gpu_info, telemetry);
                 }
             });
+
+        // Apply any `.winset` mutations emitted by keyboard macros on this frame immediately
+        // so Escape / hotkeys toggle floating browse/TGUI windows with zero frame lag.
+        for (ctrl, params) in self.pending_webview_winsets.drain(..) {
+            webview.apply_winset(&ctrl, &params);
+        }
 
         // ── Floating `browse()` / TGUI Windows ──
         self.show_browse_windows(ctx, webview, assets, &mut actions);
@@ -1780,7 +1819,19 @@ impl WorkspaceState {
         }
     }
 
-    fn show_browse_windows(
+    fn modal_stage_rect(&self, ctx: &egui::Context) -> (Rect, bool) {
+        let screen = ctx.screen_rect();
+        if let Some(stage) = self
+            .last_stage_rect
+            .filter(|r| r.width() > 64.0 && r.height() > 64.0)
+        {
+            (stage, true)
+        } else {
+            (screen, false)
+        }
+    }
+
+    pub(crate) fn show_browse_windows(
         &mut self,
         ctx: &egui::Context,
         webview: &mut WebViewHost,
@@ -1788,6 +1839,15 @@ impl WorkspaceState {
         actions: &mut Vec<WorkspaceAction>,
     ) {
         let colors = ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let screen_rect = ctx.screen_rect();
+        let (stage_rect, has_stage) = self.modal_stage_rect(ctx);
+        let outer_cap = if has_stage {
+            (stage_rect.size() - egui::vec2(24.0, 24.0))
+                .max(egui::vec2(160.0, 100.0))
+                .min(stage_rect.size())
+        } else {
+            screen_rect.size() * 0.88
+        };
         for id in webview.visible_window_ids() {
             if webview.is_window_hosted_natively(&id) {
                 continue;
@@ -1826,21 +1886,52 @@ impl WorkspaceState {
                         .inner_margin(16)
                         .corner_radius(12),
                 );
-            let size = ctx.screen_rect().size() * 0.88;
             let size = if lobby {
-                size.min(egui::vec2(780., 700.))
+                outer_cap.min(egui::vec2(780., 700.))
             } else {
-                size.min(egui::vec2(win.width, win.height))
+                outer_cap
+                    .min(egui::vec2(win.width, win.height))
                     .max(egui::vec2(160., 100.))
             };
             if lobby {
+                let pos = egui::pos2(
+                    (stage_rect.center().x - size.x * 0.5).clamp(
+                        stage_rect.left(),
+                        (stage_rect.right() - size.x).max(stage_rect.left()),
+                    ),
+                    (stage_rect.center().y - size.y * 0.5).clamp(
+                        stage_rect.top(),
+                        (stage_rect.bottom() - size.y).max(stage_rect.top()),
+                    ),
+                );
                 window = window
                     .title_bar(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .constrain_to(stage_rect)
+                    .fixed_pos(pos)
                     .fixed_size((size - Vec2::splat(34.)).max(Vec2::splat(1.)))
                     .collapsible(false);
             } else {
-                window = window.default_size(size).resizable(win.can_resize);
+                // Account for window frame padding (34px) + title bar + pill/separator chrome
+                // so tall non-lobby modals (`[manual]`, `PaperSheet`) never exceed `stage_rect.bottom()`.
+                let inner_size = egui::vec2((size.x - 34.).max(120.), (size.y - 96.).max(80.));
+                let inner_max =
+                    egui::vec2((outer_cap.x - 34.).max(120.), (outer_cap.y - 96.).max(80.));
+                let default_pos = egui::pos2(
+                    (stage_rect.center().x - size.x * 0.5).clamp(
+                        stage_rect.left() + 8.,
+                        (stage_rect.right() - size.x).max(stage_rect.left()),
+                    ),
+                    (stage_rect.center().y - size.y * 0.5).clamp(
+                        stage_rect.top() + 8.,
+                        (stage_rect.bottom() - size.y).max(stage_rect.top()),
+                    ),
+                );
+                window = window
+                    .constrain_to(stage_rect)
+                    .default_pos(default_pos)
+                    .default_size(inner_size)
+                    .max_size(inner_max)
+                    .resizable(win.can_resize);
             }
             if win.can_close && !lobby {
                 window = window.open(&mut open);
@@ -1941,6 +2032,9 @@ impl WorkspaceState {
         };
         let mut finished = false;
         let colors = ThemeColors::launcher(ctx.style().visuals.dark_mode);
+        let (stage_rect, _) = self.modal_stage_rect(ctx);
+        let prompt_w = 400.0_f32.min((stage_rect.width() - 24.0).max(200.0));
+        let anchor_offset = stage_rect.center() - ctx.screen_rect().center();
         egui::Window::new(&prompt.title)
             .frame(
                 egui::Frame::window(&ctx.style())
@@ -1948,11 +2042,12 @@ impl WorkspaceState {
                     .stroke(colors.border_subtle_stroke())
                     .inner_margin(18),
             )
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .constrain_to(stage_rect)
+            .anchor(egui::Align2::CENTER_CENTER, anchor_offset)
             .collapsible(false)
             .resizable(false)
-            .default_width(400.0)
-            .max_width(400.0)
+            .default_width(prompt_w)
+            .max_width(prompt_w)
             .show(ctx, |ui| {
                 apply_launcher_visuals(ui);
                 ui.label(egui::RichText::new(&prompt.message).font(heading_font(ui, 15.)));
@@ -2213,6 +2308,14 @@ fn draw_tgui_fallback(
                         });
                 }
             }
+        } else if (win
+            .tgui_interface
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("PaperSheet"))
+            || data.and_then(|d| d.get("raw_text_input")).is_some())
+            && data.is_some()
+        {
+            draw_paper_sheet_fallback(ui, locale, data.unwrap());
         } else if let Some(data) = data {
             draw_tgui_summary(ui, locale, data);
         }
@@ -2295,33 +2398,96 @@ fn draw_job_list(
     count
 }
 
-fn draw_tgui_summary(ui: &mut egui::Ui, locale: UiLocale, value: &serde_json::Value) {
+const TGUI_SUMMARY_MAX_NODES: usize = 120;
+const TGUI_SUMMARY_MAX_DEPTH: usize = 6;
+const TGUI_SUMMARY_MAX_STRING_CHARS: usize = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TguiSummaryStats {
+    rendered_nodes: usize,
+    truncated: bool,
+    total_nodes: usize,
+}
+
+fn count_tgui_summary_nodes(value: &serde_json::Value) -> usize {
     use serde_json::Value;
-    let colors = ThemeColors::launcher(ui.visuals().dark_mode);
     match value {
-        Value::Object(fields) => {
-            for (key, value) in fields {
-                egui::Frame::NONE
-                    .fill(colors.bg_card)
-                    .stroke(colors.border_subtle_stroke())
-                    .corner_radius(6)
-                    .inner_margin(8)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new(sanitize_ballot_glyphs(key))
-                                .strong()
-                                .color(colors.text_secondary),
-                        );
-                        draw_tgui_summary(ui, locale, value);
-                    });
+        Value::Object(fields) => fields
+            .values()
+            .map(|v| {
+                1 + match v {
+                    Value::Object(_) | Value::Array(_) => count_tgui_summary_nodes(v),
+                    _ => 0,
+                }
+            })
+            .sum(),
+        Value::Array(items) => items
+            .iter()
+            .map(|v| {
+                1 + match v {
+                    Value::Object(_) | Value::Array(_) => count_tgui_summary_nodes(v),
+                    _ => 0,
+                }
+            })
+            .sum(),
+        _ => 1,
+    }
+}
+
+fn draw_tgui_summary(ui: &mut egui::Ui, locale: UiLocale, value: &serde_json::Value) {
+    let _ = draw_tgui_summary_capped(ui, locale, value, TGUI_SUMMARY_MAX_NODES);
+}
+
+fn draw_tgui_summary_capped(
+    ui: &mut egui::Ui,
+    locale: UiLocale,
+    value: &serde_json::Value,
+    max_nodes: usize,
+) -> TguiSummaryStats {
+    let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+    let mut rendered = 0usize;
+    let mut truncated = false;
+    draw_tgui_summary_node(
+        ui,
+        locale,
+        &colors,
+        value,
+        0,
+        max_nodes,
+        &mut rendered,
+        &mut truncated,
+    );
+    let total_nodes = if truncated {
+        let total = count_tgui_summary_nodes(value).max(rendered);
+        let footer = match locale {
+            UiLocale::ZhHans | UiLocale::ZhHant => {
+                format!("… (共 {total} 项，桌面原生 WebView 下完整展示)")
             }
-        }
-        Value::Array(values) => {
-            for value in values {
-                draw_tgui_summary(ui, locale, value);
+            _ => {
+                format!("… ({total} items total; full view in native desktop WebView)")
             }
-        }
+        };
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(footer).color(colors.text_secondary));
+        total
+    } else {
+        rendered
+    };
+    TguiSummaryStats {
+        rendered_nodes: rendered,
+        truncated,
+        total_nodes,
+    }
+}
+
+fn draw_tgui_summary_leaf(
+    ui: &mut egui::Ui,
+    locale: UiLocale,
+    colors: &ThemeColors,
+    value: &serde_json::Value,
+) {
+    use serde_json::Value;
+    match value {
         Value::String(text) => {
             if text.len() > 200
                 && (text.starts_with("data:")
@@ -2334,9 +2500,23 @@ fn draw_tgui_summary(ui: &mut egui::Ui, locale: UiLocale, value: &serde_json::Va
                         .color(colors.text_secondary),
                 );
             } else {
-                ui.label(
-                    egui::RichText::new(sanitize_ballot_glyphs(text)).color(colors.text_primary),
-                );
+                let display_cow: std::borrow::Cow<'_, str> =
+                    if text.chars().nth(TGUI_SUMMARY_MAX_STRING_CHARS).is_some() {
+                        std::borrow::Cow::Owned(crate::agent_api::truncate_utf8(
+                            text,
+                            TGUI_SUMMARY_MAX_STRING_CHARS,
+                        ))
+                    } else {
+                        std::borrow::Cow::Borrowed(text.as_str())
+                    };
+                if contains_basic_html_tag(&display_cow) {
+                    draw_basic_html_text(ui, &display_cow, false, None);
+                } else {
+                    ui.label(
+                        egui::RichText::new(sanitize_ballot_glyphs(&display_cow))
+                            .color(colors.text_primary),
+                    );
+                }
             }
         }
         Value::Null => {
@@ -2345,6 +2525,314 @@ fn draw_tgui_summary(ui: &mut egui::Ui, locale: UiLocale, value: &serde_json::Va
         _ => {
             ui.label(egui::RichText::new(value.to_string()).color(colors.text_primary));
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tgui_summary_node(
+    ui: &mut egui::Ui,
+    locale: UiLocale,
+    colors: &ThemeColors,
+    value: &serde_json::Value,
+    depth: usize,
+    max_nodes: usize,
+    rendered: &mut usize,
+    truncated: &mut bool,
+) {
+    use serde_json::Value;
+    match value {
+        Value::Object(fields) => {
+            if depth >= TGUI_SUMMARY_MAX_DEPTH {
+                if !fields.is_empty() {
+                    *truncated = true;
+                    ui.label(egui::RichText::new("…").color(colors.text_secondary));
+                }
+                return;
+            }
+            for (key, field_val) in fields {
+                if *rendered >= max_nodes {
+                    *truncated = true;
+                    return;
+                }
+                *rendered += 1;
+                egui::Frame::NONE
+                    .fill(colors.bg_card)
+                    .stroke(colors.border_subtle_stroke())
+                    .corner_radius(6)
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(sanitize_ballot_glyphs(key))
+                                .strong()
+                                .color(colors.text_secondary),
+                        );
+                        match field_val {
+                            Value::Object(_) | Value::Array(_) => {
+                                draw_tgui_summary_node(
+                                    ui,
+                                    locale,
+                                    colors,
+                                    field_val,
+                                    depth + 1,
+                                    max_nodes,
+                                    rendered,
+                                    truncated,
+                                );
+                            }
+                            _ => draw_tgui_summary_leaf(ui, locale, colors, field_val),
+                        }
+                    });
+            }
+        }
+        Value::Array(values) => {
+            if depth >= TGUI_SUMMARY_MAX_DEPTH {
+                if !values.is_empty() {
+                    *truncated = true;
+                    ui.label(egui::RichText::new("…").color(colors.text_secondary));
+                }
+                return;
+            }
+            for item in values {
+                if *rendered >= max_nodes {
+                    *truncated = true;
+                    return;
+                }
+                *rendered += 1;
+                match item {
+                    Value::Object(_) | Value::Array(_) => {
+                        draw_tgui_summary_node(
+                            ui,
+                            locale,
+                            colors,
+                            item,
+                            depth + 1,
+                            max_nodes,
+                            rendered,
+                            truncated,
+                        );
+                    }
+                    _ => draw_tgui_summary_leaf(ui, locale, colors, item),
+                }
+            }
+        }
+        _ => {
+            if *rendered >= max_nodes {
+                *truncated = true;
+                return;
+            }
+            *rendered += 1;
+            draw_tgui_summary_leaf(ui, locale, colors, value);
+        }
+    }
+}
+
+fn draw_paper_sheet_fallback(ui: &mut egui::Ui, locale: UiLocale, data: &serde_json::Value) {
+    use serde_json::Value;
+    let colors = ThemeColors::launcher(ui.visuals().dark_mode);
+    let mut rendered_any = false;
+
+    if let Some(entries) = data.get("raw_text_input").and_then(Value::as_array) {
+        for entry in entries {
+            let raw_text = entry
+                .get("raw_text")
+                .and_then(Value::as_str)
+                .or_else(|| entry.as_str())
+                .unwrap_or("");
+            if raw_text.trim().is_empty() {
+                continue;
+            }
+            let entry_bold = entry.get("bold").and_then(Value::as_bool).unwrap_or(false);
+            let entry_color = entry
+                .get("color")
+                .and_then(Value::as_str)
+                .and_then(parse_css_color);
+            egui::Frame::NONE
+                .fill(colors.bg_card)
+                .stroke(colors.border_subtle_stroke())
+                .corner_radius(8)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    draw_basic_html_text(ui, raw_text, entry_bold, entry_color);
+                });
+            rendered_any = true;
+        }
+    }
+
+    if let Some(stamps) = data.get("raw_stamp_input").and_then(Value::as_array) {
+        let valid_stamps: Vec<&str> = stamps
+            .iter()
+            .filter_map(|s| {
+                s.get("text")
+                    .or_else(|| s.get("name"))
+                    .or_else(|| s.get("class"))
+                    .and_then(Value::as_str)
+                    .or_else(|| s.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !valid_stamps.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for stamp in valid_stamps {
+                    telemetry_pill(ui, &sanitize_ballot_glyphs(stamp), colors.accent_lavender);
+                }
+            });
+            rendered_any = true;
+        }
+    }
+
+    if !rendered_any {
+        ui.label(
+            egui::RichText::new(locale.tr("（空白纸张）", "(Blank sheet)"))
+                .color(colors.text_secondary),
+        );
+    }
+}
+
+fn contains_basic_html_tag(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j > name_start && j < bytes.len() {
+                let next = bytes[j];
+                if matches!(next, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+                    && text[j..].contains('>')
+                {
+                    let name = text[name_start..j].to_ascii_lowercase();
+                    if matches!(
+                        name.as_str(),
+                        "b" | "strong"
+                            | "i"
+                            | "em"
+                            | "u"
+                            | "s"
+                            | "del"
+                            | "strike"
+                            | "br"
+                            | "hr"
+                            | "p"
+                            | "div"
+                            | "span"
+                            | "font"
+                            | "center"
+                            | "small"
+                            | "big"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "li"
+                            | "blockquote"
+                            | "pre"
+                            | "code"
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn draw_basic_html_text(
+    ui: &mut egui::Ui,
+    html: &str,
+    default_bold: bool,
+    default_color: Option<Color32>,
+) {
+    let dark = ui.visuals().dark_mode;
+    let colors = ThemeColors::launcher(dark);
+    let segments = parse_chat_segments(html);
+    let max_w = ui.available_width().max(80.0);
+
+    let new_job = || {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = max_w;
+        job
+    };
+    let mut job = new_job();
+    let default_fmt = egui::TextFormat {
+        font_id: if default_bold {
+            heading_font(ui, 13.0)
+        } else {
+            egui::FontId::proportional(13.0)
+        },
+        color: default_color.unwrap_or(colors.text_primary),
+        ..Default::default()
+    };
+
+    for seg in segments {
+        match seg {
+            ChatSegment::Text(run) => {
+                let clean = sanitize_ballot_glyphs(&run.text);
+                if clean.is_empty() {
+                    continue;
+                }
+                let size = run.size.unwrap_or(13) as f32;
+                let bold = run.bold || default_bold;
+                let color = if run.color.is_some() || run.semantic.is_some() {
+                    run.resolve_color(dark)
+                } else {
+                    default_color.unwrap_or(colors.text_primary)
+                };
+                let font_id = if run.monospace {
+                    egui::FontId::monospace(size)
+                } else if bold {
+                    heading_font(ui, size)
+                } else {
+                    egui::FontId::proportional(size)
+                };
+                let fmt = egui::TextFormat {
+                    font_id,
+                    color,
+                    background: run.resolve_bg(dark).unwrap_or(Color32::TRANSPARENT),
+                    italics: run.italic,
+                    underline: if run.underline {
+                        Stroke::new(1.0_f32, color)
+                    } else {
+                        Stroke::NONE
+                    },
+                    strikethrough: if run.strike {
+                        Stroke::new(1.0_f32, color)
+                    } else {
+                        Stroke::NONE
+                    },
+                    ..Default::default()
+                };
+                job.append(&clean, 0.0, fmt);
+            }
+            ChatSegment::Break => {
+                job.append("\n", 0.0, default_fmt.clone());
+            }
+            ChatSegment::Divider => {
+                if !job.is_empty() {
+                    ui.label(job);
+                    job = new_job();
+                }
+                ui.separator();
+            }
+            ChatSegment::Image(img) => {
+                if !img.alt.is_empty() {
+                    job.append(&sanitize_ballot_glyphs(&img.alt), 0.0, default_fmt.clone());
+                }
+            }
+        }
+    }
+    if !job.is_empty() {
+        ui.label(job);
     }
 }
 
@@ -4644,6 +5132,135 @@ mod workspace_tests {
     }
 
     #[test]
+    fn paper_sheet_fallback_renders_basic_html_without_literal_tags() {
+        let mut f = BrowseFixture::new("tgui-window-1", "<p>Loading</p>");
+        let win = f.host.get_mut("tgui-window-1").unwrap();
+        win.is_tgui = true;
+        win.tgui_interface = Some("PaperSheet".into());
+        win.tgui_title = Some("Visitor Information".into());
+        win.tgui_data = Some(serde_json::json!({
+            "user_name": "Corey Batten",
+            "raw_text_input": [
+                {
+                    "raw_text": "<b> XCC-P5831 Visitor Information </b><br>Greetings, visitor! Watch <i>PLASTEEL CHEF</i> and <i>THUNDERDOME LIVE</i>.<br>We hope you enjoy your stay!",
+                    "font": null,
+                    "color": null,
+                    "bold": false
+                }
+            ]
+        }));
+        let frame = f.settled();
+        let all_texts: Vec<String> = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        let joined = all_texts.join("\n");
+        assert!(
+            joined.contains("XCC-P5831 Visitor Information"),
+            "PaperSheet title text must appear: {joined}"
+        );
+        assert!(
+            joined.contains("PLASTEEL CHEF"),
+            "PaperSheet italic text must appear: {joined}"
+        );
+        assert!(
+            joined.contains("We hope you enjoy your stay!"),
+            "PaperSheet body text must appear: {joined}"
+        );
+        for raw_tag in ["<b>", "</b>", "<br>", "<i>", "</i>"] {
+            assert!(
+                !joined.contains(raw_tag),
+                "PaperSheet fallback must not render literal HTML tag {raw_tag}: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_modals_stay_inside_left_stage_without_overlapping_right_dock() {
+        let ctx = egui::Context::default();
+        let mut ws = WorkspaceState::new();
+        ws.connected = true;
+        let assets = AssetManager::new(1);
+        let camera = CameraFollow::new(false);
+        let gpu = GpuBackendInfo {
+            adapter_name: "TestGPU".into(),
+            backend: "Vulkan".into(),
+            device_type: "DiscreteGpu".into(),
+            driver: String::new(),
+            dedicated_vram_mb: None,
+        };
+        let telemetry = RenderTelemetry::default();
+        let mut webview = WebViewHost::new();
+        webview.open_or_update(
+            "window=title_browser",
+            "<h1>Lobby</h1><a href='byond://?ready=1'>Ready</a>",
+        );
+        webview.open_or_update(
+            "window=escape_menu;titlebar=0",
+            r#"<html><head><meta id="tgui:windowId" content="escape_menu" /></head><body></body></html>"#,
+        );
+        webview.apply_winset("mapwindow.escape_menu", "is-visible=true");
+        webview.open_or_update(
+            "window=manual;size=1120x760;title=Medical Space Compendium",
+            "<p>// VERY_LONG_UNBROKEN_MANUAL_HEADER_LINE_THAT_SHOULD_WRAP_AND_NEVER_OVERFLOW_INTO_THE_RIGHT_CHAT_DOCK_PANEL</p>",
+        );
+
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280., 800.));
+        let side_width = 360.0;
+        for _ in 0..4 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = ws.show(
+                        ctx,
+                        0.016,
+                        60.0,
+                        &gpu,
+                        &telemetry,
+                        None,
+                        None,
+                        &camera,
+                        &assets,
+                        &mut webview,
+                        side_width,
+                        0.0,
+                        0.0,
+                    );
+                },
+            );
+        }
+
+        let stage = ws
+            .last_stage_rect
+            .expect("CentralPanel must record stage rect");
+        assert!(
+            stage.right() <= 1280.0 - side_width + 2.0,
+            "stage right {} should stop before right dock",
+            stage.right()
+        );
+        for id in ["title_browser", "escape_menu", "manual"] {
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new(("browse_win", id))))
+                .unwrap_or_else(|| panic!("missing area_rect for modal '{id}'"));
+            assert!(
+                rect.left() >= stage.left() - 1.0 && rect.right() <= stage.right() + 1.0,
+                "modal '{id}' rect {rect:?} must fit inside left stage {stage:?} without overlapping right dock"
+            );
+            assert!(
+                rect.top() >= stage.top() - 1.0 && rect.bottom() <= stage.bottom() + 1.0,
+                "modal '{id}' rect {rect:?} must fit vertically inside stage {stage:?}"
+            );
+        }
+    }
+
+    #[test]
     fn verb_headers_prioritize_players_collapse_large_admin_groups_and_expand_search() {
         let mut ws = WorkspaceState::new();
         let categories = [
@@ -5447,5 +6064,122 @@ mod workspace_tests {
             forwarded.iter().any(|(_, p)| p == "map.right-click=true"),
             "forwarded macro winset should normalize :map. -> map. for WebView shell: {forwarded:?}"
         );
+    }
+
+    #[test]
+    fn paper_sheet_fallback_renders_malformed_closing_br_as_newlines() {
+        let ctx = egui::Context::default();
+        let data = serde_json::json!({
+            "raw_text_input": [
+                { "raw_text": "<b>Station Memo</b></br>Line Alpha</br>Line Beta" }
+            ]
+        });
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(640., 480.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_paper_sheet_fallback(ui, UiLocale::ZhHans, &data);
+                });
+            },
+        );
+        let rendered_texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rendered_texts
+                .iter()
+                .any(|t| t.contains("Station Memo\nLine Alpha\nLine Beta")),
+            "expected malformed </br> to preserve newlines in PaperSheet fallback, got: {rendered_texts:?}"
+        );
+    }
+
+    #[test]
+    fn tgui_summary_caps_large_cargo_json_tree_and_shows_footer() {
+        let ctx = egui::Context::default();
+        let packs: Vec<serde_json::Value> = (0..400)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("pack_{i}"),
+                    "name": format!("Supply Pack #{i}"),
+                    "cost": 1000 + i * 10,
+                    "desc": "Crate containing emergency medical supplies and tools.",
+                    "contents": ["medkit", "wrench", "crowbar"]
+                })
+            })
+            .collect();
+        let big_payload = serde_json::json!({
+            "points": 5000,
+            "packs": packs,
+        });
+
+        let mut stats = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 16000.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    stats = Some(draw_tgui_summary_capped(
+                        ui,
+                        UiLocale::ZhHans,
+                        &big_payload,
+                        TGUI_SUMMARY_MAX_NODES,
+                    ));
+                });
+            },
+        );
+        let stats = stats.expect("stats captured");
+        assert!(stats.truncated);
+        assert_eq!(stats.rendered_nodes, TGUI_SUMMARY_MAX_NODES);
+        assert!(
+            stats.total_nodes > 3000,
+            "expected large total node count, got {}",
+            stats.total_nodes
+        );
+        let expected_footer = format!(
+            "… (共 {} 项，桌面原生 WebView 下完整展示)",
+            stats.total_nodes
+        );
+        let has_footer = output.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains(&expected_footer),
+            _ => false,
+        });
+        assert!(has_footer, "missing expected truncation footer: {expected_footer}");
+
+        // Small JSON stays untruncated with no footer.
+        let small_payload = serde_json::json!({ "points": 250, "status": "ready" });
+        let mut small_stats = None;
+        let small_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    small_stats = Some(draw_tgui_summary_capped(
+                        ui,
+                        UiLocale::ZhHans,
+                        &small_payload,
+                        TGUI_SUMMARY_MAX_NODES,
+                    ));
+                });
+            },
+        );
+        let small_stats = small_stats.unwrap();
+        assert!(!small_stats.truncated);
+        assert_eq!(small_stats.rendered_nodes, 2);
+        assert!(!small_out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("桌面原生 WebView 下完整展示"),
+            _ => false,
+        }));
     }
 }

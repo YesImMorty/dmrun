@@ -417,7 +417,9 @@ pub fn parse_chat_segments(mut html: &str) -> Vec<ChatSegment> {
             line_break(&mut out);
         }
         if closing {
-            if let Some(i) = stack.iter().rposition(|(n, _)| n == &name && !n.is_empty()) {
+            if name == "br" {
+                line_break(&mut out);
+            } else if let Some(i) = stack.iter().rposition(|(n, _)| n == &name && !n.is_empty()) {
                 stack.truncate(i);
             }
             continue;
@@ -2505,5 +2507,40 @@ mod tests {
         assert!(entry.runs.iter().any(|r| r.quote));
         assert!(entry.runs.last().unwrap().monospace);
         assert_eq!(parse_css_color("rebeccapurple"), Some(rgb24(0x663399)));
+    }
+
+    #[test]
+    fn malformed_closing_br_tags_emit_line_breaks() {
+        let cases = [
+            "Line 1</br>Line 2",
+            "Line 1</BR>Line 2",
+            "Line 1</br >Line 2",
+            "<b>Header</br>Body</b>",
+        ];
+        for html in cases {
+            let text: String = parse_chat_html(html)
+                .into_iter()
+                .map(|r| r.text)
+                .collect();
+            assert!(
+                text.contains('\n'),
+                "expected malformed </br> to emit a newline for {html:?}, got {text:?}"
+            );
+        }
+        assert_eq!(
+            parse_chat_html("Alpha</br>Beta</br>Gamma")
+                .into_iter()
+                .map(|r| r.text)
+                .collect::<String>(),
+            "Alpha\nBeta\nGamma"
+        );
+        // Preserves surrounding bold formatting across `</br>` without popping unrelated tags.
+        let runs = parse_chat_html("<b>One</br>Two</b>");
+        assert!(runs.iter().any(|r| r.text == "One" && r.bold));
+        assert!(runs.iter().any(|r| r.text == "Two" && r.bold));
+        assert_eq!(
+            runs.iter().map(|r| r.text.as_str()).collect::<String>(),
+            "One\nTwo"
+        );
     }
 }

@@ -81,13 +81,23 @@ use winit::window::{Window, WindowAttributes, WindowId};
 const BENCHMARK_WARMUP_FRAMES: u32 = 24;
 const MAX_FRAME_HISTORY_SAMPLES: usize = 120;
 
+static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Record the process start instant as early as possible (in `main()`) so startup
+/// milestone logs measure true end-to-end wall-clock startup latency.
+pub fn mark_process_start() {
+    let _ = PROCESS_START.set(Instant::now());
+}
+
 /// Lightweight cross-thread wakeup signal sent via `EventLoopProxy<AppWakeup>` when
-/// interactive UI bridge events (`MapKey`, `MapPointer`, `StageFocus`) or actionable
-/// server `SessionEvent`s (`View`, etc.) arrive, eliminating the 8–16 ms polling delay.
+/// interactive UI bridge events (`MapKey`, `MapPointer`, `StageFocus`), actionable
+/// server `SessionEvent`s (`View`, etc.), or Launcher background tasks (`WebLauncherBgMsg`)
+/// arrive, eliminating the 8–500 ms idle polling delay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppWakeup {
     UiBridge,
     SessionView,
+    LauncherBg,
 }
 
 /// Returns `true` for unresolved IME/dead key labels (`""`, `"Process"`, `"Unidentified"`, `"Dead"`)
@@ -478,6 +488,38 @@ struct HubSetupPendingState {
     target_address: String,
 }
 
+#[derive(Clone)]
+struct LauncherBgSender {
+    tx: std::sync::mpsc::Sender<WebLauncherBgMsg>,
+    wake_cb: Arc<parking_lot::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+impl LauncherBgSender {
+    fn new(tx: std::sync::mpsc::Sender<WebLauncherBgMsg>) -> Self {
+        Self {
+            tx,
+            wake_cb: Arc::new(parking_lot::RwLock::new(None)),
+        }
+    }
+
+    fn set_wake_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.wake_cb.write() = cb;
+    }
+
+    fn send(
+        &self,
+        msg: WebLauncherBgMsg,
+    ) -> Result<(), std::sync::mpsc::SendError<WebLauncherBgMsg>> {
+        let res = self.tx.send(msg);
+        if res.is_ok() {
+            if let Some(cb) = self.wake_cb.read().as_ref() {
+                cb();
+            }
+        }
+        res
+    }
+}
+
 struct WebLauncherState {
     directory_request: u64,
     directory_servers: Vec<DirectoryServerEntry>,
@@ -507,7 +549,7 @@ struct WebLauncherState {
     studio_instances: Vec<StudioInstanceSummary>,
     last_picked_path: Option<(String, String, u64)>,
     picked_path_seq: u64,
-    bg_tx: std::sync::mpsc::Sender<WebLauncherBgMsg>,
+    bg_tx: LauncherBgSender,
     bg_rx: std::sync::mpsc::Receiver<WebLauncherBgMsg>,
     dirty: bool,
     initialized: bool,
@@ -635,7 +677,8 @@ impl WebLauncherState {
     }
 
     fn new() -> Self {
-        let (bg_tx, bg_rx) = std::sync::mpsc::channel();
+        let (raw_bg_tx, bg_rx) = std::sync::mpsc::channel();
+        let bg_tx = LauncherBgSender::new(raw_bg_tx);
         let local_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
             directory_request: 0,
@@ -1728,6 +1771,7 @@ pub struct DmrunApp {
     session_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     ui_wake_queued: Arc<AtomicBool>,
     session_wake_queued: Arc<AtomicBool>,
+    bg_wake_queued: Arc<AtomicBool>,
     stage_rect: Option<StageRectInfo>,
     stage_pointer: StagePointerState,
     hit_test_cache: HitTestCache,
@@ -1775,6 +1819,8 @@ pub struct DmrunApp {
     last_disconnect_suppressed: bool,
     pending_initial_reveal: Option<Instant>,
     initial_dark_frame_presented: bool,
+    revealed_frame_presented: bool,
+    startup_revealed_logged: bool,
     initial_webview_nav_completed: bool,
     replay: crate::replay::Runtime,
     pending_reconnect: bool,
@@ -1801,6 +1847,7 @@ pub struct DmrunApp {
     web_launcher: WebLauncherState,
     pending_launch: Option<PendingLaunch>,
     launch_preflight_in_flight: Option<(String, Instant)>,
+    passport_exchange_in_flight: Option<(String, Instant)>,
     passport_reauth_attempted_for: Option<String>,
     cached_gpu_info: GpuBackendInfo,
     cached_webview_backend: String,
@@ -1854,14 +1901,46 @@ pub(crate) fn launcher_reexec_args(opts: &LaunchOptions) -> Vec<String> {
     args
 }
 
+fn parse_session_stdin_reader<R: std::io::BufRead>(reader: R) -> SessionStdinPayload {
+    use std::io::BufRead;
+    let mut capped = reader.take(16 * 1024);
+    let mut line = String::new();
+    // Read only the first non-empty line (up to 16 KiB) rather than draining to EOF so
+    // an unclosed pipe or inherited handle can never block `--game-window` startup.
+    while capped.limit() > 0 {
+        line.clear();
+        match capped.read_line(&mut line) {
+            Ok(0) | Err(_) => return SessionStdinPayload::default(),
+            Ok(_) => {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    return serde_json::from_str(trimmed).unwrap_or_default();
+                }
+            }
+        }
+    }
+    SessionStdinPayload::default()
+}
+
 fn read_session_stdin_override() -> SessionStdinPayload {
-    use std::io::Read;
-    let mut raw = String::new();
-    let _ = std::io::stdin()
-        .take(16 * 1024)
-        .read_to_string(&mut raw);
-    let line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    serde_json::from_str(line).unwrap_or_default()
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_UNKNOWN, GetFileType};
+        use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+        let h = match unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
+            Ok(h) if !h.is_invalid() => h,
+            _ => return SessionStdinPayload::default(),
+        };
+        let file_type = unsafe { GetFileType(h) };
+        if file_type == FILE_TYPE_CHAR || file_type == FILE_TYPE_UNKNOWN {
+            tracing::warn!(
+                "Skipping --session-stdin read because stdin is a console/invalid handle (file_type={file_type:?})"
+            );
+            return SessionStdinPayload::default();
+        }
+    }
+    let stdin = std::io::stdin();
+    parse_session_stdin_reader(stdin.lock())
 }
 
 impl DmrunApp {
@@ -1988,6 +2067,7 @@ impl DmrunApp {
             session_wake_cb: None,
             ui_wake_queued: Arc::new(AtomicBool::new(false)),
             session_wake_queued: Arc::new(AtomicBool::new(false)),
+            bg_wake_queued: Arc::new(AtomicBool::new(false)),
             stage_rect: None,
             stage_pointer: StagePointerState::default(),
             hit_test_cache: HitTestCache::new(),
@@ -2035,6 +2115,8 @@ impl DmrunApp {
             last_disconnect_suppressed: false,
             pending_initial_reveal: None,
             initial_dark_frame_presented: false,
+            revealed_frame_presented: false,
+            startup_revealed_logged: false,
             initial_webview_nav_completed: false,
             replay: Default::default(),
             pending_reconnect: false,
@@ -2061,6 +2143,7 @@ impl DmrunApp {
             web_launcher: WebLauncherState::new(),
             pending_launch: None,
             launch_preflight_in_flight: None,
+            passport_exchange_in_flight: None,
             passport_reauth_attempted_for: None,
             cached_gpu_info: GpuBackendInfo::default(),
             cached_webview_backend: webview_caps.backend.as_str().to_string(),
@@ -2232,6 +2315,13 @@ impl DmrunApp {
                 let _ = ui_proxy.send_event(AppWakeup::UiBridge);
             }
         });
+        let bg_proxy = wake_proxy.clone();
+        let bg_queued = Arc::clone(&app.bg_wake_queued);
+        let bg_wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !bg_queued.swap(true, Ordering::AcqRel) {
+                let _ = bg_proxy.send_event(AppWakeup::LauncherBg);
+            }
+        });
         let session_queued = Arc::clone(&app.session_wake_queued);
         let session_wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if !session_queued.swap(true, Ordering::AcqRel) {
@@ -2239,6 +2329,7 @@ impl DmrunApp {
             }
         });
         app.set_wake_callbacks(Some(ui_wake_cb), Some(session_wake_cb));
+        app.set_launcher_bg_wake_callback(Some(bg_wake_cb));
         event_loop
             .run_app(&mut app)
             .map_err(|e| format!("Event loop exited with error: {e}"))?;
@@ -2315,8 +2406,11 @@ impl DmrunApp {
             );
 
             loop {
-                let now_ms = app.start_instant.elapsed().as_secs_f64() * 1000.0;
+                let now_s = app.start_instant.elapsed().as_secs_f64();
+                let now_ms = now_s * 1000.0;
+                let time_ds = app.server_wt + now_s * 10.0;
                 app.drain_network_events(now_ms);
+                app.flush_compositor_updates(&mut compositor, now_s, time_ds);
 
                 if app.current_view.is_some() {
                     if first_view_at.is_none() {
@@ -2393,6 +2487,7 @@ impl DmrunApp {
             if is_live {
                 app.drain_network_events(now_ms);
             }
+            app.flush_compositor_updates(&mut compositor, now_s, time_ds);
             app.flush_pending_animations(&mut compositor, 1.0 / 60.0, now_s);
 
             let extras_ref: &SceneExtras = app
@@ -3018,6 +3113,11 @@ impl DmrunApp {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("dmrun_headless_workspace_enc"),
                 });
+            app.flush_compositor_updates(
+                &mut compositor,
+                frame_idx as f64 * 0.016,
+                frame_idx as f64 * 0.2,
+            );
             compositor.notify_view_revision(app.view_rev);
             compositor.render_scene_with_extras(
                 &gpu.device,
@@ -3222,24 +3322,37 @@ impl DmrunApp {
         println!("{ready_json}");
         let _ = std::io::stdout().flush();
 
-        let tick_period = Duration::from_millis(33);
-        let mut next_tick = Instant::now() + tick_period;
+        let mut event_waiters: Vec<PendingEventWaiter> = Vec::new();
+        let mut next_tick = Instant::now() + Duration::from_millis(33);
 
         loop {
-            let wait = next_tick.saturating_duration_since(Instant::now());
+            let tick_period = if !event_waiters.is_empty() || runtime.app.workspace.has_held_keys()
+            {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(33)
+            };
+            let now = Instant::now();
+            let mut wake_at = next_tick;
+            for w in &event_waiters {
+                if w.deadline < wake_at {
+                    wake_at = w.deadline;
+                }
+            }
+            let wait = wake_at.saturating_duration_since(now);
             match cmd_rx.recv_timeout(wait) {
                 Ok(req) => {
                     let mut should_shutdown = false;
-                    let resp = runtime.handle_command(req.command, &mut should_shutdown);
-                    let _ = req.reply.send(resp);
+                    runtime.handle_request(req, &mut event_waiters, &mut should_shutdown);
                     if should_shutdown {
+                        runtime.flush_event_waiters(&mut event_waiters, true);
                         std::thread::sleep(Duration::from_millis(35));
                         break;
                     }
                     while let Ok(more) = cmd_rx.try_recv() {
-                        let resp = runtime.handle_command(more.command, &mut should_shutdown);
-                        let _ = more.reply.send(resp);
+                        runtime.handle_request(more, &mut event_waiters, &mut should_shutdown);
                         if should_shutdown {
+                            runtime.flush_event_waiters(&mut event_waiters, true);
                             std::thread::sleep(Duration::from_millis(35));
                             break;
                         }
@@ -3247,19 +3360,31 @@ impl DmrunApp {
                     if should_shutdown {
                         break;
                     }
-                    if Instant::now() >= next_tick {
-                        next_tick = Instant::now() + tick_period;
+                    if !event_waiters.is_empty() {
+                        runtime.flush_event_waiters(&mut event_waiters, false);
+                    }
+                    let after = Instant::now();
+                    if after >= next_tick {
+                        next_tick = after + tick_period;
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let mut idle_pkts = Vec::new();
-                    runtime.step_frame(Vec::new(), egui::Modifiers::NONE, None, &mut idle_pkts);
-                    next_tick = Instant::now() + tick_period;
+                    let now_tick = Instant::now();
+                    if now_tick >= next_tick {
+                        let mut idle_pkts = Vec::new();
+                        let mods = runtime.held_modifiers;
+                        runtime.step_frame(Vec::new(), mods, None, &mut idle_pkts);
+                        next_tick = Instant::now() + tick_period;
+                    }
+                    if !event_waiters.is_empty() {
+                        runtime.flush_event_waiters(&mut event_waiters, false);
+                    }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
 
+        runtime.flush_event_waiters(&mut event_waiters, true);
         runtime.app.disconnect();
         server.stop();
         Ok(())
@@ -3272,12 +3397,22 @@ impl DmrunApp {
     ) {
         self.ui_wake_cb = ui_wake;
         self.session_wake_cb = session_wake;
+        self.web_launcher
+            .bg_tx
+            .set_wake_callback(self.ui_wake_cb.clone());
         if let Some(bridge) = self.ui_bridge.as_ref() {
             bridge.set_wake_callback(self.ui_wake_cb.clone());
         }
         if let Some(ws) = self.ws.as_ref() {
             ws.set_wake_callback(self.session_wake_cb.clone());
         }
+    }
+
+    pub(crate) fn set_launcher_bg_wake_callback(
+        &mut self,
+        bg_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.web_launcher.bg_tx.set_wake_callback(bg_wake);
     }
 
     fn start_ui_bridge_if_needed(&mut self) -> Result<&UiBridgeHandle, String> {
@@ -3412,6 +3547,7 @@ impl DmrunApp {
 
     fn launcher_idle_interval(&self) -> Duration {
         let has_active_bg_task = self.launch_preflight_in_flight.is_some()
+            || self.passport_exchange_in_flight.is_some()
             || self.updater_quit_at.is_some()
             || self.pending_launch.is_some();
         compute_launcher_idle_interval(self.window_focused, self.window_occluded, has_active_bg_task)
@@ -3591,6 +3727,14 @@ impl DmrunApp {
         now_ms: f64,
         time_ds: f64,
     ) {
+        if self.pending_initial_reveal.is_some() {
+            if let Some(detached) = self.gpu_recovery_detached.as_ref() {
+                self.pending_initial_reveal = None;
+                detached.window.set_visible(true);
+                detached.window.focus_window();
+                self.log_window_revealed_once();
+            }
+        }
         if let Some(detached) = self.gpu_recovery_detached.as_mut() {
             if let Some(host) = detached.native_webview.as_mut() {
                 for ev in host.poll_events() {
@@ -3657,6 +3801,14 @@ impl DmrunApp {
                 }
             }
             GpuRecoveryAction::Exhausted => {
+                if self.pending_initial_reveal.is_some() {
+                    if let Some(detached) = self.gpu_recovery_detached.as_ref() {
+                        self.pending_initial_reveal = None;
+                        detached.window.set_visible(true);
+                        detached.window.focus_window();
+                        self.log_window_revealed_once();
+                    }
+                }
                 if self.gpu_recovery.take_exhausted_log_once() {
                     tracing::error!(
                         "GPU device recovery exhausted after {} attempts; keeping UI event loop responsive",
@@ -4157,7 +4309,7 @@ impl DmrunApp {
             .name("dmrun-updater-install".to_string())
             .spawn(move || {
                 let current_exe = std::env::current_exe().ok();
-                let emit_stage = |tx_prog: &std::sync::mpsc::Sender<WebLauncherBgMsg>,
+                let emit_stage = |tx_prog: &LauncherBgSender,
                                   cur_prog: &str,
                                   cand_prog: &UpdateCandidate,
                                   stage: DownloadStageEvent| {
@@ -4660,12 +4812,76 @@ impl DmrunApp {
         }
     }
 
+    fn startup_elapsed_ms(&self) -> f64 {
+        let origin = PROCESS_START.get().copied().unwrap_or(self.start_instant);
+        origin.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn log_startup_milestone(&self, milestone: &str) {
+        let elapsed_ms = self.startup_elapsed_ms();
+        tracing::info!(
+            target: "dmrun_client::startup",
+            milestone,
+            elapsed_ms = format_args!("{elapsed_ms:.1}"),
+            game_window = self.launch_opts.is_game_window_mode(),
+            "startup milestone: {milestone} ({elapsed_ms:.1} ms)",
+        );
+    }
+
+    fn log_compositor_ready_milestone(&self, build_dur: Duration) {
+        let elapsed_ms = self.startup_elapsed_ms();
+        let build_ms = build_dur.as_secs_f64() * 1000.0;
+        tracing::info!(
+            target: "dmrun_client::startup",
+            milestone = "compositor_ready",
+            elapsed_ms = format_args!("{elapsed_ms:.1}"),
+            build_ms = format_args!("{build_ms:.1}"),
+            game_window = self.launch_opts.is_game_window_mode(),
+            "startup milestone: compositor_ready ({elapsed_ms:.1} ms, build={build_ms:.1} ms)",
+        );
+    }
+
+    fn log_window_revealed_once(&mut self) {
+        if !self.startup_revealed_logged {
+            self.startup_revealed_logged = true;
+            self.log_startup_milestone("window_revealed");
+        }
+    }
+
+    fn mark_dark_frame_presented(&mut self, window_visible_before_present: bool) {
+        if !self.initial_dark_frame_presented {
+            self.initial_dark_frame_presented = true;
+            self.log_startup_milestone("first_dark_present");
+        }
+        if window_visible_before_present {
+            self.revealed_frame_presented = true;
+        }
+    }
+
+    /// Pure decision helper determining whether `WgpuCompositor::new_for_gpu()` MUST be deferred
+    /// so we NEVER compile 3A WGSL shaders while the window is still hidden or before at least
+    /// one dark/loading frame has been presented to the visible window (even if the first server
+    /// `View` packet already arrived over WebSocket!).
+    pub(crate) fn should_defer_workspace_compositor(
+        is_workspace: bool,
+        has_compositor: bool,
+        has_current_view: bool,
+        is_benchmark: bool,
+        pending_initial_reveal: bool,
+        revealed_frame_presented: bool,
+    ) -> bool {
+        is_workspace
+            && !has_compositor
+            && !is_benchmark
+            && (pending_initial_reveal || !revealed_frame_presented || !has_current_view)
+    }
+
     /// Pure decision helper for revealing an initially-hidden Win11 DComp window.
     ///
-    /// Prevents both startup white-flash (waits for the first dark wgpu frame + WebView2 readiness
-    /// when healthy) AND hidden-window deadlocks (when a hidden HWND swapchain returns
-    /// `Lost`/`Outdated`/`Timeout` before `ShowWindow(SW_SHOW)` or when DComp falls back to egui,
-    /// where `GCLP_HBRBACKGROUND` is already painted dark `#0d1017`).
+    /// Prevents both startup white-flash (waits for the first dark wgpu frame + up to 200 ms for
+    /// WebView2 readiness when healthy) AND hidden-window deadlocks (when WebView2 warms up slowly,
+    /// when a hidden HWND swapchain returns `Lost`/`Outdated`/`Timeout` before `ShowWindow(SW_SHOW)`,
+    /// or when DComp falls back to egui, where `GCLP_HBRBACKGROUND` is already painted dark `#0d1017`).
     fn should_reveal_initial_window(
         elapsed: Duration,
         initial_dark_frame_presented: bool,
@@ -4676,7 +4892,9 @@ impl DmrunApp {
         if elapsed >= Duration::from_millis(1200) {
             return true;
         }
-        if initial_dark_frame_presented && (webview_ready || no_webview) {
+        if initial_dark_frame_presented
+            && (webview_ready || no_webview || elapsed >= Duration::from_millis(200))
+        {
             return true;
         }
         if surface_acquire_failed
@@ -4691,18 +4909,19 @@ impl DmrunApp {
     }
 
     /// Reveal the initially-hidden Win11 DComp window once the first dark wgpu frame has been
-    /// presented AND the WebView2 shell is ready (or on swapchain error / 1.2s safety deadline).
-    fn maybe_reveal_initial_window(&mut self, state: &mut GpuSurfaceState) {
-        self.maybe_reveal_initial_window_ex(state, false);
+    /// presented AND the WebView2 shell is ready (capped at 200 ms after dark present, or on
+    /// swapchain error / 1.2s hard safety deadline). Returns `true` when the window just revealed.
+    fn maybe_reveal_initial_window(&mut self, state: &mut GpuSurfaceState) -> bool {
+        self.maybe_reveal_initial_window_ex(state, false)
     }
 
     fn maybe_reveal_initial_window_ex(
         &mut self,
         state: &mut GpuSurfaceState,
         surface_acquire_failed: bool,
-    ) {
+    ) -> bool {
         let Some(started_at) = self.pending_initial_reveal else {
-            return;
+            return false;
         };
         let shell_ready = self
             .ui_bridge
@@ -4722,6 +4941,7 @@ impl DmrunApp {
             self.sync_window_and_webview_bounds(state);
             state.window.set_visible(true);
             state.window.focus_window();
+            self.log_window_revealed_once();
             if let Some(fg) = state
                 .native_webview
                 .as_ref()
@@ -4736,7 +4956,9 @@ impl DmrunApp {
             self.static_present_count = 0;
             self.next_redraw_at = None;
             state.window.request_redraw();
+            return true;
         }
+        false
     }
 
     /// Fast, hang-free, flash-free window exit used by BOTH `pending_quit` and `CloseRequested`.
@@ -7130,18 +7352,27 @@ impl DmrunApp {
             .as_ref()
             .is_some_and(|h| h.is_visible())
         {
-            let awaiting_first_view = matches!(self.screen, AppScreen::Workspace)
-                && state.compositor.is_none()
-                && self.current_view.is_none()
-                && self.bench.is_none()
-                && self.launch_opts.benchmark_frames.is_none();
+            let awaiting_first_view = Self::should_defer_workspace_compositor(
+                matches!(self.screen, AppScreen::Workspace),
+                state.compositor.is_some(),
+                self.current_view.is_some(),
+                self.bench.is_some() || self.launch_opts.benchmark_frames.is_some(),
+                self.pending_initial_reveal.is_some(),
+                self.revealed_frame_presented,
+            );
             if matches!(self.screen, AppScreen::Launcher) || awaiting_first_view {
-                // In Launcher mode (and while a newly launched game window awaits its first
-                // server view frame), the transparent WebView covers the chrome; present the
-                // solid backdrop immediately so the window reveals without blocking on DX12
-                // shader compilation, then park cleanly at low frequency with zero GPU polling.
-                if !self.swapchain_dirty && self.static_present_count >= 2 {
-                    self.maybe_reveal_initial_window(state);
+                // In Launcher mode (and while a newly launched game window is still hidden or
+                // has not yet presented its first visible dark frame / awaits its first server
+                // view), the transparent WebView covers the chrome; present the solid backdrop
+                // immediately so the window reveals without blocking on DX12 shader compilation,
+                // then park cleanly at low frequency with zero GPU polling.
+                if !self.swapchain_dirty
+                    && self.static_present_count >= 2
+                    && (self.pending_initial_reveal.is_some() || self.revealed_frame_presented)
+                {
+                    if self.maybe_reveal_initial_window(state) {
+                        return;
+                    }
                     if state.pending_gpu_frames.load(Ordering::Acquire) > 0
                         && !state.gpu.is_device_lost()
                     {
@@ -7246,13 +7477,26 @@ impl DmrunApp {
                     encoder.finish(),
                     &state.pending_gpu_frames,
                 );
+                let visible_before_present = self.pending_initial_reveal.is_none();
                 surface_texture.present();
                 self.gpu_recovery.record_present_success(Instant::now());
-                self.initial_dark_frame_presented = true;
-                self.maybe_reveal_initial_window(state);
+                self.mark_dark_frame_presented(visible_before_present);
                 state.gpu.device.poll(wgpu::Maintain::Poll);
                 self.swapchain_dirty = false;
                 self.static_present_count = self.static_present_count.saturating_add(1);
+                if self.maybe_reveal_initial_window(state) {
+                    return;
+                }
+                if awaiting_first_view
+                    && self.revealed_frame_presented
+                    && self.current_view.is_some()
+                {
+                    // Visible dark frame has now been presented and the first server view is
+                    // already ready — trigger lazy compositor initialization on the very next tick.
+                    self.next_redraw_at = Some(Instant::now());
+                    state.window.request_redraw();
+                    return;
+                }
                 let next_sleep = if matches!(self.screen, AppScreen::Launcher)
                     && self.static_present_count >= 2
                     && self.pending_initial_reveal.is_none()
@@ -7265,13 +7509,16 @@ impl DmrunApp {
                 return;
             }
             let mut freshly_created_compositor = false;
+            let mut compositor_build_dur = None;
             let comp = state.compositor.get_or_insert_with(|| {
                 freshly_created_compositor = true;
+                let build_start = Instant::now();
                 let mut c = WgpuCompositor::new_for_gpu(
                     &state.gpu,
                     state.surface_config.width.max(480),
                     state.surface_config.height.max(480),
                 );
+                compositor_build_dur = Some(build_start.elapsed());
                 if let Some(sr) = self.stage_rect {
                     c.set_stage_viewport(
                         sr.phys_x.max(0) as u32,
@@ -7282,6 +7529,9 @@ impl DmrunApp {
                 }
                 c
             });
+            if let Some(dur) = compositor_build_dur {
+                self.log_compositor_ready_milestone(dur);
+            }
             if freshly_created_compositor {
                 self.flush_compositor_updates(comp, now_s, time_ds);
             }
@@ -7463,10 +7713,10 @@ impl DmrunApp {
                 encoder.finish(),
                 &state.pending_gpu_frames,
             );
+            let visible_before_present = self.pending_initial_reveal.is_none();
             surface_texture.present();
             self.gpu_recovery.record_present_success(Instant::now());
-            self.initial_dark_frame_presented = true;
-            self.maybe_reveal_initial_window(state);
+            self.mark_dark_frame_presented(visible_before_present);
             state.gpu.device.poll(wgpu::Maintain::Poll);
             self.swapchain_dirty = false;
             self.last_rendered_at = Some(frame_start);
@@ -7474,6 +7724,9 @@ impl DmrunApp {
                 self.static_present_count = self.static_present_count.saturating_add(1);
             } else {
                 self.static_present_count = 0;
+            }
+            if self.maybe_reveal_initial_window(state) {
+                return;
             }
             if let Some(next_due) = scheduled_next_deadline {
                 self.next_redraw_at = Some(next_due);
@@ -7571,14 +7824,36 @@ impl DmrunApp {
                 });
 
         // 1. Render offscreen GPU scene into zero-copy egui TextureId (Launcher / Settings / legacy fallback).
-        let map_tex_id = if matches!(self.screen, AppScreen::Workspace) {
+        // Defer `WgpuCompositor::new_for_gpu()` until the window is revealed AND has presented at
+        // least one visible loading frame so the DComp->egui fallback never stalls invisibly.
+        let defer_egui_compositor = Self::should_defer_workspace_compositor(
+            matches!(self.screen, AppScreen::Workspace),
+            state.compositor.is_some(),
+            self.current_view.is_some(),
+            self.bench.is_some() || self.launch_opts.benchmark_frames.is_some(),
+            self.pending_initial_reveal.is_some(),
+            self.revealed_frame_presented,
+        );
+        let map_tex_id = if matches!(self.screen, AppScreen::Workspace) && !defer_egui_compositor {
+            let mut freshly_created_compositor = false;
+            let mut compositor_build_dur = None;
             let comp = state.compositor.get_or_insert_with(|| {
-                WgpuCompositor::new_for_gpu(
+                freshly_created_compositor = true;
+                let build_start = Instant::now();
+                let c = WgpuCompositor::new_for_gpu(
                     &state.gpu,
                     state.surface_config.width.max(480),
                     state.surface_config.height.max(480),
-                )
+                );
+                compositor_build_dur = Some(build_start.elapsed());
+                c
             });
+            if let Some(dur) = compositor_build_dur {
+                self.log_compositor_ready_milestone(dur);
+            }
+            if freshly_created_compositor {
+                self.flush_compositor_updates(comp, now_s, time_ds);
+            }
             self.flush_pending_animations(comp, sim_dt as f64, now_s);
 
             let logical = self.camera.logical_view_size();
@@ -7763,13 +8038,22 @@ impl DmrunApp {
             encoder.finish(),
             &state.pending_gpu_frames,
         );
+        let visible_before_present = self.pending_initial_reveal.is_none();
         surface_texture.present();
         self.gpu_recovery.record_present_success(Instant::now());
-        self.initial_dark_frame_presented = true;
-        self.maybe_reveal_initial_window(state);
+        self.mark_dark_frame_presented(visible_before_present);
+        let just_revealed = self.maybe_reveal_initial_window(state);
         self.last_rendered_at = Some(frame_start);
         state.gpu.device.poll(wgpu::Maintain::Poll);
-        if let Some(next_due) = scheduled_next_deadline {
+        if just_revealed {
+            // `maybe_reveal_initial_window` already cleared `next_redraw_at` and requested redraw.
+        } else if defer_egui_compositor
+            && self.revealed_frame_presented
+            && self.current_view.is_some()
+        {
+            self.next_redraw_at = Some(Instant::now());
+            state.window.request_redraw();
+        } else if let Some(next_due) = scheduled_next_deadline {
             self.next_redraw_at = Some(next_due);
         } else if let Some(interval) = target_frame_interval {
             self.next_redraw_at = Some(frame_start + interval);
@@ -8307,6 +8591,19 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     }
                 }
             }
+            AppWakeup::LauncherBg => {
+                self.bg_wake_queued.store(false, Ordering::Release);
+                // Immediately process completed background Launcher tasks (`LaunchPreflight`,
+                // `HubLaunchReady`, `AuthDone`, `ServerProbe`, etc.) without waiting for the
+                // 250–500 ms idle parking timer to expire.
+                self.poll_web_launcher_bg();
+                if self.next_redraw_at.is_none() || self.static_present_count > 0 {
+                    self.next_redraw_at = None;
+                    if let Some(state) = self.gpu_state.as_ref() {
+                        state.window.request_redraw();
+                    }
+                }
+            }
         }
     }
 
@@ -8367,7 +8664,10 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 return;
             }
         };
+        self.log_startup_milestone("window_created");
 
+        self.revealed_frame_presented = false;
+        self.startup_revealed_logged = false;
         if use_win_dcomp {
             apply_frameless_chrome(&window);
             self.frameless_active = true;
@@ -8377,6 +8677,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
         } else {
             self.frameless_active = false;
             self.pending_initial_reveal = None;
+            self.log_window_revealed_once();
         }
         self.window_maximized = window.is_maximized();
         self.window_fullscreen = window.fullscreen().is_some();
@@ -8542,8 +8843,11 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
         let is_launcher_only = native_webview.is_some()
             && !self.launch_opts.is_game_window_mode()
             && matches!(self.screen, AppScreen::Launcher);
+        // Never compile all 3A WGSL pipelines synchronously inside `resumed()` for interactive
+        // windows (both WebView and DComp->egui fallback): reveal the window and present the
+        // first visible dark/loading frame first, then lazily initialize `WgpuCompositor`.
         let defer_compositor =
-            native_webview.is_some() && self.launch_opts.benchmark_frames.is_none();
+            self.launch_opts.benchmark_frames.is_none() && self.bench.is_none();
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -8587,17 +8891,29 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 self.config.ui_scale,
             ))
         };
-        // In WebView Launcher mode, skip eager compilation of all 3A game WGSL pipelines so the
-        // Launcher opens immediately; the compositor initializes lazily if this process ever enters InGame.
+        // In interactive mode (both WebView and DComp->egui fallback), skip eager compilation of
+        // all 3A game WGSL pipelines inside `resumed()` so the window opens immediately; the
+        // compositor initializes lazily after the first visible loading frame has been presented.
         let compositor = if defer_compositor {
             None
         } else {
-            Some(WgpuCompositor::new_for_gpu(
+            let build_start = Instant::now();
+            let comp = WgpuCompositor::new_for_gpu(
                 &gpu,
                 size.width.max(480),
                 size.height.max(480),
-            ))
+            );
+            self.log_compositor_ready_milestone(build_start.elapsed());
+            Some(comp)
         };
+        // If DirectComposition fell back to egui while the HWND was still hidden, reveal the
+        // window immediately so the first visible egui loading frame presents without delay.
+        if native_webview.is_none() && self.pending_initial_reveal.is_some() {
+            self.pending_initial_reveal = None;
+            window.set_visible(true);
+            window.focus_window();
+            self.log_window_revealed_once();
+        }
 
         self.cached_gpu_info = gpu.info.clone();
         self.cached_webview_backend = native_webview
@@ -9724,6 +10040,18 @@ fn load_window_icon() -> Option<winit::window::Icon> {
     None
 }
 
+/// Non-blocking waiter registered by `GET /events` and polled inside the headless tick loop.
+struct PendingEventWaiter {
+    since_rev: u64,
+    since_chat: usize,
+    since_prompt: Option<u64>,
+    since_tgui: u64,
+    was_connected: bool,
+    started_at: Instant,
+    deadline: Instant,
+    reply: std::sync::mpsc::SyncSender<crate::agent_api::HttpResponse>,
+}
+
 /// Real headless GPU runtime driving `DmrunApp` + `WgpuCompositor` + `egui_wgpu::Renderer`
 /// into a `Bgra8UnormSrgb` swapchain-equivalent target for `--agent-api <port>`.
 struct HeadlessAgentRuntime {
@@ -9739,6 +10067,8 @@ struct HeadlessAgentRuntime {
     sim_time_s: f64,
     /// Actual GPU + egui render pass wall duration (ms) for the most recent `step_frame`.
     last_gpu_frame_ms: f32,
+    /// Currently held modifier keys (persisted across idle headless ticks for `POST /key` down/up).
+    held_modifiers: egui::Modifiers,
 }
 
 impl HeadlessAgentRuntime {
@@ -9786,6 +10116,50 @@ impl HeadlessAgentRuntime {
             compositor,
             sim_time_s: 0.0,
             last_gpu_frame_ms: 0.0,
+            held_modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn sync_sim_clock(&mut self) -> (f64, f64) {
+        let wall_s = (Instant::now() - self.app.start_instant).as_secs_f64();
+        self.sim_time_s = self.sim_time_s.max(wall_s);
+        let now_ms = self.sim_time_s * 1000.0;
+        let time_ds = self.app.server_wt + self.sim_time_s * 10.0;
+        (now_ms, time_ds)
+    }
+
+    fn clean_gpu_frame_ms(&self) -> f32 {
+        if self.last_gpu_frame_ms.is_finite() && self.last_gpu_frame_ms > 0.0 {
+            self.last_gpu_frame_ms
+        } else {
+            0.0
+        }
+    }
+
+    /// Pre-warm any cold or RAM-LRU-evicted icon sheets referenced by `target_id` before running
+    /// pixel-accurate hit-test coordinate resolution (prevents 16×16 HUD buttons from falling back
+    /// to 32×32 `+16,+16` coordinates while their sheet reloads from disk cache).
+    fn prewarm_target_assets(&self, view: &DecodedView, target_id: u64) {
+        use std::time::Duration;
+        let paths = crate::agent_api::collect_target_icon_paths(view, target_id);
+        if paths.is_empty() {
+            return;
+        }
+        let mut pending: Vec<String> = Vec::new();
+        for p in paths {
+            if self.app.assets.get_or_request(&p).is_none() && self.app.assets.is_in_flight(&p) {
+                pending.push(p);
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while !pending.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(4));
+            pending.retain(|p| {
+                self.app.assets.get_or_request(p).is_none() && self.app.assets.is_in_flight(p)
+            });
         }
     }
 
@@ -9944,6 +10318,8 @@ impl HeadlessAgentRuntime {
             });
 
         let map_tex_id = if matches!(self.app.screen, AppScreen::Workspace) {
+            self.app
+                .flush_compositor_updates(&mut self.compositor, now_s, time_ds);
             self.app
                 .flush_pending_animations(&mut self.compositor, f64::from(dt), now_s);
             let logical = self.app.camera.logical_view_size();
@@ -10272,12 +10648,13 @@ impl HeadlessAgentRuntime {
 
         let action = payload.action.trim().to_ascii_lowercase();
         let modifiers = egui::Modifiers {
-            alt: payload.alt,
-            ctrl: payload.ctrl,
-            shift: payload.shift,
+            alt: payload.alt || self.held_modifiers.alt,
+            ctrl: payload.ctrl || self.held_modifiers.ctrl,
+            shift: payload.shift || self.held_modifiers.shift,
             mac_cmd: false,
-            command: payload.ctrl,
+            command: payload.ctrl || self.held_modifiers.ctrl,
         };
+        let restore_mods = self.held_modifiers;
         let pos = egui::pos2(payload.x, payload.y);
         let button = if action == "right_click" {
             egui::PointerButton::Secondary
@@ -10327,7 +10704,7 @@ impl HeadlessAgentRuntime {
                     Some(0.016),
                     &mut packets,
                 );
-                self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut packets);
+                self.step_frame(Vec::new(), restore_mods, Some(0.016), &mut packets);
                 Ok(serde_json::json!({
                     "ok": true,
                     "action": action,
@@ -10368,7 +10745,7 @@ impl HeadlessAgentRuntime {
                         &mut packets,
                     );
                 }
-                self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut packets);
+                self.step_frame(Vec::new(), restore_mods, Some(0.016), &mut packets);
                 Ok(serde_json::json!({
                     "ok": true,
                     "action": "double_click",
@@ -10444,7 +10821,7 @@ impl HeadlessAgentRuntime {
                     Some(0.016),
                     &mut packets,
                 );
-                self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut packets);
+                self.step_frame(Vec::new(), restore_mods, Some(0.016), &mut packets);
 
                 Ok(serde_json::json!({
                     "ok": true,
@@ -10488,14 +10865,788 @@ impl HeadlessAgentRuntime {
         }
     }
 
+    fn handle_request(
+        &mut self,
+        req: crate::agent_api::AgentRequest,
+        event_waiters: &mut Vec<PendingEventWaiter>,
+        should_shutdown: &mut bool,
+    ) {
+        use crate::agent_api::{AgentCommand, visible_tgui_signature};
+        use std::time::Duration;
+
+        if let AgentCommand::WaitEvents(query) = req.command {
+            let (now_ms, _) = self.sync_sim_clock();
+            self.app.drain_network_events(now_ms);
+            self.app.poll_audio();
+            self.app.sync_recent_toasts();
+
+            let started_at = Instant::now();
+            let timeout_ms = query.timeout_ms.min(crate::agent_api::MAX_EVENTS_TIMEOUT_MS);
+            let cur_tgui_sig =
+                visible_tgui_signature(&self.app.webview, &self.app.known_webview_ids);
+            let waiter = PendingEventWaiter {
+                since_rev: query.since_rev.unwrap_or(self.app.view_rev),
+                since_chat: query
+                    .since_chat
+                    .unwrap_or_else(|| self.app.workspace.chat_total()),
+                since_prompt: query.since_prompt,
+                since_tgui: query.since_tgui.unwrap_or(cur_tgui_sig),
+                was_connected: self.app.workspace.connected,
+                started_at,
+                deadline: started_at + Duration::from_millis(timeout_ms),
+                reply: req.reply,
+            };
+            if let Some(resp) = self.evaluate_event_waiter(&waiter, timeout_ms == 0) {
+                let _ = waiter.reply.send(resp);
+            } else {
+                event_waiters.push(waiter);
+            }
+            return;
+        }
+
+        let resp = self.handle_command(req.command, should_shutdown);
+        let _ = req.reply.send(resp);
+    }
+
+    fn evaluate_event_waiter(
+        &self,
+        waiter: &PendingEventWaiter,
+        force_return: bool,
+    ) -> Option<crate::agent_api::HttpResponse> {
+        use crate::agent_api::{
+            AgentPromptInfo, HttpResponse, build_compact_player_info, collect_chat_since,
+            collect_compact_webviews, visible_tgui_signature,
+        };
+
+        let mut reasons: Vec<&'static str> = Vec::new();
+        if self.app.view_rev > waiter.since_rev {
+            reasons.push("view");
+        }
+        let chat_total = self.app.workspace.chat_total();
+        if chat_total > waiter.since_chat {
+            reasons.push("chat");
+        }
+        let prompt_triggered = match (&self.app.workspace.pending_prompt, waiter.since_prompt) {
+            (Some(_), None) => true,
+            (Some(p), Some(seen_id)) => p.id != seen_id,
+            (None, _) => false,
+        };
+        if prompt_triggered {
+            reasons.push("prompt");
+        }
+        let cur_tgui_sig = visible_tgui_signature(&self.app.webview, &self.app.known_webview_ids);
+        if cur_tgui_sig != waiter.since_tgui {
+            reasons.push("tgui");
+        }
+        let disconnected = (waiter.was_connected && !self.app.workspace.connected)
+            || (matches!(self.app.screen, AppScreen::Workspace) && !self.app.workspace.connected);
+        if disconnected {
+            reasons.push("disconnected");
+        }
+
+        if reasons.is_empty() && !force_return {
+            return None;
+        }
+
+        let (_, chat_entries) = collect_chat_since(&self.app.workspace, Some(waiter.since_chat));
+        let player = build_compact_player_info(
+            self.app.current_view.as_deref(),
+            &self.app.camera,
+            self.app.view_rev,
+            self.app.server_wt,
+            self.app.server_tl,
+        );
+        let payload = serde_json::json!({
+            "ok": true,
+            "changed": !reasons.is_empty(),
+            "timed_out": reasons.is_empty(),
+            "reasons": reasons,
+            "elapsed_ms": waiter.started_at.elapsed().as_secs_f64() * 1000.0,
+            "connected": self.app.workspace.connected,
+            "view_rev": self.app.view_rev,
+            "chat_total": chat_total,
+            "tgui_sig": format!("{cur_tgui_sig:016x}"),
+            "pending_prompt": self.app.workspace.pending_prompt.as_ref().map(AgentPromptInfo::from),
+            "visible_webviews": collect_compact_webviews(&self.app.webview, &self.app.known_webview_ids),
+            "chat": chat_entries,
+            "player": player,
+        });
+        Some(HttpResponse::json(200, &payload))
+    }
+
+    fn flush_event_waiters(&mut self, waiters: &mut Vec<PendingEventWaiter>, force_all: bool) {
+        if waiters.is_empty() {
+            return;
+        }
+        let (now_ms, _) = self.sync_sim_clock();
+        self.app.drain_network_events(now_ms);
+        self.app.poll_audio();
+        self.app.sync_recent_toasts();
+
+        let now = Instant::now();
+        let mut i = 0;
+        while i < waiters.len() {
+            let expired = force_all || now >= waiters[i].deadline;
+            if let Some(resp) = self.evaluate_event_waiter(&waiters[i], expired) {
+                let waiter = waiters.swap_remove(i);
+                let _ = waiter.reply.send(resp);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn execute_step(
+        &mut self,
+        payload: &crate::agent_api::StepPayload,
+    ) -> Result<serde_json::Value, crate::agent_api::HttpResponse> {
+        use crate::agent_api::build_player_info;
+        use std::time::Duration;
+
+        let target_frames = payload.frames.unwrap_or(1).clamp(1, 600);
+        let wait_ms = payload.wait_ms.unwrap_or(0).min(30_000);
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(wait_ms);
+        let mut rendered = 0u32;
+        let mut ignored = Vec::new();
+        loop {
+            let mods = self.held_modifiers;
+            self.step_frame(Vec::new(), mods, None, &mut ignored);
+            rendered += 1;
+            let now = Instant::now();
+            if rendered >= target_frames && now >= deadline {
+                break;
+            }
+            if now < deadline {
+                let rem = deadline.saturating_duration_since(now);
+                let sleep_dur = if rendered < target_frames {
+                    let rem_frames = (target_frames - rendered).max(1);
+                    (rem / rem_frames).min(Duration::from_millis(33))
+                } else {
+                    rem.min(Duration::from_millis(20))
+                };
+                if !sleep_dur.is_zero() {
+                    std::thread::sleep(sleep_dur);
+                }
+            }
+        }
+        let player = build_player_info(
+            self.app.current_view.as_deref(),
+            &self.app.camera,
+            self.app.view_rev,
+            self.app.server_wt,
+            self.app.server_tl,
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "frames_rendered": rendered,
+            "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0,
+            "view_rev": self.app.view_rev,
+            "connected": self.app.workspace.connected,
+            "screen": self.screen_label(),
+            "player": player,
+        }))
+    }
+
+    fn execute_key(
+        &mut self,
+        payload: &crate::agent_api::KeyPayload,
+        render_frame: bool,
+    ) -> Result<serde_json::Value, crate::agent_api::HttpResponse> {
+        use crate::agent_api::{HttpResponse, build_player_info, normalize_agent_key};
+        use std::time::Duration;
+
+        let action = payload.action.trim().to_ascii_lowercase();
+        if !matches!(action.as_str(), "down" | "up" | "tap" | "hold") {
+            return Err(HttpResponse::error(
+                400,
+                format!("Unsupported key action '{action}' (expected down|up|tap|hold)"),
+            ));
+        }
+        let (byond_key, egui_key) = normalize_agent_key(&payload.key);
+        let modifiers = egui::Modifiers {
+            alt: payload.alt || self.held_modifiers.alt,
+            ctrl: payload.ctrl || self.held_modifiers.ctrl,
+            shift: payload.shift || self.held_modifiers.shift,
+            mac_cmd: false,
+            command: payload.ctrl || self.held_modifiers.ctrl,
+        };
+        let mut packets = Vec::new();
+
+        // Update tracked held modifier flags so `down` / `up` on Shift/Ctrl/Alt survive idle frames.
+        let update_held_mod = |held: &mut egui::Modifiers, key: &str, pressed: bool| match key {
+            "Shift" => held.shift = pressed,
+            "Ctrl" => {
+                held.ctrl = pressed;
+                held.command = pressed;
+            }
+            "Alt" => held.alt = pressed,
+            _ => {}
+        };
+        match action.as_str() {
+            "down" => update_held_mod(&mut self.held_modifiers, &byond_key, true),
+            "up" => update_held_mod(&mut self.held_modifiers, &byond_key, false),
+            _ => {}
+        }
+
+        if byond_key == "F3" && matches!(action.as_str(), "down" | "tap") {
+            self.app.workspace.toggle_f3();
+            if render_frame {
+                let mods = self.held_modifiers;
+                self.step_frame(Vec::new(), mods, Some(0.016), &mut packets);
+            }
+        } else if byond_key == "F8"
+            && payload.ctrl
+            && payload.alt
+            && !payload.shift
+            && matches!(action.as_str(), "down" | "tap")
+        {
+            self.app.config.render.radiance_cascades = !self.app.config.render.radiance_cascades;
+            if render_frame {
+                let mods = self.held_modifiers;
+                self.step_frame(Vec::new(), mods, Some(0.016), &mut packets);
+            }
+        } else if !matches!(self.app.screen, AppScreen::Workspace)
+            || self.app.workspace.pending_prompt.is_some()
+        {
+            if let Some(k) = egui_key {
+                let ev = |pressed| egui::Event::Key {
+                    key: k,
+                    physical_key: Some(k),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                };
+                match action.as_str() {
+                    "down" => {
+                        self.step_frame(vec![ev(true)], modifiers, Some(0.016), &mut packets)
+                    }
+                    "up" => {
+                        let mods = self.held_modifiers;
+                        self.step_frame(vec![ev(false)], mods, Some(0.016), &mut packets);
+                    }
+                    "tap" | "hold" => {
+                        self.step_frame(vec![ev(true)], modifiers, Some(0.016), &mut packets);
+                        let wait = payload
+                            .hold_ms
+                            .unwrap_or(if action == "hold" { 250 } else { 30 })
+                            .min(15_000);
+                        if wait > 0 {
+                            std::thread::sleep(Duration::from_millis(wait));
+                        }
+                        let mods = self.held_modifiers;
+                        self.step_frame(vec![ev(false)], mods, Some(0.016), &mut packets);
+                    }
+                    _ => {}
+                }
+            } else if render_frame {
+                self.step_frame(Vec::new(), modifiers, Some(0.016), &mut packets);
+            }
+        } else {
+            // Release any stray TextEdit keyboard focus so gameplay keys drive the map.
+            if action != "up" {
+                self.egui_ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+            }
+            let (now_ms, _) = self.sync_sim_clock();
+            match action.as_str() {
+                "down" => {
+                    let mut acts = Vec::new();
+                    self.app.workspace.handle_key_down(
+                        &byond_key,
+                        modifiers.alt,
+                        modifiers.ctrl,
+                        modifiers.shift,
+                        now_ms,
+                        &mut acts,
+                    );
+                    self.dispatch_workspace_actions(acts, &mut packets);
+                    if render_frame {
+                        let mods = self.held_modifiers;
+                        self.step_frame(Vec::new(), mods, Some(0.016), &mut packets);
+                    }
+                }
+                "up" => {
+                    let mut acts = Vec::new();
+                    self.app.workspace.handle_key_up(&byond_key, &mut acts);
+                    self.dispatch_workspace_actions(acts, &mut packets);
+                    if render_frame {
+                        let mods = self.held_modifiers;
+                        self.step_frame(Vec::new(), mods, Some(0.016), &mut packets);
+                    }
+                }
+                "tap" => {
+                    let mut acts = Vec::new();
+                    self.app.workspace.handle_key_down(
+                        &byond_key,
+                        modifiers.alt,
+                        modifiers.ctrl,
+                        modifiers.shift,
+                        now_ms,
+                        &mut acts,
+                    );
+                    self.dispatch_workspace_actions(acts, &mut packets);
+                    if render_frame {
+                        self.step_frame(Vec::new(), modifiers, Some(0.016), &mut packets);
+                    }
+                    let wait = payload.hold_ms.unwrap_or(35).min(15_000);
+                    if wait > 0 {
+                        std::thread::sleep(Duration::from_millis(wait));
+                    }
+                    let mut up_acts = Vec::new();
+                    self.app.workspace.handle_key_up(&byond_key, &mut up_acts);
+                    self.dispatch_workspace_actions(up_acts, &mut packets);
+                    if render_frame {
+                        let mods = self.held_modifiers;
+                        self.step_frame(Vec::new(), mods, Some(0.016), &mut packets);
+                    }
+                }
+                "hold" => {
+                    let hold_ms = payload.hold_ms.unwrap_or(500).min(15_000);
+                    let mut acts = Vec::new();
+                    self.app.workspace.handle_key_down(
+                        &byond_key,
+                        modifiers.alt,
+                        modifiers.ctrl,
+                        modifiers.shift,
+                        now_ms,
+                        &mut acts,
+                    );
+                    self.dispatch_workspace_actions(acts, &mut packets);
+
+                    let deadline = Instant::now() + Duration::from_millis(hold_ms);
+                    while Instant::now() < deadline {
+                        let (tick_now_ms, _) = self.sync_sim_clock();
+                        self.app.drain_network_events(tick_now_ms);
+                        let mut move_acts = Vec::new();
+                        self.app
+                            .workspace
+                            .tick_held_movement(tick_now_ms, &mut move_acts);
+                        self.dispatch_workspace_actions(move_acts, &mut packets);
+                        self.step_frame(Vec::new(), modifiers, None, &mut packets);
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if !rem.is_zero() {
+                            std::thread::sleep(rem.min(Duration::from_millis(16)));
+                        }
+                    }
+
+                    let mut up_acts = Vec::new();
+                    self.app.workspace.handle_key_up(&byond_key, &mut up_acts);
+                    self.dispatch_workspace_actions(up_acts, &mut packets);
+                    if render_frame {
+                        let mods = self.held_modifiers;
+                        self.step_frame(Vec::new(), mods, Some(0.016), &mut packets);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let player = build_player_info(
+            self.app.current_view.as_deref(),
+            &self.app.camera,
+            self.app.view_rev,
+            self.app.server_wt,
+            self.app.server_tl,
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "action": action,
+            "key": byond_key,
+            "held_keys": self.app.workspace.held_keys(),
+            "packets_sent": packets,
+            "player": player,
+        }))
+    }
+
+    fn execute_click_atom(
+        &mut self,
+        payload: &crate::agent_api::ClickAtomPayload,
+    ) -> Result<serde_json::Value, crate::agent_api::HttpResponse> {
+        use crate::agent_api::{
+            HttpResponse, MousePayload, detect_click_ui_occlusion, find_clickable_target_screen_pos,
+        };
+
+        let (now_ms, time_ds) = self.sync_sim_clock();
+        self.app.drain_network_events(now_ms);
+        let Some(view) = self.app.current_view.clone() else {
+            return Err(HttpResponse::error(400, "No active world view"));
+        };
+        let map_rect = self.map_rect_array();
+        if map_rect[2] <= 1.0 || map_rect[3] <= 1.0 {
+            return Err(HttpResponse::error(
+                400,
+                "Map canvas is not currently visible",
+            ));
+        }
+        self.prewarm_target_assets(&view, payload.id);
+        let Some([cx, cy]) = find_clickable_target_screen_pos(
+            payload.id,
+            map_rect,
+            &view,
+            &self.app.camera,
+            &self.app.assets,
+            now_ms,
+            time_ds,
+        ) else {
+            return Err(HttpResponse::error(
+                404,
+                format!("Atom or HUD object id={} not found in current view", payload.id),
+            ));
+        };
+
+        let click_pos = egui::pos2(cx, cy);
+        let pre_visible_windows = self.app.webview.visible_window_ids();
+        let pre_prompt_open = self.app.workspace.pending_prompt.is_some();
+        let pre_settings_open = self.app.settings_drawer.is_open();
+        let (pre_occluded, pre_blocking) = detect_click_ui_occlusion(
+            &self.egui_ctx,
+            click_pos,
+            &pre_visible_windows,
+            pre_prompt_open,
+            pre_settings_open,
+        );
+
+        let mouse_req = MousePayload {
+            action: if payload.double {
+                "double_click".to_string()
+            } else {
+                "click".to_string()
+            },
+            x: cx,
+            y: cy,
+            to_x: None,
+            to_y: None,
+            dx: None,
+            dy: None,
+            shift: payload.shift,
+            ctrl: payload.ctrl,
+            alt: payload.alt,
+            button: payload.button.clone(),
+            mid_screenshot: None,
+        };
+        let res = self.execute_mouse(&mouse_req)?;
+        let packets_sent = res
+            .get("packets_sent")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        let packets_empty = packets_sent
+            .as_array()
+            .is_none_or(|arr| arr.is_empty());
+
+        let mut out = serde_json::json!({
+            "ok": true,
+            "id": payload.id,
+            "clicked_x": cx,
+            "clicked_y": cy,
+            "packets_sent": packets_sent,
+        });
+
+        if packets_empty {
+            let post_visible_windows = self.app.webview.visible_window_ids();
+            let post_prompt_open = self.app.workspace.pending_prompt.is_some();
+            let post_settings_open = self.app.settings_drawer.is_open();
+            let (post_occluded, post_blocking) = detect_click_ui_occlusion(
+                &self.egui_ctx,
+                click_pos,
+                &post_visible_windows,
+                post_prompt_open,
+                post_settings_open,
+            );
+            if pre_occluded || post_occluded {
+                let mut visible_windows = pre_blocking;
+                for wid in post_blocking {
+                    if !visible_windows.iter().any(|existing| existing == &wid) {
+                        visible_windows.push(wid);
+                    }
+                }
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("occluded_by_ui".to_string(), serde_json::json!(true));
+                    obj.insert(
+                        "visible_windows".to_string(),
+                        serde_json::json!(visible_windows),
+                    );
+                    if pre_prompt_open || post_prompt_open {
+                        obj.insert("pending_prompt_open".to_string(), serde_json::json!(true));
+                    }
+                    if pre_settings_open || post_settings_open {
+                        obj.insert("settings_open".to_string(), serde_json::json!(true));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn execute_drag_atom(
+        &mut self,
+        payload: &crate::agent_api::DragAtomPayload,
+    ) -> Result<serde_json::Value, crate::agent_api::HttpResponse> {
+        use crate::agent_api::{HttpResponse, MousePayload, find_clickable_target_screen_pos};
+
+        let (now_ms, time_ds) = self.sync_sim_clock();
+        self.app.drain_network_events(now_ms);
+        let Some(view) = self.app.current_view.clone() else {
+            return Err(HttpResponse::error(400, "No active world view"));
+        };
+        let map_rect = self.map_rect_array();
+        if map_rect[2] <= 1.0 || map_rect[3] <= 1.0 {
+            return Err(HttpResponse::error(
+                400,
+                "Map canvas is not currently visible",
+            ));
+        }
+        self.prewarm_target_assets(&view, payload.from_id);
+        self.prewarm_target_assets(&view, payload.to_id);
+        let Some([fx, fy]) = find_clickable_target_screen_pos(
+            payload.from_id,
+            map_rect,
+            &view,
+            &self.app.camera,
+            &self.app.assets,
+            now_ms,
+            time_ds,
+        ) else {
+            return Err(HttpResponse::error(
+                404,
+                format!("Source atom/HUD id={} not found in current view", payload.from_id),
+            ));
+        };
+        let Some([tx, ty]) = find_clickable_target_screen_pos(
+            payload.to_id,
+            map_rect,
+            &view,
+            &self.app.camera,
+            &self.app.assets,
+            now_ms,
+            time_ds,
+        ) else {
+            return Err(HttpResponse::error(
+                404,
+                format!("Target atom/HUD id={} not found in current view", payload.to_id),
+            ));
+        };
+
+        let mouse_req = MousePayload {
+            action: "drag".to_string(),
+            x: fx,
+            y: fy,
+            to_x: Some(tx),
+            to_y: Some(ty),
+            dx: None,
+            dy: None,
+            shift: payload.shift,
+            ctrl: payload.ctrl,
+            alt: payload.alt,
+            button: payload.button.clone(),
+            mid_screenshot: payload.mid_screenshot.clone(),
+        };
+        let res = self.execute_mouse(&mouse_req)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "from_id": payload.from_id,
+            "to_id": payload.to_id,
+            "from_pos": [fx, fy],
+            "to_pos": [tx, ty],
+            "was_dragging": res.get("was_dragging").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            "ghost_atom_id": res.get("ghost_atom_id").cloned().unwrap_or(serde_json::Value::Null),
+            "mid_screenshot": res.get("mid_screenshot").cloned().unwrap_or(serde_json::Value::Null),
+            "packets_sent": res.get("packets_sent").cloned().unwrap_or(serde_json::json!([])),
+        }))
+    }
+
+    fn execute_command(
+        &mut self,
+        payload: &crate::agent_api::CommandPayload,
+        render_frame: bool,
+    ) -> Result<serde_json::Value, crate::agent_api::HttpResponse> {
+        use crate::agent_api::HttpResponse;
+        let Some(ws) = &self.app.ws else {
+            return Err(HttpResponse::error(400, "Not connected to any server"));
+        };
+        ws.send(ClientPacket::Command {
+            text: payload.text.clone(),
+        });
+        if render_frame {
+            let mut ignored = Vec::new();
+            let mods = self.held_modifiers;
+            self.step_frame(Vec::new(), mods, Some(0.016), &mut ignored);
+        }
+        Ok(serde_json::json!({ "ok": true, "sent": payload.text }))
+    }
+
+    fn execute_topic(
+        &mut self,
+        payload: &crate::agent_api::TopicPayload,
+        render_frame: bool,
+    ) -> Result<serde_json::Value, crate::agent_api::HttpResponse> {
+        use crate::agent_api::HttpResponse;
+        let Some(ws) = &self.app.ws else {
+            return Err(HttpResponse::error(400, "Not connected to any server"));
+        };
+        let trimmed = payload.href.trim();
+        let normalized = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("byond://") {
+            &trimmed[8..]
+        } else {
+            trimmed
+        };
+        ws.send(ClientPacket::Topic {
+            href: normalized.to_string(),
+        });
+        if render_frame {
+            let mut ignored = Vec::new();
+            let mods = self.held_modifiers;
+            self.step_frame(Vec::new(), mods, Some(0.016), &mut ignored);
+        }
+        Ok(serde_json::json!({ "ok": true, "href": normalized }))
+    }
+
+    fn execute_tgui_act(
+        &mut self,
+        payload: &crate::agent_api::TguiActPayload,
+        render_frame: bool,
+    ) -> Result<serde_json::Value, crate::agent_api::HttpResponse> {
+        use crate::agent_api::HttpResponse;
+        let Some(ws) = &self.app.ws else {
+            return Err(HttpResponse::error(400, "Not connected to any server"));
+        };
+        let href = match crate::agent_api::build_tgui_act_topic(
+            &payload.window_id,
+            &payload.action,
+            payload.params.as_ref(),
+        ) {
+            Ok(h) => h,
+            Err(err) => return Err(HttpResponse::error(400, err)),
+        };
+        ws.send(ClientPacket::Topic { href: href.clone() });
+        if render_frame {
+            let mut ignored = Vec::new();
+            let mods = self.held_modifiers;
+            self.step_frame(Vec::new(), mods, Some(0.016), &mut ignored);
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "window_id": payload.window_id,
+            "action": payload.action,
+            "href": href,
+        }))
+    }
+
+    fn execute_prompt_reply(
+        &mut self,
+        payload: &crate::agent_api::PromptReplyPayload,
+        render_frame: bool,
+    ) -> Result<serde_json::Value, crate::agent_api::HttpResponse> {
+        use crate::agent_api::HttpResponse;
+        let Some(ws) = &self.app.ws else {
+            return Err(HttpResponse::error(400, "Not connected to any server"));
+        };
+        let Some(prompt_id) = payload
+            .id
+            .or_else(|| self.app.workspace.pending_prompt.as_ref().map(|p| p.id))
+        else {
+            return Err(HttpResponse::error(400, "No pending server prompt"));
+        };
+        ws.send(ClientPacket::PromptReply {
+            id: prompt_id,
+            value: payload.value.clone(),
+        });
+        self.app.workspace.pending_prompt = None;
+        self.app.workspace.prompt_text_input.clear();
+        if render_frame {
+            let mut ignored = Vec::new();
+            let mods = self.held_modifiers;
+            self.step_frame(Vec::new(), mods, Some(0.016), &mut ignored);
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "prompt_id": prompt_id,
+            "value": payload.value,
+        }))
+    }
+
+    fn execute_batch(
+        &mut self,
+        payload: &crate::agent_api::BatchPayload,
+    ) -> crate::agent_api::HttpResponse {
+        use crate::agent_api::{BatchAction, HttpResponse, build_compact_player_info};
+
+        let mut results: Vec<serde_json::Value> = Vec::with_capacity(payload.actions.len());
+        let mut all_ok = true;
+
+        for action in &payload.actions {
+            let outcome = match action {
+                BatchAction::Key(p) => self.execute_key(p, false),
+                BatchAction::ClickAtom(p) => self.execute_click_atom(p),
+                BatchAction::DragAtom(p) => self.execute_drag_atom(p),
+                BatchAction::Mouse(p) => self.execute_mouse(p),
+                BatchAction::Command(p) => self.execute_command(p, false),
+                BatchAction::Topic(p) => self.execute_topic(p, false),
+                BatchAction::TguiAct(p) => self.execute_tgui_act(p, false),
+                BatchAction::PromptReply(p) => self.execute_prompt_reply(p, false),
+                BatchAction::Step(p) => self.execute_step(p),
+            };
+            match outcome {
+                Ok(val) => results.push(val),
+                Err(err_resp) => {
+                    all_ok = false;
+                    let mut err_json = serde_json::from_slice::<serde_json::Value>(&err_resp.body)
+                        .unwrap_or_else(|_| {
+                            serde_json::json!({ "ok": false, "error": "Action failed" })
+                        });
+                    if let Some(obj) = err_json.as_object_mut() {
+                        obj.insert("status".to_string(), serde_json::json!(err_resp.status));
+                    }
+                    results.push(err_json);
+                    if payload.stop_on_error {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let (now_ms, _) = self.sync_sim_clock();
+        self.app.drain_network_events(now_ms);
+        self.app.poll_audio();
+        self.app.sync_recent_toasts();
+
+        let player = build_compact_player_info(
+            self.app.current_view.as_deref(),
+            &self.app.camera,
+            self.app.view_rev,
+            self.app.server_wt,
+            self.app.server_tl,
+        );
+        let gpu_frame_ms = self.clean_gpu_frame_ms();
+        let fps = self.app.settings_drawer.last_fps;
+
+        HttpResponse::json(
+            200,
+            &serde_json::json!({
+                "ok": all_ok,
+                "executed": results.len(),
+                "results": results,
+                "x": player.x,
+                "y": player.y,
+                "view_rev": self.app.view_rev,
+                "fps": fps,
+                "gpu_frame_ms": gpu_frame_ms,
+                "player": player,
+            }),
+        )
+    }
+
     fn handle_command(
         &mut self,
         command: crate::agent_api::AgentCommand,
         should_shutdown: &mut bool,
     ) -> crate::agent_api::HttpResponse {
         use crate::agent_api::{
-            AgentCommand, HttpResponse, MousePayload, build_player_info, build_state_snapshot,
-            find_clickable_target_screen_pos, normalize_agent_key, side_tab_label,
+            AgentCommand, HttpResponse, build_compact_state_snapshot, build_player_info,
+            build_state_snapshot_with_assets, collect_webviews_full, side_tab_label,
         };
         use crate::ui::workspace::SideTab;
         use std::time::Duration;
@@ -10504,37 +11655,76 @@ impl HeadlessAgentRuntime {
             AgentCommand::Health => {
                 HttpResponse::json(200, &serde_json::json!({ "ok": true, "ready": true }))
             }
-            AgentCommand::GetState => {
-                let now_ms = self.sim_time_s * 1000.0;
+            AgentCommand::GetState {
+                compact,
+                since_chat,
+            } => {
+                let (now_ms, time_ds) = self.sync_sim_clock();
                 self.app.drain_network_events(now_ms);
                 self.app.poll_audio();
                 self.app.sync_recent_toasts();
-                let snapshot = build_state_snapshot(
-                    matches!(self.app.screen, AppScreen::Workspace),
-                    &self.app.workspace,
-                    self.app.settings_drawer.last_fps,
-                    self.last_gpu_frame_ms,
-                    self.effective_dark(),
-                    self.app.config.ui_scale,
-                    &self.gpu.info,
-                    &self.compositor.telemetry,
-                    self.app.current_view.as_deref(),
-                    &self.app.camera,
+                if compact {
+                    let snapshot = build_compact_state_snapshot(
+                        matches!(self.app.screen, AppScreen::Workspace),
+                        &self.app.workspace,
+                        self.app.settings_drawer.last_fps,
+                        self.last_gpu_frame_ms,
+                        self.app.current_view.as_deref(),
+                        &self.app.camera,
+                        Some(&self.app.assets),
+                        &self.app.webview,
+                        &self.app.known_webview_ids,
+                        self.app.view_rev,
+                        self.app.server_wt,
+                        self.app.server_tl,
+                        time_ds,
+                        since_chat,
+                    );
+                    HttpResponse::json(200, &snapshot)
+                } else {
+                    let snapshot = build_state_snapshot_with_assets(
+                        matches!(self.app.screen, AppScreen::Workspace),
+                        &self.app.workspace,
+                        self.app.settings_drawer.last_fps,
+                        self.last_gpu_frame_ms,
+                        self.effective_dark(),
+                        self.app.config.ui_scale,
+                        &self.gpu.info,
+                        &self.compositor.telemetry,
+                        self.app.current_view.as_deref(),
+                        &self.app.camera,
+                        Some(&self.app.assets),
+                        &self.app.webview,
+                        &self.app.known_webview_ids,
+                        &self.app.audio,
+                        self.app.settings_drawer.is_open(),
+                        self.app.view_rev,
+                        self.app.server_wt,
+                        self.app.server_tl,
+                        now_ms,
+                        time_ds,
+                        &self.app.recent_toast_log,
+                    );
+                    HttpResponse::json(200, &snapshot)
+                }
+            }
+            AgentCommand::WaitEvents(_) => {
+                HttpResponse::error(500, "WaitEvents must be handled via headless waiter queue")
+            }
+            AgentCommand::GetWebView { id } => {
+                let (now_ms, _) = self.sync_sim_clock();
+                self.app.drain_network_events(now_ms);
+                let body = collect_webviews_full(
                     &self.app.webview,
                     &self.app.known_webview_ids,
-                    &self.app.audio,
-                    self.app.settings_drawer.is_open(),
-                    self.app.view_rev,
-                    self.app.server_wt,
-                    self.app.server_tl,
-                    now_ms,
-                    &self.app.recent_toast_log,
+                    id.as_deref(),
                 );
-                HttpResponse::json(200, &snapshot)
+                HttpResponse::json(200, &body)
             }
             AgentCommand::Screenshot { out } => {
                 let mut ignored = Vec::new();
-                self.step_frame(Vec::new(), egui::Modifiers::NONE, None, &mut ignored);
+                let mods = self.held_modifiers;
+                self.step_frame(Vec::new(), mods, None, &mut ignored);
                 if let Some(path) = out {
                     match self.save_screenshot_png(&path) {
                         Ok(()) => HttpResponse::json(
@@ -10571,7 +11761,13 @@ impl HeadlessAgentRuntime {
                     self.app.config.player_name = k.trim().to_string();
                 }
                 let key = self.app.config.player_name.clone();
-                let session = self.app.config.session_tokens.get(&ep.http_base).cloned();
+                let session = payload
+                    .session_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| self.app.config.session_tokens.get(&ep.http_base).cloned());
                 let title = payload
                     .title
                     .as_deref()
@@ -10579,6 +11775,7 @@ impl HeadlessAgentRuntime {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| ep.display_host.clone());
+                self.held_modifiers = egui::Modifiers::NONE;
                 self.app.connect(ep, key, session, title);
 
                 let wait_ms = payload.wait_ms.unwrap_or(1500).min(15_000);
@@ -10617,432 +11814,43 @@ impl HeadlessAgentRuntime {
                     }),
                 )
             }
-            AgentCommand::Step(payload) => {
-                let target_frames = payload.frames.unwrap_or(1).clamp(1, 600);
-                let wait_ms = payload.wait_ms.unwrap_or(0).min(30_000);
-                let t0 = Instant::now();
-                let deadline = t0 + Duration::from_millis(wait_ms);
-                let mut rendered = 0u32;
-                let mut ignored = Vec::new();
-                loop {
-                    self.step_frame(Vec::new(), egui::Modifiers::NONE, None, &mut ignored);
-                    rendered += 1;
-                    let now = Instant::now();
-                    if rendered >= target_frames && now >= deadline {
-                        break;
-                    }
-                    if now < deadline {
-                        let rem = deadline.saturating_duration_since(now);
-                        let sleep_dur = if rendered < target_frames {
-                            let rem_frames = (target_frames - rendered).max(1);
-                            (rem / rem_frames).min(Duration::from_millis(33))
-                        } else {
-                            rem.min(Duration::from_millis(20))
-                        };
-                        if !sleep_dur.is_zero() {
-                            std::thread::sleep(sleep_dur);
-                        }
-                    }
-                }
-                let player = build_player_info(
-                    self.app.current_view.as_deref(),
-                    &self.app.camera,
-                    self.app.view_rev,
-                    self.app.server_wt,
-                    self.app.server_tl,
-                );
-                HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "ok": true,
-                        "frames_rendered": rendered,
-                        "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0,
-                        "view_rev": self.app.view_rev,
-                        "connected": self.app.workspace.connected,
-                        "screen": self.screen_label(),
-                        "player": player,
-                    }),
-                )
-            }
-            AgentCommand::Key(payload) => {
-                let action = payload.action.trim().to_ascii_lowercase();
-                if !matches!(action.as_str(), "down" | "up" | "tap" | "hold") {
-                    return HttpResponse::error(
-                        400,
-                        format!("Unsupported key action '{action}' (expected down|up|tap|hold)"),
-                    );
-                }
-                let (byond_key, egui_key) = normalize_agent_key(&payload.key);
-                let modifiers = egui::Modifiers {
-                    alt: payload.alt,
-                    ctrl: payload.ctrl,
-                    shift: payload.shift,
-                    mac_cmd: false,
-                    command: payload.ctrl,
-                };
-                let mut packets = Vec::new();
-
-                if byond_key == "F3" && matches!(action.as_str(), "down" | "tap") {
-                    self.app.workspace.toggle_f3();
-                    self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut packets);
-                } else if byond_key == "F8"
-                    && payload.ctrl
-                    && payload.alt
-                    && !payload.shift
-                    && matches!(action.as_str(), "down" | "tap")
-                {
-                    self.app.config.render.radiance_cascades =
-                        !self.app.config.render.radiance_cascades;
-                    self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut packets);
-                } else if !matches!(self.app.screen, AppScreen::Workspace)
-                    || self.app.workspace.pending_prompt.is_some()
-                {
-                    if let Some(k) = egui_key {
-                        let ev = |pressed| egui::Event::Key {
-                            key: k,
-                            physical_key: Some(k),
-                            pressed,
-                            repeat: false,
-                            modifiers,
-                        };
-                        match action.as_str() {
-                            "down" => self.step_frame(vec![ev(true)], modifiers, Some(0.016), &mut packets),
-                            "up" => self.step_frame(vec![ev(false)], modifiers, Some(0.016), &mut packets),
-                            "tap" | "hold" => {
-                                self.step_frame(vec![ev(true)], modifiers, Some(0.016), &mut packets);
-                                let wait = payload.hold_ms.unwrap_or(if action == "hold" { 250 } else { 30 }).min(15_000);
-                                std::thread::sleep(Duration::from_millis(wait));
-                                self.step_frame(vec![ev(false)], modifiers, Some(0.016), &mut packets);
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        self.step_frame(Vec::new(), modifiers, Some(0.016), &mut packets);
-                    }
-                } else {
-                    // Release any stray TextEdit keyboard focus so gameplay keys drive the map.
-                    if action != "up" {
-                        self.egui_ctx.memory_mut(|m| {
-                            if let Some(id) = m.focused() {
-                                m.surrender_focus(id);
-                            }
-                        });
-                    }
-                    let now_ms = self.sim_time_s * 1000.0;
-                    match action.as_str() {
-                        "down" => {
-                            let mut acts = Vec::new();
-                            self.app.workspace.handle_key_down(
-                                &byond_key,
-                                payload.alt,
-                                payload.ctrl,
-                                payload.shift,
-                                now_ms,
-                                &mut acts,
-                            );
-                            self.dispatch_workspace_actions(acts, &mut packets);
-                            self.step_frame(Vec::new(), modifiers, Some(0.016), &mut packets);
-                        }
-                        "up" => {
-                            let mut acts = Vec::new();
-                            self.app.workspace.handle_key_up(&byond_key, &mut acts);
-                            self.dispatch_workspace_actions(acts, &mut packets);
-                            self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut packets);
-                        }
-                        "tap" => {
-                            let mut acts = Vec::new();
-                            self.app.workspace.handle_key_down(
-                                &byond_key,
-                                payload.alt,
-                                payload.ctrl,
-                                payload.shift,
-                                now_ms,
-                                &mut acts,
-                            );
-                            self.dispatch_workspace_actions(acts, &mut packets);
-                            self.step_frame(Vec::new(), modifiers, Some(0.016), &mut packets);
-                            std::thread::sleep(Duration::from_millis(
-                                payload.hold_ms.unwrap_or(35).min(15_000),
-                            ));
-                            let mut up_acts = Vec::new();
-                            self.app.workspace.handle_key_up(&byond_key, &mut up_acts);
-                            self.dispatch_workspace_actions(up_acts, &mut packets);
-                            self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut packets);
-                        }
-                        "hold" => {
-                            let hold_ms = payload.hold_ms.unwrap_or(500).min(15_000);
-                            let mut acts = Vec::new();
-                            self.app.workspace.handle_key_down(
-                                &byond_key,
-                                payload.alt,
-                                payload.ctrl,
-                                payload.shift,
-                                now_ms,
-                                &mut acts,
-                            );
-                            self.dispatch_workspace_actions(acts, &mut packets);
-
-                            let deadline = Instant::now() + Duration::from_millis(hold_ms);
-                            while Instant::now() < deadline {
-                                let tick_now_ms = self.sim_time_s * 1000.0;
-                                self.app.drain_network_events(tick_now_ms);
-                                let mut move_acts = Vec::new();
-                                self.app
-                                    .workspace
-                                    .tick_held_movement(tick_now_ms, &mut move_acts);
-                                self.dispatch_workspace_actions(move_acts, &mut packets);
-                                self.step_frame(Vec::new(), modifiers, None, &mut packets);
-                                let rem = deadline.saturating_duration_since(Instant::now());
-                                if !rem.is_zero() {
-                                    std::thread::sleep(rem.min(Duration::from_millis(20)));
-                                }
-                            }
-
-                            let mut up_acts = Vec::new();
-                            self.app.workspace.handle_key_up(&byond_key, &mut up_acts);
-                            self.dispatch_workspace_actions(up_acts, &mut packets);
-                            self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut packets);
-                        }
-                        _ => {}
-                    }
-                }
-
-                let player = build_player_info(
-                    self.app.current_view.as_deref(),
-                    &self.app.camera,
-                    self.app.view_rev,
-                    self.app.server_wt,
-                    self.app.server_tl,
-                );
-                HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "ok": true,
-                        "action": action,
-                        "key": byond_key,
-                        "packets_sent": packets,
-                        "player": player,
-                    }),
-                )
-            }
+            AgentCommand::Step(payload) => match self.execute_step(&payload) {
+                Ok(val) => HttpResponse::json(200, &val),
+                Err(resp) => resp,
+            },
+            AgentCommand::Key(payload) => match self.execute_key(&payload, true) {
+                Ok(val) => HttpResponse::json(200, &val),
+                Err(resp) => resp,
+            },
             AgentCommand::Mouse(payload) => match self.execute_mouse(&payload) {
                 Ok(val) => HttpResponse::json(200, &val),
                 Err(resp) => resp,
             },
-            AgentCommand::ClickAtom(payload) => {
-                let Some(view) = self.app.current_view.clone() else {
-                    return HttpResponse::error(400, "No active world view");
-                };
-                let map_rect = self.map_rect_array();
-                if map_rect[2] <= 1.0 || map_rect[3] <= 1.0 {
-                    return HttpResponse::error(400, "Map canvas is not currently visible");
-                }
-                let now_ms = self.sim_time_s * 1000.0;
-                let time_ds = self.app.server_wt + self.sim_time_s * 10.0;
-                let Some([cx, cy]) = find_clickable_target_screen_pos(
-                    payload.id,
-                    map_rect,
-                    &view,
-                    &self.app.camera,
-                    &self.app.assets,
-                    now_ms,
-                    time_ds,
-                ) else {
-                    return HttpResponse::error(
-                        404,
-                        format!("Atom or HUD object id={} not found in current view", payload.id),
-                    );
-                };
-
-                let mouse_req = MousePayload {
-                    action: if payload.double {
-                        "double_click".to_string()
-                    } else {
-                        "click".to_string()
-                    },
-                    x: cx,
-                    y: cy,
-                    to_x: None,
-                    to_y: None,
-                    dx: None,
-                    dy: None,
-                    shift: payload.shift,
-                    ctrl: payload.ctrl,
-                    alt: payload.alt,
-                    button: payload.button,
-                    mid_screenshot: None,
-                };
-                match self.execute_mouse(&mouse_req) {
-                    Ok(res) => HttpResponse::json(
-                        200,
-                        &serde_json::json!({
-                            "ok": true,
-                            "id": payload.id,
-                            "clicked_x": cx,
-                            "clicked_y": cy,
-                            "packets_sent": res.get("packets_sent").cloned().unwrap_or(serde_json::json!([])),
-                        }),
-                    ),
-                    Err(resp) => resp,
-                }
-            }
-            AgentCommand::DragAtom(payload) => {
-                let Some(view) = self.app.current_view.clone() else {
-                    return HttpResponse::error(400, "No active world view");
-                };
-                let map_rect = self.map_rect_array();
-                if map_rect[2] <= 1.0 || map_rect[3] <= 1.0 {
-                    return HttpResponse::error(400, "Map canvas is not currently visible");
-                }
-                let now_ms = self.sim_time_s * 1000.0;
-                let time_ds = self.app.server_wt + self.sim_time_s * 10.0;
-                let Some([fx, fy]) = find_clickable_target_screen_pos(
-                    payload.from_id,
-                    map_rect,
-                    &view,
-                    &self.app.camera,
-                    &self.app.assets,
-                    now_ms,
-                    time_ds,
-                ) else {
-                    return HttpResponse::error(
-                        404,
-                        format!("Source atom/HUD id={} not found in current view", payload.from_id),
-                    );
-                };
-                let Some([tx, ty]) = find_clickable_target_screen_pos(
-                    payload.to_id,
-                    map_rect,
-                    &view,
-                    &self.app.camera,
-                    &self.app.assets,
-                    now_ms,
-                    time_ds,
-                ) else {
-                    return HttpResponse::error(
-                        404,
-                        format!("Target atom/HUD id={} not found in current view", payload.to_id),
-                    );
-                };
-
-                let mouse_req = MousePayload {
-                    action: "drag".to_string(),
-                    x: fx,
-                    y: fy,
-                    to_x: Some(tx),
-                    to_y: Some(ty),
-                    dx: None,
-                    dy: None,
-                    shift: payload.shift,
-                    ctrl: payload.ctrl,
-                    alt: payload.alt,
-                    button: payload.button,
-                    mid_screenshot: payload.mid_screenshot,
-                };
-                match self.execute_mouse(&mouse_req) {
-                    Ok(res) => HttpResponse::json(
-                        200,
-                        &serde_json::json!({
-                            "ok": true,
-                            "from_id": payload.from_id,
-                            "to_id": payload.to_id,
-                            "from_pos": [fx, fy],
-                            "to_pos": [tx, ty],
-                            "was_dragging": res.get("was_dragging").and_then(serde_json::Value::as_bool).unwrap_or(false),
-                            "ghost_atom_id": res.get("ghost_atom_id").cloned().unwrap_or(serde_json::Value::Null),
-                            "mid_screenshot": res.get("mid_screenshot").cloned().unwrap_or(serde_json::Value::Null),
-                            "packets_sent": res.get("packets_sent").cloned().unwrap_or(serde_json::json!([])),
-                        }),
-                    ),
-                    Err(resp) => resp,
-                }
-            }
-            AgentCommand::Command(payload) => {
-                let Some(ws) = &self.app.ws else {
-                    return HttpResponse::error(400, "Not connected to any server");
-                };
-                ws.send(ClientPacket::Command {
-                    text: payload.text.clone(),
-                });
-                let mut ignored = Vec::new();
-                self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut ignored);
-                HttpResponse::json(
-                    200,
-                    &serde_json::json!({ "ok": true, "sent": payload.text }),
-                )
-            }
-            AgentCommand::Topic(payload) => {
-                let Some(ws) = &self.app.ws else {
-                    return HttpResponse::error(400, "Not connected to any server");
-                };
-                let trimmed = payload.href.trim();
-                let normalized = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("byond://") {
-                    &trimmed[8..]
-                } else {
-                    trimmed
-                };
-                ws.send(ClientPacket::Topic {
-                    href: normalized.to_string(),
-                });
-                let mut ignored = Vec::new();
-                self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut ignored);
-                HttpResponse::json(
-                    200,
-                    &serde_json::json!({ "ok": true, "href": normalized }),
-                )
-            }
-            AgentCommand::TguiAct(payload) => {
-                let Some(ws) = &self.app.ws else {
-                    return HttpResponse::error(400, "Not connected to any server");
-                };
-                let href = match crate::agent_api::build_tgui_act_topic(
-                    &payload.window_id,
-                    &payload.action,
-                    payload.params.as_ref(),
-                ) {
-                    Ok(h) => h,
-                    Err(err) => return HttpResponse::error(400, err),
-                };
-                ws.send(ClientPacket::Topic { href: href.clone() });
-                let mut ignored = Vec::new();
-                self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut ignored);
-                HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "ok": true,
-                        "window_id": payload.window_id,
-                        "action": payload.action,
-                        "href": href,
-                    }),
-                )
-            }
-            AgentCommand::PromptReply(payload) => {
-                let Some(ws) = &self.app.ws else {
-                    return HttpResponse::error(400, "Not connected to any server");
-                };
-                let Some(prompt_id) = payload
-                    .id
-                    .or_else(|| self.app.workspace.pending_prompt.as_ref().map(|p| p.id))
-                else {
-                    return HttpResponse::error(400, "No pending server prompt");
-                };
-                ws.send(ClientPacket::PromptReply {
-                    id: prompt_id,
-                    value: payload.value.clone(),
-                });
-                self.app.workspace.pending_prompt = None;
-                self.app.workspace.prompt_text_input.clear();
-                let mut ignored = Vec::new();
-                self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut ignored);
-                HttpResponse::json(
-                    200,
-                    &serde_json::json!({
-                        "ok": true,
-                        "prompt_id": prompt_id,
-                        "value": payload.value,
-                    }),
-                )
-            }
+            AgentCommand::ClickAtom(payload) => match self.execute_click_atom(&payload) {
+                Ok(val) => HttpResponse::json(200, &val),
+                Err(resp) => resp,
+            },
+            AgentCommand::DragAtom(payload) => match self.execute_drag_atom(&payload) {
+                Ok(val) => HttpResponse::json(200, &val),
+                Err(resp) => resp,
+            },
+            AgentCommand::Command(payload) => match self.execute_command(&payload, true) {
+                Ok(val) => HttpResponse::json(200, &val),
+                Err(resp) => resp,
+            },
+            AgentCommand::Topic(payload) => match self.execute_topic(&payload, true) {
+                Ok(val) => HttpResponse::json(200, &val),
+                Err(resp) => resp,
+            },
+            AgentCommand::TguiAct(payload) => match self.execute_tgui_act(&payload, true) {
+                Ok(val) => HttpResponse::json(200, &val),
+                Err(resp) => resp,
+            },
+            AgentCommand::PromptReply(payload) => match self.execute_prompt_reply(&payload, true) {
+                Ok(val) => HttpResponse::json(200, &val),
+                Err(resp) => resp,
+            },
+            AgentCommand::Batch(payload) => self.execute_batch(&payload),
             AgentCommand::Ui(payload) => {
                 let action = payload.action.trim().to_ascii_lowercase();
                 let mut packets = Vec::new();
@@ -11201,6 +12009,7 @@ impl HeadlessAgentRuntime {
                         self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut packets);
                     }
                     "disconnect" => {
+                        self.held_modifiers = egui::Modifiers::NONE;
                         self.app.disconnect();
                         for _ in 0..2 {
                             self.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut packets);
@@ -12086,7 +12895,7 @@ mod tests {
 
     #[test]
     fn initial_window_reveal_never_deadlocks_on_hidden_surface_errors() {
-        // Normal DComp startup: stays hidden until dark frame + WebView2 ready.
+        // Normal DComp startup: stays hidden until dark frame + WebView2 ready (or 200ms cap).
         assert!(!DmrunApp::should_reveal_initial_window(
             Duration::from_millis(50),
             false,
@@ -12096,6 +12905,21 @@ mod tests {
         ));
         assert!(!DmrunApp::should_reveal_initial_window(
             Duration::from_millis(50),
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(!DmrunApp::should_reveal_initial_window(
+            Duration::from_millis(199),
+            true,
+            false,
+            false,
+            false,
+        ));
+        // Once the first dark frame has presented, never stay invisible past 200ms waiting on WebView2.
+        assert!(DmrunApp::should_reveal_initial_window(
+            Duration::from_millis(200),
             true,
             false,
             false,
@@ -12146,6 +12970,120 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn workspace_compositor_defers_while_hidden_or_before_first_visible_frame_even_with_view() {
+        // Hidden window (`pending_initial_reveal = true`) MUST defer even when `current_view.is_some()`.
+        assert!(DmrunApp::should_defer_workspace_compositor(
+            true, false, true, false, true, false,
+        ));
+        // Just revealed, before the first visible dark/loading frame presents: MUST still defer!
+        assert!(DmrunApp::should_defer_workspace_compositor(
+            true, false, true, false, false, false,
+        ));
+        // Visible frame presented, awaiting first server view: still defers.
+        assert!(DmrunApp::should_defer_workspace_compositor(
+            true, false, false, false, false, true,
+        ));
+        // Visible frame presented AND server view arrived: initialize compositor now!
+        assert!(!DmrunApp::should_defer_workspace_compositor(
+            true, false, true, false, false, true,
+        ));
+        // Already constructed compositor or benchmark mode never defers.
+        assert!(!DmrunApp::should_defer_workspace_compositor(
+            true, true, true, false, true, false,
+        ));
+        assert!(!DmrunApp::should_defer_workspace_compositor(
+            true, false, true, true, true, false,
+        ));
+        // Launcher screen never enters workspace compositor deferral.
+        assert!(!DmrunApp::should_defer_workspace_compositor(
+            false, false, false, false, true, false,
+        ));
+    }
+
+    #[test]
+    fn launcher_bg_sender_wakes_event_loop_and_passport_exchange_keeps_idle_responsive() {
+        let opts = LaunchOptions {
+            headless_gpu: true,
+            ..Default::default()
+        };
+        let mut app = DmrunApp::new(opts).expect("init app");
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        app.set_launcher_bg_wake_callback(Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        app.web_launcher
+            .bg_tx
+            .send(WebLauncherBgMsg::WorkspaceAssets(Default::default()))
+            .expect("send bg msg");
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "Sending WebLauncherBgMsg must immediately invoke the winit wakeup callback"
+        );
+
+        app.window_focused = false;
+        app.window_occluded = false;
+        app.launch_preflight_in_flight = None;
+        app.passport_exchange_in_flight = None;
+        app.pending_launch = None;
+        app.updater_quit_at = None;
+        assert_eq!(app.launcher_idle_interval(), Duration::from_millis(500));
+
+        app.passport_exchange_in_flight = Some(("https://station.example".into(), Instant::now()));
+        assert_eq!(
+            app.launcher_idle_interval(),
+            Duration::from_millis(60),
+            "In-flight passport exchange must keep launcher idle interval at active 60ms cadence instead of 500ms idle"
+        );
+    }
+
+    #[test]
+    fn parse_session_stdin_reader_stops_after_first_json_line_without_eof() {
+        struct SingleLineNoEof {
+            data: &'static [u8],
+            pos: usize,
+            calls: usize,
+        }
+        impl std::io::Read for SingleLineNoEof {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls > 1 {
+                    panic!("parse_session_stdin_reader must NOT read past the first newline/EOF");
+                }
+                let n = self.data.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        impl std::io::BufRead for SingleLineNoEof {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if self.pos >= self.data.len() {
+                    self.calls += 1;
+                    panic!("parse_session_stdin_reader tried to read past first JSON line");
+                }
+                Ok(&self.data[self.pos..])
+            }
+            fn consume(&mut self, amt: usize) {
+                self.pos += amt;
+            }
+        }
+
+        let reader = SingleLineNoEof {
+            data: br#"{"session_token":"tok-123","player_name":"Alice","title":"Station Alpha"}
+"#,
+            pos: 0,
+            calls: 0,
+        };
+        let payload = parse_session_stdin_reader(reader);
+        assert_eq!(payload.session_token.as_deref(), Some("tok-123"));
+        assert_eq!(payload.player_name.as_deref(), Some("Alice"));
+        assert_eq!(payload.title.as_deref(), Some("Station Alpha"));
     }
 
     #[test]

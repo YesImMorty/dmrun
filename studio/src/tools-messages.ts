@@ -25,11 +25,6 @@ hotProcedures|热点过程|Hot procedures|熱點程序
 markers|{n} 个标记|{n} markers
 oneMarker|1 个标记|1 marker
 exitCode|退出码 {n}|Exit code {n}
-verifyReplay|验证确定性|Verify Determinism
-verifyingReplay|正在验证…|Verifying…
-verifyPass|验证通过|Passed
-verifyFail|验证失败|Failed
-verifyTimeout|验证超时|Timed out
 watched_files|监听文件|Watched files
 reload_count|重载次数|Reloads|重載次數
 failed_reload_count|失败次数|Failed reloads|失败次數

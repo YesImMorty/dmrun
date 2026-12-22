@@ -93,6 +93,11 @@ downloadReplay|下载 .dmrec|Download .dmrec
 watchReplay|在客户端观看|Watch in Client
 copyReplay|复制回放链接|Copy replay URL
 replays|工作区回放|Workspace Replays
+verifyReplay|验证确定性|Verify Determinism
+verifyingReplay|正在验证…|Verifying…
+verifyPass|验证通过|Passed
+verifyFail|验证失败|Failed
+verifyTimeout|验证超时|Timed out
 rollback|回退版本|Roll back
 game|打开游戏|Open game|打開游戏
 git|Git 与定时更新|Git & scheduling|Git 与定時更新

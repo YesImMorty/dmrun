@@ -402,16 +402,24 @@ fn read_response_bytes(resp: ureq::Response, max_bytes: u64, label: &str) -> Res
 
 impl HttpClient {
     pub fn new() -> Self {
+        Self::with_timeouts(
+            Duration::from_secs(5),
+            Duration::from_secs(12),
+            Duration::from_secs(10),
+        )
+    }
+
+    pub fn with_timeouts(connect: Duration, read: Duration, write: Duration) -> Self {
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(12))
-            .timeout_write(Duration::from_secs(10))
+            .timeout_connect(connect)
+            .timeout_read(read)
+            .timeout_write(write)
             .user_agent("DMRun-NativeClient/0.1")
             .build();
         let loopback_agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(12))
-            .timeout_write(Duration::from_secs(10))
+            .timeout_connect(connect)
+            .timeout_read(read)
+            .timeout_write(write)
             .user_agent("DMRun-NativeClient/0.1")
             .try_proxy_from_env(false)
             .build();

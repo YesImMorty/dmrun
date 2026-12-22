@@ -2026,8 +2026,17 @@ where
                     group_alpha *= anchor.alpha;
                     if let Some(gtr) = anchor.transform {
                         let pivot_pos = camera.sprite_logical_pos_at(anchor, now_ms, time_ds);
-                        let px = pivot_pos[0] + 16.0;
-                        let py = pivot_pos[1] + 16.0;
+                        let (aw, ah) = if !anchor.icon.is_empty() {
+                            sheet_cache
+                                .entry(anchor.icon.as_str())
+                                .or_insert_with(|| sheet_lookup(anchor.icon.as_str()))
+                                .as_ref()
+                                .map_or((32.0, 32.0), |s| (s.meta.width as f32, s.meta.height as f32))
+                        } else {
+                            (32.0, 32.0)
+                        };
+                        let px = pivot_pos[0] + aw * 0.5;
+                        let py = pivot_pos[1] + ah * 0.5;
                         let Some([ix, iy]) = inverse_point(gtr, cur_x - px, cur_y - py) else {
                             transform_ok = false;
                             break;

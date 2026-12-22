@@ -1036,9 +1036,11 @@ impl DmrunApp {
                     }
                     match result {
                         Ok(started) => {
-                            if !self.is_automated_run() {
-                                Self::open_url_in_os_browser(&started.authorize_url);
-                            }
+                            let browser_err = if !self.is_automated_run() {
+                                Self::open_external_url(&started.authorize_url).err()
+                            } else {
+                                None
+                            };
                             self.web_launcher.hub_external_pending =
                                 Some(HubExternalPendingState {
                                     hub_origin: started.hub_origin,
@@ -1049,21 +1051,48 @@ impl DmrunApp {
                                     target_address: target_address.clone(),
                                     cancel,
                                 });
-                            let msg = locale
-                                .tr(
-                                    "已在浏览器打开社区通行证认证页，完成后将自动签发 DMRun 全局通行证…",
-                                    "Opened community sign-in page in browser; waiting for DMRun Passport...",
+                            let (msg, is_err) = if let Some(err) = browser_err {
+                                tracing::warn!(
+                                    "open_external_url failed for Hub external auth: {err}"
+                                );
+                                (
+                                    format!(
+                                        "{} {err}",
+                                        locale.tr(
+                                            "无法打开系统浏览器完成登录：",
+                                            "Failed to open system browser for sign-in:",
+                                        )
+                                    ),
+                                    true,
                                 )
-                                .to_string();
+                            } else {
+                                (
+                                    locale
+                                        .tr(
+                                            "已在浏览器打开社区通行证认证页，完成后将自动签发 DMRun 全局通行证…",
+                                            "Opened community sign-in page in browser; waiting for DMRun Passport...",
+                                        )
+                                        .to_string(),
+                                    false,
+                                )
+                            };
                             if let Some(bridge) = self.ui_bridge.as_ref() {
                                 bridge.send_launcher_auth_feedback(
                                     &target_address,
                                     &msg,
-                                    false,
+                                    is_err,
                                     None,
                                 );
                             }
-                            self.emit_toast(msg, ToastSeverity::Info, 5.0);
+                            self.emit_toast(
+                                msg,
+                                if is_err {
+                                    ToastSeverity::Error
+                                } else {
+                                    ToastSeverity::Info
+                                },
+                                if is_err { 6.0 } else { 5.0 },
+                            );
                             self.web_launcher.dirty = true;
                             self.push_launcher_state();
                         }
@@ -1464,102 +1493,128 @@ impl DmrunApp {
                     player_name,
                     title,
                     result,
-                } => match result {
-                    Ok((key, token)) => {
-                        let token_trimmed = token.trim();
-                        let key_trimmed = key.trim();
-                        let parsed_ep = parse_address(address.trim()).ok().and_then(|p| match p {
-                            ParsedAddress::Dmrun(ep) => Some(ep),
-                            _ => None,
-                        });
-                        if !token_trimmed.is_empty() {
-                            if let Some(ep) = parsed_ep.as_ref() {
-                                let base_key = ep.http_base.clone();
-                                let tok_owned = token_trimmed.to_string();
-                                let key_owned = key_trimmed.to_string();
-                                let _ = self.mutate_config_persisted(|cfg| {
-                                    cfg.session_tokens.insert(base_key.clone(), tok_owned);
-                                    if !key_owned.is_empty() {
-                                        cfg.player_name = key_owned;
-                                    }
-                                });
-                                self.web_launcher.dirty = true;
+                } => {
+                    let parsed_ep = parse_address(address.trim()).ok().and_then(|p| match p {
+                        ParsedAddress::Dmrun(ep) => Some(ep),
+                        _ => None,
+                    });
+                    let norm_key = parsed_ep
+                        .as_ref()
+                        .map(|ep| normalize_http_base_key(&ep.http_base))
+                        .unwrap_or_else(|| normalize_http_base_key(&address));
+                    if self
+                        .passport_exchange_in_flight
+                        .as_ref()
+                        .is_some_and(|(k, _)| k == &norm_key)
+                    {
+                        self.passport_exchange_in_flight = None;
+                    }
+                    match result {
+                        Ok((key, token)) => {
+                            let token_trimmed = token.trim();
+                            let key_trimmed = key.trim();
+                            if !token_trimmed.is_empty() {
+                                if let Some(ep) = parsed_ep.as_ref() {
+                                    let base_key = ep.http_base.clone();
+                                    let tok_owned = token_trimmed.to_string();
+                                    let key_owned = key_trimmed.to_string();
+                                    let _ = self.mutate_config_persisted(|cfg| {
+                                        cfg.session_tokens.insert(base_key.clone(), tok_owned);
+                                        if !key_owned.is_empty() {
+                                            cfg.player_name = key_owned;
+                                        }
+                                    });
+                                    self.web_launcher.dirty = true;
+                                }
                             }
+                            if self.pending_launch.as_ref().is_some_and(|p| {
+                                let a = normalize_http_base_key(&address);
+                                let b = normalize_http_base_key(&p.http_base);
+                                !a.is_empty() && a == b
+                            }) {
+                                self.pending_launch = None;
+                            }
+                            let effective_player = player_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Spaceman"))
+                                .or_else(|| (!key_trimmed.is_empty()).then_some(key_trimmed))
+                                .or(player_name.as_deref());
+                            if self.launch_opts.is_game_window_mode()
+                                && self.screen == AppScreen::Launcher
+                            {
+                                if let Some(ep) = parsed_ep {
+                                    self.connect_in_place_from_launcher(
+                                        ep,
+                                        &address,
+                                        effective_player,
+                                        (!token_trimmed.is_empty()).then_some(token_trimmed),
+                                        title.as_deref(),
+                                    );
+                                    continue;
+                                }
+                            }
+                            self.spawn_game_window(
+                                &address,
+                                effective_player,
+                                (!token_trimmed.is_empty()).then_some(token_trimmed),
+                                title.as_deref(),
+                            );
                         }
-                        if self.pending_launch.as_ref().is_some_and(|p| {
-                            let a = normalize_http_base_key(&address);
-                            let b = normalize_http_base_key(&p.http_base);
-                            !a.is_empty() && a == b
-                        }) {
-                            self.pending_launch = None;
-                        }
-                        let effective_player = player_name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Spaceman"))
-                            .or_else(|| (!key_trimmed.is_empty()).then_some(key_trimmed))
-                            .or(player_name.as_deref());
-                        if self.launch_opts.is_game_window_mode()
-                            && self.screen == AppScreen::Launcher
-                        {
+                        Err(err) => {
+                            let nice_err = localize_auth_error(locale, &err);
                             if let Some(ep) = parsed_ep {
-                                self.connect_in_place_from_launcher(
-                                    ep,
-                                    &address,
-                                    effective_player,
-                                    (!token_trimmed.is_empty()).then_some(token_trimmed),
-                                    title.as_deref(),
-                                );
-                                continue;
+                                if self.server_requires_login(&address, &ep.http_base) {
+                                    tracing::warn!(
+                                        "Auto Hub Passport exchange before launching {address} failed: {err}; opening in-launcher login modal"
+                                    );
+                                    self.pending_launch = Some(PendingLaunch {
+                                        address: address.clone(),
+                                        http_base: ep.http_base.clone(),
+                                        player_name: player_name.clone(),
+                                        title: title.clone(),
+                                        in_place: self.launch_opts.is_game_window_mode(),
+                                    });
+                                    let msg = format!(
+                                        "{} ({nice_err})",
+                                        locale.tr(
+                                            "通行证自动登录失败，请先登录账号后再进入空间站。",
+                                            "Automatic passport sign-in failed. Please sign in before entering this station.",
+                                        )
+                                    );
+                                    self.emit_toast(msg.clone(), ToastSeverity::Error, 6.0);
+                                    self.prompt_launcher_login(
+                                        &ep.http_base,
+                                        title.as_deref().unwrap_or(&ep.display_host),
+                                        &msg,
+                                        true,
+                                    );
+                                    continue;
+                                }
                             }
-                        }
-                        self.spawn_game_window(
-                            &address,
-                            effective_player,
-                            (!token_trimmed.is_empty()).then_some(token_trimmed),
-                            title.as_deref(),
-                        );
-                    }
-                    Err(err) => {
-                        if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(address.trim()) {
-                            if self.server_requires_login(&address, &ep.http_base) {
-                                tracing::warn!(
-                                    "Auto Hub Passport exchange before launching {address} failed: {err}; opening in-launcher login modal"
-                                );
-                                self.pending_launch = Some(PendingLaunch {
-                                    address: address.clone(),
-                                    http_base: ep.http_base.clone(),
-                                    player_name: player_name.clone(),
-                                    title: title.clone(),
-                                    in_place: self.launch_opts.is_game_window_mode(),
-                                });
-                                let msg = format!(
-                                    "{} ({err})",
+                            tracing::warn!(
+                                "Auto Hub Passport exchange before launching {address} failed: {err}; continuing standard launch"
+                            );
+                            self.emit_toast(
+                                format!(
+                                    "{} ({nice_err})",
                                     locale.tr(
-                                        "通行证自动登录失败，请先登录账号后再进入空间站。",
-                                        "Automatic passport sign-in failed. Please sign in before entering this station.",
+                                        "通行证验证超时或失败，正在以标准方式进入空间站…",
+                                        "Passport verification timed out or failed; continuing standard launch...",
                                     )
-                                );
-                                self.prompt_launcher_login(
-                                    &ep.http_base,
-                                    title.as_deref().unwrap_or(&ep.display_host),
-                                    &msg,
-                                    true,
-                                );
-                                continue;
-                            }
+                                ),
+                                ToastSeverity::Warning,
+                                5.0,
+                            );
+                            self.spawn_game_window(
+                                &address,
+                                player_name.as_deref(),
+                                None,
+                                title.as_deref(),
+                            );
                         }
-                        tracing::warn!(
-                            "Auto Hub Passport exchange before launching {address} failed: {err}; continuing standard launch"
-                        );
-                        self.spawn_game_window(
-                            &address,
-                            player_name.as_deref(),
-                            None,
-                            title.as_deref(),
-                        );
                     }
-                },
+                }
                 WebLauncherBgMsg::WorkspaceAssets(counts) => {
                     self.web_launcher.workspace_assets = counts;
                     self.web_launcher.dirty = true;

@@ -5,17 +5,20 @@
 //! `WebViewHost` + `AudioHost` + `AssetManager` + `WsHandle` pipeline with ZERO OS windows.
 
 use crate::audio::{AcousticTelemetry, AudioEngine, AudioHost};
-use crate::protocol::{DecodedView, PromptMsg};
+use crate::protocol::{App, DecodedView, PromptMsg, ScreenObjRow};
 use crate::render::{GpuBackendInfo, RenderTelemetry};
 use crate::scene::{
-    AssetManager, CameraFollow, LogicalVec2, PLANE_MASTER,
+    AssetManager, CameraFollow, DecodedSpriteSheet, DrawOp, LogicalVec2, PLANE_MASTER,
+    apply_color_matrix_rgba,
     camera::{build_hit_test_ops, hit_test},
-    parse_screen_positions,
+    dir_to_slot, is_secondary_map_screen_loc, lookup_state, parse_color, parse_screen_positions,
+    select_frame_index_with_loop,
 };
 use crate::ui::chat_html::{ChatEntry, ChatSegment, ChatSemantic, parse_chat_html};
 use crate::ui::motion::ToastSeverity;
 use crate::ui::workspace::{SideTab, WorkspaceState};
 use crate::webview::WebViewHost;
+use dmrun_client_core::scene_math::Transform2D;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -36,6 +39,9 @@ const MAX_CHAT_TAIL: usize = 40;
 const MAX_VERBS_RETURNED: usize = 400;
 const MAX_STAT_SAMPLE_LINES: usize = 30;
 const MAX_RECENT_TOASTS: usize = 10;
+pub const MAX_EVENTS_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_EVENTS_TIMEOUT_MS: u64 = 2_000;
+pub const MAX_BATCH_ACTIONS: usize = 64;
 
 // ── Minimal HTTP/1.1 Request / Response Codec ────────────────────────────────
 
@@ -324,6 +330,8 @@ pub struct ConnectPayload {
     #[serde(default)]
     pub key: Option<String>,
     #[serde(default)]
+    pub session_token: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub wait_ms: Option<u64>,
@@ -440,10 +448,46 @@ pub struct UiPayload {
     pub value: Option<Value>,
 }
 
+/// Tagged sequential action executed inside `POST /batch`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BatchAction {
+    Key(KeyPayload),
+    ClickAtom(ClickAtomPayload),
+    DragAtom(DragAtomPayload),
+    Mouse(MousePayload),
+    Command(CommandPayload),
+    Topic(TopicPayload),
+    TguiAct(TguiActPayload),
+    PromptReply(PromptReplyPayload),
+    Step(StepPayload),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchPayload {
+    pub actions: Vec<BatchAction>,
+    #[serde(default)]
+    pub stop_on_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventsQuery {
+    pub since_rev: Option<u64>,
+    pub since_chat: Option<usize>,
+    pub since_prompt: Option<u64>,
+    pub since_tgui: Option<u64>,
+    pub timeout_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub enum AgentCommand {
     Health,
-    GetState,
+    GetState {
+        compact: bool,
+        since_chat: Option<usize>,
+    },
+    WaitEvents(EventsQuery),
+    GetWebView { id: Option<String> },
     Screenshot { out: Option<PathBuf> },
     Connect(ConnectPayload),
     Step(StepPayload),
@@ -456,6 +500,7 @@ pub enum AgentCommand {
     TguiAct(TguiActPayload),
     PromptReply(PromptReplyPayload),
     Ui(UiPayload),
+    Batch(BatchPayload),
     Shutdown,
 }
 
@@ -492,7 +537,107 @@ pub fn route_request(req: &HttpRequest) -> Result<AgentCommand, HttpResponse> {
 
     match (req.method.as_str(), path) {
         ("GET", "/health") => Ok(AgentCommand::Health),
-        ("GET", "/state") => Ok(AgentCommand::GetState),
+        ("GET", "/state") => {
+            let compact = req.query_param("compact").is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+            let since_chat = req
+                .query_param("since_chat")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    raw.parse::<usize>().map_err(|_| {
+                        HttpResponse::error(400, format!("Invalid since_chat parameter: '{raw}'"))
+                    })
+                })
+                .transpose()?;
+            Ok(AgentCommand::GetState {
+                compact,
+                since_chat,
+            })
+        }
+        ("GET", "/events") => {
+            let since_rev = req
+                .query_param("since_rev")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    raw.parse::<u64>().map_err(|_| {
+                        HttpResponse::error(400, format!("Invalid since_rev parameter: '{raw}'"))
+                    })
+                })
+                .transpose()?;
+            let since_chat = req
+                .query_param("since_chat")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    raw.parse::<usize>().map_err(|_| {
+                        HttpResponse::error(400, format!("Invalid since_chat parameter: '{raw}'"))
+                    })
+                })
+                .transpose()?;
+            let since_prompt = req
+                .query_param("since_prompt")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    raw.parse::<u64>().map_err(|_| {
+                        HttpResponse::error(400, format!("Invalid since_prompt parameter: '{raw}'"))
+                    })
+                })
+                .transpose()?;
+            let since_tgui = req
+                .query_param("since_tgui")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    let clean = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"));
+                    if let Some(hex) = clean {
+                        u64::from_str_radix(hex, 16)
+                    } else if raw.len() == 16 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        u64::from_str_radix(raw, 16)
+                    } else {
+                        raw.parse::<u64>()
+                            .or_else(|_| u64::from_str_radix(raw, 16))
+                    }
+                    .map_err(|_| {
+                        HttpResponse::error(400, format!("Invalid since_tgui parameter: '{raw}'"))
+                    })
+                })
+                .transpose()?;
+            let timeout_ms = match req
+                .query_param("timeout_ms")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| {
+                        HttpResponse::error(400, format!("Invalid timeout_ms parameter: '{raw}'"))
+                    })?
+                    .min(MAX_EVENTS_TIMEOUT_MS),
+                None => DEFAULT_EVENTS_TIMEOUT_MS,
+            };
+            Ok(AgentCommand::WaitEvents(EventsQuery {
+                since_rev,
+                since_chat,
+                since_prompt,
+                since_tgui,
+                timeout_ms,
+            }))
+        }
+        ("GET", "/webview") => {
+            let id = req
+                .query_param("id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Ok(AgentCommand::GetWebView { id })
+        }
         ("GET", "/screenshot") => {
             let out = req
                 .query_param("out")
@@ -529,12 +674,27 @@ pub fn route_request(req: &HttpRequest) -> Result<AgentCommand, HttpResponse> {
         ("POST", "/tgui_act") => Ok(AgentCommand::TguiAct(parse_json_body(&req.body)?)),
         ("POST", "/prompt_reply") => Ok(AgentCommand::PromptReply(parse_json_body(&req.body)?)),
         ("POST", "/ui") => Ok(AgentCommand::Ui(parse_json_body(&req.body)?)),
+        ("POST", "/batch") => {
+            let payload: BatchPayload = parse_json_body(&req.body)?;
+            if payload.actions.len() > MAX_BATCH_ACTIONS {
+                return Err(HttpResponse::error(
+                    400,
+                    format!(
+                        "Batch exceeds maximum of {MAX_BATCH_ACTIONS} actions (got {})",
+                        payload.actions.len()
+                    ),
+                ));
+            }
+            Ok(AgentCommand::Batch(payload))
+        }
         ("POST", "/shutdown") => Ok(AgentCommand::Shutdown),
-        (_, "/state" | "/health") => Err(HttpResponse::error(405, "Method Not Allowed (use GET)")),
+        (_, "/state" | "/events" | "/health" | "/webview") => {
+            Err(HttpResponse::error(405, "Method Not Allowed (use GET)"))
+        }
         (
             _,
             "/connect" | "/step" | "/key" | "/mouse" | "/click_atom" | "/drag_atom" | "/command"
-            | "/topic" | "/tgui_act" | "/prompt_reply" | "/ui" | "/shutdown",
+            | "/topic" | "/tgui_act" | "/prompt_reply" | "/ui" | "/batch" | "/shutdown",
         ) => Err(HttpResponse::error(405, "Method Not Allowed (use POST)")),
         (_, "/screenshot") => Err(HttpResponse::error(
             405,
@@ -586,7 +746,7 @@ impl AgentApiServer {
                                 });
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
+                            std::thread::sleep(Duration::from_millis(1));
                         }
                         Err(err) => {
                             if !shutdown_bg.load(Ordering::Relaxed) {
@@ -631,6 +791,7 @@ impl Drop for AgentApiServer {
 }
 
 fn handle_http_connection(mut stream: TcpStream, tx: mpsc::Sender<AgentRequest>) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -745,15 +906,21 @@ pub fn world_to_map_screen(
     logical_to_map_screen(map_rect, [log.x.get(), log.y.get()], lx, ly)
 }
 
-/// Project a BYOND HUD `screen_loc` string plus pixel offset `(px, py)` into exact logical egui
-/// screen coordinates inside `map_rect`. Returns `None` if `screen_loc` does not map onto the
-/// primary map viewport.
-pub fn hud_to_map_screen(
+/// Project a BYOND HUD `screen_loc` string plus pixel offset `(px, py)` and sprite dimensions
+/// `(sprite_w, sprite_h)` into exact logical egui screen coordinates inside `map_rect`.
+///
+/// Using the sprite's actual dimensions (e.g. `16×16` for mini HUD buttons like `throw/catch`
+/// at `EAST-1:28,SOUTH+1:24`) ensures the projected center lands inside the rendered HUD quad
+/// instead of overshooting by `+16,+16` onto the world turf behind it.
+#[allow(clippy::too_many_arguments)]
+pub fn hud_to_map_screen_sized(
     map_rect: [f32; 4],
     camera: &CameraFollow,
     screen_loc: &str,
     px: f32,
     py: f32,
+    sprite_w: f32,
+    sprite_h: f32,
 ) -> Option<[f32; 2]> {
     let cols = 2 * camera.rx.max(1) + 1;
     let rows = 2 * camera.ry.max(1) + 1;
@@ -769,8 +936,18 @@ pub fn hud_to_map_screen(
         min_y = min_y.min(ay);
         max_y = max_y.max(ay);
     }
-    let lx = (min_x + max_x) * 0.5 + 16.0 + px;
-    let ly = (min_y + max_y) * 0.5 + 16.0 + py;
+    let half_w = if sprite_w.is_finite() && sprite_w > 0.0 {
+        sprite_w * 0.5
+    } else {
+        16.0
+    };
+    let half_h = if sprite_h.is_finite() && sprite_h > 0.0 {
+        sprite_h * 0.5
+    } else {
+        16.0
+    };
+    let lx = (min_x + max_x) * 0.5 + half_w + px;
+    let ly = (min_y + max_y) * 0.5 + half_h + py;
     let log = camera.logical_view_size();
     Some(logical_to_map_screen(
         map_rect,
@@ -780,10 +957,262 @@ pub fn hud_to_map_screen(
     ))
 }
 
+/// Project a BYOND HUD `screen_loc` string plus pixel offset `(px, py)` into exact logical egui
+/// screen coordinates inside `map_rect` assuming a standard 32×32 HUD sprite. Returns `None` if
+/// `screen_loc` does not map onto the primary map viewport.
+pub fn hud_to_map_screen(
+    map_rect: [f32; 4],
+    camera: &CameraFollow,
+    screen_loc: &str,
+    px: f32,
+    py: f32,
+) -> Option<[f32; 2]> {
+    hud_to_map_screen_sized(map_rect, camera, screen_loc, px, py, 32.0, 32.0)
+}
+
+fn collect_app_icon_paths(app: &App, out: &mut Vec<String>) {
+    if let Some(icon) = app.i.as_deref().filter(|s| !s.is_empty()) {
+        if !out.iter().any(|existing| existing == icon) {
+            out.push(icon.to_string());
+        }
+    }
+    if let Some(overlays) = &app.o {
+        for child in overlays {
+            collect_app_icon_paths(child, out);
+        }
+    }
+    if let Some(underlays) = &app.u {
+        for child in underlays {
+            collect_app_icon_paths(child, out);
+        }
+    }
+}
+
+/// Collect all icon sheet paths referenced by `target_id` (HUD object or world atom, including
+/// overlays and underlays) so callers can pre-warm evicted/cold sheets before hit-testing.
+pub fn collect_target_icon_paths(view: &DecodedView, target_id: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    for scr in &view.screen {
+        if scr.id == target_id && (scr.app.f.unwrap_or(0) & PLANE_MASTER) == 0 {
+            collect_app_icon_paths(&scr.app, &mut out);
+        }
+    }
+    for atom in &view.atoms {
+        if atom.id == target_id || atom.loc == Some(target_id) {
+            collect_app_icon_paths(&atom.app, &mut out);
+        }
+    }
+    out
+}
+
+/// Scan the active DMI frame of `sheet` for opaque pixels (`alpha > 0` after any color matrices),
+/// returning `(opaque_centroid_local, opaque_pixel_coords)` in BYOND bottom-up icon-local space.
+fn scan_opaque_frame_pixels(
+    sheet: &DecodedSpriteSheet,
+    state: &str,
+    dir: u8,
+    moving: bool,
+    time_ds: f64,
+    flick_elapsed_ds: Option<f64>,
+    colors: &[crate::protocol::WireColor],
+    extra_colors: &[&[crate::protocol::WireColor]],
+) -> Option<([f32; 2], Vec<(u32, u32)>)> {
+    let frame_slot = if sheet.meta.states.is_empty() {
+        0
+    } else {
+        let st = lookup_state(&sheet.meta, state, moving)?;
+        let dir_slot = dir_to_slot(dir, st.dirs);
+        let fidx = select_frame_index_with_loop(st, time_ds, flick_elapsed_ds);
+        st.first_frame + fidx * usize::from(st.dirs.max(1)) + dir_slot
+    };
+
+    let w = sheet.meta.width.max(1);
+    let h = sheet.meta.height.max(1);
+    let cols = (sheet.width / w).max(1) as usize;
+    let cell_x = (frame_slot % cols) as u32 * w;
+    let cell_y = (frame_slot / cols) as u32 * h;
+    let step = (w.max(h) / 64).max(1);
+
+    let mut mats = Vec::new();
+    for c in colors {
+        if let Some(m) = parse_color(c) {
+            mats.push(m);
+        }
+    }
+    for slice in extra_colors {
+        for c in *slice {
+            if let Some(m) = parse_color(c) {
+                mats.push(m);
+            }
+        }
+    }
+
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut pixels = Vec::new();
+    let mut iy = 0u32;
+    while iy < h {
+        let px_y = cell_y + (h.saturating_sub(1)).saturating_sub(iy);
+        if px_y < sheet.height {
+            let mut ix = 0u32;
+            while ix < w {
+                let px_x = cell_x + ix;
+                if px_x < sheet.width {
+                    let idx = ((px_y * sheet.width + px_x) * 4) as usize;
+                    if idx + 3 < sheet.rgba.len() {
+                        let mut pixel = [
+                            sheet.rgba[idx],
+                            sheet.rgba[idx + 1],
+                            sheet.rgba[idx + 2],
+                            sheet.rgba[idx + 3],
+                        ];
+                        for mat in &mats {
+                            apply_color_matrix_rgba(&mut pixel, mat);
+                        }
+                        if pixel[3] > 0 {
+                            sum_x += f64::from(ix) + 0.5;
+                            sum_y += f64::from(iy) + 0.5;
+                            pixels.push((ix, iy));
+                        }
+                    }
+                }
+                ix += step;
+            }
+        }
+        iy += step;
+    }
+
+    if pixels.is_empty() {
+        return None;
+    }
+    let count = pixels.len() as f64;
+    Some(([(sum_x / count) as f32, (sum_y / count) as f32], pixels))
+}
+
+/// Project a HUD screen object to its best clickable egui screen coordinates using actual decoded
+/// sprite dimensions and (when `mouse_opacity == 1` and loaded) the opaque pixel centroid.
+fn hud_screen_obj_map_pos(
+    map_rect: [f32; 4],
+    camera: &CameraFollow,
+    scr: &ScreenObjRow,
+    assets: Option<&AssetManager>,
+    time_ds: f64,
+) -> Option<[f32; 2]> {
+    let cols = 2 * camera.rx.max(1) + 1;
+    let rows = 2 * camera.ry.max(1) + 1;
+    let positions = parse_screen_positions(&scr.screen_loc, cols, rows);
+    if positions.is_empty() {
+        return None;
+    }
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    for [ax, ay] in positions {
+        min_x = min_x.min(ax);
+        max_x = max_x.max(ax);
+        min_y = min_y.min(ay);
+        max_y = max_y.max(ay);
+    }
+    let px = scr.app.x.unwrap_or(0.0) + scr.app.w.unwrap_or(0.0);
+    let py = scr.app.y.unwrap_or(0.0) + scr.app.z.unwrap_or(0.0);
+
+    let mut local_center = [16.0_f32, 16.0_f32];
+    if let (Some(assets), Some(icon)) = (assets, scr.app.i.as_deref().filter(|s| !s.is_empty())) {
+        if let Some(sheet) = assets.get_or_request(icon) {
+            local_center = [
+                sheet.meta.width as f32 * 0.5,
+                sheet.meta.height as f32 * 0.5,
+            ];
+            if scr.app.m.unwrap_or(1) == 1 {
+                let state = scr.app.s.as_deref().unwrap_or("");
+                let dir = scr.app.d.unwrap_or(2);
+                let colors: Vec<_> = scr.app.c.iter().cloned().collect();
+                if let Some((centroid, _)) =
+                    scan_opaque_frame_pixels(&sheet, state, dir, false, time_ds, None, &colors, &[])
+                {
+                    local_center = centroid;
+                }
+            }
+        }
+    }
+
+    let [mut off_x, mut off_y] = local_center;
+    if let Some(tr) = scr.app.tr {
+        let half_w = assets
+            .and_then(|a| scr.app.i.as_deref().and_then(|i| a.get_or_request(i)))
+            .map_or(16.0, |s| s.meta.width as f32 * 0.5);
+        let half_h = assets
+            .and_then(|a| scr.app.i.as_deref().and_then(|i| a.get_or_request(i)))
+            .map_or(16.0, |s| s.meta.height as f32 * 0.5);
+        let [tx, ty] = Transform2D(tr).transform_point(off_x - half_w, off_y - half_h);
+        off_x = half_w + tx;
+        off_y = half_h + ty;
+    }
+
+    let lx = (min_x + max_x) * 0.5 + off_x + px;
+    let ly = (min_y + max_y) * 0.5 + off_y + py;
+    let log = camera.logical_view_size();
+    Some(logical_to_map_screen(
+        map_rect,
+        [log.x.get(), log.y.get()],
+        lx,
+        ly,
+    ))
+}
+
+/// Forward-transform an icon-local `(local_x, local_y)` point of `op` into logical viewport
+/// coordinates, mirroring `hit_test`'s inverse transform and `KEEP_TOGETHER` group anchor chain.
+#[allow(clippy::too_many_arguments)]
+fn op_local_to_logical(
+    op: &DrawOp,
+    ops: &[DrawOp],
+    anchor_chain: &[usize],
+    camera: &CameraFollow,
+    assets: &AssetManager,
+    now_ms: f64,
+    time_ds: f64,
+    icon_w: f32,
+    icon_h: f32,
+    local_x: f32,
+    local_y: f32,
+) -> [f32; 2] {
+    let [ox, oy] = camera.sprite_logical_pos_at(op, now_ms, time_ds);
+    let [mut wx, mut wy] = if let Some(tr) = op.transform {
+        let half_w = icon_w * 0.5;
+        let half_h = icon_h * 0.5;
+        let [tx, ty] = Transform2D(tr).transform_point(local_x - half_w, local_y - half_h);
+        [ox + half_w + tx, oy + half_h + ty]
+    } else {
+        [ox + local_x, oy + local_y]
+    };
+
+    // Unwind in reverse of hit_test: apply enclosing group transforms innermost -> outermost.
+    for &anchor_idx in anchor_chain {
+        let anchor = &ops[anchor_idx];
+        if let Some(gtr) = anchor.transform {
+            let pivot_pos = camera.sprite_logical_pos_at(anchor, now_ms, time_ds);
+            let (aw, ah) = if !anchor.icon.is_empty() {
+                assets
+                    .get_or_request(&anchor.icon)
+                    .map_or((32.0, 32.0), |s| (s.meta.width as f32, s.meta.height as f32))
+            } else {
+                (32.0, 32.0)
+            };
+            let px = pivot_pos[0] + aw * 0.5;
+            let py = pivot_pos[1] + ah * 0.5;
+            let [tx, ty] = Transform2D(gtr).transform_point(wx - px, wy - py);
+            wx = px + tx;
+            wy = py + ty;
+        }
+    }
+    [wx, wy]
+}
+
 /// Resolve the exact clickable egui screen coordinates for an atom or HUD screen object `target_id`.
 ///
-/// Uses pixel-accurate `hit_test()` refinement around the projected tile center so clicking thin,
-/// off-center, or transparent-center SS13 sprites still lands on an opaque clickable pixel.
+/// Inspects the target's actual flattened `DrawOp`s (exact sprite dimensions including 16×16 HUD
+/// buttons, `screen_loc` pixel offsets like `EAST-1:28,SOUTH+1:24`, overlays, transforms, and
+/// per-pixel alpha masks) and verifies the exact `logical_to_map_screen` -> `map_pointer` inverse
+/// round-trip against `hit_test()` so clicks never slip through to the turf behind a HUD button.
 #[allow(clippy::too_many_arguments)]
 pub fn find_clickable_target_screen_pos(
     target_id: u64,
@@ -797,78 +1226,187 @@ pub fn find_clickable_target_screen_pos(
     let log = camera.logical_view_size();
     let log_arr = [log.x.get(), log.y.get()];
 
-    // Check HUD screen objects first (frontmost), then world atoms.
-    let mut base_logical: Option<[f32; 2]> = None;
+    if map_rect[2] > 1.0 && map_rect[3] > 1.0 {
+        let ops = build_hit_test_ops(view);
+        let mut anchors: HashMap<u64, usize> = HashMap::new();
+        for (idx, op) in ops.iter().enumerate() {
+            if op.group_anchor {
+                if let Some(gid) = op.group {
+                    anchors.insert(gid, idx);
+                }
+            }
+        }
 
+        // Verify that a logical coordinate round-trips through `logical_to_map_screen` AND the
+        // exact inverse formula used by `WorkspaceState::map_pointer` and still hits `target_id`.
+        let verify_logical = |lx: f32, ly: f32| -> Option<[f32; 2]> {
+            if !lx.is_finite() || !ly.is_finite() || lx < 0.0 || ly < 0.0 || lx >= log_arr[0] || ly >= log_arr[1] {
+                return None;
+            }
+            let [sx, sy] = logical_to_map_screen(map_rect, log_arr, lx, ly);
+            let inv_x = ((sx - map_rect[0]) / map_rect[2]) * log_arr[0];
+            let inv_y = ((map_rect[1] + map_rect[3] - sy) / map_rect[3]) * log_arr[1];
+            if !inv_x.is_finite()
+                || !inv_y.is_finite()
+                || inv_x < 0.0
+                || inv_y < 0.0
+                || inv_x >= log_arr[0]
+                || inv_y >= log_arr[1]
+            {
+                return None;
+            }
+            hit_test(
+                &ops,
+                camera,
+                LogicalVec2::new(inv_x, inv_y),
+                now_ms,
+                time_ds,
+                |p| assets.get_or_request(p),
+            )
+            .filter(|h| h.id == target_id)
+            .map(|_| [sx, sy])
+        };
+
+        // Walk flattened draw ops front-to-back so frontmost/HUD ops for `target_id` are probed first.
+        for op in ops.iter().rev() {
+            if op.group_anchor || op.mouse_opacity == 0 || op.alpha <= 0.0 {
+                continue;
+            }
+            if op.target.as_deref().is_some_and(|rt| rt.starts_with('*')) {
+                continue;
+            }
+            if op.icon.is_empty() && op.mouse_opacity != 2 {
+                continue;
+            }
+            if op.hit_id.unwrap_or(op.id) != target_id {
+                continue;
+            }
+
+            let mut chain = Vec::new();
+            if !anchors.is_empty() {
+                if let Some(mut gid) = op.group {
+                    while let Some(&anchor_idx) = anchors.get(&gid) {
+                        chain.push(anchor_idx);
+                        if chain.len() >= 16 {
+                            break;
+                        }
+                        match ops[anchor_idx].parent_group {
+                            Some(p) => gid = p,
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            let sheet = if !op.icon.is_empty() {
+                assets.get_or_request(&op.icon)
+            } else {
+                None
+            };
+            let (icon_w, icon_h) = sheet
+                .as_ref()
+                .map_or((32.0, 32.0), |s| (s.meta.width as f32, s.meta.height as f32));
+
+            let test_local = |local_x: f32, local_y: f32| -> Option<[f32; 2]> {
+                let [lx, ly] = op_local_to_logical(
+                    op, &ops, &chain, camera, assets, now_ms, time_ds, icon_w, icon_h, local_x,
+                    local_y,
+                );
+                verify_logical(lx, ly)
+            };
+
+            // 1. Fast path: true geometric center of the sprite (`w/2, h/2`, e.g. `(8, 8)` for 16×16).
+            if let Some(hit_pos) = test_local(icon_w * 0.5, icon_h * 0.5) {
+                return Some(hit_pos);
+            }
+
+            // 2. Exact decoded-frame alpha mask scan (handles 16×16 buttons embedded inside 32×32
+            //    DMIs, corner/offset icons, hollow silhouettes, and partially occluded sprites).
+            if let Some(sheet) = sheet.as_ref() {
+                let moving = !op.screen && camera.is_atom_moving(op.id, now_ms);
+                let anchor_color_slices: Vec<&[crate::protocol::WireColor]> = chain
+                    .iter()
+                    .rev()
+                    .map(|&idx| ops[idx].colors.as_slice())
+                    .collect();
+                if let Some(([cx, cy], mut opaque)) = scan_opaque_frame_pixels(
+                    sheet,
+                    &op.state,
+                    op.dir,
+                    moving,
+                    time_ds,
+                    op.flick_elapsed_ds,
+                    &op.colors,
+                    &anchor_color_slices,
+                ) {
+                    // Try exact opaque pixel centroid (snapped to pixel center for ±0.5px safety).
+                    let c_px = cx.floor().clamp(0.0, icon_w - 1.0) + 0.5;
+                    let c_py = cy.floor().clamp(0.0, icon_h - 1.0) + 0.5;
+                    if let Some(hit_pos) = test_local(c_px, c_py) {
+                        return Some(hit_pos);
+                    }
+                    // Otherwise probe opaque pixels closest to the centroid first (stays deep inside
+                    // the clickable interior rather than grazing transparent borders).
+                    opaque.sort_by(|&(ax, ay), &(bx, by)| {
+                        let da = (ax as f32 + 0.5 - cx).powi(2) + (ay as f32 + 0.5 - cy).powi(2);
+                        let db = (bx as f32 + 0.5 - cx).powi(2) + (by as f32 + 0.5 - cy).powi(2);
+                        da.total_cmp(&db)
+                    });
+                    for (ix, iy) in opaque {
+                        if let Some(hit_pos) = test_local(ix as f32 + 0.5, iy as f32 + 0.5) {
+                            return Some(hit_pos);
+                        }
+                    }
+                }
+            } else if op.mouse_opacity == 2 {
+                // Bounding-box hit without decoded sheet: probe interior pixel centers.
+                let steps = [0.5_f32, 0.25, 0.75, 0.125, 0.875];
+                for &fy in &steps {
+                    for &fx in &steps {
+                        let lx = (icon_w * fx).floor().clamp(0.0, icon_w - 1.0) + 0.5;
+                        let ly = (icon_h * fy).floor().clamp(0.0, icon_h - 1.0) + 0.5;
+                        if let Some(hit_pos) = test_local(lx, ly) {
+                            return Some(hit_pos);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback when target exists in view but has no currently hittable pixel (e.g. cold asset or
+    // mouse_opacity == 0): project its actual sprite center (using decoded dimensions if known).
     if let Some(scr) = view
         .screen
         .iter()
         .find(|s| s.id == target_id && (s.app.f.unwrap_or(0) & PLANE_MASTER) == 0)
     {
-        let cols = 2 * camera.rx.max(1) + 1;
-        let rows = 2 * camera.ry.max(1) + 1;
-        let positions = parse_screen_positions(&scr.screen_loc, cols, rows);
-        if let Some([ax, ay]) = positions.first().copied() {
-            let px = scr.app.x.unwrap_or(0.0) + scr.app.w.unwrap_or(0.0);
-            let py = scr.app.y.unwrap_or(0.0) + scr.app.z.unwrap_or(0.0);
-            base_logical = Some([ax + 16.0 + px, ay + 16.0 + py]);
+        if let Some(pos) = hud_screen_obj_map_pos(map_rect, camera, scr, Some(assets), time_ds) {
+            return Some(pos);
         }
     }
 
-    if base_logical.is_none() {
-        if let Some(atom) = view.atoms.iter().find(|a| a.id == target_id) {
-            let cam = camera.camera_offset(now_ms);
-            let [gx, gy] = camera.atom_offset(atom.id, now_ms);
-            let px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0);
-            let py = atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0);
-            let lx = ((atom.x - (camera.cx - camera.rx)) as f32) * 32.0 + 16.0 + px + gx
-                - cam.x.get();
-            let ly = ((atom.y - (camera.cy - camera.ry)) as f32) * 32.0 + 16.0 + py + gy
-                - cam.y.get();
-            base_logical = Some([lx, ly]);
-        }
+    if let Some(atom) = view.atoms.iter().find(|a| a.id == target_id) {
+        let cam = camera.camera_offset(now_ms);
+        let [gx, gy] = camera.atom_offset(atom.id, now_ms);
+        let px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0);
+        let py = atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0);
+        let (half_w, half_h) = atom
+            .app
+            .i
+            .as_deref()
+            .and_then(|p| assets.get_or_request(p))
+            .map_or((16.0, 16.0), |s| {
+                (s.meta.width as f32 * 0.5, s.meta.height as f32 * 0.5)
+            });
+        let lx = ((atom.x - (camera.cx - camera.rx)) as f32) * 32.0 + half_w + px + gx
+            - cam.x.get();
+        let ly = ((atom.y - (camera.cy - camera.ry)) as f32) * 32.0 + half_h + py + gy
+            - cam.y.get();
+        return Some(logical_to_map_screen(map_rect, log_arr, lx, ly));
     }
 
-    let [base_lx, base_ly] = base_logical?;
-
-    if map_rect[2] > 1.0 && map_rect[3] > 1.0 {
-        let ops = build_hit_test_ops(view);
-        let hits_target = |lx: f32, ly: f32| -> bool {
-            if lx < 0.0 || ly < 0.0 || lx >= log_arr[0] || ly >= log_arr[1] {
-                return false;
-            }
-            hit_test(
-                &ops,
-                camera,
-                LogicalVec2::new(lx, ly),
-                now_ms,
-                time_ds,
-                |p| assets.get_or_request(p),
-            )
-            .is_some_and(|h| h.id == target_id)
-        };
-
-        if hits_target(base_lx, base_ly) {
-            return Some(logical_to_map_screen(map_rect, log_arr, base_lx, base_ly));
-        }
-
-        // Spiral-like probe across the sprite tile for an exact opaque hit pixel.
-        const OFFSETS: [f32; 7] = [0.0, -4.0, 4.0, -8.0, 8.0, -12.0, 12.0];
-        for &dy in &OFFSETS {
-            for &dx in &OFFSETS {
-                if dx == 0.0 && dy == 0.0 {
-                    continue;
-                }
-                let tx = base_lx + dx;
-                let ty = base_ly + dy;
-                if hits_target(tx, ty) {
-                    return Some(logical_to_map_screen(map_rect, log_arr, tx, ty));
-                }
-            }
-        }
-    }
-
-    Some(logical_to_map_screen(map_rect, log_arr, base_lx, base_ly))
+    None
 }
 
 // ── Key / Pointer Mapping Helpers ────────────────────────────────────────────
@@ -997,6 +1535,8 @@ pub struct AgentPlayerInfo {
     pub mob_id: Option<u64>,
     pub x: i32,
     pub y: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub z: Option<i32>,
     pub eye_x: i32,
     pub eye_y: i32,
     pub view_w: i32,
@@ -1334,6 +1874,7 @@ pub fn build_player_info(
     let mob_id = view.and_then(|v| v.mob_id);
     let eye_x = view.map_or(camera.cx, |v| v.cx);
     let eye_y = view.map_or(camera.cy, |v| v.cy);
+    let z = view.and_then(|v| v.cz).or(camera.cz);
     let (px, py) = view
         .and_then(|v| {
             let id = v.mob_id?;
@@ -1347,6 +1888,7 @@ pub fn build_player_info(
         mob_id,
         x: px,
         y: py,
+        z,
         eye_x,
         eye_y,
         view_w: 2 * rx + 1,
@@ -1441,7 +1983,70 @@ fn collect_webviews(
     out
 }
 
+/// Collect untruncated webview / TGUI state for `GET /webview` (optionally filtered by window ID).
+pub fn collect_webviews_full(
+    webview: &WebViewHost,
+    known_webview_ids: &[String],
+    filter_id: Option<&str>,
+) -> Value {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(exact) = filter_id {
+        candidates.push(exact.to_string());
+    } else {
+        for id in webview.visible_window_ids() {
+            candidates.push(id);
+        }
+        for id in webview.window_ids() {
+            candidates.push(id);
+        }
+        for id in known_webview_ids {
+            candidates.push(id.clone());
+        }
+    }
+    let mut seen_ids = HashSet::<String>::new();
+    let mut out = Vec::new();
+    for cand in candidates {
+        let Some(win) = webview.get(&cand) else {
+            continue;
+        };
+        if !seen_ids.insert(win.id.clone()) {
+            continue;
+        }
+        let sanitized = crate::webview::sanitize_fallback_html(&win.html);
+        let plain = parse_chat_html(&sanitized)
+            .into_iter()
+            .map(|r| r.text)
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let links: Vec<Value> = win
+            .extracted_links
+            .iter()
+            .map(|(label, href)| json!({ "label": label, "href": href }))
+            .collect();
+        out.push(json!({
+            "id": win.id,
+            "title": win.title,
+            "width": win.width,
+            "height": win.height,
+            "visible": win.visible,
+            "is_tgui": win.is_tgui,
+            "tgui_title": win.tgui_title,
+            "tgui_interface": win.tgui_interface,
+            "tgui_data": win.tgui_data,
+            "links": links,
+            "text": truncate_utf8(&plain, 32768),
+        }));
+    }
+    json!({ "ok": true, "webviews": out })
+}
+
 /// Build the full `GET /state` JSON perception snapshot from the live headless client subsystems.
+///
+/// Kept 100% backwards-compatible; calls [`build_state_snapshot_with_assets`] without asset
+/// dimension lookup. Live callers with an [`AssetManager`] should call
+/// [`build_state_snapshot_with_assets`] so 16×16 HUD buttons project to their exact clickable centers.
 #[allow(clippy::too_many_arguments)]
 pub fn build_state_snapshot(
     is_workspace: bool,
@@ -1462,6 +2067,57 @@ pub fn build_state_snapshot(
     server_wt: f64,
     server_tl: f64,
     now_ms: f64,
+    recent_toasts: &[AgentToastInfo],
+) -> AgentStateSnapshot {
+    build_state_snapshot_with_assets(
+        is_workspace,
+        workspace,
+        fps,
+        gpu_frame_ms,
+        theme_dark,
+        ui_scale,
+        gpu_info,
+        telemetry,
+        current_view,
+        camera,
+        None,
+        webview,
+        known_webview_ids,
+        audio,
+        settings_open,
+        view_rev,
+        server_wt,
+        server_tl,
+        now_ms,
+        server_wt + now_ms / 100.0,
+        recent_toasts,
+    )
+}
+
+/// Asset-aware variant of [`build_state_snapshot`] that projects HUD `screen_x`/`screen_y` using
+/// each sprite's actual decoded dimensions and opaque centroid (e.g. 16×16 HUD buttons).
+#[allow(clippy::too_many_arguments)]
+pub fn build_state_snapshot_with_assets(
+    is_workspace: bool,
+    workspace: &WorkspaceState,
+    fps: f32,
+    gpu_frame_ms: f32,
+    theme_dark: bool,
+    ui_scale: f32,
+    gpu_info: &GpuBackendInfo,
+    telemetry: &RenderTelemetry,
+    current_view: Option<&DecodedView>,
+    camera: &CameraFollow,
+    assets: Option<&AssetManager>,
+    webview: &WebViewHost,
+    known_webview_ids: &[String],
+    audio: &AudioHost,
+    settings_open: bool,
+    view_rev: u64,
+    server_wt: f64,
+    server_tl: f64,
+    now_ms: f64,
+    time_ds: f64,
     recent_toasts: &[AgentToastInfo],
 ) -> AgentStateSnapshot {
     let map_rect = if is_workspace {
@@ -1545,10 +2201,8 @@ pub fn build_state_snapshot(
             if (scr.app.f.unwrap_or(0) & PLANE_MASTER) != 0 {
                 continue;
             }
-            let px = scr.app.x.unwrap_or(0.0) + scr.app.w.unwrap_or(0.0);
-            let py = scr.app.y.unwrap_or(0.0) + scr.app.z.unwrap_or(0.0);
             let pos = if map_rect[2] > 1.0 && map_rect[3] > 1.0 {
-                hud_to_map_screen(map_rect, camera, &scr.screen_loc, px, py)
+                hud_screen_obj_map_pos(map_rect, camera, scr, assets, time_ds)
             } else {
                 None
             };
@@ -1681,6 +2335,488 @@ pub fn build_state_snapshot(
         active_tab: side_tab_label(workspace.active_tab),
         recent_toasts: recent_toasts[toast_start..].to_vec(),
     }
+}
+
+// ── Fast-Brain Compact Perception & Event Helpers ────────────────────────────
+
+#[inline]
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCompactPlayerInfo {
+    pub mob_id: Option<u64>,
+    pub x: i32,
+    pub y: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub z: Option<i32>,
+    pub eye_x: i32,
+    pub eye_y: i32,
+    pub pixel_x: f32,
+    pub pixel_y: f32,
+    pub glide_size: Option<f32>,
+    pub dir: u8,
+    pub view_w: i32,
+    pub view_h: i32,
+    pub view_rev: u64,
+    pub server_wt: f64,
+    pub server_tl: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCompactAtomInfo {
+    pub id: u64,
+    pub name: String,
+    pub rank: u8,
+    pub x: i32,
+    pub y: i32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub px: f32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub py: f32,
+    pub dir: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub density: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<bool>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    pub state: String,
+    pub mouse_opacity: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCompactHudInfo {
+    pub id: u64,
+    pub name: String,
+    pub screen_loc: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_x: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_y: Option<f32>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCompactWebViewInfo {
+    pub id: String,
+    pub title: String,
+    pub visible: bool,
+    pub is_tgui: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tgui_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tgui_interface: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCompactChatEntry {
+    pub index: usize,
+    pub plain: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<AgentLink>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCompactStateSnapshot {
+    pub compact: bool,
+    pub screen: &'static str,
+    pub connected: bool,
+    pub fps: f32,
+    pub gpu_frame_ms: f32,
+    pub rtt_ms: Option<f32>,
+    pub player: AgentCompactPlayerInfo,
+    pub map_rect: [f32; 4],
+    pub held_keys: Vec<String>,
+    pub pending_prompt: Option<AgentPromptInfo>,
+    pub webviews: Vec<AgentCompactWebViewInfo>,
+    pub hud_objects: Vec<AgentCompactHudInfo>,
+    pub visible_atoms: Vec<AgentCompactAtomInfo>,
+    pub chat_total: usize,
+    pub chat: Vec<AgentCompactChatEntry>,
+}
+
+/// Build the compact `AgentCompactPlayerInfo` including sub-tile `pixel_x`, `pixel_y`, and
+/// `glide_size` from the player's own atom (falling back to eye step/glide if omitted).
+pub fn build_compact_player_info(
+    view: Option<&DecodedView>,
+    camera: &CameraFollow,
+    view_rev: u64,
+    server_wt: f64,
+    server_tl: f64,
+) -> AgentCompactPlayerInfo {
+    let mob_id = view.and_then(|v| v.mob_id);
+    let eye_x = view.map_or(camera.cx, |v| v.cx);
+    let eye_y = view.map_or(camera.cy, |v| v.cy);
+    let z = view.and_then(|v| v.cz).or(camera.cz);
+    let player_atom = view.and_then(|v| {
+        let id = v.mob_id?;
+        v.atoms
+            .iter()
+            .find(|a| a.id == id && a.loc.is_none())
+            .or_else(|| v.atoms.iter().find(|a| a.id == id))
+    });
+    let (x, y) = player_atom.map_or((eye_x, eye_y), |a| (a.x, a.y));
+    let (pixel_x, pixel_y) = if let Some(atom) = player_atom {
+        (
+            atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0),
+            atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0),
+        )
+    } else if let Some(step) = view.and_then(|v| v.eye_step_frac.or(v.eye_step)) {
+        (step[0], step[1])
+    } else {
+        (0.0, 0.0)
+    };
+    let glide_size = player_atom
+        .and_then(|a| a.glide)
+        .or_else(|| view.and_then(|v| v.eye_glide));
+    let dir = player_atom.and_then(|a| a.app.d).unwrap_or(2);
+    let rx = view.map_or(camera.rx, |v| v.rx).max(1);
+    let ry = view.map_or(camera.ry, |v| v.ry).max(1);
+
+    AgentCompactPlayerInfo {
+        mob_id,
+        x,
+        y,
+        z,
+        eye_x,
+        eye_y,
+        pixel_x,
+        pixel_y,
+        glide_size,
+        dir,
+        view_w: 2 * rx + 1,
+        view_h: 2 * ry + 1,
+        view_rev,
+        server_wt,
+        server_tl,
+    }
+}
+
+/// Collect metadata-only summaries for currently visible webviews / TGUI windows.
+pub fn collect_compact_webviews(
+    webview: &WebViewHost,
+    known_webview_ids: &[String],
+) -> Vec<AgentCompactWebViewInfo> {
+    let mut candidates: Vec<String> = webview.visible_window_ids();
+    for id in known_webview_ids {
+        candidates.push(id.clone());
+    }
+    let mut seen = HashSet::<String>::new();
+    let mut out = Vec::new();
+    for cand in candidates {
+        let Some(win) = webview.get(&cand) else {
+            continue;
+        };
+        if !win.visible || !seen.insert(win.id.clone()) {
+            continue;
+        }
+        out.push(AgentCompactWebViewInfo {
+            id: win.id.clone(),
+            title: win.title.clone(),
+            visible: true,
+            is_tgui: win.is_tgui,
+            tgui_title: win.tgui_title.clone(),
+            tgui_interface: win.tgui_interface.clone(),
+        });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+#[inline]
+fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(PRIME);
+    }
+}
+
+fn hash_json_value(h: &mut u64, val: &Value) {
+    match val {
+        Value::Null => fnv1a_update(h, b"N"),
+        Value::Bool(b) => fnv1a_update(h, if *b { b"T" } else { b"F" }),
+        Value::Number(n) => {
+            fnv1a_update(h, b"#");
+            fnv1a_update(h, n.to_string().as_bytes());
+        }
+        Value::String(s) => {
+            fnv1a_update(h, b"S");
+            fnv1a_update(h, &(s.len() as u64).to_le_bytes());
+            fnv1a_update(h, s.as_bytes());
+        }
+        Value::Array(arr) => {
+            fnv1a_update(h, b"[");
+            fnv1a_update(h, &(arr.len() as u64).to_le_bytes());
+            for item in arr {
+                hash_json_value(h, item);
+            }
+            fnv1a_update(h, b"]");
+        }
+        Value::Object(map) => {
+            fnv1a_update(h, b"{");
+            fnv1a_update(h, &(map.len() as u64).to_le_bytes());
+            for (k, v) in map {
+                fnv1a_update(h, &(k.len() as u64).to_le_bytes());
+                fnv1a_update(h, k.as_bytes());
+                hash_json_value(h, v);
+            }
+            fnv1a_update(h, b"}");
+        }
+    }
+}
+
+/// Fast deterministic 64-bit fingerprint over all currently visible webviews / TGUI panels so
+/// `GET /events` wakes up immediately whenever any visible TGUI opens, closes, or updates.
+pub fn visible_tgui_signature(webview: &WebViewHost, known_webview_ids: &[String]) -> u64 {
+    let mut ids: Vec<String> = webview.visible_window_ids();
+    for id in known_webview_ids {
+        if webview.get(id).is_some_and(|w| w.visible) {
+            ids.push(id.clone());
+        }
+    }
+    ids.sort();
+    ids.dedup();
+
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in ids {
+        let Some(win) = webview.get(&id) else {
+            continue;
+        };
+        if !win.visible {
+            continue;
+        }
+        fnv1a_update(&mut h, b"W:");
+        fnv1a_update(&mut h, win.id.as_bytes());
+        fnv1a_update(&mut h, b"|");
+        fnv1a_update(&mut h, win.title.as_bytes());
+        fnv1a_update(&mut h, if win.is_tgui { b"|1|" } else { b"|0|" });
+        if let Some(t) = win.tgui_title.as_deref() {
+            fnv1a_update(&mut h, t.as_bytes());
+        }
+        fnv1a_update(&mut h, b"|");
+        if let Some(iface) = win.tgui_interface.as_deref() {
+            fnv1a_update(&mut h, iface.as_bytes());
+        }
+        fnv1a_update(&mut h, b"|");
+        fnv1a_update(&mut h, &(win.html.len() as u64).to_le_bytes());
+        fnv1a_update(&mut h, win.html.as_bytes());
+        fnv1a_update(&mut h, b"|");
+        fnv1a_update(&mut h, &(win.extracted_links.len() as u64).to_le_bytes());
+        if let Some(data) = win.tgui_data.as_ref() {
+            hash_json_value(&mut h, data);
+        }
+    }
+    h
+}
+
+/// Collect compact chat entries with global index `>= since_chat` (surviving ring-buffer eviction).
+pub fn collect_chat_since(
+    workspace: &WorkspaceState,
+    since_chat: Option<usize>,
+) -> (usize, Vec<AgentCompactChatEntry>) {
+    let total = workspace.chat_total();
+    let retained = workspace.chat.len();
+    let base = total.saturating_sub(retained);
+    let requested = since_chat.unwrap_or_else(|| total.saturating_sub(MAX_CHAT_TAIL));
+    let skip_in_deque = requested.saturating_sub(base).min(retained);
+
+    let mut entries = Vec::with_capacity(retained.saturating_sub(skip_in_deque));
+    for (offset, entry) in workspace.chat.iter().skip(skip_in_deque).enumerate() {
+        let summary = summarize_chat_entry(entry);
+        entries.push(AgentCompactChatEntry {
+            index: base + skip_in_deque + offset,
+            plain: summary.plain,
+            classes: summary.classes,
+            links: summary.links,
+        });
+    }
+    (total, entries)
+}
+
+/// Build the ultra-compact 20 Hz perception snapshot for `GET /state?compact=1&since_chat=<N>`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_compact_state_snapshot(
+    is_workspace: bool,
+    workspace: &WorkspaceState,
+    fps: f32,
+    gpu_frame_ms: f32,
+    current_view: Option<&DecodedView>,
+    camera: &CameraFollow,
+    assets: Option<&AssetManager>,
+    webview: &WebViewHost,
+    known_webview_ids: &[String],
+    view_rev: u64,
+    server_wt: f64,
+    server_tl: f64,
+    time_ds: f64,
+    since_chat: Option<usize>,
+) -> AgentCompactStateSnapshot {
+    let map_rect = if is_workspace {
+        workspace
+            .last_map_rect()
+            .map(|r| [r.min.x, r.min.y, r.width(), r.height()])
+            .unwrap_or([0.0, 0.0, 0.0, 0.0])
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    };
+
+    let player = build_compact_player_info(current_view, camera, view_rev, server_wt, server_tl);
+    let mut visible_atoms = Vec::new();
+    let mut hud_objects = Vec::new();
+
+    if let Some(view) = current_view {
+        let mut non_turfs: Vec<(i64, &crate::protocol::AtomRow)> = Vec::new();
+        let mut turfs: Vec<(i64, &crate::protocol::AtomRow)> = Vec::new();
+        for atom in &view.atoms {
+            if atom.app.rt.as_deref().is_some_and(|rt| rt.starts_with('*'))
+                || (atom.app.f.unwrap_or(0) & PLANE_MASTER) != 0
+            {
+                continue;
+            }
+            let mouse_opacity = atom.loc_mouse.or(atom.app.m).unwrap_or(1);
+            if atom.name.is_empty() && mouse_opacity == 0 {
+                continue;
+            }
+            let dx = i64::from(atom.x - player.x);
+            let dy = i64::from(atom.y - player.y);
+            let dist_sq = dx * dx + dy * dy;
+            if atom.rank > 0 {
+                non_turfs.push((dist_sq, atom));
+            } else {
+                turfs.push((dist_sq, atom));
+            }
+        }
+        non_turfs.sort_by_key(|(d, a)| (*d, std::cmp::Reverse(a.rank), a.id));
+        turfs.sort_by_key(|(d, a)| (*d, a.id));
+
+        let non_turf_cap = if non_turfs.len() > MAX_VISIBLE_ATOMS - RESERVED_NEARBY_TURFS
+            && !turfs.is_empty()
+        {
+            MAX_VISIBLE_ATOMS - RESERVED_NEARBY_TURFS.min(turfs.len())
+        } else {
+            MAX_VISIBLE_ATOMS
+        };
+
+        let mut selected: Vec<(i64, &crate::protocol::AtomRow)> =
+            non_turfs.into_iter().take(non_turf_cap).collect();
+        let turf_slots = MAX_VISIBLE_ATOMS.saturating_sub(selected.len());
+        selected.extend(turfs.into_iter().take(turf_slots));
+        selected.sort_by_key(|(d, a)| (*d, if a.rank == 0 { 1u8 } else { 0u8 }, a.id));
+
+        visible_atoms.reserve(selected.len());
+        for (_, atom) in selected {
+            let px = atom.app.x.unwrap_or(0.0) + atom.app.w.unwrap_or(0.0);
+            let py = atom.app.y.unwrap_or(0.0) + atom.app.z.unwrap_or(0.0);
+            visible_atoms.push(AgentCompactAtomInfo {
+                id: atom.id,
+                name: atom.name.to_string(),
+                rank: atom.rank,
+                x: atom.x,
+                y: atom.y,
+                px,
+                py,
+                dir: atom.app.d.unwrap_or(2),
+                density: atom.app.density,
+                opacity: atom.app.opacity,
+                icon: atom.app.i.clone().unwrap_or_default(),
+                state: atom.app.s.clone().unwrap_or_default(),
+                mouse_opacity: atom.loc_mouse.or(atom.app.m).unwrap_or(1),
+            });
+        }
+
+        for scr in &view.screen {
+            if (scr.app.f.unwrap_or(0) & PLANE_MASTER) != 0
+                || scr.app.rt.as_deref().is_some_and(|rt| rt.starts_with('*'))
+                || is_secondary_map_screen_loc(&scr.screen_loc)
+            {
+                continue;
+            }
+            let pos = if map_rect[2] > 1.0 && map_rect[3] > 1.0 {
+                hud_screen_obj_map_pos(map_rect, camera, scr, assets, time_ds)
+            } else {
+                None
+            };
+            hud_objects.push(AgentCompactHudInfo {
+                id: scr.id,
+                name: scr.name.to_string(),
+                screen_loc: scr.screen_loc.to_string(),
+                screen_x: pos.map(|p| p[0]),
+                screen_y: pos.map(|p| p[1]),
+                state: scr.app.s.clone().unwrap_or_default(),
+            });
+        }
+    }
+
+    let (chat_total, chat) = collect_chat_since(workspace, since_chat);
+    let clean_gpu_ms = if gpu_frame_ms.is_finite() && gpu_frame_ms > 0.0 {
+        gpu_frame_ms
+    } else {
+        0.0
+    };
+
+    AgentCompactStateSnapshot {
+        compact: true,
+        screen: if is_workspace { "workspace" } else { "launcher" },
+        connected: workspace.connected,
+        fps,
+        gpu_frame_ms: clean_gpu_ms,
+        rtt_ms: workspace.rtt_ms,
+        player,
+        map_rect,
+        held_keys: workspace.held_keys(),
+        pending_prompt: workspace.pending_prompt.as_ref().map(AgentPromptInfo::from),
+        webviews: collect_compact_webviews(webview, known_webview_ids),
+        hud_objects,
+        visible_atoms,
+        chat_total,
+        chat,
+    }
+}
+
+/// Inspect whether a map-canvas pointer coordinate `pos` is occluded by an open floating egui
+/// modal/TGUI/browse window, server prompt modal, or settings drawer.
+///
+/// Returns `(occluded, visible_window_ids)` so `POST /click_atom` can surface `"occluded_by_ui": true`
+/// alongside visible window IDs whenever an open UI panel absorbs a world-atom click.
+pub fn detect_click_ui_occlusion(
+    egui_ctx: &egui::Context,
+    pos: egui::Pos2,
+    visible_webview_ids: &[String],
+    has_pending_prompt: bool,
+    settings_open: bool,
+) -> (bool, Vec<String>) {
+    let mut visible_windows = Vec::with_capacity(visible_webview_ids.len());
+    let mut occluded = false;
+
+    for id in visible_webview_ids {
+        visible_windows.push(id.clone());
+        let area_id = egui::Id::new(("browse_win", id.as_str()));
+        if egui_ctx
+            .memory(|m| m.area_rect(area_id))
+            .is_some_and(|rect| rect.contains(pos))
+        {
+            occluded = true;
+        }
+    }
+
+    if let Some(layer) = egui_ctx.layer_id_at(pos) {
+        if layer.order != egui::Order::Background {
+            occluded = true;
+        }
+    }
+
+    if !occluded && (has_pending_prompt || settings_open) {
+        if egui_ctx.is_pointer_over_area() {
+            occluded = true;
+        }
+    }
+
+    (occluded, visible_windows)
 }
 
 #[cfg(test)]
@@ -1846,7 +2982,10 @@ mod tests {
 
         assert!(matches!(
             route_request(&make("GET", "/state", b"")).unwrap(),
-            AgentCommand::GetState
+            AgentCommand::GetState {
+                compact: false,
+                since_chat: None
+            }
         ));
         assert!(matches!(
             route_request(&make("GET", "/screenshot", b"")).unwrap(),
@@ -1924,7 +3063,9 @@ mod tests {
             for _ in 0..2 {
                 let req = rx.recv_timeout(Duration::from_secs(5)).expect("recv request");
                 let resp = match req.command {
-                    AgentCommand::GetState => HttpResponse::json(200, &json!({ "screen": "launcher" })),
+                    AgentCommand::GetState { .. } => {
+                        HttpResponse::json(200, &json!({ "screen": "launcher" }))
+                    }
                     AgentCommand::Screenshot { out: None } => HttpResponse::png(vec![137, 80, 78, 71]),
                     other => HttpResponse::error(400, format!("unexpected {other:?}")),
                 };
@@ -2167,5 +3308,675 @@ mod tests {
         assert!(opts.require_discrete_gpu);
         assert_eq!(opts.agent_api_port, Some(9123));
         assert_eq!(opts.viewport_size, Some([1600, 960]));
+    }
+
+    #[test]
+    fn offset_16x16_hud_button_east_1_28_south_1_24_hits_hud_not_world_turf() {
+        use crate::protocol::{App, AtomRow, ScreenObjRow};
+        use crate::scene::{
+            AnimationState, DecodedSpriteSheet, DmiMetadata, camera::HitTestCache,
+            dmi::DmiState,
+        };
+
+        let mut cam = CameraFollow::new(false);
+        cam.cx = 50;
+        cam.cy = 50;
+        cam.rx = 7;
+        cam.ry = 7;
+        // Non-power-of-two map rect to also exercise f32 screen <-> logical round-trip quantization.
+        let map_rect = [17.0, 42.0, 887.0, 887.0];
+
+        // Fill the entire 15x15 world viewport with clickable space turfs behind the HUD.
+        let mut atoms = Vec::new();
+        let mut turf_id = 1000u64;
+        for ty in (cam.cy - cam.ry)..=(cam.cy + cam.ry) {
+            for tx in (cam.cx - cam.rx)..=(cam.cx + cam.rx) {
+                atoms.push(AtomRow {
+                    id: turf_id,
+                    x: tx,
+                    y: ty,
+                    rank: 0,
+                    name: "space".into(),
+                    app: Arc::new(App {
+                        i: Some("space.dmi".into()),
+                        s: Some("space".into()),
+                        p: Some(-2),
+                        l: Some(2.0),
+                        m: Some(2),
+                        ..Default::default()
+                    }),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                });
+                turf_id += 1;
+            }
+        }
+
+        let throw_hud_id = 28_427_179u64;
+        let view = DecodedView {
+            is_delta: false,
+            mob_id: None,
+            eye_id: None,
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: None,
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx: 50,
+            cy: 50,
+            cz: Some(1),
+            rx: 7,
+            ry: 7,
+            wt: Some(10.0),
+            tl: 0.5,
+            pipeline: true,
+            atoms,
+            screen: vec![
+                // Case A: Native 16x16 DMI sprite at exact production screen_loc `EAST-1:28,SOUTH+1:24`.
+                ScreenObjRow {
+                    id: throw_hud_id,
+                    screen_loc: "EAST-1:28,SOUTH+1:24".into(),
+                    name: "throw/catch".into(),
+                    app: Arc::new(App {
+                        i: Some("hud_16.dmi".into()),
+                        s: Some("act_throw_off".into()),
+                        p: Some(20),
+                        l: Some(20.0),
+                        m: Some(1),
+                        ..Default::default()
+                    }),
+                },
+                // Case B: 32x32 DMI sprite whose opaque 16x16 button sits only in bottom-left [0..16, 0..16).
+                ScreenObjRow {
+                    id: throw_hud_id + 1,
+                    screen_loc: "EAST-2:26,SOUTH+1:24".into(),
+                    name: "drop".into(),
+                    app: Arc::new(App {
+                        i: Some("hud_32_sub16.dmi".into()),
+                        s: Some("act_drop".into()),
+                        p: Some(20),
+                        l: Some(20.0),
+                        m: Some(1),
+                        ..Default::default()
+                    }),
+                },
+            ],
+        };
+
+        let assets = AssetManager::new(16);
+        // 16x16 solid HUD icon (`act_throw_off`).
+        let mut states_16 = HashMap::new();
+        states_16.insert(
+            "act_throw_off".to_string(),
+            DmiState {
+                name: "act_throw_off".to_string(),
+                dirs: 1,
+                frames: 1,
+                delays: vec![],
+                rewind: false,
+                movement: false,
+                loop_count: 0,
+                first_frame: 0,
+            },
+        );
+        assets.insert_sheet(DecodedSpriteSheet {
+            path: "hud_16.dmi".to_string(),
+            width: 16,
+            height: 16,
+            rgba: vec![255u8; 16 * 16 * 4],
+            meta: DmiMetadata {
+                version: "4.0".to_string(),
+                width: 16,
+                height: 16,
+                states: states_16,
+                total_frames: 1,
+            },
+        });
+
+        // 32x32 DMI with opaque pixels ONLY in bottom-left 16x16 (BYOND iy in 0..16 => PNG y in 16..32, x in 0..16).
+        let mut rgba_32 = vec![0u8; 32 * 32 * 4];
+        for png_y in 16..32u32 {
+            for png_x in 0..16u32 {
+                let idx = ((png_y * 32 + png_x) * 4) as usize;
+                rgba_32[idx..idx + 4].copy_from_slice(&[200, 50, 50, 255]);
+            }
+        }
+        let mut states_32 = HashMap::new();
+        states_32.insert(
+            "act_drop".to_string(),
+            DmiState {
+                name: "act_drop".to_string(),
+                dirs: 1,
+                frames: 1,
+                delays: vec![],
+                rewind: false,
+                movement: false,
+                loop_count: 0,
+                first_frame: 0,
+            },
+        );
+        assets.insert_sheet(DecodedSpriteSheet {
+            path: "hud_32_sub16.dmi".to_string(),
+            width: 32,
+            height: 32,
+            rgba: rgba_32,
+            meta: DmiMetadata {
+                version: "4.0".to_string(),
+                width: 32,
+                height: 32,
+                states: states_32,
+                total_frames: 1,
+            },
+        });
+
+        let ops = build_hit_test_ops(&view);
+        let mut cache = HitTestCache::new();
+        let anim = AnimationState::default();
+        let log = cam.logical_view_size();
+        let screen_to_logical = |sx: f32, sy: f32| -> LogicalVec2 {
+            let lx = ((sx - map_rect[0]) / map_rect[2]) * log.x.get();
+            let ly = ((map_rect[1] + map_rect[3] - sy) / map_rect[3]) * log.y.get();
+            LogicalVec2::new(lx, ly)
+        };
+
+        // Sanity-check the old bug: hardcoded 32x32 `+16,+16` projection at `EAST-1:28,SOUTH+1:24`
+        // lands at (460, 72) which is OUTSIDE the 16x16 sprite [444..460, 56..72) and hits the space turf!
+        let [old_sx, old_sy] =
+            hud_to_map_screen(map_rect, &cam, "EAST-1:28,SOUTH+1:24", 0.0, 0.0).unwrap();
+        let old_hit = hit_test(&ops, &cam, screen_to_logical(old_sx, old_sy), 0.0, 10.0, |p| {
+            assets.get_or_request(p)
+        })
+        .expect("old projection falls through to world space turf");
+        assert_ne!(old_hit.id, throw_hud_id);
+        assert!(!old_hit.screen, "old +16,+16 projection hit world turf behind HUD");
+
+        // Fixed `hud_to_map_screen_sized(..., 16.0, 16.0)` lands dead-center at (452, 64) and hits the HUD!
+        let [sized_sx, sized_sy] =
+            hud_to_map_screen_sized(map_rect, &cam, "EAST-1:28,SOUTH+1:24", 0.0, 0.0, 16.0, 16.0)
+                .unwrap();
+        let sized_hit = hit_test(
+            &ops,
+            &cam,
+            screen_to_logical(sized_sx, sized_sy),
+            0.0,
+            10.0,
+            |p| assets.get_or_request(p),
+        )
+        .expect("16x16 sized HUD projection must hit");
+        assert_eq!(sized_hit.id, throw_hud_id);
+        assert!(sized_hit.screen);
+
+        // Both `find_clickable_target_screen_pos` AND `HitTestCache::hit_test` must resolve the
+        // exact HUD button (never the turf behind it) for BOTH native 16x16 and 32x32-sub16 buttons!
+        for target_id in [throw_hud_id, throw_hud_id + 1] {
+            let [cx, cy] =
+                find_clickable_target_screen_pos(target_id, map_rect, &view, &cam, &assets, 0.0, 10.0)
+                    .expect("find clickable HUD button");
+            let pt = screen_to_logical(cx, cy);
+            let direct_hit = hit_test(&ops, &cam, pt, 0.0, 10.0, |p| assets.get_or_request(p))
+                .expect("direct hit_test must hit HUD");
+            assert_eq!(direct_hit.id, target_id);
+            assert!(direct_hit.screen);
+
+            let cached_hit = cache
+                .hit_test(&view, 1, &anim, 10.0, 0.0, &cam, pt, 0.0, 10.0, |p| {
+                    assets.get_or_request(p)
+                })
+                .expect("HitTestCache::hit_test must hit HUD");
+            assert_eq!(cached_hit.id, target_id);
+            assert!(cached_hit.screen);
+        }
+
+        // Also verify `build_compact_state_snapshot` reports accurate clickable HUD `screen_x/y`.
+        let ws = WorkspaceState::new();
+        let wv = WebViewHost::new();
+        // Directly verify `hud_screen_obj_map_pos` lands on each HUD button.
+        for scr in &view.screen {
+            let [hx, hy] = hud_screen_obj_map_pos(map_rect, &cam, scr, Some(&assets), 10.0)
+                .expect("hud screen pos");
+            let h = hit_test(&ops, &cam, screen_to_logical(hx, hy), 0.0, 10.0, |p| {
+                assets.get_or_request(p)
+            })
+            .expect("reported HUD screen_x/y must hit the HUD button");
+            assert_eq!(h.id, scr.id);
+        }
+        let _ = build_compact_state_snapshot(
+            true,
+            &ws,
+            60.0,
+            1.5,
+            Some(&view),
+            &cam,
+            Some(&assets),
+            &wv,
+            &[],
+            1,
+            10.0,
+            0.5,
+            10.0,
+            None,
+        );
+    }
+
+    #[test]
+    fn fast_brain_routes_batch_compact_state_and_events() {
+        let make = |method: &str, path: &str, query: Vec<(&str, &str)>, body: &[u8]| HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: query
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            headers: HashMap::new(),
+            body: body.to_vec(),
+        };
+
+        // GET /state?compact=1&since_chat=12
+        match route_request(&make(
+            "GET",
+            "/state",
+            vec![("compact", "1"), ("since_chat", "12")],
+            b"",
+        ))
+        .unwrap()
+        {
+            AgentCommand::GetState {
+                compact: true,
+                since_chat: Some(12),
+            } => {}
+            other => panic!("unexpected GetState: {other:?}"),
+        }
+
+        // GET /events caps timeout_ms at 5000ms
+        match route_request(&make(
+            "GET",
+            "/events",
+            vec![
+                ("since_rev", "42"),
+                ("since_chat", "7"),
+                ("timeout_ms", "99999"),
+            ],
+            b"",
+        ))
+        .unwrap()
+        {
+            AgentCommand::WaitEvents(q) => {
+                assert_eq!(q.since_rev, Some(42));
+                assert_eq!(q.since_chat, Some(7));
+                assert_eq!(q.timeout_ms, MAX_EVENTS_TIMEOUT_MS);
+            }
+            other => panic!("unexpected WaitEvents: {other:?}"),
+        }
+        assert_eq!(
+            route_request(&make("POST", "/events", vec![], b""))
+                .unwrap_err()
+                .status,
+            405
+        );
+
+        // POST /batch with all 9 tagged action variants
+        let batch_body = br#"{
+            "actions": [
+                {"type": "key", "action": "down", "key": "W"},
+                {"type": "click_atom", "id": 101},
+                {"type": "drag_atom", "from_id": 101, "to_id": 202},
+                {"type": "mouse", "action": "move", "x": 50.0, "y": 60.0},
+                {"type": "command", "text": "say fast"},
+                {"type": "topic", "href": "?ping=1"},
+                {"type": "tgui_act", "window_id": "tgui-window-1", "action": "press", "params": {"k": 1}},
+                {"type": "prompt_reply", "value": "OK"},
+                {"type": "step", "frames": 2}
+            ]
+        }"#;
+        match route_request(&make("POST", "/batch", vec![], batch_body)).unwrap() {
+            AgentCommand::Batch(b) => {
+                assert_eq!(b.actions.len(), 9);
+                assert!(matches!(b.actions[0], BatchAction::Key(_)));
+                assert!(matches!(b.actions[1], BatchAction::ClickAtom(_)));
+                assert!(matches!(b.actions[2], BatchAction::DragAtom(_)));
+                assert!(matches!(b.actions[3], BatchAction::Mouse(_)));
+                assert!(matches!(b.actions[4], BatchAction::Command(_)));
+                assert!(matches!(b.actions[5], BatchAction::Topic(_)));
+                assert!(matches!(b.actions[6], BatchAction::TguiAct(_)));
+                assert!(matches!(b.actions[7], BatchAction::PromptReply(_)));
+                assert!(matches!(b.actions[8], BatchAction::Step(_)));
+            }
+            other => panic!("unexpected Batch: {other:?}"),
+        }
+        assert_eq!(
+            route_request(&make("GET", "/batch", vec![], b""))
+                .unwrap_err()
+                .status,
+            405
+        );
+    }
+
+    #[test]
+    fn compact_state_includes_subtile_pose_filters_internals_and_slices_chat_delta() {
+        use crate::protocol::{App, AtomRow, ScreenObjRow};
+
+        let mut cam = CameraFollow::new(false);
+        cam.cx = 20;
+        cam.cy = 30;
+        cam.rx = 7;
+        cam.ry = 7;
+
+        let view = DecodedView {
+            is_delta: false,
+            mob_id: Some(100),
+            eye_id: Some(100),
+            eye_step: None,
+            eye_pixel: [0.0, 0.0],
+            client_anim: None,
+            eye_glide: Some(8.0),
+            eye_mount: None,
+            sight_shade: None,
+            sight_opaque: None,
+            ack_seq: None,
+            eye_step_frac: None,
+            sight_solid_opaque: None,
+            visible_lights: None,
+            sight_turf_opaque: None,
+            sight_flags: 0,
+            cx: 20,
+            cy: 30,
+            cz: Some(2),
+            rx: 7,
+            ry: 7,
+            wt: Some(123.5),
+            tl: 0.5,
+            pipeline: true,
+            atoms: vec![
+                AtomRow {
+                    id: 100,
+                    x: 20,
+                    y: 30,
+                    rank: 2,
+                    name: "Assistant".into(),
+                    app: Arc::new(App {
+                        x: Some(6.0),
+                        y: Some(-4.0),
+                        w: Some(2.0),
+                        z: Some(1.0),
+                        d: Some(4),
+                        s: Some("human".into()),
+                        density: Some(true),
+                        ..Default::default()
+                    }),
+                    glide: Some(12.0),
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                },
+                // Internal `*` render_target atom must be filtered out.
+                AtomRow {
+                    id: 101,
+                    x: 20,
+                    y: 30,
+                    rank: 1,
+                    name: "internal_fx".into(),
+                    app: Arc::new(App {
+                        rt: Some("*lighting".into()),
+                        ..Default::default()
+                    }),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                },
+                // Internal unnamed click-through atom must be filtered out.
+                AtomRow {
+                    id: 102,
+                    x: 21,
+                    y: 30,
+                    rank: 1,
+                    name: "".into(),
+                    app: Arc::new(App {
+                        m: Some(0),
+                        ..Default::default()
+                    }),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                },
+            ],
+            screen: vec![
+                // PLANE_MASTER must be skipped.
+                ScreenObjRow {
+                    id: 500,
+                    screen_loc: "1,1".into(),
+                    name: "hud_plane_master".into(),
+                    app: Arc::new(App {
+                        f: Some(PLANE_MASTER),
+                        p: Some(20),
+                        ..Default::default()
+                    }),
+                },
+                // Offscreen `*` render target HUD object must be skipped.
+                ScreenObjRow {
+                    id: 501,
+                    screen_loc: "1,1".into(),
+                    name: "mask_relay".into(),
+                    app: Arc::new(App {
+                        rt: Some("*emissive".into()),
+                        ..Default::default()
+                    }),
+                },
+                // Real HUD button must be retained.
+                ScreenObjRow {
+                    id: 502,
+                    screen_loc: "EAST-1:28,SOUTH+1:24".into(),
+                    name: "throw/catch".into(),
+                    app: Arc::new(App {
+                        s: Some("act_throw_off".into()),
+                        ..Default::default()
+                    }),
+                },
+            ],
+        };
+
+        let mut ws = WorkspaceState::new();
+        ws.connected = true;
+        ws.rtt_ms = Some(14.5);
+        for i in 0..5 {
+            ws.push_chat_html(&format!("<span class='notice'>line {i}</span>"));
+        }
+
+        let mut wv = WebViewHost::new();
+        wv.open_or_update(
+            "window=tgui-window-1;titlebar=0",
+            "<html><body>visible panel</body></html>",
+        );
+        wv.dispatch_window_js(
+            "tgui-window-1.browser:update",
+            &url_encode_component(
+                r#"{"type":"update","payload":{"config":{"title":"Airlock","interface":{"name":"AirlockUI"}},"data":{"bolted":true}}}"#,
+            ),
+        );
+        wv.open_or_update(
+            "window=tgui-window-2;titlebar=0",
+            "<html><body>hidden panel</body></html>",
+        );
+        let _ = wv.close_window("tgui-window-2");
+
+        let sig_before = visible_tgui_signature(&wv, &[]);
+        wv.dispatch_window_js(
+            "tgui-window-1.browser:update",
+            &url_encode_component(
+                r#"{"type":"update","payload":{"config":{"title":"Airlock","interface":{"name":"AirlockUI"}},"data":{"bolted":false}}}"#,
+            ),
+        );
+        let sig_after = visible_tgui_signature(&wv, &[]);
+        assert_ne!(
+            sig_before, sig_after,
+            "visible_tgui_signature must detect TGUI data updates"
+        );
+
+        let snap = build_compact_state_snapshot(
+            true,
+            &ws,
+            120.0,
+            1.2,
+            Some(&view),
+            &cam,
+            None,
+            &wv,
+            &[],
+            99,
+            123.5,
+            0.5,
+            123.5,
+            Some(3),
+        );
+        let v = serde_json::to_value(&snap).expect("serialize compact snapshot");
+        assert_eq!(v["compact"], true);
+        assert_eq!(v["connected"], true);
+        assert_eq!(v["rtt_ms"], 14.5);
+        assert_eq!(v["player"]["x"], 20);
+        assert_eq!(v["player"]["y"], 30);
+        assert_eq!(v["player"]["z"], 2);
+        assert_eq!(v["player"]["pixel_x"], 8.0);
+        assert_eq!(v["player"]["pixel_y"], -3.0);
+        assert_eq!(v["player"]["glide_size"], 12.0);
+        assert_eq!(v["player"]["dir"], 4);
+        assert_eq!(v["visible_atoms"].as_array().unwrap().len(), 1);
+        assert_eq!(v["visible_atoms"][0]["id"], 100);
+        assert_eq!(v["visible_atoms"][0]["density"], true);
+        assert_eq!(v["hud_objects"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hud_objects"][0]["id"], 502);
+        // Only visible webviews, metadata-only (no huge preview fields).
+        let wvs = v["webviews"].as_array().unwrap();
+        assert_eq!(wvs.len(), 1);
+        assert_eq!(wvs[0]["id"], "tgui-window-1");
+        assert_eq!(wvs[0]["tgui_interface"], "AirlockUI");
+        assert!(wvs[0].get("tgui_data_preview").is_none());
+        assert!(wvs[0].get("text_preview").is_none());
+        // Chat delta from since_chat=3 onward.
+        assert_eq!(v["chat_total"], 5);
+        let chat = v["chat"].as_array().unwrap();
+        assert_eq!(chat.len(), 2);
+        assert_eq!(chat[0]["index"], 3);
+        assert_eq!(chat[0]["plain"], "line 3");
+        assert_eq!(chat[1]["index"], 4);
+        assert_eq!(chat[1]["plain"], "line 4");
+        assert!(chat[0].get("raw").is_none());
+
+        // Verify monotonic chat_total survives ring-buffer eviction (> 600 messages).
+        for i in 5..650 {
+            ws.push_chat_html(&format!("line {i}"));
+        }
+        assert_eq!(ws.chat_total(), 650);
+        let (total, tail) = collect_chat_since(&ws, Some(648));
+        assert_eq!(total, 650);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].index, 648);
+        assert_eq!(tail[0].plain, "line 648");
+        assert_eq!(tail[1].index, 649);
+        assert_eq!(tail[1].plain, "line 649");
+    }
+
+    #[test]
+    fn key_down_and_up_hold_continuous_movement_cleanly() {
+        use crate::protocol::ClientPacket;
+        use crate::ui::workspace::WorkspaceAction;
+
+        let mut ws = WorkspaceState::new();
+        ws.connected = true;
+        ws.set_server_tl(0.5); // 50ms repeat cadence
+
+        let mut acts = Vec::new();
+        assert!(ws.handle_key_down("W", false, false, false, 100.0, &mut acts));
+        assert_eq!(ws.held_keys(), vec!["W".to_string()]);
+        assert_eq!(acts.len(), 1);
+        assert!(matches!(acts[0], WorkspaceAction::SendPacket(ClientPacket::Move { dir: 1, .. })));
+
+        // Duplicate `down` while held is idempotent (no duplicate packet).
+        acts.clear();
+        assert!(ws.handle_key_down("W", false, false, false, 110.0, &mut acts));
+        assert!(acts.is_empty());
+
+        // Holding across frames emits repeated Move packets automatically.
+        ws.tick_held_movement(160.0, &mut acts);
+        assert_eq!(acts.len(), 1);
+        assert!(matches!(acts[0], WorkspaceAction::SendPacket(ClientPacket::Move { dir: 1, .. })));
+
+        // Releasing with `up` stops movement cleanly.
+        acts.clear();
+        ws.handle_key_up("W", &mut acts);
+        assert!(ws.held_keys().is_empty());
+        ws.tick_held_movement(300.0, &mut acts);
+        assert!(acts.is_empty());
+    }
+
+    #[test]
+    fn detect_click_ui_occlusion_flags_open_tgui_modal_covering_target() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut ws = WorkspaceState::new();
+        let mut host = WebViewHost::new();
+        let assets = AssetManager::new(1);
+        let mut actions = Vec::new();
+
+        host.open_or_update(
+            "window=tgui-window-3;size=420x320",
+            "<html><body>TGUI modal</body></html>",
+        );
+        host.apply_winset("tgui-window-3", "is-visible=true");
+
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |_ui| {});
+                    ws.show_browse_windows(ctx, &mut host, &assets, &mut actions);
+                },
+            );
+        }
+
+        let visible = host.visible_window_ids();
+        assert_eq!(visible, vec!["tgui-window-3".to_string()]);
+        let modal_rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new(("browse_win", "tgui-window-3"))))
+            .expect("browse_win modal rect recorded");
+
+        // Point inside the open TGUI window is flagged as occluded with visible window IDs.
+        let (occluded_inside, wins_inside) = detect_click_ui_occlusion(
+            &ctx,
+            modal_rect.center(),
+            &visible,
+            false,
+            false,
+        );
+        assert!(occluded_inside);
+        assert_eq!(wins_inside, vec!["tgui-window-3".to_string()]);
+
+        // Point far outside the TGUI window on the bare map canvas is NOT occluded.
+        let outside_pos = egui::pos2(8.0, 8.0);
+        assert!(!modal_rect.contains(outside_pos));
+        let (occluded_outside, _) =
+            detect_click_ui_occlusion(&ctx, outside_pos, &visible, false, false);
+        assert!(!occluded_outside);
     }
 }

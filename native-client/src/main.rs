@@ -1,6 +1,23 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use dmrun_client::app::{CliCommand, DmrunApp, LaunchOptions};
+use dmrun_client::app::{CliCommand, DmrunApp, LaunchOptions, mark_process_start};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const MAX_CLIENT_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_skip_parent_console_attach<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter().any(|arg| {
+        let a = arg.as_ref();
+        a == "--session-stdin" || a == "--game-window"
+    })
+}
 
 #[cfg(target_os = "windows")]
 fn attach_parent_console_if_present() {
@@ -8,8 +25,15 @@ fn attach_parent_console_if_present() {
     use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
     use windows::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
-        STD_OUTPUT_HANDLE, SetStdHandle,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
+
+    // Never attach a parent console for spawned game windows or `--session-stdin` pipes:
+    // `AttachConsole(ATTACH_PARENT_PROCESS)` can overwrite `STD_INPUT_HANDLE` with `CONIN$`
+    // when launched via `cmd.exe` / batch scripts, causing `--session-stdin` to hang forever.
+    if should_skip_parent_console_attach(std::env::args_os().skip(1)) {
+        return;
+    }
 
     fn valid_redirected_handle(kind: STD_HANDLE) -> Option<HANDLE> {
         let h = unsafe { GetStdHandle(kind) }.ok()?;
@@ -22,11 +46,15 @@ fn attach_parent_console_if_present() {
         Some(h)
     }
 
-    // Preserve already-redirected stdout/stderr pipes (e.g. PowerShell `>` or CI harnesses)
+    // Preserve already-redirected stdin/stdout/stderr pipes (e.g. PowerShell `>` or CI harnesses)
     // while attaching interactive parent consoles for `--help`/`--version`/CLI invocations.
+    let saved_in = valid_redirected_handle(STD_INPUT_HANDLE);
     let saved_out = valid_redirected_handle(STD_OUTPUT_HANDLE);
     let saved_err = valid_redirected_handle(STD_ERROR_HANDLE);
     if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok() {
+        if let Some(h) = saved_in {
+            let _ = unsafe { SetStdHandle(STD_INPUT_HANDLE, h) };
+        }
         if let Some(h) = saved_out {
             let _ = unsafe { SetStdHandle(STD_OUTPUT_HANDLE, h) };
         }
@@ -39,11 +67,99 @@ fn attach_parent_console_if_present() {
 #[cfg(not(target_os = "windows"))]
 fn attach_parent_console_if_present() {}
 
+fn resolve_client_log_path() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("DMRUN_CLIENT_LOG") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("0")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("none")
+        {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return dirs::data_local_dir().map(|d| d.join("DMRun").join("logs").join("client.log"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+fn open_client_log_file() -> Option<Arc<Mutex<std::fs::File>>> {
+    let path = resolve_client_log_path()?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if std::fs::create_dir_all(parent).is_err() {
+            return None;
+        }
+    }
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() > MAX_CLIENT_LOG_BYTES)
+        .unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    opts.open(&path).ok().map(|f| Arc::new(Mutex::new(f)))
+}
+
+#[derive(Clone)]
+struct TeeLogMakeWriter {
+    file: Option<Arc<Mutex<std::fs::File>>>,
+}
+
+struct TeeLogWriter {
+    file: Option<Arc<Mutex<std::fs::File>>>,
+}
+
+impl Write for TeeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(file) = self.file.as_ref() {
+            if let Ok(mut guard) = file.lock() {
+                let _ = guard.write_all(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Some(file) = self.file.as_ref() {
+            if let Ok(mut guard) = file.lock() {
+                let _ = guard.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeLogMakeWriter {
+    type Writer = TeeLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeLogWriter {
+            file: self.file.clone(),
+        }
+    }
+}
+
 fn main() {
+    mark_process_start();
     attach_parent_console_if_present();
 
+    let log_file = open_client_log_file();
+    let has_log_file = log_file.is_some();
+    let make_writer = TeeLogMakeWriter { file: log_file };
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(make_writer)
+        .with_ansi(!has_log_file)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new("info,wgpu_core=warn,wgpu_hal=error,naga=warn")
@@ -62,6 +178,7 @@ fn main() {
         }
         Ok(CliCommand::Run(opts)) => opts,
         Err(err) => {
+            tracing::error!("CLI argument error: {err}");
             eprintln!("{err}\n");
             print_help();
             std::process::exit(2);
@@ -69,6 +186,7 @@ fn main() {
     };
 
     if let Err(err) = DmrunApp::run(opts) {
+        tracing::error!("DMRun Native Client error: {err}");
         eprintln!("DMRun Native Client error: {err}");
         std::process::exit(1);
     }

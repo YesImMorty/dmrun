@@ -140,9 +140,13 @@ impl MaptextStyle {
         }
     }
 
-    fn effective_line_height(&self) -> Option<f32> {
+    fn effective_line_height_scaled(&self, effective_font_size: f32, fallback_scale: f32) -> Option<f32> {
         self.line_height
-            .or_else(|| self.line_height_mult.map(|m| (self.font_size * m).clamp(4.0, 128.0)))
+            .map(|lh| (lh * fallback_scale).clamp(4.0, 128.0))
+            .or_else(|| {
+                self.line_height_mult
+                    .map(|m| (effective_font_size * m).clamp(4.0, 128.0))
+            })
     }
 }
 
@@ -219,6 +223,7 @@ pub struct MaptextEngine {
     /// Dynamic composite fallback chains built for multi-family CSS lists.
     registered_chains: HashMap<String, Vec<String>>,
     cjk_fallback: Option<(String, Arc<FontData>)>,
+    cjk_synced: bool,
     fonts: LruCache<u16, Fonts>,
     #[cfg(test)]
     parse_count: usize,
@@ -246,9 +251,14 @@ impl MaptextEngine {
     /// Construct a `MaptextEngine` with explicit glyph atlas side length (e.g. `2048` on
     /// `GpuMemoryTier::Low`) and raster RGBA cache byte cap (e.g. `16 MiB` on Low VRAM).
     pub fn with_memory_budget(glyph_atlas_size: usize, max_cache_bytes: usize) -> Self {
-        static CJK: std::sync::OnceLock<Option<(String, Arc<FontData>)>> =
-            std::sync::OnceLock::new();
-        let cjk_fallback = CJK.get_or_init(probe_system_cjk_ttf).clone();
+        // Kick off system CJK font discovery on a background worker thread so
+        // `WgpuCompositor::new_for_gpu()` NEVER synchronously reads ~20 MiB `msyh.ttc`
+        // from disk on the UI thread during window startup.
+        start_system_cjk_probe_async();
+        let (cjk_fallback, cjk_synced) = match SYSTEM_CJK_FONT.get() {
+            Some(loaded) => (loaded.clone(), true),
+            None => (None, false),
+        };
         Self {
             base_style: MaptextStyle::default(),
             skin_classes: HashMap::new(),
@@ -257,6 +267,7 @@ impl MaptextEngine {
             pixel_families: HashSet::new(),
             registered_chains: HashMap::new(),
             cjk_fallback,
+            cjk_synced,
             fonts: LruCache::new(NonZeroUsize::new(3).unwrap()),
             #[cfg(test)]
             parse_count: 0,
@@ -266,6 +277,35 @@ impl MaptextEngine {
             cache: LruCache::new(NonZeroUsize::new(MAX_MAPTEXT_CACHE_ENTRIES).unwrap()),
             cache_bytes: 0,
         }
+    }
+
+    /// Non-blocking pickup of the background system CJK fallback font probe.
+    /// Once the worker thread finishes, clears stale glyph/raster caches and bumps
+    /// `font_rev` so any CJK maptext rendered before the font loaded re-rasterizes cleanly.
+    fn sync_cjk_fallback(&mut self) {
+        if self.cjk_synced {
+            return;
+        }
+        let Some(loaded) = SYSTEM_CJK_FONT.get() else {
+            return;
+        };
+        self.cjk_synced = true;
+        if let Some(font) = loaded.clone() {
+            self.cjk_fallback = Some(font);
+            self.fonts.clear();
+            self.cache.clear();
+            self.cache_bytes = 0;
+            self.font_rev = self.font_rev.wrapping_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_for_cjk_fallback_for_test(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while SYSTEM_CJK_FONT.get().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.sync_cjk_fallback();
     }
 
     /// Configured glyph atlas texture dimension (`2048` on low-VRAM, `4096` default).
@@ -280,10 +320,14 @@ impl MaptextEngine {
         self.max_cache_bytes
     }
 
-    /// Monotonic font/style revision (bumped when fonts or skin CSS change).
+    /// Monotonic font/style revision (bumped when fonts, skin CSS, or async CJK fallback change).
     #[inline]
     pub fn revision(&self) -> u64 {
-        self.font_rev
+        if !self.cjk_synced && SYSTEM_CJK_FONT.get().is_some_and(Option::is_some) {
+            self.font_rev.wrapping_add(1)
+        } else {
+            self.font_rev
+        }
     }
 
     /// Number of unique registered BYOND font blobs.
@@ -302,9 +346,9 @@ impl MaptextEngine {
         self.skin_classes.len()
     }
 
-    /// Whether a system CJK fallback font was found on disk.
+    /// Whether a system CJK fallback font has finished loading from disk.
     pub fn has_cjk_fallback(&self) -> bool {
-        self.cjk_fallback.is_some()
+        self.cjk_fallback.is_some() || SYSTEM_CJK_FONT.get().is_some_and(Option::is_some)
     }
 
     /// Register custom BYOND `font_resource` / skin font bytes (TTF/OTF/TTC/WOFF) under `name`
@@ -453,15 +497,19 @@ impl MaptextEngine {
         self.set_skin_maptext_style(&combined);
     }
 
-    fn resolve_chain_for(&mut self, families: &[&str]) -> (FontFamily, bool) {
+    fn resolve_chain_for(&mut self, families: &[&str]) -> (FontFamily, bool, f32) {
         let mut matched_keys: Vec<String> = Vec::new();
         let mut wants_mono = false;
         let mut is_pixel = false;
+        let mut primary_family: Option<String> = None;
 
         for raw in families {
             let norm = normalize_font_family(raw);
             if norm.is_empty() {
                 continue;
+            }
+            if primary_family.is_none() {
+                primary_family = Some(norm.clone());
             }
             if let Some(&blob_hash) = self.custom_fonts.get(&norm) {
                 if self
@@ -491,7 +539,24 @@ impl MaptextEngine {
             } else {
                 FontFamily::Proportional
             };
-            return (fallback, false);
+            // `TinyUnicode` (used by TG/SPLURT 32x32 LED status displays at `12pt` / `16px`)
+            // has ultra-compact glyph advances (~0.31 em) and short cap-height (~0.44 em) — roughly
+            // 55% the width/height of standard proportional fallback fonts (Ubuntu-Light).
+            // Compensate the fallback font size when `TinyUnicode` / `Small Fonts` is the primary
+            // requested family and not yet loaded so `ETA` / `00:02` never wraps onto two lines or
+            // spills out of 32x32 status displays.
+            let fallback_scale = match primary_family.as_deref() {
+                Some(p)
+                    if p == "tinyunicode"
+                        || p == "tiny unicode"
+                        || p.starts_with("tinyunicode ")
+                        || p == "small fonts" =>
+                {
+                    0.55
+                }
+                _ => 1.0,
+            };
+            return (fallback, false, fallback_scale);
         }
 
         let chain_name = format!(
@@ -505,10 +570,11 @@ impl MaptextEngine {
             // Force `ensure_fonts` to rebuild definitions with this composite chain.
             self.fonts.clear();
         }
-        (FontFamily::Name(Arc::from(chain_name.as_str())), is_pixel)
+        (FontFamily::Name(Arc::from(chain_name.as_str())), is_pixel, 1.0)
     }
 
     fn ensure_fonts(&mut self, scale: f32) -> &Fonts {
+        self.sync_cjk_fallback();
         let scale_clamped = scale.clamp(1.0, 4.0);
         let scale_milli = (scale_clamped * 1000.0).round() as u16;
         if !self.fonts.contains(&scale_milli) {
@@ -615,6 +681,7 @@ impl MaptextEngine {
         if html.trim().is_empty() {
             return None;
         }
+        self.sync_cjk_fallback();
         let lw = logical_w.clamp(1.0, MAX_MAPTEXT_DIM as f32);
         let lh = logical_h.clamp(1.0, MAX_MAPTEXT_DIM as f32);
         let html_hash = hash_str64(html);
@@ -644,8 +711,8 @@ impl MaptextEngine {
             return None;
         }
 
-        // Resolve font chains & pixel-font status for each run.
-        let mut resolved_runs: Vec<(&MaptextRun, FontFamily, bool)> =
+        // Resolve font chains, pixel-font status, and fallback metric scale for each run.
+        let mut resolved_runs: Vec<(&MaptextRun, FontFamily, bool, f32)> =
             Vec::with_capacity(parsed.runs.len());
         let mut any_pixelated = false;
         for run in &parsed.runs {
@@ -653,11 +720,11 @@ impl MaptextEngine {
                 continue;
             }
             let fam_refs = run.style.effective_font_families();
-            let (family, is_pix) = self.resolve_chain_for(&fam_refs);
+            let (family, is_pix, fallback_scale) = self.resolve_chain_for(&fam_refs);
             if is_pix {
                 any_pixelated = true;
             }
-            resolved_runs.push((run, family, is_pix));
+            resolved_runs.push((run, family, is_pix, fallback_scale));
         }
 
         if resolved_runs.is_empty() {
@@ -698,7 +765,7 @@ impl MaptextEngine {
         };
 
         let mut run_meta: Vec<(&MaptextStyle, bool)> = Vec::with_capacity(resolved_runs.len());
-        for (run, family, is_pix) in &resolved_runs {
+        for (run, family, is_pix, fallback_scale) in &resolved_runs {
             let color = Color32::from_rgba_unmultiplied(
                 run.style.color[0],
                 run.style.color[1],
@@ -710,8 +777,17 @@ impl MaptextEngine {
                 .background
                 .map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
                 .unwrap_or(Color32::TRANSPARENT);
+            let min_size = if *fallback_scale < 1.0 && run.style.font_size >= 6.0 {
+                6.0
+            } else {
+                4.0
+            };
+            let effective_font_size = (run.style.font_size * *fallback_scale).clamp(min_size, 96.0);
+            let effective_lh = run
+                .style
+                .effective_line_height_scaled(effective_font_size, *fallback_scale);
             let fmt = TextFormat {
-                font_id: FontId::new(run.style.font_size.clamp(4.0, 96.0), family.clone()),
+                font_id: FontId::new(effective_font_size, family.clone()),
                 color,
                 background: bg,
                 italics: run.style.italic,
@@ -725,7 +801,7 @@ impl MaptextEngine {
                 } else {
                     Stroke::NONE
                 },
-                line_height: run.style.effective_line_height(),
+                line_height: effective_lh,
                 ..Default::default()
             };
             let transformed = match run.style.text_transform {
@@ -2818,6 +2894,27 @@ fn load_valid_cjk_font(
     ))
 }
 
+static SYSTEM_CJK_FONT: std::sync::OnceLock<Option<(String, Arc<FontData>)>> =
+    std::sync::OnceLock::new();
+static SYSTEM_CJK_PROBE_STARTED: std::sync::Once = std::sync::Once::new();
+
+fn start_system_cjk_probe_async() {
+    if SYSTEM_CJK_FONT.get().is_some() {
+        return;
+    }
+    SYSTEM_CJK_PROBE_STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("dmrun-cjk-font-probe".to_string())
+            .spawn(|| {
+                let loaded = probe_system_cjk_ttf();
+                let _ = SYSTEM_CJK_FONT.set(loaded);
+            });
+        if spawned.is_err() {
+            let _ = SYSTEM_CJK_FONT.set(None);
+        }
+    });
+}
+
 fn probe_system_cjk_ttf() -> Option<(String, Arc<FontData>)> {
     // Prefer dynamic OS discovery (`fc-match` on Linux/NixOS, plus Windows/macOS system CJK faces
     // with exact `.ttc` face indices). Pass 1 prefers compact fonts (`<= MAX_FONT_FILE_BYTES`) so
@@ -3280,6 +3377,26 @@ mod tests {
             ys_1x.0, ys_1x.1
         );
 
+        // Verify `00:02` single-line and `ETA<br>00:02` two-line status displays with real
+        // `TinyUnicode.ttf` stay compact inside 32x32 without wrapping or overflowing.
+        let timer_html = r#"<div style="color:#00ff00;font:12pt 'TinyUnicode';text-align:center" valign="top">00:02</div>"#;
+        let timer_r = engine.rasterize(timer_html, 32.0, 32.0, 1.0).unwrap();
+        let timer_bands = count_vertical_ink_bands(&timer_r);
+        assert_eq!(
+            timer_bands.len(),
+            1,
+            "Real TinyUnicode '00:02' must stay on 1 line inside 32x32, got {timer_bands:?}"
+        );
+        let eta_two_html = r#"<div style="color:#00ff00;font:12pt 'TinyUnicode';text-align:center" valign="top">ETA<br>00:02</div>"#;
+        let eta_two_r = engine.rasterize(eta_two_html, 32.0, 32.0, 1.0).unwrap();
+        let eta_two_bands = count_vertical_ink_bands(&eta_two_r);
+        assert_eq!(
+            eta_two_bands.len(),
+            2,
+            "Real TinyUnicode 'ETA<br>00:02' must produce 2 clean rows inside 32x32, got {eta_two_bands:?}"
+        );
+        assert!(eta_two_bands[0].1 < eta_two_bands[1].0 && eta_two_bands[1].1 < 30);
+
         // Real Chinese pixel font screentip must render cleanly in Fusion Pixel 12px.
         engine.set_skin_maptext_style(
             ".context { font-family: 'Fusion Pixel 12px Mono zh_hans', 'Pixellari'; font-size: 9pt; -dm-text-outline: 1px black; }",
@@ -3367,6 +3484,7 @@ mod tests {
             // Headless minimal CI containers without CJK fonts installed.
             return;
         }
+        engine.wait_for_cjk_fallback_for_test();
         assert!(
             engine.cjk_fallback.is_some(),
             "MaptextEngine must load a real CJK font when one is installed on the host"
@@ -3381,6 +3499,77 @@ mod tests {
         assert_ne!(
             a.rgba, b.rgba,
             "Distinct CJK characters (分 vs 秒) must rasterize to distinct bitmaps, not identical tofu boxes"
+        );
+    }
+
+    fn count_vertical_ink_bands(raster: &RasterizedMaptext) -> Vec<(u32, u32)> {
+        let mut bands = Vec::new();
+        let mut cur_start: Option<u32> = None;
+        for y in 0..raster.height {
+            let row_has_ink = (0..raster.width)
+                .any(|x| raster.rgba[((y * raster.width + x) * 4 + 3) as usize] > 20);
+            match (cur_start, row_has_ink) {
+                (None, true) => cur_start = Some(y),
+                (Some(s), false) => {
+                    bands.push((s, y - 1));
+                    cur_start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = cur_start {
+            bands.push((s, raster.height - 1));
+        }
+        bands
+    }
+
+    #[test]
+    fn status_display_32x32_eta_countdown_fits_without_wrapping_or_overflow() {
+        let mut engine = MaptextEngine::new();
+
+        // 1. Single-line TG/SPLURT status display countdown (`00:02`, `00:56`) in a 32x32 box:
+        //    must NEVER wrap `00:02` into two rows (`00:` + `02`), and must stay in the upper
+        //    half so `LINE1_Y = -4` (`ETA`) and `LINE2_Y = -11` (`00:02`) never overlap or spill
+        //    below the black display box!
+        for timer in ["00:02", "00:05", "00:56", "ETA", "IGN"] {
+            let html = format!(
+                r#"<div style="color:#00ff00;font:12pt 'TinyUnicode';text-align:center" valign="top">{timer}</div>"#
+            );
+            let raster = engine
+                .rasterize(&html, 32.0, 32.0, 1.0)
+                .expect("status display line should rasterize");
+            let bands = count_vertical_ink_bands(&raster);
+            assert_eq!(
+                bands.len(),
+                1,
+                "32x32 status display line '{timer}' must stay on 1 line (not wrap!), got bands {bands:?}"
+            );
+            let (min_y, max_y) = bands[0];
+            assert!(
+                max_y <= 14 && (max_y - min_y) <= 10,
+                "32x32 status display line '{timer}' must stay compact in upper half, got rows {min_y}..={max_y}"
+            );
+        }
+
+        // 2. Two-line 32x32 status display (`ETA<br>00:02`) must produce exactly 2 non-overlapping
+        //    rows fitting cleanly inside the 32x32 box without wrapping `00:02` or overflowing downward.
+        let two_line = r#"<div style="color:#00ff00;font:12pt 'TinyUnicode';text-align:center" valign="top">ETA<br>00:02</div>"#;
+        let raster_two = engine
+            .rasterize(two_line, 32.0, 32.0, 1.0)
+            .expect("two-line status display should rasterize");
+        let two_bands = count_vertical_ink_bands(&raster_two);
+        assert_eq!(
+            two_bands.len(),
+            2,
+            "ETA<br>00:02 in 32x32 box must produce exactly 2 lines (no wrap of 00:02), got bands {two_bands:?}"
+        );
+        assert!(
+            two_bands[0].1 < two_bands[1].0,
+            "Line 1 and Line 2 must not overlap vertically: {two_bands:?}"
+        );
+        assert!(
+            two_bands[1].1 < 30,
+            "Two-line 32x32 status display must not overflow downward: {two_bands:?}"
         );
     }
 }

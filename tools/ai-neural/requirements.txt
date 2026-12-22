@@ -1,0 +1,8 @@
+# Training (Colab GPU / local CUDA)
+numpy>=1.26
+torch>=2.2
+onnx>=1.16
+onnxscript>=0.1
+onnxruntime>=1.18
+# Optional GPU runtime on local RTX 4070:
+# onnxruntime-gpu>=1.18
