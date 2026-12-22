@@ -4849,9 +4849,10 @@ var/OUT = ""
         return ..() + "!"
     proc/brand_new()
         return new_global(7)
-    proc/bad_new_static()
-        var/static/illegal = 1
-        return illegal
+    proc/hot_new_static()
+        var/static/count = 0
+        count++
+        return count
     proc/with_static()
         var/static/counter = 0
         counter += 10
@@ -4916,10 +4917,10 @@ var/OUT = ""
         let v2_root = tree2.root().index();
 
         assert!(!vm.can_install_proc_chain(ty_base, "greet", &[]));
-        assert!(!vm.can_install_proc_chain(
+        assert!(vm.can_install_proc_chain(
             ty_base,
-            "bad_new_static",
-            &tree2[v2_base].procs["bad_new_static"].value,
+            "hot_new_static",
+            &tree2[v2_base].procs["hot_new_static"].value,
         ));
         assert!(vm.can_install_proc_chain(
             ty_base,
@@ -4956,6 +4957,7 @@ var/OUT = ""
             (ty_base, "greet", tree2[v2_base].procs["greet"].value.clone()),
             (ty_mid, "greet", tree2[v2_mid].procs["greet"].value.clone()),
             (ty_base, "brand_new", tree2[v2_base].procs["brand_new"].value.clone()),
+            (ty_base, "hot_new_static", tree2[v2_base].procs["hot_new_static"].value.clone()),
             (root, "new_global", tree2[v2_root].procs["new_global"].value.clone()),
         ] {
             let pname = vm
@@ -4992,12 +4994,22 @@ var/OUT = ""
         let r_leaf2 = vm.call_global_pub(&mut frame, "run_greet", vec![(None, Value::Ref(leaf_id))]).unwrap();
         let r_help2 = vm.call_global_pub(&mut frame, "call_helper", vec![]).unwrap();
         let r_new = vm.call_proc(Value::Ref(mid_id), "brand_new", vec![], Value::Null).unwrap();
+        let r_new_st1 = vm.call_proc(Value::Ref(mid_id), "hot_new_static", vec![], Value::Null).unwrap();
+        let r_new_st2 = vm.call_proc(Value::Ref(mid_id), "hot_new_static", vec![], Value::Null).unwrap();
         let r_st2 = vm.call_proc(Value::Ref(mid_id), "with_static", vec![], Value::Null).unwrap();
         assert_eq!(vm.flat(&r_mid2).as_ref(), "mid:base!");
         assert_eq!(vm.flat(&r_leaf2).as_ref(), "leaf:mid:base!");
         assert_eq!(r_help2.as_num(), Some(30.0));
         assert_eq!(r_new.as_num(), Some(21.0));
+        assert_eq!(r_new_st1.as_num(), Some(1.0));
+        assert_eq!(r_new_st2.as_num(), Some(2.0));
         assert_eq!(r_st2.as_num(), Some(11.0));
+        // Shrinking an already-extended override chain must still be rejected.
+        assert!(!vm.can_install_proc_chain(
+            ty_base,
+            "greet",
+            &tree2[v2_base].procs["greet"].value[..1],
+        ));
     }
 
     #[test]

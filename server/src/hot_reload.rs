@@ -468,7 +468,7 @@ impl Runtime {
             for (ty, idx, name, value) in &pending_procs {
                 if !vm.can_install_proc(*ty, *idx, name, value) {
                     report.needs_reboot.push(format!(
-                        "changed proc-static layout {}/{name}",
+                        "incompatible proc slot {}/{name}",
                         vm.type_path(*ty).trim_end_matches('/')
                     ));
                 }
@@ -476,7 +476,7 @@ impl Runtime {
             for chain in &pending_chains {
                 if !vm.can_install_proc_chain(chain.ty, &chain.name, &chain.values) {
                     report.needs_reboot.push(format!(
-                        "changed proc-static layout {}/{}",
+                        "incompatible proc chain {}/{}",
                         vm.type_path(chain.ty).trim_end_matches('/'),
                         chain.name
                     ));
@@ -512,7 +512,7 @@ impl Runtime {
                     report.recompiled_procs.push(full);
                 } else {
                     report.needs_reboot.push(format!(
-                        "changed proc-static layout {}/{name}",
+                        "incompatible proc slot {}/{name}",
                         vm.type_path(ty).trim_end_matches('/')
                     ));
                 }
@@ -1350,5 +1350,327 @@ var/datum/animal/dog/dog_pet
         assert!(r5["needs_reboot"].as_array().unwrap().is_empty(), "{r5}");
         assert_eq!(eval_val(&mut vm), "v_clean");
         assert!(!runtime.needs_reboot_pending());
+    }
+
+    fn eval_global_args(vm: &mut Vm, proc_name: &str, args: Vec<crate::value::Value>) -> String {
+        let mut frame =
+            crate::interp::Frame::new(crate::value::Value::Null, crate::value::Value::Null);
+        let mapped = args.into_iter().map(|v| (None, v)).collect();
+        let res = vm.call_global_pub(&mut frame, proc_name, mapped).unwrap();
+        vm.flat(&res).to_string()
+    }
+
+    #[test]
+    fn hot_reload_new_proc_with_static_preserves_state_across_reloads_vm_and_ast() {
+        for vm_enabled in [true, false] {
+            let base_game = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/box
+    var/label = \"boxed\"
+/datum/radio
+    var/static/prefix = \"HUD\"
+var/datum/radio/live_radio
+/world/New()
+    ..()
+    live_radio = new /datum/radio()
+/proc/val()
+    return \"v1\"
+";
+            let (dir, dme, mut vm, mut runtime, _sockets) = setup_world(base_game);
+            vm.vm_enabled = vm_enabled;
+            assert_eq!(eval_val(&mut vm), "v1");
+
+            // 1. Structural reload: add a brand-new .dm file defining a global proc
+            // and a member proc with `var/static` (list cache, class static read, implied new()).
+            let hud_path = dir.path().join("radio_job_hud.dm");
+            std::fs::write(
+                &hud_path,
+                "\
+/proc/cached_sprite(key)
+    var/static/list/sprite_cache = list()
+    var/cached = sprite_cache[key]
+    if(!cached)
+        cached = \"id-[key]-[sprite_cache.len + 1]\"
+        sprite_cache[key] = cached
+    return \"[cached]:[sprite_cache.len]\"
+/datum/radio/proc/describe(prefix)
+    var/static/tag = prefix
+    var/static/src_check = src ? \"BAD_SRC\" : \"NULL\"
+    var/static/datum/box/holder = new()
+    var/static/calls = 0
+    calls += 1
+    return \"[tag]:[src_check]:[holder.label]:[calls]\"
+",
+            )
+            .unwrap();
+            std::fs::write(
+                &dme,
+                "#include \"game.dm\"\n#include \"radio_job_hud.dm\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("game.dm"),
+                "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/box
+    var/label = \"boxed\"
+/datum/radio
+    var/static/prefix = \"HUD\"
+var/datum/radio/live_radio
+/world/New()
+    ..()
+    live_radio = new /datum/radio()
+/proc/val()
+    return \"[cached_sprite(\"cap\")]|[live_radio.describe(\"ARG_WRONG\")]\"
+",
+            )
+            .unwrap();
+
+            let r1 = run_action(&mut runtime, &mut vm, Action::Scan(None));
+            assert_eq!(r1["ok"], true, "vm={vm_enabled}: {r1}");
+            assert_eq!(r1["structural_reload"], true, "vm={vm_enabled}: {r1}");
+            assert!(
+                r1["needs_reboot"].as_array().unwrap().is_empty(),
+                "vm={vm_enabled}: unexpected needs_reboot: {r1}"
+            );
+            assert!(!runtime.needs_reboot_pending());
+            assert_eq!(eval_val(&mut vm), "id-cap-1:1|HUD:NULL:boxed:1");
+            assert_eq!(eval_val(&mut vm), "id-cap-1:1|HUD:NULL:boxed:2");
+
+            // 2. Fast-path reload of the newly added file: preserve existing `var/static`
+            // state AND add a brand-new `var/static` before an existing one.
+            std::fs::write(
+                &hud_path,
+                "\
+/proc/cached_sprite(key)
+    var/static/list/sprite_cache = list()
+    var/cached = sprite_cache[key]
+    if(!cached)
+        cached = \"new-[key]-[sprite_cache.len + 1]\"
+        sprite_cache[key] = cached
+    return \"v2:[cached]:[sprite_cache.len]\"
+/datum/radio/proc/describe(prefix)
+    var/static/extra = 10
+    var/static/tag = prefix
+    var/static/src_check = src ? \"BAD_SRC\" : \"NULL\"
+    var/static/datum/box/holder = new()
+    var/static/calls = 0
+    extra += 1
+    calls += 1
+    return \"[tag]:[src_check]:[holder.label]:[calls]:[extra]\"
+",
+            )
+            .unwrap();
+            let r2 = run_action(&mut runtime, &mut vm, Action::Scan(None));
+            assert_eq!(r2["ok"], true, "vm={vm_enabled}: {r2}");
+            assert_eq!(r2["structural_reload"], false, "vm={vm_enabled}: {r2}");
+            assert!(
+                r2["needs_reboot"].as_array().unwrap().is_empty(),
+                "vm={vm_enabled}: {r2}"
+            );
+            assert_eq!(eval_val(&mut vm), "v2:id-cap-1:1|HUD:NULL:boxed:3:11");
+            assert_eq!(
+                eval_global_args(&mut vm, "cached_sprite", vec![crate::value::Value::str("ai")]),
+                "v2:new-ai-2:2"
+            );
+
+            // 3. Structural reload adding a #define and changing `extra`'s var_type
+            // from untyped numeric to `/list` must allocate a fresh list slot while
+            // still preserving `sprite_cache`, `tag`, `holder`, and `calls`.
+            std::fs::write(
+                &hud_path,
+                "\
+#define HUD_VER 3
+/proc/cached_sprite(key)
+    var/static/list/sprite_cache = list()
+    var/cached = sprite_cache[key]
+    if(!cached)
+        cached = \"v3-[key]-[sprite_cache.len + 1]\"
+        sprite_cache[key] = cached
+    return \"v[HUD_VER]:[cached]:[sprite_cache.len]\"
+/datum/radio/proc/describe(prefix)
+    var/static/list/extra = list()
+    var/static/tag = prefix
+    var/static/src_check = src ? \"BAD_SRC\" : \"NULL\"
+    var/static/datum/box/holder = new()
+    var/static/calls = 0
+    extra += \"hit\"
+    calls += 1
+    return \"[tag]:[src_check]:[holder.label]:[calls]:list([extra.len])\"
+",
+            )
+            .unwrap();
+            let r3 = run_action(&mut runtime, &mut vm, Action::Scan(None));
+            assert_eq!(r3["ok"], true, "vm={vm_enabled}: {r3}");
+            assert_eq!(r3["structural_reload"], true, "vm={vm_enabled}: {r3}");
+            assert!(
+                r3["needs_reboot"].as_array().unwrap().is_empty(),
+                "vm={vm_enabled}: {r3}"
+            );
+            assert_eq!(eval_val(&mut vm), "v3:id-cap-1:2|HUD:NULL:boxed:4:list(1)");
+            assert_eq!(eval_val(&mut vm), "v3:id-cap-1:2|HUD:NULL:boxed:5:list(2)");
+        }
+    }
+
+    #[test]
+    fn hot_reload_existing_boot_proc_static_layout_changes_and_branch_statics() {
+        for vm_enabled in [true, false] {
+            let initial = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/proc/counter()
+    var/static/count = 0
+    count += 1
+    return \"[count]\"
+/proc/branchy(flag)
+    if(flag)
+        var/static/x = 10
+        x += 1
+        return \"[x]\"
+    else
+        var/static/x = 100
+        x += 1
+        return \"[x]\"
+";
+            let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(initial);
+            vm.vm_enabled = vm_enabled;
+            assert_eq!(eval_global(&mut vm, "counter"), "1");
+            assert_eq!(
+                eval_global_args(&mut vm, "branchy", vec![crate::value::Value::Num(1.0)]),
+                "11"
+            );
+            assert_eq!(
+                eval_global_args(&mut vm, "branchy", vec![crate::value::Value::Num(0.0)]),
+                "101"
+            );
+
+            // 1. Insert new var/static before an existing boot static, and add a
+            // new static alongside duplicate-named branch statics.
+            let v2 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/proc/counter()
+    var/static/list/log = list()
+    var/static/count = 0
+    count += 1
+    log += count
+    return \"[count]:[log.len]\"
+/proc/branchy(flag)
+    var/static/total = 0
+    total += 1
+    if(flag)
+        var/static/x = 10
+        x += 1
+        return \"[x]:[total]\"
+    else
+        var/static/x = 100
+        x += 1
+        return \"[x]:[total]\"
+";
+            std::fs::write(dir.path().join("game.dm"), v2).unwrap();
+            let r1 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+            assert_eq!(r1["ok"], true, "vm={vm_enabled}: {r1}");
+            assert!(r1["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r1}");
+            assert_eq!(eval_global(&mut vm, "counter"), "2:1");
+            assert_eq!(
+                eval_global_args(&mut vm, "branchy", vec![crate::value::Value::Num(1.0)]),
+                "12:1"
+            );
+            assert_eq!(
+                eval_global_args(&mut vm, "branchy", vec![crate::value::Value::Num(0.0)]),
+                "102:2"
+            );
+
+            // 2. Follow-up reload keeps BOTH boot-era `count` AND hot-added `log`.
+            let v3 = v2.replace("\"[count]:[log.len]\"", "\"v3:[count]:[log.len]\"");
+            std::fs::write(dir.path().join("game.dm"), &v3).unwrap();
+            let r2 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+            assert_eq!(r2["ok"], true, "vm={vm_enabled}: {r2}");
+            assert!(r2["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r2}");
+            assert_eq!(eval_global(&mut vm, "counter"), "v3:3:2");
+
+            // 3. Removing hot-added `log` still preserves boot-era `count`.
+            let v4 = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/proc/counter()
+    var/static/count = 0
+    count += 1
+    return \"v4:[count]\"
+/proc/branchy(flag)
+    if(flag)
+        var/static/x = 10
+        x += 1
+        return \"[x]\"
+    else
+        var/static/x = 100
+        x += 1
+        return \"[x]\"
+";
+            std::fs::write(dir.path().join("game.dm"), v4).unwrap();
+            let r3 = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+            assert_eq!(r3["ok"], true, "vm={vm_enabled}: {r3}");
+            assert!(r3["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r3}");
+            assert_eq!(eval_global(&mut vm, "counter"), "v4:4");
+            assert_eq!(
+                eval_global_args(&mut vm, "branchy", vec![crate::value::Value::Num(1.0)]),
+                "13"
+            );
+            assert_eq!(
+                eval_global_args(&mut vm, "branchy", vec![crate::value::Value::Num(0.0)]),
+                "103"
+            );
+        }
+    }
+
+    #[test]
+    fn hot_reload_reentrant_static_initializer_does_not_recurse_infinitely() {
+        for vm_enabled in [true, false] {
+            let initial = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/proc/val()
+    return \"v1\"
+";
+            let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(initial);
+            vm.vm_enabled = vm_enabled;
+            assert_eq!(eval_val(&mut vm), "v1");
+
+            let updated = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/proc/helper_reenter()
+    return \"[reentrant(1)]+done\"
+/proc/reentrant(depth)
+    var/static/cached = helper_reenter()
+    if(depth > 0)
+        return isnull(cached) ? \"null\" : cached
+    return cached
+/proc/val()
+    return reentrant(0)
+";
+            std::fs::write(dir.path().join("game.dm"), updated).unwrap();
+            let r = run_action(&mut runtime, &mut vm, Action::Scan(None));
+            assert_eq!(r["ok"], true, "vm={vm_enabled}: {r}");
+            assert!(r["needs_reboot"].as_array().unwrap().is_empty(), "vm={vm_enabled}: {r}");
+            assert_eq!(eval_val(&mut vm), "null+done");
+            assert_eq!(eval_val(&mut vm), "null+done");
+        }
     }
 }

@@ -11,6 +11,37 @@ use crate::value::Value;
 use crate::vm_code::CProc;
 
 impl Vm {
+    pub(crate) fn init_lazy_proc_static(
+        &mut self,
+        f: &Frame,
+        key: usize,
+        v: &'static VarStatement,
+        declared: Option<NodeIndex>,
+    ) -> RtResult<Value> {
+        // Pre-populate the slot with null before evaluating the initializer so
+        // re-entrant calls see null instead of recursing forever, matching
+        // boot-time `init_proc_statics` + `init_globals` semantics.
+        self.proc_statics.insert(key, Value::Null);
+        let Some(e) = &v.value else {
+            return Ok(Value::Null);
+        };
+        let root = self.tree.root().index();
+        let mut init_f = Frame::new(Value::Null, Value::Null);
+        init_f.ctx_ty = f
+            .proc
+            .map(|(owner, _, _)| owner)
+            .filter(|&owner| owner != root)
+            .or(f.ctx_ty);
+        init_f.proc = f.proc;
+        init_f.implied = declared;
+        init_f.statics = f.statics.clone();
+        self.vm_stats
+            .count("ast-context", "compiled static initializer");
+        let val = self.eval(&mut init_f, e)?;
+        self.set_proc_static(key, val.clone());
+        Ok(val)
+    }
+
     pub(crate) fn bind_frame_static(
         &mut self,
         f: &mut Frame,
@@ -23,18 +54,7 @@ impl Vm {
             f.local_types.insert(sym, t);
         }
         if !self.proc_statics.contains_key(&key) {
-            f.implied = declared;
-            let val = match &v.value {
-                Some(e) => {
-                    self.vm_stats.count("ast-context", "compiled static initializer");
-                    self.eval(f, e)
-                },
-                None => Ok(Value::Null),
-            };
-            f.implied = None;
-            let val = val?;
-            self.gc_retain(&val);
-            self.proc_statics.insert(key, val);
+            self.init_lazy_proc_static(f, key, v, declared)?;
         }
         f.statics.insert(sym, key);
         Ok(())
@@ -49,19 +69,8 @@ impl Vm {
         if let Some(val) = self.proc_statics.get(&key) {
             return Ok(val.clone());
         }
-        f.implied = self.tree_path_type(&v.var_type.type_path);
-        let val = match &v.value {
-            Some(e) => {
-                self.vm_stats.count("ast-context", "compiled static initializer");
-                self.eval(f, e)
-            }
-            None => Ok(Value::Null),
-        };
-        f.implied = None;
-        let val = val?;
-        self.gc_retain(&val);
-        self.proc_statics.insert(key, val.clone());
-        Ok(val)
+        let declared = self.tree_path_type(&v.var_type.type_path);
+        self.init_lazy_proc_static(f, key, v, declared)
     }
 
     pub(crate) fn set_proc_static(&mut self, key: usize, val: Value) {

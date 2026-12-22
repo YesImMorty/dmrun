@@ -285,23 +285,52 @@ impl Vm {
         self.tree[ty].procs.get_key_value(name).map(|(k, _)| k.as_str())
     }
 
+    /// Map matching `var/static` sites in a newly leaked proc body back to
+    /// their canonical storage keys from `previous` (preserving live state
+    /// across arbitrary reload generations). Unmatched sites (brand-new or
+    /// re-typed statics) keep their own AST pointer as a fresh dynamic slot
+    /// key and initialize lazily in static context on first execution.
+    fn bind_reloaded_statics(
+        &mut self,
+        previous: Option<&'static dm::objtree::ProcValue>,
+        leaked: &'static dm::objtree::ProcValue,
+    ) {
+        let Some(prev) = previous else {
+            return;
+        };
+        let prev_sites: Vec<(&dm::ast::VarStatement, usize)> = super::vars::static_sites(prev)
+            .into_iter()
+            .map(|site| {
+                let addr = site as *const _ as usize;
+                let canonical = self.hot_statics.get(&addr).copied().unwrap_or(addr);
+                (site, canonical)
+            })
+            .collect();
+        if prev_sites.is_empty() {
+            return;
+        }
+        let mut used = vec![false; prev_sites.len()];
+        for next_site in super::vars::static_sites(leaked) {
+            if let Some(pos) = prev_sites.iter().enumerate().position(|(i, (prev_site, _))| {
+                !used[i]
+                    && prev_site.name == next_site.name
+                    && prev_site.var_type == next_site.var_type
+            }) {
+                used[pos] = true;
+                self.hot_statics
+                    .insert(next_site as *const _ as usize, prev_sites[pos].1);
+            }
+        }
+    }
+
     pub(crate) fn can_install_proc(
         &self,
         ty: NodeIndex,
         idx: usize,
         name: &'static str,
-        value: &dm::objtree::ProcValue,
+        _value: &dm::objtree::ProcValue,
     ) -> bool {
-        let Some(existing) = self.active_proc_at(ty, idx, name) else {
-            return false;
-        };
-        let boot = super::vars::static_sites(existing);
-        let next = super::vars::static_sites(value);
-        boot.len() == next.len()
-            && boot
-                .iter()
-                .zip(&next)
-                .all(|(a, b)| a.name == b.name && a.var_type == b.var_type)
+        self.active_proc_at(ty, idx, name).is_some()
     }
 
     pub(crate) fn can_install_proc_chain(
@@ -313,49 +342,25 @@ impl Vm {
         if values.is_empty() {
             return false;
         }
-        let boot_vals = self.tree[ty]
+        let boot_len = self.tree[ty]
             .procs
             .get(name)
-            .map(|p| p.value.as_slice())
-            .unwrap_or(&[]);
-        if values.len() < boot_vals.len() {
-            return false;
-        }
-        for (boot_pv, next_pv) in boot_vals.iter().zip(values.iter()) {
-            let boot = super::vars::static_sites(boot_pv);
-            let next = super::vars::static_sites(next_pv);
-            if boot.len() != next.len()
-                || boot
-                    .iter()
-                    .zip(&next)
-                    .any(|(a, b)| a.name != b.name || a.var_type != b.var_type)
-            {
-                return false;
-            }
-        }
-        for next_pv in &values[boot_vals.len()..] {
-            if !super::vars::static_sites(next_pv).is_empty() {
-                return false;
-            }
-        }
-        true
+            .map_or(0, |p| p.value.len());
+        let existing_len = self
+            .sym_opt(name)
+            .and_then(|sym| self.hot_proc_chains.get(&(ty, sym)))
+            .map_or(boot_len, |(_, chain)| chain.len());
+        values.len() >= boot_len.max(existing_len)
     }
 
     pub(crate) fn install_proc(&mut self, ty: NodeIndex, idx: usize, name: &'static str, value: dm::objtree::ProcValue) -> bool {
         let sym = self.intern(name);
         if let Some(original) = self.tree[ty].procs.get(name).and_then(|p| p.value.get(idx)) {
-            let boot = super::vars::static_sites(original);
-            let next = super::vars::static_sites(&value);
-            if boot.len() != next.len() || boot.iter().zip(&next).any(|(a, b)| a.name != b.name || a.var_type != b.var_type) {
-                return false;
-            }
-            drop(next);
+            let prev = self.active_proc(original);
             // AST addresses are also cache keys and may be held by queued spawns.
             // Keep accepted generations for this round, as for the boot tree.
             let leaked: &'static dm::objtree::ProcValue = Box::leak(Box::new(value));
-            for (a, b) in boot.into_iter().zip(super::vars::static_sites(leaked)) {
-                self.hot_statics.insert(b as *const _ as usize, a as *const _ as usize);
-            }
+            self.bind_reloaded_statics(Some(prev), leaked);
             self.hot_procs.insert(original as *const _ as usize, leaked);
             if let Some((_, chain)) = self.hot_proc_chains.get_mut(&(ty, sym)) {
                 if idx < chain.len() {
@@ -365,16 +370,20 @@ impl Vm {
             self.compiled_procs.remove(&(ty, idx, name));
             return true;
         }
-        if let Some((_, chain)) = self.hot_proc_chains.get_mut(&(ty, sym)) {
-            if idx < chain.len() {
-                if !super::vars::static_sites(&value).is_empty() {
-                    return false;
+        let prev = self
+            .hot_proc_chains
+            .get(&(ty, sym))
+            .and_then(|(_, chain)| chain.get(idx).copied());
+        if let Some(prev) = prev {
+            let leaked: &'static dm::objtree::ProcValue = Box::leak(Box::new(value));
+            self.bind_reloaded_statics(Some(prev), leaked);
+            if let Some((_, chain)) = self.hot_proc_chains.get_mut(&(ty, sym)) {
+                if idx < chain.len() {
+                    chain[idx] = leaked;
                 }
-                let leaked: &'static dm::objtree::ProcValue = Box::leak(Box::new(value));
-                chain[idx] = leaked;
-                self.compiled_procs.remove(&(ty, idx, name));
-                return true;
             }
+            self.compiled_procs.remove(&(ty, idx, name));
+            return true;
         }
         false
     }
@@ -393,15 +402,19 @@ impl Vm {
             .get(&patch.name)
             .map(|p| p.value.as_slice())
             .unwrap_or(&[]);
+        let prev_chain: Option<Vec<&'static dm::objtree::ProcValue>> = self
+            .hot_proc_chains
+            .get(&(ty, sym))
+            .map(|(_, chain)| chain.clone());
         let mut chain = Vec::with_capacity(patch.values.len());
         for (idx, value) in patch.values.into_iter().enumerate() {
+            let prev = prev_chain
+                .as_ref()
+                .and_then(|c| c.get(idx).copied())
+                .or_else(|| boot_vals.get(idx).map(|orig| self.active_proc(orig)));
             let leaked: &'static dm::objtree::ProcValue = Box::leak(Box::new(value));
+            self.bind_reloaded_statics(prev, leaked);
             if let Some(original) = boot_vals.get(idx) {
-                let boot = super::vars::static_sites(original);
-                let next = super::vars::static_sites(leaked);
-                for (a, b) in boot.into_iter().zip(next) {
-                    self.hot_statics.insert(b as *const _ as usize, a as *const _ as usize);
-                }
                 self.hot_procs.insert(original as *const _ as usize, leaked);
             }
             chain.push(leaked);

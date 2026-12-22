@@ -583,13 +583,7 @@ impl Vm {
             let site = v as *const VarStatement as usize;
             let key = self.hot_statics.get(&site).copied().unwrap_or(site);
             if !self.proc_statics.contains_key(&key) {
-                f.implied = declared;
-                let val = match &v.value {
-                    Some(e) => self.eval(f, e)?,
-                    None => Value::Null,
-                };
-                self.gc_retain(&val);
-                self.proc_statics.insert(key, val);
+                self.init_lazy_proc_static(f, key, v, declared)?;
             }
             f.statics.insert(name_sym, key);
             return Ok(());

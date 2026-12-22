@@ -627,7 +627,7 @@ impl Sources {
                 }
 
                 if boot_len > 0 && new_vals.len() == boot_len {
-                    let (stable_name, orig_proc) = boot_proc.unwrap();
+                    let (stable_name, _) = boot_proc.unwrap();
                     let stable_name = stable_name.as_str();
                     for (idx, new_val) in new_vals.iter().enumerate() {
                         let slot_unchanged = !is_dirty
@@ -637,32 +637,9 @@ impl Sources {
                         if slot_unchanged {
                             continue;
                         }
-                        if !static_sites_compatible(&orig_proc.value[idx], new_val) {
-                            needs_reboot.push(format!("changed proc-static layout {path}/{name}"));
-                            continue;
-                        }
                         slot_patches.push((boot_ty.index(), idx, stable_name, new_val.clone()));
                     }
                 } else {
-                    let boot_vals = boot_proc.map(|(_, p)| p.value.as_slice()).unwrap_or(&[]);
-                    let mut static_ok = true;
-                    for (boot_pv, next_pv) in boot_vals.iter().zip(new_vals.iter()) {
-                        if !static_sites_compatible(boot_pv, next_pv) {
-                            static_ok = false;
-                            break;
-                        }
-                    }
-                    if static_ok
-                        && new_vals[boot_vals.len()..]
-                            .iter()
-                            .any(|pv| !proc_static_sites(pv).is_empty())
-                    {
-                        static_ok = false;
-                    }
-                    if !static_ok {
-                        needs_reboot.push(format!("changed proc-static layout {path}/{name}"));
-                        continue;
-                    }
                     chain_patches.push(HotProcChainPatch {
                         ty: boot_ty.index(),
                         name: name.clone(),
@@ -829,79 +806,6 @@ fn fragment_var_value_matches(frag: &VarValue, base: &VarValue) -> bool {
         (Some(Term::String(a)), Some(Constant::String(b))) => !a.is_raw() && a == b,
         _ => false,
     }
-}
-
-fn collect_static_block<'a>(block: &'a Block, out: &mut Vec<&'a VarStatement>) {
-    for statement in block.iter() {
-        collect_static_statement(&statement.elem, out);
-    }
-}
-
-fn collect_static_statement<'a>(statement: &'a Statement, out: &mut Vec<&'a VarStatement>) {
-    match statement {
-        Statement::Var(v) if v.var_type.flags.is_static() => out.push(v),
-        Statement::Vars(vs) => {
-            for v in vs.iter().filter(|v| v.var_type.flags.is_static()) {
-                out.push(v);
-            }
-        }
-        Statement::If { arms, else_arm } => {
-            for (_, block) in arms.iter() {
-                collect_static_block(block, out);
-            }
-            if let Some(block) = else_arm {
-                collect_static_block(block, out);
-            }
-        }
-        Statement::ForLoop { init, block, .. } => {
-            if let Some(init) = init {
-                collect_static_statement(init, out);
-            }
-            collect_static_block(block, out);
-        }
-        Statement::While { block, .. }
-        | Statement::DoWhile { block, .. }
-        | Statement::ForInfinite { block }
-        | Statement::Spawn { block, .. }
-        | Statement::Label { block, .. } => collect_static_block(block, out),
-        Statement::Switch { cases, default, .. } => {
-            for (_, block) in cases.iter() {
-                collect_static_block(block, out);
-            }
-            if let Some(block) = default {
-                collect_static_block(block, out);
-            }
-        }
-        Statement::TryCatch {
-            try_block,
-            catch_block,
-            ..
-        } => {
-            collect_static_block(try_block, out);
-            collect_static_block(catch_block, out);
-        }
-        Statement::ForList(f) => collect_static_block(&f.block, out),
-        Statement::ForRange(f) => collect_static_block(&f.block, out),
-        Statement::ForKeyValue(f) => collect_static_block(&f.block, out),
-        _ => {}
-    }
-}
-
-fn proc_static_sites(value: &ProcValue) -> Vec<&VarStatement> {
-    let mut sites = Vec::new();
-    if let Some(block) = &value.code {
-        collect_static_block(block, &mut sites);
-    }
-    sites
-}
-
-fn static_sites_compatible(old: &ProcValue, new: &ProcValue) -> bool {
-    let a = proc_static_sites(old);
-    let b = proc_static_sites(new);
-    a.len() == b.len()
-        && a.iter()
-            .zip(&b)
-            .all(|(x, y)| x.name == y.name && x.var_type == y.var_type)
 }
 
 pub(super) fn proc_value_eq_no_loc(a: &ProcValue, b: &ProcValue) -> bool {
