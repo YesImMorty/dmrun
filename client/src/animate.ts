@@ -179,16 +179,18 @@ export function sample(tracks: AnimTrack[], wt: number, slice?: AnimSlice, app?:
   const parallelKeys = additive ? new Set<'x' | 'y' | 'w' | 'z'>() : undefined;
   for (const tr of tracks) {
     const total = tr.st.reduce((n, s) => n + s.t, 0);
-    let el = wt - tr.s;
+    const rawEl = wt - tr.s;
+    let el = rawEl;
     const loops = loopCount(tr.l);
     const finished = loops > 0 && el >= total * loops;
     if (finished && !(parallelKeys && tr.parallel)) continue;
+    const beforeStart = rawEl < 0;
     if (el < 0) el = 0;
     if (el >= total && total > 0) el %= total;
     const values: Record<string, unknown> = {};
     let at = 0;
     for (const st of tr.st) {
-      const f = st.t > 0 ? (el - at) / st.t : (el >= at ? 1 : 0);
+      const f = beforeStart ? 0 : (st.t > 0 ? (el - at) / st.t : (el >= at ? 1 : 0));
       for (const [k, from, to] of st.v) {
         if (f >= 1) values[k] = to;
         else if (f > 0) values[k] = lerp(k, from, to, easing(f, st.e), st.f ?? 0);
@@ -210,7 +212,13 @@ export function sample(tracks: AnimTrack[], wt: number, slice?: AnimSlice, app?:
         if (typeof current === 'number') remaining.set(key, (remaining.get(key) ?? 0) + current - end);
       }
     }
-    out = { ...(out ?? {}), ...values };
+    if (beforeStart && out) {
+      for (const [k, v] of Object.entries(values)) {
+        if (!(k in out)) out[k] = v;
+      }
+    } else {
+      out = { ...(out ?? {}), ...values };
+    }
   }
   if (out && app && remaining && parallelKeys) for (const key of parallelKeys) out[key] = (app[key] ?? 0) + (remaining.get(key) ?? 0);
   return out;

@@ -272,18 +272,19 @@ impl Vm {
             }
         }
         // The server clock, for client-side animate() playback; finished
-        // animations are forgotten.
-        if self.tick_count % 20 == 1 {
+        // animations are forgotten promptly each tick so expired tracks do not
+        // linger in appearance/PVS caches or accumulate across ticks.
+        if !self.ext.animations.is_empty() {
             let now = frame_time;
             self.ext.animations.retain(|_, tracks| {
                 tracks.retain(|t| t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now);
                 !tracks.is_empty()
             });
-            if !self.clients.is_empty() {
-                let clock: std::sync::Arc<str> = json!({ "t": "clock", "wt": frame_time, "tl": self.tick_lag() }).to_string().into();
-                for c in self.clients.values() {
-                    c.out.broadcast_event(&clock);
-                }
+        }
+        if self.tick_count % 20 == 1 && !self.clients.is_empty() {
+            let clock: std::sync::Arc<str> = json!({ "t": "clock", "wt": frame_time, "tl": self.tick_lag() }).to_string().into();
+            for c in self.clients.values() {
+                c.out.broadcast_event(&clock);
             }
         }
         let map_start = Instant::now();

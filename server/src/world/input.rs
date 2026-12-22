@@ -1539,11 +1539,12 @@ world/maxz = 1
         assert_eq!(row[5]["x"].as_f64(), Some(-16.));
         let tracks = row[5]["an"].as_array().unwrap();
         assert_eq!(tracks.len(), 2);
-        for track in tracks {
-            assert_eq!(track["parallel"], true);
-            assert_eq!(track["s"], start);
-            assert_eq!(track["st"][0]["t"], 0.25);
-        }
+        assert_eq!(tracks[0]["parallel"], true);
+        assert_eq!(tracks[0]["s"], start);
+        assert_eq!(tracks[0]["st"][0]["t"], 0.25);
+        assert_eq!(tracks[1]["parallel"], true);
+        assert_eq!(tracks[1]["s"], start + 0.25);
+        assert_eq!(tracks[1]["st"][0]["t"], 0.25);
     }
 
     #[test]

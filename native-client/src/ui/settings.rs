@@ -64,6 +64,14 @@ impl SettingsDrawerState {
         }
     }
 
+    /// Clear recorded frame-time samples (e.g. after headless warmup) and seed `last_fps`.
+    pub fn reset_frame_times(&mut self, initial_fps: f32) {
+        self.frame_times_ms.clear();
+        if initial_fps.is_finite() && initial_fps > 0.0 {
+            self.last_fps = initial_fps;
+        }
+    }
+
     pub fn average_frame_ms(&self) -> f32 {
         if self.frame_times_ms.is_empty() {
             return 16.6;

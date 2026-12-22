@@ -115,6 +115,26 @@ for (const time of [1, 4, 9, 10, 15]) {
   }
 }
 
+// Chained ANIMATION_PARALLEL | ANIMATION_CONTINUE segments across 3 turfs span
+// the entire 0.5 ds tick at constant velocity without freezing mid-tick or
+// hiding early on a trailing time=0 alpha=0 impact step.
+{
+  const app = { x: 0, a: 0, an: [
+    { s: 20, l: 1, parallel: true, st: [{ t: .125, e: 0, v: [['x', -32, -16]] }] },
+    { s: 20.125, l: 1, parallel: true, st: [{ t: .25, e: 0, v: [['x', -48, -16]] }] },
+    { s: 20.375, l: 1, parallel: true, st: [
+      { t: .125, e: 0, v: [['x', -16, 0]] },
+      { t: 0, e: 0, v: [['a', 255, 0]] },
+    ] },
+  ] };
+  for (const [time, expected] of [[20, 32], [20.0625, 40], [20.125, 48], [20.25, 64], [20.375, 80], [20.4375, 88]]) {
+    const animated = sample(app.an, time, undefined, app);
+    assert.equal(96 + animated.x, expected);
+    assert.equal(animated.a, 255);
+  }
+  assert.equal(sample(app.an, 20.5, undefined, app), null);
+}
+
 // Filterless KEEP_TOGETHER atoms with transform/rotation animations must still
 // open a composite group so offset overlays (e.g. donuts inside a spinning donut
 // box) transform as one unit around the parent icon rather than spinning separately.

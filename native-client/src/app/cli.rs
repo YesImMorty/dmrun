@@ -1,4 +1,70 @@
 use super::*;
+
+/// Default headless GPU frame-rate cap (FPS) when `--headless-gpu` / `--agent-api` is active
+/// without `--benchmark-frames` so headless AI clients never saturate the host GPU at 600+ FPS.
+pub const DEFAULT_HEADLESS_FPS: u32 = 30;
+
+/// Resolve the effective headless GPU frame-rate cap in FPS (`0` = uncapped).
+///
+/// - Benchmark mode (`is_benchmark == true`, i.e., `--benchmark-frames` specified) always stays
+///   uncapped (`0`) so benchmark frame timings are never distorted by sleep pacing.
+/// - Otherwise, `None` defaults to [`DEFAULT_HEADLESS_FPS`] (`30` FPS), `Some(0)` stays uncapped,
+///   and positive values are clamped to `1..=1000`.
+#[inline]
+pub fn resolve_headless_fps(explicit: Option<u32>, is_benchmark: bool) -> u32 {
+    if is_benchmark {
+        return 0;
+    }
+    match explicit {
+        None => DEFAULT_HEADLESS_FPS,
+        Some(0) => 0,
+        Some(fps) => fps.clamp(1, 1000),
+    }
+}
+
+/// Compute the per-frame pacing budget (`Duration`) for headless GPU rendering.
+///
+/// Returns `None` when uncapped (`0` FPS or benchmark mode), or `Some(1.0 / fps)` otherwise.
+#[inline]
+pub fn compute_headless_frame_interval(
+    explicit: Option<u32>,
+    is_benchmark: bool,
+) -> Option<Duration> {
+    let fps = resolve_headless_fps(explicit, is_benchmark);
+    if fps == 0 {
+        None
+    } else {
+        Some(Duration::from_secs_f64(1.0 / f64::from(fps)))
+    }
+}
+
+/// Advance the phase-locked headless render deadline without drift or burst catch-up.
+///
+/// - Normal fast frames (`elapsed < budget`) stay phase-locked on `prev_due + budget` so average
+///   pacing matches the requested FPS without accumulating timer slack.
+/// - If a frame ran longer than `budget` or woke late after a blocking HTTP command, returns
+///   `(frame_start + budget).max(now_after)` so remaining wait is `budget.saturating_sub(elapsed)`
+///   with zero catch-up burst.
+#[inline]
+pub fn advance_headless_frame_deadline(
+    prev_due: Instant,
+    frame_start: Instant,
+    now_after: Instant,
+    budget: Duration,
+) -> Instant {
+    let grid_next = prev_due + budget;
+    if grid_next > now_after {
+        grid_next
+    } else {
+        let from_start = frame_start + budget;
+        if from_start > now_after {
+            from_start
+        } else {
+            now_after
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Help,
@@ -25,6 +91,10 @@ pub struct LaunchOptions {
     pub session_stdin: bool,
     /// True offscreen headless GPU mode: skips `winit::EventLoop` and creates ZERO OS windows.
     pub headless_gpu: bool,
+    /// Optional frame-rate cap (FPS) for headless GPU mode (`--headless-fps <N>`).
+    /// `None` defaults to `30` FPS in non-benchmark headless GPU / Agent API mode;
+    /// `Some(0)` runs uncapped. `--benchmark-frames` always stays uncapped.
+    pub headless_fps: Option<u32>,
     /// Fail immediately with an explicit error if the selected wgpu adapter is not a hardware `DiscreteGpu`.
     pub require_discrete_gpu: bool,
     /// Enable optional 2D Radiance Cascades Global Illumination at startup (`F8` toggles at runtime).
@@ -129,6 +199,18 @@ impl LaunchOptions {
             || self.synthetic_scene
     }
 
+    /// Resolve effective headless GPU FPS cap (`0` = uncapped; defaults to `30` when not benchmarking).
+    #[inline]
+    pub fn effective_headless_fps(&self) -> u32 {
+        resolve_headless_fps(self.headless_fps, self.benchmark_frames.is_some())
+    }
+
+    /// Compute the headless GPU frame pacing interval (`None` = uncapped).
+    #[inline]
+    pub fn headless_frame_interval(&self) -> Option<Duration> {
+        compute_headless_frame_interval(self.headless_fps, self.benchmark_frames.is_some())
+    }
+
     pub fn parse_args<I, S>(args: I) -> Result<CliCommand, String>
     where
         I: IntoIterator<Item = S>,
@@ -190,6 +272,28 @@ impl LaunchOptions {
                 }
                 "--headless-gpu" => {
                     opts.headless_gpu = true;
+                }
+                "--headless-fps" => {
+                    let raw = iter.next().unwrap_or_default();
+                    match raw.parse::<u32>() {
+                        Ok(fps) => opts.headless_fps = Some(fps),
+                        Err(_) => {
+                            return Err(format!(
+                                "Invalid value for --headless-fps: '{raw}' (expected non-negative integer, 0 = uncapped)"
+                            ));
+                        }
+                    }
+                }
+                s if s.starts_with("--headless-fps=") => {
+                    let raw = &s["--headless-fps=".len()..];
+                    match raw.parse::<u32>() {
+                        Ok(fps) => opts.headless_fps = Some(fps),
+                        Err(_) => {
+                            return Err(format!(
+                                "Invalid value for --headless-fps: '{raw}' (expected non-negative integer, 0 = uncapped)"
+                            ));
+                        }
+                    }
                 }
                 "--require-discrete-gpu" => {
                     opts.require_discrete_gpu = true;

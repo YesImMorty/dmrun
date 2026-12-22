@@ -660,12 +660,14 @@ pub fn sample_tracks_raw(
 
     for tr in tracks {
         let total: f64 = tr.st.iter().map(|s| f64::from(s.t)).sum();
-        let mut el = world_time - tr.s;
+        let raw_el = world_time - tr.s;
+        let mut el = raw_el;
         let loops = loop_count(tr.l);
         let finished = loops > 0 && el >= total * f64::from(loops);
         if finished && !(additive && tr.parallel) {
             continue;
         }
+        let before_start = raw_el < 0.0;
         if el < 0.0 {
             el = 0.0;
         }
@@ -677,7 +679,9 @@ pub fn sample_tracks_raw(
         let mut at = 0.0f64;
         for st in &tr.st {
             let st_t = f64::from(st.t);
-            let f = if st.t > 0.0 {
+            let f = if before_start {
+                0.0
+            } else if st.t > 0.0 {
                 (el - at) / st_t
             } else if el >= at {
                 1.0
@@ -725,6 +729,9 @@ pub fn sample_tracks_raw(
         }
 
         for (k, v) in values {
+            if before_start && out.contains_key(k) {
+                continue;
+            }
             out.insert(k.to_string(), v);
         }
     }
@@ -1059,6 +1066,78 @@ mod tests {
         assert!(approx(mid.pixel_x.unwrap(), 10.0, 1e-4));
         // After t=10 both finished -> returns None!
         assert!(sample_tracks(&[t1, t2], 12.0, None, Some(base)).is_none());
+    }
+
+    #[test]
+    fn chained_parallel_multi_turf_projectile_interpolates_smoothly_across_full_tick() {
+        // 3-segment multi-turf shot: 16px (0.125 ds) + 32px (0.25 ds) + 16px (0.125 ds) = 64px over 0.5 ds,
+        // with trailing 0-time alpha=0 deletion step at the end of segment 3.
+        let tracks = vec![
+            CoreAnimTrack {
+                s: 20.0,
+                l: 1,
+                parallel: true,
+                mode: None,
+                st: vec![CoreAnimStep {
+                    t: 0.125,
+                    e: LINEAR_EASING,
+                    f: None,
+                    v: vec![("x".into(), AnimValue::Num(-32.0), AnimValue::Num(-16.0))],
+                }],
+            },
+            CoreAnimTrack {
+                s: 20.125,
+                l: 1,
+                parallel: true,
+                mode: None,
+                st: vec![CoreAnimStep {
+                    t: 0.25,
+                    e: LINEAR_EASING,
+                    f: None,
+                    v: vec![("x".into(), AnimValue::Num(-48.0), AnimValue::Num(-16.0))],
+                }],
+            },
+            CoreAnimTrack {
+                s: 20.375,
+                l: 1,
+                parallel: true,
+                mode: None,
+                st: vec![
+                    CoreAnimStep {
+                        t: 0.125,
+                        e: LINEAR_EASING,
+                        f: None,
+                        v: vec![("x".into(), AnimValue::Num(-16.0), AnimValue::Num(0.0))],
+                    },
+                    CoreAnimStep {
+                        t: 0.0,
+                        e: LINEAR_EASING,
+                        f: None,
+                        v: vec![("a".into(), AnimValue::Num(255.0), AnimValue::Num(0.0))],
+                    },
+                ],
+            },
+        ];
+        // Final turf is (4,2) (world_x = 96), app.x = 0, app.a = 0.
+        let base = AnimBaseOffsets { x: 0.0, y: 0.0, w: 0.0, z: 0.0 };
+        for (wt, expected_world_x) in [
+            (20.0, 32.0),
+            (20.0625, 40.0),
+            (20.125, 48.0),
+            (20.25, 64.0),
+            (20.375, 80.0),
+            (20.4375, 88.0),
+        ] {
+            let s = sample_tracks(&tracks, wt, None, Some(base)).unwrap();
+            let world_x = 96.0 + s.pixel_x.unwrap();
+            assert!(
+                approx(world_x, expected_world_x, 1e-3),
+                "wt={wt}: expected world_x={expected_world_x}, got {world_x}"
+            );
+            assert_eq!(s.alpha, Some(255.0), "wt={wt}: projectile must remain visible until impact");
+        }
+        // At wt=20.5 all tracks finish -> None (falls back to app x=0, alpha=0).
+        assert!(sample_tracks(&tracks, 20.5, None, Some(base)).is_none());
     }
 
     #[test]

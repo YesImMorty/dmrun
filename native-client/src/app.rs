@@ -804,7 +804,10 @@ impl WebLauncherState {
 }
 
 mod cli;
-pub use cli::{CliCommand, LaunchOptions, parse_studio_deep_link};
+pub use cli::{
+    CliCommand, DEFAULT_HEADLESS_FPS, LaunchOptions, advance_headless_frame_deadline,
+    compute_headless_frame_interval, parse_studio_deep_link, resolve_headless_fps,
+};
 mod launcher_actions;
 mod replays;
 mod launcher_service;
@@ -2374,13 +2377,22 @@ impl DmrunApp {
         if let Some(shot_path) = launch_opts.workspace_screenshot.clone() {
             return Self::run_headless_workspace_screenshot(launch_opts, shot_path);
         }
+        let explicit_benchmark = launch_opts.benchmark_frames.is_some();
+        let headless_fps = resolve_headless_fps(launch_opts.headless_fps, explicit_benchmark);
+        let frame_budget =
+            compute_headless_frame_interval(launch_opts.headless_fps, explicit_benchmark);
         let target_frames = launch_opts.benchmark_frames.unwrap_or(60).max(1);
         launch_opts.benchmark_frames = Some(target_frames);
 
         // 1. Initialize headless GPU strictly preferring hardware DiscreteGpu (ZERO OS windows!).
         let gpu = GpuContext::initialize_headless()?;
         tracing::info!(
-            "Initialized HEADLESS 3A GPU compositor (zero OS windows): {} (backend={}, device_type={}, driver={}, software={})",
+            "Initialized HEADLESS 3A GPU compositor (zero OS windows, fps_cap={}): {} (backend={}, device_type={}, driver={}, software={})",
+            if headless_fps == 0 {
+                "uncapped".to_string()
+            } else {
+                headless_fps.to_string()
+            },
             gpu.info.adapter_name,
             gpu.info.backend,
             gpu.info.device_type,
@@ -2546,6 +2558,14 @@ impl DmrunApp {
             let elapsed_ms = frame_t0.elapsed().as_secs_f64() * 1000.0;
             if frame_idx >= BENCHMARK_WARMUP_FRAMES {
                 measured_ms.push(elapsed_ms);
+            }
+            if let Some(budget) = frame_budget {
+                if frame_idx + 1 < total_iters {
+                    let remaining = budget.saturating_sub(frame_t0.elapsed());
+                    if !remaining.is_zero() {
+                        std::thread::sleep(remaining);
+                    }
+                }
             }
         }
 
@@ -3301,9 +3321,18 @@ impl DmrunApp {
         launch_opts.headless_gpu = true;
         launch_opts.agent_api_port = Some(port);
 
+        let is_benchmark = launch_opts.benchmark_frames.is_some();
+        let headless_fps = resolve_headless_fps(launch_opts.headless_fps, is_benchmark);
+        let frame_budget = compute_headless_frame_interval(launch_opts.headless_fps, is_benchmark);
+
         let gpu = GpuContext::initialize_headless()?;
         tracing::info!(
-            "Initialized HEADLESS AGENT-API GPU compositor (zero OS windows): {} (backend={}, device_type={}, driver={}, software={})",
+            "Initialized HEADLESS AGENT-API GPU compositor (zero OS windows, fps_cap={}): {} (backend={}, device_type={}, driver={}, software={})",
+            if headless_fps == 0 {
+                "uncapped".to_string()
+            } else {
+                headless_fps.to_string()
+            },
             gpu.info.adapter_name,
             gpu.info.backend,
             gpu.info.device_type,
@@ -3322,13 +3351,15 @@ impl DmrunApp {
         let h = dims[1].max(240);
 
         let app = Self::new(launch_opts)?;
-        let mut runtime = HeadlessAgentRuntime::new(gpu, app, w, h);
+        let mut runtime = HeadlessAgentRuntime::new(gpu, app, w, h, headless_fps, frame_budget);
 
         // Warm up fonts, initial egui layout, and map_rect before accepting agent HTTP commands.
         let mut warmup_pkts = Vec::new();
         for _ in 0..3 {
             runtime.step_frame(Vec::new(), egui::Modifiers::NONE, Some(0.016), &mut warmup_pkts);
         }
+        // Reset wall-clock cadence stats after warmup so `GET /state` immediately reports paced FPS.
+        runtime.reset_frame_timing();
 
         let (server, cmd_rx) = crate::agent_api::AgentApiServer::bind(port)?;
         let bound_port = server.port();
@@ -3340,32 +3371,108 @@ impl DmrunApp {
             "backend": runtime.gpu.info.backend,
             "device_type": runtime.gpu.info.device_type,
             "viewport": [w, h],
+            "headless_fps": headless_fps,
             "pid": std::process::id(),
         });
         println!("{ready_json}");
         let _ = std::io::stdout().flush();
 
+        const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(10);
         let mut event_waiters: Vec<PendingEventWaiter> = Vec::new();
-        let mut next_tick = Instant::now() + Duration::from_millis(33);
+        let mut next_render_at = frame_budget.map_or_else(Instant::now, |b| Instant::now() + b);
+        let mut next_event_poll_at: Option<Instant> = None;
 
         loop {
-            let tick_period = if !event_waiters.is_empty() || runtime.app.workspace.has_held_keys()
-            {
-                Duration::from_millis(16)
-            } else {
-                Duration::from_millis(33)
-            };
+            // 1. Drain any already-queued HTTP requests first so HTTP latency stays < 5 ms even in
+            //    uncapped (`--headless-fps 0`) mode.
+            let mut should_shutdown = false;
+            let frames_before_cmds = runtime.frames_rendered;
+            let mut handled_any_cmd = false;
+            while let Ok(req) = cmd_rx.try_recv() {
+                handled_any_cmd = true;
+                runtime.handle_request(req, &mut event_waiters, &mut should_shutdown);
+                if should_shutdown {
+                    break;
+                }
+            }
+            if should_shutdown {
+                runtime.flush_event_waiters(&mut event_waiters, true);
+                std::thread::sleep(Duration::from_millis(35));
+                break;
+            }
+            if handled_any_cmd {
+                if !event_waiters.is_empty() {
+                    runtime.flush_event_waiters(&mut event_waiters, false);
+                }
+                if let Some(budget) = frame_budget {
+                    if runtime.frames_rendered > frames_before_cmds {
+                        // A command just rendered at least one fresh GPU frame; pace the next
+                        // idle render a full frame budget out so bursts don't double-render.
+                        next_render_at = Instant::now() + budget;
+                    }
+                }
+            }
+
+            // 2. Render one GPU frame when the phase-locked deadline arrives (or uncapped).
             let now = Instant::now();
-            let mut wake_at = next_tick;
+            let render_due = match frame_budget {
+                None => true,
+                Some(budget) => {
+                    let early_tol = (budget / 8).min(Duration::from_micros(500));
+                    now + early_tol >= next_render_at
+                }
+            };
+            if render_due {
+                let frame_start = now;
+                let mut idle_pkts = Vec::new();
+                let mods = runtime.held_modifiers;
+                runtime.step_frame(Vec::new(), mods, None, &mut idle_pkts);
+                if !event_waiters.is_empty() {
+                    runtime.flush_event_waiters(&mut event_waiters, false);
+                }
+                if let Some(budget) = frame_budget {
+                    next_render_at = advance_headless_frame_deadline(
+                        next_render_at,
+                        frame_start,
+                        Instant::now(),
+                        budget,
+                    );
+                }
+                continue;
+            }
+
+            // 3. Lightweight network / held-movement / event-waiter polling (ZERO GPU work!).
+            let needs_fast_poll =
+                !event_waiters.is_empty() || runtime.app.workspace.has_held_keys();
+            if needs_fast_poll {
+                if next_event_poll_at.is_none_or(|t| now >= t) {
+                    runtime.poll_background_events(&mut event_waiters);
+                    next_event_poll_at = Some(Instant::now() + EVENT_POLL_INTERVAL);
+                }
+            } else {
+                next_event_poll_at = None;
+            }
+
+            // 4. Compute exact remaining frame budget until next render, event poll, or waiter deadline.
+            let now = Instant::now();
+            let mut wake_at = next_render_at;
+            if let Some(poll_at) = next_event_poll_at {
+                if poll_at < wake_at {
+                    wake_at = poll_at;
+                }
+            }
             for w in &event_waiters {
                 if w.deadline < wake_at {
                     wake_at = w.deadline;
                 }
             }
             let wait = wake_at.saturating_duration_since(now);
+
+            // 5. Interruptible wait on `cmd_rx`: sleeps for remaining frame budget with ~0% CPU/GPU
+            //    while waking in < 0.1 ms the instant any HTTP request arrives!
             match cmd_rx.recv_timeout(wait) {
                 Ok(req) => {
-                    let mut should_shutdown = false;
+                    let frames_before = runtime.frames_rendered;
                     runtime.handle_request(req, &mut event_waiters, &mut should_shutdown);
                     if should_shutdown {
                         runtime.flush_event_waiters(&mut event_waiters, true);
@@ -3375,34 +3482,24 @@ impl DmrunApp {
                     while let Ok(more) = cmd_rx.try_recv() {
                         runtime.handle_request(more, &mut event_waiters, &mut should_shutdown);
                         if should_shutdown {
-                            runtime.flush_event_waiters(&mut event_waiters, true);
-                            std::thread::sleep(Duration::from_millis(35));
                             break;
                         }
                     }
                     if should_shutdown {
+                        runtime.flush_event_waiters(&mut event_waiters, true);
+                        std::thread::sleep(Duration::from_millis(35));
                         break;
                     }
                     if !event_waiters.is_empty() {
                         runtime.flush_event_waiters(&mut event_waiters, false);
                     }
-                    let after = Instant::now();
-                    if after >= next_tick {
-                        next_tick = after + tick_period;
+                    if let Some(budget) = frame_budget {
+                        if runtime.frames_rendered > frames_before {
+                            next_render_at = Instant::now() + budget;
+                        }
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let now_tick = Instant::now();
-                    if now_tick >= next_tick {
-                        let mut idle_pkts = Vec::new();
-                        let mods = runtime.held_modifiers;
-                        runtime.step_frame(Vec::new(), mods, None, &mut idle_pkts);
-                        next_tick = Instant::now() + tick_period;
-                    }
-                    if !event_waiters.is_empty() {
-                        runtime.flush_event_waiters(&mut event_waiters, false);
-                    }
-                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
@@ -10437,12 +10534,29 @@ struct HeadlessAgentRuntime {
     sim_time_s: f64,
     /// Actual GPU + egui render pass wall duration (ms) for the most recent `step_frame`.
     last_gpu_frame_ms: f32,
+    /// Effective headless FPS target (`0` = uncapped, default `30`).
+    target_fps: u32,
+    /// Target inter-frame pacing budget (`None` = uncapped).
+    frame_interval: Option<Duration>,
+    /// Wall-clock start instant of the previous `step_frame` for true paced FPS telemetry.
+    last_step_at: Option<Instant>,
+    /// Rolling wall-clock inter-frame intervals (ms) for accurate `GET /state` `fps` reporting.
+    frame_intervals_ms: VecDeque<f32>,
+    /// Monotonic count of GPU frames rendered by `step_frame`.
+    frames_rendered: u64,
     /// Currently held modifier keys (persisted across idle headless ticks for `POST /key` down/up).
     held_modifiers: egui::Modifiers,
 }
 
 impl HeadlessAgentRuntime {
-    fn new(gpu: GpuContext, app: DmrunApp, width: u32, height: u32) -> Self {
+    fn new(
+        gpu: GpuContext,
+        app: DmrunApp,
+        width: u32,
+        height: u32,
+        target_fps: u32,
+        frame_interval: Option<Duration>,
+    ) -> Self {
         let present_format = wgpu::TextureFormat::Bgra8UnormSrgb;
         let present_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("dmrun_agent_api_present_bgra8_srgb"),
@@ -10486,7 +10600,61 @@ impl HeadlessAgentRuntime {
             compositor,
             sim_time_s: 0.0,
             last_gpu_frame_ms: 0.0,
+            target_fps,
+            frame_interval,
+            last_step_at: None,
+            frame_intervals_ms: VecDeque::with_capacity(60),
+            frames_rendered: 0,
             held_modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Clear warmup cadence samples before accepting agent HTTP traffic so `/state` reports
+    /// accurate paced FPS immediately.
+    fn reset_frame_timing(&mut self) {
+        self.frame_intervals_ms.clear();
+        self.last_step_at = Some(Instant::now());
+        let seed_fps = if self.target_fps > 0 {
+            self.target_fps as f32
+        } else {
+            self.app.settings_drawer.last_fps
+        };
+        self.app.settings_drawer.reset_frame_times(seed_fps);
+    }
+
+    /// Measured paced render FPS from actual wall-clock inter-frame intervals.
+    fn measured_fps(&self) -> f32 {
+        if self.frame_intervals_ms.is_empty() {
+            return if self.target_fps > 0 {
+                self.target_fps as f32
+            } else {
+                self.app.settings_drawer.last_fps
+            };
+        }
+        let sum: f32 = self.frame_intervals_ms.iter().sum();
+        let avg_ms = sum / (self.frame_intervals_ms.len() as f32);
+        if avg_ms > 0.01 {
+            1000.0 / avg_ms
+        } else {
+            self.app.settings_drawer.last_fps
+        }
+    }
+
+    /// Poll network packets, held movement repeats, audio, toasts, and `/events` waiters
+    /// without submitting a GPU render pass.
+    fn poll_background_events(&mut self, event_waiters: &mut Vec<PendingEventWaiter>) {
+        let (now_ms, _) = self.sync_sim_clock();
+        self.app.drain_network_events(now_ms);
+        if self.app.workspace.has_held_keys() {
+            let mut move_acts = Vec::new();
+            self.app.workspace.tick_held_movement(now_ms, &mut move_acts);
+            let mut ignored = Vec::new();
+            self.dispatch_workspace_actions(move_acts, &mut ignored);
+        }
+        self.app.poll_audio();
+        self.app.sync_recent_toasts();
+        if !event_waiters.is_empty() {
+            self.flush_event_waiters(event_waiters, false);
         }
     }
 
@@ -10623,6 +10791,11 @@ impl HeadlessAgentRuntime {
         sent_packets: &mut Vec<serde_json::Value>,
     ) {
         let now = Instant::now();
+        let wall_interval_ms = self
+            .last_step_at
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32() * 1000.0);
+        self.last_step_at = Some(now);
+        self.frames_rendered = self.frames_rendered.wrapping_add(1);
         let real_dt = (now - self.app.last_frame).as_secs_f32().clamp(0.0005, 0.1);
         self.app.last_frame = now;
         let dt = dt_override.unwrap_or(real_dt).clamp(0.0005, 0.1);
@@ -10744,6 +10917,7 @@ impl HeadlessAgentRuntime {
         let locale = UiLocale::from_code(&self.app.config.locale);
         self.app.workspace.locale = locale;
 
+        let hud_fps = self.measured_fps();
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             match self.app.screen {
                 AppScreen::Launcher => {
@@ -10761,7 +10935,7 @@ impl HeadlessAgentRuntime {
                     let (acts, _) = self.app.workspace.show(
                         ctx,
                         dt,
-                        self.app.settings_drawer.last_fps,
+                        hud_fps,
                         &gpu_info,
                         &telemetry,
                         map_tex_id,
@@ -10857,7 +11031,19 @@ impl HeadlessAgentRuntime {
         self.gpu.device.poll(wgpu::Maintain::Wait);
         let gpu_frame_ms = render_t0.elapsed().as_secs_f32() * 1000.0;
         self.last_gpu_frame_ms = gpu_frame_ms;
-        self.app.settings_drawer.record_frame_time(gpu_frame_ms);
+        // Record true wall-clock inter-frame cadence (not raw GPU pass duration) so `fps`
+        // reports actual paced display FPS (~30 FPS by default) while `gpu_frame_ms` /
+        // `render_fps` continue reporting raw GPU frame speed.
+        let cadence_ms = wall_interval_ms.unwrap_or_else(|| {
+            self.frame_interval
+                .map_or(gpu_frame_ms, |d| d.as_secs_f32() * 1000.0)
+        });
+        let clamped_cadence = cadence_ms.clamp(0.05, 1000.0);
+        if self.frame_intervals_ms.len() >= 60 {
+            self.frame_intervals_ms.pop_front();
+        }
+        self.frame_intervals_ms.push_back(clamped_cadence);
+        self.app.settings_drawer.record_frame_time(clamped_cadence);
 
         // Dispatch UI actions identically to desktop `render_frame`.
         if settings_changed {
@@ -11379,10 +11565,37 @@ impl HeadlessAgentRuntime {
         let deadline = t0 + Duration::from_millis(wait_ms);
         let mut rendered = 0u32;
         let mut ignored = Vec::new();
+        let mut next_paced_render = t0;
         loop {
-            let mods = self.held_modifiers;
-            self.step_frame(Vec::new(), mods, None, &mut ignored);
-            rendered += 1;
+            let now_iter = Instant::now();
+            let should_render = rendered < target_frames
+                || self.frame_interval.is_none()
+                || now_iter >= next_paced_render;
+            if should_render {
+                let mods = self.held_modifiers;
+                self.step_frame(Vec::new(), mods, None, &mut ignored);
+                rendered += 1;
+                if let Some(budget) = self.frame_interval {
+                    next_paced_render = advance_headless_frame_deadline(
+                        next_paced_render,
+                        now_iter,
+                        Instant::now(),
+                        budget,
+                    );
+                }
+            } else {
+                let (tick_now_ms, _) = self.sync_sim_clock();
+                self.app.drain_network_events(tick_now_ms);
+                if self.app.workspace.has_held_keys() {
+                    let mut move_acts = Vec::new();
+                    self.app
+                        .workspace
+                        .tick_held_movement(tick_now_ms, &mut move_acts);
+                    self.dispatch_workspace_actions(move_acts, &mut ignored);
+                }
+                self.app.poll_audio();
+                self.app.sync_recent_toasts();
+            }
             let now = Instant::now();
             if rendered >= target_frames && now >= deadline {
                 break;
@@ -11391,7 +11604,13 @@ impl HeadlessAgentRuntime {
                 let rem = deadline.saturating_duration_since(now);
                 let sleep_dur = if rendered < target_frames {
                     let rem_frames = (target_frames - rendered).max(1);
-                    (rem / rem_frames).min(Duration::from_millis(33))
+                    let max_slice = self.frame_interval.unwrap_or(Duration::from_millis(33));
+                    (rem / rem_frames).min(max_slice)
+                } else if let Some(budget) = self.frame_interval {
+                    let until_render = next_paced_render.saturating_duration_since(now);
+                    rem.min(until_render)
+                        .min(Duration::from_millis(10))
+                        .min(budget)
                 } else {
                     rem.min(Duration::from_millis(20))
                 };
@@ -11587,8 +11806,11 @@ impl HeadlessAgentRuntime {
                     );
                     self.dispatch_workspace_actions(acts, &mut packets);
 
-                    let deadline = Instant::now() + Duration::from_millis(hold_ms);
+                    let hold_start = Instant::now();
+                    let deadline = hold_start + Duration::from_millis(hold_ms);
+                    let mut next_hold_render = hold_start;
                     while Instant::now() < deadline {
+                        let iter_now = Instant::now();
                         let (tick_now_ms, _) = self.sync_sim_clock();
                         self.app.drain_network_events(tick_now_ms);
                         let mut move_acts = Vec::new();
@@ -11596,7 +11818,17 @@ impl HeadlessAgentRuntime {
                             .workspace
                             .tick_held_movement(tick_now_ms, &mut move_acts);
                         self.dispatch_workspace_actions(move_acts, &mut packets);
-                        self.step_frame(Vec::new(), modifiers, None, &mut packets);
+                        if self.frame_interval.is_none() || iter_now >= next_hold_render {
+                            self.step_frame(Vec::new(), modifiers, None, &mut packets);
+                            if let Some(budget) = self.frame_interval {
+                                next_hold_render = advance_headless_frame_deadline(
+                                    next_hold_render,
+                                    iter_now,
+                                    Instant::now(),
+                                    budget,
+                                );
+                            }
+                        }
                         let rem = deadline.saturating_duration_since(Instant::now());
                         if !rem.is_zero() {
                             std::thread::sleep(rem.min(Duration::from_millis(16)));
@@ -11991,7 +12223,7 @@ impl HeadlessAgentRuntime {
             self.app.server_tl,
         );
         let gpu_frame_ms = self.clean_gpu_frame_ms();
-        let fps = self.app.settings_drawer.last_fps;
+        let fps = self.measured_fps();
 
         HttpResponse::json(
             200,
@@ -12037,7 +12269,7 @@ impl HeadlessAgentRuntime {
                     let snapshot = build_compact_state_snapshot(
                         matches!(self.app.screen, AppScreen::Workspace),
                         &self.app.workspace,
-                        self.app.settings_drawer.last_fps,
+                        self.measured_fps(),
                         self.last_gpu_frame_ms,
                         self.app.current_view.as_deref(),
                         &self.app.camera,
@@ -12055,7 +12287,7 @@ impl HeadlessAgentRuntime {
                     let snapshot = build_state_snapshot_with_assets(
                         matches!(self.app.screen, AppScreen::Workspace),
                         &self.app.workspace,
-                        self.app.settings_drawer.last_fps,
+                        self.measured_fps(),
                         self.last_gpu_frame_ms,
                         self.effective_dark(),
                         self.app.config.ui_scale,
@@ -14958,5 +15190,117 @@ mod tests {
             compute_launcher_idle_interval(false, false, true),
             Duration::from_millis(60)
         );
+    }
+
+    #[test]
+    fn headless_fps_cli_parsing_and_frame_pacing_interval() {
+        // 1. Default (`--headless-gpu` without `--headless-fps` or `--benchmark-frames`): 30 FPS.
+        let CliCommand::Run(default_opts) =
+            LaunchOptions::parse_args(["--headless-gpu", "--agent-api", "19399"])
+                .expect("parse default headless args")
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(default_opts.headless_fps, None);
+        assert_eq!(default_opts.effective_headless_fps(), DEFAULT_HEADLESS_FPS);
+        assert_eq!(default_opts.effective_headless_fps(), 30);
+        let default_interval = default_opts
+            .headless_frame_interval()
+            .expect("default headless mode must be paced at 30 FPS");
+        let default_ms = default_interval.as_secs_f64() * 1000.0;
+        assert!(
+            (default_ms - (1000.0 / 30.0)).abs() < 0.01,
+            "expected ~33.33ms interval for 30 FPS, got {default_ms:.3}ms"
+        );
+
+        // 2. Explicit `--headless-fps 20` (and `--headless-fps=20`): 50 ms frame budget.
+        let CliCommand::Run(fps20_opts) = LaunchOptions::parse_args([
+            "--headless-gpu",
+            "--agent-api",
+            "19399",
+            "--headless-fps",
+            "20",
+        ])
+        .expect("parse --headless-fps 20") else {
+            panic!("expected Run");
+        };
+        assert_eq!(fps20_opts.headless_fps, Some(20));
+        assert_eq!(fps20_opts.effective_headless_fps(), 20);
+        assert_eq!(
+            fps20_opts.headless_frame_interval(),
+            Some(Duration::from_millis(50))
+        );
+
+        let CliCommand::Run(fps20_eq) =
+            LaunchOptions::parse_args(["--headless-gpu", "--headless-fps=20"])
+                .expect("parse --headless-fps=20")
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(fps20_eq.headless_fps, Some(20));
+        assert_eq!(
+            fps20_eq.headless_frame_interval(),
+            Some(Duration::from_millis(50))
+        );
+
+        // 3. Explicit `--headless-fps 0`: uncapped (`None` interval).
+        let CliCommand::Run(uncapped_opts) = LaunchOptions::parse_args([
+            "--headless-gpu",
+            "--agent-api",
+            "19399",
+            "--headless-fps",
+            "0",
+        ])
+        .expect("parse --headless-fps 0") else {
+            panic!("expected Run");
+        };
+        assert_eq!(uncapped_opts.headless_fps, Some(0));
+        assert_eq!(uncapped_opts.effective_headless_fps(), 0);
+        assert_eq!(uncapped_opts.headless_frame_interval(), None);
+
+        // 4. Benchmark mode (`--benchmark-frames`) ALWAYS stays uncapped!
+        let CliCommand::Run(bench_opts) = LaunchOptions::parse_args([
+            "--headless-gpu",
+            "--benchmark-frames",
+            "60",
+            "--headless-fps",
+            "30",
+        ])
+        .expect("parse benchmark args") else {
+            panic!("expected Run");
+        };
+        assert_eq!(bench_opts.effective_headless_fps(), 0);
+        assert_eq!(bench_opts.headless_frame_interval(), None);
+        assert_eq!(compute_headless_frame_interval(None, true), None);
+        assert_eq!(compute_headless_frame_interval(Some(20), true), None);
+
+        // 5. Invalid values error cleanly.
+        assert!(LaunchOptions::parse_args(["--headless-fps", "-5"]).is_err());
+        assert!(LaunchOptions::parse_args(["--headless-fps", "abc"]).is_err());
+        assert!(LaunchOptions::parse_args(["--headless-fps"]).is_err());
+
+        // 6. Phase-locked deadline advancement: fast frame stays on grid, slow frame does not burst.
+        let t0 = Instant::now();
+        let budget = Duration::from_secs_f64(1.0 / 30.0);
+        let due1 = t0 + budget;
+        // Fast frame: started at due1, took 2 ms -> next due stays phase-locked at due1 + budget.
+        let next_fast = advance_headless_frame_deadline(
+            due1,
+            due1,
+            due1 + Duration::from_millis(2),
+            budget,
+        );
+        assert_eq!(next_fast, due1 + budget);
+
+        // Slow frame: started at due1, took 40 ms (> budget) -> next due is now_after (0 sleep, no catch-up burst).
+        let slow_end = due1 + Duration::from_millis(40);
+        let next_slow = advance_headless_frame_deadline(due1, due1, slow_end, budget);
+        assert_eq!(next_slow, slow_end);
+
+        // Late start after blocking HTTP work: started 100 ms late, took 1 ms -> paced 1 budget from frame_start.
+        let late_start = due1 + Duration::from_millis(100);
+        let late_end = late_start + Duration::from_millis(1);
+        let next_late = advance_headless_frame_deadline(due1, late_start, late_end, budget);
+        assert_eq!(next_late, late_start + budget);
     }
 }

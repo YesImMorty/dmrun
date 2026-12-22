@@ -206,6 +206,7 @@ fn print_help() {
            -k, --key <NAME>              Player name / ckey for legacy auth servers\n\
                --theme dark|light        Override the UI theme for this run\n\
                --headless-gpu            True headless offscreen GPU mode (ZERO OS/X11/Wayland windows)\n\
+               --headless-fps <N>        Cap headless GPU render FPS (default: 30, 0 = uncapped; --benchmark-frames stays uncapped)\n\
                --require-discrete-gpu    Fail with error if wgpu does not select a hardware DiscreteGpu\n\
                --agent-api <PORT>        Start loopback HTTP/JSON agent control API on 127.0.0.1:<PORT> (zero OS windows)\n\
                --radiance-cascades       Enable real-time 2D Radiance Cascades GI (Ctrl+Alt+F8 toggles at runtime)\n\

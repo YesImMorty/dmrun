@@ -573,6 +573,11 @@ impl Vm {
             // otherwise a new animate() replaces the object's animations.
             if flags & (4 | 512) == 0 {
                 tracks.clear();
+            } else {
+                // Drop already-finished tracks so ANIMATION_CONTINUE never appends
+                // onto an expired track and repeated calls never accumulate stale
+                // timelines between tick sweeps.
+                tracks.retain(|t| t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now);
             }
             if vars.is_empty() && time <= 0.0 {
                 if tracks.is_empty() {
@@ -583,9 +588,32 @@ impl Vm {
             if flags & 512 != 0 && flags & 4 == 0 && !tracks.is_empty() {
                 tracks.last_mut().unwrap().steps.push(AnimStep { time, easing, vars });
             } else {
+                // When ANIMATION_PARALLEL | ANIMATION_CONTINUE is passed (e.g. SS13
+                // multi-turf projectiles stepping between turfs in one tick), chain
+                // onto the end of any running finite track animating overlapping vars
+                // instead of starting an overlapping duplicate track at `t = now`.
+                // Calls on disjoint vars (e.g. runechat pixel_z alongside alpha) or
+                // alongside infinite loops still start at `now + delay`.
+                let chain_start = if flags & 512 != 0 {
+                    tracks
+                        .iter()
+                        .filter(|t| {
+                            t.loops > 0
+                                && (vars.is_empty()
+                                    || t.steps.iter().any(|s| {
+                                        s.vars.iter().any(|(k, _, _)| {
+                                            vars.iter().any(|(vk, _, _)| vk == k)
+                                        })
+                                    }))
+                        })
+                        .map(|t| t.start + t.duration() * t.loops as f32)
+                        .fold(now, f32::max)
+                } else {
+                    now
+                };
                 tracks.push(AnimTrack {
                     parallel: flags & 4 != 0,
-                    start: now + delay,
+                    start: chain_start + delay,
                     // DreamDaemon encodes an explicit loop=0 as one play.
                     loops: if loops == 0 { 1 } else { loops },
                     steps: vec![AnimStep { time, easing, vars }],
@@ -1036,5 +1064,130 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].steps.len(), 1);
         assert_eq!(tracks[0].steps[0].time, 2.0);
+    }
+
+    #[test]
+    fn animate_parallel_continue_chains_multi_turf_projectile_and_prunes_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("projectile_anim.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world
+    maxx = 8
+    maxy = 5
+    maxz = 1
+    tick_lag = 0.5
+/obj/bolt
+    icon = 'bolt.dmi'
+    animate_movement = NO_STEPS
+    proc/step_multi_turf()
+        // Cross 2 turfs (64px east in one 0.5 ds tick: 16px + 32px + 16px).
+        loc = locate(3, 2, 1)
+        pixel_x -= 32
+        animate(src, pixel_x = -16, pixel_y = 0, time = 0.125, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+        loc = locate(4, 2, 1)
+        pixel_x -= 32
+        animate(src, pixel_x = -16, pixel_y = 0, time = 0.25, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+        animate(src, pixel_x = 0, pixel_y = 0, time = 0.125, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+    proc/step_next_tick()
+        loc = locate(5, 2, 1)
+        pixel_x -= 32
+        animate(src, pixel_x = 0, pixel_y = 0, time = 0.5, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+/obj/runechat
+    icon = 'bolt.dmi'
+    alpha = 0
+    proc/popup()
+        animate(src, alpha = 255, time = 2)
+        animate(src, alpha = 255, time = 30, flags = ANIMATION_CONTINUE)
+        animate(src, alpha = 0, time = 5, flags = ANIMATION_CONTINUE)
+        animate(src, pixel_z = 32, time = 2, flags = ANIMATION_CONTINUE | ANIMATION_PARALLEL)
+/obj/spinner
+    icon = 'bolt.dmi'
+    proc/spin_and_fly()
+        animate(src, transform = turn(matrix(), 120), time = 5, loop = -1)
+        animate(src, pixel_x = 16, time = 0.25, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+        animate(src, pixel_x = 32, time = 0.25, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        // 1. Multi-turf projectile chains 3 segments sequentially over [start, start + 0.5].
+        let bolt = vm.instantiate(vm.find_type("/obj/bolt").unwrap()).unwrap();
+        let start_turf = *vm.grid.get(&(2, 2, 1)).unwrap();
+        vm.relocate(bolt, Some(start_turf));
+        let t0 = vm.time;
+        vm.call_proc(Value::Ref(bolt), "step_multi_turf", Vec::new(), Value::Null).unwrap();
+        {
+            let tracks = vm.ext.animations.get(&bolt).expect("bolt animation tracks");
+            assert_eq!(tracks.len(), 3);
+            assert_eq!(tracks[0].start, t0);
+            assert_eq!(tracks[0].duration(), 0.125);
+            assert!(tracks[0].parallel);
+            assert_eq!(tracks[1].start, t0 + 0.125);
+            assert_eq!(tracks[1].duration(), 0.25);
+            assert!(tracks[1].parallel);
+            assert_eq!(tracks[2].start, t0 + 0.375);
+            assert_eq!(tracks[2].duration(), 0.125);
+            assert!(tracks[2].parallel);
+        }
+
+        // Next tick (t0 + 0.5): all 3 previous tracks have ended and MUST be pruned immediately.
+        vm.time = t0 + 0.5;
+        vm.call_proc(Value::Ref(bolt), "step_next_tick", Vec::new(), Value::Null).unwrap();
+        {
+            let tracks = vm.ext.animations.get(&bolt).expect("next tick bolt track");
+            assert_eq!(tracks.len(), 1, "expired projectile tracks must be pruned on next animate()");
+            assert_eq!(tracks[0].start, t0 + 0.5);
+            assert_eq!(tracks[0].duration(), 0.5);
+        }
+
+        // 2. Disjoint vars (runechat alpha + pixel_z with ANIMATION_CONTINUE | ANIMATION_PARALLEL)
+        // must still start pixel_z immediately at `now`, not after the 37 ds alpha fadeout.
+        let chat = vm.instantiate(vm.find_type("/obj/runechat").unwrap()).unwrap();
+        let chat_t = vm.time;
+        vm.call_proc(Value::Ref(chat), "popup", Vec::new(), Value::Null).unwrap();
+        {
+            let tracks = vm.ext.animations.get(&chat).expect("runechat tracks");
+            assert_eq!(tracks.len(), 2);
+            assert_eq!(tracks[0].start, chat_t);
+            assert_eq!(tracks[0].steps.len(), 3);
+            assert_eq!(tracks[1].start, chat_t, "disjoint pixel_z track must run immediately in parallel with alpha");
+            assert!(tracks[1].parallel);
+        }
+
+        // 3. Infinite-loop base track (transform) does not delay parallel movement chaining.
+        let spinner = vm.instantiate(vm.find_type("/obj/spinner").unwrap()).unwrap();
+        let spin_t = vm.time;
+        vm.call_proc(Value::Ref(spinner), "spin_and_fly", Vec::new(), Value::Null).unwrap();
+        {
+            let tracks = vm.ext.animations.get(&spinner).expect("spinner tracks");
+            assert_eq!(tracks.len(), 3);
+            assert_eq!(tracks[0].loops, -1);
+            assert_eq!(tracks[1].start, spin_t);
+            assert_eq!(tracks[2].start, spin_t + 0.25);
+        }
+
+        // 4. Plain ANIMATION_CONTINUE after a previous track expired must start fresh at `now`
+        // rather than appending into the already-expired track.
+        let mut frame = Frame::new(Value::Null, Value::Null);
+        vm.time = spin_t + 100.0;
+        vm.native_animate(
+            &mut frame,
+            vec![
+                (None, Value::Ref(chat)),
+                (Some("alpha".into()), Value::Num(128.0)),
+                (Some("time".into()), Value::Num(2.0)),
+                (Some("flags".into()), Value::Num(512.0)),
+            ],
+        )
+        .unwrap();
+        let tracks = vm.ext.animations.get(&chat).expect("fresh track after expiry");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].start, spin_t + 100.0);
+        assert_eq!(tracks[0].steps.len(), 1);
     }
 }
