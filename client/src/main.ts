@@ -3086,25 +3086,12 @@ class Game extends InGameShellController {
     window.addEventListener('contextmenu', () => {
       if (this.mousePress?.button === 'left') this.cancelMousePress();
     }, true);
-    let lastCanvasClick: { id: number; time: number; x: number; y: number; firedDouble: boolean } | undefined;
     this.canvas.addEventListener('click', (e) => {
-      if (this.suppressClick) { this.suppressClick = false; lastCanvasClick = undefined; return; }
-      const h = this.hit(e);
+      if (this.suppressClick) { this.suppressClick = false; return; }
       this.sendClick(e, 'left');
-      const now = performance.now();
-      const hitId = h?.id ?? 0;
-      const prev = lastCanvasClick;
-      if (hitId && prev && !prev.firedDouble && now - prev.time <= 500
-          && (prev.id === hitId || Math.hypot(e.clientX - prev.x, e.clientY - prev.y) <= 8)) {
-        this.sendClick(e, 'left', true);
-        lastCanvasClick = { id: hitId, time: now, x: e.clientX, y: e.clientY, firedDouble: true };
-      } else {
-        lastCanvasClick = { id: hitId, time: now, x: e.clientX, y: e.clientY, firedDouble: false };
-      }
     });
     this.canvas.addEventListener('dblclick', (e) => {
       if (this.suppressDblClick) { this.suppressDblClick = false; return; }
-      if (lastCanvasClick?.firedDouble && performance.now() - lastCanvasClick.time < 50) return;
       this.sendClick(e, 'left', true);
     });
     this.canvas.addEventListener('contextmenu', (e) => {
