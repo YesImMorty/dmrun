@@ -66,7 +66,7 @@ interface GPUQueue {
     size: [number, number, number?],
   ): void;
   copyExternalImageToTexture(
-    source: { source: CanvasImageSource; flipY?: boolean },
+    source: { source: CanvasImageSource; origin?: [number, number]; flipY?: boolean },
     destination: { texture: GPUTexture; origin?: [number, number, number]; premultipliedAlpha?: boolean },
     copySize: [number, number, number?],
   ): void;

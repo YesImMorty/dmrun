@@ -297,6 +297,9 @@ export interface GPUBackend {
   /** Upload bottom-up RGBA. WebGPU also supports uploading a pixel rectangle. */
   upload(surface: GPUSurface, pixels: Uint8Array, region?: readonly [x: number, y: number, width: number, height: number]): void;
   uploadImage(surface: GPUSurface, image: HTMLCanvasElement | HTMLImageElement, premultiply?: boolean, origin?: readonly [number, number]): void;
+  /** Upload a top-left sub-rectangle of an image directly on WebGPU without 2D canvas getImageData readback. */
+  uploadImageRegion?(surface: GPUSurface, image: HTMLCanvasElement | HTMLImageElement,
+    sourceRect: readonly [sx: number, sy: number, sw: number, sh: number], premultiply?: boolean, origin?: readonly [number, number]): void;
   /** Scale logical coordinates at vertex packing time, including the scissor. */
   sprites(target: GPUSurface, sprites: readonly GPUSprite[], clear?: boolean, sx?: number, sy?: number, damage?: SurfaceBounds): void;
   color(target: GPUSurface, source: GPUSurface, values: readonly number[], bounds?: [number, number, number, number], preserveTransparent?: boolean, space?: number, damage?: SurfaceBounds): void;
@@ -376,35 +379,27 @@ function writeSpriteVertex(
   return pos + 24;
 }
 
-/** Pack a sprite's four indexed corners or its six triangle vertices. */
-export function packSpriteVertices(
+function packSpriteInstanceGeneral(
   out: Float32Array,
   pos: number,
   sprite: GPUSprite,
   coloredFlag: number,
   invW2: number,
   invH2: number,
-  texSlot?: number,
-  scaleX = 1,
-  scaleY = 1,
-  indexed = false,
-  matrixIndex?: number,
-  clipIndex = -1,
+  texSlot: number,
+  scaleX: number,
+  scaleY: number,
+  matrixIndex: number,
+  clipIndex: number,
+  u0: number,
+  v0: number,
+  u1: number,
+  v1: number,
 ): number {
-  const matrix = sprite.matrix;
-  if (matrix && matrix.length !== 20) throw new Error('Invalid sprite color matrix');
-  const uv = sprite.uv;
-  const u0 = uv ? uv[0] : 0;
-  const v0 = uv ? uv[1] : 0;
-  const u1 = uv ? uv[2] : 1;
-  const v1 = uv ? uv[3] : 1;
-  const alpha = sprite.alpha;
-
   let x0: number, y0: number, w0: number;
   let x1: number, y1: number, w1: number;
   let x2: number, y2: number, w2: number;
   let x3: number, y3: number, w3: number;
-
   const corners = sprite.corners;
   if (corners && corners.length === 12) {
     w0 = corners[2]; x0 = corners[0] * scaleX * invW2 - w0; y0 = corners[1] * scaleY * invH2 - w0;
@@ -434,19 +429,124 @@ export function packSpriteVertices(
     }
     w0 = w1 = w2 = w3 = 1;
   }
+  out[pos] = x0; out[pos + 1] = y0; out[pos + 2] = w0;
+  out[pos + 3] = x1; out[pos + 4] = y1; out[pos + 5] = w1;
+  out[pos + 6] = x2; out[pos + 7] = y2; out[pos + 8] = w2;
+  out[pos + 9] = x3; out[pos + 10] = y3; out[pos + 11] = w3;
+  out[pos + 12] = u0; out[pos + 13] = v0; out[pos + 14] = u1; out[pos + 15] = v1;
+  out[pos + 16] = sprite.alpha; out[pos + 17] = texSlot * 4 + coloredFlag;
+  out[pos + 18] = matrixIndex; out[pos + 19] = clipIndex;
+  return pos + 20;
+}
 
-  // WebGPU consumes four homogeneous corners, a UV rect and one metadata vec4.
-  // Matrix and oriented-clip records are shared by instances within a submission.
-  if (matrixIndex !== undefined) {
-    out[pos] = x0; out[pos+1] = y0; out[pos+2] = w0;
-    out[pos+3] = x1; out[pos+4] = y1; out[pos+5] = w1;
-    out[pos+6] = x2; out[pos+7] = y2; out[pos+8] = w2;
-    out[pos+9] = x3; out[pos+10] = y3; out[pos+11] = w3;
-    out[pos+12] = u0; out[pos+13] = v0; out[pos+14] = u1; out[pos+15] = v1;
-    out[pos+16] = alpha; out[pos+17] = (texSlot ?? 0) * 4 + coloredFlag;
-    out[pos+18] = matrixIndex; out[pos+19] = clipIndex;
+/** Monomorphic 20-float instanced sprite packer with an axis-aligned fast path. */
+export function packSpriteInstance(
+  out: Float32Array,
+  pos: number,
+  sprite: GPUSprite,
+  coloredFlag: number,
+  invW2: number,
+  invH2: number,
+  texSlot: number,
+  scaleX: number,
+  scaleY: number,
+  matrixIndex: number,
+  clipIndex: number,
+): number {
+  const matrix = sprite.matrix;
+  if (matrix !== undefined && matrix.length !== 20) throw new Error('Invalid sprite color matrix');
+  const uv = sprite.uv;
+  const u0 = uv !== undefined ? uv[0] : 0;
+  const v0 = uv !== undefined ? uv[1] : 0;
+  const u1 = uv !== undefined ? uv[2] : 1;
+  const v1 = uv !== undefined ? uv[3] : 1;
+  if (sprite.corners === undefined && sprite.transform === undefined) {
+    const sx = scaleX === 1 ? sprite.x : sprite.x * scaleX;
+    const sy = scaleY === 1 ? sprite.y : sprite.y * scaleY;
+    const sw = scaleX === 1 ? sprite.width : sprite.width * scaleX;
+    const sh = scaleY === 1 ? sprite.height : sprite.height * scaleY;
+    const x0 = sx * invW2 - 1;
+    const x1 = (sx + sw) * invW2 - 1;
+    const y0 = sy * invH2 - 1;
+    const y1 = (sy + sh) * invH2 - 1;
+    out[pos] = x0; out[pos + 1] = y0; out[pos + 2] = 1;
+    out[pos + 3] = x1; out[pos + 4] = y0; out[pos + 5] = 1;
+    out[pos + 6] = x0; out[pos + 7] = y1; out[pos + 8] = 1;
+    out[pos + 9] = x1; out[pos + 10] = y1; out[pos + 11] = 1;
+    out[pos + 12] = u0; out[pos + 13] = v0; out[pos + 14] = u1; out[pos + 15] = v1;
+    out[pos + 16] = sprite.alpha; out[pos + 17] = texSlot * 4 + coloredFlag;
+    out[pos + 18] = matrixIndex; out[pos + 19] = clipIndex;
     return pos + 20;
   }
+  return packSpriteInstanceGeneral(
+    out, pos, sprite, coloredFlag, invW2, invH2, texSlot, scaleX, scaleY, matrixIndex, clipIndex, u0, v0, u1, v1,
+  );
+}
+
+/** Pack a sprite's four indexed corners or its six triangle vertices. */
+export function packSpriteVertices(
+  out: Float32Array,
+  pos: number,
+  sprite: GPUSprite,
+  coloredFlag: number,
+  invW2: number,
+  invH2: number,
+  texSlot?: number,
+  scaleX = 1,
+  scaleY = 1,
+  indexed = false,
+  matrixIndex?: number,
+  clipIndex = -1,
+): number {
+  if (matrixIndex !== undefined) {
+    return packSpriteInstance(out, pos, sprite, coloredFlag, invW2, invH2, texSlot ?? 0, scaleX, scaleY, matrixIndex, clipIndex);
+  }
+  const matrix = sprite.matrix;
+  if (matrix && matrix.length !== 20) throw new Error('Invalid sprite color matrix');
+  const uv = sprite.uv;
+  const u0 = uv ? uv[0] : 0;
+  const v0 = uv ? uv[1] : 0;
+  const u1 = uv ? uv[2] : 1;
+  const v1 = uv ? uv[3] : 1;
+  const alpha = sprite.alpha;
+
+  let x0: number, y0: number, w0: number;
+  let x1: number, y1: number, w1: number;
+  let x2: number, y2: number, w2: number;
+  let x3: number, y3: number, w3: number;
+
+  const corners = sprite.corners;
+  if (corners && corners.length === 12) {
+    w0 = corners[2]; x0 = corners[0] * scaleX * invW2 - w0; y0 = corners[1] * scaleY * invH2 - w0;
+    w1 = corners[5]; x1 = corners[3] * scaleX * invW2 - w1; y1 = corners[4] * scaleY * invH2 - w1;
+    w2 = corners[8]; x2 = corners[6] * scaleX * invW2 - w2; y2 = corners[7] * scaleY * invH2 - w2;
+    w3 = corners[11]; x3 = corners[9] * scaleX * invW2 - w3; y3 = corners[10] * scaleY * invH2 - w3;
+  } else {
+    const xf = sprite.transform;
+    const sx = scaleX === 1 ? sprite.x : sprite.x * scaleX;
+    const sy = scaleY === 1 ? sprite.y : sprite.y * scaleY;
+    const sw = scaleX === 1 ? sprite.width : sprite.width * scaleX;
+    const sh = scaleY === 1 ? sprite.height : sprite.height * scaleY;
+    if (xf) {
+      const a = xf[0], b = xf[1] * scaleX / scaleY, c = xf[2] * scaleX;
+      const d = xf[3] * scaleY / scaleX, e = xf[4], f = xf[5] * scaleY;
+      const pivot = sprite.pivot;
+      const px = pivot ? pivot[0] * scaleX : sx + sw * 0.5;
+      const py = pivot ? pivot[1] * scaleY : sy + sh * 0.5;
+      const lx0 = sx - px, lx1 = lx0 + sw, ly0 = sy - py, ly1 = ly0 + sh;
+      x0 = (px + a * lx0 + b * ly0 + c) * invW2 - 1; y0 = (py + d * lx0 + e * ly0 + f) * invH2 - 1;
+      x1 = (px + a * lx1 + b * ly0 + c) * invW2 - 1; y1 = (py + d * lx1 + e * ly0 + f) * invH2 - 1;
+      x2 = (px + a * lx0 + b * ly1 + c) * invW2 - 1; y2 = (py + d * lx0 + e * ly1 + f) * invH2 - 1;
+      x3 = (px + a * lx1 + b * ly1 + c) * invW2 - 1; y3 = (py + d * lx1 + e * ly1 + f) * invH2 - 1;
+    } else {
+      x0 = x2 = sx * invW2 - 1;
+      x1 = x3 = (sx + sw) * invW2 - 1;
+      y0 = y1 = sy * invH2 - 1;
+      y2 = y3 = (sy + sh) * invH2 - 1;
+    }
+    w0 = w1 = w2 = w3 = 1;
+  }
+
   pos = writeSpriteVertex(out, pos, x0, y0, w0, u0, v0, alpha, coloredFlag, matrix, texSlot);
   pos = writeSpriteVertex(out, pos, x1, y1, w1, u1, v0, alpha, coloredFlag, matrix, texSlot);
   pos = writeSpriteVertex(out, pos, x2, y2, w2, u0, v1, alpha, coloredFlag, matrix, texSlot);

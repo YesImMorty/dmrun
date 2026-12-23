@@ -53,7 +53,11 @@ export function isEmptyScaledRelay(sprite: GPUSprite, bounds: SurfaceBounds | un
 /** Include the sprite's output only when its geometry has known bounds.
  * The caller starts from a transparent surface and stops using bounds on false. */
 export function expandSpriteBounds(bounds: SurfaceBounds, sprite: GPUSprite, sx: number, sy: number,
-  sourceBounds?: SurfaceBounds): boolean {
+  sourceBounds?: SurfaceBounds, maxRight?: number, maxTop?: number): boolean {
+  if (maxRight !== undefined && maxTop !== undefined &&
+      bounds[0] <= 0 && bounds[1] <= 0 && bounds[2] >= maxRight && bounds[3] >= maxTop) {
+    return true;
+  }
   if (sprite.transform || sprite.corners || sprite.width < 0 || sprite.height < 0 ||
       !Number.isFinite(sprite.x + sprite.y + sprite.width + sprite.height)) return false;
   // Leave a texel at each geometry edge for float vertex rounding.
@@ -61,10 +65,10 @@ export function expandSpriteBounds(bounds: SurfaceBounds, sprite: GPUSprite, sx:
   const bottom = sourceBounds ? sourceBounds[1] : Math.floor(sprite.y * sy) - 1;
   const right = sourceBounds ? sourceBounds[2] : Math.ceil((sprite.x + sprite.width) * sx) + 1;
   const top = sourceBounds ? sourceBounds[3] : Math.ceil((sprite.y + sprite.height) * sy) + 1;
-  bounds[0] = Math.min(bounds[0], left);
-  bounds[1] = Math.min(bounds[1], bottom);
-  bounds[2] = Math.max(bounds[2], right);
-  bounds[3] = Math.max(bounds[3], top);
+  if (left < bounds[0]) bounds[0] = left;
+  if (bottom < bounds[1]) bounds[1] = bottom;
+  if (right > bounds[2]) bounds[2] = right;
+  if (top > bounds[3]) bounds[3] = top;
   return true;
 }
 

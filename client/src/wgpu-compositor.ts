@@ -10,7 +10,7 @@ import {
   hardwareAdapter,
   displacementRegion,
   type GPUTextureRegion,
-  packSpriteVertices,
+  packSpriteInstance,
   sameSpriteClip,
   spriteScissor,
   type GPUBackend,
@@ -690,58 +690,160 @@ export class WebGPUCompositor implements GPUBackend {
     ws.premultiplied = premultiply;
   }
 
+  uploadImageRegion(
+    surface: GPUSurface,
+    image: HTMLCanvasElement | HTMLImageElement,
+    sourceRect: readonly [number, number, number, number],
+    premultiply = false,
+    origin?: readonly [number, number],
+  ): void {
+    const imgW = image instanceof HTMLImageElement ? image.naturalWidth : image.width;
+    const imgH = image instanceof HTMLImageElement ? image.naturalHeight : image.height;
+    const [sx, sy, width, height] = sourceRect;
+    if (sx < 0 || sy < 0 || width <= 0 || height <= 0 || sx + width > imgW || sy + height > imgH) {
+      throw new Error('Invalid image region');
+    }
+    const [x, y] = origin ?? [0, 0];
+    if (origin ? x < 0 || y < 0 || x + width > surface.width || y + height > surface.height
+      : width !== surface.width || height !== surface.height) throw new Error('Invalid image size');
+    const ws = surface as WGPUSurface;
+    if (this.encoderSurfaces.has(ws)) this.flush();
+    this.markWritten(ws);
+    ws.pendingClear = null;
+    ws.contentBounds = undefined;
+    const destOrigin: [number, number, number] | undefined = origin ? [x, y, 0] : undefined;
+    // Chromium/Dawn stages the entire HTMLImageElement on copyExternalImageToTexture even when
+    // copying a small sub-rect (e.g. 32x32 out of a 1024x1024 DMI sheet). Only copy directly from
+    // the full HTMLImageElement when the crop covers a substantial portion of it; otherwise crop
+    // into the tiny reusable CPU-backed uploadCanvas first (zero getImageData readback, 4 KB upload).
+    const directImageCrop = !(image instanceof HTMLImageElement && imgW * imgH > width * height * 4);
+    if (directImageCrop) {
+      try {
+        this.device.queue.copyExternalImageToTexture(
+          { source: image, origin: [sx, sy], flipY: true },
+          destOrigin ? { texture: ws.tex, origin: destOrigin, premultipliedAlpha: premultiply } : { texture: ws.tex, premultipliedAlpha: premultiply },
+          [width, height, 1],
+        );
+        ws.premultiplied = premultiply;
+        ws.opaque = false;
+        return;
+      } catch {}
+    }
+    if (!this.uploadCanvas || !this.uploadCtx) {
+      this.uploadCanvas = document.createElement('canvas');
+      this.uploadCtx = this.uploadCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!this.uploadCtx) throw new Error('2D canvas unavailable for WebGPU upload');
+    if (this.uploadCanvas.width !== width) this.uploadCanvas.width = width;
+    if (this.uploadCanvas.height !== height) this.uploadCanvas.height = height;
+    this.uploadCtx.globalCompositeOperation = 'copy';
+    this.uploadCtx.drawImage(image, sx, sy, width, height, 0, 0, width, height);
+    this.uploadCtx.globalCompositeOperation = 'source-over';
+    try {
+      this.device.queue.copyExternalImageToTexture(
+        { source: this.uploadCanvas, flipY: true },
+        destOrigin ? { texture: ws.tex, origin: destOrigin, premultipliedAlpha: premultiply } : { texture: ws.tex, premultipliedAlpha: premultiply },
+        [width, height, 1],
+      );
+      ws.premultiplied = premultiply;
+      ws.opaque = false;
+      return;
+    } catch {}
+    const rgba = this.uploadCtx.getImageData(0, 0, width, height).data;
+    const flipped = new Uint8Array(width * height * 4);
+    const row = width * 4;
+    for (let ry = 0; ry < height; ry++) {
+      const from = (height - 1 - ry) * row;
+      flipped.set(rgba.subarray(from, from + row), ry * row);
+    }
+    if (premultiply) {
+      for (let i = 0; i < flipped.length; i += 4) {
+        const alpha = flipped[i + 3] / 255;
+        for (let c = 0; c < 3; c++) flipped[i + c] = Math.round(flipped[i + c] * alpha);
+      }
+    }
+    this.upload(ws, flipped, origin ? [x, y, width, height] : undefined);
+    ws.premultiplied = premultiply;
+  }
+
   sprites(target: GPUSurface, sprites: readonly GPUSprite[], clear = true, sx = 1, sy = 1, damage?: SurfaceBounds): void {
     const wt = target as WGPUSurface;
-    if (sprites.some(s => (s.image as WGPUSurface).tex === wt.tex)) throw new Error('Cannot sample the render target');
     if (!clear && !wt.premultiplied) throw new Error('Sprite destination must be premultiplied');
 
-    const totalFloats = sprites.length * INSTANCE_FLOATS;
-    if (!sprites.length && !damage) {
+    const count = sprites.length;
+    if (!count && !damage) {
       if (clear) this.clear(target, [0, 0, 0, 0]);
       wt.premultiplied = true;
       return;
     }
 
+    const totalFloats = count * INSTANCE_FLOATS;
     const totalBytes = totalFloats * 4;
-    if (totalBytes > this.vertexBuffer.size) {
-      this.flush();
-      this.vertexBuffer.destroy();
-      const newBytes = Math.max(totalBytes, this.vertexBuffer.size * 2);
-      this.vertexBuffer = this.device.createBuffer({
-        size: newBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      this.vertexStaging = new Float32Array(newBytes >> 2);
-      if ((newBytes >> 1) > this.records.length) {
-        this.records = new Float32Array(newBytes >> 1);
-        this.recordBuffer.destroy();
-        this.recordBuffer = this.device.createBuffer({size:this.records.byteLength, usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
+    const needsGrow = totalBytes > this.vertexBuffer.size;
+    const needsFlush = needsGrow || this.vertexBytes + totalBytes > this.vertexBuffer.size;
+    if (needsFlush) {
+      let prevSim: WGPUSurface | undefined;
+      for (let i = 0; i < count; i++) {
+        const sim = sprites[i].image as WGPUSurface;
+        if (sim === prevSim) continue;
+        prevSim = sim;
+        if (sim.tex === wt.tex) throw new Error('Cannot sample the render target');
       }
-      this.spriteGroups = [{}, {}];
-    } else if (this.vertexBytes + totalBytes > this.vertexBuffer.size) {
-      this.flush();
+      if (needsGrow) {
+        this.flush();
+        this.vertexBuffer.destroy();
+        const newBytes = Math.max(totalBytes, this.vertexBuffer.size * 2);
+        this.vertexBuffer = this.device.createBuffer({
+          size: newBytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.vertexStaging = new Float32Array(newBytes >> 2);
+        if ((newBytes >> 1) > this.records.length) {
+          this.records = new Float32Array(newBytes >> 1);
+          this.recordBuffer.destroy();
+          this.recordBuffer = this.device.createBuffer({size:this.records.byteLength, usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
+        }
+        this.spriteGroups = [{}, {}];
+      } else {
+        this.flush();
+      }
     }
 
     // Inspect only small full-plane relay batches. Their source bounds also
     // describe empty margins in higher-density HUD targets.
     const native = sx === 1 && sy === 1;
-    const cropRelays = sprites.length <= 12 && wt.width >= 480 && wt.height >= 480 && sx >= 1 && sy >= 1;
+    const cropRelays = count <= 12 && wt.width >= 480 && wt.height >= 480 && sx >= 1 && sy >= 1;
     const relayBounds = cropRelays ? sprites.map(sprite => {
       const bounds = (sprite.image as WGPUSurface).contentBounds;
       return native ? relayContentBounds(sprite, bounds)
         : scaledRelayContentBounds(sprite, bounds, sx, sy, wt.width, wt.height);
     }) : undefined;
-    for (let index = 0; index < sprites.length; index++) {
-      const sprite = sprites[index];
-      const bound = relayBounds?.[index];
-      if (bound && isEmptyBounds(bound)) continue;
-      const sim = sprite.image as WGPUSurface;
-      if (sim.pendingClear) this.flushClear(sim);
+    let lastSim: WGPUSurface | undefined;
+    let hasPendingClear = false;
+    for (let index = 0; index < count; index++) {
+      const sim = sprites[index].image as WGPUSurface;
+      if (sim === lastSim) continue;
+      if (!needsFlush && sim.tex === wt.tex) throw new Error('Cannot sample the render target');
+      if (relayBounds) {
+        const bound = relayBounds[index];
+        if (bound && isEmptyBounds(bound)) continue;
+      }
+      lastSim = sim;
+      if (sim.pendingClear) hasPendingClear = true;
       this.encoderSurfaces.add(sim);
+    }
+    if (hasPendingClear) {
+      for (let index = 0; index < count; index++) {
+        const bound = relayBounds?.[index];
+        if (bound && isEmptyBounds(bound)) continue;
+        const sim = sprites[index].image as WGPUSurface;
+        if (sim.pendingClear) this.flushClear(sim);
+      }
     }
     this.markWritten(wt, damage);
     const clearRgba = clear && !damage ? ([0, 0, 0, 0] as const) : wt.pendingClear;
     let canTrackBounds = !damage && !!clearRgba && clearRgba.every(v => v === 0);
+    let boundsSaturated = false;
     const paintedBounds: SurfaceBounds = [wt.width, wt.height, 0, 0];
     wt.contentBounds = undefined;
 
@@ -792,8 +894,10 @@ export class WebGPUCompositor implements GPUBackend {
       pass.setPipeline(this.regionClearPipeline);
       pass.draw(4);
     }
-    this.slots.length = 0;
-    const invW2 = 2 / wt.width, invH2 = 2 / wt.height;
+    const slots = this.slots;
+    slots.length = 0;
+    const targetW = wt.width, targetH = wt.height;
+    const invW2 = 2 / targetW, invH2 = 2 / targetH;
     let floatPos = this.vertexBytes >> 2;
     let runStart = floatPos;
 
@@ -802,6 +906,10 @@ export class WebGPUCompositor implements GPUBackend {
     let smooth = false;
     let curClip: GPUSprite['clip'];
     let hasClip = false;
+    let lastView: GPUTextureView | undefined;
+    let lastSlot = -1;
+    let lastMatrix: readonly number[] | undefined;
+    let lastMatIdx = -1;
 
     const emitBatch = () => {
       const verts = floatPos - runStart;
@@ -812,18 +920,27 @@ export class WebGPUCompositor implements GPUBackend {
       }
       pass.setBindGroup(0, this.getSpriteBindGroup(smooth));
       pass.draw(6, verts / INSTANCE_FLOATS, 0, runStart / INSTANCE_FLOATS);
-      this.slots.length = 0;
+      slots.length = 0;
+      lastView = undefined;
+      lastSlot = -1;
       runStart = floatPos;
     };
 
-    for (let i = 0; i < sprites.length; i++) {
+    for (let i = 0; i < count; i++) {
       const sprite = sprites[i];
       const simg = sprite.image as WGPUSurface;
-      const bound = relayBounds?.[i];
+      const bound = relayBounds ? relayBounds[i] : undefined;
       if (bound && isEmptyBounds(bound)) continue;
       const nextClip = bound ? relayBoundsClip(bound, sprite, sx, sy) : sprite.clip;
       if (nextClip && (nextClip[2] <= 0 || nextClip[3] <= 0)) continue;
-      if (canTrackBounds) canTrackBounds = expandSpriteBounds(paintedBounds, sprite, sx, sy, bound);
+      if (canTrackBounds) {
+        canTrackBounds = expandSpriteBounds(paintedBounds, sprite, sx, sy, bound, targetW, targetH);
+        if (canTrackBounds && paintedBounds[0] <= 0 && paintedBounds[1] <= 0 &&
+            paintedBounds[2] >= targetW && paintedBounds[3] >= targetH) {
+          canTrackBounds = false;
+          boundsSaturated = true;
+        }
+      }
       if (damage && !sprite.transform && !sprite.corners && sprite.width >= 0 && sprite.height >= 0) {
         const coverage = bound ?? [Math.floor(sprite.x * sx) - 1, Math.floor(sprite.y * sy) - 1,
           Math.ceil((sprite.x + sprite.width) * sx) + 1, Math.ceil((sprite.y + sprite.height) * sy) + 1];
@@ -832,12 +949,25 @@ export class WebGPUCompositor implements GPUBackend {
       }
       const clipChanged = (hasClip || !!nextClip) && !sameSpriteClip(curClip, nextClip);
       const mode = sprite.blend === 2 || sprite.blend === 3 || sprite.blend === 4 || sprite.blend === 5 ? sprite.blend : 0;
-      let slot = this.slots.indexOf(simg.view);
-      if (curBlend !== mode || smooth !== !!simg.smooth || clipChanged || (slot < 0 && this.slots.length === 8)) {
+      const view = simg.view;
+      let slot: number;
+      if (view === lastView) {
+        slot = lastSlot;
+      } else {
+        slot = -1;
+        const slen = slots.length;
+        for (let k = 0; k < slen; k++) {
+          if (slots[k] === view) { slot = k; break; }
+        }
+      }
+      const simgSmooth = !!simg.smooth;
+      if (curBlend !== mode || smooth !== simgSmooth || clipChanged || (slot < 0 && slots.length === 8)) {
         emitBatch();
         slot = -1;
       }
-      if (slot < 0) slot = this.slots.push(simg.view) - 1;
+      if (slot < 0) slot = slots.push(view) - 1;
+      lastView = view;
+      lastSlot = slot;
       if (clipChanged) {
         if (nextClip) {
           setClip(nextClip);
@@ -849,17 +979,24 @@ export class WebGPUCompositor implements GPUBackend {
         curClip = nextClip;
       }
 
-      smooth = !!simg.smooth;
+      smooth = simgSmooth;
       curBlend = mode;
 
-      const coloredFlag = (sprite.matrix ? 1 : 0) + (simg.premultiplied ? 2 : 0);
-      floatPos = packSpriteVertices(vdata, floatPos, sprite, coloredFlag, invW2, invH2, slot, sx, sy, false,
-        sprite.matrix ? this.matrixRecord(sprite.matrix) : -1, sprite.clip ? this.clipRecord(sprite.clip,sx,sy) : -1);
+      const mat = sprite.matrix;
+      let matIdx = -1;
+      if (mat !== undefined) {
+        if (mat === lastMatrix) matIdx = lastMatIdx;
+        else { lastMatrix = mat; lastMatIdx = matIdx = this.matrixRecord(mat); }
+      }
+      const coloredFlag = (mat !== undefined ? 1 : 0) + (simg.premultiplied ? 2 : 0);
+      const clipIdx = sprite.clip && sprite.clip.length === 10 ? this.clipRecord(sprite.clip, sx, sy) : -1;
+      floatPos = packSpriteInstance(vdata, floatPos, sprite, coloredFlag, invW2, invH2, slot, sx, sy, matIdx, clipIdx);
     }
     emitBatch();
     pass.end();
     this.vertexBytes = floatPos * 4;
-    if (canTrackBounds) wt.contentBounds = finishSpriteBounds(paintedBounds, wt.width, wt.height);
+    if (boundsSaturated) wt.contentBounds = [0, 0, targetW, targetH];
+    else if (canTrackBounds) wt.contentBounds = finishSpriteBounds(paintedBounds, targetW, targetH);
     if (clear) wt.opaque = false;
     wt.premultiplied = true;
   }

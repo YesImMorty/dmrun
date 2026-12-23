@@ -479,7 +479,24 @@ export function invalidateDeferredUpload(path: string) {
   if (deferredHistory.length > 512) deferredHistory.splice(0, deferredHistory.length - 256);
 }
 export type RawPixels = { width: number; height: number; data: Uint8Array };
-export const rawPixels = new Map<HTMLImageElement, RawPixels | null>();
+let rawPixelsRev = 0;
+export function rawPixelsRevision(): number { return rawPixelsRev; }
+class TrackedRawPixelsMap extends Map<HTMLImageElement, RawPixels | null> {
+  override set(key: HTMLImageElement, value: RawPixels | null): this {
+    if (this.get(key) !== value) rawPixelsRev++;
+    return super.set(key, value);
+  }
+  override delete(key: HTMLImageElement): boolean {
+    const deleted = super.delete(key);
+    if (deleted) rawPixelsRev++;
+    return deleted;
+  }
+  override clear(): void {
+    if (this.size) rawPixelsRev++;
+    super.clear();
+  }
+}
+export const rawPixels: Map<HTMLImageElement, RawPixels | null> = new TrackedRawPixelsMap();
 // A station view can use more than 64 MiB across its colored atlases. Keep
 // the whole working set so arrival of one atlas does not restart other
 // downloads and invalidate all the visible planes again.

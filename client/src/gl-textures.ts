@@ -40,7 +40,13 @@ interface AtlasPage {
   pinnedEpoch: number;
   slots: Set<AtlasSlot>;
 }
-interface AtlasSlot {
+export interface TexturePinToken {
+  readonly alive: boolean;
+}
+
+interface AtlasSlot extends TexturePinToken {
+  readonly isSlot: true;
+  readonly owner: GLTextures;
   key: string;
   page: AtlasPage;
   shelf: AtlasShelf;
@@ -53,15 +59,19 @@ interface AtlasSlot {
   cell?: number;
 }
 
-interface TextureEntry {
+interface TextureEntry extends TexturePinToken {
+  readonly isSlot: false;
+  readonly owner: GLTextures;
   key: string;
   surface: GPUSurface;
   bytes: number;
   epoch: number;
+  alive: boolean;
   cells?: Map<number, CachedCell>;
   cell?: number;
   atlasPage?: AtlasPage;
 }
+type PinToken = AtlasSlot | TextureEntry;
 interface CachedCell { owner?: TextureEntry; slot?: AtlasSlot; region: GLTextureRegion }
 
 function atlasBucket(size: number): number {
@@ -153,6 +163,7 @@ export class GLTextures {
       } else {
         entry.cells?.delete(entry.cell);
       }
+      entry.alive = false;
       this.entries.delete(key); this.bySurface.delete(entry.surface);
       this.bytes -= entry.bytes; this.gpu.destroy(entry.surface);
     }
@@ -161,7 +172,10 @@ export class GLTextures {
     for (const slot of this.atlasSlots.values()) slot.alive = false;
     this.atlasSlots.clear();
     this.atlasPages = [];
-    for (const entry of this.entries.values()) this.gpu.destroy(entry.surface);
+    for (const entry of this.entries.values()) {
+      entry.alive = false;
+      this.gpu.destroy(entry.surface);
+    }
     this.decoded = new WeakMap();
     this.entries.clear(); this.bySurface = new WeakMap(); this.surfaceTiles = new WeakMap(); this.bytes = 0;
   }
@@ -272,6 +286,40 @@ export class GLTextures {
     return true;
   }
 
+  getPinToken(surface: GPUSurface, uv?: readonly number[]): TexturePinToken | null {
+    if (uv) {
+      const slot = (uv as TaggedUv)[ATLAS_SLOT_SYM];
+      if (slot) return slot.alive && slot.owner === this ? slot : null;
+    }
+    const entry = this.bySurface.get(surface);
+    if (!entry || !entry.alive || entry.atlasPage) return null;
+    return entry;
+  }
+
+  touchPinToken(token: TexturePinToken | null | undefined): boolean {
+    if (!token) return false;
+    const t = token as PinToken;
+    if (!t.alive || t.owner !== this) return false;
+    if (t.epoch !== this.epoch) {
+      if (t.isSlot) this.touchAtlasSlot(t);
+      else this.touch(t);
+    }
+    return true;
+  }
+
+  touchPinTokens(tokens: readonly TexturePinToken[]): boolean {
+    const curEpoch = this.epoch;
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i] as PinToken;
+      if (!t.alive || t.owner !== this) return false;
+      if (t.epoch !== curEpoch) {
+        if (t.isSlot) this.touchAtlasSlot(t);
+        else this.touch(t);
+      }
+    }
+    return true;
+  }
+
   private get(key: string): GPUSurface | undefined {
     const entry = this.entries.get(key);
     if (!entry) return undefined;
@@ -280,7 +328,7 @@ export class GLTextures {
   }
   private put(key: string, surface: GPUSurface): void {
     const bytes = surface.width * surface.height * 4;
-    const entry = { key, surface, bytes, epoch: this.epoch };
+    const entry: TextureEntry = { isSlot: false, owner: this, key, surface, bytes, epoch: this.epoch, alive: true };
     this.entries.set(key, entry);
     this.bySurface.set(surface, entry);
     this.bytes += bytes;
@@ -449,6 +497,7 @@ export class GLTextures {
       this.uploadedPixels += pixels;
       let flipped: Uint8Array | undefined;
       let crop: HTMLCanvasElement | undefined;
+      let useDirectRegionUpload = false;
       let isBinary = false;
       if (raw) {
         flipped = getFlipScratch(aw * ah * 4);
@@ -463,23 +512,29 @@ export class GLTextures {
         if (flipped) {
           isBinary = binaryAlpha(flipped);
         } else if (region) {
-          crop = cropCanvas(aw, ah);
-          // A GPU-backed temporary would synchronously drain the render queue.
-          const cropCtx = crop.getContext('2d', { willReadFrequently: true })!;
-          cropCtx.drawImage(image, ax, ay, aw, ah, 0, 0, aw, ah);
-          // Upload cropped small frames as flipped CPU RGBA bytes rather than passing
-          // HTMLCanvasElement to texSubImage2D on a busy 2048x2048 dynamic atlas, which
-          // triggers 10-27ms ANGLE/Mesa cross-context sync stalls on Intel iGPUs.
-          const imgData = typeof cropCtx.getImageData === 'function' ? cropCtx.getImageData(0, 0, aw, ah) : null;
-          if (imgData && imgData.data.length === aw * ah * 4) {
-            flipped = getFlipScratch(aw * ah * 4);
-            const row = aw * 4;
-            for (let y = 0; y < ah; y++) {
-              const from = y * row;
-              flipped.set(imgData.data.subarray(from, from + row), (ah - y - 1) * row);
+          if (this.gpu.uploadImageRegion) {
+            // WebGPU copies [ax, ay, aw, ah] directly on the GPU via copyExternalImageToTexture
+            // with flipY: true, bypassing slow 2D canvas getImageData readback and CPU row-flip.
+            useDirectRegionUpload = true;
+          } else {
+            crop = cropCanvas(aw, ah);
+            // A GPU-backed temporary would synchronously drain the render queue.
+            const cropCtx = crop.getContext('2d', { willReadFrequently: true })!;
+            cropCtx.drawImage(image, ax, ay, aw, ah, 0, 0, aw, ah);
+            // Upload cropped small frames as flipped CPU RGBA bytes rather than passing
+            // HTMLCanvasElement to texSubImage2D on a busy 2048x2048 dynamic atlas, which
+            // triggers 10-27ms ANGLE/Mesa cross-context sync stalls on Intel iGPUs.
+            const imgData = typeof cropCtx.getImageData === 'function' ? cropCtx.getImageData(0, 0, aw, ah) : null;
+            if (imgData && imgData.data.length === aw * ah * 4) {
+              flipped = getFlipScratch(aw * ah * 4);
+              const row = aw * 4;
+              for (let y = 0; y < ah; y++) {
+                const from = y * row;
+                flipped.set(imgData.data.subarray(from, from + row), (ah - y - 1) * row);
+              }
+              isBinary = binaryAlpha(flipped);
+              crop = undefined;
             }
-            isBinary = binaryAlpha(flipped);
-            crop = undefined;
           }
         }
       }
@@ -488,6 +543,7 @@ export class GLTextures {
         const { page, shelf, x, y } = packed;
         try {
           if (flipped) this.gpu.upload(page.surface, flipped, [x, y, aw, ah]);
+          else if (useDirectRegionUpload) this.gpu.uploadImageRegion!(page.surface, image, [ax, ay, aw, ah], false, [x, y]);
           else this.gpu.uploadImage(page.surface, crop ?? image, false, [x, y]);
         } catch (error) {
           shelf.freeX.push(x);
@@ -501,6 +557,7 @@ export class GLTextures {
         ];
         atlas = page.surface;
         atlasSlot = {
+          isSlot: true, owner: this,
           key, page, shelf, x, y, epoch: this.epoch, alive: true,
           region: { image: page.surface, uv: slotUv },
         };
@@ -515,6 +572,8 @@ export class GLTextures {
           if (flipped) {
             this.gpu.upload(atlas, flipped);
             atlas.binaryAlpha = isBinary;
+          } else if (useDirectRegionUpload) {
+            this.gpu.uploadImageRegion!(atlas, image, [ax, ay, aw, ah], false);
           } else if (crop) {
             this.gpu.uploadImage(atlas, crop);
           } else {

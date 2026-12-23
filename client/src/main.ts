@@ -55,7 +55,7 @@ import type {
   GPUBackend, GPUFallback, GPUFogSpec, GPUPlane, GPUPlaneFilter, GPUPlaneOperation, GPUSprite, GPUSurface, SurfaceClip,
 } from './gpu-types.js';
 import { compileGPUFilters, finiteVector, GLPlaneGraph, gpuBlendFallback } from './gl-graph.js';
-import { GLTextures } from './gl-textures.js';
+import { GLTextures, type TexturePinToken } from './gl-textures.js';
 import { SoundPlayer } from './sound.js';
 import { CameraFollow, FrameClock, FramePacer, MapFeedback, PerformanceMeter, reducedMotion, wireBytes } from './game-feel.js';
 import {
@@ -84,7 +84,7 @@ import {
 } from './protocol.js';
 import {
   alphaAt, assetRevision, deferredUploadRevision, invalidateSprites, recentDeferredPaths, resourceQuery, blendMode, failedIcon, flatten, flattenState,
-  flickDuration, icon, icons, opFrameIndex, PARTICLE_DOT, rawPixels, requestRawPixels, SceneAtlasPrefetch,
+  flickDuration, icon, icons, opFrameIndex, PARTICLE_DOT, rawPixels, rawPixelsRevision, requestRawPixels, SceneAtlasPrefetch,
   SpriteTimelines, tint, TILE, type ClipAnchor, type DrawOp, type LoadedIcon, type MaptextOp, type SpritePlayback,
 } from './sprites.js';
 import {
@@ -105,7 +105,7 @@ import {
   MAX_STEP_INTERVAL_MS, MAX_THROW_GLIDE_TILES, stepGlide, throwGlide, trajectoryGlide, type StepGlide,
 } from './movement-glide.js';
 import type { SlowFrameStages, SocketReceipt } from './movement-telemetry.js';
-import { MapFrameMotion, snapTexel, relativeTexel } from './map-frame-motion.js';
+import { MapFrameMotion, snapTexel, relativeTexel, viewStepMap } from './map-frame-motion.js';
 import { bindChatHistory, bindCommandBar } from './command-panel.js';
 import { GameInput, isCompositionKey, macroCommand, mouseButton, screenLoc } from './input.js';
 
@@ -157,10 +157,67 @@ function nextOpFrameAt(st: DmiStateMeta, op: DrawOp, animNow: number, moving: bo
   return nextAt > animNow ? nextAt : animNow;
 }
 type CachedStableSprite = {
-  asset: number; raw: boolean; image: HTMLImageElement; os: boolean; frame: number;
+  asset: number; globalAssets: number; deferredRev: number; rawRev: number;
+  raw: boolean; image: HTMLImageElement; os: boolean; frame: number;
   state: LoadedIcon['meta']['states'][string]; cols: number; spriteFrame: number;
   colors: readonly Color[]; sprite: GPUSprite;
+  pinToken: TexturePinToken | null;
+  matrixFinite: boolean;
+  cachePlane?: number;
 };
+interface PlaneDynamicSpriteSlot {
+  op: DrawOp;
+  sprite: GPUSprite;
+  animated: boolean;
+  gliding: boolean;
+  boundAnim: boolean;
+  image: HTMLImageElement;
+  state: DmiStateMeta;
+  cols: number;
+  width: number;
+  height: number;
+  spriteFrame: number;
+  colors: readonly Color[];
+  matrixFinite: boolean;
+  pinToken: TexturePinToken | null;
+}
+type PlaneCacheSegment =
+  | {
+      kind: 'static-batch';
+      batch: Extract<GPUPlaneOperation, { type: 'sprites' }>;
+      staticChecked: boolean;
+      dynamicSlots: PlaneDynamicSpriteSlot[];
+    }
+  | {
+      kind: 'dynamic-range';
+      startOpIndex: number;
+      endOpIndex: number;
+    };
+interface CachedPlaneSprites {
+  scene: ReturnType<Game['indexScene']>;
+  view: ViewMsg | null;
+  textures: GLTextures;
+  opsLen: number;
+  os: boolean;
+  camX: number;
+  camY: number;
+  scaleX: number;
+  scaleY: number;
+  assets: number;
+  deferredRev: number;
+  rawRev: number;
+  glideIdsVersion: number;
+  animationRev: number;
+  segments: PlaneCacheSegment[];
+  pinTokens: TexturePinToken[];
+  pendingRawImages: HTMLImageElement[] | null;
+  maptextSlots: ReturnType<Game['maptextSlots']>;
+}
+const ALPHA_MATRIX_GPU = (alpha: number) => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, alpha, 0, 0, 0, 0];
+const CLAMP_NUM = (v: unknown, min: number, max: number, fallback: number) =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+const RESOLVE_COLOR_MATRICES = (colors: readonly Color[]): Matrix[] =>
+  colors.length ? colors.map(colorMatrix).filter((m): m is Matrix => m !== null) : EMPTY_MATRICES;
 type CachedLeafIcon = { revision: number; icon: LoadedIcon; state: LoadedIcon['meta']['states'][string] };
 type CachedOpFrame = { stamp: number; frame: number };
 type CachedDrawOp = DrawOp & {
@@ -386,9 +443,18 @@ class Game extends InGameShellController {
   /** Sprites of the current view, in draw order. */
   ops: DrawOp[] = [];
   private mouseOps: DrawOp[] = [];
+  private pendingMouseOps: {
+    ops: DrawOp[];
+    hitBoxes: DrawOp[];
+    opOrder: ReadonlyMap<DrawOp, number>;
+    previous?: readonly DrawOp[];
+    previousOrder?: ReadonlyMap<DrawOp, number>;
+  } | null = null;
+  private pendingMouseOpsSentinel: DrawOp[] | null = null;
   private painted = false;
   private priorPick?: {
-    ops: DrawOp[]; masters: Map<number, App>; planeHitModes: Map<number, PlaneHitMode>; groups: Map<number, DrawOp>; view: ViewMsg;
+    ops?: DrawOp[]; resolveOps?: () => DrawOp[];
+    masters: Map<number, App>; planeHitModes: Map<number, PlaneHitMode>; groups: Map<number, DrawOp>; view: ViewMsg;
     glides: Map<number, StepGlide>; camera: [number, number]; phase: [number, number]; now: number;
   };
   private pickGroups = new Map<number, DrawOp>();
@@ -407,20 +473,26 @@ class Game extends InGameShellController {
   pipelineSprites = new RenderSurfaceCache<{ canvas: HTMLCanvasElement; x: number; y: number }>(64 * 1024 * 1024);
   lastPipelineOps: DrawOp[] | null = null;
   private animatedOps: DrawOp[] = [];
+  private animatedOpIndex = new Map<DrawOp, number>();
   private lastAnimOps: DrawOp[] | null = null;
   private lastAnimAssetRev = -1;
+  private lastAnimGlobalAssets = -1;
+  private opFrameScannedAt = -Infinity;
+  private opFrameScannedAnimNow = -Infinity;
   /** The legacy info panel tab the player picked. */
   /** The server clock (world.time at `at`) and when the view's animations end. */
   clock: { wt: number; at: number } | null = null;
   animEnd = -Infinity;
   private structuralAnimationEnd = -Infinity;
   private bindings: AnimationBinding[] = [];
+  private boundAnimOps = new Set<DrawOp>();
+  private particlePlanes = new Set<number>();
   private dirtyPlanes = new Set<number>();
   private animationRevisions = new Map<number, number>();
   private stableSpriteFrame = 0;
   private opFrameStamp = 0;
   private nextStaticGroupId = 0;
-  private leafColors = new WeakMap<Color[], { matrix?: Matrix; needsRaw: boolean }>();
+  private leafColors = new WeakMap<Color[], { matrix?: Matrix; needsRaw: boolean; finite: boolean }>();
   private staticRows = new WeakMap<Atom, {
     revision: number; sequence: number; count: number; ops: DrawOp[]; noMouseOps?: DrawOp[]; hits: DrawOp[]; texts: MaptextOp[]; relocatable: boolean; sideMap: boolean;
   }>();
@@ -607,10 +679,31 @@ class Game extends InGameShellController {
   private glideIdsVersion = 0;
   private loggedUnsupportedOpFilters = new Set<string>();
   private planeInputs = new Map<number, {
-    layoutRev: number; opsLen: number; assets: number; deferredRev: number; glideIdsVersion: number;
+    layoutRev: number; ops: readonly DrawOp[]; opsLen: number; assets: number; deferredRev: number; glideIdsVersion: number;
     spriteRevision: number; texts: readonly MaptextOp[]; sources: string[]; icons: Map<string, RenderNode>;
-    iconPaths: Set<string>; positionedIdx: number[]; animatedIdx: number[];
+    iconPaths: Set<string>; positionedIdx: number[]; positionedOps: DrawOp[]; animatedIdx: number[];
+    animOpsRef: readonly DrawOp[] | null; animatedSlot: Int32Array;
   }>();
+  private planeSpriteCache = new Map<number, CachedPlaneSprites>();
+  /** Diagnostic counters for per-plane incremental GPUSprite[] caching. */
+  planeSpriteCacheHits = 0;
+  planeSpriteCacheBuilds = 0;
+  private readonly boxScratch: [number, number] = [0, 0];
+  private readonly posKeyScratch: number[] = [];
+  private readonly gpuPlanesScratch = new Map<number, GPUPlane>();
+  private readonly gpuDataInputsScratch = new Set<string>();
+  private readonly gpuGameColorInputsScratch = new Set<string>();
+  private readonly gpuMastersWithGameRelayScratch = new Set<number>();
+  private readonly gpuSpriteImagesScratch = new Map<string, GPUSurface | null>();
+  private readonly gpuSynthOffsetsScratch = new Map<string, [number, number]>();
+  private readonly gpuCheckedBatchesScratch = new Set<GPUPlaneOperation>();
+  private readonly gpuDeferredMasksScratch = new Set<number>();
+  private lastSightShadeStr?: string;
+  private sightShadeStrId = 0;
+  private lastSightOpaqueStr?: string;
+  private sightOpaqueStrId = 0;
+  private lastSightSolidStr?: string;
+  private sightSolidStrId = 0;
   private nextLayoutRevision = 0;
   private spriteTargetInputs = new WeakMap<DrawOp, {
     scene: ReturnType<Game['indexScene']>; assets: number; deferredRev: number; members: DrawOp[]; texts: MaptextOp[];
@@ -1191,11 +1284,19 @@ class Game extends InGameShellController {
     this.painted = false;
     this.ops = [];
     this.mouseOps = [];
+    this.pendingMouseOps = null;
+    this.pendingMouseOpsSentinel = null;
     this.bindings = [];
+    this.boundAnimOps.clear();
+    this.particlePlanes.clear();
     this.pickGroups.clear();
     this.planeHitModes.clear();
     this.animatedOps = [];
+    this.animatedOpIndex.clear();
     this.lastAnimOps = null;
+    this.lastAnimGlobalAssets = -1;
+    this.opFrameScannedAt = -Infinity;
+    this.opFrameScannedAnimNow = -Infinity;
     this.nextDmiFrameAt = -Infinity;
     this.lastAnimScanNow = -Infinity;
     this.masters.clear();
@@ -1208,6 +1309,7 @@ class Game extends InGameShellController {
     this.maptextLayer.update([],false);
     this.pipelineRendered.clear();
     this.planeInputs.clear();
+    this.planeSpriteCache.clear();
     this.gpuGraph?.dispose();
     this.gpuGraph = null;
     this.gpuSize = '';
@@ -1320,8 +1422,14 @@ class Game extends InGameShellController {
           this.fitCanvas();
         }
         if (this.painted && this.view && !this.priorPick) {
-          this.priorPick = { ops: this.mouseOps, masters: this.masters, planeHitModes: this.planeHitModes, groups: this.pickGroups,
-            view: this.view, glides: new Map(this.glides), camera: this.cameraOffset, phase: this.cameraPhase, now: this.frameNow };
+          const pending = this.pendingMouseOps && this.mouseOps === this.pendingMouseOpsSentinel
+            ? this.pendingMouseOps : null;
+          this.priorPick = {
+            ops: pending ? undefined : this.mouseOps,
+            resolveOps: pending ? () => this.resolvePendingMouseOps(pending) : undefined,
+            masters: this.masters, planeHitModes: this.planeHitModes, groups: this.pickGroups,
+            view: this.view, glides: new Map(this.glides), camera: this.cameraOffset, phase: this.cameraPhase, now: this.frameNow,
+          };
         }
         // Discount ordered decoding time without retargeting behind the last
         // displayed pose or replaying a suspended tab's entire backlog.
@@ -1866,11 +1974,22 @@ class Game extends InGameShellController {
   worldBox(op: Pick<DrawOp, 'id' | 'tx' | 'ty' | 'px' | 'py' | 'abs'>, pad: number): [number, number] {
     const v = this.view!;
     if (op.abs) return [op.abs[0] + op.px + pad, op.abs[1] + op.py + pad];
-    const [gx, gy] = this.pose(op.id, this.frameNow);
-    const [cx, cy] = this.cameraOffset;
-    const dx = relativeTexel(v,op.id,gx,cx,0,this.rasterScale[0]) - this.snapPixel(cx,0);
-    const dy = relativeTexel(v,op.id,gy,cy,1,this.rasterScale[1]) - this.snapPixel(cy,1);
-    return [(op.tx - v.cx + v.rx) * TILE + pad + op.px + dx, (op.ty - v.cy + v.ry) * TILE + pad + op.py + dy];
+    const baseX = (op.tx - v.cx + v.rx) * TILE + pad + op.px;
+    const baseY = (op.ty - v.cy + v.ry) * TILE + pad + op.py;
+    const id = op.id;
+    const eyeId = v.eyeId ?? v.mobId;
+    const isEye = id === eyeId || id === v.eyeMount;
+    const glide = this.glides.size ? this.glides.get(id) : undefined;
+    const stepMap = viewStepMap(v);
+    if (!glide && !isEye && (stepMap.size === 0 || !stepMap.has(id))) {
+      return [baseX, baseY];
+    }
+    const [gx, gy] = glide ? glideAt(glide, this.frameNow) : ZERO_OFFSET;
+    const cx = this.cameraOffset[0], cy = this.cameraOffset[1];
+    const sx = this.rasterScale[0], sy = this.rasterScale[1];
+    const dx = relativeTexel(v, id, gx, cx, 0, sx) - snapTexel(cx, sx);
+    const dy = relativeTexel(v, id, gy, cy, 1, sy) - snapTexel(cy, sy);
+    return [baseX + dx, baseY + dy];
   }
 
   /** Whether an atom currently has an active step/throw glide (for `movement = 1` DMI states). */
@@ -1882,11 +2001,13 @@ class Game extends InGameShellController {
 
   /** Sprite data supplies tile positions. Only world-anchored content
    * depends on the camera and the current pixel offsets of moving atoms. */
-  private positionKey(ops: readonly Pick<DrawOp, 'id' | 'abs'>[], texts: readonly MaptextOp[] = [], panAnchored = false): number[] {
+  private positionKeyInto(ops: readonly Pick<DrawOp, 'id' | 'abs'>[], texts: readonly MaptextOp[], panAnchored: boolean, out: number[]): number[] {
+    out.length = 0;
     const view = this.view;
-    if (!view) return [];
-    const [cx, cy] = this.cameraOffset;
-    const ix = this.snapPixel(cx,0), iy = this.snapPixel(cy,1);
+    if (!view) return out;
+    const cx = this.cameraOffset[0], cy = this.cameraOffset[1];
+    const sx = this.rasterScale[0], sy = this.rasterScale[1];
+    const ix = snapTexel(cx, sx), iy = snapTexel(cy, sy);
     const eyeId = view.eyeId ?? view.mobId;
     if (!panAnchored && eyeId !== undefined) {
       let hasEye = false;
@@ -1905,32 +2026,45 @@ class Game extends InGameShellController {
           else { hasNonEye = true; break; }
         }
       }
-      if (!hasEye && !hasNonEye) return [];
+      if (!hasEye && !hasNonEye) return out;
       if (hasEye && !hasNonEye) {
         // An eye-only non-overscan plane (e.g. TG GHOST_PLANE feeding *Non-Game) stays
         // at its relativeTexel screen pose during smooth camera glide; omit (ix, iy) so
         // gliding does not bust the HiDPI HUD composite at 60Hz.
         const [x, y] = this.pose(eyeId, this.frameNow);
-        const rx = relativeTexel(view, eyeId, x, cx, 0, this.rasterScale[0]);
-        const ry = relativeTexel(view, eyeId, y, cy, 1, this.rasterScale[1]);
-        return [view.cx, view.cy, view.rx, view.ry, -1e9, rx, ry];
+        const rx = relativeTexel(view, eyeId, x, cx, 0, sx);
+        const ry = relativeTexel(view, eyeId, y, cy, 1, sy);
+        out.push(view.cx, view.cy, view.rx, view.ry, -1e9, rx, ry);
+        return out;
       }
     }
-    let key: number[] | undefined;
+    const glides = this.glides;
+    const hasGlides = glides.size > 0;
+    const mobId = view.mobId;
+    let started = false;
     const append = (op: Pick<DrawOp, 'id' | 'abs'>) => {
       if (op.abs) return;
-      key ??= panAnchored ? [view.cx, view.cy, view.rx, view.ry] : [view.cx, view.cy, view.rx, view.ry, ix, iy];
-      const glide = this.glides.get(op.id);
-      if (glide || op.id === view.mobId || op.id === eyeId) {
-        const [x, y] = this.pose(op.id, this.frameNow);
-        const dx = relativeTexel(view,op.id,x,cx,0,this.rasterScale[0]) - ix;
-        const dy = relativeTexel(view,op.id,y,cy,1,this.rasterScale[1]) - iy;
-        if (dx || dy) key.push(op.id, dx, dy);
+      if (!started) {
+        started = true;
+        if (panAnchored) out.push(view.cx, view.cy, view.rx, view.ry);
+        else out.push(view.cx, view.cy, view.rx, view.ry, ix, iy);
+      }
+      const id = op.id;
+      const glide = hasGlides ? glides.get(id) : undefined;
+      if (glide || id === mobId || id === eyeId) {
+        const [x, y] = glide ? glideAt(glide, this.frameNow) : ZERO_OFFSET;
+        const dx = relativeTexel(view, id, x, cx, 0, sx) - ix;
+        const dy = relativeTexel(view, id, y, cy, 1, sy) - iy;
+        if (dx || dy) out.push(id, dx, dy);
       }
     };
     for (let i = 0; i < ops.length; i++) append(ops[i]);
     for (let i = 0; i < texts.length; i++) append(texts[i]);
-    return key ?? [];
+    return out;
+  }
+
+  private positionKey(ops: readonly Pick<DrawOp, 'id' | 'abs'>[], texts: readonly MaptextOp[] = [], panAnchored = false): number[] {
+    return this.positionKeyInto(ops, texts, panAnchored, []);
   }
 
   private clipRect(op: DrawOp, overscan?: number): SurfaceClip | undefined {
@@ -2309,6 +2443,7 @@ class Game extends InGameShellController {
       this.lastAnimOps = null;
       this.sceneOps = undefined;
     }
+    this.particlePlanes.add(plane);
     this.animationRevisions.set(plane, revision);
     return true;
   }
@@ -2336,6 +2471,8 @@ class Game extends InGameShellController {
     this.animEnd = m.clientAnim?.length ? appearanceEnd({ an: m.clientAnim }) : -Infinity;
     this.structuralAnimationEnd = -Infinity;
     this.bindings.length = 0;
+    this.boundAnimOps.clear();
+    this.particlePlanes.clear();
     this.animationRevisions.clear();
     const atoms = this.departingAtoms.length ? [...this.departingAtoms, ...m.atoms] : m.atoms;
     const ops: DrawOp[] = [];
@@ -2376,6 +2513,7 @@ class Game extends InGameShellController {
       if (target !== ops) {
         this.subMapEmitters.add(emitter);
       } else {
+        this.particlePlanes.add(binding.plane);
         const list = this.particleSlots.get(emitter);
         if (list) list.push(binding);
         else this.particleSlots.set(emitter, [binding]);
@@ -2398,8 +2536,10 @@ class Game extends InGameShellController {
       if (binding && target !== ops) {
         const secondaryPlanes = new Set<number>();
         this.bindings.push({ end, update: wt => binding.update(wt, secondaryPlanes) });
-      } else if (binding) this.bindings.push(binding);
-      else this.structuralAnimationEnd = Math.max(this.structuralAnimationEnd, end);
+      } else if (binding) {
+        this.bindings.push(binding);
+        for (let k = start; k < target.length; k++) this.boundAnimOps.add(target[k]);
+      } else this.structuralAnimationEnd = Math.max(this.structuralAnimationEnd, end);
     };
     const revision = assetRevision();
     const addStatic = (row: Atom, pos?: [number, number], hits?: DrawOp[], noMouse = false) => {
@@ -2573,6 +2713,8 @@ class Game extends InGameShellController {
     this.drawsEye = eyeId !== undefined && this.ops.some(op => !op.screen && op.id === eyeId && !!op.icon && op.alpha > 0);
     if (!hitBoxes.length) {
       this.mouseOps = this.ops;
+      this.pendingMouseOps = null;
+      this.pendingMouseOpsSentinel = null;
     } else if (!sideMap && !hitBoxes.some(op => op.group !== undefined)) {
       // `this.ops` is already sorted; sort the small hitBox list and merge in O(N + H)
       // while keeping each root group's contiguous block intact.
@@ -2596,8 +2738,23 @@ class Game extends InGameShellController {
       while (i < n) merged[out++] = this.ops[i++];
       while (j < hn) merged[out++] = sortedHits[j++];
       this.mouseOps = merged;
+      this.pendingMouseOps = null;
+      this.pendingMouseOpsSentinel = null;
     } else {
-      this.mouseOps = this.orderOps([...ops, ...hitBoxes], this.mouseOps, previousOrder);
+      // On SIDE_MAP (and grouped hitBoxes), defer the full duplicate sort + overlap
+      // resolution until pointer hover/click actually reads `getMouseOps()`.
+      const prevMouseOps = this.pendingMouseOps && this.mouseOps === this.pendingMouseOpsSentinel
+        ? undefined : this.mouseOps;
+      const sentinel: DrawOp[] = [];
+      this.mouseOps = sentinel;
+      this.pendingMouseOpsSentinel = sentinel;
+      this.pendingMouseOps = {
+        ops,
+        hitBoxes,
+        opOrder: this.opOrder,
+        previous: prevMouseOps,
+        previousOrder,
+      };
     }
     this.pickGroups = new Map();
     for (const op of ops) if (op.groupAnchor) this.pickGroups.set(op.group!, op);
@@ -2636,8 +2793,28 @@ class Game extends InGameShellController {
     return false;
   }
 
+  private resolvePendingMouseOps(pending: NonNullable<Game['pendingMouseOps']>): DrawOp[] {
+    const seq = pending.opOrder === this.opOrder
+      ? this.drawSequence
+      : (op: DrawOp) => pending.opOrder.get(op) ?? op.seq;
+    return this.orderOps([...pending.ops, ...pending.hitBoxes], pending.previous, pending.previousOrder, seq);
+  }
+
+  getMouseOps(): DrawOp[] {
+    const pending = this.pendingMouseOps;
+    if (pending) {
+      if (this.mouseOps !== this.pendingMouseOpsSentinel) {
+        return this.mouseOps;
+      }
+      this.mouseOps = this.resolvePendingMouseOps(pending);
+      this.pendingMouseOps = null;
+      this.pendingMouseOpsSentinel = null;
+    }
+    return this.mouseOps;
+  }
+
   /** A position-only delta usually preserves the previous sequence permutation. */
-  private orderSlotsByDepth(ops: DrawOp[], previous?: readonly DrawOp[], previousOrder?: ReadonlyMap<DrawOp, number>): DrawOp[] {
+  private orderSlotsByDepth(ops: DrawOp[], previous?: readonly DrawOp[], previousOrder?: ReadonlyMap<DrawOp, number>, sequence = this.drawSequence): DrawOp[] {
     // Under SIDE_MAP, resolveSideMapOverlaps can reorder overlapping sprites out of
     // monotonic compareDrawOps order (and fractional pixel_y deltas can introduce new
     // overlaps without breaking compareDrawOps), so always run sortDrawOps.
@@ -2646,7 +2823,7 @@ class Game extends InGameShellController {
       slots.length = 0;
       let unique = true;
       for (const op of ops) {
-        const s = this.drawSequence(op);
+        const s = sequence(op);
         if (slots[s] !== undefined) { unique = false; break; }
         slots[s] = op;
       }
@@ -2658,7 +2835,7 @@ class Game extends InGameShellController {
           const old = previous[i];
           const prevSeq = previousOrder?.get(old) ?? old.seq;
           const next = slots[prevSeq];
-          if (!next || (last && compareDrawOps(last, next, this.drawSequence) > 0)) { ordered = false; break; }
+          if (!next || (last && compareDrawOps(last, next, sequence) > 0)) { ordered = false; break; }
           slots[prevSeq] = undefined as unknown as DrawOp;
           reordered[i] = next;
           last = next;
@@ -2672,15 +2849,15 @@ class Game extends InGameShellController {
         slots.length = 0;
       }
     }
-    return sortDrawOps(ops, this.drawSequence);
+    return sortDrawOps(ops, sequence);
   }
 
-  private orderOps(ops: DrawOp[], previous?: readonly DrawOp[], previousOrder?: ReadonlyMap<DrawOp, number>): DrawOp[] {
-    if (!ops.some(op => op.group !== undefined)) return this.orderSlotsByDepth(ops, previous, previousOrder);
+  private orderOps(ops: DrawOp[], previous?: readonly DrawOp[], previousOrder?: ReadonlyMap<DrawOp, number>, sequence = this.drawSequence): DrawOp[] {
+    if (!ops.some(op => op.group !== undefined)) return this.orderSlotsByDepth(ops, previous, previousOrder, sequence);
     return orderGroupedDrawOps(
       ops,
-      (roots) => this.orderSlotsByDepth(roots, previous?.filter(op => op.group === undefined || (op.groupAnchor && op.parentGroup === undefined)), previousOrder),
-      this.drawSequence,
+      (roots) => this.orderSlotsByDepth(roots, previous?.filter(op => op.group === undefined || (op.groupAnchor && op.parentGroup === undefined)), previousOrder, sequence),
+      sequence,
     );
   }
 
@@ -2802,7 +2979,7 @@ class Game extends InGameShellController {
     const [mx, my] = point ?? this.canvasPoint(ev);
     const scene = this.priorPick;
     if (!scene && this.layoutDirty) this.ensureLayout();
-    const ops = scene?.ops ?? this.mouseOps;
+    const ops = scene ? (scene.ops ??= scene.resolveOps!()) : this.getMouseOps();
     const groups = scene?.groups ?? this.pickGroups;
     const [phaseX, phaseY] = scene?.phase ?? this.cameraPhase;
     const [cx, cy] = scene?.camera ?? this.cameraOffset;
@@ -3481,15 +3658,31 @@ class Game extends InGameShellController {
   }
 
   private refreshAnimatedOps(rev: number) {
-    if (this.lastAnimOps === this.ops && this.lastAnimAssetRev === rev) return;
+    const globalAssets = assetRevision();
+    if (this.lastAnimOps === this.ops && this.lastAnimAssetRev === rev) {
+      this.lastAnimGlobalAssets = globalAssets;
+      return;
+    }
     this.lastAnimOps = this.ops;
     this.lastAnimAssetRev = rev;
+    this.lastAnimGlobalAssets = globalAssets;
     this.nextDmiFrameAt = -Infinity;
-    this.animatedOps = this.ops.filter((op) => {
+    this.opFrameScannedAt = -Infinity;
+    this.opFrameScannedAnimNow = -Infinity;
+    const animated: DrawOp[] = [];
+    const indexMap = this.animatedOpIndex;
+    indexMap.clear();
+    for (let i = 0; i < this.ops.length; i++) {
+      const op = this.ops[i];
+      if (op.groupAnchor) continue;
       const ic = icons.get(op.icon);
       const state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
-      return !!(!op.groupAnchor && state && state.f > 1);
-    });
+      if (state && state.f > 1) {
+        indexMap.set(op, animated.length);
+        animated.push(op);
+      }
+    }
+    this.animatedOps = animated;
   }
 
   private recordFrame(now: number, backend: string, drawMs?: number) {
@@ -3759,6 +3952,8 @@ class Game extends InGameShellController {
         }
       }
       this.nextDmiFrameAt = earliest;
+      this.opFrameScannedAt = now;
+      this.opFrameScannedAnimNow = animNow;
     }
     const maptextChanged = this.lastMaptextRevision !== maptextRevision();
     const deferredAssets = deferredUploadRevision();
@@ -3980,6 +4175,7 @@ class Game extends InGameShellController {
     this.gpuGraph = null;
     this.gpuTextures = null;
     this.gpuSize = '';
+    this.planeSpriteCache.clear();
     this.lastPipelineOps = null;
     delete this.canvas.dataset.renderer;
     if (this.activeGpuInfo?.backend !== 'canvas') this.reportGpuInfo();
@@ -4093,6 +4289,7 @@ class Game extends InGameShellController {
 
   private attachGpu(backend: GPUBackend): void {
     this.gpuPlan = undefined;
+    this.planeSpriteCache.clear();
     if (this.localLighting) backend.enableLocalLighting?.();
     backend.efficientPostFX = this.search.get('postFX') !== 'off';
     if (backend.surfaceWrite) {
@@ -4134,6 +4331,7 @@ class Game extends InGameShellController {
     scene: ReturnType<Game['indexScene']>, sourceId: (name: string) => string,
     spriteFrame: (op: DrawOp) => number | null,
     overscanPlanes?: ReadonlySet<number>,
+    frameIndices?: Int32Array,
   ): { nodes: Map<string, RenderNode>; textSurfaces: Set<string> } {
     const { planeOps, spriteTargets, groupAnchors } = scene;
     const textNodes = new Set<string>();
@@ -4257,6 +4455,8 @@ class Game extends InGameShellController {
       }
     }
     const eyeId = this.view?.eyeId ?? this.view?.mobId;
+    const posScratch = this.posKeyScratch;
+    const canUseFrameIndices = !!frameIndices && this.lastAnimOps === this.ops;
     for (const [id, ops] of planeOps) {
       const master = this.masters.get(id);
       const layoutRev = this.gpuLayout!.planes.get(id)!.revision;
@@ -4264,7 +4464,7 @@ class Game extends InGameShellController {
       let input = this.planeInputs.get(id);
       if (!input || input.layoutRev !== layoutRev || input.opsLen !== ops.length || input.assets !== assets
           || input.glideIdsVersion !== this.glideIdsVersion || input.texts !== texts) {
-        const positionedIdx: number[] = [], animatedIdx: number[] = [], sources: string[] = [];
+        const positionedIdx: number[] = [], positionedOps: DrawOp[] = [], animatedIdx: number[] = [], sources: string[] = [];
         const iconNodes = new Map<string, RenderNode>();
         const iconPaths = new Set<string>();
         let hasNonEyeWorld = false;
@@ -4272,13 +4472,18 @@ class Game extends InGameShellController {
         for (let i = 0; i < ops.length; i++) {
           const op = ops[i];
           if (op.icon) iconPaths.add(op.icon);
-          if (spriteFrame(op) !== null) animatedIdx.push(i);
+          if (canUseFrameIndices && !op.groupAnchor) {
+            if (this.animatedOpIndex.has(op)) animatedIdx.push(i);
+          } else if (spriteFrame(op) !== null) {
+            animatedIdx.push(i);
+          }
           if (!op.abs) {
             const isEye = eyeId !== undefined && op.id === eyeId;
             if (isEye) {
-              if (!hasEyeWorld) { positionedIdx.push(i); hasEyeWorld = true; }
+              if (!hasEyeWorld) { positionedIdx.push(i); positionedOps.push(op); hasEyeWorld = true; }
             } else if (!hasNonEyeWorld || this.glides.has(op.id) || op.id === this.view?.mobId) {
               positionedIdx.push(i);
+              positionedOps.push(op);
               hasNonEyeWorld = true;
             }
           }
@@ -4290,44 +4495,72 @@ class Game extends InGameShellController {
         }
         sources.push(...filterSources(master?.filters, iconNodes, sourceId, assetRevision));
         for (const f of master?.filters ?? []) if (f.icon) iconPaths.add(f.icon);
-        input = { layoutRev, opsLen: ops.length, assets, deferredRev: deferred, glideIdsVersion: this.glideIdsVersion, spriteRevision: this.spriteRevision(ops), texts,
-          sources, icons: iconNodes, iconPaths, positionedIdx, animatedIdx };
-        this.planeInputs.set(id, input);
-      } else if (input.deferredRev !== deferred) {
-        const changed = recentDeferredPaths(input.deferredRev);
-        for (let i = 0; i < changed.length; i++) {
-          const p = changed[i];
-          if (!input.iconPaths.has(p)) continue;
-          const rev = assetRevision(p);
-          if (rev > input.spriteRevision) input.spriteRevision = rev;
-          const iconNode = input.icons.get(`icon:${p}`);
-          if (iconNode) iconNode.local = String(rev);
+        const animatedSlot = new Int32Array(animatedIdx.length);
+        let animOpsRef: readonly DrawOp[] | null = null;
+        if (canUseFrameIndices && animatedIdx.length) {
+          for (let i = 0; i < animatedIdx.length; i++) {
+            const slot = this.animatedOpIndex.get(ops[animatedIdx[i]]);
+            animatedSlot[i] = slot === undefined ? -1 : slot;
+          }
+          animOpsRef = this.animatedOps;
+        } else {
+          animatedSlot.fill(-1);
         }
-        input.deferredRev = deferred;
+        input = { layoutRev, ops, opsLen: ops.length, assets, deferredRev: deferred, glideIdsVersion: this.glideIdsVersion, spriteRevision: this.spriteRevision(ops), texts,
+          sources, icons: iconNodes, iconPaths, positionedIdx, positionedOps, animatedIdx, animOpsRef, animatedSlot };
+        this.planeInputs.set(id, input);
+      } else {
+        if (input.ops !== ops) {
+          input.ops = ops;
+          const pIdx = input.positionedIdx;
+          const pOps = input.positionedOps;
+          pOps.length = pIdx.length;
+          for (let i = 0; i < pIdx.length; i++) pOps[i] = ops[pIdx[i]];
+          input.animOpsRef = null;
+        }
+        if (canUseFrameIndices && input.animatedIdx.length && input.animOpsRef !== this.animatedOps) {
+          const aIdx = input.animatedIdx;
+          const aSlot = input.animatedSlot;
+          for (let i = 0; i < aIdx.length; i++) {
+            const slot = this.animatedOpIndex.get(ops[aIdx[i]]);
+            aSlot[i] = slot === undefined ? -1 : slot;
+          }
+          input.animOpsRef = this.animatedOps;
+        }
+        if (input.deferredRev !== deferred) {
+          const changed = recentDeferredPaths(input.deferredRev);
+          for (let i = 0; i < changed.length; i++) {
+            const p = changed[i];
+            if (!input.iconPaths.has(p)) continue;
+            const rev = assetRevision(p);
+            if (rev > input.spriteRevision) input.spriteRevision = rev;
+            const iconNode = input.icons.get(`icon:${p}`);
+            if (iconNode) iconNode.local = String(rev);
+          }
+          input.deferredRev = deferred;
+        }
       }
-      const { sources, texts: mts, positionedIdx, animatedIdx } = input;
+      const { sources, texts: mts, positionedOps, animatedIdx, animatedSlot } = input;
       for (const [key, node] of input.icons) nodes.set(key, node);
-      let positioned: DrawOp[];
-      if (positionedIdx.length === 0) positioned = [];
-      else {
-        positioned = new Array<DrawOp>(positionedIdx.length);
-        for (let i = 0; i < positionedIdx.length; i++) positioned[i] = ops[positionedIdx[i]];
-      }
       let frameKey = '';
       if (animatedIdx.length) {
         let h1 = 2166136261 >>> 0;
         let h2 = 0x9e3779b9 >>> 0;
+        const useFastFrames = canUseFrameIndices && input.animOpsRef === this.animatedOps;
         for (let i = 0; i < animatedIdx.length; i++) {
           const idx = animatedIdx[i];
-          const fr = (spriteFrame(ops[idx]) ?? -1) + 1;
+          const slot = useFastFrames ? animatedSlot[i] : -1;
+          const fr = (slot >= 0 ? frameIndices![slot] : (spriteFrame(ops[idx]) ?? -1)) + 1;
           h1 = Math.imul(h1 ^ ((idx << 16) ^ fr), 16777619) >>> 0;
           h2 = Math.imul(h2 ^ ((fr << 11) ^ idx), 2246822519) >>> 0;
         }
         frameKey = `${animatedIdx.length}:${h1.toString(36)}:${h2.toString(36)}`;
       }
+      const isOs = !!overscanPlanes?.has(id);
+      const posKey = this.positionKeyInto(positionedOps, mts, isOs, posScratch);
       nodes.set(`plane:${id}`, {
         local: `${layoutRev}|${this.animationRevisions.get(id) ?? 0}|${this.canvas.width}x${this.canvas.height}`
-          + `|${overscanPlanes?.has(id) ? 'os' : 'sc'}:${this.positionKey(positioned, mts, !!overscanPlanes?.has(id))}|${input.spriteRevision}|${mts.length ? maptextRevision() : 0}|${frameKey}`,
+          + `|${isOs ? 'os' : 'sc'}:${posKey}|${input.spriteRevision}|${mts.length ? maptextRevision() : 0}|${frameKey}`,
         sources,
       });
     }
@@ -4747,7 +4980,8 @@ class Game extends InGameShellController {
     const w = this.canvas.width, h = this.canvas.height;
     const scene = this.sceneIndex();
     const { targets, spriteTargets, groupAnchors, planeOps, bloomPlanes, localContents, checks, filterInputs } = scene;
-    const planes = new Map<number, GPUPlane>();
+    const planes = this.gpuPlanesScratch;
+    planes.clear();
     const planeFor = (id: number): GPUPlane => {
       let plane = planes.get(id);
       if (!plane) { plane = { id, operations: [] }; planes.set(id, plane); }
@@ -4796,8 +5030,6 @@ class Game extends InGameShellController {
 
     // Validate full render graph before initializing GPU or uploading resources.
     let compiled = plan.compiled;
-    const clampNum = (v: unknown, min: number, max: number, fallback: number) =>
-      typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
     const sanitizeOpFilters = (filters: readonly AppearanceFilter[]): AppearanceFilter[] => {
       const safe: AppearanceFilter[] = [];
       for (const f of filters) {
@@ -4816,18 +5048,18 @@ class Game extends InGameShellController {
           if (typeof val === 'number' && !Number.isFinite(val)) delete (clone as Record<string, unknown>)[k];
         }
         if (clone.type === 'outline') {
-          clone.size = Math.min(16, Math.max(0, Math.ceil(clampNum(clone.size, 0, 16, 1))));
+          clone.size = Math.min(16, Math.max(0, Math.ceil(CLAMP_NUM(clone.size, 0, 16, 1))));
           if (clone.size <= 0) continue;
         } else if (clone.type === 'drop_shadow') {
-          clone.size = clampNum(clone.size, 0, 32, 0);
-          clone.x = clampNum(clone.x, -16, 16, 1);
-          clone.y = clampNum(clone.y, -16, 16, -1);
-          clone.offset = clampNum(clone.offset, 0, 16, 0);
+          clone.size = CLAMP_NUM(clone.size, 0, 32, 0);
+          clone.x = CLAMP_NUM(clone.x, -16, 16, 1);
+          clone.y = CLAMP_NUM(clone.y, -16, 16, -1);
+          clone.offset = CLAMP_NUM(clone.offset, 0, 16, 0);
         } else if (clone.type === 'bloom') {
-          clone.size = clampNum(clone.size, 0, 64, 0);
-          clone.offset = clampNum(clone.offset, 0, 32, 0);
+          clone.size = CLAMP_NUM(clone.size, 0, 64, 0);
+          clone.offset = CLAMP_NUM(clone.offset, 0, 32, 0);
         } else if (clone.type === 'blur') {
-          clone.size = clampNum(clone.size, 0, 64, 1);
+          clone.size = CLAMP_NUM(clone.size, 0, 64, 1);
         }
         const single = compileGPUFilters([clone], synthFor, path => icon(path) ? iconMaskFor(path) : null);
         if (!single.ok) {
@@ -4885,7 +5117,11 @@ class Game extends InGameShellController {
     }
 
     const animNow = this.peekAnimClock(now);
-    if (!(this.nextDmiFrameAt > -Infinity && animNow >= this.lastAnimScanNow && animNow < this.nextDmiFrameAt)) {
+    const framesSynced = this.lastAnimOps === this.ops && this.lastAnimGlobalAssets === assets && (
+      (this.opFrameScannedAt === now && this.opFrameScannedAnimNow === animNow) ||
+      (this.nextDmiFrameAt > -Infinity && animNow >= this.lastAnimScanNow && animNow < this.nextDmiFrameAt)
+    );
+    if (!framesSynced) {
       this.opFrameStamp++;
     }
     const sourceId = (name: string) => targets.has(name) ? `plane:${targets.get(name)}` : spriteTargets.has(name) ? `sprite:${name}` : `missing:${name}`;
@@ -4926,7 +5162,7 @@ class Game extends InGameShellController {
         p.height = h + 2 * OVERSCAN;
       }
     }
-    const { nodes, textSurfaces } = this.renderNodes(scene, sourceId, spriteFrame, overscanPlanes);
+    const { nodes, textSurfaces } = this.renderNodes(scene, sourceId, spriteFrame, overscanPlanes, framesSynced ? this.frameIndices : undefined);
     if (reduceFilters) {
       for (const [id, master] of this.masters) {
         if (!master.filters?.some(f => isCosmeticPlaneFilter(f.type))) continue;
@@ -4935,9 +5171,12 @@ class Game extends InGameShellController {
       }
     }
     const quality = this.settings.quality;
-    const dataInputs = new Set<string>();
-    const gameColorInputs = new Set<string>();
-    const mastersWithGameRelay = new Set<number>();
+    const dataInputs = this.gpuDataInputsScratch;
+    dataInputs.clear();
+    const gameColorInputs = this.gpuGameColorInputsScratch;
+    gameColorInputs.clear();
+    const mastersWithGameRelay = this.gpuMastersWithGameRelayScratch;
+    mastersWithGameRelay.clear();
     let visibleGameRelay = false;
     if (worldEffects(quality) || quality.smoothLighting || protectPresentation(quality) || quality.resolutionScale !== 'auto-integer') {
       // A full-plane relay inherits its source. Other screen objects, including
@@ -4995,14 +5234,27 @@ class Game extends InGameShellController {
       }
       // A new consumer can turn an unchanged plane into a raw mask input.
       // Invalidate its cached output and every consumer when its role changes.
+      const hasBloomPlanes = bloomPlanes.size > 0;
+      const visBit = visibleGameRelay ? 128 : 0;
       for (const [id, plane] of planes) {
         const key = `plane:${id}`;
         const node = nodes.get(key);
-        if (node) node.local += `|post=${[plane.world, plane.overlay, plane.lighting, !!plane.overlay && bloomPlanes.size > 0, dataInputs.has(key), gameColorInputs.has(key), mastersWithGameRelay.has(id), visibleGameRelay].join()}`;
+        if (node) {
+          const postBits = (plane.world ? 1 : 0) | (plane.overlay ? 2 : 0) | (plane.lighting ? 4 : 0)
+            | (plane.overlay && hasBloomPlanes ? 8 : 0) | (dataInputs.has(key) ? 16 : 0)
+            | (gameColorInputs.has(key) ? 32 : 0) | (mastersWithGameRelay.has(id) ? 64 : 0) | visBit;
+          node.local += `|post=${postBits}`;
+        }
       }
     }
     const shade = this.sightShadePlane(targets, checks, nodes, overscanPlanes, true);
     const curView = this.view;
+    const sightShadeVal = curView?.sightShade;
+    if (sightShadeVal !== this.lastSightShadeStr) { this.lastSightShadeStr = sightShadeVal; this.sightShadeStrId++; }
+    const sightOpaqueVal = curView?.sightOpaque;
+    if (sightOpaqueVal !== this.lastSightOpaqueStr) { this.lastSightOpaqueStr = sightOpaqueVal; this.sightOpaqueStrId++; }
+    const sightSolidVal = curView?.sightSolidOpaque ?? curView?.sightTurfOpaque;
+    if (sightSolidVal !== this.lastSightSolidStr) { this.lastSightSolidStr = sightSolidVal; this.sightSolidStrId++; }
     const sightFlags = curView?.sightFlags ?? 0;
     const fogEnabled = this.settings.display.sightShade;
     const gpuFogActive = fogEnabled && !!(curView?.sightShade && curView?.sightOpaque) && !isFullXray(sightFlags);
@@ -5054,9 +5306,9 @@ class Game extends InGameShellController {
     }
     const frameLights = this.resolveFrameLights(curView ?? undefined, now);
     if (quality.smoothLighting || quality.gi2d || quality.volumetric) {
-      const solidWallKey = curView?.sightSolidOpaque ?? curView?.sightTurfOpaque ?? '';
-      const wallKey = solidWallKey + frameLights.key;
-      const cameraKey = this.snapPixel(this.cameraOffset[0],0) + ',' + this.snapPixel(this.cameraOffset[1],1);
+      const solidWallKey = String(this.sightSolidStrId);
+      const wallKey = `${this.sightSolidStrId}:${frameLights.key}`;
+      const cameraKey = `${snapX},${snapY}`;
       // Only relays consuming the graded world or specular/lighting planes depend on walls & cameraKey.
       // Exclude dynamic point-light keys (`frameLights.key`) from `plane.lighting` / specular passes
       // because PostPass.Lighting only consumes the static wall grid, keeping LIGHTING_PLANE cached.
@@ -5089,7 +5341,7 @@ class Game extends InGameShellController {
       }
     }
     if (overscanPlanes.size || (fogPlateId !== undefined && (gpuFogActive || xrayRootOps.length > 0))) {
-      const cx = this.snapPixel(this.cameraOffset[0],0), cy = this.snapPixel(this.cameraOffset[1],1);
+      const cx = snapX, cy = snapY;
       for (const op of checks) {
         if (!op.source) continue;
         const srcId = targets.get(op.source);
@@ -5109,11 +5361,11 @@ class Game extends InGameShellController {
         if (curView && srcId === fogPlateId && !overscanPlanes.has(op.plane)) {
           if (gpuFogActive) {
             const padKey = overscanPlanes.has(srcId) ? 'os' : `${cx},${cy}`;
-            node.local += `|fog=${fogMode}:${fogEyeX.toFixed(4)},${fogEyeY.toFixed(4)}:${curView.sightShade}:${curView.sightOpaque}:${curView.sightSolidOpaque ?? curView.sightTurfOpaque ?? ''}:${padKey}`;
+            node.local += `|fog=${fogMode}:${fogEyeX.toFixed(4)},${fogEyeY.toFixed(4)}:${this.sightShadeStrId}:${this.sightOpaqueStrId}:${this.sightSolidStrId}:${padKey}`;
           }
           if (xrayRootOps.length) {
             const xrPhase = op === this.phaseRelay ? this.cameraPhase : undefined;
-            node.local += `|xray=${sightFlags}:${curView.sightShade}:${xrPhase?.join(',') ?? ''}:${this.positionKey(xrayRootOps, [], false)}`;
+            node.local += `|xray=${sightFlags}:${this.sightShadeStrId}:${xrPhase?.join(',') ?? ''}:${this.positionKeyInto(xrayRootOps, EMPTY_MAPTEXTS, false, this.posKeyScratch)}`;
           }
         }
       }
@@ -5135,15 +5387,62 @@ class Game extends InGameShellController {
       const gpu = this.gpu!;
       if (this.gpuSize !== `${w}:${h}`) {
         this.gpuGraph?.dispose(); this.gpuGraph = new GLPlaneGraph(gpu, w, h, undefined, undefined, quality); this.gpuSize = `${w}:${h}`;
+        this.planeSpriteCache.clear();
       }
       const textures = this.gpuTextures!;
       const walking = this.walking(now);
       textures.beginFrame(this.atlasPrefetch.burstUploads(now, walking));
-      const spriteImages = new Map<string, GPUSurface | null>();
-      const synthOffsets = new Map<string, [number, number]>();
-      const alphaMatrix = (alpha: number) => [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,alpha, 0,0,0,0];
+      const spriteImages = this.gpuSpriteImagesScratch;
+      spriteImages.clear();
+      const synthOffsets = this.gpuSynthOffsetsScratch;
+      synthOffsets.clear();
+      const checkedBatches = this.gpuCheckedBatchesScratch;
+      checkedBatches.clear();
+      const deferred = deferredUploadRevision();
+      const rawRev = rawPixelsRevision();
+      const v = curView;
+      const stepMap = v ? viewStepMap(v) : undefined;
+      const hasSteps = !!stepMap && stepMap.size > 0;
+      const hasGlides = this.glides.size > 0;
+      const vEyeId = v ? (v.eyeId ?? v.mobId) : undefined;
+      const vEyeMount = v?.eyeMount;
+      const camX = this.cameraOffset[0], camY = this.cameraOffset[1];
+      const rScaleX = this.rasterScale[0], rScaleY = this.rasterScale[1];
+      const snapCamX = snapTexel(camX, rScaleX), snapCamY = snapTexel(camY, rScaleY);
+      const originTileX = v ? v.rx - v.cx : 0, originTileY = v ? v.ry - v.cy : 0;
+      const boxScratch = this.boxScratch;
+      const fillOpBox = (op: Pick<DrawOp, 'id' | 'tx' | 'ty' | 'px' | 'py' | 'abs'>, os: boolean, out: [number, number]): void => {
+        if (op.abs) {
+          out[0] = op.abs[0] + op.px + (os ? OVERSCAN : 0);
+          out[1] = op.abs[1] + op.py + (os ? OVERSCAN : 0);
+          return;
+        }
+        const baseX = (op.tx + originTileX) * TILE + op.px;
+        const baseY = (op.ty + originTileY) * TILE + op.py;
+        const id = op.id;
+        const glide = hasGlides ? this.glides.get(id) : undefined;
+        if (!glide && id !== vEyeId && id !== vEyeMount && (!hasSteps || !stepMap!.has(id))) {
+          if (os) {
+            out[0] = baseX + OVERSCAN;
+            out[1] = baseY + OVERSCAN;
+          } else {
+            out[0] = baseX + snapCamX;
+            out[1] = baseY + snapCamY;
+          }
+          return;
+        }
+        const [gx, gy] = glide ? glideAt(glide, this.frameNow) : ZERO_OFFSET;
+        const rx = relativeTexel(v!, id, gx, camX, 0, rScaleX);
+        const ry = relativeTexel(v!, id, gy, camY, 1, rScaleY);
+        if (os) {
+          out[0] = baseX + OVERSCAN + rx - snapCamX;
+          out[1] = baseY + OVERSCAN + ry - snapCamY;
+        } else {
+          out[0] = baseX + rx;
+          out[1] = baseY + ry;
+        }
+      };
 
-      const checkedBatches = new Set<GPUPlaneOperation>();
       const pushSpritesOp = (dest: GPUPlaneOperation[], list: GPUSprite[]) => {
         if (!list.length) return;
         const prev = dest[dest.length - 1];
@@ -5153,118 +5452,162 @@ class Game extends InGameShellController {
         } else dest.push({ type: 'sprites', sprites: list });
       };
 
-      const resolveLeafColor = (colors: Color[], img: HTMLImageElement): Matrix | undefined => {
-        if (!colors.length) return undefined;
+      const resolveLeafColorEntry = (colors: Color[], img: HTMLImageElement) => {
         let color = this.leafColors.get(colors);
         if (!color) {
           const matrices = colors.map(colorMatrix).filter((m): m is Matrix => m !== null);
-          color = { matrix: matrices.length === 1 ? matrices[0] : undefined, needsRaw: colors.some(Array.isArray) };
+          const matrix = matrices.length === 1 ? matrices[0] : undefined;
+          color = { matrix, needsRaw: colors.some(Array.isArray), finite: !matrix || finiteVector(matrix) };
           this.leafColors.set(colors, color);
         }
         if (color.needsRaw && !walking && !this.atlasPrefetch.hasPending()) requestRawPixels(img);
-        return color.matrix;
+        return color;
       };
-      const resolveColorMatrices = (colors: readonly Color[]): Matrix[] =>
-        colors.length ? colors.map(colorMatrix).filter((m): m is Matrix => m !== null) : EMPTY_MATRICES;
+      const resolveLeafColor = (colors: Color[], img: HTMLImageElement): Matrix | undefined =>
+        colors.length ? resolveLeafColorEntry(colors, img).matrix : undefined;
 
       const stableFrame = ++this.stableSpriteFrame;
-      const appendStableWorldSprite = (dest: GPUPlaneOperation[], op: DrawOp, x: number, y: number, os: boolean): boolean => {
-        if (op.abs || op.screen || op.source || op.filters?.length || op.grid ||
-            op.transform || op.group !== undefined || op.clip || op.pCorners || op.colors.length > 1 ||
-            !Number.isInteger(x) || !Number.isInteger(y)) return false;
-
-        const asset = assetRevision(op.icon);
+      const resolveStableSprite = (
+        op: DrawOp,
+        x: number,
+        y: number,
+        os: boolean,
+        cachePlane?: number,
+      ): { sprite: GPUSprite; old: CachedStableSprite; deferred?: false } | { deferred: true } | null => {
         const holder = op as CachedDrawOp;
         const old = holder[STABLE_SPRITE_SYM];
-        let sprite: GPUSprite;
-        if (old && old.asset === asset && old.colors === op.colors && old.raw === !!rawPixels.get(old.image)) {
+        const sameAssets = !!old && (
+          (old.globalAssets === assets && old.deferredRev === deferred && old.rawRev === rawRev)
+          || (old.asset === assetRevision(op.icon) && old.raw === !!rawPixels.get(old.image))
+        );
+        if (sameAssets && old.colors === op.colors) {
+          old.globalAssets = assets;
+          old.deferredRev = deferred;
+          old.rawRev = rawRev;
           const animFrame = old.state.f > 1 ? this.cachedOpFrame(op, old.state, animNow, now) : old.spriteFrame;
-          if (animFrame === old.spriteFrame && textures.pin(old.sprite.image, old.sprite.uv)) {
-            if (old.os === os && old.frame !== stableFrame) {
+          const pinned = animFrame === old.spriteFrame && (
+            old.pinToken !== null ? textures.touchPinToken(old.pinToken) : textures.pin(old.sprite.image, old.sprite.uv)
+          );
+          if (pinned) {
+            let sprite: GPUSprite;
+            const canMutate = old.os === os && old.frame !== stableFrame
+              && (cachePlane === undefined || old.cachePlane === undefined || old.cachePlane === cachePlane);
+            if (canMutate) {
               sprite = old.sprite;
               sprite.x = x;
               sprite.y = y;
               sprite.alpha = op.alpha;
               old.frame = stableFrame;
+              if (cachePlane !== undefined) old.cachePlane = cachePlane;
             } else if (old.frame !== stableFrame) {
               sprite = { ...old.sprite, x, y, alpha: op.alpha };
+              const nextOld: CachedStableSprite = { ...old, os, frame: stableFrame, cachePlane, sprite };
               Object.defineProperty(holder, STABLE_SPRITE_SYM, {
-                value: { ...old, os, frame: stableFrame, sprite },
-                configurable: true, writable: true, enumerable: false,
+                value: nextOld, configurable: true, writable: true, enumerable: false,
               });
+              return { sprite, old: nextOld };
             } else {
               // Never mutate a GPUSprite already queued on another plane in this frame.
               sprite = { ...old.sprite, x, y, alpha: op.alpha };
             }
-          } else {
-            const raw = rawPixels.get(old.image);
-            const region = textures.frame(
-              old.image, raw,
-              (animFrame % old.cols) * old.sprite.width,
-              Math.floor(animFrame / old.cols) * old.sprite.height,
-              old.sprite.width, old.sprite.height, NO_COLORS, op.icon,
-            );
-            if (!region) return false;
-            if (old.os === os && old.frame !== stableFrame) {
-              sprite = old.sprite;
-              sprite.image = region.image;
-              sprite.uv = region.uv;
-              sprite.x = x;
-              sprite.y = y;
-              sprite.alpha = op.alpha;
-              old.spriteFrame = animFrame;
-              old.frame = stableFrame;
-            } else if (old.frame !== stableFrame) {
-              sprite = { ...old.sprite, image: region.image, uv: region.uv, x, y, alpha: op.alpha };
-              Object.defineProperty(holder, STABLE_SPRITE_SYM, {
-                value: { ...old, spriteFrame: animFrame, os, frame: stableFrame, sprite },
-                configurable: true, writable: true, enumerable: false,
-              });
-            } else {
-              sprite = { ...old.sprite, image: region.image, uv: region.uv, x, y, alpha: op.alpha };
-            }
+            return { sprite, old };
           }
-        } else {
-          const leaf = this.leafIcon(op, true);
-          if (!leaf) return false;
-          let spriteMatrix: Matrix | undefined;
-          if (op.colors.length === 1) {
-            spriteMatrix = resolveLeafColor(op.colors, leaf.icon.img);
-            if (!spriteMatrix) return false;
+          const raw = rawPixels.get(old.image);
+          const region = textures.frame(
+            old.image, raw,
+            (animFrame % old.cols) * old.sprite.width,
+            Math.floor(animFrame / old.cols) * old.sprite.height,
+            old.sprite.width, old.sprite.height, NO_COLORS, op.icon,
+          );
+          if (!region) return { deferred: true };
+          const pinToken = textures.getPinToken(region.image, region.uv);
+          const canMutate = old.os === os && old.frame !== stableFrame
+            && (cachePlane === undefined || old.cachePlane === undefined || old.cachePlane === cachePlane);
+          if (canMutate) {
+            const sprite = old.sprite;
+            sprite.image = region.image;
+            sprite.uv = region.uv;
+            sprite.x = x;
+            sprite.y = y;
+            sprite.alpha = op.alpha;
+            old.spriteFrame = animFrame;
+            old.frame = stableFrame;
+            old.pinToken = pinToken;
+            if (cachePlane !== undefined) old.cachePlane = cachePlane;
+            return { sprite, old };
           }
-          const { img, meta } = leaf.icon;
-          const animFrame = this.cachedOpFrame(op, leaf.state, animNow, now);
-          const raw = rawPixels.get(img);
-          const region = textures.frame(img, raw, (animFrame % meta.cols) * meta.w, Math.floor(animFrame / meta.cols) * meta.h,
-            meta.w, meta.h, NO_COLORS, op.icon);
-          if (!region) return false;
-          sprite = { ...region, x, y, width: meta.w, height: meta.h, alpha: op.alpha, blend: op.blend, matrix: spriteMatrix };
-          Object.defineProperty(holder, STABLE_SPRITE_SYM, {
-            value: { asset, raw: !!raw, image: img, state: leaf.state, cols: meta.cols, spriteFrame: animFrame, os, frame: stableFrame, colors: op.colors, sprite },
-            configurable: true, writable: true, enumerable: false,
-          });
+          const sprite: GPUSprite = { ...old.sprite, image: region.image, uv: region.uv, x, y, alpha: op.alpha };
+          if (old.frame !== stableFrame) {
+            const nextOld: CachedStableSprite = { ...old, spriteFrame: animFrame, os, frame: stableFrame, pinToken, cachePlane, sprite };
+            Object.defineProperty(holder, STABLE_SPRITE_SYM, {
+              value: nextOld, configurable: true, writable: true, enumerable: false,
+            });
+            return { sprite, old: nextOld };
+          }
+          return { sprite, old };
         }
-        let batch = dest.at(-1);
+        const leaf = this.leafIcon(op, true);
+        if (!leaf) return null;
+        let spriteMatrix: Matrix | undefined;
+        let matrixFinite = true;
+        if (op.colors.length === 1) {
+          const colorEntry = resolveLeafColorEntry(op.colors, leaf.icon.img);
+          spriteMatrix = colorEntry.matrix;
+          matrixFinite = colorEntry.finite;
+          if (!spriteMatrix) return null;
+        }
+        const { img, meta } = leaf.icon;
+        const animFrame = this.cachedOpFrame(op, leaf.state, animNow, now);
+        const raw = rawPixels.get(img);
+        const region = textures.frame(img, raw, (animFrame % meta.cols) * meta.w, Math.floor(animFrame / meta.cols) * meta.h,
+          meta.w, meta.h, NO_COLORS, op.icon);
+        if (!region) return { deferred: true };
+        const sprite: GPUSprite = { ...region, x, y, width: meta.w, height: meta.h, alpha: op.alpha, blend: op.blend, matrix: spriteMatrix };
+        const pinToken = textures.getPinToken(region.image, region.uv);
+        const nextOld: CachedStableSprite = {
+          asset: assetRevision(op.icon), globalAssets: assets, deferredRev: deferred, rawRev,
+          raw: !!raw, image: img, state: leaf.state, cols: meta.cols, spriteFrame: animFrame,
+          os, frame: stableFrame, colors: op.colors, sprite, pinToken, matrixFinite, cachePlane,
+        };
+        Object.defineProperty(holder, STABLE_SPRITE_SYM, {
+          value: nextOld, configurable: true, writable: true, enumerable: false,
+        });
+        return { sprite, old: nextOld };
+      };
+
+      const appendStableWorldSprite = (dest: GPUPlaneOperation[], op: DrawOp, x: number, y: number, os: boolean): boolean => {
+        if (op.abs || op.screen || op.source || op.filters?.length || op.grid ||
+            op.transform || op.group !== undefined || op.clip || op.pCorners || op.colors.length > 1 ||
+            !Number.isFinite(x) || !Number.isFinite(y)) return false;
+        const resolved = resolveStableSprite(op, x, y, os);
+        if (!resolved || resolved.deferred) return false;
+        const { sprite, old } = resolved;
+        let batch = dest[dest.length - 1];
         if (batch?.type !== 'sprites') {
           batch = { type: 'sprites', sprites: [] };
           dest.push(batch);
           checkedBatches.add(batch);
         }
-        if (!Number.isFinite(sprite.alpha) || (sprite.matrix && !finiteVector(sprite.matrix))) checkedBatches.delete(batch);
+        if (!Number.isFinite(sprite.alpha) || !old.matrixFinite) checkedBatches.delete(batch);
         (batch.sprites as GPUSprite[]).push(sprite);
         return true;
       };
 
-      const opBox = (op: Pick<DrawOp, 'id' | 'tx' | 'ty' | 'px' | 'py' | 'abs'>, os: boolean): [number, number] =>
-        os ? this.worldBox(op, OVERSCAN) : this.spriteBox(op);
+      const opBox = (op: Pick<DrawOp, 'id' | 'tx' | 'ty' | 'px' | 'py' | 'abs'>, os: boolean): [number, number] => {
+        const out: [number, number] = [0, 0];
+        fillOpBox(op, os, out);
+        return out;
+      };
 
       const appendLeafSprites = (dest: GPUPlaneOperation[], op: DrawOp, ox: number, oy: number, os = false, allowStable = true): void => {
-        let [rx, ry] = opBox(op, os);
+        fillOpBox(op, os, boxScratch);
+        const rx = boxScratch[0], ry = boxScratch[1];
         if (allowStable && !ox && !oy && this.stableSpriteCommands && appendStableWorldSprite(dest, op, rx, ry, os)) return;
         if (op.source && targets.has(op.source)) return; // handled by relay caller
         let region: { image: GPUSurface; uv: [number, number, number, number] }, sw: number, sh: number;
         let offX = 0, offY = 0, pivotW = 0, pivotH = 0;
         let spriteMatrix: Matrix | undefined;
+        let spriteMatrixFinite = true;
         if (op.source) {
           const synthId = synthIds.get(op.source);
           if (synthId !== undefined && !planes.has(synthId)) spriteSource(op.source);
@@ -5279,7 +5622,7 @@ class Game extends InGameShellController {
           sw = source.width; sh = source.height;
           const ic = icon(op.icon);
           pivotW = ic?.meta.w ?? sw; pivotH = ic?.meta.h ?? sh;
-          const matrices = resolveColorMatrices(op.colors);
+          const matrices = RESOLVE_COLOR_MATRICES(op.colors);
           region = { image: textures.tintSurface(source, matrices), uv: [0, 0, 1, 1] };
         } else {
           const leaf = this.leafIcon(op, true);
@@ -5287,7 +5630,11 @@ class Game extends InGameShellController {
           const ic = leaf.icon;
           const { w: iw, h: ih, cols } = ic.meta, frame = this.cachedOpFrame(op, leaf.state, animNow, now);
           sw = iw; sh = ih; pivotW = iw; pivotH = ih;
-          spriteMatrix = resolveLeafColor(op.colors, ic.img);
+          if (op.colors.length) {
+            const colorEntry = resolveLeafColorEntry(op.colors, ic.img);
+            spriteMatrix = colorEntry.matrix;
+            spriteMatrixFinite = colorEntry.finite;
+          }
           const frameRegion = textures.frame(ic.img, rawPixels.get(ic.img), (frame % cols) * sw, Math.floor(frame / cols) * sh, sw, sh, spriteMatrix ? NO_COLORS : op.colors, op.icon);
           if (!frameRegion) return;
           region = frameRegion;
@@ -5338,7 +5685,7 @@ class Game extends InGameShellController {
         // indexScene checks authored blends. A grid shares all attributes except
         // position, whose endpoints bound every generated vertex origin.
         if (!Number.isFinite(outX) || !Number.isFinite(outY) || !Number.isFinite(outW) || !Number.isFinite(outH)
-            || !Number.isFinite(op.alpha) || !finiteVector(op.transform) || !finiteVector(spriteMatrix)
+            || !Number.isFinite(op.alpha) || !finiteVector(op.transform) || !spriteMatrixFinite
             || !finiteVector(clip) || !finiteVector(outPivot) || !finiteVector(corners) || !finiteVector(region.uv)
             || (op.grid && (!Number.isFinite(outX + cols * TILE) || !Number.isFinite(outY + rows * TILE)))) {
           checkedBatches.delete(batch);
@@ -5541,7 +5888,7 @@ class Game extends InGameShellController {
             const isPlaneTarget = targets.has(op.source);
             const srcId = targets.get(op.source) ?? synthIds.get(op.source)!;
             const srcPlane = planes.get(srcId);
-            const colors = resolveColorMatrices(op.colors);
+            const colors = RESOLVE_COLOR_MATRICES(op.colors);
             const unpanX = isPlaneTarget && !overscanPlanes.has(srcId) && os ? OVERSCAN - clampedPanX : 0;
             const unpanY = isPlaneTarget && !overscanPlanes.has(srcId) && os ? OVERSCAN - clampedPanY : 0;
             innerOps.push({
@@ -5668,7 +6015,7 @@ class Game extends InGameShellController {
               smoothLight: quality.smoothLighting && op.blend === 4 && !dataInputs.has(`plane:${op.plane}`)
                 && (srcPlane.lighting || (srcPlane.world && /lighting/i.test(op.source) && !/mask/i.test(op.source))),
               blend: op.blend,
-              colors: resolveColorMatrices(op.colors),
+              colors: RESOLVE_COLOR_MATRICES(op.colors),
               alpha: op.alpha,
               x: relayX,
               y: relayY,
@@ -5776,9 +6123,9 @@ class Game extends InGameShellController {
         emitUpTo(members.length);
 
         const contentFilters: GPUPlaneFilter[] = anchor.colors.length
-          ? resolveColorMatrices(anchor.colors).map((matrix) => ({ type: 'color', matrix }))
+          ? RESOLVE_COLOR_MATRICES(anchor.colors).map((matrix) => ({ type: 'color', matrix }))
           : [];
-        if (anchor.alpha < 1) contentFilters.push({ type: 'color', matrix: alphaMatrix(anchor.alpha) });
+        if (anchor.alpha < 1) contentFilters.push({ type: 'color', matrix: ALPHA_MATRIX_GPU(anchor.alpha) });
 
         const rawAnchorFilters = (anchor.filters && compiled.get(anchor.filters)) ?? [];
         const pad = this.filterPadding(safeFiltersFor(anchor.filters) ?? []);
@@ -5984,7 +6331,8 @@ class Game extends InGameShellController {
       try {
         // Upload filter inputs before ordinary sprites. While a cold mask is
         // deferred, draw its plane without that filter instead of blanking it.
-        const deferredMasks = new Set<number>();
+        const deferredMasks = this.gpuDeferredMasksScratch;
+        deferredMasks.clear();
         for (const [iconPath, maskId] of iconMasks) {
           const ic = icon(iconPath);
           const sw = ic?.meta.w ?? TILE, sh = ic?.meta.h ?? TILE;
@@ -6020,21 +6368,316 @@ class Game extends InGameShellController {
         }
         for (const name of synthIds.keys()) spriteSource(name);
         const needSplitHud = protectPresentation(quality) && (quality.sharpening > 0 || quality.atmosphere || quality.resolutionScale === 'auto-integer');
+        const emitMtsInto = (dest: GPUPlaneOperation[], list: readonly MaptextOp[] | undefined, os: boolean) => {
+          if (!list?.length) return;
+          const sprites: GPUSprite[] = [];
+          for (let i = 0; i < list.length; i++) {
+            const sp = makeMaptextSprite(list[i], 0, 0, true, os);
+            if (sp) sprites.push(sp);
+          }
+          pushSpritesOp(dest, sprites);
+        };
+        const emitDynamicRange = (
+          dest: GPUPlaneOperation[],
+          ops: readonly DrawOp[],
+          start: number,
+          end: number,
+          os: boolean,
+          before: ReadonlyMap<DrawOp, MaptextOp[]>,
+          after: ReadonlyMap<DrawOp, MaptextOp[]>,
+        ) => {
+          const dynOut: GPUPlaneOperation[] = [];
+          for (let opIndex = start; opIndex < end;) {
+            const op = ops[opIndex];
+            emitMtsInto(dynOut, before.get(op), os);
+            if (op.groupAnchor && op.group !== undefined) {
+              const run = this.groupRun(ops, opIndex, groupAnchors);
+              if (!op.target?.startsWith('*')) {
+                const groupOp = buildGroupOperation(op, run.members, 0, 0, os);
+                if (groupOp) dynOut.push(groupOp);
+              }
+              opIndex = run.end;
+              continue;
+            }
+            opIndex++;
+            if (op.target?.startsWith('*')) {
+              emitMtsInto(dynOut, after.get(op), os);
+              continue;
+            }
+            buildRelayOrLeafOps(op, 0, 0, dynOut, os);
+            emitMtsInto(dynOut, after.get(op), os);
+          }
+          for (let d = 0; d < dynOut.length; d++) dest.push(dynOut[d]);
+        };
         for (const [id, ops] of planeOps) {
           const plane = planeFor(id);
           const os = overscanPlanes.has(id);
           if (this.gpuGraph!.hasCached(id, plane.revision) && !(needSplitHud && plane.gameRelay)) continue;
           const outOps = plane.operations as GPUPlaneOperation[];
-          const { before, after, tail } = this.maptextSlots(ops, scene.planeTexts.get(id));
-          const emitMts = (list: readonly MaptextOp[] | undefined) => {
-            if (!list?.length) return;
-            const sprites: GPUSprite[] = [];
-            for (const m of list) {
-              const sp = makeMaptextSprite(m, 0, 0, true, os);
-              if (sp) sprites.push(sp);
+          outOps.length = 0;
+          const planeAnimRev = this.animationRevisions.get(id) ?? 0;
+          const allowPlaneCache = this.stableSpriteCommands && shade?.id !== id && !(xrayRootOps.length && !os);
+          let reusedPlane = false;
+          if (allowPlaneCache) {
+            const cached = this.planeSpriteCache.get(id);
+            if (cached && cached.scene === scene && cached.view === curView && cached.textures === textures
+                && cached.opsLen === ops.length && cached.os === os
+                && (os || (cached.camX === camX && cached.camY === camY && cached.scaleX === rScaleX && cached.scaleY === rScaleY))
+                && cached.assets === assets && cached.deferredRev === deferred && cached.rawRev === rawRev
+                && cached.glideIdsVersion === this.glideIdsVersion
+                && (!this.particlePlanes.has(id) || cached.animationRev === planeAnimRev)
+                && textures.touchPinTokens(cached.pinTokens)) {
+              if (cached.pendingRawImages && !walking && !this.atlasPrefetch.hasPending()) {
+                for (let ri = 0; ri < cached.pendingRawImages.length; ri++) requestRawPixels(cached.pendingRawImages[ri]);
+                cached.pendingRawImages = null;
+              }
+              const animChanged = cached.animationRev !== planeAnimRev;
+              const { before, after, tail } = cached.maptextSlots;
+              let ok = true;
+              const segs = cached.segments;
+              for (let s = 0; s < segs.length; s++) {
+                const seg = segs[s];
+                if (seg.kind === 'static-batch') {
+                  let batchChecked = seg.staticChecked;
+                  const dslots = seg.dynamicSlots;
+                  for (let j = 0; j < dslots.length; j++) {
+                    const slot = dslots[j];
+                    const op = slot.op;
+                    const sprite = slot.sprite;
+                    if (animChanged && slot.boundAnim) {
+                      if (op.transform || op.filters?.length || op.colors.length > 1 || op.clip
+                          || op.source || op.grid || op.pCorners) {
+                        ok = false;
+                        break;
+                      }
+                      if (op.colors !== slot.colors) {
+                        if (op.colors.length === 0) {
+                          sprite.matrix = undefined;
+                          slot.matrixFinite = true;
+                          slot.colors = op.colors;
+                        } else {
+                          const colorEntry = resolveLeafColorEntry(op.colors, slot.image);
+                          if (!colorEntry.matrix) { ok = false; break; }
+                          sprite.matrix = colorEntry.matrix;
+                          slot.matrixFinite = colorEntry.finite;
+                          slot.colors = op.colors;
+                        }
+                      }
+                    }
+                    if (slot.gliding || (animChanged && slot.boundAnim)) {
+                      fillOpBox(op, os, boxScratch);
+                      sprite.x = boxScratch[0];
+                      sprite.y = boxScratch[1];
+                      sprite.alpha = op.alpha;
+                    }
+                    if (slot.animated) {
+                      const animFrame = this.cachedOpFrame(op, slot.state, animNow, now);
+                      if (animFrame !== slot.spriteFrame) {
+                        const raw = rawPixels.get(slot.image);
+                        const region = textures.frame(
+                          slot.image, raw,
+                          (animFrame % slot.cols) * slot.width,
+                          Math.floor(animFrame / slot.cols) * slot.height,
+                          slot.width, slot.height, NO_COLORS, op.icon,
+                        );
+                        if (!region) { ok = false; break; }
+                        sprite.image = region.image;
+                        sprite.uv = region.uv;
+                        slot.spriteFrame = animFrame;
+                        slot.pinToken = textures.getPinToken(region.image, region.uv);
+                      } else if (slot.pinToken ? !textures.touchPinToken(slot.pinToken) : !textures.pin(sprite.image, sprite.uv)) {
+                        ok = false;
+                        break;
+                      }
+                    }
+                    if (batchChecked && (!Number.isFinite(sprite.x) || !Number.isFinite(sprite.y)
+                        || !Number.isFinite(sprite.alpha) || !slot.matrixFinite)) {
+                      batchChecked = false;
+                    }
+                  }
+                  if (!ok) break;
+                  outOps.push(seg.batch);
+                  if (batchChecked) checkedBatches.add(seg.batch);
+                } else {
+                  emitDynamicRange(outOps, ops, seg.startOpIndex, seg.endOpIndex, os, before, after);
+                }
+              }
+              if (ok) {
+                if (tail.length) {
+                  const tailOut: GPUPlaneOperation[] = [];
+                  emitMtsInto(tailOut, tail, os);
+                  for (let t = 0; t < tailOut.length; t++) outOps.push(tailOut[t]);
+                }
+                cached.animationRev = planeAnimRev;
+                this.planeSpriteCacheHits++;
+                reusedPlane = true;
+              } else {
+                outOps.length = 0;
+                this.planeSpriteCache.delete(id);
+              }
             }
-            pushSpritesOp(outOps, sprites);
-          };
+          }
+          if (reusedPlane) continue;
+
+          const mtSlots = this.maptextSlots(ops, scene.planeTexts.get(id));
+          const { before, after, tail } = mtSlots;
+          if (allowPlaneCache) {
+            const segments: PlaneCacheSegment[] = [];
+            const pinTokenSet = new Set<TexturePinToken>();
+            let pendingRawSet: Set<HTMLImageElement> | null = null;
+            let currentStaticSeg: Extract<PlaneCacheSegment, { kind: 'static-batch' }> | null = null;
+            let currentDynRange: Extract<PlaneCacheSegment, { kind: 'dynamic-range' }> | null = null;
+            let dynOut: GPUPlaneOperation[] | null = null;
+            let canSaveCache = true;
+            let hasStaticSeg = false;
+            const flushStaticSeg = () => {
+              if (!currentStaticSeg) return;
+              segments.push(currentStaticSeg);
+              outOps.push(currentStaticSeg.batch);
+              let batchChecked = currentStaticSeg.staticChecked;
+              if (batchChecked) {
+                const dslots = currentStaticSeg.dynamicSlots;
+                for (let j = 0; j < dslots.length; j++) {
+                  const s = dslots[j].sprite;
+                  if (!Number.isFinite(s.x) || !Number.isFinite(s.y) || !Number.isFinite(s.alpha) || !dslots[j].matrixFinite) {
+                    batchChecked = false;
+                    break;
+                  }
+                }
+              }
+              if (batchChecked) checkedBatches.add(currentStaticSeg.batch);
+              hasStaticSeg = true;
+              currentStaticSeg = null;
+            };
+            const flushDynRange = () => {
+              if (!currentDynRange) return;
+              segments.push(currentDynRange);
+              if (dynOut) {
+                for (let d = 0; d < dynOut.length; d++) outOps.push(dynOut[d]);
+              }
+              currentDynRange = null;
+              dynOut = null;
+            };
+            for (let opIndex = 0; opIndex < ops.length;) {
+              const op = ops[opIndex];
+              const hasBeforeMt = before.size > 0 && before.has(op);
+              const hasAfterMt = after.size > 0 && after.has(op);
+              if (!hasBeforeMt && !hasAfterMt && !op.groupAnchor && !op.target?.startsWith('*')
+                  && !op.abs && !op.screen && !op.source && !op.filters?.length && !op.grid
+                  && !op.transform && op.group === undefined && !op.clip && !op.pCorners && op.colors.length <= 1) {
+                fillOpBox(op, os, boxScratch);
+                const rx = boxScratch[0], ry = boxScratch[1];
+                if (Number.isFinite(rx) && Number.isFinite(ry)) {
+                  const resolved = resolveStableSprite(op, rx, ry, os, id);
+                  if (resolved && !resolved.deferred) {
+                    const { sprite, old } = resolved;
+                    flushDynRange();
+                    if (!currentStaticSeg) {
+                      currentStaticSeg = {
+                        kind: 'static-batch',
+                        batch: { type: 'sprites', sprites: [] },
+                        staticChecked: true,
+                        dynamicSlots: [],
+                      };
+                    }
+                    (currentStaticSeg.batch.sprites as GPUSprite[]).push(sprite);
+                    if (op.colors.length === 1 && (walking || this.atlasPrefetch.hasPending())) {
+                      const ce = this.leafColors.get(op.colors);
+                      if (ce?.needsRaw && !rawPixels.has(old.image)) {
+                        (pendingRawSet ??= new Set()).add(old.image);
+                      }
+                    }
+                    const isAnimated = old.state.f > 1;
+                    const isGliding = (hasGlides && this.glides.has(op.id)) || op.id === vEyeId || op.id === vEyeMount
+                      || (hasSteps && stepMap!.has(op.id));
+                    const isBoundAnim = this.boundAnimOps.has(op);
+                    if (isAnimated || isGliding || isBoundAnim) {
+                      currentStaticSeg.dynamicSlots.push({
+                        op, sprite, animated: isAnimated, gliding: isGliding, boundAnim: isBoundAnim,
+                        image: old.image, state: old.state, cols: old.cols,
+                        width: sprite.width, height: sprite.height,
+                        spriteFrame: old.spriteFrame, colors: op.colors,
+                        matrixFinite: old.matrixFinite, pinToken: old.pinToken,
+                      });
+                      if (!isAnimated) {
+                        if (old.pinToken) pinTokenSet.add(old.pinToken);
+                        else canSaveCache = false;
+                      }
+                    } else {
+                      if (!Number.isFinite(sprite.alpha) || !old.matrixFinite) currentStaticSeg.staticChecked = false;
+                      if (old.pinToken) pinTokenSet.add(old.pinToken);
+                      else canSaveCache = false;
+                    }
+                    opIndex++;
+                    continue;
+                  }
+                  if (resolved?.deferred) {
+                    canSaveCache = false;
+                    opIndex++;
+                    continue;
+                  }
+                  // If icon itself isn't loaded yet, nothing is emitted (assets bump invalidates cache when it arrives).
+                  if (!this.leafIcon(op, false)) {
+                    opIndex++;
+                    continue;
+                  }
+                }
+              }
+              if (!hasBeforeMt && !hasAfterMt && !op.groupAnchor && op.target?.startsWith('*')) {
+                opIndex++;
+                continue;
+              }
+              flushStaticSeg();
+              if (!currentDynRange) {
+                currentDynRange = { kind: 'dynamic-range', startOpIndex: opIndex, endOpIndex: opIndex };
+                dynOut = [];
+              }
+              emitMtsInto(dynOut!, before.get(op), os);
+              if (op.groupAnchor && op.group !== undefined) {
+                const run = this.groupRun(ops, opIndex, groupAnchors);
+                if (!op.target?.startsWith('*')) {
+                  const groupOp = buildGroupOperation(op, run.members, 0, 0, os);
+                  if (groupOp) dynOut!.push(groupOp);
+                }
+                opIndex = run.end;
+                currentDynRange.endOpIndex = opIndex;
+                continue;
+              }
+              opIndex++;
+              currentDynRange.endOpIndex = opIndex;
+              if (op.target?.startsWith('*')) {
+                emitMtsInto(dynOut!, after.get(op), os);
+                continue;
+              }
+              buildRelayOrLeafOps(op, 0, 0, dynOut!, os);
+              emitMtsInto(dynOut!, after.get(op), os);
+            }
+            flushStaticSeg();
+            flushDynRange();
+            if (tail.length) {
+              const tailOut: GPUPlaneOperation[] = [];
+              emitMtsInto(tailOut, tail, os);
+              for (let t = 0; t < tailOut.length; t++) outOps.push(tailOut[t]);
+            }
+            if (canSaveCache && hasStaticSeg) {
+              this.planeSpriteCache.set(id, {
+                scene, view: curView, textures, opsLen: ops.length, os,
+                camX, camY, scaleX: rScaleX, scaleY: rScaleY,
+                assets, deferredRev: deferred, rawRev,
+                glideIdsVersion: this.glideIdsVersion, animationRev: planeAnimRev,
+                segments, pinTokens: Array.from(pinTokenSet),
+                pendingRawImages: pendingRawSet ? Array.from(pendingRawSet) : null,
+                maptextSlots: mtSlots,
+              });
+              this.planeSpriteCacheBuilds++;
+            } else {
+              this.planeSpriteCache.delete(id);
+            }
+            continue;
+          }
+
+          this.planeSpriteCache.delete(id);
+          const emitMts = (list: readonly MaptextOp[] | undefined) => emitMtsInto(outOps, list, os);
 
           for (let opIndex = 0; opIndex < ops.length;) {
             const op = ops[opIndex];
@@ -6083,6 +6726,9 @@ class Game extends InGameShellController {
             }));
           }
         }
+        if (this.planeSpriteCache.size > planeOps.size + 16) {
+          for (const id of this.planeSpriteCache.keys()) if (!planeOps.has(id)) this.planeSpriteCache.delete(id);
+        }
 
         for (const [id, plane] of planes) {
           plane.hiDpi = quality.hidpiMaptext && textSurfaces.has(`plane:${id}`) && !plane.world && !overscanPlanes.has(id);
@@ -6109,6 +6755,10 @@ class Game extends InGameShellController {
         }
         return true;
       } finally {
+        spriteImages.clear();
+        synthOffsets.clear();
+        checkedBatches.clear();
+        this.gpuDeferredMasksScratch.clear();
         gpu.endFrame?.();
         textures.endFrame();
       }
@@ -6125,6 +6775,11 @@ class Game extends InGameShellController {
       this.attemptedWebGPU = true;
       this.gpuDisabled = retryWebGL ? false : 'render_error';
       return this.setFallback('render_error');
+    } finally {
+      planes.clear();
+      dataInputs.clear();
+      gameColorInputs.clear();
+      mastersWithGameRelay.clear();
     }
   }
 

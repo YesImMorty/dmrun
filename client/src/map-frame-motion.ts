@@ -6,13 +6,16 @@ export function snapTexel(value:number,scale:number) {
   return round(round(value*scale)/scale*1024)/1024;
 }
 const steps = new WeakMap<ViewMsg,Map<number,[number,number]>>();
-export function spriteStep(view:ViewMsg,id:number) {
+export function viewStepMap(view:ViewMsg): ReadonlyMap<number,[number,number]> {
   let map=steps.get(view);
   if (!map) {
     steps.set(view,map=new Map());
     for (const row of view.atoms ?? []) if (row[5]?.step && row[7]===undefined) map.set(row[0],row[5].step);
   }
-  return map.get(id);
+  return map;
+}
+export function spriteStep(view:ViewMsg,id:number) {
+  return viewStepMap(view).get(id);
 }
 
 export function relativeTexel(view:ViewMsg,id:number,g:number,camera:number,axis:number,scale:number) {

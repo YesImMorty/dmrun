@@ -8,7 +8,7 @@ import { sharpScale, type MapSize } from './graphics-quality.js';
 import { classifyGpuTier, type GpuInfo } from './gpu-info.js';
 import {
   blurKernel, gaussianRatio, postEncoding, PostPass, ultraEntry, IDENTITY_COLOR, hardwareAdapter,
-  displacementRegion, type GPUTextureRegion, packSpriteVertices, sameSpriteClip, spriteScissor, type GPUBackend,
+  displacementRegion, type GPUTextureRegion, packSpriteInstance, sameSpriteClip, spriteScissor, type GPUBackend,
   type GPUPlaneFilter, type GPUSprite, type GPUSurface,
 } from './gpu-types.js';
 
@@ -1405,8 +1405,12 @@ export class GLCompositor implements GPUBackend {
     const gt = target as GLSurface;
     const gl = this.gl;
     if (gl.isContextLost()) throw new Error('WebGL context lost');
-    for (const sprite of sprites) {
-      if ((sprite.image as GLSurface).texture === gt.texture) throw new Error('Cannot sample the render target');
+    let lastCheckedImg: GPUSurface | undefined;
+    for (let i = 0; i < sprites.length; i++) {
+      const img = sprites[i].image;
+      if (img === lastCheckedImg) continue;
+      lastCheckedImg = img;
+      if ((img as GLSurface).texture === gt.texture) throw new Error('Cannot sample the render target');
     }
     if (!clear && !gt.premultiplied) throw new Error('Sprite destination must be premultiplied');
     // Nearest, 1:1 relays can narrow their geometry to known source content
@@ -1490,8 +1494,10 @@ export class GLCompositor implements GPUBackend {
     setClip();
     if (clear) { gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
     gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD);
-    const content: SurfaceBounds = [gt.width, gt.height, 0, 0];
+    const targetW = gt.width, targetH = gt.height;
+    const content: SurfaceBounds = [targetW, targetH, 0, 0];
     let trackBounds = clear;
+    let boundsSaturated = false;
     gt.contentBounds = undefined;
     let runStart = 0;
     const textures = this.batchTextures, smoothing = this.batchSmooth;
@@ -1501,6 +1507,11 @@ export class GLCompositor implements GPUBackend {
     let curClip: GPUSprite['clip'];
     let hasClip = false;
     let runCount = 0;
+    let lastTex: WebGLTexture | null = null;
+    let lastSmooth = false;
+    let lastSlot = -1;
+    let lastMatrix: readonly number[] | undefined;
+    let lastMatIdx = -1;
     const flush = (end: number) => {
       if (end === runStart) return;
       const run = this.runs[runCount++] ??= {start:0,count:0,blend,clip:curClip,textures:[],smoothing:[]};
@@ -1511,15 +1522,24 @@ export class GLCompositor implements GPUBackend {
       }
       runStart = end;
       slots = 0;
+      lastTex = null;
+      lastSlot = -1;
     };
     let drawn = 0;
     for (let i = 0; i < needed; i++) {
-      const original = bounded?.[i].sprite ?? sprites[i];
+      const original = bounded ? bounded[i].sprite : sprites[i];
       if (original.clip && (original.clip[2] <= 0 || original.clip[3] <= 0)) continue;
       const simg = original.image as GLSurface;
-      const bounds = bounded?.[i].bounds;
-      const scissorOnly = bounded?.[i].scissorOnly ?? false;
-      if (trackBounds) trackBounds = expandSpriteBounds(content, original, sx, sy, bounds);
+      const bounds = bounded ? bounded[i].bounds : undefined;
+      const scissorOnly = bounded ? bounded[i].scissorOnly : false;
+      if (trackBounds) {
+        trackBounds = expandSpriteBounds(content, original, sx, sy, bounds, targetW, targetH);
+        if (trackBounds && content[0] <= 0 && content[1] <= 0 &&
+            content[2] >= targetW && content[3] >= targetH) {
+          trackBounds = false;
+          boundsSaturated = true;
+        }
+      }
       if (damage && !original.transform && !original.corners && original.width >= 0 && original.height >= 0) {
         const coverage = bounds ?? this.damageBounds;
         if (!bounds) {
@@ -1548,18 +1568,32 @@ export class GLCompositor implements GPUBackend {
       const mode = sprite.blend === 2 || sprite.blend === 3 || sprite.blend === 4 || sprite.blend === 5 ? sprite.blend : 0;
       if (blend !== mode || clipChanged) flush(drawn);
       const smooth = !!simg.smooth;
-      let slot = 0;
-      while (slot < slots && (textures[slot] !== simg.texture || smoothing[slot] !== smooth)) slot++;
+      const tex = simg.texture;
+      let slot: number;
+      if (tex === lastTex && smooth === lastSmooth) {
+        slot = lastSlot;
+      } else {
+        slot = 0;
+        while (slot < slots && (textures[slot] !== tex || smoothing[slot] !== smooth)) slot++;
+      }
       if (slot === this.textureSlots) { flush(drawn); slot = 0; }
       if (slot === slots) {
-        textures[slot] = simg.texture;
+        textures[slot] = tex;
         smoothing[slot] = smooth;
         usedSlots = Math.max(usedSlots, ++slots);
       }
-      const coloredFlag = Number(!!sprite.matrix) + 2 * Number(simg.premultiplied);
-      const matIdx = sprite.matrix ? this.matrixRecord(sprite.matrix) : -1;
+      lastTex = tex;
+      lastSmooth = smooth;
+      lastSlot = slot;
+      const mat = sprite.matrix;
+      let matIdx = -1;
+      if (mat !== undefined) {
+        if (mat === lastMatrix) matIdx = lastMatIdx;
+        else { lastMatrix = mat; lastMatIdx = matIdx = this.matrixRecord(mat); }
+      }
+      const coloredFlag = (mat !== undefined ? 1 : 0) + (simg.premultiplied ? 2 : 0);
       const clipIdx = sprite.clip && sprite.clip.length === 10 ? this.clipRecord(sprite.clip, sx, sy) : -1;
-      floatPos = packSpriteVertices(this.spriteVertices, floatPos, sprite, coloredFlag, invW2, invH2, slot, sx, sy, false, matIdx, clipIdx);
+      floatPos = packSpriteInstance(this.spriteVertices, floatPos, sprite, coloredFlag, invW2, invH2, slot, sx, sy, matIdx, clipIdx);
       curClip = nextClip;
       hasClip = !!nextClip;
       blend = mode;
@@ -1646,7 +1680,8 @@ export class GLCompositor implements GPUBackend {
     gl.blendEquation(gl.FUNC_ADD);
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.BLEND);
-    if (trackBounds) gt.contentBounds = finishSpriteBounds(content, gt.width, gt.height);
+    if (boundsSaturated) gt.contentBounds = [0, 0, targetW, targetH];
+    else if (trackBounds) gt.contentBounds = finishSpriteBounds(content, targetW, targetH);
     if (clear) target.opaque = false;
     target.premultiplied = true;
   }
