@@ -1585,7 +1585,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn read_string_pool(cur: &mut Cursor<'_>) -> Result<Vec<String>, String> {
+fn read_string_pool(cur: &mut Cursor<'_>) -> Result<Vec<Arc<str>>, String> {
     let count = cur.read_var_u32()? as usize;
     if count > MAX_STRINGS {
         return Err(format!(
@@ -1596,18 +1596,38 @@ fn read_string_pool(cur: &mut Cursor<'_>) -> Result<Vec<String>, String> {
     for _ in 0..count {
         let len = cur.read_var_u32()? as usize;
         let bytes = cur.read_slice(len)?;
-        let s = std::str::from_utf8(bytes)
-            .map_err(|e| format!("invalid UTF-8 in DMRB string pool: {e}"))?
-            .to_owned();
+        let s: Arc<str> = Arc::from(
+            std::str::from_utf8(bytes)
+                .map_err(|e| format!("invalid UTF-8 in DMRB string pool: {e}"))?,
+        );
         strings.push(s);
     }
     Ok(strings)
 }
 
 #[inline]
-fn resolve_str(pool: &[String], idx: u32) -> Result<String, String> {
+fn resolve_str(pool: &[Arc<str>], idx: u32) -> Result<String, String> {
     if idx == 0 {
         return Ok(String::new());
+    }
+    pool.get((idx - 1) as usize)
+        .map(|s| s.as_ref().to_owned())
+        .ok_or_else(|| {
+            format!(
+                "DMRB string pool index {idx} out of bounds (len {})",
+                pool.len()
+            )
+        })
+}
+
+#[inline]
+fn resolve_arc_str(
+    pool: &[Arc<str>],
+    idx: u32,
+    empty: &Arc<str>,
+) -> Result<Arc<str>, String> {
+    if idx == 0 {
+        return Ok(Arc::clone(empty));
     }
     pool.get((idx - 1) as usize).cloned().ok_or_else(|| {
         format!(
@@ -1619,7 +1639,7 @@ fn resolve_str(pool: &[String], idx: u32) -> Result<String, String> {
 
 fn read_app(
     cur: &mut Cursor<'_>,
-    pool: &[String],
+    pool: &[Arc<str>],
     apps: &mut ViewAppearances,
     depth: u8,
 ) -> Result<App, String> {
@@ -1855,7 +1875,7 @@ fn read_app(
 
 fn read_layer_list(
     cur: &mut Cursor<'_>,
-    pool: &[String],
+    pool: &[Arc<str>],
     apps: &mut ViewAppearances,
     depth: u8,
 ) -> Result<Vec<App>, String> {
@@ -1873,8 +1893,8 @@ fn read_layer_list(
                 if slot >= LAYER_SLOT_CAPACITY {
                     return Err(format!("DMRB layer slot {slot} out of range"));
                 }
-                let layer = apps.get_layer_slot(slot).map_err(|e| e.to_string())?;
-                items.push((*layer).clone());
+                let layer = apps.get_layer_slot_ref(slot).map_err(|e| e.to_string())?;
+                items.push(layer.clone());
             }
             1 => {
                 let slot = usize::from(cur.read_u16()?);
@@ -1955,6 +1975,35 @@ fn read_order(
 /// Decode a canonical 38-byte `DMRB` v1 binary view packet into a `DecodedView`,
 /// updating `apps`'s appearance/layer dictionaries and ordered row snapshots in place.
 pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<DecodedView, String> {
+    decode_dmrb_frame_inner(bytes, apps, false).map(|v| match v {
+        DmrbDecodedOut::Owned(view) => view,
+        DmrbDecodedOut::Shared(_) => unreachable!(),
+    })
+}
+
+/// Decode a canonical 38-byte `DMRB` v1 binary view packet directly into a shared
+/// `Arc<DecodedView>` without duplicating all ~1,500-2,000 `AtomRow`s and `ScreenObjRow`s
+/// between `ViewAppearances` and the returned view.
+pub fn decode_dmrb_frame_shared(
+    bytes: &[u8],
+    apps: &mut ViewAppearances,
+) -> Result<Arc<DecodedView>, String> {
+    decode_dmrb_frame_inner(bytes, apps, true).map(|v| match v {
+        DmrbDecodedOut::Shared(view) => view,
+        DmrbDecodedOut::Owned(_) => unreachable!(),
+    })
+}
+
+enum DmrbDecodedOut {
+    Owned(DecodedView),
+    Shared(Arc<DecodedView>),
+}
+
+fn decode_dmrb_frame_inner(
+    bytes: &[u8],
+    apps: &mut ViewAppearances,
+    shared: bool,
+) -> Result<DmrbDecodedOut, String> {
     let (header, flags) = peek_dmrb_header(bytes)?;
 
     let inflated_storage: Vec<u8>;
@@ -2042,6 +2091,7 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
     }
 
     // Section 4: Bitmask-packed sparse atom rows
+    let empty_str = apps.empty_arc_str();
     let atom_count = cur.read_var_u32()? as usize;
     if atom_count > MAX_ROWS {
         return Err(format!(
@@ -2064,9 +2114,9 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
             (cur.read_var_i32()?, cur.read_var_i32()?)
         };
         let name = if (mask & ATOM_HAS_NAME) != 0 {
-            resolve_str(&pool, cur.read_var_u32()?)?
+            resolve_arc_str(&pool, cur.read_var_u32()?, &empty_str)?
         } else {
-            String::new()
+            Arc::clone(&empty_str)
         };
         let app = match (mask & ATOM_APP_MODE_MASK) >> ATOM_APP_MODE_SHIFT {
             0 => {
@@ -2116,7 +2166,7 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
             x,
             y,
             rank,
-            name: name.into(),
+            name,
             app,
             glide,
             loc,
@@ -2198,14 +2248,14 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
             let sm = cur.read_u8()?;
             let id = u64::from(cur.read_var_u32()?);
             let screen_loc = if (sm & SCREEN_HAS_LOC) != 0 {
-                resolve_str(&pool, cur.read_var_u32()?)?
+                resolve_arc_str(&pool, cur.read_var_u32()?, &empty_str)?
             } else {
-                String::new()
+                Arc::clone(&empty_str)
             };
             let name = if (sm & SCREEN_HAS_NAME) != 0 {
-                resolve_str(&pool, cur.read_var_u32()?)?
+                resolve_arc_str(&pool, cur.read_var_u32()?, &empty_str)?
             } else {
-                String::new()
+                Arc::clone(&empty_str)
             };
             let app = match (sm & SCREEN_APP_MODE_MASK) >> SCREEN_APP_MODE_SHIFT {
                 0 => {
@@ -2230,8 +2280,8 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
             };
             rows.push(ScreenObjRow {
                 id,
-                screen_loc: screen_loc.into(),
-                name: name.into(),
+                screen_loc,
+                name,
                 app,
             });
         }
@@ -2440,24 +2490,42 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
         ));
     }
 
-    if !header.is_delta {
-        apps.apply_decoded_full(atoms, screen);
+    let (out_atoms, out_screen) = if shared {
+        if !header.is_delta {
+            (atoms, screen)
+        } else {
+            apps.build_delta_rows_direct(
+                atom_runs.as_ref(),
+                &atom_legacy,
+                atoms,
+                &poses,
+                screen_runs.as_ref(),
+                &screen_legacy,
+                screen,
+            )
+            .map_err(|e| e.to_string())?
+        }
     } else {
-        apps.apply_decoded_delta(
-            atom_runs.as_ref(),
-            &atom_legacy,
-            atoms,
-            &poses,
-            screen_runs.as_ref(),
-            &screen_legacy,
-            screen,
-        )
-        .map_err(|e| e.to_string())?;
-    }
+        if !header.is_delta {
+            apps.apply_decoded_full(atoms, screen);
+        } else {
+            apps.apply_decoded_delta(
+                atom_runs.as_ref(),
+                &atom_legacy,
+                atoms,
+                &poses,
+                screen_runs.as_ref(),
+                &screen_legacy,
+                screen,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        (apps.current_atoms().to_vec(), apps.current_screen().to_vec())
+    };
 
     apps.set_edge_updates(edge_guard, edge_forget);
 
-    Ok(DecodedView {
+    let view = DecodedView {
         is_delta: header.is_delta,
         ack_seq,
         sight_solid_opaque,
@@ -2486,10 +2554,15 @@ pub fn decode_dmrb_frame(bytes: &[u8], apps: &mut ViewAppearances) -> Result<Dec
             0.5
         },
         pipeline: header.pipeline,
-        atoms: apps.current_atoms().to_vec(),
-        screen: apps.current_screen().to_vec(),
+        atoms: out_atoms,
+        screen: out_screen,
+    };
+
+    if shared {
+        Ok(DmrbDecodedOut::Shared(apps.commit_shared_view(view)))
+    } else {
+        Ok(DmrbDecodedOut::Owned(view.with_fractional_eye()))
     }
-    .with_fractional_eye())
 }
 
 #[cfg(test)]

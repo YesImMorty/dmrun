@@ -194,6 +194,22 @@ impl AnimationState {
         }
     }
 
+    /// Read-only projection of `world.time` at monotonic wall-clock `now_ms` (milliseconds),
+    /// matching [`Self::resolve_frame_world_time`] without mutating clock state so preflight
+    /// frame-skip checks (`can_skip_present`) evaluate the live animated timestamp.
+    #[inline]
+    pub fn world_time_at(&self, now_ms: f64, fallback_time_ds: f64) -> f64 {
+        if self.explicit_clock {
+            return self.world_time;
+        }
+        if let Some(base_wt) = self.anchor_wt {
+            let elapsed_ds = (now_ms - self.anchor_now_ms).max(0.0) / 100.0;
+            base_wt + elapsed_ds
+        } else {
+            fallback_time_ds
+        }
+    }
+
     /// Synchronize clock automatically from `DecodedView.wt` & monotonic `now_ms` when the
     /// caller has not driven `sync_clock`/`set_world_time`/`advance` directly.
     pub fn resolve_frame_world_time(

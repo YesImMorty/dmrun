@@ -1,5 +1,585 @@
 use super::*;
 
+/// Cache key for the compiled multi-plane SS13 DAG topology & offscreen slot allocation.
+///
+/// Keyed by `(view_rev, active_planes_sig, plane_masters_sig, target_size, quality_tier)` so
+/// 60–240 Hz camera glide frames reuse the compiled execution order, identity aliases, and
+/// register-allocated texture slots in O(1) without rebuilding the 23–26 plane DAG every frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PlaneDagCacheKey {
+    pub view_rev: u64,
+    pub active_planes_sig: u64,
+    pub plane_masters_sig: u64,
+    pub target_size: (u32, u32),
+    pub quality_tier: (u8, u8, bool, bool, bool, bool, bool, usize, bool),
+}
+
+/// Scalar outputs of a compiled multi-plane DAG plan cached alongside `MultiPlaneScratch`'s
+/// `world`, `hud`, `referenced_targets`, `target_slot_map`, `sprite_target_slots`, and
+/// `identity_aliases` tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CachedPlaneDagPlan {
+    pub active_game_plate: Option<i32>,
+    pub lighting_plane_id: Option<i32>,
+    pub emissive_plane_id: Option<i32>,
+    pub specular_plane_id: Option<i32>,
+    pub use_world_hud_split: bool,
+    pub scratch_base: usize,
+    pub depth_cap: usize,
+    pub total_slots: usize,
+}
+
+#[inline]
+fn dag_mix_u64(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+}
+
+#[inline]
+fn dag_mix_str(h: &mut u64, s: &str) {
+    dag_mix_u64(h, s.len() as u64);
+    for chunk in s.as_bytes().chunks(8) {
+        let mut word = 0u64;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= u64::from(b) << (i * 8);
+        }
+        dag_mix_u64(h, word);
+    }
+}
+
+fn hash_plane_items_dag_sig(items: &[PlaneDrawItem], h: &mut u64) {
+    let mut has_sprites = false;
+    for item in items {
+        match item {
+            PlaneDrawItem::Sprites { .. } => {
+                has_sprites = true;
+            }
+            PlaneDrawItem::Relay {
+                source_target,
+                blend,
+                alpha,
+                composed_cm,
+                offset_xy,
+                transform,
+                is_fullscreen,
+                ..
+            } => {
+                dag_mix_u64(h, 1);
+                dag_mix_str(h, source_target);
+                let flags = u64::from(*blend)
+                    | (u64::from(*alpha > 0.0) << 8)
+                    | (u64::from(*alpha >= 0.999) << 9)
+                    | (u64::from(composed_cm.is_some()) << 10)
+                    | (u64::from(*is_fullscreen) << 11)
+                    | (u64::from(offset_xy[0].abs() < 0.01 && offset_xy[1].abs() < 0.01) << 12)
+                    | (u64::from(transform.is_some()) << 13);
+                dag_mix_u64(h, flags);
+            }
+            PlaneDrawItem::Group(g) => {
+                dag_mix_u64(h, 2);
+                if let Some(t) = g.target.as_deref() {
+                    dag_mix_u64(h, 1);
+                    dag_mix_str(h, t);
+                } else {
+                    dag_mix_u64(h, 0);
+                }
+                dag_mix_u64(h, g.filters.len() as u64);
+                for f in &g.filters {
+                    if let Some(rs) = f.render_source.as_deref() {
+                        dag_mix_u64(h, 1);
+                        dag_mix_str(h, rs);
+                    } else {
+                        dag_mix_u64(h, 0);
+                    }
+                }
+                hash_plane_items_dag_sig(&g.items, h);
+                dag_mix_u64(h, 3);
+            }
+        }
+    }
+    dag_mix_u64(h, u64::from(has_sprites));
+}
+
+fn compute_active_planes_sig(
+    plane_items: &HashMap<i32, Vec<PlaneDrawItem>>,
+    plane_has_world: &HashSet<i32>,
+    plane_has_screen: &HashSet<i32>,
+    scratch_pids: &mut Vec<i32>,
+) -> u64 {
+    scratch_pids.clear();
+    for (&pid, items) in plane_items {
+        if !items.is_empty() {
+            scratch_pids.push(pid);
+        }
+    }
+    scratch_pids.sort_unstable();
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    dag_mix_u64(&mut h, scratch_pids.len() as u64);
+    for &pid in scratch_pids.iter() {
+        dag_mix_u64(&mut h, pid as u32 as u64);
+        let ws_bits = u64::from(plane_has_world.contains(&pid))
+            | (u64::from(plane_has_screen.contains(&pid)) << 1);
+        dag_mix_u64(&mut h, ws_bits);
+        if let Some(items) = plane_items.get(&pid) {
+            hash_plane_items_dag_sig(items, &mut h);
+        }
+    }
+    h
+}
+
+fn compute_plane_masters_sig(
+    masters: &HashMap<i32, Arc<PlaneMasterInfo>>,
+    reduce_plane_filters: bool,
+    scratch_pids: &mut Vec<i32>,
+) -> u64 {
+    scratch_pids.clear();
+    scratch_pids.extend(masters.keys().copied());
+    scratch_pids.sort_unstable();
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    dag_mix_u64(&mut h, scratch_pids.len() as u64);
+    for &pid in scratch_pids.iter() {
+        dag_mix_u64(&mut h, pid as u32 as u64);
+        if let Some(m) = masters.get(&pid) {
+            dag_mix_u64(&mut h, u64::from(m.alpha.to_bits()));
+            let flags = u64::from(m.blend_mode)
+                | (u64::from(m.transform.is_some()) << 8)
+                | (u64::from(m.color.is_some()) << 9)
+                | (u64::from(plane_has_active_filters(&m.filters, reduce_plane_filters)) << 10);
+            dag_mix_u64(&mut h, flags);
+            if let Some(rt) = m.render_target.as_deref() {
+                dag_mix_u64(&mut h, 1);
+                dag_mix_str(&mut h, rt);
+            } else {
+                dag_mix_u64(&mut h, 0);
+            }
+            dag_mix_u64(&mut h, m.filters.len() as u64);
+            for f in &m.filters {
+                if let Some(ft) = f.filter_type.as_deref() {
+                    dag_mix_u64(&mut h, 1);
+                    dag_mix_str(&mut h, ft);
+                } else {
+                    dag_mix_u64(&mut h, 0);
+                }
+                if let Some(rs) = f.render_source.as_deref() {
+                    dag_mix_u64(&mut h, 1);
+                    dag_mix_str(&mut h, rs);
+                } else {
+                    dag_mix_u64(&mut h, 0);
+                }
+            }
+        }
+    }
+    h
+}
+
+/// Compile or O(1)-reuse the multi-plane SS13 DAG topology, execution orders, identity aliases,
+/// and register-allocated offscreen texture slots.
+///
+/// Always clears per-frame execution runtime state (`evaluated`, `rendered_nonempty`,
+/// `named_target_*`, `slot_dirty_rect`, etc.) while preserving the cached compiled DAG tables
+/// across identical glide frames. Returns `(plan, cache_hit)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compile_or_reuse_plane_dag(
+    mp: &mut MultiPlaneScratch,
+    plane_items: &HashMap<i32, Vec<PlaneDrawItem>>,
+    plane_has_world: &HashSet<i32>,
+    plane_has_screen: &HashSet<i32>,
+    masters: &HashMap<i32, Arc<PlaneMasterInfo>>,
+    view_rev: u64,
+    target_size: (u32, u32),
+    memory_tier: GpuMemoryTier,
+    group_depth_limit: usize,
+    has_game_plate: bool,
+    preset: GraphicsPreset,
+    reduce_plane_filters_setting: bool,
+    smooth_lighting: bool,
+    gi_enabled: bool,
+    has_fog: bool,
+    post_enabled: bool,
+) -> (CachedPlaneDagPlan, bool) {
+    // Always reset per-frame runtime execution tables (even on DAG cache hit!).
+    mp.evaluated.clear();
+    mp.raw_light = None;
+    mp.rendered_nonempty.clear();
+    mp.named_target_slots.clear();
+    mp.named_target_origins.clear();
+    mp.named_target_pivots.clear();
+    mp.rendered_sprite_targets.clear();
+    mp.slot_dirty_rect.clear();
+    mp.pending_scene_composites.clear();
+
+    let reduce_plane_filters =
+        reduce_plane_filters_setting || preset == GraphicsPreset::Performance;
+    let active_planes_sig = compute_active_planes_sig(
+        plane_items,
+        plane_has_world,
+        plane_has_screen,
+        &mut mp.dag_sig_planes,
+    );
+    let plane_masters_sig =
+        compute_plane_masters_sig(masters, reduce_plane_filters, &mut mp.dag_sig_planes);
+    let dag_key = PlaneDagCacheKey {
+        view_rev,
+        active_planes_sig,
+        plane_masters_sig,
+        target_size,
+        quality_tier: (
+            memory_tier as u8,
+            preset as u8,
+            reduce_plane_filters,
+            smooth_lighting,
+            gi_enabled,
+            has_fog,
+            post_enabled,
+            group_depth_limit,
+            has_game_plate,
+        ),
+    };
+
+    if view_rev != 0
+        && mp.dag_cache_key.as_ref() == Some(&dag_key)
+        && mp.dag_cached_plan.is_some()
+    {
+        mp.dag_cache_hits = mp.dag_cache_hits.wrapping_add(1);
+        return (mp.dag_cached_plan.unwrap(), true);
+    }
+
+    mp.dag_cache_misses = mp.dag_cache_misses.wrapping_add(1);
+
+    // Retire only the previous frame's sprite targets, which may come from animated appearances.
+    for name in &mp.sprite_target_names {
+        if !mp
+            .target_to_plane
+            .get(name)
+            .and_then(|id| masters.get(id))
+            .is_some_and(|m| m.render_target.as_ref() == Some(name))
+        {
+            mp.target_to_plane.remove(name);
+        }
+    }
+    mp.all_planes.clear();
+    for deps in mp.deps_of.values_mut() {
+        deps.clear();
+    }
+    mp.live.clear();
+    mp.bfs.clear();
+    mp.referenced_targets.clear();
+    mp.in_deg.clear();
+    for adj in mp.rev_adj.values_mut() {
+        adj.clear();
+    }
+    mp.rem_consumers.clear();
+    mp.ready.clear();
+    mp.order.clear();
+    mp.placed.clear();
+    mp.target_slot_map.clear();
+    mp.sprite_target_names.clear();
+    mp.referenced_source_names.clear();
+    mp.filter_referenced_source_names.clear();
+    mp.sprite_target_slots.clear();
+    mp.identity_aliases.clear();
+
+    let mut max_depth = 0usize;
+    for (&pid, items) in plane_items {
+        if !items.is_empty() {
+            mp.all_planes.insert(pid);
+            max_depth = max_depth.max(max_group_depth(items));
+            collect_sprite_targets_in_items(
+                pid,
+                items,
+                &mut mp.target_to_plane,
+                &mut mp.sprite_target_names,
+            );
+        }
+    }
+    mp.all_planes.extend(masters.keys().copied());
+    mp.deps_of.retain(|pid, _| mp.all_planes.contains(pid));
+    mp.rev_adj.retain(|pid, _| mp.all_planes.contains(pid));
+
+    for &pid in &mp.all_planes {
+        let deps = mp.deps_of.entry(pid).or_default();
+        if let Some(items) = plane_items.get(&pid) {
+            collect_item_source_deps(pid, items, &mp.target_to_plane, deps);
+        }
+        if let Some(pm) = masters.get(&pid) {
+            for f in &pm.filters {
+                if let Some(rs) = &f.render_source {
+                    if let Some(&src_pid) = mp.target_to_plane.get(rs) {
+                        if src_pid != pid && !deps.contains(&src_pid) {
+                            deps.push(src_pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Backward reachability BFS from non-empty visible non-star planes.
+    for &pid in &mp.all_planes {
+        let pm = masters.get(&pid);
+        let is_star = pm
+            .and_then(|m| m.render_target.as_deref())
+            .is_some_and(|rt| rt.starts_with('*'));
+        let alpha = pm.map_or(1.0, |m| m.alpha);
+        let has_items = plane_items.get(&pid).is_some_and(|v| !v.is_empty());
+        if !is_star && alpha > 0.0 && has_items && mp.live.insert(pid) {
+            mp.bfs.push_back(pid);
+        }
+    }
+    while let Some(pid) = mp.bfs.pop_front() {
+        if let Some(deps) = mp.deps_of.get(&pid) {
+            for &dep in deps {
+                mp.referenced_targets.insert(dep);
+                if mp.live.insert(dep) {
+                    mp.bfs.push_back(dep);
+                }
+            }
+        }
+    }
+
+    // 2b. Identify the active Z-level's `*Game rendering plate`, lighting plane, and emissive plane.
+    let want_world_fx = gi_enabled || has_fog || post_enabled;
+    let active_game_plate: Option<i32> = if want_world_fx && has_game_plate {
+        mp.relays.clear();
+        for (&pid, items) in plane_items {
+            collect_plate_relay_ops(pid, items, &mut mp.relays);
+        }
+        select_active_game_color_plate(&mp.target_to_plane, &mp.relays, &mp.plate_masters)
+            .filter(|pid| mp.live.contains(pid))
+    } else {
+        None
+    };
+
+    let (lighting_plane_id, emissive_plane_id) =
+        find_lighting_and_emissive_planes(active_game_plate, mp, masters, plane_items);
+    let specular_plane_id = find_specular_plane(mp, masters, lighting_plane_id);
+    if gi_enabled || post_enabled {
+        for pid in [lighting_plane_id, emissive_plane_id].into_iter().flatten() {
+            if Some(pid) != active_game_plate {
+                mp.referenced_targets.insert(pid);
+            }
+        }
+    }
+
+    // 3. Topological sort (Kahn) with dependency-freeing tie-breaking.
+    toposort_plane_dag(mp, masters);
+
+    // 4. Partition execution order into world vs pure-HUD BEFORE liveness slot assignment.
+    let use_world_hud_split = want_world_fx && active_game_plate.is_none();
+    let mut world_order = std::mem::take(&mut mp.world);
+    let mut hud_order = std::mem::take(&mut mp.hud);
+    world_order.clear();
+    hud_order.clear();
+    world_order.extend(
+        mp.order
+            .iter()
+            .copied()
+            .filter(|p| mp.referenced_targets.contains(p)),
+    );
+    for &pid in &mp.all_planes {
+        if !mp.live.contains(&pid) {
+            continue;
+        }
+        let pm = masters.get(&pid);
+        let blend = pm.map_or(0, |m| m.blend_mode);
+        if pm
+            .and_then(|m| m.render_target.as_deref())
+            .is_some_and(|rt| rt.starts_with('*'))
+        {
+            continue;
+        }
+        if Some(pid) == lighting_plane_id
+            && blend <= 1
+            && mp.referenced_targets.contains(&pid)
+            && mp.deps_of.values().any(|deps| deps.contains(&pid))
+        {
+            continue;
+        }
+        if use_world_hud_split
+            && blend <= 1
+            && plane_has_screen.contains(&pid)
+            && !plane_has_world.contains(&pid)
+        {
+            hud_order.push(pid);
+        } else {
+            world_order.push(pid);
+        }
+    }
+
+    // 5. Liveness interval coloring (register allocation) for referenced plane targets.
+    let total_exec = world_order.len() + hud_order.len();
+    let prod_pos = &mut mp.prod_pos;
+    prod_pos.clear();
+    for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
+        prod_pos.entry(pid).or_insert(pos);
+    }
+    let last_use = &mut mp.last_use;
+    last_use.clear();
+    for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
+        if prod_pos.get(&pid) != Some(&pos) {
+            last_use.insert(pid, pos);
+            continue;
+        }
+        if let Some(deps) = mp.deps_of.get(&pid) {
+            for &dep in deps {
+                let e = last_use.entry(dep).or_insert(pos);
+                if pos > *e {
+                    *e = pos;
+                }
+            }
+        }
+    }
+    if gi_enabled || post_enabled {
+        let gi_end = if use_world_hud_split {
+            world_order.len()
+        } else if let Some(agp) = active_game_plate {
+            prod_pos.get(&agp).copied().unwrap_or(total_exec)
+        } else {
+            total_exec
+        };
+        for extra_pid in [lighting_plane_id, emissive_plane_id].into_iter().flatten() {
+            let e = last_use.entry(extra_pid).or_insert(gi_end);
+            if gi_end > *e {
+                *e = gi_end;
+            }
+        }
+    }
+
+    // Zero-copy identity relay aliases resolved before interval coloring.
+    for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
+        if !mp.referenced_targets.contains(&pid)
+            || prod_pos.get(&pid) != Some(&pos)
+            || active_game_plate == Some(pid)
+            || (smooth_lighting
+                && (lighting_plane_id == Some(pid) || specular_plane_id == Some(pid)))
+        {
+            continue;
+        }
+        let pm = masters.get(&pid);
+        let pm_ok = pm.is_none_or(|m| {
+            m.alpha >= 0.999
+                && m.transform.is_none()
+                && m.color.is_none()
+                && !plane_has_active_filters(&m.filters, reduce_plane_filters)
+        });
+        if !pm_ok {
+            continue;
+        }
+        let Some(items) = plane_items.get(&pid) else {
+            continue;
+        };
+        if items.is_empty() {
+            continue;
+        }
+        let mut single_src: Option<i32> = None;
+        let mut valid = true;
+        for item in items {
+            let PlaneDrawItem::Relay {
+                source_target,
+                blend,
+                alpha,
+                composed_cm,
+                offset_xy,
+                transform,
+                is_fullscreen,
+                ..
+            } = item
+            else {
+                valid = false;
+                break;
+            };
+            if mp.sprite_target_names.contains(source_target) {
+                valid = false;
+                break;
+            }
+            let src_pid = mp.target_to_plane.get(source_target).copied();
+            let src_live = src_pid.is_some_and(|sp| {
+                mp.live.contains(&sp)
+                    && plane_items.get(&sp).is_some_and(|v| !v.is_empty())
+                    && masters.get(&sp).map_or(1.0, |m| m.alpha) > 0.0
+            });
+            if !src_live {
+                continue;
+            }
+            let sp = src_pid.unwrap();
+            if single_src.is_some()
+                || sp == pid
+                || !mp.referenced_targets.contains(&sp)
+                || !prod_pos.get(&sp).is_some_and(|&spos| spos < pos)
+                || composed_cm.is_some()
+                || *blend > 2
+                || *alpha < 0.999
+                || !*is_fullscreen
+                || offset_xy[0].abs() >= 0.01
+                || offset_xy[1].abs() >= 0.01
+                || transform.is_some()
+            {
+                valid = false;
+                break;
+            }
+            single_src = Some(sp);
+        }
+        if valid {
+            if let Some(src_pid) = single_src {
+                let root = mp.identity_aliases.get(&src_pid).copied().unwrap_or(src_pid);
+                mp.identity_aliases.insert(pid, root);
+                let alias_end = last_use.get(&pid).copied().unwrap_or(pos);
+                let root_end = last_use.entry(root).or_insert(alias_end);
+                if alias_end > *root_end {
+                    *root_end = alias_end;
+                }
+            }
+        }
+    }
+
+    let has_raw_light_slot = gi_enabled && smooth_lighting && lighting_plane_id.is_some();
+    let slot_budget = PlaneSlotBudget::for_tier(memory_tier, has_raw_light_slot, max_depth > 0);
+    let mut next_slot = assign_referenced_plane_slots(
+        mp,
+        &world_order,
+        &hud_order,
+        plane_items,
+        masters,
+        use_world_hud_split,
+        slot_budget,
+    );
+
+    for &pid in &mp.live {
+        if let Some(items) = plane_items.get(&pid) {
+            collect_referenced_source_names_in_items(items, &mut mp.referenced_source_names);
+            collect_filter_source_names_in_items(items, &mut mp.filter_referenced_source_names);
+        }
+        if let Some(pm) = masters.get(&pid) {
+            for f in &pm.filters {
+                if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
+                    mp.referenced_source_names.insert(rs.to_string());
+                    mp.filter_referenced_source_names.insert(rs.to_string());
+                }
+            }
+        }
+    }
+    next_slot = assign_sprite_target_slots(mp, slot_budget, next_slot);
+    let scratch_base = next_slot;
+    let (depth_cap, total_slots) =
+        slot_budget.finalize(scratch_base, max_depth, group_depth_limit);
+
+    mp.world = world_order;
+    mp.hud = hud_order;
+    let plan = CachedPlaneDagPlan {
+        active_game_plate,
+        lighting_plane_id,
+        emissive_plane_id,
+        specular_plane_id,
+        use_world_hud_split,
+        scratch_base,
+        depth_cap,
+        total_slots,
+    };
+    mp.dag_cache_key = (view_rev != 0).then_some(dag_key);
+    mp.dag_cached_plan = (view_rev != 0).then_some(plan);
+    (plan, false)
+}
+
 #[inline]
 fn union_scissor(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     if a[2] == 0 || a[3] == 0 {
@@ -849,376 +1429,36 @@ impl WgpuCompositor {
         draw_calls: &mut usize,
         sprite_draw_calls: &mut usize,
     ) -> (BgTexKey, bool, f32, bool) {
-        // 1. Reuse scratch maps/sets to construct the plane + sprite-target DAG.
+        // 1. Compile or O(1)-reuse the multi-plane DAG topology + slot allocation across glide frames!
         let mut mp = std::mem::take(&mut self.mp_scratch);
-        // Plane names are populated once per view. Retire only the previous
-        // frame's sprite targets, which may come from animated appearances.
-        for name in &mp.sprite_target_names {
-            if !mp
-                .target_to_plane
-                .get(name)
-                .and_then(|id| self.cached_plane_masters.get(id))
-                .is_some_and(|m| m.render_target.as_ref() == Some(name))
-            {
-                mp.target_to_plane.remove(name);
-            }
-        }
-        mp.all_planes.clear();
-        for deps in mp.deps_of.values_mut() {
-            deps.clear();
-        }
-        mp.live.clear();
-        mp.bfs.clear();
-        mp.referenced_targets.clear();
-        mp.evaluated.clear();
-        mp.raw_light = None;
-        mp.in_deg.clear();
-        for adj in mp.rev_adj.values_mut() {
-            adj.clear();
-        }
-        mp.rem_consumers.clear();
-        mp.ready.clear();
-        mp.order.clear();
-        mp.placed.clear();
-        mp.target_slot_map.clear();
-        mp.rendered_nonempty.clear();
-        mp.named_target_slots.clear();
-        mp.named_target_origins.clear();
-        mp.named_target_pivots.clear();
-        mp.sprite_target_names.clear();
-        mp.referenced_source_names.clear();
-        mp.filter_referenced_source_names.clear();
-        mp.sprite_target_slots.clear();
-        mp.rendered_sprite_targets.clear();
-        mp.slot_dirty_rect.clear();
-        mp.pending_scene_composites.clear();
-        mp.identity_aliases.clear();
-
-        let mut max_depth = 0usize;
-        for (&pid, items) in &self.scratch_plane_items {
-            if !items.is_empty() {
-                mp.all_planes.insert(pid);
-                max_depth = max_depth.max(max_group_depth(items));
-                collect_sprite_targets_in_items(
-                    pid,
-                    items,
-                    &mut mp.target_to_plane,
-                    &mut mp.sprite_target_names,
-                );
-            }
-        }
-        mp.all_planes
-            .extend(self.cached_plane_masters.keys().copied());
-        mp.deps_of.retain(|pid, _| mp.all_planes.contains(pid));
-        mp.rev_adj.retain(|pid, _| mp.all_planes.contains(pid));
-
-        for &pid in &mp.all_planes {
-            let deps = mp.deps_of.entry(pid).or_default();
-            if let Some(items) = self.scratch_plane_items.get(&pid) {
-                collect_item_source_deps(pid, items, &mp.target_to_plane, deps);
-            }
-            if let Some(pm) = self.cached_plane_masters.get(&pid) {
-                for f in &pm.filters {
-                    if let Some(rs) = &f.render_source {
-                        if let Some(&src_pid) = mp.target_to_plane.get(rs) {
-                            if src_pid != pid && !deps.contains(&src_pid) {
-                                deps.push(src_pid);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Backward reachability BFS from non-empty visible non-star planes.
-        for &pid in &mp.all_planes {
-            let pm = self.cached_plane_masters.get(&pid);
-            let is_star = pm
-                .and_then(|m| m.render_target.as_deref())
-                .is_some_and(|rt| rt.starts_with('*'));
-            let alpha = pm.map_or(1.0, |m| m.alpha);
-            let has_items = self
-                .scratch_plane_items
-                .get(&pid)
-                .is_some_and(|v| !v.is_empty());
-            if !is_star && alpha > 0.0 && has_items && mp.live.insert(pid) {
-                mp.bfs.push_back(pid);
-            }
-        }
-        while let Some(pid) = mp.bfs.pop_front() {
-            if let Some(deps) = mp.deps_of.get(&pid) {
-                for &dep in deps {
-                    mp.referenced_targets.insert(dep);
-                    if mp.live.insert(dep) {
-                        mp.bfs.push_back(dep);
-                    }
-                }
-            }
-        }
-
-        // 2b. Identify the active Z-level's `*Game rendering plate`, lighting plane, and emissive plane.
-        let want_world_fx = gi_enabled || has_fog || settings.post_enabled();
-        let active_game_plate: Option<i32> = if want_world_fx && self.has_game_plate {
-            mp.relays.clear();
-            for (&pid, items) in &self.scratch_plane_items {
-                collect_plate_relay_ops(pid, items, &mut mp.relays);
-            }
-            select_active_game_color_plate(&mp.target_to_plane, &mp.relays, &mp.plate_masters)
-                .filter(|pid| mp.live.contains(pid))
-        } else {
-            None
-        };
-
-        let (lighting_plane_id, emissive_plane_id) = find_lighting_and_emissive_planes(
-            active_game_plate,
-            &mp,
-            &self.cached_plane_masters,
-            &self.scratch_plane_items,
-        );
-        let specular_plane_id =
-            find_specular_plane(&mp, &self.cached_plane_masters, lighting_plane_id);
-        if gi_enabled || settings.post_enabled() {
-            for pid in [lighting_plane_id, emissive_plane_id].into_iter().flatten() {
-                if Some(pid) != active_game_plate {
-                    mp.referenced_targets.insert(pid);
-                }
-            }
-        }
-
-        // 3. Topological sort (Kahn) with dependency-freeing tie-breaking so intermediate
-        //    planes immediately recycle their dead producers' slots before unrelated leaves run!
-        toposort_plane_dag(&mut mp, &self.cached_plane_masters);
-
-        // 4. Partition execution order into world vs pure-HUD when no paired `*Game rendering plate` exists
-        //    BEFORE liveness slot assignment so lifetimes match actual execution order!
-        let use_world_hud_split = want_world_fx && active_game_plate.is_none();
-        // Resolve dependencies in DAG order. Visible targets are replayed at their
-        // numeric plane depth from the snapshot, without rerunning any filters.
-        let mut world_order = std::mem::take(&mut mp.world);
-        let mut hud_order = std::mem::take(&mut mp.hud);
-        world_order.clear();
-        hud_order.clear();
-        world_order.extend(
-            mp.order
-                .iter()
-                .copied()
-                .filter(|p| mp.referenced_targets.contains(p)),
-        );
-        for &pid in &mp.all_planes {
-            if !mp.live.contains(&pid) {
-                continue;
-            }
-            let pm = self.cached_plane_masters.get(&pid);
-            let blend = pm.map_or(0, |m| m.blend_mode);
-            if pm
-                .and_then(|m| m.render_target.as_deref())
-                .is_some_and(|rt| rt.starts_with('*'))
-            {
-                continue;
-            }
-            if Some(pid) == lighting_plane_id
-                && blend <= 1
-                && mp.referenced_targets.contains(&pid)
-                && mp.deps_of.values().any(|deps| deps.contains(&pid))
-            {
-                continue;
-            }
-            if use_world_hud_split
-                && blend <= 1
-                && self.scratch_plane_has_screen.contains(&pid)
-                && !self.scratch_plane_has_world.contains(&pid)
-            {
-                hud_order.push(pid);
-            } else {
-                world_order.push(pid);
-            }
-        }
-
-        // 5. Assign offscreen texture slots using liveness interval coloring (register allocation!)
-        //    so consumed plane targets immediately recycle their slots for later planes in the
-        //    same frame — cutting 20–30 dedicated full-res plane textures down to ~4–8 peak slots!
-        //
-        //    Layout:
-        //      0 (only if `use_world_hud_split`) = world scene accumulator (non-tg multi-plane GI/Fog)
-        //      start..scratch_base               = live-aliased referenced plane targets + live sprite targets
-        //      scratch_base..+2                  = 2 global non-recursive filter scratch slots (`s2`, `s3`)
-        //      scratch_base+2..                  = 3 disjoint slots per recursion depth (`s0`, `s1`, `relay_cm`)
-        //      scratch_base+2+(depth_cap+1)*3    = optional `raw_light` slot (when GI + smooth_lighting)
-        let total_exec = world_order.len() + hud_order.len();
-        let prod_pos = &mut mp.prod_pos;
-        prod_pos.clear();
-        for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
-            prod_pos.entry(pid).or_insert(pos);
-        }
-        let last_use = &mut mp.last_use;
-        last_use.clear();
-        for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
-            if prod_pos.get(&pid) != Some(&pos) {
-                last_use.insert(pid, pos);
-                continue;
-            }
-            if let Some(deps) = mp.deps_of.get(&pid) {
-                for &dep in deps {
-                    let e = last_use.entry(dep).or_insert(pos);
-                    if pos > *e {
-                        *e = pos;
-                    }
-                }
-            }
-        }
-        if gi_enabled || settings.post_enabled() {
-            let gi_end = if use_world_hud_split {
-                world_order.len()
-            } else if let Some(agp) = active_game_plate {
-                prod_pos.get(&agp).copied().unwrap_or(total_exec)
-            } else {
-                total_exec
-            };
-            for extra_pid in [lighting_plane_id, emissive_plane_id].into_iter().flatten() {
-                let e = last_use.entry(extra_pid).or_insert(gi_end);
-                if gi_end > *e {
-                    *e = gi_end;
-                }
-            }
-        }
-
-        // Identify zero-copy identity relay planes (e.g. `*RENDER_PLANE_EMISSIVE_BLOOM_MASK`,
-        // `*RENDER_PLANE_SPECULAR_MASK`, or `*Overlight plate` when its only non-empty input is a
-        // single 1:1 fullscreen relay of an earlier plane target with no filters/color/transform/alpha).
-        // Alias them directly to their root producer's texture slot and extend the root's `last_use`
-        // BEFORE interval coloring so the aliased slot never gets recycled early!
-        let reduce_plane_filters =
-            settings.reduce_plane_filters || settings.preset == GraphicsPreset::Performance;
-        for (pos, &pid) in world_order.iter().chain(hud_order.iter()).enumerate() {
-            if !mp.referenced_targets.contains(&pid)
-                || prod_pos.get(&pid) != Some(&pos)
-                || active_game_plate == Some(pid)
-                || (settings.smooth_lighting
-                    && (lighting_plane_id == Some(pid) || specular_plane_id == Some(pid)))
-            {
-                continue;
-            }
-            let pm = self.cached_plane_masters.get(&pid);
-            let pm_ok = pm.is_none_or(|m| {
-                m.alpha >= 0.999
-                    && m.transform.is_none()
-                    && m.color.is_none()
-                    && !plane_has_active_filters(&m.filters, reduce_plane_filters)
-            });
-            if !pm_ok {
-                continue;
-            }
-            let Some(items) = self.scratch_plane_items.get(&pid) else {
-                continue;
-            };
-            if items.is_empty() {
-                continue;
-            }
-            let mut single_src: Option<i32> = None;
-            let mut valid = true;
-            for item in items {
-                let PlaneDrawItem::Relay {
-                    source_target,
-                    blend,
-                    alpha,
-                    composed_cm,
-                    offset_xy,
-                    transform,
-                    is_fullscreen,
-                    ..
-                } = item
-                else {
-                    valid = false;
-                    break;
-                };
-                if mp.sprite_target_names.contains(source_target) {
-                    valid = false;
-                    break;
-                }
-                let src_pid = mp.target_to_plane.get(source_target).copied();
-                let src_live = src_pid.is_some_and(|sp| {
-                    mp.live.contains(&sp)
-                        && self
-                            .scratch_plane_items
-                            .get(&sp)
-                            .is_some_and(|v| !v.is_empty())
-                        && self
-                            .cached_plane_masters
-                            .get(&sp)
-                            .map_or(1.0, |m| m.alpha)
-                            > 0.0
-                });
-                if !src_live {
-                    continue;
-                }
-                let sp = src_pid.unwrap();
-                if single_src.is_some()
-                    || sp == pid
-                    || !mp.referenced_targets.contains(&sp)
-                    || !prod_pos.get(&sp).is_some_and(|&spos| spos < pos)
-                    || composed_cm.is_some()
-                    || *blend > 2
-                    || *alpha < 0.999
-                    || !*is_fullscreen
-                    || offset_xy[0].abs() >= 0.01
-                    || offset_xy[1].abs() >= 0.01
-                    || transform.is_some()
-                {
-                    valid = false;
-                    break;
-                }
-                single_src = Some(sp);
-            }
-            if valid {
-                if let Some(src_pid) = single_src {
-                    let root = mp.identity_aliases.get(&src_pid).copied().unwrap_or(src_pid);
-                    mp.identity_aliases.insert(pid, root);
-                    let alias_end = last_use.get(&pid).copied().unwrap_or(pos);
-                    let root_end = last_use.entry(root).or_insert(alias_end);
-                    if alias_end > *root_end {
-                        *root_end = alias_end;
-                    }
-                }
-            }
-        }
-
-        let has_raw_light_slot =
-            gi_enabled && settings.smooth_lighting && lighting_plane_id.is_some();
-        let slot_budget =
-            PlaneSlotBudget::for_tier(self.memory_tier, has_raw_light_slot, max_depth > 0);
-        let mut next_slot = assign_referenced_plane_slots(
+        let (plan, _dag_hit) = compile_or_reuse_plane_dag(
             &mut mp,
-            &world_order,
-            &hud_order,
             &self.scratch_plane_items,
+            &self.scratch_plane_has_world,
+            &self.scratch_plane_has_screen,
             &self.cached_plane_masters,
-            use_world_hud_split,
-            slot_budget,
+            self.incoming_view_rev,
+            (self.output_target.width, self.output_target.height),
+            self.memory_tier,
+            self.max_group_depth,
+            self.has_game_plate,
+            settings.preset,
+            settings.reduce_plane_filters,
+            settings.smooth_lighting,
+            gi_enabled,
+            has_fog,
+            settings.post_enabled(),
         );
-
-        // Collect all render_source target names actually referenced by LIVE planes so dead or
-        // unreferenced `*` sprite targets do not allocate idle full-screen offscreen textures.
-        for &pid in &mp.live {
-            if let Some(items) = self.scratch_plane_items.get(&pid) {
-                collect_referenced_source_names_in_items(items, &mut mp.referenced_source_names);
-                collect_filter_source_names_in_items(items, &mut mp.filter_referenced_source_names);
-            }
-            if let Some(pm) = self.cached_plane_masters.get(&pid) {
-                for f in &pm.filters {
-                    if let Some(rs) = f.render_source.as_deref().filter(|s| !s.is_empty()) {
-                        mp.referenced_source_names.insert(rs.to_string());
-                        mp.filter_referenced_source_names.insert(rs.to_string());
-                    }
-                }
-            }
-        }
-        next_slot = assign_sprite_target_slots(&mut mp, slot_budget, next_slot);
-        let scratch_base = next_slot;
-        // 2 global non-recursive filter scratch slots + 3 disjoint slots per group recursion depth
-        // (+ optional `raw_light`), soft-capped by tier (24 Low / 28 Standard / 36 High) and
-        // strictly bounded by `MAX_PLANE_TARGETS_HARD_CEILING` (48).
-        let (depth_cap, total_slots) =
-            slot_budget.finalize(scratch_base, max_depth, self.max_group_depth);
+        let active_game_plate = plan.active_game_plate;
+        let lighting_plane_id = plan.lighting_plane_id;
+        let emissive_plane_id = plan.emissive_plane_id;
+        let specular_plane_id = plan.specular_plane_id;
+        let use_world_hud_split = plan.use_world_hud_split;
+        let scratch_base = plan.scratch_base;
+        let depth_cap = plan.depth_cap;
+        let total_slots = plan.total_slots;
+        let world_order = std::mem::take(&mut mp.world);
+        let hud_order = std::mem::take(&mut mp.hud);
         self.ensure_plane_targets(device, total_slots);
 
         let scene_target_key = if use_world_hud_split {

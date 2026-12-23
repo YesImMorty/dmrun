@@ -19,7 +19,8 @@ pub use binary::{
     DMRB_FLAG_HAS_POSES, DMRB_FLAG_HAS_SCREEN, DMRB_FLAG_HAS_SIGHT, DMRB_FLAG_HAS_STRING_TABLE,
     DMRB_FLAG_PIPELINE, DMRB_FLAG_RESET_CACHE, DMRB_HEADER_LEN, DMRB_MAGIC, DMRB_VERSION,
     DmrbAppRef, DmrbAppSlotDef, DmrbAtomSpec, DmrbFrameSpec, DmrbHeader, DmrbLayerRef,
-    DmrbOrderSpec, DmrbScreenSpec, decode_dmrb_frame, dmrb_inflated_len, encode_dmrb_frame,
+    DmrbOrderSpec, DmrbScreenSpec, decode_dmrb_frame, decode_dmrb_frame_shared, dmrb_inflated_len,
+    encode_dmrb_frame,
     encode_dmrb_frame_with_meta, is_dmrb_frame, peek_dmrb_header, read_sleb128, read_uleb128,
     write_sleb128, write_uleb128,
 };

@@ -535,13 +535,22 @@ mod tests {
             .unwrap();
 
         let mut rolling = Recorder::default();
-        rolling.push(0, &SessionEvent::View(Box::new(v1.clone()))).unwrap();
-        rolling.push(300_000, &SessionEvent::View(Box::new(v2.clone()))).unwrap();
+        rolling
+            .push(0, &SessionEvent::View(std::sync::Arc::new(v1.clone())))
+            .unwrap();
+        rolling
+            .push(
+                300_000,
+                &SessionEvent::View(std::sync::Arc::new(v2.clone())),
+            )
+            .unwrap();
         assert_eq!(rolling.ring.len(), 1, "rolling clip should evict frames >180s old");
 
         let mut full = Recorder::new_full_session();
-        full.push(0, &SessionEvent::View(Box::new(v1))).unwrap();
-        full.push(300_000, &SessionEvent::View(Box::new(v2))).unwrap();
+        full.push(0, &SessionEvent::View(std::sync::Arc::new(v1)))
+            .unwrap();
+        full.push(300_000, &SessionEvent::View(std::sync::Arc::new(v2)))
+            .unwrap();
         assert_eq!(full.ring.len(), 2, "full-session recorder should keep full round beyond 180s");
         assert!(full.has_recorded_view());
     }

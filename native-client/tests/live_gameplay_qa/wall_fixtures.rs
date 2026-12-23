@@ -88,7 +88,7 @@ fn load_world(root: &Path, binary: &Path, relayed: bool) -> (DecodedView, AssetM
                         .filter(|a| ROWS.iter().any(|(name, _)| a.name.as_ref() == *name))
                         .count();
                     if count == 16 {
-                        ready = Some(*view);
+                        ready = Some(std::sync::Arc::unwrap_or_clone(view));
                     }
                 }
                 SessionEvent::Disconnected(_) if closing => {

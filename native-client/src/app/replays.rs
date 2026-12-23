@@ -577,7 +577,9 @@ fn playback_worker_routes_view_chat_clock_and_close_without_ws() {
     let v = ViewAppearances::new()
         .decode_view_json(&json!({"t":"view","atoms":[],"screen":[],"wt":14.5,"cx":42,"cy":18}))
         .unwrap();
-    recorder.push(10, &SessionEvent::View(Box::new(v))).unwrap();
+    recorder
+        .push(10, &SessionEvent::View(std::sync::Arc::new(v)))
+        .unwrap();
     recorder
         .push(
             11,

@@ -85,11 +85,20 @@ pub struct DecodedView {
 impl DecodedView {
     /// World sprites include the integral step in their pixel offsets. Replace
     /// just that contribution on the output copy so delta slots stay intact.
-    pub(super) fn with_fractional_eye(mut self) -> Self {
+    pub(super) fn with_fractional_eye(self) -> Self {
+        self.with_fractional_eye_tracked().0
+    }
+
+    /// Same as [`Self::with_fractional_eye`], also returning `(index, original_row)` whenever
+    /// the eye row was modified so `ViewAppearances` can share `Arc<DecodedView>` without
+    /// corrupting delta pose state on subsequent frames.
+    pub(super) fn with_fractional_eye_tracked(mut self) -> (Self, Option<(usize, AtomRow)>) {
+        let mut unpatched = None;
         if let (Some(id), Some(step)) = (self.eye_id.or(self.mob_id), self.eye_step_frac) {
-            if let Some(row) = self.atoms.iter_mut().find(|a| a.id == id) {
+            if let Some((idx, row)) = self.atoms.iter_mut().enumerate().find(|(_, a)| a.id == id) {
                 let old = row.app.step.unwrap_or_default();
                 if old != step {
+                    unpatched = Some((idx, row.clone()));
                     let app = Arc::make_mut(&mut row.app);
                     app.x = Some(app.x.unwrap_or_default() + (step[0] - old[0]));
                     app.y = Some(app.y.unwrap_or_default() + (step[1] - old[1]));
@@ -97,7 +106,7 @@ impl DecodedView {
                 }
             }
         }
-        self
+        (self, unpatched)
     }
 
     /// Older masks may only contain turf or movable bits. Merge both
@@ -138,10 +147,19 @@ pub struct ViewAppearances {
     screen_ids: Vec<u64>,
     current_atoms: Vec<AtomRow>,
     current_screen: Vec<ScreenObjRow>,
+    /// Shared snapshot returned by `decode_dmrb_frame_shared` / `decode_view_json_shared`
+    /// so the live WS decoder retains the latest frame by `Arc::clone` instead of duplicating
+    /// all ~1,500-2,000 `AtomRow`s and `ScreenObjRow`s into a second `Vec`.
+    shared_view: Option<Arc<DecodedView>>,
+    /// Original pre-`with_fractional_eye` eye atom `(index, row)` when `shared_view` was patched.
+    unpatched_eye: Option<(usize, AtomRow)>,
+    /// Shared empty `Arc<str>` avoiding per-row heap allocations for nameless atoms/screens.
+    empty_str: Arc<str>,
     last_edge_guard: Vec<u64>,
     last_edge_forget: Vec<[i32; 2]>,
     // Reusable delta reconstruction scratch buffers (zero 4k-entry HashMap/Vec churn at 20 Hz!).
     scratch_indices: HashMap<u64, usize>,
+    scratch_changed: HashMap<u64, usize>,
     scratch_atom_pool: Vec<Option<AtomRow>>,
     scratch_atom_next: Vec<AtomRow>,
     scratch_screen_pool: Vec<Option<ScreenObjRow>>,
@@ -164,9 +182,13 @@ impl ViewAppearances {
             screen_ids: Vec::new(),
             current_atoms: Vec::new(),
             current_screen: Vec::new(),
+            shared_view: None,
+            unpatched_eye: None,
+            empty_str: Arc::from(""),
             last_edge_guard: Vec::new(),
             last_edge_forget: Vec::new(),
             scratch_indices: HashMap::new(),
+            scratch_changed: HashMap::new(),
             scratch_atom_pool: Vec::new(),
             scratch_atom_next: Vec::new(),
             scratch_screen_pool: Vec::new(),
@@ -175,12 +197,57 @@ impl ViewAppearances {
         }
     }
 
+    #[inline]
+    pub(crate) fn empty_arc_str(&self) -> Arc<str> {
+        Arc::clone(&self.empty_str)
+    }
+
+    #[inline]
+    fn intern_opt_str(&self, s: &str) -> Arc<str> {
+        if s.is_empty() {
+            Arc::clone(&self.empty_str)
+        } else {
+            Arc::from(s)
+        }
+    }
+
     pub fn current_atoms(&self) -> &[AtomRow] {
-        &self.current_atoms
+        if let Some(ref shared) = self.shared_view {
+            &shared.atoms
+        } else {
+            &self.current_atoms
+        }
     }
 
     pub fn current_screen(&self) -> &[ScreenObjRow] {
-        &self.current_screen
+        if let Some(ref shared) = self.shared_view {
+            &shared.screen
+        } else {
+            &self.current_screen
+        }
+    }
+
+    /// Borrow a layer slot without bumping and immediately dropping its `Arc` refcount.
+    #[inline]
+    pub(crate) fn get_layer_slot_ref(&self, slot: usize) -> Result<&App, DeltaError> {
+        self.layers
+            .get(slot)
+            .and_then(|s| s.as_deref())
+            .ok_or(DeltaError::UnknownLayerSlot(slot))
+    }
+
+    /// Materialize owned `current_atoms` / `current_screen` when transitioning from shared mode
+    /// back to an owned-Vec mutation path.
+    fn materialize_owned_from_shared(&mut self) {
+        if let Some(shared) = self.shared_view.take() {
+            self.current_atoms = shared.atoms.clone();
+            if let Some((idx, orig)) = self.unpatched_eye.take() {
+                if idx < self.current_atoms.len() {
+                    self.current_atoms[idx] = orig;
+                }
+            }
+            self.current_screen = shared.screen.clone();
+        }
     }
 
     /// Store the latest decoded `edgeGuard` atom IDs and `edgeForget` tile coords
@@ -243,10 +310,80 @@ impl ViewAppearances {
 
     /// Commit a fully decoded non-delta view's rows and update frame ID ordering.
     pub fn apply_decoded_full(&mut self, atoms: Vec<AtomRow>, screen: Vec<ScreenObjRow>) {
-        self.atom_ids = atoms.iter().map(|a| a.id).collect();
-        self.screen_ids = screen.iter().map(|s| s.id).collect();
+        self.shared_view = None;
+        self.unpatched_eye = None;
+        self.atom_ids.clear();
+        self.atom_ids.extend(atoms.iter().map(|a| a.id));
+        self.screen_ids.clear();
+        self.screen_ids.extend(screen.iter().map(|s| s.id));
         self.current_atoms = atoms;
         self.current_screen = screen;
+    }
+
+    /// Build next `(atoms, screen)` rows directly from the current state (shared or owned)
+    /// in a single pass using direct `OrderRun` slicing without building a full HashMap over
+    /// all ~2,000 unchanged atoms or doing a second `to_vec()` clone.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_delta_rows_direct(
+        &mut self,
+        atom_runs: Option<&Option<Vec<OrderRun>>>,
+        atom_order: &[u64],
+        changed_atoms: Vec<AtomRow>,
+        poses: &[PoseDelta],
+        screen_runs: Option<&Option<Vec<OrderRun>>>,
+        screen_order: &[u64],
+        changed_screen: Vec<ScreenObjRow>,
+    ) -> Result<(Vec<AtomRow>, Vec<ScreenObjRow>), DeltaError> {
+        let (prev_atoms, prev_screen): (&[AtomRow], &[ScreenObjRow]) =
+            if let Some(ref shared) = self.shared_view {
+                (&shared.atoms, &shared.screen)
+            } else {
+                (&self.current_atoms, &self.current_screen)
+            };
+        let unpatched = self
+            .unpatched_eye
+            .as_ref()
+            .map(|(idx, row)| (*idx, row));
+
+        let mut next_atoms = reconstruct_rows_direct_runs(
+            prev_atoms,
+            unpatched,
+            atom_runs,
+            atom_order,
+            changed_atoms,
+            &mut self.scratch_changed,
+            &mut self.scratch_indices,
+        )?;
+        apply_poses_in_place(&mut next_atoms, poses, &mut self.scratch_poses_by_id);
+
+        let next_screen = reconstruct_rows_direct_runs(
+            prev_screen,
+            None,
+            screen_runs,
+            screen_order,
+            changed_screen,
+            &mut self.scratch_changed,
+            &mut self.scratch_indices,
+        )?;
+
+        Ok((next_atoms, next_screen))
+    }
+
+    /// Commit a freshly constructed `DecodedView` into shared `Arc<DecodedView>` storage
+    /// (zero extra clone of `atoms` or `screen`!), applying `with_fractional_eye_tracked`
+    /// while preserving any unpatched eye row for future deltas.
+    pub(crate) fn commit_shared_view(&mut self, view: DecodedView) -> Arc<DecodedView> {
+        self.atom_ids.clear();
+        self.atom_ids.extend(view.atoms.iter().map(|a| a.id));
+        self.screen_ids.clear();
+        self.screen_ids.extend(view.screen.iter().map(|s| s.id));
+        let (patched, unpatched) = view.with_fractional_eye_tracked();
+        let arc = Arc::new(patched);
+        self.current_atoms.clear();
+        self.current_screen.clear();
+        self.shared_view = Some(Arc::clone(&arc));
+        self.unpatched_eye = unpatched;
+        arc
     }
 
     /// Commit a decoded delta view's order runs, sparse changed rows, and compact pose deltas.
@@ -261,8 +398,13 @@ impl ViewAppearances {
         screen_order: &[u64],
         changed_screen: Vec<ScreenObjRow>,
     ) -> Result<(), DeltaError> {
-        self.atom_ids = expand_order(&self.atom_ids, atom_runs, atom_order)?;
-        self.screen_ids = expand_order(&self.screen_ids, screen_runs, screen_order)?;
+        self.materialize_owned_from_shared();
+        if !matches!(atom_runs, Some(None)) {
+            self.atom_ids = expand_order(&self.atom_ids, atom_runs, atom_order)?;
+        }
+        if !matches!(screen_runs, Some(None)) {
+            self.screen_ids = expand_order(&self.screen_ids, screen_runs, screen_order)?;
+        }
         apply_owned_rows_with_scratch(
             &mut self.current_atoms,
             changed_atoms,
@@ -283,9 +425,80 @@ impl ViewAppearances {
         Ok(())
     }
 
+    /// Decode a raw JSON `"view"` or `"view_delta"` message into a shared `Arc<DecodedView>`,
+    /// avoiding redundant deep clones of `current_atoms` and `current_screen` between the
+    /// protocol accumulator and the render thread.
+    pub fn decode_view_json_shared(&mut self, msg: &Value) -> Result<Arc<DecodedView>, DeltaError> {
+        let tag = msg
+            .get("t")
+            .and_then(Value::as_str)
+            .ok_or(DeltaError::InvalidMessage("missing 't'"))?;
+        let is_delta = match tag {
+            "view" => false,
+            "view_delta" => true,
+            _ => return Err(DeltaError::InvalidMessage("expected 'view' or 'view_delta'")),
+        };
+
+        let ac = msg.get("ac").and_then(json_as_u64) == Some(1);
+        let raw_atoms = msg
+            .get("atoms")
+            .and_then(Value::as_array)
+            .ok_or(DeltaError::InvalidMessage("missing 'atoms' array"))?;
+        let raw_screen = msg
+            .get("screen")
+            .and_then(Value::as_array)
+            .ok_or(DeltaError::InvalidMessage("missing 'screen' array"))?;
+
+        let (atom_runs, atom_order, screen_runs, screen_order) = if !is_delta {
+            if ac {
+                for slot in &mut self.slots {
+                    *slot = None;
+                }
+                for layer in &mut self.layers {
+                    *layer = None;
+                }
+            }
+            (None, Vec::new(), None, Vec::new())
+        } else {
+            let ar = parse_order_runs_field(msg.get("atom_runs"))?;
+            let ao = parse_u64_array(msg.get("atom_order"));
+            let sr = parse_order_runs_field(msg.get("screen_runs"))?;
+            let so = parse_u64_array(msg.get("screen_order"));
+            (ar, ao, sr, so)
+        };
+
+        let mut decoded_atoms = Vec::with_capacity(raw_atoms.len());
+        for row in raw_atoms {
+            decoded_atoms.push(self.decode_atom_row(row, ac)?);
+        }
+        let mut decoded_screen = Vec::with_capacity(raw_screen.len());
+        for row in raw_screen {
+            decoded_screen.push(self.decode_screen_row(row, ac)?);
+        }
+
+        let (atoms, screen) = if !is_delta {
+            (decoded_atoms, decoded_screen)
+        } else {
+            let poses = parse_poses(msg.get("poses"))?;
+            self.build_delta_rows_direct(
+                atom_runs.as_ref(),
+                &atom_order,
+                decoded_atoms,
+                &poses,
+                screen_runs.as_ref(),
+                &screen_order,
+                decoded_screen,
+            )?
+        };
+
+        let view = self.finish_json_decoded_view(msg, is_delta, atoms, screen);
+        Ok(self.commit_shared_view(view))
+    }
+
     /// Decode a raw JSON `"view"` or `"view_delta"` message in wire order, updating
     /// internal appearance/layer dictionaries and returning the reconstructed view.
     pub fn decode_view_json(&mut self, msg: &Value) -> Result<DecodedView, DeltaError> {
+        self.materialize_owned_from_shared();
         let tag = msg
             .get("t")
             .and_then(Value::as_str)
@@ -326,11 +539,16 @@ impl ViewAppearances {
         } else {
             let atom_runs = parse_order_runs_field(msg.get("atom_runs"))?;
             let atom_order = parse_u64_array(msg.get("atom_order"));
-            self.atom_ids = expand_order(&self.atom_ids, atom_runs.as_ref(), &atom_order)?;
+            if !matches!(atom_runs, Some(None)) {
+                self.atom_ids = expand_order(&self.atom_ids, atom_runs.as_ref(), &atom_order)?;
+            }
 
             let screen_runs = parse_order_runs_field(msg.get("screen_runs"))?;
             let screen_order = parse_u64_array(msg.get("screen_order"));
-            self.screen_ids = expand_order(&self.screen_ids, screen_runs.as_ref(), &screen_order)?;
+            if !matches!(screen_runs, Some(None)) {
+                self.screen_ids =
+                    expand_order(&self.screen_ids, screen_runs.as_ref(), &screen_order)?;
+            }
         }
 
         let mut decoded_atoms = Vec::with_capacity(raw_atoms.len());
@@ -367,6 +585,20 @@ impl ViewAppearances {
             )?;
         }
 
+        let atoms = self.current_atoms.clone();
+        let screen = self.current_screen.clone();
+        Ok(self
+            .finish_json_decoded_view(msg, is_delta, atoms, screen)
+            .with_fractional_eye())
+    }
+
+    fn finish_json_decoded_view(
+        &mut self,
+        msg: &Value,
+        is_delta: bool,
+        atoms: Vec<AtomRow>,
+        screen: Vec<ScreenObjRow>,
+    ) -> DecodedView {
         let edge_guard = parse_u64_array(msg.get("edgeGuard"));
         let edge_forget = parse_edge_forget(msg.get("edgeForget"));
         self.set_edge_updates(edge_guard, edge_forget);
@@ -409,7 +641,7 @@ impl ViewAppearances {
             .and_then(|v| serde_json::from_value::<Vec<AnimTrack>>(v.clone()).ok())
             .filter(|tracks| !tracks.is_empty());
 
-        Ok(DecodedView {
+        DecodedView {
             is_delta,
             mob_id: msg.get("mobId").and_then(json_as_u64),
             eye_id: msg.get("eyeId").and_then(json_as_u64),
@@ -456,10 +688,9 @@ impl ViewAppearances {
             wt: msg.get("wt").and_then(Value::as_f64),
             tl: msg.get("tl").and_then(Value::as_f64).unwrap_or(0.5),
             pipeline: msg.get("pipeline").and_then(Value::as_bool).unwrap_or(true),
-            atoms: self.current_atoms.clone(),
-            screen: self.current_screen.clone(),
+            atoms,
+            screen,
         }
-        .with_fractional_eye())
     }
 
     fn decode_atom_row(&mut self, row: &Value, ac: bool) -> Result<AtomRow, DeltaError> {
@@ -473,7 +704,7 @@ impl ViewAppearances {
         let x = json_as_i64(&arr[1]).unwrap_or(0) as i32;
         let y = json_as_i64(&arr[2]).unwrap_or(0) as i32;
         let rank = json_as_u64(&arr[3]).unwrap_or(0) as u8;
-        let name = arr[4].as_str().unwrap_or("").into();
+        let name = self.intern_opt_str(arr[4].as_str().unwrap_or(""));
         let mut app = if ac {
             self.resolve_appearance(&arr[5])?
         } else {
@@ -517,8 +748,8 @@ impl ViewAppearances {
             return Err(DeltaError::InvalidMessage("screen row shorter than 4 fields"));
         }
         let id = json_as_u64(&arr[0]).ok_or(DeltaError::InvalidMessage("screen row missing id"))?;
-        let screen_loc = arr[1].as_str().unwrap_or("").into();
-        let name = arr[2].as_str().unwrap_or("").into();
+        let screen_loc = self.intern_opt_str(arr[1].as_str().unwrap_or(""));
+        let name = self.intern_opt_str(arr[2].as_str().unwrap_or(""));
         let app = if ac {
             self.resolve_appearance(&arr[3])?
         } else {
@@ -712,6 +943,251 @@ pub fn apply_rows<T: HasObjectId + Clone>(
                 .ok_or(DeltaError::UnknownObjectId(*id))
         })
         .collect()
+}
+
+/// Single-pass direct `OrderRun` row reconstruction reading from an immutable previous slice
+/// (typically held inside `Arc<DecodedView>`) without hashing unchanged ranges or staging
+/// through an intermediate pool + second `to_vec()` copy.
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_rows_direct_runs<T: HasObjectId + Clone>(
+    prev: &[T],
+    unpatched: Option<(usize, &T)>,
+    runs: Option<&Option<Vec<OrderRun>>>,
+    legacy: &[u64],
+    changes: Vec<T>,
+    scratch_changed: &mut HashMap<u64, usize>,
+    scratch_indices: &mut HashMap<u64, usize>,
+) -> Result<Vec<T>, DeltaError> {
+    use dmrun_client_core::view_delta::MAX_ORDER_IDS;
+
+    #[inline]
+    fn prev_at<'a, T>(prev: &'a [T], unpatched: Option<(usize, &'a T)>, idx: usize) -> &'a T {
+        if let Some((ui, row)) = unpatched {
+            if idx == ui {
+                return row;
+            }
+        }
+        &prev[idx]
+    }
+
+    match runs {
+        Some(None) => {
+            if prev.len() > MAX_ORDER_IDS {
+                return Err(DeltaError::InvalidMessage("view order too large"));
+            }
+            if changes.is_empty() {
+                let mut out = prev.to_vec();
+                if let Some((ui, row)) = unpatched {
+                    if ui < out.len() {
+                        out[ui] = row.clone();
+                    }
+                }
+                return Ok(out);
+            }
+            if changes.len() <= 16 {
+                let mut dedup: Vec<T> = Vec::with_capacity(changes.len());
+                for ch in changes {
+                    let cid = ch.object_id();
+                    if let Some(existing) = dedup.iter_mut().find(|r| r.object_id() == cid) {
+                        *existing = ch;
+                    } else {
+                        dedup.push(ch);
+                    }
+                }
+                let mut out: Vec<T> = Vec::with_capacity(prev.len());
+                for i in 0..prev.len() {
+                    let row = prev_at(prev, unpatched, i);
+                    let rid = row.object_id();
+                    if let Some(ch) = dedup.iter().find(|r| r.object_id() == rid) {
+                        out.push(ch.clone());
+                    } else {
+                        out.push(row.clone());
+                    }
+                }
+                return Ok(out);
+            }
+            scratch_changed.clear();
+            let mut changed_pool: Vec<Option<T>> = Vec::with_capacity(changes.len());
+            for (idx, row) in changes.into_iter().enumerate() {
+                scratch_changed.insert(row.object_id(), idx);
+                changed_pool.push(Some(row));
+            }
+            let changed_len = changed_pool.len();
+            let mut out: Vec<T> = Vec::with_capacity(prev.len());
+            for i in 0..prev.len() {
+                let row = prev_at(prev, unpatched, i);
+                if let Some(slot) = scratch_changed.get_mut(&row.object_id()) {
+                    let picked = if *slot >= changed_len {
+                        out[*slot - changed_len].clone()
+                    } else {
+                        changed_pool[*slot].take().unwrap()
+                    };
+                    *slot = changed_len + out.len();
+                    out.push(picked);
+                } else {
+                    out.push(row.clone());
+                }
+            }
+            scratch_changed.clear();
+            Ok(out)
+        }
+        Some(Some(run_list)) => {
+            let mut total = 0usize;
+            for &run in run_list {
+                let len = match run {
+                    OrderRun::Id(_) => 1,
+                    OrderRun::Range { start, len } => {
+                        if len == 0 || len > prev.len().saturating_sub(start) {
+                            return Err(DeltaError::InvalidOrderRange {
+                                start,
+                                len,
+                                previous_len: prev.len(),
+                            });
+                        }
+                        len
+                    }
+                };
+                total = total
+                    .checked_add(len)
+                    .filter(|&n| n <= MAX_ORDER_IDS)
+                    .ok_or(DeltaError::InvalidMessage("view order too large"))?;
+            }
+
+            scratch_changed.clear();
+            let mut changed_pool: Vec<Option<T>> = Vec::with_capacity(changes.len());
+            for (idx, row) in changes.into_iter().enumerate() {
+                scratch_changed.insert(row.object_id(), idx);
+                changed_pool.push(Some(row));
+            }
+            let changed_len = changed_pool.len();
+
+            // Fast check: only build `scratch_indices` over `prev` if some `OrderRun::Id`
+            // references an existing row from `prev` rather than a newly supplied `changed` row.
+            let mut need_prev_index = false;
+            for &run in run_list {
+                if let OrderRun::Id(id) = run {
+                    if !scratch_changed.contains_key(&id) {
+                        need_prev_index = true;
+                        break;
+                    }
+                }
+            }
+            if need_prev_index {
+                scratch_indices.clear();
+                if scratch_indices.capacity() < prev.len() {
+                    scratch_indices.reserve(prev.len() - scratch_indices.capacity());
+                }
+                for (i, row) in prev.iter().enumerate() {
+                    scratch_indices.insert(row.object_id(), i);
+                }
+                for &run in run_list {
+                    if let OrderRun::Id(id) = run {
+                        if !scratch_changed.contains_key(&id) && !scratch_indices.contains_key(&id)
+                        {
+                            scratch_indices.clear();
+                            scratch_changed.clear();
+                            return Err(DeltaError::UnknownObjectId(id));
+                        }
+                    }
+                }
+            }
+
+            let mut out: Vec<T> = Vec::new();
+            out.try_reserve_exact(total)
+                .map_err(|_| DeltaError::InvalidMessage("view order too large"))?;
+            for &run in run_list {
+                match run {
+                    OrderRun::Id(id) => {
+                        if let Some(slot) = scratch_changed.get_mut(&id) {
+                            let picked = if *slot >= changed_len {
+                                out[*slot - changed_len].clone()
+                            } else {
+                                changed_pool[*slot].take().unwrap()
+                            };
+                            *slot = changed_len + out.len();
+                            out.push(picked);
+                        } else {
+                            let pi = scratch_indices[&id];
+                            out.push(prev_at(prev, unpatched, pi).clone());
+                        }
+                    }
+                    OrderRun::Range { start, len } => {
+                        let range_has_unpatched = unpatched
+                            .is_some_and(|(ui, _)| ui >= start && ui < start + len);
+                        if scratch_changed.is_empty() && !range_has_unpatched {
+                            out.extend_from_slice(&prev[start..start + len]);
+                        } else {
+                            for i in start..start + len {
+                                let row = prev_at(prev, unpatched, i);
+                                if !scratch_changed.is_empty() {
+                                    if let Some(slot) = scratch_changed.get_mut(&row.object_id()) {
+                                        let picked = if *slot >= changed_len {
+                                            out[*slot - changed_len].clone()
+                                        } else {
+                                            changed_pool[*slot].take().unwrap()
+                                        };
+                                        *slot = changed_len + out.len();
+                                        out.push(picked);
+                                        continue;
+                                    }
+                                }
+                                out.push(row.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            scratch_changed.clear();
+            if need_prev_index {
+                scratch_indices.clear();
+            }
+            Ok(out)
+        }
+        None => {
+            if legacy.len() > MAX_ORDER_IDS {
+                return Err(DeltaError::InvalidMessage("view order too large"));
+            }
+            scratch_indices.clear();
+            let total_entries = prev.len().saturating_add(changes.len());
+            if scratch_indices.capacity() < total_entries {
+                scratch_indices.reserve(total_entries - scratch_indices.capacity());
+            }
+            for (i, row) in prev.iter().enumerate() {
+                scratch_indices.insert(row.object_id(), i);
+            }
+            let prev_len = prev.len();
+            let mut changed_pool: Vec<Option<T>> = Vec::with_capacity(changes.len());
+            for (j, row) in changes.into_iter().enumerate() {
+                scratch_indices.insert(row.object_id(), prev_len + j);
+                changed_pool.push(Some(row));
+            }
+            for id in legacy {
+                if !scratch_indices.contains_key(id) {
+                    scratch_indices.clear();
+                    return Err(DeltaError::UnknownObjectId(*id));
+                }
+            }
+            let combined_len = prev_len + changed_pool.len();
+            let mut out: Vec<T> = Vec::new();
+            out.try_reserve_exact(legacy.len())
+                .map_err(|_| DeltaError::InvalidMessage("view order too large"))?;
+            for id in legacy {
+                let slot = scratch_indices.get_mut(id).unwrap();
+                let picked = if *slot >= combined_len {
+                    out[*slot - combined_len].clone()
+                } else if *slot < prev_len {
+                    prev_at(prev, unpatched, *slot).clone()
+                } else {
+                    let row = changed_pool[*slot - prev_len].take().unwrap();
+                    *slot = combined_len + out.len();
+                    row
+                };
+                out.push(picked);
+            }
+            scratch_indices.clear();
+            Ok(out)
+        }
+    }
 }
 
 fn apply_owned_rows_with_scratch<T: HasObjectId + Clone>(
@@ -1157,5 +1633,175 @@ mod tests {
         assert_eq!(v3.atoms[2].x, 14);
         assert_eq!(v3.atoms[2].app.step, Some([2.0, -1.0]));
         assert_eq!(state.scratch_indices.capacity(), idx_cap);
+    }
+
+    #[test]
+    fn shared_arc_delta_row_sharing_preserves_exact_decoded_view_equality() {
+        use crate::protocol::binary::{
+            DmrbAppRef, DmrbAtomSpec, DmrbFrameSpec, DmrbOrderSpec, DmrbScreenSpec,
+            decode_dmrb_frame, decode_dmrb_frame_shared, encode_dmrb_frame,
+        };
+
+        let floor_app = App {
+            i: Some("icons/turf/floors.dmi".into()),
+            s: Some("floor".into()),
+            p: Some(-4),
+            l: Some(2.0),
+            ..Default::default()
+        };
+        let mob_app = App {
+            i: Some("icons/mob/human.dmi".into()),
+            s: Some("human".into()),
+            d: Some(2),
+            p: Some(-4),
+            l: Some(4.0),
+            x: Some(0.0),
+            y: Some(0.0),
+            ..Default::default()
+        };
+        let hud_app = App {
+            i: Some("icons/hud.dmi".into()),
+            s: Some("btn".into()),
+            p: Some(20),
+            ..Default::default()
+        };
+
+        let mk_atom_spec = |id: u64, x: i32, y: i32, rank: u8, name: &str, app: App| DmrbAtomSpec {
+            id,
+            x,
+            y,
+            rank,
+            name: name.into(),
+            app: DmrbAppRef::Inline(app),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+
+        // Frame 1: Full DMRB with 4 atoms + 1 screen object.
+        let full_spec = DmrbFrameSpec {
+            is_delta: false,
+            cx: 10,
+            cy: 10,
+            cz: Some(2),
+            rx: 7,
+            ry: 7,
+            wt: Some(50.0),
+            tl: 0.5,
+            pipeline: true,
+            mob_id: Some(100),
+            eye_id: Some(100),
+            atoms: vec![
+                mk_atom_spec(1, 9, 10, 0, "", floor_app.clone()),
+                mk_atom_spec(2, 10, 10, 0, "floor", floor_app.clone()),
+                mk_atom_spec(3, 11, 10, 0, "floor", floor_app.clone()),
+                mk_atom_spec(100, 10, 10, 2, "Crew", mob_app.clone()),
+            ],
+            screen: vec![DmrbScreenSpec {
+                id: 9001,
+                screen_loc: "1,1".into(),
+                name: "hud".into(),
+                app: DmrbAppRef::Inline(hud_app.clone()),
+            }],
+            ..Default::default()
+        };
+        let full_pkt = encode_dmrb_frame(&full_spec, false).unwrap();
+
+        // Frame 2: Delta step east: drops id=1, keeps range [1..3] (ids 2,3,100), adds id=4,
+        // updates id=100 via PoseDelta, omits screen (unchanged!).
+        let delta_spec = DmrbFrameSpec {
+            is_delta: true,
+            cx: 11,
+            cy: 10,
+            cz: Some(2),
+            rx: 7,
+            ry: 7,
+            wt: Some(50.5),
+            tl: 0.5,
+            pipeline: true,
+            mob_id: Some(100),
+            eye_id: Some(100),
+            atoms: vec![mk_atom_spec(4, 12, 10, 0, "", floor_app.clone())],
+            poses: vec![PoseDelta {
+                id: 100,
+                x: 11,
+                y: 10,
+                sx: 0.0,
+                sy: 0.0,
+                dir: 4,
+                glide: 8.0,
+            }],
+            atom_order: DmrbOrderSpec::Runs(vec![
+                OrderRun::Range { start: 1, len: 3 },
+                OrderRun::Id(4),
+            ]),
+            screen_order: DmrbOrderSpec::Unchanged,
+            ..Default::default()
+        };
+        let delta_pkt = encode_dmrb_frame(&delta_spec, false).unwrap();
+
+        let mut owned_apps = ViewAppearances::new();
+        let mut shared_apps = ViewAppearances::new();
+
+        let owned_v1 = decode_dmrb_frame(&full_pkt, &mut owned_apps).unwrap();
+        let shared_v1 = decode_dmrb_frame_shared(&full_pkt, &mut shared_apps).unwrap();
+        assert_eq!(owned_v1.atoms, shared_v1.atoms);
+        assert_eq!(owned_v1.screen, shared_v1.screen);
+
+        let owned_v2 = decode_dmrb_frame(&delta_pkt, &mut owned_apps).unwrap();
+        let shared_v2 = decode_dmrb_frame_shared(&delta_pkt, &mut shared_apps).unwrap();
+        assert_eq!(owned_v2.atoms, shared_v2.atoms);
+        assert_eq!(owned_v2.screen, shared_v2.screen);
+        assert_eq!(owned_v2.eye_step_frac, shared_v2.eye_step_frac);
+        // Unchanged atoms & screen share exact Arc<App> and Arc<str> allocations across deltas!
+        assert!(Arc::ptr_eq(&shared_v1.atoms[1].app, &shared_v2.atoms[0].app));
+        assert!(Arc::ptr_eq(&shared_v1.atoms[1].name, &shared_v2.atoms[0].name));
+        assert!(Arc::ptr_eq(&shared_v1.screen[0].app, &shared_v2.screen[0].app));
+        assert!(Arc::ptr_eq(
+            &shared_v1.screen[0].screen_loc,
+            &shared_v2.screen[0].screen_loc
+        ));
+        // Empty names share the interned empty Arc<str> (0 heap allocs for nameless turfs!).
+        assert!(Arc::ptr_eq(&shared_v1.atoms[0].name, &shared_v2.atoms[3].name));
+
+        // JSON shared vs owned delta parity as well.
+        let mut json_owned = ViewAppearances::new();
+        let mut json_shared = ViewAppearances::new();
+        let j_full = serde_json::json!({
+            "t": "view",
+            "cx": 10, "cy": 10, "rx": 5, "ry": 5,
+            "mobId": 10, "eyeId": 10, "eyeStepFrac": [8.0, 0.0],
+            "atoms": [
+                [1, 9, 10, 0, "", { "i": "t.dmi" }],
+                [2, 10, 10, 0, "floor", { "i": "t.dmi" }],
+                [10, 10, 10, 2, "mob", { "i": "m.dmi", "x": 0.0, "y": 0.0 }]
+            ],
+            "screen": [[50, "1,1", "btn", { "i": "h.dmi" }]]
+        });
+        let j_delta = serde_json::json!({
+            "t": "view_delta",
+            "cx": 11, "cy": 10, "rx": 5, "ry": 5,
+            "mobId": 10, "eyeId": 10, "eyeStepFrac": [0.0, 0.0],
+            "atom_runs": [[1, 2], 3],
+            "atoms": [[3, 11, 10, 0, "", { "i": "t.dmi" }]],
+            "poses": [[10, 11, 10, 0.0, 0.0, 4, 8.0]],
+            "screen_runs": null,
+            "screen": []
+        });
+        let jo1 = json_owned.decode_view_json(&j_full).unwrap();
+        let js1 = json_shared.decode_view_json_shared(&j_full).unwrap();
+        assert_eq!(jo1.atoms, js1.atoms);
+        assert_eq!(jo1.screen, js1.screen);
+
+        let jo2 = json_owned.decode_view_json(&j_delta).unwrap();
+        let js2 = json_shared.decode_view_json_shared(&j_delta).unwrap();
+        assert_eq!(jo2.atoms, js2.atoms);
+        assert_eq!(jo2.screen, js2.screen);
+        assert!(Arc::ptr_eq(&js1.atoms[1].app, &js2.atoms[0].app));
+        assert!(Arc::ptr_eq(&js1.atoms[0].name, &js2.atoms[2].name));
+        assert!(Arc::ptr_eq(&js1.screen[0].app, &js2.screen[0].app));
     }
 }

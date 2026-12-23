@@ -537,7 +537,7 @@ fn ws_view_bin_negotiation_handles_dmrb_and_falls_back_to_json_delta() {
     while std::time::Instant::now() < deadline && got_bin_view.is_none() {
         for ev in handle_bin.poll_events() {
             if let SessionEvent::View(v) = ev {
-                got_bin_view = Some(*v);
+                got_bin_view = Some(std::sync::Arc::unwrap_or_clone(v));
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -582,7 +582,7 @@ fn ws_view_bin_negotiation_handles_dmrb_and_falls_back_to_json_delta() {
     while std::time::Instant::now() < deadline && got_fb_view.is_none() {
         for ev in handle_fb.poll_events() {
             if let SessionEvent::View(v) = ev {
-                got_fb_view = Some(*v);
+                got_fb_view = Some(std::sync::Arc::unwrap_or_clone(v));
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -1145,7 +1145,7 @@ fn live_dmrun_server_view_bin_e2e_matches_json_delta_and_measures_wire_bytes() {
                             self.full_wire_bytes = self.pending_wire;
                         }
                         self.pending_wire = 0;
-                        self.views.push(*v);
+                        self.views.push(std::sync::Arc::unwrap_or_clone(v));
                     }
                     SessionEvent::ChatOutput { .. } => self.chat_count += 1,
                     SessionEvent::Verbs(v) => {

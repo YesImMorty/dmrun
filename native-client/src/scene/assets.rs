@@ -68,6 +68,7 @@ fn contains_hex_content_hash(path: &str) -> bool {
     })
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn is_windows_defender_rename_error(raw_os_error: Option<i32>) -> bool {
     matches!(raw_os_error, Some(5) | Some(32))
 }

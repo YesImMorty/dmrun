@@ -158,6 +158,9 @@ pub(super) struct SceneGridScratch {
     pub cached: Option<RadianceSceneGrid>,
     pub cached_cpu_key: Option<u64>,
     pub cached_gi_view_key: Option<u64>,
+    pub cached_gi_glide_key: Option<u64>,
+    pub cached_gi_tile: (i32, i32),
+    pub cached_gi_lights_hash: u64,
     pub cached_gi_time_ms: f64,
     pub cached_gi_camera_px: [f32; 2],
 }

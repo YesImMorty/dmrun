@@ -1,5 +1,5 @@
 use crate::protocol::address::{ServerEndpoint, WsConnectOptions};
-use crate::protocol::binary::{decode_dmrb_frame, dmrb_inflated_len, is_dmrb_frame};
+use crate::protocol::binary::{decode_dmrb_frame_shared, dmrb_inflated_len, is_dmrb_frame};
 use crate::protocol::deflate::SyncDeflateDecoder;
 use crate::protocol::delta::{DecodedView, ViewAppearances};
 use crate::protocol::types::{
@@ -268,7 +268,7 @@ pub enum SessionEvent {
     Connecting(String),
     Connected { url: String, compressed: bool },
     Disconnected(String),
-    View(Box<DecodedView>),
+    View(Arc<DecodedView>),
     /// Optional full frame immediately preceding its resolved View. Deltas
     /// are recorded after reconstruction to remain seekable after eviction.
     PovKeyframe(Arc<[u8]>),
@@ -835,7 +835,7 @@ async fn run_ws_loop(
                         let wire_len = bin.len();
                         // Direct `DMRB` v1 compact binary view frame (starts with `b"DMRB"`).
                         if is_dmrb_frame(&bin) {
-                            match decode_dmrb_frame(&bin, &mut appearances) {
+                            match decode_dmrb_frame_shared(&bin, &mut appearances) {
                                 Ok(view) => {
                                     binary_view_active.store(true, Ordering::Relaxed);
                                     let _ = ev_tx.send(SessionEvent::TrafficBytes {
@@ -845,7 +845,7 @@ async fn run_ws_loop(
                                     if !view.is_delta && capture.load(Ordering::Relaxed){
                                         let _=ev_tx.send(SessionEvent::PovKeyframe(Arc::from(bin.as_ref()))).await;
                                     }
-                                    let _ = ev_tx.send_at(recv_at, SessionEvent::View(Box::new(view))).await;
+                                    let _ = ev_tx.send_at(recv_at, SessionEvent::View(view)).await;
                                     publish_view_edges(&appearances, &last_edges, &ev_tx).await;
                                     continue;
                                 }
@@ -870,7 +870,7 @@ async fn run_ws_loop(
                             Ok(bytes) => {
                                 // Also support `DMRB` frames tunneled inside persistent DEFLATE stream.
                                 if is_dmrb_frame(bytes) {
-                                    match decode_dmrb_frame(bytes, &mut appearances) {
+                                    match decode_dmrb_frame_shared(bytes, &mut appearances) {
                                         Ok(view) => {
                                             binary_view_active.store(true, Ordering::Relaxed);
                                             let inflated_len = bytes.len();
@@ -888,7 +888,7 @@ async fn run_ws_loop(
                                             if let Some(kf) = keyframe_bytes {
                                                 let _ = ev_tx.send(SessionEvent::PovKeyframe(kf)).await;
                                             }
-                                            let _ = ev_tx.send_at(recv_at, SessionEvent::View(Box::new(view))).await;
+                                            let _ = ev_tx.send_at(recv_at, SessionEvent::View(view)).await;
                                             publish_view_edges(&appearances, &last_edges, &ev_tx).await;
                                             continue;
                                         }
@@ -966,9 +966,9 @@ async fn run_ws_loop(
                 let packet = ServerPacket::from_value(raw_val);
 
                 match packet {
-                    ServerPacket::RawView(raw) => match appearances.decode_view_json(&raw) {
+                    ServerPacket::RawView(raw) => match appearances.decode_view_json_shared(&raw) {
                         Ok(view) => {
-                            let _ = ev_tx.send_at(recv_at, SessionEvent::View(Box::new(view))).await;
+                            let _ = ev_tx.send_at(recv_at, SessionEvent::View(view)).await;
                             publish_view_edges(&appearances, &last_edges, &ev_tx).await;
                         }
                         Err(e) => {

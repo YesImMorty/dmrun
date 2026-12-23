@@ -3201,7 +3201,7 @@ impl Player {
                 tl: v.tl,
             },
         );
-        out.insert(1, SessionEvent::View(Box::new(v)));
+        out.insert(1, SessionEvent::View(std::sync::Arc::new(v)));
         if seek {
             if let Some((active, panels)) = self.world.statpanels.clone() {
                 out.push(SessionEvent::StatPanels { active, panels });

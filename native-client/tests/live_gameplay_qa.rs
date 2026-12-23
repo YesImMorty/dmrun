@@ -182,7 +182,7 @@ fn drain_events(
                 ctx.camera.on_view(&view, now_ms);
                 ctx.workspace.set_server_tl(view.tl);
                 ctx.audio.update_acoustic_grid(&view);
-                ctx.current_view = Some(*view);
+                ctx.current_view = Some(std::sync::Arc::unwrap_or_clone(view));
                 ctx.view_rev = ctx.view_rev.wrapping_add(1);
             }
             SessionEvent::Clock { wt, tl } => {

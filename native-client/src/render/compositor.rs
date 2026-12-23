@@ -1,4 +1,7 @@
-use crate::protocol::{App, AppearanceFilter, AtomRow, DecodedView, FlickMsg, WireColor};
+use crate::protocol::{
+    App, AppearanceFilter, AtomRow, DecodedView, FlickMsg, ThresholdValue, WireColor,
+    WireColorEntry,
+};
 use crate::render::SHADERS_WGSL;
 use crate::render::atlas::{
     AtlasRegion, GpuMegaAtlas, MEGA_ATLAS_SIZE, max_atlas_layers_for_tier_and_vram,
@@ -32,7 +35,7 @@ use crate::render::sprite_particles::{
     EmittedParticleQuad, FALLBACK_PARTICLE_DOT_KEY, SpriteParticleManager,
     generate_fallback_particle_dot_rgba,
 };
-use crate::scene::animate_state::app_has_active_animation;
+use crate::scene::animate_state::sample_core_tracks_for_app;
 use crate::scene::camera::{SEE_TURFS, is_full_xray};
 use crate::scene::dmi::{
     DmiTimelineTracker, MOVEMENT_STATE_PREFIX, dir_to_slot, lookup_state,
@@ -393,6 +396,7 @@ struct PlaneGroupItem {
     items: Vec<PlaneDrawItem>,
 }
 
+#[derive(Clone)]
 struct ParticleAnchorEntry {
     atom_id: u64,
     tx: i32,
@@ -462,6 +466,20 @@ struct OpSortKey {
 impl OpSortKey {
     #[inline]
     fn from_op(op: &DrawOp) -> Self {
+        Self {
+            plane: op.plane,
+            layer: op.layer,
+            stack_seq: op.stack_seq,
+            sub: op.sub,
+            screen: op.screen,
+            side_y: op.side_y,
+            side_row: op.side_row,
+            seq: op.seq,
+        }
+    }
+
+    #[inline]
+    fn from_static_op(op: &StaticOpEntry) -> Self {
         Self {
             plane: op.plane,
             layer: op.layer,
@@ -579,14 +597,14 @@ enum PreparedStaticKind {
         composed_cm: Option<ColorRun>,
         transform: Option<Affine2D>,
         filters: Vec<AppearanceFilter>,
-        target: Option<String>,
+        target: Option<Arc<str>>,
         icon_size: Option<[f32; 2]>,
     },
     Sprite {
         cached_op_idx: usize,
         id: u64,
-        icon: String,
-        state: String,
+        icon: Arc<str>,
+        state: Arc<str>,
         dir: u8,
         tx: i32,
         ty: i32,
@@ -604,8 +622,8 @@ enum PreparedStaticKind {
         alpha_bits: u32,
         blend_bucket: u8,
         group: Option<u64>,
-        target: Option<String>,
-        dmi_anim: Option<Box<PreparedDmiAnim>>,
+        target: Option<Arc<str>>,
+        dmi_anim: Option<Arc<PreparedDmiAnim>>,
         has_movement_state: bool,
         has_finite_loop: bool,
         oversized_sheet: bool,
@@ -617,7 +635,7 @@ enum PreparedStaticKind {
         px: f32,
         py: f32,
         abs: Option<[f32; 2]>,
-        source_target: String,
+        source_target: Arc<str>,
         blend: u8,
         alpha: f32,
         composed_cm: Option<ColorRun>,
@@ -633,6 +651,570 @@ enum PreparedStaticKind {
     Empty {
         group: Option<u64>,
     },
+}
+
+/// Bounded `Arc<str>` interner for compositor-local icon paths, DMI states, and render target names.
+/// Eliminates thousands of per-delta `String` heap allocations across `rebuild_view_partition`
+/// and `rebuild_prepared_static`.
+struct StrInterner {
+    empty: Arc<str>,
+    table: HashSet<Arc<str>>,
+}
+
+impl StrInterner {
+    fn new() -> Self {
+        Self {
+            empty: Arc::from(""),
+            table: HashSet::with_capacity(512),
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, s: &str) -> Arc<str> {
+        if s.is_empty() {
+            return Arc::clone(&self.empty);
+        }
+        if let Some(existing) = self.table.get(s) {
+            return Arc::clone(existing);
+        }
+        if self.table.len() >= 8192 {
+            self.table.clear();
+        }
+        let arc: Arc<str> = Arc::from(s);
+        self.table.insert(Arc::clone(&arc));
+        arc
+    }
+
+    #[inline]
+    fn intern_opt(&mut self, s: Option<&str>) -> Option<Arc<str>> {
+        s.map(|v| self.intern(v))
+    }
+
+    fn clear(&mut self) {
+        self.table.clear();
+    }
+}
+
+/// Pre-baked GPU cell metadata cached alongside a static op template so ~93% unchanged atoms
+/// across adjacent 1-tile steps copy their `PreparedStaticKind::Sprite` in O(1) without
+/// `icon_to_sheet`, `mega_atlas.get_region`, `lookup_state`, or `String` allocations.
+#[derive(Clone)]
+struct CachedBakedSprite {
+    sheet_idx: usize,
+    sheet_serial: u64,
+    atlas_layer: u32,
+    atlas_gen: u64,
+    static_uv: [f32; 4],
+    size: [f32; 2],
+    dmi_anim: Option<Arc<PreparedDmiAnim>>,
+    has_movement_state: bool,
+    has_finite_loop: bool,
+    oversized_sheet: bool,
+    is_empty: bool,
+}
+
+/// Compositor-private flattened static op using interned `Arc<str>` strings, pre-parsed
+/// color runs/tints, and an optional cached GPU sprite bake reused across `view_rev`s.
+#[derive(Clone)]
+struct StaticOpEntry {
+    id: u64,
+    icon: Arc<str>,
+    state: Arc<str>,
+    dir: u8,
+    plane: i32,
+    layer: f32,
+    stack_seq: u64,
+    sub: f64,
+    seq: u64,
+    tx: i32,
+    ty: i32,
+    px: f32,
+    py: f32,
+    side_y: Option<f32>,
+    side_phys_y: Option<f32>,
+    side_row: Option<i32>,
+    alpha: f32,
+    blend: u8,
+    source: Option<Arc<str>>,
+    target: Option<Arc<str>>,
+    transform: Option<Affine2D>,
+    abs: Option<[f32; 2]>,
+    screen: bool,
+    filters: Option<Arc<[AppearanceFilter]>>,
+    group: Option<u64>,
+    parent_group: Option<u64>,
+    group_anchor: bool,
+    sprite_tint_rgba: u32,
+    sprite_cm: Option<ColorRun>,
+    group_or_relay_cm: Option<ColorRun>,
+    cached_bake: Option<CachedBakedSprite>,
+    cache_slot: u32,
+    cache_op_idx: u16,
+}
+
+impl StaticOpEntry {
+    fn from_draw_op(op: DrawOp, interner: &mut StrInterner) -> Self {
+        let (sprite_tint_rgba, sprite_cm, group_or_relay_cm) =
+            if op.group_anchor || op.source.is_some() {
+                (0xFFFF_FFFF, None, ColorRun::parse(&op.colors))
+            } else {
+                let (tint, cm) = prebake_sprite_color(&op.colors);
+                (tint, cm, None)
+            };
+        let icon = interner.intern(&op.icon);
+        let state = interner.intern(&op.state);
+        let source = interner.intern_opt(op.source.as_deref());
+        let target = interner.intern_opt(op.target.as_deref());
+        let filters = op.filters.map(Arc::<[AppearanceFilter]>::from);
+        Self {
+            id: op.id,
+            icon,
+            state,
+            dir: op.dir,
+            plane: op.plane,
+            layer: op.layer,
+            stack_seq: op.stack_seq,
+            sub: op.sub,
+            seq: op.seq,
+            tx: op.tx,
+            ty: op.ty,
+            px: op.px,
+            py: op.py,
+            side_y: op.side_y,
+            side_phys_y: op.side_phys_y,
+            side_row: op.side_row,
+            alpha: op.alpha,
+            blend: op.blend,
+            source,
+            target,
+            transform: op.transform,
+            abs: op.abs,
+            screen: op.screen,
+            filters,
+            group: op.group,
+            parent_group: op.parent_group,
+            group_anchor: op.group_anchor,
+            sprite_tint_rgba,
+            sprite_cm,
+            group_or_relay_cm,
+            cached_bake: None,
+            cache_slot: u32::MAX,
+            cache_op_idx: 0,
+        }
+    }
+
+    #[inline]
+    fn overlap_key(&self) -> SideMapOverlapKey {
+        SideMapOverlapKey {
+            plane: self.plane,
+            layer: self.layer,
+            screen: self.screen,
+            side_y: self.side_y,
+            side_phys_y: self.side_phys_y,
+            vis_x: (self.tx as f32) * 32.0 + self.px,
+            vis_y: (self.ty as f32) * 32.0 + self.py,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StaticAtomCacheKey {
+    id: u64,
+    app_ptr: usize,
+    x: i32,
+    y: i32,
+    rank: u8,
+    loc: Option<u64>,
+    anchor_x_bits: Option<u32>,
+    anchor_y_bits: Option<u32>,
+    glide_bits: Option<u32>,
+    loc_mouse: Option<u8>,
+    loc_plane: Option<i32>,
+    side_map: bool,
+}
+
+impl StaticAtomCacheKey {
+    #[inline]
+    fn from_atom(atom: &AtomRow, side_map: bool) -> Self {
+        Self {
+            id: atom.id,
+            app_ptr: Arc::as_ptr(&atom.app) as usize,
+            x: atom.x,
+            y: atom.y,
+            rank: atom.rank,
+            loc: atom.loc,
+            anchor_x_bits: atom.anchor_x.map(f32::to_bits),
+            anchor_y_bits: atom.anchor_y.map(f32::to_bits),
+            glide_bits: atom.glide.map(f32::to_bits),
+            loc_mouse: atom.loc_mouse,
+            loc_plane: atom.loc_plane,
+            side_map,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StaticScreenCacheKey {
+    id: u64,
+    app_ptr: usize,
+    screen_loc_ptr: usize,
+    screen_loc_len: usize,
+    cols: i32,
+    rows: i32,
+    is_carrier: bool,
+    plane_id: i32,
+}
+
+impl StaticScreenCacheKey {
+    #[inline]
+    fn from_screen(
+        scr: &crate::protocol::ScreenObjRow,
+        cols: i32,
+        rows: i32,
+        is_carrier: bool,
+        plane_id: i32,
+    ) -> Self {
+        Self {
+            id: scr.id,
+            app_ptr: Arc::as_ptr(&scr.app) as usize,
+            screen_loc_ptr: scr.screen_loc.as_ptr() as usize,
+            screen_loc_len: scr.screen_loc.len(),
+            cols,
+            rows,
+            is_carrier,
+            plane_id,
+        }
+    }
+}
+
+struct CachedStaticAtomEntry {
+    /// Holds a strong reference to the source `Arc<App>` so its heap address cannot be
+    /// freed and reused while this entry lives in `prev_entries`, guaranteeing `app_ptr`
+    /// equality implies exact appearance identity.
+    _pin_app: Arc<App>,
+    _pin_screen_loc: Option<Arc<str>>,
+    ops: Vec<StaticOpEntry>,
+    maptext: Vec<MaptextOp>,
+    particles: Vec<ParticleAnchorEntry>,
+    seq_span: u64,
+}
+
+/// Double-buffered per-atom & per-screen static flattening + pre-bake cache.
+///
+/// Across adjacent 1-tile walk steps (~93% unchanged atoms, ~100% unchanged HUD screen objects),
+/// unchanged entries move straight from `prev_entries` into `entries` with zero re-flattening,
+/// zero `app_has_any_tracks` tree traversal, zero color parsing, zero String heap allocations,
+/// and direct reuse of pre-baked GPU sprite cells! Departed edge tiles are dropped immediately
+/// in `finish_view_rebuild()`.
+struct StaticAtomCache {
+    interner: StrInterner,
+    entries: Vec<Option<CachedStaticAtomEntry>>,
+    atom_map: HashMap<StaticAtomCacheKey, u32>,
+    screen_map: HashMap<StaticScreenCacheKey, u32>,
+    prev_entries: Vec<Option<CachedStaticAtomEntry>>,
+    prev_atom_map: HashMap<StaticAtomCacheKey, u32>,
+    prev_screen_map: HashMap<StaticScreenCacheKey, u32>,
+    tmp_ops: Vec<DrawOp>,
+    tmp_mt: Vec<MaptextOp>,
+    tmp_pa: Vec<ParticleAnchorEntry>,
+    atom_hits: u64,
+    atom_misses: u64,
+    screen_hits: u64,
+    screen_misses: u64,
+    bake_hits: u64,
+    bake_misses: u64,
+}
+
+impl StaticAtomCache {
+    fn new() -> Self {
+        Self {
+            interner: StrInterner::new(),
+            entries: Vec::with_capacity(2048),
+            atom_map: HashMap::with_capacity(2048),
+            screen_map: HashMap::with_capacity(256),
+            prev_entries: Vec::with_capacity(2048),
+            prev_atom_map: HashMap::with_capacity(2048),
+            prev_screen_map: HashMap::with_capacity(256),
+            tmp_ops: Vec::with_capacity(16),
+            tmp_mt: Vec::with_capacity(4),
+            tmp_pa: Vec::with_capacity(4),
+            atom_hits: 0,
+            atom_misses: 0,
+            screen_hits: 0,
+            screen_misses: 0,
+            bake_hits: 0,
+            bake_misses: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.atom_map.clear();
+        self.screen_map.clear();
+        self.prev_entries.clear();
+        self.prev_atom_map.clear();
+        self.prev_screen_map.clear();
+        self.interner.clear();
+    }
+
+    fn begin_view_rebuild(&mut self) {
+        std::mem::swap(&mut self.entries, &mut self.prev_entries);
+        std::mem::swap(&mut self.atom_map, &mut self.prev_atom_map);
+        std::mem::swap(&mut self.screen_map, &mut self.prev_screen_map);
+        self.entries.clear();
+        self.atom_map.clear();
+        self.screen_map.clear();
+    }
+
+    fn finish_view_rebuild(&mut self) {
+        self.prev_entries.clear();
+        self.prev_atom_map.clear();
+        self.prev_screen_map.clear();
+    }
+
+    #[inline]
+    fn emit_entry(
+        entry: &CachedStaticAtomEntry,
+        cache_slot: u32,
+        seq: &mut u64,
+        out_ops: &mut Vec<StaticOpEntry>,
+        out_mt: &mut Vec<MaptextOp>,
+        out_pa: &mut Vec<ParticleAnchorEntry>,
+    ) -> bool {
+        let base_seq = *seq;
+        for (op_idx, tmpl) in entry.ops.iter().enumerate() {
+            let mut op = tmpl.clone();
+            op.seq += base_seq;
+            op.stack_seq += base_seq;
+            op.group = op.group.map(|g| g + base_seq);
+            op.parent_group = op.parent_group.map(|g| g + base_seq);
+            op.cache_slot = cache_slot;
+            op.cache_op_idx = op_idx.min(usize::from(u16::MAX)) as u16;
+            out_ops.push(op);
+        }
+        if !entry.maptext.is_empty() {
+            for tmpl in &entry.maptext {
+                let mut mt = tmpl.clone();
+                mt.stack_seq += base_seq;
+                mt.group = mt.group.map(|g| g + base_seq);
+                mt.after_seq = mt.after_seq.map(|s| s + base_seq);
+                mt.before_seq += base_seq;
+                out_mt.push(mt);
+            }
+        }
+        let had_pa = !entry.particles.is_empty();
+        if had_pa {
+            for tmpl in &entry.particles {
+                let mut pa = tmpl.clone();
+                pa.seq += base_seq;
+                pa.group = pa.group.map(|g| g + base_seq);
+                out_pa.push(pa);
+            }
+        }
+        *seq += entry.seq_span;
+        had_pa
+    }
+
+    /// Try to emit a cached static world atom directly from `prev_entries`.
+    /// Returns `Some(had_particles)` on cache hit, or `None` on cache miss.
+    fn try_reuse_atom(
+        &mut self,
+        key: StaticAtomCacheKey,
+        seq: &mut u64,
+        out_ops: &mut Vec<StaticOpEntry>,
+        out_mt: &mut Vec<MaptextOp>,
+        out_pa: &mut Vec<ParticleAnchorEntry>,
+    ) -> Option<bool> {
+        let &old_slot = self.prev_atom_map.get(&key)?;
+        let entry = self.prev_entries.get_mut(old_slot as usize)?.take()?;
+        let new_slot = self.entries.len() as u32;
+        let had_pa = Self::emit_entry(&entry, new_slot, seq, out_ops, out_mt, out_pa);
+        self.entries.push(Some(entry));
+        self.atom_map.insert(key, new_slot);
+        self.atom_hits = self.atom_hits.wrapping_add(1);
+        Some(had_pa)
+    }
+
+    /// Flatten, cache, and emit a static world atom on cache miss.
+    /// Returns `true` if any particle anchors were collected.
+    fn flatten_and_cache_atom(
+        &mut self,
+        atom: &AtomRow,
+        key: StaticAtomCacheKey,
+        side_map: bool,
+        seq: &mut u64,
+        out_ops: &mut Vec<StaticOpEntry>,
+        out_mt: &mut Vec<MaptextOp>,
+        out_pa: &mut Vec<ParticleAnchorEntry>,
+    ) -> bool {
+        self.tmp_ops.clear();
+        self.tmp_mt.clear();
+        self.tmp_pa.clear();
+        let mut local_seq = 0u64;
+
+        if let Some(p) = &atom.app.particles {
+            collect_particle_anchors(atom, None, local_seq, p, side_map, &mut self.tmp_pa);
+        } else {
+            collect_nested_particle_anchors(atom, None, local_seq, side_map, &mut self.tmp_pa);
+        }
+        flatten_atom_with_side_map(
+            atom,
+            &mut self.tmp_ops,
+            &mut self.tmp_mt,
+            &mut local_seq,
+            None,
+            None,
+            side_map,
+        );
+        if let Some(gid) = self
+            .tmp_ops
+            .iter()
+            .find(|o| o.group_anchor)
+            .and_then(|o| o.group)
+        {
+            for pa in &mut self.tmp_pa {
+                if pa.atom_id == atom.id && pa.group.is_none() {
+                    pa.group = Some(gid);
+                }
+            }
+        }
+
+        let mut ops = Vec::with_capacity(self.tmp_ops.len());
+        for op in self.tmp_ops.drain(..) {
+            ops.push(StaticOpEntry::from_draw_op(op, &mut self.interner));
+        }
+        let entry = CachedStaticAtomEntry {
+            _pin_app: Arc::clone(&atom.app),
+            _pin_screen_loc: None,
+            ops,
+            maptext: std::mem::take(&mut self.tmp_mt),
+            particles: std::mem::take(&mut self.tmp_pa),
+            seq_span: local_seq,
+        };
+        let new_slot = self.entries.len() as u32;
+        let had_pa = Self::emit_entry(&entry, new_slot, seq, out_ops, out_mt, out_pa);
+        self.entries.push(Some(entry));
+        self.atom_map.insert(key, new_slot);
+        self.atom_misses = self.atom_misses.wrapping_add(1);
+        had_pa
+    }
+
+    /// Try to emit a cached static HUD screen object or plane-master carrier directly from `prev_entries`.
+    fn try_reuse_screen(
+        &mut self,
+        key: StaticScreenCacheKey,
+        seq: &mut u64,
+        out_ops: &mut Vec<StaticOpEntry>,
+        out_mt: &mut Vec<MaptextOp>,
+        out_pa: &mut Vec<ParticleAnchorEntry>,
+    ) -> Option<bool> {
+        let &old_slot = self.prev_screen_map.get(&key)?;
+        let entry = self.prev_entries.get_mut(old_slot as usize)?.take()?;
+        let new_slot = self.entries.len() as u32;
+        let had_pa = Self::emit_entry(&entry, new_slot, seq, out_ops, out_mt, out_pa);
+        self.entries.push(Some(entry));
+        self.screen_map.insert(key, new_slot);
+        self.screen_hits = self.screen_hits.wrapping_add(1);
+        Some(had_pa)
+    }
+
+    /// Flatten, cache, and emit a static screen object (or plane-master carrier) across all parsed positions.
+    #[allow(clippy::too_many_arguments)]
+    fn flatten_and_cache_screen(
+        &mut self,
+        scr: &crate::protocol::ScreenObjRow,
+        effective_app: &Arc<App>,
+        positions: &[[f32; 2]],
+        loc_plane: Option<i32>,
+        world_camera_locked: bool,
+        key: StaticScreenCacheKey,
+        seq: &mut u64,
+        out_ops: &mut Vec<StaticOpEntry>,
+        out_mt: &mut Vec<MaptextOp>,
+        out_pa: &mut Vec<ParticleAnchorEntry>,
+    ) -> bool {
+        self.tmp_ops.clear();
+        self.tmp_mt.clear();
+        self.tmp_pa.clear();
+        let mut local_seq = 0u64;
+
+        for &abs in positions {
+            let fake_atom = AtomRow {
+                id: scr.id,
+                x: 0,
+                y: 0,
+                rank: 2,
+                name: Arc::clone(&scr.name),
+                app: Arc::clone(effective_app),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane,
+            };
+            let before_pa = self.tmp_pa.len();
+            if let Some(p) = &effective_app.particles {
+                collect_particle_anchors(
+                    &fake_atom,
+                    Some(abs),
+                    local_seq,
+                    p,
+                    false,
+                    &mut self.tmp_pa,
+                );
+            }
+            collect_nested_particle_anchors(
+                &fake_atom,
+                Some(abs),
+                local_seq,
+                false,
+                &mut self.tmp_pa,
+            );
+            if world_camera_locked && self.tmp_pa.len() > before_pa {
+                for pa in &mut self.tmp_pa[before_pa..] {
+                    pa.world_camera_locked = true;
+                }
+            }
+            flatten_atom_with_side_map(
+                &fake_atom,
+                &mut self.tmp_ops,
+                &mut self.tmp_mt,
+                &mut local_seq,
+                Some(abs),
+                None,
+                false,
+            );
+        }
+
+        let mut ops = Vec::with_capacity(self.tmp_ops.len());
+        for op in self.tmp_ops.drain(..) {
+            ops.push(StaticOpEntry::from_draw_op(op, &mut self.interner));
+        }
+        let entry = CachedStaticAtomEntry {
+            _pin_app: Arc::clone(&scr.app),
+            _pin_screen_loc: Some(Arc::clone(&scr.screen_loc)),
+            ops,
+            maptext: std::mem::take(&mut self.tmp_mt),
+            particles: std::mem::take(&mut self.tmp_pa),
+            seq_span: local_seq,
+        };
+        let new_slot = self.entries.len() as u32;
+        let had_pa = Self::emit_entry(&entry, new_slot, seq, out_ops, out_mt, out_pa);
+        self.entries.push(Some(entry));
+        self.screen_map.insert(key, new_slot);
+        self.screen_misses = self.screen_misses.wrapping_add(1);
+        had_pa
+    }
+
+    #[inline]
+    fn store_bake(&mut self, cache_slot: u32, cache_op_idx: u16, baked: CachedBakedSprite) {
+        if let Some(Some(entry)) = self.entries.get_mut(cache_slot as usize) {
+            if let Some(op) = entry.ops.get_mut(cache_op_idx as usize) {
+                op.cached_bake = Some(baked);
+            }
+        }
+    }
 }
 
 struct PreparedStaticOp {
@@ -777,6 +1359,13 @@ struct MultiPlaneScratch {
     inline_scratch: planes::InlineTargetScratch,
     /// Zero-copy identity relay aliases (`pid -> root_src_pid`) resolved before liveness coloring.
     identity_aliases: HashMap<i32, i32>,
+    /// Cached multi-plane DAG topology + register-allocated slot plan across identical glide frames.
+    dag_cache_key: Option<planes::PlaneDagCacheKey>,
+    dag_cached_plan: Option<planes::CachedPlaneDagPlan>,
+    /// Reusable sorted plane-ID scratch buffer for deterministic DAG cache signature hashing.
+    dag_sig_planes: Vec<i32>,
+    dag_cache_hits: u64,
+    dag_cache_misses: u64,
 }
 
 /// Lightweight per-sheet entry cached by `WgpuCompositor`.
@@ -786,6 +1375,7 @@ struct MultiPlaneScratch {
 /// DMI sheets (`sliced = true`) upload only visible cells on demand via `ensure_uploaded_subrect`,
 /// consulting `AssetManager` solely on a Mega-Atlas cache miss!
 struct ResolvedSheet {
+    serial: u64,
     width: u32,
     height: u32,
     meta: crate::scene::dmi::DmiMetadata,
@@ -962,7 +1552,8 @@ pub struct WgpuCompositor {
     cached_view_pipeline: bool,
     map_format: Option<i32>,
     cached_side_map: bool,
-    cached_static_ops: Vec<DrawOp>,
+    cached_static_ops: Vec<StaticOpEntry>,
+    static_atom_cache: StaticAtomCache,
     cached_static_maptext: Vec<MaptextOp>,
     cached_particle_anchors: Vec<ParticleAnchorEntry>,
     cached_dynamic_atoms: Vec<DynamicAtomEntry>,
@@ -984,8 +1575,17 @@ pub struct WgpuCompositor {
     prepared_used_layers: Vec<u32>,
     last_frame_used_layers_mask: u64,
     resolved_sheets: Vec<ResolvedSheet>,
+    next_sheet_serial: u64,
     free_sheet_slots: Vec<usize>,
     icon_to_sheet: HashMap<String, usize>,
+    /// Pre-baked `(sheet_serial, state, dir)` cell cache so newly entering edge tiles sharing
+    /// common states (`"floor"`, `"wall"`, etc.) skip `lookup_state` and `PreparedDmiAnim` builds.
+    baked_cell_cache: HashMap<(u64, Arc<str>, u8), CachedBakedSprite>,
+    // Reusable scratch vectors for zero-allocation `rebuild_prepared_static` passes.
+    scratch_static_keys: Vec<OpSortKey>,
+    scratch_op_sheets: Vec<usize>,
+    scratch_checked_sheets: Vec<bool>,
+    scratch_need_resolve_ops: Vec<usize>,
     last_assets_rev: u64,
     last_atlas_evictions: u64,
 
@@ -1002,6 +1602,7 @@ pub struct WgpuCompositor {
     cached_compiled_graph: Option<CompiledRenderGraph>,
     last_frame_sig: Option<StaticFrameSig>,
     last_dmi_frame_hash: u64,
+    last_dynamic_anim_hash: Option<u64>,
 
     /// Lazily allocated persistent staging ring for non-blocking GPU->CPU readback (Linux GTK overlay).
     async_readback: Option<AsyncReadbackRing>,
@@ -1095,6 +1696,7 @@ impl WgpuCompositor {
         self.icon_to_sheet.clear();
         self.resolved_sheets.clear();
         self.free_sheet_slots.clear();
+        self.baked_cell_cache.clear();
         self.unresolved_static_indices.clear();
         self.mp_scratch.sliced_cell_cache.clear();
         self.prepared_used_layers.clear();
@@ -1106,6 +1708,7 @@ impl WgpuCompositor {
         self.fallback_particle_dot_uploaded = false;
         self.prepared_static_dirty = true;
         self.last_frame_sig = None;
+        self.last_dynamic_anim_hash = None;
     }
 
     /// Release per-session offscreen render targets, transient pools, filter textures, and optional
@@ -1127,6 +1730,7 @@ impl WgpuCompositor {
         self.icon_to_sheet.clear();
         self.resolved_sheets.clear();
         self.free_sheet_slots.clear();
+        self.baked_cell_cache.clear();
         self.unresolved_static_indices.clear();
         self.mp_scratch.sliced_cell_cache.clear();
         self.fog_tex = None;
@@ -1150,6 +1754,9 @@ impl WgpuCompositor {
         self.rc_grid.cached = None;
         self.rc_grid.cached_cpu_key = None;
         self.rc_grid.cached_gi_view_key = None;
+        self.rc_grid.cached_gi_glide_key = None;
+        self.rc_grid.cached_gi_tile = (0, 0);
+        self.rc_grid.cached_gi_lights_hash = 0;
         self.rc_grid.cached_gi_time_ms = 0.0;
         self.rc_grid.cached_gi_camera_px = [0.0, 0.0];
         self.animate_dust = false;
@@ -1158,6 +1765,8 @@ impl WgpuCompositor {
             rc.reset_history();
         }
         self.cached_static_ops.clear();
+        self.static_atom_cache.clear();
+        self.baked_cell_cache.clear();
         self.cached_static_maptext.clear();
         self.cached_particle_anchors.clear();
         self.cached_dynamic_atoms.clear();
@@ -1181,8 +1790,11 @@ impl WgpuCompositor {
         self.last_frame_used_layers_mask = 0;
         self.cached_compiled_graph = None;
         self.cached_graph_key = None;
+        self.mp_scratch.dag_cache_key = None;
+        self.mp_scratch.dag_cached_plan = None;
         self.last_transient_sig = (0, 0, 0);
         self.last_frame_sig = None;
+        self.last_dynamic_anim_hash = None;
         self.prepared_static_dirty = true;
         self.map_format = None;
         self.cached_side_map = false;
@@ -1621,37 +2233,66 @@ impl WgpuCompositor {
         }
     }
 
-    /// Returns `true` when any dynamic atom, plane master, standalone animation, or flick still
-    /// has an active timeline at `world_time`. Completed `animate()` tracks settle cleanly so idle
-    /// frame skipping can engage once the final settled frame has been rendered.
+    /// Side-effect-free quantized hash of all active `animate()` plane masters, dynamic atoms
+    /// (including nested overlays/underlays, animated filters, and standalone tracks), and any
+    /// DMI animations hosted on dynamic atoms.
+    ///
+    /// Returns `None` when a live `flick()` is running, a dynamic atom's icon sheet is still
+    /// streaming, or (in read-only mode) a dynamic atom holds a finite-loop DMI requiring
+    /// `DmiTimelineTracker` mutation. Between discrete ticks or sub-LSB fade steps, identical
+    /// quantized outputs hash identically so stationary scenes with infinite-loop `animate()`
+    /// tracks still hit the static-frame skip cache!
+    fn try_hash_dynamic_anim_state_readonly(
+        &self,
+        camera: &CameraFollow,
+        now_ms: f64,
+        time_ds: f64,
+        world_time: f64,
+    ) -> Option<u64> {
+        hash_dynamic_anim_state_impl(
+            &self.anim,
+            &self.cached_anim_plane_masters,
+            &self.cached_base_plane_masters,
+            &self.cached_dynamic_atoms,
+            &self.icon_to_sheet,
+            &self.resolved_sheets,
+            None,
+            camera,
+            now_ms,
+            time_ds,
+            world_time,
+        )
+    }
+
     #[inline]
-    fn has_active_dynamic_work(&self, world_time: f64) -> bool {
-        if self.anim.has_any_flicks() {
-            return true;
-        }
-        if !self.cached_anim_plane_masters.is_empty()
-            && self
-                .cached_anim_plane_masters
-                .iter()
-                .any(|(_, app)| app_has_active_animation(app, world_time))
-        {
-            return true;
-        }
-        self.cached_dynamic_atoms.iter().any(|e| {
-            !e.glide_only
-                && (app_has_active_animation(&e.atom.app, world_time)
-                    || self.anim.standalone_tracks(e.atom.id).is_some_and(|tracks| {
-                        dmrun_client_core::animate::tracks_end_time(tracks, None) > world_time
-                    }))
-        })
+    fn compute_dynamic_anim_hash(
+        &mut self,
+        camera: &CameraFollow,
+        now_ms: f64,
+        time_ds: f64,
+        world_time: f64,
+    ) -> Option<u64> {
+        hash_dynamic_anim_state_impl(
+            &self.anim,
+            &self.cached_anim_plane_masters,
+            &self.cached_base_plane_masters,
+            &self.cached_dynamic_atoms,
+            &self.icon_to_sheet,
+            &self.resolved_sheets,
+            Some(&mut self.dmi_timelines),
+            camera,
+            now_ms,
+            time_ds,
+            world_time,
+        )
     }
 
     /// Side-effect-free preflight before acquiring the swapchain.
     ///
-    /// Computes the DMI animation frame hash read-only (without mutating finite-loop timelines) so
-    /// static scenes with looping animated DMIs skip redundant swapchain presents between 10 Hz
-    /// animation ticks, while waking immediately on the tick a DMI frame changes or any particle /
-    /// `animate()` track is live.
+    /// Computes both the static DMI animation frame hash and quantized `animate()` dynamic state
+    /// hash read-only (without mutating finite-loop timelines) so static scenes with looping
+    /// animated DMIs or discrete/slow infinite-loop `animate()` tracks skip redundant swapchain
+    /// presents between visible ticks while waking immediately when any visual value advances.
     #[allow(clippy::too_many_arguments)]
     pub fn can_skip_present(
         &self,
@@ -1663,11 +2304,10 @@ impl WgpuCompositor {
         time_ds: f64,
         dpi: DpiScale,
     ) -> bool {
-        let wt = self.anim.world_time();
+        let wt = self.anim.world_time_at(now_ms, time_ds);
         if self.animate_dust
             || self.incoming_view_rev == 0
             || self.prepared_static_dirty
-            || self.has_active_dynamic_work(wt)
             || self.sprite_particles.needs_step_or_live(now_ms)
             || !extras.extra_planes.is_empty()
             || !extras.extra_emitters.is_empty()
@@ -1689,6 +2329,12 @@ impl WgpuCompositor {
                 dpi,
             ));
         if !sig_ok {
+            return false;
+        }
+        if self.last_dynamic_anim_hash.is_none()
+            || self.try_hash_dynamic_anim_state_readonly(camera, now_ms, time_ds, wt)
+                != self.last_dynamic_anim_hash
+        {
             return false;
         }
         try_hash_prepared_dmi_frames_readonly(
@@ -1728,6 +2374,7 @@ impl WgpuCompositor {
             self.icon_to_sheet.clear();
             self.resolved_sheets.clear();
             self.free_sheet_slots.clear();
+            self.baked_cell_cache.clear();
             self.mp_scratch.sliced_cell_cache.clear();
             self.prepared_static_dirty = true;
         } else if self.mp_scratch.sliced_cell_cache.len() > MAX_SLICED_CELL_CACHE {
@@ -1807,7 +2454,7 @@ impl WgpuCompositor {
                 || !ex.extra_occluders.is_empty()
                 || !ex.extra_overlay_ops.is_empty()
         });
-        let has_dynamic_work = self.has_active_dynamic_work(world_time);
+        let dynamic_anim_hash = self.compute_dynamic_anim_hash(camera, now_ms, time_ds, world_time);
         let dmi_frame_hash = self.compute_dmi_frame_hash(camera, now_ms, time_ds);
 
         let cur_frame_sig = self.frame_signature(
@@ -1821,7 +2468,8 @@ impl WgpuCompositor {
 
         let static_frame = self.incoming_view_rev != 0
             && !self.prepared_static_dirty
-            && !has_dynamic_work
+            && dynamic_anim_hash.is_some()
+            && self.last_dynamic_anim_hash == dynamic_anim_hash
             && !self.sprite_particles.needs_step_or_live(now_ms)
             && !extras_has_work
             && !camera.has_active_glides(now_ms)
@@ -2618,10 +3266,19 @@ impl WgpuCompositor {
         }
 
         // 14. Update static-frame skip cache signature & telemetry!
+        // Re-evaluate `dynamic_anim_hash` if step 7 just uploaded a dynamic atom's icon sheet
+        // for the first time so the very next stationary frame hits the skip cache immediately.
+        let final_dynamic_anim_hash = if dynamic_anim_hash.is_some() {
+            dynamic_anim_hash
+        } else if self.incoming_view_rev != 0 && !frame_evicted && !self.prepared_static_dirty {
+            self.compute_dynamic_anim_hash(camera, now_ms, time_ds, world_time)
+        } else {
+            None
+        };
         if self.incoming_view_rev != 0
             && !frame_evicted
             && !self.prepared_static_dirty
-            && !has_dynamic_work
+            && final_dynamic_anim_hash.is_some()
             && !self.sprite_particles.needs_step_or_live(now_ms)
             && !extras_has_work
             && !camera.has_active_glides(now_ms)
@@ -2631,8 +3288,10 @@ impl WgpuCompositor {
             updated_sig.atlas_rev = self.mega_atlas.revision();
             self.last_frame_sig = Some(updated_sig);
             self.last_dmi_frame_hash = dmi_frame_hash;
+            self.last_dynamic_anim_hash = final_dynamic_anim_hash;
         } else {
             self.last_frame_sig = None;
+            self.last_dynamic_anim_hash = None;
         }
 
         let atlas_stats = self.mega_atlas.stats();
@@ -2665,6 +3324,9 @@ impl WgpuCompositor {
 
     /// Partition `view` once per 20Hz revision into static pre-resolvable ops vs dynamic
     /// animated/flicked atoms, plane masters, maptext, particle anchors, and optional Fog-of-War grid.
+    ///
+    /// Reuses flattened `StaticOpEntry` templates (and their pre-baked GPU sprite cells!) across
+    /// adjacent 1-tile steps for ~93% unchanged world atoms and ~100% unchanged HUD screen objects.
     fn rebuild_view_partition(
         &mut self,
         view: Option<&DecodedView>,
@@ -2673,7 +3335,7 @@ impl WgpuCompositor {
         cur_flick_rev: u64,
     ) {
         let cap = view.map_or(64, |v| v.atoms.len().saturating_mul(2) + v.screen.len());
-        let mut static_ops: Vec<DrawOp> = Vec::with_capacity(cap);
+        let mut static_ops: Vec<StaticOpEntry> = Vec::with_capacity(cap);
         let mut maptext: Vec<MaptextOp> = Vec::new();
         let mut particle_anchors: Vec<ParticleAnchorEntry> = Vec::new();
         let mut dynamic_atoms: Vec<DynamicAtomEntry> = Vec::new();
@@ -2688,9 +3350,51 @@ impl WgpuCompositor {
         };
         self.cached_side_map = side_map;
 
+        self.static_atom_cache.begin_view_rebuild();
+        let has_any_flicks = self.anim.has_any_flicks();
+
         let fog_grid: Option<FogGrid> = if let Some(v) = view {
+            let eye_or_mob = v.eye_id.or(v.mob_id);
             for atom in &v.atoms {
-                let start_ops_len = static_ops.len();
+                let is_glide_dynamic = side_map
+                    && (camera.has_vertical_glide(atom.id)
+                        || eye_or_mob == Some(atom.id)
+                        || v.eye_mount == Some(atom.id));
+                let has_override = (has_any_flicks && self.anim.has_flick_for(atom.id))
+                    || self.anim.has_standalone_for(atom.id);
+
+                if !is_glide_dynamic && !has_override {
+                    let key = StaticAtomCacheKey::from_atom(atom, side_map);
+                    if let Some(had_pa) = self.static_atom_cache.try_reuse_atom(
+                        key,
+                        &mut seq,
+                        &mut static_ops,
+                        &mut maptext,
+                        &mut particle_anchors,
+                    ) {
+                        if had_pa {
+                            has_view_particles = true;
+                        }
+                        continue;
+                    }
+                    if !app_has_any_tracks(&atom.app) {
+                        let had_pa = self.static_atom_cache.flatten_and_cache_atom(
+                            atom,
+                            key,
+                            side_map,
+                            &mut seq,
+                            &mut static_ops,
+                            &mut maptext,
+                            &mut particle_anchors,
+                        );
+                        if had_pa {
+                            has_view_particles = true;
+                        }
+                        continue;
+                    }
+                }
+
+                // Dynamic atom path (animated tracks, active flick/standalone, or SIDE_MAP vertical glide).
                 if let Some(p) = &atom.app.particles {
                     has_view_particles = true;
                     collect_particle_anchors(
@@ -2702,6 +3406,7 @@ impl WgpuCompositor {
                         &mut particle_anchors,
                     );
                 } else {
+                    let before_pa = particle_anchors.len();
                     collect_nested_particle_anchors(
                         atom,
                         None,
@@ -2709,51 +3414,19 @@ impl WgpuCompositor {
                         side_map,
                         &mut particle_anchors,
                     );
-                    if !particle_anchors.is_empty() {
+                    if particle_anchors.len() > before_pa {
                         has_view_particles = true;
                     }
                 }
-                let is_anim_dynamic = app_has_any_tracks(&atom.app)
-                    || self.anim.has_flick_for(atom.id)
-                    || self.anim.has_standalone_for(atom.id);
-                let is_glide_dynamic = side_map
-                    && (camera.has_vertical_glide(atom.id)
-                        || v.eye_id.or(v.mob_id) == Some(atom.id)
-                        || v.eye_mount == Some(atom.id));
-                if is_anim_dynamic || is_glide_dynamic {
-                    let base_seq = seq;
-                    seq += 1024;
-                    dynamic_atoms.push(DynamicAtomEntry {
-                        atom: atom.clone(),
-                        abs: None,
-                        base_seq,
-                        glide_only: !is_anim_dynamic,
-                    });
-                } else {
-                    flatten_atom_with_side_map(
-                        atom,
-                        &mut static_ops,
-                        &mut maptext,
-                        &mut seq,
-                        None,
-                        None,
-                        side_map,
-                    );
-                    // Attach any newly collected particle anchors for this atom to its group if open.
-                    if let Some(gid) = static_ops[start_ops_len..]
-                        .iter()
-                        .find(|o| o.group_anchor)
-                        .and_then(|o| o.group)
-                    {
-                        for pa in particle_anchors.iter_mut().rev() {
-                            if pa.atom_id == atom.id && pa.group.is_none() {
-                                pa.group = Some(gid);
-                            } else if pa.atom_id != atom.id {
-                                break;
-                            }
-                        }
-                    }
-                }
+                let is_anim_dynamic = has_override || app_has_any_tracks(&atom.app);
+                let base_seq = seq;
+                seq += 1024;
+                dynamic_atoms.push(DynamicAtomEntry {
+                    atom: atom.clone(),
+                    abs: None,
+                    base_seq,
+                    glide_only: !is_anim_dynamic,
+                });
             }
 
             let cols = 2 * v.rx + 1;
@@ -2794,6 +3467,19 @@ impl WgpuCompositor {
                         || scr.app.u.as_ref().is_some_and(|l| !l.is_empty())
                         || scr.app.particles.is_some();
                     if has_carrier {
+                        let key = StaticScreenCacheKey::from_screen(scr, cols, rows, true, plane_id);
+                        if let Some(had_pa) = self.static_atom_cache.try_reuse_screen(
+                            key,
+                            &mut seq,
+                            &mut static_ops,
+                            &mut maptext,
+                            &mut particle_anchors,
+                        ) {
+                            if had_pa {
+                                has_view_particles = true;
+                            }
+                            continue;
+                        }
                         let carrier_app = Arc::new(App {
                             p: Some(plane_id),
                             x: scr.app.x,
@@ -2811,46 +3497,63 @@ impl WgpuCompositor {
                         } else {
                             &scr.screen_loc
                         };
-                        for abs in parse_screen_positions(loc_spec, cols, rows) {
-                            let fake_atom = AtomRow {
-                                id: scr.id,
-                                x: 0,
-                                y: 0,
-                                rank: 2,
-                                name: scr.name.clone(),
-                                app: Arc::clone(&carrier_app),
-                                glide: None,
-                                loc: None,
-                                anchor_x: None,
-                                anchor_y: None,
-                                loc_mouse: None,
-                                loc_plane: Some(plane_id),
-                            };
-                            let before_pa = particle_anchors.len();
-                            if let Some(p) = &carrier_app.particles {
-                                collect_particle_anchors(
+                        let positions = parse_screen_positions(loc_spec, cols, rows);
+                        if !carrier_dynamic {
+                            let had_pa = self.static_atom_cache.flatten_and_cache_screen(
+                                scr,
+                                &carrier_app,
+                                &positions,
+                                Some(plane_id),
+                                true,
+                                key,
+                                &mut seq,
+                                &mut static_ops,
+                                &mut maptext,
+                                &mut particle_anchors,
+                            );
+                            if had_pa {
+                                has_view_particles = true;
+                            }
+                        } else {
+                            for abs in positions {
+                                let fake_atom = AtomRow {
+                                    id: scr.id,
+                                    x: 0,
+                                    y: 0,
+                                    rank: 2,
+                                    name: scr.name.clone(),
+                                    app: Arc::clone(&carrier_app),
+                                    glide: None,
+                                    loc: None,
+                                    anchor_x: None,
+                                    anchor_y: None,
+                                    loc_mouse: None,
+                                    loc_plane: Some(plane_id),
+                                };
+                                let before_pa = particle_anchors.len();
+                                if let Some(p) = &carrier_app.particles {
+                                    collect_particle_anchors(
+                                        &fake_atom,
+                                        Some(abs),
+                                        seq,
+                                        p,
+                                        false,
+                                        &mut particle_anchors,
+                                    );
+                                }
+                                collect_nested_particle_anchors(
                                     &fake_atom,
                                     Some(abs),
                                     seq,
-                                    p,
                                     false,
                                     &mut particle_anchors,
                                 );
-                            }
-                            collect_nested_particle_anchors(
-                                &fake_atom,
-                                Some(abs),
-                                seq,
-                                false,
-                                &mut particle_anchors,
-                            );
-                            if particle_anchors.len() > before_pa {
-                                for pa in &mut particle_anchors[before_pa..] {
-                                    pa.world_camera_locked = true;
+                                if particle_anchors.len() > before_pa {
+                                    for pa in &mut particle_anchors[before_pa..] {
+                                        pa.world_camera_locked = true;
+                                    }
+                                    has_view_particles = true;
                                 }
-                                has_view_particles = true;
-                            }
-                            if carrier_dynamic {
                                 let base_seq = seq;
                                 seq += 1024;
                                 dynamic_atoms.push(DynamicAtomEntry {
@@ -2859,20 +3562,28 @@ impl WgpuCompositor {
                                     base_seq,
                                     glide_only: false,
                                 });
-                            } else {
-                                flatten_atom_with_side_map(
-                                    &fake_atom,
-                                    &mut static_ops,
-                                    &mut maptext,
-                                    &mut seq,
-                                    Some(abs),
-                                    None,
-                                    false,
-                                );
                             }
                         }
                     }
                     continue;
+                }
+
+                let has_override = (has_any_flicks && self.anim.has_flick_for(scr.id))
+                    || self.anim.has_standalone_for(scr.id);
+                let screen_key = StaticScreenCacheKey::from_screen(scr, cols, rows, false, 0);
+                if !has_override {
+                    if let Some(had_pa) = self.static_atom_cache.try_reuse_screen(
+                        screen_key,
+                        &mut seq,
+                        &mut static_ops,
+                        &mut maptext,
+                        &mut particle_anchors,
+                    ) {
+                        if had_pa {
+                            has_view_particles = true;
+                        }
+                        continue;
+                    }
                 }
 
                 let positions = parse_screen_positions(&scr.screen_loc, cols, rows);
@@ -2882,46 +3593,60 @@ impl WgpuCompositor {
                 // P0 FIX: Server omits `"p"` when `plane == 0` (`server/src/appearance.rs:1161-1168`).
                 // Keep omitted `p` at BYOND default plane 0 instead of hijacking to HUD_PLANE (40)!
                 let screen_app = Arc::clone(&scr.app);
-                let is_dynamic = app_has_any_tracks(&screen_app)
-                    || self.anim.has_flick_for(scr.id)
-                    || self.anim.has_standalone_for(scr.id);
-                for abs in positions {
-                    let fake_atom = AtomRow {
-                        id: scr.id,
-                        x: 0,
-                        y: 0,
-                        rank: 2,
-                        name: scr.name.clone(),
-                        app: Arc::clone(&screen_app),
-                        glide: None,
-                        loc: None,
-                        anchor_x: None,
-                        anchor_y: None,
-                        loc_mouse: None,
-                        loc_plane: None,
-                    };
-                    let before_pa = particle_anchors.len();
-                    if let Some(p) = &screen_app.particles {
-                        collect_particle_anchors(
+                let is_dynamic = has_override || app_has_any_tracks(&screen_app);
+                if !is_dynamic {
+                    let had_pa = self.static_atom_cache.flatten_and_cache_screen(
+                        scr,
+                        &screen_app,
+                        &positions,
+                        None,
+                        false,
+                        screen_key,
+                        &mut seq,
+                        &mut static_ops,
+                        &mut maptext,
+                        &mut particle_anchors,
+                    );
+                    if had_pa {
+                        has_view_particles = true;
+                    }
+                } else {
+                    for abs in positions {
+                        let fake_atom = AtomRow {
+                            id: scr.id,
+                            x: 0,
+                            y: 0,
+                            rank: 2,
+                            name: scr.name.clone(),
+                            app: Arc::clone(&screen_app),
+                            glide: None,
+                            loc: None,
+                            anchor_x: None,
+                            anchor_y: None,
+                            loc_mouse: None,
+                            loc_plane: None,
+                        };
+                        let before_pa = particle_anchors.len();
+                        if let Some(p) = &screen_app.particles {
+                            collect_particle_anchors(
+                                &fake_atom,
+                                Some(abs),
+                                seq,
+                                p,
+                                false,
+                                &mut particle_anchors,
+                            );
+                        }
+                        collect_nested_particle_anchors(
                             &fake_atom,
                             Some(abs),
                             seq,
-                            p,
                             false,
                             &mut particle_anchors,
                         );
-                    }
-                    collect_nested_particle_anchors(
-                        &fake_atom,
-                        Some(abs),
-                        seq,
-                        false,
-                        &mut particle_anchors,
-                    );
-                    if particle_anchors.len() > before_pa {
-                        has_view_particles = true;
-                    }
-                    if is_dynamic {
+                        if particle_anchors.len() > before_pa {
+                            has_view_particles = true;
+                        }
                         let base_seq = seq;
                         seq += 1024;
                         dynamic_atoms.push(DynamicAtomEntry {
@@ -2930,16 +3655,6 @@ impl WgpuCompositor {
                             base_seq,
                             glide_only: false,
                         });
-                    } else {
-                        flatten_atom_with_side_map(
-                            &fake_atom,
-                            &mut static_ops,
-                            &mut maptext,
-                            &mut seq,
-                            Some(abs),
-                            None,
-                            false,
-                        );
                     }
                 }
             }
@@ -2960,13 +3675,10 @@ impl WgpuCompositor {
             None
         };
 
+        self.static_atom_cache.finish_view_rebuild();
         self.cached_sight_flags = view.map_or(0, |v| v.sight_flags);
 
-        let ordered_static = if side_map {
-            order_grouped_ops_baseline(static_ops)
-        } else {
-            order_grouped_ops(static_ops)
-        };
+        let ordered_static = order_grouped_static_ops(static_ops, !side_map);
         let plane_specs = extract_plane_specs(&ordered_static, &base_masters);
         let has_static_relays = ordered_static.iter().any(|op| op.source.is_some());
         let has_static_groups_or_targets = ordered_static.iter().any(|op| {
@@ -3033,7 +3745,10 @@ impl WgpuCompositor {
             }
         }
         self.cached_graph_key = None;
+        self.mp_scratch.dag_cache_key = None;
+        self.mp_scratch.dag_cached_plan = None;
         self.last_frame_sig = None;
+        self.last_dynamic_anim_hash = None;
     }
 
     /// Touch every active static & previous-frame atlas layer in O(<= 64) so visible sprites,
@@ -3091,6 +3806,7 @@ impl WgpuCompositor {
             self.icon_to_sheet.clear();
             self.resolved_sheets.clear();
             self.free_sheet_slots.clear();
+            self.baked_cell_cache.clear();
             self.mp_scratch.sliced_cell_cache.clear();
             self.fallback_particle_dot_uploaded = false;
             self.prepared_static_dirty = true;
@@ -3102,10 +3818,12 @@ impl WgpuCompositor {
                 || atlas.layer_generation(layer) != layer_gen
         };
 
-        // 1. Purge only sliced cells residing on evicted layer(s).
+        // 1. Purge only sliced cells & pre-baked cells residing on evicted layer(s).
         self.mp_scratch
             .sliced_cell_cache
             .retain(|_, (reg, layer_gen)| !is_evicted_layer(reg.layer, *layer_gen));
+        self.baked_cell_cache
+            .retain(|_, b| b.is_empty || b.oversized_sheet || !is_evicted_layer(b.atlas_layer, b.atlas_gen));
 
         // 2. Purge only non-sliced sheets residing on evicted layer(s) from `icon_to_sheet`,
         //    recycling their `resolved_sheets` slot indices without shifting unaffected sheets.
@@ -3160,6 +3878,7 @@ impl WgpuCompositor {
             self.prepared_dmi_anim_indices
                 .retain(|&idx| matches!(ops_ref.get(idx).map(|o| &o.kind), Some(PreparedStaticKind::Sprite { .. })));
             self.last_frame_sig = None;
+            self.last_dynamic_anim_hash = None;
         }
         if evicted_mask != 0 {
             self.prepared_used_layers
@@ -3261,7 +3980,10 @@ impl WgpuCompositor {
             .states
             .keys()
             .any(|k| k.starts_with(MOVEMENT_STATE_PREFIX));
+        let sheet_serial = self.next_sheet_serial;
+        self.next_sheet_serial = self.next_sheet_serial.wrapping_add(1).max(1);
         let resolved_entry = ResolvedSheet {
+            serial: sheet_serial,
             width: sheet.width,
             height: sheet.height,
             meta: sheet.meta.clone(),
@@ -3775,9 +4497,83 @@ impl WgpuCompositor {
         self.sprite_particles.active_particle_count()
     }
 
-    /// Bake a single static `DrawOp` (whose sheet is resident at `sheet_idx`) into a
-    /// `PreparedStaticKind` (`Sprite` or `Empty` when the DMI omits the requested `icon_state`).
-    /// Returns `(kind, needs_dmi_anim_tracking, used_atlas_layer)`.
+    /// Returns `true` when `baked` still points to the exact same `ResolvedSheet` and live
+    /// non-evicted Mega-Atlas page generation (O(1) array + generation check, zero hashing!).
+    #[inline]
+    fn is_cached_bake_valid(&self, baked: &CachedBakedSprite) -> bool {
+        let Some(entry) = self.resolved_sheets.get(baked.sheet_idx) else {
+            return false;
+        };
+        if entry.serial != baked.sheet_serial {
+            return false;
+        }
+        if !baked.is_empty && !baked.oversized_sheet {
+            if !entry.sliced && entry.region_gen != baked.atlas_gen {
+                return false;
+            }
+            if self.mega_atlas.layer_generation(baked.atlas_layer) != baked.atlas_gen {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Assemble a `PreparedStaticKind` directly from a `StaticOpEntry` and a validated
+    /// `CachedBakedSprite` using `Arc::clone` refcount bumps (zero String heap allocations!).
+    #[inline]
+    fn build_prepared_sprite_from_baked(
+        cached_op_idx: usize,
+        op: &StaticOpEntry,
+        baked: &CachedBakedSprite,
+    ) -> (PreparedStaticKind, bool, Option<u32>) {
+        if baked.is_empty {
+            return (PreparedStaticKind::Empty { group: op.group }, false, None);
+        }
+        let used_layer =
+            (!baked.oversized_sheet && baked.atlas_layer < 64).then_some(baked.atlas_layer);
+        let [a, b, c, d, e, f] = op.transform.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let needs_anim_track = baked.dmi_anim.is_some()
+            || baked.oversized_sheet
+            || baked.has_movement_state
+            || baked.has_finite_loop;
+        (
+            PreparedStaticKind::Sprite {
+                cached_op_idx,
+                id: op.id,
+                icon: Arc::clone(&op.icon),
+                state: Arc::clone(&op.state),
+                dir: op.dir,
+                tx: op.tx,
+                ty: op.ty,
+                px: op.px,
+                py: op.py,
+                abs: op.abs,
+                affine_abcd: [a, b, d, e],
+                affine_cf: [c, f],
+                tint_rgba: op.sprite_tint_rgba,
+                color_matrix: op.sprite_cm.clone(),
+                atlas_layer: baked.atlas_layer,
+                atlas_gen: baked.atlas_gen,
+                static_uv: baked.static_uv,
+                size: baked.size,
+                alpha_bits: op.alpha.clamp(0.0, 1.0).to_bits(),
+                blend_bucket: blend_mode_pipeline_index(op.blend),
+                group: op.group,
+                target: op.target.clone(),
+                dmi_anim: baked.dmi_anim.clone(),
+                has_movement_state: baked.has_movement_state,
+                has_finite_loop: baked.has_finite_loop,
+                oversized_sheet: baked.oversized_sheet,
+            },
+            needs_anim_track,
+            used_layer,
+        )
+    }
+
+    /// Bake a single static `StaticOpEntry` (whose sheet is resident at `sheet_idx`) into a
+    /// `PreparedStaticKind` (`Sprite` or `Empty` when the DMI omits the requested `icon_state`),
+    /// reusing `baked_cell_cache` for shared `(sheet_serial, state, dir)` cells and storing the
+    /// result back onto the owning `StaticAtomCache` entry so subsequent `view_rev`s hit in O(1)!
     #[allow(clippy::too_many_arguments)]
     fn bake_static_sprite_kind(
         &mut self,
@@ -3790,48 +4586,33 @@ impl WgpuCompositor {
         fallback_gen: u64,
         cell_key_buf: &mut String,
         move_key_buf: &mut String,
+        persist_to_atom_cache: bool,
     ) -> (PreparedStaticKind, bool, Option<u32>) {
         use std::fmt::Write as _;
 
-        let (
-            op_id,
-            op_icon,
-            op_state,
-            op_dir,
-            op_tx,
-            op_ty,
-            op_px,
-            op_py,
-            op_abs,
-            op_transform,
-            op_alpha,
-            op_blend,
-            op_group,
-            op_target,
-            tint_rgba,
-            color_matrix,
-        ) = {
+        let (op_icon, op_state, op_dir, cache_slot, cache_op_idx) = {
             let op = &self.cached_static_ops[cached_op_idx];
-            let (tint, cm) = prebake_sprite_color(&op.colors);
             (
-                op.id,
-                op.icon.clone(),
-                op.state.clone(),
+                Arc::clone(&op.icon),
+                Arc::clone(&op.state),
                 op.dir,
-                op.tx,
-                op.ty,
-                op.px,
-                op.py,
-                op.abs,
-                op.transform,
-                op.alpha,
-                op.blend,
-                op.group,
-                op.target.clone(),
-                tint,
-                cm,
+                op.cache_slot,
+                op.cache_op_idx,
             )
         };
+        let sheet_serial = self.resolved_sheets[sheet_idx].serial;
+        let cell_cache_key = (sheet_serial, Arc::clone(&op_state), op_dir);
+
+        if let Some(hit) = self.baked_cell_cache.get(&cell_cache_key).cloned() {
+            if self.is_cached_bake_valid(&hit) {
+                if persist_to_atom_cache {
+                    self.static_atom_cache
+                        .store_bake(cache_slot, cache_op_idx, hit.clone());
+                }
+                let op = &self.cached_static_ops[cached_op_idx];
+                return Self::build_prepared_sprite_from_baked(cached_op_idx, op, &hit);
+            }
+        }
 
         let mut has_movement_state = false;
         let mut has_finite_loop = false;
@@ -3868,6 +4649,29 @@ impl WgpuCompositor {
                 }
                 let Some(st) = lookup_state(&entry.meta, &op_state, false) else {
                     // BYOND missing icon_state on a DMI with declared states draws nothing!
+                    let empty_bake = CachedBakedSprite {
+                        sheet_idx,
+                        sheet_serial,
+                        atlas_layer: 0,
+                        atlas_gen: 0,
+                        static_uv: [0.0; 4],
+                        size: [0.0; 2],
+                        dmi_anim: None,
+                        has_movement_state: false,
+                        has_finite_loop: false,
+                        oversized_sheet: false,
+                        is_empty: true,
+                    };
+                    if self.baked_cell_cache.len() >= 4096 {
+                        self.baked_cell_cache.clear();
+                    }
+                    self.baked_cell_cache
+                        .insert(cell_cache_key, empty_bake.clone());
+                    if persist_to_atom_cache {
+                        self.static_atom_cache
+                            .store_bake(cache_slot, cache_op_idx, empty_bake);
+                    }
+                    let op_group = self.cached_static_ops[cached_op_idx].group;
                     return (PreparedStaticKind::Empty { group: op_group }, false, None);
                 };
                 let delays = if !entry.sliced && st.frames > 1 {
@@ -3897,6 +4701,7 @@ impl WgpuCompositor {
         };
 
         let mut oversized_sheet = false;
+        let mut transient_fallback = false;
         let (atlas_layer, atlas_gen, static_uv, size, dmi_anim) = if !has_states {
             (
                 region.layer,
@@ -3953,6 +4758,7 @@ impl WgpuCompositor {
                         )
                     } else {
                         oversized_sheet = true;
+                        transient_fallback = true;
                         (
                             fallback_region.layer,
                             fallback_gen,
@@ -4031,47 +4837,36 @@ impl WgpuCompositor {
                     region_gen,
                     uv0,
                     [icon_w as f32, icon_h as f32],
-                    Some(Box::new(anim)),
+                    Some(Arc::new(anim)),
                 )
             }
         };
 
-        let used_layer = (!oversized_sheet && atlas_layer < 64).then_some(atlas_layer);
-        let [a, b, c, d, e, f] = op_transform.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        let needs_anim_track =
-            dmi_anim.is_some() || oversized_sheet || has_movement_state || has_finite_loop;
-        (
-            PreparedStaticKind::Sprite {
-                cached_op_idx,
-                id: op_id,
-                icon: op_icon,
-                state: op_state,
-                dir: op_dir,
-                tx: op_tx,
-                ty: op_ty,
-                px: op_px,
-                py: op_py,
-                abs: op_abs,
-                affine_abcd: [a, b, d, e],
-                affine_cf: [c, f],
-                tint_rgba,
-                color_matrix,
-                atlas_layer,
-                atlas_gen,
-                static_uv,
-                size,
-                alpha_bits: op_alpha.clamp(0.0, 1.0).to_bits(),
-                blend_bucket: blend_mode_pipeline_index(op_blend),
-                group: op_group,
-                target: op_target,
-                dmi_anim,
-                has_movement_state,
-                has_finite_loop,
-                oversized_sheet,
-            },
-            needs_anim_track,
-            used_layer,
-        )
+        let baked = CachedBakedSprite {
+            sheet_idx,
+            sheet_serial,
+            atlas_layer,
+            atlas_gen,
+            static_uv,
+            size,
+            dmi_anim,
+            has_movement_state,
+            has_finite_loop,
+            oversized_sheet,
+            is_empty: false,
+        };
+        if !transient_fallback {
+            if self.baked_cell_cache.len() >= 4096 {
+                self.baked_cell_cache.clear();
+            }
+            self.baked_cell_cache.insert(cell_cache_key, baked.clone());
+            if persist_to_atom_cache {
+                self.static_atom_cache
+                    .store_bake(cache_slot, cache_op_idx, baked.clone());
+            }
+        }
+        let op = &self.cached_static_ops[cached_op_idx];
+        Self::build_prepared_sprite_from_baked(cached_op_idx, op, &baked)
     }
 
     /// Incrementally resolve ONLY `self.unresolved_static_indices` when `assets_rev` advances
@@ -4113,7 +4908,7 @@ impl WgpuCompositor {
                         continue;
                     }
                     let c_idx = *cached_op_idx;
-                    let icon = self.cached_static_ops[c_idx].icon.clone();
+                    let icon = Arc::clone(&self.cached_static_ops[c_idx].icon);
                     if icon.is_empty() {
                         continue;
                     }
@@ -4131,7 +4926,7 @@ impl WgpuCompositor {
                 }
                 PreparedStaticKind::PendingSprite { cached_op_idx, .. } => {
                     let c_idx = *cached_op_idx;
-                    let icon = self.cached_static_ops[c_idx].icon.clone();
+                    let icon = Arc::clone(&self.cached_static_ops[c_idx].icon);
                     let Some(sheet_idx) = self.resolve_sheet_index(device, queue, assets, &icon)
                     else {
                         still_unresolved.push(prep_idx);
@@ -4147,6 +4942,7 @@ impl WgpuCompositor {
                         fallback_gen,
                         &mut cell_key_buf,
                         &mut move_key_buf,
+                        true,
                     );
                     self.prepared_static_ops[prep_idx].kind = new_kind;
                     if needs_anim && !self.prepared_dmi_anim_indices.contains(&prep_idx) {
@@ -4174,12 +4970,14 @@ impl WgpuCompositor {
         self.last_assets_rev = assets_rev;
         if resolved_any {
             self.last_frame_sig = None;
+            self.last_dynamic_anim_hash = None;
         }
         true
     }
 
-    /// Pre-resolve all static `DrawOp`s into a cache-friendly flat table (`prepared_static_ops`),
-    /// preserving `KEEP_TOGETHER` / filtered `GroupAnchor`s, single-sprite `*` targets, and relays.
+    /// Pre-resolve all static ops into a cache-friendly flat table (`prepared_static_ops`),
+    /// reusing pre-baked `CachedBakedSprite`s in O(1) for ~93% unchanged atoms and consolidating
+    /// sheet-index + LRU touch lookups into a single pass without redundant HashMap probes.
     fn rebuild_prepared_static(
         &mut self,
         device: &wgpu::Device,
@@ -4188,9 +4986,7 @@ impl WgpuCompositor {
         assets_rev: u64,
         overflow_camera: Option<&CameraFollow>,
     ) {
-        // On a retry, reserve scarce pages for on-screen art. Untransformed
-        // standalone sprites beyond the far edge cannot contribute any pixels.
-        let outside = |op: &DrawOp| {
+        let outside = |op: &StaticOpEntry| {
             overflow_camera.is_some_and(|camera| {
                 if op.group.is_some()
                     || op.target.is_some()
@@ -4224,7 +5020,7 @@ impl WgpuCompositor {
         // Prefetch any filter `icon=` masks once before sheet uploads.
         for i in 0..ops_len {
             if let Some(filters) = &self.cached_static_ops[i].filters {
-                for f in filters {
+                for f in filters.iter() {
                     if let Some(ficon) = f.icon.as_deref().filter(|s| !s.is_empty()) {
                         let _ = assets.get_or_request(ficon);
                     }
@@ -4232,26 +5028,85 @@ impl WgpuCompositor {
             }
         }
 
-        let mut static_keys = Vec::with_capacity(ops_len);
-        compute_root_sort_keys(&self.cached_static_ops, &mut static_keys);
+        let mut static_keys = std::mem::take(&mut self.scratch_static_keys);
+        compute_static_root_sort_keys(&self.cached_static_ops, &mut static_keys);
+        let mut op_sheets = std::mem::take(&mut self.scratch_op_sheets);
+        let mut checked_sheets = std::mem::take(&mut self.scratch_checked_sheets);
+        let mut need_resolve_ops = std::mem::take(&mut self.scratch_need_resolve_ops);
         let mut cell_key_buf = String::with_capacity(96);
         let mut move_key_buf = String::with_capacity(64);
+        let persist_bakes = overflow_camera.is_none();
 
         let mut finalized_cleanly = false;
         let mut layers_seen: u64 = 0;
 
         for attempt in 0..3u8 {
-            // Phase A: Pre-touch all already-resident non-sliced sheets referenced by the NEW view
-            // BEFORE any new upload runs, so visible layers have `last_used_frame == self.frame_id`
-            // and off-screen layers from older frames are evicted first.
-            for op in &self.cached_static_ops {
-                if (op.alpha <= 0.0 && !op.group_anchor)
+            // Consolidated Pass 1 (replaces separate Phase A + Phase B scans):
+            //  - Pre-baked unchanged ops (~93%) validate in O(1) array lookup and set a bit in
+            //    `touched_layers_mask` (zero `icon_to_sheet` or `mega_atlas` HashMap probes!).
+            //  - Unbaked ops look up `icon_to_sheet` ONCE and store `op_sheets[i]`, recording
+            //    only genuinely missing/evicted icons in `need_resolve_ops`.
+            op_sheets.clear();
+            op_sheets.resize(ops_len, usize::MAX);
+            checked_sheets.clear();
+            checked_sheets.resize(self.resolved_sheets.len(), false);
+            need_resolve_ops.clear();
+            let mut touched_layers_mask: u64 = 0;
+            let mut any_unbaked_sliced = false;
+
+            for i in 0..ops_len {
+                let op = &self.cached_static_ops[i];
+                if outside(op)
+                    || (op.alpha <= 0.0 && !op.group_anchor)
                     || op.icon.is_empty()
                     || op.source.is_some()
                 {
                     continue;
                 }
-                let _ = self.mega_atlas.get_region(&op.icon, self.frame_id);
+                if !op.group_anchor {
+                    if let Some(ref b) = op.cached_bake {
+                        if self.is_cached_bake_valid(b) {
+                            op_sheets[i] = b.sheet_idx;
+                            if !b.is_empty && !b.oversized_sheet && b.atlas_layer < 64 {
+                                touched_layers_mask |= 1u64 << b.atlas_layer;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if let Some(&sidx) = self.icon_to_sheet.get(op.icon.as_ref()) {
+                    op_sheets[i] = sidx;
+                    let entry = &self.resolved_sheets[sidx];
+                    if !checked_sheets[sidx] {
+                        checked_sheets[sidx] = true;
+                        if !entry.sliced {
+                            if self.mega_atlas.layer_generation(entry.region.layer)
+                                == entry.region_gen
+                            {
+                                if entry.region.layer < 64 {
+                                    touched_layers_mask |= 1u64 << entry.region.layer;
+                                }
+                            } else {
+                                need_resolve_ops.push(i);
+                            }
+                        } else {
+                            any_unbaked_sliced = true;
+                        }
+                    } else if entry.sliced {
+                        any_unbaked_sliced = true;
+                    }
+                } else {
+                    need_resolve_ops.push(i);
+                }
+            }
+
+            // Touch every active resident atlas layer in O(<= 64) BEFORE any new upload runs so
+            // LRU evicts off-screen rooms first.
+            let mut m = touched_layers_mask;
+            while m != 0 {
+                let layer = m.trailing_zeros();
+                self.mega_atlas.touch_layer(layer, self.frame_id);
+                m &= m - 1;
             }
             for entry in &self.cached_dynamic_atoms {
                 if let Some(icon) = entry.atom.app.i.as_deref() {
@@ -4263,66 +5118,69 @@ impl WgpuCompositor {
 
             let evictions_before_pass = self.mega_atlas.evictions();
 
-            // Phase B: Resolve/verify every unique icon referenced by static ops (including `*`
-            // sprite targets and group anchors for exact pivot sizing).
-            let mut checked_sheets: Vec<bool> = vec![false; self.resolved_sheets.len()];
-            for i in 0..ops_len {
-                let (need, icon_opt) = {
-                    let op = &self.cached_static_ops[i];
-                    if outside(op)
-                        || !(op.group_anchor || op.alpha > 0.0)
-                        || op.icon.is_empty()
-                        || op.source.is_some()
-                    {
-                        (false, None)
-                    } else if let Some(&sheet_idx) = self.icon_to_sheet.get(&op.icon) {
-                        if checked_sheets.get(sheet_idx).copied().unwrap_or(false) {
-                            (false, None)
-                        } else {
-                            (true, Some(op.icon.clone()))
+            // Resolve only the genuinely missing/evicted icons (empty on ~95% of walk steps!).
+            if !need_resolve_ops.is_empty() {
+                for &i in &need_resolve_ops {
+                    let icon = Arc::clone(&self.cached_static_ops[i].icon);
+                    if let Some(&sidx) = self.icon_to_sheet.get(icon.as_ref()) {
+                        if checked_sheets.get(sidx).copied().unwrap_or(false)
+                            && (self.resolved_sheets[sidx].sliced
+                                || self.mega_atlas.layer_generation(
+                                    self.resolved_sheets[sidx].region.layer,
+                                ) == self.resolved_sheets[sidx].region_gen)
+                        {
+                            op_sheets[i] = sidx;
+                            if self.resolved_sheets[sidx].sliced {
+                                any_unbaked_sliced = true;
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(idx) = self.resolve_sheet_index(device, queue, assets, &icon) {
+                        op_sheets[i] = idx;
+                        if idx >= checked_sheets.len() {
+                            checked_sheets.resize(idx + 1, false);
+                        }
+                        checked_sheets[idx] = true;
+                        if self.resolved_sheets[idx].sliced {
+                            any_unbaked_sliced = true;
                         }
                     } else {
-                        (true, Some(op.icon.clone()))
+                        op_sheets[i] = usize::MAX;
                     }
-                };
-                if need {
-                    if let Some(icon) = icon_opt {
-                        if let Some(idx) = self.resolve_sheet_index(device, queue, assets, &icon) {
-                            if idx >= checked_sheets.len() {
-                                checked_sheets.resize(idx + 1, false);
-                            }
-                            checked_sheets[idx] = true;
+                }
+            }
+
+            // Conditional Phase C: Pre-touch already-resident single-frame sliced cells ONLY when
+            // unbaked sliced ops exist (using pre-resolved `op_sheets[i]` with zero icon hashing!).
+            if any_unbaked_sliced {
+                for i in 0..ops_len {
+                    let sidx = op_sheets[i];
+                    if sidx == usize::MAX {
+                        continue;
+                    }
+                    let op = &self.cached_static_ops[i];
+                    if op.group_anchor || op.cached_bake.as_ref().is_some_and(|b| self.is_cached_bake_valid(b)) {
+                        continue;
+                    }
+                    let entry = &self.resolved_sheets[sidx];
+                    if !entry.sliced || entry.meta.states.is_empty() {
+                        continue;
+                    }
+                    if let Some(st) = lookup_state(&entry.meta, &op.state, false) {
+                        if st.frames <= 1 && st.loop_count == 0 {
+                            let slot = st.first_frame + dir_to_slot(op.dir, st.dirs);
+                            cell_key_buf.clear();
+                            let _ = write!(&mut cell_key_buf, "{}#cell:{slot}", op.icon);
+                            let _ = self.mega_atlas.get_region(&cell_key_buf, self.frame_id);
                         }
                     }
                 }
             }
 
-            // Phase C: Pre-touch all already-resident single-frame static sliced cells BEFORE
-            // `ensure_uploaded_subrect` uploads any missing cells in Phase D!
-            for op in &self.cached_static_ops {
-                if op.alpha <= 0.0 || op.group_anchor || op.source.is_some() || op.icon.is_empty() {
-                    continue;
-                }
-                let Some(&sheet_idx) = self.icon_to_sheet.get(&op.icon) else {
-                    continue;
-                };
-                let entry = &self.resolved_sheets[sheet_idx];
-                if !entry.sliced || entry.meta.states.is_empty() {
-                    continue;
-                }
-                if let Some(st) = lookup_state(&entry.meta, &op.state, false) {
-                    if st.frames <= 1 && st.loop_count == 0 {
-                        let slot = st.first_frame + dir_to_slot(op.dir, st.dirs);
-                        cell_key_buf.clear();
-                        let _ = write!(&mut cell_key_buf, "{}#cell:{slot}", op.icon);
-                        let _ = self.mega_atlas.get_region(&cell_key_buf, self.frame_id);
-                    }
-                }
-            }
-
-            // Phase D: Bake static ops into `prepared_static_ops`, recording each op's exact
-            // `atlas_gen` captured at region-resolution time and tracking any unresolved icons
-            // in `unresolved_static_indices` for O(unresolved) incremental streaming resolution!
+            // Pass 2 (Phase D): Emit `prepared_static_ops` directly from `cached_bake` on cache
+            // hits (O(1), zero HashMap lookups, zero String allocs!) or bake misses via
+            // `bake_static_sprite_kind` (which also populates `baked_cell_cache` + atom cache).
             self.prepared_static_ops.clear();
             self.prepared_static_ops.reserve(ops_len);
             self.unresolved_static_indices.clear();
@@ -4335,12 +5193,12 @@ impl WgpuCompositor {
                 let (skip, plane, overlap_key, is_anchor, has_source, icon_empty, op_group) = {
                     let op = &self.cached_static_ops[i];
                     if outside(op) || (op.alpha <= 0.0 && !op.group_anchor) {
-                        (true, 0, draw_op_overlap_key(op, 0.0), false, false, true, None)
+                        (true, 0, op.overlap_key(), false, false, true, None)
                     } else {
                         (
                             false,
                             op.plane,
-                            draw_op_overlap_key(op, 0.0),
+                            op.overlap_key(),
                             op.group_anchor,
                             op.source.is_some(),
                             op.icon.is_empty(),
@@ -4356,13 +5214,21 @@ impl WgpuCompositor {
                     let Some(gid) = op_group else {
                         continue;
                     };
-                    let icon_size = if !icon_empty {
-                        self.lookup_icon_cell_size(&self.cached_static_ops[i].icon)
+                    let sidx = op_sheets[i];
+                    let icon_size = if !icon_empty && sidx != usize::MAX {
+                        let entry = &self.resolved_sheets[sidx];
+                        if !entry.meta.states.is_empty()
+                            && entry.meta.width > 0
+                            && entry.meta.height > 0
+                        {
+                            Some([entry.meta.width as f32, entry.meta.height as f32])
+                        } else {
+                            Some([entry.width.max(1) as f32, entry.height.max(1) as f32])
+                        }
                     } else {
                         None
                     };
                     let op = &self.cached_static_ops[i];
-                    let composed_cm = ColorRun::parse(&op.colors);
                     let out_idx = self.prepared_static_ops.len();
                     if !icon_empty && icon_size.is_none() {
                         self.unresolved_static_indices.push(out_idx);
@@ -4383,9 +5249,13 @@ impl WgpuCompositor {
                             abs: op.abs,
                             alpha: op.alpha,
                             blend: op.blend,
-                            composed_cm,
+                            composed_cm: op.group_or_relay_cm.clone(),
                             transform: op.transform,
-                            filters: op.filters.clone().unwrap_or_default(),
+                            filters: op
+                                .filters
+                                .as_deref()
+                                .map(<[AppearanceFilter]>::to_vec)
+                                .unwrap_or_default(),
                             target: op.target.clone(),
                             icon_size,
                         },
@@ -4394,8 +5264,7 @@ impl WgpuCompositor {
                 }
                 if has_source {
                     let op = &self.cached_static_ops[i];
-                    let rs = op.source.clone().unwrap();
-                    let composed_cm = ColorRun::parse(&op.colors);
+                    let rs = Arc::clone(op.source.as_ref().unwrap());
                     self.prepared_static_ops.push(PreparedStaticOp {
                         plane,
                         sort_key,
@@ -4410,7 +5279,7 @@ impl WgpuCompositor {
                             source_target: rs,
                             blend: op.blend,
                             alpha: op.alpha,
-                            composed_cm,
+                            composed_cm: op.group_or_relay_cm.clone(),
                             transform: op.transform,
                             group: op.group,
                         },
@@ -4421,34 +5290,51 @@ impl WgpuCompositor {
                     continue;
                 }
 
-                let Some(&sheet_idx) = self.icon_to_sheet.get(&self.cached_static_ops[i].icon) else {
-                    // Icon is still streaming over HTTP — keep an exact-order placeholder slot
-                    // so `resolve_unresolved_static_ops` fills it in-place in O(1) when it arrives!
-                    let out_idx = self.prepared_static_ops.len();
-                    self.unresolved_static_indices.push(out_idx);
-                    self.prepared_static_ops.push(PreparedStaticOp {
-                        plane,
-                        sort_key,
-                        overlap_key,
-                        kind: PreparedStaticKind::PendingSprite {
-                            cached_op_idx: i,
-                            group: op_group,
-                        },
-                    });
-                    continue;
+                // O(1) pre-baked cache hit fast path (~93% of ops across walk steps!).
+                let cached_hit = {
+                    let op = &self.cached_static_ops[i];
+                    op.cached_bake
+                        .as_ref()
+                        .filter(|b| self.is_cached_bake_valid(b))
+                        .map(|b| Self::build_prepared_sprite_from_baked(i, op, b))
                 };
-
-                let (kind, needs_anim, used_layer) = self.bake_static_sprite_kind(
-                    device,
-                    queue,
-                    assets,
-                    i,
-                    sheet_idx,
-                    fallback_region,
-                    fallback_gen,
-                    &mut cell_key_buf,
-                    &mut move_key_buf,
-                );
+                let (kind, needs_anim, used_layer) = if let Some(hit) = cached_hit {
+                    self.static_atom_cache.bake_hits =
+                        self.static_atom_cache.bake_hits.wrapping_add(1);
+                    hit
+                } else {
+                    let sheet_idx = op_sheets[i];
+                    if sheet_idx == usize::MAX {
+                        // Icon is still streaming over HTTP — keep an exact-order placeholder slot
+                        // so `resolve_unresolved_static_ops` fills it in-place in O(1) when it arrives!
+                        let out_idx = self.prepared_static_ops.len();
+                        self.unresolved_static_indices.push(out_idx);
+                        self.prepared_static_ops.push(PreparedStaticOp {
+                            plane,
+                            sort_key,
+                            overlap_key,
+                            kind: PreparedStaticKind::PendingSprite {
+                                cached_op_idx: i,
+                                group: op_group,
+                            },
+                        });
+                        continue;
+                    }
+                    self.static_atom_cache.bake_misses =
+                        self.static_atom_cache.bake_misses.wrapping_add(1);
+                    self.bake_static_sprite_kind(
+                        device,
+                        queue,
+                        assets,
+                        i,
+                        sheet_idx,
+                        fallback_region,
+                        fallback_gen,
+                        &mut cell_key_buf,
+                        &mut move_key_buf,
+                        persist_bakes,
+                    )
+                };
                 if matches!(kind, PreparedStaticKind::Empty { .. }) {
                     continue;
                 }
@@ -4526,6 +5412,11 @@ impl WgpuCompositor {
             finalized_cleanly = true;
             break;
         }
+
+        self.scratch_static_keys = static_keys;
+        self.scratch_op_sheets = op_sheets;
+        self.scratch_checked_sheets = checked_sheets;
+        self.scratch_need_resolve_ops = need_resolve_ops;
 
         self.prepared_used_layers.clear();
         for bit in 0..64u32 {
@@ -5076,7 +5967,7 @@ impl WgpuCompositor {
                                                 origin_xy[1] + half[1],
                                             ],
                                             filters: filters.clone(),
-                                            target: target.clone(),
+                                            target: target.as_deref().map(str::to_owned),
                                             origin_xy,
                                             items: Vec::new(),
                                         },
@@ -5125,7 +6016,7 @@ impl WgpuCompositor {
                                         pos[1] - shift[1] + translate[1],
                                     ];
                                     let item = build_relay_draw_item(
-                                        source_target.clone(),
+                                        source_target.as_ref().to_owned(),
                                         *blend,
                                         *alpha,
                                         composed_cm.clone(),
@@ -5314,7 +6205,7 @@ impl WgpuCompositor {
                                         plane,
                                         blend_bucket,
                                         idx,
-                                        target_opt,
+                                        target_opt.as_deref().map(str::to_owned),
                                         [sx, sy],
                                         size,
                                         abs.is_some()
@@ -6135,18 +7026,14 @@ impl WgpuCompositor {
         let has_solid_opaque = view.is_some_and(|v| v.sight_solid_opaque.is_some());
         let can_cache_keys = self.incoming_view_rev != 0;
 
-        // Tile-snapped view key `(view_rev, fog_rev, cx, cy, z, logical, extras)` used to throttle
-        // moving GI recomputation to <= 30 Hz during 60–240 Hz sub-pixel glides while world-anchoring
-        // the cached cascade via `gi_uv_offset` in `fs_radiance_composite`!
-        let gi_view_key = {
+        // Structural glide-reprojection key omitting `cached_view_rev`, `fog_data_rev`, and
+        // `(cx, cy)` so 1-tile walking steps preserve continuous world-space camera reprojection
+        // (`gi_uv_offset`) up to the 30 Hz (`33.3 ms`) cadence while instantly invalidating on
+        // Z-level change, viewport/zoom resize, sight-flag toggle, extra lights/occluders, or
+        // same-tile lighting changes.
+        let gi_glide_key = {
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             mix(&mut h, u64::from(view.is_some()));
-            mix(&mut h, self.cached_view_rev);
-            mix(&mut h, self.fog_data_rev);
-            mix(
-                &mut h,
-                ((camera.cx as u32 as u64) << 32) | (camera.cy as u32 as u64),
-            );
             mix(
                 &mut h,
                 ((camera.rx as u32 as u64) << 32) | (camera.ry as u32 as u64),
@@ -6156,34 +7043,74 @@ impl WgpuCompositor {
                 &mut h,
                 ((lw.to_bits() as u64) << 32) | lh.to_bits() as u64,
             );
+            mix(&mut h, u64::from(self.cached_sight_flags));
             mix(&mut h, occ_hash);
             mix(&mut h, extra_lights_hash);
             mix(&mut h, u64::from(settings.volumetric_beams));
             h
         };
 
-        // During high-FPS sub-pixel camera glides within the same 20 Hz view_rev & tile,
-        // reuse the cached GI cascade up to 33.3 ms (~30 Hz) and apply exact sub-pixel UV
-        // reprojection in `fs_radiance_composite` (0 CPU grid build, 0 of 14+ GPU compute passes!).
-        const GLIDE_GI_THROTTLE_MS: f64 = 33.3;
-        const GLIDE_GI_MAX_DRIFT_PX: f32 = 24.0;
-        if can_cache_keys
-            && has_glides
-            && self.rc_grid.cached_gi_view_key == Some(gi_view_key)
-            && now_ms >= self.rc_grid.cached_gi_time_ms
-            && (now_ms - self.rc_grid.cached_gi_time_ms) < GLIDE_GI_THROTTLE_MS
-        {
-            let dpx = [
-                current_camera_px[0] - self.rc_grid.cached_gi_camera_px[0],
-                current_camera_px[1] - self.rc_grid.cached_gi_camera_px[1],
-            ];
-            if dpx[0].abs() <= GLIDE_GI_MAX_DRIFT_PX && dpx[1].abs() <= GLIDE_GI_MAX_DRIFT_PX {
+        let visible_lights_hash = {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            if let Some(lights) = view.and_then(|v| v.visible_lights.as_ref()) {
+                mix(&mut h, lights.len() as u64);
+                for l in lights.iter().take(64) {
+                    mix(
+                        &mut h,
+                        ((l.x_px.to_bits() as u64) << 32) | u64::from(l.y_px.to_bits()),
+                    );
+                    mix(
+                        &mut h,
+                        ((l.radius_px.to_bits() as u64) << 32) | u64::from(l.bulb_r.to_bits()),
+                    );
+                    let packed = u64::from(l.rgb[0])
+                        | (u64::from(l.rgb[1]) << 8)
+                        | (u64::from(l.rgb[2]) << 16)
+                        | (u64::from(l.dir_deg as u16) << 24)
+                        | (u64::from(l.cone_half_deg) << 40);
+                    mix(&mut h, packed);
+                }
+            }
+            h
+        };
+
+        // Full tile-snapped view key `(view_rev, fog_rev, cx, cy, ...)` for stationary `scene_key`.
+        let gi_view_key = {
+            let mut h = gi_glide_key;
+            mix(&mut h, self.cached_view_rev);
+            mix(&mut h, self.fog_data_rev);
+            mix(
+                &mut h,
+                ((camera.cx as u32 as u64) << 32) | (camera.cy as u32 as u64),
+            );
+            mix(&mut h, visible_lights_hash);
+            h
+        };
+
+        // During high-FPS walking/gliding (including across 1-tile `view_rev` boundaries!),
+        // reuse the cached world-space GI cascade up to 33.3 ms (~30 Hz) and apply exact
+        // world-space UV reprojection `gi_uv_offset` in `fs_radiance_composite` (0 CPU grid
+        // build, 0 of 14+ GPU compute passes, zero delta-arrival RC spike!).
+        if can_cache_keys && has_glides {
+            if let Some(uv_off) = compute_rc_glide_reprojection_uv(
+                self.rc_grid.cached_gi_glide_key,
+                gi_glide_key,
+                self.rc_grid.cached_gi_tile,
+                (camera.cx, camera.cy),
+                self.rc_grid.cached_gi_lights_hash,
+                visible_lights_hash,
+                self.rc_grid.cached_gi_time_ms,
+                now_ms,
+                self.rc_grid.cached_gi_camera_px,
+                current_camera_px,
+                [lw, lh],
+            ) {
                 if let Some(mut cached) = self.rc_grid.cached.take() {
                     cached.time_ms = now_ms;
                     cached.volumetric_beams = settings.volumetric_beams;
                     cached.dust_density = settings.dust_density;
                     cached.camera_px = current_camera_px;
-                    cached.gi_uv_offset = [dpx[0] / lw, dpx[1] / lh];
+                    cached.gi_uv_offset = uv_off;
                     cached.reuse_static_gi = true;
                     return cached;
                 }
@@ -6263,6 +7190,9 @@ impl WgpuCompositor {
                     self.rc_grid.cached_gi_time_ms = now_ms;
                     self.rc_grid.cached_gi_camera_px = current_camera_px;
                     self.rc_grid.cached_gi_view_key = Some(gi_view_key);
+                    self.rc_grid.cached_gi_glide_key = Some(gi_glide_key);
+                    self.rc_grid.cached_gi_tile = (camera.cx, camera.cy);
+                    self.rc_grid.cached_gi_lights_hash = visible_lights_hash;
                     return cached;
                 }
             }
@@ -6286,6 +7216,9 @@ impl WgpuCompositor {
         self.rc_grid.cached_gi_time_ms = now_ms;
         self.rc_grid.cached_gi_camera_px = current_camera_px;
         self.rc_grid.cached_gi_view_key = can_cache_keys.then_some(gi_view_key);
+        self.rc_grid.cached_gi_glide_key = can_cache_keys.then_some(gi_glide_key);
+        self.rc_grid.cached_gi_tile = (camera.cx, camera.cy);
+        self.rc_grid.cached_gi_lights_hash = visible_lights_hash;
         grid
     }
 
@@ -7017,6 +7950,218 @@ impl WgpuCompositor {
 }
 
 /// Compute each op's effective root sort key (for grouped ops, inherits the outermost group anchor's
+fn compute_static_root_sort_keys(ops: &[StaticOpEntry], out: &mut Vec<OpSortKey>) {
+    out.clear();
+    out.reserve(ops.len());
+    let has_groups = ops.iter().any(|op| op.group.is_some());
+    if !has_groups {
+        for op in ops {
+            out.push(OpSortKey::from_static_op(op));
+        }
+        return;
+    }
+
+    let mut parent_of: HashMap<u64, Option<u64>> = HashMap::new();
+    let mut anchor_key: HashMap<u64, OpSortKey> = HashMap::new();
+    for op in ops {
+        if op.group_anchor {
+            if let Some(gid) = op.group {
+                parent_of.insert(gid, op.parent_group);
+                anchor_key.insert(gid, OpSortKey::from_static_op(op));
+            }
+        }
+    }
+
+    for op in ops {
+        let key = if let Some(mut gid) = op.group {
+            let mut guard = 0usize;
+            while let Some(Some(par)) = parent_of.get(&gid) {
+                if !anchor_key.contains_key(par) || guard >= 16 {
+                    break;
+                }
+                gid = *par;
+                guard += 1;
+            }
+            anchor_key
+                .get(&gid)
+                .copied()
+                .unwrap_or_else(|| OpSortKey::from_static_op(op))
+        } else {
+            OpSortKey::from_static_op(op)
+        };
+        out.push(key);
+    }
+}
+
+#[inline]
+fn compare_static_ops(a: &StaticOpEntry, b: &StaticOpEntry) -> Ordering {
+    compare_depth(
+        a.plane, a.layer, a.stack_seq, a.sub, a.screen, a.side_y, a.side_row, a.seq,
+        b.plane, b.layer, b.stack_seq, b.sub, b.screen, b.side_y, b.side_row, b.seq,
+        false,
+    )
+}
+
+/// Order compositor-private `StaticOpEntry`s matching `order_grouped_ops` / `order_grouped_ops_baseline`
+/// 1:1 while avoiding `DrawOp` `String` copies.
+fn order_grouped_static_ops(
+    mut ops: Vec<StaticOpEntry>,
+    apply_side_map_overlaps: bool,
+) -> Vec<StaticOpEntry> {
+    if !ops.iter().any(|op| op.group.is_some()) {
+        ops.sort_by(compare_static_ops);
+        if apply_side_map_overlaps && ops.iter().any(|op| op.side_y.is_some()) {
+            resolve_side_map_overlaps(&mut ops, StaticOpEntry::overlap_key);
+        }
+        return ops;
+    }
+
+    #[inline]
+    fn compare_group_members(a: &StaticOpEntry, b: &StaticOpEntry) -> Ordering {
+        compare_depth(
+            a.plane, a.layer, a.stack_seq, a.sub, a.screen, a.side_y, a.side_row, a.seq,
+            b.plane, b.layer, b.stack_seq, b.sub, b.screen, b.side_y, b.side_row, b.seq,
+            true,
+        )
+    }
+
+    struct GroupNode {
+        anchor: Option<StaticOpEntry>,
+        parent: Option<u64>,
+        members: Vec<StaticOpEntry>,
+    }
+
+    enum Unit {
+        Leaf(StaticOpEntry),
+        Group {
+            anchor: StaticOpEntry,
+            items: Vec<Unit>,
+        },
+    }
+
+    impl Unit {
+        fn key(&self) -> &StaticOpEntry {
+            match self {
+                Self::Leaf(op) => op,
+                Self::Group { anchor, .. } => anchor,
+            }
+        }
+
+        fn expand(self, out: &mut Vec<StaticOpEntry>) {
+            match self {
+                Self::Leaf(op) => out.push(op),
+                Self::Group { anchor, items } => {
+                    out.push(anchor);
+                    for item in items {
+                        item.expand(out);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut group_nodes: HashMap<u64, GroupNode> = HashMap::new();
+    let mut group_order: Vec<u64> = Vec::new();
+    let mut plain: Vec<StaticOpEntry> = Vec::new();
+
+    for op in ops {
+        let Some(gid) = op.group else {
+            plain.push(op);
+            continue;
+        };
+        let entry = group_nodes.entry(gid).or_insert_with(|| {
+            group_order.push(gid);
+            GroupNode {
+                anchor: None,
+                parent: None,
+                members: Vec::new(),
+            }
+        });
+        if op.group_anchor {
+            entry.parent = op.parent_group;
+            entry.anchor = Some(op);
+        } else {
+            entry.members.push(op);
+        }
+    }
+
+    let mut children_of: HashMap<u64, Vec<u64>> = HashMap::new();
+    for &gid in &group_order {
+        if let Some(parent) = group_nodes.get(&gid).and_then(|n| n.parent) {
+            children_of.entry(parent).or_default().push(gid);
+        }
+    }
+
+    fn build_group(
+        gid: u64,
+        nodes: &mut HashMap<u64, GroupNode>,
+        children_of: &HashMap<u64, Vec<u64>>,
+        built: &mut HashSet<u64>,
+    ) -> Option<Unit> {
+        if built.contains(&gid) {
+            return None;
+        }
+        let has_anchor = nodes.get(&gid).and_then(|n| n.anchor.as_ref()).is_some();
+        if !has_anchor {
+            return None;
+        }
+        built.insert(gid);
+        let node = nodes.remove(&gid)?;
+        let anchor = node.anchor?;
+        let mut items: Vec<Unit> = node.members.into_iter().map(Unit::Leaf).collect();
+        if let Some(child_ids) = children_of.get(&gid) {
+            for &cid in child_ids {
+                if let Some(unit) = build_group(cid, nodes, children_of, built) {
+                    items.push(unit);
+                }
+            }
+        }
+        items.sort_by(|a, b| compare_group_members(a.key(), b.key()));
+        Some(Unit::Group { anchor, items })
+    }
+
+    let mut built: HashSet<u64> = HashSet::new();
+    let mut root_units: Vec<Unit> = plain.into_iter().map(Unit::Leaf).collect();
+
+    for &gid in &group_order {
+        let is_top = group_nodes.get(&gid).is_some_and(|n| n.parent.is_none());
+        if !is_top {
+            continue;
+        }
+        if let Some(unit) = build_group(gid, &mut group_nodes, &children_of, &mut built) {
+            root_units.push(unit);
+        } else if let Some(node) = group_nodes.remove(&gid) {
+            for op in node.members {
+                root_units.push(Unit::Leaf(op));
+            }
+        }
+    }
+
+    for &gid in &group_order {
+        if built.contains(&gid) {
+            continue;
+        }
+        if let Some(unit) = build_group(gid, &mut group_nodes, &children_of, &mut built) {
+            root_units.push(unit);
+        } else if let Some(node) = group_nodes.remove(&gid) {
+            for op in node.members {
+                root_units.push(Unit::Leaf(op));
+            }
+        }
+    }
+
+    root_units.sort_by(|a, b| compare_static_ops(a.key(), b.key()));
+    if apply_side_map_overlaps && root_units.iter().any(|u| u.key().side_y.is_some()) {
+        resolve_side_map_overlaps(&mut root_units, |u| u.key().overlap_key());
+    }
+
+    let mut result = Vec::new();
+    for unit in root_units {
+        unit.expand(&mut result);
+    }
+    result
+}
+
 /// sort key so static/dynamic merge never splits a contiguous `KEEP_TOGETHER` / filtered group).
 fn compute_root_sort_keys(ops: &[DrawOp], out: &mut Vec<OpSortKey>) {
     out.clear();
@@ -8437,7 +9582,7 @@ fn create_plane_target(
 }
 
 fn extract_plane_specs(
-    ops: &[DrawOp],
+    ops: &[StaticOpEntry],
     masters: &HashMap<i32, Arc<PlaneMasterInfo>>,
 ) -> Vec<PlaneSpec> {
     let mut by_plane: HashMap<i32, PlaneSpec> = HashMap::new();
@@ -8478,18 +9623,18 @@ fn extract_plane_specs(
         if !op.group_anchor && !op.icon.is_empty() && op.alpha > 0.0 && op.source.is_none() {
             entry.has_sprites = true;
         }
-        if let Some(rt) = &op.target {
+        if let Some(rt) = op.target.as_deref() {
             if entry.render_target.is_none() {
-                entry.render_target = Some(rt.clone());
+                entry.render_target = Some(rt.to_owned());
             }
         }
-        if let Some(rs) = &op.source {
-            if !entry.render_sources.contains(rs) {
-                entry.render_sources.push(rs.clone());
+        if let Some(rs) = op.source.as_deref() {
+            if !entry.render_sources.iter().any(|s| s == rs) {
+                entry.render_sources.push(rs.to_owned());
             }
         }
         if let Some(filters) = &op.filters {
-            for f in filters {
+            for f in filters.iter() {
                 let kind = f.filter_type.clone().unwrap_or_else(|| "filter".to_string());
                 entry.filter_sources.push((kind, f.render_source.clone()));
             }
@@ -9049,6 +10194,424 @@ fn find_specular_plane(
     None
 }
 
+/// Pure world-space Radiance Cascades glide-reprojection check (30 Hz / `33.3 ms` cadence).
+///
+/// Returns `Some([du, dv])` when the cached GI cascade can be reused with sub-pixel world-space
+/// UV reprojection across continuous walking/gliding steps (even when `view_rev` and `(cx, cy)`
+/// step by `±1` tile!), or `None` when a fresh RC rebuild is required (first frame, Z-level or
+/// zoom change, `>= 33.3 ms` elapsed, teleport `> 1` tile or `> 24 px` world drift, or
+/// same-tile lighting change).
+const GLIDE_GI_THROTTLE_MS: f64 = 33.3;
+const GLIDE_GI_MAX_DRIFT_PX: f32 = 24.0;
+
+#[allow(clippy::too_many_arguments)]
+fn compute_rc_glide_reprojection_uv(
+    cached_glide_key: Option<u64>,
+    cur_glide_key: u64,
+    cached_tile: (i32, i32),
+    cur_tile: (i32, i32),
+    cached_lights_hash: u64,
+    cur_lights_hash: u64,
+    cached_time_ms: f64,
+    now_ms: f64,
+    cached_camera_px: [f32; 2],
+    cur_camera_px: [f32; 2],
+    logical_size: [f32; 2],
+) -> Option<[f32; 2]> {
+    if cached_glide_key != Some(cur_glide_key) {
+        return None;
+    }
+    if now_ms < cached_time_ms || (now_ms - cached_time_ms) >= GLIDE_GI_THROTTLE_MS {
+        return None;
+    }
+    let tile_dx = cur_tile.0.saturating_sub(cached_tile.0).abs();
+    let tile_dy = cur_tile.1.saturating_sub(cached_tile.1).abs();
+    if tile_dx > 1 || tile_dy > 1 {
+        return None;
+    }
+    // On the exact same tile, a changed `visible_lights` set means a light switched on/off
+    // rather than an edge tile entering/leaving during movement — invalidate immediately!
+    if tile_dx == 0 && tile_dy == 0 && cached_lights_hash != cur_lights_hash {
+        return None;
+    }
+    let dpx = [
+        cur_camera_px[0] - cached_camera_px[0],
+        cur_camera_px[1] - cached_camera_px[1],
+    ];
+    if !dpx[0].is_finite()
+        || !dpx[1].is_finite()
+        || dpx[0].abs() > GLIDE_GI_MAX_DRIFT_PX
+        || dpx[1].abs() > GLIDE_GI_MAX_DRIFT_PX
+    {
+        return None;
+    }
+    Some([
+        dpx[0] / logical_size[0].max(1.0),
+        dpx[1] / logical_size[1].max(1.0),
+    ])
+}
+
+#[inline]
+fn anim_mix_u64(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+}
+
+#[inline]
+fn anim_mix_str(h: &mut u64, s: &str) {
+    anim_mix_u64(h, s.len() as u64);
+    for chunk in s.as_bytes().chunks(8) {
+        let mut word = 0u64;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= u64::from(b) << (i * 8);
+        }
+        anim_mix_u64(h, word);
+    }
+}
+
+#[inline]
+fn anim_mix_opt_q(h: &mut u64, val: Option<f32>, scale: f32) {
+    match val {
+        Some(v) if v.is_finite() => {
+            anim_mix_u64(h, 1);
+            anim_mix_u64(h, (v * scale).round() as i64 as u64);
+        }
+        _ => anim_mix_u64(h, 0),
+    }
+}
+
+#[inline]
+fn anim_mix_opt_alpha_u8(h: &mut u64, val: Option<f32>) {
+    match val {
+        Some(v) if v.is_finite() => {
+            anim_mix_u64(h, 1);
+            anim_mix_u64(h, u64::from(v.clamp(0.0, 255.0).round() as u8));
+        }
+        _ => anim_mix_u64(h, 0),
+    }
+}
+
+#[inline]
+fn anim_mix_transform(h: &mut u64, tr: Option<[f32; 6]>) {
+    match tr {
+        Some([a, b, c, d, e, f]) => {
+            anim_mix_u64(h, 1);
+            // Linear/rotation terms quantized to 1/512 (< 0.1 deg), translation to 1/8 logical px.
+            anim_mix_u64(h, (a * 512.0).round() as i64 as u64);
+            anim_mix_u64(h, (b * 512.0).round() as i64 as u64);
+            anim_mix_u64(h, (c * 8.0).round() as i64 as u64);
+            anim_mix_u64(h, (d * 512.0).round() as i64 as u64);
+            anim_mix_u64(h, (e * 512.0).round() as i64 as u64);
+            anim_mix_u64(h, (f * 8.0).round() as i64 as u64);
+        }
+        None => anim_mix_u64(h, 0),
+    }
+}
+
+fn anim_mix_wire_color(h: &mut u64, c: Option<&WireColor>) {
+    match c {
+        None => anim_mix_u64(h, 0),
+        Some(WireColor::Hex(s)) => {
+            anim_mix_u64(h, 1);
+            anim_mix_str(h, s);
+        }
+        Some(WireColor::Matrix(entries)) => {
+            anim_mix_u64(h, 2);
+            anim_mix_u64(h, entries.len() as u64);
+            for e in entries {
+                match e {
+                    WireColorEntry::Num(v) => {
+                        anim_mix_u64(h, 1);
+                        anim_mix_u64(h, (v * 255.0).round() as i64 as u64);
+                    }
+                    WireColorEntry::Str(s) => {
+                        anim_mix_u64(h, 2);
+                        anim_mix_str(h, s);
+                    }
+                    WireColorEntry::Null => anim_mix_u64(h, 0),
+                }
+            }
+        }
+    }
+}
+
+fn anim_mix_sampled(h: &mut u64, s: &dmrun_client_core::animate::SampledAnim) {
+    anim_mix_opt_q(h, s.pixel_x, 8.0);
+    anim_mix_opt_q(h, s.pixel_y, 8.0);
+    anim_mix_opt_q(h, s.pixel_w, 8.0);
+    anim_mix_opt_q(h, s.pixel_z, 8.0);
+    anim_mix_opt_alpha_u8(h, s.alpha);
+    match &s.color {
+        None => anim_mix_u64(h, 0),
+        Some(dmrun_client_core::animate::AnimColor::Hex(hex)) => {
+            anim_mix_u64(h, 1);
+            anim_mix_str(h, hex);
+        }
+        Some(dmrun_client_core::animate::AnimColor::Matrix(vals)) => {
+            anim_mix_u64(h, 2);
+            anim_mix_u64(h, vals.len() as u64);
+            for &v in vals {
+                anim_mix_u64(h, (v * 255.0).round() as i64 as u64);
+            }
+        }
+    }
+    anim_mix_transform(h, s.transform);
+    anim_mix_u64(h, s.dir.map_or(u64::MAX, u64::from));
+    match s.icon.as_deref() {
+        Some(ic) => {
+            anim_mix_u64(h, 1);
+            anim_mix_str(h, ic);
+        }
+        None => anim_mix_u64(h, 0),
+    }
+    match s.icon_state.as_deref() {
+        Some(st) => {
+            anim_mix_u64(h, 1);
+            anim_mix_str(h, st);
+        }
+        None => anim_mix_u64(h, 0),
+    }
+    anim_mix_opt_q(h, s.layer, 1024.0);
+    match s.maptext.as_deref() {
+        Some(mt) => {
+            anim_mix_u64(h, 1);
+            anim_mix_str(h, mt);
+        }
+        None => anim_mix_u64(h, 0),
+    }
+    anim_mix_opt_q(h, s.maptext_width, 8.0);
+    anim_mix_opt_q(h, s.maptext_height, 8.0);
+    anim_mix_opt_q(h, s.maptext_x, 8.0);
+    anim_mix_opt_q(h, s.maptext_y, 8.0);
+}
+
+fn anim_mix_filter(h: &mut u64, f: &AppearanceFilter, world_time: f64) {
+    if !f.an.as_ref().is_some_and(|t| !t.is_empty()) {
+        return;
+    }
+    let sf = sample_filter_at(f, world_time);
+    anim_mix_opt_q(h, sf.x, 8.0);
+    anim_mix_opt_q(h, sf.y, 8.0);
+    anim_mix_opt_q(h, sf.size, 8.0);
+    anim_mix_opt_q(h, sf.offset, 8.0);
+    anim_mix_opt_q(h, sf.radius, 8.0);
+    anim_mix_opt_q(h, sf.falloff, 256.0);
+    anim_mix_opt_q(h, sf.factor, 256.0);
+    anim_mix_opt_q(h, sf.density, 256.0);
+    anim_mix_opt_q(h, sf.repeat, 256.0);
+    anim_mix_opt_alpha_u8(h, sf.alpha);
+    anim_mix_wire_color(h, sf.color.as_ref());
+    match &sf.threshold {
+        None => anim_mix_u64(h, 0),
+        Some(ThresholdValue::Num(v)) => {
+            anim_mix_u64(h, 1);
+            anim_mix_u64(h, (v * 255.0).round() as i64 as u64);
+        }
+        Some(ThresholdValue::Color(c)) => {
+            anim_mix_u64(h, 2);
+            anim_mix_wire_color(h, Some(c));
+        }
+    }
+    anim_mix_transform(h, sf.transform);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_dynamic_app_tree(
+    h: &mut u64,
+    app: &App,
+    atom_id: u64,
+    is_root: bool,
+    is_world: bool,
+    anim: &AnimationState,
+    icon_to_sheet: &HashMap<String, usize>,
+    resolved_sheets: &[ResolvedSheet],
+    mut dmi_timelines: Option<&mut DmiTimelineTracker>,
+    camera: &CameraFollow,
+    now_ms: f64,
+    time_ds: f64,
+    world_time: f64,
+) -> Option<()> {
+    let sampled = sample_app_at(app, world_time).or_else(|| {
+        if is_root {
+            anim.standalone_tracks(atom_id)
+                .and_then(|tracks| sample_core_tracks_for_app(tracks, None, app, world_time))
+        } else {
+            None
+        }
+    });
+    if let Some(ref s) = sampled {
+        anim_mix_u64(h, 1);
+        anim_mix_sampled(h, s);
+    } else {
+        anim_mix_u64(h, 0);
+    }
+    if let Some(filters) = app.filters.as_deref() {
+        for f in filters {
+            anim_mix_filter(h, f, world_time);
+        }
+    }
+    // Also hash any DMI frame animation on this dynamic atom / overlay / underlay so
+    // stationary frame skipping still wakes on discrete DMI frame ticks!
+    let eff_icon = sampled
+        .as_ref()
+        .and_then(|s| s.icon.as_deref())
+        .or(app.i.as_deref())
+        .unwrap_or("");
+    if !eff_icon.is_empty() && app.rs.is_none() {
+        let &sheet_idx = icon_to_sheet.get(eff_icon)?;
+        let entry = &resolved_sheets[sheet_idx];
+        if !entry.meta.states.is_empty() {
+            let eff_state = sampled
+                .as_ref()
+                .and_then(|s| s.icon_state.as_deref())
+                .or(app.s.as_deref())
+                .unwrap_or("");
+            let moving = entry.has_movement_states && is_world && camera.is_atom_moving(atom_id, now_ms);
+            if let Some(st) = lookup_state(&entry.meta, eff_state, moving) {
+                if st.loop_count > 0 {
+                    let timelines = dmi_timelines.as_deref_mut()?;
+                    let elapsed = timelines.elapsed_ds(atom_id, eff_icon, eff_state, time_ds);
+                    let fi = select_frame_index_with_loop(st, time_ds, Some(elapsed)) as u64;
+                    anim_mix_u64(h, (st.first_frame as u64).rotate_left(20) ^ fi);
+                } else if st.frames > 1 || entry.has_movement_states {
+                    let fi = select_frame_index_with_loop(st, time_ds, None) as u64;
+                    anim_mix_u64(
+                        h,
+                        (st.first_frame as u64).rotate_left(20) ^ fi ^ (u64::from(moving) << 63),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(underlays) = app.u.as_deref() {
+        anim_mix_u64(h, underlays.len() as u64);
+        for child in underlays {
+            hash_dynamic_app_tree(
+                h,
+                child,
+                atom_id,
+                false,
+                is_world,
+                anim,
+                icon_to_sheet,
+                resolved_sheets,
+                dmi_timelines.as_deref_mut(),
+                camera,
+                now_ms,
+                time_ds,
+                world_time,
+            )?;
+        }
+    }
+    if let Some(overlays) = app.o.as_deref() {
+        anim_mix_u64(h, overlays.len() as u64);
+        for child in overlays {
+            hash_dynamic_app_tree(
+                h,
+                child,
+                atom_id,
+                false,
+                is_world,
+                anim,
+                icon_to_sheet,
+                resolved_sheets,
+                dmi_timelines.as_deref_mut(),
+                camera,
+                now_ms,
+                time_ds,
+                world_time,
+            )?;
+        }
+    }
+    Some(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_dynamic_anim_state_impl(
+    anim: &AnimationState,
+    anim_plane_masters: &[(i32, Arc<App>)],
+    base_plane_masters: &HashMap<i32, Arc<PlaneMasterInfo>>,
+    dynamic_atoms: &[DynamicAtomEntry],
+    icon_to_sheet: &HashMap<String, usize>,
+    resolved_sheets: &[ResolvedSheet],
+    mut dmi_timelines: Option<&mut DmiTimelineTracker>,
+    camera: &CameraFollow,
+    now_ms: f64,
+    time_ds: f64,
+    world_time: f64,
+) -> Option<u64> {
+    if anim.has_any_flicks() {
+        return None;
+    }
+    if anim_plane_masters.is_empty() && dynamic_atoms.is_empty() {
+        return Some(0);
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (plane_id, app) in anim_plane_masters {
+        anim_mix_u64(&mut h, *plane_id as u32 as u64);
+        let sampled = sample_app_at(app, world_time);
+        let base_alpha_255 = base_plane_masters
+            .get(plane_id)
+            .map_or(255.0, |m| m.alpha * 255.0);
+        let eff_alpha_u8 = sampled
+            .as_ref()
+            .and_then(|s| s.alpha)
+            .unwrap_or(base_alpha_255)
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        anim_mix_u64(&mut h, u64::from(eff_alpha_u8));
+        // Invisible plane masters (alpha == 0) are skipped during composition, so hidden
+        // Z-level filter animations never defeat stationary frame caching!
+        if eff_alpha_u8 == 0 {
+            continue;
+        }
+        if let Some(ref s) = sampled {
+            anim_mix_transform(&mut h, s.transform);
+            match &s.color {
+                None => anim_mix_u64(&mut h, 0),
+                Some(dmrun_client_core::animate::AnimColor::Hex(hex)) => {
+                    anim_mix_u64(&mut h, 1);
+                    anim_mix_str(&mut h, hex);
+                }
+                Some(dmrun_client_core::animate::AnimColor::Matrix(vals)) => {
+                    anim_mix_u64(&mut h, 2);
+                    anim_mix_u64(&mut h, vals.len() as u64);
+                    for &v in vals {
+                        anim_mix_u64(&mut h, (v * 255.0).round() as i64 as u64);
+                    }
+                }
+            }
+        } else {
+            anim_mix_u64(&mut h, 0);
+        }
+        if let Some(base) = base_plane_masters.get(plane_id) {
+            for f in &base.filters {
+                anim_mix_filter(&mut h, f, world_time);
+            }
+        }
+    }
+    for entry in dynamic_atoms {
+        anim_mix_u64(&mut h, entry.atom.id);
+        anim_mix_u64(&mut h, entry.base_seq);
+        hash_dynamic_app_tree(
+            &mut h,
+            &entry.atom.app,
+            entry.atom.id,
+            true,
+            entry.abs.is_none(),
+            anim,
+            icon_to_sheet,
+            resolved_sheets,
+            dmi_timelines.as_deref_mut(),
+            camera,
+            now_ms,
+            time_ds,
+            world_time,
+        )?;
+    }
+    Some(h)
+}
+
 /// Side-effect-free DMI frame hash matching [`hash_prepared_dmi_frames`] bit-for-bit when no
 /// finite-loop (`loop > 0`) DMI sprites are present. Returns `None` if any sprite requires
 /// advancing a finite-loop timeline in `DmiTimelineTracker`.
@@ -9091,7 +10654,7 @@ fn try_hash_prepared_dmi_frames_readonly(
                     anim.frame_index(time_ds, None) as u64,
                 )
             } else if *has_movement_state {
-                if let Some(&sheet_idx) = icon_to_sheet.get(icon) {
+                if let Some(&sheet_idx) = icon_to_sheet.get(icon.as_ref()) {
                     if let Some(st) = lookup_state(&resolved_sheets[sheet_idx].meta, state, false) {
                         (
                             st.first_frame as u64,
@@ -9106,7 +10669,7 @@ fn try_hash_prepared_dmi_frames_readonly(
             } else {
                 continue;
             }
-        } else if let Some(&sheet_idx) = icon_to_sheet.get(icon) {
+        } else if let Some(&sheet_idx) = icon_to_sheet.get(icon.as_ref()) {
             let meta = &resolved_sheets[sheet_idx].meta;
             if meta.states.is_empty() {
                 (0, 0)
@@ -9174,7 +10737,7 @@ fn hash_prepared_dmi_frames(
                     anim.frame_index(time_ds, elapsed) as u64,
                 )
             } else if *has_movement_state || *has_finite_loop {
-                if let Some(&sheet_idx) = icon_to_sheet.get(icon) {
+                if let Some(&sheet_idx) = icon_to_sheet.get(icon.as_ref()) {
                     if let Some(st) = lookup_state(&resolved_sheets[sheet_idx].meta, state, false) {
                         (
                             st.first_frame as u64,
@@ -9189,7 +10752,7 @@ fn hash_prepared_dmi_frames(
             } else {
                 continue;
             }
-        } else if let Some(&sheet_idx) = icon_to_sheet.get(icon) {
+        } else if let Some(&sheet_idx) = icon_to_sheet.get(icon.as_ref()) {
             // Covers `oversized_sheet` (sliced huge/sparse DMIs like 96x96.dmi) AND active
             // `has_movement_state` sprites whose movement state has its own `first_frame`/delays.
             let meta = &resolved_sheets[sheet_idx].meta;
@@ -10040,7 +11603,7 @@ mod tests {
         let make_sprite_op = |id: u64,
                               icon: &str,
                               state: &str,
-                              dmi_anim: Option<Box<PreparedDmiAnim>>,
+                              dmi_anim: Option<Arc<PreparedDmiAnim>>,
                               has_movement_state: bool,
                               has_finite_loop: bool,
                               oversized_sheet: bool| PreparedStaticOp {
@@ -10067,8 +11630,8 @@ mod tests {
             kind: PreparedStaticKind::Sprite {
                 cached_op_idx: 0,
                 id,
-                icon: icon.to_string(),
-                state: state.to_string(),
+                icon: Arc::from(icon),
+                state: Arc::from(state),
                 dir: 2,
                 tx: 10,
                 ty: 10,
@@ -10110,6 +11673,7 @@ mod tests {
             },
         );
         let oversized_sheet = ResolvedSheet {
+            serial: 1,
             width: 2400,
             height: 2400,
             meta: crate::scene::dmi::DmiMetadata {
@@ -10213,6 +11777,7 @@ mod tests {
         );
         icon_to_sheet.insert("icons/mob/golem.dmi".to_string(), resolved_sheets.len());
         resolved_sheets.push(ResolvedSheet {
+            serial: 2,
             width: 128,
             height: 128,
             meta: crate::scene::dmi::DmiMetadata {
@@ -10307,6 +11872,7 @@ mod tests {
         );
         icon_to_sheet.insert("icons/effects/burst.dmi".to_string(), resolved_sheets.len());
         resolved_sheets.push(ResolvedSheet {
+            serial: 3,
             width: 96,
             height: 32,
             meta: crate::scene::dmi::DmiMetadata {
@@ -10341,7 +11907,7 @@ mod tests {
             88,
             "icons/effects/burst.dmi",
             "burst",
-            Some(Box::new(finite_anim)),
+            Some(Arc::new(finite_anim)),
             false,
             true,
             false,
@@ -11367,8 +12933,8 @@ mod tests {
                     PreparedStaticKind::Sprite {
                         cached_op_idx: i,
                         id: op.id,
-                        icon: op.icon.clone(),
-                        state: op.state.clone(),
+                        icon: Arc::from(op.icon.as_str()),
+                        state: Arc::from(op.state.as_str()),
                         dir: op.dir,
                         tx: op.tx,
                         ty: op.ty,
@@ -11435,7 +13001,7 @@ mod tests {
                                 expanded.push(format!("anchor:{gid}"));
                             }
                             PreparedStaticKind::Sprite { state, .. } => {
-                                expanded.push(state.clone());
+                                expanded.push(state.as_ref().to_owned());
                             }
                             PreparedStaticKind::Relay { .. } => expanded.push("relay".into()),
                             PreparedStaticKind::PendingSprite { .. }
@@ -13471,5 +15037,942 @@ mod tests {
             center_px[1] >= 200 && center_px[0] <= 80 && center_px[2] <= 100 && center_px[3] == 255,
             "lit green floor at center must stay bright green (not black-screened by ring overflow or present collision), got {center_px:?}"
         );
+    }
+
+    #[test]
+    fn static_atom_cache_reuses_unchanged_atoms_invalidates_on_app_or_pos_change_and_matches_uncached() {
+        let floor_app = Arc::new(App {
+            i: Some("icons/turf/floors.dmi".into()),
+            s: Some("plating".into()),
+            p: Some(0),
+            l: Some(2.0),
+            ..Default::default()
+        });
+        let alt_app = Arc::new(App {
+            i: Some("icons/turf/floors.dmi".into()),
+            s: Some("tile_alt".into()),
+            p: Some(0),
+            l: Some(2.0),
+            ..Default::default()
+        });
+        let hud_app = Arc::new(App {
+            i: Some("icons/hud/ui.dmi".into()),
+            s: Some("btn".into()),
+            p: Some(40),
+            l: Some(20.0),
+            ..Default::default()
+        });
+
+        let make_atom = |id: u64, x: i32, y: i32, app: &Arc<App>| AtomRow {
+            id,
+            x,
+            y,
+            rank: 0,
+            name: format!("a{id}").into(),
+            app: Arc::clone(app),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let make_scr = |id: u64, loc: &str, app: &Arc<App>| crate::protocol::ScreenObjRow {
+            id,
+            screen_loc: Arc::from(loc),
+            name: format!("s{id}").into(),
+            app: Arc::clone(app),
+        };
+
+        // Frame 1: 10 static atoms + 2 HUD screen objects.
+        let mut atoms1: Vec<AtomRow> = (1..=10)
+            .map(|i| make_atom(i, i as i32, 5, &floor_app))
+            .collect();
+        let scr1 = vec![
+            make_scr(101, "1,1", &hud_app),
+            make_scr(102, "2,1", &hud_app),
+        ];
+
+        let mut cache = StaticAtomCache::new();
+        let run_rebuild = |cache: &mut StaticAtomCache,
+                           atoms: &[AtomRow],
+                           screens: &[crate::protocol::ScreenObjRow]|
+         -> Vec<StaticOpEntry> {
+            cache.begin_view_rebuild();
+            let mut ops = Vec::new();
+            let mut mt = Vec::new();
+            let mut pa = Vec::new();
+            let mut seq = 1u64;
+            for atom in atoms {
+                let key = StaticAtomCacheKey::from_atom(atom, false);
+                if cache
+                    .try_reuse_atom(key, &mut seq, &mut ops, &mut mt, &mut pa)
+                    .is_none()
+                {
+                    cache.flatten_and_cache_atom(atom, key, false, &mut seq, &mut ops, &mut mt, &mut pa);
+                }
+            }
+            for scr in screens {
+                let key = StaticScreenCacheKey::from_screen(scr, 15, 15, false, 0);
+                if cache
+                    .try_reuse_screen(key, &mut seq, &mut ops, &mut mt, &mut pa)
+                    .is_none()
+                {
+                    let positions = parse_screen_positions(&scr.screen_loc, 15, 15);
+                    cache.flatten_and_cache_screen(
+                        scr,
+                        &scr.app,
+                        &positions,
+                        None,
+                        false,
+                        key,
+                        &mut seq,
+                        &mut ops,
+                        &mut mt,
+                        &mut pa,
+                    );
+                }
+            }
+            cache.finish_view_rebuild();
+            ops
+        };
+
+        let ops1 = run_rebuild(&mut cache, &atoms1, &scr1);
+        assert_eq!(cache.atom_misses, 10);
+        assert_eq!(cache.atom_hits, 0);
+        assert_eq!(cache.screen_misses, 2);
+        assert_eq!(cache.screen_hits, 0);
+        assert_eq!(ops1.len(), 12);
+
+        // Attach a synthetic pre-baked cell onto unchanged atom #2 and changed atom #9.
+        let synthetic_bake = CachedBakedSprite {
+            sheet_idx: 3,
+            sheet_serial: 77,
+            atlas_layer: 1,
+            atlas_gen: 5,
+            static_uv: [0.0, 0.0, 0.25, 0.25],
+            size: [32.0, 32.0],
+            dmi_anim: None,
+            has_movement_state: false,
+            has_finite_loop: false,
+            oversized_sheet: false,
+            is_empty: false,
+        };
+        let op_atom2 = ops1.iter().find(|o| o.id == 2).unwrap();
+        let op_atom9 = ops1.iter().find(|o| o.id == 9).unwrap();
+        cache.store_bake(op_atom2.cache_slot, op_atom2.cache_op_idx, synthetic_bake.clone());
+        cache.store_bake(op_atom9.cache_slot, op_atom9.cache_op_idx, synthetic_bake);
+
+        // Frame 2 (1-tile step):
+        // - atom 1 departs; atoms 2..=8 stay identical (7 hits)
+        // - atom 9 changes `app` pointer -> miss
+        // - atom 10 moves position `(10, 5) -> (10, 6)` -> miss
+        // - atom 11 enters -> miss
+        // - scr 101 stays identical -> hit; scr 102 changes `app` -> miss
+        atoms1.remove(0);
+        atoms1.iter_mut().find(|a| a.id == 9).unwrap().app = Arc::clone(&alt_app);
+        atoms1.iter_mut().find(|a| a.id == 10).unwrap().y = 6;
+        atoms1.push(make_atom(11, 11, 5, &floor_app));
+        let scr2 = vec![
+            scr1[0].clone(),
+            make_scr(102, "2,1", &alt_app),
+        ];
+
+        let ops2 = run_rebuild(&mut cache, &atoms1, &scr2);
+        assert_eq!(cache.atom_hits, 7, "7 unchanged atoms must hit StaticAtomCache");
+        assert_eq!(cache.atom_misses, 10 + 3, "changed app, moved pos, and new atom must miss");
+        assert_eq!(cache.screen_hits, 1, "unchanged HUD object must hit StaticAtomCache");
+        assert_eq!(cache.screen_misses, 2 + 1, "changed HUD object must miss");
+
+        // Unchanged atom #2 retained its pre-baked sprite cell across the view rebuild.
+        let reused_op2 = ops2.iter().find(|o| o.id == 2).unwrap();
+        assert!(reused_op2.cached_bake.is_some());
+        assert_eq!(reused_op2.cached_bake.as_ref().unwrap().sheet_serial, 77);
+        assert_eq!(reused_op2.state.as_ref(), "plating");
+
+        // Changed-app atom #9 and moved atom #10 invalidated and rebuilt cleanly.
+        let rebuilt_op9 = ops2.iter().find(|o| o.id == 9).unwrap();
+        assert!(rebuilt_op9.cached_bake.is_none());
+        assert_eq!(rebuilt_op9.state.as_ref(), "tile_alt");
+        let rebuilt_op10 = ops2.iter().find(|o| o.id == 10).unwrap();
+        assert!(rebuilt_op10.cached_bake.is_none());
+        assert_eq!(rebuilt_op10.ty, 6);
+
+        // Verify exact ordering & field parity against uncached flatten_atom_with_side_map + order_grouped_ops.
+        let mut raw_ops = Vec::new();
+        let mut raw_mt = Vec::new();
+        let mut raw_seq = 1u64;
+        for atom in &atoms1 {
+            flatten_atom_with_side_map(atom, &mut raw_ops, &mut raw_mt, &mut raw_seq, None, None, false);
+        }
+        for scr in &scr2 {
+            for abs in parse_screen_positions(&scr.screen_loc, 15, 15) {
+                let fake = AtomRow {
+                    id: scr.id,
+                    x: 0,
+                    y: 0,
+                    rank: 2,
+                    name: Arc::clone(&scr.name),
+                    app: Arc::clone(&scr.app),
+                    glide: None,
+                    loc: None,
+                    anchor_x: None,
+                    anchor_y: None,
+                    loc_mouse: None,
+                    loc_plane: None,
+                };
+                flatten_atom_with_side_map(&fake, &mut raw_ops, &mut raw_mt, &mut raw_seq, Some(abs), None, false);
+            }
+        }
+        let ordered_cached = order_grouped_static_ops(ops2, false);
+        let ordered_raw = order_grouped_ops(raw_ops);
+        assert_eq!(ordered_cached.len(), ordered_raw.len());
+        for (c, r) in ordered_cached.iter().zip(ordered_raw.iter()) {
+            assert_eq!(c.id, r.id);
+            assert_eq!(c.plane, r.plane);
+            assert_eq!(c.tx, r.tx);
+            assert_eq!(c.ty, r.ty);
+            assert_eq!(c.icon.as_ref(), r.icon.as_str());
+            assert_eq!(c.state.as_ref(), r.state.as_str());
+            assert_eq!(c.seq, r.seq);
+        }
+    }
+
+    #[test]
+    fn incremental_static_cache_and_baked_sprites_survive_tile_step_in_compositor() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 160, 160);
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet("icons/turf/floor_a.dmi", 32, 32, [50, 180, 90, 255]));
+        assets.insert_sheet(make_solid_sheet("icons/turf/floor_b.dmi", 32, 32, [200, 60, 40, 255]));
+
+        let app_a = Arc::new(App {
+            i: Some("icons/turf/floor_a.dmi".into()),
+            p: Some(0),
+            l: Some(2.0),
+            ..Default::default()
+        });
+        let app_b = Arc::new(App {
+            i: Some("icons/turf/floor_b.dmi".into()),
+            p: Some(0),
+            l: Some(2.0),
+            ..Default::default()
+        });
+        let make_a = |id: u64, x: i32, y: i32, app: &Arc<App>| AtomRow {
+            id,
+            x,
+            y,
+            rank: 0,
+            name: format!("t{id}").into(),
+            app: Arc::clone(app),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+
+        let mut atoms: Vec<AtomRow> = (0..9)
+            .map(|i| make_a(i + 1, 9 + (i as i32 % 3), 9 + (i as i32 / 3), &app_a))
+            .collect();
+        let view1 = make_test_view(10, 10, atoms.clone(), Vec::new());
+        let mut cam = CameraFollow::new(false);
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        settings.smooth_camera = false;
+
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view1, 1, &mut cam, &assets, &settings, 0.0, 0.0);
+        assert_eq!(comp.static_atom_cache.atom_misses, 9);
+        assert_eq!(comp.static_atom_cache.atom_hits, 0);
+        assert_eq!(comp.static_atom_cache.bake_misses, 9);
+
+        // Step 1 tile: keep 7 atoms identical, mutate atom #5 (center tile) app -> red,
+        // move atom #9 by +1 tile, add edge atom #10.
+        atoms.iter_mut().find(|a| a.id == 5).unwrap().app = Arc::clone(&app_b);
+        atoms.iter_mut().find(|a| a.id == 9).unwrap().x += 1;
+        atoms.push(make_a(10, 12, 10, &app_a));
+        let view2 = make_test_view(11, 10, atoms, Vec::new());
+
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view2, 2, &mut cam, &assets, &settings, 50.0, 0.5);
+        assert_eq!(comp.static_atom_cache.atom_hits, 7, "7 unchanged tiles must hit atom cache");
+        assert_eq!(comp.static_atom_cache.atom_misses, 9 + 3, "mutated, moved, and new tiles must miss");
+        assert_eq!(
+            comp.static_atom_cache.bake_hits, 7,
+            "all 7 unchanged tiles must skip sheet/state baking via O(1) CachedBakedSprite"
+        );
+    }
+
+    #[test]
+    fn plane_dag_topology_cache_hits_on_identical_glide_frames_and_invalidates_on_plane_change() {
+        let mut mp = MultiPlaneScratch::default();
+        let mut plane_items: HashMap<i32, Vec<PlaneDrawItem>> = HashMap::new();
+        plane_items.insert(0, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 0..40 }]);
+        plane_items.insert(15, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 40..44 }]);
+        plane_items.insert(16, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 44..46 }]);
+        plane_items.insert(40, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 46..52 }]);
+
+        let mut plane_has_world = HashSet::new();
+        plane_has_world.extend([0, 15, 16]);
+        let mut plane_has_screen = HashSet::new();
+        plane_has_screen.insert(40);
+
+        let mut masters: HashMap<i32, Arc<PlaneMasterInfo>> = HashMap::new();
+        masters.insert(
+            16,
+            Arc::new(PlaneMasterInfo {
+                plane_id: 16,
+                transform: None,
+                alpha: 1.0,
+                blend_mode: 0,
+                color: None,
+                render_target: Some("*emissive_mask".to_string()),
+                filters: Vec::new(),
+            }),
+        );
+        masters.insert(
+            15,
+            Arc::new(PlaneMasterInfo {
+                plane_id: 15,
+                transform: None,
+                alpha: 1.0,
+                blend_mode: 4, // BLEND_MULTIPLY
+                color: None,
+                render_target: None,
+                filters: vec![AppearanceFilter {
+                    filter_type: Some("alpha".into()),
+                    render_source: Some("*emissive_mask".into()),
+                    flags: Some(1),
+                    ..Default::default()
+                }],
+            }),
+        );
+
+        mp.target_to_plane
+            .insert("*emissive_mask".to_string(), 16);
+
+        // 1. Initial compile (with `has_fog = true` so world/HUD split is active) -> cache miss.
+        let (plan1, hit1) = planes::compile_or_reuse_plane_dag(
+            &mut mp,
+            &plane_items,
+            &plane_has_world,
+            &plane_has_screen,
+            &masters,
+            10,
+            (1280, 800),
+            GpuMemoryTier::High,
+            DISCRETE_GPU_MAX_GROUP_DEPTH,
+            false,
+            GraphicsPreset::High,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(!hit1);
+        assert_eq!(mp.dag_cache_misses, 1);
+        assert_eq!(mp.dag_cache_hits, 0);
+        assert!(plan1.use_world_hud_split);
+        let world_order1 = mp.world.clone();
+        let hud_order1 = mp.hud.clone();
+        let target_slots1 = mp.target_slot_map.clone();
+        assert!(world_order1.contains(&0) && world_order1.contains(&15) && world_order1.contains(&16));
+        assert!(hud_order1.contains(&40));
+        assert!(target_slots1.contains_key(&16));
+
+        // Simulate runtime execution dirtying per-frame tables + glide frame changing sprite instance ranges.
+        mp.evaluated.insert(0);
+        mp.rendered_nonempty.insert(0, 1);
+        mp.named_target_slots.insert("*emissive_mask".to_string(), 2);
+        plane_items.insert(0, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 5..95 }]);
+
+        // 2. Identical glide frame -> O(1) cache HIT, runtime tables cleared, DAG plan preserved!
+        let (plan2, hit2) = planes::compile_or_reuse_plane_dag(
+            &mut mp,
+            &plane_items,
+            &plane_has_world,
+            &plane_has_screen,
+            &masters,
+            10,
+            (1280, 800),
+            GpuMemoryTier::High,
+            DISCRETE_GPU_MAX_GROUP_DEPTH,
+            false,
+            GraphicsPreset::High,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(hit2, "glide frame with identical plane topology must hit DAG cache");
+        assert_eq!(plan2, plan1);
+        assert_eq!(mp.dag_cache_hits, 1);
+        assert_eq!(mp.dag_cache_misses, 1);
+        assert!(mp.evaluated.is_empty(), "per-frame evaluated table must reset on cache hit");
+        assert!(mp.rendered_nonempty.is_empty(), "per-frame rendered_nonempty must reset on cache hit");
+        assert!(mp.named_target_slots.is_empty(), "per-frame named_target_slots must reset on cache hit");
+        assert_eq!(mp.world, world_order1);
+        assert_eq!(mp.hud, hud_order1);
+        assert_eq!(mp.target_slot_map, target_slots1);
+
+        // 3. Adding a new active plane invalidates cache cleanly.
+        plane_items.insert(5, vec![PlaneDrawItem::Sprites { blend_bucket: 0, range: 95..99 }]);
+        plane_has_world.insert(5);
+        let (_plan3, hit3) = planes::compile_or_reuse_plane_dag(
+            &mut mp,
+            &plane_items,
+            &plane_has_world,
+            &plane_has_screen,
+            &masters,
+            10,
+            (1280, 800),
+            GpuMemoryTier::High,
+            DISCRETE_GPU_MAX_GROUP_DEPTH,
+            false,
+            GraphicsPreset::High,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(!hit3, "adding a new active plane must invalidate DAG cache");
+        assert_eq!(mp.dag_cache_misses, 2);
+        assert!(mp.world.contains(&5));
+
+        // 4. Changing plane master alpha/filter invalidates cache.
+        masters.insert(
+            15,
+            Arc::new(PlaneMasterInfo {
+                plane_id: 15,
+                transform: None,
+                alpha: 0.5,
+                blend_mode: 4,
+                color: None,
+                render_target: None,
+                filters: Vec::new(),
+            }),
+        );
+        let (_plan4, hit4) = planes::compile_or_reuse_plane_dag(
+            &mut mp,
+            &plane_items,
+            &plane_has_world,
+            &plane_has_screen,
+            &masters,
+            10,
+            (1280, 800),
+            GpuMemoryTier::High,
+            DISCRETE_GPU_MAX_GROUP_DEPTH,
+            false,
+            GraphicsPreset::High,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(!hit4, "changing plane master properties must invalidate DAG cache");
+        assert_eq!(mp.dag_cache_misses, 3);
+
+        // 5. Changing target size invalidates cache, then repeating hits again.
+        let (plan5, hit5) = planes::compile_or_reuse_plane_dag(
+            &mut mp,
+            &plane_items,
+            &plane_has_world,
+            &plane_has_screen,
+            &masters,
+            10,
+            (1920, 1080),
+            GpuMemoryTier::High,
+            DISCRETE_GPU_MAX_GROUP_DEPTH,
+            false,
+            GraphicsPreset::High,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(!hit5, "viewport resize must invalidate DAG cache");
+        let (plan6, hit6) = planes::compile_or_reuse_plane_dag(
+            &mut mp,
+            &plane_items,
+            &plane_has_world,
+            &plane_has_screen,
+            &masters,
+            10,
+            (1920, 1080),
+            GpuMemoryTier::High,
+            DISCRETE_GPU_MAX_GROUP_DEPTH,
+            false,
+            GraphicsPreset::High,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(hit6);
+        assert_eq!(plan6, plan5);
+        assert_eq!(mp.dag_cache_hits, 2);
+    }
+
+    #[test]
+    fn stationary_frame_cache_hits_between_infinite_animate_ticks_and_misses_on_advance_or_glide() {
+        // Discrete infinite-loop `animate()` track: holds x=0 for 5 ds, then x=8 for 5 ds (repeats forever).
+        let infinite_discrete_track = Some(vec![crate::protocol::AnimTrack {
+            s: 10.0,
+            l: Some(-1),
+            st: vec![
+                crate::protocol::AnimStep {
+                    t: 5.0,
+                    e: 0,
+                    f: None,
+                    v: vec![json!(["x", 0.0, 0.0])],
+                },
+                crate::protocol::AnimStep {
+                    t: 5.0,
+                    e: 0,
+                    f: None,
+                    v: vec![json!(["x", 8.0, 8.0])],
+                },
+            ],
+            parallel: None,
+            mode: None,
+        }]);
+        // Invisible (alpha = 0) infinite-loop animated plane master (common Z-level hidden plane).
+        let hidden_master_track = Some(vec![crate::protocol::AnimTrack {
+            s: 10.0,
+            l: Some(-1),
+            st: vec![crate::protocol::AnimStep {
+                t: 10.0,
+                e: 0,
+                f: None,
+                v: vec![json!(["tr", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 32.0, 0.0, 1.0, 0.0]])],
+            }],
+            parallel: None,
+            mode: None,
+        }]);
+
+        let anim_atom = AtomRow {
+            id: 1,
+            x: 10,
+            y: 10,
+            rank: 1,
+            name: "inf_blinker".into(),
+            app: Arc::new(App {
+                i: Some("icons/obj/box.dmi".into()),
+                p: Some(0),
+                l: Some(2.0),
+                an: infinite_discrete_track,
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let hidden_pm_app = Arc::new(App {
+            p: Some(22),
+            f: Some(PLANE_MASTER),
+            a: Some(0.0),
+            an: hidden_master_track,
+            ..Default::default()
+        });
+
+        // 1. Pure non-GPU hash + world_time projection + glide check (always runs without GPU).
+        let mut anim_state = AnimationState::new();
+        anim_state.sync_clock_at(10.5, 0.5, 100.0);
+        assert!((anim_state.world_time_at(250.0, 0.0) - 12.0).abs() < 1e-6);
+        assert!((anim_state.world_time_at(650.0, 0.0) - 16.0).abs() < 1e-6);
+        let mut cam_pure = CameraFollow::new(true);
+        let mut base_pms = HashMap::new();
+        base_pms.insert(
+            22,
+            Arc::new(PlaneMasterInfo {
+                plane_id: 22,
+                transform: None,
+                alpha: 0.0,
+                blend_mode: 0,
+                color: None,
+                render_target: None,
+                filters: Vec::new(),
+            }),
+        );
+        let anim_pms = vec![(22, Arc::clone(&hidden_pm_app))];
+        let dyn_atoms = vec![DynamicAtomEntry {
+            atom: anim_atom.clone(),
+            abs: None,
+            base_seq: 1,
+            glide_only: false,
+        }];
+        let mut icon_to_sheet = HashMap::new();
+        icon_to_sheet.insert("icons/obj/box.dmi".to_string(), 0usize);
+        let dummy_region = AtlasRegion {
+            layer: 0,
+            x: 0,
+            y: 0,
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            width: 32,
+            height: 32,
+        };
+        let resolved_sheets = vec![ResolvedSheet {
+            serial: 1,
+            width: 32,
+            height: 32,
+            meta: crate::scene::dmi::DmiMetadata::default(),
+            region: dummy_region,
+            region_gen: 1,
+            sliced: false,
+            has_movement_states: false,
+        }];
+
+        let wt_a = anim_state.world_time_at(100.0, 10.5);
+        let wt_b = anim_state.world_time_at(250.0, 12.0);
+        let wt_c = anim_state.world_time_at(650.0, 16.0);
+        let h_step0_a = hash_dynamic_anim_state_impl(
+            &anim_state,
+            &anim_pms,
+            &base_pms,
+            &dyn_atoms,
+            &icon_to_sheet,
+            &resolved_sheets,
+            None,
+            &cam_pure,
+            100.0,
+            wt_a,
+            wt_a,
+        );
+        let h_step0_b = hash_dynamic_anim_state_impl(
+            &anim_state,
+            &anim_pms,
+            &base_pms,
+            &dyn_atoms,
+            &icon_to_sheet,
+            &resolved_sheets,
+            None,
+            &cam_pure,
+            250.0,
+            wt_b,
+            wt_b,
+        );
+        let h_step1 = hash_dynamic_anim_state_impl(
+            &anim_state,
+            &anim_pms,
+            &base_pms,
+            &dyn_atoms,
+            &icon_to_sheet,
+            &resolved_sheets,
+            None,
+            &cam_pure,
+            650.0,
+            wt_c,
+            wt_c,
+        );
+        assert!(h_step0_a.is_some());
+        assert_eq!(
+            h_step0_a, h_step0_b,
+            "infinite-loop animate() between discrete ticks (plus alpha=0 animated plane master) must hash identically"
+        );
+        assert_ne!(
+            h_step0_a, h_step1,
+            "quantized dynamic anim hash must change immediately when discrete animation advances"
+        );
+
+        // Smooth continuous linear animation wakes smoothly on sub-pixel 1/8-px steps.
+        let smooth_dyn = vec![DynamicAtomEntry {
+            atom: AtomRow {
+                app: Arc::new(App {
+                    i: Some("icons/obj/box.dmi".into()),
+                    an: Some(vec![crate::protocol::AnimTrack {
+                        s: 10.0,
+                        l: Some(-1),
+                        st: vec![crate::protocol::AnimStep {
+                            t: 10.0,
+                            e: 0,
+                            f: None,
+                            v: vec![json!(["x", 0.0, 32.0])],
+                        }],
+                        parallel: None,
+                        mode: None,
+                    }]),
+                    ..Default::default()
+                }),
+                ..anim_atom.clone()
+            },
+            abs: None,
+            base_seq: 1,
+            glide_only: false,
+        }];
+        let hs0 = hash_dynamic_anim_state_impl(
+            &anim_state,
+            &[],
+            &base_pms,
+            &smooth_dyn,
+            &icon_to_sheet,
+            &resolved_sheets,
+            None,
+            &cam_pure,
+            100.0,
+            10.0,
+            10.0,
+        );
+        let hs1 = hash_dynamic_anim_state_impl(
+            &anim_state,
+            &[],
+            &base_pms,
+            &smooth_dyn,
+            &icon_to_sheet,
+            &resolved_sheets,
+            None,
+            &cam_pure,
+            116.0,
+            10.16,
+            10.16,
+        );
+        assert_ne!(hs0, hs1, "smooth continuous animate() must stay fluid at high refresh");
+
+        // Active camera glide must be detected and defeat stationary frame skipping.
+        let mut glide_view_a = make_test_view(10, 10, vec![anim_atom.clone()], Vec::new());
+        glide_view_a.eye_id = Some(1);
+        cam_pure.on_view(&glide_view_a, 800.0);
+        assert!(!cam_pure.has_active_glides(800.0));
+        let mut glide_view_b = glide_view_a.clone();
+        glide_view_b.cx = 11;
+        glide_view_b.atoms[0].x = 11;
+        glide_view_b.atoms[0].glide = Some(4.0);
+        cam_pure.on_view(&glide_view_b, 850.0);
+        assert!(
+            cam_pure.has_active_glides(860.0),
+            "1-tile step with glide speed must keep camera.has_active_glides=true"
+        );
+
+        // Active flick must force None so flick frames never skip.
+        anim_state.apply_flick(
+            &crate::protocol::FlickMsg {
+                id: 1,
+                kind: "state".to_string(),
+                value: "spark".to_string(),
+                icon: None,
+            },
+            0.1,
+            Some(0.3),
+        );
+        assert_eq!(
+            hash_dynamic_anim_state_impl(
+                &anim_state,
+                &anim_pms,
+                &base_pms,
+                &dyn_atoms,
+                &icon_to_sheet,
+                &resolved_sheets,
+                None,
+                &cam_pure,
+                150.0,
+                11.0,
+                11.0,
+            ),
+            None
+        );
+
+        // 2. Full WgpuCompositor check (can_skip_present + telemetry.frame_cache_hit + glide miss).
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 160, 160);
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet("icons/obj/box.dmi", 32, 32, [180, 120, 60, 255]));
+
+        let mut view = make_test_view(
+            10,
+            10,
+            vec![anim_atom],
+            vec![crate::protocol::ScreenObjRow {
+                id: 900,
+                screen_loc: Arc::from("CENTER,CENTER"),
+                name: "hidden_pm".into(),
+                app: hidden_pm_app,
+            }],
+        );
+        view.wt = Some(10.5);
+        view.eye_id = Some(1);
+
+        let mut cam = CameraFollow::new(true);
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        settings.smooth_camera = true;
+        let extras = SceneExtras::default();
+        let dpi = DpiScale::new(1.0);
+
+        // Frame 1 at wt=10.5 (step 0, x=0): full render.
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 100.0, 10.5);
+        assert!(!comp.telemetry.frame_cache_hit);
+
+        // Frame 2 at wt=12.0 (now_ms=250, still step 0, x=0): MUST hit stationary frame cache!
+        assert!(
+            comp.can_skip_present(&cam, &assets, &settings, &extras, 250.0, 12.0, dpi),
+            "stationary scene with infinite-loop animate() between discrete ticks must skip present"
+        );
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        comp.render_scene_with_extras(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            Some(&view),
+            &cam,
+            &assets,
+            &settings,
+            dpi,
+            250.0,
+            12.0,
+            None,
+        );
+        gpu.queue.submit(Some(enc.finish()));
+        assert!(
+            comp.telemetry.frame_cache_hit,
+            "render_scene_with_extras must report frame_cache_hit=true between discrete animation ticks"
+        );
+
+        // Frame 3 at wt=16.0 (now_ms=650, step 1, x=8): MUST miss and re-render!
+        assert!(
+            !comp.can_skip_present(&cam, &assets, &settings, &extras, 650.0, 16.0, dpi),
+            "advancing discrete animate() step must invalidate stationary frame cache"
+        );
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &view, 1, &mut cam, &assets, &settings, 650.0, 16.0);
+        assert!(!comp.telemetry.frame_cache_hit);
+
+        // Frame 4 at wt=17.5 (now_ms=800, still step 1, x=8): hits cache again!
+        assert!(
+            comp.can_skip_present(&cam, &assets, &settings, &extras, 800.0, 17.5, dpi),
+            "frame cache must re-engage after rendering the new discrete animation step"
+        );
+
+        // Frame 5: active camera glide (eye moves 1 tile with glide speed) -> MUST NOT skip!
+        let mut moved_view = view.clone();
+        moved_view.cx = 11;
+        moved_view.atoms[0].x = 11;
+        moved_view.atoms[0].glide = Some(4.0);
+        moved_view.wt = Some(18.0);
+        cam.on_view(&moved_view, 850.0);
+        assert!(
+            cam.has_active_glides(860.0),
+            "camera must have active glide after 1-tile step"
+        );
+        assert!(
+            !comp.can_skip_present(&cam, &assets, &settings, &extras, 860.0, 18.1, dpi),
+            "active camera glide must disable stationary frame cache skipping"
+        );
+    }
+
+    #[test]
+    fn rc_glide_reprojection_survives_one_tile_walk_step_and_invalidates_on_structural_or_light_change() {
+        let glide_key = 0x1234_5678u64;
+        let logical = [640.0, 480.0];
+
+        // 1. 1-tile walking step within 33.3ms throttle window & <=24px continuous camera drift:
+        //    reprojects cleanly even though tile (10,10)->(11,10) and edge lights_hash changed!
+        let uv = compute_rc_glide_reprojection_uv(
+            Some(glide_key),
+            glide_key,
+            (10, 10),
+            (11, 10),
+            111,
+            222,
+            1000.0,
+            1012.0,
+            [320.0, 320.0],
+            [324.0, 320.0],
+            logical,
+        );
+        assert_eq!(uv, Some([4.0 / 640.0, 0.0]));
+
+        // 2. Same tile with changed visible_lights hash (a light toggled on/off) -> instant invalidation!
+        let same_tile_light = compute_rc_glide_reprojection_uv(
+            Some(glide_key),
+            glide_key,
+            (10, 10),
+            (10, 10),
+            111,
+            222,
+            1000.0,
+            1012.0,
+            [320.0, 320.0],
+            [320.0, 320.0],
+            logical,
+        );
+        assert_eq!(same_tile_light, None);
+
+        // 3. Throttle window expired (>= 33.3 ms) -> fresh 30 Hz RC rebuild.
+        let expired = compute_rc_glide_reprojection_uv(
+            Some(glide_key),
+            glide_key,
+            (10, 10),
+            (11, 10),
+            111,
+            222,
+            1000.0,
+            1034.0,
+            [320.0, 320.0],
+            [324.0, 320.0],
+            logical,
+        );
+        assert_eq!(expired, None);
+
+        // 4. Structural change (Z-level, zoom, sight flags, extra lights, volumetric beams) -> instant invalidation.
+        let structural = compute_rc_glide_reprojection_uv(
+            Some(glide_key),
+            glide_key ^ 1,
+            (10, 10),
+            (11, 10),
+            111,
+            111,
+            1000.0,
+            1012.0,
+            [320.0, 320.0],
+            [324.0, 320.0],
+            logical,
+        );
+        assert_eq!(structural, None);
+
+        // 5. Teleport (>1 tile or >24px drift) -> instant invalidation.
+        let teleport_tile = compute_rc_glide_reprojection_uv(
+            Some(glide_key),
+            glide_key,
+            (10, 10),
+            (12, 10),
+            111,
+            222,
+            1000.0,
+            1012.0,
+            [320.0, 320.0],
+            [324.0, 320.0],
+            logical,
+        );
+        assert_eq!(teleport_tile, None);
+        let teleport_px = compute_rc_glide_reprojection_uv(
+            Some(glide_key),
+            glide_key,
+            (10, 10),
+            (11, 10),
+            111,
+            222,
+            1000.0,
+            1012.0,
+            [320.0, 320.0],
+            [350.0, 320.0],
+            logical,
+        );
+        assert_eq!(teleport_px, None);
     }
 }

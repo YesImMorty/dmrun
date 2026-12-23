@@ -5792,11 +5792,10 @@ impl DmrunApp {
                     }
                     let has_submap_colon =
                         view.screen.iter().any(|s| s.screen_loc.as_bytes().contains(&b':'));
-                    let view_arc = Arc::new(*view);
-                    self.audio.set_acoustic_view(Arc::clone(&view_arc));
+                    self.audio.set_acoustic_view(Arc::clone(&view));
                     self.settings_drawer
                         .set_acoustic_telemetry(self.audio.acoustic_telemetry());
-                    self.current_view = Some(view_arc);
+                    self.current_view = Some(view);
                     self.view_rev = self.view_rev.wrapping_add(1);
                     if self.had_submaps || has_submap_colon {
                         self.submaps_dirty = true;

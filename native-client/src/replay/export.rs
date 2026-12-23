@@ -1559,7 +1559,7 @@ pub fn export_clip_video(
         .map_err(|e| format!("Failed to initialize GPU for offline video export: {e}"))?;
     let mut compositor = WgpuCompositor::new_for_gpu(&gpu, width, height);
     let mut camera = CameraFollow::new(render_settings.smooth_camera);
-    let mut current_view: Option<DecodedView> = None;
+    let mut current_view: Option<std::sync::Arc<DecodedView>> = None;
     let mut view_rev = 0u64;
 
     // Seek to start_tick and warm up textures/assets before encoding frame 0.
@@ -1570,11 +1570,11 @@ pub fn export_clip_video(
                 camera.sync_clock(wt, 0.0);
             }
             camera.on_view(&v, 0.0);
-            current_view = Some(*v);
+            current_view = Some(v);
             view_rev += 1;
         }
     }
-    if let Some(ref view) = current_view {
+    if let Some(view) = current_view.as_deref() {
         // Trigger initial asset requests via a warmup pass.
         let mut enc = gpu
             .device
@@ -1645,7 +1645,7 @@ pub fn export_clip_video(
                             .as_ref()
                             .map_or(&[][..], |pv| pv.atoms.as_slice());
                         camera.on_view_with_edge_forget_and_prev(prev_atoms, &v, now_ms, &[]);
-                        current_view = Some(*v);
+                        current_view = Some(v);
                         view_rev += 1;
                     }
                 }
@@ -1670,7 +1670,7 @@ pub fn export_clip_video(
                 &gpu.device,
                 &gpu.queue,
                 &mut enc,
-                current_view.as_ref(),
+                current_view.as_deref(),
                 &camera,
                 &assets,
                 &render_settings,

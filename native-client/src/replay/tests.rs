@@ -139,7 +139,7 @@ fn pov_clip_ring_eviction_and_media_roundtrip() {
     let mut apps = ViewAppearances::new();
     for ms in [0, 180001] {
         let v=apps.decode_view_json(&json!({"t":"view","wt":2.5,"cx":5,"cy":6,"atoms":[[9,5,6,2,"Test",{"i":"a.dmi","density":1}]],"screen":[],"eyeStepFrac":[3,9],"sightSolidOpaque":"010"})).unwrap();
-        rec.push(ms, &SessionEvent::View(Box::new(v))).unwrap();
+        rec.push(ms, &SessionEvent::View(std::sync::Arc::new(v))).unwrap();
     }
     rec.push(180010, &SessionEvent::Sound(SoundCue::default()))
         .unwrap();

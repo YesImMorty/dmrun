@@ -773,7 +773,7 @@ fn loopback_websocket_session_handles_deflate_view_delta_and_winget_dpi_hwmode()
     while std::time::Instant::now() < deadline && (views.len() < 2 || chats.is_empty()) {
         for ev in handle.poll_events() {
             match ev {
-                SessionEvent::View(v) => views.push(*v),
+                SessionEvent::View(v) => views.push(std::sync::Arc::unwrap_or_clone(v)),
                 SessionEvent::ChatOutput { text, .. } => chats.push(text),
                 _ => {}
             }
