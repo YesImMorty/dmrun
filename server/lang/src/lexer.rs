@@ -1285,10 +1285,13 @@ impl<'ctx> Lexer<'ctx> {
                         Token::Int(0)
                     }
                 },
-                Err(error) => {
-                    self.error(start, format!("bad base-{radix} integer \"{text}\": {error}"));
-                    Token::Int(0)
-                }
+                Err(error) => match u32::from_str_radix(digits, radix) {
+                    Ok(value) if radix == 16 => Token::Float(value as f32),
+                    _ => {
+                        self.error(start, format!("bad base-{radix} integer \"{text}\": {error}"));
+                        Token::Int(0)
+                    }
+                },
             }
         } else {
             match text.parse::<f32>() {
@@ -1644,5 +1647,22 @@ mod tests {
         assert_eq!(tokens[7].token, Token::Int(171));
         assert_eq!((tokens[8].location.line, tokens[8].location.column), (3, 1));
         assert!(ctx.errors().is_empty());
+    }
+
+    #[test]
+    fn hex_literals_above_the_signed_range_are_floats() {
+        let ctx = Context::default();
+        let file = ctx.register_file(Path::new("radix.dm"));
+        let tokens: Vec<_> = Lexer::new(&ctx, file, &b"0x7FFFFFFF 0x80000000 0xFFFF_FFFF 0x00000000FF"[..])
+            .map(|t| t.token)
+            .filter(|t| !matches!(t, Token::Punct(_)))
+            .collect();
+        assert_eq!(tokens, [
+            Token::Int(i32::MAX), Token::Float(2147483648.0), Token::Float(4294967296.0),
+            Token::Int(255),
+        ]);
+        assert!(ctx.errors().is_empty());
+        Lexer::new(&ctx, file, &b"0x1FFFFFFFF 020000000000"[..]).for_each(drop);
+        assert_eq!(ctx.errors().len(), 2);
     }
 }
