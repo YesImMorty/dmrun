@@ -105,6 +105,8 @@ pub(crate) fn client_dir() -> PathBuf {
 pub enum WsPayload {
     Json(String),
     Native(u16, Vec<u8>),
+    /// Takes one slot of the bounded socket queue however many frames it holds
+    NativeBatch(Vec<(u16, Vec<u8>)>),
     BrowserResource(crate::byond_native::browser_resource::Event),
 }
 
@@ -138,6 +140,13 @@ impl NativeSender {
                     std::sync::mpsc::TrySendError::Full(p) | std::sync::mpsc::TrySendError::Disconnected(p) => p,
                 })
             }),
+        }
+    }
+
+    fn send_frames(&self, frames: Vec<(u16, Vec<u8>)>) -> bool {
+        match self {
+            Self::Local(tx) => frames.into_iter().all(|(kind, body)| tx.send(WsPayload::Native(kind, body)).is_ok()),
+            Self::Socket(..) => self.send(WsPayload::NativeBatch(frames)).is_ok(),
         }
     }
 }
@@ -381,6 +390,12 @@ impl WsOut {
     pub fn send_native(&self, kind: u16, body: Vec<u8>) -> bool {
         let OutSink::Payload(tx) = &self.sink else { return false };
         tx.send(WsPayload::Native(kind, body)).is_ok()
+    }
+
+    /// Queue an ordered run of native bodies, such as one map view update
+    pub fn send_native_frames(&self, frames: Vec<(u16, Vec<u8>)>) -> bool {
+        let OutSink::Payload(tx) = &self.sink else { return false };
+        frames.is_empty() || tx.send_frames(frames)
     }
 
     pub(crate) fn send_browser_resource(&self, alias: &str, asset: std::sync::Arc<crate::byond_native::browser_resource::Asset>) {
@@ -2021,5 +2036,27 @@ mod probe_tests {
         let chan = WsOut::from_channel(tx);
         chan.close_with_reason("reboot");
         assert_eq!(rx.try_recv().unwrap(), CLOSE);
+    }
+}
+
+#[cfg(test)]
+mod native_queue_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn a_view_larger_than_the_socket_queue_keeps_the_session_open() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(512);
+        let out = WsOut::with_native_catalog(NativeSender::Socket(tx, Arc::new(socket)), Default::default());
+        let frames: Vec<_> = (0..1302u16).map(|i| (38, i.to_le_bytes().to_vec())).collect();
+
+        assert!(out.send_native_frames(frames.clone()));
+        let Ok(WsPayload::NativeBatch(queued)) = rx.try_recv() else { panic!("expected one batch") };
+        assert_eq!(queued, frames);
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
 }
