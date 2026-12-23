@@ -544,6 +544,65 @@ struct Chunk {
     rows: Vec<String>,
 }
 
+#[derive(Default)]
+struct MobTelemetrySyms {
+    health: Option<Sym>,
+    stat: Option<Sym>,
+    combat_mode: Option<Sym>,
+    a_intent: Option<Sym>,
+    active_hand: Option<Sym>,
+    active_hand_index: Option<Sym>,
+    held_items: Option<Sym>,
+    l_hand: Option<Sym>,
+    r_hand: Option<Sym>,
+    pulling: Option<Sym>,
+    buckled: Option<Sym>,
+}
+
+impl MobTelemetrySyms {
+    fn from_vm(vm: &Vm) -> Self {
+        let mut s = Self::default();
+        s.refresh(vm);
+        s
+    }
+
+    fn refresh(&mut self, vm: &Vm) {
+        if self.health.is_none() {
+            self.health = vm.sym_opt("health");
+        }
+        if self.stat.is_none() {
+            self.stat = vm.sym_opt("stat");
+        }
+        if self.combat_mode.is_none() {
+            self.combat_mode = vm.sym_opt("combat_mode");
+        }
+        if self.a_intent.is_none() {
+            self.a_intent = vm.sym_opt("a_intent");
+        }
+        if self.active_hand.is_none() {
+            self.active_hand = vm.sym_opt("active_hand");
+        }
+        if self.active_hand_index.is_none() {
+            self.active_hand_index = vm.sym_opt("active_hand_index");
+        }
+        if self.held_items.is_none() {
+            self.held_items = vm.sym_opt("held_items");
+        }
+        if self.l_hand.is_none() {
+            self.l_hand = vm.sym_opt("l_hand");
+        }
+        if self.r_hand.is_none() {
+            self.r_hand = vm.sym_opt("r_hand");
+        }
+        if self.pulling.is_none() {
+            self.pulling = vm.sym_opt("pulling");
+        }
+        if self.buckled.is_none() {
+            self.buckled = vm.sym_opt("buckled");
+        }
+    }
+}
+
 struct Sample {
     key: bool,
     prune_empty: bool,
@@ -551,6 +610,8 @@ struct Sample {
     wt: f32,
     chunks: Vec<Chunk>,
     mobs: Vec<Json>,
+    mob_states: Vec<Json>,
+    player_hud: Vec<Json>,
     events: Vec<(&'static str, Json)>,
     inputs: Vec<Json>,
     statpanels: Option<Json>,
@@ -567,6 +628,9 @@ struct Capture {
     revisions: HashMap<(i32, i32, i32), u64>,
     row_cache: world::view::ReplayRowCache,
     stat_sym: Option<Sym>,
+    telemetry_syms: MobTelemetrySyms,
+    hud_sample_seq: u64,
+    last_hud_hashes: HashMap<u32, u64>,
     active_z: BTreeSet<i32>,
     scan_cursor: usize,
     player_chunks: HashMap<ObjId, (i32, i32, i32)>,
@@ -579,6 +643,10 @@ struct Capture {
 }
 
 const MAX_INPUTS_PER_SAMPLE: usize = 512;
+const HUD_KEYFRAME_EVERY_FRAMES: u64 = 30;
+const MAX_HUD_ITEMS_PER_PLAYER: usize = 96;
+const MAX_TGUI_PARAMS: usize = 8;
+const MAX_TGUI_PARAM_STR_BYTES: usize = 48;
 
 thread_local! {
     static CAP: RefCell<Option<Capture>> = const { RefCell::new(None) };
@@ -841,13 +909,114 @@ pub fn record_input_drag(tick_ms: u64, mob_id: u32, from_id: u32, to_id: u32) {
     }));
 }
 
-/// Record an anonymous TGUI gameplay action without dumping arbitrary/private payload text.
+fn is_allowed_tgui_param_key(key: &str) -> bool {
+    matches!(
+        key,
+        "map"
+            | "loadout"
+            | "id"
+            | "uid"
+            | "ref"
+            | "shuttle_id"
+            | "destination"
+            | "recipe"
+            | "choice"
+            | "category"
+            | "tab"
+            | "mode"
+            | "slot"
+            | "index"
+            | "amount"
+            | "dir"
+            | "target"
+            | "selected"
+            | "item"
+            | "job"
+            | "rank"
+            | "dept"
+            | "department"
+            | "button"
+            | "toggle"
+            | "page"
+            | "filter"
+            | "action_type"
+            | "freq"
+            | "frequency"
+            | "channel"
+            | "power"
+            | "enabled"
+            | "locked"
+            | "level"
+            | "x"
+            | "y"
+            | "z"
+            | "key"
+            | "type"
+            | "src"
+            | "href"
+            | "act"
+    )
+}
+
+/// Strictly filter TGUI action parameters through a non-PII, non-free-text allowlist.
+/// Permits only allowlisted keys, scalar values (`bool`, finite `number`, or short string
+/// `<= 48` bytes with no `\n`, `\r`, `@`, or control chars), capped at 8 entries.
+pub fn filter_safe_tgui_params(
+    raw: &serde_json::Map<String, Json>,
+) -> Option<serde_json::Map<String, Json>> {
+    let mut out = serde_json::Map::new();
+    for (k, v) in raw {
+        if out.len() >= MAX_TGUI_PARAMS {
+            break;
+        }
+        let k_norm = k.trim().to_ascii_lowercase();
+        if !is_allowed_tgui_param_key(&k_norm) || out.contains_key(&k_norm) {
+            continue;
+        }
+        let filtered = match v {
+            Json::Bool(b) => Some(Json::Bool(*b)),
+            Json::Number(n) => n.as_f64().is_some_and(f64::is_finite).then(|| Json::Number(n.clone())),
+            Json::String(s) => {
+                if s.len() > MAX_TGUI_PARAM_STR_BYTES
+                    || s.contains('\n')
+                    || s.contains('\r')
+                    || s.contains('@')
+                    || s.chars().any(char::is_control)
+                {
+                    None
+                } else {
+                    let stripped = crate::text::strip_markers(s);
+                    let trimmed = stripped.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > MAX_TGUI_PARAM_STR_BYTES
+                        || trimmed.contains('\n')
+                        || trimmed.contains('\r')
+                        || trimmed.contains('@')
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        None
+                    } else {
+                        Some(Json::String(trimmed.to_owned()))
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(val) = filtered {
+            out.insert(k_norm, val);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Record an anonymous TGUI gameplay action with strictly allowlisted non-PII parameters.
 pub fn record_input_tgui(
     tick_ms: u64,
     mob_id: u32,
     window_id: &str,
     interface: &str,
     action: &str,
+    raw_params: Option<&serde_json::Map<String, Json>>,
 ) {
     if !capturing_inputs() || !recording() {
         return;
@@ -862,14 +1031,18 @@ pub fn record_input_tgui(
     {
         return;
     }
-    push_input(json!({
+    let mut item = json!({
         "t": tick_ms,
         "kind": "tgui",
         "mob_id": mob_id,
         "window_id": clean_win,
         "interface": clean_iface,
         "action": clean_action,
-    }));
+    });
+    if let Some(safe_params) = raw_params.and_then(filter_safe_tgui_params) {
+        item["params"] = Json::Object(safe_params);
+    }
+    push_input(item);
 }
 
 /// Record an anonymous allowlisted discrete gameplay verb/hotkey keyed solely by `mob_id`.
@@ -1939,8 +2112,10 @@ fn start(vm: &mut Vm) -> Result<()> {
                 let mut latest_z_levels: Vec<ReplayZLevelMeta> = initial_z_levels;
                 let mut batches: Vec<DeltaBatch> = (0..tracks.len()).map(|_| DeltaBatch::new()).collect();
                 let mut last_mobs_json: Vec<Vec<u8>> = vec![Vec::new(); tracks.len()];
+                let mut last_mob_states_json: Vec<Vec<u8>> = vec![Vec::new(); tracks.len()];
                 let mut raw_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
                 let mut mobs_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+                let mut mob_states_buf: Vec<u8> = Vec::with_capacity(4096);
                 let mut tick_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
                 let mut has_written_keyframe = false;
                 let mut last_prune_bytes = 0u64;
@@ -1976,6 +2151,10 @@ fn start(vm: &mut Vm) -> Result<()> {
                     let tick_u32 = u32::try_from(sample.tick).unwrap_or(u32::MAX);
                     mobs_buf.clear();
                     serde_json::to_writer(&mut mobs_buf, &sample.mobs)?;
+                    mob_states_buf.clear();
+                    if !sample.mob_states.is_empty() {
+                        serde_json::to_writer(&mut mob_states_buf, &sample.mob_states)?;
+                    }
 
                     let mut written_bytes = 0u64;
                     if sample.key {
@@ -2098,6 +2277,18 @@ fn start(vm: &mut Vm) -> Result<()> {
                                     raw_buf.extend_from_slice(&mobs_buf);
                                     last_mobs_json[n].clear();
                                     last_mobs_json[n].extend_from_slice(&mobs_buf);
+                                    if !mob_states_buf.is_empty() {
+                                        raw_buf.extend_from_slice(b",\"mob_states\":");
+                                        raw_buf.extend_from_slice(&mob_states_buf);
+                                        last_mob_states_json[n].clear();
+                                        last_mob_states_json[n].extend_from_slice(&mob_states_buf);
+                                    } else {
+                                        last_mob_states_json[n].clear();
+                                    }
+                                    if !sample.player_hud.is_empty() {
+                                        raw_buf.extend_from_slice(b",\"player_hud\":");
+                                        serde_json::to_writer(&mut raw_buf, &sample.player_hud)?;
+                                    }
                                     if let Some(stat) = sample.statpanels.as_ref() {
                                         raw_buf.extend_from_slice(b",\"statpanels\":");
                                         serde_json::to_writer(&mut raw_buf, stat)?;
@@ -2197,6 +2388,18 @@ fn start(vm: &mut Vm) -> Result<()> {
                                 tick_buf.extend_from_slice(&mobs_buf);
                                 last_mobs_json[n].clear();
                                 last_mobs_json[n].extend_from_slice(&mobs_buf);
+                            }
+                            if !mob_states_buf.is_empty()
+                                && last_mob_states_json[n] != mob_states_buf
+                            {
+                                tick_buf.extend_from_slice(b",\"mob_states\":");
+                                tick_buf.extend_from_slice(&mob_states_buf);
+                                last_mob_states_json[n].clear();
+                                last_mob_states_json[n].extend_from_slice(&mob_states_buf);
+                            }
+                            if !sample.player_hud.is_empty() {
+                                tick_buf.extend_from_slice(b",\"player_hud\":");
+                                serde_json::to_writer(&mut tick_buf, &sample.player_hud)?;
                             }
                             if let Some(stat) = sample.statpanels.as_ref() {
                                 tick_buf.extend_from_slice(b",\"statpanels\":");
@@ -2313,6 +2516,7 @@ fn start(vm: &mut Vm) -> Result<()> {
             result
         })?;
     let stat_sym = vm.sym_opt("stat");
+    let telemetry_syms = MobTelemetrySyms::from_vm(vm);
     CAP.set(Some(Capture {
         name: round,
         sealed,
@@ -2323,6 +2527,9 @@ fn start(vm: &mut Vm) -> Result<()> {
         revisions: HashMap::new(),
         row_cache: world::view::ReplayRowCache::default(),
         stat_sym,
+        telemetry_syms,
+        hud_sample_seq: 0,
+        last_hud_hashes: HashMap::new(),
         active_z: BTreeSet::new(),
         scan_cursor: 0,
         player_chunks: HashMap::new(),
@@ -2588,6 +2795,265 @@ fn fallback_status_panel(vm: &mut Vm, mob_count: usize) -> Json {
         "active": "Status",
         "panels": [{"name": "Status", "lines": lines}],
     })
+}
+
+fn replay_obj_display_name(vm: &Vm, id: ObjId) -> String {
+    let Some(obj) = vm.obj(id) else {
+        return String::new();
+    };
+    if let Some(Value::Text(t)) = obj.vars.get_sym(sym::NAME) {
+        let s = sanitize_input_text(&t.flat(), 64);
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    sanitize_input_text(vm.type_path(obj.ty).rsplit('/').next().unwrap_or(""), 64)
+}
+
+fn hash_hud_items(items: &[ReplayHudItem]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, &(items.len() as u64).to_le_bytes());
+    for item in items {
+        mix(&mut h, &item.id.to_le_bytes());
+        mix(&mut h, item.name.as_bytes());
+        mix(&mut h, item.screen_loc.as_bytes());
+        if let Some(st) = &item.icon_state {
+            mix(&mut h, st.as_bytes());
+        } else {
+            mix(&mut h, b"");
+        }
+    }
+    h
+}
+
+/// Collect compact interactive HUD items from a connected player's `client.screen`.
+/// Skips blank/nameless/missing-`screen_loc`/abstract/`mouse_opacity == 0` decorative entries.
+fn collect_player_hud_items(vm: &Vm, client_id: ObjId) -> Vec<ReplayHudItem> {
+    let Some(Value::List(list)) = vm.obj(client_id).and_then(|c| c.vars.get_sym(sym::SCREEN)) else {
+        return Vec::new();
+    };
+    let Ok(screen) = list.try_borrow() else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut items: Vec<ReplayHudItem> = Vec::new();
+    for item_id in screen.items.iter().filter_map(Value::as_ref) {
+        if !seen.insert(item_id.0) {
+            continue;
+        }
+        let Some(obj) = vm.obj(item_id) else {
+            continue;
+        };
+        if !obj.kind.is_movable() {
+            continue;
+        }
+        if obj
+            .vars
+            .get_sym(sym::INVISIBILITY)
+            .and_then(Value::as_num)
+            .is_some_and(|n| n >= 101.0)
+        {
+            continue;
+        }
+        if obj.vars.get_sym(sym::MOUSE_OPACITY).and_then(Value::as_num) == Some(0.0) {
+            continue;
+        }
+        let Some(Value::Text(loc_t)) = obj.vars.get_sym(sym::SCREEN_LOC) else {
+            continue;
+        };
+        let screen_loc = sanitize_input_text(&loc_t.flat(), 48);
+        if screen_loc.is_empty() {
+            continue;
+        }
+        let Some(Value::Text(name_t)) = obj.vars.get_sym(sym::NAME) else {
+            continue;
+        };
+        let name = sanitize_input_text(&name_t.flat(), 64);
+        if name.is_empty() {
+            continue;
+        }
+        let icon_state = match obj.vars.get_sym(sym::ICON_STATE) {
+            Some(Value::Text(st_t)) => {
+                let s = sanitize_input_text(&st_t.flat(), 64);
+                (!s.is_empty()).then_some(s)
+            }
+            _ => None,
+        };
+        items.push(ReplayHudItem {
+            id: u64::from(item_id.0),
+            name,
+            screen_loc,
+            icon_state,
+        });
+    }
+    items.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.screen_loc.cmp(&b.screen_loc)));
+    items.truncate(MAX_HUD_ITEMS_PER_PLAYER);
+    items
+}
+
+/// Game-agnostic read of standard DM player mob state variables (`health`, `stat`,
+/// `combat_mode`, `active_hand`, `held_items`, `pulling`, `buckled`). Never assumes
+/// codebase-specific type paths; missing or null vars are omitted cleanly.
+fn collect_player_mob_state(
+    vm: &Vm,
+    syms: &MobTelemetrySyms,
+    mob_id: ObjId,
+    hud_items: Option<&[ReplayHudItem]>,
+) -> Option<ReplayMobState> {
+    let o = vm.obj(mob_id)?;
+    let health = syms
+        .health
+        .and_then(|s| o.vars.get_sym(s))
+        .and_then(Value::as_num)
+        .filter(|n| n.is_finite())
+        .map(|n| (f64::from(n) * 100.0).round() / 100.0);
+    let stat = syms
+        .stat
+        .and_then(|s| o.vars.get_sym(s))
+        .and_then(Value::as_num)
+        .filter(|n| n.is_finite())
+        .map(|n| n.round() as i32);
+
+    let mut combat_mode = match syms.combat_mode.and_then(|s| o.vars.get_sym(s)) {
+        Some(Value::Num(n)) if n.is_finite() => Some(*n != 0.0),
+        Some(Value::Null) | None => None,
+        Some(other) => Some(other.truthy()),
+    };
+    if combat_mode.is_none() {
+        if let Some(Value::Text(t)) = syms.a_intent.and_then(|s| o.vars.get_sym(s)) {
+            let intent_l = t.flat().trim().to_ascii_lowercase();
+            combat_mode = match intent_l.as_str() {
+                "harm" => Some(true),
+                "help" | "disarm" | "grab" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    if combat_mode.is_none() {
+        if let Some(items) = hud_items {
+            for h in items {
+                let nl = h.name.to_ascii_lowercase();
+                let sl = h.icon_state.as_deref().unwrap_or("").to_ascii_lowercase();
+                if nl.contains("combat") || sl.contains("combat") {
+                    if sl == "combat_on"
+                        || sl == "combat"
+                        || (sl != "combat_off"
+                            && (sl.contains("on")
+                                || sl.contains("active")
+                                || sl.contains("enabled")
+                                || sl.contains("harm")))
+                    {
+                        combat_mode = Some(true);
+                        break;
+                    } else if sl == "combat_off" || sl.contains("off") || sl.ends_with('0') {
+                        combat_mode = Some(false);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let active_hand = match syms.active_hand.and_then(|s| o.vars.get_sym(s)) {
+        Some(Value::Text(t)) => {
+            let s = sanitize_input_text(&t.flat(), 24);
+            (!s.is_empty()).then_some(s)
+        }
+        Some(Value::Num(n)) if n.is_finite() => Some((n.round() as i32).to_string()),
+        _ => None,
+    }
+    .or_else(|| {
+        match syms.active_hand_index.and_then(|s| o.vars.get_sym(s)) {
+            Some(Value::Num(n)) if n.is_finite() => match n.round() as i32 {
+                0 | 1 => Some("left".to_owned()),
+                2 => Some("right".to_owned()),
+                k if k >= 3 => Some(format!("hand_{k}")),
+                _ => None,
+            },
+            Some(Value::Text(t)) => {
+                let s = sanitize_input_text(&t.flat(), 24);
+                (!s.is_empty()).then_some(s)
+            }
+            _ => None,
+        }
+    });
+
+    let mut held_items: Vec<ReplayHeldItem> = Vec::new();
+    if let Some(Value::List(list)) = syms.held_items.and_then(|s| o.vars.get_sym(s)) {
+        if let Ok(b) = list.try_borrow() {
+            for (idx, val) in b.items.iter().enumerate().take(8) {
+                let Some(item_id) = val.as_ref() else {
+                    continue;
+                };
+                if vm.obj(item_id).is_none() {
+                    continue;
+                }
+                let name = replay_obj_display_name(vm, item_id);
+                if name.is_empty() {
+                    continue;
+                }
+                let slot = match idx {
+                    0 => Some("left".to_owned()),
+                    1 => Some("right".to_owned()),
+                    k => Some(format!("hand_{}", k + 1)),
+                };
+                held_items.push(ReplayHeldItem {
+                    id: u64::from(item_id.0),
+                    name,
+                    slot,
+                });
+            }
+        }
+    }
+    if held_items.is_empty() {
+        for (sym_opt, slot_name) in [(syms.l_hand, "left"), (syms.r_hand, "right")] {
+            if let Some(item_id) = sym_opt.and_then(|s| o.vars.get_sym(s)).and_then(Value::as_ref) {
+                if vm.obj(item_id).is_some() {
+                    let name = replay_obj_display_name(vm, item_id);
+                    if !name.is_empty() {
+                        held_items.push(ReplayHeldItem {
+                            id: u64::from(item_id.0),
+                            name,
+                            slot: Some(slot_name.to_owned()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let pulling = syms
+        .pulling
+        .and_then(|s| o.vars.get_sym(s))
+        .and_then(Value::as_ref)
+        .filter(|id| vm.obj(*id).is_some())
+        .map(|id| u64::from(id.0));
+    let buckled = syms
+        .buckled
+        .and_then(|s| o.vars.get_sym(s))
+        .and_then(Value::as_ref)
+        .filter(|id| vm.obj(*id).is_some())
+        .map(|id| u64::from(id.0));
+
+    let state = ReplayMobState {
+        mob_id: u64::from(mob_id.0),
+        health,
+        stat,
+        combat_mode,
+        active_hand,
+        held_items,
+        pulling,
+        buckled,
+    };
+    (!state.is_empty()).then_some(state)
 }
 
 fn sample(vm: &mut Vm, finishing: bool) {
@@ -2864,7 +3330,44 @@ fn sample(vm: &mut Vm, finishing: bool) {
             c.stat_sym = s;
             s
         });
+        let mut player_mob_clients: BTreeMap<ObjId, ObjId> = BTreeMap::new();
+        let mut hud_by_mob: BTreeMap<ObjId, Vec<ReplayHudItem>> = BTreeMap::new();
+        let mut player_hud: Vec<Json> = Vec::new();
+        let mut hud_hash_updates: Vec<(u32, Option<u64>)> = Vec::new();
+        if cfg.include_inputs {
+            c.telemetry_syms.refresh(vm);
+            for &client_id in vm.clients.keys() {
+                if let Some(mob_id) = vm.client_mob(client_id) {
+                    player_mob_clients.entry(mob_id).or_insert(client_id);
+                }
+            }
+            let force_hud_keyframe =
+                key || c.hud_sample_seq == 0 || (c.hud_sample_seq % HUD_KEYFRAME_EVERY_FRAMES == 0);
+            for (&mob_id, &client_id) in &player_mob_clients {
+                let items = collect_player_hud_items(vm, client_id);
+                let hash = hash_hud_items(&items);
+                let prev_hash = c.last_hud_hashes.get(&mob_id.0).copied();
+                let should_emit = if items.is_empty() {
+                    prev_hash.is_some()
+                } else {
+                    force_hud_keyframe || prev_hash != Some(hash)
+                };
+                if should_emit {
+                    player_hud.push(
+                        ReplayPlayerHud {
+                            mob_id: u64::from(mob_id.0),
+                            items: items.clone(),
+                        }
+                        .to_json(),
+                    );
+                }
+                hud_hash_updates.push((mob_id.0, (!items.is_empty()).then_some(hash)));
+                hud_by_mob.insert(mob_id, items);
+            }
+        }
+
         let mut mobs = Vec::new();
+        let mut mob_states = Vec::new();
         for id in vm.world_by_kind[Kind::Mob as usize].iter() {
             let (Some(o), Some(turf_id)) = (vm.obj(id), vm.turf_of(id)) else {
                 continue;
@@ -2893,6 +3396,7 @@ fn sample(vm: &mut Vm, finishing: bool) {
                                 .or_else(|| non_empty_text(co.vars.get_sym(sym::CKEY)))
                         })
                 });
+            let is_player_mob = key_str.is_some() || player_mob_clients.contains_key(&id);
             let area_name = turf
                 .loc
                 .and_then(|aid| vm.obj(aid))
@@ -2921,6 +3425,16 @@ fn sample(vm: &mut Vm, finishing: bool) {
                 mob["area"] = area.into();
             }
             mobs.push(mob);
+            if cfg.include_inputs && is_player_mob {
+                if let Some(ms) = collect_player_mob_state(
+                    vm,
+                    &c.telemetry_syms,
+                    id,
+                    hud_by_mob.get(&id).map(Vec::as_slice),
+                ) {
+                    mob_states.push(ms.to_json());
+                }
+            }
         }
         let statpanels = if cfg.include_statpanel {
             PENDING_STAT.take().or_else(|| {
@@ -2972,6 +3486,8 @@ fn sample(vm: &mut Vm, finishing: bool) {
             wt: vm.time,
             chunks,
             mobs,
+            mob_states,
+            player_hud,
             events: EVENTS.take(),
             inputs,
             statpanels,
@@ -2985,6 +3501,19 @@ fn sample(vm: &mut Vm, finishing: bool) {
                 for i in removed {
                     c.revisions.remove(&i);
                     c.row_cache.evict(i);
+                }
+                if cfg.include_inputs {
+                    c.hud_sample_seq = c.hud_sample_seq.saturating_add(1);
+                    let active_mobs: HashSet<u32> =
+                        player_mob_clients.keys().map(|id| id.0).collect();
+                    c.last_hud_hashes.retain(|mid, _| active_mobs.contains(mid));
+                    for (mid, h_opt) in hud_hash_updates {
+                        if let Some(h) = h_opt {
+                            c.last_hud_hashes.insert(mid, h);
+                        } else {
+                            c.last_hud_hashes.remove(&mid);
+                        }
+                    }
                 }
                 if captured_z_levels_now {
                     c.z_levels_captured = true;
@@ -4129,6 +4658,487 @@ var/global/datum/controller/subsystem/mapping/SSmapping
         assert!(chats.iter().any(|c| c["cat"] == "ooc" && c["text"].as_str().unwrap().contains("OOC: gg")));
         assert!(!chats.iter().any(|c| c["text"].as_str().unwrap().contains("ASAY")));
 
+        *CONFIG_STATE.write().unwrap() = prev_cfg;
+    }
+
+    #[test]
+    fn tgui_param_allowlist_drops_pii_and_caps_entries() {
+        let mut raw = serde_json::Map::new();
+        // Safe allowlisted keys & value types
+        raw.insert("map".into(), json!("MetaStation"));
+        raw.insert("loadout".into(), json!("engineer_standard"));
+        raw.insert("recipe".into(), json!("medkit"));
+        raw.insert("job".into(), json!("Station Engineer"));
+        raw.insert("shuttle_id".into(), json!("mining"));
+        raw.insert("amount".into(), json!(3));
+        raw.insert("enabled".into(), json!(true));
+        // Forbidden PII / free-text keys MUST be dropped
+        raw.insert("text".into(), json!("secret chat text"));
+        raw.insert("message".into(), json!("private message"));
+        raw.insert("msg".into(), json!("private msg"));
+        raw.insert("email".into(), json!("player@example.com"));
+        raw.insert("password".into(), json!("hunter2"));
+        raw.insert("ckey".into(), json!("secret_ckey"));
+        raw.insert("note".into(), json!("handwritten note"));
+        raw.insert("bio".into(), json!("character backstory"));
+        raw.insert("name".into(), json!("real human name"));
+        raw.insert("value".into(), json!("arbitrary value"));
+        // Unsafe values even on allowlisted keys MUST be dropped
+        raw.insert("destination".into(), json!("alice@example.com"));
+        raw.insert("choice".into(), json!("line1\nline2"));
+        raw.insert("category".into(), json!("line1\rline2"));
+        raw.insert("tab".into(), json!("a".repeat(49)));
+        raw.insert("mode".into(), json!(["nested", "array"]));
+        raw.insert("slot".into(), json!({"nested": "obj"}));
+        raw.insert("filter".into(), json!("bad\x07ctrl"));
+
+        let filtered = filter_safe_tgui_params(&raw).expect("expected safe params");
+        assert_eq!(filtered.get("map"), Some(&json!("MetaStation")));
+        assert_eq!(filtered.get("loadout"), Some(&json!("engineer_standard")));
+        assert_eq!(filtered.get("recipe"), Some(&json!("medkit")));
+        assert_eq!(filtered.get("job"), Some(&json!("Station Engineer")));
+        assert_eq!(filtered.get("shuttle_id"), Some(&json!("mining")));
+        assert_eq!(filtered.get("amount"), Some(&json!(3)));
+        assert_eq!(filtered.get("enabled"), Some(&json!(true)));
+        assert_eq!(filtered.len(), 7);
+        for dropped in [
+            "text",
+            "message",
+            "msg",
+            "email",
+            "password",
+            "ckey",
+            "note",
+            "bio",
+            "name",
+            "value",
+            "destination",
+            "choice",
+            "category",
+            "tab",
+            "mode",
+            "slot",
+            "filter",
+        ] {
+            assert!(
+                !filtered.contains_key(dropped),
+                "unsafe key '{dropped}' must be dropped: {filtered:?}"
+            );
+        }
+
+        // Max 8 entries cap
+        let mut many = serde_json::Map::new();
+        for (i, k) in [
+            "map",
+            "loadout",
+            "id",
+            "uid",
+            "ref",
+            "shuttle_id",
+            "destination",
+            "recipe",
+            "choice",
+            "category",
+            "tab",
+        ]
+        .iter()
+        .enumerate()
+        {
+            many.insert((*k).into(), json!(format!("v{i}")));
+        }
+        let capped = filter_safe_tgui_params(&many).unwrap();
+        assert_eq!(capped.len(), 8);
+
+        // Purely unsafe map returns None
+        let mut only_pii = serde_json::Map::new();
+        only_pii.insert("text".into(), json!("hello"));
+        only_pii.insert("email".into(), json!("a@b.com"));
+        only_pii.insert("id".into(), json!("user@domain.com"));
+        assert!(filter_safe_tgui_params(&only_pii).is_none());
+    }
+
+    #[test]
+    fn mob_states_delta_hud_and_tgui_params_roundtrip_and_opt_in_gating() {
+        let _guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("telemetry_v4_replay.dme");
+        let src = r#"
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+	mob = /mob/player_tg
+/obj/item/baton
+	name = "stun baton"
+	icon = 't.dmi'
+	icon_state = "baton"
+/obj/item/wrench
+	name = "wrench"
+	icon = 't.dmi'
+	icon_state = "wrench"
+/obj/crate
+	name = "supply crate"
+	icon = 't.dmi'
+	icon_state = "crate"
+/obj/chair
+	name = "office chair"
+	icon = 't.dmi'
+	icon_state = "chair"
+/obj/hud_spell
+	name = "Fireball Spell"
+	icon = 't.dmi'
+	icon_state = "fireball"
+	screen_loc = "NORTH-1,WEST+1"
+/obj/hud_combat
+	name = "combat mode"
+	icon = 't.dmi'
+	icon_state = "combat_on"
+	screen_loc = "EAST-1,SOUTH+1"
+/obj/hud_blank
+	name = ""
+	icon = 't.dmi'
+	icon_state = "blank"
+	screen_loc = "1,1"
+/obj/hud_no_loc
+	name = "Detached"
+	icon = 't.dmi'
+	icon_state = "x"
+	screen_loc = ""
+/obj/hud_plane_master
+	name = "Lighting Plane"
+	icon = 't.dmi'
+	icon_state = "plane"
+	screen_loc = "CENTER"
+	mouse_opacity = 0
+/datum/tgui_mock
+	var/interface = "CargoConsole"
+/mob/player_tg
+	name = "Alice Engineer"
+	icon = 't.dmi'
+	icon_state = "hero"
+	var/health = 95
+	var/stat = 0
+	var/combat_mode = 1
+	var/active_hand_index = 2
+	var/list/held_items = list()
+	var/pulling = null
+	var/buckled = null
+/mob/player_classic
+	name = "Bob Medic"
+	icon = 't.dmi'
+	icon_state = "hero"
+	var/health = 80
+	var/stat = 0
+	var/active_hand = "left"
+	var/l_hand = null
+	var/r_hand = null
+/mob/npc_drone
+	name = "Maintenance Drone"
+	icon = 't.dmi'
+	icon_state = "drone"
+	var/health = 50
+	var/stat = 0
+/client
+	Topic(href, href_list, hsrc)
+		return
+/mob/player_tg/Login()
+	..()
+	loc = locate(5, 5, 1)
+/world/New()
+	..()
+	new /mob/npc_drone(locate(8, 8, 1))
+"#;
+        fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let (tx1, _rx1) = mpsc::channel();
+        let client1 = vm.connect(
+            &crate::net::Login {
+                key: "AliceCkey".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "198.51.100.10".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx1),
+        );
+        let mob1 = vm.client_mob(client1).expect("mob1");
+
+        // Second player using classic l_hand/r_hand + HUD combat fallback (no combat_mode var)
+        let (tx2, _rx2) = mpsc::channel();
+        let client2 = vm.connect(
+            &crate::net::Login {
+                key: "BobCkey".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "198.51.100.11".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx2),
+        );
+        let classic_ty = vm.tree.find("/mob/player_classic").unwrap().index();
+        let turf_bob = *vm.grid.get(&(6, 5, 1)).unwrap();
+        let mob2 = vm.create(classic_ty, vec![], Value::Ref(turf_bob)).unwrap();
+        vm.set_var(&Value::Ref(client2), "mob", Value::Ref(mob2)).unwrap();
+        vm.set_var(&Value::Ref(mob2), "client", Value::Ref(client2)).unwrap();
+        vm.set_var(&Value::Ref(mob2), "key", Value::str("BobCkey")).unwrap();
+
+        let npc_id = vm.world_by_kind[Kind::Mob as usize]
+            .iter()
+            .find(|&id| vm.obj(id).is_some_and(|o| vm.type_path(o.ty) == "/mob/npc_drone"))
+            .expect("npc drone");
+
+        let baton = vm.create(vm.tree.find("/obj/item/baton").unwrap().index(), vec![], Value::Null).unwrap();
+        let wrench = vm.create(vm.tree.find("/obj/item/wrench").unwrap().index(), vec![], Value::Null).unwrap();
+        let crate_obj = vm.create(vm.tree.find("/obj/crate").unwrap().index(), vec![], Value::Ref(turf_bob)).unwrap();
+        let chair_obj = vm.create(vm.tree.find("/obj/chair").unwrap().index(), vec![], Value::Ref(turf_bob)).unwrap();
+        vm.set_var(
+            &Value::Ref(mob1),
+            "held_items",
+            Value::list(vec![Value::Ref(wrench), Value::Ref(baton)]),
+        )
+        .unwrap();
+        vm.set_var(&Value::Ref(mob1), "pulling", Value::Ref(crate_obj)).unwrap();
+        vm.set_var(&Value::Ref(mob1), "buckled", Value::Ref(chair_obj)).unwrap();
+        vm.set_var(&Value::Ref(mob2), "l_hand", Value::Ref(wrench)).unwrap();
+
+        let hud_spell = vm.create(vm.tree.find("/obj/hud_spell").unwrap().index(), vec![], Value::Null).unwrap();
+        let hud_combat = vm.create(vm.tree.find("/obj/hud_combat").unwrap().index(), vec![], Value::Null).unwrap();
+        let hud_blank = vm.create(vm.tree.find("/obj/hud_blank").unwrap().index(), vec![], Value::Null).unwrap();
+        let hud_no_loc = vm.create(vm.tree.find("/obj/hud_no_loc").unwrap().index(), vec![], Value::Null).unwrap();
+        let hud_plane = vm.create(vm.tree.find("/obj/hud_plane_master").unwrap().index(), vec![], Value::Null).unwrap();
+        vm.set_var(
+            &Value::Ref(client1),
+            "screen",
+            Value::list(vec![
+                Value::Ref(hud_spell),
+                Value::Ref(hud_blank),
+                Value::Ref(hud_no_loc),
+                Value::Ref(hud_plane),
+            ]),
+        )
+        .unwrap();
+        vm.set_var(
+            &Value::Ref(client2),
+            "screen",
+            Value::list(vec![Value::Ref(hud_combat)]),
+        )
+        .unwrap();
+        let ui_id = vm.create(vm.tree.find("/datum/tgui_mock").unwrap().index(), vec![], Value::Null).unwrap();
+
+        let prev_cfg = CONFIG_STATE.read().unwrap().clone();
+        let prev_env = std::env::var_os("DMRUN_REPLAY_INPUTS");
+
+        // 1. Opt-in OFF: zero mob_states, zero player_hud, zero inputs.
+        std::env::remove_var("DMRUN_REPLAY_INPUTS");
+        let dir_off = dir.path().join("off");
+        configure(
+            Config {
+                enabled: true,
+                mode: "visual".into(),
+                dir: dir_off.clone(),
+                record_hz: 2,
+                ..Config::default()
+            },
+            &[],
+            dir.path(),
+        )
+        .unwrap();
+        vm.time = 0.0;
+        vm.tick_count = 0;
+        begin(&mut vm).unwrap();
+        vm.time = 10.0;
+        vm.tick_count = 1;
+        tick(&mut vm);
+        finish(&mut vm).unwrap();
+        let off_archive = fs::read_dir(&dir_off)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .unwrap();
+        let mut off_reader = ReplayArchiveReader::new(File::open(&off_archive).unwrap()).unwrap();
+        off_reader.verify().unwrap();
+        for sid in 0..off_reader.index["segments"].as_array().unwrap().len() {
+            let body = off_reader.read_segment(sid as u32).unwrap();
+            for t in body["ticks"].as_array().unwrap() {
+                assert!(t.get("mob_states").is_none());
+                assert!(t.get("player_hud").is_none());
+                assert!(t.get("inputs").is_none());
+            }
+        }
+
+        // 2. Opt-in ON: verify mob_states, delta player_hud (emit on frame 0, skip identical, emit on change & frame 30), and allowlisted TGUI params!
+        std::env::set_var("DMRUN_REPLAY_INPUTS", "1");
+        let dir_on = dir.path().join("on");
+        configure(
+            Config {
+                enabled: true,
+                mode: "visual".into(),
+                dir: dir_on.clone(),
+                record_hz: 2,
+                keyframe_secs: 600,
+                ..Config::default()
+            },
+            &[],
+            dir.path(),
+        )
+        .unwrap();
+        vm.time = 0.0;
+        vm.tick_count = 0;
+        begin(&mut vm).unwrap(); // sample #0 (keyframe=true)
+
+        // Advance samples 1..=30 (step wt by 5.0 deciseconds = 0.5s at 2 Hz)
+        let ui_ref = format!("[0x{:x}]", ui_id.0);
+        for seq in 1u64..=30 {
+            vm.time = (seq as f32) * 5.0;
+            vm.tick_count = seq;
+            if seq == 6 {
+                // Mutate mob1 health & HUD spell icon_state + fire TGUI action with safe & PII params!
+                vm.set_var(&Value::Ref(mob1), "health", Value::Num(72.5)).unwrap();
+                vm.set_var(&Value::Ref(hud_spell), "icon_state", Value::str("fireball_active"))
+                    .unwrap();
+                let payload = json!({
+                    "map": "MetaStation",
+                    "loadout": "eng_kit",
+                    "recipe": "medkit",
+                    "job": "Engineer",
+                    "shuttle_id": "mining",
+                    "amount": 2,
+                    "enabled": true,
+                    "text": "DO_NOT_LOG_TEXT",
+                    "message": "DO_NOT_LOG_MSG",
+                    "email": "alice@example.com",
+                    "destination": "bob@example.com",
+                    "choice": "x".repeat(60)
+                })
+                .to_string();
+                let encoded: String = payload
+                    .bytes()
+                    .map(|b| match b {
+                        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => (b as char).to_string(),
+                        _ => format!("%{b:02X}"),
+                    })
+                    .collect();
+                vm.handle_input(
+                    client1,
+                    &json!({"t": "topic", "href": format!("?tgui=1&src={ui_ref}&window_id=tgui-w1&type=act/order&payload={encoded}")}).to_string(),
+                );
+            }
+            tick(&mut vm);
+            let drain_deadline = Instant::now() + Duration::from_secs(2);
+            while CAP.with_borrow(|c| c.as_ref().is_some_and(|cap| cap.queued.load(Relaxed) > 0))
+                && Instant::now() < drain_deadline
+            {
+                thread::yield_now();
+            }
+        }
+        finish(&mut vm).unwrap();
+
+        let on_archive = fs::read_dir(&dir_on)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .unwrap();
+        let mut on_reader = ReplayArchiveReader::new(File::open(&on_archive).unwrap()).unwrap();
+        on_reader.verify().unwrap();
+
+        let mut all_ticks: Vec<Json> = Vec::new();
+        for sid in 0..on_reader.index["segments"].as_array().unwrap().len() {
+            let body = on_reader.read_segment(sid as u32).unwrap();
+            for t in body["ticks"].as_array().unwrap() {
+                all_ticks.push(t.clone());
+            }
+        }
+
+        // Tick 0 (keyframe): full mob_states (player mobs ONLY, never NPC) & full player_hud
+        let t0 = all_ticks.iter().find(|t| t["tick"] == 0).expect("tick 0");
+        let ms0 = mob_states_from_json(&t0["mob_states"]);
+        assert!(ms0.iter().all(|m| m.mob_id != u64::from(npc_id.0)), "NPC mob must not appear in mob_states");
+        let m1_0 = ms0.iter().find(|m| m.mob_id == u64::from(mob1.0)).expect("mob1 state");
+        assert_eq!(m1_0.health, Some(95.0));
+        assert_eq!(m1_0.stat, Some(0));
+        assert_eq!(m1_0.combat_mode, Some(true));
+        assert_eq!(m1_0.active_hand.as_deref(), Some("right"));
+        assert_eq!(m1_0.held_items.len(), 2);
+        assert_eq!(m1_0.held_items[0].name, "wrench");
+        assert_eq!(m1_0.held_items[0].slot.as_deref(), Some("left"));
+        assert_eq!(m1_0.held_items[1].name, "stun baton");
+        assert_eq!(m1_0.held_items[1].slot.as_deref(), Some("right"));
+        assert_eq!(m1_0.pulling, Some(u64::from(crate_obj.0)));
+        assert_eq!(m1_0.buckled, Some(u64::from(chair_obj.0)));
+
+        let m2_0 = ms0.iter().find(|m| m.mob_id == u64::from(mob2.0)).expect("mob2 state");
+        assert_eq!(m2_0.health, Some(80.0));
+        assert_eq!(m2_0.combat_mode, Some(true), "classic mob should infer combat_mode from HUD button fallback");
+        assert_eq!(m2_0.active_hand.as_deref(), Some("left"));
+        assert_eq!(m2_0.held_items.len(), 1);
+        assert_eq!(m2_0.held_items[0].name, "wrench");
+        assert_eq!(m2_0.held_items[0].slot.as_deref(), Some("left"));
+
+        // Tick 0 player_hud: skips blank, missing screen_loc, and mouse_opacity==0 decorative entries!
+        let hud0 = player_hud_from_json(&t0["player_hud"]);
+        let h1_0 = hud0.iter().find(|h| h.mob_id == u64::from(mob1.0)).expect("mob1 hud at tick 0");
+        assert_eq!(h1_0.items.len(), 1, "only interactive Fireball Spell should be kept: {h1_0:?}");
+        assert_eq!(h1_0.items[0].name, "Fireball Spell");
+        assert_eq!(h1_0.items[0].screen_loc, "NORTH-1,WEST+1");
+        assert_eq!(h1_0.items[0].icon_state.as_deref(), Some("fireball"));
+
+        // Delta HUD: ticks 1..=5 MUST omit player_hud (unchanged!)
+        for seq in 1u64..=5 {
+            let tk = all_ticks.iter().find(|t| t["tick"] == seq).expect("delta tick");
+            assert!(tk.get("player_hud").is_none(), "tick {seq} should skip identical player_hud");
+        }
+
+        // Tick 6: HUD changed for mob1 ONLY, health updated to 72.5, and TGUI allowlisted params captured!
+        let t6 = all_ticks.iter().find(|t| t["tick"] == 6).expect("tick 6");
+        let hud6 = player_hud_from_json(&t6["player_hud"]);
+        assert_eq!(hud6.len(), 1, "only changed player mob1 should emit delta player_hud: {hud6:?}");
+        assert_eq!(hud6[0].mob_id, u64::from(mob1.0));
+        assert_eq!(hud6[0].items[0].icon_state.as_deref(), Some("fireball_active"));
+        let ms6 = mob_states_from_json(&t6["mob_states"]);
+        assert_eq!(ms6.iter().find(|m| m.mob_id == u64::from(mob1.0)).unwrap().health, Some(72.5));
+
+        let tgui_ev = t6["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "tgui")
+            .expect("tgui event at tick 6");
+        let tparams = tgui_ev["params"].as_object().expect("allowlisted tgui params");
+        assert_eq!(tparams.get("map"), Some(&json!("MetaStation")));
+        assert_eq!(tparams.get("loadout"), Some(&json!("eng_kit")));
+        assert_eq!(tparams.get("recipe"), Some(&json!("medkit")));
+        assert_eq!(tparams.get("job"), Some(&json!("Engineer")));
+        assert_eq!(tparams.get("shuttle_id"), Some(&json!("mining")));
+        assert_eq!(tparams.get("amount"), Some(&json!(2)));
+        assert_eq!(tparams.get("enabled"), Some(&json!(true)));
+        let serialized_tgui = serde_json::to_string(tgui_ev).unwrap();
+        for forbidden in ["DO_NOT_LOG_TEXT", "DO_NOT_LOG_MSG", "alice@example.com", "bob@example.com", "xxxxxxxx"] {
+            assert!(!serialized_tgui.contains(forbidden), "PII/free-text '{forbidden}' leaked into {serialized_tgui}");
+        }
+
+        // Ticks 7..=29: unchanged HUD MUST skip player_hud; Tick 30 (hud_sample_seq == 30) MUST re-emit keyframe HUD!
+        for seq in 7u64..=29 {
+            let tk = all_ticks.iter().find(|t| t["tick"] == seq).expect("delta tick");
+            assert!(tk.get("player_hud").is_none(), "tick {seq} should skip identical player_hud");
+        }
+        let t30 = all_ticks.iter().find(|t| t["tick"] == 30).expect("tick 30");
+        let hud30 = player_hud_from_json(&t30["player_hud"]);
+        assert_eq!(hud30.len(), 2, "keyframe tick 30 must re-emit HUD for both players: {hud30:?}");
+
+        // Restore env & config cleanly
+        match prev_env {
+            Some(v) => std::env::set_var("DMRUN_REPLAY_INPUTS", v),
+            None => std::env::remove_var("DMRUN_REPLAY_INPUTS"),
+        }
+        INCLUDE_INPUTS.store(false, Release);
         *CONFIG_STATE.write().unwrap() = prev_cfg;
     }
 }

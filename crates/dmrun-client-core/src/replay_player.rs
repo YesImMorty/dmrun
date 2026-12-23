@@ -280,6 +280,49 @@ pub struct ReplayChunk {
     pub base: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayHeldItem {
+    pub id: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReplayMobState {
+    pub mob_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stat: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combat_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_hand: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_items: Vec<ReplayHeldItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulling: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckled: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayHudItem {
+    pub id: u64,
+    pub name: String,
+    pub screen_loc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayPlayerHud {
+    pub mob_id: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ReplayHudItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplayMob {
     pub id: u64,
@@ -300,6 +343,10 @@ pub struct ReplayTick {
     pub pov_view: Option<Value>,
     /// An omitted roster preserves the previous one. An empty roster clears it.
     pub mobs: Option<Vec<ReplayMob>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mob_states: Vec<ReplayMobState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub player_hud: Vec<ReplayPlayerHud>,
     #[serde(default)]
     pub chat: Vec<Value>,
     #[serde(default)]

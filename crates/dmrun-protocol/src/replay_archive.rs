@@ -141,6 +141,215 @@ pub fn z_levels_from_json(val: &Value) -> Vec<ReplayZLevelMeta> {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ReplayHeldItem {
+    pub id: u64,
+    pub name: String,
+    pub slot: Option<String>,
+}
+
+impl ReplayHeldItem {
+    pub fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::with_capacity(3);
+        obj.insert("id".into(), self.id.into());
+        obj.insert("name".into(), Value::String(self.name.clone()));
+        if let Some(slot) = &self.slot {
+            if !slot.is_empty() {
+                obj.insert("slot".into(), Value::String(slot.clone()));
+            }
+        }
+        Value::Object(obj)
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            id: obj.get("id")?.as_u64()?,
+            name: obj.get("name")?.as_str()?.to_owned(),
+            slot: obj
+                .get("slot")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReplayMobState {
+    pub mob_id: u64,
+    pub health: Option<f64>,
+    pub stat: Option<i32>,
+    pub combat_mode: Option<bool>,
+    pub active_hand: Option<String>,
+    pub held_items: Vec<ReplayHeldItem>,
+    pub pulling: Option<u64>,
+    pub buckled: Option<u64>,
+}
+
+impl ReplayMobState {
+    pub fn is_empty(&self) -> bool {
+        self.health.is_none()
+            && self.stat.is_none()
+            && self.combat_mode.is_none()
+            && self.active_hand.is_none()
+            && self.held_items.is_empty()
+            && self.pulling.is_none()
+            && self.buckled.is_none()
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::with_capacity(8);
+        obj.insert("mob_id".into(), self.mob_id.into());
+        if let Some(health) = self.health.filter(|h| h.is_finite()) {
+            obj.insert("health".into(), health.into());
+        }
+        if let Some(stat) = self.stat {
+            obj.insert("stat".into(), stat.into());
+        }
+        if let Some(combat_mode) = self.combat_mode {
+            obj.insert("combat_mode".into(), Value::Bool(combat_mode));
+        }
+        if let Some(active_hand) = &self.active_hand {
+            if !active_hand.is_empty() {
+                obj.insert("active_hand".into(), Value::String(active_hand.clone()));
+            }
+        }
+        if !self.held_items.is_empty() {
+            obj.insert(
+                "held_items".into(),
+                Value::Array(self.held_items.iter().map(ReplayHeldItem::to_json).collect()),
+            );
+        }
+        if let Some(pulling) = self.pulling {
+            obj.insert("pulling".into(), pulling.into());
+        }
+        if let Some(buckled) = self.buckled {
+            obj.insert("buckled".into(), buckled.into());
+        }
+        Value::Object(obj)
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let held_items = obj
+            .get("held_items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(ReplayHeldItem::from_json).collect())
+            .unwrap_or_default();
+        Some(Self {
+            mob_id: obj.get("mob_id")?.as_u64()?,
+            health: obj
+                .get("health")
+                .and_then(Value::as_f64)
+                .filter(|h| h.is_finite()),
+            stat: obj
+                .get("stat")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok()),
+            combat_mode: obj.get("combat_mode").and_then(Value::as_bool),
+            active_hand: obj
+                .get("active_hand")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            held_items,
+            pulling: obj.get("pulling").and_then(Value::as_u64),
+            buckled: obj.get("buckled").and_then(Value::as_u64),
+        })
+    }
+}
+
+pub fn mob_states_to_json(states: &[ReplayMobState]) -> Vec<Value> {
+    states.iter().map(ReplayMobState::to_json).collect()
+}
+
+pub fn mob_states_from_json(val: &Value) -> Vec<ReplayMobState> {
+    val.as_array()
+        .map(|arr| arr.iter().filter_map(ReplayMobState::from_json).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ReplayHudItem {
+    pub id: u64,
+    pub name: String,
+    pub screen_loc: String,
+    pub icon_state: Option<String>,
+}
+
+impl ReplayHudItem {
+    pub fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::with_capacity(4);
+        obj.insert("id".into(), self.id.into());
+        obj.insert("name".into(), Value::String(self.name.clone()));
+        obj.insert("screen_loc".into(), Value::String(self.screen_loc.clone()));
+        if let Some(icon_state) = &self.icon_state {
+            if !icon_state.is_empty() {
+                obj.insert("icon_state".into(), Value::String(icon_state.clone()));
+            }
+        }
+        Value::Object(obj)
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            id: obj.get("id")?.as_u64()?,
+            name: obj.get("name")?.as_str()?.to_owned(),
+            screen_loc: obj.get("screen_loc")?.as_str()?.to_owned(),
+            icon_state: obj
+                .get("icon_state")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayPlayerHud {
+    pub mob_id: u64,
+    pub items: Vec<ReplayHudItem>,
+}
+
+impl ReplayPlayerHud {
+    pub fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::with_capacity(2);
+        obj.insert("mob_id".into(), self.mob_id.into());
+        if !self.items.is_empty() {
+            obj.insert(
+                "items".into(),
+                Value::Array(self.items.iter().map(ReplayHudItem::to_json).collect()),
+            );
+        }
+        Value::Object(obj)
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let items = obj
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(ReplayHudItem::from_json).collect())
+            .unwrap_or_default();
+        Some(Self {
+            mob_id: obj.get("mob_id")?.as_u64()?,
+            items,
+        })
+    }
+}
+
+pub fn player_hud_to_json(hud: &[ReplayPlayerHud]) -> Vec<Value> {
+    hud.iter().map(ReplayPlayerHud::to_json).collect()
+}
+
+pub fn player_hud_from_json(val: &Value) -> Vec<ReplayPlayerHud> {
+    val.as_array()
+        .map(|arr| arr.iter().filter_map(ReplayPlayerHud::from_json).collect())
+        .unwrap_or_default()
+}
+
 fn read<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
     let mut buf = [0; N];
     r.read_exact(&mut buf)?;
@@ -824,5 +1033,128 @@ mod tests {
         rec_reader.verify().unwrap();
         assert_eq!(rec_reader.header["include_inputs"], true);
         assert_eq!(rec_reader.read_segment(1).unwrap()["ticks"][0]["inputs"], sample_inputs);
+    }
+
+    #[test]
+    fn mob_states_player_hud_and_tgui_params_roundtrip_and_legacy_compat() {
+        let states = vec![
+            ReplayMobState {
+                mob_id: 101,
+                health: Some(82.5),
+                stat: Some(0),
+                combat_mode: Some(true),
+                active_hand: Some("right".into()),
+                held_items: vec![
+                    ReplayHeldItem {
+                        id: 501,
+                        name: "stun baton".into(),
+                        slot: Some("right".into()),
+                    },
+                    ReplayHeldItem {
+                        id: 502,
+                        name: "wrench".into(),
+                        slot: None,
+                    },
+                ],
+                pulling: Some(601),
+                buckled: Some(602),
+            },
+            ReplayMobState {
+                mob_id: 102,
+                health: Some(100.0),
+                stat: None,
+                combat_mode: None,
+                active_hand: None,
+                held_items: vec![],
+                pulling: None,
+                buckled: None,
+            },
+        ];
+        let hud = vec![ReplayPlayerHud {
+            mob_id: 101,
+            items: vec![
+                ReplayHudItem {
+                    id: 7001,
+                    name: "Fireball Spell".into(),
+                    screen_loc: "NORTH-1,WEST+1".into(),
+                    icon_state: Some("fireball".into()),
+                },
+                ReplayHudItem {
+                    id: 7002,
+                    name: "wrench".into(),
+                    screen_loc: "CENTER:16,SOUTH:5".into(),
+                    icon_state: None,
+                },
+            ],
+        }];
+
+        let states_json = Value::Array(mob_states_to_json(&states));
+        let hud_json = Value::Array(player_hud_to_json(&hud));
+        assert_eq!(mob_states_from_json(&states_json), states);
+        assert_eq!(player_hud_from_json(&hud_json), hud);
+        // Verify skip-empty/skip-None wire semantics
+        assert!(states_json[1].get("held_items").is_none());
+        assert!(states_json[1].get("pulling").is_none());
+        assert!(states_json[0]["held_items"][1].get("slot").is_none());
+        assert!(hud_json[0]["items"][1].get("icon_state").is_none());
+
+        let tgui_with_params = json!([
+            {
+                "t": 700,
+                "kind": "tgui",
+                "mob_id": 101,
+                "window_id": "tgui-window-1",
+                "interface": "CargoConsole",
+                "action": "order",
+                "params": {"recipe": "medkit", "amount": 2, "enabled": true}
+            }
+        ]);
+
+        let mut w = ReplayArchiveWriter::new(
+            Cursor::new(vec![]),
+            FLAG_FULL_WORLD,
+            json!({"started_unix_ms": 1000, "ended_unix_ms": 0, "include_inputs": true}),
+        )
+        .unwrap();
+        w.write_segment(&json!({
+            "keyframe": true,
+            "world_time_start": 0.0,
+            "ticks": [{
+                "tick": 0,
+                "wt": 0.0,
+                "mob_states": states_json,
+                "player_hud": hud_json,
+                "inputs": tgui_with_params
+            }]
+        }))
+        .unwrap();
+        let bytes = w.finish(2000).unwrap().into_inner();
+        let mut r = ReplayArchiveReader::new(Cursor::new(&bytes)).unwrap();
+        r.verify().unwrap();
+        let seg0 = r.read_segment(0).unwrap();
+        assert_eq!(mob_states_from_json(&seg0["ticks"][0]["mob_states"]), states);
+        assert_eq!(player_hud_from_json(&seg0["ticks"][0]["player_hud"]), hud);
+        assert_eq!(seg0["ticks"][0]["inputs"], tgui_with_params);
+
+        // Legacy archive without mob_states / player_hud / inputs parses empty cleanly.
+        let mut legacy = ReplayArchiveWriter::new(
+            Cursor::new(vec![]),
+            FLAG_FULL_WORLD,
+            json!({"started_unix_ms": 1000, "ended_unix_ms": 0}),
+        )
+        .unwrap();
+        legacy
+            .write_segment(&json!({
+                "keyframe": true,
+                "world_time_start": 0.0,
+                "ticks": [{"tick": 0, "wt": 0.0}]
+            }))
+            .unwrap();
+        let legacy_bytes = legacy.finish(1500).unwrap().into_inner();
+        let mut lr = ReplayArchiveReader::new(Cursor::new(&legacy_bytes)).unwrap();
+        lr.verify().unwrap();
+        let lseg = lr.read_segment(0).unwrap();
+        assert!(mob_states_from_json(&lseg["ticks"][0]["mob_states"]).is_empty());
+        assert!(player_hud_from_json(&lseg["ticks"][0]["player_hud"]).is_empty());
     }
 }

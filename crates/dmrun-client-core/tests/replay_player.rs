@@ -571,3 +571,80 @@ fn replay_player_ignores_include_inputs_header_and_tick_inputs_harmlessly() {
     assert_eq!(vp.atoms.len(), 1);
     assert_eq!(vp.atoms[0][0], 10);
 }
+
+#[test]
+fn replay_tick_roundtrips_mob_states_and_player_hud_and_legacy_omits_empty() {
+    // 1. Legacy tick without mob_states or player_hud deserializes cleanly and omits empty fields on re-serialize.
+    let legacy_tick: ReplayTick = serde_json::from_value(json!({
+        "tick": 0,
+        "wt": 0.0,
+        "mobs": [{"id": 101, "name": "Alice", "key": "alice", "x": 4, "y": 5, "z": 1}]
+    }))
+    .unwrap();
+    assert!(legacy_tick.mob_states.is_empty());
+    assert!(legacy_tick.player_hud.is_empty());
+    let re_ser = serde_json::to_value(&legacy_tick).unwrap();
+    assert!(re_ser.get("mob_states").is_none());
+    assert!(re_ser.get("player_hud").is_none());
+
+    // 2. Rich tick with mob_states, player_hud, and TGUI params in inputs deserializes cleanly.
+    let rich_seg = body(
+        true,
+        json!([
+            {
+                "tick": 0,
+                "wt": 0.0,
+                "chunks": [{"z": 1, "cx": 0, "cy": 0, "base": true, "rows": [[10, 4, 5, 1, "wrench", {}]]}],
+                "mobs": [{"id": 101, "name": "Alice", "key": "alice", "x": 4, "y": 5, "z": 1}],
+                "mob_states": [{
+                    "mob_id": 101,
+                    "health": 88.5,
+                    "stat": 0,
+                    "combat_mode": true,
+                    "active_hand": "right",
+                    "held_items": [{"id": 10, "name": "wrench", "slot": "right"}],
+                    "pulling": 500,
+                    "buckled": 501
+                }],
+                "player_hud": [{
+                    "mob_id": 101,
+                    "items": [
+                        {"id": 77001, "name": "Fireball Spell", "screen_loc": "NORTH-1,WEST+1", "icon_state": "fireball"}
+                    ]
+                }],
+                "inputs": [{
+                    "t": 100,
+                    "kind": "tgui",
+                    "mob_id": 101,
+                    "window_id": "tgui-window-1",
+                    "interface": "ShuttleConsole",
+                    "action": "launch",
+                    "params": {"shuttle_id": "mining", "destination": "lavaland", "enabled": true}
+                }]
+            }
+        ]),
+    );
+    assert_eq!(rich_seg.ticks[0].mob_states.len(), 1);
+    let ms = &rich_seg.ticks[0].mob_states[0];
+    assert_eq!(ms.mob_id, 101);
+    assert_eq!(ms.health, Some(88.5));
+    assert_eq!(ms.stat, Some(0));
+    assert_eq!(ms.combat_mode, Some(true));
+    assert_eq!(ms.active_hand.as_deref(), Some("right"));
+    assert_eq!(ms.held_items.len(), 1);
+    assert_eq!(ms.held_items[0].name, "wrench");
+    assert_eq!(ms.pulling, Some(500));
+    assert_eq!(ms.buckled, Some(501));
+    assert_eq!(rich_seg.ticks[0].player_hud.len(), 1);
+    assert_eq!(rich_seg.ticks[0].player_hud[0].items[0].name, "Fireball Spell");
+    assert_eq!(
+        rich_seg.ticks[0].player_hud[0].items[0].icon_state.as_deref(),
+        Some("fireball")
+    );
+
+    let mut state = ReplayWorldState::new(FLAG_FULL_WORLD);
+    state.apply_tick(&rich_seg.ticks[0]);
+    let vp = state.slice_viewport(4, 5, 1, 7, 7, Some(101), false);
+    assert_eq!(vp.atoms.len(), 1);
+    assert_eq!(vp.atoms[0][0], 10);
+}

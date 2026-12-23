@@ -409,7 +409,12 @@ impl Vm {
         client: ObjId,
         params: &Value,
         hsrc: &Value,
-    ) -> Option<(String, String, String)> {
+    ) -> Option<(
+        String,
+        String,
+        String,
+        Option<serde_json::Map<String, serde_json::Value>>,
+    )> {
         let Value::List(l) = params else {
             return None;
         };
@@ -458,27 +463,28 @@ impl Vm {
             return None;
         }
         let window_id = param_str("window_id").unwrap_or_default();
-        let action = if let Some(typ) = param_str("type") {
+        let payload_json = param_str("payload")
+            .filter(|s| s.len() <= 8192)
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let typ_raw = param_str("type");
+        let mut is_type_action = false;
+        let action = if let Some(ref typ) = typ_raw {
             let t = typ.trim();
             if let Some(rest) = t.strip_prefix("act/").or_else(|| t.strip_prefix("ACT/")) {
                 rest.to_owned()
             } else if t.eq_ignore_ascii_case("action") {
-                let payload_raw = param_str("payload").unwrap_or_default();
-                if payload_raw.len() <= 4096 {
-                    serde_json::from_str::<serde_json::Value>(&payload_raw)
-                        .ok()
-                        .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_owned))
-                        .filter(|a| {
-                            !a.is_empty()
-                                && a.len() <= 64
-                                && a.bytes().all(|b| {
-                                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.')
-                                })
-                        })
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                }
+                is_type_action = true;
+                payload_json
+                    .as_ref()
+                    .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_owned))
+                    .filter(|a| {
+                        !a.is_empty()
+                            && a.len() <= 64
+                            && a.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.')
+                            })
+                    })
+                    .unwrap_or_default()
             } else {
                 String::new()
             }
@@ -493,7 +499,60 @@ impl Vm {
             .or_else(|| hsrc_id.and_then(|id| obj_str_var(id, "interface")))
             .or_else(|| lookup_client_tgui_interface(&window_id))
             .unwrap_or_default();
-        Some((window_id, interface, action))
+
+        let mut raw_params = serde_json::Map::new();
+        if let Some(serde_json::Value::Object(obj)) = payload_json {
+            if is_type_action {
+                if let Some(serde_json::Value::Object(inner)) = obj.get("params") {
+                    for (k, v) in inner {
+                        raw_params.insert(k.clone(), v.clone());
+                    }
+                }
+                for (k, v) in obj {
+                    if !k.eq_ignore_ascii_case("action") && !k.eq_ignore_ascii_case("params") {
+                        raw_params.entry(k).or_insert(v);
+                    }
+                }
+            } else {
+                for (k, v) in obj {
+                    raw_params.insert(k, v);
+                }
+            }
+        }
+        {
+            let b = l.borrow();
+            for item in &b.items {
+                let Value::Text(kt) = item else {
+                    continue;
+                };
+                let ks_flat = kt.flat();
+                let ks = ks_flat.as_ref();
+                if matches!(
+                    ks.to_ascii_lowercase().as_str(),
+                    "tgui" | "window_id" | "payload" | "interface" | "action" | "type" | "src"
+                ) {
+                    continue;
+                }
+                if raw_params.contains_key(ks) {
+                    continue;
+                }
+                let Some(v) = b.assoc.get(&item.key()) else {
+                    continue;
+                };
+                let jval = match v {
+                    Value::Text(t) => Some(serde_json::Value::String(t.flat().to_string())),
+                    Value::Num(n) if n.is_finite() => {
+                        serde_json::Number::from_f64(f64::from(*n)).map(serde_json::Value::Number)
+                    }
+                    _ => None,
+                };
+                if let Some(val) = jval {
+                    raw_params.insert(ks.to_owned(), val);
+                }
+            }
+        }
+        let opt_params = (!raw_params.is_empty()).then_some(raw_params);
+        Some((window_id, interface, action, opt_params))
     }
 
     /// Everything a client sends goes through here; treat it as hostile.
@@ -1112,7 +1171,7 @@ impl Vm {
                     _ => Value::Null,
                 };
                 if crate::replay_visual::capturing_inputs() {
-                    if let Some((window_id, interface, action)) =
+                    if let Some((window_id, interface, action, raw_params)) =
                         self.replay_extract_tgui_topic(client, &params, &hsrc)
                     {
                         crate::replay_visual::record_input_tgui(
@@ -1121,6 +1180,7 @@ impl Vm {
                             &window_id,
                             &interface,
                             &action,
+                            raw_params.as_ref(),
                         );
                     }
                 }
