@@ -1,0 +1,48 @@
+// Text in an inactive branch only has to keep its comments and {"blocks"} closed.
+#if 0
+an unfinished "string
+don't /* this quote hides the comment
+say "abc [def
+"a [b] c
+"a \" /* b"
+'a\' /* b
+"a \\" /*
+*/ " and "more
+@"raw
+@
+cost $5 `é` 0xZZ 1.2.3
+mail a@b.com isn't @(open
+] } ) isn't \
+	it "all
+#elif 1
+#define FIRST 1
+#endif
+#ifdef NOPE
+	world << "abc [def
+	{"block "quoted" [x
+#endif
+"}
+	{"a \"} /* x "}
+	@{"raw \"} b @{"open
+#endif
+"}
+	#ifdef INNER
+	won't
+	#else
+	"x [y
+	#endif
+	foo /* a
+#endif
+	*/
+#else
+#define SECOND 2
+#endif
+#if 0
+"foo \
+#endif
+#if 0
+{"foo
+"} #endif
+/world/New()
+	world.log << "[FIRST] [SECOND]"
+	del world
