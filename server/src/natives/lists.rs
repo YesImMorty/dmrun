@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::rc::Rc;
-use dm::ast::Expression;
+use dm::ast::{AssignOp, Expression};
 use crate::fast::HashSet;
 use crate::interp::*;
 use crate::value::*;
@@ -140,10 +140,11 @@ impl Vm {
         } else {
             args.iter().map(|a| DmList::detach(l, a)).collect()
         };
-        if let Some(sf) = l.borrow().savedir_of() {
-            if matches!(name, "Add" | "Remove") {
-                self.savefile_dir_edit(sf, name == "Add", &args)?;
-            }
+        let savedir = l.borrow().savedir_of();
+        if let Some(sf) = savedir.filter(|_| matches!(name, "Add" | "Remove")) {
+            let op = if name == "Add" { AssignOp::AddAssign } else { AssignOp::SubAssign };
+            let changed = self.savefile_dir_edit(l, sf, op, &args)?;
+            return Ok(if name == "Add" { Value::Null } else { Value::bool(changed) });
         }
         if l.borrow().vis_contents_of().is_some() || l.borrow().vis_locs_of().is_some() {
             match name {
