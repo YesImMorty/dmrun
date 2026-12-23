@@ -773,6 +773,15 @@ impl OperatorManager {
         }
     }
 
+    /// Point managed instance spawns & upgrades at a stable symlink (e.g. `game_active_link/dmrun`).
+    pub fn set_dmrun_bin(&self, bin: PathBuf) {
+        self.supervisor.set_dmrun_bin(bin);
+    }
+
+    pub fn dmrun_bin(&self) -> Option<PathBuf> {
+        self.supervisor.dmrun_bin()
+    }
+
     /// Arm a zero-disruption engine upgrade for every running Studio-managed instance
     /// whose live binary differs from the newly staged `dmrun` binary (e.g. after
     /// `PlatformUpdater` flips `/opt/dmrun/active/game`). Never disrupts connected players

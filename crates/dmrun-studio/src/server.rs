@@ -143,7 +143,17 @@ pub(crate) fn start_server(
     let auth = AuthGuard::from_config(config.bind, config.token, config.no_auth)?;
     let workspace_root = crate::canonicalize_clean(&config.workspace_root);
     let web_dir = resolve_web_dir(&config.web_dir, &workspace_root);
-    let dmrun_bin = detect_dmrun_bin(config.dmrun_bin.as_deref(), &workspace_root);
+    let dmrun_bin = if config.dmrun_bin.is_none() {
+        config
+            .platform_update
+            .game_active_link
+            .as_deref()
+            .map(|link| link.join(crate::platform_bin_name("dmrun")))
+            .filter(|p| crate::is_executable_file(p))
+            .or_else(|| detect_dmrun_bin(None, &workspace_root))
+    } else {
+        detect_dmrun_bin(config.dmrun_bin.as_deref(), &workspace_root)
+    };
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let access = Arc::new(AccessStore::open(&config.data_dir)?);

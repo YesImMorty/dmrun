@@ -1188,6 +1188,10 @@ impl PlatformUpdater {
         if let Some(game_link) = self.config.game_active_link.as_deref() {
             atomic_flip_release_link(game_link, &canonical_final)
                 .with_context(|| format!("flip game active link {}", game_link.display()))?;
+            let link_bin = game_link.join(crate::platform_bin_name("dmrun"));
+            if crate::is_executable_file(&link_bin) {
+                self.operator.set_dmrun_bin(link_bin);
+            }
             flipped.push("game");
         }
         if let Some(studio_link) = self.config.studio_active_link.as_deref() {
@@ -1308,6 +1312,10 @@ impl PlatformUpdater {
                     if let Some(link) = self.config.game_active_link.as_deref() {
                         rollback_release_link(link)
                             .with_context(|| format!("rollback game link {}", link.display()))?;
+                        let link_bin = link.join(crate::platform_bin_name("dmrun"));
+                        if crate::is_executable_file(&link_bin) {
+                            self.operator.set_dmrun_bin(link_bin);
+                        }
                         rolled.push("game");
                     }
                 }
@@ -1322,6 +1330,11 @@ impl PlatformUpdater {
                     bail!("no matching engine active symlink is configured");
                 }
                 let _ = self.self_updater.check_staged_now();
+                let armed_instances = if rolled.iter().any(|l| *l == "game") {
+                    self.operator.arm_staged_engine_upgrades()
+                } else {
+                    Vec::new()
+                };
                 {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(cur) = st.installed_engine.take() {
@@ -1329,7 +1342,12 @@ impl PlatformUpdater {
                     }
                     let _ = save_persisted_state(&self.state_path, &st);
                 }
-                let msg = format!("engine rolled back [links: {}]", rolled.join(","));
+                let armed_note = if armed_instances.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [armed round-end: {}]", armed_instances.join(","))
+                };
+                let msg = format!("engine rolled back [links: {}]{armed_note}", rolled.join(","));
                 self.push_event(UpdateEvent {
                     ts_ms: now_ms(),
                     kind: "rollback".to_string(),
@@ -3141,6 +3159,132 @@ mod tests {
         assert!(r2.ok);
         assert!(!r2.engine_updated);
         assert_eq!(dl_hits.load(Ordering::Relaxed), 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv_thread.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_engine_repoints_operator_dmrun_bin_to_game_active_link() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let releases_dir = tmp.path().join("releases");
+        let active_dir = tmp.path().join("active");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&releases_dir).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+
+        let v1_dir = releases_dir.join("v1");
+        fs::create_dir_all(&v1_dir).unwrap();
+        let v1_bin = v1_dir.join("dmrun");
+        fs::write(&v1_bin, "#!/bin/sh\necho dmrun-v1\n").unwrap();
+        fs::set_permissions(&v1_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let game_link = active_dir.join("game");
+        atomic_flip_release_link(&game_link, &v1_dir).unwrap();
+
+        let (_tar_tmp, v2_tar_path, v2_sha) = build_targz(&[(
+            "dmrun",
+            b"#!/bin/sh\necho 'DMRun v2'\necho 'usage: dmrun run'\n",
+            0o755,
+            b'0',
+        )]);
+        let v2_tar = fs::read(&v2_tar_path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tiny_http::Server::from_listener(listener, None).unwrap();
+        let manifest_str = serde_json::json!({
+            "schema_version": 1,
+            "channel": "main",
+            "published_at": "2026-12-23T15:00:00Z",
+            "commit": "abcdef1234567890abcdef1234567890abcdef12",
+            "short_commit": "abcdef1",
+            "version": "0.1.67+abcdef1",
+            "components": {
+                "engine": {
+                    "linux-x86_64": {
+                        "id": "20261223-abcdef1",
+                        "commit": "abcdef1234567890abcdef1234567890abcdef12",
+                        "version": "0.1.67+abcdef1",
+                        "filename": "dmrun-engine-v2.tar.gz",
+                        "url": format!("http://{addr}/v2.tar.gz"),
+                        "sha256": v2_sha,
+                        "size_bytes": v2_tar.len(),
+                        "includes_studio_web": false
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let srv_thread = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                let Ok(Some(req)) = srv.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
+                };
+                match req.url() {
+                    "/manifest.json" => {
+                        let _ = req.respond(tiny_http::Response::from_string(manifest_str.clone()));
+                    }
+                    "/v2.tar.gz" => {
+                        let _ = req.respond(tiny_http::Response::from_data(v2_tar.clone()));
+                    }
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                }
+            }
+        });
+
+        // Simulate Studio starting with a pinned canonical path to v1 (like std::env::current_exe()).
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let operator = OperatorManager::new(
+            data_dir.clone(),
+            Some(fs::canonicalize(&v1_bin).unwrap()),
+            Arc::clone(&shutdown),
+            false,
+        )
+        .unwrap();
+        let self_updater = Arc::new(SelfUpdater::new(crate::self_update::SelfUpdateConfig::default()));
+        let updater = PlatformUpdater::new(
+            PlatformUpdateConfig {
+                channel: UpdateChannel::Main,
+                manifest_urls: vec![format!("http://{addr}/manifest.json")],
+                poll_interval_secs: 0,
+                auto_apply_web_client: false,
+                auto_apply_engine: true,
+                client_dir: None,
+                client_verify_url: None,
+                releases_dir: Some(releases_dir.clone()),
+                game_active_link: Some(game_link.clone()),
+                studio_active_link: None,
+                keep_releases: 3,
+                auth_token: None,
+                platform_override: Some("linux-x86_64".to_string()),
+            },
+            data_dir,
+            Arc::clone(&operator),
+            self_updater,
+            shutdown,
+            false,
+        );
+
+        let res = updater
+            .run_check_and_maybe_apply(true, ApplyTarget::Engine, false)
+            .unwrap();
+        assert!(res.ok);
+        assert!(res.engine_updated);
+        // Operator must now point at the uncanonicalized game_active_link/dmrun so resolve_binary() sees v2!
+        let op_bin = operator.dmrun_bin().unwrap();
+        assert_eq!(op_bin, game_link.join("dmrun"));
+        assert_ne!(
+            fs::canonicalize(&op_bin).unwrap(),
+            fs::canonicalize(&v1_bin).unwrap()
+        );
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv_thread.join();

@@ -195,6 +195,10 @@ impl Supervisor {
         self.dmrun_bin.read().unwrap().clone()
     }
 
+    pub fn set_dmrun_bin(&self, bin: PathBuf) {
+        *self.dmrun_bin.write().unwrap() = Some(bin);
+    }
+
     // Serialize changes to one checkout with both consumers of its pending
     // restart. Never keep the global map or the store locked across I/O.
     pub(crate) fn deployment_lock(&self, id: &str) -> Arc<Mutex<()>> {
