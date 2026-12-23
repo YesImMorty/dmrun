@@ -1337,12 +1337,12 @@ impl LoadedFile {
                 vec![String::new()]
             } else { Vec::new() };
         }
-        let selectors = name.is_none_or(|n| self.meta.states.iter().any(|s| unescape_name(&s.name) == n));
+        let selectors = name.is_none_or(|n| self.meta.states.iter().any(|s| s.name == n));
         let mut seen = crate::fast::HashSet::default();
         let mut variants = crate::fast::HashSet::default();
         let mut names = Vec::new();
         for state in &self.meta.states {
-            let n = unescape_name(&state.name);
+            let n = state.name.clone();
             if selectors && (name.is_some_and(|wanted| wanted != n) || !variants.insert((n.clone(), state.movement))
                 || dir.is_some_and(|d| d >= state.dirs.count()) || frame.is_some_and(|f| f >= state.frames.count())) { continue; }
             let selected = if selectors && name.is_some() { String::new() } else { n };
@@ -1358,22 +1358,10 @@ pub fn load(path: &str) -> Result<Rc<Icon>, String> {
         |file, read, bytes| Ok(file.decoded(read, bytes)?.icon.clone()))).map_err(|e| e.to_string())
 }
 
+/// Names as written in the file, which is what rust_g returns.
 pub(crate) fn disk_state_names(path: &str) -> Vec<String> {
     FILES.with(|files| with_file(files, path, true, || dm::dmi::read_png(resolve_icon_disk_path(path)?.as_ref()),
-        |file, _, _| Ok(file.meta.states.iter().map(|s| s.name.clone()).collect()))).unwrap_or_default()
-}
-
-fn unescape_name(raw: &str) -> String {
-    let mut name = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && matches!(chars.peek(), Some('\\' | '"')) {
-            name.push(chars.next().unwrap());
-        } else {
-            name.push(ch);
-        }
-    }
-    name
+        |file, _, _| Ok(file.meta.states.iter().map(|s| dm::dmi::escape_name(&s.name)).collect()))).unwrap_or_default()
 }
 
 pub(crate) fn decode_icon(bitmap: lodepng::Bitmap<RGBA>, meta: dm::dmi::Metadata) -> Icon {
@@ -1442,10 +1430,8 @@ fn decode_layout(bitmap: lodepng::Bitmap<RGBA>, meta: &Metadata) -> Icon {
             } else {
                 Vec::new()
             };
-            // The metadata reader exposes the quoted field's contents.
-            let name = unescape_name(&st.name);
             states.push((
-                name,
+                st.name.clone(),
                 Sprite {
                     w,
                     h,
@@ -1479,7 +1465,7 @@ pub fn encode_dmi(icon: &Icon) -> Result<Vec<u8>, String> {
     for (name, s) in &icon.states {
         meta += &format!(
             "state = \"{}\"\n\tdirs = {}\n\tframes = {}\n",
-            name.replace('\\', "\\\\").replace('"', "\\\""),
+            dm::dmi::escape_name(name),
             s.dirs,
             s.frames
         );
@@ -2125,7 +2111,7 @@ impl Vm {
             if entry.meta.states.is_empty() {
                 return Ok(None);
             }
-            let found = entry.meta.states.iter().any(|s| unescape_name(&s.name) == state);
+            let found = entry.meta.states.iter().any(|s| s.name == state);
             Ok(Some(found))
         };
         let normalized = file.normalized();

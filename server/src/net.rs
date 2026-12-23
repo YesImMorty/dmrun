@@ -1772,6 +1772,23 @@ state = \"walking\"
     }
 
     #[test]
+    fn dmi_metadata_publishes_unescaped_state_names() {
+        let mut encoder = lodepng::Encoder::new();
+        encoder.info_png_mut().add_text("Description", r#"# BEGIN DMI
+version = 4.0
+    width = 1
+    height = 1
+state = "q\"q"
+state = "b\\b"
+# END DMI
+"#).unwrap();
+        let bytes = encoder.encode(&[lodepng::RGBA::new(255, 255, 255, 255); 2], 2, 1).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&dmi_meta_bytes(&bytes).unwrap()).unwrap();
+        assert_eq!(meta["states"][r#"q"q"#]["o"], 0);
+        assert_eq!(meta["states"][r"b\b"]["o"], 1);
+    }
+
+    #[test]
     fn scoped_cache_prefers_literal_plus_over_form_encoded_space() {
         let dir = tempfile::tempdir().unwrap();
         let files = RscCache::default();

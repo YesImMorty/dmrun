@@ -155,7 +155,7 @@ pub fn inspect_dmi_bytes(bytes: &[u8], rel_path: &str) -> Result<DmiMetaResponse
 pub fn format_dmi_description(width: u32, height: u32, states: &[DmiStateDto]) -> String {
     let mut meta = format!("# BEGIN DMI\nversion = 4.0\n\twidth = {width}\n\theight = {height}\n");
     for s in states {
-        let escaped = s.name.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = dm::dmi::escape_name(&s.name);
         let frames = s.frames.max(1);
         meta.push_str(&format!(
             "state = \"{escaped}\"\n\tdirs = {}\n\tframes = {frames}\n",
@@ -649,6 +649,32 @@ mod tests {
         assert_eq!(inspected.cols, cols);
         assert_eq!(inspected.rows, rows);
         assert_eq!(inspected.states, states);
+    }
+
+    #[test]
+    fn state_names_survive_repeated_saves() {
+        let states: Vec<DmiStateDto> = [r#"q"q"#, r"b\b", r#"end\""#]
+            .iter()
+            .enumerate()
+            .map(|(slot, name)| DmiStateDto {
+                name: (*name).to_owned(),
+                dirs: 1,
+                frames: 1,
+                delays: vec![1.0],
+                rewind: false,
+                loop_count: 0,
+                movement: false,
+                hotspot: None,
+                first_slot: slot as u32,
+            })
+            .collect();
+        let rgba = vec![0u8; 3 * 4];
+        let mut saved = states.clone();
+        for _ in 0..3 {
+            let bytes = write_dmi_bytes(1, 1, &saved, &rgba, 3, 1).unwrap();
+            saved = inspect_dmi_bytes(&bytes, "quoted.dmi").unwrap().states;
+            assert_eq!(saved, states);
+        }
     }
 
     #[test]
