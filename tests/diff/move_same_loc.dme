@@ -1,0 +1,71 @@
+// Move() to the turf the mover is already on returns 1 and calls nothing, even when dense. A container does get Exit() and Enter(), and a changed step offset enters the turfs it reaches.
+/world
+	maxx = 4
+	maxy = 3
+	maxz = 1
+/var/log = ""
+/atom
+	Enter(A, old)
+		log += " [name].Enter"
+		return ..()
+	Exit(A, n)
+		log += " [name].Exit"
+		return ..()
+	Entered(A, old)
+		log += " [name].Entered"
+	Exited(A, n)
+		log += " [name].Exited"
+/obj/floor
+	Cross(A)
+		log += " Cross"
+		return ..()
+	Crossed(A)
+		log += " Crossed"
+	Uncrossed(A)
+		log += " Uncrossed"
+/obj/mover
+	Bump(A)
+		log += " Bump"
+/obj/big
+	bound_width = 64
+/obj/small
+	bound_width = 16
+	bound_height = 16
+/obj/solid
+	density = 1
+/turf/New()
+	name = "t[x][y]"
+/proc/go(label, atom/movable/M, r)
+	world.log << "[label] = [r] at [M.loc] [M.step_x],[M.step_y] dir [M.dir]:[log]"
+	log = ""
+/proc/names(list/L)
+	. = ""
+	for(var/atom/A in L)
+		. += " [A.name]"
+/world/New()
+	var/turf/T = locate(2,2,1)
+	T.density = 1
+	for(var/ty in list(/obj/mover, /obj/big, /obj/small, /obj/solid))
+		world.log << "== [ty]"
+		var/atom/movable/M = new ty(T)
+		new /obj/floor(T)
+		log = ""
+		go("same", M, M.Move(T))
+		go("same dir", M, M.Move(M.loc, 4))
+		go("same offsets", M, M.Move(T, 8, 0, 0))
+		M.loc = M.loc
+		go("assign", M, null)
+		world.log << "contents[names(T.contents)]"
+		del(M)
+	var/obj/big/B = new(T)
+	log = ""
+	go("offset", B, B.Move(T, 4, 5, 0))
+	go("offset again", B, B.Move(T, 4, 5, 0))
+	var/obj/box = new(T)
+	box.name = "box"
+	var/obj/mover/I = new(box)
+	log = ""
+	go("in box", I, I.Move(box))
+	go("in box dir", I, I.Move(box, 4))
+	go("null", I, I.Move(null, 1))
+	del world

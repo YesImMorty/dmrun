@@ -127,6 +127,8 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
 
 ## 3. Movement, Icons, Colors & Resources
 
+- **`Move()` to the current turf is silent, to the current container it is not**: `M.Move(M.loc)` returns `1` on a turf without `Exit()`, `Enter()`, `Exited()` or `Entered()`, even if `M` and the turf are dense. When `M.loc` is an object, all four still run on it.
+  - *Source*: [`server/src/world/movement.rs`](../server/src/world/movement.rs) (`default_move`) · *Diff test*: [`tests/diff/move_same_loc.dme`](../tests/diff/move_same_loc.dme).
 - **`icon.Turn()` tie-breaking on square power-of-two icons**: Stock 516.1689 exhibits angle-specific pixel tie-breaking when rotating square power-of-two icons; DMRun matches it via empirically measured `(x, y)` geometry tables.
   - *Source*: [`server/src/icons/turn.rs`](../server/src/icons/turn.rs), `server/assets/icon-turn-5161689.bin` · *Diff test*: [`tests/diff/turn_angles.dme`](../tests/diff/turn_angles.dme).
 - **Icon rasterization (`Multiply`, `Scale`, `Blend`) & `.icon` resource coercion**:
