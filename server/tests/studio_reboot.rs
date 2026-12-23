@@ -175,13 +175,19 @@ fn armed_round_end_drain_hands_off_on_world_reboot_with_players_online() {
     let deploy = op.deploy_instance("game", Some("round_end")).unwrap();
     assert!(deploy.arm_upgrade.as_ref().is_some_and(|a| a.pending_deploy));
 
-    // Poll Studio: it must NOT kill or drain mid-round, and must arm `round_end`.
+    // Poll Studio: it must NOT kill or drain mid-round, keeps `blocked == "players"`
+    // for compatibility, and arms the zero-disruption round-end handoff on the world.
     let started = Instant::now();
     loop {
         op.supervisor.poll_telemetry_tick();
         let rt = op.get_view("game").unwrap().runtime;
         assert_eq!(rt.pid, Some(initial), "must not disrupt live player mid-round");
-        if rt.deployment.blocked.as_deref() == Some("round_end") {
+        let logs = op.supervisor.log_hub("game").snapshot(50, 0);
+        if rt.deployment.blocked.as_deref() == Some("players")
+            && logs
+                .iter()
+                .any(|l| l.text.contains("armed for zero-disruption round-end swap"))
+        {
             break;
         }
         assert!(started.elapsed() < Duration::from_secs(10), "round_end not armed: {:?}", rt.deployment);

@@ -363,9 +363,6 @@ impl Supervisor {
                         {
                             write_control(&child, request)?;
                             plan.round_end_armed = true;
-                            self.store.mutate_record(id, false, |r| {
-                                r.runtime.deployment.transition("waiting", Some("round_end"));
-                            })?;
                             self.push_studio_log(
                                 id,
                                 format!(
@@ -373,16 +370,8 @@ impl Supervisor {
                                     plan.id, sample.players
                                 ),
                             );
-                            return Ok(());
                         }
                     }
-                } else {
-                    if rec.runtime.deployment.blocked.as_deref() != Some("round_end") {
-                        self.store.mutate_record(id, false, |r| {
-                            r.runtime.deployment.transition("waiting", Some("round_end"));
-                        })?;
-                    }
-                    return Ok(());
                 }
             }
             if rec.runtime.deployment.blocked.as_deref() != Some(reason) {
