@@ -74,8 +74,8 @@ pub use glide::{
     compute_trajectory_glide_with_authority,
 };
 pub use macro_rules::{
-    byond_key_to_move_dir, lookup_macro_command, macro_lookup_candidates,
-    normalize_byond_key_name, split_macro_command_lines, substitute_macro_command,
+    byond_key_to_move_dir, direction_command, lookup_macro_command, macro_lookup_candidates,
+    normalize_byond_key_name, parse_macro_name, split_macro_command_lines, substitute_macro_command,
     substitute_macro_key,
 };
 pub use screen_loc::{

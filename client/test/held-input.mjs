@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { byondKeyName, GameInput, HeldMovement, isBlockedBrowserShortcut, isBlockedNonEditableShortcut, macroCommand } from '../dist/input.js';
+import { activeSkinMacros, loadSkinMacros } from '../dist/skin.js';
 
 test('direct movement starts immediately and follows the latest advertised tick', ({ mock }) => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'] });
@@ -798,4 +799,72 @@ test('GameInput self-heals stuck composing on detached input and never preventDe
     ['.keyup [[*]]', 'Ctrl'],
   ]);
   f.input.dispose();
+});
+
+function skinMacros(...elems) {
+  return activeSkinMacros(loadSkinMacros({
+    windows: { main: { elems: [{ id: 'main', type: 'MAIN', 'is-default': 'true', macro: 'keys' }] } },
+    macros: { keys: { elems: elems.map(([name, command]) => ({ name, command })) } },
+  }));
+}
+
+test('macro modifiers match in any order and keep the release suffix', () => {
+  const event = (code, mods = '') => ({ code, key: '', altKey: mods.includes('a'), ctrlKey: mods.includes('c'), shiftKey: mods.includes('s') });
+  for (const name of ['CTRL+ALT+X', 'ALT+CTRL+X', 'Ctrl+Alt+x']) {
+    assert.deepEqual(macroCommand(skinMacros([name, 'go']), event('KeyX', 'ac'), false), ['go', 'X'], name);
+  }
+  assert.deepEqual(macroCommand(skinMacros(['SHIFT+CTRL+ALT+X+UP', 'go']), event('KeyX', 'acs'), true), ['go', 'X']);
+  assert.equal(macroCommand(skinMacros(['SHIFT+CTRL+X', 'go']), event('KeyX', 'c'), false), null);
+  // A modifier can be the key itself.
+  assert.deepEqual(macroCommand(skinMacros(['SHIFT+UP', 'go']), event('ShiftLeft', 's'), true), ['go', 'Shift']);
+  assert.deepEqual([...skinMacros(['+', 'a'], ['CTRL++', 'b'], ['Any+UP', 'c'], ['Shift+Alt', 'd']).keys()], ['+', 'CTRL++', 'ANY+UP', 'SHIFT+ALT']);
+});
+
+test('+REP macros fire at once and repeat every tick until release', ({ mock }) => {
+  const { input, down, up, commands, moves } = inputFixture(mock, {
+    macros: skinMacros(['Space+REP', 'fire'], ['Space+UP', 'stop'], ['F', 'once'], ['F+REP', 'never']),
+  });
+  down('Space');
+  down('Space', { repeat: true }); // The OS repeat rate does not matter.
+  assert.deepEqual(commands.splice(0), [['fire', 'Space']]);
+  mock.timers.tick(50);
+  mock.timers.tick(50);
+  assert.deepEqual(commands.splice(0), [['fire', 'Space'], ['fire', 'Space']]);
+  up('Space');
+  mock.timers.tick(200);
+  assert.deepEqual(commands.splice(0), [['stop', 'Space']]);
+  down('KeyF');
+  mock.timers.tick(200);
+  assert.deepEqual(commands.splice(0), [['once', 'F']]);
+  up('KeyF');
+  down('Space');
+  input.resetRound();
+  commands.length = 0;
+  mock.timers.tick(200);
+  assert.deepEqual(commands, []);
+  assert.deepEqual(moves, []);
+  input.dispose();
+});
+
+test('+REP macros bound to a direction walk like the arrow keys', ({ mock }) => {
+  const { input, down, up, commands, moves } = inputFixture(mock, {
+    macros: skinMacros(['W+REP', '.north'], ['W+UP', 'stopped'], ['E+REP', '".NorthEast"'], ['Q+REP', '.north\\nsay hi']),
+  });
+  down('KeyW');
+  mock.timers.tick(50);
+  assert.deepEqual(moves.splice(0), [1, 1]);
+  down('KeyD'); // An unbound movement key joins in.
+  assert.deepEqual(moves.splice(0), [5]);
+  up('KeyD');
+  up('KeyW');
+  assert.deepEqual(commands.splice(0), [['stopped', 'W']]);
+  down('KeyE');
+  assert.deepEqual(moves.splice(0), [5]);
+  up('KeyE');
+  mock.timers.tick(200);
+  assert.deepEqual(moves, []);
+  down('KeyQ');
+  assert.deepEqual(commands, [['.north\\nsay hi', 'Q']]);
+  assert.deepEqual(moves, []);
+  input.dispose();
 });

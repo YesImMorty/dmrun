@@ -1,5 +1,6 @@
 use crate::ui::chat_html::parse_chat_html;
 
+use dmrun_client_core::macro_rules::{macro_lookup_candidates, parse_macro_name};
 use egui::{Color32, CornerRadius, Key, Pos2, Vec2};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -154,6 +155,13 @@ impl ClientSkinMacro {
             other => self.extra.get(other).cloned().unwrap_or_default(),
         }
     }
+}
+
+/// The command a pressed key runs, repeated while it is held for a `+REP` macro.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMacro {
+    pub command: String,
+    pub repeat: bool,
 }
 
 /// Named `.dmf` macro set (e.g., `"default"`, `"hotkeymode"`).
@@ -483,10 +491,10 @@ impl ClientSkinTree {
             || id == format!("{}.{}", self.main_window, self.main_control_id)
     }
 
-    /// Active key bindings (`UPPERCASE_MACRO_NAME -> command`) from `active_macro_set`.
+    /// Active key bindings (`UPPERCASE_MACRO_NAME -> macro`) from `active_macro_set`.
     /// Matches `client/src/skin.ts::activeSkinMacros`.
-    pub fn active_macros(&self) -> HashMap<String, String> {
-        let mut out = HashMap::new();
+    pub fn active_macros(&self) -> HashMap<String, ActiveMacro> {
+        let mut out: HashMap<String, ActiveMacro> = HashMap::new();
         let Some(set) = self
             .macro_sets
             .get(&self.active_macro_set.to_ascii_lowercase())
@@ -497,7 +505,12 @@ impl ClientSkinTree {
             if elem.name.is_empty() || elem.is_disabled {
                 continue;
             }
-            out.insert(elem.name.to_ascii_uppercase(), elem.command.clone());
+            let (key, repeat) = parse_macro_name(&elem.name);
+            if repeat && out.get(&key).is_some_and(|old| !old.repeat) {
+                continue;
+            }
+            let command = elem.command.clone();
+            out.insert(key, ActiveMacro { command, repeat });
         }
         out
     }
@@ -511,8 +524,7 @@ impl ClientSkinTree {
             return false;
         };
         set.elems.iter().any(|e| {
-            !e.is_disabled
-                && (e.name.eq_ignore_ascii_case("ANY") || e.name.eq_ignore_ascii_case("ANY+UP"))
+            !e.is_disabled && matches!(parse_macro_name(&e.name).0.as_str(), "ANY" | "ANY+UP")
         })
     }
 
@@ -527,36 +539,14 @@ impl ClientSkinTree {
         shift: bool,
         up: bool,
         allow_any: bool,
-    ) -> Option<String> {
-        let macros = self.active_macros();
+    ) -> Option<ActiveMacro> {
+        let mut macros = self.active_macros();
         if macros.is_empty() {
             return None;
         }
-        let mut mods = String::new();
-        if alt && !byond_key.eq_ignore_ascii_case("Alt") {
-            mods.push_str("Alt+");
-        }
-        if ctrl && !byond_key.eq_ignore_ascii_case("Ctrl") {
-            mods.push_str("Ctrl+");
-        }
-        if shift && !byond_key.eq_ignore_ascii_case("Shift") {
-            mods.push_str("Shift+");
-        }
-        let suffix = if up { "+UP" } else { "" };
-        let mut candidates = Vec::with_capacity(3);
-        if !mods.is_empty() {
-            candidates.push(format!("{mods}{byond_key}{suffix}").to_ascii_uppercase());
-        }
-        candidates.push(format!("{byond_key}{suffix}").to_ascii_uppercase());
-        if allow_any {
-            candidates.push(format!("ANY{suffix}"));
-        }
-        for name in candidates {
-            if let Some(cmd) = macros.get(&name) {
-                return Some(cmd.clone());
-            }
-        }
-        None
+        macro_lookup_candidates(byond_key, alt, ctrl, shift, up, allow_any)
+            .iter()
+            .find_map(|name| macros.remove(name))
     }
 
     fn find_macro_entry(

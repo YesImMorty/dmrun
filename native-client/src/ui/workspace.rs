@@ -10,7 +10,7 @@ use crate::ui::chat_html::{
     sanitize_ballot_glyphs,
 };
 use crate::ui::motion::{AnimatedTabPill, SmoothCollapse};
-use crate::ui::skin_controls::{ClientSkinTree, SkinControlAction};
+use crate::ui::skin_controls::{ActiveMacro, ClientSkinTree, SkinControlAction};
 use crate::ui::theme::{ThemeColors, apply_launcher_visuals, semibold_font_id};
 use crate::ui::{UiLocale, VectorIcon, paint_icon};
 use lru::LruCache;
@@ -19,6 +19,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::webview::{BrowseWindow, WebViewAction, WebViewHost};
+use dmrun_client_core::macro_rules::direction_command;
 use egui::{Color32, CornerRadius, Key, Pos2, Rect, Stroke, Vec2};
 use std::collections::{HashMap, VecDeque};
 
@@ -37,6 +38,12 @@ pub enum WorkspaceAction {
     SendPacket(ClientPacket),
     Disconnect,
     ToggleSettingsDrawer,
+}
+
+struct MacroRepeat {
+    command: String,
+    key: String,
+    due_ms: f64,
 }
 
 /// In-game workspace state: station controls, full-bleed GPU map canvas,
@@ -84,6 +91,7 @@ pub struct WorkspaceState {
     move_seq: u32,
     held_macros: HashMap<String, Option<(String, String)>>,
     held_move_keys: HashMap<String, u8>,
+    macro_repeats: HashMap<String, MacroRepeat>,
     direct_walk_alt: bool,
     next_move_repeat_ms: Option<f64>,
     last_modifiers: (bool, bool, bool),
@@ -145,6 +153,7 @@ impl WorkspaceState {
             move_seq: 0,
             held_macros: HashMap::new(),
             held_move_keys: HashMap::new(),
+            macro_repeats: HashMap::new(),
             direct_walk_alt: false,
             next_move_repeat_ms: None,
             last_modifiers: (false, false, false),
@@ -198,6 +207,7 @@ impl WorkspaceState {
         self.server_tl = 1.0;
         self.held_macros.clear();
         self.held_move_keys.clear();
+        self.macro_repeats.clear();
         self.direct_walk_alt = false;
         self.next_move_repeat_ms = None;
         self.last_modifiers = (false, false, false);
@@ -250,12 +260,16 @@ impl WorkspaceState {
 
     /// Current repeat cadence (ms) for direct `HeldMovement` when not using skin macros.
     pub fn move_repeat_period_ms(&self) -> f64 {
-        let normal = (self.server_tl * 100.0).clamp(25.0, 200.0);
+        let normal = self.tick_period_ms();
         if self.direct_walk_alt {
             normal * 2.0
         } else {
             normal
         }
+    }
+
+    fn tick_period_ms(&self) -> f64 {
+        (self.server_tl * 100.0).clamp(25.0, 200.0)
     }
 
     fn held_move_dir(&self) -> u8 {
@@ -289,10 +303,12 @@ impl WorkspaceState {
             .skin_tree
             .lookup_macro(byond_key, alt, ctrl, shift, true, true);
         if down.is_some() || up.is_some() {
-            self.held_macros
-                .insert(token, up.map(|cmd| (cmd, byond_key.to_string())));
-            if let Some(cmd) = down {
-                self.run_macro_command(&cmd, byond_key, actions);
+            self.held_macros.insert(
+                token.clone(),
+                up.map(|up| (up.command, byond_key.to_string())),
+            );
+            if let Some(down) = down {
+                self.press_macro(token, down, byond_key, now_ms, actions);
             }
             return true;
         }
@@ -305,17 +321,52 @@ impl WorkspaceState {
             if let Some(bit) = byond_key_to_move_dir(byond_key) {
                 // The map may have gained focus while Alt was already down.
                 self.direct_walk_alt = alt;
-                self.held_move_keys.insert(token, bit);
-                let dir = self.held_move_dir();
-                if dir != 0 {
-                    let seq = self.next_move_seq();
-                    actions.push(WorkspaceAction::SendPacket(ClientPacket::Move { dir, seq }));
-                    self.next_move_repeat_ms = Some(now_ms + self.move_repeat_period_ms());
-                }
+                self.press_direction(token, bit, now_ms, actions);
                 return true;
             }
         }
         false
+    }
+
+    fn press_macro(
+        &mut self,
+        token: String,
+        down: ActiveMacro,
+        byond_key: &str,
+        now_ms: f64,
+        actions: &mut Vec<WorkspaceAction>,
+    ) {
+        if down.repeat {
+            if let Some(dir) = direction_command(&down.command) {
+                self.press_direction(token, dir, now_ms, actions);
+                return;
+            }
+            self.macro_repeats.insert(
+                token,
+                MacroRepeat {
+                    command: down.command.clone(),
+                    key: byond_key.to_string(),
+                    due_ms: now_ms + self.tick_period_ms(),
+                },
+            );
+        }
+        self.run_macro_command(&down.command, byond_key, actions);
+    }
+
+    fn press_direction(
+        &mut self,
+        token: String,
+        bits: u8,
+        now_ms: f64,
+        actions: &mut Vec<WorkspaceAction>,
+    ) {
+        self.held_move_keys.insert(token, bits);
+        let dir = self.held_move_dir();
+        if dir != 0 {
+            let seq = self.next_move_seq();
+            actions.push(WorkspaceAction::SendPacket(ClientPacket::Move { dir, seq }));
+            self.next_move_repeat_ms = Some(now_ms + self.move_repeat_period_ms());
+        }
     }
 
     /// Handle a physical key release, firing the `+UP` macro chosen at keydown if any.
@@ -327,13 +378,15 @@ impl WorkspaceState {
         if self.held_move_keys.remove(&token).is_some() && self.held_move_keys.is_empty() {
             self.next_move_repeat_ms = None;
         }
+        self.macro_repeats.remove(&token);
         if let Some(Some((cmd, orig_key))) = self.held_macros.remove(&token) {
             self.run_macro_command(&cmd, &orig_key, actions);
         }
     }
 
-    /// Advance the continuous `HeldMovement` repeat timer (for servers without `Any` macros).
+    /// Advance the repeat timers of held `+REP` macros and of continuous `HeldMovement`.
     pub fn tick_held_movement(&mut self, now_ms: f64, actions: &mut Vec<WorkspaceAction>) {
+        self.tick_macro_repeats(now_ms, actions);
         if self.held_move_keys.is_empty() {
             self.next_move_repeat_ms = None;
             return;
@@ -356,9 +409,28 @@ impl WorkspaceState {
         }
     }
 
+    fn tick_macro_repeats(&mut self, now_ms: f64, actions: &mut Vec<WorkspaceAction>) {
+        if self.macro_repeats.is_empty() {
+            return;
+        }
+        let period = self.tick_period_ms();
+        let mut due = Vec::new();
+        for repeat in self.macro_repeats.values_mut() {
+            if now_ms >= repeat.due_ms {
+                // A long stall runs the macro once instead of catching up.
+                repeat.due_ms = (repeat.due_ms + period).max(now_ms + period * 0.5);
+                due.push((repeat.command.clone(), repeat.key.clone()));
+            }
+        }
+        for (command, key) in due {
+            self.run_macro_command(&command, &key, actions);
+        }
+    }
+
     /// Release all currently held keys & fire pending `+UP` macros (on focus loss or text input focus).
     pub fn release_all_keys(&mut self, actions: &mut Vec<WorkspaceAction>) {
         self.held_move_keys.clear();
+        self.macro_repeats.clear();
         self.direct_walk_alt = false;
         self.next_move_repeat_ms = None;
         if !self.held_macros.is_empty() {
@@ -1269,7 +1341,7 @@ impl WorkspaceState {
                     }
 
                     self.tick_held_movement(now_ms, &mut actions);
-                    if !self.held_move_keys.is_empty() {
+                    if !self.held_move_keys.is_empty() || !self.macro_repeats.is_empty() {
                         animating = true;
                     }
                 }
@@ -5953,6 +6025,53 @@ mod workspace_tests {
         ws.handle_key_down("W", true, false, false, 0.0, &mut actions);
         ws.reset_for_connection("Next".into());
         assert_eq!(ws.move_repeat_period_ms(), 100.0);
+    }
+
+    #[test]
+    fn repeating_macros_run_each_tick_and_walk_through_move_packets() {
+        let mut ws = WorkspaceState::new();
+        ws.handle_skin_packet(&serde_json::json!({
+            "windows": {"mainwindow": {"elems": [
+                {"id":"mainwindow", "type":"MAIN", "is-default":"true", "macro":"default"}
+            ]}},
+            "macros": {"default": {"elems": [
+                {"id":"fire", "name":"Space+REP", "command":"fire"},
+                {"id":"walk", "name":"W+REP", "command":".north"},
+                {"id":"combo", "name":"CTRL+ALT+X", "command":"combo"}
+            ]}}
+        }));
+        let mut actions = Vec::new();
+        ws.handle_key_down("Space", false, false, false, 0.0, &mut actions);
+        assert_eq!(drain_input(&mut actions), ["fire"]);
+        ws.tick_held_movement(99.0, &mut actions);
+        assert!(actions.is_empty());
+        ws.tick_held_movement(100.0, &mut actions);
+        assert_eq!(drain_input(&mut actions), ["fire"]);
+        ws.tick_held_movement(900.0, &mut actions);
+        assert_eq!(drain_input(&mut actions), ["fire"]);
+        ws.handle_key_up("Space", &mut actions);
+        ws.tick_held_movement(2000.0, &mut actions);
+        assert!(actions.is_empty());
+        ws.handle_key_down("W", false, false, false, 3000.0, &mut actions);
+        ws.tick_held_movement(3100.0, &mut actions);
+        ws.handle_key_up("W", &mut actions);
+        ws.tick_held_movement(3300.0, &mut actions);
+        assert_eq!(drain_input(&mut actions), ["move 1", "move 1"]);
+        ws.handle_key_down("X", true, true, false, 4000.0, &mut actions);
+        assert_eq!(drain_input(&mut actions), ["combo"]);
+    }
+
+    fn drain_input(actions: &mut Vec<WorkspaceAction>) -> Vec<String> {
+        actions
+            .drain(..)
+            .map(|action| match action {
+                WorkspaceAction::SendPacket(ClientPacket::Command { text }) => text,
+                WorkspaceAction::SendPacket(ClientPacket::Move { dir, .. }) => {
+                    format!("move {dir}")
+                }
+                _ => panic!("unexpected action"),
+            })
+            .collect()
     }
 
     #[test]

@@ -157,6 +157,58 @@ pub fn byond_key_to_move_dir(byond_key: &str) -> Option<u8> {
     }
 }
 
+/// The direction of a macro command that only walks (`.north` to `.southwest`).
+pub fn direction_command(command: &str) -> Option<u8> {
+    let lines = split_macro_command_lines(command);
+    let [line] = lines.as_slice() else {
+        return None;
+    };
+    match line.to_ascii_lowercase().as_str() {
+        ".north" => Some(1),
+        ".south" => Some(2),
+        ".east" => Some(4),
+        ".west" => Some(8),
+        ".northeast" => Some(5),
+        ".southeast" => Some(6),
+        ".northwest" => Some(9),
+        ".southwest" => Some(10),
+        _ => None,
+    }
+}
+
+/// Normalize a `.dmf` macro name to its lookup key, with modifiers in the order
+/// [`macro_lookup_candidates`] builds them, and report whether it had `+REP`.
+pub fn parse_macro_name(name: &str) -> (String, bool) {
+    let upper = name.to_ascii_uppercase();
+    let strip = |suffix| {
+        upper
+            .strip_suffix(suffix)
+            .filter(|base: &&str| !base.is_empty())
+    };
+    let (mut key, suffix, repeat) = if let Some(base) = strip("+REP") {
+        (base, "", true)
+    } else if let Some(base) = strip("+UP") {
+        (base, "+UP", false)
+    } else {
+        (upper.as_str(), "", false)
+    };
+    const MODIFIERS: [&str; 3] = ["ALT+", "CTRL+", "SHIFT+"];
+    let mut held = [false; 3];
+    while let Some((i, rest)) = MODIFIERS.iter().enumerate().find_map(|(i, modifier)| {
+        let rest = key.strip_prefix(modifier).filter(|rest| !rest.is_empty())?;
+        Some((i, rest))
+    }) {
+        held[i] = true;
+        key = rest;
+    }
+    let mods: String = MODIFIERS
+        .iter()
+        .zip(held)
+        .filter_map(|(modifier, held)| held.then_some(*modifier))
+        .collect();
+    (format!("{mods}{key}{suffix}"), repeat)
+}
+
 /// Build the ordered list of uppercase `.dmf` macro lookup keys for a key event:
 /// `"ALT+CTRL+SHIFT+<KEY>[+UP]"` -> `"<KEY>[+UP]"` -> `"ANY[+UP]"`.
 pub fn macro_lookup_candidates(
@@ -191,6 +243,7 @@ pub fn macro_lookup_candidates(
 
 /// Look up the most specific active macro command in an uppercase-keyed macro map:
 /// `"Alt+Ctrl+Shift+<Key>"` -> `"<Key>"` -> `"Any"` (with `"+UP"` suffix on release).
+/// Modifiers may be in any order, and a `+REP` macro matches unless a plain one exists.
 pub fn lookup_macro_command<'a>(
     macros: &'a HashMap<String, String>,
     byond_key: &str,
@@ -204,7 +257,17 @@ pub fn lookup_macro_command<'a>(
         return None;
     }
     for name in macro_lookup_candidates(byond_key, alt, ctrl, shift, up, allow_any) {
-        if let Some(cmd) = macros.get(&name) {
+        let found = macros.get(&name).or_else(|| {
+            macros
+                .iter()
+                .filter_map(|(raw, cmd)| {
+                    let (key, repeat) = parse_macro_name(raw);
+                    (key == name).then_some((repeat, raw, cmd))
+                })
+                .min()
+                .map(|(_, _, cmd)| cmd)
+        });
+        if let Some(cmd) = found {
             return Some(cmd.as_str());
         }
     }
@@ -401,6 +464,52 @@ mod tests {
             macro_lookup_candidates("Alt", true, false, false, false, false),
             vec!["ALT".to_string()]
         );
+    }
+
+    #[test]
+    fn macro_names_ignore_modifier_order_and_repeat_suffix() {
+        for (name, key, repeat) in [
+            ("Ctrl+Alt+x", "ALT+CTRL+X", false),
+            ("SHIFT+CTRL+ALT+X+UP", "ALT+CTRL+SHIFT+X+UP", false),
+            ("Space+REP", "SPACE", true),
+            ("CTRL+W+REP", "CTRL+W", true),
+            ("Shift+UP", "SHIFT+UP", false),
+            ("Shift+Alt", "SHIFT+ALT", false),
+            ("+", "+", false),
+            ("CTRL++", "CTRL++", false),
+            ("Any+UP", "ANY+UP", false),
+        ] {
+            assert_eq!(parse_macro_name(name), (key.to_string(), repeat), "{name}");
+        }
+
+        let macros = HashMap::from(
+            [
+                ("CTRL+ALT+X", "combo"),
+                ("SPACE+REP", "fire"),
+                ("F", "plain"),
+                ("F+REP", "repeat"),
+                ("SHIFT+CTRL+X+UP", "release"),
+            ]
+            .map(|(name, cmd)| (name.to_string(), cmd.to_string())),
+        );
+        let find = |key, alt, ctrl, shift, up| {
+            lookup_macro_command(&macros, key, alt, ctrl, shift, up, true)
+        };
+        assert_eq!(find("X", true, true, false, false), Some("combo"));
+        assert_eq!(find("X", false, true, false, false), None);
+        assert_eq!(find("X", false, true, true, true), Some("release"));
+        assert_eq!(find("Space", false, false, false, false), Some("fire"));
+        assert_eq!(find("Space", false, false, false, true), None);
+        assert_eq!(find("F", false, false, false, false), Some("plain"));
+    }
+
+    #[test]
+    fn direction_commands_are_single_walk_lines() {
+        assert_eq!(direction_command(".north"), Some(1));
+        assert_eq!(direction_command("\".SouthWest\""), Some(10));
+        assert_eq!(direction_command(".center"), None);
+        assert_eq!(direction_command(".north\\nsay hi"), None);
+        assert_eq!(direction_command(""), None);
     }
 
     #[test]

@@ -72,15 +72,29 @@ export function isMacroMainControl(state: SkinMacros, control: string): boolean 
   return id === state.main || id === state.mainId || id === `${state.main}.${state.mainId}`;
 }
 
-export function activeSkinMacros(state: SkinMacros): Map<string, { control: string; command: string }> {
-  const bindings = new Map<string, { control: string; command: string }>();
+export interface ActiveMacro { control: string; command: string; repeat?: boolean }
+
+export function activeSkinMacros(state: SkinMacros): Map<string, ActiveMacro> {
+  const bindings = new Map<string, ActiveMacro>();
   const set = state.sets.get(state.active.toLowerCase());
   if (!set) return bindings;
   for (const elem of set.elems) {
     if (!elem.name || skinFlag(elem['is-disabled'], false)) continue;
-    bindings.set(elem.name.toUpperCase(), { control: `${set.id}.${macroId(elem)}`, command: elem.command ?? '' });
+    const { key, repeat } = parseMacroName(elem.name);
+    const old = bindings.get(key);
+    if (repeat && old && !old.repeat) continue;
+    bindings.set(key, { control: `${set.id}.${macroId(elem)}`, command: elem.command ?? '', ...(repeat && { repeat }) });
   }
   return bindings;
+}
+
+/** The lookup key, with modifiers in the order macroCommand builds them. */
+function parseMacroName(name: string): { key: string; repeat: boolean } {
+  const [, base, suffix = ''] = /^(.+?)(\+UP|\+REP)?$/s.exec(name.toUpperCase())!;
+  const held = /^(?:(?:ALT|CTRL|SHIFT)\+)+(?=.)/.exec(base)?.[0] ?? '';
+  const mods = ['ALT+', 'CTRL+', 'SHIFT+'].filter(mod => held.includes(mod)).join('');
+  const repeat = suffix === '+REP';
+  return { key: mods + base.slice(held.length) + (repeat ? '' : suffix), repeat };
 }
 
 function macroEntry(state: SkinMacros, control: string, parent?: string) {
@@ -379,6 +393,18 @@ export function skinCommandLines(command: string): string[] {
   if (command.startsWith('"') && command.endsWith('"')) command = unescapeSkinText(command.slice(1, -1));
   else command = command.replace(/\\\\|\\[nr]/g, value => value === '\\n' ? '\n' : value === '\\r' ? '\r' : value);
   return command.split(/\r\n?|\n/).map(line => line.trim()).filter(Boolean);
+}
+
+const DIRECTION_COMMANDS: Record<string, number> = {
+  '.north': 1, '.south': 2, '.east': 4, '.west': 8,
+  '.northeast': 5, '.southeast': 6, '.northwest': 9, '.southwest': 10,
+};
+
+/** The direction of a macro that only walks, or 0. */
+export function directionCommand(command: string): number {
+  const lines = skinCommandLines(command);
+  const line = lines.length === 1 ? lines[0].toLowerCase() : '';
+  return Object.hasOwn(DIRECTION_COMMANDS, line) ? DIRECTION_COMMANDS[line] : 0;
 }
 
 export function parseParams(s: string): Record<string, string> {

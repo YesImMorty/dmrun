@@ -1,5 +1,6 @@
 import { TILE } from './sprites.js';
 import type { InputMode } from './shell.js';
+import { directionCommand, type ActiveMacro } from './skin.js';
 
 export const KEY_DIR: Record<string, number> = {
   ArrowUp: 1, ArrowDown: 2, ArrowRight: 4, ArrowLeft: 8, KeyW: 1, KeyS: 2, KeyD: 4, KeyA: 8,
@@ -23,8 +24,7 @@ export class HeldMovement {
     this.bindings = bindings ? { ...KEY_DIR, ...bindings } : KEY_DIR;
   }
 
-  press(code: string): boolean {
-    const dir = Object.hasOwn(this.bindings, code) ? this.bindings[code] : undefined;
+  press(code: string, dir = Object.hasOwn(this.bindings, code) ? this.bindings[code] : undefined): boolean {
     if (!dir) return false;
     const prevDir = this.direction;
     const wasEmpty = this.keys.size === 0;
@@ -64,8 +64,7 @@ export class HeldMovement {
 
   private repeat() {
     const dir = this.direction;
-    const ms = (this.tickLag() ?? 0) * 100;
-    const period = Number.isFinite(ms) && ms > 0 ? Math.min(ms, 0x7fffffff) : 50;
+    const period = tickPeriod(this.tickLag());
     const now = performance.now();
     const lateBy = Math.max(0, now - (this.dueAt ?? now));
     // Timer rounding should not accumulate. A long stall starts a new interval.
@@ -83,6 +82,11 @@ export class HeldMovement {
     this.timer = setTimeout(() => this.repeat(), Math.ceil(delay));
     this.send(dir);
   }
+}
+
+function tickPeriod(tickLag = 0): number {
+  const ms = tickLag * 100;
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 0x7fffffff) : 50;
 }
 
 const CODE_NAMED: Record<string, string> = {
@@ -122,7 +126,7 @@ export function byondKeyName(e: Pick<KeyboardEvent, 'code' | 'key'>): string {
   return key.length === 1 ? key.toUpperCase() : key;
 }
 
-type Macro = { control: string; command: string };
+type Macro = ActiveMacro;
 type MacroMatch = [command: string, key: string];
 
 export function isCompositionKey(e: Pick<KeyboardEvent, 'isComposing' | 'keyCode'>): boolean {
@@ -194,6 +198,17 @@ export function macroCommand(
   any = true,
   allowComposition = false,
 ): MacroMatch | null {
+  const match = findMacro(macros, e, up, any, allowComposition);
+  return match && [match.command, match.key];
+}
+
+function findMacro(
+  macros: ReadonlyMap<string, Macro>,
+  e: MacroKey,
+  up: boolean,
+  any: boolean,
+  allowComposition: boolean,
+): { command: string; key: string; repeat?: boolean } | null {
   if (!allowComposition && isCompositionKey(e)) return null;
   const key = byondKeyName(e);
   if (!key || key === 'Process' || key === 'Unidentified' || key === 'Dead') return null;
@@ -203,7 +218,7 @@ export function macroCommand(
   if (any) names.add(`ANY${suffix}`);
   for (const name of names) {
     const m = macros.get(name.toUpperCase());
-    if (m) return [m.command, key];
+    if (m) return { command: m.command, key, repeat: m.repeat };
   }
   return null;
 }
@@ -243,6 +258,7 @@ export class GameInput {
   private readonly doc: Document;
   private readonly heldMovement: HeldMovement;
   private heldMacros = new Map<string, MacroMatch | null>();
+  private readonly macroRepeats = new Map<string, ReturnType<typeof setTimeout>>();
   private mode: InputMode | undefined;
   private composing = false;
   // The physical keys, a focused game panel and the on-screen hold share one Alt.
@@ -415,6 +431,7 @@ export class GameInput {
 
   private releaseAll() {
     this.heldMovement.clear();
+    for (const code of this.macroRepeats.keys()) this.stopRepeat(code);
     this.walkFrame = undefined;
     if (this.altSources.size) {
       this.altSources.clear();
@@ -478,18 +495,18 @@ export class GameInput {
       e.preventDefault();
       return;
     }
-    const { macros, runMacro } = this.options;
+    const { macros } = this.options;
     // Read the physical code even when Option/Alt produces a layout-specific
     // symbol or dead key. Snapshot the resolved release before running a macro.
     const key = this.altSources.size && !e.altKey
       ? { code: e.code, key: e.key, altKey: true, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, isComposing: e.isComposing, keyCode: e.keyCode }
       : e;
-    const down = macroCommand(macros, key, false, onMap || allowFKeyMacro, onMap);
+    const down = findMacro(macros, key, false, onMap || allowFKeyMacro, onMap);
     const up = macroCommand(macros, key, true, onMap || allowFKeyMacro, onMap);
     if (down || up) {
       this.heldMacros.set(code, up);
       if (!isShiftOrCtrl && keyName !== 'Shift' && keyName !== 'Ctrl') e.preventDefault();
-      if (down) runMacro(...down);
+      if (down) this.pressMacro(code, down);
     } else if (mode === 'map' && onMap && !e.ctrlKey && !e.metaKey && !altGraph &&
                (!e.altKey || walkChord) && this.heldMovement.press(code)) {
       e.preventDefault();
@@ -498,12 +515,35 @@ export class GameInput {
     }
   }
 
+  private pressMacro(code: string, { command, key, repeat }: { command: string; key: string; repeat?: boolean }) {
+    const dir = repeat ? directionCommand(command) : 0;
+    if (dir) {
+      this.heldMovement.press(code, dir);
+      return;
+    }
+    if (repeat) this.startRepeat(code, command, key);
+    this.options.runMacro(command, key);
+  }
+
+  private startRepeat(code: string, command: string, key: string) {
+    this.macroRepeats.set(code, setTimeout(() => {
+      this.startRepeat(code, command, key);
+      this.options.runMacro(command, key);
+    }, tickPeriod(this.options.tickLag())));
+  }
+
+  private stopRepeat(code: string) {
+    clearTimeout(this.macroRepeats.get(code));
+    this.macroRepeats.delete(code);
+  }
+
   private keyUp(e: KeyboardEvent) {
     this.refresh();
     const code = e.code || `key:${e.key}`;
     if (e.key === 'Alt' || code === 'AltLeft' || code === 'AltRight') this.setAlt('inherited', false);
     if (this.altSources.has(code)) this.setAlt(code, false);
     this.heldMovement.release(code);
+    this.stopRepeat(code);
     const up = this.heldMacros.get(code);
     this.heldMacros.delete(code);
     if (up) this.options.runMacro(...up);
