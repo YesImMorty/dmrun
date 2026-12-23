@@ -510,7 +510,7 @@ impl Vm {
     }
 
     /// How BYOND shows an operand in "type mismatch" errors.
-    pub(super) fn mismatch_operand(&self, v: &Value) -> String {
+    pub(crate) fn mismatch_operand(&self, v: &Value) -> String {
         match v {
             Value::Text(t) => format!("{:?}", text::strip_markers(&t.flat())),
             Value::Null => "null".into(),

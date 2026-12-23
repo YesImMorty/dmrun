@@ -1722,13 +1722,13 @@ fn compile_to_native(engine: &mut JitEngine, cp: &CProc) -> Option<Box<JitCompil
                         }
                         NativeOp::Min => {
                             let a1 = b.use_var(stack_val[base + 1]);
-                            let lt = b.ins().fcmp(FloatCC::LessThan, a1, a0);
-                            b.ins().select(lt, a1, a0)
+                            let lt = b.ins().fcmp(FloatCC::LessThan, a0, a1);
+                            b.ins().select(lt, a0, a1)
                         }
                         NativeOp::Max => {
                             let a1 = b.use_var(stack_val[base + 1]);
-                            let gt = b.ins().fcmp(FloatCC::GreaterThan, a1, a0);
-                            b.ins().select(gt, a1, a0)
+                            let gt = b.ins().fcmp(FloatCC::GreaterThan, a0, a1);
+                            b.ins().select(gt, a0, a1)
                         }
                         NativeOp::Clamp => {
                             let a1 = b.use_var(stack_val[base + 1]);

@@ -134,7 +134,7 @@ impl Vm {
             }
             "pixloc" => return self.native_pixloc(a),
             "bound_pixloc" => return self.native_bound_pixloc(a),
-            "min" | "max" | "round" | "floor" | "ceil" | "trunc" | "fract" => {
+            "round" | "floor" | "ceil" | "trunc" | "fract" => {
                 if let Some(result) = self.spatial_math(name, a) { return result; }
             }
             _ => {}

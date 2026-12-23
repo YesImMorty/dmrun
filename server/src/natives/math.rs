@@ -54,6 +54,41 @@ fn dice_expression(text: &str) -> RtResult<(i32, i32, i32)> {
     if rest.is_empty() { Ok((first, sides, offset)) } else { err("Invalid dice value.") }
 }
 
+/// Halves go up, and only the result is rounded to a float.
+pub(crate) fn round_to(x: f32, to: f32) -> f32 {
+    let to = f64::from(to);
+    ((f64::from(x) / to + 0.5).floor() * to) as f32
+}
+
+/// `min`/`max` over separate numeric arguments, None when any other type is involved.
+#[inline]
+pub(crate) fn numeric_extremum(max: bool, args: &[Value]) -> Option<Value> {
+    let (last, rest) = args.split_last()?;
+    if !matches!(last, Value::Num(_) | Value::Null) {
+        return None;
+    }
+    let mut best = last;
+    for v in rest.iter().rev() {
+        if number_beats(max, v, best)? {
+            best = v;
+        }
+    }
+    Some(best.clone())
+}
+
+/// Null compares as 0, except that a tie between them always leaves the 0.
+#[inline]
+pub(crate) fn number_beats(max: bool, v: &Value, best: &Value) -> Option<bool> {
+    let beats = |v: f32, best: f32| if max { v > best } else { v < best };
+    Some(match (v, best) {
+        (Value::Num(v), Value::Num(best)) => beats(*v, *best),
+        (Value::Num(v), Value::Null) => *v == 0.0 || beats(*v, 0.0),
+        (Value::Null, Value::Num(best)) => beats(0.0, *best),
+        (Value::Null, Value::Null) => false,
+        _ => return None,
+    })
+}
+
 /// The return value chooses a bound only when the input lies outside it.
 /// The ordering comparison also gives BYOND's behavior for NaN bounds.
 #[inline]
@@ -275,40 +310,23 @@ impl Vm {
                 }
             },
             "prob" => Value::bool(rand_unit() * 100.0 < num(&a, 0, 0.0)),
-            "min" | "max" => {
-                let items: Vec<Value> = match a {
-                    [Value::List(l)] => self.list_items_vec(l),
-                    _ => a.to_vec(),
-                };
-                // Text compares as text (max("a", "c") is "c").
-                if !items.is_empty() && items.iter().all(|v| matches!(v, Value::Text(_))) {
-                    let mut best = items[0].clone();
-                    for v in &items[1..] {
-                        let (x, y) = (self.flat(v), self.flat(&best));
-                        if (name == "max" && *x > *y) || (name == "min" && *x < *y) {
-                            best = v.clone();
-                        }
-                    }
-                    return Ok(Some(best));
+            // BYOND walks a list forwards but separate arguments from the last one.
+            "min" | "max" => match a {
+                [Value::List(l)] => {
+                    let items = self.list_items_vec(l);
+                    self.extremum(name == "max", items.iter())?
                 }
-                let mut best: Option<f32> = None;
-                for v in items {
-                    if let Some(n) = v.as_num() {
-                        best = Some(match best {
-                            None => n,
-                            Some(b) if name == "min" => b.min(n),
-                            Some(b) => b.max(n),
-                        });
-                    }
-                }
-                best.map(Value::Num).unwrap_or(Value::Null)
-            }
+                _ => self.extremum(name == "max", a.iter().rev())?,
+            },
             "abs" => Value::Num(num(&a, 0, 0.0).abs()),
             "round" => {
                 let x = num(&a, 0, 0.0);
                 if a.len() > 1 {
-                    let to = num(&a, 1, 1.0);
-                    Value::Num((x / to).round() * to)
+                    let to = num(&a, 1, 0.0);
+                    if to == 0.0 {
+                        return err("Division by zero");
+                    }
+                    Value::Num(round_to(x, to))
                 } else {
                     Value::Num(x.floor())
                 }
@@ -418,4 +436,36 @@ impl Vm {
         }))
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_to_sends_halves_up_and_keeps_double_precision() {
+        for (x, to, expected) in [
+            (-2.5, 1.0, -2.0), (-0.5, 1.0, 0.0), (2.5, 1.0, 3.0), (-7.5, 5.0, -5.0), (7.0, -5.0, 5.0), (-7.0, -2.0, -8.0),
+            (0.25, 0.1, 0.2), (1.15, 0.1, 1.1), (8388607.5, 0.01, 8388607.5), (3e38, 1e-3, 3e38),
+        ] {
+            assert_eq!(round_to(x, to), expected, "round({x}, {to})");
+        }
+    }
+
+    #[test]
+    fn numeric_extremum_walks_from_the_last_argument() {
+        let (null, nan, num) = (Value::Null, Value::Num(f32::NAN), Value::Num);
+        let pick = |max, args: &[Value]| numeric_extremum(max, args).unwrap();
+        assert!(matches!(pick(true, &[null.clone(), num(-1.0)]), Value::Null));
+        assert!(matches!(pick(false, &[num(1.0), null.clone()]), Value::Null));
+        for max in [true, false] {
+            for args in [[null.clone(), num(0.0)], [num(0.0), null.clone()]] {
+                assert!(matches!(pick(max, &args), Value::Num(0.0)));
+            }
+            assert!(matches!(pick(max, &[nan.clone(), num(1.0)]), Value::Num(1.0)));
+            assert!(matches!(pick(max, &[num(1.0), nan.clone()]), Value::Num(n) if n.is_nan()));
+        }
+        assert!(numeric_extremum(true, &[Value::str("a"), num(1.0)]).is_none());
+        assert!(numeric_extremum(true, &[num(1.0), Value::str("a")]).is_none());
+    }
 }
