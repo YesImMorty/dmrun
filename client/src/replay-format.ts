@@ -108,6 +108,26 @@ export interface ReplaySegmentBody { assets?:ReplayAssets; keyframe:boolean; fro
 export interface ReplaySegmentIndex {
   id:number; start_tick:number; end_tick:number; start_wt:number; end_wt:number;
   offset:number; byte_len:number; keyframe:boolean; has_base?:boolean;
+  /** Optional sorted list of Z-levels that contain `base: true` chunks in this segment. */
+  base_zs?:number[];
+}
+export interface BaseChunkOptions {
+  /** If set, retain and return only chunks on this Z-level, skipping segments known not to contain it. */
+  z?: number;
+  /** Only inspect base segments with id >= minSegmentId (default 0). */
+  minSegmentId?: number;
+  /** Optional cap on uncached base segments fetched/decoded in this call. */
+  maxSegments?: number;
+  /** Optional cap on cumulative byte_len of uncached base segments fetched/decoded in this call. */
+  maxBytes?: number;
+  /** Cooperatively yield to the event loop between decoded segments to prevent main-thread freezes. */
+  yieldBetweenSegments?: boolean;
+  /** Minimum elapsed ms before yielding when `yieldBetweenSegments` is enabled (default 6 ms). */
+  yieldThresholdMs?: number;
+  /** Optional cancellation predicate checked before each segment fetch/decode. */
+  shouldContinue?: () => boolean;
+  /** Optional incremental callback invoked when a segment yields matching base chunks. */
+  onSegment?: (segId: number, chunks: Map<string, Atom[]>) => void;
 }
 export interface ReplaySeekIndex {
   segments:ReplaySegmentIndex[]; markers:ReplayMarker[]; mobs:ReplayMob[];
@@ -197,13 +217,26 @@ export async function encodeReplay(header:ReplayArchiveHeader, flags:number, bod
     const payload = compress ? deflateSync(raw,{level:6}) : raw;
     const id = segments.length, byte_len = payload.length + 24;
     parts.push(words(id,Number(compress),first.tick,last.tick,raw.length,payload.length),payload);
-    const has_base = body.ticks.some(t => t.chunks?.some(c => c.base === true));
+    const baseZSet = new Set<number>();
+    let has_base = false;
+    for (const t of body.ticks) {
+      for (const c of t.chunks ?? []) {
+        if (c.base === true) {
+          has_base = true;
+          if (Array.isArray(c.rows) && c.rows.length && Number.isFinite(c.z)) {
+            baseZSet.add(Math.trunc(c.z));
+          }
+        }
+      }
+    }
+    const base_zs = baseZSet.size ? [...baseZSet].sort((a, b) => a - b) : undefined;
     segments.push({
       id,
       offset,
       byte_len,
       keyframe: body.keyframe,
       ...(has_base ? { has_base: true } : {}),
+      ...(base_zs ? { base_zs } : {}),
       start_tick: first.tick,
       end_tick: last.tick,
       start_wt: first.wt,
@@ -226,40 +259,219 @@ export async function encodeReplay(header:ReplayArchiveHeader, flags:number, bod
   return bytes;
 }
 
+const INITIAL_PREFIX_BYTES = 65536;
+const MAX_BASE_CACHE_ENTRIES = 32;
+const MAX_BASE_CACHE_CHUNKS = 2048;
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, 0));
+}
+
 type Read = (offset:number,length:number)=>Promise<Uint8Array>;
 export class ReplayArchive {
   private keys:number[] = [];
   private baseSegs:number[] = [];
-  private baseCache = new Map<number,Promise<Map<string,Atom[]>>>();
+  /** Lightweight per-segment Z-level index learned from `base_zs` metadata or first decode. */
+  private baseSegZs = new Map<number, ReadonlySet<number>>();
+  /** LRU-bounded cache of extracted base chunks, keyed by `${segId}:${z}` or `${segId}:*`. */
+  private baseCache = new Map<string, { chunks: Map<string, Atom[]>; count: number }>();
+  private baseCacheChunks = 0;
+  private baseInflight = new Map<number, Promise<ReplaySegmentBody>>();
   private cache = new Map<number,Promise<ReplaySegmentBody>>();
   constructor(readonly header:ReplayArchiveHeader, readonly flags:number, readonly index:ReplaySeekIndex, private read:Read) {
     index.segments.forEach((s,i)=>{
       if (s.keyframe) this.keys.push(i);
-      if (s.has_base) this.baseSegs.push(i);
+      if (s.has_base) {
+        this.baseSegs.push(i);
+        if (Array.isArray(s.base_zs)) {
+          this.baseSegZs.set(i, new Set(s.base_zs.map(z => Math.trunc(z))));
+        }
+      }
     });
   }
-  async baseChunks(beforeSegmentId:number): Promise<Map<string,Atom[]>> {
-    const merged = new Map<string,Atom[]>();
+  get baseCacheStats(): { entries: number; chunks: number } {
+    return { entries: this.baseCache.size, chunks: this.baseCacheChunks };
+  }
+  hasBaseSegments(minSegmentId = 0, z?: number): boolean {
+    const tz = z !== undefined && Number.isFinite(z) ? Math.trunc(z) : undefined;
     for (const segId of this.baseSegs) {
+      if (segId < minSegmentId) continue;
+      if (tz !== undefined) {
+        const zs = this.baseSegZs.get(segId);
+        if (zs && !zs.has(tz)) continue;
+      }
+      return true;
+    }
+    return false;
+  }
+  private getBaseCache(key: string): Map<string, Atom[]> | undefined {
+    const entry = this.baseCache.get(key);
+    if (!entry) return undefined;
+    // Touch LRU order.
+    this.baseCache.delete(key);
+    this.baseCache.set(key, entry);
+    return entry.chunks;
+  }
+  private setBaseCache(key: string, chunks: Map<string, Atom[]>): void {
+    const prev = this.baseCache.get(key);
+    if (prev) {
+      this.baseCacheChunks -= prev.count;
+      this.baseCache.delete(key);
+    }
+    const count = chunks.size;
+    this.baseCache.set(key, { chunks, count });
+    this.baseCacheChunks += count;
+    while (
+      this.baseCache.size > MAX_BASE_CACHE_ENTRIES
+      || (this.baseCacheChunks > MAX_BASE_CACHE_CHUNKS && this.baseCache.size > 1)
+    ) {
+      const oldestKey = this.baseCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.baseCache.get(oldestKey);
+      if (oldest) this.baseCacheChunks -= oldest.count;
+      this.baseCache.delete(oldestKey);
+    }
+  }
+  private decodeSegmentRaw(i: number, through = -1): Promise<ReplaySegmentBody> {
+    const s = this.index.segments[i];
+    check(s,'segment out of bounds');
+    return this.readSegment(i,through).then(bytes=>{
+      const v = dv(bytes), word = (n:number)=>v.getUint32(n*4,true);
+      const size = word(4);
+      check(word(0)===s.id && word(1)<=1 && word(2)===s.start_tick && word(3)===s.end_tick &&
+        size<=MAX_SEGMENT && word(5)===bytes.length-24,'bad segment header');
+      const payload = bytes.subarray(24);
+      const raw = word(1) ? inflateSync(payload,{out:new Uint8Array(size+1)}) : payload;
+      check(raw.length===size,'wrong inflated length');
+      const body:ReplaySegmentBody = parse(raw);
+      check(body.keyframe===s.keyframe && Array.isArray(body.ticks) && body.ticks[0]?.tick===s.start_tick &&
+        body.ticks.at(-1)?.tick===s.end_tick && body.ticks.every((t,j)=>
+        Number.isInteger(t.tick) && t.tick>=s.start_tick && t.tick<=s.end_tick &&
+        (!j || t.tick>=body.ticks[j-1].tick)),'invalid ticks');
+      return body;
+    });
+  }
+  private loadBaseSegment(segId: number, through: number): Promise<ReplaySegmentBody> {
+    const cachedSeg = this.cache.get(segId);
+    if (cachedSeg) return cachedSeg;
+    const inflight = this.baseInflight.get(segId);
+    if (inflight) return inflight;
+    const task = this.decodeSegmentRaw(segId, through);
+    this.baseInflight.set(segId, task);
+    void task.finally(() => {
+      if (this.baseInflight.get(segId) === task) this.baseInflight.delete(segId);
+    });
+    return task;
+  }
+  async baseChunks(beforeSegmentId:number, options?:BaseChunkOptions): Promise<Map<string,Atom[]>> {
+    const zFilter = options?.z !== undefined && Number.isFinite(options.z)
+      ? Math.trunc(options.z)
+      : undefined;
+    const minSegId = options?.minSegmentId ?? 0;
+    const maxSegments = options?.maxSegments ?? Infinity;
+    const maxBytes = options?.maxBytes ?? Infinity;
+    const yieldBetween = options?.yieldBetweenSegments === true;
+    const yieldThresh = options?.yieldThresholdMs ?? 6;
+    const shouldContinue = options?.shouldContinue;
+    const onSegment = options?.onSegment;
+
+    const candidates: number[] = [];
+    for (const segId of this.baseSegs) {
+      if (segId < minSegId) continue;
       if (segId >= beforeSegmentId) break;
-      let task = this.baseCache.get(segId);
-      if (!task) {
-        task = this.segment(segId).then(body => {
-          const map = new Map<string,Atom[]>();
-          for (const t of body.ticks) {
-            for (const c of t.chunks ?? []) {
-              if (c.base && Array.isArray(c.rows) && c.rows.length) {
-                map.set(`${c.z}/${c.cx}/${c.cy}`, c.rows);
-              }
+      if (zFilter !== undefined) {
+        const knownZs = this.baseSegZs.get(segId);
+        if (knownZs && !knownZs.has(zFilter)) continue;
+      }
+      candidates.push(segId);
+    }
+
+    const merged = new Map<string,Atom[]>();
+    const suffix = zFilter !== undefined ? String(zFilter) : '*';
+    const zPrefix = zFilter !== undefined ? `${zFilter}/` : '';
+    let decodedSegs = 0;
+    let decodedBytes = 0;
+    let sliceStart = nowMs();
+
+    for (let idx = 0; idx < candidates.length; idx++) {
+      if (shouldContinue && !shouldContinue()) break;
+      const segId = candidates[idx];
+      const cacheKey = `${segId}:${suffix}`;
+      let part = this.getBaseCache(cacheKey);
+      if (!part && zFilter !== undefined) {
+        const full = this.getBaseCache(`${segId}:*`);
+        if (full) {
+          part = new Map<string, Atom[]>();
+          for (const [k, rows] of full) {
+            if (k.startsWith(zPrefix)) part.set(k, rows);
+          }
+          this.setBaseCache(cacheKey, part);
+        }
+      }
+      if (part) {
+        for (const [k, rows] of part) merged.set(k, rows);
+        if (part.size > 0) onSegment?.(segId, part);
+        continue;
+      }
+
+      if (decodedSegs >= maxSegments) break;
+      const segMeta = this.index.segments[segId];
+      if (decodedSegs > 0 && decodedBytes + segMeta.byte_len > maxBytes) break;
+
+      // Coalesce contiguous uncached base segments within the byte/segment budget
+      // so adjacent has_base segments share a single HTTP Range request.
+      let through = -1;
+      let lookBytes = segMeta.byte_len;
+      let lookSegs = 1;
+      for (let j = idx + 1; j < candidates.length && lookSegs < 16; j++) {
+        const nextId = candidates[j];
+        if (nextId !== candidates[j - 1] + 1) break;
+        if (this.baseCache.has(`${nextId}:${suffix}`) || (zFilter !== undefined && this.baseCache.has(`${nextId}:*`))) break;
+        if (decodedSegs + lookSegs >= maxSegments) break;
+        const nextMeta = this.index.segments[nextId];
+        if (decodedBytes + lookBytes + nextMeta.byte_len > maxBytes) break;
+        if (lookBytes + nextMeta.byte_len > (4 << 20)) break;
+        lookBytes += nextMeta.byte_len;
+        lookSegs++;
+        through = nextMeta.start_tick;
+      }
+
+      const body = await this.loadBaseSegment(segId, through);
+      if (shouldContinue && !shouldContinue()) break;
+
+      const zs = new Set<number>();
+      part = new Map<string, Atom[]>();
+      for (const t of body.ticks) {
+        for (const c of t.chunks ?? []) {
+          if (c.base && Array.isArray(c.rows) && c.rows.length) {
+            const cz = Math.trunc(c.z);
+            zs.add(cz);
+            if (zFilter === undefined || cz === zFilter) {
+              part.set(`${cz}/${c.cx}/${c.cy}`, c.rows);
             }
           }
-          return map;
-        });
-        this.baseCache.set(segId, task);
-        void task.catch(() => { if (this.baseCache.get(segId) === task) this.baseCache.delete(segId); });
+        }
       }
-      const part = await task;
+      this.baseSegZs.set(segId, zs);
+      this.setBaseCache(cacheKey, part);
       for (const [k, rows] of part) merged.set(k, rows);
+      if (part.size > 0) onSegment?.(segId, part);
+
+      decodedSegs++;
+      decodedBytes += segMeta.byte_len;
+
+      if (yieldBetween && idx + 1 < candidates.length) {
+        if (nowMs() - sliceStart >= yieldThresh) {
+          await yieldToEventLoop();
+          sliceStart = nowMs();
+        }
+      }
     }
     return merged;
   }
@@ -296,23 +508,7 @@ export class ReplayArchive {
   segment(i:number, through=-1) {
     const hit = this.cache.get(i);
     if (hit) return hit;
-    const s = this.index.segments[i];
-    check(s,'segment out of bounds');
-    const task = this.readSegment(i,through).then(bytes=>{
-      const v = dv(bytes), word = (n:number)=>v.getUint32(n*4,true);
-      const size = word(4);
-      check(word(0)===s.id && word(1)<=1 && word(2)===s.start_tick && word(3)===s.end_tick &&
-        size<=MAX_SEGMENT && word(5)===bytes.length-24,'bad segment header');
-      const payload = bytes.subarray(24);
-      const raw = word(1) ? inflateSync(payload,{out:new Uint8Array(size+1)}) : payload;
-      check(raw.length===size,'wrong inflated length');
-      const body:ReplaySegmentBody = parse(raw);
-      check(body.keyframe===s.keyframe && Array.isArray(body.ticks) && body.ticks[0]?.tick===s.start_tick &&
-        body.ticks.at(-1)?.tick===s.end_tick && body.ticks.every((t,j)=>
-        Number.isInteger(t.tick) && t.tick>=s.start_tick && t.tick<=s.end_tick &&
-        (!j || t.tick>=body.ticks[j-1].tick)),'invalid ticks');
-      return body;
-    });
+    const task = this.decodeSegmentRaw(i, through);
     if (this.cache.size>=2) this.cache.delete(this.cache.keys().next().value!);
     this.cache.set(i,task);
     void task.catch(()=>{if(this.cache.get(i)===task) this.cache.delete(i);});
@@ -320,15 +516,20 @@ export class ReplayArchive {
   }
 }
 
-async function openArchive(tail:Uint8Array, length:number, read:Read) {
+async function openArchive(tail:Uint8Array, length:number, read:Read, initialPrefix?:Uint8Array) {
   check(tail.length===52 && decoder.decode(tail.subarray(12,20))==='DMRIDX1\0','bad footer');
   const offset = Number(dv(tail).getBigUint64(0,true)), size = dv(tail).getUint32(8,true);
   check(Number.isSafeInteger(offset) && size<=MAX_META && offset+size+52===length,'bad index bounds');
-  const index:ReplaySeekIndex = parse(await read(offset,size));
-  const prefix = await read(0,20), v = dv(prefix), flags = v.getUint32(12,true), n = v.getUint32(16,true);
+  const readPrefixSlice = (o: number, n: number) =>
+    initialPrefix && o + n <= initialPrefix.length
+      ? Promise.resolve(initialPrefix.subarray(o, o + n))
+      : read(o, n);
+  const [indexBytes, prefix] = await Promise.all([read(offset, size), readPrefixSlice(0, 20)]);
+  const index:ReplaySeekIndex = parse(indexBytes);
+  const v = dv(prefix), flags = v.getUint32(12,true), n = v.getUint32(16,true);
   check(decoder.decode(prefix.subarray(0,8))==='DMRREC1\0' && v.getUint32(8,true)===1 &&
     [1,2].includes(flags & 3) && n<=MAX_HEADER && n+20<=offset,'bad header');
-  const header:ReplayArchiveHeader = parse(await read(20,n));
+  const header:ReplayArchiveHeader = parse(await readPrefixSlice(20,n));
   check(header.record_hz>0 && header.record_hz<=1000 && header.tick_lag>0 && header.icon_size>0,'invalid timing');
   let end = n+20, tick = -1;
   check(Array.isArray(index.segments) && index.segments[0]?.keyframe,'missing keyframe');
@@ -354,8 +555,25 @@ export async function decodeReplay(bytes:Uint8Array) {
 /** A sparse read cannot authenticate a whole-file digest. Validate every
  * Content-Range and pin the entity when the server supplies a strong ETag. */
 export async function streamReplay(url:string, request:typeof fetch=fetch) {
-  const response = await request(url,{headers:{Range:'bytes=-52'}});
-  if (response.status===200) return decodeReplay(new Uint8Array(await response.arrayBuffer()));
+  const prefixAbort = typeof AbortController === 'function' ? new AbortController() : undefined;
+  const footerReq = request(url,{headers:{Range:'bytes=-52'}});
+  // Speculatively fetch the initial 64 KiB prefix in parallel with the footer
+  // so header bytes (0..20+hlen) are already in hand when the footer arrives.
+  const prefixReq = request(url,{
+    headers:{Range:`bytes=0-${INITIAL_PREFIX_BYTES - 1}`},
+    ...(prefixAbort ? { signal: prefixAbort.signal } : {}),
+  }).catch(()=>null);
+  let response: Response;
+  try {
+    response = await footerReq;
+  } catch (err) {
+    prefixAbort?.abort();
+    throw err;
+  }
+  if (response.status===200) {
+    prefixAbort?.abort();
+    return decodeReplay(new Uint8Array(await response.arrayBuffer()));
+  }
   const length = Number(response.headers.get('Content-Range')?.split('/')[1]);
   const etag = response.headers.get('ETag');
   const range = async (r:Response,o:number,n:number)=>{
@@ -365,9 +583,23 @@ export async function streamReplay(url:string, request:typeof fetch=fetch) {
     return bytes;
   };
   const tail = await range(response,length-52,52);
+  const prefixResp = await prefixReq;
+  let initialPrefix: Uint8Array | undefined;
+  if (prefixResp && prefixResp.status === 206 && Number.isSafeInteger(length) && length >= 72) {
+    const prefixEtag = prefixResp.headers.get('ETag');
+    const etagOk = !(etag && !etag.startsWith('W/')) || prefixEtag === etag;
+    const expectedLen = Math.min(INITIAL_PREFIX_BYTES, length);
+    const cr = prefixResp.headers.get('Content-Range');
+    const crOk = cr === `bytes 0-${expectedLen - 1}/${length}`
+      || (expectedLen === length && cr === `bytes 0-${INITIAL_PREFIX_BYTES - 1}/${length}`);
+    if (etagOk && crOk) {
+      const bytes = new Uint8Array(await prefixResp.arrayBuffer());
+      if (bytes.length === expectedLen) initialPrefix = bytes;
+    }
+  }
   return openArchive(tail,length,async (o,n)=>{
     const headers = new Headers({Range:'bytes='+o+'-'+(o+n-1)});
     if (etag && !etag.startsWith('W/')) headers.set('If-Range',etag);
     return range(await request(url,{headers}),o,n);
-  });
+  },initialPrefix);
 }

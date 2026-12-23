@@ -112,10 +112,50 @@ import { GameInput, isCompositionKey, macroCommand, mouseButton, screenLoc } fro
 export { mapOverlayControls, controlBox } from './skin.js';
 
 const NO_COLORS: readonly Color[] = [];
+const EMPTY_MATRICES: Matrix[] = [];
 const EMPTY_MAPTEXTS: readonly MaptextOp[] = [];
 const STABLE_SPRITE_SYM = Symbol('stableWorldSprite');
 const LEAF_ICON_SYM = Symbol('leafIcon');
 const FRAME_CACHE_SYM = Symbol('opFrameCache');
+type DmiStateMeta = LoadedIcon['meta']['states'][string];
+const dmiStateTimings = new WeakMap<DmiStateMeta, { ends: number[]; duration: number }>();
+
+function dmiStateTiming(st: DmiStateMeta) {
+  let timing = dmiStateTimings.get(st);
+  if (!timing) {
+    const frames = Array.from({ length: st.f }, (_, i) => i);
+    if (st.rewind) for (let i = st.f - 2; i > 0; i--) frames.push(i);
+    let duration = 0;
+    const ends = frames.map(i => duration += (st.delays[i] ?? 1) * 100);
+    timing = { ends, duration };
+    dmiStateTimings.set(st, timing);
+  }
+  return timing;
+}
+
+/** Earliest `animNow` (ms) at which an animated DMI op can advance to its next frame. */
+function nextOpFrameAt(st: DmiStateMeta, op: DrawOp, animNow: number, moving: boolean): number {
+  if (st.f <= 1) return Infinity;
+  if (st.movement && !op.screen) return moving ? 0 : Infinity;
+  const { ends, duration } = dmiStateTiming(st);
+  if (duration <= 0) return Infinity;
+  const playback = op.playback;
+  const start = playback && st.loop ? (playback.start ?? animNow) : (playback?.start ?? 0);
+  const elapsed = animNow - start;
+  const loops = op.oneShot ? 1 : (st.loop ?? 0);
+  if (loops > 0 && elapsed >= duration * loops) return Infinity;
+  if (elapsed < 0) return start + ends[0];
+  const cycleIndex = Math.floor(elapsed / duration);
+  const t = elapsed - cycleIndex * duration;
+  let low = 0, high = ends.length - 1;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (t < ends[mid]) high = mid;
+    else low = mid + 1;
+  }
+  const nextAt = start + cycleIndex * duration + ends[low];
+  return nextAt > animNow ? nextAt : animNow;
+}
 type CachedStableSprite = {
   asset: number; raw: boolean; image: HTMLImageElement; os: boolean; frame: number;
   state: LoadedIcon['meta']['states'][string]; cols: number; spriteFrame: number;
@@ -263,7 +303,73 @@ class Game extends InGameShellController {
   private dirtyParticleEmitters = new Set<ParticleEmitter>();
   private particleAssetRevision = -1;
   replayMode = false;
-  replayRate = 0;
+  private _replayRate = 0;
+  private replayAnimTime = 0;
+  private replayAnimLastNow: number | null = null;
+  private replayAnimRateDirty = false;
+  private replayAnimWtSync: number | null = null;
+  private replayAnimLastWt: number | null = null;
+  /** Earliest `animNow` (ms) at which any `animatedOps` entry can advance to its next DMI frame. */
+  nextDmiFrameAt = -Infinity;
+  private lastAnimScanNow = -Infinity;
+  /** Diagnostic counter incremented only when `draw()` actually scans `animatedOps`. */
+  animatedOpScans = 0;
+  get replayRate(): number { return this._replayRate; }
+  set replayRate(next: number) {
+    const rate = Number.isFinite(next) && next > 0 ? next : 0;
+    if (rate === this._replayRate) return;
+    const prev = this._replayRate;
+    this._replayRate = rate;
+    if (this.replayMode) {
+      this.replayAnimRateDirty = true;
+      this.nextDmiFrameAt = -Infinity;
+      if (this.clock) {
+        const refNow = this.frameNow || performance.now();
+        if (prev === 0 && rate > 0) {
+          this.clock = { wt: this.clock.wt, at: refNow };
+        } else if (prev > 0) {
+          const wt = this.clock.wt + Math.max(0, refNow - this.clock.at) / 100 * prev;
+          this.clock = { wt, at: refNow };
+        }
+      }
+    }
+  }
+  private peekAnimClock(now: number): number {
+    if (!this.replayMode) return now;
+    if (this.replayAnimWtSync !== null) return this.replayAnimWtSync;
+    if (this.replayAnimLastNow === null) return this.clock ? this.clock.wt * 100 : now;
+    if (this.replayAnimRateDirty || this._replayRate === 0) return this.replayAnimTime;
+    return this.replayAnimTime + Math.max(0, now - this.replayAnimLastNow) * this._replayRate;
+  }
+  private sampleAnimClock(now: number): number {
+    if (!this.replayMode) return now;
+    if (this.replayAnimWtSync !== null) {
+      this.replayAnimTime = this.replayAnimWtSync;
+      this.replayAnimWtSync = null;
+      this.replayAnimLastNow = now;
+      this.replayAnimRateDirty = false;
+      if (this.clock) this.clock = { wt: this.clock.wt, at: now };
+      return this.replayAnimTime;
+    }
+    if (this.replayAnimLastNow === null) {
+      this.replayAnimTime = this.clock ? this.clock.wt * 100 : now;
+      this.replayAnimLastNow = now;
+      this.replayAnimRateDirty = false;
+      return this.replayAnimTime;
+    }
+    if (this.replayAnimRateDirty) {
+      this.replayAnimLastNow = now;
+      this.replayAnimRateDirty = false;
+      if (this.clock) this.clock = { wt: this.clock.wt, at: now };
+      return this.replayAnimTime;
+    }
+    if (this._replayRate > 0) {
+      const dt = Math.max(0, now - this.replayAnimLastNow);
+      this.replayAnimTime += dt * this._replayRate;
+    }
+    this.replayAnimLastNow = now;
+    return this.replayAnimTime;
+  }
   ws!: WebSocket;
   private recorder?:PovRecorder;
   view: ViewMsg | null = null;
@@ -557,6 +663,7 @@ class Game extends InGameShellController {
 
   forceRedraw(): void {
     this.lastPipelineOps = null;
+    this.nextDmiFrameAt = -Infinity;
   }
 
   constructor(key: string, locale: string, session?: string, replay=false) {
@@ -1089,6 +1196,8 @@ class Game extends InGameShellController {
     this.planeHitModes.clear();
     this.animatedOps = [];
     this.lastAnimOps = null;
+    this.nextDmiFrameAt = -Infinity;
+    this.lastAnimScanNow = -Infinity;
     this.masters.clear();
     this.departingAtoms = [];
     this.emitters.clear();
@@ -1132,6 +1241,12 @@ class Game extends InGameShellController {
     this.view=null;
     this.layoutDirty = false;
     this.lastPipelineOps=null;
+    this.nextDmiFrameAt = -Infinity;
+    this.lastAnimScanNow = -Infinity;
+    this.replayAnimLastNow = null;
+    this.replayAnimWtSync = null;
+    this.replayAnimLastWt = null;
+    this.replayAnimRateDirty = false;
     this.surfaceMemory.clear();
   }
 
@@ -1165,7 +1280,14 @@ class Game extends InGameShellController {
       case 'view': {
         if (m.eyeStepFrac) m.eyeStep = m.eyeStepFrac;
         const now = performance.now();
-        if (m.wt !== undefined) this.clock = { wt: m.wt, at: now };
+        if (m.wt !== undefined) {
+          this.clock = { wt: m.wt, at: now };
+          if (this.replayMode && m.wt !== this.replayAnimLastWt) {
+            this.replayAnimLastWt = m.wt;
+            this.replayAnimWtSync = m.wt * 100;
+            this.nextDmiFrameAt = -Infinity;
+          }
+        }
         const previous = this.view;
         this.updateListener(m, now);
         if (!previous && this.devtools.movement) this.send({ t: 'movement_trace', enabled: true, transportCapture: this.devtools.movement.transportCapture });
@@ -1205,6 +1327,7 @@ class Game extends InGameShellController {
         // displayed pose or replaying a suspended tab's entire backlog.
         const at = Math.min(now, Math.max(receivedAt ?? now, this.frameNow, now - 50));
         this.startGlides(this.view, m, at);
+        if (this.glides.size) this.nextDmiFrameAt = -Infinity;
         this.view = m;
         this.noteAppliedMovement(previous, m, delta);
         if (this.flicks.size) {
@@ -1221,6 +1344,7 @@ class Game extends InGameShellController {
       case 'reload_assets':
         invalidateSprites(m.paths, m.rev);
         this.sounds.invalidate(m.paths);
+        this.nextDmiFrameAt = -Infinity;
         // Atlas identity and per-resource revisions invalidate the affected
         // frame, plane and mask entries. Unrelated loads keep the current layout.
         break;
@@ -1254,6 +1378,11 @@ class Game extends InGameShellController {
         break;
       case 'clock':
         this.clock = { wt: m.wt, at: performance.now() };
+        if (this.replayMode && m.wt !== this.replayAnimLastWt) {
+          this.replayAnimLastWt = m.wt;
+          this.replayAnimWtSync = m.wt * 100;
+          this.nextDmiFrameAt = -Infinity;
+        }
         break;
       case 'map_format': {
         const changed = this.mapFormat !== m.format;
@@ -1270,7 +1399,8 @@ class Game extends InGameShellController {
         if (!path || !app) break;
         const now = performance.now();
         this.flicks.set(m.id, { icon: path, state: m.kind === 'icon' ? '' : m.value, kind: m.kind, playback: {}, queued: now });
-        this.updateFlicks(now);
+        this.updateFlicks(now, this.peekAnimClock(now));
+        this.nextDmiFrameAt = -Infinity;
         if (this.view) this.layoutDirty = true;
         break;
       }
@@ -2477,6 +2607,7 @@ class Game extends InGameShellController {
       master.rt === 'lighting_plane' || master.filters?.some(filter => filter.render_source?.includes('RENDER_PLANE_EMISSIVE')));
     this.surfaceFov = this.ops.some(op => op.screen && op.alpha > 0 && op.source?.startsWith('*FOV Game rendering plate'));
     this.layoutSeq++;
+    this.nextDmiFrameAt = -Infinity;
     flattenState.animTime = null;
   }
 
@@ -2554,7 +2685,7 @@ class Game extends InGameShellController {
   }
 
   /** Start after the asset is ready, then play a single DMI cycle. */
-  private updateFlicks(now: number): boolean {
+  private updateFlicks(now: number, animNow = now): boolean {
     let changed = false;
     for (const [id, flick] of this.flicks) {
       const loaded = icon(flick.icon);
@@ -2567,11 +2698,11 @@ class Game extends InGameShellController {
           state = loaded.meta.states[firstState];
         }
       }
-      if (!state || (flick.playback.start !== undefined && now - flick.playback.start >= flickDuration(state))) {
+      if (!state || (flick.playback.start !== undefined && animNow - flick.playback.start >= flickDuration(state))) {
         this.flicks.delete(id);
         changed = true;
       } else if (flick.playback.start === undefined) {
-        flick.playback.start = now;
+        flick.playback.start = animNow;
         changed = true;
       }
     }
@@ -2768,7 +2899,8 @@ class Game extends InGameShellController {
       const st = ic.meta.states[op.state] ?? ic.meta.states[''];
       if (!st) continue;
       const cols = ic.meta.cols;
-      const idx = opFrameIndex(st, op, scene?.now ?? this.frameNow, false, !!st.movement && !op.screen && this.isAtomMoving(op.id, scene?.now ?? this.frameNow));
+      const sampleNow = scene?.now ?? this.frameNow;
+      const idx = opFrameIndex(st, op, this.peekAnimClock(sampleNow), false, !!st.movement && !op.screen && this.isAtomMoving(op.id, sampleNow));
       const sx = (idx % cols) * w + ix;
       const sy = Math.floor(idx / cols) * h + (h - 1 - iy);
       if (alphaAt(ic.img, sx, sy, op.colors) > 0) return hit();
@@ -2889,12 +3021,12 @@ class Game extends InGameShellController {
     return h;
   }
 
-  private iconFrame(op: DrawOp, now: number, startPlayback = true) {
+  private iconFrame(op: DrawOp, now: number, startPlayback = true, animNow = this.peekAnimClock(now)) {
     const ic = icon(op.icon);
     const state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
     if (!ic || !state) return null;
     const { w, h, cols } = ic.meta;
-    const frame = opFrameIndex(state, op, now, startPlayback, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
+    const frame = opFrameIndex(state, op, animNow, startPlayback, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
     return { image: tint(ic.img, frame % cols * w, Math.floor(frame / cols) * h, w, h, op.colors), sw: w, sh: h };
   }
 
@@ -3296,13 +3428,20 @@ class Game extends InGameShellController {
   }
 
   /** Compute an op's current DMI frame index at most once per draw() frame. */
-  private cachedOpFrame(op: DrawOp, state: LoadedIcon['meta']['states'][string], now: number): number {
-    if (state.f <= 1) return opFrameIndex(state, op, now, true, false);
+  private cachedOpFrame(
+    op: DrawOp,
+    state: LoadedIcon['meta']['states'][string],
+    animNow: number,
+    moveNow = animNow,
+    moving?: boolean,
+  ): number {
+    if (state.f <= 1) return opFrameIndex(state, op, animNow, true, false);
     const holder = op as CachedDrawOp;
     const stamp = this.opFrameStamp;
     const cached = holder[FRAME_CACHE_SYM];
     if (cached?.stamp === stamp) return cached.frame;
-    const frame = opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
+    const isMoving = moving ?? (!!state.movement && !op.screen && this.isAtomMoving(op.id, moveNow));
+    const frame = opFrameIndex(state, op, animNow, true, isMoving);
     if (cached) {
       cached.stamp = stamp;
       cached.frame = frame;
@@ -3345,6 +3484,7 @@ class Game extends InGameShellController {
     if (this.lastAnimOps === this.ops && this.lastAnimAssetRev === rev) return;
     this.lastAnimOps = this.ops;
     this.lastAnimAssetRev = rev;
+    this.nextDmiFrameAt = -Infinity;
     this.animatedOps = this.ops.filter((op) => {
       const ic = icons.get(op.icon);
       const state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
@@ -3459,6 +3599,8 @@ class Game extends InGameShellController {
     if (v.pipeline && this.webgpuGrace !== undefined && !this.gpu) return;
     if (this.presentationDpr !== (window.devicePixelRatio || 1)) this.fitCanvas();
     const activeBackend = this.canvas.dataset.renderer || this.gpu?.kind || 'canvas';
+    const animNow = this.sampleAnimClock(now);
+    const replayPaused = this.replayMode && this._replayRate === 0;
     const wt = this.serverTime(now);
     const animationChanged = wt !== null && (wt < this.animEnd || (this.lastAnimationSample ?? -Infinity) < this.animEnd);
     this.feedback.update(now);
@@ -3476,7 +3618,7 @@ class Game extends InGameShellController {
     this.painted = true;
     this.frameNow = now;
     this.sampleCamera(now);
-    const flicksChanged = this.updateFlicks(now);
+    const flicksChanged = this.updateFlicks(now, animNow);
     const edgeEyeId = v.eyeId ?? v.mobId;
     const edgeEyeGlide = edgeEyeId !== undefined ? this.glides.get(edgeEyeId) : undefined;
     const edgeEyeGliding = !!edgeEyeGlide && now < edgeEyeGlide.t0 + edgeEyeGlide.ms;
@@ -3500,7 +3642,7 @@ class Game extends InGameShellController {
           const bindings = this.particleSlots.get(emitter);
           if (emitter.worldCameraLocked) emitter.syncWorldCamera(worldCamX, worldCamY, v.cz, bindings?.[0]?.baseLinear);
           else emitter.clearWorldCamera();
-          emitter.advance(now);
+          if (!replayPaused) emitter.advance(now);
           this.dirtyParticleEmitters.delete(emitter);
           preAdvancedEmitters.add(emitter);
         }
@@ -3519,9 +3661,10 @@ class Game extends InGameShellController {
       const cameraShifted = emitter.worldCameraLocked
         ? emitter.syncWorldCamera(worldCamX, worldCamY, v.cz, bindings?.[0]?.baseLinear)
         : (emitter.clearWorldCamera(), false);
+      const burstDirty = this.dirtyParticleEmitters.delete(emitter);
+      if (replayPaused && !burstDirty && !cameraShifted && !particleAssetsChanged) continue;
       const stepped = emitter.advance(now);
       const live = emitter.hasLiveParticles();
-      const burstDirty = this.dirtyParticleEmitters.delete(emitter);
       if (!stepped && !live && !burstDirty && !cameraShifted && !particleAssetsChanged) continue;
       if (this.subMapEmitters.has(emitter)) particleLayout = true;
       if (!bindings?.length) {
@@ -3588,16 +3731,34 @@ class Game extends InGameShellController {
     let stageAt = timing ? performance.now() : 0;
     const assets = this.sceneAssets();
     this.refreshAnimatedOps(assets);
-    this.opFrameStamp++;
     let framesChanged = false;
-    if (this.frameIndices.length < this.animatedOps.length) this.frameIndices = new Int32Array(this.animatedOps.length);
-    for (let i = 0; i < this.animatedOps.length; i++) {
-      const op = this.animatedOps[i];
-      const ic = icons.get(op.icon)!;
-      const state = (ic.meta.states[op.state] ?? ic.meta.states[''])!;
-      const frame = this.cachedOpFrame(op, state, now);
-      if (frame !== this.frameIndices[i]) framesChanged = true;
-      this.frameIndices[i] = frame;
+    const canSkipAnimScan = this.nextDmiFrameAt > -Infinity
+      && animNow >= this.lastAnimScanNow
+      && animNow < this.nextDmiFrameAt;
+    if (!canSkipAnimScan) {
+      this.opFrameStamp++;
+      this.lastAnimScanNow = animNow;
+      this.animatedOpScans++;
+      let earliest = Infinity;
+      if (this.frameIndices.length < this.animatedOps.length) this.frameIndices = new Int32Array(this.animatedOps.length);
+      for (let i = 0; i < this.animatedOps.length; i++) {
+        const op = this.animatedOps[i];
+        const ic = icons.get(op.icon)!;
+        const state = (ic.meta.states[op.state] ?? ic.meta.states[''])!;
+        const moving = !!state.movement && !op.screen && this.isAtomMoving(op.id, now);
+        const frame = this.cachedOpFrame(op, state, animNow, now, moving);
+        if (frame !== this.frameIndices[i]) framesChanged = true;
+        this.frameIndices[i] = frame;
+        if (earliest > -Infinity) {
+          if (moving) {
+            earliest = -Infinity;
+          } else {
+            const nextAt = nextOpFrameAt(state, op, animNow, false);
+            if (nextAt < earliest) earliest = nextAt;
+          }
+        }
+      }
+      this.nextDmiFrameAt = earliest;
     }
     const maptextChanged = this.lastMaptextRevision !== maptextRevision();
     const deferredAssets = deferredUploadRevision();
@@ -3634,7 +3795,7 @@ class Game extends InGameShellController {
     const hasDustBeams = this.gpu && this.gpuMode !== 'canvas' && v.pipeline && this.settings.quality.dustDensity > 0 && hasBeams(this.settings.quality, v.lights);
     // When stationary, pace drifting dust motes to ~15 Hz (and skip under GPU slow-frame guard)
     // instead of forcing full-screen post-processing at 60-144 Hz while standing still.
-    const dustTick = hasDustBeams ? Math.floor(now / 66) : -1;
+    const dustTick = hasDustBeams ? Math.floor(animNow / 66) : -1;
     const driftingDust = !!(hasDustBeams && !this.gpuAdaptiveFast
       && (spritesChanged || maptextChanged || dustTick !== this.lastDustTick));
     if (!this.gpu?.deviceLost && !spritesChanged && !maptextChanged && !driftingDust) {
@@ -3716,7 +3877,7 @@ class Game extends InGameShellController {
       // A missing state draws the icon's default ("") state, as in BYOND.
       const st = ic.meta.states[op.state] ?? ic.meta.states[''];
       if (!st) continue;
-      const idx = opFrameIndex(st, op, now, true, !!st.movement && !op.screen && this.isAtomMoving(op.id, now));
+      const idx = opFrameIndex(st, op, animNow, true, !!st.movement && !op.screen && this.isAtomMoving(op.id, now));
       const { w, h, cols } = ic.meta;
       const sx = (idx % cols) * w;
       const sy = Math.floor(idx / cols) * h;
@@ -4723,10 +4884,14 @@ class Game extends InGameShellController {
       // omits that relay until its source exists, just like the Canvas path.
     }
 
+    const animNow = this.peekAnimClock(now);
+    if (!(this.nextDmiFrameAt > -Infinity && animNow >= this.lastAnimScanNow && animNow < this.nextDmiFrameAt)) {
+      this.opFrameStamp++;
+    }
     const sourceId = (name: string) => targets.has(name) ? `plane:${targets.get(name)}` : spriteTargets.has(name) ? `sprite:${name}` : `missing:${name}`;
     const spriteFrame = (op: DrawOp) => {
       const state = this.leafIcon(op, false)?.state;
-      return state && state.f > 1 ? this.cachedOpFrame(op, state, now) : null;
+      return state && state.f > 1 ? this.cachedOpFrame(op, state, animNow, now) : null;
     };
     const activeGamePlateId = selectActiveGameColorPlate(targets, checks, this.masters);
     let overscanPlanes = new Set<number>();
@@ -4988,6 +5153,20 @@ class Game extends InGameShellController {
         } else dest.push({ type: 'sprites', sprites: list });
       };
 
+      const resolveLeafColor = (colors: Color[], img: HTMLImageElement): Matrix | undefined => {
+        if (!colors.length) return undefined;
+        let color = this.leafColors.get(colors);
+        if (!color) {
+          const matrices = colors.map(colorMatrix).filter((m): m is Matrix => m !== null);
+          color = { matrix: matrices.length === 1 ? matrices[0] : undefined, needsRaw: colors.some(Array.isArray) };
+          this.leafColors.set(colors, color);
+        }
+        if (color.needsRaw && !walking && !this.atlasPrefetch.hasPending()) requestRawPixels(img);
+        return color.matrix;
+      };
+      const resolveColorMatrices = (colors: readonly Color[]): Matrix[] =>
+        colors.length ? colors.map(colorMatrix).filter((m): m is Matrix => m !== null) : EMPTY_MATRICES;
+
       const stableFrame = ++this.stableSpriteFrame;
       const appendStableWorldSprite = (dest: GPUPlaneOperation[], op: DrawOp, x: number, y: number, os: boolean): boolean => {
         if (op.abs || op.screen || op.source || op.filters?.length || op.grid ||
@@ -4999,7 +5178,7 @@ class Game extends InGameShellController {
         const old = holder[STABLE_SPRITE_SYM];
         let sprite: GPUSprite;
         if (old && old.asset === asset && old.colors === op.colors && old.raw === !!rawPixels.get(old.image)) {
-          const animFrame = old.state.f > 1 ? this.cachedOpFrame(op, old.state, now) : old.spriteFrame;
+          const animFrame = old.state.f > 1 ? this.cachedOpFrame(op, old.state, animNow, now) : old.spriteFrame;
           if (animFrame === old.spriteFrame && textures.pin(old.sprite.image, old.sprite.uv)) {
             if (old.os === os && old.frame !== stableFrame) {
               sprite = old.sprite;
@@ -5050,18 +5229,11 @@ class Game extends InGameShellController {
           if (!leaf) return false;
           let spriteMatrix: Matrix | undefined;
           if (op.colors.length === 1) {
-            let color = this.leafColors.get(op.colors);
-            if (!color) {
-              const matrices = op.colors.map(colorMatrix).filter((m): m is Matrix => m !== null);
-              color = { matrix: matrices.length === 1 ? matrices[0] : undefined, needsRaw: op.colors.some(Array.isArray) };
-              this.leafColors.set(op.colors, color);
-            }
-            if (!color.matrix) return false;
-            if (color.needsRaw && !walking && !this.atlasPrefetch.hasPending()) requestRawPixels(leaf.icon.img);
-            spriteMatrix = color.matrix;
+            spriteMatrix = resolveLeafColor(op.colors, leaf.icon.img);
+            if (!spriteMatrix) return false;
           }
           const { img, meta } = leaf.icon;
-          const animFrame = this.cachedOpFrame(op, leaf.state, now);
+          const animFrame = this.cachedOpFrame(op, leaf.state, animNow, now);
           const raw = rawPixels.get(img);
           const region = textures.frame(img, raw, (animFrame % meta.cols) * meta.w, Math.floor(animFrame / meta.cols) * meta.h,
             meta.w, meta.h, NO_COLORS, op.icon);
@@ -5107,24 +5279,15 @@ class Game extends InGameShellController {
           sw = source.width; sh = source.height;
           const ic = icon(op.icon);
           pivotW = ic?.meta.w ?? sw; pivotH = ic?.meta.h ?? sh;
-          const matrices = op.colors.map(colorMatrix).filter((m): m is Matrix => m !== null);
+          const matrices = resolveColorMatrices(op.colors);
           region = { image: textures.tintSurface(source, matrices), uv: [0, 0, 1, 1] };
         } else {
           const leaf = this.leafIcon(op, true);
           if (!leaf) return;
           const ic = leaf.icon;
-          const { w: iw, h: ih, cols } = ic.meta, frame = this.cachedOpFrame(op, leaf.state, now);
+          const { w: iw, h: ih, cols } = ic.meta, frame = this.cachedOpFrame(op, leaf.state, animNow, now);
           sw = iw; sh = ih; pivotW = iw; pivotH = ih;
-          if (op.colors.length) {
-            let color = this.leafColors.get(op.colors);
-            if (!color) {
-              const matrices = op.colors.map(colorMatrix).filter((m): m is Matrix => m !== null);
-              color = { matrix: matrices.length === 1 ? matrices[0] : undefined, needsRaw: op.colors.some(Array.isArray) };
-              this.leafColors.set(op.colors, color);
-            }
-            if (color.needsRaw && !walking && !this.atlasPrefetch.hasPending()) requestRawPixels(ic.img);
-            spriteMatrix = color.matrix;
-          }
+          spriteMatrix = resolveLeafColor(op.colors, ic.img);
           const frameRegion = textures.frame(ic.img, rawPixels.get(ic.img), (frame % cols) * sw, Math.floor(frame / cols) * sh, sw, sh, spriteMatrix ? NO_COLORS : op.colors, op.icon);
           if (!frameRegion) return;
           region = frameRegion;
@@ -5378,7 +5541,7 @@ class Game extends InGameShellController {
             const isPlaneTarget = targets.has(op.source);
             const srcId = targets.get(op.source) ?? synthIds.get(op.source)!;
             const srcPlane = planes.get(srcId);
-            const colors = op.colors.map(colorMatrix).filter((m): m is Matrix => m !== null);
+            const colors = resolveColorMatrices(op.colors);
             const unpanX = isPlaneTarget && !overscanPlanes.has(srcId) && os ? OVERSCAN - clampedPanX : 0;
             const unpanY = isPlaneTarget && !overscanPlanes.has(srcId) && os ? OVERSCAN - clampedPanY : 0;
             innerOps.push({
@@ -5409,7 +5572,7 @@ class Game extends InGameShellController {
             const iconRevs = gpuFilters.map(f => f.type === 'displace' && f.icon ? assetRevision(f.icon) : 0);
             filterCacheKey = cacheKey([
               'op-filter', op.icon, assetRevision(op.icon),
-              frame && opFrameIndex(frame.state, op, now, true, !!frame.state.movement && !op.screen && this.isAtomMoving(op.id, now)),
+              frame && this.cachedOpFrame(op, frame.state, animNow, now),
               fw, fh, singleSprite.x, singleSprite.y, singleSprite.width, singleSprite.height,
               singleSprite.alpha, singleSprite.blend, singleSprite.transform, op.colors, gpuFilters, iconRevs,
             ]);
@@ -5505,7 +5668,7 @@ class Game extends InGameShellController {
               smoothLight: quality.smoothLighting && op.blend === 4 && !dataInputs.has(`plane:${op.plane}`)
                 && (srcPlane.lighting || (srcPlane.world && /lighting/i.test(op.source) && !/mask/i.test(op.source))),
               blend: op.blend,
-              colors: op.colors.map(colorMatrix).filter((matrix): matrix is Matrix => matrix !== null),
+              colors: resolveColorMatrices(op.colors),
               alpha: op.alpha,
               x: relayX,
               y: relayY,
@@ -5612,10 +5775,9 @@ class Game extends InGameShellController {
         }
         emitUpTo(members.length);
 
-        const contentFilters: GPUPlaneFilter[] = anchor.colors
-          .map(colorMatrix)
-          .filter((m): m is Matrix => m !== null)
-          .map((matrix) => ({ type: 'color', matrix }));
+        const contentFilters: GPUPlaneFilter[] = anchor.colors.length
+          ? resolveColorMatrices(anchor.colors).map((matrix) => ({ type: 'color', matrix }))
+          : [];
         if (anchor.alpha < 1) contentFilters.push({ type: 'color', matrix: alphaMatrix(anchor.alpha) });
 
         const rawAnchorFilters = (anchor.filters && compiled.get(anchor.filters)) ?? [];
@@ -5650,7 +5812,7 @@ class Game extends InGameShellController {
           const fr = this.leafIcon(m, false);
           return [
             m.icon, assetRevision(m.icon),
-            fr && this.cachedOpFrame(m, fr.state, now),
+            fr && this.cachedOpFrame(m, fr.state, animNow, now),
             sp.x, sp.y, sp.width, sp.height, sp.alpha, sp.blend, sp.transform, m.colors,
           ];
         });
@@ -5664,7 +5826,7 @@ class Game extends InGameShellController {
           const x = sprite.x + cx - fx, y = sprite.y + cy - fy;
           const frame = this.leafIcon(leaf, false);
           const key = cacheKey([leaf.icon, assetRevision(leaf.icon),
-            frame && this.cachedOpFrame(leaf, frame.state, now), fw, fh, x, y, sprite.width, sprite.height,
+            frame && this.cachedOpFrame(leaf, frame.state, animNow, now), fw, fh, x, y, sprite.width, sprite.height,
             sprite.alpha, sprite.blend, sprite.transform, leaf.colors, anchorFilters, filterIconRevs(anchorFilters),
             ...(filterDx || filterDy ? [filterDx, filterDy] : [])]);
           return {
@@ -5782,7 +5944,7 @@ class Game extends InGameShellController {
         const ic = icon(op.icon), state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
         if (!ic || !state) { spriteImages.set(name, null); return null; }
         if (op.colors.some(Array.isArray) && !walking && !this.atlasPrefetch.hasPending()) requestRawPixels(ic.img);
-        const { w: sw, h: sh, cols } = ic.meta, frame = opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
+        const { w: sw, h: sh, cols } = ic.meta, frame = this.cachedOpFrame(op, state, animNow, now);
         const region = textures.frame(ic.img, rawPixels.get(ic.img), (frame % cols) * sw, Math.floor(frame / cols) * sh, sw, sh, op.colors, op.icon);
         if (!region) return null;
         const result = textures.slate(region, sw, sh, op.alpha, op.transform);
@@ -6511,6 +6673,7 @@ class Game extends InGameShellController {
    * A target beginning with '*' is available to relays but not drawn itself. */
   drawPipeline(now: number) {
     this.ensureLayout(now);
+    const animNow = this.peekAnimClock(now);
     const w = this.canvas.width, h = this.canvas.height;
     const scene = this.sceneIndex();
     const { planeOps: planes, targets, spriteTargets, groupAnchors } = scene;
@@ -6522,7 +6685,7 @@ class Game extends InGameShellController {
     const spriteFrame = (op: DrawOp) => {
       const ic = icons.get(op.icon);
       const state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
-      return state && state.f > 1 ? opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now)) : null;
+      return state && state.f > 1 ? opFrameIndex(state, op, animNow, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now)) : null;
     };
     const { nodes, textSurfaces } = this.renderNodes(scene, sourceId, spriteFrame);
     const displayScale = this.maptextSurfaceScale();
@@ -6585,7 +6748,7 @@ class Game extends InGameShellController {
         const ic = icon(op.icon);
         const state = ic && (ic.meta.states[op.state] ?? ic.meta.states['']);
         if (!ic || !state) { activeSlates.delete(name); return null; }
-        const frame = opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
+        const frame = opFrameIndex(state, op, animNow, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now));
         width = ic.meta.w; height = ic.meta.h;
         image = tint(ic.img, (frame % ic.meta.cols) * width, Math.floor(frame / ic.meta.cols) * height, width, height, op.colors);
         colorsApplied = true;
@@ -6644,7 +6807,7 @@ class Game extends InGameShellController {
         }
         return { image: tinted, sw, sh };
       }
-      return this.iconFrame(op, now);
+      return this.iconFrame(op, now, true, animNow);
     };
     const render = (plane: number): HTMLCanvasElement | null => {
       if (active.has(plane)) return null; // A cyclic render source has no image.
@@ -6691,7 +6854,7 @@ class Game extends InGameShellController {
             top = Math.min(top, Math.floor(y));
             right = Math.max(right, Math.ceil(x + ic.meta.w));
             bottom = Math.max(bottom, Math.ceil(y + ic.meta.h));
-            sprites.push({ op, ic, frame: opFrameIndex(state, op, now, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now)), x, y });
+            sprites.push({ op, ic, frame: opFrameIndex(state, op, animNow, true, !!state.movement && !op.screen && this.isAtomMoving(op.id, now)), x, y });
           }
           if (!sprites.length) return;
           left = Math.max(-pad, left); top = Math.max(-pad, top);
@@ -6915,6 +7078,8 @@ async function openPlayback(source:File|string, explicitLocale?:string | null, i
     let exportActive = false;
     let player!: ReplayPlayer;
     const videoFormats = detectVideoFormats();
+    const dockStatContainer = document.getElementById('stat-pane');
+    const dockChatContainer = document.getElementById('chat-pane');
     const hud=replayHUD(document,command=>{
       if (command.action==='close') {hud.dispose();close();}
       if (exportActive) return;
@@ -6957,12 +7122,18 @@ async function openPlayback(source:File|string, explicitLocale?:string | null, i
         }
       },
     }, {
-      statContainer: document.getElementById('stat-pane'),
-      chatContainer: document.getElementById('chat-pane'),
+      statContainer: dockStatContainer,
+      chatContainer: dockChatContainer,
       toggleSidebar: () => document.getElementById('side-toggle')?.click(),
       isSidebarCollapsed: () => document.getElementById('side')?.classList.contains('collapsed') ?? false,
     });
-    player=new ReplayPlayer(archive,m=>game.onMessage(m),state=>{
+    player=new ReplayPlayer(archive,m=>{
+      // When replay chat/stat panels are docked in the sidebar, skip duplicating
+      // hidden #out / #stat-pane DOM nodes on every 4x playback tick.
+      if (dockChatContainer && m.t === 'output' && !m.control) return;
+      if (dockStatContainer && m.t === 'statpanels') return;
+      game.onMessage(m);
+    },state=>{
       game.replayRate=state.playing ? state.speed : 0;
       hud.update(state);
     },()=>game.resetPlayback());

@@ -137,11 +137,12 @@ test('HTTP suffix and index reads load only the requested keyframe body',async()
     return new Response(bytes.slice(a,b+1),{status:206,headers:{'Content-Range':'bytes '+a+'-'+b+'/'+bytes.length}});
   });
   assert.equal(reads[0],'bytes=-52');
-  assert.equal(reads.length,4);
+  assert.equal(reads[1],'bytes=0-65535');
+  assert.equal(reads.length,3);
   await new ReplayPlayer(arc,()=>{}).seek(2);
-  assert.equal(reads.length,5);
+  assert.equal(reads.length,4);
   await new ReplayPlayer(arc,()=>{}).seek(1);
-  assert.equal(reads.length,6);
+  assert.equal(reads.length,5);
   const [a,b]=arc.index.segments;
   assert.equal(reads.at(-1),'bytes='+a.offset+'-'+(b.offset+b.byte_len-1));
 });

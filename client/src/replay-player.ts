@@ -155,7 +155,24 @@ export function parseReplayCoordQuery(
   return { x, y, z };
 }
 
+const classifyReplayMobsCache = new WeakMap<readonly ReplayMob[], {
+  len: number;
+  first: ReplayMob | undefined;
+  last: ReplayMob | undefined;
+  result: { players: ReplayMob[]; npcs: ReplayMob[] };
+}>();
+const mobNameCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+  ? new Intl.Collator()
+  : null;
+
 export function classifyReplayMobs(mobs: readonly ReplayMob[]): { players: ReplayMob[]; npcs: ReplayMob[] } {
+  const len = mobs.length;
+  const first = len > 0 ? mobs[0] : undefined;
+  const last = len > 0 ? mobs[len - 1] : undefined;
+  const cached = classifyReplayMobsCache.get(mobs);
+  if (cached && cached.len === len && cached.first === first && cached.last === last) {
+    return cached.result;
+  }
   const counts = new Map<string, number>();
   let hasExplicitPlayers = false;
   for (const m of mobs) {
@@ -180,15 +197,20 @@ export function classifyReplayMobs(mobs: readonly ReplayMob[]): { players: Repla
     if (isPlayer) players.push(m);
     else npcs.push(m);
   }
+  const compareNames = mobNameCollator
+    ? (a: string, b: string) => mobNameCollator.compare(a, b)
+    : (a: string, b: string) => a.localeCompare(b);
   const byName = (a: ReplayMob, b: ReplayMob) => {
     const ap = a.player === true || !!(a.key && a.key.trim()) ? 0 : 1;
     const bp = b.player === true || !!(b.key && b.key.trim()) ? 0 : 1;
     if (ap !== bp) return ap - bp;
-    return (a.name || '').localeCompare(b.name || '') || a.id - b.id;
+    return compareNames(a.name || '', b.name || '') || a.id - b.id;
   };
   players.sort(byName);
   npcs.sort(byName);
-  return { players, npcs };
+  const result = { players, npcs };
+  classifyReplayMobsCache.set(mobs, { len, first, last, result });
+  return result;
 }
 
 export function deriveReplayLocations(
@@ -287,6 +309,65 @@ function visible(value:unknown) {
   return !v.admin && (v.vis == null || v.vis === 0 || String(v.vis).toLowerCase()==='public');
 }
 
+export const ICON_CLASS_LIGHTING_OVERLAY = 1;
+export const ICON_CLASS_AUX_LIGHTING = 2;
+export const ICON_CLASS_OVERLAY_LIGHTING = 4;
+export const ICON_CLASS_MASK_ONLY = 8;
+export const ICON_CLASS_UNDERFLOOR_PIPE = 16;
+
+const MAX_ICON_CLASS_CACHE = 8192;
+const iconPathClassCache = new Map<string, number>();
+
+/** Memoized bitmask classifier for replay icon paths so per-atom scanning
+ * avoids repeated `.toLowerCase().replace(/\\/g, '/')` string allocations. */
+export function classifyReplayIconPath(iconPath: string | undefined): number {
+  if (!iconPath) return 0;
+  const cached = iconPathClassCache.get(iconPath);
+  if (cached !== undefined) return cached;
+  const lower = iconPath.includes('\\')
+    ? iconPath.toLowerCase().replace(/\\/g, '/')
+    : iconPath.toLowerCase();
+  let mask = 0;
+  if (
+    !lower.includes('icons/obj/')
+    && !lower.includes('/obj/lighting_overlay')
+    && (lower.includes('lighting_object') || lower.includes('effects/lighting_overlay'))
+  ) {
+    mask |= ICON_CLASS_LIGHTING_OVERLAY;
+  }
+  if (lower.includes('alphacolors') || lower.includes('lava_mask') || lower.includes('starlight')) {
+    mask |= ICON_CLASS_AUX_LIGHTING;
+  }
+  if (lower.includes('light_overlays') || lower.includes('overlay_light')) {
+    mask |= ICON_CLASS_OVERLAY_LIGHTING;
+  }
+  if (
+    lower.includes('gravity_pulse')
+    || lower.includes('displace')
+    || lower.includes('shadow_mask')
+    || lower.includes('weather_mask')
+    || lower.includes('specular_mask')
+  ) {
+    mask |= ICON_CLASS_MASK_ONLY;
+  }
+  if (
+    lower.includes('pipes_n_cables/')
+    || lower.includes('/pipes/')
+    || lower.includes('/cables/')
+    || lower.includes('subfloor')
+    || lower.includes('disposal')
+  ) {
+    mask |= ICON_CLASS_UNDERFLOOR_PIPE;
+  }
+  if (iconPathClassCache.size >= MAX_ICON_CLASS_CACHE) iconPathClassCache.clear();
+  iconPathClassCache.set(iconPath, mask);
+  return mask;
+}
+
+export function replayIconClassCacheSize(): number {
+  return iconPathClassCache.size;
+}
+
 /** Identifies hidden underfloor pipes/cables serialized by older server replays before
  * invisibility filtering (`invisibility = INVISIBILITY_MAXIMUM (100)`, `alpha = 128`,
  * `plane <= -5`). Exposed pipes/vents use full alpha (255 / omitted) and stay visible. */
@@ -296,13 +377,7 @@ export function isHiddenUnderfloorReplayRow(row: Atom): boolean {
   if (!app || typeof app !== 'object' || app.a !== 128) return false;
   const plane = typeof app.p === 'number' && Number.isFinite(app.p) ? Math.trunc(app.p) : undefined;
   if (plane === undefined || plane > -5) return false;
-  const icon = typeof app.i === 'string' ? app.i.toLowerCase().replace(/\\/g, '/') : '';
-  if (!icon) return false;
-  return icon.includes('pipes_n_cables/')
-    || icon.includes('/pipes/')
-    || icon.includes('/cables/')
-    || icon.includes('subfloor')
-    || icon.includes('disposal');
+  return typeof app.i === 'string' && (classifyReplayIconPath(app.i) & ICON_CLASS_UNDERFLOOR_PIPE) !== 0;
 }
 
 function stripReplayRowStep(app: App): App {
@@ -368,25 +443,6 @@ function isBaseWorldPlane(plane: number): boolean {
   return plane >= -25 && plane <= 0;
 }
 
-function isLightingOverlayIcon(iconPath: string | undefined): boolean {
-  if (!iconPath) return false;
-  const lower = iconPath.toLowerCase().replace(/\\/g, '/');
-  if (lower.includes('icons/obj/') || lower.includes('/obj/lighting_overlay')) return false;
-  return lower.includes('lighting_object') || lower.includes('effects/lighting_overlay');
-}
-
-function isAuxiliaryLightingIcon(iconPath: string | undefined): boolean {
-  if (!iconPath) return false;
-  const lower = iconPath.toLowerCase();
-  return lower.includes('alphacolors') || lower.includes('lava_mask') || lower.includes('starlight');
-}
-
-function isOverlayLightingIcon(iconPath: string | undefined): boolean {
-  if (!iconPath) return false;
-  const lower = iconPath.toLowerCase();
-  return lower.includes('light_overlays') || lower.includes('overlay_light');
-}
-
 function isEmissivePlaneNumber(plane: number): boolean {
   return plane === -46 || (plane < -46 && ((-46 - plane) % 107 === 0));
 }
@@ -404,16 +460,6 @@ function isEmissiveColorMatrix(c: App['c']): boolean {
   }
   if (nums[15] < 0.5 || Math.abs(nums[19]) > 1e-4) return false;
   return nums[16] >= 0.5 || nums[17] >= 0.5 || nums[18] >= 0.5;
-}
-
-function isMaskOnlyIcon(iconPath: string | undefined): boolean {
-  if (!iconPath) return false;
-  const lower = iconPath.toLowerCase();
-  return lower.includes('gravity_pulse')
-    || lower.includes('displace')
-    || lower.includes('shadow_mask')
-    || lower.includes('weather_mask')
-    || lower.includes('specular_mask');
 }
 
 function scanAppearancePlanes(
@@ -440,24 +486,27 @@ function scanAppearancePlanes(
       || (plane <= -20 && isEmissiveColorMatrix(app.c))
     ) {
       if (emissivePlanes.size < 32) emissivePlanes.add(plane);
-    } else if (
-      ownPlane !== undefined
-      && !isBaseWorldPlane(plane)
-      && (
-        isLightingOverlayIcon(app.i)
-        || (plane > 0 && app.b === 2 && isAuxiliaryLightingIcon(app.i))
-      )
-    ) {
-      if (lightingPlanes.size < 32) lightingPlanes.add(plane);
-    } else if (isOverlayLightingIcon(app.i)) {
-      if (overlayLightingPlanes.size < 32) overlayLightingPlanes.add(plane);
-    } else if (
-      (plane <= -40 && plane >= -55)
-      || (plane < -55 && (((-45 - plane) % 107 === 0) || isMaskOnlyIcon(app.i)))
-    ) {
-      // Offscreen mask/displacement planes (e.g. TGStation GRAVITY_PULSE_PLANE = -45) stay hidden
-      // offscreen without catching multi-Z offset world planes such as -113, -112, -111.
-      if (maskPlanes.size < 32) maskPlanes.add(plane);
+    } else {
+      const iconFlags = classifyReplayIconPath(app.i);
+      if (
+        ownPlane !== undefined
+        && !isBaseWorldPlane(plane)
+        && (
+          (iconFlags & ICON_CLASS_LIGHTING_OVERLAY) !== 0
+          || (plane > 0 && app.b === 2 && (iconFlags & ICON_CLASS_AUX_LIGHTING) !== 0)
+        )
+      ) {
+        if (lightingPlanes.size < 32) lightingPlanes.add(plane);
+      } else if ((iconFlags & ICON_CLASS_OVERLAY_LIGHTING) !== 0) {
+        if (overlayLightingPlanes.size < 32) overlayLightingPlanes.add(plane);
+      } else if (
+        (plane <= -40 && plane >= -55)
+        || (plane < -55 && (((-45 - plane) % 107 === 0) || (iconFlags & ICON_CLASS_MASK_ONLY) !== 0))
+      ) {
+        // Offscreen mask/displacement planes (e.g. TGStation GRAVITY_PULSE_PLANE = -45) stay hidden
+        // offscreen without catching multi-Z offset world planes such as -113, -112, -111.
+        if (maskPlanes.size < 32) maskPlanes.add(plane);
+      }
     }
   }
   if (Array.isArray(app.o)) {
@@ -868,10 +917,75 @@ export class ReplayWorld {
   getChunks(): ReadonlyMap<string, Atom[]> {
     return this.chunks;
   }
-  setBackfillChunks(backfill: ReadonlyMap<string, Atom[]> | undefined) {
+  hasChunk(z: number, cx: number, cy: number): boolean {
+    const key = `${Math.trunc(z)}/${cx}/${cy}`;
+    const rows = this.chunks.get(key) ?? this.backfillChunks?.get(key);
+    return !!(rows && rows.length > 0);
+  }
+  hasAnyChunkOnZ(z: number): boolean {
+    return (this.chunkCountByZ.get(Math.trunc(z)) ?? 0) > 0;
+  }
+  scanBackfillRows(rowsList: Iterable<Atom[]>) {
+    if (this.screenMasters.length) return;
+    for (const rows of rowsList) {
+      for (const row of rows) {
+        scanAtomRowPlanes(
+          row,
+          this.lightingPlanes,
+          this.overlayLightingPlanes,
+          this.emissivePlanes,
+          this.maskPlanes,
+          this.additivePlanes,
+          this.usedPlanes,
+        );
+      }
+    }
+  }
+  setBackfillChunks(backfill: ReadonlyMap<string, Atom[]> | undefined, skipScan = false) {
     this.backfillChunks = backfill;
-    if (backfill && !this.screenMasters.length) {
-      for (const rows of backfill.values()) {
+    if (backfill && !skipScan && !this.screenMasters.length) {
+      this.scanBackfillRows(backfill.values());
+    }
+  }
+  evictZ(z: number) {
+    const tz = Math.trunc(z);
+    const prefix = `${tz}/`;
+    let removed = false;
+    for (const [key, prevRows] of [...this.chunks]) {
+      if (!key.startsWith(prefix)) continue;
+      if (prevRows.length > 0) {
+        for (const r of prevRows) {
+          if (r[3] === 2) this.removeMobFromChunk(r[0], key);
+        }
+        this.adjustChunkCount(tz, -1);
+      }
+      this.chunks.delete(key);
+      removed = true;
+    }
+    if (removed) this.bumpZ(tz);
+  }
+  seedBaseForZ(z: number, base: ReadonlyMap<string, Atom[]>) {
+    const tz = Math.trunc(z);
+    const prefix = `${tz}/`;
+    for (const [key, prevRows] of [...this.chunks]) {
+      if (!key.startsWith(prefix)) continue;
+      if (prevRows.length > 0) {
+        for (const r of prevRows) {
+          if (r[3] === 2) this.removeMobFromChunk(r[0], key);
+        }
+        this.adjustChunkCount(tz, -1);
+      }
+      this.chunks.delete(key);
+    }
+    this.baseSeedRev++;
+    for (const [key, rows] of base) {
+      if (!key.startsWith(prefix)) continue;
+      this.chunks.set(key, rows);
+      for (const r of rows) {
+        if (r[3] === 2) this.putMobInChunk(key, r);
+      }
+      if (rows.length > 0) this.adjustChunkCount(tz, 1);
+      if (!this.screenMasters.length) {
         for (const row of rows) {
           scanAtomRowPlanes(
             row,
@@ -885,6 +999,77 @@ export class ReplayWorld {
         }
       }
     }
+    this.bumpZ(tz);
+  }
+  private applyChunkUpdate(c: NonNullable<ReplayTick['chunks']>[number]): boolean {
+    const key = `${c.z}/${c.cx}/${c.cy}`;
+    const prevRows = this.chunks.get(key);
+    let nextRows: Atom[] | undefined;
+    if (Array.isArray(c.rows)) {
+      nextRows = c.rows;
+      this.replaceChunkMobs(key, prevRows, nextRows);
+    } else if (c.put?.length || c.del?.length) {
+      const prev = prevRows ?? [];
+      const delSet = c.del?.length ? new Set(c.del) : undefined;
+      const putMap = new Map<number, Atom>();
+      for (const r of c.put ?? []) putMap.set(r[0], r);
+      const merged: Atom[] = [];
+      for (const r of prev) {
+        const id = r[0];
+        if (delSet?.has(id)) continue;
+        const rep = putMap.get(id);
+        if (rep !== undefined) {
+          merged.push(rep);
+          putMap.delete(id);
+        } else {
+          merged.push(r);
+        }
+      }
+      for (const r of putMap.values()) merged.push(r);
+      nextRows = merged;
+      if (c.del?.length) {
+        for (const id of c.del) this.removeMobFromChunk(id, key);
+      }
+      if (c.put?.length) {
+        for (const r of c.put) {
+          if (r[3] === 2) this.putMobInChunk(key, r);
+        }
+      }
+    }
+    if (nextRows === undefined) return false;
+    const hadRows = !!(prevRows && prevRows.length > 0);
+    if (nextRows.length) {
+      this.chunks.set(key, nextRows);
+      if (!hadRows) this.adjustChunkCount(c.z, 1);
+      if (!this.screenMasters.length) {
+        const toScan = Array.isArray(c.rows) ? nextRows : (c.put ?? []);
+        for (const row of toScan) {
+          scanAtomRowPlanes(
+            row,
+            this.lightingPlanes,
+            this.overlayLightingPlanes,
+            this.emissivePlanes,
+            this.maskPlanes,
+            this.additivePlanes,
+            this.usedPlanes,
+          );
+        }
+      }
+    } else {
+      this.chunks.delete(key);
+      if (hadRows) this.adjustChunkCount(c.z, -1);
+    }
+    return true;
+  }
+  applyForZ(t: ReplayTick, targetZ: number) {
+    if (this.locked) return;
+    const tz = Math.trunc(targetZ);
+    let touched = false;
+    for (const c of t.chunks ?? []) {
+      if (Math.trunc(c.z) !== tz) continue;
+      if (this.applyChunkUpdate(c)) touched = true;
+    }
+    if (touched) this.bumpZ(tz);
   }
   seedBase(base: Map<string, Atom[]>) {
     this.chunks.clear();
@@ -954,64 +1139,7 @@ export class ReplayWorld {
     }
     const touchedZ = new Set<number>();
     for (const c of t.chunks ?? []) {
-      const key = `${c.z}/${c.cx}/${c.cy}`;
-      const prevRows = this.chunks.get(key);
-      let nextRows: Atom[] | undefined;
-      if (Array.isArray(c.rows)) {
-        nextRows = c.rows;
-        this.replaceChunkMobs(key, prevRows, nextRows);
-      } else if (c.put?.length || c.del?.length) {
-        const prev = prevRows ?? [];
-        const delSet = c.del?.length ? new Set(c.del) : undefined;
-        const putMap = new Map<number, Atom>();
-        for (const r of c.put ?? []) putMap.set(r[0], r);
-        const merged: Atom[] = [];
-        for (const r of prev) {
-          const id = r[0];
-          if (delSet?.has(id)) continue;
-          const rep = putMap.get(id);
-          if (rep !== undefined) {
-            merged.push(rep);
-            putMap.delete(id);
-          } else {
-            merged.push(r);
-          }
-        }
-        for (const r of putMap.values()) merged.push(r);
-        nextRows = merged;
-        if (c.del?.length) {
-          for (const id of c.del) this.removeMobFromChunk(id, key);
-        }
-        if (c.put?.length) {
-          for (const r of c.put) {
-            if (r[3] === 2) this.putMobInChunk(key, r);
-          }
-        }
-      }
-      if (nextRows === undefined) continue;
-      touchedZ.add(c.z);
-      const hadRows = !!(prevRows && prevRows.length > 0);
-      if (nextRows.length) {
-        this.chunks.set(key, nextRows);
-        if (!hadRows) this.adjustChunkCount(c.z, 1);
-        if (!this.screenMasters.length) {
-          const toScan = Array.isArray(c.rows) ? nextRows : (c.put ?? []);
-          for (const row of toScan) {
-            scanAtomRowPlanes(
-              row,
-              this.lightingPlanes,
-              this.overlayLightingPlanes,
-              this.emissivePlanes,
-              this.maskPlanes,
-              this.additivePlanes,
-              this.usedPlanes,
-            );
-          }
-        }
-      } else {
-        this.chunks.delete(key);
-        if (hadRows) this.adjustChunkCount(c.z, -1);
-      }
+      if (this.applyChunkUpdate(c)) touchedZ.add(c.z);
     }
     for (const z of touchedZ) this.bumpZ(z);
   }
@@ -1110,6 +1238,11 @@ export class ReplayWorld {
 }
 
 const EMPTY_CHUNK_MAP: ReadonlyMap<string, readonly Atom[]> = new Map();
+const MAX_HYDRATED_BASE_ZS = 3;
+const MAX_BACKFILL_ZS = 3;
+const MAX_BACKFILL_CHUNKS = 1536;
+const BACKFILL_MAX_SEGMENTS_PER_Z = 24;
+const BACKFILL_MAX_BYTES_PER_Z = 4 << 20;
 
 export class ReplayPlayer {
   readonly state:ReplayState;
@@ -1125,9 +1258,18 @@ export class ReplayPlayer {
   private initialCameraPlaced: boolean;
   private minimapZ = 1;
   private minimapRequested = false;
-  private baseChunksAll?: Map<string, Atom[]>;
-  private baseStaticChunks?: Map<string, Atom[]>;
-  private baseChunksPromise?: Promise<void>;
+  /** Active `from_base` keyframe tracking for on-demand per-Z hydration. */
+  private keyframeSeg = -1;
+  private keyframeFromBase = false;
+  private hydratedBaseZs = new Set<number>();
+  private hydratedBaseZOrder: number[] = [];
+  private keyframeHydratePromises = new Map<number, Promise<void>>();
+  /** LRU-bounded static backfill chunks hydrated lazily per Z-level (no 15-Z heap blowup). */
+  private backfillStaticChunks = new Map<string, Atom[]>();
+  private backfillKeysByZ = new Map<number, Set<string>>();
+  private backfillZOrder: number[] = [];
+  private backfilledZs = new Set<number>();
+  private backfillPromises = new Map<number, Promise<void>>();
   private baseChunksRev = 0;
   private zChunkStats?: ReadonlyMap<number, ReplayZChunkStats>;
   private zChunkStatsKey = '';
@@ -1175,38 +1317,232 @@ export class ReplayPlayer {
   }
   private getMergedChunks(): ReadonlyMap<string, Atom[]> {
     const live = this.world.getChunks();
-    if (!this.baseChunksAll || this.baseChunksAll.size === 0) return live;
-    const merged = new Map<string, Atom[]>(this.baseChunksAll);
+    if (this.backfillStaticChunks.size === 0) return live;
+    const merged = new Map<string, Atom[]>(this.backfillStaticChunks);
     for (const [k, rows] of live) merged.set(k, rows);
     return merged;
   }
-  private async ensureAllBaseChunks(): Promise<void> {
-    if (this.state.pov || this.baseChunksAll) return;
-    if (this.baseChunksPromise) return this.baseChunksPromise;
-    this.baseChunksPromise = (async () => {
+  private isAuthoritativelyUnrecordedZ(z: number): boolean {
+    const tz = Math.trunc(z);
+    const existing = this.archive.index.z_levels ?? this.archive.header.z_levels;
+    return existing?.find(zl => Math.trunc(zl.z) === tz)?.recorded === false;
+  }
+  private touchHydratedBaseZ(z: number) {
+    const tz = Math.trunc(z);
+    const idx = this.hydratedBaseZOrder.indexOf(tz);
+    if (idx >= 0) this.hydratedBaseZOrder.splice(idx, 1);
+    this.hydratedBaseZOrder.push(tz);
+    while (this.hydratedBaseZOrder.length > MAX_HYDRATED_BASE_ZS) {
+      const evictIdx = this.hydratedBaseZOrder.findIndex(cand => cand !== this.state.z && cand !== this.minimapZ);
+      if (evictIdx < 0) break;
+      const oldZ = this.hydratedBaseZOrder.splice(evictIdx, 1)[0];
+      this.hydratedBaseZs.delete(oldZ);
+      if (this.keyframeFromBase) {
+        this.world.evictZ(oldZ);
+        this.minimapCache.delete(oldZ);
+        this.zChunkStatsKey = '';
+        this.zLevelsCacheKey = '';
+      }
+    }
+  }
+  private evictBackfillZ(oldZ: number) {
+    const keys = this.backfillKeysByZ.get(oldZ);
+    if (keys) {
+      for (const k of keys) this.backfillStaticChunks.delete(k);
+      this.backfillKeysByZ.delete(oldZ);
+    }
+    this.backfilledZs.delete(oldZ);
+    this.minimapCache.delete(oldZ);
+  }
+  private touchBackfillZ(z: number) {
+    const tz = Math.trunc(z);
+    const idx = this.backfillZOrder.indexOf(tz);
+    if (idx >= 0) this.backfillZOrder.splice(idx, 1);
+    this.backfillZOrder.push(tz);
+    while (
+      this.backfillZOrder.length > MAX_BACKFILL_ZS
+      || (this.backfillStaticChunks.size > MAX_BACKFILL_CHUNKS && this.backfillZOrder.length > 1)
+    ) {
+      const evictIdx = this.backfillZOrder.findIndex(cand => cand !== this.state.z && cand !== this.minimapZ);
+      if (evictIdx < 0) break;
+      const oldZ = this.backfillZOrder.splice(evictIdx, 1)[0];
+      this.evictBackfillZ(oldZ);
+    }
+  }
+  private mergeBackfillPart(targetZ: number, part: ReadonlyMap<string, Atom[]>): boolean {
+    const tz = Math.trunc(targetZ);
+    const prefix = `${tz}/`;
+    let keys = this.backfillKeysByZ.get(tz);
+    const addedRows: Atom[][] = [];
+    for (const [k, rows] of part) {
+      if (!k.startsWith(prefix)) continue;
+      const filtered = rows.filter(r => r[3] !== 2);
+      if (!filtered.length) continue;
+      if (!keys) {
+        keys = new Set<string>();
+        this.backfillKeysByZ.set(tz, keys);
+      }
+      this.backfillStaticChunks.set(k, filtered);
+      keys.add(k);
+      addedRows.push(filtered);
+    }
+    if (!addedRows.length) return false;
+    this.touchBackfillZ(tz);
+    this.world.setBackfillChunks(this.backfillStaticChunks, true);
+    this.world.scanBackfillRows(addedRows);
+    this.baseChunksRev++;
+    this.zChunkStatsKey = '';
+    this.zLevelsCacheKey = '';
+    this.minimapCache.delete(tz);
+    return true;
+  }
+  /** Lazily hydrate `from_base` keyframe chunks + subsequent `[keyframeSeg..cursor]`
+   * deltas for a single Z-level on demand (when switching Z or following a mob on another Z). */
+  private async hydrateKeyframeBaseForZ(targetZ: number, gen = this.generation): Promise<void> {
+    if (this.state.pov || !this.keyframeFromBase || this.keyframeSeg <= 0) return;
+    const tz = Math.trunc(targetZ);
+    if (this.hydratedBaseZs.has(tz)) {
+      this.touchHydratedBaseZ(tz);
+      return;
+    }
+    const existing = this.keyframeHydratePromises.get(tz);
+    if (existing) return existing;
+    let task!: Promise<void>;
+    task = (async () => {
+      const base = await this.archive.baseChunks(this.keyframeSeg, {
+        z: tz,
+        yieldBetweenSegments: true,
+        shouldContinue: () => this.generation === gen,
+      });
+      if (this.generation !== gen) return;
+      this.world.seedBaseForZ(tz, base);
+      const tick = this.state.tick;
+      for (let i = this.keyframeSeg; i <= this.cursor; i++) {
+        if (this.generation !== gen) return;
+        const body = await this.archive.segment(i, tick);
+        if (this.generation !== gen) return;
+        for (const t of body.ticks) {
+          if (t.tick > tick) break;
+          this.world.applyForZ(t, tz);
+        }
+      }
+      if (this.generation !== gen) return;
+      this.hydratedBaseZs.add(tz);
+      this.touchHydratedBaseZ(tz);
+      this.zChunkStatsKey = '';
+      this.zLevelsCacheKey = '';
+      this.minimapCache.delete(tz);
+    })();
+    this.keyframeHydratePromises.set(tz, task);
+    try {
+      await task;
+    } finally {
+      if (this.keyframeHydratePromises.get(tz) === task) this.keyframeHydratePromises.delete(tz);
+    }
+  }
+  /** Lazily hydrate future `has_base` static backfill chunks strictly for `targetZ`,
+   * yielding between segments and stopping early once the missing viewport chunk is filled. */
+  private scheduleBackfillForZ(
+    targetZ: number,
+    opts?: { forMinimap?: boolean; stopWhenChunk?: { cx: number; cy: number }; recenterIfEmpty?: boolean },
+  ): void {
+    if (this.state.pov) return;
+    const tz = Math.trunc(targetZ);
+    if (this.backfilledZs.has(tz) || this.backfillPromises.has(tz)) return;
+    if (this.isAuthoritativelyUnrecordedZ(tz)) return;
+    const minSegmentId = this.cursor === 0 ? 1 : 0;
+    const hasAnyBase = typeof this.archive.hasBaseSegments === 'function'
+      ? this.archive.hasBaseSegments(minSegmentId, tz)
+      : this.archive.index.segments.some((seg, i) => i >= minSegmentId && seg.has_base);
+    if (!hasAnyBase) return;
+    const gen = this.generation;
+    const forMinimap = !!opts?.forMinimap;
+    const stopChunk = opts?.stopWhenChunk;
+    const recenterIfEmpty = !!opts?.recenterIfEmpty;
+    let task!: Promise<void>;
+    task = (async () => {
+      let stoppedEarly = false;
+      let addedAny = false;
       try {
-        const base = await this.archive.baseChunks(Number.MAX_SAFE_INTEGER);
-        this.baseChunksAll = base;
-        if (base.size > 0) {
-          const staticOnly = new Map<string, Atom[]>();
-          for (const [k, rows] of base) {
-            const filtered = rows.filter(r => r[3] !== 2);
-            if (filtered.length) staticOnly.set(k, filtered);
+        const res = await this.archive.baseChunks(Number.MAX_SAFE_INTEGER, {
+          z: tz,
+          minSegmentId,
+          maxSegments: BACKFILL_MAX_SEGMENTS_PER_Z,
+          maxBytes: BACKFILL_MAX_BYTES_PER_Z,
+          yieldBetweenSegments: true,
+          shouldContinue: () => {
+            if (this.generation !== gen) {
+              stoppedEarly = true;
+              return false;
+            }
+            if (forMinimap) {
+              if (!this.minimapRequested || this.minimapZ !== tz) {
+                stoppedEarly = true;
+                return false;
+              }
+            } else if (this.state.z !== tz) {
+              stoppedEarly = true;
+              return false;
+            }
+            if (stopChunk && this.world.hasChunk(tz, stopChunk.cx, stopChunk.cy)) {
+              stoppedEarly = true;
+              return false;
+            }
+            return true;
+          },
+          onSegment: (_segId, part) => {
+            if (this.generation !== gen) return;
+            if (this.mergeBackfillPart(tz, part)) {
+              addedAny = true;
+            }
+          },
+        });
+        // Handle custom mocked `archive.baseChunks` that return a Map directly without calling `onSegment`.
+        if (!addedAny && res.size > 0 && this.generation === gen) {
+          if (this.mergeBackfillPart(tz, res)) addedAny = true;
+        }
+        if (!stoppedEarly && this.generation === gen) {
+          this.backfilledZs.add(tz);
+        }
+        if (addedAny && this.generation === gen) {
+          if (forMinimap && this.minimapRequested && this.minimapZ === tz) {
+            this.refreshZLevels();
+            this.state.minimap = this.getMinimapData(tz);
+            this.changed(this.state);
+          } else if (this.state.z === tz) {
+            if (recenterIfEmpty && this.state.follow === undefined) {
+              this.refreshZLevels();
+              const chunks = this.getMergedChunks();
+              if (!hasNonSpaceAt(chunks, tz, Math.round(this.x), Math.round(this.y))) {
+                const h = this.archive.header;
+                const landing = getZLevelLandingPoint(tz, this.state.z_levels, this.world.mobs, chunks, h.max_x, h.max_y);
+                if (landing) {
+                  this.x = landing.x;
+                  this.y = landing.y;
+                }
+              }
+            }
+            this.draw();
           }
-          this.baseStaticChunks = staticOnly;
-          this.world.setBackfillChunks(staticOnly);
-          this.baseChunksRev++;
-          this.zChunkStatsKey = '';
-          this.zLevelsCacheKey = '';
-          this.minimapCache.clear();
         }
       } catch {
-        // Ignore transient range read errors for optional minimap baseline preview.
+        // Ignore transient range read errors for optional background backfill.
       } finally {
-        this.baseChunksPromise = undefined;
+        if (this.backfillPromises.get(tz) === task) this.backfillPromises.delete(tz);
       }
     })();
-    return this.baseChunksPromise;
+    this.backfillPromises.set(tz, task);
+  }
+  private maybeBackfillCameraChunk(recenterIfEmpty = false) {
+    if (this.state.pov) return;
+    const h = this.archive.header;
+    const tileX = Math.max(1, Math.min(h.max_x, Math.round(this.x)));
+    const tileY = Math.max(1, Math.min(h.max_y, Math.round(this.y)));
+    const cx = chunk(tileX);
+    const cy = chunk(tileY);
+    if (!this.world.hasChunk(this.state.z, cx, cy)) {
+      this.scheduleBackfillForZ(this.state.z, { stopWhenChunk: { cx, cy }, recenterIfEmpty });
+    }
   }
   private refreshZLevels() {
     if (this.state.pov) return;
@@ -1332,6 +1668,9 @@ export class ReplayPlayer {
     if (rebuild) this.fraction=0;
     let dirty=rebuild;
     let world = rebuild ? new ReplayWorld(s.pov) : this.world;
+    let keyframeSeg = rebuild ? -1 : this.keyframeSeg;
+    let keyframeFromBase = rebuild ? false : this.keyframeFromBase;
+    const hydratedBaseZs = rebuild ? new Set<number>() : new Set(this.hydratedBaseZs);
     const chat: ReplayChatItem[] = rebuild ? [] : [...s.chat];
     let statpanels = rebuild ? undefined : s.statpanels;
     let statDirty = false;
@@ -1345,10 +1684,20 @@ export class ReplayPlayer {
         if (generation!==this.generation) return;
         if (body.keyframe && (i!==cursor || rebuild)) {
           world=new ReplayWorld(s.pov);
-          if (body.from_base && !s.pov) {
-            const base = await this.archive.baseChunks(i);
+          keyframeSeg = i;
+          keyframeFromBase = !!(body.from_base && !s.pov);
+          hydratedBaseZs.clear();
+          if (keyframeFromBase) {
+            // Hydrate ONLY the currently viewed Z-level so giant multi-Z archives stay fast and bounded in RAM.
+            const targetZ = Math.trunc(s.z);
+            const base = await this.archive.baseChunks(i, {
+              z: targetZ,
+              yieldBetweenSegments: true,
+              shouldContinue: () => this.generation === generation,
+            });
             if (generation!==this.generation) return;
-            world.seedBase(base);
+            world.seedBaseForZ(targetZ, base);
+            hydratedBaseZs.add(targetZ);
           }
         }
         cursor=i;
@@ -1385,10 +1734,15 @@ export class ReplayPlayer {
         this.reset();
         this.minimapCache.clear();
         this.zLevelsCacheKey = '';
+        this.keyframeHydratePromises.clear();
       }
       this.cursor=cursor;
       this.world=world;
-      if (this.baseStaticChunks) this.world.setBackfillChunks(this.baseStaticChunks);
+      this.keyframeSeg = keyframeSeg;
+      this.keyframeFromBase = keyframeFromBase;
+      this.hydratedBaseZs = hydratedBaseZs;
+      this.hydratedBaseZOrder = [...hydratedBaseZs];
+      if (this.backfillStaticChunks.size > 0) this.world.setBackfillChunks(this.backfillStaticChunks);
       s.chat=chat.slice(-500);
       s.statpanels=statpanels;
       s.tick=tick;
@@ -1399,11 +1753,15 @@ export class ReplayPlayer {
         const chunks = this.getMergedChunks();
         const stationZ = pickInitialStationZ(s.z_levels, this.world.mobs, chunks, s.z);
         s.z = this.minimapZ = stationZ;
+        if (this.keyframeFromBase && !this.hydratedBaseZs.has(stationZ)) {
+          await this.hydrateKeyframeBaseForZ(stationZ, generation);
+          if (generation !== this.generation) return;
+        }
         const landing = getStationCenterLandingPoint(
           stationZ,
           s.z_levels,
           this.world.mobs,
-          chunks,
+          this.getMergedChunks(),
           this.archive.header.max_x,
           this.archive.header.max_y,
         );
@@ -1412,22 +1770,28 @@ export class ReplayPlayer {
           this.y = landing.y;
         }
         dirty = true;
-        // Hydrate late station base chunks in the background so early-round 16x16 black
-        // holes fill in seamlessly without blocking initial open.
-        if (
-          !this.baseChunksAll
-          && !this.baseChunksPromise
-          && this.archive.index.segments.some(seg => seg.has_base)
-        ) {
-          const gen = this.generation;
-          void this.ensureAllBaseChunks().then(() => {
-            if (this.generation !== gen || !this.baseStaticChunks?.size) return;
-            this.draw();
-          });
+      } else if (s.follow !== undefined && !s.pov) {
+        // If the followed mob moved to another Z-level (e.g. stairs / teleporter),
+        // seamlessly hydrate that Z-level before drawing.
+        const followed = this.world.mobs.find(m => m.id === s.follow);
+        if (followed && Number.isFinite(followed.z)) {
+          const followedZ = Math.max(1, Math.min(this.archive.header.max_z, Math.round(followed.z)));
+          if (followedZ !== s.z) {
+            s.z = this.minimapZ = followedZ;
+            dirty = true;
+          }
+          if (this.keyframeFromBase && !this.hydratedBaseZs.has(followedZ)) {
+            await this.hydrateKeyframeBaseForZ(followedZ, generation);
+            if (generation !== this.generation) return;
+            dirty = true;
+          }
         }
       }
       if (dirty) this.draw();
       else this.changed(s);
+      // Only lazily hydrate future `has_base` backfill for the active Z-level when the
+      // visible camera chunk itself is missing, avoiding a 15-Z range-request storm on open.
+      this.maybeBackfillCameraChunk();
       if (statDirty && statpanels) {
         events.unshift({t:'statpanels',active:statpanels.active ?? null,panels:statpanels.panels});
       }
@@ -1456,9 +1820,14 @@ export class ReplayPlayer {
       case 'jump':
         this.applyCameraCoords(c);
         if (typeof c.tick === 'number' && Number.isFinite(c.tick)) return this.seek(c.tick);
-        return this.draw();
+        if (!s.pov && this.keyframeFromBase && !this.hydratedBaseZs.has(s.z)) {
+          await this.hydrateKeyframeBaseForZ(s.z);
+        }
+        this.draw();
+        this.maybeBackfillCameraChunk();
+        return;
       case 'close': ++this.generation; s.playing=false; return;
-      case 'follow':
+      case 'follow': {
         this.initialCameraPlaced = true;
         s.follow=c.mob_id;
         if (typeof c.x === 'number' && Number.isFinite(c.x)) this.x = Math.max(1, Math.min(h.max_x, Math.round(c.x)));
@@ -1466,8 +1835,20 @@ export class ReplayPlayer {
         if (typeof c.z === 'number' && Number.isFinite(c.z)) {
           s.z = Math.max(1, Math.min(h.max_z, Math.round(c.z)));
           this.minimapZ = s.z;
+        } else if (c.mob_id !== undefined) {
+          const mob = this.world.mobs.find(m => m.id === c.mob_id);
+          if (mob && Number.isFinite(mob.z)) {
+            s.z = Math.max(1, Math.min(h.max_z, Math.round(mob.z)));
+            this.minimapZ = s.z;
+          }
         }
-        return this.draw();
+        if (!s.pov && this.keyframeFromBase && !this.hydratedBaseZs.has(s.z)) {
+          await this.hydrateKeyframeBaseForZ(s.z);
+        }
+        this.draw();
+        this.maybeBackfillCameraChunk();
+        return;
+      }
       case 'lighting':
         if (c.mode && REPLAY_LIGHTING_MODES.includes(c.mode)) {
           this.lightingMode = c.mode;
@@ -1480,18 +1861,15 @@ export class ReplayPlayer {
         const targetZ = Math.max(1, Math.min(Math.max(1, h.max_z), Math.round(c.z ?? s.z)));
         this.minimapZ = targetZ;
         this.minimapRequested = true;
+        if (this.keyframeFromBase && !this.hydratedBaseZs.has(targetZ)) {
+          await this.hydrateKeyframeBaseForZ(targetZ);
+        }
         this.refreshZLevels();
         s.minimap = this.getMinimapData(targetZ);
         this.changed(s);
-        const knownUnrecorded = s.z_levels?.find(zl => zl.z === targetZ)?.recorded === false;
-        if (!s.minimap.recorded && !knownUnrecorded && !this.baseChunksAll && !this.baseChunksPromise) {
-          const gen = this.generation;
-          void this.ensureAllBaseChunks().then(() => {
-            if (this.generation !== gen || !this.minimapRequested) return;
-            this.refreshZLevels();
-            s.minimap = this.getMinimapData(this.minimapZ);
-            this.changed(s);
-          });
+        const knownUnrecorded = this.isAuthoritativelyUnrecordedZ(targetZ);
+        if (!s.minimap.recorded && !knownUnrecorded) {
+          this.scheduleBackfillForZ(targetZ, { forMinimap: true });
         }
         return;
       }
@@ -1505,6 +1883,9 @@ export class ReplayPlayer {
         s.z = targetZ;
         this.minimapZ = targetZ;
         if (!s.pov) {
+          if (this.keyframeFromBase && !this.hydratedBaseZs.has(targetZ)) {
+            await this.hydrateKeyframeBaseForZ(targetZ);
+          }
           this.refreshZLevels();
           const chunks = this.getMergedChunks();
           if (!hasNonSpaceAt(chunks, targetZ, Math.round(this.x), Math.round(this.y))) {
@@ -1518,7 +1899,9 @@ export class ReplayPlayer {
             this.y = Math.round(this.y);
           }
         }
-        return this.draw();
+        this.draw();
+        this.maybeBackfillCameraChunk(true);
+        return;
       }
       case 'pan': {
         this.initialCameraPlaced = true;
@@ -1527,7 +1910,9 @@ export class ReplayPlayer {
         const dy = typeof c.dy === 'number' && Number.isFinite(c.dy) ? c.dy : 0;
         this.x=Math.max(1,Math.min(h.max_x,this.x+dx));
         this.y=Math.max(1,Math.min(h.max_y,this.y+dy));
-        return this.draw();
+        this.draw();
+        this.maybeBackfillCameraChunk();
+        return;
       }
     }
     this.changed(s);
