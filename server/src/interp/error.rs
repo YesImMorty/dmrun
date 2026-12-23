@@ -98,6 +98,20 @@ impl Vm {
         }
     }
 
+    /// The built-in world/Error(): `desc` already holds the proc, usr, src and call stack lines.
+    pub(crate) fn report_exception(&mut self, exception: &Value) -> RtResult<()> {
+        if self.standby_mode {
+            return Ok(());
+        }
+        let name = self.get_var(exception, "name")?;
+        let desc = self.get_var(exception, "desc")?;
+        self.emit_world_log(&format!("runtime error: {}", self.flat(&name)));
+        for line in self.flat(&desc).lines() {
+            self.emit_world_log(line);
+        }
+        Ok(())
+    }
+
     /// Printed when one task runs for a long time without sleeping.
     pub(crate) fn slow_report(&mut self) {
         let now = std::time::Instant::now();
@@ -131,4 +145,43 @@ impl Vm {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_error_parent_reports_the_given_exception_in_vm_and_ast() {
+        let src = r#"
+/world/Error(exception/e)
+    world.log << "handler [istype(e) ? e.name : e]"
+    ..()
+    world.log << "end"
+/proc/boom()
+    CRASH("bang")
+/proc/thrown()
+    throw 5
+/world/New()
+    boom()
+    thrown()
+    world.Error(new /exception("direct"))
+"#;
+        let expected = [
+            "handler bang", "runtime error: bang", "proc name: boom (/proc/boom)", "  usr: (src)", "  src: null",
+            "  call stack:", "boom()", "world: New()", "end", "handler 5", "end", "handler direct", "runtime error: direct", "end",
+        ];
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("world_error.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let log = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(log, expected, "vm={vm_enabled}");
+        }
+    }
 }

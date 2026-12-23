@@ -1,0 +1,70 @@
+// ..() in /world/Error is the built-in report of the exception it is given.
+var/mode = "plain"
+/world/Error(exception/e, datum/src_arg)
+	world.log << "handler [mode] [istype(e) ? e.name : "[e]"]"
+	switch(mode)
+		if("plain")
+			. = ..()
+			world.log << "returned [isnull(.) ? "null" : .]"
+		if("arg")
+			..(e)
+		if("both")
+			..(e, src_arg)
+		if("null")
+			..(null)
+		if("own")
+			..(new /exception("own name", "own.dm", 77))
+		if("rename")
+			e.name = "renamed"
+			e.desc = "described\n"
+			..()
+		if("rename_line")
+			e.line = 999
+			e.file = "zzz.dm"
+			..()
+		if("num")
+			..(5)
+		if("text")
+			..("words")
+		if("twice")
+			..()
+			..()
+		if("none")
+			;
+		if("sleep")
+			sleep(1)
+			..()
+		if("reassign")
+			e = new /exception("other")
+			..()
+	world.log << "handler end"
+/proc/boom()
+	CRASH("bang")
+/proc/thrower(x)
+	throw x
+/proc/deep()
+	boom()
+/world/New()
+	for(var/m in list("plain", "arg", "both", "null", "own", "rename", "rename_line", "num", "text", "twice", "none", "sleep", "reassign"))
+		mode = m
+		world.log << "== [m]"
+		deep()
+		sleep(2)
+	mode = "plain"
+	world.log << "== throw 5"
+	thrower(5)
+	world.log << "== throw text"
+	thrower("txt")
+	world.log << "== throw exception"
+	thrower(new /exception("exc", "f.dm", 12))
+	world.log << "== throw null"
+	thrower(null)
+	world.log << "== direct"
+	world.Error(new /exception("direct", "g.dm", 3))
+	world.log << "== caught"
+	try
+		boom()
+	catch(var/exception/caught)
+		world.Error(caught)
+	world.log << "== done"
+	del world
