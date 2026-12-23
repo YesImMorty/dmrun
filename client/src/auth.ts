@@ -881,13 +881,25 @@ function openByondUrl(url: string, customAssign?: (url: string) => void) {
   a.click();
   a.remove();
 }
+function authCredentials(url: string): RequestCredentials {
+  if (typeof location === 'undefined' || !location.origin || location.origin === 'null') {
+    return 'omit';
+  }
+  try {
+    return new URL(url, location.href).origin === location.origin ? 'same-origin' : 'omit';
+  } catch {
+    return 'omit';
+  }
+}
 async function api<T>(path: string, data?: Record<string, string>, bearer = '', signal?: AbortSignal): Promise<T> {
   const headers = new Headers();
   if (data) headers.set('Content-Type', 'application/json');
   if (bearer) headers.set('Authorization', 'Bearer ' + bearer);
-  const response = await fetch(serverPath('/auth/' + path), {
+  const url = serverPath('/auth/' + path);
+  const response = await fetch(url, {
     method: data ? 'POST' : 'GET', headers, signal,
-    body: data ? JSON.stringify(data) : undefined, cache: 'no-store', redirect: 'error', credentials: 'omit'
+    body: data ? JSON.stringify(data) : undefined, cache: 'no-store', redirect: 'error',
+    credentials: authCredentials(url),
   });
   if (!response.ok) {
     const reason = (await response.json().catch(() => ({}))).error;

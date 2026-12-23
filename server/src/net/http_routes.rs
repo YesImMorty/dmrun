@@ -290,22 +290,55 @@ impl ClientAssets {
             let _ = req.respond(empty_cors(400));
             return;
         }
-        let (body, ctype): (Option<Vec<u8>>, &str) = if url == "/" {
-            let page = std::fs::read(client_dir.join("index.html")).ok().map(|mut page| {
-                if let Some(head) = cdn.as_ref().and_then(|_| page.windows(6).position(|tag| tag == b"<head>")) {
-                    page.splice(head + 6..head + 6, b"<meta name=dmrun-asset-cdn>".iter().copied());
-                }
-                page
-            });
-            (page, "text/html; charset=utf-8")
-        } else if matches!(url, "/brand/dmrun-mark.png" | "/brand/dmrun-icon.png") {
+        if url == "/" {
+            match http_asset::load_rendered_index(client_dir, cdn.is_some()) {
+                Some(entry) => http_asset::respond_static(req, &entry, "text/html; charset=utf-8"),
+                None => { let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404)); }
+            }
+            return;
+        }
+        if matches!(url, "/brand/dmrun-mark.png" | "/brand/dmrun-icon.png") {
             let file = safe_join(client_dir, &url[1..], false).filter(|path| path.is_file());
             if let Some(cdn) = cdn.as_ref().filter(|_| file.is_some()) {
                 cdn.redirect(req, &url[1..]);
                 return;
             }
-            (file.and_then(|p| std::fs::read(p).ok()), "image/png")
-        } else if url == "/skin" {
+            match file.and_then(|p| http_asset::load_static_file(&p)) {
+                Some(entry) => http_asset::respond_static(req, &entry, "image/png"),
+                None => { let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404)); }
+            }
+            return;
+        }
+        if let Some(rest) = url.strip_prefix("/tracker/") {
+            let rest = path_decode(rest);
+            match code_asset(&client_dir.join("tracker"), &rest).and_then(|p| http_asset::load_static_file(&p)) {
+                Some(entry) => http_asset::respond_static(req, &entry, content_type(&rest)),
+                None => { let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404)); }
+            }
+            return;
+        }
+        if let Some(rest) = url.strip_prefix("/vendor/tracker/") {
+            let rest = path_decode(rest);
+            match code_asset(&client_dir.join("node_modules/chiptune3"), &rest).and_then(|p| http_asset::load_static_file(&p)) {
+                Some(entry) => http_asset::respond_static(req, &entry, content_type(&rest)),
+                None => { let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404)); }
+            }
+            return;
+        }
+        if let Some(rest) = url.strip_prefix("/dist/") {
+            let rest = path_decode(rest);
+            let file = safe_join(&client_dir.join("dist"), &rest, false).filter(|p| p.is_file());
+            if let Some(cdn) = cdn.as_ref().filter(|_| !admin.as_ref().is_some_and(|a| a.client_updated()) && file.is_some() && content_type(&rest) == "text/javascript") {
+                cdn.redirect(req, &format!("dist/{rest}"));
+                return;
+            }
+            match file.and_then(|p| http_asset::load_static_file(&p)) {
+                Some(entry) => http_asset::respond_static(req, &entry, content_type(&rest)),
+                None => { let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404)); }
+            }
+            return;
+        }
+        let (body, ctype): (Option<Vec<u8>>, &str) = if url == "/skin" {
             (Some(admin.as_ref().map_or_else(|| skin.as_bytes().to_vec(), |a| a.skin.read().unwrap().as_bytes().to_vec())), "application/json")
         } else if url == "/status" {
             let mut body = status.lock().unwrap().clone();
@@ -325,20 +358,6 @@ impl ClientAssets {
                 body = data.to_string();
             }
             (Some(body.into_bytes()), "application/json")
-        } else if let Some(rest) = url.strip_prefix("/tracker/") {
-            let rest = path_decode(rest);
-            (code_asset(&client_dir.join("tracker"), &rest).and_then(|p| std::fs::read(p).ok()), content_type(&rest))
-        } else if let Some(rest) = url.strip_prefix("/vendor/tracker/") {
-            let rest = path_decode(rest);
-            (code_asset(&client_dir.join("node_modules/chiptune3"), &rest).and_then(|p| std::fs::read(p).ok()), content_type(&rest))
-        } else if let Some(rest) = url.strip_prefix("/dist/") {
-            let rest = path_decode(rest);
-            let file = safe_join(&client_dir.join("dist"), &rest, false).filter(|p| p.is_file());
-            if let Some(cdn) = cdn.as_ref().filter(|_| !admin.as_ref().is_some_and(|a| a.client_updated()) && file.is_some() && content_type(&rest) == "text/javascript") {
-                cdn.redirect(req, &format!("dist/{rest}"));
-                return;
-            }
-            (file.and_then(|p| std::fs::read(p).ok()), content_type(&rest))
         } else if let Some(rest) = url.strip_prefix("/rgba/") {
             let rest = &path_decode(rest);
             (game_resource(rsc_root, rest).and_then(|p| raw_rgba(&p).ok()), "application/octet-stream")
@@ -514,6 +533,174 @@ mod tests {
         assert_eq!(branded_resp["codebase"], "tg");
         assert_eq!(branded_resp["language"], "zh-Hans");
         assert_eq!(branded_resp["tags"], serde_json::json!(["HRP", "zh", "tgstation"]));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn dist_assets_return_304_on_exact_etag_and_immutable_on_matching_index_query() {
+        use std::io::Write;
+        use std::net::TcpStream;
+
+        let root = tempfile::tempdir().unwrap();
+        let dist = root.path().join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        let entry_v1 = "export const version = 1;\n".repeat(64);
+        let hero_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8Lfixture".to_vec();
+        std::fs::write(dist.join("entry.js"), &entry_v1).unwrap();
+        std::fs::write(dist.join("hero-station.webp"), &hero_bytes).unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<!doctype html><html><head><link rel=\"modulepreload\" href=\"./dist/entry.js\"></head><body><img src=\"./dist/hero-station.webp\"><script>entry.src = './dist/entry.js';</script></body></html>",
+        )
+        .unwrap();
+
+        let entry_sha1 = http_asset::digest(entry_v1.as_bytes());
+        let entry_short1 = &entry_sha1[..8];
+        let hero_sha = http_asset::digest(&hero_bytes);
+        let hero_short = &hero_sha[..8];
+
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = listener.server_addr().to_ip().unwrap();
+        let root_path = root.path().to_path_buf();
+        let worker = thread::spawn(move || {
+            let client = ClientAssets {
+                client_dir: root_path.clone(),
+                skin: "{}".into(),
+                status: Default::default(),
+                cdn: None,
+                admin: None,
+                tile_dir: None,
+                branding: Default::default(),
+            };
+            for req in listener.incoming_requests().take(11) {
+                let path = req.url().split('?').next().unwrap_or("/").to_owned();
+                client.respond(req, &path, &root_path);
+            }
+        });
+
+        let raw_get = |target: &str, accept_encoding: &str, inm: Option<&str>| {
+            let mut socket = TcpStream::connect(addr).unwrap();
+            let inm_line = inm.map(|v| format!("If-None-Match: {v}\r\n")).unwrap_or_default();
+            write!(
+                socket,
+                "GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept-Encoding: {accept_encoding}\r\n{inm_line}\r\n"
+            )
+            .unwrap();
+            let mut all = Vec::new();
+            socket.read_to_end(&mut all).unwrap();
+            let split = all.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
+            (
+                String::from_utf8(all[..split].to_vec()).unwrap(),
+                all[split..].to_vec(),
+            )
+        };
+        let header_value = |headers: &str, name: &str| -> Option<String> {
+            headers.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+            })
+        };
+
+        // 1. GET / injects matching ?v=<sha8> into modulepreload, script src, and hero image.
+        let (h_idx, b_idx) = raw_get("/", "gzip, deflate, br, zstd", None);
+        assert!(h_idx.contains("200 OK"), "{h_idx}");
+        assert_eq!(header_value(&h_idx, "Content-Encoding").as_deref(), Some("br"));
+        assert_eq!(header_value(&h_idx, "Cache-Control").as_deref(), Some("no-cache"));
+        let idx_etag = header_value(&h_idx, "ETag").expect("index ETag");
+        assert!(idx_etag.ends_with("-br6\""), "{idx_etag}");
+        let mut idx_html = String::new();
+        brotli::Decompressor::new(&b_idx[..], 4096)
+            .read_to_string(&mut idx_html)
+            .unwrap();
+        assert!(idx_html.contains(&format!("href=\"./dist/entry.js?v={entry_short1}\"")), "{idx_html}");
+        assert!(idx_html.contains(&format!("entry.src = './dist/entry.js?v={entry_short1}'")), "{idx_html}");
+        assert!(idx_html.contains(&format!("src=\"./dist/hero-station.webp?v={hero_short}\"")), "{idx_html}");
+
+        // 2. Conditional GET / with exact -br6 ETag returns 304 Not Modified.
+        let (h_idx_304, b_idx_304) = raw_get("/", "gzip, deflate, br, zstd", Some(&idx_etag));
+        assert!(h_idx_304.contains("304 Not Modified"), "{h_idx_304}");
+        assert!(b_idx_304.is_empty());
+
+        // 3. Unversioned /dist/entry.js stays no-cache with exact -br6 ETag.
+        let (h_js, b_js) = raw_get("/dist/entry.js", "gzip, deflate, br, zstd", None);
+        assert!(h_js.contains("200 OK"), "{h_js}");
+        assert_eq!(header_value(&h_js, "Content-Encoding").as_deref(), Some("br"));
+        assert_eq!(header_value(&h_js, "Cache-Control").as_deref(), Some("no-cache"));
+        let js_etag = header_value(&h_js, "ETag").expect("entry.js ETag");
+        assert_eq!(js_etag, format!("\"{entry_sha1}-br6\""));
+        let mut decoded_js = String::new();
+        brotli::Decompressor::new(&b_js[..], 4096)
+            .read_to_string(&mut decoded_js)
+            .unwrap();
+        assert_eq!(decoded_js, entry_v1);
+
+        // 4. Conditional GET /dist/entry.js with exact returned -br6 ETag returns 304.
+        let (h_js_304, b_js_304) =
+            raw_get("/dist/entry.js", "gzip, deflate, br, zstd", Some(&js_etag));
+        assert!(h_js_304.contains("304 Not Modified"), "{h_js_304}");
+        assert_eq!(header_value(&h_js_304, "ETag").as_deref(), Some(js_etag.as_str()));
+        assert!(b_js_304.is_empty());
+
+        // 5. Versioned /dist/entry.js?v=<matching_sha8> gets immutable 1-year Cache-Control.
+        let (h_js_imm, _) = raw_get(
+            &format!("/dist/entry.js?v={entry_short1}"),
+            "gzip, deflate, br, zstd",
+            None,
+        );
+        assert!(h_js_imm.contains("200 OK"), "{h_js_imm}");
+        assert_eq!(
+            header_value(&h_js_imm, "Cache-Control").as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // 6. Mismatched ?v= stays no-cache so stale URLs cannot poison caches.
+        let (h_js_stale, _) = raw_get("/dist/entry.js?v=00000000", "gzip, deflate, br, zstd", None);
+        assert!(h_js_stale.contains("200 OK"), "{h_js_stale}");
+        assert_eq!(header_value(&h_js_stale, "Cache-Control").as_deref(), Some("no-cache"));
+
+        // 7. Unversioned /dist/hero-station.webp returns identity ETag and 304 on exact match.
+        let (h_hero, b_hero) = raw_get("/dist/hero-station.webp", "gzip, deflate, br, zstd", None);
+        assert!(h_hero.contains("200 OK"), "{h_hero}");
+        assert_eq!(header_value(&h_hero, "Content-Encoding"), None);
+        assert_eq!(header_value(&h_hero, "Cache-Control").as_deref(), Some("no-cache"));
+        let hero_etag = header_value(&h_hero, "ETag").expect("hero ETag");
+        assert_eq!(hero_etag, format!("\"{hero_sha}\""));
+        assert_eq!(b_hero, hero_bytes);
+
+        // 8. Conditional GET /dist/hero-station.webp with exact ETag returns 304.
+        let (h_hero_304, b_hero_304) =
+            raw_get("/dist/hero-station.webp", "gzip, deflate, br, zstd", Some(&hero_etag));
+        assert!(h_hero_304.contains("304 Not Modified"), "{h_hero_304}");
+        assert!(b_hero_304.is_empty());
+
+        // 9. Versioned /dist/hero-station.webp?v=<matching_sha8> gets immutable Cache-Control.
+        let (h_hero_imm, _) = raw_get(
+            &format!("/dist/hero-station.webp?v={hero_short}"),
+            "gzip, deflate, br, zstd",
+            None,
+        );
+        assert!(h_hero_imm.contains("200 OK"), "{h_hero_imm}");
+        assert_eq!(
+            header_value(&h_hero_imm, "Cache-Control").as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // 10 & 11. Updating entry.js invalidates both /dist/entry.js and rendered /?v=...
+        let entry_v2 = "export const version = 2; // refreshed\n".repeat(72);
+        let entry_sha2 = http_asset::digest(entry_v2.as_bytes());
+        let entry_short2 = &entry_sha2[..8];
+        std::fs::write(dist.join("entry.js"), &entry_v2).unwrap();
+        http_asset::invalidate();
+
+        let (h_idx2, b_idx2) = raw_get("/", "identity", None);
+        assert!(h_idx2.contains("200 OK"), "{h_idx2}");
+        let idx_html2 = String::from_utf8(b_idx2).unwrap();
+        assert!(idx_html2.contains(&format!("href=\"./dist/entry.js?v={entry_short2}\"")), "{idx_html2}");
+
+        let (h_js2, b_js2) = raw_get("/dist/entry.js", "identity", Some(&js_etag));
+        assert!(h_js2.contains("200 OK"), "{h_js2}");
+        assert_eq!(String::from_utf8(b_js2).unwrap(), entry_v2);
+
         worker.join().unwrap();
     }
 }

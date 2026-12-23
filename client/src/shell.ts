@@ -3096,6 +3096,8 @@ let ending: 'refused' | 'bridge_busy' | 'reboot' | 'replaced' | null = null;
 let gateway = false;
 let socketClosed = false;
 let joinedBoot: number | null = null;
+let joinedBootFreshAt = 0;
+let loginStatusBootAt = 0;
 let bootProbe: AbortController | undefined;
 const RECOVERY_ATTEMPT_KEY = 'dmrun-recoveryAttempt';
 let stopWarm: (()=>void) | undefined;
@@ -3107,12 +3109,18 @@ let recoveryStatus: RecoverySnapshot | undefined;
 let banner: { key: TextKey; detail?: string; action?: { key: TextKey; run: () => void } } | undefined;
 
 function rememberBoot() {
-  bootProbe?.abort();
+  if (bootProbe && !bootProbe.signal.aborted) return;
+  if (joinedBoot !== null && Date.now() - joinedBootFreshAt <= 5000) return;
   const controller = new AbortController();
   bootProbe = controller;
   void probeStatus({ signal: controller.signal }).then(({ boot }) => {
-    if (bootProbe === controller && boot !== null) joinedBoot = boot;
-  }).catch(() => {});
+    if (bootProbe === controller && boot !== null) {
+      joinedBoot = boot;
+      joinedBootFreshAt = Date.now();
+    }
+  }).catch(() => {}).finally(() => {
+    if (bootProbe === controller) bootProbe = undefined;
+  });
 }
 
 function cancelRecovery() {
@@ -3220,6 +3228,8 @@ export function nameRefused(name: string, reason: string, message?: string) {
   ending = reason === 'bridge_busy' ? 'bridge_busy' : 'refused';
   clearTimeout(entryNotice);
   bootProbe?.abort();
+  bootProbe = undefined;
+  joinedBootFreshAt = 0;
   cancelRecovery();
   const refusal = refusalMessage(reason);
   if (reason === 'bridge_busy') {
@@ -3241,6 +3251,8 @@ export function serverRebooting(msg: RebootMsg = {t:'reboot'}, reconnect?: (prev
   ending = 'reboot';
   clearTimeout(entryNotice);
   bootProbe?.abort();
+  bootProbe = undefined;
+  joinedBootFreshAt = 0;
   state = 'rebooting';
   protectGameExit(false);
   const cold = () => beginRecovery(gateway ? 'gateway_reboot' : 'rebooting', 'rebooting');
@@ -3268,6 +3280,8 @@ export function replacedElsewhere(name: string) {
   ending = 'replaced';
   clearTimeout(entryNotice);
   bootProbe?.abort();
+  bootProbe = undefined;
+  joinedBootFreshAt = 0;
   cancelRecovery();
   banner = { key: 'replaced', action: { key: 'playHere', run: () => rejoin(name) } };
   updateConnection('replaced');
@@ -3319,6 +3333,8 @@ function backToLogin() {
   clearTimeout(entryNotice);
   cancelRecovery();
   bootProbe?.abort();
+  bootProbe = undefined;
+  joinedBootFreshAt = 0;
   try {
     sessionStorage.removeItem('dmrun-rejoin');
     sessionStorage.removeItem(RECOVERY_ATTEMPT_KEY);
@@ -3366,6 +3382,7 @@ export function connection(name: string, next: 'connecting' | 'connected' | 'dis
     protectGameExit(false);
     clearTimeout(entryNotice);
     bootProbe?.abort();
+    bootProbe = undefined;
     if (ending === 'replaced' || ending === 'refused') return;
     if (ending === 'bridge_busy') beginRecovery('bridge_busy', 'bridgeBusy');
     else if (ending !== 'reboot') {
@@ -3833,6 +3850,7 @@ function pollLoginStatus(controller: AbortController) {
       const result = await probeStatus({ signal: controller.signal });
       if (controller.signal.aborted) return;
       loginStatus = result;
+      if (result.boot !== null) loginStatusBootAt = Date.now();
       loginClosed = result.admissionOpen === false;
     } catch {
       if (controller.signal.aborted) return;
@@ -4424,6 +4442,7 @@ export function enterReplay(name: string) {
 /** Switch from the login screen to the game layout. */
 export function enterGame() {
   joinedBoot = loginStatus?.boot ?? null;
+  joinedBootFreshAt = joinedBoot !== null ? loginStatusBootAt : 0;
   autoEntry = undefined;
   loginPoll?.abort();
   const overlay = $('login');

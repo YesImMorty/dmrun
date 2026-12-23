@@ -2,7 +2,9 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::SystemTime;
 #[cfg(unix)]
 use std::time::UNIX_EPOCH;
 
@@ -290,8 +292,287 @@ impl ByteCache {
 
 static ENCODED: LazyLock<Mutex<ByteCache>> =
     LazyLock::new(|| Mutex::new(ByteCache::new(4096, 64 * 1024 * 1024)));
-pub(super) fn invalidate() { ENCODED.lock().unwrap().clear(); }
 const MAX_CACHE_INPUT: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+
+    fn synthetic(len: usize) -> Self {
+        Self {
+            len: len as u64,
+            modified: None,
+            #[cfg(unix)]
+            dev: 0,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            ctime: 0,
+            #[cfg(unix)]
+            ctime_nsec: 0,
+        }
+    }
+}
+
+pub(super) struct CachedStaticFile {
+    stamp: FileStamp,
+    pub(super) raw: Arc<[u8]>,
+    pub(super) sha256: String,
+    br6: RwLock<Option<Arc<[u8]>>>,
+    gz1: RwLock<Option<Arc<[u8]>>>,
+}
+
+impl CachedStaticFile {
+    fn new(stamp: FileStamp, raw: Arc<[u8]>, sha256: String) -> Self {
+        Self {
+            stamp,
+            raw,
+            sha256,
+            br6: RwLock::new(None),
+            gz1: RwLock::new(None),
+        }
+    }
+
+    fn from_bytes(raw: Vec<u8>) -> Self {
+        let sha256 = digest(&raw);
+        let stamp = FileStamp::synthetic(raw.len());
+        Self::new(stamp, raw.into(), sha256)
+    }
+
+    fn version_prefix(&self, len: usize) -> &str {
+        &self.sha256[..self.sha256.len().min(len)]
+    }
+
+    fn encoded(&self, encoding: Encoding, quality: u32) -> io::Result<Arc<[u8]>> {
+        let slot = match encoding {
+            Encoding::Brotli if quality == 6 => &self.br6,
+            Encoding::Gzip => &self.gz1,
+            _ => return encode_slice(&self.raw, encoding, quality).map(Arc::from),
+        };
+        if let Some(hit) = slot.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Ok(hit.clone());
+        }
+        let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref() {
+            return Ok(hit.clone());
+        }
+        let data: Arc<[u8]> = encode_slice(&self.raw, encoding, quality)?.into();
+        *guard = Some(data.clone());
+        Ok(data)
+    }
+}
+
+fn encode_slice(raw: &[u8], encoding: Encoding, quality: u32) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    match encoding {
+        Encoding::Identity => data.extend_from_slice(raw),
+        Encoding::Gzip => {
+            GzEncoder::new(raw, Compression::fast()).read_to_end(&mut data)?;
+        }
+        Encoding::Brotli => {
+            brotli::CompressorReader::new(raw, 16 * 1024, quality, 20).read_to_end(&mut data)?;
+        }
+    }
+    Ok(data)
+}
+
+struct StaticFileCache {
+    entries: lru::LruCache<PathBuf, Arc<CachedStaticFile>>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl StaticFileCache {
+    fn new(entries: usize, limit: usize) -> Self {
+        Self {
+            entries: lru::LruCache::new(NonZeroUsize::new(entries).unwrap()),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn get(&mut self, path: &Path, stamp: &FileStamp) -> Option<Arc<CachedStaticFile>> {
+        if self.entries.peek(path).is_some_and(|e| e.stamp == *stamp) {
+            return self.entries.get(path).cloned();
+        }
+        if let Some(stale) = self.entries.pop(path) {
+            self.bytes = self.bytes.saturating_sub(stale.raw.len());
+        }
+        None
+    }
+
+    fn insert(&mut self, path: PathBuf, entry: Arc<CachedStaticFile>) {
+        let len = entry.raw.len();
+        if len > self.limit {
+            return;
+        }
+        if let Some(previous) = self.entries.pop(&path) {
+            self.bytes = self.bytes.saturating_sub(previous.raw.len());
+        }
+        while self.bytes + len > self.limit || self.entries.len() == self.entries.cap().get() {
+            if let Some((_, evicted)) = self.entries.pop_lru() {
+                self.bytes = self.bytes.saturating_sub(evicted.raw.len());
+            } else {
+                break;
+            }
+        }
+        self.bytes += len;
+        self.entries.put(path, entry);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RenderedIndexKey {
+    path: PathBuf,
+    index_sha: String,
+    has_cdn: bool,
+    entry_v: Option<String>,
+    hero_v: Option<String>,
+}
+
+static STATIC_FILES: LazyLock<Mutex<StaticFileCache>> =
+    LazyLock::new(|| Mutex::new(StaticFileCache::new(128, 32 * 1024 * 1024)));
+static RENDERED_INDEX: LazyLock<Mutex<lru::LruCache<RenderedIndexKey, Arc<CachedStaticFile>>>> =
+    LazyLock::new(|| Mutex::new(lru::LruCache::new(NonZeroUsize::new(8).unwrap())));
+
+pub(super) fn invalidate() {
+    ENCODED.lock().unwrap().clear();
+    STATIC_FILES.lock().unwrap().clear();
+    RENDERED_INDEX.lock().unwrap().clear();
+}
+
+pub(super) fn load_static_file(path: &Path) -> Option<Arc<CachedStaticFile>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = FileStamp::from_metadata(&meta);
+    if let Some(hit) = STATIC_FILES.lock().unwrap().get(path, &stamp) {
+        return Some(hit);
+    }
+    singleflight(&format!("static:{}", path.display()), || {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let stamp = FileStamp::from_metadata(&meta);
+        if let Some(hit) = STATIC_FILES.lock().unwrap().get(path, &stamp) {
+            return Some(hit);
+        }
+        let mut file = File::open(path).ok()?;
+        let open_meta = file.metadata().ok()?;
+        if !open_meta.is_file() {
+            return None;
+        }
+        let open_stamp = FileStamp::from_metadata(&open_meta);
+        let mut raw = Vec::with_capacity(open_stamp.len.min(MAX_CACHE_INPUT as u64) as usize);
+        file.read_to_end(&mut raw).ok()?;
+        let after_stamp = FileStamp::from_metadata(&file.metadata().ok()?);
+        let sha256 = digest(&raw);
+        let entry = Arc::new(CachedStaticFile::new(open_stamp.clone(), raw.into(), sha256));
+        if open_stamp == after_stamp && entry.raw.len() <= MAX_CACHE_INPUT {
+            STATIC_FILES.lock().unwrap().insert(path.to_path_buf(), entry.clone());
+        }
+        Some(entry)
+    })
+}
+
+pub(super) fn load_rendered_index(client_dir: &Path, has_cdn: bool) -> Option<Arc<CachedStaticFile>> {
+    let index_path = client_dir.join("index.html");
+    let index = load_static_file(&index_path)?;
+    let entry_v = load_static_file(&client_dir.join("dist").join("entry.js"))
+        .map(|entry| entry.version_prefix(8).to_owned());
+    let hero_v = load_static_file(&client_dir.join("dist").join("hero-station.webp"))
+        .map(|hero| hero.version_prefix(8).to_owned());
+    let key = RenderedIndexKey {
+        path: index_path,
+        index_sha: index.sha256.clone(),
+        has_cdn,
+        entry_v: entry_v.clone(),
+        hero_v: hero_v.clone(),
+    };
+    if let Some(hit) = RENDERED_INDEX.lock().unwrap().get(&key).cloned() {
+        return Some(hit);
+    }
+    let rendered = match std::str::from_utf8(&index.raw) {
+        Ok(text) => {
+            let mut html = if has_cdn {
+                if let Some(pos) = text.find("<head>") {
+                    let mut out = String::with_capacity(text.len() + 64);
+                    out.push_str(&text[..pos + 6]);
+                    out.push_str("<meta name=dmrun-asset-cdn>");
+                    out.push_str(&text[pos + 6..]);
+                    out
+                } else {
+                    text.to_owned()
+                }
+            } else {
+                text.to_owned()
+            };
+            if let Some(v) = entry_v.as_deref() {
+                html = html
+                    .replace("./dist/entry.js\"", &format!("./dist/entry.js?v={v}\""))
+                    .replace("./dist/entry.js'", &format!("./dist/entry.js?v={v}'"));
+            }
+            if let Some(v) = hero_v.as_deref() {
+                html = html
+                    .replace("./dist/hero-station.webp\"", &format!("./dist/hero-station.webp?v={v}\""))
+                    .replace("./dist/hero-station.webp'", &format!("./dist/hero-station.webp?v={v}'"));
+            }
+            html.into_bytes()
+        }
+        Err(_) => {
+            let mut page = index.raw.to_vec();
+            if has_cdn {
+                if let Some(head) = page.windows(6).position(|tag| tag == b"<head>") {
+                    page.splice(head + 6..head + 6, b"<meta name=dmrun-asset-cdn>".iter().copied());
+                }
+            }
+            page
+        }
+    };
+    let entry = Arc::new(CachedStaticFile::from_bytes(rendered));
+    RENDERED_INDEX.lock().unwrap().put(key, entry.clone());
+    Some(entry)
+}
 
 fn encoded_body(
     body: ResponseBox,
@@ -345,6 +626,120 @@ pub(super) fn cached_bytes(
     respond_representation(req, shared_body(data), mime, version, false, Some(cache_control));
 }
 
+fn is_compressible(raw_pixels: bool, mime: &str) -> bool {
+    raw_pixels
+        || mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/javascript"
+                | "application/json"
+                | "image/svg+xml"
+                | "font/ttf"
+                | "font/otf"
+                | "application/font-sfnt"
+        )
+}
+
+fn matching_dist_version_query(url: &str, path: &str, version: &str) -> bool {
+    if !path.starts_with("/dist/") {
+        return false;
+    }
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    let v = super::query_param(query, "v");
+    (8..=64).contains(&v.len())
+        && v.bytes().all(|b| b.is_ascii_hexdigit())
+        && version.len() >= v.len()
+        && version.as_bytes()[..v.len()].eq_ignore_ascii_case(v.as_bytes())
+}
+
+fn cache_policy_for<'a>(
+    url: &str,
+    path: &str,
+    version: &str,
+    cache_control: Option<&'a str>,
+) -> &'a str {
+    if matching_dist_version_query(url, path, version) {
+        "public, max-age=31536000, immutable"
+    } else if url.contains("?v=") {
+        "no-cache"
+    } else {
+        cache_control.unwrap_or_else(|| policy(&super::path_decode(path), version))
+    }
+}
+
+fn matches_if_none_match(req: &Request, etag: &str) -> bool {
+    req.headers()
+        .iter()
+        .filter(|h| h.field.equiv("If-None-Match"))
+        .flat_map(|h| h.value.as_str().split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+}
+
+pub(super) fn respond_static(req: Request, entry: &CachedStaticFile, mime: &str) {
+    let path = req.url().split('?').next().unwrap_or("/");
+    let compressible = is_compressible(false, mime);
+    let quality = if entry.raw.len() <= MAX_CACHE_INPUT { 6 } else { 4 };
+    let Some(encoding) = negotiate(&req, compressible, true) else {
+        let _ = req.respond(super::empty_cors(406).with_header(header("Vary", "Accept-Encoding")));
+        return;
+    };
+    let etag = format!("\"{}{}\"", entry.sha256, encoding.suffix(quality));
+    let cache_policy = cache_policy_for(req.url(), path, &entry.sha256, None);
+    let mut headers = vec![
+        header("Content-Type", mime),
+        header("ETag", &etag),
+        header("Cache-Control", cache_policy),
+        header("Access-Control-Allow-Origin", "*"),
+    ];
+    if compressible {
+        headers.push(header("Vary", "Accept-Encoding"));
+    }
+    if encoding != Encoding::Identity {
+        headers.push(header("Content-Encoding", encoding.name()));
+    }
+    if matches_if_none_match(&req, &etag)
+        && matches!(
+            req.method(),
+            tiny_http::Method::Get | tiny_http::Method::Head
+        )
+    {
+        let _ = req.respond(Response::new(304.into(), headers, io::empty(), None, None));
+        return;
+    }
+    if encoding == Encoding::Identity {
+        let len = entry.raw.len();
+        let _ = req.respond(Response::new(
+            200.into(),
+            headers,
+            io::Cursor::new(entry.raw.clone()),
+            Some(len),
+            None,
+        ));
+    } else if entry.raw.len() <= MAX_CACHE_INPUT {
+        match entry.encoded(encoding, quality) {
+            Ok(encoded) => {
+                let len = encoded.len();
+                let _ = req.respond(Response::new(
+                    200.into(),
+                    headers,
+                    io::Cursor::new(encoded),
+                    Some(len),
+                    None,
+                ));
+            }
+            Err(_) => {
+                let _ = req.respond(super::empty_cors(500));
+            }
+        }
+    } else {
+        let reader = encoding.reader(shared_body(entry.raw.clone()), quality);
+        let _ = req.respond(Response::new(200.into(), headers, reader, None, None));
+    }
+}
+
 fn respond_representation(
     req: Request,
     body: ResponseBox,
@@ -355,17 +750,7 @@ fn respond_representation(
 ) {
     let path = req.url().split('?').next().unwrap_or("/");
     let raw_pixels = path.starts_with("/rgba/");
-    let compressible = raw_pixels
-        || mime.starts_with("text/")
-        || matches!(
-            mime,
-            "application/javascript"
-                | "application/json"
-                | "image/svg+xml"
-                | "font/ttf"
-                | "font/otf"
-                | "application/font-sfnt"
-        );
+    let compressible = is_compressible(raw_pixels, mime);
     let quality = if raw_pixels
         || matches!(path, "/status" | "/meta-batch")
         || !body.data_length().is_some_and(|len| len <= MAX_CACHE_INPUT)
@@ -380,11 +765,7 @@ fn respond_representation(
     };
     let etag = format!("\"{version}{}\"", encoding.suffix(quality));
     let mut headers = body.headers().to_vec();
-    let cache_policy = if req.url().contains("?v=") {
-        "no-cache"
-    } else {
-        cache_control.unwrap_or_else(|| policy(&super::path_decode(path), version))
-    };
+    let cache_policy = cache_policy_for(req.url(), path, version, cache_control);
     headers.extend([
         header("Content-Type", mime),
         header("ETag", &etag),
@@ -399,14 +780,7 @@ fn respond_representation(
     if encoding != Encoding::Identity {
         headers.push(header("Content-Encoding", encoding.name()));
     }
-    let matches = req
-        .headers()
-        .iter()
-        .filter(|h| h.field.equiv("If-None-Match"))
-        .flat_map(|h| h.value.as_str().split(','))
-        .map(str::trim)
-        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag);
-    if matches
+    if matches_if_none_match(&req, &etag)
         && matches!(
             req.method(),
             tiny_http::Method::Get | tiny_http::Method::Head
@@ -569,5 +943,75 @@ mod tests {
         );
         assert_eq!(policy("/status", "sample"), "no-cache");
         assert_eq!(policy("/dist/main.js", "sample"), "no-cache");
+    }
+
+    #[test]
+    fn static_file_cache_reuses_raw_and_precompressed_bytes_and_refreshes_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("entry.js");
+        let v1 = "console.log('hello dmrun');".repeat(64);
+        std::fs::write(&file, &v1).unwrap();
+
+        let first = load_static_file(&file).unwrap();
+        let second = load_static_file(&file).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.sha256, digest(v1.as_bytes()));
+
+        let br1 = first.encoded(Encoding::Brotli, 6).unwrap();
+        let br2 = second.encoded(Encoding::Brotli, 6).unwrap();
+        assert!(Arc::ptr_eq(&br1, &br2));
+        let mut decoded = String::new();
+        brotli::Decompressor::new(&br1[..], 4096)
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, v1);
+
+        let gz1 = first.encoded(Encoding::Gzip, 1).unwrap();
+        let gz2 = second.encoded(Encoding::Gzip, 1).unwrap();
+        assert!(Arc::ptr_eq(&gz1, &gz2));
+
+        let v2 = "console.log('updated bundle v2');".repeat(80);
+        std::fs::write(&file, &v2).unwrap();
+        let third = load_static_file(&file).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.sha256, digest(v2.as_bytes()));
+
+        invalidate();
+        let fourth = load_static_file(&file).unwrap();
+        assert!(!Arc::ptr_eq(&third, &fourth));
+        assert_eq!(fourth.sha256, third.sha256);
+    }
+
+    #[test]
+    fn dist_version_query_grants_immutable_only_when_hash_prefix_matches() {
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            cache_policy_for("/dist/entry.js?v=01234567", "/dist/entry.js", sha, None),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            cache_policy_for("/dist/entry.js?v=0123456789ABCDEF", "/dist/entry.js", sha, None),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            cache_policy_for("/dist/entry.js?v=deadbeef", "/dist/entry.js", sha, None),
+            "no-cache"
+        );
+        assert_eq!(
+            cache_policy_for("/dist/entry.js?v=0123456", "/dist/entry.js", sha, None),
+            "no-cache"
+        );
+        assert_eq!(
+            cache_policy_for("/dist/entry.js", "/dist/entry.js", sha, None),
+            "no-cache"
+        );
+        assert_eq!(
+            cache_policy_for("/skin?v=01234567", "/skin", sha, None),
+            "no-cache"
+        );
+        assert_eq!(
+            cache_policy_for("/rsc/icons/a.dmi?v=2", "/rsc/icons/a.dmi", sha, None),
+            "no-cache"
+        );
     }
 }

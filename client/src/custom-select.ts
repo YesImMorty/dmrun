@@ -312,14 +312,28 @@ function shouldSkipSelect(selectEl: HTMLSelectElement): boolean {
 }
 
 function ensureClientStyles(doc: Document): void {
-  const win = doc.defaultView;
-  if (!doc.head || !win || typeof win.getComputedStyle !== 'function') return;
+  if (!doc.head || !doc.defaultView || typeof doc.createElement !== 'function') return;
   if (doc.getElementById(FALLBACK_STYLE_ID)) return;
-  try {
-    const marker = win.getComputedStyle(doc.documentElement).getPropertyValue('--dm-cselect-css').trim();
-    if (marker === '1') return;
-  } catch {
+  if (
+    doc.documentElement?.hasAttribute?.('data-dm-cselect-css') ||
+    doc.querySelector?.('style[data-dm-client-styles]')
+  ) {
     return;
+  }
+  // Standalone Web Launcher (`style.css`) and Native Shell (`native-shell.css`) bundle `custom-select.css`.
+  if (
+    doc.body?.hasAttribute?.('data-launcher-mode') ||
+    doc.body?.hasAttribute?.('data-native-mode')
+  ) {
+    return;
+  }
+  // Check existing inline <style> blocks without calling `getComputedStyle`, which would
+  // force a synchronous RecalcStyle + Layout flush right after boot injects game styles.
+  if (typeof doc.querySelectorAll === 'function') {
+    const styles = doc.querySelectorAll('style');
+    for (let i = 0; i < styles.length; i++) {
+      if (styles[i]?.textContent?.includes('--dm-cselect-css')) return;
+    }
   }
   const style = doc.createElement('style');
   style.id = FALLBACK_STYLE_ID;
