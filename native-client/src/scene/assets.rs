@@ -21,6 +21,10 @@ const MAX_RETRY_BACKOFF_MS: u64 = 30_000;
 /// Maximum concurrent HTTP requests issued by `AssetManager` (sprites + fonts combined)
 /// so burst loads reuse keep-alive connections instead of opening 30+ parallel sockets.
 const MAX_CONCURRENT_ASSET_HTTP: usize = 4;
+/// Maximum helper threads used by `std::thread::scope` when parallel-decoding an HTTP sprite batch.
+const MAX_BATCH_DECODE_THREADS: usize = 4;
+/// Bounded queue depth for asynchronous background disk-cache writes (`DiskWriteQueue`).
+const MAX_DISK_WRITE_QUEUE: usize = 256;
 
 /// Default persistent on-disk cache budget for sprites & fonts (`<cache_dir>/dmrun-assets/`).
 const MAX_ASSET_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024;
@@ -64,6 +68,35 @@ fn contains_hex_content_hash(path: &str) -> bool {
     })
 }
 
+fn is_windows_defender_rename_error(raw_os_error: Option<i32>) -> bool {
+    matches!(raw_os_error, Some(5) | Some(32))
+}
+
+fn rename_atomic_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut last_err = None;
+        for attempt in 0..=3 {
+            match fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let retryable = is_windows_defender_rename_error(e.raw_os_error());
+                    last_err = Some(e);
+                    if !retryable || attempt == 3 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(tmp, dst)
+    }
+}
+
 /// Bounded, crash-safe persistent on-disk raw-byte cache shared by `AssetManager`
 /// (`<cache_dir>/dmrun-assets/`, 512 MiB) and `AudioHost` (`<cache_dir>/dmrun-audio/`, 256 MiB).
 ///
@@ -76,6 +109,8 @@ pub(crate) struct DiskCache {
     written_since_prune: AtomicU64,
     pruning: AtomicBool,
     initial_prune_scheduled: AtomicBool,
+    created_dirs: Mutex<HashSet<PathBuf>>,
+    invalidation_epoch: AtomicU64,
 }
 
 impl DiskCache {
@@ -104,7 +139,23 @@ impl DiskCache {
             written_since_prune: AtomicU64::new(0),
             pruning: AtomicBool::new(false),
             initial_prune_scheduled: AtomicBool::new(false),
+            created_dirs: Mutex::new(HashSet::new()),
+            invalidation_epoch: AtomicU64::new(0),
         }
+    }
+
+    fn ensure_dir(&self, dir: &Path) -> std::io::Result<()> {
+        if self.created_dirs.lock().contains(dir) {
+            return Ok(());
+        }
+        fs::create_dir_all(dir)?;
+        self.created_dirs.lock().insert(dir.to_path_buf());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_dir_count(&self) -> usize {
+        self.created_dirs.lock().len()
     }
 
     /// Canonicalize a server base URL while stripping userinfo, query tokens, and fragments.
@@ -203,7 +254,7 @@ impl DiskCache {
             return false;
         }
         let dir = self.server_dir(base_url);
-        if fs::create_dir_all(&dir).is_err() {
+        if self.ensure_dir(&dir).is_err() {
             return false;
         }
         let final_path = self.entry_path(base_url, kind, raw_path);
@@ -215,11 +266,20 @@ impl DiskCache {
             .unwrap_or("asset");
         let tmp_path = dir.join(format!("{file_name}.{pid}.{seq}.tmp"));
 
-        if fs::write(&tmp_path, bytes).is_err() {
+        let write_ok = match fs::write(&tmp_path, bytes) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Directory was removed externally; refresh cache entry and retry once.
+                self.created_dirs.lock().remove(&dir);
+                self.ensure_dir(&dir).is_ok() && fs::write(&tmp_path, bytes).is_ok()
+            }
+            Err(_) => false,
+        };
+        if !write_ok {
             let _ = fs::remove_file(&tmp_path);
             return false;
         }
-        if fs::rename(&tmp_path, &final_path).is_err() {
+        if rename_atomic_file(&tmp_path, &final_path).is_err() {
             let _ = fs::remove_file(&tmp_path);
             return false;
         }
@@ -231,12 +291,15 @@ impl DiskCache {
     }
 
     pub(crate) fn remove(&self, base_url: &str, kind: &str, raw_path: &str) {
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         let path = self.entry_path(base_url, kind, raw_path);
         let _ = fs::remove_file(path);
     }
 
     pub(crate) fn remove_server(&self, base_url: &str) {
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         let dir = self.server_dir(base_url);
+        self.created_dirs.lock().remove(&dir);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -351,7 +414,9 @@ impl DiskCache {
             }
             for dir in subdirs {
                 // `remove_dir` only removes empty directories; ignore non-empty errors.
-                let _ = fs::remove_dir(dir);
+                if fs::remove_dir(&dir).is_ok() {
+                    self.created_dirs.lock().remove(&dir);
+                }
             }
         }
     }
@@ -506,6 +571,119 @@ impl AssetCacheInner {
 /// on-disk caching, same-server reconnect RAM retention, bounded HTTP concurrency (max 4),
 /// shared keep-alive HTTP pooling, LRU memory budgeting, exponential retry backoff, live
 /// `ReloadAssets` invalidation, in-flight deduplication, and monotonic revision tracking.
+enum DiskWriteMsg {
+    Write {
+        base_url: String,
+        kind: &'static str,
+        raw_path: String,
+        is_cache_endpoint: bool,
+        bytes: Vec<u8>,
+        epoch: u64,
+        rt: tokio::runtime::Handle,
+    },
+    #[cfg(test)]
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+/// Bounded asynchronous disk-cache writer so HTTP batch decoding publishes textures to GPU
+/// immediately without waiting for 32 NTFS `.tmp` + `rename` + Windows Defender scans.
+struct DiskWriteQueue {
+    disk: Arc<DiskCache>,
+    tx: Mutex<Option<std::sync::mpsc::SyncSender<DiskWriteMsg>>>,
+}
+
+impl DiskWriteQueue {
+    fn new(disk: Arc<DiskCache>) -> Self {
+        Self {
+            disk,
+            tx: Mutex::new(None),
+        }
+    }
+
+    fn sender(&self) -> Option<std::sync::mpsc::SyncSender<DiskWriteMsg>> {
+        let mut guard = self.tx.lock();
+        if let Some(tx) = guard.as_ref() {
+            return Some(tx.clone());
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DiskWriteMsg>(MAX_DISK_WRITE_QUEUE);
+        let disk = Arc::clone(&self.disk);
+        let spawned = std::thread::Builder::new()
+            .name("dmrun-asset-disk-writer".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        DiskWriteMsg::Write {
+                            base_url,
+                            kind,
+                            raw_path,
+                            is_cache_endpoint,
+                            bytes,
+                            epoch,
+                            rt,
+                        } => {
+                            if disk.invalidation_epoch.load(Ordering::Acquire) != epoch {
+                                continue;
+                            }
+                            if disk.put(&base_url, kind, &raw_path, is_cache_endpoint, &bytes) {
+                                disk.maybe_schedule_prune(&rt, false);
+                            }
+                        }
+                        #[cfg(test)]
+                        DiskWriteMsg::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        if spawned.is_ok() {
+            *guard = Some(tx.clone());
+            Some(tx)
+        } else {
+            None
+        }
+    }
+
+    fn enqueue(
+        &self,
+        base_url: String,
+        kind: &'static str,
+        raw_path: String,
+        is_cache_endpoint: bool,
+        bytes: Vec<u8>,
+        rt: tokio::runtime::Handle,
+    ) {
+        if bytes.is_empty()
+            || bytes.len() > MAX_SINGLE_DISK_CACHE_FILE_BYTES
+            || !DiskCache::is_cacheable(is_cache_endpoint, &raw_path)
+        {
+            return;
+        }
+        let epoch = self.disk.invalidation_epoch.load(Ordering::Acquire);
+        if let Some(tx) = self.sender() {
+            let _ = tx.try_send(DiskWriteMsg::Write {
+                base_url,
+                kind,
+                raw_path,
+                is_cache_endpoint,
+                bytes,
+                epoch,
+                rt,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn flush(&self) {
+        let maybe_tx = self.tx.lock().clone();
+        if let Some(tx) = maybe_tx {
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            if tx.send(DiskWriteMsg::Flush(done_tx)).is_ok() {
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AssetManager {
     inner: Arc<RwLock<AssetCacheInner>>,
@@ -516,6 +694,7 @@ pub struct AssetManager {
     http: HttpClient,
     http_sem: Arc<Semaphore>,
     disk_cache: Option<Arc<DiskCache>>,
+    disk_writer: Option<Arc<DiskWriteQueue>>,
 }
 
 impl Default for AssetManager {
@@ -544,6 +723,9 @@ impl AssetManager {
 
     fn with_disk_cache_inner(capacity: usize, disk_cache: Option<Arc<DiskCache>>) -> Self {
         let cap = NonZeroUsize::new(capacity.max(16)).expect("non-zero cache capacity");
+        let disk_writer = disk_cache
+            .as_ref()
+            .map(|dc| Arc::new(DiskWriteQueue::new(Arc::clone(dc))));
         Self {
             inner: Arc::new(RwLock::new(AssetCacheInner {
                 attached_http_base: None,
@@ -564,6 +746,14 @@ impl AssetManager {
             http: HttpClient::new(),
             http_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ASSET_HTTP)),
             disk_cache,
+            disk_writer,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_disk_writes(&self) {
+        if let Some(writer) = &self.disk_writer {
+            writer.flush();
         }
     }
 
@@ -611,6 +801,7 @@ impl AssetManager {
         let ep_sprites = endpoint.clone();
         let sem_sprites = Arc::clone(&self.http_sem);
         let dc_sprites = self.disk_cache.clone();
+        let dw_sprites = self.disk_writer.clone();
         let rt_sprites = rt.clone();
 
         rt.spawn(async move {
@@ -645,6 +836,8 @@ impl AssetManager {
                 }
 
                 // Bound concurrent HTTP requests across sprites & fonts via shared Semaphore.
+                // The permit is dropped inside `load_batch_http_blocking` right after network
+                // bytes arrive — NEVER held across parallel CPU decoding or disk writes!
                 let Ok(permit) = Arc::clone(&sem_sprites).acquire_owned().await else {
                     break;
                 };
@@ -652,24 +845,20 @@ impl AssetManager {
                 let ep_cl = ep_sprites.clone();
                 let inner_cl = Arc::clone(&inner);
                 let rev_cl = Arc::clone(&revision);
-                let dc_cl = dc_sprites.clone();
+                let dw_cl = dw_sprites.clone();
                 let rt_cl = rt_sprites.clone();
 
                 tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    let should_prune = load_batch_http_blocking(
+                    load_batch_http_blocking(
                         &http_cl,
                         &ep_cl,
                         &missed,
                         &inner_cl,
                         &rev_cl,
-                        dc_cl.as_deref(),
+                        permit,
+                        dw_cl.as_deref(),
+                        &rt_cl,
                     );
-                    if should_prune {
-                        if let Some(dc) = dc_cl {
-                            dc.maybe_schedule_prune(&rt_cl, false);
-                        }
-                    }
                 });
             }
         });
@@ -680,6 +869,7 @@ impl AssetManager {
         let http_fonts = self.http.clone();
         let sem_fonts = Arc::clone(&self.http_sem);
         let dc_fonts = self.disk_cache.clone();
+        let dw_fonts = self.disk_writer.clone();
         let rt_fonts = rt.clone();
         rt.spawn(async move {
             while let Some(job) = font_rx.recv().await {
@@ -713,24 +903,20 @@ impl AssetManager {
                 let inner_cl = Arc::clone(&inner_fonts);
                 let rev_cl = Arc::clone(&revision_fonts);
                 let flag_cl = Arc::clone(&ready_fonts_flag);
-                let dc_cl = dc_fonts.clone();
+                let dw_cl = dw_fonts.clone();
                 let rt_cl = rt_fonts.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    let should_prune = load_font_http_blocking(
+                    load_font_http_blocking(
                         &http_cl,
                         &ep_cl,
                         job,
                         &inner_cl,
                         &rev_cl,
                         &flag_cl,
-                        dc_cl.as_deref(),
+                        permit,
+                        dw_cl.as_deref(),
+                        &rt_cl,
                     );
-                    if should_prune {
-                        if let Some(dc) = dc_cl {
-                            dc.maybe_schedule_prune(&rt_cl, false);
-                        }
-                    }
                 });
             }
         });
@@ -1155,8 +1341,10 @@ fn load_font_http_blocking(
     inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
     has_ready_fonts: &Arc<AtomicBool>,
-    disk: Option<&DiskCache>,
-) -> bool {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    disk_writer: Option<&DiskWriteQueue>,
+    rt: &tokio::runtime::Handle,
+) {
     // Track which endpoint supplied the bytes so `/cache/` fonts are only disk-cached if
     // content-hashed while `/rsc/` fonts (e.g. `fusion_pixel_12px_zh_hans.ttf`) are always cached.
     let fetched: Option<(Vec<u8>, &'static str, String, bool)> =
@@ -1178,42 +1366,50 @@ fn load_font_http_blocking(
                 },
             }
         };
+    // Release HTTP concurrency permit immediately once network transfer finishes!
+    drop(permit);
 
-    let mut should_prune = false;
-    if let Some((ref bytes, kind, ref cache_key, is_cache_ep)) = fetched {
-        if let Some(dc) = disk {
-            if dc.put(&endpoint.http_base, kind, cache_key, is_cache_ep, bytes) {
-                should_prune = true;
+    let disk_job = fetched.as_ref().map(|(bytes, kind, cache_key, is_cache_ep)| {
+        (bytes.clone(), *kind, cache_key.clone(), *is_cache_ep)
+    });
+
+    {
+        let mut guard = inner.write();
+        if guard.attached_http_base.as_deref() == Some(endpoint.http_base.as_str()) {
+            guard.fonts_in_flight.remove(&job.path);
+            match fetched {
+                Some((bytes, _, _, _)) => {
+                    guard.fonts_failed.remove(&job.path);
+                    guard.fonts_loaded.insert(job.path.clone());
+                    guard.ready_fonts.push(LoadedFontResource {
+                        path: job.path,
+                        name: job.name,
+                        aliases: job.aliases,
+                        bytes,
+                    });
+                    has_ready_fonts.store(true, Ordering::Release);
+                    revision.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {
+                    let prev = guard.fonts_failed.get(&job.path).copied();
+                    guard
+                        .fonts_failed
+                        .insert(job.path, FailedAsset::next(prev, Instant::now()));
+                }
             }
         }
     }
 
-    let mut guard = inner.write();
-    if guard.attached_http_base.as_deref() != Some(endpoint.http_base.as_str()) {
-        return should_prune;
+    if let (Some((bytes, kind, cache_key, is_cache_ep)), Some(writer)) = (disk_job, disk_writer) {
+        writer.enqueue(
+            endpoint.http_base.clone(),
+            kind,
+            cache_key,
+            is_cache_ep,
+            bytes,
+            rt.clone(),
+        );
     }
-    guard.fonts_in_flight.remove(&job.path);
-    match fetched {
-        Some((bytes, _, _, _)) => {
-            guard.fonts_failed.remove(&job.path);
-            guard.fonts_loaded.insert(job.path.clone());
-            guard.ready_fonts.push(LoadedFontResource {
-                path: job.path,
-                name: job.name,
-                aliases: job.aliases,
-                bytes,
-            });
-            has_ready_fonts.store(true, Ordering::Release);
-            revision.fetch_add(1, Ordering::Relaxed);
-        }
-        None => {
-            let prev = guard.fonts_failed.get(&job.path).copied();
-            guard
-                .fonts_failed
-                .insert(job.path, FailedAsset::next(prev, Instant::now()));
-        }
-    }
-    should_prune
 }
 
 fn load_batch_from_disk_blocking(
@@ -1279,47 +1475,98 @@ fn load_batch_from_disk_blocking(
     missed
 }
 
+/// Parallel-decode a batch of raw sprite-sheet payloads using `std::thread::scope`
+/// capped at `MAX_BATCH_DECODE_THREADS` (4), preserving input order.
+fn decode_sprite_batch_parallel(
+    paths: &[String],
+    raw_batch: &[Option<Vec<u8>>],
+) -> Vec<Option<DecodedSpriteSheet>> {
+    let mut out: Vec<Option<DecodedSpriteSheet>> = (0..paths.len()).map(|_| None).collect();
+    if paths.len() < 4 {
+        for ((path, raw), dst) in paths.iter().zip(raw_batch.iter()).zip(out.iter_mut()) {
+            if let Some(bytes) = raw.as_deref() {
+                *dst = decode_sprite_sheet(path, bytes);
+            }
+        }
+        return out;
+    }
+    let chunk_size = paths.len().div_ceil(MAX_BATCH_DECODE_THREADS).max(2);
+    std::thread::scope(|scope| {
+        let mut path_chunks = paths.chunks(chunk_size);
+        let mut raw_chunks = raw_batch.chunks(chunk_size);
+        let mut out_chunks = out.chunks_mut(chunk_size);
+        let first = (path_chunks.next(), raw_chunks.next(), out_chunks.next());
+        for ((pc, rc), oc) in path_chunks.zip(raw_chunks).zip(out_chunks) {
+            scope.spawn(move || {
+                for ((path, raw), dst) in pc.iter().zip(rc.iter()).zip(oc.iter_mut()) {
+                    if let Some(bytes) = raw.as_deref() {
+                        *dst = decode_sprite_sheet(path, bytes);
+                    }
+                }
+            });
+        }
+        if let (Some(pc), Some(rc), Some(oc)) = first {
+            for ((path, raw), dst) in pc.iter().zip(rc.iter()).zip(oc.iter_mut()) {
+                if let Some(bytes) = raw.as_deref() {
+                    *dst = decode_sprite_sheet(path, bytes);
+                }
+            }
+        }
+    });
+    out
+}
+
 fn load_batch_http_blocking(
     http: &HttpClient,
     endpoint: &ServerEndpoint,
     paths: &[String],
     inner: &Arc<RwLock<AssetCacheInner>>,
     revision: &Arc<AtomicU64>,
-    disk: Option<&DiskCache>,
-) -> bool {
-    let mut results: Vec<Option<Vec<u8>>> = if paths.len() > 1 {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    disk_writer: Option<&DiskWriteQueue>,
+    rt: &tokio::runtime::Handle,
+) {
+    // 1. Network fetch ONLY under `permit`: fetch `/rsc-batch` plus any single-item fallback.
+    let mut raw_batch: Vec<Option<Vec<u8>>> = if paths.len() > 1 {
         http.fetch_rsc_batch(endpoint, paths)
             .unwrap_or_else(|_| vec![None; paths.len()])
     } else {
         vec![None; paths.len()]
     };
+    raw_batch.resize_with(paths.len(), || None);
+    for (path, slot) in paths.iter().zip(raw_batch.iter_mut()) {
+        if slot.is_none() {
+            *slot = http.fetch_rsc(endpoint, path).ok();
+        }
+    }
+    // Release HTTP concurrency permit IMMEDIATELY after network bytes arrive so CPU decoding
+    // and disk writes never stall other HTTP batches!
+    drop(permit);
 
-    // Fetch, decode, and persist every sheet in the batch strictly OUTSIDE the write lock.
-    let mut should_prune = false;
+    // 2. Parallel-decode all sheets strictly OUTSIDE the write lock and HTTP permit.
+    let decoded_batch = decode_sprite_batch_parallel(paths, &raw_batch);
+
     let mut loaded: Vec<(String, Arc<DecodedSpriteSheet>)> = Vec::with_capacity(paths.len());
     let mut failed: Vec<String> = Vec::new();
-    for (i, path) in paths.iter().enumerate() {
-        let bytes = match results.get_mut(i).and_then(Option::take) {
-            Some(b) => Some(b),
-            None => http.fetch_rsc(endpoint, path).ok(),
-        };
-
-        let decoded = bytes
-            .as_deref()
-            .and_then(|raw| decode_sprite_sheet(path, raw));
-        if let (Some(raw), Some(_), Some(dc)) = (bytes.as_deref(), decoded.as_ref(), disk) {
-            if dc.put(&endpoint.http_base, "rsc", path, false, raw) {
-                should_prune = true;
+    let mut to_persist: Vec<(String, Vec<u8>)> = Vec::with_capacity(paths.len());
+    for ((path, raw_opt), decoded_opt) in paths
+        .iter()
+        .zip(raw_batch.into_iter())
+        .zip(decoded_batch.into_iter())
+    {
+        match decoded_opt {
+            Some(sheet) => {
+                loaded.push((path.clone(), Arc::new(sheet)));
+                if let Some(raw) = raw_opt {
+                    to_persist.push((path.clone(), raw));
+                }
             }
-        }
-        match decoded {
-            Some(sheet) => loaded.push((path.clone(), Arc::new(sheet))),
             None => failed.push(path.clone()),
         }
     }
 
-    // Acquire the write lock ONCE per batch, insert all decoded sheets, run LRU eviction once,
-    // and bump `revision` ONCE (only when at least one sheet loaded).
+    // 3. Acquire the write lock ONCE per batch, insert all decoded sheets, run LRU eviction once,
+    //    and bump `revision` ONCE so GPU uploads start immediately without waiting on disk writes.
     let mut evicted = Vec::new();
     {
         let mut guard = inner.write();
@@ -1346,7 +1593,21 @@ fn load_batch_http_blocking(
     }
     // Drop evicted decoded RGBA buffers strictly outside the write lock.
     drop(evicted);
-    should_prune
+
+    // 4. Offload persistent disk cache writes off the decode critical path onto the bounded
+    //    background writer thread so 32 NTFS+Defender renames never delay GPU rendering.
+    if let Some(writer) = disk_writer {
+        for (path, raw) in to_persist {
+            writer.enqueue(
+                endpoint.http_base.clone(),
+                "rsc",
+                path,
+                false,
+                raw,
+                rt.clone(),
+            );
+        }
+    }
 }
 
 /// Decode raw PNG/DMI/WebP/GIF bytes into RGBA8 pixels + parsed BYOND DMI metadata.
@@ -1705,6 +1966,9 @@ mod tests {
             "switching servers must clear loaded fonts"
         );
 
+        // Flush background disk writer (modeling clean process exit before cold restart).
+        mgr1.flush_disk_writes();
+
         // 4. Fresh AssetManager (cold restart) with same disk cache dir: ZERO HTTP requests!
         let mgr2 = AssetManager::with_disk_cache_dir(
             128,
@@ -1739,6 +2003,68 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = srv_thread.join();
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn disk_cache_caches_created_directories_and_recovers_if_deleted() {
+        let dir = unique_temp_dir("dir_cache");
+        let dc = DiskCache::new(dir.clone(), 1024 * 1024);
+        let base = "http://127.0.0.1:8390/";
+        assert_eq!(dc.cached_dir_count(), 0);
+
+        for i in 0..8 {
+            dc.put(base, "rsc", &format!("icons/tile_{i}.dmi"), false, &[1, 2, 3, 4]);
+        }
+        assert_eq!(dc.cached_dir_count(), 1);
+        assert_eq!(dc.get(base, "rsc", "icons/tile_7.dmi", false), Some(vec![1, 2, 3, 4]));
+
+        // Simulate external deletion of the server directory: `put` recovers cleanly!
+        let server_dir = dc.server_dir(base);
+        fs::remove_dir_all(&server_dir).unwrap();
+        assert_eq!(dc.cached_dir_count(), 1);
+        dc.put(base, "rsc", "icons/recovered.dmi", false, &[9, 8, 7]);
+        assert_eq!(dc.get(base, "rsc", "icons/recovered.dmi", false), Some(vec![9, 8, 7]));
+
+        // `remove_server` clears the cached directory entry.
+        dc.remove_server(base);
+        assert_eq!(dc.cached_dir_count(), 0);
+
+        // Windows Defender transient error classification (`ERROR_ACCESS_DENIED`=5, `ERROR_SHARING_VIOLATION`=32).
+        assert!(is_windows_defender_rename_error(Some(5)));
+        assert!(is_windows_defender_rename_error(Some(32)));
+        assert!(!is_windows_defender_rename_error(Some(2)));
+        assert!(!is_windows_defender_rename_error(None));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_sprite_batch_decode_preserves_order_and_handles_corrupt_entries() {
+        let valid_png = tiny_valid_png();
+        let mut paths = Vec::with_capacity(32);
+        let mut raw_batch = Vec::with_capacity(32);
+        for i in 0..32 {
+            paths.push(format!("icons/batch_{i:02}.dmi"));
+            if i == 7 || i == 19 {
+                raw_batch.push(Some(b"not-a-valid-png".to_vec()));
+            } else if i == 25 {
+                raw_batch.push(None);
+            } else {
+                raw_batch.push(Some(valid_png.clone()));
+            }
+        }
+        let decoded = decode_sprite_batch_parallel(&paths, &raw_batch);
+        assert_eq!(decoded.len(), 32);
+        for (i, item) in decoded.iter().enumerate() {
+            if matches!(i, 7 | 19 | 25) {
+                assert!(item.is_none(), "index {i} should fail to decode");
+            } else {
+                let sheet = item.as_ref().expect("valid PNG must decode in parallel");
+                assert_eq!(sheet.path, paths[i]);
+                assert_eq!((sheet.width, sheet.height), (2, 2));
+                assert_eq!(sheet.rgba.len(), 2 * 2 * 4);
+            }
+        }
     }
 }
 

@@ -8,12 +8,12 @@
 //! bidirectional JSON messages over `/ws` with pre-`shell_ready` buffering.
 
 use futures_util::{SinkExt, StreamExt};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{
     ErrorResponse, Request as WsRequest, Response as WsResponse,
@@ -35,6 +35,11 @@ const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UPSTREAM_ASSET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEMORY_ASSETS_BYTES: usize = 32 * 1024 * 1024;
+/// Bounded concurrency for background NTFS/Defender disk-cache writes so WebView2
+/// HTTP 200 responses never block on disk I/O while burst loads stay bounded.
+const MAX_CONCURRENT_DISK_CACHE_WRITES: usize = 8;
+/// Upper bound on total bytes held in the in-flight write-through pending disk cache map.
+const MAX_PENDING_DISK_WRITE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PRE_READY_BUFFER: usize = 4096;
 /// Hard bound on queued active WebSocket outbound messages so a stalled WebView2 process
 /// can never grow the bridge channel unboundedly into an OOM.
@@ -622,6 +627,85 @@ struct StudioUpstream {
     token: String,
 }
 
+#[derive(Debug, Clone)]
+struct PendingDiskEntry {
+    generation: u64,
+    content_type: String,
+    etag: Option<String>,
+    body: Arc<[u8]>,
+}
+
+#[derive(Debug, Default)]
+struct PendingDiskCache {
+    entries: HashMap<String, PendingDiskEntry>,
+    total_bytes: usize,
+}
+
+impl PendingDiskCache {
+    fn get(&self, key: &str) -> Option<(String, Option<String>, Arc<[u8]>)> {
+        self.entries
+            .get(key)
+            .map(|e| (e.content_type.clone(), e.etag.clone(), Arc::clone(&e.body)))
+    }
+
+    fn insert(&mut self, key: String, entry: PendingDiskEntry) -> bool {
+        let new_len = entry.body.len();
+        let existing_len = self.entries.get(&key).map_or(0, |e| e.body.len());
+        let projected = self
+            .total_bytes
+            .saturating_sub(existing_len)
+            .saturating_add(new_len);
+        if projected > MAX_PENDING_DISK_WRITE_BYTES {
+            return false;
+        }
+        if let Some(prev) = self.entries.insert(key, entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.body.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(new_len);
+        true
+    }
+
+    fn is_current(&self, key: &str, generation: u64) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|e| e.generation == generation)
+    }
+
+    fn finish_if_current(&mut self, key: &str, generation: u64) -> bool {
+        if self.is_current(key, generation) {
+            if let Some(removed) = self.entries.remove(key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+            }
+            return true;
+        }
+        false
+    }
+
+    fn invalidate_matching(&mut self, needles: &[String]) {
+        let to_remove: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| {
+                let kl = k.trim_start_matches('/').to_ascii_lowercase();
+                needles
+                    .iter()
+                    .any(|n| kl == *n || kl.ends_with(&format!("/{n}")))
+            })
+            .cloned()
+            .collect();
+        for k in to_remove {
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
 struct BridgeShared {
     token: String,
     port: u16,
@@ -631,6 +715,11 @@ struct BridgeShared {
     cache_scope: RwLock<Option<String>>,
     studio_upstream: RwLock<Option<StudioUpstream>>,
     memory_assets: RwLock<MemoryAssetCache>,
+    pending_disk_writes: RwLock<PendingDiskCache>,
+    disk_write_sem: Arc<Semaphore>,
+    disk_write_gen: AtomicU64,
+    disk_invalidation_epoch: AtomicU64,
+    created_cache_dirs: Mutex<HashSet<PathBuf>>,
     disk_index: RwLock<HashMap<String, PathBuf>>,
     storage: RwLock<StorageState>,
     outbound: RwLock<OutboundState>,
@@ -642,6 +731,12 @@ struct BridgeShared {
     studio_sse_agent: ureq::Agent,
     shutdown_notify: Arc<Notify>,
     shutdown_flag: AtomicBool,
+    #[cfg(test)]
+    test_disk_write_delay_ms: AtomicU64,
+    #[cfg(test)]
+    test_active_disk_writes: AtomicU64,
+    #[cfg(test)]
+    test_max_concurrent_disk_writes: AtomicU64,
 }
 
 impl BridgeShared {
@@ -809,29 +904,191 @@ impl BridgeShared {
         decode_disk_cache_entry_with_etag(&raw)
     }
 
+    fn lookup_pending_disk_write(
+        &self,
+        disk_cache_key: &str,
+    ) -> Option<(String, Option<String>, Arc<[u8]>)> {
+        self.pending_disk_writes.read().get(disk_cache_key)
+    }
+
+    /// Record a freshly fetched upstream payload synchronously in the in-memory pending
+    /// write-through map (so immediate repeat requests hit RAM in O(1)) and fire-and-forget
+    /// the NTFS/Defender disk write on a bounded concurrency semaphore (max 8).
+    fn schedule_async_disk_cache_write(
+        self: &Arc<Self>,
+        disk_cache_key: String,
+        content_type: String,
+        etag: Option<String>,
+        body: Arc<[u8]>,
+    ) {
+        let generation = self.disk_write_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let epoch_at_start = self.disk_invalidation_epoch.load(Ordering::Acquire);
+        let tracked = self.pending_disk_writes.write().insert(
+            disk_cache_key.clone(),
+            PendingDiskEntry {
+                generation,
+                content_type: content_type.clone(),
+                etag: etag.clone(),
+                body: Arc::clone(&body),
+            },
+        );
+        if !tracked {
+            // Burst exceeded pending-write memory cap; skip caching this item to disk rather
+            // than blocking WebView2 or growing RAM unboundedly.
+            return;
+        }
+        let bridge = Arc::clone(self);
+        tokio::spawn(async move {
+            let Ok(_permit) = Arc::clone(&bridge.disk_write_sem).acquire_owned().await else {
+                bridge
+                    .pending_disk_writes
+                    .write()
+                    .finish_if_current(&disk_cache_key, generation);
+                return;
+            };
+            let bridge_blk = Arc::clone(&bridge);
+            let _ = tokio::task::spawn_blocking(move || {
+                if !bridge_blk
+                    .pending_disk_writes
+                    .read()
+                    .is_current(&disk_cache_key, generation)
+                {
+                    return;
+                }
+                #[cfg(test)]
+                {
+                    let cur = bridge_blk
+                        .test_active_disk_writes
+                        .fetch_add(1, Ordering::SeqCst)
+                        + 1;
+                    bridge_blk
+                        .test_max_concurrent_disk_writes
+                        .fetch_max(cur, Ordering::SeqCst);
+                    let delay = bridge_blk.test_disk_write_delay_ms.load(Ordering::Relaxed);
+                    if delay > 0 {
+                        std::thread::sleep(Duration::from_millis(delay));
+                    }
+                }
+                let wrote = bridge_blk.write_disk_cache_with_etag(
+                    &disk_cache_key,
+                    &content_type,
+                    etag.as_deref(),
+                    &body,
+                );
+                #[cfg(test)]
+                {
+                    bridge_blk
+                        .test_active_disk_writes
+                        .fetch_sub(1, Ordering::SeqCst);
+                }
+                let still_current = bridge_blk
+                    .pending_disk_writes
+                    .write()
+                    .finish_if_current(&disk_cache_key, generation);
+                if wrote
+                    && !still_current
+                    && bridge_blk.disk_invalidation_epoch.load(Ordering::Acquire) != epoch_at_start
+                    && bridge_blk.pending_disk_writes.read().get(&disk_cache_key).is_none()
+                {
+                    let path = bridge_blk.disk_cache_path(&disk_cache_key);
+                    let _ = std::fs::remove_file(&path);
+                    bridge_blk
+                        .disk_index
+                        .write()
+                        .remove(&disk_cache_key.trim_start_matches('/').to_ascii_lowercase());
+                }
+            })
+            .await;
+        });
+    }
+
+    fn ensure_cache_dir(&self, dir: &Path) -> io::Result<()> {
+        if self.created_cache_dirs.lock().contains(dir) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        self.created_cache_dirs.lock().insert(dir.to_path_buf());
+        Ok(())
+    }
+
     fn write_disk_cache_with_etag(
         &self,
         req_path: &str,
         content_type: &str,
         etag: Option<&str>,
         body: &[u8],
-    ) {
+    ) -> bool {
         let path = self.disk_cache_path(req_path);
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if self.ensure_cache_dir(parent).is_err() {
+                return false;
+            }
         }
         let encoded = encode_disk_cache_entry_with_etag(content_type, etag, body);
         let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        if std::fs::write(&tmp, &encoded).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::rename(&tmp, &path);
+        let write_ok = match std::fs::write(&tmp, &encoded) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    self.created_cache_dirs.lock().remove(parent);
+                    self.ensure_cache_dir(parent).is_ok() && std::fs::write(&tmp, &encoded).is_ok()
+                } else {
+                    false
+                }
             }
-            self.disk_index
-                .write()
-                .insert(req_path.trim_start_matches('/').to_ascii_lowercase(), path);
+            Err(_) => false,
+        };
+        if !write_ok {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
         }
+        let renamed = {
+            #[cfg(target_os = "windows")]
+            {
+                let mut ok = false;
+                for attempt in 0..=3 {
+                    match std::fs::rename(&tmp, &path) {
+                        Ok(()) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            if matches!(e.raw_os_error(), Some(5) | Some(32)) && attempt < 3 {
+                                std::thread::sleep(Duration::from_millis(10));
+                                continue;
+                            }
+                            let _ = std::fs::remove_file(&path);
+                            if std::fs::rename(&tmp, &path).is_ok() {
+                                ok = true;
+                                break;
+                            }
+                            if attempt < 3 {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                    }
+                }
+                ok
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                if std::fs::rename(&tmp, &path).is_ok() {
+                    true
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                    std::fs::rename(&tmp, &path).is_ok()
+                }
+            }
+        };
+        if !renamed {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        self.disk_index
+            .write()
+            .insert(req_path.trim_start_matches('/').to_ascii_lowercase(), path);
+        true
     }
 
     fn invalidate_disk_paths(&self, paths: &[String]) {
@@ -843,6 +1100,8 @@ impl BridgeShared {
         if needles.is_empty() {
             return;
         }
+        self.disk_invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.pending_disk_writes.write().invalidate_matching(&needles);
         let mut idx = self.disk_index.write();
         let mut to_remove = Vec::new();
         for (k, file) in idx.iter() {
@@ -992,6 +1251,11 @@ impl UiBridgeServer {
             cache_scope: RwLock::new(None),
             studio_upstream: RwLock::new(None),
             memory_assets: RwLock::new(MemoryAssetCache::new(MAX_MEMORY_ASSETS_BYTES)),
+            pending_disk_writes: RwLock::new(PendingDiskCache::default()),
+            disk_write_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DISK_CACHE_WRITES)),
+            disk_write_gen: AtomicU64::new(0),
+            disk_invalidation_epoch: AtomicU64::new(0),
+            created_cache_dirs: Mutex::new(HashSet::new()),
             disk_index: RwLock::new(HashMap::new()),
             storage: RwLock::new(storage),
             outbound: RwLock::new(OutboundState::new()),
@@ -1003,6 +1267,12 @@ impl UiBridgeServer {
             studio_sse_agent,
             shutdown_notify: Arc::clone(&shutdown_notify),
             shutdown_flag: AtomicBool::new(false),
+            #[cfg(test)]
+            test_disk_write_delay_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            test_active_disk_writes: AtomicU64::new(0),
+            #[cfg(test)]
+            test_max_concurrent_disk_writes: AtomicU64::new(0),
         });
 
         let accept_shared = Arc::clone(&shared);
@@ -1494,6 +1764,10 @@ impl UiBridgeHandle {
     pub fn set_remote_server(&self, url: Option<String>) {
         let norm = url.as_deref().and_then(normalize_remote_base_url);
         self.shared.memory_assets.write().clear();
+        self.shared
+            .disk_invalidation_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        self.shared.pending_disk_writes.write().clear();
         *self.shared.cache_scope.write() = None;
         *self.shared.remote_server_url.write() = norm.clone();
         self.shared.storage.write().switch_server(norm.as_deref());
@@ -2225,13 +2499,18 @@ async fn handle_proxy_request(
         Some(base) => format!("{base}|{raw_cache_key}"),
         None => raw_cache_key,
     };
-    let disk_entry = if cacheable {
-        let bridge = Arc::clone(shared);
-        let key = disk_cache_key.clone();
-        tokio::task::spawn_blocking(move || bridge.read_disk_cache_with_etag(&key))
-            .await
-            .ok()
-            .flatten()
+    let disk_entry: Option<(String, Option<String>, Arc<[u8]>)> = if cacheable {
+        if let Some(mem_hit) = shared.lookup_pending_disk_write(&disk_cache_key) {
+            Some(mem_hit)
+        } else {
+            let bridge = Arc::clone(shared);
+            let key = disk_cache_key.clone();
+            tokio::task::spawn_blocking(move || bridge.read_disk_cache_with_etag(&key))
+                .await
+                .ok()
+                .flatten()
+                .map(|(ct, etag, bytes)| (ct, etag, Arc::from(bytes)))
+        }
     } else {
         None
     };
@@ -2249,7 +2528,7 @@ async fn handle_proxy_request(
                 ("Cache-Control", "public, max-age=300"),
                 ("X-DMRun-Cache", "disk-hit"),
             ];
-            let body = if is_head { &[][..] } else { &bytes[..] };
+            let body = if is_head { &[][..] } else { bytes.as_ref() };
             return write_http_response_len(
                 stream,
                 200,
@@ -2340,7 +2619,7 @@ async fn handle_proxy_request(
     })
     .await;
 
-    let mut fetched = match fetch_res {
+    let fetched = match fetch_res {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
             tracing::debug!("UiBridge proxy upstream error for {}: {e}", req.raw_target);
@@ -2383,7 +2662,7 @@ async fn handle_proxy_request(
                 ("Cache-Control", "no-cache"),
                 ("X-DMRun-Cache", "revalidated-hit"),
             ];
-            let body = if is_head { &[][..] } else { &cached_bytes[..] };
+            let body = if is_head { &[][..] } else { cached_bytes.as_ref() };
             return write_http_response_len(
                 stream,
                 200,
@@ -2404,25 +2683,16 @@ async fn handle_proxy_request(
             .content_type
             .unwrap_or_else(|| guess_content_type(&decoded_path).to_string());
         let mime = refine_image_content_type(&raw_mime, &fetched.body);
-        if cacheable && !fetched.body.is_empty() {
-            let bridge = Arc::clone(shared);
-            let cache_mime = mime.clone();
-            let body = fetched.body;
-            let etag = fetched.etag;
-            let Ok(body) = tokio::task::spawn_blocking(move || {
-                bridge.write_disk_cache_with_etag(
-                    &disk_cache_key,
-                    &cache_mime,
-                    etag.as_deref(),
-                    &body,
-                );
-                body
-            })
-            .await
-            else {
-                return false;
-            };
-            fetched.body = body;
+        let body_arc: Arc<[u8]> = Arc::from(fetched.body);
+        if cacheable && !body_arc.is_empty() {
+            // Update in-memory pending cache synchronously and persist to disk asynchronously
+            // so WebView2 receives HTTP 200 immediately without waiting for NTFS/Defender scans.
+            shared.schedule_async_disk_cache_write(
+                disk_cache_key,
+                mime.clone(),
+                fetched.etag,
+                Arc::clone(&body_arc),
+            );
         }
         let upstream_immutable = fetched
             .cache_control
@@ -2440,7 +2710,7 @@ async fn handle_proxy_request(
             ("X-Content-Type-Options", "nosniff"),
             ("Cache-Control", cache_header),
         ];
-        let body = if is_head { &[][..] } else { &fetched.body[..] };
+        let body = if is_head { &[][..] } else { body_arc.as_ref() };
         return write_http_response_len(
             stream,
             200,
@@ -2448,7 +2718,7 @@ async fn handle_proxy_request(
             &mime,
             &extra,
             body,
-            fetched.body.len(),
+            body_arc.len(),
             keep_alive,
         )
         .await
@@ -5751,6 +6021,133 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, UiBridgeEvent::MapKey { code, .. } if code == "KeyW")));
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn proxy_returns_http_200_immediately_while_disk_cache_writes_async_with_bounded_concurrency() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = temp_test_dir("async-disk-cache");
+        let upstream_hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&upstream_hits);
+
+        let mock_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        mock_listener.set_nonblocking(true).unwrap();
+        rt.spawn(async move {
+            let listener = TcpListener::from_std(mock_listener).unwrap();
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_inner = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let Ok(Some(end)) = read_http_headers(&mut s, &mut buf).await else {
+                        return;
+                    };
+                    let Some(req) = parse_http_head(&buf[..end]) else {
+                        return;
+                    };
+                    hits_inner.fetch_add(1, Ordering::Relaxed);
+                    let payload = format!("asset-body:{}", req.path);
+                    let _ = write_http_response(
+                        &mut s,
+                        200,
+                        "OK",
+                        "application/octet-stream",
+                        &[],
+                        payload.as_bytes(),
+                        false,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let bridge = UiBridgeServer::start(
+            rt.handle(),
+            UiBridgeConfig {
+                shell_bundle_dir: None,
+                cache_dir: Some(root.join("cache")),
+                storage_dir: Some(root.join("storage")),
+                remote_server_url: Some(format!("http://127.0.0.1:{mock_port}")),
+            },
+        )
+        .unwrap();
+
+        // Simulate a slow Windows Defender + NTFS disk write (220 ms per write).
+        bridge
+            .shared
+            .test_disk_write_delay_ms
+            .store(220, Ordering::Relaxed);
+
+        let agent = ureq::AgentBuilder::new().build();
+        let url = format!("{}/rsc/tgui/bundle_a.js", bridge.base_url());
+
+        // 1. First fetch MUST return HTTP 200 immediately (far faster than the 220 ms disk write!).
+        let t0 = std::time::Instant::now();
+        let r1 = agent.get(&url).call().unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(r1.status(), 200);
+        assert_eq!(r1.into_string().unwrap(), "asset-body:/rsc/tgui/bundle_a.js");
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "HTTP 200 must not block on 220ms async disk write (took {:?})",
+            elapsed
+        );
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+
+        // 2. Immediate second request while disk write is still in progress hits pending RAM
+        //    cache in O(1) with ZERO extra upstream hits!
+        let r2 = agent.get(&url).call().unwrap();
+        assert_eq!(r2.status(), 200);
+        assert_eq!(r2.header("X-DMRun-Cache"), Some("disk-hit"));
+        assert_eq!(r2.into_string().unwrap(), "asset-body:/rsc/tgui/bundle_a.js");
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+
+        // 3. Burst of 14 distinct assets completes HTTP responses quickly while background disk
+        //    writes stay capped <= MAX_CONCURRENT_DISK_CACHE_WRITES (8).
+        let burst_start = std::time::Instant::now();
+        for i in 0..14 {
+            let u = format!("{}/rsc/tgui/burst_{i}.js", bridge.base_url());
+            let r = agent.get(&u).call().unwrap();
+            assert_eq!(r.status(), 200);
+        }
+        assert!(
+            burst_start.elapsed() < Duration::from_millis(500),
+            "14 HTTP responses must not wait serially on 220ms disk writes (took {:?})",
+            burst_start.elapsed()
+        );
+
+        // Wait for async disk writes to settle and verify file persisted to disk + concurrency cap.
+        let disk_key = format!("http://127.0.0.1:{mock_port}|/rsc/tgui/bundle_a.js");
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            if bridge.shared.read_disk_cache_with_etag(&disk_key).is_some()
+                && bridge.shared.pending_disk_writes.read().entries.is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let persisted = bridge
+            .shared
+            .read_disk_cache_with_etag(&disk_key)
+            .expect("background writer must persist asset to disk");
+        assert_eq!(persisted.2, b"asset-body:/rsc/tgui/bundle_a.js");
+        assert!(
+            bridge.shared.test_max_concurrent_disk_writes.load(Ordering::SeqCst)
+                <= MAX_CONCURRENT_DISK_CACHE_WRITES as u64,
+            "background disk writes exceeded semaphore limit: {}",
+            bridge.shared.test_max_concurrent_disk_writes.load(Ordering::SeqCst)
+        );
+
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

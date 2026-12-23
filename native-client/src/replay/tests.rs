@@ -1421,11 +1421,11 @@ fn playback_worker_pauses_immediately_and_follows_with_fallback_coords() {
             path.to_owned(),
             None,
             Some(std::sync::Arc::new(move || {
-                woke_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                woke_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
             })),
         );
         // Drain Ready + initial Frame
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut got_frame = false;
         while !got_frame && std::time::Instant::now() < deadline {
             if let Ok(super::Update::Frame(_, _)) =
@@ -1435,13 +1435,24 @@ fn playback_worker_pauses_immediately_and_follows_with_fallback_coords() {
             }
         }
         assert!(got_frame, "expected initial replay frame");
-        assert!(woke.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+        // Worker calls `notify()` right after `frames.send(...)`, so wait briefly for
+        // the second wake increment instead of racing the worker thread scheduler.
+        let wake_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while woke.load(std::sync::atomic::Ordering::Acquire) < 2
+            && std::time::Instant::now() < wake_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            woke.load(std::sync::atomic::Ordering::Acquire) >= 2,
+            "expected at least 2 wake notifications for Ready + initial Frame"
+        );
 
         // Sending pause sets paused_hint immediately and worker emits playing:false without hanging.
         pb.control(json!({"action": "pause"}));
         assert!(pb.is_paused_hint());
         let mut saw_paused = false;
-        let p_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let p_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !saw_paused && std::time::Instant::now() < p_deadline {
             if let Ok(super::Update::Frame(st, _)) =
                 pb.rx.recv_timeout(std::time::Duration::from_millis(50))
@@ -1456,7 +1467,7 @@ fn playback_worker_pauses_immediately_and_follows_with_fallback_coords() {
         // Following a mob with fallback coordinates jumps immediately even if mob isn't in current world.mobs.
         pb.control(json!({"action": "follow", "id": 999, "x": 30, "y": 40, "z": 2}));
         let mut saw_follow = false;
-        let f_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let f_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !saw_follow && std::time::Instant::now() < f_deadline {
             if let Ok(super::Update::Frame(st, _)) =
                 pb.rx.recv_timeout(std::time::Duration::from_millis(50))
@@ -1467,5 +1478,235 @@ fn playback_worker_pauses_immediately_and_follows_with_fallback_coords() {
             }
         }
         assert!(saw_follow, "follow with fallback coords must jump camera immediately");
+    });
+}
+
+#[test]
+fn lazy_z_scoped_hydration_evicts_cold_z_levels_and_bounds_decoded_lru() {
+    let mut hdr = header();
+    hdr.round_id = "r-lazy-z-bounded".into();
+    hdr.max_x = 128;
+    hdr.max_y = 128;
+    hdr.max_z = 6;
+    hdr.z_levels = (1..=6)
+        .map(|z| ReplayZLevelMeta {
+            z,
+            name: if z == 2 {
+                "MetaStation".into()
+            } else {
+                format!("Z{z}")
+            },
+            traits: if z == 2 {
+                vec!["Station".into()]
+            } else {
+                vec![]
+            },
+            is_station: z == 2,
+            recorded: Some(true),
+            areas: vec![],
+        })
+        .collect();
+
+    // Build 6 Z-levels spread across late `has_base` segments (segments 1..=6),
+    // plus a `from_base: true` keyframe (segment 7) patching Z=5 while camera is on Z=2!
+    let mut bodies = vec![json!({
+        "keyframe": true,
+        "world_time_start": 0.0,
+        "ticks": [{
+            "tick": 0,
+            "wt": 0.0,
+            "chunks": [],
+            "mobs": []
+        }]
+    })];
+    for z in 1..=6i32 {
+        let base_id = (z as u64) * 10_000;
+        let mut rows = Vec::new();
+        for dx in 0..4 {
+            rows.push(json!([
+                base_id + dx as u64,
+                20 + dx,
+                20,
+                0,
+                "floor",
+                {"i": "icons/turf/floors.dmi", "s": "floor", "p": -6}
+            ]));
+        }
+        // Include a rank-2 mob on Z=5 so we also verify `from_base` preserves base mobs while
+        // backfill strips them.
+        rows.push(json!([
+            base_id + 999,
+            21,
+            20,
+            2,
+            "Future Mob",
+            {"i": "icons/mob/human.dmi", "s": "body", "p": -4}
+        ]));
+        bodies.push(json!({
+            "keyframe": false,
+            "world_time_start": z as f64,
+            "ticks": [{
+                "tick": z as u32,
+                "wt": z as f64,
+                "chunks": [{"z": z, "cx": 1, "cy": 1, "base": true, "rows": rows}]
+            }]
+        }));
+    }
+    bodies.push(json!({
+        "keyframe": true,
+        "from_base": true,
+        "world_time_start": 10.0,
+        "ticks": [{
+            "tick": 10,
+            "wt": 10.0,
+            "chunks": [{
+                "z": 5, "cx": 1, "cy": 1,
+                "put": [[55555, 22, 20, 1, "crate", {"i": "icons/obj/crates.dmi"}]],
+                "del": [50_000]
+            }]
+        }]
+    }));
+    let bytes = encode(&hdr, FULL_WORLD, bodies).unwrap();
+
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        let ev0 = p.seek(0).unwrap();
+        let v0 = view(&ev0);
+        assert_eq!(v0.cz, Some(2), "initial camera lands on station Z=2");
+        assert!(
+            v0.atoms.iter().any(|a| a.id == 20_000),
+            "Z=2 base floor must be hydrated on open"
+        );
+        assert!(
+            !v0.atoms.iter().any(|a| a.id == 20_999),
+            "future mob must be stripped from Z=2 backfill"
+        );
+
+        // Background hydrator must ONLY hydrate active Z=2 — Z=1,3,4,5,6 stay unhydrated!
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hrx = p
+            .archive
+            .spawn_base_hydrator(std::sync::Arc::clone(&cancel))
+            .expect("hydrator should spawn for archive with has_base segments");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        while let Ok(batch) = hrx.try_recv() {
+            p.ingest_hydrated_base_batch(batch);
+        }
+        assert_eq!(p.backfill_chunk_count_for_z(2), 1);
+        for cold_z in [1, 3, 4, 5, 6] {
+            assert_eq!(
+                p.backfill_chunk_count_for_z(cold_z),
+                0,
+                "unvisited Z={cold_z} must NOT be hydrated upfront"
+            );
+            assert_eq!(
+                p.archive.hydrated_segment_count_for_z(cold_z),
+                0,
+                "archive must not hydrate unvisited Z={cold_z}"
+            );
+        }
+
+        // Cycle through Z=1, 3, 4, 5, 6 via `control("z")`: each Z hydrates on demand,
+        // while cold Z-levels are evicted to keep `backfill_z_count() <= 3`!
+        for z in [1, 3, 4, 5, 6] {
+            let ev = p
+                .control(&json!({"action": "z", "z": z, "x": 20, "y": 20}))
+                .unwrap();
+            // Also drain any async batch if background hydrator raced to hydrate it.
+            let wait = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            while p.backfill_chunk_count_for_z(z) == 0 && std::time::Instant::now() < wait {
+                if let Ok(batch) = hrx.recv_timeout(std::time::Duration::from_millis(10)) {
+                    p.ingest_hydrated_base_batch(batch);
+                }
+            }
+            let v = if p.backfill_chunk_count_for_z(z) > 0 {
+                let ev_fresh = p.advance(0.).unwrap();
+                if ev_fresh.is_empty() { ev } else { ev_fresh }
+            } else {
+                ev
+            };
+            assert!(
+                view(&v).atoms.iter().any(|a| a.id == (z as u64) * 10_000),
+                "switching to Z={z} must lazily hydrate Z={z}"
+            );
+            assert!(
+                p.backfill_z_count() <= 3,
+                "backfill Z-level count must stay bounded <= 3, got {}",
+                p.backfill_z_count()
+            );
+            assert!(p.backfill_compressed_bytes() > 0);
+        }
+
+        // Z=2 was evicted while cycling through 1,3,4,5,6; switching BACK to Z=2 re-hydrates it!
+        assert_eq!(p.backfill_chunk_count_for_z(2), 0, "cold Z=2 should have been evicted");
+        p.control(&json!({"action": "z", "z": 2, "x": 20, "y": 20}))
+            .unwrap();
+        let wait = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while p.backfill_chunk_count_for_z(2) == 0 && std::time::Instant::now() < wait {
+            if let Ok(batch) = hrx.recv_timeout(std::time::Duration::from_millis(10)) {
+                p.ingest_hydrated_base_batch(batch);
+            }
+        }
+        assert_eq!(p.backfill_chunk_count_for_z(2), 1, "revisiting Z=2 must re-hydrate it");
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(hrx);
+
+        // Seeking to `from_base: true` keyframe (tick 10) while on Z=2 keeps Z=5's patch
+        // deferred; switching to Z=5 lazily seeds Z=5 base underneath `put` [55555] & `del` [50000]!
+        p.seek(10).unwrap();
+        let ev_z5 = p
+            .control(&json!({"action": "z", "z": 5, "x": 20, "y": 20}))
+            .unwrap();
+        let ids_z5: Vec<u64> = view(&ev_z5).atoms.iter().map(|a| a.id).collect();
+        assert!(!ids_z5.contains(&50_000), "deleted base atom 50000 must stay deleted on Z=5");
+        assert!(ids_z5.contains(&50_001), "surviving base atom 50001 must seed lazily on Z=5");
+        assert!(ids_z5.contains(&55_555), "patched atom 55555 must overlay deferred base on Z=5");
+        assert!(ids_z5.contains(&50_999), "from_base keyframe preserves base mob on Z=5");
+    });
+
+    // Verify `World::decoded_lru` stays bounded <= 32 even with 49 live chunks!
+    let mut big_hdr = header();
+    big_hdr.max_x = 128;
+    big_hdr.max_y = 128;
+    big_hdr.max_z = 1;
+    let mut chunks = Vec::new();
+    let mut id = 1u64;
+    for cy in 0..7i32 {
+        for cx in 0..7i32 {
+            let x = cx * 16 + 8;
+            let y = cy * 16 + 8;
+            chunks.push(json!({
+                "z": 1, "cx": cx, "cy": cy,
+                "rows": [[id, x, y, 0, "floor", {"i": "icons/turf/floors.dmi", "s": "floor"}]]
+            }));
+            id += 1;
+        }
+    }
+    let big_bytes = encode(
+        &big_hdr,
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 0.0,
+            "ticks": [{"tick": 0, "wt": 0.0, "chunks": chunks}]
+        })],
+    )
+    .unwrap();
+    with_file(&big_bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        p.seek(0).unwrap();
+        for cy in 0..7i32 {
+            for cx in 0..7i32 {
+                let ev = p
+                    .control(&json!({"action": "camera", "x": cx * 16 + 8, "y": cy * 16 + 8, "z": 1}))
+                    .unwrap();
+                assert!(!view(&ev).atoms.is_empty());
+                assert!(
+                    p.decoded_world_chunk_count() <= 32,
+                    "decoded world LRU must stay <= 32, got {}",
+                    p.decoded_world_chunk_count()
+                );
+            }
+        }
     });
 }
