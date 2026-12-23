@@ -30,6 +30,7 @@ pub struct Parser<'ctx> {
     ternary_bases: Vec<usize>,
     paren_depth: usize,
     c_switch_counter: usize,
+    inside_if_body: bool,
     has_relative_prefabs: bool,
     relative_procs: std::collections::BTreeSet<(crate::objtree::NodeIndex, usize)>,
 }
@@ -169,6 +170,7 @@ impl<'ctx> Parser<'ctx> {
             empty_type_path, list_type_path,
             ternary_depth: 0, ternary_bases: Vec::new(), paren_depth: 0,
             c_switch_counter: 0,
+            inside_if_body: false,
             has_relative_prefabs: false,
             relative_procs: Default::default(),
         }
