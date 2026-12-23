@@ -1,0 +1,17 @@
+// tg's capitalize() relies on a regex without "g" replacing only the first word.
+/proc/capitalize_word(word)
+	return uppertext(copytext(word, 1, 2)) + copytext(word, 2)
+
+/world/New()
+	var/regex/once = regex("a")
+	var/regex/every = regex("a", "g")
+	var/regex/word = regex(@"[A-Za-z]+")
+	world.log << "once [replacetext("a-a-a", once, "b")]"
+	world.log << "every [replacetext("a-a-a", every, "b")]"
+	world.log << "proc-once [replacetext("hello there", word, /proc/capitalize_word)]"
+	world.log << "proc-every [replacetext("hello there", regex(@"[A-Za-z]+", "g"), /proc/capitalize_word)]"
+	world.log << "start [replacetext("a-a-a", once, "b", 2)]"
+	world.log << "bounds [replacetextEx("a-a-a", every, "b", 2, 4)]"
+	world.log << "char [replacetext_char("éaéa", once, "b")]"
+	world.log << "still-global [every.Replace("a-a", "c")]"
+	del world
