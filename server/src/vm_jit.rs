@@ -1601,29 +1601,38 @@ fn compile_to_native(engine: &mut JitEngine, cp: &CProc) -> Option<Box<JitCompil
                     require_both_num(&mut b, lt, rt, bailout_block);
                     let a = b.use_var(stack_val[sp - 2]);
                     let r = b.use_var(stack_val[sp - 1]);
+                    let shift = matches!(op, Op::LShift | Op::RShift);
                     let ia64 = b.ins().fcvt_to_sint_sat(types::I64, a);
                     let ib64 = b.ins().fcvt_to_sint_sat(types::I64, r);
+                    // Operands outside i32 saturate, which `bits::int24` in the interpreter handles.
+                    let mut biased = b.ins().iadd_imm_s(ia64, 1 << 31);
+                    if !shift {
+                        let biased_r = b.ins().iadd_imm_s(ib64, 1 << 31);
+                        biased = b.ins().bor(biased, biased_r);
+                    }
+                    let out_of_range = b.ins().ushr_imm_u(biased, 32);
+                    let cont = b.create_block();
+                    b.ins().brif(out_of_range, bailout_block, &[], cont, &[]);
+                    b.switch_to_block(cont);
                     let ia = b.ins().ireduce(types::I32, ia64);
-                    let ib = b.ins().ireduce(types::I32, ib64);
                     let ia = b.ins().band_imm_s(ia, 0xFF_FFFF);
-                    let ib = b.ins().band_imm_s(ib, 0xFF_FFFF);
-                    let res = match op {
-                        Op::BitAnd => b.ins().band(ia, ib),
-                        Op::BitOr => b.ins().bor(ia, ib),
-                        Op::BitXor => b.ins().bxor(ia, ib),
-                        Op::LShift | Op::RShift => {
-                            let bad = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, ib, 32);
-                            let cont = b.create_block();
-                            b.ins().brif(bad, bailout_block, &[], cont, &[]);
-                            b.switch_to_block(cont);
-                            if matches!(op, Op::LShift) {
-                                let sh = b.ins().ishl(ia, ib);
-                                b.ins().band_imm_s(sh, 0xFF_FFFF)
-                            } else {
-                                b.ins().sshr(ia, ib)
-                            }
+                    let res = if shift {
+                        let count = b.ins().fcvt_to_uint_sat(types::I32, r);
+                        let count = b.ins().band_imm_s(count, 31);
+                        if matches!(op, Op::LShift) {
+                            let sh = b.ins().ishl(ia, count);
+                            b.ins().band_imm_s(sh, 0xFF_FFFF)
+                        } else {
+                            b.ins().sshr(ia, count)
                         }
-                        _ => unreachable!(),
+                    } else {
+                        let ib = b.ins().ireduce(types::I32, ib64);
+                        let ib = b.ins().band_imm_s(ib, 0xFF_FFFF);
+                        match op {
+                            Op::BitAnd => b.ins().band(ia, ib),
+                            Op::BitOr => b.ins().bor(ia, ib),
+                            _ => b.ins().bxor(ia, ib),
+                        }
                     };
                     let out = b.ins().fcvt_from_sint(types::F32, res);
                     push_num(&mut b, sp - 2, out);

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod bits;
 pub mod body_store;
 pub mod builtins;
 pub mod constants;

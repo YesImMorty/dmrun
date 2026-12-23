@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dm::ast::{AssignOp, BinaryOp, UnaryOp};
+use dm::bits;
 
 use crate::interp::{err, sym, CallArgs, Frame, Kind, Obj, Place, RtResult, Special, Sym, Vm, tflags};
 use crate::text::{self, Text};
@@ -446,9 +447,9 @@ impl Vm {
                         Op::Sub | Op::SubNum => a - b,
                         Op::Mul | Op::MulNum => a * b,
                         Op::Div | Op::DivNum if b != 0.0 => a / b,
-                        Op::BitAnd | Op::BitAndNum => (((a as i64 as i32) & 0xFF_FFFF) & ((b as i64 as i32) & 0xFF_FFFF)) as f32,
-                        Op::BitOr | Op::BitOrNum => (((a as i64 as i32) & 0xFF_FFFF) | ((b as i64 as i32) & 0xFF_FFFF)) as f32,
-                        Op::BitXor | Op::BitXorNum => (((a as i64 as i32) & 0xFF_FFFF) ^ ((b as i64 as i32) & 0xFF_FFFF)) as f32,
+                        Op::BitAnd | Op::BitAndNum => bits::and(a, b),
+                        Op::BitOr | Op::BitOrNum => bits::or(a, b),
+                        Op::BitXor | Op::BitXorNum => bits::xor(a, b),
                         _ => return None,
                     };
                     stack[sp + 1] = Value::Null;
@@ -1795,9 +1796,7 @@ impl Vm {
                         let out = match (&l, &r) {
                             (Value::Num(a), Value::Num(b)) => {
                                 try_quicken!(Op::BitAndNum);
-                                let ia = (*a as i64 as i32) & 0xFF_FFFF;
-                                let ib = (*b as i64 as i32) & 0xFF_FFFF;
-                                Value::Num((ia & ib) as f32)
+                                Value::Num(bits::and(*a, *b))
                             }
                             _ => vtry!(self.binop(BinaryOp::BitAnd, l, r)),
                         };
@@ -1806,9 +1805,7 @@ impl Vm {
                     Op::BitAndNum => {
                         let n = stack.len();
                         if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
-                            let ia = (*a as i64 as i32) & 0xFF_FFFF;
-                            let ib = (*b as i64 as i32) & 0xFF_FFFF;
-                            let res = (ia & ib) as f32;
+                            let res = bits::and(*a, *b);
                             unsafe {
                                 std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
                                 stack.set_len(n - 1);
@@ -1826,9 +1823,7 @@ impl Vm {
                         let out = match (&l, &r) {
                             (Value::Num(a), Value::Num(b)) => {
                                 try_quicken!(Op::BitXorNum);
-                                let ia = (*a as i64 as i32) & 0xFF_FFFF;
-                                let ib = (*b as i64 as i32) & 0xFF_FFFF;
-                                Value::Num((ia ^ ib) as f32)
+                                Value::Num(bits::xor(*a, *b))
                             }
                             _ => vtry!(self.binop(BinaryOp::BitXor, l, r)),
                         };
@@ -1837,9 +1832,7 @@ impl Vm {
                     Op::BitXorNum => {
                         let n = stack.len();
                         if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
-                            let ia = (*a as i64 as i32) & 0xFF_FFFF;
-                            let ib = (*b as i64 as i32) & 0xFF_FFFF;
-                            let res = (ia ^ ib) as f32;
+                            let res = bits::xor(*a, *b);
                             unsafe {
                                 std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
                                 stack.set_len(n - 1);
@@ -1857,9 +1850,7 @@ impl Vm {
                         let out = match (&l, &r) {
                             (Value::Num(a), Value::Num(b)) => {
                                 try_quicken!(Op::BitOrNum);
-                                let ia = (*a as i64 as i32) & 0xFF_FFFF;
-                                let ib = (*b as i64 as i32) & 0xFF_FFFF;
-                                Value::Num((ia | ib) as f32)
+                                Value::Num(bits::or(*a, *b))
                             }
                             _ => vtry!(self.binop(BinaryOp::BitOr, l, r)),
                         };
@@ -1868,9 +1859,7 @@ impl Vm {
                     Op::BitOrNum => {
                         let n = stack.len();
                         if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
-                            let ia = (*a as i64 as i32) & 0xFF_FFFF;
-                            let ib = (*b as i64 as i32) & 0xFF_FFFF;
-                            let res = (ia | ib) as f32;
+                            let res = bits::or(*a, *b);
                             unsafe {
                                 std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
                                 stack.set_len(n - 1);
@@ -1887,9 +1876,7 @@ impl Vm {
                         let l = stack.pop().unwrap();
                         let out = match (&l, &r) {
                             (Value::Num(a), Value::Num(b)) => {
-                                let ia = (*a as i64 as i32) & 0xFF_FFFF;
-                                let ib = (*b as i64 as i32) & 0xFF_FFFF;
-                                Value::Num(((ia << ib) & 0xFF_FFFF) as f32)
+                                Value::Num(bits::shl(*a, *b))
                             }
                             _ => vtry!(self.binop(BinaryOp::LShift, l, r)),
                         };
@@ -1923,9 +1910,7 @@ impl Vm {
                             let l = stack.pop().unwrap();
                             let out = match (&l, &r) {
                                 (Value::Num(a), Value::Num(b)) => {
-                                    let ia = (*a as i64 as i32) & 0xFF_FFFF;
-                                    let ib = (*b as i64 as i32) & 0xFF_FFFF;
-                                    Value::Num(((ia << ib) & 0xFF_FFFF) as f32)
+                                    Value::Num(bits::shl(*a, *b))
                                 }
                                 _ => vtry!(self.binop(BinaryOp::LShift, l, r)),
                             };
@@ -1937,9 +1922,7 @@ impl Vm {
                         let l = stack.pop().unwrap();
                         let out = match (&l, &r) {
                             (Value::Num(a), Value::Num(b)) => {
-                                let ia = (*a as i64 as i32) & 0xFF_FFFF;
-                                let ib = (*b as i64 as i32) & 0xFF_FFFF;
-                                Value::Num((ia >> ib) as f32)
+                                Value::Num(bits::shr(*a, *b))
                             }
                             _ => vtry!(self.binop(BinaryOp::RShift, l, r)),
                         };
