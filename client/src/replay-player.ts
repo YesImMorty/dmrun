@@ -941,6 +941,22 @@ export class ReplayWorld {
       }
     }
   }
+  mergeScannedPlanes(planes: {
+    lighting: ReadonlySet<number>;
+    overlayLighting: ReadonlySet<number>;
+    emissive: ReadonlySet<number>;
+    mask: ReadonlySet<number>;
+    additive: ReadonlySet<number>;
+    used: ReadonlySet<number>;
+  }) {
+    if (this.screenMasters.length) return;
+    for (const p of planes.lighting) this.lightingPlanes.add(p);
+    for (const p of planes.overlayLighting) this.overlayLightingPlanes.add(p);
+    for (const p of planes.emissive) this.emissivePlanes.add(p);
+    for (const p of planes.mask) this.maskPlanes.add(p);
+    for (const p of planes.additive) this.additivePlanes.add(p);
+    for (const p of planes.used) this.usedPlanes.add(p);
+  }
   setBackfillChunks(backfill: ReadonlyMap<string, Atom[]> | undefined, skipScan = false) {
     this.backfillChunks = backfill;
     if (backfill && !skipScan && !this.screenMasters.length) {
@@ -1270,6 +1286,15 @@ export class ReplayPlayer {
   private backfillZOrder: number[] = [];
   private backfilledZs = new Set<number>();
   private backfillPromises = new Map<number, Promise<void>>();
+  /** Incrementally cached plane sets across hydrated backfill chunks so seek()/playback never rescans rows. */
+  private backfillPlanes = {
+    lighting: new Set<number>(),
+    overlayLighting: new Set<number>(),
+    emissive: new Set<number>(),
+    mask: new Set<number>(),
+    additive: new Set<number>(),
+    used: new Set<number>(),
+  };
   private baseChunksRev = 0;
   private zChunkStats?: ReadonlyMap<number, ReplayZChunkStats>;
   private zChunkStatsKey = '';
@@ -1387,9 +1412,22 @@ export class ReplayPlayer {
       addedRows.push(filtered);
     }
     if (!addedRows.length) return false;
+    for (const rows of addedRows) {
+      for (const row of rows) {
+        scanAtomRowPlanes(
+          row,
+          this.backfillPlanes.lighting,
+          this.backfillPlanes.overlayLighting,
+          this.backfillPlanes.emissive,
+          this.backfillPlanes.mask,
+          this.backfillPlanes.additive,
+          this.backfillPlanes.used,
+        );
+      }
+    }
     this.touchBackfillZ(tz);
     this.world.setBackfillChunks(this.backfillStaticChunks, true);
-    this.world.scanBackfillRows(addedRows);
+    this.world.mergeScannedPlanes(this.backfillPlanes);
     this.baseChunksRev++;
     this.zChunkStatsKey = '';
     this.zLevelsCacheKey = '';
@@ -1736,13 +1774,19 @@ export class ReplayPlayer {
         this.zLevelsCacheKey = '';
         this.keyframeHydratePromises.clear();
       }
+      const worldChanged = world !== this.world;
       this.cursor=cursor;
       this.world=world;
       this.keyframeSeg = keyframeSeg;
       this.keyframeFromBase = keyframeFromBase;
       this.hydratedBaseZs = hydratedBaseZs;
       this.hydratedBaseZOrder = [...hydratedBaseZs];
-      if (this.backfillStaticChunks.size > 0) this.world.setBackfillChunks(this.backfillStaticChunks);
+      if (this.backfillStaticChunks.size > 0) {
+        this.world.setBackfillChunks(this.backfillStaticChunks, true);
+        if (worldChanged) {
+          this.world.mergeScannedPlanes(this.backfillPlanes);
+        }
+      }
       s.chat=chat.slice(-500);
       s.statpanels=statpanels;
       s.tick=tick;

@@ -187,6 +187,11 @@ fn armed_round_end_drain_hands_off_on_world_reboot_with_players_online() {
             && logs
                 .iter()
                 .any(|l| l.text.contains("armed for zero-disruption round-end swap"))
+            && rt
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.last_drain_result.as_ref())
+                .is_some_and(|(_, result)| result == "armed_round_end")
         {
             break;
         }

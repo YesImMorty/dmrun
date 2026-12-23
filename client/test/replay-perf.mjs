@@ -674,3 +674,87 @@ test('ReplayArchive & ReplayPlayer lazily hydrate only the active Z-level, yield
   await new Promise(r => setTimeout(r, 30));
   assert.ok(legacyViews.at(-1).atoms.some(a => a[0] === 400), 'legacy archive without base_zs must still lazily backfill Z=4 on switch');
 });
+
+test('ReplayPlayer caches backfill planes incrementally and never rescans backfill rows during seek or playback', async () => {
+  const { ReplayPlayer, ReplayWorld } = await import('../dist/replay-player.js');
+  const { encodeReplay, decodeReplay, FLAG_FULL_WORLD } = await import('../dist/replay-format.js');
+
+  const header = {
+    map_name: 'BackfillStation',
+    max_x: 64,
+    max_y: 64,
+    max_z: 2,
+    icon_size: 32,
+    tick_lag: 0.5,
+    record_hz: 2,
+    started_unix_ms: 1700000000000,
+    z_levels: [
+      { z: 1, name: 'Deck 1', is_station: true, recorded: true },
+      { z: 2, name: 'Deck 2', is_station: false, recorded: true },
+    ],
+  };
+  const lightingAtom = [101, 20, 20, 1, 'light', { i: 'icons/effects/lighting.dmi', s: 'glow', p: 15, ap: 16384 }];
+  const floorAtom = [102, 20, 20, 0, 'floor', { i: 'icons/turf/floors.dmi', s: 'floor', p: -2 }];
+  const mobAt = (x) => ({ id: 1, name: 'Crew', player: true, x, y: 20, z: 1 });
+
+  const bodies = [
+    // Segment 0: non-base keyframe missing static turf chunk (triggers lazy backfill from segment 1).
+    {
+      keyframe: true,
+      world_time_start: 0,
+      ticks: [
+        { tick: 0, wt: 0, chunks: [], mobs: [mobAt(20)] },
+        { tick: 1, wt: 5, chunks: [], mobs: [mobAt(21)] },
+        { tick: 2, wt: 10, chunks: [], mobs: [mobAt(22)] },
+      ],
+    },
+    // Segment 1: has_base chunk containing floor + plane-15 lighting atom.
+    {
+      keyframe: true,
+      world_time_start: 15,
+      ticks: [
+        { tick: 3, wt: 15, chunks: [{ z: 1, cx: 1, cy: 1, base: true, rows: [floorAtom, lightingAtom] }], mobs: [mobAt(23)] },
+        { tick: 4, wt: 20, chunks: [], mobs: [mobAt(24)] },
+        { tick: 5, wt: 25, chunks: [], mobs: [mobAt(25)] },
+        { tick: 6, wt: 30, chunks: [], mobs: [mobAt(26)] },
+      ],
+    },
+  ];
+
+  const bytes = await encodeReplay(header, FLAG_FULL_WORLD, bodies, true);
+  const archive = await decodeReplay(bytes);
+  const views = [];
+  const player = new ReplayPlayer(archive, m => { if (m.t === 'view') views.push(m); });
+
+  // Wait for initial seek + lazy backfill of Z=1 from segment 1.
+  await player.seek(0);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(views.at(-1).atoms.some(a => a[0] === 101), 'backfilled lighting atom should be visible');
+
+  // Spy on ReplayWorld.prototype.scanBackfillRows across incremental ticks & full rebuild seeks.
+  const origScan = ReplayWorld.prototype.scanBackfillRows;
+  let scanCalls = 0;
+  ReplayWorld.prototype.scanBackfillRows = function (...args) {
+    scanCalls++;
+    return origScan.apply(this, args);
+  };
+  try {
+    // Incremental advance ticks (1x / 4x playback path)
+    await player.seek(1, true);
+    await player.seek(2, true);
+    // Cross keyframe boundary while advancing
+    await player.seek(3, true);
+    await player.seek(4, true);
+    // Full rebuild seeks (scrubbing backward/forward)
+    await player.seek(0, false);
+    await player.seek(5, false);
+    await player.seek(2, false);
+  } finally {
+    ReplayWorld.prototype.scanBackfillRows = origScan;
+  }
+
+  assert.equal(scanCalls, 0, 'seek() and playback must never rescan backfillStaticChunks via scanBackfillRows');
+  const lastView = views.at(-1);
+  assert.ok(lastView.atoms.some(a => a[0] === 101), 'backfilled atom remains rendered after rebuild seek');
+  assert.ok(player.world.usedPlanes.has(15), 'cached backfill plane 15 must be preserved after world rebuild');
+});
