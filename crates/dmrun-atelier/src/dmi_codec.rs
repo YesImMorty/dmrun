@@ -357,6 +357,10 @@ pub fn create_blank_dmi(workspace_root: &Path, req: &DmiCreateRequest) -> Result
     let sheet_h = rows
         .checked_mul(req.height)
         .ok_or_else(|| anyhow!("sheet height overflow"))?;
+    ensure!(
+        sheet_w.max(sheet_h) <= MAX_PNG_DIMENSION as u32,
+        "blank sheet {sheet_w}x{sheet_h} exceeds {MAX_PNG_DIMENSION} pixels per side"
+    );
     let rgba = vec![0u8; (sheet_w as usize) * (sheet_h as usize) * 4];
 
     let states = vec![DmiStateDto {
@@ -710,6 +714,22 @@ mod tests {
         assert_eq!(after.states[0].hotspot, Some([16, 16]));
         let (bmp, _) = Metadata::from_file(&full).unwrap();
         assert_eq!(bmp.buffer[0], RGBA::new(220, 40, 60, 255));
+    }
+
+    #[test]
+    fn blank_dmi_rejects_oversized_sheets_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = DmiCreateRequest {
+            path: "huge.dmi".to_owned(),
+            width: MAX_PNG_DIMENSION as u32,
+            height: MAX_PNG_DIMENSION as u32,
+            initial_state: String::new(),
+            dirs: 8,
+            frames: 8192,
+        };
+        let error = create_blank_dmi(dir.path(), &req).unwrap_err().to_string();
+        assert!(error.starts_with("blank sheet 4194304x4194304 exceeds"), "{error}");
+        assert!(!dir.path().join("huge.dmi").exists());
     }
 
     #[test]
