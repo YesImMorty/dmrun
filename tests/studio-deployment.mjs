@@ -144,7 +144,8 @@ try {
   }
   assert.equal(socket.readyState, WebSocket.OPEN);
   assert.equal(revision(), v1);
-  assert.equal((await deployments()).blocked, 'players');
+  // The status follows the sample only after the candidate has been verified again.
+  await waitFor(async()=> (await deployments()).blocked === 'players','players to block the deployment');
   const sample = (await runtime()).telemetry;
   assert.equal(sample.save_warnings, 0);
   assert.equal(sample.admission_idle, false);
