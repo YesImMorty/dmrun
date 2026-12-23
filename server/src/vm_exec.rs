@@ -1202,12 +1202,9 @@ impl Vm {
                         }
                     }
                     Op::ProcRef(idx) => {
-                        let (_, name) = cp.syms[idx as usize];
+                        let (sym, name) = cp.syms[idx as usize];
                         let base = stack.pop().unwrap();
-                        let Some(ty) = self.type_of_value(&base) else {
-                            break 'step err(format!("unsupported proc reference on {}", base.type_name()));
-                        };
-                        stack.push(Value::proc_ref(Some(ty), name, false));
+                        stack.push(vtry!(self.proc_reference(&base, sym, name)));
                     }
                     Op::ApplyPlace(op) => {
                         let extra = lease.get();

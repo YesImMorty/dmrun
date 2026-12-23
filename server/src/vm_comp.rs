@@ -3006,7 +3006,8 @@ impl<'a> CompProc<'a> {
                     let Expression::Base { term, follow } = arg else { break None };
                     if let Some(last) = follow.last() {
                         break match &last.elem {
-                            Follow::Field(_, n) | Follow::StaticField(n) | Follow::ProcReference(n) => Some(n.as_str()),
+                            Follow::Field(_, n) | Follow::StaticField(n) | Follow::ProcReference(n)
+                            | Follow::Call(PropertyAccessKind::Scope, n, _) => Some(n.as_str()),
                             _ => None,
                         };
                     }

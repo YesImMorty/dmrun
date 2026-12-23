@@ -97,7 +97,7 @@ impl Vm {
                 t => t,
             },
             Expression::Base { follow, .. } => {
-                if let Some(Follow::Field(_, n) | Follow::StaticField(n) | Follow::ProcReference(n)) = follow.last().map(|x| &x.elem) {
+                if let Some(Follow::Field(_, n) | Follow::StaticField(n) | Follow::ProcReference(n) | Follow::Call(PropertyAccessKind::Scope, n, _)) = follow.last().map(|x| &x.elem) {
                     return Ok(Value::str(n));
                 }
                 return self.eval(f, e);
@@ -1353,10 +1353,23 @@ impl Vm {
                     val = self.eval_static_field(declared, &val, sym, name)?;
                     place = None;
                 }
-                other => return err(format!("unsupported expression follow {other:?}")),
+                Follow::ProcReference(name) => {
+                    let sym = self.intern(name.as_str());
+                    val = self.proc_reference(&val, sym, name.as_str())?;
+                    place = None;
+                }
             }
         }
         Ok((val, place))
+    }
+
+    /// `type.proc/name` or `type::name()`, resolved to the type that defines the proc.
+    pub(crate) fn proc_reference(&self, base: &Value, sym: Sym, name: &str) -> RtResult<Value> {
+        let Some(ty) = self.type_of_value(base) else {
+            return err(format!("unsupported proc reference on {}", base.type_name()));
+        };
+        let owner = self.find_proc_sym(ty, sym).map_or(ty, |(owner, _)| owner);
+        Ok(Value::proc_ref(Some(owner), name, false))
     }
 
     pub(crate) fn unary(&mut self, f: &mut Frame, op: UnaryOp, val: Value, place: Option<Place>) -> RtResult<Value> {
