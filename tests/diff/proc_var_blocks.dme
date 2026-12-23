@@ -1,0 +1,97 @@
+// `var` blocks inside a proc: plain, typed, nested, one-line braces, inside other blocks.
+/datum/thing
+	var/x = 5
+/proc/plain()
+	var
+		// comment
+		a = 1
+
+		b = a + 1 // trailing
+		c
+		d as num
+		e = list(
+			1,
+			2
+		)
+	return "[a] [b] [isnull(c)] [isnull(d)] [length(e)]"
+/proc/typed()
+	var
+		datum/thing/p = new
+		list/l = list("k" = 7)
+		list/sized[3]
+		grid[2][2]
+		const/k = 4
+		tmp/t = 3
+	p.x++
+	return "[p.x] [l["k"]] [length(sized)] [length(grid)] [length(grid[1])] [k] [t]"
+/proc/prefix()
+	var/list
+		a = list(1)
+		b[3]
+		c
+	var/const
+		k = 2
+		m = k + 1
+	var/datum/thing
+		p = new
+		q = new
+	p.x = 6
+	return "[length(a)] [length(b)] [isnull(c)] [m] [p.x] [q.x]"
+/proc/nested()
+	var
+		datum
+			thing
+				p = new
+		list
+			l = list(1, 2)
+	return "[p.x] [length(l)]"
+/proc/statics()
+	var
+		static/n = 0
+		global/m = 10
+	var/static
+		o = 5
+	n++
+	m--
+	o++
+	return "[n] [m] [o]"
+/proc/braces()
+	var { a = 1; b = a + 1 }
+	var
+	{
+		c = 3
+		d = 4
+	}
+	var/list { l = list(1); m }
+	return "[a] [b] [c] [d] [length(l)] [isnull(m)]"
+/proc/blocks()
+	if(1) var
+		a = 1
+		b = 2
+	switch(1)
+		if(1)
+			var/list
+				l = list(1, 2)
+			. = length(l)
+	try
+		var
+			z = 4
+		. += z
+	catch(var/exception/e)
+		. = e
+	for(var/i in 1 to 2)
+		var
+			fresh
+			w = i
+		. = "[.] [isnull(fresh)] [w]"
+		fresh = 1
+/world/New()
+	world.log << plain()
+	world.log << typed()
+	world.log << prefix()
+	world.log << nested()
+	statics()
+	world.log << statics()
+	world.log << braces()
+	world.log << blocks()
+	del world

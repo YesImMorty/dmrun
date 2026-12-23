@@ -272,6 +272,37 @@ var/const/neg_pow = -2 ** 2
 }
 
 #[test]
+fn proc_var_blocks_declare_each_line_with_the_shared_prefix() {
+    let (ctx, tree, _, _) = compile_files("proc_var_blocks", &[("main.dme", r#"
+/proc/declare()
+    var
+        a = 1
+        datum/b
+        const
+            c = 2
+    var/list
+        d = list(1)
+        e
+    var { f = 1; g }
+    return a
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let declare = tree.root().get_proc("declare").unwrap();
+    let code = declare.code.as_ref().unwrap();
+    assert_eq!(code.len(), 4);
+    let declared = |index: usize| match &code[index].elem {
+        Statement::Vars(vars) => vars.iter()
+            .map(|var| (var.name.as_str().to_owned(), var.var_type.type_path.join("/"), var.value.is_some()))
+            .collect::<Vec<_>>(),
+        other => panic!("expected vars, got {other:?}"),
+    };
+    let var = |name: &str, path: &str, value| (name.to_owned(), path.to_owned(), value);
+    assert_eq!(declared(0), [var("a", "", true), var("b", "datum", false), var("c", "", true)]);
+    assert_eq!(declared(1), [var("d", "list", true), var("e", "list", false)]);
+    assert_eq!(declared(2), [var("f", "", true), var("g", "", false)]);
+}
+
+#[test]
 fn close_colon_paths_new_colon_and_top_level_var_arrays() {
     let (ctx, tree, _, _) = compile_files("colon_and_topvar", &[
         ("main.dme", r#"

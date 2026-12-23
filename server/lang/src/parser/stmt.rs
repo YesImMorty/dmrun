@@ -43,7 +43,7 @@ impl Parser<'_> {
         let location = self.location();
         let statement = if self.at_ident("var") {
             self.advance();
-            let mut vars = self.parse_var_list(true);
+            let mut vars = self.parse_local_vars(&[]);
             if vars.len() == 1 {
                 Statement::Var(Box::new(vars.pop().unwrap()))
             } else {
@@ -344,6 +344,40 @@ impl Parser<'_> {
             };
         }
         expr
+    }
+
+    fn parse_local_vars(&mut self, prefix: &[Ident2]) -> Vec<VarStatement> {
+        let mut components = prefix.to_vec();
+        self.parse_var_components(&mut components);
+        if !self.consume_punct(Punctuation::LBrace) {
+            if components.len() == prefix.len() {
+                self.error("expected a variable name");
+                return Vec::new();
+            }
+            let name = components.pop().unwrap();
+            let var_type = self.var_type_from_components(&components);
+            return self.parse_var_list_tail(var_type, name, true);
+        }
+        let mut vars = Vec::new();
+        loop {
+            self.skip_separators();
+            if self.consume_punct(Punctuation::RBrace) {
+                break;
+            }
+            if matches!(self.token(), Token::Eof) {
+                self.error("unterminated variable declaration block");
+                break;
+            }
+            let before = self.pos;
+            vars.extend(self.parse_local_vars(&components));
+            if self.pos == before {
+                self.advance();
+            }
+        }
+        if vars.is_empty() {
+            self.error("expected a variable name");
+        }
+        vars
     }
 
     fn parse_loop_variable(&mut self) -> (Option<VarType>, String) {
