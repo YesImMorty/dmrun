@@ -22,9 +22,9 @@ import { serverPath } from './server-path.js';
 import { labelControl, text, translatedText, showInitialStatusPanel, revealDockedPanel } from './shell.js';
 import {
   activeSkinMacros, controlBox, dockedBrowserPanel, editSkinMacros, isDetachedParent, isMacroMainControl,
-  isSkinActionPropertyUpdate, loadSkinMacros, mapOverlayControls, parseParams, skinBrowserAliases, skinControlDefaults,
-  skinFlag, skinMacroProperty, skinMacroWildcardProperties, skinTopActionButtons, skinWindowOptions, type MapControl,
-  type Skin,
+  isSkinActionPropertyUpdate, loadSkinMacros, mapOverlayControls, mapPaneShown, parseParams, runtimeMapControl,
+  skinBrowserAliases, skinControlDefaults, skinFlag, skinMacroProperty, skinMacroWildcardProperties, skinTopActionButtons,
+  skinWindowOptions, type MapControl, type Skin,
 } from './skin.js';
 import { SkinWindows } from './skin-windows.js';
 import {
@@ -637,6 +637,13 @@ export abstract class InGameShellController {
     }
   }
 
+  /** Re-show overlays after a CHILD in the map's area swaps the pane it shows */
+  protected syncOverlayPanes(): void {
+    for (const w of this.windows.values()) {
+      if (w.overlay?.host && this.frameOutput.has(w.frame)) this.show(w, this.visibleControl(w.id) ?? w.overlay.visible);
+    }
+  }
+
   createDocked(id: string, docked: 'stat' | 'chat'): GameWindow {
     const box = this.doc.createElement('div');
     // Keep docked iframes laid out under `.win-hidden` (never `display: none`) so
@@ -1221,7 +1228,7 @@ export abstract class InGameShellController {
   }
 
   show(w: GameWindow, visible: boolean): void {
-    visible &&= !w.utility;
+    visible &&= !w.utility && !(w.overlay?.host && this.skin && !mapPaneShown(this.skin, w.overlay.host, this.controlOverrides));
     if (!visible && this.activeIframeDrag?.windowId === w.id) this.activeIframeDrag.stop(true);
     w.box.classList.toggle('win-utility', !!w.utility);
     this.updateWindowInput(w, visible);
@@ -1448,7 +1455,8 @@ export abstract class InGameShellController {
     const id = this.browserControlId(control);
     if (isDetachedParent(p.parent)) {
       const existing = this.windows.get(id);
-      if (existing && !existing.docked && !existing.overlay) {
+      if (existing && !existing.docked && (!existing.overlay || existing.overlay.runtime)) {
+        if (existing.overlay) this.mapControls.delete(id);
         this.closeWindow(id);
         this.controlOverrides.delete(id);
         this.controlVisible.delete(id);
@@ -1477,9 +1485,16 @@ export abstract class InGameShellController {
     }
     if (p['is-visible'] !== undefined) this.controlVisible.set(id, skinFlag(p['is-visible'], true));
     if (isSkinActionPropertyUpdate(p)) this.renderSkinActionButtons();
+    if (p.left !== undefined || p.right !== undefined) this.syncOverlayPanes();
 
     let w = this.windows.get(id);
-    if (!w && p.type?.toLowerCase() === 'browser' && props.parent && !isDetachedParent(props.parent) &&
+    const runtimeOverlay = !w && p.type?.toLowerCase() === 'browser' && this.skin && !this.mapControls.has(id)
+      ? runtimeMapControl(this.skin, id, props) : undefined;
+    if (runtimeOverlay) {
+      this.mapControls.set(id, runtimeOverlay);
+      w = this.createOverlay(id, runtimeOverlay);
+      this.show(w, false);
+    } else if (!w && p.type?.toLowerCase() === 'browser' && props.parent && !isDetachedParent(props.parent) &&
         !this.mapControls.has(id) && !dockedBrowserPanel(id, this.skin)) {
       const framed = skinFlag(props.titlebar, false) && !this.isUtilityBrowser(props, false);
       w = this.createWindow(id, props.title ?? '', framed, props, id.startsWith('tgui-window-'), false);
