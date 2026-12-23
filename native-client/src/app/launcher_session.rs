@@ -874,8 +874,13 @@ impl DmrunApp {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         #[cfg(all(target_os = "linux", feature = "webview"))]
-        if crate::native_webview::linux_gtk::auto_forced_webkit_shm() {
-            cmd.env_remove("WEBKIT_DMABUF_RENDERER_FORCE_SHM");
+        {
+            if crate::native_webview::linux_gtk::auto_forced_webkit_shm() {
+                cmd.env_remove("WEBKIT_DMABUF_RENDERER_FORCE_SHM");
+            }
+            if crate::native_webview::linux_gtk::auto_disabled_webkit_dmabuf_atlas() {
+                cmd.env_remove("WEBKIT_DISABLE_DMABUF_ATLAS");
+            }
         }
         cmd.args(launcher_reexec_args(&self.launch_opts))
             .stdin(std::process::Stdio::null())

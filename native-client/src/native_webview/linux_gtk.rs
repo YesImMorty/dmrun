@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 static AUTO_FORCED_WEBKIT_SHM: AtomicBool = AtomicBool::new(false);
+static AUTO_DISABLED_WEBKIT_DMABUF_ATLAS: AtomicBool = AtomicBool::new(false);
 
 /// Decide whether the Linux GTK3 transparent Game Window should default
 /// `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` before `gtk::init()` / WebKitGTK startup.
@@ -54,15 +55,41 @@ pub(crate) fn should_force_webkit_shm_for_gtk_game_window(
             .is_none_or(str::is_empty)
 }
 
-/// Configure `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` for Linux GTK3 Game Windows before any
-/// background threads or GTK/WebKit initialization run. Honors any explicit user override
-/// of `WEBKIT_DMABUF_RENDERER_FORCE_SHM` or `WEBKIT_DISABLE_DMABUF_RENDERER`.
+/// Decide whether to pair `WEBKIT_DISABLE_DMABUF_ATLAS=1` when
+/// `WEBKIT_DMABUF_RENDERER_FORCE_SHM` is active.
+///
+/// WebKitGTK 2.54+ (`SkiaPaintingEngine::shouldUseDMABufAtlasTextures()`) packs `>= 4`
+/// distinct small raster images in the same layer into a DMA-BUF `SkiaImageAtlas` even
+/// when `AcceleratedBackingStore` has been forced to `BufferSHM`. Under `BufferSHM`,
+/// images packed into that DMA-BUF atlas render completely transparent/blank on both
+/// NVIDIA and Intel Mesa (turning Orbit `<DmIcon>` job badges and other multi-icon TGUI
+/// widgets into solid black squares). Setting `WEBKIT_DISABLE_DMABUF_ATLAS=1` keeps
+/// `BufferSHM` and GPU Skia acceleration active while falling back to synchronous GL
+/// texture uploads, and is a safe no-op on WebKitGTK < 2.54.
+#[inline]
+pub(crate) fn should_disable_webkit_dmabuf_atlas_for_shm(
+    effective_force_shm: Option<&str>,
+    existing_disable_atlas: Option<&str>,
+) -> bool {
+    let shm_active = effective_force_shm
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    shm_active
+        && existing_disable_atlas
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+}
+
+/// Configure `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` (and paired `WEBKIT_DISABLE_DMABUF_ATLAS=1`)
+/// for Linux GTK3 Game Windows before any background threads or GTK/WebKit initialization run.
+/// Honors any explicit user override of `WEBKIT_DMABUF_RENDERER_FORCE_SHM`,
+/// `WEBKIT_DISABLE_DMABUF_RENDERER`, or `WEBKIT_DISABLE_DMABUF_ATLAS`.
 pub(crate) fn configure_linux_game_window_webkit_env(is_game_window: bool) {
-    let existing_shm = std::env::var("WEBKIT_DMABUF_RENDERER_FORCE_SHM").ok();
+    let mut effective_shm = std::env::var("WEBKIT_DMABUF_RENDERER_FORCE_SHM").ok();
     let existing_disable = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok();
     if should_force_webkit_shm_for_gtk_game_window(
         is_game_window,
-        existing_shm.as_deref(),
+        effective_shm.as_deref(),
         existing_disable.as_deref(),
     ) {
         // SAFETY: Invoked once at the top of `DmrunApp::run` on the main thread before any
@@ -71,11 +98,30 @@ pub(crate) fn configure_linux_game_window_webkit_env(is_game_window: bool) {
             std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
         }
         AUTO_FORCED_WEBKIT_SHM.store(true, Ordering::Release);
+        effective_shm = Some("1".to_string());
         tracing::info!(
             "Linux GTK3 Game Window: enabled WEBKIT_DMABUF_RENDERER_FORCE_SHM=1 to keep \
              AcceleratedBackingStore BufferSHM active without gdk_cairo_draw_from_gl readback \
              stalls or BackingStoreCairo transparent-overlay flicker (set \
              WEBKIT_DMABUF_RENDERER_FORCE_SHM=0 to override)"
+        );
+    }
+
+    let existing_disable_atlas = std::env::var("WEBKIT_DISABLE_DMABUF_ATLAS").ok();
+    if should_disable_webkit_dmabuf_atlas_for_shm(
+        effective_shm.as_deref(),
+        existing_disable_atlas.as_deref(),
+    ) {
+        // SAFETY: Same main-thread startup invariant before any worker threads or GTK/WebKit init.
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_ATLAS", "1");
+        }
+        AUTO_DISABLED_WEBKIT_DMABUF_ATLAS.store(true, Ordering::Release);
+        tracing::info!(
+            "Linux GTK3 Game Window: enabled WEBKIT_DISABLE_DMABUF_ATLAS=1 alongside \
+             WEBKIT_DMABUF_RENDERER_FORCE_SHM so WebKitGTK 2.54+ SkiaImageAtlas does not \
+             render multi-icon TGUI images transparent/blank (set WEBKIT_DISABLE_DMABUF_ATLAS=0 \
+             to override)"
         );
     }
 }
@@ -85,6 +131,13 @@ pub(crate) fn configure_linux_game_window_webkit_env(is_game_window: bool) {
 #[inline]
 pub(crate) fn auto_forced_webkit_shm() -> bool {
     AUTO_FORCED_WEBKIT_SHM.load(Ordering::Acquire)
+}
+
+/// True when DMRun itself auto-set `WEBKIT_DISABLE_DMABUF_ATLAS=1` for this process (so spawned
+/// Launcher/Studio child processes can clear it alongside `WEBKIT_DMABUF_RENDERER_FORCE_SHM`).
+#[inline]
+pub(crate) fn auto_disabled_webkit_dmabuf_atlas() -> bool {
+    AUTO_DISABLED_WEBKIT_DMABUF_ATLAS.load(Ordering::Acquire)
 }
 
 use gtk::prelude::*;
@@ -2472,6 +2525,30 @@ mod tests {
             true,
             None,
             Some("0")
+        ));
+    }
+
+    #[test]
+    fn webkit_dmabuf_atlas_disable_policy_pairs_with_shm_and_respects_user_overrides() {
+        assert!(should_disable_webkit_dmabuf_atlas_for_shm(Some("1"), None));
+        assert!(should_disable_webkit_dmabuf_atlas_for_shm(
+            Some("true"),
+            Some("  ")
+        ));
+        assert!(!should_disable_webkit_dmabuf_atlas_for_shm(None, None));
+        assert!(!should_disable_webkit_dmabuf_atlas_for_shm(Some(""), None));
+        assert!(!should_disable_webkit_dmabuf_atlas_for_shm(Some("0"), None));
+        assert!(!should_disable_webkit_dmabuf_atlas_for_shm(
+            Some("false"),
+            None
+        ));
+        assert!(!should_disable_webkit_dmabuf_atlas_for_shm(
+            Some("1"),
+            Some("0")
+        ));
+        assert!(!should_disable_webkit_dmabuf_atlas_for_shm(
+            Some("1"),
+            Some("1")
         ));
     }
 
