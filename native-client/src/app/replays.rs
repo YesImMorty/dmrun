@@ -278,7 +278,11 @@ impl DmrunApp {
                             self.spawn_replay_window(&direct_url, assets.as_deref());
                             return;
                         }
-                        self.replay.playback = Some(Playback::open(direct_url, assets));
+                        self.replay.playback = Some(Playback::open_with_wake(
+                            direct_url,
+                            assets,
+                            self.session_wake_cb.clone(),
+                        ));
                         reply["message"] = json!(locale.tr("正在打开回放…", "Opening replay…"));
                     } else if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(path) {
                         self.replay.fetch(ep.http_base);
@@ -317,7 +321,11 @@ impl DmrunApp {
                             self.spawn_replay_window(path, assets.as_deref());
                             return;
                         }
-                        self.replay.playback = Some(Playback::open(path.to_owned(), assets));
+                        self.replay.playback = Some(Playback::open_with_wake(
+                            path.to_owned(),
+                            assets,
+                            self.session_wake_cb.clone(),
+                        ));
                         reply["message"] = json!(locale.tr("正在打开回放…", "Opening replay…"));
                     }
                 } else if let Ok(ParsedAddress::Dmrun(ep)) = parse_address(path) {
@@ -458,6 +466,7 @@ impl DmrunApp {
             }
         }
         let mut events = vec![];
+        let mut merged_delta: Option<serde_json::Map<String, Value>> = None;
         while let Some(update) = self
             .replay
             .playback
@@ -472,6 +481,7 @@ impl DmrunApp {
                     }
                     self.emit_toast(e.clone(), ToastSeverity::Error, 8.0);
                     self.replay_reply(json!({"message":e,"player":null}));
+                    merged_delta = None;
                     break;
                 }
                 Update::Ready(base, title) => {
@@ -514,11 +524,30 @@ impl DmrunApp {
                     self.sync_native_webview_visibility();
                 }
                 Update::Frame(status, ev) => {
-                    self.replay.status = status;
                     events.extend(ev);
-                    self.replay_reply(json!({"player":self.replay.status}));
+                    if let Value::Object(map) = status {
+                        if !self.replay.status.is_object() {
+                            self.replay.status = Value::Object(serde_json::Map::new());
+                        }
+                        if let Some(dst) = self.replay.status.as_object_mut() {
+                            for (k, v) in &map {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                        let acc = merged_delta.get_or_insert_with(serde_json::Map::new);
+                        for (k, v) in map {
+                            acc.insert(k, v);
+                        }
+                    } else {
+                        self.replay.status = status;
+                        merged_delta = None;
+                        self.replay_reply(json!({"player":self.replay.status}));
+                    }
                 }
             }
+        }
+        if let Some(delta) = merged_delta {
+            self.replay_reply(json!({"player": Value::Object(delta)}));
         }
         events
     }

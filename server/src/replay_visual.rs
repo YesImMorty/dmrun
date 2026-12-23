@@ -575,6 +575,7 @@ struct Capture {
     key: f32,
     z_levels_captured: bool,
     z_levels_maxz: i32,
+    station_z_seeded: bool,
 }
 
 const MAX_INPUTS_PER_SAMPLE: usize = 512;
@@ -935,8 +936,15 @@ fn is_admin_only_chat(msg_type: Option<&str>, text: &str) -> bool {
                 | "deadmin"
                 | "adminlog"
                 | "tadmin"
+                | "prayer"
+                | "pray"
+                | "staff"
+                | "staffwho"
+                | "modsay"
+                | "adminooc"
         ) || k.contains("admin")
             || k.contains("mentor")
+            || k.contains("ahelp")
         {
             return true;
         }
@@ -945,11 +953,154 @@ fn is_admin_only_chat(msg_type: Option<&str>, text: &str) -> bool {
     lower.contains("class=\"admin\"")
         || lower.contains("class='admin'")
         || lower.contains("class=\"adminsay\"")
+        || lower.contains("class='adminsay'")
         || lower.contains("class=\"mentor\"")
+        || lower.contains("class='mentor'")
         || lower.contains("class=\"asay\"")
+        || lower.contains("class='asay'")
         || lower.contains("class=\"msay\"")
+        || lower.contains("class='msay'")
         || lower.contains("class=\"ahelp\"")
+        || lower.contains("class='ahelp'")
         || lower.contains("class=\"adminpm\"")
+        || lower.contains("class='adminpm'")
+        || lower.contains("class=\"prayer\"")
+        || lower.contains("class='prayer'")
+}
+
+fn normalize_chat_category(msg_type: Option<&str>, text: &str) -> Option<&'static str> {
+    if let Some(raw) = msg_type {
+        let k = raw.trim().to_ascii_lowercase();
+        if !k.is_empty() {
+            if matches!(k.as_str(), "ooc" | "looc" | "dead" | "deadchat" | "dsay" | "ghost")
+                || k.contains("ooc")
+                || k.contains("deadchat")
+            {
+                return Some("ooc");
+            }
+            if matches!(
+                k.as_str(),
+                "radio"
+                    | "common"
+                    | "command"
+                    | "security"
+                    | "medical"
+                    | "engineering"
+                    | "science"
+                    | "supply"
+                    | "service"
+                    | "syndicate"
+                    | "centcom"
+                    | "binary"
+                    | "alien"
+                    | "deptradio"
+                    | "comradio"
+                    | "secradio"
+                    | "medradio"
+                    | "engradio"
+                    | "sciradio"
+                    | "supradio"
+                    | "srvradio"
+                    | "syndradio"
+            ) || k.contains("radio")
+            {
+                return Some("radio");
+            }
+            if matches!(
+                k.as_str(),
+                "combat" | "danger" | "userdanger" | "warning" | "harm" | "attack" | "damage"
+            ) || k.contains("combat")
+                || k.contains("danger")
+            {
+                return Some("combat");
+            }
+            if matches!(
+                k.as_str(),
+                "say" | "emote" | "me" | "whisper" | "subtle" | "speech" | "ic" | "local"
+            ) || k.contains("say")
+                || k.contains("emote")
+                || k.contains("whisper")
+            {
+                return Some("say");
+            }
+            if matches!(
+                k.as_str(),
+                "system"
+                    | "notice"
+                    | "info"
+                    | "announce"
+                    | "announcement"
+                    | "boldannounce"
+                    | "server"
+                    | "round"
+                    | "event"
+                    | "status"
+            ) || k.contains("announce")
+                || k.contains("system")
+                || k.contains("notice")
+            {
+                return Some("system");
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("class=\"ooc\"")
+        || lower.contains("class='ooc'")
+        || lower.contains("class=\"looc\"")
+        || lower.contains("class='looc'")
+        || lower.contains("class=\"deadsay\"")
+        || lower.contains("class='deadsay'")
+    {
+        return Some("ooc");
+    }
+    if lower.contains("radio\"")
+        || lower.contains("radio'")
+        || lower.contains("class=\"radio")
+        || lower.contains("class='radio")
+        || lower.contains("class=\"deptradio")
+        || lower.contains("class=\"comradio")
+        || lower.contains("class=\"secradio")
+        || lower.contains("class=\"medradio")
+        || lower.contains("class=\"engradio")
+        || lower.contains("class=\"sciradio")
+        || lower.contains("class=\"supradio")
+        || lower.contains("class=\"srvradio")
+        || lower.contains("class=\"syndradio")
+    {
+        return Some("radio");
+    }
+    if lower.contains("class=\"danger")
+        || lower.contains("class='danger")
+        || lower.contains("class=\"userdanger")
+        || lower.contains("class='userdanger")
+        || lower.contains("class=\"combat")
+        || lower.contains("class='combat")
+        || lower.contains("class=\"bolddanger")
+        || lower.contains("class=\"warning")
+    {
+        return Some("combat");
+    }
+    if lower.contains("class=\"say")
+        || lower.contains("class='say")
+        || lower.contains("class=\"game say")
+        || lower.contains("class='game say")
+        || lower.contains("class=\"emote")
+        || lower.contains("class='emote")
+        || lower.contains("class=\"whisper")
+        || lower.contains("class='whisper")
+    {
+        return Some("say");
+    }
+    if lower.contains("class=\"notice")
+        || lower.contains("class='notice")
+        || lower.contains("class=\"boldnotice")
+        || lower.contains("class=\"info")
+        || lower.contains("class=\"announce")
+        || lower.contains("class=\"boldannounce")
+    {
+        return Some("system");
+    }
+    None
 }
 
 fn percent_decode_form(raw: &str) -> String {
@@ -987,6 +1138,15 @@ fn percent_decode_form(raw: &str) -> String {
 }
 
 pub fn record_chat(text: &str, public: bool, pos: Option<(i32, i32, i32)>) {
+    record_chat_with_cat(text, public, pos, None);
+}
+
+fn record_chat_with_cat(
+    text: &str,
+    public: bool,
+    pos: Option<(i32, i32, i32)>,
+    cat: Option<&str>,
+) {
     if !recording() || !include_chat_enabled() {
         return;
     }
@@ -998,7 +1158,7 @@ pub fn record_chat(text: &str, public: bool, pos: Option<(i32, i32, i32)>) {
     {
         return;
     }
-    let vis_public = public && !is_admin_only_chat(None, trimmed);
+    let vis_public = public && !is_admin_only_chat(cat, trimmed);
     let inserted = CHAT_DEDUP.with_borrow_mut(|seen| {
         if seen.len() >= 1024 {
             return false;
@@ -1012,6 +1172,9 @@ pub fn record_chat(text: &str, public: bool, pos: Option<(i32, i32, i32)>) {
         "text": trimmed,
         "vis": if vis_public { "public" } else { "admin" },
     });
+    if let Some(c) = normalize_chat_category(cat, trimmed) {
+        item["cat"] = c.into();
+    }
     if let Some((x, y, z)) = pos {
         item["x"] = x.into();
         item["y"] = y.into();
@@ -1019,6 +1182,66 @@ pub fn record_chat(text: &str, public: bool, pos: Option<(i32, i32, i32)>) {
     }
     CURRENT_CHAT_COUNT.fetch_add(1, Relaxed);
     event("chat", item);
+}
+
+fn extract_chat_payload_entries(
+    payload: &Json,
+    inherited_type: Option<&str>,
+    out: &mut Vec<(String, Option<String>)>,
+    depth: u8,
+) {
+    if depth > 4 {
+        return;
+    }
+    match payload {
+        Json::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return;
+            }
+            if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
+                if let Ok(parsed) = serde_json::from_str::<Json>(t) {
+                    extract_chat_payload_entries(&parsed, inherited_type, out, depth + 1);
+                    return;
+                }
+            }
+            out.push((t.to_owned(), inherited_type.map(str::to_owned)));
+        }
+        Json::Array(arr) => {
+            for elem in arr {
+                extract_chat_payload_entries(elem, inherited_type, out, depth + 1);
+            }
+        }
+        Json::Object(map) => {
+            let own_type = map
+                .get("type")
+                .or_else(|| map.get("message_type"))
+                .or_else(|| map.get("category"))
+                .and_then(Json::as_str)
+                .filter(|mt| {
+                    !mt.eq_ignore_ascii_case("chat/message")
+                        && !mt.eq_ignore_ascii_case("message")
+                        && !mt.eq_ignore_ascii_case("chat")
+                });
+            let eff_type = own_type.or(inherited_type);
+            if let Some(content) = map.get("content") {
+                extract_chat_payload_entries(content, eff_type, out, depth + 1);
+                return;
+            }
+            if let Some(text) = map
+                .get("html")
+                .or_else(|| map.get("text"))
+                .or_else(|| map.get("message"))
+                .and_then(Json::as_str)
+            {
+                let t = text.trim();
+                if !t.is_empty() {
+                    out.push((t.to_owned(), eff_type.map(str::to_owned)));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn append_statbrowser_entries(arr: &[Json], lines: &mut Vec<Json>) {
@@ -1139,7 +1362,7 @@ pub fn record_output_directive(
     if let Some((target, _func)) = ctrl.split_once(':') {
         let target_lower = target.trim().to_ascii_lowercase();
         let leaf = target_lower.rsplit('.').next().unwrap_or(&target_lower);
-        if leaf == "browseroutput" && include_chat_enabled() {
+        if (leaf == "browseroutput" || target_lower.contains("browseroutput")) && include_chat_enabled() {
             let trimmed = body.trim();
             let decoded = if trimmed.starts_with('{') || trimmed.starts_with('[') {
                 std::borrow::Cow::Borrowed(trimmed)
@@ -1154,6 +1377,7 @@ pub fn record_output_directive(
             } else {
                 std::slice::from_ref(&val)
             };
+            let mut extracted = Vec::new();
             for item in list {
                 let msg_type = item.get("type").and_then(Json::as_str);
                 // Ignore non-chat browseroutput control packets (`chat/ping`, `asset/...`, etc.)
@@ -1161,27 +1385,22 @@ pub fn record_output_directive(
                     if !mt.eq_ignore_ascii_case("chat/message")
                         && !mt.eq_ignore_ascii_case("message")
                         && !mt.eq_ignore_ascii_case("chat")
+                        && !mt.eq_ignore_ascii_case("output")
                     {
                         continue;
                     }
                 }
+                extracted.clear();
                 let payload = item.get("payload").unwrap_or(item);
-                let sub_type = payload
-                    .get("type")
-                    .or_else(|| payload.get("message_type"))
-                    .and_then(Json::as_str);
-                let text_opt = payload
-                    .get("html")
-                    .or_else(|| payload.get("text"))
-                    .and_then(Json::as_str);
-                if let Some(text) = text_opt {
-                    let is_public = !is_admin_only_chat(sub_type, text);
-                    record_chat(text, is_public, pos);
+                extract_chat_payload_entries(payload, None, &mut extracted, 0);
+                for (text, sub_type) in extracted.drain(..) {
+                    let is_public = !is_admin_only_chat(sub_type.as_deref(), &text);
+                    record_chat_with_cat(&text, is_public, pos, sub_type.as_deref());
                 }
             }
             return;
         }
-        if leaf == "statbrowser" && include_statpanel_enabled() {
+        if (leaf == "statbrowser" || target_lower.contains("statbrowser")) && include_statpanel_enabled() {
             let trimmed = body.trim();
             let decoded = if trimmed.starts_with('{') || trimmed.starts_with('[') {
                 std::borrow::Cow::Borrowed(trimmed)
@@ -2112,6 +2331,7 @@ fn start(vm: &mut Vm) -> Result<()> {
         key: f32::NEG_INFINITY,
         z_levels_captured: z_levels_captured_at_start,
         z_levels_maxz: z_levels_maxz_at_start,
+        station_z_seeded: false,
     }));
     ACTIVE.store(true, Release);
     marker("round_start", "Round start");
@@ -2393,6 +2613,20 @@ fn sample(vm: &mut Vm, finishing: bool) {
         let large_map = total_chunks > 256;
 
         if large_map {
+            // Seed all station Z-levels as soon as map initialization completes so
+            // the station is captured from segment 0 even while players wait in the
+            // CentCom lobby, eliminating early-round black chunk holes.
+            if !c.station_z_seeded
+                && vm.maxz >= 1
+                && !crate::world::mapping_mode::world_subsystems_initializing(vm)
+            {
+                for sz in crate::world::mapping_mode::station_z_levels(vm) {
+                    if (1..=vm.maxz).contains(&sz) {
+                        c.active_z.insert(sz);
+                    }
+                }
+                c.station_z_seeded = true;
+            }
             // Automatically record every Z-level visited by a connected player;
             // seed with the primary station Z-level when no players have joined yet.
             for &client_id in vm.clients.keys() {
@@ -2431,7 +2665,10 @@ fn sample(vm: &mut Vm, finishing: bool) {
         let mut updates = Vec::new();
         let mut chunks = Vec::new();
         let sample_start = Instant::now();
-        let sample_budget = if key {
+        let has_unscanned_baseline = large_map && c.revisions.len() < total_active_chunks;
+        let sample_budget = if has_unscanned_baseline {
+            Duration::from_millis(8)
+        } else if key {
             Duration::from_millis(6)
         } else {
             Duration::from_millis(4)
@@ -3776,6 +4013,122 @@ var/global/datum/controller/subsystem/mapping/SSmapping
             None => std::env::remove_var("DMRUN_REPLAY_INPUTS"),
         }
         INCLUDE_INPUTS.store(false, Release);
+        *CONFIG_STATE.write().unwrap() = prev_cfg;
+    }
+
+    #[test]
+    fn browseroutput_double_encoded_tg_chat_messages_are_captured_with_categories() {
+        let _guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cfg = CONFIG_STATE.read().unwrap().clone();
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("chat_replay.dme");
+        fs::write(&dme, "/world\n\tmaxx = 16\n\tmaxy = 16\n\tmaxz = 1\n").unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+        vm.time = 10.0;
+        vm.tick_count = 1;
+        configure(
+            Config {
+                enabled: true,
+                mode: "visual".into(),
+                dir: dir.path().to_path_buf(),
+                record_hz: 2,
+                include_chat: true,
+                include_admin_track: false,
+                ..Config::default()
+            },
+            &[],
+            dir.path(),
+        )
+        .unwrap();
+        begin(&mut vm).unwrap();
+
+        // 1. Exact TGStation/TianGuan13 double-encoded JSON string payload (`sequence` + `content`)
+        let inner_say = json!({
+            "sequence": 12,
+            "content": {
+                "html": "<span class='game say'><span class='name'>Captain</span> says, \"Report in!\"</span>",
+                "type": "say"
+            }
+        })
+        .to_string();
+        let outer_say = json!({"type": "chat/message", "payload": inner_say}).to_string();
+        record_output_directive("browseroutput:update", &outer_say, false, Some((10, 12, 2)));
+
+        // 2. `.browser` leaf control name + radio category + URL-encoded body
+        let inner_radio = json!({
+            "sequence": 13,
+            "content": {
+                "html": "<span class='secradio'>[Security] Officer says, \"Clear!\"</span>",
+                "type": "radio"
+            }
+        })
+        .to_string();
+        let outer_radio = json!({"type": "chat/message", "payload": inner_radio}).to_string();
+        let encoded_radio: String = outer_radio
+            .bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        record_output_directive("browseroutput.browser:update", &encoded_radio, false, None);
+
+        // 3. Batched array inside payload + combat + admin filtering
+        let inner_batch = json!([
+            {"sequence": 14, "content": {"html": "<span class='danger'>Clown hits Mime!</span>", "type": "combat"}},
+            {"sequence": 15, "content": {"html": "<span class='admin'>ASAY: secret</span>", "type": "asay"}},
+            {"sequence": 16, "content": {"html": "<span class='ooc'>OOC: gg</span>", "type": "ooc"}}
+        ])
+        .to_string();
+        let outer_batch = json!({"type": "chat/message", "payload": inner_batch}).to_string();
+        record_output_directive("browseroutput:updateMessage", &outer_batch, false, None);
+
+        // 4. Duplicate say from a second client with different sequence number must dedup cleanly
+        let dup_say = json!({
+            "type": "chat/message",
+            "payload": json!({
+                "sequence": 99,
+                "content": {
+                    "html": "<span class='game say'><span class='name'>Captain</span> says, \"Report in!\"</span>",
+                    "type": "say"
+                }
+            }).to_string()
+        })
+        .to_string();
+        record_output_directive("browseroutput:update", &dup_say, false, Some((10, 12, 2)));
+
+        vm.time = 20.0;
+        vm.tick_count = 2;
+        tick(&mut vm);
+        finish(&mut vm).unwrap();
+
+        let archive = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .expect("chat test archive");
+        let mut reader = ReplayArchiveReader::new(File::open(&archive).unwrap()).unwrap();
+        reader.verify().unwrap();
+        let mut chats: Vec<Json> = Vec::new();
+        for sid in 0..reader.index["segments"].as_array().unwrap().len() {
+            let body = reader.read_segment(sid as u32).unwrap();
+            for t in body["ticks"].as_array().unwrap() {
+                if let Some(arr) = t.get("chat").and_then(Json::as_array) {
+                    chats.extend(arr.iter().cloned());
+                }
+            }
+        }
+        assert_eq!(chats.len(), 4, "expected 4 public deduped chats, got {chats:?}");
+        assert!(chats.iter().any(|c| c["cat"] == "say" && c["text"].as_str().unwrap().contains("Report in!") && c["x"] == 10 && c["y"] == 12 && c["z"] == 2));
+        assert!(chats.iter().any(|c| c["cat"] == "radio" && c["text"].as_str().unwrap().contains("Clear!")));
+        assert!(chats.iter().any(|c| c["cat"] == "combat" && c["text"].as_str().unwrap().contains("Clown hits Mime!")));
+        assert!(chats.iter().any(|c| c["cat"] == "ooc" && c["text"].as_str().unwrap().contains("OOC: gg")));
+        assert!(!chats.iter().any(|c| c["text"].as_str().unwrap().contains("ASAY")));
+
         *CONFIG_STATE.write().unwrap() = prev_cfg;
     }
 }

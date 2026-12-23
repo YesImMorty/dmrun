@@ -2,6 +2,7 @@ use super::archive::{Archive, POV_SINGLE_VIEW, ReplayAreaMeta, ReplayZLevelMeta,
 use crate::protocol::{DecodedView, SessionEvent, StatPanel, ViewAppearances, decode_dmrb_frame};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 const PLANE_MASTER_FLAG: u32 = 128;
 const BLEND_DEFAULT: u8 = 1;
@@ -86,7 +87,7 @@ impl ReplayLightingMode {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq, Eq)]
 struct PlaneHints {
     lighting: BTreeSet<i32>,
     overlay_lighting: BTreeSet<i32>,
@@ -94,6 +95,27 @@ struct PlaneHints {
     masks: BTreeSet<i32>,
     additive: BTreeSet<i32>,
     used: BTreeSet<i32>,
+}
+
+impl PlaneHints {
+    fn total_len(&self) -> usize {
+        self.lighting.len()
+            + self.overlay_lighting.len()
+            + self.emissive.len()
+            + self.masks.len()
+            + self.additive.len()
+            + self.used.len()
+    }
+
+    fn merge_from(&mut self, other: &PlaneHints) {
+        self.lighting.extend(other.lighting.iter().copied());
+        self.overlay_lighting
+            .extend(other.overlay_lighting.iter().copied());
+        self.emissive.extend(other.emissive.iter().copied());
+        self.masks.extend(other.masks.iter().copied());
+        self.additive.extend(other.additive.iter().copied());
+        self.used.extend(other.used.iter().copied());
+    }
 }
 
 fn is_base_world_plane(p: i32) -> bool {
@@ -145,11 +167,16 @@ fn has_emissive_color_matrix(obj: &serde_json::Map<String, Value>) -> bool {
 }
 
 fn is_genuine_mask_icon(icon: &str) -> bool {
-    let lower = icon.to_ascii_lowercase();
-    lower.contains("_mask")
-        || lower.contains("blocker")
-        || lower.contains("alphamask")
+    let lower = icon.to_ascii_lowercase().replace('\\', "/");
+    if lower.contains("icons/obj/clothing/") {
+        return false;
+    }
+    lower.contains("gravity_pulse")
+        || lower.contains("displace")
+        || lower.contains("shadow_mask")
+        || lower.contains("weather_mask")
         || lower.contains("specular_mask")
+        || lower.contains("alphamask")
 }
 
 fn scan_app_planes(
@@ -197,7 +224,10 @@ fn scan_app_planes(
             if hints.overlay_lighting.len() < 32 {
                 hints.overlay_lighting.insert(p);
             }
-        } else if p < -10 && is_genuine_mask_icon(icon) && hints.masks.len() < 32 {
+        } else if ((-55..=-40).contains(&p)
+            || (p < -55 && ((-45 - p) % 107 == 0 || is_genuine_mask_icon(icon))))
+            && hints.masks.len() < 32
+        {
             hints.masks.insert(p);
         }
     }
@@ -802,37 +832,46 @@ impl CachedMinimap {
     }
 }
 
-fn rasterize_minimap_grid<'a>(
-    chunks: impl Iterator<Item = &'a [Value]>,
-    max_x: i32,
-    max_y: i32,
-) -> (Vec<u8>, bool) {
-    let mut grid = vec![0u8; (max_x as usize) * (max_y as usize)];
-    let mut has_chunk = false;
-    for rows in chunks {
-        has_chunk = true;
-        for row in rows {
-            let Some(x) = row.get(1).and_then(Value::as_i64).map(|n| n as i32) else {
-                continue;
-            };
-            let Some(y) = row.get(2).and_then(Value::as_i64).map(|n| n as i32) else {
-                continue;
-            };
-            if x < 1 || x > max_x || y < 1 || y > max_y {
-                continue;
-            }
-            let cls = classify_replay_atom_terrain(row);
-            if cls == TERRAIN_EMPTY {
-                continue;
-            }
-            let idx = ((y - 1) * max_x + (x - 1)) as usize;
-            let cur = grid[idx];
-            if terrain_priority(cls) > terrain_priority(cur) {
-                grid[idx] = cls;
-            }
+fn rasterize_chunk_minimap_cells(rows: &[Value], max_x: i32, max_y: i32) -> Vec<(u16, u16, u8)> {
+    let mut best: HashMap<(u16, u16), u8> = HashMap::new();
+    for row in rows {
+        let Some(x) = row.get(1).and_then(Value::as_i64).map(|n| n as i32) else {
+            continue;
+        };
+        let Some(y) = row.get(2).and_then(Value::as_i64).map(|n| n as i32) else {
+            continue;
+        };
+        if x < 1 || x > max_x || y < 1 || y > max_y {
+            continue;
+        }
+        let cls = classify_replay_atom_terrain(row);
+        if cls == TERRAIN_EMPTY {
+            continue;
+        }
+        let k = (x as u16, y as u16);
+        best.entry(k)
+            .and_modify(|cur| {
+                if terrain_priority(cls) > terrain_priority(*cur) {
+                    *cur = cls;
+                }
+            })
+            .or_insert(cls);
+    }
+    best.into_iter().map(|((x, y), cls)| (x, y, cls)).collect()
+}
+
+fn blit_chunk_minimap_cells(grid: &mut [u8], max_x: i32, max_y: i32, cells: &[(u16, u16, u8)]) {
+    for &(x, y, cls) in cells {
+        let gx = i32::from(x);
+        let gy = i32::from(y);
+        if gx < 1 || gx > max_x || gy < 1 || gy > max_y {
+            continue;
+        }
+        let dst_idx = ((gy - 1) * max_x + (gx - 1)) as usize;
+        if terrain_priority(cls) > terrain_priority(grid[dst_idx]) {
+            grid[dst_idx] = cls;
         }
     }
-    (grid, has_chunk)
 }
 
 fn parse_statpanels(v: &Value) -> Option<(Option<String>, Vec<StatPanel>)> {
@@ -927,12 +966,15 @@ fn relocate_replay_row(row: &Value, x: i32, y: i32) -> Value {
 #[derive(Default)]
 struct World {
     chunks: HashMap<(i32, i32, i32), Vec<Value>>,
+    chunk_revs: HashMap<(i32, i32, i32), u64>,
     mob_rows: HashMap<u64, HashMap<(i32, i32, i32), Value>>,
     recently_deleted_mobs: HashMap<u64, ((i32, i32, i32), Value)>,
     z_revs: HashMap<i32, u64>,
+    recorded_zs: HashSet<i32>,
     mobs: Vec<Value>,
     screen_masters: Vec<Value>,
     plane_hints: PlaneHints,
+    hints_rev: u64,
     pov: Option<DecodedView>,
     statpanels: Option<(Option<String>, Vec<StatPanel>)>,
     wt: f64,
@@ -941,6 +983,22 @@ impl World {
     fn bump_z(&mut self, z: i32, rev_clock: &mut u64) {
         *rev_clock = rev_clock.saturating_add(1);
         self.z_revs.insert(z, *rev_clock);
+    }
+    fn bump_chunk_rev(&mut self, key: (i32, i32, i32), rev_clock: &mut u64) {
+        *rev_clock = rev_clock.saturating_add(1);
+        self.chunk_revs.insert(key, *rev_clock);
+    }
+    fn note_plane_hints(&mut self, rows: &[Value]) {
+        if !self.screen_masters.is_empty() {
+            return;
+        }
+        let before = self.plane_hints.total_len();
+        for row in rows {
+            scan_atom_row_planes(row, &mut self.plane_hints);
+        }
+        if self.plane_hints.total_len() != before {
+            self.hints_rev = self.hints_rev.saturating_add(1);
+        }
     }
     fn remove_mob_from_chunk(&mut self, id: u64, key: (i32, i32, i32)) {
         if let Some(by_chunk) = self.mob_rows.get_mut(&id) {
@@ -988,20 +1046,26 @@ impl World {
             }
         }
     }
-    fn seed_base(&mut self, bases: Vec<((i32, i32, i32), Vec<Value>)>, rev_clock: &mut u64) {
+    fn seed_base(
+        &mut self,
+        bases: Vec<((i32, i32, i32), Vec<Value>)>,
+        rev_clock: &mut u64,
+        z_levels_rev: &mut u64,
+    ) {
         self.mob_rows.clear();
         self.recently_deleted_mobs.clear();
         let mut touched: HashSet<i32> = HashSet::new();
+        let mut new_z = false;
         for (key, rows) in bases {
             touched.insert(key.0);
+            self.bump_chunk_rev(key, rev_clock);
             if rows.is_empty() {
                 self.chunks.remove(&key);
             } else {
-                if self.screen_masters.is_empty() {
-                    for row in &rows {
-                        scan_atom_row_planes(row, &mut self.plane_hints);
-                    }
+                if self.recorded_zs.insert(key.0) {
+                    new_z = true;
                 }
+                self.note_plane_hints(&rows);
                 for row in &rows {
                     self.put_mob_in_chunk(key, row);
                 }
@@ -1011,21 +1075,33 @@ impl World {
         for z in touched {
             self.bump_z(z, rev_clock);
         }
+        if new_z {
+            *z_levels_rev = z_levels_rev.saturating_add(1);
+        }
     }
-    fn apply_chunk(&mut self, c: &Value, rev_clock: &mut u64) -> Result<()> {
+    fn apply_chunk(
+        &mut self,
+        c: &Value,
+        rev_clock: &mut u64,
+        z_levels_rev: &mut u64,
+    ) -> Result<()> {
         let key = (coord(&c["z"])?, coord(&c["cx"])?, coord(&c["cy"])?);
         if c.get("rows").is_some() {
             let rows: Vec<_> = items(&c["rows"]).cloned().collect();
             let prev = self.chunks.remove(&key);
-            self.replace_chunk_mobs(key, prev.as_deref(), if rows.is_empty() { None } else { Some(&rows) });
+            self.replace_chunk_mobs(
+                key,
+                prev.as_deref(),
+                if rows.is_empty() { None } else { Some(&rows) },
+            );
             if !rows.is_empty() {
-                if self.screen_masters.is_empty() {
-                    for row in &rows {
-                        scan_atom_row_planes(row, &mut self.plane_hints);
-                    }
+                if self.recorded_zs.insert(key.0) {
+                    *z_levels_rev = z_levels_rev.saturating_add(1);
                 }
+                self.note_plane_hints(&rows);
                 self.chunks.insert(key, rows);
             }
+            self.bump_chunk_rev(key, rev_clock);
             self.bump_z(key.0, rev_clock);
             return Ok(());
         }
@@ -1051,6 +1127,7 @@ impl World {
                 self.remove_mob_from_chunk(id, key);
             }
         }
+        let put_before = self.plane_hints.total_len();
         for row in items(&c["put"]) {
             if self.screen_masters.is_empty() {
                 scan_atom_row_planes(row, &mut self.plane_hints);
@@ -1062,17 +1139,43 @@ impl World {
                 unkeyed.push(row.clone());
             }
         }
+        if self.plane_hints.total_len() != put_before {
+            self.hints_rev = self.hints_rev.saturating_add(1);
+        }
         let mut merged: Vec<Value> = by_id.into_values().collect();
         merged.extend(unkeyed);
         if merged.is_empty() {
             self.chunks.remove(&key);
         } else {
+            if self.recorded_zs.insert(key.0) {
+                *z_levels_rev = z_levels_rev.saturating_add(1);
+            }
             self.chunks.insert(key, merged);
         }
+        self.bump_chunk_rev(key, rev_clock);
         self.bump_z(key.0, rev_clock);
         Ok(())
     }
 }
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct HydrateOutcome {
+    pub viewport_dirty: bool,
+    pub minimap_dirty: bool,
+    pub z_levels_dirty: bool,
+}
+
+#[derive(Default)]
+pub struct StatusDeltaTracker {
+    sent_static_meta: bool,
+    z_levels_rev: u64,
+    mobs_rev: u64,
+    last_mobs_sent: Option<Instant>,
+    chat_rev: u64,
+    stat_rev: u64,
+    minimap_sent: Option<(i32, u64)>,
+}
+
 pub struct Player {
     pub archive: Archive,
     pub tick: u32,
@@ -1083,6 +1186,13 @@ pub struct Player {
     pub follow: Option<u64>,
     pub lighting_mode: ReplayLightingMode,
     world: World,
+    backfill_chunks: HashMap<(i32, i32, i32), Vec<Value>>,
+    backfill_z_set: HashSet<i32>,
+    backfill_z_revs: HashMap<i32, u64>,
+    backfill_plane_hints: PlaneHints,
+    backfill_hints_rev: u64,
+    backfill_complete: bool,
+    cached_synth_screen: Option<(u64, u64, ReplayLightingMode, Vec<Value>)>,
     chat: VecDeque<Value>,
     apps: ViewAppearances,
     debt: f64,
@@ -1092,9 +1202,16 @@ pub struct Player {
     dirty: bool,
     initial_camera_placed: bool,
     rev_clock: u64,
+    z_levels_rev: u64,
+    mobs_rev: u64,
+    chat_rev: u64,
+    stat_rev: u64,
+    minimap_active: bool,
     minimap_z: Option<i32>,
     minimap_cache: HashMap<i32, CachedMinimap>,
+    chunk_minimap_cache: HashMap<(i32, i32, i32), (u64, Vec<(u16, u16, u8)>)>,
     z_levels_cache: Option<(u64, Vec<ReplayZLevelMeta>)>,
+    cached_export_formats: Option<Value>,
 }
 impl Player {
     pub fn open(path: &str) -> Result<Self> {
@@ -1107,6 +1224,8 @@ impl Player {
         ];
         let tick = archive.index.segments[0].start_tick;
         let initial_camera_placed = archive.flags & POV_SINGLE_VIEW != 0;
+        let backfill_complete =
+            initial_camera_placed || archive.next_uncached_base_segment().is_none();
         Ok(Self {
             archive,
             tick,
@@ -1117,6 +1236,13 @@ impl Player {
             follow: None,
             lighting_mode: ReplayLightingMode::Standard,
             world: World::default(),
+            backfill_chunks: HashMap::new(),
+            backfill_z_set: HashSet::new(),
+            backfill_z_revs: HashMap::new(),
+            backfill_plane_hints: PlaneHints::default(),
+            backfill_hints_rev: 0,
+            backfill_complete,
+            cached_synth_screen: None,
             chat: VecDeque::new(),
             apps: ViewAppearances::new(),
             debt: 0.,
@@ -1126,9 +1252,16 @@ impl Player {
             dirty: true,
             initial_camera_placed,
             rev_clock: 1,
+            z_levels_rev: 1,
+            mobs_rev: 1,
+            chat_rev: 1,
+            stat_rev: 0,
+            minimap_active: false,
             minimap_z: None,
             minimap_cache: HashMap::new(),
+            chunk_minimap_cache: HashMap::new(),
             z_levels_cache: None,
+            cached_export_formats: None,
         })
     }
     pub fn last(&self) -> u32 {
@@ -1140,6 +1273,106 @@ impl Player {
         } else {
             (10. / self.archive.header.tick_lag).min(1000.)
         }
+    }
+    pub fn is_backfill_complete(&self) -> bool {
+        self.backfill_complete
+    }
+
+    fn combined_z_rev(&self, z: i32) -> u64 {
+        let live = self.world.z_revs.get(&z).copied().unwrap_or(0);
+        let back = self.backfill_z_revs.get(&z).copied().unwrap_or(0);
+        live ^ back.rotate_left(32)
+    }
+
+    fn hydrate_one_base_segment(&mut self) -> Result<HydrateOutcome> {
+        let mut outcome = HydrateOutcome::default();
+        if self.backfill_complete || self.archive.flags & POV_SINGLE_VIEW != 0 {
+            self.backfill_complete = true;
+            return Ok(outcome);
+        }
+        let Some(idx) = self.archive.next_uncached_base_segment() else {
+            self.backfill_complete = true;
+            return Ok(outcome);
+        };
+        let entries = match self.archive.load_base_segment(idx)? {
+            Some(slice) => slice.to_vec(),
+            None => return Ok(outcome),
+        };
+        let [cam_x, cam_y, cam_z] = self.camera;
+        let min_cx = (cam_x - 9 - 1).div_euclid(16);
+        let max_cx = (cam_x + 9 - 1).div_euclid(16);
+        let min_cy = (cam_y - 9 - 1).div_euclid(16);
+        let max_cy = (cam_y + 9 - 1).div_euclid(16);
+        let target_minimap_z = self.minimap_z.unwrap_or(cam_z);
+        let mut touched_z: HashSet<i32> = HashSet::new();
+        let before_hints = self.backfill_plane_hints.total_len();
+        for (key @ (z, cx, cy), rows) in entries {
+            if rows.is_empty() || self.backfill_chunks.contains_key(&key) {
+                continue;
+            }
+            // Strip mobs (rank == 2) from future base chunks so characters from later ticks
+            // never appear out of time while static terrain/structures/lighting fill black holes.
+            let static_rows: Vec<Value> = rows
+                .into_iter()
+                .filter(|r| r.get(3).and_then(Value::as_i64) != Some(2))
+                .collect();
+            if static_rows.is_empty() {
+                continue;
+            }
+            for row in &static_rows {
+                scan_atom_row_planes(row, &mut self.backfill_plane_hints);
+            }
+            self.backfill_chunks.insert(key, static_rows);
+            touched_z.insert(z);
+            if self.backfill_z_set.insert(z) && !self.world.recorded_zs.contains(&z) {
+                self.z_levels_rev = self.z_levels_rev.saturating_add(1);
+                outcome.z_levels_dirty = true;
+            }
+            if !self.world.chunks.contains_key(&key) {
+                self.chunk_minimap_cache.remove(&key);
+                if z == cam_z
+                    && (min_cx..=max_cx).contains(&cx)
+                    && (min_cy..=max_cy).contains(&cy)
+                {
+                    self.dirty = true;
+                    outcome.viewport_dirty = true;
+                }
+            }
+        }
+        if self.backfill_plane_hints.total_len() != before_hints {
+            self.backfill_hints_rev = self.backfill_hints_rev.saturating_add(1);
+        }
+        for z in touched_z {
+            self.rev_clock = self.rev_clock.saturating_add(1);
+            self.backfill_z_revs.insert(z, self.rev_clock);
+            if self.minimap_active && z == target_minimap_z {
+                outcome.minimap_dirty = true;
+            }
+        }
+        if self.archive.next_uncached_base_segment().is_none() {
+            self.backfill_complete = true;
+        }
+        Ok(outcome)
+    }
+
+    pub fn hydrate_step(&mut self, max_budget: Duration) -> Result<HydrateOutcome> {
+        let mut total = HydrateOutcome::default();
+        if self.backfill_complete || self.archive.flags & POV_SINGLE_VIEW != 0 {
+            self.backfill_complete = true;
+            return Ok(total);
+        }
+        let start = Instant::now();
+        let remote = self.archive.is_remote();
+        loop {
+            let step = self.hydrate_one_base_segment()?;
+            total.viewport_dirty |= step.viewport_dirty;
+            total.minimap_dirty |= step.minimap_dirty;
+            total.z_levels_dirty |= step.z_levels_dirty;
+            if self.backfill_complete || remote || start.elapsed() >= max_budget {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     fn build_minimap_grid(&mut self, z: i32, allow_archive_base: bool) -> Option<&CachedMinimap> {
@@ -1154,29 +1387,14 @@ impl Player {
         {
             return None;
         }
-        let cur_rev = self.world.z_revs.get(&z).copied().unwrap_or(0);
-        if let Some(existing) = self.minimap_cache.get(&z) {
-            if existing.rev == cur_rev
-                && (existing.recorded || !allow_archive_base || existing.checked_base)
-            {
-                return self.minimap_cache.get(&z);
-            }
-        }
-
-        let (mut grid, mut recorded) = rasterize_minimap_grid(
-            self.world
-                .chunks
-                .iter()
-                .filter(|((cz, _, _), _)| *cz == z)
-                .map(|(_, rows)| rows.as_slice()),
-            max_x,
-            max_y,
-        );
-
-        let mut rev = cur_rev;
-        let mut checked_base = false;
-        if !recorded && allow_archive_base {
-            checked_base = true;
+        // For local files only, do a short bounded hydration burst if this Z-level has no
+        // chunks yet; never block remote HTTP replays on sequential range requests.
+        if allow_archive_base
+            && !self.archive.is_remote()
+            && !self.backfill_complete
+            && !self.world.recorded_zs.contains(&z)
+            && !self.backfill_z_set.contains(&z)
+        {
             let known_unrecorded = self
                 .archive
                 .index
@@ -1185,25 +1403,75 @@ impl Player {
                 .find(|zl| zl.z == z)
                 .is_some_and(|zl| zl.recorded == Some(false));
             if !known_unrecorded {
-                // Only inspect base chunks up through the current playback segment (already
-                // loaded or immediate) and any previously cached base segments; never block
-                // the UI by inflating every future segment in a multi-hour archive.
-                let upto = (self.segment + 1).min(self.archive.index.segments.len());
-                let _ = self.archive.ensure_base_chunks_up_to(upto);
-                let (base_grid, has_base_on_z) = rasterize_minimap_grid(
-                    self.archive.cached_base_rows_for_z(z),
-                    max_x,
-                    max_y,
-                );
-                if has_base_on_z {
-                    grid = base_grid;
-                    recorded = true;
-                    if rev == 0 {
-                        self.rev_clock = self.rev_clock.saturating_add(1);
-                        rev = self.rev_clock;
-                    }
-                }
+                let _ = self.hydrate_step(Duration::from_millis(12));
             }
+        }
+
+        let cur_rev = self.combined_z_rev(z);
+        if let Some(existing) = self.minimap_cache.get(&z) {
+            if existing.rev == cur_rev
+                && (existing.recorded || !allow_archive_base || existing.checked_base)
+            {
+                return self.minimap_cache.get(&z);
+            }
+        }
+
+        let mut grid = vec![0u8; (max_x as usize) * (max_y as usize)];
+        let mut recorded = false;
+
+        // Collect all chunks on `z` (live chunks shadow backfill chunks) and rasterize using
+        // the per-chunk 16x16 terrain cache so updating 1 chunk never re-scans all 60k atoms.
+        let live_keys: Vec<(i32, i32, i32)> = self
+            .world
+            .chunks
+            .keys()
+            .copied()
+            .filter(|&(cz, _, _)| cz == z)
+            .collect();
+        for key in &live_keys {
+            recorded = true;
+            let crev = self.world.chunk_revs.get(key).copied().unwrap_or(1).max(1);
+            let needs_build = self
+                .chunk_minimap_cache
+                .get(key)
+                .is_none_or(|(cached_rev, _)| *cached_rev != crev);
+            if needs_build {
+                let rows = &self.world.chunks[key];
+                let cells = rasterize_chunk_minimap_cells(rows, max_x, max_y);
+                self.chunk_minimap_cache.insert(*key, (crev, cells));
+            }
+            if let Some((_, cells)) = self.chunk_minimap_cache.get(key) {
+                blit_chunk_minimap_cells(&mut grid, max_x, max_y, cells);
+            }
+        }
+
+        let backfill_keys: Vec<(i32, i32, i32)> = self
+            .backfill_chunks
+            .keys()
+            .copied()
+            .filter(|key| key.0 == z && !self.world.chunks.contains_key(key))
+            .collect();
+        for key in &backfill_keys {
+            recorded = true;
+            let needs_build = self
+                .chunk_minimap_cache
+                .get(key)
+                .is_none_or(|(cached_rev, _)| *cached_rev != 0);
+            if needs_build {
+                let rows = &self.backfill_chunks[key];
+                let cells = rasterize_chunk_minimap_cells(rows, max_x, max_y);
+                self.chunk_minimap_cache.insert(*key, (0, cells));
+            }
+            if let Some((_, cells)) = self.chunk_minimap_cache.get(key) {
+                blit_chunk_minimap_cells(&mut grid, max_x, max_y, cells);
+            }
+        }
+
+        let mut rev = cur_rev;
+        let checked_base = allow_archive_base && self.backfill_complete;
+        if recorded && rev == 0 {
+            self.rev_clock = self.rev_clock.saturating_add(1);
+            rev = self.rev_clock;
         }
 
         let grid_b64 = crate::webview_ipc::encode_base64(&grid);
@@ -1225,8 +1493,8 @@ impl Player {
 
     fn infer_z_levels(&self) -> Vec<ReplayZLevelMeta> {
         let max_z = self.archive.header.max_z.clamp(1, 256) as i32;
-        let live_recorded_zs: HashSet<i32> =
-            self.world.chunks.keys().map(|&(z, _, _)| z).collect();
+        let mut live_recorded_zs: HashSet<i32> = self.world.recorded_zs.clone();
+        live_recorded_zs.extend(self.backfill_z_set.iter().copied());
 
         // 1. Prefer authoritative archive metadata (index finalized at round end, else header).
         let source = if !self.archive.index.z_levels.is_empty() {
@@ -1313,7 +1581,11 @@ impl Player {
 
         // Sample terrain distribution per recorded Z to classify legacy archives without mob areas.
         let mut terrain_counts: HashMap<i32, [u32; 12]> = HashMap::new();
-        for (&(z, _, _), rows) in &self.world.chunks {
+        for (&(z, _, _), rows) in self.world.chunks.iter().chain(
+            self.backfill_chunks
+                .iter()
+                .filter(|(k, _)| !self.world.chunks.contains_key(*k)),
+        ) {
             let counts = terrain_counts.entry(z).or_insert([0; 12]);
             for row in rows {
                 let cls = classify_replay_atom_terrain(row) as usize;
@@ -1498,7 +1770,7 @@ impl Player {
     }
 
     fn resolve_z_levels(&mut self) -> &[ReplayZLevelMeta] {
-        let key = self.rev_clock;
+        let key = self.z_levels_rev;
         if self.z_levels_cache.as_ref().is_none_or(|(k, _)| *k != key) {
             let built = self.infer_z_levels();
             self.z_levels_cache = Some((key, built));
@@ -1781,10 +2053,44 @@ impl Player {
                 }
             }
         }
+        // Fallback before chunks are loaded (e.g. remote archive at segment 0): compute the
+        // tile-weighted centroid of all known station areas on `z` (preferring non-ruin areas),
+        // then snap to the area closest to that centroid so the camera never starts in space.
+        if let Some(zl) = self.resolve_z_levels().iter().find(|zl| zl.z == z) {
+            if !zl.areas.is_empty() {
+                let non_ruins: Vec<&ReplayAreaMeta> =
+                    zl.areas.iter().filter(|a| !a.is_ruin).collect();
+                let pool: Vec<&ReplayAreaMeta> = if non_ruins.is_empty() {
+                    zl.areas.iter().collect()
+                } else {
+                    non_ruins
+                };
+                let mut sx = 0i64;
+                let mut sy = 0i64;
+                let mut wsum = 0i64;
+                for a in &pool {
+                    let w = i64::from(a.tiles.max(1));
+                    sx += i64::from(a.cx) * w;
+                    sy += i64::from(a.cy) * w;
+                    wsum += w;
+                }
+                if wsum > 0 {
+                    let cx = (sx / wsum) as i32;
+                    let cy = (sy / wsum) as i32;
+                    if let Some(closest) = pool.iter().min_by_key(|a| {
+                        let dx = i64::from(a.cx - cx);
+                        let dy = i64::from(a.cy - cy);
+                        dx * dx + dy * dy
+                    }) {
+                        return Some((closest.cx, closest.cy));
+                    }
+                }
+            }
+        }
         self.find_best_landing_spot(z)
     }
 
-    pub fn status(&mut self) -> Value {
+    fn build_mobs_json(&self) -> Vec<Value> {
         let mut mob_entries: Vec<&Value> = self.world.mobs.iter().collect();
         mob_entries.sort_by_key(|m| {
             let is_player = m.get("player").and_then(Value::as_bool) == Some(true)
@@ -1793,7 +2099,7 @@ impl Player {
                     .is_some_and(|s| !s.trim().is_empty());
             !is_player
         });
-        let mobs: Vec<Value> = mob_entries
+        mob_entries
             .into_iter()
             .take(1024)
             .map(|m| {
@@ -1823,13 +2129,108 @@ impl Player {
                 }
                 obj
             })
-            .collect();
+            .collect()
+    }
+
+    fn export_formats_json(&mut self) -> Value {
+        if let Some(cached) = &self.cached_export_formats {
+            return cached.clone();
+        }
+        let val = json!(super::export::detect_available_formats());
+        self.cached_export_formats = Some(val.clone());
+        val
+    }
+
+    fn statpanels_json(&self) -> Option<Value> {
+        self.world.statpanels.as_ref().map(|(active, panels)| {
+            json!({
+                "active": active,
+                "panels": panels.iter().map(|p| json!({
+                    "name": p.name,
+                    "lines": p.lines.iter().map(|(k, v, _)| json!([k, v])).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            })
+        })
+    }
+
+    /// Lightweight incremental status update for the live playback worker loop.
+    /// Sends only ~250 bytes on routine ticks/pans and attaches heavy arrays
+    /// (`markers`, `export_formats`, `z_levels`, `mobs`, `chat`, `statpanels`,
+    /// `minimap`) strictly when their revision changed (and `minimap` only while
+    /// explicitly opened by the UI).
+    pub fn status_delta(&mut self, tracker: &mut StatusDeltaTracker, force_mobs: bool) -> Value {
+        let mut status_obj = json!({
+            "playing": self.playing,
+            "tick": self.tick,
+            "speed": self.speed,
+            "first": self.archive.index.segments[0].start_tick,
+            "last": self.last(),
+            "camera": self.camera,
+            "x": self.camera[0],
+            "y": self.camera[1],
+            "z": self.camera[2],
+            "max_x": self.archive.header.max_x,
+            "max_y": self.archive.header.max_y,
+            "max_z": self.archive.header.max_z,
+            "follow": self.follow,
+            "pov": self.archive.flags & POV_SINGLE_VIEW != 0,
+            "rate": self.tick_rate(),
+            "round_id": self.archive.header.round_id,
+            "lighting_mode": self.lighting_mode.as_str(),
+        });
+        if !tracker.sent_static_meta {
+            tracker.sent_static_meta = true;
+            status_obj["markers"] = self.public_markers();
+            status_obj["export_formats"] = self.export_formats_json();
+        }
+        if tracker.z_levels_rev != self.z_levels_rev {
+            tracker.z_levels_rev = self.z_levels_rev;
+            status_obj["z_levels"] =
+                serde_json::to_value(self.resolve_z_levels()).unwrap_or_else(|_| json!([]));
+        }
+        let now = Instant::now();
+        let mobs_due = tracker.last_mobs_sent.is_none_or(|t| {
+            now.saturating_duration_since(t) >= Duration::from_millis(180)
+        });
+        if tracker.mobs_rev != self.mobs_rev && (force_mobs || !self.playing || mobs_due) {
+            tracker.mobs_rev = self.mobs_rev;
+            tracker.last_mobs_sent = Some(now);
+            status_obj["mobs"] = Value::Array(self.build_mobs_json());
+        }
+        if tracker.chat_rev != self.chat_rev {
+            tracker.chat_rev = self.chat_rev;
+            status_obj["chat"] = Value::Array(self.chat.iter().cloned().collect());
+        }
+        if tracker.stat_rev != self.stat_rev {
+            tracker.stat_rev = self.stat_rev;
+            if let Some(sp) = self.statpanels_json() {
+                status_obj["statpanels"] = sp;
+            }
+        }
+        if self.minimap_active && (self.archive.flags & POV_SINGLE_VIEW == 0) {
+            let target_minimap_z = self.minimap_z.unwrap_or(self.camera[2]);
+            let key = (target_minimap_z, self.combined_z_rev(target_minimap_z));
+            if tracker.minimap_sent != Some(key) {
+                if let Some(mm) = self.build_minimap_grid(target_minimap_z, false) {
+                    tracker.minimap_sent = Some((target_minimap_z, mm.rev));
+                    status_obj["minimap"] = mm.to_json();
+                } else {
+                    tracker.minimap_sent = Some(key);
+                }
+            }
+        }
+        status_obj
+    }
+
+    pub fn status(&mut self) -> Value {
+        let mobs = self.build_mobs_json();
         let z_levels = serde_json::to_value(self.resolve_z_levels()).unwrap_or_else(|_| json!([]));
         let target_minimap_z = self.minimap_z.unwrap_or(self.camera[2]);
         let minimap = self
             .build_minimap_grid(target_minimap_z, false)
             .map(CachedMinimap::to_json)
             .unwrap_or(Value::Null);
+        let export_formats = self.export_formats_json();
         let mut status_obj = json!({
             "playing": self.playing,
             "tick": self.tick,
@@ -1850,18 +2251,12 @@ impl Player {
             "lighting_mode": self.lighting_mode.as_str(),
             "z_levels": z_levels,
             "minimap": minimap,
-            "export_formats": super::export::detect_available_formats(),
+            "export_formats": export_formats,
             "mobs": mobs,
             "chat": self.chat.iter().cloned().collect::<Vec<_>>(),
         });
-        if let Some((active, panels)) = &self.world.statpanels {
-            status_obj["statpanels"] = json!({
-                "active": active,
-                "panels": panels.iter().map(|p| json!({
-                    "name": p.name,
-                    "lines": p.lines.iter().map(|(k, v, _)| json!([k, v])).collect::<Vec<_>>(),
-                })).collect::<Vec<_>>(),
-            });
+        if let Some(sp) = self.statpanels_json() {
+            status_obj["statpanels"] = sp;
         }
         status_obj
     }
@@ -1927,15 +2322,20 @@ impl Player {
                 }
             }
             for c in items(&t["chunks"]) {
-                w.apply_chunk(c, &mut self.rev_clock)?;
+                w.apply_chunk(c, &mut self.rev_clock, &mut self.z_levels_rev)?;
             }
             if t["mobs"].is_array() {
                 w.mobs = items(&t["mobs"]).cloned().collect();
-                self.rev_clock = self.rev_clock.saturating_add(1);
+                self.mobs_rev = self.mobs_rev.saturating_add(1);
+                if self.archive.index.z_levels.is_empty() && self.archive.header.z_levels.is_empty()
+                {
+                    self.z_levels_rev = self.z_levels_rev.saturating_add(1);
+                }
             }
         }
         if let Some(parsed) = t.get("statpanels").and_then(parse_statpanels) {
             w.statpanels = Some(parsed.clone());
+            self.stat_rev = self.stat_rev.saturating_add(1);
             if emit {
                 events.push(SessionEvent::StatPanels {
                     active: parsed.0,
@@ -1954,6 +2354,9 @@ impl Player {
                         "tick": tick,
                         "text": text,
                     });
+                    if let Some(cat) = msg.get("cat").and_then(Value::as_str) {
+                        entry["cat"] = json!(cat);
+                    }
                     if let Some(x) = msg.get("x").and_then(Value::as_i64) {
                         entry["x"] = json!(x);
                     }
@@ -1967,6 +2370,7 @@ impl Player {
                         self.chat.pop_front();
                     }
                     self.chat.push_back(entry);
+                    self.chat_rev = self.chat_rev.saturating_add(1);
                     if emit {
                         events.push(SessionEvent::ChatOutput {
                             control: None,
@@ -2038,7 +2442,12 @@ impl Player {
         let mut atoms = vec![];
         for cy in chunk(y - span_y as i32)..=chunk(y + span_y as i32) {
             for cx in chunk(x - span_x as i32)..=chunk(x + span_x as i32) {
-                if let Some(rows) = self.world.chunks.get(&(z, cx, cy)) {
+                let rows_opt = self
+                    .world
+                    .chunks
+                    .get(&(z, cx, cy))
+                    .or_else(|| self.backfill_chunks.get(&(z, cx, cy)));
+                if let Some(rows) = rows_opt {
                     for row in rows {
                         let rx = coord(&row[1])?;
                         let ry = coord(&row[2])?;
@@ -2114,7 +2523,26 @@ impl Player {
             apply_lighting_mode_to_screen_masters(&mut s, self.lighting_mode);
             s
         } else {
-            synthesize_replay_plane_masters(&atoms, &self.world.plane_hints, self.lighting_mode)
+            let cache_key = (self.world.hints_rev, self.backfill_hints_rev, self.lighting_mode);
+            if let Some((wrev, brev, mode, cached)) = &self.cached_synth_screen {
+                if (*wrev, *brev, *mode) == cache_key {
+                    cached.clone()
+                } else {
+                    let mut merged = self.world.plane_hints.clone();
+                    merged.merge_from(&self.backfill_plane_hints);
+                    let built = synthesize_replay_plane_masters(&[], &merged, self.lighting_mode);
+                    self.cached_synth_screen =
+                        Some((cache_key.0, cache_key.1, cache_key.2, built.clone()));
+                    built
+                }
+            } else {
+                let mut merged = self.world.plane_hints.clone();
+                merged.merge_from(&self.backfill_plane_hints);
+                let built = synthesize_replay_plane_masters(&[], &merged, self.lighting_mode);
+                self.cached_synth_screen =
+                    Some((cache_key.0, cache_key.1, cache_key.2, built.clone()));
+                built
+            }
         };
         let mut v = json!({"t":"view","cx":x,"cy":y,"cz":z,"rx":7,"ry":7,"wt":self.world.wt,"tl":self.archive.header.tick_lag,"eyeId":self.follow,"atoms":atoms,"screen":screen,"pipeline":true});
         if free_cam && (sub_x != 0 || sub_y != 0) {
@@ -2127,15 +2555,21 @@ impl Player {
         if seek || self.rows.is_empty() {
             self.world = World::default();
             self.minimap_cache.clear();
+            self.cached_synth_screen = None;
             self.z_levels_cache = None;
             self.rev_clock = self.rev_clock.saturating_add(1);
+            self.z_levels_rev = self.z_levels_rev.saturating_add(1);
+            self.mobs_rev = self.mobs_rev.saturating_add(1);
+            self.chat_rev = self.chat_rev.saturating_add(1);
+            self.stat_rev = self.stat_rev.saturating_add(1);
             self.chat.clear();
             self.apps = ViewAppearances::new();
             self.segment = self.archive.keyframe(target);
             let seg = self.archive.segment(self.segment)?;
             if seg.from_base {
                 let bases = self.archive.base_chunks(self.segment)?;
-                self.world.seed_base(bases, &mut self.rev_clock);
+                self.world
+                    .seed_base(bases, &mut self.rev_clock, &mut self.z_levels_rev);
             }
             self.rows = seg.ticks;
             self.cursor = 0;
@@ -2161,12 +2595,15 @@ impl Player {
                 if self.archive.index.segments[self.segment].keyframe {
                     self.world = World::default();
                     self.minimap_cache.clear();
+                    self.cached_synth_screen = None;
                     self.z_levels_cache = None;
                     self.rev_clock = self.rev_clock.saturating_add(1);
+                    self.z_levels_rev = self.z_levels_rev.saturating_add(1);
                     self.apps = ViewAppearances::new();
                     if seg.from_base {
                         let bases = self.archive.base_chunks(self.segment)?;
-                        self.world.seed_base(bases, &mut self.rev_clock);
+                        self.world
+                            .seed_base(bases, &mut self.rev_clock, &mut self.z_levels_rev);
                     }
                 }
                 continue;
@@ -2191,6 +2628,12 @@ impl Player {
             && (self.archive.flags & POV_SINGLE_VIEW == 0)
         {
             self.initial_camera_placed = true;
+            // For local files, do a brief bounded base-chunk hydration before initial camera
+            // placement so early-round station chunks are already visible on frame 0 without
+            // blocking remote HTTP opens.
+            if !self.archive.is_remote() && !self.backfill_complete {
+                let _ = self.hydrate_step(Duration::from_millis(45));
+            }
             let prev_z = self.camera[2];
             let station_z = self.pick_initial_station_z();
             self.camera[2] = station_z;
@@ -2344,9 +2787,13 @@ impl Player {
                 if let Ok(z) = coord(&c["z"]) {
                     let max_z = self.archive.header.max_z.clamp(1, 10_000_000) as i32;
                     let clamped = z.clamp(1, max_z);
+                    self.minimap_active = true;
                     self.minimap_z = Some(clamped);
-                    let _ = self.build_minimap_grid(clamped, true);
+                    let _ = self.build_minimap_grid(clamped, !self.archive.is_remote());
                 }
+            }
+            "minimap_close" => {
+                self.minimap_active = false;
             }
             "camera" | "pan" | "z" => {
                 self.follow = None;

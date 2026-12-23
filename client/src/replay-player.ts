@@ -29,8 +29,64 @@ import { isRawTguiIpcPayload } from './replay-recorder.js';
 export type { ReplayChatItem, ReplayMinimapData, ReplayZLevelMeta };
 export type ReplayLightingMode = 'standard' | 'nightvision' | 'fullbright';
 export const REPLAY_LIGHTING_MODES: readonly ReplayLightingMode[] = ['standard', 'nightvision', 'fullbright'];
+export type ReplayChatCategory = 'all' | 'say' | 'radio' | 'combat' | 'system' | 'ooc';
+export const REPLAY_CHAT_CATEGORIES: readonly ReplayChatCategory[] = ['all', 'say', 'radio', 'combat', 'system', 'ooc'];
 export const speeds = [.25,.5,1,2,4,8];
-export type ReplayAction = 'play'|'pause'|'seek'|'jump'|'step'|'speed'|'pan'|'z'|'follow'|'lighting'|'minimap'|'close';
+export type ReplayAction = 'play'|'pause'|'seek'|'jump'|'step'|'speed'|'pan'|'z'|'follow'|'lighting'|'minimap'|'minimap_close'|'close';
+
+export function classifyReplayChatCategory(item: ReplayChatItem): Exclude<ReplayChatCategory, 'all'> {
+  const rawCat = item.cat?.trim().toLowerCase();
+  if (rawCat === 'say' || rawCat === 'radio' || rawCat === 'combat' || rawCat === 'system' || rawCat === 'ooc') {
+    return rawCat;
+  }
+  const raw = item.text ?? '';
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('class="ooc') || lower.includes("class='ooc")
+    || lower.includes('class="looc') || lower.includes("class='looc")
+    || lower.includes('class="deadsay') || lower.includes("class='deadsay")
+  ) return 'ooc';
+  if (
+    lower.includes('radio"') || lower.includes("radio'")
+    || lower.includes('class="radio') || lower.includes("class='radio")
+    || lower.includes('class="deptradio') || lower.includes('class="comradio')
+    || lower.includes('class="secradio') || lower.includes('class="medradio')
+    || lower.includes('class="engradio') || lower.includes('class="sciradio')
+    || lower.includes('class="supradio') || lower.includes('class="srvradio')
+    || lower.includes('class="syndradio')
+  ) return 'radio';
+  if (
+    lower.includes('class="danger') || lower.includes("class='danger")
+    || lower.includes('class="userdanger') || lower.includes("class='userdanger")
+    || lower.includes('class="combat') || lower.includes("class='combat")
+    || lower.includes('class="bolddanger') || lower.includes('class="warning')
+  ) return 'combat';
+  if (
+    lower.includes('class="say') || lower.includes("class='say")
+    || lower.includes('class="game say') || lower.includes("class='game say")
+    || lower.includes('class="emote') || lower.includes("class='emote")
+    || lower.includes('class="whisper') || lower.includes("class='whisper")
+  ) return 'say';
+  if (
+    lower.includes('class="notice') || lower.includes("class='notice")
+    || lower.includes('class="boldnotice') || lower.includes('class="info')
+    || lower.includes('class="announce') || lower.includes('class="boldannounce')
+  ) return 'system';
+
+  const plain = raw.replace(/<[^>]+>/g, '').trim();
+  const pLower = plain.toLowerCase();
+  if (/^(?:\[?(?:ooc|looc|dead|dsay|ghost)\]?\s*[:：]|ooc\s*:|looc\s*:)/i.test(plain)) return 'ooc';
+  if (/^\[(?:common|command|security|medical|engineering|science|supply|service|syndicate|centcom|binary|ai private|公共|通用|指挥|安全|安保|医疗|工程|科研|后勤|服务|辛迪加|中央司令部|频道)[^\]]*\]/i.test(plain)) {
+    return 'radio';
+  }
+  if (/(?:\bhits\b|\bslashes\b|\bstabs\b|\bshoots\b|\bpunches\b|\bstrikes\b|\battacks\b|\bexplodes\b|\bshot by\b|击中|攻击|斩击|刺伤|射击|爆炸|受到.*伤害|重伤|死亡)/.test(pLower)) {
+    return 'combat';
+  }
+  if (/(?:\bsays\b|\bwhispers\b|\bshouts\b|\byells\b|\basks\b|\bexclaims\b|\bmutters\b|说道|说[，,：:]|喊道|低语|大喊|问道)/.test(pLower)) {
+    return 'say';
+  }
+  return 'system';
+}
 export type ReplayCommand = {
   action: ReplayAction;
   tick?: number;
@@ -719,6 +775,7 @@ function applyLightingModeToRecordedMasters(
 
 export class ReplayWorld {
   private chunks = new Map<string,Atom[]>();
+  private backfillChunks?: ReadonlyMap<string, Atom[]>;
   private mobRows = new Map<number, Map<string, Atom>>();
   private recentlyDeletedMobs = new Map<number, { fromKey: string; row: Atom }>();
   private zRevs = new Map<number, number>();
@@ -810,6 +867,24 @@ export class ReplayWorld {
   }
   getChunks(): ReadonlyMap<string, Atom[]> {
     return this.chunks;
+  }
+  setBackfillChunks(backfill: ReadonlyMap<string, Atom[]> | undefined) {
+    this.backfillChunks = backfill;
+    if (backfill && !this.screenMasters.length) {
+      for (const rows of backfill.values()) {
+        for (const row of rows) {
+          scanAtomRowPlanes(
+            row,
+            this.lightingPlanes,
+            this.overlayLightingPlanes,
+            this.emissivePlanes,
+            this.maskPlanes,
+            this.additivePlanes,
+            this.usedPlanes,
+          );
+        }
+      }
+    }
   }
   seedBase(base: Map<string, Atom[]>) {
     this.chunks.clear();
@@ -965,7 +1040,8 @@ export class ReplayWorld {
     const placedTracked = new Map<number, { idx: number; exact: boolean }>();
     const atoms:Atom[] = [];
     for (let y=chunk(cy-spanY); y<=chunk(cy+spanY); y++) for (let x=chunk(cx-spanX); x<=chunk(cx+spanX); x++) {
-      const rows = this.chunks.get([cz,x,y].join('/'));
+      const ck = [cz,x,y].join('/');
+      const rows = this.chunks.get(ck) ?? this.backfillChunks?.get(ck);
       if (rows) for (const row of rows) {
         if (Math.abs(row[1]-cx)>spanX || Math.abs(row[2]-cy)>spanY || !visible(row)) continue;
         if (isHiddenUnderfloorReplayRow(row)) continue;
@@ -1050,6 +1126,7 @@ export class ReplayPlayer {
   private minimapZ = 1;
   private minimapRequested = false;
   private baseChunksAll?: Map<string, Atom[]>;
+  private baseStaticChunks?: Map<string, Atom[]>;
   private baseChunksPromise?: Promise<void>;
   private baseChunksRev = 0;
   private zChunkStats?: ReadonlyMap<number, ReplayZChunkStats>;
@@ -1111,6 +1188,13 @@ export class ReplayPlayer {
         const base = await this.archive.baseChunks(Number.MAX_SAFE_INTEGER);
         this.baseChunksAll = base;
         if (base.size > 0) {
+          const staticOnly = new Map<string, Atom[]>();
+          for (const [k, rows] of base) {
+            const filtered = rows.filter(r => r[3] !== 2);
+            if (filtered.length) staticOnly.set(k, filtered);
+          }
+          this.baseStaticChunks = staticOnly;
+          this.world.setBackfillChunks(staticOnly);
           this.baseChunksRev++;
           this.zChunkStatsKey = '';
           this.zLevelsCacheKey = '';
@@ -1282,6 +1366,7 @@ export class ReplayPlayer {
             if (isRawTguiIpcPayload(text)) continue;
             const entry: ReplayChatItem = { text, tick: t.tick };
             if (typeof m === 'object' && m !== null) {
+              if (typeof m.cat === 'string' && m.cat) entry.cat = m.cat;
               if (typeof m.x === 'number' && Number.isFinite(m.x)) entry.x = Math.trunc(m.x);
               if (typeof m.y === 'number' && Number.isFinite(m.y)) entry.y = Math.trunc(m.y);
               if (typeof m.z === 'number' && Number.isFinite(m.z)) entry.z = Math.trunc(m.z);
@@ -1303,6 +1388,7 @@ export class ReplayPlayer {
       }
       this.cursor=cursor;
       this.world=world;
+      if (this.baseStaticChunks) this.world.setBackfillChunks(this.baseStaticChunks);
       s.chat=chat.slice(-500);
       s.statpanels=statpanels;
       s.tick=tick;
@@ -1326,6 +1412,19 @@ export class ReplayPlayer {
           this.y = landing.y;
         }
         dirty = true;
+        // Hydrate late station base chunks in the background so early-round 16x16 black
+        // holes fill in seamlessly without blocking initial open.
+        if (
+          !this.baseChunksAll
+          && !this.baseChunksPromise
+          && this.archive.index.segments.some(seg => seg.has_base)
+        ) {
+          const gen = this.generation;
+          void this.ensureAllBaseChunks().then(() => {
+            if (this.generation !== gen || !this.baseStaticChunks?.size) return;
+            this.draw();
+          });
+        }
       }
       if (dirty) this.draw();
       else this.changed(s);
@@ -1390,6 +1489,9 @@ export class ReplayPlayer {
         }
         return;
       }
+      case 'minimap_close':
+        this.minimapRequested = false;
+        return;
       case 'z': {
         this.initialCameraPlaced = true;
         s.follow=undefined;

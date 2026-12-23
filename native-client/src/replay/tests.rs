@@ -1264,3 +1264,121 @@ fn replay_initial_camera_lands_on_station_center_and_status_exposes_statpanels()
         assert_eq!(st_mm["minimap"]["recorded"], false);
     });
 }
+
+#[test]
+fn replay_backfill_fills_missing_station_chunks_and_status_delta_skips_redundant_payloads() {
+    let mut hdr = header();
+    hdr.max_x = 64;
+    hdr.max_y = 64;
+    hdr.max_z = 2;
+    hdr.z_levels = vec![
+        ReplayZLevelMeta {
+            z: 1,
+            name: "CentCom".into(),
+            traits: vec!["Centcom".into()],
+            is_station: false,
+            recorded: Some(true),
+            areas: vec![],
+        },
+        ReplayZLevelMeta {
+            z: 2,
+            name: "MetaStation".into(),
+            traits: vec!["Station".into()],
+            is_station: true,
+            recorded: Some(true),
+            areas: vec![ReplayAreaMeta {
+                name: "Bridge".into(),
+                min_x: 17,
+                min_y: 17,
+                max_x: 32,
+                max_y: 32,
+                cx: 24,
+                cy: 24,
+                tiles: 256,
+                is_ruin: false,
+            }],
+        },
+    ];
+    // Segment 0 has only Z1 CentCom + chat with category; Z2 station base chunk is swept late in Segment 1!
+    let mut z2_rows = vec![
+        json!([1001, 24, 24, 0, "floor", {"i": "icons/turf/floors.dmi", "s": "floor", "p": -113}]),
+        json!([1002, 25, 24, 0, "wall", {"i": "icons/turf/walls.dmi", "s": "wall", "p": -112, "density": 1, "opacity": 1}]),
+        // Future mob in seg 1 must NOT leak into tick 0 backfill!
+        json!([9999, 24, 24, 2, "Future Captain", {"i": "icons/mob/human.dmi", "s": "human", "p": -111}]),
+    ];
+    z2_rows.push(json!([1003, 24, 25, 0, "floor", {"i": "icons/turf/floors.dmi", "s": "floor", "p": -113}]));
+    let bytes = encode(
+        &hdr,
+        FULL_WORLD,
+        [
+            json!({
+                "keyframe": true,
+                "world_time_start": 0.0,
+                "ticks": [{
+                    "tick": 0,
+                    "wt": 0.0,
+                    "chunks": [{"z": 1, "cx": 0, "cy": 0, "base": true, "rows": [
+                        [10, 5, 5, 0, "floor", {"i": "icons/turf/floors.dmi", "s": "floor", "p": -6}]
+                    ]}],
+                    "mobs": [],
+                    "chat": [{"text": "Captain says, \"Hello!\"", "cat": "say", "x": 24, "y": 24, "z": 2}]
+                }]
+            }),
+            json!({
+                "keyframe": false,
+                "world_time_start": 10.0,
+                "ticks": [{
+                    "tick": 10,
+                    "wt": 10.0,
+                    "chunks": [{"z": 2, "cx": 1, "cy": 1, "base": true, "rows": z2_rows}],
+                    "mobs": [{"id": 9999, "name": "Future Captain", "player": true, "x": 24, "y": 24, "z": 2}]
+                }]
+            }),
+        ],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        let ev = p.seek(0).unwrap();
+        let v = view(&ev);
+        assert_eq!(v.cz, Some(2), "must land on station Z2");
+        assert!(
+            v.atoms.iter().any(|a| a.id == 1001 && a.x == 24 && a.y == 24),
+            "static Z2 floor from late base segment must backfill tick 0 (no black hole)"
+        );
+        assert!(
+            !v.atoms.iter().any(|a| a.id == 9999),
+            "future mob (rank 2) must be stripped from static base backfill"
+        );
+
+        let mut tracker = super::player::StatusDeltaTracker::default();
+        let first_delta = p.status_delta(&mut tracker, true);
+        assert!(first_delta.get("markers").is_some(), "initial delta includes markers");
+        assert!(first_delta.get("z_levels").is_some(), "initial delta includes z_levels");
+        assert!(first_delta.get("minimap").is_none(), "minimap omitted while closed");
+        assert_eq!(first_delta["chat"][0]["cat"], "say", "chat category preserved");
+
+        // Panning camera must NOT resend markers, z_levels, chat, or minimap!
+        p.control(&json!({"action": "camera", "dx": 1.0, "dy": 0.0})).unwrap();
+        let pan_delta = p.status_delta(&mut tracker, false);
+        assert!(pan_delta.get("markers").is_none());
+        assert!(pan_delta.get("export_formats").is_none());
+        assert!(pan_delta.get("z_levels").is_none());
+        assert!(pan_delta.get("chat").is_none());
+        assert!(pan_delta.get("minimap").is_none());
+
+        // Explicitly opening minimap includes it once, then omits on unchanged ticks.
+        p.control(&json!({"action": "minimap", "z": 2})).unwrap();
+        let mm_delta = p.status_delta(&mut tracker, true);
+        assert_eq!(mm_delta["minimap"]["z"], 2);
+        assert_eq!(mm_delta["minimap"]["recorded"], true);
+        let after_mm_delta = p.status_delta(&mut tracker, false);
+        assert!(after_mm_delta.get("minimap").is_none(), "unchanged minimap must not be resent");
+    });
+
+    // Camera command coalescing sums consecutive relative pan deltas.
+    let mut base = json!({"action": "camera", "dx": 0.5, "dy": -0.25});
+    super::coalesce_camera_command(&mut base, &json!({"action": "camera", "dx": 0.5, "dy": -0.75}));
+    assert_eq!(base["dx"], 1.0);
+    assert_eq!(base["dy"], -1.0);
+}

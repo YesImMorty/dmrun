@@ -8317,7 +8317,15 @@ impl DmrunApp {
 
                 state.gpu.device.poll(wgpu::Maintain::Poll);
                 self.last_rendered_at = Some(frame_start);
-                self.next_redraw_at = Some(Instant::now() + Duration::from_millis(16));
+                // Keep static-skip wakeup aligned to `frame_start` (and target FPS interval)
+                // instead of `Instant::now() + 16ms`, avoiding Win32 timer drift to ~47 FPS.
+                let static_interval = target_frame_interval
+                    .unwrap_or(Duration::from_millis(16))
+                    .min(Duration::from_millis(16));
+                let next_due = scheduled_next_deadline
+                    .unwrap_or(frame_start + static_interval)
+                    .max(Instant::now() + Duration::from_millis(4));
+                self.next_redraw_at = Some(next_due);
                 return;
             }
             if state.gpu.is_device_lost() {

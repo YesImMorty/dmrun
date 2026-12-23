@@ -930,21 +930,30 @@ export class NativeShell extends InGameShellController {
           return;
         }
         const cam = 'camera' in data && Array.isArray(data.camera) ? data.camera : undefined;
-        const z = data.z ?? cam?.[2] ?? 1;
+        const z = data.z ?? cam?.[2] ?? this.playback?.z ?? 1;
         const x = data.x ?? cam?.[0] ?? this.playback?.x;
         const y = data.y ?? cam?.[1] ?? this.playback?.y;
-        const hasChat = Array.isArray(data.chat);
+        const prev = this.playback;
+        const mobs = Array.isArray(data.mobs) ? data.mobs : (prev?.mobs ?? []);
+        const markers = Array.isArray(data.markers) ? data.markers : (prev?.markers ?? []);
+        const chat = Array.isArray(data.chat) ? data.chat : (prev?.chat ?? []);
         const statpanels = ('statpanels' in data && data.statpanels !== undefined
           ? data.statpanels
-          : this.playback?.statpanels) as import('./replay-format.js').ReplayStatSnapshot | undefined;
-        const lighting_mode = data.lighting_mode ?? this.playback?.lighting_mode;
-        const z_levels = Array.isArray(data.z_levels) ? data.z_levels : this.playback?.z_levels;
-        const minimap = data.minimap !== undefined ? (data.minimap ?? undefined) : this.playback?.minimap;
+          : prev?.statpanels) as import('./replay-format.js').ReplayStatSnapshot | undefined;
+        const lighting_mode = data.lighting_mode ?? prev?.lighting_mode;
+        const z_levels = Array.isArray(data.z_levels) ? data.z_levels : prev?.z_levels;
+        const minimap = data.minimap !== undefined ? (data.minimap ?? undefined) : prev?.minimap;
         this.playback={
-          first:0,last:0,tick:0,playing:false,speed:1,pov:false,mobs:[],markers:[],
-          chat:this.playback?.chat ?? [],
+          first:prev?.first ?? 0,
+          last:prev?.last ?? 0,
+          tick:prev?.tick ?? 0,
+          playing:prev?.playing ?? false,
+          speed:prev?.speed ?? 1,
+          pov:prev?.pov ?? false,
           ...data,
-          ...(hasChat ? { chat: data.chat } : {}),
+          mobs,
+          markers,
+          chat,
           ...(statpanels !== undefined ? { statpanels } : {}),
           ...(lighting_mode !== undefined ? { lighting_mode } : {}),
           ...(z_levels !== undefined ? { z_levels } : {}),
@@ -953,7 +962,7 @@ export class NativeShell extends InGameShellController {
           ...(y !== undefined ? { y } : {}),
           ...(x !== undefined && y !== undefined ? { camera: [x, y, z] } : {}),
           z,
-          max_z:data.max_z ?? Math.max(2,z+1)
+          max_z:data.max_z ?? prev?.max_z ?? Math.max(2,z+1)
         };
         const rawFormats = 'export_formats' in data && Array.isArray(data.export_formats) ? data.export_formats : [];
         const nativeFormats: ReplayExportFormat[] = rawFormats.length

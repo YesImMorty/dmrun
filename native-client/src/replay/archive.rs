@@ -288,12 +288,27 @@ impl Archive {
         })
     }
 
-    pub fn ensure_base_chunks_up_to(&mut self, before_segment: usize) -> Result<()> {
-        let limit = before_segment.min(self.index.segments.len());
-        let indices: Vec<usize> = (0..limit)
-            .filter(|&i| self.index.segments[i].has_base && !self.base_cache.contains_key(&i))
-            .collect();
-        for idx in indices {
+    pub fn is_remote(&self) -> bool {
+        matches!(self.src, Source::Remote(_))
+    }
+
+    pub fn next_uncached_base_segment(&self) -> Option<usize> {
+        self.index
+            .segments
+            .iter()
+            .enumerate()
+            .find(|&(i, e)| e.has_base && !self.base_cache.contains_key(&i))
+            .map(|(i, _)| i)
+    }
+
+    pub fn load_base_segment(
+        &mut self,
+        idx: usize,
+    ) -> Result<Option<&[((i32, i32, i32), Vec<Value>)]>> {
+        if idx >= self.index.segments.len() || !self.index.segments[idx].has_base {
+            return Ok(None);
+        }
+        if !self.base_cache.contains_key(&idx) {
             let seg = self.segment(idx)?;
             let mut entries = Vec::new();
             for tick in &seg.ticks {
@@ -319,6 +334,17 @@ impl Archive {
                 }
             }
             self.base_cache.insert(idx, entries);
+        }
+        Ok(self.base_cache.get(&idx).map(Vec::as_slice))
+    }
+
+    pub fn ensure_base_chunks_up_to(&mut self, before_segment: usize) -> Result<()> {
+        let limit = before_segment.min(self.index.segments.len());
+        let indices: Vec<usize> = (0..limit)
+            .filter(|&i| self.index.segments[i].has_base && !self.base_cache.contains_key(&i))
+            .collect();
+        for idx in indices {
+            let _ = self.load_base_segment(idx)?;
         }
         Ok(())
     }

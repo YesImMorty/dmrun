@@ -654,6 +654,7 @@ impl DmrunApp {
         );
 
         let mut last_stage: Option<StageViewportRect> = None;
+        let mut last_sent_replay_time_ds: Option<f64> = None;
         let mut saw_vsync = false;
         let mut last_render = Instant::now() - Duration::from_millis(20);
         let mut last_fps_sample = Instant::now();
@@ -957,12 +958,16 @@ impl DmrunApp {
                             app.pending_clock_sync = None;
                             let r_ds = app.current_time_ds(now_ms, now_s);
                             local_anim.sync_clock(r_ds, app.server_tl);
-                            cmds.push(WaylandCompositorCmd::SyncReplayClock {
-                                time_ds: r_ds,
-                                tl: app.server_tl,
-                            });
+                            if last_sent_replay_time_ds != Some(r_ds) {
+                                last_sent_replay_time_ds = Some(r_ds);
+                                cmds.push(WaylandCompositorCmd::SyncReplayClock {
+                                    time_ds: r_ds,
+                                    tl: app.server_tl,
+                                });
+                            }
                             Some(r_ds)
                         } else {
+                            last_sent_replay_time_ds = None;
                             None
                         };
                         if let Some((wt, tl, anchored_ms)) = app.pending_clock_sync.take() {

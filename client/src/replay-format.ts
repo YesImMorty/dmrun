@@ -68,6 +68,7 @@ export interface ReplayMarker {
 export interface ReplayChatItem {
   tick: number;
   text: string;
+  cat?: string;
   x?: number;
   y?: number;
   z?: number;
@@ -93,7 +94,7 @@ export interface ReplayTick {
   tick:number; wt:number; chunks?:ReplayChunk[]; mobs?:ReplayMob[];
   screen_masters?:ScreenObj[];
   pov_view?:ViewMsg | ViewDelta; pov_dmrb_b64?:string;
-  chat?:{text:string; control?:string; admin?:boolean; tick?:number; x?:number; y?:number; z?:number}[];
+  chat?:{text:string; cat?:string; control?:string; admin?:boolean; tick?:number; x?:number; y?:number; z?:number}[];
   statpanels?:ReplayStatSnapshot;
   sounds?:Extract<ServerMsg,{t:'sound'}>[];
   flicks?:Extract<ServerMsg,{t:'flick'}>[];

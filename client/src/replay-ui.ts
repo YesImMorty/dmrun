@@ -1,16 +1,19 @@
 import {
+  classifyReplayChatCategory,
   classifyReplayMobs,
   deriveReplayLocations,
   parseReplayCoordQuery,
+  REPLAY_CHAT_CATEGORIES,
   REPLAY_LIGHTING_MODES,
   resolveChatMobCoords,
   speeds,
+  type ReplayChatCategory,
   type ReplayCommand,
   type ReplayLightingMode,
   type ReplayLocation,
   type ReplayState,
 } from './replay-player.js';
-import type { ReplayMob, ReplayZLevelMeta } from './replay-format.js';
+import type { ReplayChatItem, ReplayMob, ReplayZLevelMeta } from './replay-format.js';
 import {
   countPlayersByZ,
   decodeBase64Grid,
@@ -181,6 +184,13 @@ export function replayHUD(
 #replay-hud .log-item:hover{background:#384455;color:#fff}
 #replay-hud .log-item .log-tick{flex:0 0 auto;font-size:11.5px;font-variant-numeric:tabular-nums;opacity:.68}
 #replay-hud .log-item .log-msg{flex:1 1 auto;min-width:0}
+#replay-hud .log-item .log-cat{flex:0 0 auto;font-size:10.5px;padding:0 5px;border-radius:999px;background:#ffffff14;color:#cbd5e1;white-space:nowrap}
+#replay-hud .log-item .log-cat[data-cat=radio]{background:#15364a;color:#7dd3fc}
+#replay-hud .log-item .log-cat[data-cat=combat]{background:#4a1d24;color:#fda4af}
+#replay-hud .log-item .log-cat[data-cat=ooc]{background:#2d254a;color:#c4b5fd}
+#replay-hud .log-item .log-cat[data-cat=say]{background:#22382b;color:#86efac}
+#replay-hud .chat-filters{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+#replay-hud .chat-filters button{padding:2px 7px;font-size:11.5px;border-radius:12px;max-width:none}
 #replay-hud .log-item .coord-pill{flex:0 0 auto;font-size:11px;font-variant-numeric:tabular-nums;padding:1px 6px;border-radius:999px;background:#eab77824;color:#ffd9a1;white-space:nowrap}
 #replay-hud .log-item:hover .coord-pill{background:#ffffff24;color:#fff}
 #replay-hud .empty{padding:12px;opacity:.72;text-align:center;font-size:12.5px}
@@ -204,7 +214,10 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
 .replay-dock-stat .stat-row{display:flex;justify-content:space-between;gap:10px;font-size:12px;border-bottom:1px solid var(--line,#ffffff14);padding:3px 0}
 .replay-dock-stat .stat-row span:first-child{color:var(--muted,#94a3b8);flex:0 0 auto}
 .replay-dock-stat .stat-row span:last-child{text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-.replay-dock-chat .drawer-head{flex:none;padding:7px 9px;border-bottom:1px solid var(--line,#ffffff1a);background:var(--panel,#141d28)}
+.replay-dock-chat .drawer-head{flex:none;display:flex;flex-direction:column;gap:6px;padding:7px 9px;border-bottom:1px solid var(--line,#ffffff1a);background:var(--panel,#141d28)}
+.replay-dock-chat .chat-filters{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+.replay-dock-chat .chat-filters button{padding:2px 8px;font-size:11px;border-radius:999px;border:1px solid var(--line-2,#ffffff22);background:var(--bg-2,#192330);color:var(--muted,#cbd5e1);cursor:pointer;line-height:1.35}
+.replay-dock-chat .chat-filters button:hover,.replay-dock-chat .chat-filters button[aria-pressed=true]{border-color:var(--accent,#eab778);background:rgb(var(--accent-rgb,234 183 120) / .2);color:var(--fg,#f6f0e5)}
 .replay-dock-chat input[type=search]{width:100%;box-sizing:border-box;font:inherit;font-size:12px;color:var(--fg,#f6f0e5);background:var(--bg-2,#192330);border:1px solid var(--line-2,#ffffff24);border-radius:8px;padding:5px 9px;outline:none}
 .replay-dock-chat input[type=search]:focus{border-color:var(--accent,#eab778)}
 .replay-dock-chat .drawer-list{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;padding:3px 0;overscroll-behavior:contain}
@@ -212,6 +225,11 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
 .replay-dock-chat .log-item:hover{background:rgb(var(--accent-rgb,234 183 120) / .14)}
 .replay-dock-chat .log-item .log-tick{flex:0 0 auto;font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted,#94a3b8)}
 .replay-dock-chat .log-item .log-msg{flex:1 1 auto;min-width:0}
+.replay-dock-chat .log-item .log-cat{flex:0 0 auto;font-size:10.5px;padding:0 5px;border-radius:999px;background:var(--panel,#1c2633);color:var(--muted,#cbd5e1);white-space:nowrap}
+.replay-dock-chat .log-item .log-cat[data-cat=radio]{background:#15364a;color:#7dd3fc}
+.replay-dock-chat .log-item .log-cat[data-cat=combat]{background:#4a1d24;color:#fda4af}
+.replay-dock-chat .log-item .log-cat[data-cat=ooc]{background:#2d254a;color:#c4b5fd}
+.replay-dock-chat .log-item .log-cat[data-cat=say]{background:#22382b;color:#86efac}
 .replay-dock-chat .log-item .coord-pill{flex:0 0 auto;font-size:11px;font-variant-numeric:tabular-nums;padding:1px 6px;border-radius:999px;background:rgb(var(--accent-rgb,234 183 120) / .18);color:var(--accent,#eab778);white-space:nowrap}
 .replay-dock-stat .empty,.replay-dock-chat .empty{padding:14px 10px;color:var(--muted,#94a3b8);text-align:center;font-size:12px}
 @media (max-width:700px){
@@ -308,6 +326,8 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
   chatSearch.className = 'chat-search';
   chatSearch.placeholder = tr('chatSearchPlaceholder');
   chatSearch.setAttribute('aria-label', tr('chatSearchPlaceholder'));
+  const chatFilters = el('div', logHead);
+  chatFilters.className = 'chat-filters';
   const logList = el('div', log);
   logList.className = 'drawer-list log-list';
 
@@ -461,8 +481,10 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
   let latestState: ReplayState | undefined;
   let pickerTab: PickerTab = 'all';
   let pickerQuery = '';
+  let chatCategory: ReplayChatCategory = 'all';
   let chatQuery = '';
   let activeStatTab: string | null = null;
+  let pickerWasOpen = false;
   let clipIn: number | null = null;
   let clipOut: number | null = null;
   let clipCustom = false;
@@ -479,6 +501,10 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
 
   const syncPanels = () => {
     const showPicker = !collapsed && !locked && panelMode === 'picker';
+    if (pickerWasOpen && !showPicker) {
+      control({ action: 'minimap_close' });
+    }
+    pickerWasOpen = showPicker;
     const showChat = !dockChatEl && !collapsed && panelMode === 'chat';
     const showStatus = !dockStatEl && !collapsed && panelMode === 'status';
     const showExport = !collapsed && !!exportHooks && panelMode === 'export';
@@ -1030,6 +1056,29 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
   },{signal:abort.signal});
   doc.body.append(root);
   let lastMarkers='',lastChat='',lastMobs='',lastStat='',lastPicker='';
+  let lastMobsRef: ReplayState['mobs'] | undefined;
+  let lastZLevelsRef: ReplayState['z_levels'] | undefined;
+  let lastMobsLocale: Locale | undefined;
+  let lastMobsMaxZ = -1;
+  let lastMarkersRef: ReplayState['markers'] | undefined;
+  let lastMarkersMeta = '';
+  let lastChatRef: ReplayState['chat'] | undefined;
+  let cachedChatEntries: {
+    line: ReplayChatItem;
+    plain: string;
+    plainLower: string;
+    cat: Exclude<ReplayChatCategory, 'all'>;
+  }[] = [];
+  let cachedChatCounts: Record<ReplayChatCategory, number> = {
+    all: 0,
+    say: 0,
+    radio: 0,
+    combat: 0,
+    system: 0,
+    ooc: 0,
+  };
+  let lastStatRef: ReplayState['statpanels'] | undefined;
+  let lastStatKeyFast = '';
 
   pickerSearch.addEventListener('input', () => {
     pickerQuery = pickerSearch.value;
@@ -1048,9 +1097,10 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
       const s = latestState;
       const parsed = s ? parseReplayCoordQuery(pickerSearch.value, s.z, s.max_x, s.max_y, s.max_z) : null;
       if (parsed) {
-        control({ action: 'jump', x: parsed.x, y: parsed.y, z: parsed.z });
         panelMode = 'none';
         syncPanels();
+        pickerSearch.blur();
+        control({ action: 'jump', x: parsed.x, y: parsed.y, z: parsed.z });
         e.preventDefault();
         return;
       }
@@ -1322,9 +1372,9 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
     }
     if (s.follow != null) {
       const freeBtn = button(tr('pickerFreeCam'), () => {
-        control({ action: 'follow', mob_id: undefined });
         panelMode = 'none';
         syncPanels();
+        control({ action: 'follow', mob_id: undefined });
       }, pickerTabs);
       freeBtn.className = 'picker-free';
     }
@@ -1361,9 +1411,9 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
       title.textContent = tr('pickerJumpCoords', parsedCoords);
       bindHoverHighlight(row, { x: parsedCoords.x, y: parsedCoords.y, z: parsedCoords.z });
       row.onclick = () => {
-        control({ action: 'jump', x: parsedCoords.x, y: parsedCoords.y, z: parsedCoords.z });
         panelMode = 'none';
         syncPanels();
+        control({ action: 'jump', x: parsedCoords.x, y: parsedCoords.y, z: parsedCoords.z });
       };
       rendered++;
     }
@@ -1403,9 +1453,9 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
         bindHoverHighlight(row, { x: m.x, y: m.y, z: m.z, areaName: m.area, label: m.name });
       }
       row.onclick = () => {
-        control({ action: 'follow', mob_id: m.id });
         panelMode = 'none';
         syncPanels();
+        control({ action: 'follow', mob_id: m.id });
       };
       rendered++;
     };
@@ -1443,6 +1493,8 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
         label: loc.name,
       });
       row.onclick = () => {
+        panelMode = 'none';
+        syncPanels();
         control({
           action: 'jump',
           x: loc.x,
@@ -1450,8 +1502,6 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
           z: loc.z,
           ...(loc.tick !== undefined ? { tick: loc.tick } : {}),
         });
-        panelMode = 'none';
-        syncPanels();
       };
       rendered++;
     };
@@ -1473,23 +1523,68 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
     }
   }
 
+  function chatCategoryLabel(cat: ReplayChatCategory): string {
+    switch (cat) {
+      case 'say': return tr('chatFilterSay');
+      case 'radio': return tr('chatFilterRadio');
+      case 'combat': return tr('chatFilterCombat');
+      case 'system': return tr('chatFilterSystem');
+      case 'ooc': return tr('chatFilterOoc');
+      default: return tr('chatFilterAll');
+    }
+  }
+
   function renderChat(scrollBottom: boolean) {
     const s = latestState;
     if (!s) return;
-    if (dockChatMeta) {
-      dockChatMeta.textContent = s.chat.length ? String(s.chat.length) : '';
+    if (s.chat !== lastChatRef) {
+      lastChatRef = s.chat;
+      const counts: Record<ReplayChatCategory, number> = {
+        all: s.chat.length,
+        say: 0,
+        radio: 0,
+        combat: 0,
+        system: 0,
+        ooc: 0,
+      };
+      cachedChatEntries = s.chat.map(line => {
+        const plain = line.text.replace(/<[^>]+>/g, '').trim();
+        const cat = classifyReplayChatCategory(line);
+        counts[cat]++;
+        return { line, plain, plainLower: plain.toLowerCase(), cat };
+      });
+      cachedChatCounts = counts;
     }
     const q = chatQuery.trim().toLowerCase();
-    const filtered = q
-      ? s.chat.filter(line => {
-          const plain = line.text.replace(/<[^>]+>/g, '');
-          return plain.toLowerCase().includes(q) || String(line.tick).includes(q);
-        })
-      : s.chat;
+    const fastKey = `${locale}|${chatCategory}|${q}|${s.z}|${s.chat.length}`;
+    if (fastKey === lastChat) return;
+    lastChat = fastKey;
+
+    chatFilters.replaceChildren();
+    for (const cat of REPLAY_CHAT_CATEGORIES) {
+      const count = cachedChatCounts[cat];
+      const label = count > 0 ? `${chatCategoryLabel(cat)} (${count})` : chatCategoryLabel(cat);
+      const b = button(label, () => {
+        if (chatCategory === cat) return;
+        chatCategory = cat;
+        lastChat = '';
+        renderChat(false);
+      }, chatFilters);
+      b.dataset.chatFilter = cat;
+      b.setAttribute('aria-pressed', String(chatCategory === cat));
+    }
+
+    const filtered = cachedChatEntries.filter(entry => {
+      if (chatCategory !== 'all' && entry.cat !== chatCategory) return false;
+      if (!q) return true;
+      return entry.plainLower.includes(q) || String(entry.line.tick).includes(q);
+    });
+    if (dockChatMeta) {
+      dockChatMeta.textContent = s.chat.length
+        ? (chatCategory !== 'all' || q ? `${filtered.length} / ${s.chat.length}` : String(s.chat.length))
+        : '';
+    }
     const lines = filtered.slice(-150);
-    const key = JSON.stringify([locale, q, s.z, lines]);
-    if (key === lastChat) return;
-    lastChat = key;
     logList.replaceChildren();
     if (!s.chat.length) {
       const empty = el('div', logList);
@@ -1503,17 +1598,24 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
       empty.textContent = tr('chatNoMatch');
       return;
     }
-    for (const line of lines) {
-      const plain = line.text.replace(/<[^>]+>/g, '').trim();
+    for (const entry of lines) {
+      const { line, plain, cat } = entry;
       const hasExplicitCoords = typeof line.x === 'number' && Number.isFinite(line.x)
         && typeof line.y === 'number' && Number.isFinite(line.y);
       const explicitZ = typeof line.z === 'number' && Number.isFinite(line.z) ? Math.trunc(line.z) : undefined;
       const row = el('button', logList);
       row.type = 'button';
       row.className = 'log-item';
+      row.dataset.chatCat = cat;
       const tickSpan = el('span', row);
       tickSpan.className = 'log-tick';
       tickSpan.textContent = String(line.tick);
+      if (chatCategory === 'all') {
+        const catSpan = el('span', row);
+        catSpan.className = 'log-cat';
+        catSpan.dataset.cat = cat;
+        catSpan.textContent = chatCategoryLabel(cat);
+      }
       const msgSpan = el('span', row);
       msgSpan.className = 'log-msg';
       msgSpan.textContent = plain;
@@ -1547,7 +1649,7 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
         control({ action: 'seek', tick: line.tick });
       };
     }
-    if (scrollBottom && !q) {
+    if (scrollBottom && !q && chatCategory === 'all') {
       logList.scrollTop = logList.scrollHeight;
     }
   }
@@ -1563,9 +1665,13 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
       dockStatMeta.textContent = parts.join(' · ');
     }
     const snap = s.statpanels;
-    const statKey = JSON.stringify([locale, activeStatTab, snap ?? null, dockStatEl ? [s.tick, s.z, s.x, s.y, s.mobs.length, s.follow ?? null] : null]);
-    if (statKey === lastStat) return;
-    lastStat = statKey;
+    const fastMeta = dockStatEl && !snap
+      ? `${locale}|${s.tick}|${s.z}|${s.mobs.length}|${s.follow ?? ''}`
+      : `${locale}|${activeStatTab ?? ''}`;
+    if (snap === lastStatRef && fastMeta === lastStatKeyFast && lastStat === 'ok') return;
+    lastStatRef = snap;
+    lastStatKeyFast = fastMeta;
+    lastStat = 'ok';
     statBox.replaceChildren();
     if (!snap || !snap.panels.length) {
       if (dockStatEl) {
@@ -1710,47 +1816,64 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
       pickerBtn.classList.remove('following');
     }
 
-    const zLevels = resolveZLevels(s);
-    const playersByZ = countPlayersByZ(s.mobs);
-    const zLabels = zLevels.map(zl => [zl.z, formatZLevelLabel(zl, locale, playersByZ.get(zl.z))] as const);
-    const mobKey=JSON.stringify([locale,s.max_z,zLabels,s.mobs.map(m=>[m.id,m.name])]);
-    if (mobKey!==lastMobs) {
-      lastMobs=mobKey;
-      z.replaceChildren();
-      minimapZSel.replaceChildren();
-      followCompat.replaceChildren();
-      for (const [zi, label] of zLabels) {
-        const o=el('option',z);o.value=String(zi);o.textContent=label;
-        const mo=el('option',minimapZSel);mo.value=String(zi);mo.textContent=label;
+    if (
+      s.mobs !== lastMobsRef
+      || s.z_levels !== lastZLevelsRef
+      || s.max_z !== lastMobsMaxZ
+      || locale !== lastMobsLocale
+      || lastMobs === ''
+    ) {
+      lastMobsRef = s.mobs;
+      lastZLevelsRef = s.z_levels;
+      lastMobsMaxZ = s.max_z;
+      lastMobsLocale = locale;
+      const zLevels = resolveZLevels(s);
+      const playersByZ = countPlayersByZ(s.mobs);
+      const zLabels = zLevels.map(zl => [zl.z, formatZLevelLabel(zl, locale, playersByZ.get(zl.z))] as const);
+      const mobKey = JSON.stringify([locale, s.max_z, zLabels, s.mobs.map(m => [m.id, m.name])]);
+      if (mobKey !== lastMobs) {
+        lastMobs = mobKey;
+        z.replaceChildren();
+        minimapZSel.replaceChildren();
+        followCompat.replaceChildren();
+        for (const [zi, label] of zLabels) {
+          const o = el('option', z); o.value = String(zi); o.textContent = label;
+          const mo = el('option', minimapZSel); mo.value = String(zi); mo.textContent = label;
+        }
+        const free = el('option', followCompat); free.value = ''; free.textContent = tr('freeCam');
+        for (const m of s.mobs) { const o = el('option', followCompat); o.value = String(m.id); o.textContent = m.name; }
       }
-      const free=el('option',followCompat);free.value='';free.textContent=tr('freeCam');
-      for (const m of s.mobs) {const o=el('option',followCompat);o.value=String(m.id);o.textContent=m.name;}
     }
     z.value=String(s.z);
     if (panelMode !== 'picker') previewZ = s.z;
     minimapZSel.value = String(previewZ);
     followCompat.value=String(s.follow ?? '');
 
-    const markerKey=JSON.stringify([locale,s.markers]);
-    if (markerKey!==lastMarkers) {
-      lastMarkers=markerKey;marks.replaceChildren();
-      for (const m of s.markers) {
-        const b=button('',()=>{
-          if (!locked && typeof m.x === 'number' && Number.isFinite(m.x) && typeof m.y === 'number' && Number.isFinite(m.y)) {
-            control({
-              action: 'seek',
-              tick: m.tick,
-              x: Math.trunc(m.x),
-              y: Math.trunc(m.y),
-              ...(typeof m.z === 'number' && Number.isFinite(m.z) ? { z: Math.trunc(m.z) } : {}),
-            });
-          } else {
-            control({action:'seek',tick:m.tick});
-          }
-        },marks);
-        b.title=replayMarkerLabel(locale, m.kind, m.label)+' · '+m.tick;b.setAttribute('aria-label',b.title);
-        b.style.left=100*(m.tick-s.first)/Math.max(1,s.last-s.first)+'%';
-        b.style.background=m.kind==='death'?'#ff667d':m.kind==='explosion'?'#ffb943':'#5de5c7';
+    const markersMeta = `${locale}|${s.first}|${s.last}|${s.markers.length}`;
+    if (s.markers !== lastMarkersRef || markersMeta !== lastMarkersMeta || lastMarkers === '') {
+      lastMarkersRef = s.markers;
+      lastMarkersMeta = markersMeta;
+      const markerKey = JSON.stringify([locale, s.markers]);
+      if (markerKey !== lastMarkers) {
+        lastMarkers = markerKey; marks.replaceChildren();
+        for (const m of s.markers) {
+          const b = button('', () => {
+            if (!locked && typeof m.x === 'number' && Number.isFinite(m.x) && typeof m.y === 'number' && Number.isFinite(m.y)) {
+              control({
+                action: 'seek',
+                tick: m.tick,
+                x: Math.trunc(m.x),
+                y: Math.trunc(m.y),
+                ...(typeof m.z === 'number' && Number.isFinite(m.z) ? { z: Math.trunc(m.z) } : {}),
+              });
+            } else {
+              control({ action: 'seek', tick: m.tick });
+            }
+          }, marks);
+          b.title = replayMarkerLabel(locale, m.kind, m.label) + ' · ' + m.tick; b.setAttribute('aria-label', b.title);
+          b.style.left = 100 * (m.tick - s.first) / Math.max(1, s.last - s.first) + '%';
+          b.style.background = m.kind === 'death' ? '#ff667d' : m.kind === 'explosion' ? '#ffb943' : '#5de5c7';
+        }
       }
     }
     if (panelMode === 'picker') {
@@ -1771,6 +1894,11 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
     locale = detectDocumentLocale(doc, next);
     applyStaticCopy();
     lastMarkers = lastChat = lastMobs = lastStat = lastPicker = '';
+    lastMobsRef = undefined;
+    lastZLevelsRef = undefined;
+    lastMarkersRef = undefined;
+    lastChatRef = undefined;
+    lastStatRef = undefined;
     if (latestState) update(latestState);
   }
   return {

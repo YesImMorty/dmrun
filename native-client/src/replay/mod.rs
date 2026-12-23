@@ -25,12 +25,57 @@ pub struct Playback {
     pub rx: Receiver<Update>,
     pub source_path: String,
 }
+
+fn coalesce_camera_command(base: &mut Value, next: &Value) {
+    let Some(dst) = base.as_object_mut() else {
+        return;
+    };
+    let Some(src) = next.as_object() else {
+        return;
+    };
+    for (abs_key, delta_key) in [("x", "dx"), ("y", "dy")] {
+        if let Some(abs_val) = src.get(abs_key).and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            dst.insert(abs_key.into(), json!(abs_val));
+            dst.remove(delta_key);
+        }
+        if let Some(d_val) = src.get(delta_key).and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            let cur = dst
+                .get(delta_key)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            dst.insert(delta_key.into(), json!(cur + d_val));
+        }
+    }
+    if let Some(z_val) = src.get("z").and_then(Value::as_i64) {
+        dst.insert("z".into(), json!(z_val));
+        dst.remove("dz");
+    }
+    if let Some(dz_val) = src.get("dz").and_then(Value::as_i64) {
+        let cur = dst.get("dz").and_then(Value::as_i64).unwrap_or(0);
+        dst.insert("dz".into(), json!(cur + dz_val));
+    }
+}
+
 impl Playback {
     pub fn open(path: String, asset_override: Option<String>) -> Self {
+        Self::open_with_wake(path, asset_override, None)
+    }
+
+    pub fn open_with_wake(
+        path: String,
+        asset_override: Option<String>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let source_path = path.clone();
-        let (tx, commands) = mpsc::sync_channel::<Value>(32);
-        let (frames, rx) = mpsc::sync_channel(4);
+        let (tx, commands) = mpsc::sync_channel::<Value>(64);
+        let (frames, rx) = mpsc::sync_channel(8);
         std::thread::spawn(move || {
+            let notify = || {
+                if let Some(cb) = wake.as_ref() {
+                    cb();
+                }
+            };
             let run = || -> archive::Result<()> {
                 let mut p = player::Player::open(&path)?;
                 let base = asset_override
@@ -43,13 +88,10 @@ impl Playback {
                     .unwrap_or_default();
                 let first = p.advance(0.)?;
                 frames.send(Update::Ready(base, p.archive.header.world_name.clone()))?;
-                let markers = p.public_markers();
-                let status = |p: &mut player::Player| {
-                    let mut status = p.status();
-                    status["markers"] = markers.clone();
-                    status
-                };
-                frames.send(Update::Frame(status(&mut p), first))?;
+                notify();
+                let mut delta = player::StatusDeltaTracker::default();
+                frames.send(Update::Frame(p.status_delta(&mut delta, true), first))?;
+                notify();
                 let mut start = Instant::now();
                 let mut deferred = None;
                 loop {
@@ -72,11 +114,32 @@ impl Playback {
                             }
                             command = Some(next);
                         }
+                    } else if command
+                        .as_ref()
+                        .is_some_and(|c| matches!(c["action"].as_str(), Some("camera" | "pan")))
+                    {
+                        // Coalesce consecutive camera/pan steps so holding WASD never queues
+                        // dozens of redundant slices or delays minimap/pause commands.
+                        while let Ok(next) = commands.try_recv() {
+                            if !matches!(next["action"].as_str(), Some("camera" | "pan")) {
+                                deferred = Some(next);
+                                break;
+                            }
+                            if let Some(base_cmd) = command.as_mut() {
+                                coalesce_camera_command(base_cmd, &next);
+                            }
+                        }
                     }
                     let dt = start.elapsed().as_secs_f64();
                     start = Instant::now();
                     // Drag and key repeats may keep the queue permanently busy.
                     // Charge that elapsed time too, without playing old media on a seek.
+                    let force_mobs = command.as_ref().is_some_and(|c| {
+                        matches!(
+                            c["action"].as_str(),
+                            Some("seek" | "jump" | "step" | "minimap" | "pause" | "follow")
+                        )
+                    });
                     let events = match command.as_ref() {
                         Some(c) if matches!(c["action"].as_str(), Some("step" | "seek")) => {
                             p.control(c)?
@@ -89,12 +152,33 @@ impl Playback {
                         None => p.advance(dt)?,
                     };
                     if command.is_some() || !events.is_empty() {
-                        frames.send(Update::Frame(status(&mut p), events))?;
+                        frames.send(Update::Frame(p.status_delta(&mut delta, force_mobs), events))?;
+                        notify();
+                        continue;
+                    }
+                    // Progressively backfill remaining static base chunks during idle worker
+                    // slices so early/mid-round 16x16 black holes fill in automatically without
+                    // ever freezing playback or minimap clicks.
+                    if !p.is_backfill_complete() {
+                        if let Ok(outcome) = p.hydrate_step(Duration::from_millis(8)) {
+                            if outcome.viewport_dirty {
+                                let ev = p.advance(0.)?;
+                                frames.send(Update::Frame(p.status_delta(&mut delta, false), ev))?;
+                                notify();
+                            } else if outcome.minimap_dirty || outcome.z_levels_dirty {
+                                frames.send(Update::Frame(
+                                    p.status_delta(&mut delta, false),
+                                    Vec::new(),
+                                ))?;
+                                notify();
+                            }
+                        }
                     }
                 }
             };
             if let Err(e) = run() {
                 let _ = frames.send(Update::Error(e.to_string()));
+                notify();
             }
         });
         Self { tx, rx, source_path }

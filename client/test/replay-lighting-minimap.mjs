@@ -876,3 +876,75 @@ test('replayHUD dockedPanels renders status and chat in host sidebar, hides cmdb
   assert.equal(statPane.querySelector('.replay-dock-stat'), null);
   assert.equal(chatPane.querySelector('.replay-dock-chat'), null);
 });
+
+test('replayHUD chat category filter pills classify and filter chat messages and NativeShell preserves delta fields', async (t) => {
+  const { classifyReplayChatCategory } = await import('../dist/replay-player.js');
+  const { replayHUD } = await import('../dist/replay-ui.js');
+  const { JSDOM } = await import('jsdom');
+
+  assert.equal(classifyReplayChatCategory({ tick: 1, text: 'Captain says, "Hi"', cat: 'say' }), 'say');
+  assert.equal(classifyReplayChatCategory({ tick: 2, text: '<span class="secradio">[Security] Officer says, "Clear"</span>' }), 'radio');
+  assert.equal(classifyReplayChatCategory({ tick: 3, text: 'Clown 击中了 Mime！' }), 'combat');
+  assert.equal(classifyReplayChatCategory({ tick: 4, text: 'OOC: gg' }), 'ooc');
+  assert.equal(classifyReplayChatCategory({ tick: 5, text: 'Central Command Announcement' }), 'system');
+
+  const dom = new JSDOM(
+    '<!doctype html><html><body><div id="stage"></div><aside id="side"><section id="stat-pane"></section><section id="chat-pane"></section></aside></body></html>',
+    { pretendToBeVisual: true },
+  );
+  const { window } = dom;
+  const { document } = window;
+  const prevAbort = Object.getOwnPropertyDescriptor(globalThis, 'AbortController');
+  Object.defineProperty(globalThis, 'AbortController', { configurable: true, writable: true, value: window.AbortController });
+
+  const chatPane = document.getElementById('chat-pane');
+  const statPane = document.getElementById('stat-pane');
+  const cmds = [];
+  const hud = replayHUD(document, c => cmds.push(c), 'zh-Hans', undefined, {
+    statContainer: statPane,
+    chatContainer: chatPane,
+  });
+  t.after(() => {
+    hud.dispose();
+    if (prevAbort) Object.defineProperty(globalThis, 'AbortController', prevAbort);
+    else delete globalThis.AbortController;
+    dom.window.close();
+  });
+
+  const chatList = [
+    { tick: 10, text: 'Captain says, "Report in"', cat: 'say' },
+    { tick: 11, text: '[安全] 警官说道：收到', cat: 'radio' },
+    { tick: 12, text: '<span class="danger">Clown hits Mime!</span>', cat: 'combat' },
+    { tick: 13, text: 'OOC: good round', cat: 'ooc' },
+    { tick: 14, text: 'Shuttle arriving', cat: 'system' },
+  ];
+  hud.update({
+    tick: 15, first: 0, last: 100, playing: false, speed: 1,
+    x: 40, y: 50, z: 2, max_x: 128, max_y: 128, max_z: 2,
+    mobs: [], markers: [], chat: chatList, pov: false,
+  });
+
+  assert.equal(chatPane.querySelectorAll('.log-item').length, 5);
+  const radioBtn = chatPane.querySelector('.chat-filters button[data-chat-filter="radio"]');
+  assert.ok(radioBtn, 'radio filter button must exist');
+  radioBtn.click();
+  const radioItems = [...chatPane.querySelectorAll('.log-item')];
+  assert.equal(radioItems.length, 1);
+  assert.match(radioItems[0].textContent, /收到/);
+
+  const combatBtn = chatPane.querySelector('.chat-filters button[data-chat-filter="combat"]');
+  combatBtn.click();
+  const combatItems = [...chatPane.querySelectorAll('.log-item')];
+  assert.equal(combatItems.length, 1);
+  assert.match(combatItems[0].textContent, /Clown hits Mime/);
+
+  const allBtn = chatPane.querySelector('.chat-filters button[data-chat-filter="all"]');
+  allBtn.click();
+  assert.equal(chatPane.querySelectorAll('.log-item').length, 5);
+
+  // Closing picker emits minimap_close so native backend pauses minimap generation.
+  const pickerBtn = document.querySelector('#replay-hud .picker-btn');
+  pickerBtn.click();
+  pickerBtn.click();
+  assert.deepEqual(cmds.at(-1), { action: 'minimap_close' });
+});
