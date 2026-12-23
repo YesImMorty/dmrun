@@ -1,0 +1,86 @@
+// An atom never ends up inside itself: loc, contents and Move() leave it where it was, though Move() still returns 1 and runs its callbacks.
+/world
+	maxx = 3
+	maxy = 1
+	maxz = 1
+/var/log = ""
+/atom
+	Enter(A, old)
+		log += " [name].Enter"
+		return ..()
+	Exit(A, n)
+		log += " [name].Exit"
+		return ..()
+	Entered(A, old)
+		log += " [name].Entered"
+	Exited(A, n)
+		log += " [name].Exited"
+/obj/box
+/turf/New()
+	name = "t[x]"
+/area/name = "area"
+/proc/names(list/L)
+	. = ""
+	for(var/atom/A in L)
+		. += " [A.name]"
+/proc/loc_of(atom/X)
+	return X.loc ? "[X.loc]" : "null"
+/proc/probe(n)
+	var/turf/T = locate(1,1,1)
+	var/obj/box/A = new(T)
+	var/obj/box/B = new(A)
+	var/obj/box/C = new(B)
+	var/obj/box/D = new(A)
+	var/obj/box/N = new
+	var/obj/box/NN = new(N)
+	A.name = "A"
+	B.name = "B"
+	C.name = "C"
+	D.name = "D"
+	N.name = "N"
+	NN.name = "NN"
+	log = ""
+	var/r = "-"
+	try
+		switch(n)
+			if("A.loc = B") r = "[(A.loc = B)]"
+			if("A.loc = C") A.loc = C
+			if("A.loc = A") A.loc = A
+			if("A.contents += A") A.contents += A
+			if("A.contents |= A") A.contents |= A
+			if("A.contents.Add(A)") A.contents.Add(A)
+			if("B.contents += A") B.contents += A
+			if("C.contents += list(D,A)") C.contents += list(D, A)
+			if("C.contents = list(A)") C.contents = list(A)
+			if("A.contents = list(A,C)") A.contents = list(A, C)
+			if("A.Move(B)") r = A.Move(B)
+			if("A.Move(C)") r = A.Move(C)
+			if("A.Move(A)") r = A.Move(A)
+			if("A.Move(B, 4)")
+				r = A.Move(B, 4)
+				r = "[r] dir [A.dir]"
+			if("N.loc = NN") N.loc = NN
+			if("N.loc = N") N.loc = N
+			if("N.Move(NN)") r = N.Move(NN)
+			if("N.Move(N)") r = N.Move(N)
+			if("B.loc = B") B.loc = B
+			if("B.loc = C") B.loc = C
+			if("B.Move(C)") r = B.Move(C)
+			if("B.Move(B)") r = B.Move(B)
+			if("C.loc = A") C.loc = A
+			if("step into") r = step_to(A, B)
+	catch(var/exception/e)
+		log += " threw [e.name]"
+	var/d = 0
+	for(var/atom/X = C, X && d < 20, X = X.loc)
+		d++
+	world.log << "[n] = [r] A in [loc_of(A)], B in [loc_of(B)], C in [loc_of(C)], D in [loc_of(D)], N in [loc_of(N)], NN in [loc_of(NN)], T in [loc_of(T)], depth [d], T holds[names(T.contents)], A holds[names(A.contents)], N holds[names(N.contents)], z [A.z] [C.z]:[log]"
+	A.loc = null
+	for(var/atom/movable/X in list(A, B, C, D, N, NN))
+		X.loc = null
+/world/New()
+	for(var/n in list("none", "A.loc = B","A.loc = C","A.loc = A","A.contents += A","A.contents |= A","A.contents.Add(A)","B.contents += A","C.contents += list(D,A)","C.contents = list(A)","A.contents = list(A,C)","A.Move(B)","A.Move(C)","A.Move(A)","A.Move(B, 4)"))
+		probe(n)
+	for(var/n in list("N.loc = NN","N.loc = N","N.Move(NN)","N.Move(N)","B.loc = B","B.loc = C","B.Move(C)","B.Move(B)","C.loc = A","step into"))
+		probe(n)
+	del world

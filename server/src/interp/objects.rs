@@ -2188,10 +2188,12 @@ impl Vm {
         }
     }
 
+    /// BYOND ignores a move that would put an atom inside itself.
     pub fn relocate(&mut self, id: ObjId, new: Option<ObjId>) {
         // New() may receive a client or another datum as its first argument.
         // Constructors still see that argument, but only atoms can be a loc.
         let new = new.filter(|&dest| self.obj(dest).is_some_and(|o| o.kind.is_atom()));
+        if new.is_some_and(|dest| self.is_inside(dest, id)) { return }
         let old = self.obj(id).and_then(|o| o.loc);
         if crate::replay_visual::recording() {
             if let Some(pos) = self.obj(id).filter(|o| o.kind == Kind::Turf).map(|o| o.xyz) {
@@ -2324,6 +2326,16 @@ impl Vm {
 
     pub fn coords(&self, id: ObjId) -> Option<(i32, i32, i32)> {
         self.containing_turf(id).map(|(_, tile)| tile.xyz)
+    }
+
+    /// Whether `inner` is `outer` or lies anywhere in its contents.
+    fn is_inside(&self, inner: ObjId, outer: ObjId) -> bool {
+        let mut cur = Some(inner);
+        while let Some(o) = cur.and_then(|id| self.obj(id)).filter(|o| o.kind.is_movable()) {
+            if cur == Some(outer) { return true }
+            cur = o.loc;
+        }
+        false
     }
 
     /// Atom coordinate vars differ from get_dist(): contained movables have
@@ -2757,4 +2769,34 @@ impl Vm {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_atom_is_never_placed_inside_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            dir.path().into(),
+            Default::default(),
+        );
+        let ty = vm.find_type("/obj").unwrap();
+        let [outer, bag, item] = [(); 3].map(|()| vm.instantiate(ty).unwrap());
+        vm.relocate(bag, Some(outer));
+        vm.relocate(item, Some(bag));
+        for dest in [outer, bag, item] {
+            vm.relocate(outer, Some(dest));
+            assert_eq!(vm.obj(outer).unwrap().loc, None);
+        }
+        vm.relocate(bag, Some(item));
+        assert_eq!(vm.obj(bag).unwrap().loc, Some(outer));
+        assert_eq!(vm.atom_contents(outer), [bag]);
+        assert_eq!(vm.atom_contents(item), []);
+        vm.relocate(item, Some(outer));
+        assert_eq!(vm.atom_contents(outer), [bag, item]);
+    }
 }
