@@ -21,6 +21,15 @@ pub(crate) fn regex_bounds(hay: &str, start: f32, end: f32, chars: bool) -> Opti
     Some((from, to, allow_end))
 }
 
+/// Bounds of a `splittext()` search. An empty range yields an empty list.
+/// Unlike an omitted Start, an explicit 0 or null means the end of the text.
+pub(super) fn split_bounds(text: &str, a: &[Value], chars: bool) -> Option<(usize, usize, bool)> {
+    let start = if a.len() > 2 { num(a, 2, 0.0) } else { 1.0 };
+    let end = num(a, 3, 0.0);
+    regex_bounds(text, start, end, chars)
+        .filter(|&(from, to, _)| from < to || (from == to && end as i64 == 0))
+}
+
 // A byte search may start between the bytes of a UTF-8 character. The
 // engine sees those continuation bytes as individual non-word characters.
 // NUL is unavailable in a DM string. One NUL per byte keeps capture offsets
@@ -210,6 +219,42 @@ impl Vm {
             o.vars.insert_sym(sym::NEXT, Value::Num((index + replacement_len + 1) as f32));
         }
         Ok(result)
+    }
+
+    /// `splittext(text, regex, start, end, include_delimiters)`.
+    pub(crate) fn regex_split(&self, id: ObjId, a: &[Value], chars: bool) -> Vec<Value> {
+        let hay = match a.first() { Some(Value::Text(t)) => t.as_str(), _ => "" };
+        let Some(st) = self.ext.regexes.get(&id) else { return vec![Value::str(hay)] };
+        let Some((from, to, allow_end)) = split_bounds(hay, a, chars) else { return Vec::new() };
+        let inside = |pos: usize| pos < to || (allow_end && pos == to);
+        let include = num(a, 4, 0.0) >= 1.0;
+        let bytes = hay.as_bytes();
+        let piece = |range: Range<usize>| Value::Text(Text::from_dm_bytes(&bytes[range]));
+        let mut subject = RegexSubject::new(hay);
+        let mut out = Vec::new();
+        let (mut last, mut previous, mut pos) = (0, from, from);
+        while inside(pos) {
+            let Ok(Some(c)) = st.re.captures_from_pos(subject.at(pos), pos) else { break };
+            let m = c.get(0).unwrap();
+            // End limits where a match may start, but not an empty one.
+            if !m.range().is_empty() && !inside(m.start()) { break; }
+            // An empty match right after the previous one does not split again.
+            if m.range() == (previous..previous) {
+                pos = m.end() + 1;
+                continue;
+            }
+            out.push(piece(last..m.start()));
+            if include { out.push(piece(m.range())); }
+            // DreamDaemon ends every capture where the whole match ends.
+            for i in 1..c.len() {
+                out.push(c.get(i).map_or(Value::Null, |g| piece(g.start().min(m.end())..m.end())));
+            }
+            last = m.end();
+            previous = last;
+            pos = last;
+        }
+        out.push(piece(last..bytes.len()));
+        out
     }
 
     pub fn regex_id(&self, v: &Value) -> Option<ObjId> {
@@ -440,25 +485,5 @@ fn translate_dm_regex(p: &str, insensitive: bool, multiline: bool) -> String {
             _ => out.push(c),
         }
     }
-    out
-}
-
-/// Text helpers used by findtext/replacetext/splittext when given a /regex.
-pub fn split_regex(vm: &Vm, id: ObjId, hay: &str) -> Vec<Value> {
-    let Some(st) = vm.ext.regexes.get(&id) else { return vec![Value::str(hay)] };
-    let mut out = Vec::new();
-    let mut last = 0;
-    let mut pos = 0;
-    while pos <= hay.len() {
-        let Ok(Some(m)) = st.re.find_from_pos(hay, pos) else { break };
-        if m.end() == m.start() {
-            pos = m.end() + hay[m.end()..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            continue;
-        }
-        out.push(Value::str(&hay[last..m.start()]));
-        last = m.end();
-        pos = m.end();
-    }
-    out.push(Value::str(&hay[last.min(hay.len())..]));
     out
 }

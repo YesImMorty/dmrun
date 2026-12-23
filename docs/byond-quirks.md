@@ -94,6 +94,8 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
   - *Source*: [`server/src/natives/math.rs`](../server/src/natives/math.rs) · *Diff test*: [`tests/diff/clamp_values.dme`](../tests/diff/clamp_values.dme).
 - **Text 1-based byte offsets, mid-codepoint `U+FFFD`, reversed multibyte ranges, and caseless sort**: String indexing uses 1-based byte positions with `0` at end; slicing or `text2ascii` inside a multi-byte UTF-8 sequence yields `U+FFFD`; `text2ascii` treats `0` as `1` and counts negatives from the end; `sorttext` compares punctuation relative to uppercase letters.
   - *Source*: [`server/src/natives/text.rs`](../server/src/natives/text.rs), [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) · *Diff tests*: [`tests/diff/utf8_indices.dme`](../tests/diff/utf8_indices.dme), [`tests/diff/sorttext.dme`](../tests/diff/sorttext.dme), [`tests/diff/text_span_offsets.dme`](../tests/diff/text_span_offsets.dme).
+- **`splittext()` bounds, captures and empty matches**: An explicit `Start` of `0` or `null` means the end of the text, an empty range returns an empty list, and only an `include_delimiters` of 1 or more counts. A regex adds its captures to the list, and each capture runs to the end of the whole match (`x(\d)y(\d)z` on `x1y2z` gives `1y2z` and `2z`). DreamDaemon crashes when a lookahead capture starts after the match, DMRun returns empty text there.
+  - *Source*: [`server/src/natives/regex.rs`](../server/src/natives/regex.rs) (`Vm::regex_split`), [`server/src/natives/text.rs`](../server/src/natives/text.rs) · *Diff test*: [`tests/diff/splittext_bounds.dme`](../tests/diff/splittext_bounds.dme).
 
 ---
 
