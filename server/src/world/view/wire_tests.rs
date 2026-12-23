@@ -5168,3 +5168,99 @@ fn nested_carrier_eye_inherits_turf_carrier_step_and_step_frac() {
     assert_eq!(frame.extras.eye_step_frac, Some([196, 72]));
     let _ = ws.close(None);
 }
+
+#[test]
+fn openspace_vis_contents_turf_uses_flat_chunk_cache_and_invalidates_on_below_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("openspace_cache.dme");
+    std::fs::write(
+        &dme,
+        r#"
+/world
+    maxx = 20
+    maxy = 20
+    maxz = 2
+    view = 7
+/turf/floor
+    icon = 'floor.dmi'
+    icon_state = "steel"
+/turf/openspace
+    icon = 'space.dmi'
+    icon_state = "open"
+/obj/crate
+    icon = 'crate.dmi'
+    icon_state = "closed"
+/obj/ghost_marker
+    icon = 'crate.dmi'
+    icon_state = "hidden"
+    invisibility = 60
+/mob/Login()
+    ..()
+    loc = locate(10, 10, 2)
+/world/New()
+    ..()
+    for(var/x in 1 to 20)
+        for(var/y in 1 to 20)
+            var/turf/below = new /turf/floor(locate(x, y, 1))
+            var/turf/above = new /turf/openspace(locate(x, y, 2))
+            above.vis_contents += below
+    new /obj/crate(locate(11, 10, 1))
+    new /obj/ghost_marker(locate(12, 10, 1))
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+
+    let mut peers = vec![join(&mut vm, "A", false), join(&mut vm, "B", true)];
+
+    // Pass 1: warm chunk fanout cache across all ~225 openspace tiles on Z2.
+    check(&mut vm, &mut peers);
+    let stats_after_warm = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    assert!(stats_after_warm.rebuilds > 0);
+
+    // Pass 2: steady state — every openspace chunk must hit cross-pass flat revalidation with 0 rebuilds!
+    check(&mut vm, &mut peers);
+    let stats_steady = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    assert_eq!(
+        stats_steady.rebuilds, stats_after_warm.rebuilds,
+        "steady-state openspace chunks must revalidate flat without rebuilding"
+    );
+    assert!(
+        stats_steady.cross_pass_revalidations > stats_after_warm.cross_pass_revalidations,
+        "openspace chunks must record cross-pass flat revalidation hits"
+    );
+
+    // Pass 3: mutate `below_turf`'s own icon_state on Z1 -> Z2 openspace tile must invalidate & match oracle.
+    let below_10_10 = *vm.grid.get(&(10, 10, 1)).unwrap();
+    vm.set_var(&Value::Ref(below_10_10), "icon_state", Value::str("damaged")).unwrap();
+    check(&mut vm, &mut peers);
+
+    // Pass 4: mutate movable appearance on `below_turf` (crate on Z1) -> Z2 openspace must invalidate.
+    let below_11_10 = *vm.grid.get(&(11, 10, 1)).unwrap();
+    let crate_id = vm.obj(below_11_10).unwrap().contents.iter().next().unwrap();
+    vm.set_var(&Value::Ref(crate_id), "icon_state", Value::str("open")).unwrap();
+    check(&mut vm, &mut peers);
+
+    // Pass 5: move crate from (11,10,1) to (11,11,1) -> both Z2 openspace tiles must update, others surgically reuse.
+    let before_surgical = vm.caches.view_pass.as_ref().unwrap().chunks.stats.surgical_tile_reuses;
+    let below_11_11 = *vm.grid.get(&(11, 11, 1)).unwrap();
+    vm.relocate(crate_id, Some(below_11_11));
+    check(&mut vm, &mut peers);
+    assert!(
+        vm.caches.view_pass.as_ref().unwrap().chunks.stats.surgical_tile_reuses > before_surgical,
+        "moving one movable on Z1 must surgically reuse untouched openspace tiles on Z2"
+    );
+
+    // Pass 6: previously invisible movable on Z1 becomes visible (invisibility -> 0) -> Z2 openspace must show it.
+    let below_12_10 = *vm.grid.get(&(12, 10, 1)).unwrap();
+    let marker_id = vm.obj(below_12_10).unwrap().contents.iter().next().unwrap();
+    vm.set_var(&Value::Ref(marker_id), "invisibility", Value::Num(0.0)).unwrap();
+    check(&mut vm, &mut peers);
+
+    // Pass 7: steady state again -> 0 rebuilds.
+    let before_final = vm.caches.view_pass.as_ref().unwrap().chunks.stats.rebuilds;
+    check(&mut vm, &mut peers);
+    assert_eq!(vm.caches.view_pass.as_ref().unwrap().chunks.stats.rebuilds, before_final);
+}

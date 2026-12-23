@@ -59,14 +59,28 @@ export interface ReplayExportHooks {
   }) => Promise<{ filename: string; size: number }>;
 }
 
+export interface ReplayDockedPanels {
+  statContainer?: HTMLElement | null;
+  chatContainer?: HTMLElement | null;
+  toggleSidebar?: () => void;
+  isSidebarCollapsed?: () => boolean;
+}
+
 export function replayHUD(
   doc:Document,
   control:(c:ReplayCommand)=>void,
   initialLocale?:Locale,
   exportHooks?:ReplayExportHooks,
+  dockedPanels?:ReplayDockedPanels,
 ) {
   let locale: Locale = detectDocumentLocale(doc, initialLocale);
   const tr = (key: Parameters<typeof replayText>[1], vars?: Record<string, string | number>) => replayText(locale, key, vars);
+  const dockStatEl = dockedPanels?.statContainer ?? null;
+  const dockChatEl = dockedPanels?.chatContainer ?? null;
+  const isDocked = !!(dockStatEl || dockChatEl);
+  if (isDocked && doc.body) {
+    doc.body.dataset.replayMode = 'true';
+  }
 
   const root = doc.createElement('section');
   root.id='replay-hud';
@@ -74,7 +88,7 @@ export function replayHUD(
   root.dataset.shellControl='';
   const style=doc.createElement('style');
   style.textContent=`
-#replay-hud{position:fixed;z-index:2147483600;bottom:14px;left:50%;transform:translateX(-50%);width:fit-content;max-width:min(96vw,1080px);min-width:min(90vw,360px);box-sizing:border-box;padding:8px 12px 10px;border:1px solid #eab77852;border-radius:14px;background:rgb(11 14 20 / .92);color:#f6f0e5;font:13px/1.45 system-ui;box-shadow:0 12px 40px #0008;pointer-events:auto;user-select:none}
+#replay-hud{position:fixed;z-index:2147483600;bottom:14px;left:50%;transform:translateX(-50%);width:fit-content;max-width:min(96vw,1080px);min-width:min(90vw,360px);box-sizing:border-box;padding:8px 12px 10px;border:1px solid #eab77852;border-radius:14px;background:rgb(11 14 20 / .92);color:#f6f0e5;color-scheme:dark;font:13px/1.45 system-ui;box-shadow:0 12px 40px #0008;pointer-events:auto;user-select:none}
 #replay-hud.dragging{opacity:.92;cursor:grabbing}
 #replay-hud.collapsed{min-width:0;padding:4px 8px;border-radius:999px;background:#101720cc;opacity:.76;transition:opacity .15s}
 #replay-hud.collapsed:hover{opacity:1}
@@ -83,9 +97,12 @@ export function replayHUD(
 #replay-hud .mini-pill{display:flex;align-items:center;gap:6px;white-space:nowrap}
 #replay-hud .mini-pill output{font-size:12px;margin-right:2px;opacity:.9}
 #replay-hud .bar{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
-#replay-hud :is(button,select){font:inherit;color:inherit;background:#27323f;border:1px solid #fff1;border-radius:16px;padding:4px 9px;cursor:pointer;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#replay-hud :is(button,select){font:inherit;color:#f6f0e5;background-color:#27323f;border:1px solid #ffffff24;border-radius:16px;padding:4px 9px;cursor:pointer;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#replay-hud select{color-scheme:dark;appearance:none;-webkit-appearance:none;background-color:#27323f;color:#f6f0e5;padding-right:24px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath fill='%23e2e8f0' d='M1 1l4 4 4-4'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 8px center;background-size:10px 6px}
+#replay-hud select:hover,#replay-hud select:focus-visible{border-color:#eab77899;background-color:#2f3c4c}
+#replay-hud select option{background-color:#161e29;color:#f6f0e5}
 #replay-hud select.z-select{max-width:240px}
-#replay-hud select.speed-select{max-width:82px;padding:4px 7px}
+#replay-hud select.speed-select{max-width:86px;padding:4px 22px 4px 8px}
 #replay-hud button:hover,#replay-hud button[aria-pressed=true]{background:#ffcd89;color:#201611}
 #replay-hud button.lighting-btn[data-lighting=nightvision]{background:#1b3554;border-color:#5cf2ff66;color:#d6f5ff}
 #replay-hud button.lighting-btn[data-lighting=nightvision]:hover{background:#5cf2ff;color:#081624}
@@ -174,6 +191,29 @@ export function replayHUD(
 #replay-hud .stat-row span:first-child{opacity:.78;flex:0 0 auto}
 #replay-hud .stat-row span:last-child{text-align:right;overflow-wrap:anywhere}
 #replay-hud .compat-select{display:none!important}
+body[data-replay-mode="true"] #cmdbar{display:none!important}
+body[data-replay-mode="true"] #stat-pane > :not(.replay-dock-stat){display:none!important}
+body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!important}
+.replay-dock-stat,.replay-dock-chat{display:flex;flex-direction:column;height:100%;min-height:0;overflow:hidden;background:var(--bg-2,#101720);color:var(--fg,#f6f0e5);font:12.5px/1.45 var(--font,system-ui)}
+.replay-dock-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-bottom:1px solid var(--line,#ffffff1a);background:var(--panel,#141d28);font-weight:600;font-size:12px}
+.replay-dock-meta{font-weight:400;font-size:11.5px;color:var(--muted,#94a3b8);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.replay-dock-stat .stat-panel{flex:1 1 auto;min-height:0;overflow:auto;padding:8px 10px;display:flex;flex-direction:column;gap:4px}
+.replay-dock-stat .stat-tabs{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px}
+.replay-dock-stat .stat-tabs button{padding:3px 9px;font-size:11.5px;border-radius:999px;border:1px solid var(--line-2,#ffffff22);background:var(--panel,#1c2633);color:var(--fg,#f6f0e5);cursor:pointer}
+.replay-dock-stat .stat-tabs button[aria-pressed=true],.replay-dock-stat .stat-tabs button:hover{border-color:var(--accent,#eab778);background:rgb(var(--accent-rgb,234 183 120) / .18);color:var(--fg,#f6f0e5)}
+.replay-dock-stat .stat-row{display:flex;justify-content:space-between;gap:10px;font-size:12px;border-bottom:1px solid var(--line,#ffffff14);padding:3px 0}
+.replay-dock-stat .stat-row span:first-child{color:var(--muted,#94a3b8);flex:0 0 auto}
+.replay-dock-stat .stat-row span:last-child{text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.replay-dock-chat .drawer-head{flex:none;padding:7px 9px;border-bottom:1px solid var(--line,#ffffff1a);background:var(--panel,#141d28)}
+.replay-dock-chat input[type=search]{width:100%;box-sizing:border-box;font:inherit;font-size:12px;color:var(--fg,#f6f0e5);background:var(--bg-2,#192330);border:1px solid var(--line-2,#ffffff24);border-radius:8px;padding:5px 9px;outline:none}
+.replay-dock-chat input[type=search]:focus{border-color:var(--accent,#eab778)}
+.replay-dock-chat .drawer-list{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;padding:3px 0;overscroll-behavior:contain}
+.replay-dock-chat .log-item{flex:0 0 auto;display:flex;align-items:baseline;gap:6px;width:100%;text-align:left;background:transparent;color:var(--fg,#f6f0e5);border:none;border-bottom:1px solid var(--line,#ffffff0d);padding:5px 10px;cursor:pointer;line-height:1.4;overflow-wrap:anywhere;font:inherit}
+.replay-dock-chat .log-item:hover{background:rgb(var(--accent-rgb,234 183 120) / .14)}
+.replay-dock-chat .log-item .log-tick{flex:0 0 auto;font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted,#94a3b8)}
+.replay-dock-chat .log-item .log-msg{flex:1 1 auto;min-width:0}
+.replay-dock-chat .log-item .coord-pill{flex:0 0 auto;font-size:11px;font-variant-numeric:tabular-nums;padding:1px 6px;border-radius:999px;background:rgb(var(--accent-rgb,234 183 120) / .18);color:var(--accent,#eab778);white-space:nowrap}
+.replay-dock-stat .empty,.replay-dock-chat .empty{padding:14px 10px;color:var(--muted,#94a3b8);text-align:center;font-size:12px}
 @media (max-width:700px){
 #replay-hud .map-drawer-body{grid-template-columns:1fr;overflow:auto}
 #replay-hud .picker-pane{border-right:none;border-bottom:1px solid #ffffff16;max-height:220px}
@@ -234,10 +274,33 @@ export function replayHUD(
   minimapCaption.className = 'minimap-caption';
   minimapCaption.textContent = tr('minimapCaptionIdle');
 
-  const log = el('div');
-  log.className = 'drawer log';
-  log.hidden = true;
-  log.style.display = 'none';
+  let dockStatWrap: HTMLElement | null = null;
+  let dockStatTitle: HTMLElement | null = null;
+  let dockStatMeta: HTMLElement | null = null;
+  let dockChatWrap: HTMLElement | null = null;
+  let dockChatTitle: HTMLElement | null = null;
+  let dockChatMeta: HTMLElement | null = null;
+
+  const log = dockChatEl ? doc.createElement('div') : el('div');
+  if (dockChatEl) {
+    dockChatWrap = doc.createElement('div');
+    dockChatWrap.className = 'replay-dock-chat';
+    dockChatWrap.dataset.shellControl = '';
+    const chatHeader = el('div', dockChatWrap);
+    chatHeader.className = 'replay-dock-head';
+    dockChatTitle = el('span', chatHeader);
+    dockChatTitle.textContent = tr('chat');
+    dockChatMeta = el('span', chatHeader);
+    dockChatMeta.className = 'replay-dock-meta';
+    log.className = 'log';
+    log.style.display = 'contents';
+    dockChatWrap.append(log);
+    dockChatEl.append(dockChatWrap);
+  } else {
+    log.className = 'drawer log';
+    log.hidden = true;
+    log.style.display = 'none';
+  }
   const logHead = el('div', log);
   logHead.className = 'drawer-head';
   const chatSearch = el('input', logHead);
@@ -248,10 +311,25 @@ export function replayHUD(
   const logList = el('div', log);
   logList.className = 'drawer-list log-list';
 
-  const statBox = el('div');
-  statBox.className = 'drawer stat-panel';
-  statBox.hidden = true;
-  statBox.style.display = 'none';
+  const statBox = dockStatEl ? doc.createElement('div') : el('div');
+  if (dockStatEl) {
+    dockStatWrap = doc.createElement('div');
+    dockStatWrap.className = 'replay-dock-stat';
+    dockStatWrap.dataset.shellControl = '';
+    const statHeader = el('div', dockStatWrap);
+    statHeader.className = 'replay-dock-head';
+    dockStatTitle = el('span', statHeader);
+    dockStatTitle.textContent = tr('status');
+    dockStatMeta = el('span', statHeader);
+    dockStatMeta.className = 'replay-dock-meta';
+    statBox.className = 'stat-panel';
+    dockStatWrap.append(statBox);
+    dockStatEl.append(dockStatWrap);
+  } else {
+    statBox.className = 'drawer stat-panel';
+    statBox.hidden = true;
+    statBox.style.display = 'none';
+  }
 
   const exportBox = el('div');
   exportBox.className = 'drawer export-panel';
@@ -401,21 +479,26 @@ export function replayHUD(
 
   const syncPanels = () => {
     const showPicker = !collapsed && !locked && panelMode === 'picker';
-    const showChat = !collapsed && panelMode === 'chat';
-    const showStatus = !collapsed && panelMode === 'status';
+    const showChat = !dockChatEl && !collapsed && panelMode === 'chat';
+    const showStatus = !dockStatEl && !collapsed && panelMode === 'status';
     const showExport = !collapsed && !!exportHooks && panelMode === 'export';
     pickerBox.hidden = !showPicker;
     pickerBox.style.display = showPicker ? '' : 'none';
-    log.hidden = !showChat;
-    log.style.display = showChat ? '' : 'none';
-    statBox.hidden = !showStatus;
-    statBox.style.display = showStatus ? '' : 'none';
+    if (!dockChatEl) {
+      log.hidden = !showChat;
+      log.style.display = showChat ? '' : 'none';
+    }
+    if (!dockStatEl) {
+      statBox.hidden = !showStatus;
+      statBox.style.display = showStatus ? '' : 'none';
+    }
     exportBox.hidden = !showExport;
     exportBox.style.display = showExport ? '' : 'none';
     pickerBtn.setAttribute('aria-pressed', String(showPicker));
     chatBtn.setAttribute('aria-pressed', String(showChat));
     statBtn.setAttribute('aria-pressed', String(showStatus));
     exportBtn.setAttribute('aria-pressed', String(showExport));
+    syncSidebar();
     updateClipTrack();
   };
   const chatBtn=button(tr('chat'),()=>{
@@ -425,7 +508,19 @@ export function replayHUD(
       renderChat(true);
     }
   });
+  chatBtn.hidden = !!dockChatEl;
   const statBtn=button(tr('status'),()=>{panelMode=panelMode==='status'?'none':'status';syncPanels();});
+  statBtn.hidden = !!dockStatEl;
+  const sidebarBtn = isDocked && dockedPanels?.toggleSidebar
+    ? button(tr('sidebar'), () => {
+        dockedPanels.toggleSidebar?.();
+        syncSidebar();
+      })
+    : null;
+  function syncSidebar() {
+    if (!sidebarBtn || !dockedPanels?.isSidebarCollapsed) return;
+    sidebarBtn.setAttribute('aria-pressed', String(!dockedPanels.isSidebarCollapsed()));
+  }
   const exportBtn=button('🎬 ' + tr('exportBtn'),()=>{
     if (!exportHooks) return;
     panelMode = panelMode === 'export' ? 'none' : 'export';
@@ -1381,6 +1476,9 @@ export function replayHUD(
   function renderChat(scrollBottom: boolean) {
     const s = latestState;
     if (!s) return;
+    if (dockChatMeta) {
+      dockChatMeta.textContent = s.chat.length ? String(s.chat.length) : '';
+    }
     const q = chatQuery.trim().toLowerCase();
     const filtered = q
       ? s.chat.filter(line => {
@@ -1455,12 +1553,43 @@ export function replayHUD(
   }
 
   function renderStatBox(s: ReplayState) {
+    if (dockStatMeta) {
+      const playersCount = classifyReplayMobs(s.mobs).players.length;
+      const parts = [tr('tickCounter', { tick: s.tick, last: s.last })];
+      if (!s.pov && typeof s.x === 'number' && typeof s.y === 'number') {
+        parts.push(tr('coordsReadout', { x: Math.trunc(s.x), y: Math.trunc(s.y), z: s.z }));
+      }
+      if (playersCount > 0) parts.push(tr('players', { n: playersCount }));
+      dockStatMeta.textContent = parts.join(' · ');
+    }
     const snap = s.statpanels;
-    const statKey = JSON.stringify([locale, activeStatTab, snap ?? null]);
+    const statKey = JSON.stringify([locale, activeStatTab, snap ?? null, dockStatEl ? [s.tick, s.z, s.x, s.y, s.mobs.length, s.follow ?? null] : null]);
     if (statKey === lastStat) return;
     lastStat = statKey;
     statBox.replaceChildren();
     if (!snap || !snap.panels.length) {
+      if (dockStatEl) {
+        const zLevels = resolveZLevels(s);
+        const curZ = zLevels.find(zl => zl.z === s.z);
+        const classified = classifyReplayMobs(s.mobs);
+        const followed = s.follow != null ? s.mobs.find(m => m.id === s.follow) : undefined;
+        const summaryRows: [string, string][] = [
+          [tr('tickAria'), `${s.tick} / ${s.last}`],
+          [tr('zLevelAria'), curZ ? formatZLevelLabel(curZ, locale) : `Z${s.z}`],
+          [tr('pickerTabPlayers'), String(classified.players.length)],
+        ];
+        if (followed) {
+          summaryRows.push([tr('followMobAria'), followed.name || `#${followed.id}`]);
+        }
+        for (const [k, v] of summaryRows) {
+          const row = el('div', statBox);
+          row.className = 'stat-row';
+          const left = el('span', row);
+          left.textContent = k;
+          const right = el('span', row);
+          right.textContent = v;
+        }
+      }
       const empty = el('div', statBox);
       empty.className = 'empty';
       empty.textContent = tr('statusEmpty');
@@ -1510,6 +1639,9 @@ export function replayHUD(
     chatSearch.setAttribute('aria-label', tr('chatSearchPlaceholder'));
     chatBtn.textContent = tr('chat');
     statBtn.textContent = tr('status');
+    if (sidebarBtn) sidebarBtn.textContent = tr('sidebar');
+    if (dockStatTitle) dockStatTitle.textContent = tr('status');
+    if (dockChatTitle) dockChatTitle.textContent = tr('chat');
     exportBtn.textContent = '🎬 ' + tr('exportBtn');
     expTitle.textContent = tr('exportTitle');
     expSetInBtn.textContent = tr('exportSetIn');
@@ -1641,5 +1773,17 @@ export function replayHUD(
     lastMarkers = lastChat = lastMobs = lastStat = lastPicker = '';
     if (latestState) update(latestState);
   }
-  return {update,setLocale,dispose(){exportAbort?.abort();abort.abort();root.remove();}};
+  return {
+    update,
+    setLocale,
+    syncSidebar,
+    dispose() {
+      exportAbort?.abort();
+      abort.abort();
+      dockStatWrap?.remove();
+      dockChatWrap?.remove();
+      if (isDocked && doc.body) delete doc.body.dataset.replayMode;
+      root.remove();
+    },
+  };
 }

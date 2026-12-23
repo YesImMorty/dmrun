@@ -161,10 +161,22 @@ struct TurfWitness {
     lists_len: u16,
     children_start: u32,
     children_len: u16,
+    turf_children_start: u32,
+    turf_children_len: u16,
     interned_start: u32,
     interned_len: u16,
     icons_start: u32,
     icons_len: u16,
+}
+
+fn dedup_turf_children(src: &[proof::TurfChildDep]) -> Vec<proof::TurfChildDep> {
+    if src.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<proof::TurfChildDep> = src.to_vec();
+    out.sort_unstable_by_key(|tc| tc.id.0);
+    out.dedup_by(|a, b| a == b);
+    out
 }
 
 fn dedup_lists(src: &[Rc<Cell<bool>>]) -> Vec<Rc<Cell<bool>>> {
@@ -208,11 +220,13 @@ struct ChunkEntry {
     /// Deduplicated chunk-level flat deps for O(unique) cross-pass `validate_flat`.
     chunk_lists: Vec<Rc<Cell<bool>>>,
     chunk_children: Vec<(ObjId, proof::Stamp)>,
+    chunk_turf_children: Vec<proof::TurfChildDep>,
     chunk_interned: Vec<(ObjId, proof::Stamp)>,
     chunk_icon_resources: Vec<(ObjId, ResourceFile)>,
     /// Per-tile flat dep storage for zero-pointer-chase surgical reuse when a chunk rebuilds.
     tile_lists: Vec<Rc<Cell<bool>>>,
     tile_children: Vec<(ObjId, proof::Stamp)>,
+    tile_turf_children: Vec<proof::TurfChildDep>,
     tile_interned: Vec<(ObjId, proof::Stamp)>,
     tile_icon_resources: Vec<(ObjId, ResourceFile)>,
     /// Multi-turf tiles excluded into `payload.multi_mask` (validated without poisoning the chunk).
@@ -249,6 +263,7 @@ impl ChunkEntry {
                 .chunk_children
                 .iter()
                 .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
+            && self.chunk_turf_children.iter().all(|tc| tc.current(vm))
             && (self.chunk_icon_resources.is_empty()
                 || self.chunk_icon_resources.iter().all(|(id, file)| {
                     vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
@@ -386,6 +401,11 @@ impl ChunkEntry {
                 .iter()
                 .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
             {
+                return false;
+            }
+            let tcs = tw.turf_children_start as usize;
+            let tcl = tw.turf_children_len as usize;
+            if tcl != 0 && !self.tile_turf_children[tcs..tcs + tcl].iter().all(|tc| tc.current(vm)) {
                 return false;
             }
             let is = tw.interned_start as usize;
@@ -658,6 +678,7 @@ impl ChunkFanoutCache {
         let mut flat_valid = grid_chunk_rev != 0;
         let mut tile_lists: Vec<Rc<Cell<bool>>> = Vec::new();
         let mut tile_children: Vec<(ObjId, proof::Stamp)> = Vec::new();
+        let mut tile_turf_children: Vec<proof::TurfChildDep> = Vec::new();
         let mut tile_interned: Vec<(ObjId, proof::Stamp)> = Vec::new();
         let mut tile_icon_resources: Vec<(ObjId, ResourceFile)> = Vec::new();
         let mut multi_tiles: Vec<ObjId> = Vec::new();
@@ -731,6 +752,8 @@ impl ChunkFanoutCache {
                         lists_len,
                         children_start,
                         children_len,
+                        turf_children_start,
+                        turf_children_len,
                         interned_start,
                         interned_len,
                         icons_start,
@@ -745,6 +768,11 @@ impl ChunkFanoutCache {
                         let ocs = old_tw.children_start as usize;
                         let ocl = old_tw.children_len as usize;
                         tile_children.extend_from_slice(&old.tile_children[ocs..ocs + ocl]);
+
+                        let tcs = tile_turf_children.len() as u32;
+                        let otcs = old_tw.turf_children_start as usize;
+                        let otcl = old_tw.turf_children_len as usize;
+                        tile_turf_children.extend_from_slice(&old.tile_turf_children[otcs..otcs + otcl]);
 
                         let is = tile_interned.len() as u32;
                         let ois = old_tw.interned_start as usize;
@@ -761,6 +789,8 @@ impl ChunkFanoutCache {
                             old_tw.lists_len,
                             cs,
                             old_tw.children_len,
+                            tcs,
+                            old_tw.turf_children_len,
                             is,
                             old_tw.interned_len,
                             ics,
@@ -772,7 +802,7 @@ impl ChunkFanoutCache {
                         } else {
                             flat_valid = false;
                         }
-                        (0, 0, 0, 0, 0, 0, 0, 0)
+                        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
                     };
                     tile_witness_idx[local_idx] = turf_witnesses.len() as u16;
                     turf_witnesses.push(TurfWitness {
@@ -786,6 +816,8 @@ impl ChunkFanoutCache {
                         lists_len,
                         children_start,
                         children_len,
+                        turf_children_start,
+                        turf_children_len,
                         interned_start,
                         interned_len,
                         icons_start,
@@ -839,9 +871,12 @@ impl ChunkFanoutCache {
                                 break;
                             }
                             if mov_ok && mov_count == t_obj.contents.len() {
-                                if let Some((t_lists, t_children, t_interned, t_icons)) = tile.flat_deps() {
+                                if let Some((t_lists, t_children, t_turf_children, t_interned, t_icons)) =
+                                    tile.flat_deps()
+                                {
                                     if t_lists.len() <= usize::from(u16::MAX)
                                         && t_children.len() <= usize::from(u16::MAX)
+                                        && t_turf_children.len() <= usize::from(u16::MAX)
                                         && t_interned.len() <= usize::from(u16::MAX)
                                         && t_icons.len() <= usize::from(u16::MAX)
                                     {
@@ -849,6 +884,8 @@ impl ChunkFanoutCache {
                                         tile_lists.extend_from_slice(t_lists);
                                         let children_start = tile_children.len() as u32;
                                         tile_children.extend_from_slice(t_children);
+                                        let turf_children_start = tile_turf_children.len() as u32;
+                                        tile_turf_children.extend_from_slice(t_turf_children);
                                         let interned_start = tile_interned.len() as u32;
                                         tile_interned.extend_from_slice(t_interned);
                                         let icons_start = tile_icon_resources.len() as u32;
@@ -866,6 +903,8 @@ impl ChunkFanoutCache {
                                             lists_len: t_lists.len() as u16,
                                             children_start,
                                             children_len: t_children.len() as u16,
+                                            turf_children_start,
+                                            turf_children_len: t_turf_children.len() as u16,
                                             interned_start,
                                             interned_len: t_interned.len() as u16,
                                             icons_start,
@@ -892,6 +931,8 @@ impl ChunkFanoutCache {
                                         lists_len: 0,
                                         children_start: 0,
                                         children_len: 0,
+                                        turf_children_start: 0,
+                                        turf_children_len: 0,
                                         interned_start: 0,
                                         interned_len: 0,
                                         icons_start: 0,
@@ -915,6 +956,7 @@ impl ChunkFanoutCache {
 
         let chunk_lists = dedup_lists(&tile_lists);
         let chunk_children = dedup_stamps(&tile_children);
+        let chunk_turf_children = dedup_turf_children(&tile_turf_children);
         let chunk_interned = dedup_stamps(&tile_interned);
         let chunk_icon_resources = dedup_icon_resources(&tile_icon_resources);
         let flat_interned_epoch = Cell::new(if chunk_interned.is_empty() { 0 } else { vm.interned_appearance_changes });
@@ -1010,10 +1052,12 @@ impl ChunkFanoutCache {
             flat_interned_epoch,
             chunk_lists,
             chunk_children,
+            chunk_turf_children,
             chunk_interned,
             chunk_icon_resources,
             tile_lists,
             tile_children,
+            tile_turf_children,
             tile_interned,
             tile_icon_resources,
             multi_tiles,

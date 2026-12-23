@@ -730,3 +730,149 @@ test('replayHUD drives continuous smooth WASD panning via rAF without OS key-rep
   flushRaf(16);
   assert.equal(cmds.length, countAfterBlur);
 });
+
+test('ReplayPlayer lands at primary station center on first frame and minimap opens without blocking on baseChunks', async () => {
+  const rows = [];
+  let id = 100;
+  for (let y = 40; y <= 60; y++) {
+    for (let x = 30; x <= 50; x++) {
+      rows.push([id++, x, y, 0, 'floor', { i: 'icons/turf/floors.dmi', s: 'floor', p: -20 }]);
+    }
+  }
+  const header = {
+    round_id: 'station-center-test',
+    map_name: 'MetaStation',
+    started_unix_ms: 1700000000000,
+    max_x: 128,
+    max_y: 128,
+    max_z: 3,
+    icon_size: 32,
+    tick_lag: 0.5,
+    record_hz: 2,
+    z_levels: [
+      { z: 1, name: 'CentCom', traits: ['Centcom'], is_station: false, recorded: true, areas: [] },
+      { z: 2, name: 'MetaStation', traits: ['Station'], is_station: true, recorded: true, areas: [] },
+      { z: 3, name: 'Space', traits: ['Space'], is_station: false, recorded: false, areas: [] },
+    ],
+  };
+  const bodies = [
+    {
+      keyframe: true,
+      world_time_start: 0,
+      ticks: [{
+        tick: 0,
+        wt: 0,
+        chunks: [
+          { z: 2, cx: 1, cy: 2, rows: rows.filter(r => r[1] <= 32 && r[2] <= 48) },
+          { z: 2, cx: 2, cy: 2, rows: rows.filter(r => r[1] > 32 && r[2] <= 48) },
+          { z: 2, cx: 1, cy: 3, rows: rows.filter(r => r[1] <= 32 && r[2] > 48) },
+          { z: 2, cx: 2, cy: 3, rows: rows.filter(r => r[1] > 32 && r[2] > 48) },
+        ],
+        mobs: [],
+      }],
+    },
+  ];
+  const bytes = await encodeReplay(header, FLAG_FULL_WORLD, bodies, true);
+  const archive = await decodeReplay(bytes);
+  let baseChunksCalled = 0;
+  archive.baseChunks = async () => {
+    baseChunksCalled++;
+    return new Map();
+  };
+  const states = [];
+  const player = new ReplayPlayer(archive, () => {}, s => states.push({ z: s.z, x: s.x, y: s.y, minimap: s.minimap }));
+  await player.seek(0);
+
+  // First frame must land on Z2 (station), right near the geometric center (40, 50), not Z1 (64, 64).
+  assert.equal(player.state.z, 2);
+  assert.ok(Math.abs(player.state.x - 40) <= 2, `expected x near 40, got ${player.state.x}`);
+  assert.ok(Math.abs(player.state.y - 50) <= 2, `expected y near 50, got ${player.state.y}`);
+
+  // Minimap on already-recorded Z2 returns immediately without calling archive.baseChunks.
+  await player.control({ action: 'minimap', z: 2 });
+  assert.equal(player.state.minimap?.z, 2);
+  assert.equal(player.state.minimap?.recorded, true);
+  assert.equal(baseChunksCalled, 0);
+
+  // Minimap on known-unrecorded Z3 also returns immediately without blocking on archive.baseChunks.
+  await player.control({ action: 'minimap', z: 3 });
+  assert.equal(player.state.minimap?.z, 3);
+  assert.equal(player.state.minimap?.recorded, false);
+  assert.equal(baseChunksCalled, 0);
+});
+
+test('replayHUD dockedPanels renders status and chat in host sidebar, hides cmdbar and duplicate HUD buttons, and styles selects dark', async (t) => {
+  const { JSDOM } = await import('jsdom');
+  const { replayHUD } = await import('../dist/replay-ui.js');
+  const dom = new JSDOM(
+    '<!doctype html><html><body><div id="stage"></div><aside id="side"><section id="stat-pane"><div id="verbs"></div></section><section id="chat-pane"><div id="out"></div></section><div id="cmdbar"><input id="cmd"></div></aside></body></html>',
+    { pretendToBeVisual: true },
+  );
+  const { window } = dom;
+  const { document } = window;
+  const prevAbort = Object.getOwnPropertyDescriptor(globalThis, 'AbortController');
+  Object.defineProperty(globalThis, 'AbortController', { configurable: true, writable: true, value: window.AbortController });
+
+  const side = document.getElementById('side');
+  const statPane = document.getElementById('stat-pane');
+  const chatPane = document.getElementById('chat-pane');
+  const cmds = [];
+  let sidebarToggled = 0;
+  const hud = replayHUD(document, c => cmds.push(c), 'zh-Hans', undefined, {
+    statContainer: statPane,
+    chatContainer: chatPane,
+    toggleSidebar: () => {
+      sidebarToggled++;
+      side.classList.toggle('collapsed');
+    },
+    isSidebarCollapsed: () => side.classList.contains('collapsed'),
+  });
+  t.after(() => {
+    if (prevAbort) Object.defineProperty(globalThis, 'AbortController', prevAbort);
+    else delete globalThis.AbortController;
+    dom.window.close();
+  });
+
+  assert.equal(document.body.dataset.replayMode, 'true');
+  const styleText = document.querySelector('#replay-hud style')?.textContent ?? '';
+  assert.match(styleText, /color-scheme:\s*dark/);
+  assert.match(styleText, /appearance:\s*none/);
+  assert.match(styleText, /body\[data-replay-mode="true"\] #cmdbar/);
+
+  hud.update({
+    tick: 42, first: 0, last: 200, playing: false, speed: 1,
+    x: 40, y: 50, z: 2, max_x: 128, max_y: 128, max_z: 2,
+    mobs: [{ id: 7, name: 'Alice', player: true, x: 40, y: 50, z: 2 }],
+    markers: [],
+    chat: [{ tick: 12, text: 'Hello station', x: 40, y: 50, z: 2 }],
+    statpanels: { active: 'Status', panels: [{ name: 'Status', lines: [['Round', '#42'], ['Time', '01:00']] }] },
+    pov: false,
+  });
+
+  // Status & chat render inside host sidebar panes, not floating drawers.
+  assert.ok(statPane.querySelector('.replay-dock-stat'), 'status panel must mount in #stat-pane');
+  assert.match(statPane.textContent, /Round/);
+  assert.match(statPane.textContent, /#42/);
+  assert.ok(chatPane.querySelector('.replay-dock-chat'), 'chat panel must mount in #chat-pane');
+  assert.match(chatPane.textContent, /Hello station/);
+
+  // Clicking a chat row in the docked sidebar jumps to that tick & coords.
+  chatPane.querySelector('.log-item')?.click();
+  assert.equal(cmds.at(-1)?.action, 'jump');
+  assert.equal(cmds.at(-1)?.tick, 12);
+
+  // Floating HUD hides duplicate 聊天/状态栏 buttons and provides a single 侧边栏 button.
+  const visibleHudButtons = [...document.querySelectorAll('#replay-hud .bar > button')].filter(b => !b.hidden).map(b => b.textContent);
+  assert.ok(!visibleHudButtons.includes('聊天'), 'duplicate floating chat button must be hidden');
+  assert.ok(!visibleHudButtons.includes('状态栏'), 'duplicate floating status button must be hidden');
+  const sidebarBtn = [...document.querySelectorAll('#replay-hud .bar > button')].find(b => b.textContent === '侧边栏');
+  assert.ok(sidebarBtn, 'merged sidebar toggle button should be present');
+  sidebarBtn.click();
+  assert.equal(sidebarToggled, 1);
+
+  // Disposing restores clean non-replay state.
+  hud.dispose();
+  assert.equal(document.body.dataset.replayMode, undefined);
+  assert.equal(statPane.querySelector('.replay-dock-stat'), null);
+  assert.equal(chatPane.querySelector('.replay-dock-chat'), null);
+});

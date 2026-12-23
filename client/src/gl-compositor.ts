@@ -1768,7 +1768,10 @@ export class GLCompositor implements GPUBackend {
     gl.uniform4f(this.uniforms.effectColor, color[0], color[1], color[2], color[3]);
     gl.uniform1i(this.uniforms.radius, radius);
     if (square && radius >= 2) {
-      const scratch = (intermediate as GLSurface | undefined) ?? this.takeScratch(source.width, source.height);
+      // Always use a compositor-private scratch texture for mode 2/3 IEEE-754 float-packed
+      // transmittance bytes so `[0, 0, 128/255, 63/255]` never leaks into GLPlaneGraph's shared pool.
+      const ownScratch = typeof this.takeScratch === 'function';
+      const scratch = ownScratch ? this.takeScratch(source.width, source.height) : (intermediate as GLSurface);
       try {
         if (scissorBounds && srcBounds) {
           // Mode 2 encodes remaining transmittance 1.0 as IEEE-754 0x3f800000 -> RGBA (0, 0, 128, 63)/255.
@@ -1784,7 +1787,7 @@ export class GLCompositor implements GPUBackend {
           this.draw(scratch, gs, gs, 4, 2, 0, Number(sharp));
           this.draw(gt, gs, scratch, 4, 3, 0, Number(sharp));
         }
-      } finally { if (!intermediate) this.releaseScratch(scratch); }
+      } finally { if (ownScratch) this.releaseScratch(scratch); }
       return;
     }
     this.draw(gt, gs, gs, 4, square ? 1 : 0, 0, sharp ? 1 : 0, 0, scissorBounds);

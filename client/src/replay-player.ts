@@ -16,10 +16,12 @@ import {
   classifyReplayChunksToGrid,
   computeReplayChunkStatsByZ,
   encodeGridToBase64,
+  getStationCenterLandingPoint,
   getZLevelLandingPoint,
   hasNonSpaceAt,
   inferReplayZLevels,
   isSpaceAreaName,
+  pickInitialStationZ,
   type ReplayZChunkStats,
 } from './replay-minimap.js';
 import { isRawTguiIpcPayload } from './replay-recorder.js';
@@ -1044,9 +1046,11 @@ export class ReplayPlayer {
   private busy = false;
   private readonly tickRate:number;
   private lightingMode: ReplayLightingMode = 'standard';
+  private initialCameraPlaced: boolean;
   private minimapZ = 1;
   private minimapRequested = false;
   private baseChunksAll?: Map<string, Atom[]>;
+  private baseChunksPromise?: Promise<void>;
   private baseChunksRev = 0;
   private zChunkStats?: ReadonlyMap<number, ReplayZChunkStats>;
   private zChunkStatsKey = '';
@@ -1060,6 +1064,7 @@ export class ReplayPlayer {
     this.x = Math.ceil(header.max_x/2);
     this.y = Math.ceil(header.max_y/2);
     const pov = !!(flags&FLAG_POV_SINGLE_VIEW);
+    this.initialCameraPlaced = pov;
     // Full-world samples retain VM tick numbers, even at a lower capture Hz.
     // Local POV frames use a fixed recorder timeline independent of VM pauses.
     this.tickRate=pov ? header.record_hz : Math.min(1000,10/header.tick_lag);
@@ -1100,18 +1105,24 @@ export class ReplayPlayer {
   }
   private async ensureAllBaseChunks(): Promise<void> {
     if (this.state.pov || this.baseChunksAll) return;
-    try {
-      const base = await this.archive.baseChunks(Number.MAX_SAFE_INTEGER);
-      this.baseChunksAll = base;
-      if (base.size > 0) {
-        this.baseChunksRev++;
-        this.zChunkStatsKey = '';
-        this.zLevelsCacheKey = '';
-        this.minimapCache.clear();
+    if (this.baseChunksPromise) return this.baseChunksPromise;
+    this.baseChunksPromise = (async () => {
+      try {
+        const base = await this.archive.baseChunks(Number.MAX_SAFE_INTEGER);
+        this.baseChunksAll = base;
+        if (base.size > 0) {
+          this.baseChunksRev++;
+          this.zChunkStatsKey = '';
+          this.zLevelsCacheKey = '';
+          this.minimapCache.clear();
+        }
+      } catch {
+        // Ignore transient range read errors for optional minimap baseline preview.
+      } finally {
+        this.baseChunksPromise = undefined;
       }
-    } catch {
-      // Ignore transient range read errors for optional minimap baseline preview.
-    }
+    })();
+    return this.baseChunksPromise;
   }
   private refreshZLevels() {
     if (this.state.pov) return;
@@ -1223,7 +1234,10 @@ export class ReplayPlayer {
       this.minimapZ = s.z;
       moved = true;
     }
-    if (moved) s.follow = undefined;
+    if (moved) {
+      s.follow = undefined;
+      this.initialCameraPlaced = true;
+    }
     return moved;
   }
   async seek(request:number, advance=false) {
@@ -1293,6 +1307,26 @@ export class ReplayPlayer {
       s.statpanels=statpanels;
       s.tick=tick;
       if (tick===s.last) s.playing=false;
+      if (!this.initialCameraPlaced && !s.pov && s.follow === undefined) {
+        this.initialCameraPlaced = true;
+        this.refreshZLevels();
+        const chunks = this.getMergedChunks();
+        const stationZ = pickInitialStationZ(s.z_levels, this.world.mobs, chunks, s.z);
+        s.z = this.minimapZ = stationZ;
+        const landing = getStationCenterLandingPoint(
+          stationZ,
+          s.z_levels,
+          this.world.mobs,
+          chunks,
+          this.archive.header.max_x,
+          this.archive.header.max_y,
+        );
+        if (landing) {
+          this.x = landing.x;
+          this.y = landing.y;
+        }
+        dirty = true;
+      }
       if (dirty) this.draw();
       else this.changed(s);
       if (statDirty && statpanels) {
@@ -1325,7 +1359,10 @@ export class ReplayPlayer {
         if (typeof c.tick === 'number' && Number.isFinite(c.tick)) return this.seek(c.tick);
         return this.draw();
       case 'close': ++this.generation; s.playing=false; return;
-      case 'follow': s.follow=c.mob_id; return this.draw();
+      case 'follow':
+        this.initialCameraPlaced = true;
+        s.follow=c.mob_id;
+        return this.draw();
       case 'lighting':
         if (c.mode && REPLAY_LIGHTING_MODES.includes(c.mode)) {
           this.lightingMode = c.mode;
@@ -1338,13 +1375,23 @@ export class ReplayPlayer {
         const targetZ = Math.max(1, Math.min(Math.max(1, h.max_z), Math.round(c.z ?? s.z)));
         this.minimapZ = targetZ;
         this.minimapRequested = true;
-        await this.ensureAllBaseChunks();
         this.refreshZLevels();
         s.minimap = this.getMinimapData(targetZ);
         this.changed(s);
+        const knownUnrecorded = s.z_levels?.find(zl => zl.z === targetZ)?.recorded === false;
+        if (!s.minimap.recorded && !knownUnrecorded && !this.baseChunksAll && !this.baseChunksPromise) {
+          const gen = this.generation;
+          void this.ensureAllBaseChunks().then(() => {
+            if (this.generation !== gen || !this.minimapRequested) return;
+            this.refreshZLevels();
+            s.minimap = this.getMinimapData(this.minimapZ);
+            this.changed(s);
+          });
+        }
         return;
       }
       case 'z': {
+        this.initialCameraPlaced = true;
         s.follow=undefined;
         const targetZ = Math.max(1,Math.min(h.max_z,Math.round(c.z ?? 1)));
         s.z = targetZ;
@@ -1366,6 +1413,7 @@ export class ReplayPlayer {
         return this.draw();
       }
       case 'pan': {
+        this.initialCameraPlaced = true;
         s.follow=undefined;
         const dx = typeof c.dx === 'number' && Number.isFinite(c.dx) ? c.dx : 0;
         const dy = typeof c.dy === 'number' && Number.isFinite(c.dy) ? c.dy : 0;

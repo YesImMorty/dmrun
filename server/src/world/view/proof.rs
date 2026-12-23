@@ -1,7 +1,7 @@
 //! Evidence for reusing a row across passes. A VarStore revision alone cannot
 //! describe aliased lists, children, external animation tracks or replaced turfs.
 use super::*;
-use crate::appearance::{AppearanceDir, APPEARANCE_VAR_SYMS, FILTER_FIELDS, MAX_DEPTH, MAX_LAYERS};
+use crate::appearance::{AppearanceDir, APPEARANCE_VAR_SYMS, FILTER_FIELDS, MAX_DEPTH, MAX_LAYERS, VIS_HIDE};
 
 fn appearance_field(k: Sym) -> bool {
     ((sym::ICON.0..=sym::UNDERLAYS.0).contains(&k.0)
@@ -57,9 +57,28 @@ impl Stamp {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct TurfChildDep {
+    pub id: ObjId,
+    pub stamp: Stamp,
+    pub contents: Rc<[ObjId]>,
+}
+
+impl TurfChildDep {
+    #[inline]
+    pub(super) fn current(&self, vm: &Vm) -> bool {
+        vm.obj(self.id).is_some_and(|o| {
+            self.stamp.current(vm, o)
+                && o.contents.len() == self.contents.len()
+                && o.contents.iter().eq(self.contents.iter().copied())
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Dependencies {
     children: Vec<(ObjId, Stamp)>,
+    turf_children: Vec<TurfChildDep>,
     interned: Vec<(ObjId, Stamp)>,
     interned_epoch: std::cell::Cell<u64>,
     icon_resources: Vec<(ObjId, ResourceFile)>,
@@ -88,7 +107,7 @@ impl Dependencies {
     }
 
     fn child(&mut self, vm: &Vm, id: ObjId) -> Option<()> {
-        if self.children.len() + self.interned.len() >= MAX_INPUTS {
+        if self.children.len() + self.interned.len() + self.turf_children.len() >= MAX_INPUTS {
             return None;
         }
         let obj = vm.obj(id)?;
@@ -106,12 +125,59 @@ impl Dependencies {
         Some(())
     }
 
+    /// Track a `Kind::Turf` referenced through `vis_contents` (such as multi-z
+    /// openspace viewing the turf below). Watches the child turf's full `Stamp`,
+    /// its exact `contents` ID list, every movable's stamp inside `contents`, and
+    /// recursively any rendered movables and nested layers up to `MAX_DEPTH`.
+    fn turf_child(&mut self, vm: &Vm, id: ObjId, depth: u32, lists: &mut Vec<ListRef>) -> Option<()> {
+        if self.children.len() + self.interned.len() + self.turf_children.len() >= MAX_INPUTS {
+            return None;
+        }
+        let obj = vm.obj(id)?;
+        if obj.kind != Kind::Turf {
+            return None;
+        }
+        let stamp = Stamp::of(vm, obj);
+        if !stamp.reusable() {
+            return None;
+        }
+        let contents: Rc<[ObjId]> = obj.contents.iter().collect::<Vec<_>>().into();
+        if self.children.len() + self.interned.len() + self.turf_children.len() + 1 + contents.len() > MAX_INPUTS {
+            return None;
+        }
+        self.turf_children.push(TurfChildDep {
+            id,
+            stamp,
+            contents: Rc::clone(&contents),
+        });
+        self.atom_inner(vm, id, depth + 1, true, lists)?;
+        for &cid in contents.iter() {
+            let co = vm.obj(cid)?;
+            if !co.kind.is_movable() {
+                continue;
+            }
+            // Watch every movable in `contents` (even currently hidden ones) so
+            // toggling `invisibility` or `VIS_HIDE` invalidates the parent tile.
+            self.child(vm, cid)?;
+            let invis = co.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+            let flags = co.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
+            if invis <= 0.0 && (flags & VIS_HIDE) == 0 {
+                self.atom_inner(vm, cid, depth + 1, false, lists)?;
+            }
+        }
+        Some(())
+    }
+
     // The store revision covers assignment, including replacement of a list
     // by another allocation. A live alias can still edit the original list
     // without calling the owning object's setter, even at the same length.
     fn atom(&mut self, vm: &Vm, id: ObjId, depth: u32, lists: &mut Vec<ListRef>) -> Option<()> {
+        self.atom_inner(vm, id, depth, false, lists)
+    }
+
+    fn atom_inner(&mut self, vm: &Vm, id: ObjId, depth: u32, allow_turf: bool, lists: &mut Vec<ListRef>) -> Option<()> {
         let o = vm.obj(id)?;
-        if depth > 0 && o.kind == Kind::Turf {
+        if depth > 0 && o.kind == Kind::Turf && !allow_turf {
             return None;
         }
         if vm.ext.animations.contains_key(&id) {
@@ -172,8 +238,15 @@ impl Dependencies {
                 };
                 self.list(l, lists)?;
                 for child in l.borrow().items.iter().filter_map(Value::as_ref) {
-                    self.child(vm, child)?;
-                    self.atom(vm, child, depth + 1, lists)?;
+                    if k == sym::VIS_CONTENTS && child == id {
+                        continue;
+                    }
+                    if k == sym::VIS_CONTENTS && vm.obj(child).is_some_and(|co| co.kind == Kind::Turf) {
+                        self.turf_child(vm, child, depth, lists)?;
+                    } else {
+                        self.child(vm, child)?;
+                        self.atom(vm, child, depth + 1, lists)?;
+                    }
                 }
             }
             if depth == 0 && o.kind == Kind::Turf {
@@ -214,6 +287,7 @@ impl Dependencies {
         }
         self.lists_valid.as_ref().is_none_or(|v| v.get())
             && self.children.iter().all(current)
+            && self.turf_children.iter().all(|tc| tc.current(vm))
             && (self.icon_resources.is_empty()
                 || self.icon_resources.iter().all(|(id, file)| vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)))
             && self.animation.as_ref().is_none_or(|saved| {
@@ -225,6 +299,8 @@ impl Dependencies {
     fn bytes(&self) -> usize {
         self.icon_resources.capacity() * std::mem::size_of::<(ObjId, ResourceFile)>()
             + (self.children.capacity() + self.interned.capacity()) * std::mem::size_of::<(ObjId, Stamp)>()
+            + self.turf_children.capacity() * std::mem::size_of::<TurfChildDep>()
+            + self.turf_children.iter().map(|tc| tc.contents.len() * std::mem::size_of::<ObjId>()).sum::<usize>()
             + self
                 .animation
                 .as_ref()
@@ -252,7 +328,12 @@ impl Proof {
                 for list in lists { list.try_borrow_mut().ok()?.watch_items(&valid); }
                 deps.lists_valid = Some(valid);
             }
-            let deps = (deps.animation.is_some() || !deps.children.is_empty() || !deps.interned.is_empty() || !deps.icon_resources.is_empty() || deps.lists_valid.is_some())
+            let deps = (deps.animation.is_some()
+                || !deps.children.is_empty()
+                || !deps.turf_children.is_empty()
+                || !deps.interned.is_empty()
+                || !deps.icon_resources.is_empty()
+                || deps.lists_valid.is_some())
                 .then(|| Box::new(deps));
             return Some(Self::Revision(Stamp::of(vm, vm.obj(id)?), deps));
         }
@@ -303,6 +384,7 @@ impl Proof {
         vm: &Vm,
         lists: &mut Vec<Rc<std::cell::Cell<bool>>>,
         children: &mut Vec<(ObjId, Stamp)>,
+        turf_children: Option<&mut Vec<TurfChildDep>>,
         interned: &mut Vec<(ObjId, Stamp)>,
         icon_resources: &mut Vec<(ObjId, ResourceFile)>,
     ) -> bool {
@@ -311,6 +393,12 @@ impl Proof {
             Self::Revision(_, Some(d)) => {
                 if d.animation.is_some() {
                     return false;
+                }
+                if !d.turf_children.is_empty() {
+                    let Some(out) = turf_children else {
+                        return false;
+                    };
+                    out.extend(d.turf_children.iter().cloned());
                 }
                 if !d.interned.is_empty() {
                     if vm.interned_appearance_changes == u64::MAX {

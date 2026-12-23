@@ -645,6 +645,140 @@ export function inferReplayZLevels(
 }
 
 /** Smart non-space landing point for jumping to a Z-level without explicit (x, y). */
+export function pickInitialStationZ(
+  zLevels: readonly ReplayZLevelMeta[] | undefined,
+  liveMobs: readonly ReplayMob[],
+  chunks: ReadonlyMap<string, readonly Atom[]>,
+  fallbackZ = 1,
+): number {
+  const levels = zLevels ?? [];
+  const stationRecorded = levels.find(zl => zl.is_station && zl.recorded);
+  if (stationRecorded) return stationRecorded.z;
+  const stationAny = levels.find(zl => zl.is_station);
+  if (stationAny) return stationAny.z;
+
+  const nonStationTraits = new Set(['Centcom', 'Transit', 'Space', 'Mining', 'Away']);
+  const playersByZ = countPlayersByZ(liveMobs);
+  let bestZ: number | undefined;
+  let bestScore = 0;
+  for (const zl of levels) {
+    if (!zl.recorded) continue;
+    if ((zl.traits ?? []).some(t => nonStationTraits.has(t))) continue;
+    const prefix = `${zl.z}/`;
+    let interior = 0;
+    for (const [key, rows] of chunks) {
+      if (!key.startsWith(prefix)) continue;
+      for (let i = 0; i < rows.length; i++) {
+        const cls = classifyAtomTerrain(rows[i]);
+        if (
+          cls === TERRAIN_FLOOR || cls === TERRAIN_PLATING || cls === TERRAIN_WALL
+          || cls === TERRAIN_RWALL || cls === TERRAIN_DOOR || cls === TERRAIN_WINDOW
+          || cls === TERRAIN_STRUCTURE
+        ) {
+          interior++;
+        }
+      }
+    }
+    const score = interior + (playersByZ.get(zl.z) ?? 0) * 500 + (zl.areas?.length ?? 0) * 25;
+    if (score > bestScore) {
+      bestScore = score;
+      bestZ = zl.z;
+    }
+  }
+  if (bestZ !== undefined) return bestZ;
+  const firstRecorded = levels.find(zl => zl.recorded);
+  if (firstRecorded) return firstRecorded.z;
+  return fallbackZ;
+}
+
+/** Find the geometric center of station interior tiles on `z` for first-frame landing,
+ * preferring the station centroid when non-space or the closest dense interior chunk to it. */
+export function getStationCenterLandingPoint(
+  z: number,
+  zLevels: readonly ReplayZLevelMeta[] | undefined,
+  liveMobs: readonly ReplayMob[],
+  chunks: ReadonlyMap<string, readonly Atom[]>,
+  maxX: number,
+  maxY: number,
+): { x: number; y: number } | undefined {
+  const tz = Math.trunc(z);
+  const w = Math.max(1, Math.trunc(maxX));
+  const h = Math.max(1, Math.trunc(maxY));
+  const classified = classifyReplayChunksToGrid(chunks, tz, w, h);
+  if (classified.recorded) {
+    const grid = classified.grid;
+    let sumX = 0, sumY = 0, weightSum = 0;
+    for (let y = 1; y <= h; y++) {
+      const rowOff = (y - 1) * w;
+      for (let x = 1; x <= w; x++) {
+        const cls = grid[rowOff + (x - 1)];
+        if (
+          cls === TERRAIN_FLOOR || cls === TERRAIN_PLATING || cls === TERRAIN_WALL
+          || cls === TERRAIN_RWALL || cls === TERRAIN_DOOR || cls === TERRAIN_WINDOW
+          || cls === TERRAIN_STRUCTURE
+        ) {
+          sumX += x;
+          sumY += y;
+          weightSum++;
+        }
+      }
+    }
+    if (weightSum > 0) {
+      const cx = Math.max(1, Math.min(w, Math.round(sumX / weightSum)));
+      const cy = Math.max(1, Math.min(h, Math.round(sumY / weightSum)));
+      let nearInterior = 0;
+      const x0 = Math.max(1, cx - 3), x1 = Math.min(w, cx + 3);
+      const y0 = Math.max(1, cy - 3), y1 = Math.min(h, cy + 3);
+      for (let ty = y0; ty <= y1; ty++) {
+        const rowOff = (ty - 1) * w;
+        for (let tx = x0; tx <= x1; tx++) {
+          if (grid[rowOff + (tx - 1)] !== TERRAIN_EMPTY) nearInterior++;
+        }
+      }
+      if (nearInterior >= 4) return { x: cx, y: cy };
+
+      const chunksX = Math.ceil(w / 16);
+      const chunksY = Math.ceil(h / 16);
+      let bestRank = -Infinity;
+      let bestXY: { x: number; y: number } | undefined;
+      for (let cgy = 0; cgy < chunksY; cgy++) {
+        const by0 = cgy * 16 + 1, by1 = Math.min(h, by0 + 15);
+        for (let cgx = 0; cgx < chunksX; cgx++) {
+          const bx0 = cgx * 16 + 1, bx1 = Math.min(w, bx0 + 15);
+          let sx = 0, sy = 0, cnt = 0;
+          for (let y = by0; y <= by1; y++) {
+            const rowOff = (y - 1) * w;
+            for (let x = bx0; x <= bx1; x++) {
+              const cls = grid[rowOff + (x - 1)];
+              if (
+                cls === TERRAIN_FLOOR || cls === TERRAIN_PLATING || cls === TERRAIN_WALL
+                || cls === TERRAIN_RWALL || cls === TERRAIN_DOOR || cls === TERRAIN_WINDOW
+                || cls === TERRAIN_STRUCTURE
+              ) {
+                sx += x;
+                sy += y;
+                cnt++;
+              }
+            }
+          }
+          if (cnt >= 12) {
+            const mx = Math.round(sx / cnt);
+            const my = Math.round(sy / cnt);
+            const dist = Math.hypot(mx - cx, my - cy);
+            const rank = cnt / (1 + dist * 0.12);
+            if (rank > bestRank) {
+              bestRank = rank;
+              bestXY = { x: mx, y: my };
+            }
+          }
+        }
+      }
+      if (bestXY) return bestXY;
+    }
+  }
+  return getZLevelLandingPoint(tz, zLevels, liveMobs, chunks, w, h);
+}
+
 export function getZLevelLandingPoint(
   z: number,
   zLevels: readonly ReplayZLevelMeta[] | undefined,

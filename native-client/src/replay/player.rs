@@ -784,6 +784,7 @@ struct CachedMinimap {
     max_y: i32,
     rev: u64,
     recorded: bool,
+    checked_base: bool,
     grid: Vec<u8>,
     grid_b64: String,
 }
@@ -1089,6 +1090,7 @@ pub struct Player {
     rows: Vec<Value>,
     cursor: usize,
     dirty: bool,
+    initial_camera_placed: bool,
     rev_clock: u64,
     minimap_z: Option<i32>,
     minimap_cache: HashMap<i32, CachedMinimap>,
@@ -1104,6 +1106,7 @@ impl Player {
             1,
         ];
         let tick = archive.index.segments[0].start_tick;
+        let initial_camera_placed = archive.flags & POV_SINGLE_VIEW != 0;
         Ok(Self {
             archive,
             tick,
@@ -1121,6 +1124,7 @@ impl Player {
             rows: vec![],
             cursor: 0,
             dirty: true,
+            initial_camera_placed,
             rev_clock: 1,
             minimap_z: None,
             minimap_cache: HashMap::new(),
@@ -1152,7 +1156,9 @@ impl Player {
         }
         let cur_rev = self.world.z_revs.get(&z).copied().unwrap_or(0);
         if let Some(existing) = self.minimap_cache.get(&z) {
-            if existing.rev == cur_rev && (existing.recorded || !allow_archive_base) {
+            if existing.rev == cur_rev
+                && (existing.recorded || !allow_archive_base || existing.checked_base)
+            {
                 return self.minimap_cache.get(&z);
             }
         }
@@ -1168,17 +1174,24 @@ impl Player {
         );
 
         let mut rev = cur_rev;
-        if !recorded
-            && allow_archive_base
-            && self.archive.index.segments.iter().any(|s| s.has_base)
-        {
-            let seg_count = self.archive.index.segments.len();
-            if let Ok(bases) = self.archive.base_chunks(seg_count) {
+        let mut checked_base = false;
+        if !recorded && allow_archive_base {
+            checked_base = true;
+            let known_unrecorded = self
+                .archive
+                .index
+                .z_levels
+                .iter()
+                .find(|zl| zl.z == z)
+                .is_some_and(|zl| zl.recorded == Some(false));
+            if !known_unrecorded {
+                // Only inspect base chunks up through the current playback segment (already
+                // loaded or immediate) and any previously cached base segments; never block
+                // the UI by inflating every future segment in a multi-hour archive.
+                let upto = (self.segment + 1).min(self.archive.index.segments.len());
+                let _ = self.archive.ensure_base_chunks_up_to(upto);
                 let (base_grid, has_base_on_z) = rasterize_minimap_grid(
-                    bases
-                        .iter()
-                        .filter(|((cz, _, _), _)| *cz == z)
-                        .map(|(_, rows)| rows.as_slice()),
+                    self.archive.cached_base_rows_for_z(z),
                     max_x,
                     max_y,
                 );
@@ -1202,6 +1215,7 @@ impl Player {
                 max_y,
                 rev,
                 recorded,
+                checked_base,
                 grid,
                 grid_b64,
             },
@@ -1600,6 +1614,176 @@ impl Player {
         pick_mob(&self.world.mobs).or_else(|| pick_mob(&self.archive.index.mobs))
     }
 
+    fn pick_initial_station_z(&mut self) -> i32 {
+        let z_levels = self.resolve_z_levels().to_vec();
+        if let Some(zl) = z_levels
+            .iter()
+            .find(|zl| zl.is_station && zl.recorded == Some(true))
+        {
+            return zl.z;
+        }
+        if let Some(zl) = z_levels.iter().find(|zl| zl.is_station) {
+            return zl.z;
+        }
+        let is_non_station = |zl: &ReplayZLevelMeta| {
+            zl.traits
+                .iter()
+                .any(|t| matches!(t.as_str(), "Centcom" | "Transit" | "Space" | "Mining" | "Away"))
+        };
+        let mut best_recorded: Option<(u64, i32)> = None;
+        for zl in &z_levels {
+            if zl.recorded != Some(true) || is_non_station(zl) {
+                continue;
+            }
+            let interior: u64 = self
+                .world
+                .chunks
+                .iter()
+                .filter(|((cz, _, _), _)| *cz == zl.z)
+                .flat_map(|(_, rows)| rows.iter())
+                .filter(|row| {
+                    matches!(
+                        classify_replay_atom_terrain(row),
+                        TERRAIN_FLOOR
+                            | TERRAIN_PLATING
+                            | TERRAIN_WALL
+                            | TERRAIN_RWALL
+                            | TERRAIN_DOOR
+                            | TERRAIN_WINDOW
+                            | TERRAIN_STRUCTURE
+                    )
+                })
+                .count() as u64;
+            let players: u64 = self
+                .world
+                .mobs
+                .iter()
+                .filter(|m| {
+                    m.get("z").and_then(Value::as_i64) == Some(i64::from(zl.z))
+                        && (m.get("player").and_then(Value::as_bool) == Some(true)
+                            || m.get("key")
+                                .and_then(Value::as_str)
+                                .is_some_and(|k| !k.trim().is_empty()))
+                })
+                .count() as u64;
+            let score = interior + players * 500 + zl.areas.len() as u64 * 25;
+            if best_recorded.is_none_or(|(bs, _)| score > bs) {
+                best_recorded = Some((score, zl.z));
+            }
+        }
+        if let Some((_, z)) = best_recorded.filter(|(s, _)| *s > 0) {
+            return z;
+        }
+        if let Some(zl) = z_levels.iter().find(|zl| zl.recorded == Some(true)) {
+            return zl.z;
+        }
+        self.camera[2]
+    }
+
+    /// Place the initial camera near the geometric center of the station on `z`,
+    /// avoiding outer-space margins even when the station center is a courtyard.
+    fn find_station_center_landing(&mut self, z: i32) -> Option<(i32, i32)> {
+        if let Some(mm) = self.build_minimap_grid(z, false) {
+            if mm.recorded && mm.max_x > 0 && mm.max_y > 0 {
+                let mut sum_x = 0i64;
+                let mut sum_y = 0i64;
+                let mut weight_sum = 0i64;
+                for y in 1..=mm.max_y {
+                    let row_off = ((y - 1) * mm.max_x) as usize;
+                    for x in 1..=mm.max_x {
+                        let cls = mm.grid[row_off + (x - 1) as usize];
+                        let w = match cls {
+                            TERRAIN_FLOOR
+                            | TERRAIN_PLATING
+                            | TERRAIN_WALL
+                            | TERRAIN_RWALL
+                            | TERRAIN_DOOR
+                            | TERRAIN_WINDOW
+                            | TERRAIN_STRUCTURE => 2i64,
+                            _ => 0i64,
+                        };
+                        if w > 0 {
+                            sum_x += i64::from(x) * w;
+                            sum_y += i64::from(y) * w;
+                            weight_sum += w;
+                        }
+                    }
+                }
+                if weight_sum > 0 {
+                    let cx = ((sum_x / weight_sum) as i32).clamp(1, mm.max_x);
+                    let cy = ((sum_y / weight_sum) as i32).clamp(1, mm.max_y);
+                    // Prefer the station centroid directly if it has non-space tiles within 3 tiles.
+                    let x0 = (cx - 3).clamp(1, mm.max_x);
+                    let x1 = (cx + 3).clamp(1, mm.max_x);
+                    let y0 = (cy - 3).clamp(1, mm.max_y);
+                    let y1 = (cy + 3).clamp(1, mm.max_y);
+                    let mut near_interior = 0usize;
+                    for ty in y0..=y1 {
+                        let row_off = ((ty - 1) * mm.max_x) as usize;
+                        for tx in x0..=x1 {
+                            if mm.grid[row_off + (tx - 1) as usize] != TERRAIN_EMPTY {
+                                near_interior += 1;
+                            }
+                        }
+                    }
+                    if near_interior >= 4 {
+                        return Some((cx, cy));
+                    }
+                    // Ring-shaped station: pick the dense interior 16x16 chunk closest to centroid.
+                    let chunks_x = (mm.max_x + 15) / 16;
+                    let chunks_y = (mm.max_y + 15) / 16;
+                    let mut best_rank = f64::NEG_INFINITY;
+                    let mut best_xy: Option<(i32, i32)> = None;
+                    for cgy in 0..chunks_y {
+                        let by0 = cgy * 16 + 1;
+                        let by1 = (by0 + 15).min(mm.max_y);
+                        for cgx in 0..chunks_x {
+                            let bx0 = cgx * 16 + 1;
+                            let bx1 = (bx0 + 15).min(mm.max_x);
+                            let mut sx = 0i64;
+                            let mut sy = 0i64;
+                            let mut cnt = 0i64;
+                            for y in by0..=by1 {
+                                let row_off = ((y - 1) * mm.max_x) as usize;
+                                for x in bx0..=bx1 {
+                                    let cls = mm.grid[row_off + (x - 1) as usize];
+                                    if matches!(
+                                        cls,
+                                        TERRAIN_FLOOR
+                                            | TERRAIN_PLATING
+                                            | TERRAIN_WALL
+                                            | TERRAIN_RWALL
+                                            | TERRAIN_DOOR
+                                            | TERRAIN_WINDOW
+                                            | TERRAIN_STRUCTURE
+                                    ) {
+                                        sx += i64::from(x);
+                                        sy += i64::from(y);
+                                        cnt += 1;
+                                    }
+                                }
+                            }
+                            if cnt >= 12 {
+                                let mx = (sx / cnt) as i32;
+                                let my = (sy / cnt) as i32;
+                                let dist = f64::from(mx - cx).hypot(f64::from(my - cy));
+                                let rank = (cnt as f64) / (1.0 + dist * 0.12);
+                                if rank > best_rank {
+                                    best_rank = rank;
+                                    best_xy = Some((mx, my));
+                                }
+                            }
+                        }
+                    }
+                    if best_xy.is_some() {
+                        return best_xy;
+                    }
+                }
+            }
+        }
+        self.find_best_landing_spot(z)
+    }
+
     pub fn status(&mut self) -> Value {
         let mut mob_entries: Vec<&Value> = self.world.mobs.iter().collect();
         mob_entries.sort_by_key(|m| {
@@ -1641,15 +1825,12 @@ impl Player {
             })
             .collect();
         let z_levels = serde_json::to_value(self.resolve_z_levels()).unwrap_or_else(|_| json!([]));
-        let (target_minimap_z, allow_base) = match self.minimap_z {
-            Some(z) => (z, true),
-            None => (self.camera[2], false),
-        };
+        let target_minimap_z = self.minimap_z.unwrap_or(self.camera[2]);
         let minimap = self
-            .build_minimap_grid(target_minimap_z, allow_base)
+            .build_minimap_grid(target_minimap_z, false)
             .map(CachedMinimap::to_json)
             .unwrap_or(Value::Null);
-        json!({
+        let mut status_obj = json!({
             "playing": self.playing,
             "tick": self.tick,
             "speed": self.speed,
@@ -1672,7 +1853,17 @@ impl Player {
             "export_formats": super::export::detect_available_formats(),
             "mobs": mobs,
             "chat": self.chat.iter().cloned().collect::<Vec<_>>(),
-        })
+        });
+        if let Some((active, panels)) = &self.world.statpanels {
+            status_obj["statpanels"] = json!({
+                "active": active,
+                "panels": panels.iter().map(|p| json!({
+                    "name": p.name,
+                    "lines": p.lines.iter().map(|(k, v, _)| json!([k, v])).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            });
+        }
+        status_obj
     }
     pub fn public_markers(&self) -> Value {
         Value::Array(
@@ -1995,6 +2186,27 @@ impl Player {
         if target == self.last() {
             self.playing = false;
         }
+        if !self.initial_camera_placed
+            && self.follow.is_none()
+            && (self.archive.flags & POV_SINGLE_VIEW == 0)
+        {
+            self.initial_camera_placed = true;
+            let prev_z = self.camera[2];
+            let station_z = self.pick_initial_station_z();
+            self.camera[2] = station_z;
+            if station_z != prev_z
+                || self.is_camera_in_empty_space(self.camera[0], self.camera[1], station_z)
+            {
+                if let Some((nx, ny)) = self.find_station_center_landing(station_z) {
+                    let max_x = self.archive.header.max_x.clamp(1, 10_000_000) as i32;
+                    let max_y = self.archive.header.max_y.clamp(1, 10_000_000) as i32;
+                    self.camera[0] = nx.clamp(1, max_x);
+                    self.camera[1] = ny.clamp(1, max_y);
+                    self.camera_frac = [f64::from(self.camera[0]), f64::from(self.camera[1])];
+                }
+            }
+            changed = true;
+        }
         self.dirty = false;
         if !changed {
             return Ok(out);
@@ -2077,6 +2289,7 @@ impl Player {
         }
         if changed {
             self.follow = None;
+            self.initial_camera_placed = true;
             self.dirty = true;
         }
         changed
@@ -2115,6 +2328,7 @@ impl Player {
             }
             "follow" => {
                 self.follow = c["id"].as_u64().or_else(|| c["mob_id"].as_u64());
+                self.initial_camera_placed = true;
                 self.minimap_z = None;
                 self.dirty = true;
             }
@@ -2136,6 +2350,7 @@ impl Player {
             }
             "camera" | "pan" | "z" => {
                 self.follow = None;
+                self.initial_camera_placed = true;
                 let prev_z = self.camera[2];
                 let explicit_xy = c.get("x").and_then(Value::as_f64).is_some()
                     || c.get("y").and_then(Value::as_f64).is_some()

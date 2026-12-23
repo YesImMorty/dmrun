@@ -1018,8 +1018,18 @@ fn z_level_decoder_metadata_legacy_inference_and_z_auto_jump() {
         assert_eq!(zls[2]["name"], "Lavaland");
         assert_eq!(zls[2]["recorded"], false);
 
-        // Camera starts at (24, 24, 1). Switching to Z=2 lands in empty space (24,24),
-        // so `"z"` action MUST auto-jump to the dense cluster around (40, 40)!
+        // First frame auto-lands on the primary station Z=2 near the dense cluster (40, 40)
+        // instead of outer space at (24, 24, 1).
+        assert_eq!(p.camera[2], 2);
+        assert!(
+            p.camera[0] >= 39 && p.camera[0] <= 42 && p.camera[1] >= 39 && p.camera[1] <= 42,
+            "expected first frame to land on station center near (40,40), got {:?}",
+            p.camera
+        );
+
+        // Explicitly moving to empty space (24, 24, 1) then switching back to Z=2 via `"z"`
+        // action MUST auto-jump to the dense cluster around (40, 40)!
+        p.control(&json!({"action": "z", "z": 1, "x": 24, "y": 24})).unwrap();
         assert_eq!(p.camera, [24, 24, 1]);
         p.control(&json!({"action": "z", "z": 2})).unwrap();
         assert_eq!(p.camera[2], 2);
@@ -1169,5 +1179,88 @@ fn replay_hides_legacy_underfloor_pipes_reconciles_mobs_and_pans_smoothly() {
         let v_pan = view(&ev_pan);
         assert_eq!((v_pan.cx, v_pan.cy), (19, 20));
         assert_eq!(v_pan.eye_step, Some([8.0, -8.0]));
+    });
+}
+
+#[test]
+fn replay_initial_camera_lands_on_station_center_and_status_exposes_statpanels() {
+    let mut hdr = header();
+    hdr.round_id = "r-station-center".into();
+    hdr.map_name = "MetaStation".into();
+    hdr.max_x = 128;
+    hdr.max_y = 128;
+    hdr.max_z = 3;
+    hdr.z_levels = vec![
+        ReplayZLevelMeta {
+            z: 1,
+            name: "CentCom".into(),
+            traits: vec!["Centcom".into()],
+            is_station: false,
+            recorded: Some(true),
+            areas: vec![],
+        },
+        ReplayZLevelMeta {
+            z: 2,
+            name: "MetaStation".into(),
+            traits: vec!["Station".into()],
+            is_station: true,
+            recorded: Some(true),
+            areas: vec![],
+        },
+        ReplayZLevelMeta {
+            z: 3,
+            name: "Space".into(),
+            traits: vec!["Space".into()],
+            is_station: false,
+            recorded: Some(false),
+            areas: vec![],
+        },
+    ];
+    let mut rows = Vec::new();
+    let mut id = 100u64;
+    for y in 40..=60 {
+        for x in 30..=50 {
+            rows.push(json!([id, x, y, 0, "floor", {"i": "icons/turf/floors.dmi", "s": "floor", "p": -20}]));
+            id += 1;
+        }
+    }
+    let bytes = encode(
+        &hdr,
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 0.0,
+            "ticks": [{
+                "tick": 0,
+                "wt": 0.0,
+                "chunks": [{"z": 2, "cx": 2, "cy": 3, "rows": rows}],
+                "mobs": [],
+                "statpanels": {
+                    "active": "Status",
+                    "panels": [{"name": "Status", "lines": [["Round", "#99"], ["Time", "00:10"]]}]
+                }
+            }]
+        })],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let mut p = Player::open(path).unwrap();
+        let ev = p.seek(0).unwrap();
+        let v = view(&ev);
+        assert_eq!(v.cz, Some(2), "first frame must open on primary station Z2 instead of CentCom Z1");
+        assert!((v.cx - 40).abs() <= 2, "expected station center x~40, got {}", v.cx);
+        assert!((v.cy - 50).abs() <= 2, "expected station center y~50, got {}", v.cy);
+
+        let st = p.status();
+        assert_eq!(st["z"], 2);
+        assert_eq!(st["statpanels"]["active"], "Status");
+        assert_eq!(st["statpanels"]["panels"][0]["lines"][0][0], "Round");
+        assert_eq!(st["statpanels"]["panels"][0]["lines"][0][1], "#99");
+
+        // Minimap request on unrecorded Z3 must succeed immediately and cache negative result.
+        p.control(&json!({"action": "minimap", "z": 3})).unwrap();
+        let st_mm = p.status();
+        assert_eq!(st_mm["minimap"]["z"], 3);
+        assert_eq!(st_mm["minimap"]["recorded"], false);
     });
 }

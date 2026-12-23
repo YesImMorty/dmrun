@@ -444,11 +444,13 @@ impl Row {
         icon_size: (u16, u16),
         lists: &mut Vec<Rc<std::cell::Cell<bool>>>,
         children: &mut Vec<(ObjId, proof::Stamp)>,
+        turf_children: &mut Vec<proof::TurfChildDep>,
         interned: &mut Vec<(ObjId, proof::Stamp)>,
         icon_resources: &mut Vec<(ObjId, ResourceFile)>,
     ) -> bool {
         self.witness.as_deref().is_some_and(|w| {
-            w.icon_size == icon_size && w.inputs.extract_flat_deps(vm, lists, children, interned, icon_resources)
+            w.icon_size == icon_size
+                && w.inputs.extract_flat_deps(vm, lists, children, Some(turf_children), interned, icon_resources)
         })
     }
 
@@ -465,7 +467,7 @@ impl Row {
         self.witness.as_deref().is_some_and(|w| {
             w.placement == Placement::Screen
                 && w.icon_size == icon_size
-                && w.inputs.extract_flat_deps(vm, lists, children, interned, icon_resources)
+                && w.inputs.extract_flat_deps(vm, lists, children, None, interned, icon_resources)
         })
     }
 

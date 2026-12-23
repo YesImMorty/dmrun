@@ -438,9 +438,28 @@ export class WebGPUCompositor implements GPUBackend {
     });
   }
 
+  private ensureRecordCapacity(extraFloats: number): void {
+    const needed = this.recordFloats + extraFloats;
+    if (needed <= this.records.length) return;
+    let nextLen = this.records.length;
+    while (nextLen < needed) nextLen *= 2;
+    const grown = new Float32Array(nextLen);
+    grown.set(this.records);
+    this.records = grown;
+    if (this.recordBuffer && this.records.byteLength > this.recordBuffer.size) {
+      this.pendingDestroy.push(this.recordBuffer);
+      this.recordBuffer = this.device.createBuffer({
+        size: this.records.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.spriteGroups = [{}, {}];
+    }
+  }
+
   private matrixRecord(matrix: readonly number[]): number {
     let index = this.matrixIds.get(matrix);
     if (index === undefined) {
+      this.ensureRecordCapacity(20);
       index = this.recordFloats / 20;
       this.records.set(matrix, this.recordFloats);
       this.recordFloats += 20;
@@ -451,6 +470,7 @@ export class WebGPUCompositor implements GPUBackend {
 
   private clipRecord(clip: NonNullable<GPUSprite['clip']>, sx:number, sy:number): number {
     if (clip.length !== 10) return -1;
+    this.ensureRecordCapacity(20);
     const offset = this.recordFloats;
     this.recordFloats += 20;
     const ux = clip[6]*sx, uy = clip[7]*sy, vx = clip[8]*sx, vy = clip[9]*sy;
@@ -698,7 +718,7 @@ export class WebGPUCompositor implements GPUBackend {
     }
     this.markWritten(wt, damage);
     const clearRgba = clear && !damage ? ([0, 0, 0, 0] as const) : wt.pendingClear;
-    let canTrackBounds = !!damage || !!clearRgba && clearRgba.every(v => v === 0);
+    let canTrackBounds = !damage && !!clearRgba && clearRgba.every(v => v === 0);
     const paintedBounds: SurfaceBounds = [wt.width, wt.height, 0, 0];
     wt.contentBounds = undefined;
 

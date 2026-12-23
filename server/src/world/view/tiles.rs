@@ -95,6 +95,7 @@ struct TileDrawnSlot {
     flat_interned_epoch: std::cell::Cell<u64>,
     flat_lists: Vec<Rc<std::cell::Cell<bool>>>,
     flat_children: Vec<(ObjId, proof::Stamp)>,
+    flat_turf_children: Vec<proof::TurfChildDep>,
     flat_interned: Vec<(ObjId, proof::Stamp)>,
     flat_icon_resources: Vec<(ObjId, ResourceFile)>,
     drawn: Vec<Handle>,
@@ -114,6 +115,7 @@ impl TileDrawnSlot {
             flat_interned_epoch: std::cell::Cell::new(0),
             flat_lists: Vec::new(),
             flat_children: Vec::new(),
+            flat_turf_children: Vec::new(),
             flat_interned: Vec::new(),
             flat_icon_resources: Vec::new(),
             drawn: Vec::new(),
@@ -148,12 +150,14 @@ impl Tile {
 
     /// Expose flat dependency vectors when this tile's most recently drawn slot
     /// is cleanly flat-validatable without animations or `Proof::Graph`.
+    #[allow(clippy::type_complexity)]
     #[inline]
     pub fn flat_deps(
         &self,
     ) -> Option<(
         &[Rc<std::cell::Cell<bool>>],
         &[(ObjId, proof::Stamp)],
+        &[proof::TurfChildDep],
         &[(ObjId, proof::Stamp)],
         &[(ObjId, ResourceFile)],
     )> {
@@ -161,6 +165,7 @@ impl Tile {
         (slot.flat_valid && !slot.has_omitted).then_some((
             slot.flat_lists.as_slice(),
             slot.flat_children.as_slice(),
+            slot.flat_turf_children.as_slice(),
             slot.flat_interned.as_slice(),
             slot.flat_icon_resources.as_slice(),
         ))
@@ -242,6 +247,7 @@ impl Tile {
                     && slot.flat_children.iter().all(|&(id, stamp)| {
                         vm.obj(id).is_some_and(|o| stamp.current_non_turf(o))
                     })
+                    && slot.flat_turf_children.iter().all(|tc| tc.current(vm))
                     && (slot.flat_icon_resources.is_empty()
                         || slot.flat_icon_resources.iter().all(|(id, file)| {
                             vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
@@ -261,6 +267,7 @@ impl Tile {
         let mut has_unwitnessed_omitted = false;
         slot.flat_lists.clear();
         slot.flat_children.clear();
+        slot.flat_turf_children.clear();
         slot.flat_interned.clear();
         slot.flat_icon_resources.clear();
         let mut flat_ok = true;
@@ -311,6 +318,7 @@ impl Tile {
                                 icon_size,
                                 &mut slot.flat_lists,
                                 &mut slot.flat_children,
+                                &mut slot.flat_turf_children,
                                 &mut slot.flat_interned,
                                 &mut slot.flat_icon_resources,
                             )
@@ -329,6 +337,7 @@ impl Tile {
                                 icon_size,
                                 &mut slot.flat_lists,
                                 &mut slot.flat_children,
+                                &mut slot.flat_turf_children,
                                 &mut slot.flat_interned,
                                 &mut slot.flat_icon_resources,
                             )
@@ -357,6 +366,7 @@ impl Tile {
         if !flat_ok {
             slot.flat_lists.clear();
             slot.flat_children.clear();
+            slot.flat_turf_children.clear();
             slot.flat_interned.clear();
             slot.flat_icon_resources.clear();
         }

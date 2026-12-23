@@ -6956,6 +6956,11 @@ async function openPlayback(source:File|string, explicitLocale?:string | null, i
           exportActive = false;
         }
       },
+    }, {
+      statContainer: document.getElementById('stat-pane'),
+      chatContainer: document.getElementById('chat-pane'),
+      toggleSidebar: () => document.getElementById('side-toggle')?.click(),
+      isSidebarCollapsed: () => document.getElementById('side')?.classList.contains('collapsed') ?? false,
     });
     player=new ReplayPlayer(archive,m=>game.onMessage(m),state=>{
       game.replayRate=state.playing ? state.speed : 0;

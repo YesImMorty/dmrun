@@ -934,14 +934,18 @@ export class NativeShell extends InGameShellController {
         const x = data.x ?? cam?.[0] ?? this.playback?.x;
         const y = data.y ?? cam?.[1] ?? this.playback?.y;
         const hasChat = Array.isArray(data.chat);
+        const statpanels = ('statpanels' in data && data.statpanels !== undefined
+          ? data.statpanels
+          : this.playback?.statpanels) as import('./replay-format.js').ReplayStatSnapshot | undefined;
         const lighting_mode = data.lighting_mode ?? this.playback?.lighting_mode;
         const z_levels = Array.isArray(data.z_levels) ? data.z_levels : this.playback?.z_levels;
         const minimap = data.minimap !== undefined ? (data.minimap ?? undefined) : this.playback?.minimap;
         this.playback={
           first:0,last:0,tick:0,playing:false,speed:1,pov:false,mobs:[],markers:[],
-          chat:this.playback?.chat ?? [], statpanels:this.playback?.statpanels,
+          chat:this.playback?.chat ?? [],
           ...data,
           ...(hasChat ? { chat: data.chat } : {}),
+          ...(statpanels !== undefined ? { statpanels } : {}),
           ...(lighting_mode !== undefined ? { lighting_mode } : {}),
           ...(z_levels !== undefined ? { z_levels } : {}),
           ...(minimap !== undefined ? { minimap } : { minimap: undefined }),
@@ -1036,6 +1040,15 @@ export class NativeShell extends InGameShellController {
             startTick: opts.startTick,
             endTick: opts.endTick,
           }, opts.onProgress, opts.signal),
+        }, {
+          statContainer: this.statPaneEl,
+          chatContainer: this.chatPaneEl,
+          toggleSidebar: () => {
+            const closed = !this.sideEl.classList.contains('collapsed');
+            this.setSidebarCollapsed(closed, true);
+            this.safePrefSet('sideCollapsed', closed ? '1' : '0');
+          },
+          isSidebarCollapsed: () => this.sideEl.classList.contains('collapsed'),
         });
         this.replay.update(this.playback);
         return;
@@ -2274,6 +2287,7 @@ export class NativeShell extends InGameShellController {
     toggle.setAttribute('aria-expanded', String(!closed));
     toggle.title = this.t(closed ? 'sidebarShow' : 'sidebarHide');
     toggle.setAttribute('aria-label', toggle.title);
+    this.replay?.syncSidebar();
   }
 
   private renderFullscreenButton(): void {
