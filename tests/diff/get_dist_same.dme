@@ -1,0 +1,46 @@
+// get_dist() is -1 for the same value twice, 0 for two things on one turf (z is ignored), and infinity when either has no turf, null included.
+/world
+	maxx = 5
+	maxy = 5
+	maxz = 2
+/obj/box
+/datum/d
+/area/two
+/area/empty
+/world/New()
+	var/turf/T = locate(1,1,1)
+	var/turf/U = locate(4,2,1)
+	var/turf/Z = locate(1,1,2)
+	var/turf/Z4 = locate(4,2,2)
+	var/obj/box/A = new(T)
+	var/obj/box/B = new(T)
+	var/obj/box/In = new(A)
+	var/obj/box/In2 = new(A)
+	var/obj/box/Deep = new(In)
+	var/obj/box/F = new(U)
+	var/obj/box/FI = new(F)
+	var/obj/box/Zo = new(Z)
+	var/obj/box/N = new
+	var/obj/box/N2 = new
+	var/obj/box/NI = new(N)
+	var/area/two/Two = new
+	Two.contents += U
+	var/area/empty/E = new
+	var/area/Def = T.loc
+	var/datum/d/D = new
+	var/obj/box/Dead = new(T)
+	del(Dead)
+	var/list/things = list("T" = T, "U" = U, "Z" = Z, "Z4" = Z4, "A" = A, "B" = B, "In" = In, "In2" = In2, "Deep" = Deep, "F" = F, "FI" = FI, "Zo" = Zo, "N" = N, "N2" = N2, "NI" = NI, "Two" = Two, "E" = E, "Def" = Def, "D" = D, "null" = null, "num" = 5, "text" = "a", "path" = /obj/box, "list" = list(A), "world" = world)
+	for(var/a in things)
+		var/line = "[a]:"
+		for(var/b in things)
+			line += " [b]=[get_dist(things[a], things[b])]"
+		world.log << line
+	var/n
+	world.log << "[get_dist(A, n) <= 1] [get_dist(n, A) > 7] [get_dist(n, n)] [get_dist(A, A) <= 1]"
+	world.log << "[isnum(get_dist(A, null))] [get_dist(A, null) == 1.#INF] [round(get_dist(A, null))] [get_dist(A, null) - 1] [min(get_dist(A, null), 3)]"
+	world.log << "dead [get_dist(A, Dead)]"
+	world.log << "pixloc [get_dist(A, pixloc(1,1,1))] [get_dist(null, pixloc(1,1,1))] [get_dist(N, pixloc(1,1,1))] [get_dist(pixloc(1,1,1), pixloc(1,1,1))]"
+	var/pixloc/P = pixloc(1,1,1)
+	world.log << "pixloc same [get_dist(P, P)] [get_dist(P, null)] [get_dist(P, pixloc(65,1,2))]"
+	del world
