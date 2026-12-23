@@ -146,9 +146,11 @@ impl Vm {
 
     /// The default Move(), in BYOND's order: the old turf's (and area's) Exit(),
     /// the new turf's Enter() (whose default asks each object there Cross()),
-    /// the area's Enter(), then Exited(), Uncrossed() on what the mover left,
-    /// Entered() on the turf and area, and Crossed() on what it now overlaps.
-    /// A refused Enter() bumps the obstacle. tests/diff/move_events.dme.
+    /// the area's Enter(), then Exited() on the turf, Uncrossed() on what the
+    /// mover left, Exited() on the area, Entered() on the turf, Crossed() on
+    /// what it now overlaps, and Entered() on the area. A refused Enter()
+    /// bumps the obstacle, a refusing area comes first (and its turf last).
+    /// tests/diff/move_events.dme, tests/diff/area_cross_order.dme.
     pub fn default_move(&mut self, id: ObjId, args: &[Value], usr: Value) -> RtResult<Value> {
         let newloc = args.first().and_then(|v| v.as_ref());
         if let Some(Value::Num(d)) = args.get(1) {
@@ -239,6 +241,7 @@ impl Vm {
 
         let _bump_roots = crate::gc::TemporaryRoots::new(self);
         let mut enter_ok = true;
+        let mut refused_area = None;
         let mut obstacles: Vec<ObjId> = Vec::new();
         let mut fallback_obstacles: Vec<ObjId> = Vec::new();
         let mut checked_overlaps: Vec<ObjId> = Vec::new();
@@ -311,23 +314,24 @@ impl Vm {
                     }
                 }
             }
-            if enter_ok {
-                if let (true, Some(a)) = (area_change, new_area) {
-                    enter_ok = self.call_proc_pos(Value::Ref(a), sym::ENTER_PROC, "Enter", &[me.clone(), old_v.clone()], usr.clone())?.truthy();
-                    if let Some(prev) = self.last_obstacle.take() {
-                        if !enter_ok {
-                            self.push_bumped_unique(&mut obstacles, prev);
-                        }
-                        self.gc_release_id(prev);
+            // The area is asked even when the turf refused.
+            if let (true, Some(a)) = (area_change, new_area) {
+                let a_ok = self.call_proc_pos(Value::Ref(a), sym::ENTER_PROC, "Enter", &[me.clone(), old_v.clone()], usr.clone())?.truthy();
+                if let Some(prev) = self.last_obstacle.take() {
+                    self.gc_release_id(prev);
+                }
+                if !a_ok {
+                    enter_ok = false;
+                    self.gc_push_id_root(a);
+                    refused_area = Some(a);
+                    if !custom_bounds && !obstacles.contains(&new) {
+                        self.push_bumped_unique(&mut fallback_obstacles, new);
                     }
                 }
             }
         }
         if !enter_ok {
-            for b in obstacles {
-                self.call_proc_pos(me.clone(), sym::BUMP_PROC, "Bump", &[Value::Ref(b)], usr.clone())?;
-            }
-            for b in fallback_obstacles {
+            for b in refused_area.into_iter().chain(obstacles).chain(fallback_obstacles) {
                 self.call_proc_pos(me.clone(), sym::BUMP_PROC, "Bump", &[Value::Ref(b)], usr.clone())?;
             }
             return Ok(Value::bool(false));
@@ -402,11 +406,11 @@ impl Vm {
                 self.call_proc_pos(Value::Ref(t), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
             }
         }
-        if let (true, Some(a)) = (area_change && old_area != Some(new), old_area) {
-            self.call_proc_pos(Value::Ref(a), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
-        }
         for o in left {
             self.call_proc_pos(Value::Ref(o), sym::UNCROSSED_PROC, "Uncrossed", std::slice::from_ref(&me), usr.clone())?;
+        }
+        if let (true, Some(a)) = (area_change && old_area != Some(new), old_area) {
+            self.call_proc_pos(Value::Ref(a), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
         }
         if !custom_bounds || !new_is_turf {
             self.call_proc_pos(Value::Ref(new), sym::ENTERED_PROC, "Entered", &[me.clone(), old_v.clone()], usr.clone())?;
@@ -414,9 +418,6 @@ impl Vm {
             for &t in &entered_turfs {
                 self.call_proc_pos(Value::Ref(t), sym::ENTERED_PROC, "Entered", &[me.clone(), old_v.clone()], usr.clone())?;
             }
-        }
-        if let (true, Some(a)) = (area_change, new_area) {
-            self.call_proc_pos(Value::Ref(a), sym::ENTERED_PROC, "Entered", &[me.clone(), old_v], usr.clone())?;
         }
         if let Some(list) = crossed_list {
             for o in list {
@@ -426,6 +427,9 @@ impl Vm {
             for o in self.movables_in(new, id) {
                 self.call_proc_pos(Value::Ref(o), sym::CROSSED_PROC, "Crossed", std::slice::from_ref(&me), usr.clone())?;
             }
+        }
+        if let (true, Some(a)) = (area_change, new_area) {
+            self.call_proc_pos(Value::Ref(a), sym::ENTERED_PROC, "Entered", &[me.clone(), old_v], usr.clone())?;
         }
         Ok(Value::Num(pixel_move.map_or_else(
             || if slide { f32::from(self.icon_size.0) } else { 1.0 },
@@ -447,5 +451,68 @@ impl Vm {
         let b = self.tree.iter_types().any(|t| t.get().procs.get(name).is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some())));
         self.builtin_overridden.insert(name, b);
         b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vm_for(code: &str) -> Vm {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("test.dme");
+        std::fs::write(&dme, code).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        vm
+    }
+
+    fn call(vm: &mut Vm, name: &str) -> String {
+        let mut f = Frame::new(Value::Null, Value::Null);
+        let result = vm.call_global_pub(&mut f, name, Vec::new()).unwrap();
+        vm.flat(&result).to_string()
+    }
+
+    #[test]
+    fn area_callbacks_follow_crossings_and_a_refused_turf_still_asks_the_area() {
+        let mut vm = vm_for(r#"
+/world
+    maxx = 2
+    maxy = 1
+    maxz = 1
+/var/calls = ""
+/var/open = 1
+/area/two
+/area/Enter()
+    calls += " asked"
+    return ..()
+/area/Entered()
+    calls += " entered"
+/area/Exited()
+    calls += " exited"
+/turf/Enter()
+    return open
+/obj/floor/Crossed()
+    calls += " crossed"
+/obj/floor/Uncrossed()
+    calls += " uncrossed"
+/obj/mover/Bump(atom/A)
+    calls += " bump[isturf(A)]"
+/proc/go()
+    var/area/two/two = new
+    two.contents += locate(2, 1, 1)
+    new /obj/floor(locate(1, 1, 1))
+    new /obj/floor(locate(2, 1, 1))
+    var/obj/mover/M = new(locate(1, 1, 1))
+    calls = ""
+    open = 0
+    M.Move(locate(2, 1, 1))
+    calls += ","
+    open = 1
+    M.Move(locate(2, 1, 1))
+    return calls
+"#);
+        assert_eq!(call(&mut vm, "go"), " asked bump1, asked uncrossed exited crossed entered");
     }
 }
