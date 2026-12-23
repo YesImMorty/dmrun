@@ -162,6 +162,12 @@ impl Vm {
                         let ty = self.resolve_type_path_uncached(&pf.path[..i]).ok();
                         ty.map(|t| Value::proc_ref(Some(t), pf.path[i + 1].1.as_str(), false))
                             .unwrap_or(Value::Null)
+                    } else if i > 0 {
+                        self.resolve_type_path_uncached(&pf.path[..i])
+                            .map(|t| Value::proc_ref(Some(t), pf.path[i].1.as_str(), false))
+                            .unwrap_or(Value::Null)
+                    } else if pf.path[0].1 == "proc" {
+                        Value::proc_ref(None, "proc", true)
                     } else {
                         self.resolve_type_path_uncached(&pf.path)
                             .map(Value::Path)
@@ -1317,12 +1323,13 @@ impl Vm {
             Constant::Prefab(pop) => match pop.path.iter().position(|n| n == "proc" || n == "verb") {
                 // `/type/proc/x` as a compile-time value (var defaults): same as in code.
                 Some(0) if pop.path.len() > 1 => Value::proc_ref(None, pop.path[1].as_str(), true),
-                Some(i) => {
+                Some(0) if pop.path[0] == "proc" => Value::proc_ref(None, "proc", true),
+                Some(i) if i > 0 => {
                     let ty = self.tree_path_type(&pop.path[..i]);
-                    let name: SharedName = pop.path.get(i + 1).map(|n| n.as_str()).unwrap_or("").into();
+                    let name: SharedName = pop.path.get(i + 1).unwrap_or(&pop.path[i]).as_str().into();
                     ty.map(|t| Value::proc_ref(Some(t), name, false)).unwrap_or(Value::Null)
                 }
-                None => self.tree_path_type(&pop.path).map(Value::Path).unwrap_or(Value::Null),
+                _ => self.tree_path_type(&pop.path).map(Value::Path).unwrap_or(Value::Null),
             },
             Constant::List(args) => {
                 let l = Value::list(Vec::new());

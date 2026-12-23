@@ -174,6 +174,8 @@ impl Vm {
             Value::Resource(r) => Text::plain(r.as_ref()),
             Value::Icon(_) => Text::plain("icon"),
             Value::ProcRef(pr) => Text::plain(&match pr.ty {
+                Some(t) if pr.is_group() => format!("{}/{}", self.type_path(t), pr.name),
+                None if pr.is_group() => format!("/{}", pr.name),
                 Some(t) => {
                     let verb = self.ty(t).procs.get(&pr.name).and_then(|p| p.declaration.as_deref())
                         .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb);

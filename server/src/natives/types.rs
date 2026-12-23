@@ -1,6 +1,8 @@
 use crate::interp::*;
 use crate::value::*;
 use super::util::{arg, num};
+use dm::ast::ProcDeclKind;
+use dm::objtree::NodeIndex;
 
 impl Vm {
 
@@ -46,16 +48,7 @@ impl Vm {
                 let mut out = Vec::new();
                 for v in a {
                     match v {
-                        Value::ProcRef(pr) => {
-                            if let Some(t) = pr.ty.filter(|_| pr.name.is_empty()) {
-                                // Procs this type declares (`proc/x`), not overrides.
-                                for (pname, p) in self.ty(t).procs.iter() {
-                                    if p.declaration.is_some() {
-                                        out.push(Value::proc_ref(Some(t), pname.as_str(), false));
-                                    }
-                                }
-                            }
-                        }
+                        Value::ProcRef(pr) if pr.is_group() => self.push_declared_procs(pr.ty, &pr.name, &mut out),
                         Value::Path(p) => {
                             out.extend(self.subtypes_of(*p).iter().map(|t| Value::Path(*t)));
                         }
@@ -64,13 +57,11 @@ impl Vm {
                             let s = raw.as_ref();
                             if let Some(p) = self.find_type(s).filter(|t| t.index() != 0) {
                                 out.extend(self.subtypes_of(p).iter().map(|t| Value::Path(*t)));
-                            } else if let Some(owner) = s.strip_suffix("/proc").or_else(|| s.strip_suffix("/verb")) {
+                            } else if s == "/proc" {
+                                self.push_declared_procs(None, "proc", &mut out);
+                            } else if let Some((owner, group @ ("proc" | "verb"))) = s.rsplit_once('/') {
                                 if let Some(t) = self.find_type(owner).filter(|t| t.index() != 0) {
-                                    for (pname, p) in self.ty(t).procs.iter() {
-                                        if p.declaration.is_some() {
-                                            out.push(Value::proc_ref(Some(t), pname.as_str(), false));
-                                        }
-                                    }
+                                    self.push_declared_procs(Some(t), group, &mut out);
                                 }
                             }
                         }
@@ -81,6 +72,16 @@ impl Vm {
             }
             _ => return Ok(None),
         }))
+    }
+
+    /// Procs or verbs the type itself declares in the code, without overrides and built-ins.
+    fn push_declared_procs(&self, ty: Option<NodeIndex>, group: &str, out: &mut Vec<Value>) {
+        let kind = if group == "verb" { ProcDeclKind::Verb } else { ProcDeclKind::Proc };
+        for (name, p) in self.ty(ty.unwrap_or(self.tree.root().index())).procs.iter() {
+            if p.declaration.as_deref().is_some_and(|d| d.kind == kind && !d.location.is_builtins()) {
+                out.push(Value::proc_ref(ty, name.as_str(), ty.is_none()));
+            }
+        }
     }
 
     pub(crate) fn global_refs(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
@@ -139,6 +140,40 @@ mod tests {
         for invalid in ["", "/", "/does/not/exist"] {
             let empty = vm.global_typesof("typesof", &[Value::str(invalid)]).unwrap().unwrap();
             assert!(list_items(&empty).is_empty(), "expected empty typesof for {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn typesof_separates_procs_from_verbs_in_vm_and_ast() {
+        let src = r#"
+var/OUT = ""
+/datum/d
+    var/group = /datum/d/verb
+    proc/p()
+    verb/v()
+    New()
+        return
+/datum/d/sub/p()
+    return
+/proc/names(list/L)
+    return "[L.len]:[jointext(L, ",")]"
+/world/New()
+    var/datum/d/D = new
+    OUT = "[names(typesof(/datum/d/proc))] [names(typesof(/datum/d/verb))] [names(typesof("/datum/d/verb"))] [names(typesof(D.group))] [names(typesof(/proc))] [D.group] [/proc]"
+"#;
+        let verb = "1:/datum/d/verb/v";
+        let expected = format!("1:/datum/d/proc/p {verb} {verb} {verb} 1:/proc/names /datum/d/verb /proc");
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("typesof_groups.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            let sym = vm.intern("OUT");
+            let out = vm.get_global_sym(sym).unwrap().unwrap();
+            assert_eq!(&*vm.flat(&out), expected, "vm={vm_enabled}");
         }
     }
 }

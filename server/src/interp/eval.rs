@@ -1529,8 +1529,10 @@ impl Vm {
             Term::Expr(e) => self.eval(f, e)?,
             Term::Prefab(pf) if pf.path.last().is_some_and(|(_, n)| n == "proc" || n == "verb") && pf.path.len() > 1 => {
                 // `/type/proc`: stands for the type's procs (typesof() expands it).
-                Value::proc_ref(Some(self.resolve_type_path(&pf.path[..pf.path.len() - 1])?), "", false)
+                let (group, owner) = pf.path.split_last().unwrap();
+                Value::proc_ref(Some(self.resolve_type_path(owner)?), group.1.as_str(), false)
             }
+            Term::Prefab(pf) if pf.path.len() == 1 && pf.path[0].1 == "proc" => Value::proc_ref(None, "proc", true),
             Term::Prefab(pf) => match pf.path.iter().position(|(_, n)| n == "proc" || n == "verb") {
                 Some(i) if i + 1 < pf.path.len() => {
                     let name: &str = pf.path[i + 1].1.as_str();
