@@ -26,6 +26,10 @@ pub(super) type Patch = (NodeIndex, usize, &'static str, ProcValue);
 pub(super) const COMMIT_PENDING: u8 = 0;
 pub(super) const COMMIT_APPLIED: u8 = 1;
 pub(super) const COMMIT_REJECTED: u8 = 2;
+/// Applied to VM and currently watched by an active Layer-3 rollback guard.
+/// Keeps `BaselineSnapshot` available until the guard either expires cleanly
+/// (`COMMIT_APPLIED`) or triggers a circuit-breaker rollback (`COMMIT_REJECTED`).
+pub(super) const COMMIT_APPLIED_GUARDED: u8 = 3;
 
 pub(super) enum ParseError {
     Diagnostics(Vec<super::Diagnostic>),
@@ -507,7 +511,7 @@ impl Sources {
                     (!d.var_type.type_path.is_empty()).then(|| d.var_type.type_path.to_vec())
                 });
 
-                let changed = if let Some(base_var) = base_ty.get().vars.get(name) {
+                let (changed, is_new) = if let Some(base_var) = base_ty.get().vars.get(name) {
                     let base_decl = base_var
                         .declaration
                         .as_deref()
@@ -528,10 +532,11 @@ impl Sources {
                     });
                     let newly_declared =
                         new_var.declaration.is_some() && base_var.declaration.is_none();
-                    base_was_builtin
-                        || newly_declared
+                    let is_new = base_was_builtin || newly_declared;
+                    let changed = is_new
                         || new_decl_type_path != base_decl_type_path
-                        || !var_value_eq_no_loc(&base_var.value, &new_var.value)
+                        || !var_value_eq_no_loc(&base_var.value, &new_var.value);
+                    (changed, is_new)
                 } else {
                     // Check whether an inherited var had a conflicting static flag.
                     if let Some(base_inherited) = base_ty.get_var_declaration(name) {
@@ -542,7 +547,7 @@ impl Sources {
                             continue;
                         }
                     }
-                    true
+                    (true, true)
                 };
 
                 if !changed {
@@ -558,6 +563,7 @@ impl Sources {
                     ty: boot_ty.index(),
                     name: name.clone(),
                     is_static: new_is_static,
+                    is_new,
                     value: normalized,
                     decl_type_path: new_decl_type_path,
                 });

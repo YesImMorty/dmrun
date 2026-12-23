@@ -42,6 +42,8 @@ pub type RtResult<T> = Result<T, Box<RtError>>;
 pub struct RtError {
     /// Internal expression unwind, consumed by the owning frame before DM catch.
     pub(crate) deleted_src_return: bool,
+    /// Prevents double-counting an error that already triggered rollback tracking.
+    pub(crate) hot_reload_recorded: bool,
     pub msg: String,
     pub loc: Option<Location>,
     pub trace: Vec<String>,
@@ -1389,6 +1391,7 @@ pub(crate) struct HotVarPatch {
     pub ty: NodeIndex,
     pub name: String,
     pub is_static: bool,
+    pub is_new: bool,
     pub value: dm::objtree::VarValue,
     pub decl_type_path: Option<Vec<String>>,
 }
@@ -1398,6 +1401,25 @@ pub(crate) struct HotProcChainPatch {
     pub ty: NodeIndex,
     pub name: String,
     pub values: Vec<dm::objtree::ProcValue>,
+}
+
+/// Pre-reload proc state snapshot allowing atomic rollback if a runtime circuit breaker trips.
+pub(crate) struct ProcRollbackSnapshot {
+    pub(crate) ty: NodeIndex,
+    pub(crate) name: &'static str,
+    pub(crate) boot_hot_procs: Vec<(usize, Option<&'static dm::objtree::ProcValue>)>,
+    pub(crate) prev_chain: Option<(&'static str, Vec<&'static dm::objtree::ProcValue>)>,
+    pub(crate) prev_root_user_proc: Option<(usize, &'static str, u32)>,
+    pub(crate) had_user_proc_name: bool,
+}
+
+/// Runtime error attributed to a watched hot-reloaded proc during a rollback window.
+#[derive(Clone, Debug)]
+pub(crate) struct HotReloadErrorHit {
+    pub(crate) ty: NodeIndex,
+    pub(crate) name: &'static str,
+    pub(crate) at: std::time::Instant,
+    pub(crate) msg: String,
 }
 
 #[derive(Clone)]
@@ -1638,6 +1660,13 @@ pub struct Vm {
     pub(crate) hot_var_decls: HashMap<(NodeIndex, Sym), HotVarEntry>,
     pub(crate) hot_var_types: HashSet<NodeIndex>,
     hot_static_names: HashMap<String, &'static str>,
+    /// Active post-reload hook error capture (Some while invoking `post_reload_proc`).
+    pub(crate) post_reload_hook_error: Option<Option<String>>,
+    /// Watched `(type, proc_sym) -> &'static str` targets while a rollback guard is active.
+    /// Empty when no rollback guard is armed (zero overhead on normal runtime errors).
+    pub(crate) rollback_watched_procs: HashMap<(NodeIndex, Sym), &'static str>,
+    /// Runtime error hits matching `rollback_watched_procs` queued since the last hot-reload tick.
+    pub(crate) rollback_error_hits: Vec<HotReloadErrorHit>,
     pub(crate) compiled_procs: HashMap<(NodeIndex, usize, &'static str), Option<Rc<crate::vm_code::CProc>>>,
     pub(crate) proc_ids: HashMap<(NodeIndex, usize, Sym), u32>,
     pub(crate) proc_dispatch: HashMap<(NodeIndex, Sym), Option<u32>>,

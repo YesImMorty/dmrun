@@ -285,6 +285,142 @@ impl Vm {
         self.tree[ty].procs.get_key_value(name).map(|(k, _)| k.as_str())
     }
 
+    pub(crate) fn active_proc_chain_len(&self, ty: NodeIndex, name: &str) -> usize {
+        if !self.hot_proc_chains.is_empty() {
+            if let Some(sym) = self.sym_opt(name) {
+                if let Some((_, chain)) = self.hot_proc_chains.get(&(ty, sym)) {
+                    return chain.len();
+                }
+            }
+        }
+        self.tree[ty].procs.get(name).map_or(0, |p| p.value.len())
+    }
+
+    pub(crate) fn snapshot_proc_for_rollback(
+        &mut self,
+        ty: NodeIndex,
+        name: &str,
+    ) -> ProcRollbackSnapshot {
+        let pname = self
+            .proc_static_name(ty, name)
+            .unwrap_or_else(|| self.intern_static_name(name));
+        let sym = self.sym_opt(pname);
+        let boot_hot_procs: Vec<(usize, Option<&'static dm::objtree::ProcValue>)> = self.tree[ty]
+            .procs
+            .get(pname)
+            .map(|p| {
+                p.value
+                    .iter()
+                    .map(|orig| {
+                        let addr = orig as *const _ as usize;
+                        (addr, self.hot_procs.get(&addr).copied())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let prev_chain = sym.and_then(|s| self.hot_proc_chains.get(&(ty, s)).cloned());
+        let root = self.tree.root().index();
+        let prev_root_user_proc = (ty == root)
+            .then(|| sym.and_then(|s| self.root_user_procs.get(&s).copied()))
+            .flatten();
+        let had_user_proc_name = sym.is_some_and(|s| self.user_proc_names.contains(&s));
+        ProcRollbackSnapshot {
+            ty,
+            name: pname,
+            boot_hot_procs,
+            prev_chain,
+            prev_root_user_proc,
+            had_user_proc_name,
+        }
+    }
+
+    pub(crate) fn rollback_procs(&mut self, snapshots: Vec<ProcRollbackSnapshot>) -> usize {
+        if snapshots.is_empty() {
+            return 0;
+        }
+        let root = self.tree.root().index();
+        let mut affected_types = HashSet::default();
+        let mut affected_names = HashSet::default();
+        let mut restored = 0usize;
+        for snap in snapshots {
+            let sym = self.intern(snap.name);
+            for (orig_addr, prev_val) in snap.boot_hot_procs {
+                match prev_val {
+                    Some(pv) => {
+                        self.hot_procs.insert(orig_addr, pv);
+                    }
+                    None => {
+                        self.hot_procs.remove(&orig_addr);
+                    }
+                }
+            }
+            match snap.prev_chain {
+                Some(prev) => {
+                    self.hot_proc_chains.insert((snap.ty, sym), prev);
+                }
+                None => {
+                    self.hot_proc_chains.remove(&(snap.ty, sym));
+                }
+            }
+            if self.hot_proc_chains.keys().any(|&(t, _)| t == snap.ty) {
+                self.hot_proc_types.insert(snap.ty);
+            } else {
+                self.hot_proc_types.remove(&snap.ty);
+            }
+            if snap.ty == root {
+                match snap.prev_root_user_proc {
+                    Some((idx, pname, _)) => {
+                        self.root_user_procs.insert(sym, (idx, pname, u32::MAX));
+                    }
+                    None => {
+                        self.root_user_procs.remove(&sym);
+                    }
+                }
+            }
+            if !snap.had_user_proc_name {
+                let still_defined = self.hot_proc_chains.keys().any(|&(_, s)| s == sym)
+                    || self.tree.iter_types().any(|t| {
+                        t.get().procs.get(snap.name).is_some_and(|p| {
+                            p.value
+                                .iter()
+                                .any(|v| v.code.is_some() || !v.location.is_builtins())
+                        })
+                    });
+                if !still_defined {
+                    self.user_proc_names.remove(&sym);
+                }
+            }
+            self.compiled_procs
+                .retain(|&(t, _, n), _| !(t == snap.ty && n == snap.name));
+            affected_types.insert(snap.ty);
+            affected_names.insert(snap.name);
+            restored += 1;
+        }
+        self.invalidate_structural_procs(&affected_types, &affected_names);
+        restored
+    }
+
+    pub(crate) fn set_rollback_watch(
+        &mut self,
+        watched: impl IntoIterator<Item = (NodeIndex, &'static str)>,
+    ) {
+        self.rollback_watched_procs.clear();
+        self.rollback_error_hits.clear();
+        for (ty, name) in watched {
+            let sym = self.intern(name);
+            self.rollback_watched_procs.insert((ty, sym), name);
+        }
+    }
+
+    pub(crate) fn clear_rollback_watch(&mut self) {
+        self.rollback_watched_procs.clear();
+        self.rollback_error_hits.clear();
+    }
+
+    pub(crate) fn take_rollback_error_hits(&mut self) -> Vec<HotReloadErrorHit> {
+        std::mem::take(&mut self.rollback_error_hits)
+    }
+
     /// Map matching `var/static` sites in a newly leaked proc body back to
     /// their canonical storage keys from `previous` (preserving live state
     /// across arbitrary reload generations). Unmatched sites (brand-new or
@@ -960,7 +1096,21 @@ impl Vm {
             return match r {
                 Ok(_) => Ok(f.dot),
                 Err(error) if error.deleted_src_return => Ok(f.dot),
-                Err(error) => Err(error),
+                Err(mut error) => {
+                    if self.try_depth == 0 {
+                        if let Some(slot) = &mut self.post_reload_hook_error {
+                            if slot.is_none() {
+                                *slot = Some(error.msg.clone());
+                            }
+                        }
+                        if !error.hot_reload_recorded && !self.rollback_watched_procs.is_empty() {
+                            if self.record_hot_reload_error(ty, pname, &error.msg) {
+                                error.hot_reload_recorded = true;
+                            }
+                        }
+                    }
+                    Err(error)
+                }
             };
         }
         if !cp.param_has_code && pos.len() <= fixed_count {

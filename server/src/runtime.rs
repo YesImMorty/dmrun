@@ -114,18 +114,9 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
         None
     };
     let boot = std::time::SystemTime::now();
-    let watch = args.iter().any(|a| matches!(a.as_str(), "--watch" | "--hot-reload"));
-    let interval = args
-        .iter()
-        .position(|a| a == "--hot-reload-interval")
-        .map(|i| {
-            args.get(i + 1)
-                .and_then(|s| s.parse::<u64>().ok())
-                .context("--hot-reload-interval requires milliseconds")
-        })
-        .transpose()?
-        .unwrap_or(1000)
-        .clamp(250, 10000);
+    let hot_reload_cfg = hot_reload::HotReloadConfig::from_args_and_env(&args, |k| {
+        crate::settings::env_var(k).ok()
+    })?;
     let auto_reboot_idle_secs = parse_auto_reboot_idle_secs(
         &args,
         crate::settings::env_var("DMRUN_AUTO_REBOOT_IDLE_SECS").ok().as_deref(),
@@ -298,7 +289,7 @@ pub(super) fn run(settings: ResolvedRunSettings) -> anyhow::Result<()> {
             &defines,
             skins,
             skin_json.as_ref(),
-            watch.then_some(Duration::from_millis(interval)),
+            hot_reload_cfg,
             boot,
         )?)
     };

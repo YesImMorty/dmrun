@@ -21,9 +21,49 @@ impl Vm {
         ]
     }
 
+    /// Record a runtime error hit against active hot-reload rollback watches.
+    /// Zero overhead when no rollback window is active.
+    pub(crate) fn record_hot_reload_error(&mut self, ty: NodeIndex, name: &str, msg: &str) -> bool {
+        if self.rollback_watched_procs.is_empty() {
+            return false;
+        }
+        const MAX_ROLLBACK_ERROR_HITS_PER_TICK: usize = 8192;
+        let matched = self
+            .sym_opt(name)
+            .and_then(|s| self.rollback_watched_procs.get(&(ty, s)).copied())
+            .map(|pname| (ty, pname))
+            .or_else(|| {
+                self.call_stack.iter().rev().find_map(|&(frame_ty, frame_name)| {
+                    self.sym_opt(frame_name)
+                        .and_then(|s| self.rollback_watched_procs.get(&(frame_ty, s)).copied())
+                        .map(|pname| (frame_ty, pname))
+                })
+            });
+        let Some((matched_ty, matched_name)) = matched else {
+            return false;
+        };
+        if self.rollback_error_hits.len() < MAX_ROLLBACK_ERROR_HITS_PER_TICK {
+            self.rollback_error_hits.push(HotReloadErrorHit {
+                ty: matched_ty,
+                name: matched_name,
+                at: std::time::Instant::now(),
+                msg: msg.to_owned(),
+            });
+        }
+        true
+    }
+
     /// Uncaught runtime error: world/Error() if the code defines one, else
     /// BYOND's own report format in world.log.
     pub fn runtime_error(&mut self, e: &RtError, ty: NodeIndex, name: &str, src: &Value, usr: &Value) {
+        if let Some(slot) = &mut self.post_reload_hook_error {
+            if slot.is_none() {
+                *slot = Some(e.msg.clone());
+            }
+        }
+        if !e.hot_reload_recorded && !self.rollback_watched_procs.is_empty() {
+            self.record_hot_reload_error(ty, name, &e.msg);
+        }
         // The caller already excluded DM try/catch. Count once before world/Error
         // can consume the exception or emit a multi-line diagnostic.
         if !self.standby_mode {crate::metrics::global().inc_runtime_errors();}

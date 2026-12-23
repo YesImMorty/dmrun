@@ -5092,6 +5092,7 @@ var/global/G_HOT = 42
                 ty,
                 name: name.to_owned(),
                 is_static,
+                is_new: !tree1[ty].vars.contains_key(name),
                 value: tv.value.clone(),
                 decl_type_path: tv.declaration.as_ref().map(|d| d.var_type.type_path.to_vec()),
             }

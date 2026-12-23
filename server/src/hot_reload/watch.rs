@@ -761,6 +761,12 @@ impl Watch {
                             "watch": cfg.watch,
                             "interval_ms": cfg.interval_ms,
                             "watch_client": cfg.watch_client,
+                            "reboot_on_new_vars_in": cfg.reboot_on_new_vars_in,
+                            "reboot_on_structural_vars": cfg.reboot_on_structural_vars,
+                            "post_reload_proc": cfg.post_reload_proc,
+                            "rollback_window_ms": cfg.rollback_window_ms,
+                            "rollback_error_threshold": cfg.rollback_error_threshold,
+                            "rollback_burst_ms": cfg.rollback_burst_ms,
                         }));
                     }
                     continue;

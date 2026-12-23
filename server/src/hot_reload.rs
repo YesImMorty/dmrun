@@ -5,8 +5,10 @@ mod watch;
 
 use crate::compiled_cache::BootHistory;
 use crate::{interp::Vm, net, value::ObjId};
+use anyhow::Context as _;
+use dm::objtree::NodeIndex;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -17,6 +19,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) use dmrun_core::shutdown::{ARM_SIGNAL, SCAN_SIGNAL};
 
+pub(crate) const DEFAULT_POST_RELOAD_PROC: &str = "dmrun_on_hot_reload";
+pub(crate) const DEFAULT_ROLLBACK_WINDOW_MS: u64 = 30_000;
+pub(crate) const DEFAULT_ROLLBACK_ERROR_THRESHOLD: u32 = 50;
+pub(crate) const DEFAULT_ROLLBACK_BURST_MS: u64 = 3_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Diagnostic {
     pub file: String,
@@ -24,6 +31,19 @@ pub(crate) struct Diagnostic {
     pub column: u16,
     pub message: String,
     pub timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RollbackSummary {
+    pub timestamp_ms: u64,
+    pub triggering_proc: String,
+    pub error_count: usize,
+    pub burst_ms: u64,
+    pub threshold: u32,
+    pub error_sample: String,
+    pub rolled_back_procs: usize,
+    pub rolled_back_targets: Vec<String>,
+    pub changed_files: Vec<String>,
 }
 
 pub(crate) fn now_epoch_ms() -> u64 {
@@ -37,6 +57,7 @@ pub(crate) fn now_epoch_ms() -> u64 {
 struct AuditState {
     reload_count: u64,
     failed_reload_count: u64,
+    rollback_count: u64,
     last_reload_ms: Option<f64>,
     last_reload_at_ms: Option<u64>,
     last_changed_files: Vec<String>,
@@ -45,13 +66,279 @@ struct AuditState {
     total_vars_reloaded: u64,
     total_assets_reloaded: u64,
     errors: Vec<Diagnostic>,
+    last_rollback: Option<RollbackSummary>,
+    last_post_reload_hook_error: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+fn deserialize_opt_opt_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(serde::Deserialize::deserialize(deserializer)?))
+}
+
+fn normalize_post_reload_proc(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn normalize_type_patterns(types: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in types {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = if trimmed == "/" {
+                "/".to_owned()
+            } else {
+                let no_trail = trimmed.trim_end_matches('/');
+                if no_trail.is_empty() {
+                    "/".to_owned()
+                } else if no_trail.starts_with('/') {
+                    no_trail.to_owned()
+                } else {
+                    format!("/{no_trail}")
+                }
+            };
+            if !out.contains(&normalized) {
+                out.push(normalized);
+            }
+        }
+    }
+    out
+}
+
+fn matches_reboot_type_pattern(raw_type_path: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let normalized = if raw_type_path.is_empty() || raw_type_path == "/" {
+        "/"
+    } else {
+        raw_type_path.trim_end_matches('/')
+    };
+    patterns.iter().any(|pat| {
+        if pat == "/" {
+            normalized == "/"
+        } else {
+            normalized == pat.as_str()
+                || normalized
+                    .strip_prefix(pat.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    })
+}
+
+fn parse_cli_value_allowing_empty(args: &[String], flag: &str) -> anyhow::Result<Option<String>> {
+    let prefix = format!("{flag}=");
+    let mut found = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == flag {
+            let val = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .with_context(|| format!("{flag} requires a value"))?;
+            found = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            found = Some(val.to_owned());
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+fn parse_cli_list_allowing_empty(
+    args: &[String],
+    flag: &str,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let prefix = format!("{flag}=");
+    let mut found = false;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == flag {
+            let val = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .with_context(|| format!("{flag} requires a value"))?;
+            found = true;
+            out.push(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            found = true;
+            out.push(val.to_owned());
+        }
+        i += 1;
+    }
+    Ok(found.then_some(out))
+}
+
+fn parse_bool_str(name: &str, raw: &str) -> anyhow::Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" | "" => Ok(false),
+        other => anyhow::bail!("{name} requires a boolean value (got '{other}')"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct HotReloadConfig {
     pub watch: bool,
     pub interval_ms: u64,
     pub watch_client: bool,
+    #[serde(default)]
+    pub reboot_on_new_vars_in: Vec<String>,
+    #[serde(default)]
+    pub reboot_on_structural_vars: bool,
+    #[serde(default = "default_post_reload_proc")]
+    pub post_reload_proc: Option<String>,
+    #[serde(default = "default_rollback_window_ms")]
+    pub rollback_window_ms: u64,
+    #[serde(default = "default_rollback_error_threshold")]
+    pub rollback_error_threshold: u32,
+    #[serde(default = "default_rollback_burst_ms")]
+    pub rollback_burst_ms: u64,
+}
+
+fn default_post_reload_proc() -> Option<String> {
+    Some(DEFAULT_POST_RELOAD_PROC.to_owned())
+}
+
+fn default_rollback_window_ms() -> u64 {
+    DEFAULT_ROLLBACK_WINDOW_MS
+}
+
+fn default_rollback_error_threshold() -> u32 {
+    DEFAULT_ROLLBACK_ERROR_THRESHOLD
+}
+
+fn default_rollback_burst_ms() -> u64 {
+    DEFAULT_ROLLBACK_BURST_MS
+}
+
+impl Default for HotReloadConfig {
+    fn default() -> Self {
+        Self {
+            watch: false,
+            interval_ms: 1000,
+            watch_client: true,
+            reboot_on_new_vars_in: Vec::new(),
+            reboot_on_structural_vars: false,
+            post_reload_proc: default_post_reload_proc(),
+            rollback_window_ms: DEFAULT_ROLLBACK_WINDOW_MS,
+            rollback_error_threshold: DEFAULT_ROLLBACK_ERROR_THRESHOLD,
+            rollback_burst_ms: DEFAULT_ROLLBACK_BURST_MS,
+        }
+    }
+}
+
+impl HotReloadConfig {
+    pub fn from_args_and_env(
+        args: &[String],
+        env: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let mut cfg = Self::default();
+        cfg.watch = args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--watch" | "--hot-reload"));
+        if let Some(raw) = parse_cli_value_allowing_empty(args, "--hot-reload-interval")? {
+            let ms = raw
+                .trim()
+                .parse::<u64>()
+                .context("--hot-reload-interval requires milliseconds")?;
+            cfg.interval_ms = ms.clamp(250, 10_000);
+        }
+
+        if let Some(cli_types) = parse_cli_list_allowing_empty(args, "--hot-reload-reboot-types")? {
+            cfg.reboot_on_new_vars_in = normalize_type_patterns(cli_types);
+        } else if let Some(env_types) = env("DMRUN_HOT_RELOAD_REBOOT_TYPES") {
+            cfg.reboot_on_new_vars_in = normalize_type_patterns(vec![env_types]);
+        }
+
+        let mut cli_reboot_on_vars: Option<bool> = None;
+        for arg in args {
+            if arg == "--hot-reload-reboot-on-new-vars" {
+                cli_reboot_on_vars = Some(true);
+            } else if arg == "--no-hot-reload-reboot-on-new-vars" {
+                cli_reboot_on_vars = Some(false);
+            } else if let Some(val) = arg.strip_prefix("--hot-reload-reboot-on-new-vars=") {
+                cli_reboot_on_vars =
+                    Some(parse_bool_str("--hot-reload-reboot-on-new-vars", val)?);
+            }
+        }
+        if let Some(v) = cli_reboot_on_vars {
+            cfg.reboot_on_structural_vars = v;
+        } else if let Some(raw) = env("DMRUN_HOT_RELOAD_REBOOT_ON_NEW_VARS") {
+            cfg.reboot_on_structural_vars =
+                parse_bool_str("DMRUN_HOT_RELOAD_REBOOT_ON_NEW_VARS", &raw)?;
+        }
+
+        if let Some(raw) = parse_cli_value_allowing_empty(args, "--hot-reload-post-proc")? {
+            cfg.post_reload_proc = normalize_post_reload_proc(Some(raw));
+        } else if let Some(raw) = env("DMRUN_HOT_RELOAD_POST_PROC") {
+            cfg.post_reload_proc = normalize_post_reload_proc(Some(raw));
+        }
+
+        if let Some(raw) = parse_cli_value_allowing_empty(args, "--hot-reload-rollback-window-ms")?
+        {
+            cfg.rollback_window_ms = raw
+                .trim()
+                .parse::<u64>()
+                .context("--hot-reload-rollback-window-ms requires non-negative milliseconds")?;
+        } else if let Some(raw) = env("DMRUN_HOT_RELOAD_ROLLBACK_WINDOW_MS") {
+            if !raw.trim().is_empty() {
+                cfg.rollback_window_ms = raw
+                    .trim()
+                    .parse::<u64>()
+                    .context("DMRUN_HOT_RELOAD_ROLLBACK_WINDOW_MS requires non-negative milliseconds")?;
+            }
+        }
+
+        if let Some(raw) = parse_cli_value_allowing_empty(args, "--hot-reload-rollback-threshold")?
+        {
+            cfg.rollback_error_threshold = raw
+                .trim()
+                .parse::<u32>()
+                .context("--hot-reload-rollback-threshold requires a non-negative integer")?;
+        } else if let Some(raw) = env("DMRUN_HOT_RELOAD_ROLLBACK_THRESHOLD") {
+            if !raw.trim().is_empty() {
+                cfg.rollback_error_threshold = raw
+                    .trim()
+                    .parse::<u32>()
+                    .context("DMRUN_HOT_RELOAD_ROLLBACK_THRESHOLD requires a non-negative integer")?;
+            }
+        }
+
+        if let Some(raw) = parse_cli_value_allowing_empty(args, "--hot-reload-rollback-burst-ms")? {
+            cfg.rollback_burst_ms = raw
+                .trim()
+                .parse::<u64>()
+                .context("--hot-reload-rollback-burst-ms requires non-negative milliseconds")?;
+        } else if let Some(raw) = env("DMRUN_HOT_RELOAD_ROLLBACK_BURST_MS") {
+            if !raw.trim().is_empty() {
+                cfg.rollback_burst_ms = raw
+                    .trim()
+                    .parse::<u64>()
+                    .context("DMRUN_HOT_RELOAD_ROLLBACK_BURST_MS requires non-negative milliseconds")?;
+            }
+        }
+
+        Ok(cfg)
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -60,6 +347,13 @@ pub(crate) struct HotReloadConfigPatch {
     pub watch: Option<bool>,
     pub interval_ms: Option<u64>,
     pub watch_client: Option<bool>,
+    pub reboot_on_new_vars_in: Option<Vec<String>>,
+    pub reboot_on_structural_vars: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_opt_opt_string")]
+    pub post_reload_proc: Option<Option<String>>,
+    pub rollback_window_ms: Option<u64>,
+    pub rollback_error_threshold: Option<u32>,
+    pub rollback_burst_ms: Option<u64>,
 }
 
 pub(crate) enum Action {
@@ -79,6 +373,7 @@ pub(crate) struct Admin {
     config: RwLock<HotReloadConfig>,
     armed: AtomicBool,
     needs_reboot_pending: AtomicBool,
+    rollback_guard_active: AtomicBool,
     watched_files: AtomicUsize,
     rsc_rev: AtomicU64,
     skin_rev: AtomicU64,
@@ -117,7 +412,25 @@ impl Admin {
             if let Some(wc) = patch.watch_client {
                 cfg.watch_client = wc;
             }
-            *cfg
+            if let Some(types) = patch.reboot_on_new_vars_in {
+                cfg.reboot_on_new_vars_in = normalize_type_patterns(types);
+            }
+            if let Some(v) = patch.reboot_on_structural_vars {
+                cfg.reboot_on_structural_vars = v;
+            }
+            if let Some(proc_opt) = patch.post_reload_proc {
+                cfg.post_reload_proc = normalize_post_reload_proc(proc_opt);
+            }
+            if let Some(ms) = patch.rollback_window_ms {
+                cfg.rollback_window_ms = ms;
+            }
+            if let Some(threshold) = patch.rollback_error_threshold {
+                cfg.rollback_error_threshold = threshold;
+            }
+            if let Some(ms) = patch.rollback_burst_ms {
+                cfg.rollback_burst_ms = ms;
+            }
+            cfg.clone()
         };
         if next.watch || self.worker.lock().unwrap().is_none() {
             self.start_worker()?;
@@ -142,13 +455,25 @@ impl Admin {
         if self.armed.load(Ordering::Relaxed) {
             status["upgrade_armed"] = true.into();
         }
-        let cfg = *self.config.read().unwrap();
-        let active_errors = self.audit.read().unwrap().errors.len();
+        let cfg = self.config.read().unwrap().clone();
+        let audit = self.audit.read().unwrap();
+        let active_errors = audit.errors.len();
         status["hot_reload"] = json!({
             "watch": cfg.watch,
             "interval_ms": if cfg.watch { Some(cfg.interval_ms) } else { None },
             "configured_interval_ms": cfg.interval_ms,
             "watch_client": cfg.watch_client,
+            "reboot_on_new_vars_in": cfg.reboot_on_new_vars_in,
+            "reboot_on_structural_vars": cfg.reboot_on_structural_vars,
+            "post_reload_proc": cfg.post_reload_proc,
+            "rollback_window_ms": cfg.rollback_window_ms,
+            "rollback_error_threshold": cfg.rollback_error_threshold,
+            "rollback_burst_ms": cfg.rollback_burst_ms,
+            "needs_reboot_pending": self.needs_reboot_pending(),
+            "rollback_guard_active": self.rollback_guard_active.load(Ordering::Relaxed),
+            "rollback_count": audit.rollback_count,
+            "last_rollback": audit.last_rollback,
+            "last_post_reload_hook_error": audit.last_post_reload_hook_error,
             "watched_files": self.watched_files.load(Ordering::Relaxed),
             "active_errors": active_errors,
             "rsc_rev": self.rsc_rev.load(Ordering::Relaxed),
@@ -159,7 +484,7 @@ impl Admin {
     }
 
     pub fn hot_reload_status(&self) -> Value {
-        let cfg = *self.config.read().unwrap();
+        let cfg = self.config.read().unwrap().clone();
         let audit = self.audit.read().unwrap();
         json!({
             "ok": true,
@@ -168,6 +493,17 @@ impl Admin {
             "interval_ms": if cfg.watch { Some(cfg.interval_ms) } else { None },
             "configured_interval_ms": cfg.interval_ms,
             "watch_client": cfg.watch_client,
+            "reboot_on_new_vars_in": cfg.reboot_on_new_vars_in,
+            "reboot_on_structural_vars": cfg.reboot_on_structural_vars,
+            "post_reload_proc": cfg.post_reload_proc,
+            "rollback_window_ms": cfg.rollback_window_ms,
+            "rollback_error_threshold": cfg.rollback_error_threshold,
+            "rollback_burst_ms": cfg.rollback_burst_ms,
+            "needs_reboot_pending": self.needs_reboot_pending(),
+            "rollback_guard_active": self.rollback_guard_active.load(Ordering::Relaxed),
+            "rollback_count": audit.rollback_count,
+            "last_rollback": audit.last_rollback,
+            "last_post_reload_hook_error": audit.last_post_reload_hook_error,
             "watched_files": self.watched_files.load(Ordering::Relaxed),
             "reload_count": audit.reload_count,
             "failed_reload_count": audit.failed_reload_count,
@@ -212,6 +548,8 @@ struct Report {
     needs_reboot: Vec<String>,
     errors: Vec<String>,
     diagnostics: Vec<Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post_reload_hook_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -256,12 +594,188 @@ impl Batch {
     }
 }
 
+#[derive(Default)]
+struct BlockedRollback {
+    procs: HashMap<(NodeIndex, usize, String), &'static dm::objtree::ProcValue>,
+    chains: HashMap<(NodeIndex, String), Vec<&'static dm::objtree::ProcValue>>,
+}
+
+struct RollbackGuard {
+    #[expect(dead_code, reason = "recorded for observability and expiry bounds")]
+    applied_at: Instant,
+    expires_at: Instant,
+    burst_ms: u64,
+    threshold: u32,
+    watched_procs: crate::fast::HashSet<(NodeIndex, &'static str)>,
+    snapshots: Vec<crate::interp::ProcRollbackSnapshot>,
+    rolled_back_targets: Vec<String>,
+    changed_files: Vec<String>,
+    had_hot_vars: bool,
+    structural_commit: Option<Arc<std::sync::atomic::AtomicU8>>,
+    blocked_rollback: BlockedRollback,
+    error_hits: HashMap<(NodeIndex, &'static str), VecDeque<Instant>>,
+}
+
+enum PostReloadTarget {
+    World(String),
+    Global(String),
+}
+
+fn format_proc_target(vm: &Vm, ty: NodeIndex, name: &str) -> String {
+    let owner = vm.type_path(ty).trim_end_matches('/');
+    if owner.is_empty() {
+        format!("/proc/{name}")
+    } else {
+        format!("{owner}/{name}")
+    }
+}
+
+fn resolve_post_reload_target(vm: &Vm, raw: &str) -> Option<PostReloadTarget> {
+    let spec = raw.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let world_has_proc = |name: &str| -> bool {
+        let Some(world_ty) = vm.obj(vm.world).map(|o| o.ty) else {
+            return false;
+        };
+        vm.find_proc(world_ty, name).is_some_and(|(owner, idx)| {
+            vm.active_proc_at(owner, idx, name)
+                .is_some_and(|pv| pv.code.is_some() || !pv.location.is_builtins())
+        })
+    };
+    let global_has_proc = |name: &str| -> bool {
+        vm.sym_opt(name)
+            .is_some_and(|s| vm.root_user_procs.contains_key(&s))
+    };
+
+    if let Some(name) = spec.strip_prefix("/world/proc/") {
+        let name = name.trim_matches('/');
+        return (!name.is_empty() && world_has_proc(name))
+            .then(|| PostReloadTarget::World(name.to_owned()));
+    }
+    if let Some(name) = spec.strip_prefix("/world/") {
+        let name = name.trim_matches('/');
+        return (!name.is_empty() && world_has_proc(name))
+            .then(|| PostReloadTarget::World(name.to_owned()));
+    }
+    if let Some(name) = spec.strip_prefix("/proc/") {
+        let name = name.trim_matches('/');
+        return (!name.is_empty() && global_has_proc(name))
+            .then(|| PostReloadTarget::Global(name.to_owned()));
+    }
+    if let Some(name) = spec.strip_prefix('/') {
+        let name = name.trim_matches('/');
+        if name.is_empty() || name.contains('/') {
+            return None;
+        }
+        if global_has_proc(name) {
+            return Some(PostReloadTarget::Global(name.to_owned()));
+        }
+        if world_has_proc(name) {
+            return Some(PostReloadTarget::World(name.to_owned()));
+        }
+        return None;
+    }
+    world_has_proc(spec).then(|| PostReloadTarget::World(spec.to_owned()))
+}
+
+fn build_post_reload_info(
+    structural_reload: bool,
+    changed_files: &[String],
+    new_vars: &[String],
+    new_procs: &[String],
+    reloaded_procs: &[String],
+) -> crate::value::Value {
+    use crate::value::Value as DmValue;
+    let info = DmValue::list(Vec::new());
+    if let DmValue::List(cell) = &info {
+        let mut list = cell.borrow_mut();
+        let mut put = |k: &str, v: DmValue| {
+            let key = DmValue::str(k);
+            list.put_plain_assoc(&key, v, || {});
+        };
+        put(
+            "structural_reload",
+            DmValue::Num(if structural_reload { 1.0 } else { 0.0 }),
+        );
+        put(
+            "changed_files",
+            DmValue::list(changed_files.iter().map(|s| DmValue::str(s)).collect()),
+        );
+        put(
+            "new_vars",
+            DmValue::list(new_vars.iter().map(|s| DmValue::str(s)).collect()),
+        );
+        put(
+            "new_procs",
+            DmValue::list(new_procs.iter().map(|s| DmValue::str(s)).collect()),
+        );
+        put(
+            "reloaded_procs",
+            DmValue::list(reloaded_procs.iter().map(|s| DmValue::str(s)).collect()),
+        );
+    }
+    info
+}
+
+fn invoke_post_reload_hook(
+    vm: &mut Vm,
+    proc_spec: &str,
+    structural_reload: bool,
+    changed_files: &[String],
+    new_vars: &[String],
+    new_procs: &[String],
+    reloaded_procs: &[String],
+) -> Option<String> {
+    let target = resolve_post_reload_target(vm, proc_spec)?;
+    let info = build_post_reload_info(
+        structural_reload,
+        changed_files,
+        new_vars,
+        new_procs,
+        reloaded_procs,
+    );
+    let prev_capture = vm.post_reload_hook_error.replace(None);
+    let prev_budget = vm.budget;
+    vm.budget = 0;
+    let roots = crate::gc::TemporaryRoots::new(vm);
+    let run_res = vm.run_task(move |vm| {
+        let args = vec![(None, info)];
+        match target {
+            PostReloadTarget::World(name) => {
+                let world = crate::value::Value::Ref(vm.world);
+                vm.call_proc(world, &name, args, crate::value::Value::Null)
+            }
+            PostReloadTarget::Global(name) => {
+                let mut frame = crate::interp::Frame::new(
+                    crate::value::Value::Null,
+                    crate::value::Value::Null,
+                );
+                vm.call_global_pub(&mut frame, &name, args)
+            }
+        }
+    });
+    drop(roots);
+    vm.budget = prev_budget;
+    let captured_runtime_err = vm.post_reload_hook_error.take().flatten();
+    vm.post_reload_hook_error = prev_capture;
+
+    match (run_res, captured_runtime_err) {
+        (Some(Err(err)), _) => Some(err.msg),
+        (_, Some(msg)) => Some(msg),
+        _ => None,
+    }
+}
+
 pub(crate) struct Runtime {
     pub admin: Arc<Admin>,
     incoming: Receiver<(Batch, Option<Reply>)>,
     resumes: HashMap<ObjId, (uuid::Uuid, Instant)>,
     changed_assets: BTreeSet<String>,
     needs_reboot_pending: bool,
+    rollback_guard: Option<RollbackGuard>,
+    blocked_rollback: Option<BlockedRollback>,
 }
 
 impl Runtime {
@@ -272,7 +786,7 @@ impl Runtime {
         defines: &[(String, String)],
         skins: Vec<PathBuf>,
         skin: Option<&Value>,
-        interval: Option<Duration>,
+        mut initial_cfg: HotReloadConfig,
         boot: SystemTime,
     ) -> anyhow::Result<Self> {
         let (commands, requests) = mpsc::sync_channel(16);
@@ -290,11 +804,12 @@ impl Runtime {
                 initial_watched += 1;
             }
         });
-        let initial_cfg = HotReloadConfig {
-            watch: interval.is_some(),
-            interval_ms: interval.map(|d| (d.as_millis() as u64).clamp(250, 10_000)).unwrap_or(1000),
-            watch_client: true,
-        };
+        initial_cfg.interval_ms = initial_cfg.interval_ms.clamp(250, 10_000);
+        initial_cfg.reboot_on_new_vars_in =
+            normalize_type_patterns(initial_cfg.reboot_on_new_vars_in);
+        initial_cfg.post_reload_proc = normalize_post_reload_proc(initial_cfg.post_reload_proc);
+        let start_watching = initial_cfg.watch;
+        let worker_cfg = initial_cfg.clone();
         let admin = Arc::new(Admin {
             commands,
             worker: std::sync::Mutex::new(None),
@@ -306,6 +821,7 @@ impl Runtime {
             ),
             armed: false.into(),
             needs_reboot_pending: false.into(),
+            rollback_guard_active: false.into(),
             watched_files: AtomicUsize::new(initial_watched),
             rsc_rev: 0.into(),
             skin_rev: 0.into(),
@@ -323,10 +839,10 @@ impl Runtime {
             );
             watch::Watch::new(&dme, &files, skins, source, fonts, boot)
                 .with_admin(worker_admin)
-                .run(initial_cfg, requests, world);
+                .run(worker_cfg, requests, world);
         };
         *admin.worker.lock().unwrap() = Some(Box::new(work));
-        if interval.is_some() {
+        if start_watching {
             admin.start_worker()?;
         }
         Ok(Self {
@@ -335,10 +851,116 @@ impl Runtime {
             resumes: HashMap::new(),
             changed_assets: BTreeSet::new(),
             needs_reboot_pending: false,
+            rollback_guard: None,
+            blocked_rollback: None,
         })
     }
 
-    pub(crate) fn reset_round(&mut self){self.resumes.clear();}
+    pub(crate) fn reset_round(&mut self) {
+        self.resumes.clear();
+        if let Some(guard) = self.rollback_guard.take() {
+            if let Some(commit) = guard.structural_commit {
+                commit.store(sources::COMMIT_APPLIED, Ordering::Release);
+            }
+            self.admin
+                .rollback_guard_active
+                .store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn check_rollback_guard(&mut self, vm: &mut Vm) {
+        let Some(guard) = self.rollback_guard.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let hits = vm.take_rollback_error_hits();
+        let burst_window = Duration::from_millis(guard.burst_ms);
+        let threshold = guard.threshold as usize;
+        let mut tripped: Option<(NodeIndex, &'static str, usize, String)> = None;
+
+        for hit in hits {
+            if hit.at > guard.expires_at {
+                continue;
+            }
+            if !guard.watched_procs.contains(&(hit.ty, hit.name)) {
+                continue;
+            }
+            let deque = guard.error_hits.entry((hit.ty, hit.name)).or_default();
+            while deque
+                .front()
+                .is_some_and(|&t| hit.at.saturating_duration_since(t) > burst_window)
+            {
+                deque.pop_front();
+            }
+            deque.push_back(hit.at);
+            if threshold > 0 && deque.len() >= threshold {
+                tripped = Some((hit.ty, hit.name, deque.len(), hit.msg));
+                break;
+            }
+        }
+
+        if let Some((trig_ty, trig_name, error_count, error_sample)) = tripped {
+            let guard = self.rollback_guard.take().unwrap();
+            vm.clear_rollback_watch();
+            self.admin
+                .rollback_guard_active
+                .store(false, Ordering::Relaxed);
+
+            let rolled_back_procs = vm.rollback_procs(guard.snapshots);
+            for id in vm.clients.keys() {
+                vm.send_verbs(*id);
+            }
+            if let Some(commit) = guard.structural_commit {
+                commit.store(
+                    if guard.had_hot_vars {
+                        sources::COMMIT_APPLIED
+                    } else {
+                        sources::COMMIT_REJECTED
+                    },
+                    Ordering::Release,
+                );
+            }
+            self.blocked_rollback = Some(guard.blocked_rollback);
+            self.needs_reboot_pending = true;
+            self.admin.set_needs_reboot_pending(true);
+
+            let triggering_proc = format_proc_target(vm, trig_ty, trig_name);
+            let summary = RollbackSummary {
+                timestamp_ms: now_epoch_ms(),
+                triggering_proc: triggering_proc.clone(),
+                error_count,
+                burst_ms: guard.burst_ms,
+                threshold: guard.threshold,
+                error_sample: error_sample.clone(),
+                rolled_back_procs,
+                rolled_back_targets: guard.rolled_back_targets,
+                changed_files: guard.changed_files,
+            };
+            eprintln!(
+                "[reload] CIRCUIT BREAKER: rolled back {} proc(s) after {} runtime errors in {} within {}ms (sample: {})",
+                summary.rolled_back_procs,
+                summary.error_count,
+                triggering_proc,
+                summary.burst_ms,
+                error_sample,
+            );
+            let mut audit = self.admin.audit.write().unwrap();
+            audit.rollback_count += 1;
+            audit.last_rollback = Some(summary);
+            return;
+        }
+
+        if now > guard.expires_at {
+            let expired = self.rollback_guard.take().unwrap();
+            if let Some(commit) = expired.structural_commit {
+                commit.store(sources::COMMIT_APPLIED, Ordering::Release);
+            }
+            vm.clear_rollback_watch();
+            self.admin
+                .rollback_guard_active
+                .store(false, Ordering::Relaxed);
+        }
+    }
     pub fn needs_reboot_pending(&self) -> bool {
         self.needs_reboot_pending
     }
@@ -428,9 +1050,12 @@ impl Runtime {
             }
             false
         });
+        // Layer 3: Evaluate active circuit-breaker rollback guard every tick.
+        self.check_rollback_guard(vm);
         let Ok((mut batch, reply)) = self.incoming.try_recv() else {
             return;
         };
+        let cfg = self.admin.config.read().unwrap().clone();
         let report = &mut batch.report;
         let apply_start = batch.started_at.unwrap_or_else(Instant::now);
         report.changed_files = batch.changed_files.into_iter().collect();
@@ -465,6 +1090,38 @@ impl Runtime {
             }
 
             // Phase 1: Atomic pre-validation (zero VM mutations).
+            if let Some(blocked) = &self.blocked_rollback {
+                for (ty, idx, name, value) in &pending_procs {
+                    if blocked
+                        .procs
+                        .get(&(*ty, *idx, (*name).to_owned()))
+                        .is_some_and(|bad| sources::proc_value_eq_no_loc(bad, value))
+                    {
+                        report.needs_reboot.push(format!(
+                            "blocked re-apply of rolled-back proc {}",
+                            format_proc_target(vm, *ty, name)
+                        ));
+                    }
+                }
+                for chain in &pending_chains {
+                    if blocked
+                        .chains
+                        .get(&(chain.ty, chain.name.clone()))
+                        .is_some_and(|bad| {
+                            bad.len() == chain.values.len()
+                                && bad
+                                    .iter()
+                                    .zip(&chain.values)
+                                    .all(|(a, b)| sources::proc_value_eq_no_loc(a, b))
+                        })
+                    {
+                        report.needs_reboot.push(format!(
+                            "blocked re-apply of rolled-back proc {}",
+                            format_proc_target(vm, chain.ty, &chain.name)
+                        ));
+                    }
+                }
+            }
             for (ty, idx, name, value) in &pending_procs {
                 if !vm.can_install_proc(*ty, *idx, name, value) {
                     report.needs_reboot.push(format!(
@@ -483,10 +1140,30 @@ impl Runtime {
                 }
             }
             for var in &batch.hot_vars {
+                let raw_path = vm.type_path(var.ty);
+                let display_owner = raw_path.trim_end_matches('/');
                 if !vm.can_install_hot_var(var) {
                     report.needs_reboot.push(format!(
-                        "incompatible hot var {}/var/{}",
-                        vm.type_path(var.ty).trim_end_matches('/'),
+                        "incompatible hot var {display_owner}/var/{}",
+                        var.name
+                    ));
+                    continue;
+                }
+                // Layer 2: Config-driven structural var gating.
+                if cfg.reboot_on_structural_vars {
+                    let kind_label = if var.is_new {
+                        "new var"
+                    } else {
+                        "structural var"
+                    };
+                    report.needs_reboot.push(format!(
+                        "{kind_label} {display_owner}/var/{} blocked by reboot_on_structural_vars",
+                        var.name
+                    ));
+                }
+                if var.is_new && matches_reboot_type_pattern(raw_path, &cfg.reboot_on_new_vars_in) {
+                    report.needs_reboot.push(format!(
+                        "new var {display_owner}/var/{} blocked by reboot_on_new_vars_in",
                         var.name
                     ));
                 }
@@ -495,21 +1172,54 @@ impl Runtime {
 
         // Phase 2: Atomic apply — only mutate VM when ZERO errors AND ZERO needs_reboot.
         let can_apply = report.errors.is_empty() && report.needs_reboot.is_empty();
+        let had_hot_vars = !batch.hot_vars.is_empty();
+        let mut new_vars_for_hook = Vec::new();
+        let mut new_procs_for_hook = Vec::new();
+        let mut rollback_snapshots = Vec::new();
+        let mut watched_procs = crate::fast::HashSet::default();
+        let mut rolled_back_targets = Vec::new();
+        let mut blocked_rollback_candidate = BlockedRollback::default();
+
         if can_apply {
+            let capture_rollback =
+                cfg.rollback_window_ms > 0 && cfg.rollback_error_threshold > 0;
+            if capture_rollback {
+                let mut seen_snap = crate::fast::HashSet::default();
+                for (ty, _, name, _) in &pending_procs {
+                    let snap = vm.snapshot_proc_for_rollback(*ty, name);
+                    if seen_snap.insert((*ty, snap.name)) {
+                        watched_procs.insert((*ty, snap.name));
+                        rolled_back_targets.push(format_proc_target(vm, *ty, snap.name));
+                        rollback_snapshots.push(snap);
+                    }
+                }
+                for chain in &pending_chains {
+                    let snap = vm.snapshot_proc_for_rollback(chain.ty, &chain.name);
+                    if seen_snap.insert((chain.ty, snap.name)) {
+                        watched_procs.insert((chain.ty, snap.name));
+                        rolled_back_targets.push(format_proc_target(vm, chain.ty, snap.name));
+                        rollback_snapshots.push(snap);
+                    }
+                }
+            }
+
             if !batch.hot_vars.is_empty() {
+                for var in &batch.hot_vars {
+                    let owner = vm.type_path(var.ty).trim_end_matches('/');
+                    new_vars_for_hook.push(format!("{owner}/var/{}", var.name));
+                }
                 report.vars_reloaded = vm.install_hot_vars(batch.hot_vars);
             }
             for (ty, idx, name, value) in pending_procs {
                 if vm.install_proc(ty, idx, name, value) {
+                    if let Some(installed) = vm.active_proc_at(ty, idx, name) {
+                        blocked_rollback_candidate
+                            .procs
+                            .insert((ty, idx, name.to_owned()), installed);
+                    }
                     slot_changed_names.insert(name);
                     report.procs_reloaded += 1;
-                    let owner = vm.type_path(ty).trim_end_matches('/');
-                    let full = if owner.is_empty() {
-                        format!("/proc/{name}")
-                    } else {
-                        format!("{owner}/{name}")
-                    };
-                    report.recompiled_procs.push(full);
+                    report.recompiled_procs.push(format_proc_target(vm, ty, name));
                 } else {
                     report.needs_reboot.push(format!(
                         "incompatible proc slot {}/{name}",
@@ -520,17 +1230,28 @@ impl Runtime {
             for chain in pending_chains {
                 let ty = chain.ty;
                 let name_for_report = chain.name.clone();
+                let new_chain_len = chain.values.len();
+                let prev_chain_len = vm.active_proc_chain_len(ty, &name_for_report);
+                let is_new_proc = prev_chain_len == 0 || new_chain_len > prev_chain_len;
                 if let Some(stable_name) = vm.install_proc_chain(chain) {
+                    if is_new_proc {
+                        let owner = vm.type_path(ty).trim_end_matches('/');
+                        new_procs_for_hook.push(format!("{owner}/proc/{name_for_report}"));
+                    }
+                    let installed_chain: Vec<&'static dm::objtree::ProcValue> = (0..new_chain_len)
+                        .filter_map(|idx| vm.active_proc_at(ty, idx, &name_for_report))
+                        .collect();
+                    if installed_chain.len() == new_chain_len {
+                        blocked_rollback_candidate
+                            .chains
+                            .insert((ty, name_for_report.clone()), installed_chain);
+                    }
                     structural_types.insert(ty);
                     structural_names.insert(stable_name);
                     report.procs_reloaded += 1;
-                    let owner = vm.type_path(ty).trim_end_matches('/');
-                    let full = if owner.is_empty() {
-                        format!("/proc/{name_for_report}")
-                    } else {
-                        format!("{owner}/{name_for_report}")
-                    };
-                    report.recompiled_procs.push(full);
+                    report
+                        .recompiled_procs
+                        .push(format_proc_target(vm, ty, &name_for_report));
                 } else {
                     report.needs_reboot.push(format!(
                         "incompatible proc chain {}/{name_for_report}",
@@ -542,18 +1263,6 @@ impl Runtime {
             report.structural_reload = false;
         }
 
-        if let Some(commit) = batch.structural_commit {
-            let applied = can_apply && report.needs_reboot.is_empty();
-            commit.store(
-                if applied {
-                    sources::COMMIT_APPLIED
-                } else {
-                    sources::COMMIT_REJECTED
-                },
-                Ordering::Release,
-            );
-        }
-
         if !structural_names.is_empty() {
             vm.invalidate_structural_procs(&structural_types, &structural_names);
         }
@@ -563,6 +1272,90 @@ impl Runtime {
         if !structural_names.is_empty() || !slot_changed_names.is_empty() {
             for id in vm.clients.keys() {
                 vm.send_verbs(*id);
+            }
+        }
+
+        let committed_cleanly = can_apply && report.needs_reboot.is_empty();
+        if committed_cleanly
+            && !rollback_snapshots.is_empty()
+            && cfg.rollback_window_ms > 0
+            && cfg.rollback_error_threshold > 0
+        {
+            if let Some(prev_guard) = self.rollback_guard.take() {
+                if let Some(commit) = prev_guard.structural_commit {
+                    commit.store(sources::COMMIT_APPLIED, Ordering::Release);
+                }
+            }
+            if let Some(commit) = &batch.structural_commit {
+                commit.store(
+                    if had_hot_vars {
+                        sources::COMMIT_APPLIED
+                    } else {
+                        sources::COMMIT_APPLIED_GUARDED
+                    },
+                    Ordering::Release,
+                );
+            }
+            let now = Instant::now();
+            vm.set_rollback_watch(watched_procs.iter().copied());
+            self.rollback_guard = Some(RollbackGuard {
+                applied_at: now,
+                expires_at: now + Duration::from_millis(cfg.rollback_window_ms),
+                burst_ms: cfg.rollback_burst_ms,
+                threshold: cfg.rollback_error_threshold,
+                watched_procs,
+                snapshots: rollback_snapshots,
+                rolled_back_targets,
+                changed_files: report.changed_files.clone(),
+                had_hot_vars,
+                structural_commit: batch.structural_commit.take(),
+                blocked_rollback: blocked_rollback_candidate,
+                error_hits: HashMap::new(),
+            });
+            self.admin
+                .rollback_guard_active
+                .store(true, Ordering::Relaxed);
+            self.blocked_rollback = None;
+        } else {
+            if let Some(commit) = batch.structural_commit.take() {
+                commit.store(
+                    if committed_cleanly {
+                        sources::COMMIT_APPLIED
+                    } else {
+                        sources::COMMIT_REJECTED
+                    },
+                    Ordering::Release,
+                );
+            }
+            if committed_cleanly && batch.full_tree_verified {
+                self.blocked_rollback = None;
+            }
+        }
+
+        // Layer 1: Standard post-hot-reload callback hook.
+        if committed_cleanly && (report.procs_reloaded > 0 || report.vars_reloaded > 0) {
+            if let Some(proc_spec) = cfg.post_reload_proc.as_deref() {
+                let mut reloaded_procs = Vec::with_capacity(report.recompiled_procs.len());
+                for target in &report.recompiled_procs {
+                    if !reloaded_procs.contains(target) {
+                        reloaded_procs.push(target.clone());
+                    }
+                }
+                if let Some(hook_err) = invoke_post_reload_hook(
+                    vm,
+                    proc_spec,
+                    report.structural_reload,
+                    &report.changed_files,
+                    &new_vars_for_hook,
+                    &new_procs_for_hook,
+                    &reloaded_procs,
+                ) {
+                    eprintln!("[reload] post-reload hook {proc_spec} error: {hook_err}");
+                    report
+                        .warnings
+                        .push(format!("post-reload hook {proc_spec}: {hook_err}"));
+                    report.post_reload_hook_error = Some(hook_err);
+                }
             }
         }
         if !batch.assets.is_empty() {
@@ -681,6 +1474,9 @@ impl Runtime {
                     audit.recompiled_procs = report.recompiled_procs.clone();
                 }
             }
+            if report.procs_reloaded > 0 || report.vars_reloaded > 0 {
+                audit.last_post_reload_hook_error = report.post_reload_hook_error.clone();
+            }
             if let Some(active) = batch.active_diagnostics {
                 audit.errors = active;
             }
@@ -733,7 +1529,7 @@ mod tests {
             &[],
             vec![],
             None,
-            None,
+            HotReloadConfig::default(),
             SystemTime::now() - Duration::from_secs(1),
         )
         .unwrap();
@@ -1672,5 +2468,767 @@ var/datum/radio/live_radio
             assert_eq!(eval_val(&mut vm), "null+done");
             assert_eq!(eval_val(&mut vm), "null+done");
         }
+    }
+
+    #[test]
+    fn layer1_post_reload_hook_receives_info_and_initializes_tg_global_list_empty() {
+        for vm_enabled in [true, false] {
+            let initial = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/controller/global_vars
+    var/global/list/existing_cache = list()
+var/datum/controller/global_vars/GLOB
+var/last_hook_summary = \"none\"
+/world/New()
+    ..()
+    GLOB = new /datum/controller/global_vars()
+/world/proc/dmrun_on_hot_reload(list/info)
+    var/list/files = info[\"changed_files\"]
+    var/list/nvars = info[\"new_vars\"]
+    var/list/nprocs = info[\"new_procs\"]
+    var/list/rprocs = info[\"reloaded_procs\"]
+    var/prefix = \"/datum/controller/global_vars/proc/InitGlobal\"
+    for(var/p in nprocs)
+        if(findtext(p, prefix) == 1)
+            var/pname = copytext(p, length(\"/datum/controller/global_vars/proc/\") + 1)
+            call(GLOB, pname)()
+    last_hook_summary = \"s=[info[\"structural_reload\"]]|f=[jointext(files, \",\")]|v=[jointext(nvars, \",\")]|np=[jointext(nprocs, \",\")]|rp=[jointext(rprocs, \",\")]\"
+/proc/get_summary()
+    return last_hook_summary
+/proc/use_cache()
+    return \"initial\"
+";
+            let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(initial);
+            vm.vm_enabled = vm_enabled;
+            assert_eq!(eval_global(&mut vm, "get_summary"), "none");
+
+            // Structural reload adding a TG-style GLOBAL_LIST_EMPTY (null default var + InitGlobal* proc).
+            let updated = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/controller/global_vars
+    var/global/list/existing_cache = list()
+/datum/controller/global_vars/var/global/list/i18n_fallback_html_cache
+/datum/controller/global_vars/proc/InitGlobali18n_fallback_html_cache()
+    i18n_fallback_html_cache = list()
+var/datum/controller/global_vars/GLOB
+var/last_hook_summary = \"none\"
+/world/New()
+    ..()
+    GLOB = new /datum/controller/global_vars()
+/world/proc/dmrun_on_hot_reload(list/info)
+    var/list/files = info[\"changed_files\"]
+    var/list/nvars = info[\"new_vars\"]
+    var/list/nprocs = info[\"new_procs\"]
+    var/list/rprocs = info[\"reloaded_procs\"]
+    var/prefix = \"/datum/controller/global_vars/proc/InitGlobal\"
+    for(var/p in nprocs)
+        if(findtext(p, prefix) == 1)
+            var/pname = copytext(p, length(\"/datum/controller/global_vars/proc/\") + 1)
+            call(GLOB, pname)()
+    last_hook_summary = \"s=[info[\"structural_reload\"]]|f=[jointext(files, \",\")]|v=[jointext(nvars, \",\")]|np=[jointext(nprocs, \",\")]|rp=[jointext(rprocs, \",\")]\"
+/proc/get_summary()
+    return last_hook_summary
+/proc/use_cache()
+    GLOB.i18n_fallback_html_cache[\"greeting\"] = \"hello\"
+    return \"[GLOB.i18n_fallback_html_cache[\"greeting\"]]:[GLOB.i18n_fallback_html_cache.len]\"
+";
+            std::fs::write(dir.path().join("game.dm"), updated).unwrap();
+            let r = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(r["ok"], true, "vm={vm_enabled}: {r}");
+            assert_eq!(r["structural_reload"], true, "vm={vm_enabled}: {r}");
+            assert!(r["needs_reboot"].as_array().unwrap().is_empty(), "{r}");
+            assert!(r.get("post_reload_hook_error").is_none(), "{r}");
+
+            let summary = eval_global(&mut vm, "get_summary");
+            assert!(summary.contains("s=1|"), "vm={vm_enabled}: {summary}");
+            assert!(summary.contains("f=game.dm|"), "vm={vm_enabled}: {summary}");
+            assert!(
+                summary.contains("/datum/controller/global_vars/var/i18n_fallback_html_cache"),
+                "vm={vm_enabled}: {summary}"
+            );
+            assert!(
+                summary.contains(
+                    "/datum/controller/global_vars/proc/InitGlobali18n_fallback_html_cache"
+                ),
+                "vm={vm_enabled}: {summary}"
+            );
+            assert!(
+                summary.contains("/proc/use_cache"),
+                "vm={vm_enabled}: {summary}"
+            );
+            // Because dmrun_on_hot_reload ran InitGlobali18n_fallback_html_cache(),
+            // indexing the newly added list works immediately with zero null errors!
+            assert_eq!(eval_global(&mut vm, "use_cache"), "hello:1");
+        }
+
+        // Also test global `/proc/...` hook path AND error isolation inside hook.
+        let hook_err_src = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+var/global_hook_ran = 0
+/proc/custom_global_hook(list/info)
+    global_hook_ran += 1
+    var/list/bad = null
+    return bad[\"boom\"]
+/proc/val()
+    return \"v1\"
+/proc/hook_runs()
+    return \"[global_hook_ran]\"
+";
+        let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(hook_err_src);
+        runtime
+            .admin
+            .configure(HotReloadConfigPatch {
+                post_reload_proc: Some(Some("/proc/custom_global_hook".into())),
+                ..Default::default()
+            })
+            .unwrap();
+        std::fs::write(
+            dir.path().join("game.dm"),
+            hook_err_src.replace("\"v1\"", "\"v2\""),
+        )
+        .unwrap();
+        let r = run_action(
+            &mut runtime,
+            &mut vm,
+            Action::Scan(Some(vec!["game.dm".into()])),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(eval_val(&mut vm), "v2");
+        assert_eq!(eval_global(&mut vm, "hook_runs"), "1");
+        assert!(
+            r["post_reload_hook_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "expected hook error recorded in report: {r}"
+        );
+        let status = runtime.admin.hot_reload_status();
+        assert!(
+            status["last_post_reload_hook_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "expected hook error recorded in status: {status}"
+        );
+
+        // Disabling via empty string skips the hook cleanly.
+        runtime
+            .admin
+            .configure(HotReloadConfigPatch {
+                post_reload_proc: Some(Some("".into())),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(runtime.admin.hot_reload_status()["post_reload_proc"], Value::Null);
+        std::fs::write(
+            dir.path().join("game.dm"),
+            hook_err_src.replace("\"v1\"", "\"v3\""),
+        )
+        .unwrap();
+        let r2 = run_action(
+            &mut runtime,
+            &mut vm,
+            Action::Scan(Some(vec!["game.dm".into()])),
+        );
+        assert_eq!(r2["ok"], true, "{r2}");
+        assert_eq!(eval_val(&mut vm), "v3");
+        assert_eq!(eval_global(&mut vm, "hook_runs"), "1");
+        assert!(r2.get("post_reload_hook_error").is_none(), "{r2}");
+    }
+
+    #[test]
+    fn layer2_config_gating_reboot_on_new_vars_in_and_reboot_on_structural_vars() {
+        let base_src = |ver: &str, extra: &str| {
+            format!(
+                "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+/datum/controller/global_vars
+    var/global/base_val = 1
+/datum/controller/global_vars/sub
+/datum/controller/global_vars_other
+/datum/safe_box
+    var/x = 1
+/proc/val()
+    return \"{ver}\"
+{extra}
+"
+            )
+        };
+        let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(&base_src("v1", ""));
+        runtime
+            .admin
+            .configure(HotReloadConfigPatch {
+                reboot_on_new_vars_in: Some(vec!["/datum/controller/global_vars".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Adding a new var on `/datum/controller/global_vars` blocks the ENTIRE batch atomically.
+        std::fs::write(
+            dir.path().join("game.dm"),
+            base_src(
+                "v2_blocked",
+                "/datum/controller/global_vars/var/global/list/new_cache",
+            ),
+        )
+        .unwrap();
+        let r1 = run_action(
+            &mut runtime,
+            &mut vm,
+            Action::Scan(Some(vec!["game.dm".into()])),
+        );
+        assert_eq!(r1["ok"], true, "{r1}");
+        assert_eq!(r1["procs_reloaded"], 0, "{r1}");
+        assert_eq!(r1["vars_reloaded"], 0, "{r1}");
+        assert!(
+            r1["needs_reboot"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str().is_some_and(|m| m.contains("reboot_on_new_vars_in") && m.contains("new_cache"))),
+            "expected reboot_on_new_vars_in reason: {r1}"
+        );
+        assert!(runtime.needs_reboot_pending());
+        assert_eq!(eval_val(&mut vm), "v1");
+
+        // 2. Adding a new var on a SUBTYPE `/datum/controller/global_vars/sub` is ALSO blocked.
+        std::fs::write(
+            dir.path().join("game.dm"),
+            base_src(
+                "v2_sub_blocked",
+                "/datum/controller/global_vars/sub/var/sub_only = 5",
+            ),
+        )
+        .unwrap();
+        let r2 = run_action(
+            &mut runtime,
+            &mut vm,
+            Action::Scan(Some(vec!["game.dm".into()])),
+        );
+        assert_eq!(r2["procs_reloaded"], 0, "{r2}");
+        assert_eq!(r2["vars_reloaded"], 0, "{r2}");
+        assert!(
+            r2["needs_reboot"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str().is_some_and(|m| m.contains("reboot_on_new_vars_in") && m.contains("sub_only"))),
+            "expected subtype match blocked: {r2}"
+        );
+        assert_eq!(eval_val(&mut vm), "v1");
+
+        // 3. Adding a new var on sibling prefix `/datum/controller/global_vars_other` or `/datum/safe_box` IS allowed!
+        std::fs::write(
+            dir.path().join("game.dm"),
+            base_src(
+                "v2_allowed",
+                "/datum/controller/global_vars_other/var/sib = 7\n/datum/safe_box/var/y = 2",
+            ),
+        )
+        .unwrap();
+        let r3 = run_action(
+            &mut runtime,
+            &mut vm,
+            Action::Scan(Some(vec!["game.dm".into()])),
+        );
+        assert_eq!(r3["ok"], true, "{r3}");
+        assert!(r3["needs_reboot"].as_array().unwrap().is_empty(), "{r3}");
+        assert_eq!(r3["vars_reloaded"], 2, "{r3}");
+        assert_eq!(eval_val(&mut vm), "v2_allowed");
+        assert!(!runtime.needs_reboot_pending());
+
+        // 4. Enabling `reboot_on_structural_vars` blocks ANY new var regardless of type.
+        runtime
+            .admin
+            .configure(HotReloadConfigPatch {
+                reboot_on_new_vars_in: Some(vec![]),
+                reboot_on_structural_vars: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        std::fs::write(
+            dir.path().join("game.dm"),
+            base_src(
+                "v3_blocked_all",
+                "/datum/controller/global_vars_other/var/sib = 7\n/datum/safe_box/var/y = 2\n/datum/safe_box/var/z = 3",
+            ),
+        )
+        .unwrap();
+        let r4 = run_action(
+            &mut runtime,
+            &mut vm,
+            Action::Scan(Some(vec!["game.dm".into()])),
+        );
+        assert_eq!(r4["procs_reloaded"], 0, "{r4}");
+        assert_eq!(r4["vars_reloaded"], 0, "{r4}");
+        assert!(
+            r4["needs_reboot"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str().is_some_and(|m| m.contains("reboot_on_structural_vars"))),
+            "expected reboot_on_structural_vars reason: {r4}"
+        );
+        assert!(runtime.needs_reboot_pending());
+        assert_eq!(eval_val(&mut vm), "v2_allowed");
+    }
+
+    #[test]
+    fn layer2_config_cli_env_and_http_admin_patch_roundtrip() {
+        // 1. Defaults.
+        let def = HotReloadConfig::from_args_and_env(&[], |_| None).unwrap();
+        assert_eq!(def.reboot_on_new_vars_in, Vec::<String>::new());
+        assert!(!def.reboot_on_structural_vars);
+        assert_eq!(def.post_reload_proc.as_deref(), Some("dmrun_on_hot_reload"));
+        assert_eq!(def.rollback_window_ms, 30_000);
+        assert_eq!(def.rollback_error_threshold, 50);
+        assert_eq!(def.rollback_burst_ms, 3_000);
+
+        // 2. Env vars.
+        let env_map: HashMap<&str, &str> = [
+            ("DMRUN_HOT_RELOAD_REBOOT_TYPES", "/datum/controller/global_vars, /datum/subsystem/"),
+            ("DMRUN_HOT_RELOAD_REBOOT_ON_NEW_VARS", "true"),
+            ("DMRUN_HOT_RELOAD_POST_PROC", "/proc/my_hook"),
+            ("DMRUN_HOT_RELOAD_ROLLBACK_WINDOW_MS", "45000"),
+            ("DMRUN_HOT_RELOAD_ROLLBACK_THRESHOLD", "25"),
+            ("DMRUN_HOT_RELOAD_ROLLBACK_BURST_MS", "5000"),
+        ]
+        .into_iter()
+        .collect();
+        let from_env =
+            HotReloadConfig::from_args_and_env(&[], |k| env_map.get(k).map(|s| (*s).to_owned()))
+                .unwrap();
+        assert_eq!(
+            from_env.reboot_on_new_vars_in,
+            vec!["/datum/controller/global_vars", "/datum/subsystem"]
+        );
+        assert!(from_env.reboot_on_structural_vars);
+        assert_eq!(from_env.post_reload_proc.as_deref(), Some("/proc/my_hook"));
+        assert_eq!(from_env.rollback_window_ms, 45_000);
+        assert_eq!(from_env.rollback_error_threshold, 25);
+        assert_eq!(from_env.rollback_burst_ms, 5_000);
+
+        // 3. CLI overrides env (including empty `--hot-reload-post-proc ""` disabling hook).
+        let cli_args: Vec<String> = vec![
+            "--hot-reload",
+            "--hot-reload-interval",
+            "500",
+            "--hot-reload-reboot-types",
+            "/datum/a,/datum/b",
+            "--no-hot-reload-reboot-on-new-vars",
+            "--hot-reload-post-proc",
+            "",
+            "--hot-reload-rollback-window-ms",
+            "0",
+            "--hot-reload-rollback-threshold",
+            "10",
+            "--hot-reload-rollback-burst-ms",
+            "1500",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let from_cli = HotReloadConfig::from_args_and_env(&cli_args, |k| {
+            env_map.get(k).map(|s| (*s).to_owned())
+        })
+        .unwrap();
+        assert!(from_cli.watch);
+        assert_eq!(from_cli.interval_ms, 500);
+        assert_eq!(from_cli.reboot_on_new_vars_in, vec!["/datum/a", "/datum/b"]);
+        assert!(!from_cli.reboot_on_structural_vars);
+        assert_eq!(from_cli.post_reload_proc, None);
+        assert_eq!(from_cli.rollback_window_ms, 0);
+        assert_eq!(from_cli.rollback_error_threshold, 10);
+        assert_eq!(from_cli.rollback_burst_ms, 1500);
+
+        // 4. HTTP POST /admin/hot-reload/config patch roundtrip.
+        let src = "/world\n    maxx = 2\n    maxy = 2\n    maxz = 1\n/proc/val()\n    return \"v1\"\n";
+        let (_dir, _dme, _vm, runtime, _sockets) = setup_world(src);
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = listener.server_addr().to_ip().unwrap();
+        let admin = runtime.admin.clone();
+        let http = std::thread::spawn(move || {
+            for req in listener.incoming_requests().take(2) {
+                crate::net::admin_serve_for_test(req, Some(admin.clone()));
+            }
+        });
+        let bearer = crate::settings::env_var("DMRUN_ADMIN_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|t| format!("Bearer {t}"));
+        let mut req = ureq::post(&format!("http://{addr}/admin/hot-reload/config"));
+        if let Some(auth) = bearer.as_deref() {
+            req = req.set("Authorization", auth);
+        }
+        let body = req
+            .send_string(
+                r#"{
+                    "reboot_on_new_vars_in": ["/datum/controller/global_vars"],
+                    "reboot_on_structural_vars": true,
+                    "post_reload_proc": "custom_hook",
+                    "rollback_window_ms": 15000,
+                    "rollback_error_threshold": 12,
+                    "rollback_burst_ms": 2000
+                }"#,
+            )
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let patched: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            patched["reboot_on_new_vars_in"],
+            json!(["/datum/controller/global_vars"])
+        );
+        assert_eq!(patched["reboot_on_structural_vars"], true);
+        assert_eq!(patched["post_reload_proc"], "custom_hook");
+        assert_eq!(patched["rollback_window_ms"], 15_000);
+        assert_eq!(patched["rollback_error_threshold"], 12);
+        assert_eq!(patched["rollback_burst_ms"], 2_000);
+
+        // Partial patch omitting `post_reload_proc` preserves it; setting null clears it.
+        let mut req2 = ureq::post(&format!("http://{addr}/admin/hot-reload/config"));
+        if let Some(auth) = bearer.as_deref() {
+            req2 = req2.set("Authorization", auth);
+        }
+        let body2 = req2
+            .send_string(r#"{"post_reload_proc": null}"#)
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let patched2: Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(patched2["post_reload_proc"], Value::Null);
+        assert_eq!(patched2["rollback_error_threshold"], 12);
+        http.join().unwrap();
+    }
+
+    #[test]
+    fn layer3_circuit_breaker_rolls_back_broken_proc_and_blocks_reapply_until_edited() {
+        for vm_enabled in [true, false] {
+            let make_src = |ver: &str, body: &str| {
+                format!(
+                    "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+var/list/good_cache = list(\"k\" = \"ok-v1\")
+/proc/val()
+    return \"{ver}\"
+/proc/read_cache(key)
+{body}
+"
+                )
+            };
+            let good_body = "    return good_cache[key]";
+            let broken_body = "    var/list/uninit = null\n    return uninit[key]";
+            let (dir, _dme, mut vm, mut runtime, _sockets) =
+                setup_world(&make_src("v1", good_body));
+            vm.vm_enabled = vm_enabled;
+            runtime
+                .admin
+                .configure(HotReloadConfigPatch {
+                    rollback_window_ms: Some(30_000),
+                    rollback_error_threshold: Some(10),
+                    rollback_burst_ms: Some(3_000),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            assert_eq!(eval_val(&mut vm), "v1");
+            assert_eq!(
+                eval_global_args(&mut vm, "read_cache", vec![crate::value::Value::str("k")]),
+                "ok-v1"
+            );
+            // Establish initial file-stamp baseline (matching `--watch` startup).
+            let _ = run_action(&mut runtime, &mut vm, Action::Scan(None));
+
+            // 1. Hot-reload broken `read_cache` alongside edited `val`.
+            std::fs::write(
+                dir.path().join("game.dm"),
+                make_src("v2_broken", broken_body),
+            )
+            .unwrap();
+            let r1 = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(r1["ok"], true, "vm={vm_enabled}: {r1}");
+            assert_eq!(r1["procs_reloaded"], 2, "vm={vm_enabled}: {r1}");
+            assert_eq!(eval_val(&mut vm), "v2_broken");
+            assert_eq!(
+                runtime.admin.hot_reload_status()["rollback_guard_active"],
+                true
+            );
+
+            let conns = crate::fast::HashMap::default();
+            let call_read_cache = |vm: &mut Vm| {
+                let mut frame = crate::interp::Frame::new(
+                    crate::value::Value::Null,
+                    crate::value::Value::Null,
+                );
+                let _ = vm.call_global_pub(
+                    &mut frame,
+                    "read_cache",
+                    vec![(None, crate::value::Value::str("k"))],
+                );
+            };
+
+            // 2. 9 runtime errors (< threshold 10) must NOT trip the circuit breaker yet.
+            for _ in 0..9 {
+                call_read_cache(&mut vm);
+            }
+            runtime.tick(&mut vm, &conns);
+            assert_eq!(eval_val(&mut vm), "v2_broken");
+            assert_eq!(runtime.admin.hot_reload_status()["rollback_count"], 0);
+
+            // 3. 10th runtime error within burst window trips CIRCUIT BREAKER ROLLBACK!
+            call_read_cache(&mut vm);
+            runtime.tick(&mut vm, &conns);
+
+            // BOTH `read_cache` AND sibling `val` are atomically restored to v1!
+            assert_eq!(eval_val(&mut vm), "v1", "vm={vm_enabled}: expected val rolled back");
+            assert_eq!(
+                eval_global_args(&mut vm, "read_cache", vec![crate::value::Value::str("k")]),
+                "ok-v1",
+                "vm={vm_enabled}: expected read_cache rolled back"
+            );
+            assert!(runtime.needs_reboot_pending());
+
+            let status = runtime.admin.hot_reload_status();
+            assert_eq!(status["rollback_guard_active"], false);
+            assert_eq!(status["rollback_count"], 1);
+            assert_eq!(status["needs_reboot_pending"], true);
+            let last_rb = &status["last_rollback"];
+            assert!(last_rb["timestamp_ms"].as_u64().unwrap() > 0, "{last_rb}");
+            assert_eq!(last_rb["triggering_proc"], "/proc/read_cache", "{last_rb}");
+            assert_eq!(last_rb["error_count"], 10, "{last_rb}");
+            assert_eq!(last_rb["rolled_back_procs"], 2, "{last_rb}");
+            assert!(
+                !last_rb["error_sample"].as_str().unwrap_or("").is_empty(),
+                "{last_rb}"
+            );
+
+            // 4. Subsequent scans (automatic watcher poll, manual full scan, AND explicit scan)
+            //    WITHOUT modifying the broken file must NOT loop-reapply it!
+            let reload_count_after_rb = status["reload_count"].as_u64().unwrap();
+            runtime
+                .admin
+                .configure(HotReloadConfigPatch {
+                    watch: Some(true),
+                    interval_ms: Some(250),
+                    ..Default::default()
+                })
+                .unwrap();
+            let poll_until = Instant::now() + Duration::from_millis(320);
+            while Instant::now() < poll_until {
+                runtime.tick(&mut vm, &conns);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            runtime
+                .admin
+                .configure(HotReloadConfigPatch {
+                    watch: Some(false),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(eval_val(&mut vm), "v1", "vm={vm_enabled}: automatic watcher must not reapply rolled-back file");
+            assert_eq!(
+                runtime.admin.hot_reload_status()["reload_count"].as_u64().unwrap(),
+                reload_count_after_rb
+            );
+            assert_eq!(runtime.admin.hot_reload_status()["rollback_count"], 1);
+
+            let rescan_full = run_action(&mut runtime, &mut vm, Action::Scan(None));
+            assert_eq!(rescan_full["procs_reloaded"], 0, "vm={vm_enabled}: {rescan_full}");
+            assert_eq!(eval_val(&mut vm), "v1");
+
+            let rescan_explicit = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(
+                rescan_explicit["procs_reloaded"], 0,
+                "vm={vm_enabled}: {rescan_explicit}"
+            );
+            assert_eq!(eval_val(&mut vm), "v1");
+
+            // 5. Fixing `game.dm` to working `v3` reloads cleanly and clears `needs_reboot_pending`!
+            let v3_body = "    return \"fixed-[good_cache[key]]\"";
+            std::fs::write(dir.path().join("game.dm"), make_src("v3", v3_body)).unwrap();
+            let fixed = run_action(&mut runtime, &mut vm, Action::Scan(None));
+            assert_eq!(fixed["ok"], true, "vm={vm_enabled}: {fixed}");
+            assert!(
+                fixed["needs_reboot"].as_array().unwrap().is_empty(),
+                "vm={vm_enabled}: {fixed}"
+            );
+            assert_eq!(eval_val(&mut vm), "v3");
+            assert_eq!(
+                eval_global_args(&mut vm, "read_cache", vec![crate::value::Value::str("k")]),
+                "fixed-ok-v1"
+            );
+            assert!(!runtime.needs_reboot_pending());
+
+            // 6. Rollback guard expires cleanly once `rollback_window_ms` elapses.
+            runtime
+                .admin
+                .configure(HotReloadConfigPatch {
+                    rollback_window_ms: Some(40),
+                    rollback_error_threshold: Some(3),
+                    ..Default::default()
+                })
+                .unwrap();
+            std::fs::write(
+                dir.path().join("game.dm"),
+                make_src("v4_late_errors", broken_body),
+            )
+            .unwrap();
+            let r4 = run_action(
+                &mut runtime,
+                &mut vm,
+                Action::Scan(Some(vec!["game.dm".into()])),
+            );
+            assert_eq!(r4["ok"], true, "vm={vm_enabled}: {r4}");
+            assert_eq!(
+                runtime.admin.hot_reload_status()["rollback_guard_active"],
+                true
+            );
+            std::thread::sleep(Duration::from_millis(60));
+            runtime.tick(&mut vm, &conns);
+            assert_eq!(
+                runtime.admin.hot_reload_status()["rollback_guard_active"],
+                false
+            );
+            for _ in 0..5 {
+                call_read_cache(&mut vm);
+            }
+            runtime.tick(&mut vm, &conns);
+            assert_eq!(eval_val(&mut vm), "v4_late_errors");
+            assert_eq!(runtime.admin.hot_reload_status()["rollback_count"], 1);
+        }
+    }
+
+    #[test]
+    fn layer3_circuit_breaker_rolls_back_structural_override_with_world_error_and_callstack() {
+        let initial = "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+var/world_errors_seen = 0
+/world/Error(exception/E)
+    world_errors_seen += 1
+/datum/animal
+/datum/animal/proc/speak()
+    return \"base\"
+/datum/animal/dog
+var/datum/animal/dog/pet
+/world/New()
+    ..()
+    pet = new /datum/animal/dog()
+/proc/unmodified_helper(list/L)
+    return L[\"key\"]
+/proc/dispatch_pet()
+    return pet.speak()
+/proc/call_via_helper()
+    return unmodified_helper(list(\"key\" = \"good\"))
+";
+        let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(initial);
+        vm.vm_enabled = true;
+        runtime
+            .admin
+            .configure(HotReloadConfigPatch {
+                rollback_window_ms: Some(30_000),
+                rollback_error_threshold: Some(5),
+                rollback_burst_ms: Some(3_000),
+                ..Default::default()
+            })
+            .unwrap();
+        // Warm CallIC on dispatch_pet before reload.
+        assert_eq!(eval_global(&mut vm, "dispatch_pet"), "base");
+        assert_eq!(eval_global(&mut vm, "call_via_helper"), "good");
+
+        // 1. Structural reload adds a brand-new subtype override `/datum/animal/dog/speak()`
+        //    that throws runtime errors (even though `/world/Error()` intercepts them!).
+        let with_broken_override = format!(
+            "{initial}\n/datum/animal/dog/speak()\n    var/list/bad = null\n    return bad[\"x\"]\n"
+        );
+        std::fs::write(dir.path().join("game.dm"), with_broken_override).unwrap();
+        let r1 = run_action(
+            &mut runtime,
+            &mut vm,
+            Action::Scan(Some(vec!["game.dm".into()])),
+        );
+        assert_eq!(r1["ok"], true, "{r1}");
+        assert_eq!(r1["structural_reload"], true, "{r1}");
+        assert_eq!(eval_global(&mut vm, "dispatch_pet"), "");
+        for _ in 0..4 {
+            let _ = eval_global(&mut vm, "dispatch_pet");
+        }
+        let conns = crate::fast::HashMap::default();
+        runtime.tick(&mut vm, &conns);
+
+        // New override must be removed and CallIC/method_layout invalidated back to `/datum/animal/proc/speak()`!
+        assert_eq!(eval_global(&mut vm, "dispatch_pet"), "base");
+        let st1 = runtime.admin.hot_reload_status();
+        assert_eq!(st1["rollback_count"], 1);
+        assert_eq!(
+            st1["last_rollback"]["triggering_proc"],
+            "/datum/animal/dog/speak"
+        );
+
+        // 2. Indirect error in unmodified helper attributed via call stack to reloaded `call_via_helper`.
+        let with_broken_caller = initial.replace(
+            "return unmodified_helper(list(\"key\" = \"good\"))",
+            "return unmodified_helper(null)",
+        );
+        std::fs::write(dir.path().join("game.dm"), with_broken_caller).unwrap();
+        let r2 = run_action(&mut runtime, &mut vm, Action::Scan(None));
+        assert_eq!(r2["ok"], true, "{r2}");
+        assert!(r2["needs_reboot"].as_array().unwrap().is_empty(), "{r2}");
+        for _ in 0..5 {
+            let _ = eval_global(&mut vm, "call_via_helper");
+        }
+        runtime.tick(&mut vm, &conns);
+        assert_eq!(eval_global(&mut vm, "call_via_helper"), "good");
+        let st2 = runtime.admin.hot_reload_status();
+        assert_eq!(st2["rollback_count"], 2);
+        assert_eq!(
+            st2["last_rollback"]["triggering_proc"],
+            "/proc/call_via_helper"
+        );
+
+        // 3. Disabling rollback (`rollback_window_ms = 0`) leaves rollback_guard_active = false.
+        runtime
+            .admin
+            .configure(HotReloadConfigPatch {
+                rollback_window_ms: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        let clean_edit = initial.replace("return \"base\"", "return \"base-v2\"");
+        std::fs::write(dir.path().join("game.dm"), clean_edit).unwrap();
+        let r3 = run_action(&mut runtime, &mut vm, Action::Scan(None));
+        assert_eq!(r3["ok"], true, "{r3}");
+        assert_eq!(eval_global(&mut vm, "dispatch_pet"), "base-v2");
+        assert_eq!(
+            runtime.admin.hot_reload_status()["rollback_guard_active"],
+            false
+        );
     }
 }
