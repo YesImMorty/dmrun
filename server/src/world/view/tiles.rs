@@ -92,6 +92,8 @@ struct TileDrawnSlot {
     z: i32,
     has_omitted: bool,
     flat_valid: bool,
+    see_min: f32,
+    see_max_excl: f32,
     flat_interned_epoch: std::cell::Cell<u64>,
     flat_lists: Vec<Rc<std::cell::Cell<bool>>>,
     flat_children: Vec<(ObjId, proof::Stamp)>,
@@ -112,6 +114,8 @@ impl TileDrawnSlot {
             z: 0,
             has_omitted: false,
             flat_valid: false,
+            see_min: f32::NEG_INFINITY,
+            see_max_excl: f32::INFINITY,
             flat_interned_epoch: std::cell::Cell::new(0),
             flat_lists: Vec::new(),
             flat_children: Vec::new(),
@@ -146,6 +150,14 @@ impl Tile {
     #[inline]
     pub fn drawn_has_omitted(&self) -> bool {
         self.slots[usize::from(self.last_slot)].has_omitted
+    }
+
+    /// Exact `[see_min, see_max_excl)` interval of `see_invisible` values for which
+    /// this tile's most recently drawn slot yields the exact same visible atom set.
+    #[inline]
+    pub fn see_bounds(&self) -> (f32, f32) {
+        let slot = &self.slots[usize::from(self.last_slot)];
+        (slot.see_min, slot.see_max_excl)
     }
 
     /// Expose flat dependency vectors when this tile's most recently drawn slot
@@ -271,9 +283,17 @@ impl Tile {
         slot.flat_interned.clear();
         slot.flat_icon_resources.clear();
         let mut flat_ok = true;
+        let mut see_min = f32::NEG_INFINITY;
+        let mut see_max_excl = f32::INFINITY;
         let mut hint_cursor = 0usize;
         for a in &mut self.atoms {
-            if a.invisibility < 101.0 && (a.invisibility <= 0.0 || a.invisibility <= see) {
+            if a.invisibility >= 101.0 {
+                continue;
+            }
+            if a.invisibility <= 0.0 || a.invisibility <= see {
+                if a.invisibility > 0.0 && a.invisibility > see_min {
+                    see_min = a.invisibility;
+                }
                 let external_hint = if a.row.is_none() {
                     old_tile_rows.and_then(|rows| {
                         if let Some(h) = rows.get(hint_cursor).filter(|h| h.id == a.id) {
@@ -351,6 +371,8 @@ impl Tile {
                     flat_ok = false;
                     has_unwitnessed_omitted = true;
                 }
+            } else if a.invisibility < see_max_excl {
+                see_max_excl = a.invisibility;
             }
         }
         if slot.drawn.len() != idx {
@@ -362,6 +384,8 @@ impl Tile {
         slot.key = Some(key);
         slot.icon_size = icon_size;
         slot.z = z;
+        slot.see_min = see_min;
+        slot.see_max_excl = see_max_excl;
         slot.has_omitted = has_unwitnessed_omitted || (!flat_ok && had_any_omitted);
         if !flat_ok {
             slot.flat_lists.clear();

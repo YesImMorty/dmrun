@@ -169,6 +169,7 @@ impl LosJob {
     }
 }
 
+#[cfg(test)]
 pub(super) fn run_los_jobs(pool: &rayon::ThreadPool, jobs: &mut [LosJob]) {
     if jobs.len() >= 2 {
         pool.install(|| {
@@ -179,6 +180,322 @@ pub(super) fn run_los_jobs(pool: &rayon::ThreadPool, jobs: &mut [LosJob]) {
             job.compute();
         }
     }
+}
+
+/// Compact read-only snapshot of one `client.images` entry, valid while `client.images`
+/// has not mutated and `img.vars.rev()` matches `img_rev`.
+///
+/// Filtering reads only plain fields on `Obj` (`birth`, `kind`, `loc`, `has_vis_locs`,
+/// `xyz`, `vars.rev()`) and never touches `VarLayout::hints` or any `RefCell`, making it
+/// both fast on 1 thread and completely data-race-free across Rayon workers.
+#[derive(Clone, Copy)]
+pub(super) struct CachedClientImage {
+    pub img: ObjId,
+    pub img_birth: ObjId,
+    pub img_rev: u32,
+    pub loc: ObjId,
+    pub loc_birth: ObjId,
+    pub loc_rev: u32,
+    /// Bit 0: `img.invisibility > 100.0`
+    /// Bit 1: `loc_has_own_screen_loc` (turf: `get_own_sym(SCREEN_LOC).is_some()`,
+    ///        movable: `matches!(get_own_sym(SCREEN_LOC), Some(Text(t)) if !t.is_empty())`)
+    /// Bit 2: `loc_has_any_screen_loc` (movable: `matches!(get_sym(SCREEN_LOC), Some(Text(t)) if !t.is_empty())`)
+    pub flags: u8,
+}
+
+impl CachedClientImage {
+    pub const FLAG_ABSTRACT_INVIS: u8 = 1 << 0;
+    pub const FLAG_OWN_SCREEN_LOC: u8 = 1 << 1;
+    pub const FLAG_ANY_SCREEN_LOC: u8 = 1 << 2;
+}
+
+/// Exact-order result element from read-only `client.images` spatial pre-filtering.
+#[derive(Clone, Copy)]
+pub(super) enum ImageFilterItem {
+    Kept { img: ObjId, loc: ObjId, has_vis_locs: bool },
+    NeedsRefresh(usize),
+}
+
+/// Strict read-only spatial filter over `CachedClientImage` entries.
+/// Emits `ImageFilterItem`s in exact original list order without ever touching `VarLayout`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_cached_images_readonly(
+    vm: &Vm,
+    entries: &[CachedClientImage],
+    z: i32,
+    left: i32,
+    right: i32,
+    bottom: i32,
+    top: i32,
+    has_multi_world: bool,
+    out: &mut Vec<ImageFilterItem>,
+) {
+    out.clear();
+    let x_lo = left - 1;
+    let x_hi = right + 1;
+    let y_lo = bottom - 1;
+    let y_hi = top + 1;
+    for (idx, e) in entries.iter().enumerate() {
+        let Some(img_obj) = vm.obj(e.img) else {
+            continue;
+        };
+        if img_obj.birth != e.img_birth || img_obj.vars.rev() != e.img_rev {
+            out.push(ImageFilterItem::NeedsRefresh(idx));
+            continue;
+        }
+        if (e.flags & CachedClientImage::FLAG_ABSTRACT_INVIS) != 0 || e.loc.0 == 0 {
+            continue;
+        }
+        let Some(loc_obj) = vm.obj(e.loc) else {
+            continue;
+        };
+        if loc_obj.birth != e.loc_birth {
+            out.push(ImageFilterItem::NeedsRefresh(idx));
+            continue;
+        }
+        let has_vis_locs = loc_obj.has_vis_locs;
+        match loc_obj.kind {
+            Kind::Turf => {
+                if (e.flags & CachedClientImage::FLAG_OWN_SCREEN_LOC) == 0 {
+                    let (lx, ly, lz) = loc_obj.xyz;
+                    if lz != z || lx < x_lo || lx > x_hi || ly < y_lo || ly > y_hi {
+                        if loc_obj.vars.rev() == e.loc_rev {
+                            continue;
+                        }
+                        out.push(ImageFilterItem::NeedsRefresh(idx));
+                        continue;
+                    }
+                } else if loc_obj.vars.rev() != e.loc_rev {
+                    out.push(ImageFilterItem::NeedsRefresh(idx));
+                    continue;
+                }
+            }
+            k if k.is_movable() => {
+                if !has_vis_locs {
+                    match loc_obj.loc.and_then(|lid| vm.obj(lid)) {
+                        Some(parent) if parent.kind == Kind::Turf => {
+                            let (lx, ly, lz) = parent.xyz;
+                            let out_of_rect = lz != z
+                                || ((lx < x_lo || lx > x_hi || ly < y_lo || ly > y_hi)
+                                    && (!has_multi_world || !vm.ext.bound_locs.contains_key(&e.loc)));
+                            if out_of_rect {
+                                if loc_obj.vars.rev() != e.loc_rev {
+                                    out.push(ImageFilterItem::NeedsRefresh(idx));
+                                    continue;
+                                }
+                                if (e.flags & CachedClientImage::FLAG_OWN_SCREEN_LOC) == 0 {
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => {
+                            if loc_obj.vars.rev() != e.loc_rev {
+                                out.push(ImageFilterItem::NeedsRefresh(idx));
+                                continue;
+                            }
+                            if (e.flags & CachedClientImage::FLAG_ANY_SCREEN_LOC) == 0 {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                if !has_vis_locs {
+                    continue;
+                }
+            }
+        }
+        out.push(ImageFilterItem::Kept {
+            img: e.img,
+            loc: e.loc,
+            has_vis_locs,
+        });
+    }
+}
+
+/// Self-contained per-client `client.images` spatial pre-filter job for Pre-Phase workers.
+pub(super) struct ImageFilterJob {
+    pub client_idx: usize,
+    entries_ptr: *const CachedClientImage,
+    entries_len: usize,
+    pub z: i32,
+    pub left: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub top: i32,
+    pub has_multi_world: bool,
+    pub items: Vec<ImageFilterItem>,
+}
+
+// SAFETY: `entries_ptr` points into a `ClientImagesWatch::entries` slice owned by
+// `ClientConn::last_snapshot` on the main thread, which remains live and immutable
+// for the entire synchronous `pool.install` call.
+unsafe impl Send for ImageFilterJob {}
+unsafe impl Sync for ImageFilterJob {}
+
+impl ImageFilterJob {
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn new(
+        client_idx: usize,
+        entries: &[CachedClientImage],
+        z: i32,
+        left: i32,
+        right: i32,
+        bottom: i32,
+        top: i32,
+        has_multi_world: bool,
+        reuse_buf: Vec<ImageFilterItem>,
+    ) -> Self {
+        Self {
+            client_idx,
+            entries_ptr: entries.as_ptr(),
+            entries_len: entries.len(),
+            z,
+            left,
+            right,
+            bottom,
+            top,
+            has_multi_world,
+            items: reuse_buf,
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.entries_len
+    }
+
+    #[inline]
+    unsafe fn run(&mut self, vm: &Vm) {
+        let entries = std::slice::from_raw_parts(self.entries_ptr, self.entries_len);
+        filter_cached_images_readonly(
+            vm,
+            entries,
+            self.z,
+            self.left,
+            self.right,
+            self.bottom,
+            self.top,
+            self.has_multi_world,
+            &mut self.items,
+        );
+    }
+}
+
+struct SyncPtr<T>(*const T);
+
+impl<T> Clone for SyncPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SyncPtr<T> {}
+
+// SAFETY: Scoped strictly to synchronous `pool.install` while the main thread keeps the
+// target live & immutable and workers only read race-free non-interior-mutable fields.
+unsafe impl<T> Send for SyncPtr<T> {}
+unsafe impl<T> Sync for SyncPtr<T> {}
+
+impl<T> SyncPtr<T> {
+    #[inline]
+    unsafe fn as_ref<'a>(&self) -> &'a T {
+        &*self.0
+    }
+}
+
+thread_local! {
+    static PREVAL_SCRATCH: std::cell::RefCell<Vec<proof::Input>> = Default::default();
+}
+
+/// Execute LOS misses, chunk cross-pass validation + dirty-tile discovery, and
+/// `client.images` spatial pre-filtering concurrently inside a single `pool.install`.
+///
+/// SAFETY: `vm` and `multi_turfs` must remain completely immutable on the main thread for
+/// the duration of this call, and all raw slice pointers inside `chunk_jobs` and
+/// `image_jobs` must remain live and immutable until this function returns.
+pub(super) unsafe fn run_prephase_jobs(
+    pool: &rayon::ThreadPool,
+    vm: &Vm,
+    multi_turfs: &crate::fast::HashSet<ObjId>,
+    los_jobs: &mut [LosJob],
+    chunk_jobs: &mut [chunk_fanout::ChunkPrevalJob],
+    image_jobs: &mut [ImageFilterJob],
+) {
+    let total_imgs: usize = image_jobs.iter().map(ImageFilterJob::len).sum();
+    if los_jobs.len() < 2 && chunk_jobs.len() < 4 && total_imgs < 512 {
+        for job in los_jobs {
+            job.compute();
+        }
+        PREVAL_SCRATCH.with_borrow_mut(|scratch| {
+            for job in chunk_jobs {
+                job.run(vm, multi_turfs, scratch);
+            }
+        });
+        for job in image_jobs {
+            job.run(vm);
+        }
+        return;
+    }
+
+    let vm_ptr = SyncPtr(vm as *const Vm);
+    let mt_ptr = SyncPtr(multi_turfs as *const crate::fast::HashSet<ObjId>);
+    pool.install(|| {
+        rayon::join(
+            || {
+                if los_jobs.len() >= 2 {
+                    los_jobs.par_iter_mut().for_each(LosJob::compute);
+                } else {
+                    for job in los_jobs {
+                        job.compute();
+                    }
+                }
+            },
+            || {
+                rayon::join(
+                    || {
+                        if chunk_jobs.len() >= 4 {
+                            let batch = chunk_jobs
+                                .len()
+                                .div_ceil(pool.current_num_threads() * 4)
+                                .clamp(1, 8);
+                            chunk_jobs.par_chunks_mut(batch).for_each(|slice| {
+                                PREVAL_SCRATCH.with_borrow_mut(|scratch| {
+                                    let vm = vm_ptr.as_ref();
+                                    let mt = mt_ptr.as_ref();
+                                    for job in slice {
+                                        job.run(vm, mt, scratch);
+                                    }
+                                });
+                            });
+                        } else {
+                            PREVAL_SCRATCH.with_borrow_mut(|scratch| {
+                                let vm = vm_ptr.as_ref();
+                                let mt = mt_ptr.as_ref();
+                                for job in chunk_jobs {
+                                    job.run(vm, mt, scratch);
+                                }
+                            });
+                        }
+                    },
+                    || {
+                        if image_jobs.len() >= 2 && total_imgs >= 512 {
+                            image_jobs.par_iter_mut().for_each(|job| {
+                                let vm = vm_ptr.as_ref();
+                                job.run(vm);
+                            });
+                        } else {
+                            let vm = vm_ptr.as_ref();
+                            for job in image_jobs {
+                                job.run(vm);
+                            }
+                        }
+                    },
+                );
+            },
+        );
+    });
 }
 
 /// Borrowed read-only bool slice for `sight_shade` / `sight_opaque` during Phase 2.

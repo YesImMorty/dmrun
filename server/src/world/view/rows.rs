@@ -437,6 +437,20 @@ impl Row {
         })
     }
 
+    /// Strict read-only dependency check safe to invoke from parallel pre-validation
+    /// workers without writing any `Cell` fields.
+    #[inline]
+    pub(super) fn world_deps_valid_readonly(
+        &self,
+        vm: &Vm,
+        icon_size: (u16, u16),
+        scratch: &mut Vec<proof::Input>,
+    ) -> bool {
+        self.witness.as_deref().is_some_and(|w| {
+            w.icon_size == icon_size && w.inputs.matches_revision_deps_only_readonly(vm, self.wire.id, scratch)
+        })
+    }
+
     /// Extract flat dependency checks for a tile's drawn rows or HUD rows.
     pub(super) fn extract_flat_deps(
         &self,

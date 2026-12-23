@@ -6,6 +6,7 @@
 //! decoded `browseroutput:update`), status panels (`statbrowser:update` and
 //! legacy `Stat()`), sounds, flicks, and timeline markers.
 use crate::{
+    fast::{HashMap as FastHashMap, HashSet as FastHashSet},
     interp::{sym, Kind, Sym, Vm},
     value::{ObjId, Value},
     world,
@@ -14,11 +15,13 @@ use anyhow::{Context, Result};
 use dmrun_protocol::replay_archive::*;
 use serde_json::{json, Value as Json};
 use std::{
-    cell::RefCell,
+    borrow::Cow,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Seek, Write},
     path::{Path, PathBuf},
+    rc::{Rc, Weak},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::*},
         mpsc::{self, SyncSender},
@@ -539,9 +542,243 @@ pub fn configure(mut cfg: Config, args: &[String], root: &Path) -> Result<Config
     Ok(cfg)
 }
 
+#[derive(Clone, Copy)]
+struct SampleConfig {
+    record_hz: u32,
+    keyframe_secs: u32,
+    include_statpanel: bool,
+    include_inputs: bool,
+}
+
+fn sample_config() -> Option<SampleConfig> {
+    CONFIG_STATE.read().ok().and_then(|g| {
+        let c = g.as_ref()?;
+        Some(SampleConfig {
+            record_hz: c.record_hz,
+            keyframe_secs: c.keyframe_secs,
+            include_statpanel: c.include_statpanel,
+            include_inputs: c.include_inputs,
+        })
+    })
+}
+
 struct Chunk {
     i: (i32, i32, i32),
     rows: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SampleMob {
+    id: u32,
+    name: Arc<str>,
+    x: i32,
+    y: i32,
+    z: i32,
+    key: Option<Arc<str>>,
+    area: Option<Arc<str>>,
+}
+
+impl SampleMob {
+    fn write_json(&self, out: &mut Vec<u8>) -> Result<()> {
+        write!(out, "{{\"id\":{},\"name\":", self.id)?;
+        serde_json::to_writer(&mut *out, self.name.as_ref())?;
+        write!(out, ",\"x\":{},\"y\":{},\"z\":{}", self.x, self.y, self.z)?;
+        if let Some(ref k) = self.key {
+            out.extend_from_slice(b",\"key\":");
+            serde_json::to_writer(&mut *out, k.as_ref())?;
+            out.extend_from_slice(b",\"player\":true");
+        }
+        if let Some(ref a) = self.area {
+            out.extend_from_slice(b",\"area\":");
+            serde_json::to_writer(&mut *out, a.as_ref())?;
+        }
+        out.push(b'}');
+        Ok(())
+    }
+
+    fn to_json(&self) -> Json {
+        let mut obj = serde_json::Map::with_capacity(8);
+        obj.insert("id".into(), self.id.into());
+        obj.insert("name".into(), Json::String(self.name.as_ref().to_owned()));
+        obj.insert("x".into(), self.x.into());
+        obj.insert("y".into(), self.y.into());
+        obj.insert("z".into(), self.z.into());
+        if let Some(ref k) = self.key {
+            obj.insert("key".into(), Json::String(k.as_ref().to_owned()));
+            obj.insert("player".into(), Json::Bool(true));
+        }
+        if let Some(ref a) = self.area {
+            obj.insert("area".into(), Json::String(a.as_ref().to_owned()));
+        }
+        Json::Object(obj)
+    }
+}
+
+struct SampleMobsDelta {
+    upserts: Vec<SampleMob>,
+    removed: Vec<u32>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SampleHeldItem {
+    id: u64,
+    name: Arc<str>,
+    slot: Option<Cow<'static, str>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct SampleMobState {
+    mob_id: u64,
+    health: Option<f64>,
+    stat: Option<i32>,
+    combat_mode: Option<bool>,
+    active_hand: Option<Cow<'static, str>>,
+    held_items: Vec<SampleHeldItem>,
+    pulling: Option<u64>,
+    buckled: Option<u64>,
+}
+
+impl SampleMobState {
+    fn is_empty(&self) -> bool {
+        self.health.is_none()
+            && self.stat.is_none()
+            && self.combat_mode.is_none()
+            && self.active_hand.is_none()
+            && self.held_items.is_empty()
+            && self.pulling.is_none()
+            && self.buckled.is_none()
+    }
+
+    fn write_json(&self, out: &mut Vec<u8>) -> Result<()> {
+        write!(out, "{{\"mob_id\":{}", self.mob_id)?;
+        if let Some(health) = self.health.filter(|h| h.is_finite()) {
+            out.extend_from_slice(b",\"health\":");
+            serde_json::to_writer(&mut *out, &health)?;
+        }
+        if let Some(stat) = self.stat {
+            write!(out, ",\"stat\":{stat}")?;
+        }
+        if let Some(combat_mode) = self.combat_mode {
+            out.extend_from_slice(if combat_mode {
+                b",\"combat_mode\":true"
+            } else {
+                b",\"combat_mode\":false"
+            });
+        }
+        if let Some(ref active_hand) = self.active_hand {
+            if !active_hand.is_empty() {
+                out.extend_from_slice(b",\"active_hand\":");
+                serde_json::to_writer(&mut *out, active_hand.as_ref())?;
+            }
+        }
+        if !self.held_items.is_empty() {
+            out.extend_from_slice(b",\"held_items\":[");
+            for (i, item) in self.held_items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write!(out, "{{\"id\":{},\"name\":", item.id)?;
+                serde_json::to_writer(&mut *out, item.name.as_ref())?;
+                if let Some(ref slot) = item.slot {
+                    if !slot.is_empty() {
+                        out.extend_from_slice(b",\"slot\":");
+                        serde_json::to_writer(&mut *out, slot.as_ref())?;
+                    }
+                }
+                out.push(b'}');
+            }
+            out.push(b']');
+        }
+        if let Some(pulling) = self.pulling {
+            write!(out, ",\"pulling\":{pulling}")?;
+        }
+        if let Some(buckled) = self.buckled {
+            write!(out, ",\"buckled\":{buckled}")?;
+        }
+        out.push(b'}');
+        Ok(())
+    }
+}
+
+struct SamplePlayerHud {
+    mob_id: u64,
+    items: Arc<Vec<ReplayHudItem>>,
+}
+
+fn write_player_hud_json(out: &mut Vec<u8>, huds: &[SamplePlayerHud]) -> Result<()> {
+    out.push(b'[');
+    for (i, hud) in huds.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write!(out, "{{\"mob_id\":{}", hud.mob_id)?;
+        if !hud.items.is_empty() {
+            out.extend_from_slice(b",\"items\":[");
+            for (j, item) in hud.items.iter().enumerate() {
+                if j > 0 {
+                    out.push(b',');
+                }
+                write!(out, "{{\"id\":{},\"name\":", item.id)?;
+                serde_json::to_writer(&mut *out, &item.name)?;
+                out.extend_from_slice(b",\"screen_loc\":");
+                serde_json::to_writer(&mut *out, &item.screen_loc)?;
+                if let Some(ref icon_state) = item.icon_state {
+                    if !icon_state.is_empty() {
+                        out.extend_from_slice(b",\"icon_state\":");
+                        serde_json::to_writer(&mut *out, icon_state)?;
+                    }
+                }
+                out.push(b'}');
+            }
+            out.push(b']');
+        }
+        out.push(b'}');
+    }
+    out.push(b']');
+    Ok(())
+}
+
+struct CachedAreaName {
+    birth: ObjId,
+    visual_rev: u32,
+    name: Option<Arc<str>>,
+}
+
+struct CachedItemName {
+    birth: ObjId,
+    visual_rev: u32,
+    name: Arc<str>,
+}
+
+struct CachedMob {
+    birth: ObjId,
+    visual_rev: u32,
+    name_is_simple: bool,
+    name: Arc<str>,
+    key_node: Option<crate::text::Text>,
+    key: Option<Arc<str>>,
+    area_id: Option<ObjId>,
+    area_birth: ObjId,
+    area_rev: u32,
+    area: Option<Arc<str>>,
+    x: i32,
+    y: i32,
+    z: i32,
+    seen_gen: u64,
+    in_worker: bool,
+}
+
+struct MobCacheCommit {
+    id: u32,
+    entry: CachedMob,
+}
+
+struct CachedClientHud {
+    list: Weak<crate::value::ListCell>,
+    valid: Rc<Cell<bool>>,
+    items: Arc<Vec<ReplayHudItem>>,
+    hash: u64,
+    combat_fallback: Option<bool>,
 }
 
 #[derive(Default)]
@@ -609,12 +846,12 @@ struct Sample {
     tick: u64,
     wt: f32,
     chunks: Vec<Chunk>,
-    mobs: Vec<Json>,
-    mob_states: Vec<Json>,
-    player_hud: Vec<Json>,
+    mobs: SampleMobsDelta,
+    mob_states: Option<Vec<SampleMobState>>,
+    player_hud: Vec<SamplePlayerHud>,
     events: Vec<(&'static str, Json)>,
     inputs: Vec<Json>,
-    statpanels: Option<Json>,
+    statpanels: Option<Arc<str>>,
     z_levels: Option<Vec<ReplayZLevelMeta>>,
 }
 
@@ -625,16 +862,37 @@ struct Capture {
     tx: SyncSender<Sample>,
     terminal: SyncSender<Sample>,
     io: Worker,
-    revisions: HashMap<(i32, i32, i32), u64>,
+    revisions: FastHashMap<(i32, i32, i32), u64>,
+    last_world_dims: (i32, i32, i32),
     row_cache: world::view::ReplayRowCache,
     stat_sym: Option<Sym>,
     telemetry_syms: MobTelemetrySyms,
     hud_sample_seq: u64,
-    last_hud_hashes: HashMap<u32, u64>,
+    last_hud_hashes: FastHashMap<u32, u64>,
+    hud_cache: FastHashMap<ObjId, CachedClientHud>,
+    empty_hud_items: Arc<Vec<ReplayHudItem>>,
+    empty_str: Arc<str>,
+    area_name_cache: FastHashMap<ObjId, CachedAreaName>,
+    item_name_cache: FastHashMap<ObjId, CachedItemName>,
+    mob_cache: FastHashMap<u32, CachedMob>,
+    mob_scan_gen: u64,
+    worker_mob_count: usize,
+    last_mob_states: Vec<SampleMobState>,
+    mob_states_synced: bool,
     active_z: BTreeSet<i32>,
     scan_cursor: usize,
-    player_chunks: HashMap<ObjId, (i32, i32, i32)>,
-    dead: HashSet<u32>,
+    tier1_cursor: (i32, i32, i32),
+    tier2_cursor: (i32, i32, i32),
+    pending_vacated_chunks: VecDeque<(i32, i32, i32)>,
+    player_chunks: FastHashMap<ObjId, (i32, i32, i32)>,
+    scratch_visited: FastHashSet<(i32, i32, i32)>,
+    scratch_tier1: Vec<(i32, i32, i32)>,
+    scratch_tier2: Vec<(i32, i32, i32)>,
+    scratch_next_player_chunks: FastHashMap<ObjId, (i32, i32, i32)>,
+    scratch_player_mob_clients: Vec<(ObjId, ObjId)>,
+    scratch_hud_combat: FastHashMap<ObjId, Option<bool>>,
+    scratch_mob_states: Vec<SampleMobState>,
+    dead: FastHashSet<u32>,
     next: f32,
     key: f32,
     z_levels_captured: bool,
@@ -647,15 +905,17 @@ const HUD_KEYFRAME_EVERY_FRAMES: u64 = 30;
 const MAX_HUD_ITEMS_PER_PLAYER: usize = 96;
 const MAX_TGUI_PARAMS: usize = 8;
 const MAX_TGUI_PARAM_STR_BYTES: usize = 48;
+const MAX_PENDING_VACATED_CHUNKS: usize = 256;
+const TIER1_MIN_CHUNKS_PER_SAMPLE: usize = 3;
 
 thread_local! {
     static CAP: RefCell<Option<Capture>> = const { RefCell::new(None) };
     static EVENTS: RefCell<Vec<(&'static str, Json)>> = const { RefCell::new(Vec::new()) };
     static INPUTS: RefCell<Vec<Json>> = const { RefCell::new(Vec::new()) };
     static CHAT_DEDUP: RefCell<HashSet<(bool, String)>> = RefCell::new(HashSet::new());
-    static LAST_STAT_KEY: RefCell<String> = const { RefCell::new(String::new()) };
-    static LATEST_STAT: RefCell<Option<Json>> = const { RefCell::new(None) };
-    static PENDING_STAT: RefCell<Option<Json>> = const { RefCell::new(None) };
+    static LAST_STAT_KEY: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    static LATEST_STAT: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    static PENDING_STAT: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
     static FINISHING: RefCell<Vec<Worker>> = const { RefCell::new(Vec::new()) };
     static SEALED_UNTIL_ROUND_END: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
 }
@@ -717,16 +977,42 @@ fn marker(kind: &str, label: &str) {
     event("markers", json!({"kind":kind,"label":label,"vis":"public"}));
 }
 
-fn sanitize_input_text(raw: &str, max_chars: usize) -> String {
+fn sanitize_input_text_cow<'a>(raw: &'a str, max_chars: usize) -> Cow<'a, str> {
+    if raw.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        let trimmed = raw.trim();
+        let slice = if trimmed.len() <= max_chars {
+            trimmed
+        } else {
+            &trimmed[..max_chars]
+        };
+        return Cow::Borrowed(slice);
+    }
+    let needs_strip = raw.chars().any(|c| {
+        c.is_control()
+            || c == crate::text::IMPROPER
+            || c == crate::text::PROPER
+            || c == crate::text::LEGACY_ESCAPE
+    });
+    if !needs_strip {
+        let trimmed = raw.trim();
+        let slice = trimmed
+            .char_indices()
+            .nth(max_chars)
+            .map_or(trimmed, |(idx, _)| &trimmed[..idx]);
+        return Cow::Borrowed(slice);
+    }
     let stripped = crate::text::strip_markers(raw);
-    stripped
-        .chars()
-        .filter(|&c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(max_chars)
-        .collect()
+    let cleaned: String = stripped.chars().filter(|&c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let slice = trimmed
+        .char_indices()
+        .nth(max_chars)
+        .map_or(trimmed, |(idx, _)| &trimmed[..idx]);
+    Cow::Owned(slice.to_owned())
+}
+
+fn sanitize_input_text(raw: &str, max_chars: usize) -> String {
+    sanitize_input_text_cow(raw, max_chars).into_owned()
 }
 
 fn is_sensitive_ui_or_admin(raw: &str) -> bool {
@@ -1504,18 +1790,18 @@ pub fn record_stat_panels(active: Option<&str>, panels: Vec<(String, Vec<Json>)>
         "active": chosen_active,
         "panels": filtered,
     });
-    let key = snapshot.to_string();
+    let encoded: Arc<str> = Arc::from(snapshot.to_string());
     let changed = LAST_STAT_KEY.with_borrow_mut(|last| {
-        if *last == key {
+        if last.as_deref() == Some(encoded.as_ref()) {
             false
         } else {
-            *last = key;
+            *last = Some(Arc::clone(&encoded));
             true
         }
     });
     if changed {
-        LATEST_STAT.set(Some(snapshot.clone()));
-        PENDING_STAT.set(Some(snapshot));
+        LATEST_STAT.set(Some(Arc::clone(&encoded)));
+        PENDING_STAT.set(Some(encoded));
         CURRENT_STAT_COUNT.fetch_add(1, Relaxed);
     }
 }
@@ -1921,7 +2207,7 @@ fn start(vm: &mut Vm) -> Result<()> {
     CURRENT_CHAT_COUNT.store(0, Relaxed);
     CURRENT_STAT_COUNT.store(0, Relaxed);
     CURRENT_INPUT_COUNT.store(0, Relaxed);
-    LAST_STAT_KEY.with_borrow_mut(|s| s.clear());
+    LAST_STAT_KEY.set(None);
     LATEST_STAT.set(None);
     PENDING_STAT.set(None);
     CHAT_DEDUP.with_borrow_mut(|s| s.clear());
@@ -1950,7 +2236,7 @@ fn start(vm: &mut Vm) -> Result<()> {
                     end_wt: f32,
                     has_base: bool,
                     markers: Vec<Json>,
-                    mobs: Vec<Json>,
+                    mobs_dirty: FastHashMap<u32, SampleMob>,
                 }
                 impl DeltaBatch {
                     fn new() -> Self {
@@ -1963,7 +2249,7 @@ fn start(vm: &mut Vm) -> Result<()> {
                             end_wt: 0.0,
                             has_base: false,
                             markers: Vec::new(),
-                            mobs: Vec::new(),
+                            mobs_dirty: FastHashMap::default(),
                         }
                     }
                     fn clear(&mut self) {
@@ -1971,12 +2257,13 @@ fn start(vm: &mut Vm) -> Result<()> {
                         self.tick_count = 0;
                         self.has_base = false;
                         self.markers.clear();
-                        self.mobs.clear();
+                        self.mobs_dirty.clear();
                     }
                     fn flush(
                         &mut self,
                         writer: &mut ReplayArchiveWriter<File>,
                         raw_buf: &mut Vec<u8>,
+                        mobs_index_buf: &mut Vec<Json>,
                     ) -> Result<()> {
                         if self.tick_count == 0 {
                             return Ok(());
@@ -1989,6 +2276,11 @@ fn start(vm: &mut Vm) -> Result<()> {
                         )?;
                         raw_buf.extend_from_slice(&self.ticks_json);
                         raw_buf.extend_from_slice(b"]}");
+                        mobs_index_buf.clear();
+                        mobs_index_buf.reserve(self.mobs_dirty.len());
+                        for m in self.mobs_dirty.values() {
+                            mobs_index_buf.push(m.to_json());
+                        }
                         writer.write_segment_raw_json(
                             false,
                             self.has_base,
@@ -1997,7 +2289,7 @@ fn start(vm: &mut Vm) -> Result<()> {
                             self.start_wt,
                             self.end_wt,
                             &self.markers,
-                            &self.mobs,
+                            mobs_index_buf,
                             raw_buf,
                         )?;
                         self.clear();
@@ -2111,11 +2403,16 @@ fn start(vm: &mut Vm) -> Result<()> {
                 let mut latest: BTreeMap<(i32, i32, i32), RowMap> = BTreeMap::new();
                 let mut latest_z_levels: Vec<ReplayZLevelMeta> = initial_z_levels;
                 let mut batches: Vec<DeltaBatch> = (0..tracks.len()).map(|_| DeltaBatch::new()).collect();
-                let mut last_mobs_json: Vec<Vec<u8>> = vec![Vec::new(); tracks.len()];
-                let mut last_mob_states_json: Vec<Vec<u8>> = vec![Vec::new(); tracks.len()];
+                let mut worker_mobs: BTreeMap<u32, SampleMob> = BTreeMap::new();
+                let mut mobs_gen: u64 = 0;
+                let mut mob_states_gen: u64 = 0;
+                let mut last_mobs_gen: Vec<u64> = vec![0; tracks.len()];
+                let mut last_mob_states_gen: Vec<u64> = vec![0; tracks.len()];
                 let mut raw_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
                 let mut mobs_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+                mobs_buf.extend_from_slice(b"[]");
                 let mut mob_states_buf: Vec<u8> = Vec::with_capacity(4096);
+                let mut mobs_index_buf: Vec<Json> = Vec::new();
                 let mut tick_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
                 let mut has_written_keyframe = false;
                 let mut last_prune_bytes = 0u64;
@@ -2149,22 +2446,60 @@ fn start(vm: &mut Vm) -> Result<()> {
                     }
 
                     let tick_u32 = u32::try_from(sample.tick).unwrap_or(u32::MAX);
-                    mobs_buf.clear();
-                    serde_json::to_writer(&mut mobs_buf, &sample.mobs)?;
-                    mob_states_buf.clear();
-                    if !sample.mob_states.is_empty() {
-                        serde_json::to_writer(&mut mob_states_buf, &sample.mob_states)?;
+                    if !sample.mobs.upserts.is_empty() || !sample.mobs.removed.is_empty() {
+                        for id in &sample.mobs.removed {
+                            worker_mobs.remove(id);
+                        }
+                        for m in &sample.mobs.upserts {
+                            worker_mobs.insert(m.id, m.clone());
+                        }
+                        mobs_buf.clear();
+                        mobs_buf.push(b'[');
+                        for (idx_m, m) in worker_mobs.values().enumerate() {
+                            if idx_m > 0 {
+                                mobs_buf.push(b',');
+                            }
+                            m.write_json(&mut mobs_buf)?;
+                        }
+                        mobs_buf.push(b']');
+                        mobs_gen = mobs_gen.wrapping_add(1);
+                    }
+                    if let Some(states) = sample.mob_states {
+                        mob_states_buf.clear();
+                        if !states.is_empty() {
+                            mob_states_buf.push(b'[');
+                            for (idx_s, st) in states.iter().enumerate() {
+                                if idx_s > 0 {
+                                    mob_states_buf.push(b',');
+                                }
+                                st.write_json(&mut mob_states_buf)?;
+                            }
+                            mob_states_buf.push(b']');
+                        }
+                        mob_states_gen = mob_states_gen.wrapping_add(1);
                     }
 
                     let mut written_bytes = 0u64;
                     if sample.key {
                         // Flush any accumulated delta batch before emitting the keyframe.
                         for (n, (_, writer)) in tracks.iter_mut().enumerate() {
-                            batches[n].flush(writer, &mut raw_buf)?;
+                            batches[n].flush(writer, &mut raw_buf, &mut mobs_index_buf)?;
                         }
                         // Build keyframe diff entries against `baseline` (Segment 0 is the
                         // initial baseline itself; subsequent keyframes set `from_base: true`).
                         let from_base = has_written_keyframe;
+                        mobs_index_buf.clear();
+                        if !from_base {
+                            mobs_index_buf.reserve(worker_mobs.len());
+                            for m in worker_mobs.values() {
+                                mobs_index_buf.push(m.to_json());
+                            }
+                        } else if !sample.mobs.upserts.is_empty() {
+                            mobs_index_buf.reserve(sample.mobs.upserts.len());
+                            for m in &sample.mobs.upserts {
+                                mobs_index_buf.push(m.to_json());
+                            }
+                        }
                         let mut key_entries: Vec<((i32, i32, i32), bool)> = Vec::new();
                         if !from_base {
                             for (&i, rows) in &latest {
@@ -2275,23 +2610,19 @@ fn start(vm: &mut Vm) -> Result<()> {
                                 if is_first_part {
                                     raw_buf.extend_from_slice(b"],\"mobs\":");
                                     raw_buf.extend_from_slice(&mobs_buf);
-                                    last_mobs_json[n].clear();
-                                    last_mobs_json[n].extend_from_slice(&mobs_buf);
+                                    last_mobs_gen[n] = mobs_gen;
                                     if !mob_states_buf.is_empty() {
                                         raw_buf.extend_from_slice(b",\"mob_states\":");
                                         raw_buf.extend_from_slice(&mob_states_buf);
-                                        last_mob_states_json[n].clear();
-                                        last_mob_states_json[n].extend_from_slice(&mob_states_buf);
-                                    } else {
-                                        last_mob_states_json[n].clear();
                                     }
+                                    last_mob_states_gen[n] = mob_states_gen;
                                     if !sample.player_hud.is_empty() {
                                         raw_buf.extend_from_slice(b",\"player_hud\":");
-                                        serde_json::to_writer(&mut raw_buf, &sample.player_hud)?;
+                                        write_player_hud_json(&mut raw_buf, &sample.player_hud)?;
                                     }
                                     if let Some(stat) = sample.statpanels.as_ref() {
                                         raw_buf.extend_from_slice(b",\"statpanels\":");
-                                        serde_json::to_writer(&mut raw_buf, stat)?;
+                                        raw_buf.extend_from_slice(stat.as_bytes());
                                     }
                                     if !sample.inputs.is_empty() {
                                         raw_buf.extend_from_slice(b",\"inputs\":");
@@ -2314,7 +2645,7 @@ fn start(vm: &mut Vm) -> Result<()> {
                                     sample.wt,
                                     sample.wt,
                                     if is_first_part { &track_markers } else { &[] },
-                                    if is_first_part { &sample.mobs } else { &[] },
+                                    if is_first_part { &mobs_index_buf } else { &[] },
                                     &raw_buf,
                                 )?;
                                 part += 1;
@@ -2382,28 +2713,28 @@ fn start(vm: &mut Vm) -> Result<()> {
                                 tick_buf.push(b']');
                             }
 
-                            let mobs_changed = last_mobs_json[n] != mobs_buf;
+                            let mobs_changed = last_mobs_gen[n] != mobs_gen;
                             if mobs_changed {
                                 tick_buf.extend_from_slice(b",\"mobs\":");
                                 tick_buf.extend_from_slice(&mobs_buf);
-                                last_mobs_json[n].clear();
-                                last_mobs_json[n].extend_from_slice(&mobs_buf);
+                                last_mobs_gen[n] = mobs_gen;
                             }
                             if !mob_states_buf.is_empty()
-                                && last_mob_states_json[n] != mob_states_buf
+                                && last_mob_states_gen[n] != mob_states_gen
                             {
                                 tick_buf.extend_from_slice(b",\"mob_states\":");
                                 tick_buf.extend_from_slice(&mob_states_buf);
-                                last_mob_states_json[n].clear();
-                                last_mob_states_json[n].extend_from_slice(&mob_states_buf);
+                                last_mob_states_gen[n] = mob_states_gen;
+                            } else if mob_states_buf.is_empty() {
+                                last_mob_states_gen[n] = mob_states_gen;
                             }
                             if !sample.player_hud.is_empty() {
                                 tick_buf.extend_from_slice(b",\"player_hud\":");
-                                serde_json::to_writer(&mut tick_buf, &sample.player_hud)?;
+                                write_player_hud_json(&mut tick_buf, &sample.player_hud)?;
                             }
                             if let Some(stat) = sample.statpanels.as_ref() {
                                 tick_buf.extend_from_slice(b",\"statpanels\":");
-                                serde_json::to_writer(&mut tick_buf, stat)?;
+                                tick_buf.extend_from_slice(stat.as_bytes());
                             }
                             if !sample.inputs.is_empty() {
                                 tick_buf.extend_from_slice(b",\"inputs\":");
@@ -2420,7 +2751,7 @@ fn start(vm: &mut Vm) -> Result<()> {
                                 && batch.ticks_json.len().saturating_add(tick_buf.len())
                                     > DELTA_BATCH_MAX_RAW_BYTES
                             {
-                                batch.flush(writer, &mut raw_buf)?;
+                                batch.flush(writer, &mut raw_buf, &mut mobs_index_buf)?;
                             }
                             if batch.tick_count == 0 {
                                 batch.start_tick = tick_u32;
@@ -2436,15 +2767,15 @@ fn start(vm: &mut Vm) -> Result<()> {
                                 batch.has_base = true;
                             }
                             batch.markers.extend(track_markers);
-                            if mobs_changed {
-                                batch.mobs.clone_from(&sample.mobs);
+                            for m in &sample.mobs.upserts {
+                                batch.mobs_dirty.insert(m.id, m.clone());
                             }
 
                             let should_flush = batch.tick_count >= DELTA_BATCH_MAX_TICKS
                                 || (batch.end_wt - batch.start_wt) >= DELTA_BATCH_MAX_WT
                                 || batch.ticks_json.len() >= DELTA_BATCH_MAX_RAW_BYTES;
                             if should_flush {
-                                batch.flush(writer, &mut raw_buf)?;
+                                batch.flush(writer, &mut raw_buf, &mut mobs_index_buf)?;
                             }
                             if let Ok(pos) = writer.output().stream_position() {
                                 written_bytes = written_bytes.saturating_add(pos);
@@ -2476,7 +2807,7 @@ fn start(vm: &mut Vm) -> Result<()> {
                     }
                 }
                 for (n, (_, writer)) in tracks.iter_mut().enumerate() {
-                    batches[n].flush(writer, &mut raw_buf)?;
+                    batches[n].flush(writer, &mut raw_buf, &mut mobs_index_buf)?;
                 }
                 if !latest_z_levels.is_empty() {
                     let recorded_zs: HashSet<i32> = baseline
@@ -2524,16 +2855,37 @@ fn start(vm: &mut Vm) -> Result<()> {
         tx,
         terminal,
         io,
-        revisions: HashMap::new(),
+        revisions: FastHashMap::default(),
+        last_world_dims: (vm.maxx, vm.maxy, vm.maxz),
         row_cache: world::view::ReplayRowCache::default(),
         stat_sym,
         telemetry_syms,
         hud_sample_seq: 0,
-        last_hud_hashes: HashMap::new(),
+        last_hud_hashes: FastHashMap::default(),
+        hud_cache: FastHashMap::default(),
+        empty_hud_items: Arc::new(Vec::new()),
+        empty_str: Arc::from(""),
+        area_name_cache: FastHashMap::default(),
+        item_name_cache: FastHashMap::default(),
+        mob_cache: FastHashMap::default(),
+        mob_scan_gen: 0,
+        worker_mob_count: 0,
+        last_mob_states: Vec::new(),
+        mob_states_synced: false,
         active_z: BTreeSet::new(),
         scan_cursor: 0,
-        player_chunks: HashMap::new(),
-        dead: HashSet::new(),
+        tier1_cursor: (i32::MIN, i32::MIN, i32::MIN),
+        tier2_cursor: (i32::MIN, i32::MIN, i32::MIN),
+        pending_vacated_chunks: VecDeque::new(),
+        player_chunks: FastHashMap::default(),
+        scratch_visited: FastHashSet::default(),
+        scratch_tier1: Vec::new(),
+        scratch_tier2: Vec::new(),
+        scratch_next_player_chunks: FastHashMap::default(),
+        scratch_player_mob_clients: Vec::new(),
+        scratch_hud_combat: FastHashMap::default(),
+        scratch_mob_states: Vec::new(),
+        dead: FastHashSet::default(),
         next: f32::NEG_INFINITY,
         key: f32::NEG_INFINITY,
         z_levels_captured: z_levels_captured_at_start,
@@ -2773,7 +3125,7 @@ pub fn tick(vm: &mut Vm) {
     }
 }
 
-fn fallback_status_panel(vm: &mut Vm, mob_count: usize) -> Json {
+fn fallback_status_panel(vm: &mut Vm, mob_count: usize) -> Arc<str> {
     let mut map = vm.world_string_var("map_name");
     if map.is_empty() {
         if let Some((file_map, _)) = SOURCE.get() {
@@ -2791,23 +3143,64 @@ fn fallback_status_panel(vm: &mut Vm, mob_count: usize) -> Json {
     lines.push(json!(["Players:", vm.clients.len().to_string()]));
     lines.push(json!(["Mobs:", mob_count.to_string()]));
     lines.push(json!(["Tick:", vm.tick_count.to_string()]));
-    json!({
-        "active": "Status",
-        "panels": [{"name": "Status", "lines": lines}],
-    })
+    Arc::from(
+        json!({
+            "active": "Status",
+            "panels": [{"name": "Status", "lines": lines}],
+        })
+        .to_string(),
+    )
 }
 
-fn replay_obj_display_name(vm: &Vm, id: ObjId) -> String {
+fn replay_obj_display_name_cached(
+    vm: &Vm,
+    id: ObjId,
+    cache: &mut FastHashMap<ObjId, CachedItemName>,
+    empty_str: &Arc<str>,
+) -> Arc<str> {
     let Some(obj) = vm.obj(id) else {
-        return String::new();
+        return Arc::clone(empty_str);
     };
-    if let Some(Value::Text(t)) = obj.vars.get_sym(sym::NAME) {
-        let s = sanitize_input_text(&t.flat(), 64);
-        if !s.is_empty() {
-            return s;
+    let visual_rev = obj.vars.rev();
+    if let Some(cached) = cache.get(&id) {
+        if cached.birth == obj.birth && cached.visual_rev == visual_rev {
+            return Arc::clone(&cached.name);
         }
     }
-    sanitize_input_text(vm.type_path(obj.ty).rsplit('/').next().unwrap_or(""), 64)
+    let name: Arc<str> = if let Some(Value::Text(t)) = obj.vars.get_sym(sym::NAME) {
+        let s = sanitize_input_text_cow(t.as_str(), 64);
+        if !s.is_empty() {
+            Arc::from(s.as_ref())
+        } else {
+            let fallback =
+                sanitize_input_text_cow(vm.type_path(obj.ty).rsplit('/').next().unwrap_or(""), 64);
+            if fallback.is_empty() {
+                Arc::clone(empty_str)
+            } else {
+                Arc::from(fallback.as_ref())
+            }
+        }
+    } else {
+        let fallback =
+            sanitize_input_text_cow(vm.type_path(obj.ty).rsplit('/').next().unwrap_or(""), 64);
+        if fallback.is_empty() {
+            Arc::clone(empty_str)
+        } else {
+            Arc::from(fallback.as_ref())
+        }
+    };
+    if cache.len() >= 1024 && !cache.contains_key(&id) {
+        cache.clear();
+    }
+    cache.insert(
+        id,
+        CachedItemName {
+            birth: obj.birth,
+            visual_rev,
+            name: Arc::clone(&name),
+        },
+    );
+    name
 }
 
 fn hash_hud_items(items: &[ReplayHudItem]) -> u64 {
@@ -2834,69 +3227,164 @@ fn hash_hud_items(items: &[ReplayHudItem]) -> u64 {
     h
 }
 
-/// Collect compact interactive HUD items from a connected player's `client.screen`.
-/// Skips blank/nameless/missing-`screen_loc`/abstract/`mouse_opacity == 0` decorative entries.
-fn collect_player_hud_items(vm: &Vm, client_id: ObjId) -> Vec<ReplayHudItem> {
-    let Some(Value::List(list)) = vm.obj(client_id).and_then(|c| c.vars.get_sym(sym::SCREEN)) else {
-        return Vec::new();
-    };
-    let Ok(screen) = list.try_borrow() else {
-        return Vec::new();
-    };
-    let mut seen: HashSet<u32> = HashSet::new();
-    let mut items: Vec<ReplayHudItem> = Vec::new();
-    for item_id in screen.items.iter().filter_map(Value::as_ref) {
-        if !seen.insert(item_id.0) {
-            continue;
-        }
-        let Some(obj) = vm.obj(item_id) else {
-            continue;
-        };
-        if !obj.kind.is_movable() {
-            continue;
-        }
-        if obj
-            .vars
-            .get_sym(sym::INVISIBILITY)
-            .and_then(Value::as_num)
-            .is_some_and(|n| n >= 101.0)
-        {
-            continue;
-        }
-        if obj.vars.get_sym(sym::MOUSE_OPACITY).and_then(Value::as_num) == Some(0.0) {
-            continue;
-        }
-        let Some(Value::Text(loc_t)) = obj.vars.get_sym(sym::SCREEN_LOC) else {
-            continue;
-        };
-        let screen_loc = sanitize_input_text(&loc_t.flat(), 48);
-        if screen_loc.is_empty() {
-            continue;
-        }
-        let Some(Value::Text(name_t)) = obj.vars.get_sym(sym::NAME) else {
-            continue;
-        };
-        let name = sanitize_input_text(&name_t.flat(), 64);
-        if name.is_empty() {
-            continue;
-        }
-        let icon_state = match obj.vars.get_sym(sym::ICON_STATE) {
-            Some(Value::Text(st_t)) => {
-                let s = sanitize_input_text(&st_t.flat(), 64);
-                (!s.is_empty()).then_some(s)
+fn infer_combat_mode_from_hud(items: &[ReplayHudItem]) -> Option<bool> {
+    for h in items {
+        let nl = h.name.to_ascii_lowercase();
+        let sl = h.icon_state.as_deref().unwrap_or("").to_ascii_lowercase();
+        if nl.contains("combat") || sl.contains("combat") {
+            if sl == "combat_on"
+                || sl == "combat"
+                || (sl != "combat_off"
+                    && (sl.contains("on")
+                        || sl.contains("active")
+                        || sl.contains("enabled")
+                        || sl.contains("harm")))
+            {
+                return Some(true);
+            } else if sl == "combat_off" || sl.contains("off") || sl.ends_with('0') {
+                return Some(false);
             }
-            _ => None,
-        };
-        items.push(ReplayHudItem {
-            id: u64::from(item_id.0),
-            name,
-            screen_loc,
-            icon_state,
-        });
+        }
     }
+    None
+}
+
+/// Collect compact interactive HUD items from a connected player's `client.screen`,
+/// using `DmList::watch_items` + `VarStore::watch_hud` so unchanged client HUDs hit
+/// an O(1), zero-allocation cache fast path on steady ticks.
+fn collect_player_hud_items_cached(
+    vm: &Vm,
+    client_id: ObjId,
+    hud_cache: &mut FastHashMap<ObjId, CachedClientHud>,
+    empty_hud_items: &Arc<Vec<ReplayHudItem>>,
+) -> (Arc<Vec<ReplayHudItem>>, u64, Option<bool>) {
+    let Some(Value::List(list)) = vm.obj(client_id).and_then(|c| c.vars.get_sym(sym::SCREEN)) else {
+        hud_cache.remove(&client_id);
+        return (Arc::clone(empty_hud_items), hash_hud_items(&[]), None);
+    };
+    if let Some(cached) = hud_cache.get(&client_id) {
+        if cached.valid.get() && cached.list.upgrade().is_some_and(|l| Rc::ptr_eq(&l, list)) {
+            return (
+                Arc::clone(&cached.items),
+                cached.hash,
+                cached.combat_fallback,
+            );
+        }
+    }
+
+    let mut seen: FastHashSet<u32> = FastHashSet::default();
+    let mut items: Vec<ReplayHudItem> = Vec::new();
+    let mut can_watch = true;
+
+    let mut collect_from = |screen_items: &[Value]| {
+        for item_id in screen_items.iter().filter_map(Value::as_ref) {
+            if !seen.insert(item_id.0) {
+                continue;
+            }
+            let Some(obj) = vm.obj(item_id) else {
+                can_watch = false;
+                continue;
+            };
+            if obj.vars.rev() == crate::interp::VarStore::LAST_REV {
+                can_watch = false;
+            }
+            if !obj.kind.is_movable() {
+                continue;
+            }
+            if obj
+                .vars
+                .get_sym(sym::INVISIBILITY)
+                .and_then(Value::as_num)
+                .is_some_and(|n| n >= 101.0)
+            {
+                continue;
+            }
+            if obj
+                .vars
+                .get_sym(sym::MOUSE_OPACITY)
+                .and_then(Value::as_num)
+                == Some(0.0)
+            {
+                continue;
+            }
+            let Some(Value::Text(loc_t)) = obj.vars.get_sym(sym::SCREEN_LOC) else {
+                continue;
+            };
+            let screen_loc = sanitize_input_text_cow(loc_t.as_str(), 48);
+            if screen_loc.is_empty() {
+                continue;
+            }
+            let Some(Value::Text(name_t)) = obj.vars.get_sym(sym::NAME) else {
+                continue;
+            };
+            let name = sanitize_input_text_cow(name_t.as_str(), 64);
+            if name.is_empty() {
+                continue;
+            }
+            let icon_state = match obj.vars.get_sym(sym::ICON_STATE) {
+                Some(Value::Text(st_t)) => {
+                    let s = sanitize_input_text_cow(st_t.as_str(), 64);
+                    (!s.is_empty()).then(|| s.into_owned())
+                }
+                _ => None,
+            };
+            items.push(ReplayHudItem {
+                id: u64::from(item_id.0),
+                name: name.into_owned(),
+                screen_loc: screen_loc.into_owned(),
+                icon_state,
+            });
+        }
+    };
+
+    let installed_watch = if let Ok(mut screen_mut) = list.try_borrow_mut() {
+        collect_from(&screen_mut.items);
+        if can_watch {
+            let valid = Rc::new(Cell::new(true));
+            screen_mut.watch_items(&valid);
+            for &id_raw in &seen {
+                if let Some(obj) = vm.obj(ObjId(id_raw)) {
+                    obj.vars.watch_hud(&valid);
+                }
+            }
+            Some(valid)
+        } else {
+            None
+        }
+    } else if let Ok(screen) = list.try_borrow() {
+        collect_from(&screen.items);
+        None
+    } else {
+        hud_cache.remove(&client_id);
+        return (Arc::clone(empty_hud_items), hash_hud_items(&[]), None);
+    };
+
     items.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.screen_loc.cmp(&b.screen_loc)));
     items.truncate(MAX_HUD_ITEMS_PER_PLAYER);
-    items
+    let hash = hash_hud_items(&items);
+    let combat_fallback = infer_combat_mode_from_hud(&items);
+    let items_arc = if items.is_empty() {
+        Arc::clone(empty_hud_items)
+    } else {
+        Arc::new(items)
+    };
+
+    if let Some(valid) = installed_watch {
+        hud_cache.insert(
+            client_id,
+            CachedClientHud {
+                list: Rc::downgrade(list),
+                valid,
+                items: Arc::clone(&items_arc),
+                hash,
+                combat_fallback,
+            },
+        );
+    } else {
+        hud_cache.remove(&client_id);
+    }
+
+    (items_arc, hash, combat_fallback)
 }
 
 /// Game-agnostic read of standard DM player mob state variables (`health`, `stat`,
@@ -2906,8 +3394,10 @@ fn collect_player_mob_state(
     vm: &Vm,
     syms: &MobTelemetrySyms,
     mob_id: ObjId,
-    hud_items: Option<&[ReplayHudItem]>,
-) -> Option<ReplayMobState> {
+    hud_combat_fallback: Option<bool>,
+    item_name_cache: &mut FastHashMap<ObjId, CachedItemName>,
+    empty_str: &Arc<str>,
+) -> Option<SampleMobState> {
     let o = vm.obj(mob_id)?;
     let health = syms
         .health
@@ -2929,64 +3419,55 @@ fn collect_player_mob_state(
     };
     if combat_mode.is_none() {
         if let Some(Value::Text(t)) = syms.a_intent.and_then(|s| o.vars.get_sym(s)) {
-            let intent_l = t.flat().trim().to_ascii_lowercase();
-            combat_mode = match intent_l.as_str() {
-                "harm" => Some(true),
-                "help" | "disarm" | "grab" => Some(false),
-                _ => None,
+            let trimmed = t.as_str().trim();
+            combat_mode = if trimmed.eq_ignore_ascii_case("harm") {
+                Some(true)
+            } else if trimmed.eq_ignore_ascii_case("help")
+                || trimmed.eq_ignore_ascii_case("disarm")
+                || trimmed.eq_ignore_ascii_case("grab")
+            {
+                Some(false)
+            } else {
+                None
             };
         }
     }
     if combat_mode.is_none() {
-        if let Some(items) = hud_items {
-            for h in items {
-                let nl = h.name.to_ascii_lowercase();
-                let sl = h.icon_state.as_deref().unwrap_or("").to_ascii_lowercase();
-                if nl.contains("combat") || sl.contains("combat") {
-                    if sl == "combat_on"
-                        || sl == "combat"
-                        || (sl != "combat_off"
-                            && (sl.contains("on")
-                                || sl.contains("active")
-                                || sl.contains("enabled")
-                                || sl.contains("harm")))
-                    {
-                        combat_mode = Some(true);
-                        break;
-                    } else if sl == "combat_off" || sl.contains("off") || sl.ends_with('0') {
-                        combat_mode = Some(false);
-                        break;
-                    }
-                }
-            }
-        }
+        combat_mode = hud_combat_fallback;
     }
 
-    let active_hand = match syms.active_hand.and_then(|s| o.vars.get_sym(s)) {
-        Some(Value::Text(t)) => {
-            let s = sanitize_input_text(&t.flat(), 24);
-            (!s.is_empty()).then_some(s)
+    let active_hand: Option<Cow<'static, str>> =
+        match syms.active_hand.and_then(|s| o.vars.get_sym(s)) {
+            Some(Value::Text(t)) => {
+                let s = sanitize_input_text_cow(t.as_str(), 24);
+                if s.is_empty() {
+                    None
+                } else if s.as_ref() == "left" {
+                    Some(Cow::Borrowed("left"))
+                } else if s.as_ref() == "right" {
+                    Some(Cow::Borrowed("right"))
+                } else {
+                    Some(Cow::Owned(s.into_owned()))
+                }
+            }
+            Some(Value::Num(n)) if n.is_finite() => Some(Cow::Owned((n.round() as i32).to_string())),
+            _ => None,
         }
-        Some(Value::Num(n)) if n.is_finite() => Some((n.round() as i32).to_string()),
-        _ => None,
-    }
-    .or_else(|| {
-        match syms.active_hand_index.and_then(|s| o.vars.get_sym(s)) {
+        .or_else(|| match syms.active_hand_index.and_then(|s| o.vars.get_sym(s)) {
             Some(Value::Num(n)) if n.is_finite() => match n.round() as i32 {
-                0 | 1 => Some("left".to_owned()),
-                2 => Some("right".to_owned()),
-                k if k >= 3 => Some(format!("hand_{k}")),
+                0 | 1 => Some(Cow::Borrowed("left")),
+                2 => Some(Cow::Borrowed("right")),
+                k if k >= 3 => Some(Cow::Owned(format!("hand_{k}"))),
                 _ => None,
             },
             Some(Value::Text(t)) => {
-                let s = sanitize_input_text(&t.flat(), 24);
-                (!s.is_empty()).then_some(s)
+                let s = sanitize_input_text_cow(t.as_str(), 24);
+                (!s.is_empty()).then(|| Cow::Owned(s.into_owned()))
             }
             _ => None,
-        }
-    });
+        });
 
-    let mut held_items: Vec<ReplayHeldItem> = Vec::new();
+    let mut held_items: Vec<SampleHeldItem> = Vec::new();
     if let Some(Value::List(list)) = syms.held_items.and_then(|s| o.vars.get_sym(s)) {
         if let Ok(b) = list.try_borrow() {
             for (idx, val) in b.items.iter().enumerate().take(8) {
@@ -2996,16 +3477,16 @@ fn collect_player_mob_state(
                 if vm.obj(item_id).is_none() {
                     continue;
                 }
-                let name = replay_obj_display_name(vm, item_id);
+                let name = replay_obj_display_name_cached(vm, item_id, item_name_cache, empty_str);
                 if name.is_empty() {
                     continue;
                 }
                 let slot = match idx {
-                    0 => Some("left".to_owned()),
-                    1 => Some("right".to_owned()),
-                    k => Some(format!("hand_{}", k + 1)),
+                    0 => Some(Cow::Borrowed("left")),
+                    1 => Some(Cow::Borrowed("right")),
+                    k => Some(Cow::Owned(format!("hand_{}", k + 1))),
                 };
-                held_items.push(ReplayHeldItem {
+                held_items.push(SampleHeldItem {
                     id: u64::from(item_id.0),
                     name,
                     slot,
@@ -3015,14 +3496,18 @@ fn collect_player_mob_state(
     }
     if held_items.is_empty() {
         for (sym_opt, slot_name) in [(syms.l_hand, "left"), (syms.r_hand, "right")] {
-            if let Some(item_id) = sym_opt.and_then(|s| o.vars.get_sym(s)).and_then(Value::as_ref) {
+            if let Some(item_id) = sym_opt
+                .and_then(|s| o.vars.get_sym(s))
+                .and_then(Value::as_ref)
+            {
                 if vm.obj(item_id).is_some() {
-                    let name = replay_obj_display_name(vm, item_id);
+                    let name =
+                        replay_obj_display_name_cached(vm, item_id, item_name_cache, empty_str);
                     if !name.is_empty() {
-                        held_items.push(ReplayHeldItem {
+                        held_items.push(SampleHeldItem {
                             id: u64::from(item_id.0),
                             name,
-                            slot: Some(slot_name.to_owned()),
+                            slot: Some(Cow::Borrowed(slot_name)),
                         });
                     }
                 }
@@ -3043,7 +3528,7 @@ fn collect_player_mob_state(
         .filter(|id| vm.obj(*id).is_some())
         .map(|id| u64::from(id.0));
 
-    let state = ReplayMobState {
+    let state = SampleMobState {
         mob_id: u64::from(mob_id.0),
         health,
         stat,
@@ -3056,6 +3541,28 @@ fn collect_player_mob_state(
     (!state.is_empty()).then_some(state)
 }
 
+#[inline]
+fn find_non_empty_text(val: Option<&Value>) -> Option<(&crate::text::Text, &str)> {
+    let Value::Text(t) = val? else {
+        return None;
+    };
+    if t.is_empty() {
+        return None;
+    }
+    let trimmed = t.as_str().trim();
+    (!trimmed.is_empty()).then_some((t, trimmed))
+}
+
+fn push_pending_vacated(queue: &mut VecDeque<(i32, i32, i32)>, ch: (i32, i32, i32)) {
+    if queue.contains(&ch) {
+        return;
+    }
+    if queue.len() >= MAX_PENDING_VACATED_CHUNKS {
+        queue.pop_front();
+    }
+    queue.push_back(ch);
+}
+
 fn sample(vm: &mut Vm, finishing: bool) {
     let mut worker_dead = false;
     CAP.with_borrow_mut(|slot| {
@@ -3063,7 +3570,7 @@ fn sample(vm: &mut Vm, finishing: bool) {
         if vm.time < c.next && !finishing {
             return;
         }
-        let Some(cfg) = current_config() else { return };
+        let Some(cfg) = sample_config() else { return };
         c.next = vm.time + 10. / cfg.record_hz as f32;
         // Avoid constructing any rows while disk/DEFLATE is behind.
         if !finishing && c.queued.load(Relaxed) >= 4 {
@@ -3132,316 +3639,697 @@ fn sample(vm: &mut Vm, finishing: bool) {
         let mut chunks = Vec::new();
         let sample_start = Instant::now();
         let has_unscanned_baseline = large_map && c.revisions.len() < total_active_chunks;
-        let sample_budget = if has_unscanned_baseline {
-            Duration::from_millis(8)
+        // Strict main-thread chunk-capture budget so 5 Hz replay ticks never push a
+        // 50ms server tick over budget while guaranteeing fair forward progress.
+        let chunk_budget = if has_unscanned_baseline {
+            Duration::from_micros(2500)
         } else if key {
-            Duration::from_millis(6)
+            Duration::from_micros(2000)
         } else {
-            Duration::from_millis(4)
+            Duration::from_micros(1500)
         };
 
-        if total_active_chunks > 0 && per_z > 0 && chunks_x > 0 && chunks_y > 0 {
-            let mut visited_chunks: HashSet<(i32, i32, i32)> = HashSet::new();
-            let mut tier1_chunks: Vec<(i32, i32, i32)> = Vec::new();
-            let mut tier2_chunks: Vec<(i32, i32, i32)> = Vec::new();
-            let mut next_player_chunks: HashMap<ObjId, (i32, i32, i32)> = HashMap::new();
+        let mut next_tier1_cursor = c.tier1_cursor;
+        let mut next_tier2_cursor = c.tier2_cursor;
+        let mut next_scan_cursor = c.scan_cursor;
 
-            let record_player_target =
-                |target: ObjId,
-                 coords: (i32, i32, i32),
-                 prev_map: &HashMap<ObjId, (i32, i32, i32)>,
-                 next_map: &mut HashMap<ObjId, (i32, i32, i32)>,
-                 t1: &mut Vec<(i32, i32, i32)>,
-                 t2: &mut Vec<(i32, i32, i32)>| {
-                    let (x, y, z) = coords;
-                    if !(1..=vm.maxz).contains(&z) || (large_map && !c.active_z.contains(&z)) {
-                        return;
-                    }
-                    let cx = (x - 1).div_euclid(16).clamp(0, chunks_x - 1);
-                    let cy = (y - 1).div_euclid(16).clamp(0, chunks_y - 1);
-                    let ch = (z, cx, cy);
-                    if let Some(&old_ch) = prev_map.get(&target) {
-                        if old_ch != ch {
-                            t1.push(old_ch);
-                        }
-                    }
-                    t1.push(ch);
-                    next_map.insert(target, ch);
-                    for dy in -1..=1 {
-                        let ny = cy + dy;
-                        if !(0..chunks_y).contains(&ny) {
-                            continue;
-                        }
-                        for dx in -1..=1 {
-                            if dx == 0 && dy == 0 {
-                                continue;
-                            }
-                            let nx = cx + dx;
-                            if (0..chunks_x).contains(&nx) {
-                                t2.push((z, nx, ny));
-                            }
-                        }
-                    }
-                };
+        c.scratch_player_mob_clients.clear();
+        if total_active_chunks > 0 && per_z > 0 && chunks_x > 0 && chunks_y > 0 {
+            c.scratch_visited.clear();
+            c.scratch_tier1.clear();
+            c.scratch_tier2.clear();
+            c.scratch_next_player_chunks.clear();
 
             for &client_id in vm.clients.keys() {
                 if let Some(co) = vm.obj(client_id) {
                     let mob = co.vars.get_sym(sym::MOB).and_then(Value::as_ref);
                     let eye = co.vars.get_sym(sym::EYE).and_then(Value::as_ref);
-                    if let Some(m) = mob {
-                        if let Some(coords) = vm.coords(m) {
-                            record_player_target(
-                                m,
-                                coords,
-                                &c.player_chunks,
-                                &mut next_player_chunks,
-                                &mut tier1_chunks,
-                                &mut tier2_chunks,
-                            );
+                    if cfg.include_inputs {
+                        if let Some(m) = mob {
+                            if vm.obj(m).is_some() {
+                                c.scratch_player_mob_clients.push((m, client_id));
+                            }
                         }
+                    }
+                    let mut record_target = |target: ObjId| {
+                        let Some((x, y, z)) = vm.coords(target) else {
+                            return;
+                        };
+                        if !(1..=vm.maxz).contains(&z) || (large_map && !c.active_z.contains(&z)) {
+                            return;
+                        }
+                        let cx = (x - 1).div_euclid(16).clamp(0, chunks_x - 1);
+                        let cy = (y - 1).div_euclid(16).clamp(0, chunks_y - 1);
+                        let ch = (z, cx, cy);
+                        if let Some(&old_ch) = c.player_chunks.get(&target) {
+                            if old_ch != ch {
+                                push_pending_vacated(&mut c.pending_vacated_chunks, old_ch);
+                            }
+                        }
+                        c.scratch_tier1.push(ch);
+                        c.scratch_next_player_chunks.insert(target, ch);
+                        for dy in -1..=1 {
+                            let ny = cy + dy;
+                            if !(0..chunks_y).contains(&ny) {
+                                continue;
+                            }
+                            for dx in -1..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let nx = cx + dx;
+                                if (0..chunks_x).contains(&nx) {
+                                    c.scratch_tier2.push((z, nx, ny));
+                                }
+                            }
+                        }
+                    };
+                    if let Some(m) = mob {
+                        record_target(m);
                     }
                     if let Some(e) = eye {
                         if Some(e) != mob {
-                            if let Some(coords) = vm.coords(e) {
-                                record_player_target(
-                                    e,
-                                    coords,
-                                    &c.player_chunks,
-                                    &mut next_player_chunks,
-                                    &mut tier1_chunks,
-                                    &mut tier2_chunks,
-                                );
-                            }
+                            record_target(e);
                         }
                     }
                 }
             }
             // Any player mob that left the active map or disconnected still gets its
-            // previous chunk rescanned promptly so no stale body lingers behind.
+            // previous chunk queued for rescan so no stale body lingers behind.
             for (&old_id, &old_ch) in &c.player_chunks {
-                if !next_player_chunks.contains_key(&old_id) {
+                if !c.scratch_next_player_chunks.contains_key(&old_id) {
                     let (oz, ocx, ocy) = old_ch;
                     if (1..=vm.maxz).contains(&oz)
                         && (0..chunks_x).contains(&ocx)
                         && (0..chunks_y).contains(&ocy)
+                        && (!large_map || c.active_z.contains(&oz))
                     {
-                        tier1_chunks.push(old_ch);
+                        push_pending_vacated(&mut c.pending_vacated_chunks, old_ch);
                     }
                 }
             }
-            c.player_chunks = next_player_chunks;
+            std::mem::swap(&mut c.player_chunks, &mut c.scratch_next_player_chunks);
 
-            // Tier 1: Always capture dirty chunks containing active players (and any chunk a
-            // player just left) unconditionally so player sprites stay synchronized with `mobs`
-            // and never freeze, vanish, or duplicate across chunk boundaries.
-            for i @ (z, cx, cy) in tier1_chunks {
-                if !visited_chunks.insert(i) {
-                    continue;
+            // Include all carried-over vacated player chunks in Tier 1 so they rotate fairly
+            // alongside active player chunks and never drop until captured.
+            for &vac in &c.pending_vacated_chunks {
+                let (vz, vcx, vcy) = vac;
+                if (1..=vm.maxz).contains(&vz)
+                    && (0..chunks_x).contains(&vcx)
+                    && (0..chunks_y).contains(&vcy)
+                    && (!large_map || c.active_z.contains(&vz))
+                {
+                    c.scratch_tier1.push(vac);
                 }
-                let rev = vm.grid.chunk_rev(z, cx, cy);
-                if c.revisions.get(&i) == Some(&rev) {
-                    continue;
+            }
+
+            // Tier 1: Capture dirty chunks containing active players (and any chunk a player
+            // recently left) with a fair rotating coordinate cursor and strict time budget
+            // (after a guaranteed minimum floor of rebuilt chunks so no player ever starves).
+            let mut tier1_budget_hit = false;
+            if !c.scratch_tier1.is_empty() {
+                c.scratch_tier1.sort_unstable();
+                c.scratch_tier1.dedup();
+                let len = c.scratch_tier1.len();
+                let start = c.scratch_tier1.partition_point(|&ch| ch < c.tier1_cursor) % len;
+                let mut rebuilt_tier1 = 0usize;
+                for step in 0..len {
+                    let idx = (start + step) % len;
+                    let i @ (z, cx, cy) = c.scratch_tier1[idx];
+                    if !c.scratch_visited.insert(i) {
+                        continue;
+                    }
+                    let rev = vm.grid.chunk_rev(z, cx, cy);
+                    if c.revisions.get(&i) == Some(&rev) {
+                        continue;
+                    }
+                    if large_map
+                        && !finishing
+                        && rebuilt_tier1 >= TIER1_MIN_CHUNKS_PER_SAMPLE
+                        && sample_start.elapsed() >= chunk_budget
+                    {
+                        next_tier1_cursor = i;
+                        tier1_budget_hit = true;
+                        break;
+                    }
+                    let rows = c.row_cache.replay_rows(vm, z, cx, cy, large_map);
+                    if !large_map || !rows.is_empty() || c.revisions.contains_key(&i) {
+                        chunks.push(Chunk { i, rows });
+                    }
+                    updates.push((i, rev));
+                    rebuilt_tier1 += 1;
+                    next_tier1_cursor = c.scratch_tier1[(idx + 1) % len];
                 }
-                let rows = c.row_cache.replay_rows(vm, z, cx, cy, large_map);
-                if !large_map || !rows.is_empty() || c.revisions.contains_key(&i) {
-                    chunks.push(Chunk { i, rows });
-                }
-                updates.push((i, rev));
             }
 
             // Tier 2: Capture dirty chunks in the immediate 3x3 neighborhood around players
-            // while sample budget remains.
-            for i @ (z, cx, cy) in tier2_chunks {
-                if large_map && !finishing && sample_start.elapsed() >= sample_budget {
-                    break;
+            // using a rotating cursor while sample budget remains.
+            let mut budget_hit =
+                tier1_budget_hit || (large_map && !finishing && sample_start.elapsed() >= chunk_budget);
+            if !budget_hit && !c.scratch_tier2.is_empty() {
+                c.scratch_tier2.sort_unstable();
+                c.scratch_tier2.dedup();
+                let len = c.scratch_tier2.len();
+                let start = c.scratch_tier2.partition_point(|&ch| ch < c.tier2_cursor) % len;
+                for step in 0..len {
+                    if large_map && !finishing && sample_start.elapsed() >= chunk_budget {
+                        next_tier2_cursor = c.scratch_tier2[(start + step) % len];
+                        budget_hit = true;
+                        break;
+                    }
+                    let idx = (start + step) % len;
+                    let i @ (z, cx, cy) = c.scratch_tier2[idx];
+                    if !c.scratch_visited.insert(i) {
+                        continue;
+                    }
+                    let rev = vm.grid.chunk_rev(z, cx, cy);
+                    if c.revisions.get(&i) == Some(&rev) {
+                        continue;
+                    }
+                    let rows = c.row_cache.replay_rows(vm, z, cx, cy, large_map);
+                    if !large_map || !rows.is_empty() || c.revisions.contains_key(&i) {
+                        chunks.push(Chunk { i, rows });
+                    }
+                    updates.push((i, rev));
+                    next_tier2_cursor = c.scratch_tier2[(idx + 1) % len];
                 }
-                if !visited_chunks.insert(i) {
-                    continue;
-                }
-                let rev = vm.grid.chunk_rev(z, cx, cy);
-                if c.revisions.get(&i) == Some(&rev) {
-                    continue;
-                }
-                let rows = c.row_cache.replay_rows(vm, z, cx, cy, large_map);
-                if !large_map || !rows.is_empty() || c.revisions.contains_key(&i) {
-                    chunks.push(Chunk { i, rows });
-                }
-                updates.push((i, rev));
             }
 
             // Tier 3: Round-robin background sweep across the rest of the active Z-levels.
-            let start_idx = if large_map {
-                c.scan_cursor % total_active_chunks
-            } else {
-                0
-            };
-            let mut visited = 0usize;
-            while visited < total_active_chunks {
-                if large_map && !finishing && sample_start.elapsed() >= sample_budget {
-                    break;
+            if !budget_hit {
+                let start_idx = if large_map {
+                    c.scan_cursor % total_active_chunks
+                } else {
+                    0
+                };
+                let mut visited = 0usize;
+                while visited < total_active_chunks {
+                    if large_map && !finishing && sample_start.elapsed() >= chunk_budget {
+                        break;
+                    }
+                    let idx = (start_idx + visited) % total_active_chunks;
+                    visited += 1;
+                    let z = z_list[idx / per_z];
+                    let rem = idx % per_z;
+                    let cy = (rem / chunks_x as usize) as i32;
+                    let cx = (rem % chunks_x as usize) as i32;
+                    let i = (z, cx, cy);
+                    if !c.scratch_visited.insert(i) {
+                        continue;
+                    }
+                    let rev = vm.grid.chunk_rev(z, cx, cy);
+                    if c.revisions.get(&i) == Some(&rev) {
+                        continue;
+                    }
+                    let rows = c.row_cache.replay_rows(vm, z, cx, cy, large_map);
+                    if !large_map || !rows.is_empty() || c.revisions.contains_key(&i) {
+                        chunks.push(Chunk { i, rows });
+                    }
+                    updates.push((i, rev));
+                    if large_map && !finishing && sample_start.elapsed() >= chunk_budget {
+                        break;
+                    }
                 }
-                let idx = (start_idx + visited) % total_active_chunks;
-                visited += 1;
-                let z = z_list[idx / per_z];
-                let rem = idx % per_z;
-                let cy = (rem / chunks_x as usize) as i32;
-                let cx = (rem % chunks_x as usize) as i32;
-                let i = (z, cx, cy);
-                if !visited_chunks.insert(i) {
-                    continue;
-                }
-                let rev = vm.grid.chunk_rev(z, cx, cy);
-                if c.revisions.get(&i) == Some(&rev) {
-                    continue;
-                }
-                let rows = c.row_cache.replay_rows(vm, z, cx, cy, large_map);
-                if !large_map || !rows.is_empty() || c.revisions.contains_key(&i) {
-                    chunks.push(Chunk { i, rows });
-                }
-                updates.push((i, rev));
-                if large_map && !finishing && sample_start.elapsed() >= sample_budget {
-                    break;
+                if large_map {
+                    next_scan_cursor = (start_idx + visited) % total_active_chunks;
                 }
             }
             c.row_cache.finish_sample();
-            if large_map {
-                c.scan_cursor = (start_idx + visited) % total_active_chunks;
+        } else if cfg.include_inputs {
+            for &client_id in vm.clients.keys() {
+                if let Some(mob_id) = vm.client_mob(client_id) {
+                    c.scratch_player_mob_clients.push((mob_id, client_id));
+                }
             }
         }
 
-        // Explicit empty replacements clear tiles lost when DM shrinks a map.
-        let removed: Vec<_> = c
-            .revisions
-            .keys()
-            .copied()
-            .filter(|&(z, cx, cy)| z > vm.maxz || cx * 16 >= vm.maxx || cy * 16 >= vm.maxy)
-            .collect();
-        chunks.extend(removed.iter().map(|&i| Chunk { i, rows: vec![] }));
-        let non_empty_text = |val: Option<&Value>| -> Option<String> {
-            let Value::Text(t) = val? else {
-                return None;
+        // Explicit empty replacements clear tiles lost when DM shrinks a map; skip scanning
+        // `revisions` completely when world dimensions did not shrink.
+        let (prev_maxx, prev_maxy, prev_maxz) = c.last_world_dims;
+        let removed: Vec<(i32, i32, i32)> =
+            if vm.maxx < prev_maxx || vm.maxy < prev_maxy || vm.maxz < prev_maxz {
+                c.revisions
+                    .keys()
+                    .copied()
+                    .filter(|&(z, cx, cy)| z > vm.maxz || cx * 16 >= vm.maxx || cy * 16 >= vm.maxy)
+                    .collect()
+            } else {
+                Vec::new()
             };
-            let s = t.flat();
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        };
+        chunks.extend(removed.iter().map(|&i| Chunk { i, rows: vec![] }));
+
         let stat_sym = c.stat_sym.or_else(|| {
             let s = vm.sym_opt("stat");
             c.stat_sym = s;
             s
         });
-        let mut player_mob_clients: BTreeMap<ObjId, ObjId> = BTreeMap::new();
-        let mut hud_by_mob: BTreeMap<ObjId, Vec<ReplayHudItem>> = BTreeMap::new();
-        let mut player_hud: Vec<Json> = Vec::new();
+        let mut player_hud: Vec<SamplePlayerHud> = Vec::new();
         let mut hud_hash_updates: Vec<(u32, Option<u64>)> = Vec::new();
+        c.scratch_hud_combat.clear();
         if cfg.include_inputs {
             c.telemetry_syms.refresh(vm);
-            for &client_id in vm.clients.keys() {
-                if let Some(mob_id) = vm.client_mob(client_id) {
-                    player_mob_clients.entry(mob_id).or_insert(client_id);
-                }
+            if c.hud_cache.len() > vm.clients.len() {
+                c.hud_cache.retain(|cid, _| vm.clients.contains_key(cid));
             }
+            c.scratch_player_mob_clients
+                .sort_unstable_by_key(|&(mob_id, _)| mob_id.0);
+            c.scratch_player_mob_clients
+                .dedup_by_key(|(mob_id, _)| mob_id.0);
             let force_hud_keyframe =
                 key || c.hud_sample_seq == 0 || (c.hud_sample_seq % HUD_KEYFRAME_EVERY_FRAMES == 0);
-            for (&mob_id, &client_id) in &player_mob_clients {
-                let items = collect_player_hud_items(vm, client_id);
-                let hash = hash_hud_items(&items);
+            for i in 0..c.scratch_player_mob_clients.len() {
+                let (mob_id, client_id) = c.scratch_player_mob_clients[i];
+                let (items, hash, combat_fallback) = collect_player_hud_items_cached(
+                    vm,
+                    client_id,
+                    &mut c.hud_cache,
+                    &c.empty_hud_items,
+                );
                 let prev_hash = c.last_hud_hashes.get(&mob_id.0).copied();
-                let should_emit = if items.is_empty() {
+                let is_empty = items.is_empty();
+                let should_emit = if is_empty {
                     prev_hash.is_some()
                 } else {
                     force_hud_keyframe || prev_hash != Some(hash)
                 };
                 if should_emit {
-                    player_hud.push(
-                        ReplayPlayerHud {
-                            mob_id: u64::from(mob_id.0),
-                            items: items.clone(),
-                        }
-                        .to_json(),
-                    );
+                    player_hud.push(SamplePlayerHud {
+                        mob_id: u64::from(mob_id.0),
+                        items,
+                    });
                 }
-                hud_hash_updates.push((mob_id.0, (!items.is_empty()).then_some(hash)));
-                hud_by_mob.insert(mob_id, items);
+                hud_hash_updates.push((mob_id.0, (!is_empty).then_some(hash)));
+                c.scratch_hud_combat.insert(mob_id, combat_fallback);
             }
         }
 
-        let mut mobs = Vec::new();
-        let mut mob_states = Vec::new();
+        // Scan world mobs incrementally: reuse cached `Arc<str>` names/keys/areas via visual
+        // revisions & Text pointer identity, emit only changed/new/removed mob deltas to the
+        // worker, and serialize JSON strictly on the background worker thread.
+        c.mob_scan_gen = c.mob_scan_gen.wrapping_add(1);
+        let scan_gen = c.mob_scan_gen;
+        let mut seen_worker_mobs = 0usize;
+        let mut active_mob_count = 0usize;
+        let mut mob_upserts: Vec<SampleMob> = Vec::new();
+        let mut mob_commits: Vec<MobCacheCommit> = Vec::new();
+        c.scratch_mob_states.clear();
+
         for id in vm.world_by_kind[Kind::Mob as usize].iter() {
-            let (Some(o), Some(turf_id)) = (vm.obj(id), vm.turf_of(id)) else {
+            let Some(o) = vm.obj(id) else {
                 continue;
             };
-            let Some(turf) = vm.obj(turf_id) else {
+            let Some(loc_id) = o.loc else {
                 continue;
+            };
+            let turf = match vm.obj(loc_id) {
+                Some(lo) if lo.kind == Kind::Turf => lo,
+                _ => match vm.turf_of(id).and_then(|tid| vm.obj(tid)) {
+                    Some(t) => t,
+                    None => continue,
+                },
             };
             let (x, y, z) = turf.xyz;
             if large_map && !c.active_z.contains(&z) {
                 continue;
             }
-            let name = o
-                .vars
-                .get_sym(sym::NAME)
-                .map(|v| vm.flat(v).to_string())
-                .unwrap_or_default();
-            let key_str = non_empty_text(o.vars.get_sym(sym::KEY))
-                .or_else(|| non_empty_text(o.vars.get_sym(sym::CKEY)))
-                .or_else(|| {
-                    o.vars
-                        .get_sym(sym::CLIENT)
-                        .and_then(Value::as_ref)
-                        .and_then(|cid| vm.obj(cid))
-                        .and_then(|co| {
-                            non_empty_text(co.vars.get_sym(sym::KEY))
-                                .or_else(|| non_empty_text(co.vars.get_sym(sym::CKEY)))
-                        })
-                });
-            let is_player_mob = key_str.is_some() || player_mob_clients.contains_key(&id);
-            let area_name = turf
+            active_mob_count += 1;
+
+            let visual_rev = o.vars.rev();
+            let area_obj = turf
                 .loc
-                .and_then(|aid| vm.obj(aid))
-                .filter(|ao| ao.kind == Kind::Area)
-                .and_then(|ao| non_empty_text(ao.vars.get_sym(sym::NAME)));
+                .and_then(|aid| vm.obj(aid).filter(|ao| ao.kind == Kind::Area).map(|ao| (aid, ao)));
+            let (area_id, area_birth, area_rev) = match area_obj {
+                Some((aid, ao)) => (Some(aid), ao.birth, ao.vars.rev()),
+                None => (None, ObjId(0), 0),
+            };
+
             let dead = stat_sym
                 .and_then(|s| o.vars.get_sym(s))
                 .and_then(Value::as_num)
-                .is_some_and(|n| n >= 2.);
-            if dead && c.dead.insert(id.0) {
-                EVENTS.with_borrow_mut(|q| {
-                    q.push((
-                        "markers",
-                        json!({"kind":"death","label":name,"x":x,"y":y,"z":z,"mob_id":id.0,"vis":"public"}),
-                    ))
+                .is_some_and(|n| n >= 2.0);
+
+            let prev = c.mob_cache.get_mut(&id.0);
+            let mut mob_name_for_death: Option<Arc<str>> = None;
+            let has_key;
+
+            if let Some(entry) = prev {
+                let first_seen_this_scan = entry.seen_gen != scan_gen;
+                entry.seen_gen = scan_gen;
+                if entry.in_worker && first_seen_this_scan {
+                    seen_worker_mobs += 1;
+                }
+
+                // Fast check for unchanged key_node (most mobs have None; players keep same Text node).
+                let key_val = o.vars.get_sym(sym::KEY);
+                let key_fast_same = match (&entry.key_node, key_val) {
+                    (Some(prev_t), Some(Value::Text(t))) if prev_t.same_node(t) => true,
+                    (None, None | Some(Value::Null)) => {
+                        let ckey_empty = matches!(
+                            o.vars.get_sym(sym::CKEY),
+                            None | Some(Value::Null)
+                        ) || matches!(o.vars.get_sym(sym::CKEY), Some(Value::Text(t)) if t.is_empty());
+                        let client_none = matches!(
+                            o.vars.get_sym(sym::CLIENT),
+                            None | Some(Value::Null)
+                        );
+                        ckey_empty && client_none
+                    }
+                    (None, Some(Value::Text(t))) if t.is_empty() => {
+                        let ckey_empty = matches!(
+                            o.vars.get_sym(sym::CKEY),
+                            None | Some(Value::Null)
+                        ) || matches!(o.vars.get_sym(sym::CKEY), Some(Value::Text(t)) if t.is_empty());
+                        let client_none = matches!(
+                            o.vars.get_sym(sym::CLIENT),
+                            None | Some(Value::Null)
+                        );
+                        ckey_empty && client_none
+                    }
+                    _ => false,
+                };
+
+                if entry.in_worker
+                    && entry.birth == o.birth
+                    && entry.x == x
+                    && entry.y == y
+                    && entry.z == z
+                    && entry.visual_rev == visual_rev
+                    && entry.name_is_simple
+                    && entry.area_id == area_id
+                    && entry.area_birth == area_birth
+                    && entry.area_rev == area_rev
+                    && key_fast_same
+                {
+                    has_key = entry.key.is_some();
+                    if dead {
+                        mob_name_for_death = Some(Arc::clone(&entry.name));
+                    }
+                } else {
+                    // Slow/partial-recompute path for a mob that moved or changed a field.
+                    let (name, name_is_simple) =
+                        if entry.birth == o.birth && entry.visual_rev == visual_rev && entry.name_is_simple {
+                            (Arc::clone(&entry.name), true)
+                        } else {
+                            match o.vars.get_sym(sym::NAME) {
+                                None => (Arc::clone(&c.empty_str), true),
+                                Some(Value::Text(t)) => {
+                                    let s = t.as_str();
+                                    let arc = if entry.name.as_ref() == s {
+                                        Arc::clone(&entry.name)
+                                    } else if s.is_empty() {
+                                        Arc::clone(&c.empty_str)
+                                    } else {
+                                        Arc::from(s)
+                                    };
+                                    (arc, true)
+                                }
+                                Some(other) => {
+                                    let flat = vm.flat(other);
+                                    let arc = if entry.name.as_ref() == flat.as_ref() {
+                                        Arc::clone(&entry.name)
+                                    } else {
+                                        Arc::from(flat.as_ref())
+                                    };
+                                    (arc, false)
+                                }
+                            }
+                        };
+
+                    let (key_node, key) = if key_fast_same {
+                        (entry.key_node.clone(), entry.key.clone())
+                    } else {
+                        let found = find_non_empty_text(key_val)
+                            .or_else(|| find_non_empty_text(o.vars.get_sym(sym::CKEY)))
+                            .or_else(|| {
+                                o.vars
+                                    .get_sym(sym::CLIENT)
+                                    .and_then(Value::as_ref)
+                                    .and_then(|cid| vm.obj(cid))
+                                    .and_then(|co| {
+                                        find_non_empty_text(co.vars.get_sym(sym::KEY))
+                                            .or_else(|| find_non_empty_text(co.vars.get_sym(sym::CKEY)))
+                                    })
+                            });
+                        match found {
+                            Some((t, trimmed)) => {
+                                let arc = if entry.key.as_deref() == Some(trimmed) {
+                                    entry.key.clone()
+                                } else {
+                                    Some(Arc::from(trimmed))
+                                };
+                                (Some(t.clone()), arc)
+                            }
+                            None => (None, None),
+                        }
+                    };
+
+                    let area = if entry.area_id == area_id
+                        && entry.area_birth == area_birth
+                        && entry.area_rev == area_rev
+                    {
+                        entry.area.clone()
+                    } else if let Some((aid, ao)) = area_obj {
+                        if let Some(ac) = c.area_name_cache.get(&aid) {
+                            if ac.birth == ao.birth && ac.visual_rev == area_rev {
+                                ac.name.clone()
+                            } else {
+                                let resolved = find_non_empty_text(ao.vars.get_sym(sym::NAME))
+                                    .map(|(_, s)| Arc::from(s));
+                                c.area_name_cache.insert(
+                                    aid,
+                                    CachedAreaName {
+                                        birth: ao.birth,
+                                        visual_rev: area_rev,
+                                        name: resolved.clone(),
+                                    },
+                                );
+                                resolved
+                            }
+                        } else {
+                            let resolved = find_non_empty_text(ao.vars.get_sym(sym::NAME))
+                                .map(|(_, s)| Arc::from(s));
+                            c.area_name_cache.insert(
+                                aid,
+                                CachedAreaName {
+                                    birth: ao.birth,
+                                    visual_rev: area_rev,
+                                    name: resolved.clone(),
+                                },
+                            );
+                            resolved
+                        }
+                    } else {
+                        None
+                    };
+
+                    has_key = key.is_some();
+                    if dead {
+                        mob_name_for_death = Some(Arc::clone(&name));
+                    }
+
+                    let payload_unchanged = entry.in_worker
+                        && entry.x == x
+                        && entry.y == y
+                        && entry.z == z
+                        && entry.name == name
+                        && entry.key == key
+                        && entry.area == area;
+
+                    if payload_unchanged {
+                        // Refresh cached stamps (e.g. non-name visual_rev bump like dir/icon_state)
+                        // without resending an identical mob record to the worker.
+                        entry.birth = o.birth;
+                        entry.visual_rev = visual_rev;
+                        entry.name_is_simple = name_is_simple;
+                        entry.key_node = key_node;
+                        entry.area_id = area_id;
+                        entry.area_birth = area_birth;
+                        entry.area_rev = area_rev;
+                    } else {
+                        mob_upserts.push(SampleMob {
+                            id: id.0,
+                            name: Arc::clone(&name),
+                            x,
+                            y,
+                            z,
+                            key: key.clone(),
+                            area: area.clone(),
+                        });
+                        mob_commits.push(MobCacheCommit {
+                            id: id.0,
+                            entry: CachedMob {
+                                birth: o.birth,
+                                visual_rev,
+                                name_is_simple,
+                                name,
+                                key_node,
+                                key,
+                                area_id,
+                                area_birth,
+                                area_rev,
+                                area,
+                                x,
+                                y,
+                                z,
+                                seen_gen: scan_gen,
+                                in_worker: true,
+                            },
+                        });
+                    }
+                }
+            } else {
+                // Brand new mob entering active Z for the first time.
+                let (name, name_is_simple) = match o.vars.get_sym(sym::NAME) {
+                    None => (Arc::clone(&c.empty_str), true),
+                    Some(Value::Text(t)) => {
+                        let s = t.as_str();
+                        let arc = if s.is_empty() {
+                            Arc::clone(&c.empty_str)
+                        } else {
+                            Arc::from(s)
+                        };
+                        (arc, true)
+                    }
+                    Some(other) => (Arc::from(vm.flat(other).as_ref()), false),
+                };
+                let (key_node, key) = match find_non_empty_text(o.vars.get_sym(sym::KEY))
+                    .or_else(|| find_non_empty_text(o.vars.get_sym(sym::CKEY)))
+                    .or_else(|| {
+                        o.vars
+                            .get_sym(sym::CLIENT)
+                            .and_then(Value::as_ref)
+                            .and_then(|cid| vm.obj(cid))
+                            .and_then(|co| {
+                                find_non_empty_text(co.vars.get_sym(sym::KEY))
+                                    .or_else(|| find_non_empty_text(co.vars.get_sym(sym::CKEY)))
+                            })
+                    }) {
+                    Some((t, trimmed)) => (Some(t.clone()), Some(Arc::from(trimmed))),
+                    None => (None, None),
+                };
+                let area = if let Some((aid, ao)) = area_obj {
+                    if let Some(ac) = c.area_name_cache.get(&aid) {
+                        if ac.birth == ao.birth && ac.visual_rev == area_rev {
+                            ac.name.clone()
+                        } else {
+                            let resolved = find_non_empty_text(ao.vars.get_sym(sym::NAME))
+                                .map(|(_, s)| Arc::from(s));
+                            c.area_name_cache.insert(
+                                aid,
+                                CachedAreaName {
+                                    birth: ao.birth,
+                                    visual_rev: area_rev,
+                                    name: resolved.clone(),
+                                },
+                            );
+                            resolved
+                        }
+                    } else {
+                        let resolved = find_non_empty_text(ao.vars.get_sym(sym::NAME))
+                            .map(|(_, s)| Arc::from(s));
+                        c.area_name_cache.insert(
+                            aid,
+                            CachedAreaName {
+                                birth: ao.birth,
+                                visual_rev: area_rev,
+                                name: resolved.clone(),
+                            },
+                        );
+                        resolved
+                    }
+                } else {
+                    None
+                };
+
+                has_key = key.is_some();
+                if dead {
+                    mob_name_for_death = Some(Arc::clone(&name));
+                }
+
+                mob_upserts.push(SampleMob {
+                    id: id.0,
+                    name: Arc::clone(&name),
+                    x,
+                    y,
+                    z,
+                    key: key.clone(),
+                    area: area.clone(),
                 });
-            } else if !dead {
+                mob_commits.push(MobCacheCommit {
+                    id: id.0,
+                    entry: CachedMob {
+                        birth: o.birth,
+                        visual_rev,
+                        name_is_simple,
+                        name,
+                        key_node,
+                        key,
+                        area_id,
+                        area_birth,
+                        area_rev,
+                        area,
+                        x,
+                        y,
+                        z,
+                        seen_gen: scan_gen,
+                        in_worker: true,
+                    },
+                });
+            }
+
+            if dead {
+                if c.dead.insert(id.0) {
+                    let label = mob_name_for_death
+                        .as_deref()
+                        .unwrap_or("");
+                    EVENTS.with_borrow_mut(|q| {
+                        q.push((
+                            "markers",
+                            json!({"kind":"death","label":label,"x":x,"y":y,"z":z,"mob_id":id.0,"vis":"public"}),
+                        ))
+                    });
+                }
+            } else if !c.dead.is_empty() {
                 c.dead.remove(&id.0);
             }
-            let mut mob = json!({"id":id.0,"name":name,"x":x,"y":y,"z":z});
-            if let Some(k) = key_str {
-                mob["key"] = k.into();
-                mob["player"] = true.into();
-            }
-            if let Some(area) = area_name {
-                mob["area"] = area.into();
-            }
-            mobs.push(mob);
-            if cfg.include_inputs && is_player_mob {
-                if let Some(ms) = collect_player_mob_state(
-                    vm,
-                    &c.telemetry_syms,
-                    id,
-                    hud_by_mob.get(&id).map(Vec::as_slice),
-                ) {
-                    mob_states.push(ms.to_json());
+
+            if cfg.include_inputs {
+                let hud_combat = c.scratch_hud_combat.get(&id).copied();
+                let is_player_mob = has_key || hud_combat.is_some();
+                if is_player_mob {
+                    if let Some(ms) = collect_player_mob_state(
+                        vm,
+                        &c.telemetry_syms,
+                        id,
+                        hud_combat.flatten(),
+                        &mut c.item_name_cache,
+                        &c.empty_str,
+                    ) {
+                        c.scratch_mob_states.push(ms);
+                    }
                 }
             }
         }
+
+        let mut mob_removed: Vec<u32> = Vec::new();
+        if seen_worker_mobs < c.worker_mob_count {
+            for (&mid, entry) in &c.mob_cache {
+                if entry.in_worker && entry.seen_gen != scan_gen {
+                    mob_removed.push(mid);
+                }
+            }
+        }
+
+        let mob_states_changed =
+            !c.mob_states_synced || c.scratch_mob_states != c.last_mob_states;
+        let sample_mob_states = mob_states_changed.then(|| c.scratch_mob_states.clone());
+
         let statpanels = if cfg.include_statpanel {
             PENDING_STAT.take().or_else(|| {
                 if key {
                     LATEST_STAT
                         .with_borrow(|s| s.clone())
-                        .or_else(|| Some(fallback_status_panel(vm, mobs.len())))
+                        .or_else(|| Some(fallback_status_panel(vm, active_mob_count)))
                 } else {
                     None
                 }
@@ -3485,8 +4373,11 @@ fn sample(vm: &mut Vm, finishing: bool) {
             tick: vm.tick_count,
             wt: vm.time,
             chunks,
-            mobs,
-            mob_states,
+            mobs: SampleMobsDelta {
+                upserts: mob_upserts,
+                removed: mob_removed.clone(),
+            },
+            mob_states: sample_mob_states,
             player_hud,
             events: EVENTS.take(),
             inputs,
@@ -3502,10 +4393,53 @@ fn sample(vm: &mut Vm, finishing: bool) {
                     c.revisions.remove(&i);
                     c.row_cache.evict(i);
                 }
+                c.last_world_dims = (vm.maxx, vm.maxy, vm.maxz);
+                c.tier1_cursor = next_tier1_cursor;
+                c.tier2_cursor = next_tier2_cursor;
+                if large_map {
+                    c.scan_cursor = next_scan_cursor;
+                }
+                if !c.pending_vacated_chunks.is_empty() {
+                    c.pending_vacated_chunks.retain(|&(z, cx, cy)| {
+                        if !(1..=vm.maxz).contains(&z)
+                            || !(0..chunks_x).contains(&cx)
+                            || !(0..chunks_y).contains(&cy)
+                        {
+                            return false;
+                        }
+                        if large_map && !c.active_z.contains(&z) {
+                            return false;
+                        }
+                        let rev = vm.grid.chunk_rev(z, cx, cy);
+                        c.revisions.get(&(z, cx, cy)) != Some(&rev)
+                    });
+                }
+                for commit in mob_commits {
+                    let was_in_worker = c
+                        .mob_cache
+                        .insert(commit.id, commit.entry)
+                        .is_some_and(|old| old.in_worker);
+                    if !was_in_worker {
+                        c.worker_mob_count += 1;
+                    }
+                }
+                for rid in mob_removed {
+                    if c.mob_cache.remove(&rid).is_some_and(|old| old.in_worker) {
+                        c.worker_mob_count = c.worker_mob_count.saturating_sub(1);
+                    }
+                }
+                if mob_states_changed {
+                    c.last_mob_states.clear();
+                    c.last_mob_states.extend(c.scratch_mob_states.iter().cloned());
+                    c.mob_states_synced = true;
+                }
                 if cfg.include_inputs {
                     c.hud_sample_seq = c.hud_sample_seq.saturating_add(1);
-                    let active_mobs: HashSet<u32> =
-                        player_mob_clients.keys().map(|id| id.0).collect();
+                    let active_mobs: FastHashSet<u32> = c
+                        .scratch_player_mob_clients
+                        .iter()
+                        .map(|(id, _)| id.0)
+                        .collect();
                     c.last_hud_hashes.retain(|mid, _| active_mobs.contains(mid));
                     for (mid, h_opt) in hud_hash_updates {
                         if let Some(h) = h_opt {
@@ -5139,6 +6073,820 @@ var/global/datum/controller/subsystem/mapping/SSmapping
             None => std::env::remove_var("DMRUN_REPLAY_INPUTS"),
         }
         INCLUDE_INPUTS.store(false, Release);
+        *CONFIG_STATE.write().unwrap() = prev_cfg;
+    }
+
+    #[test]
+    fn benchmark_blueshift_34_players_800_mobs_multi_z() {
+        let _guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cfg = CONFIG_STATE.read().unwrap().clone();
+        let prev_env = std::env::var_os("DMRUN_REPLAY_INPUTS");
+
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("blueshift_bench.dme");
+        let src = r#"
+/world
+	maxx = 192
+	maxy = 192
+	maxz = 3
+	area = /area/space
+	turf = /turf/open/space
+	mob = /mob/player_crew
+/area/space
+	name = "Space"
+/area/station/hallway
+	name = "Central Hallway"
+/area/station/medbay
+	name = "Medbay"
+/area/station/engineering
+	name = "Engineering"
+/area/station/cargo
+	name = "Cargo Bay"
+/area/station/bridge
+	name = "Bridge"
+/turf/open/space
+	icon = 't.dmi'
+	icon_state = "space"
+/turf/open/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/structure/table
+	name = "table"
+	icon = 't.dmi'
+	icon_state = "table"
+/obj/machinery/light_fixture
+	name = "light tube"
+	icon = 't.dmi'
+	icon_state = "tube1"
+/obj/structure/cable
+	name = "power cable"
+	icon = 't.dmi'
+	icon_state = "cable"
+	invisibility = 100
+/obj/item/tool
+	name = "multitool"
+	icon = 't.dmi'
+	icon_state = "multitool"
+/obj/item/card
+	name = "ID card"
+	icon = 't.dmi'
+	icon_state = "id"
+/atom/movable/lighting_overlay
+	icon = 't.dmi'
+	icon_state = "light_ov"
+	invisibility = 20
+/obj/hud_button
+	name = "Action Button"
+	icon = 't.dmi'
+	icon_state = "btn_idle"
+	screen_loc = "SOUTH+1,WEST+1"
+/obj/hud_plane
+	name = "Plane Master"
+	icon = 't.dmi'
+	icon_state = "plane"
+	screen_loc = "CENTER"
+	mouse_opacity = 0
+/mob/player_crew
+	name = "Crewmember"
+	icon = 't.dmi'
+	icon_state = "human"
+	var/health = 100
+	var/stat = 0
+	var/combat_mode = 0
+	var/active_hand_index = 1
+	var/list/held_items = list()
+	var/pulling = null
+	var/buckled = null
+/mob/npc_critter
+	name = "Station Critter"
+	icon = 't.dmi'
+	icon_state = "critter"
+	var/health = 50
+	var/stat = 0
+"#;
+        fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let area_tys = [
+            vm.tree.find("/area/station/hallway").unwrap().index(),
+            vm.tree.find("/area/station/medbay").unwrap().index(),
+            vm.tree.find("/area/station/engineering").unwrap().index(),
+            vm.tree.find("/area/station/cargo").unwrap().index(),
+            vm.tree.find("/area/station/bridge").unwrap().index(),
+        ];
+        let floor_ty = vm.tree.find("/turf/open/floor").unwrap().index();
+        let table_ty = vm.tree.find("/obj/structure/table").unwrap().index();
+        let light_ty = vm.tree.find("/obj/machinery/light_fixture").unwrap().index();
+        let cable_ty = vm.tree.find("/obj/structure/cable").unwrap().index();
+        let tool_ty = vm.tree.find("/obj/item/tool").unwrap().index();
+        let card_ty = vm.tree.find("/obj/item/card").unwrap().index();
+        let light_ov_ty = vm.tree.find("/atom/movable/lighting_overlay").unwrap().index();
+        let hud_btn_ty = vm.tree.find("/obj/hud_button").unwrap().index();
+        let hud_plane_ty = vm.tree.find("/obj/hud_plane").unwrap().index();
+        let npc_ty = vm.tree.find("/mob/npc_critter").unwrap().index();
+
+        let areas: Vec<ObjId> = area_tys
+            .iter()
+            .map(|&ty| vm.create(ty, vec![], Value::Null).unwrap())
+            .collect();
+
+        // Populate a realistic 6x6 chunk (96x96) station core on each of 3 Z-levels:
+        // 34+ active chunks with ~350-450 atoms per chunk (turfs + tables + lights + cables).
+        let mut chunk_lights: HashMap<(i32, i32, i32), ObjId> = HashMap::new();
+        for z in 1..=3 {
+            for cy in 0..6 {
+                for cx in 0..6 {
+                    let area_id = areas[((z as usize) + (cx as usize) + (cy as usize)) % areas.len()];
+                    for dy in 0..16 {
+                        for dx in 0..16 {
+                            let x = cx * 16 + dx + 1;
+                            let y = cy * 16 + dy + 1;
+                            let old_turf = *vm.grid.get(&(x, y, z)).unwrap();
+                            let _ = vm
+                                .create(floor_ty, vec![(None, Value::Ref(old_turf))], Value::Null)
+                                .unwrap();
+                            let turf = *vm.grid.get(&(x, y, z)).unwrap();
+                            vm.relocate(turf, Some(area_id));
+                            // ~1.5 visible/hidden objects per tile -> ~500 atoms per 16x16 chunk
+                            if (dx + dy) % 2 == 0 {
+                                let _ = vm
+                                    .create(table_ty, vec![(None, Value::Ref(turf))], Value::Null)
+                                    .unwrap();
+                            }
+                            if (dx + dy) % 3 == 0 {
+                                let _ = vm
+                                    .create(cable_ty, vec![(None, Value::Ref(turf))], Value::Null)
+                                    .unwrap();
+                            }
+                            if dx == 4 && dy == 4 {
+                                let l = vm
+                                    .create(light_ty, vec![(None, Value::Ref(turf))], Value::Null)
+                                    .unwrap();
+                                chunk_lights.insert((z, cx, cy), l);
+                            }
+                            if dx == 8 && dy == 8 {
+                                let ov = vm.create(light_ov_ty, vec![], Value::Null).unwrap();
+                                let _ = vm.vis_link_at(turf, &Value::Ref(ov), None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Connect 34 players across 34 distinct station chunks across all 3 Z-levels.
+        let mut player_mobs: Vec<ObjId> = Vec::with_capacity(34);
+        let mut player_hud_first: Vec<ObjId> = Vec::with_capacity(34);
+        let mut player_chunks_pos: Vec<(i32, i32, i32)> = Vec::with_capacity(34);
+        for i in 0..34usize {
+            let z = (i % 3) as i32 + 1;
+            let chunk_idx = i / 3; // 0..=11 -> 12 distinct chunks per Z (all inside 6x6 station)
+            let cx = (chunk_idx % 6) as i32;
+            let cy = (chunk_idx / 6) as i32;
+            let x = cx * 16 + 8;
+            let y = cy * 16 + 8;
+            let (tx, _rx) = mpsc::channel();
+            let client = vm.connect(
+                &crate::net::Login {
+                    key: format!("PlayerKey{i:02}"),
+                    locale: "en".into(),
+                    token: String::new(),
+                    cid: format!("cid{i}"),
+                    address: format!("198.51.100.{}", i + 1),
+                    view_delta: false,
+                },
+                crate::net::WsOut::from_channel(tx),
+            );
+            let mob = vm.client_mob(client).expect("player mob");
+            let turf = *vm.grid.get(&(x, y, z)).unwrap();
+            vm.relocate(mob, Some(turf));
+            vm.set_var(&Value::Ref(mob), "name", Value::str(&format!("Crewmember {i:02}")))
+                .unwrap();
+            let tool = vm.create(tool_ty, vec![], Value::Null).unwrap();
+            let card = vm.create(card_ty, vec![], Value::Null).unwrap();
+            vm.set_var(
+                &Value::Ref(mob),
+                "held_items",
+                Value::list(vec![Value::Ref(tool), Value::Ref(card)]),
+            )
+            .unwrap();
+
+            // 40 HUD objects per player (30 interactive + 10 decorative mouse_opacity=0)
+            let mut screen_vals = Vec::with_capacity(40);
+            let mut first_btn = None;
+            for h in 0..30usize {
+                let btn = vm.create(hud_btn_ty, vec![], Value::Null).unwrap();
+                vm.set_var(&Value::Ref(btn), "name", Value::str(&format!("HUD Action {h}")))
+                    .unwrap();
+                vm.set_var(
+                    &Value::Ref(btn),
+                    "screen_loc",
+                    Value::str(&format!("SOUTH+1,WEST+{}", (h % 15) + 1)),
+                )
+                .unwrap();
+                if first_btn.is_none() {
+                    first_btn = Some(btn);
+                }
+                screen_vals.push(Value::Ref(btn));
+            }
+            for _ in 0..10 {
+                let pm = vm.create(hud_plane_ty, vec![], Value::Null).unwrap();
+                screen_vals.push(Value::Ref(pm));
+            }
+            vm.set_var(&Value::Ref(client), "screen", Value::list(screen_vals))
+                .unwrap();
+
+            player_mobs.push(mob);
+            player_hud_first.push(first_btn.unwrap());
+            player_chunks_pos.push((z, cx, cy));
+        }
+
+        // Spawn 766 NPC mobs (total = 800 mobs across the 3 Z-levels).
+        let mut npc_mobs: Vec<(ObjId, i32, i32, i32)> = Vec::with_capacity(766);
+        for i in 0..766usize {
+            let z = (i % 3) as i32 + 1;
+            let x = ((i * 7) % 90) as i32 + 2;
+            let y = ((i * 13) % 90) as i32 + 2;
+            let turf = *vm.grid.get(&(x, y, z)).unwrap();
+            let npc = vm
+                .create(npc_ty, vec![(None, Value::Ref(turf))], Value::Null)
+                .unwrap();
+            vm.set_var(&Value::Ref(npc), "name", Value::str(&format!("NPC #{i}")))
+                .unwrap();
+            npc_mobs.push((npc, x, y, z));
+        }
+        assert_eq!(vm.world_by_kind[Kind::Mob as usize].len(), 800);
+
+        std::env::set_var("DMRUN_REPLAY_INPUTS", "1");
+        let replay_dir = dir.path().join("bench_replays");
+        configure(
+            Config {
+                enabled: true,
+                mode: "visual".into(),
+                dir: replay_dir.clone(),
+                record_hz: 5,
+                keyframe_secs: 180,
+                include_inputs: true,
+                include_statpanel: true,
+                include_chat: true,
+                ..Config::default()
+            },
+            &[],
+            dir.path(),
+        )
+        .unwrap();
+
+        let wait_worker_drain = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while CAP.with_borrow(|c| c.as_ref().is_some_and(|cap| cap.queued.load(Relaxed) > 0))
+                && Instant::now() < deadline
+            {
+                thread::yield_now();
+            }
+        };
+
+        vm.time = 0.0;
+        vm.tick_count = 0;
+        begin(&mut vm).unwrap();
+        wait_worker_drain();
+
+        // Warm up baseline scan so all 432 active chunks are scanned and ReplayRowCache is warm.
+        for warm in 1u64..=120 {
+            let done = CAP.with_borrow(|c| c.as_ref().is_some_and(|cap| cap.revisions.len() >= 432));
+            if done {
+                break;
+            }
+            vm.time = (warm as f32) * 2.0;
+            vm.tick_count = warm;
+            tick(&mut vm);
+            wait_worker_drain();
+        }
+        let baselined = CAP.with_borrow(|c| c.as_ref().map(|cap| cap.revisions.len()).unwrap_or(0));
+        assert!(baselined >= 432, "expected baseline scan to cover 432 chunks, got {baselined}");
+
+        // Record initial statpanel snapshot.
+        record_stat_panels(
+            Some("Status"),
+            vec![("Status".into(), vec![json!(["Map:", "Blueshift"]), json!(["Players:", "34"])])],
+        );
+
+        // Measure 40 steady-state 5 Hz samples with heavy multi-Z activity:
+        // - All 34 player chunks dirty every sample (24 players moving + 10 light mutations)
+        // - 6 background chunks dirty + 30 NPCs moving
+        // - 2 players updating health + 2 players updating a HUD icon_state (32 HUDs unchanged)
+        const MEASURED_TICKS: usize = 40;
+        let mut samples_us: Vec<u128> = Vec::with_capacity(MEASURED_TICKS);
+        let base_tick = vm.tick_count;
+        let base_time = vm.time;
+        for step in 1..=MEASURED_TICKS {
+            // Move 24 players 1 tile (oscillating within their chunk & crossing boundary periodically)
+            for p in 0..24usize {
+                let (z, cx, cy) = player_chunks_pos[p];
+                let dx = if (step + p) % 2 == 0 { 1 } else { 0 };
+                let x = (cx * 16 + 15 + dx).min(vm.maxx);
+                let y = cy * 16 + 8;
+                let turf = *vm.grid.get(&(x, y, z)).unwrap();
+                vm.relocate(player_mobs[p], Some(turf));
+            }
+            // Dirty the remaining 10 player chunks via fixture icon_state toggle
+            let light_state = if step % 2 == 0 { "tube1" } else { "tube0" };
+            for p in 24..34usize {
+                if let Some(&l) = chunk_lights.get(&player_chunks_pos[p]) {
+                    vm.set_var(&Value::Ref(l), "icon_state", Value::str(light_state))
+                        .unwrap();
+                }
+            }
+            // Dirty 6 non-player background station chunks
+            for b in 0..6usize {
+                let z = (b % 3) as i32 + 1;
+                let cx = ((b + step) % 6) as i32;
+                let cy = 4 + (b as i32 % 2);
+                if let Some(&l) = chunk_lights.get(&(z, cx, cy)) {
+                    vm.set_var(&Value::Ref(l), "icon_state", Value::str(light_state))
+                        .unwrap();
+                }
+            }
+            // Move 30 NPCs
+            for k in 0..30usize {
+                let idx = (step * 30 + k) % npc_mobs.len();
+                let (npc, nx, ny, nz) = npc_mobs[idx];
+                let next_x = if step % 2 == 0 { nx + 1 } else { nx };
+                let turf = *vm.grid.get(&(next_x, ny, nz)).unwrap();
+                vm.relocate(npc, Some(turf));
+            }
+            // Mutate 2 players' health and 2 players' HUD button icon_state
+            for m in 0..2usize {
+                let p = (step + m) % 34;
+                vm.set_var(
+                    &Value::Ref(player_mobs[p]),
+                    "health",
+                    Value::Num(100.0 - (step % 25) as f32),
+                )
+                .unwrap();
+                vm.set_var(
+                    &Value::Ref(player_hud_first[p]),
+                    "icon_state",
+                    Value::str(if step % 2 == 0 { "btn_on" } else { "btn_idle" }),
+                )
+                .unwrap();
+            }
+
+            wait_worker_drain();
+            vm.time = base_time + (step as f32) * 2.0;
+            vm.tick_count = base_tick + step as u64;
+            let t0 = Instant::now();
+            sample(&mut vm, false);
+            samples_us.push(t0.elapsed().as_micros());
+            wait_worker_drain();
+        }
+
+        finish(&mut vm).unwrap();
+
+        let mut sorted = samples_us.clone();
+        sorted.sort_unstable();
+        let sum_us: u128 = samples_us.iter().sum();
+        let avg_ms = (sum_us as f64) / (MEASURED_TICKS as f64) / 1000.0;
+        let p50_ms = (sorted[MEASURED_TICKS / 2] as f64) / 1000.0;
+        let p95_ms = (sorted[(MEASURED_TICKS * 95) / 100] as f64) / 1000.0;
+        let max_ms = (*sorted.last().unwrap() as f64) / 1000.0;
+        eprintln!(
+            "[BENCH replay.visual_tick steady 34p/800m/3Z] n={} avg={:.3}ms p50={:.3}ms p95={:.3}ms max={:.3}ms",
+            MEASURED_TICKS, avg_ms, p50_ms, p95_ms, max_ms
+        );
+
+        // Verify the recorded .dmrec archive is valid and captures all 34 players + telemetry.
+        let archive = fs::read_dir(&replay_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .expect("expected .dmrec archive");
+        let mut reader = ReplayArchiveReader::new(File::open(&archive).unwrap()).unwrap();
+        reader.verify().unwrap();
+        let indexed_mobs = reader.index["mobs"].as_array().unwrap();
+        assert_eq!(indexed_mobs.len(), 800, "all 800 mobs must be indexed");
+        let player_count = indexed_mobs
+            .iter()
+            .filter(|m| m["player"] == true)
+            .count();
+        assert_eq!(player_count, 34, "all 34 player mobs must have player=true");
+
+        // Verify fair Tier-1 rotation & full telemetry across the 40 measured ticks:
+        // every single one of the 34 player chunks must have been updated in delta ticks
+        // (zero starvation), and mob_states + player_hud must decode cleanly.
+        let mut updated_chunks: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut saw_mob_states = false;
+        let mut saw_hud_updates = 0usize;
+        let seg_count = reader.index["segments"].as_array().unwrap().len();
+        for sid in 0..seg_count {
+            let body = reader.read_segment(sid as u32).unwrap();
+            for t in body["ticks"].as_array().unwrap() {
+                let tick_num = t["tick"].as_u64().unwrap_or(0);
+                if tick_num > base_tick {
+                    if let Some(cs) = t.get("chunks").and_then(Json::as_array) {
+                        for ch in cs {
+                            if let (Some(z), Some(cx), Some(cy)) = (
+                                ch["z"].as_i64(),
+                                ch["cx"].as_i64(),
+                                ch["cy"].as_i64(),
+                            ) {
+                                updated_chunks.insert((z as i32, cx as i32, cy as i32));
+                            }
+                        }
+                    }
+                    if let Some(ms) = t.get("mob_states") {
+                        let decoded = mob_states_from_json(ms);
+                        if decoded.len() == 34 {
+                            saw_mob_states = true;
+                        }
+                    }
+                    if let Some(hud) = t.get("player_hud") {
+                        saw_hud_updates += player_hud_from_json(hud).len();
+                    }
+                }
+            }
+        }
+        for &pch in &player_chunks_pos {
+            assert!(
+                updated_chunks.contains(&pch),
+                "Tier-1 rotating cursor starved player chunk {pch:?}"
+            );
+        }
+        assert!(saw_mob_states, "expected 34 player mob_states during steady ticks");
+        assert!(
+            saw_hud_updates >= 40,
+            "expected mutated player HUD deltas during steady ticks, got {saw_hud_updates}"
+        );
+
+        match prev_env {
+            Some(v) => std::env::set_var("DMRUN_REPLAY_INPUTS", v),
+            None => std::env::remove_var("DMRUN_REPLAY_INPUTS"),
+        }
+        INCLUDE_INPUTS.store(false, Release);
+        *CONFIG_STATE.write().unwrap() = prev_cfg;
+    }
+
+    #[test]
+    fn hud_watcher_cache_invalidates_on_skipped_item_mutation_list_edit_and_delete() {
+        let _guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cfg = CONFIG_STATE.read().unwrap().clone();
+        let prev_env = std::env::var_os("DMRUN_REPLAY_INPUTS");
+
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("hud_watch.dme");
+        let src = r#"
+/world
+	maxx = 16
+	maxy = 16
+	maxz = 1
+	mob = /mob/tester
+/obj/hud_btn
+	name = "Primary"
+	icon = 't.dmi'
+	icon_state = "idle"
+	screen_loc = "SOUTH+1,WEST+1"
+/obj/hud_hidden
+	name = "Hidden Toggle"
+	icon = 't.dmi'
+	icon_state = "off"
+	screen_loc = "SOUTH+1,WEST+2"
+	mouse_opacity = 0
+/mob/tester
+	name = "Tester"
+	icon = 't.dmi'
+	icon_state = "mob"
+/mob/tester/Login()
+	..()
+	loc = locate(5, 5, 1)
+"#;
+        fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let client = vm.connect(
+            &crate::net::Login {
+                key: "WatchTester".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: "1".into(),
+                address: "127.0.0.1".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx),
+        );
+        let btn = vm
+            .create(vm.tree.find("/obj/hud_btn").unwrap().index(), vec![], Value::Null)
+            .unwrap();
+        let hidden = vm
+            .create(vm.tree.find("/obj/hud_hidden").unwrap().index(), vec![], Value::Null)
+            .unwrap();
+        let extra = vm
+            .create(vm.tree.find("/obj/hud_btn").unwrap().index(), vec![], Value::Null)
+            .unwrap();
+        vm.set_var(&Value::Ref(extra), "name", Value::str("Extra"))
+            .unwrap();
+        vm.set_var(&Value::Ref(extra), "screen_loc", Value::str("NORTH-1,EAST-1"))
+            .unwrap();
+
+        let screen_list = Value::list(vec![Value::Ref(btn), Value::Ref(hidden)]);
+        vm.set_var(&Value::Ref(client), "screen", screen_list.clone())
+            .unwrap();
+
+        std::env::set_var("DMRUN_REPLAY_INPUTS", "1");
+        let replay_dir = dir.path().join("replays");
+        configure(
+            Config {
+                enabled: true,
+                mode: "visual".into(),
+                dir: replay_dir.clone(),
+                record_hz: 2,
+                keyframe_secs: 600,
+                include_inputs: true,
+                ..Config::default()
+            },
+            &[],
+            dir.path(),
+        )
+        .unwrap();
+
+        let wait_drain = || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while CAP.with_borrow(|c| c.as_ref().is_some_and(|cap| cap.queued.load(Relaxed) > 0))
+                && Instant::now() < deadline
+            {
+                thread::yield_now();
+            }
+        };
+
+        vm.time = 0.0;
+        vm.tick_count = 0;
+        begin(&mut vm).unwrap();
+        wait_drain();
+        // Watch should now be installed and valid for `client`.
+        assert!(CAP.with_borrow(|c| {
+            c.as_ref()
+                .and_then(|cap| cap.hud_cache.get(&client))
+                .is_some_and(|h| h.valid.get() && h.items.len() == 1)
+        }));
+
+        // Tick 1: unchanged -> cache stays valid, no HUD emitted.
+        vm.time = 5.0;
+        vm.tick_count = 1;
+        tick(&mut vm);
+        wait_drain();
+        assert!(CAP.with_borrow(|c| {
+            c.as_ref()
+                .and_then(|cap| cap.hud_cache.get(&client))
+                .is_some_and(|h| h.valid.get())
+        }));
+
+        // Tick 2: mutate previously SKIPPED item's mouse_opacity 0 -> 1 -> must invalidate cache!
+        vm.set_var(&Value::Ref(hidden), "mouse_opacity", Value::Num(1.0))
+            .unwrap();
+        assert!(CAP.with_borrow(|c| {
+            c.as_ref()
+                .and_then(|cap| cap.hud_cache.get(&client))
+                .is_some_and(|h| !h.valid.get())
+        }));
+        vm.time = 10.0;
+        vm.tick_count = 2;
+        tick(&mut vm);
+        wait_drain();
+        assert!(CAP.with_borrow(|c| {
+            c.as_ref()
+                .and_then(|cap| cap.hud_cache.get(&client))
+                .is_some_and(|h| h.valid.get() && h.items.len() == 2)
+        }));
+
+        // Tick 3: mutate `client.screen` list in-place (push `extra`) -> must invalidate cache!
+        if let Some(Value::List(l)) = vm.obj(client).and_then(|c| c.vars.get_sym(sym::SCREEN)).cloned() {
+            l.borrow_mut().items.push(Value::Ref(extra));
+        }
+        assert!(CAP.with_borrow(|c| {
+            c.as_ref()
+                .and_then(|cap| cap.hud_cache.get(&client))
+                .is_some_and(|h| !h.valid.get())
+        }));
+        vm.time = 15.0;
+        vm.tick_count = 3;
+        tick(&mut vm);
+        wait_drain();
+        assert!(CAP.with_borrow(|c| {
+            c.as_ref()
+                .and_then(|cap| cap.hud_cache.get(&client))
+                .is_some_and(|h| h.valid.get() && h.items.len() == 3)
+        }));
+
+        // Tick 4: delete `hidden` object -> must invalidate cache and drop it from HUD!
+        vm.delete(hidden).unwrap();
+        vm.time = 20.0;
+        vm.tick_count = 4;
+        tick(&mut vm);
+        wait_drain();
+
+        // Tick 5: replace `client.screen` with a fresh empty list -> must emit empty HUD!
+        vm.set_var(&Value::Ref(client), "screen", Value::list(vec![]))
+            .unwrap();
+        vm.time = 25.0;
+        vm.tick_count = 5;
+        tick(&mut vm);
+        wait_drain();
+
+        vm.time = 30.0;
+        vm.tick_count = 6;
+        finish(&mut vm).unwrap();
+
+        let archive = fs::read_dir(&replay_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .unwrap();
+        let mut reader = ReplayArchiveReader::new(File::open(&archive).unwrap()).unwrap();
+        reader.verify().unwrap();
+        let mut ticks_by_num: HashMap<u64, Json> = HashMap::new();
+        for sid in 0..reader.index["segments"].as_array().unwrap().len() {
+            let body = reader.read_segment(sid as u32).unwrap();
+            for t in body["ticks"].as_array().unwrap() {
+                ticks_by_num.insert(t["tick"].as_u64().unwrap(), t.clone());
+            }
+        }
+        assert_eq!(player_hud_from_json(&ticks_by_num[&0]["player_hud"])[0].items.len(), 1);
+        assert!(ticks_by_num[&1].get("player_hud").is_none());
+        assert_eq!(player_hud_from_json(&ticks_by_num[&2]["player_hud"])[0].items.len(), 2);
+        assert_eq!(player_hud_from_json(&ticks_by_num[&3]["player_hud"])[0].items.len(), 3);
+        assert_eq!(player_hud_from_json(&ticks_by_num[&4]["player_hud"])[0].items.len(), 2);
+        assert_eq!(player_hud_from_json(&ticks_by_num[&5]["player_hud"])[0].items.len(), 0);
+
+        match prev_env {
+            Some(v) => std::env::set_var("DMRUN_REPLAY_INPUTS", v),
+            None => std::env::remove_var("DMRUN_REPLAY_INPUTS"),
+        }
+        INCLUDE_INPUTS.store(false, Release);
+        *CONFIG_STATE.write().unwrap() = prev_cfg;
+    }
+
+    #[test]
+    fn mob_delta_cache_tracks_move_rename_area_change_key_death_and_removal() {
+        let _guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cfg = CONFIG_STATE.read().unwrap().clone();
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("mob_delta.dme");
+        let src = r#"
+/world
+	maxx = 16
+	maxy = 16
+	maxz = 1
+/area/room_a
+	name = "Room A"
+/area/room_b
+	name = "Room B"
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/mob/subject
+	name = "Subject One"
+	icon = 't.dmi'
+	icon_state = "m"
+	var/stat = 0
+"#;
+        fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let area_a = vm
+            .create(vm.tree.find("/area/room_a").unwrap().index(), vec![], Value::Null)
+            .unwrap();
+        let area_b = vm
+            .create(vm.tree.find("/area/room_b").unwrap().index(), vec![], Value::Null)
+            .unwrap();
+        let t1 = *vm.grid.get(&(3, 3, 1)).unwrap();
+        let t2 = *vm.grid.get(&(4, 3, 1)).unwrap();
+        vm.relocate(t1, Some(area_a));
+        vm.relocate(t2, Some(area_b));
+
+        let mob = vm
+            .create(
+                vm.tree.find("/mob/subject").unwrap().index(),
+                vec![(None, Value::Ref(t1))],
+                Value::Null,
+            )
+            .unwrap();
+
+        let replay_dir = dir.path().join("replays");
+        configure(
+            Config {
+                enabled: true,
+                mode: "visual".into(),
+                dir: replay_dir.clone(),
+                record_hz: 2,
+                keyframe_secs: 600,
+                ..Config::default()
+            },
+            &[],
+            dir.path(),
+        )
+        .unwrap();
+
+        let wait_drain = || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while CAP.with_borrow(|c| c.as_ref().is_some_and(|cap| cap.queued.load(Relaxed) > 0))
+                && Instant::now() < deadline
+            {
+                thread::yield_now();
+            }
+        };
+
+        vm.time = 0.0;
+        vm.tick_count = 0;
+        begin(&mut vm).unwrap();
+        wait_drain();
+
+        // Tick 1: completely unchanged -> must omit "mobs" delta!
+        vm.time = 5.0;
+        vm.tick_count = 1;
+        tick(&mut vm);
+        wait_drain();
+
+        // Tick 2: rename mob + attach key
+        vm.set_var(&Value::Ref(mob), "name", Value::str("Captain One"))
+            .unwrap();
+        vm.set_var(&Value::Ref(mob), "key", Value::str("CapCkey"))
+            .unwrap();
+        vm.time = 10.0;
+        vm.tick_count = 2;
+        tick(&mut vm);
+        wait_drain();
+
+        // Tick 3: move mob into Room B + rename Room B + mark dead (stat = 2)
+        vm.relocate(mob, Some(t2));
+        vm.set_var(&Value::Ref(area_b), "name", Value::str("Bridge Annex"))
+            .unwrap();
+        vm.set_var(&Value::Ref(mob), "stat", Value::Num(2.0))
+            .unwrap();
+        vm.time = 15.0;
+        vm.tick_count = 3;
+        tick(&mut vm);
+        wait_drain();
+
+        // Tick 4: move mob to nullspace -> removed from active mobs list!
+        vm.relocate(mob, None);
+        vm.time = 20.0;
+        vm.tick_count = 4;
+        tick(&mut vm);
+        wait_drain();
+
+        vm.time = 25.0;
+        vm.tick_count = 5;
+        finish(&mut vm).unwrap();
+
+        let archive = fs::read_dir(&replay_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .unwrap();
+        let mut reader = ReplayArchiveReader::new(File::open(&archive).unwrap()).unwrap();
+        reader.verify().unwrap();
+
+        let mut ticks_by_num: HashMap<u64, Json> = HashMap::new();
+        for sid in 0..reader.index["segments"].as_array().unwrap().len() {
+            let body = reader.read_segment(sid as u32).unwrap();
+            for t in body["ticks"].as_array().unwrap() {
+                ticks_by_num.insert(t["tick"].as_u64().unwrap(), t.clone());
+            }
+        }
+
+        assert_eq!(ticks_by_num[&0]["mobs"][0]["name"], "Subject One");
+        assert_eq!(ticks_by_num[&0]["mobs"][0]["area"], "Room A");
+        assert!(ticks_by_num[&1].get("mobs").is_none(), "unchanged tick must omit mobs");
+
+        assert_eq!(ticks_by_num[&2]["mobs"][0]["name"], "Captain One");
+        assert_eq!(ticks_by_num[&2]["mobs"][0]["key"], "CapCkey");
+        assert_eq!(ticks_by_num[&2]["mobs"][0]["player"], true);
+
+        assert_eq!(ticks_by_num[&3]["mobs"][0]["x"], 4);
+        assert_eq!(ticks_by_num[&3]["mobs"][0]["area"], "Bridge Annex");
+        assert!(
+            ticks_by_num[&3]["markers"]
+                .as_array()
+                .is_some_and(|ms| ms.iter().any(|m| m["kind"] == "death" && m["label"] == "Captain One")),
+            "expected death marker with updated mob name"
+        );
+
+        assert_eq!(ticks_by_num[&4]["mobs"].as_array().unwrap().len(), 0);
+        // Seek index retains the mob's latest metadata cleanly.
+        assert_eq!(reader.index["mobs"][0]["name"], "Captain One");
+        assert_eq!(reader.index["mobs"][0]["area"], "Bridge Annex");
+
         *CONFIG_STATE.write().unwrap() = prev_cfg;
     }
 }

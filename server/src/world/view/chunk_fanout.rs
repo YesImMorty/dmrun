@@ -1,11 +1,18 @@
 //! 16×16 spatial chunk zero-copy fan-out cache (`ChunkFanoutCache`).
 //!
-//! Partitions each Z-level into `16×16` tile chunks keyed by `(z, cx, cy, locale, see, icon_size)`.
-//! When 50–400 players crowd the same station hall, bar, or shuttle, each visible chunk is
-//! validated and bundled ONCE into an immutable `Rc<ChunkPayload>` (with per-tile row offsets,
-//! flat dependency witness, and lazy per-row binary caches), and every
-//! overlapping viewer extracts zero-copy `&[Handle]` horizontal spans directly in exact
-//! row-major `(y, x)` wire order.
+//! Partitions each Z-level into `16×16` tile chunks keyed by `(z, cx, cy, locale, icon_size)`
+//! with exact `[see_min, see_max_excl)` visibility-interval sharing so living crew (`see=0..45`)
+//! and ghosts (`see=60/100`) share identical `Rc<ChunkPayload>`s whenever no invisible atom
+//! splits their sight range.
+//!
+//! Each `ChunkEntry` keeps per-tile `TileWitness` slots and deduplicated `chunk_areas` so:
+//! - Cross-pass validation runs completely read-only (safe to fan out across Rayon workers
+//!   in Pre-Phase alongside LOS and client image filtering) and outputs an exact per-tile
+//!   `dirty_mask: [u16; 16]`.
+//! - When 1–3 tiles mutate in a 256-tile multi-Z openspace chunk, `patch_dirty_tiles()`
+//!   updates ONLY those dirty tiles in place and splices bulk clean `Handle` runs into a
+//!   new `ChunkPayload` with zero witness copying, zero `dedup_*` sorting, and preserved
+//!   `lights_cache`.
 //!
 //! Offscreen or occluded tiles are never serialized: `populated_mask` tracks only tiles
 //! actually requested by at least one viewer.
@@ -17,6 +24,7 @@ use super::super::grid::{chunk_origin, CHUNK_SIZE};
 use super::*;
 
 const MAX_CHUNKS: usize = 2048;
+const MAX_NON_FLAT_TILES_PER_CHUNK: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) struct ChunkKey {
@@ -26,6 +34,28 @@ pub(super) struct ChunkKey {
     pub locale: Option<std::num::NonZeroU64>,
     pub see_bits: u32,
     pub icon_size: (u16, u16),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) struct SpatialChunkKey {
+    pub z: i32,
+    pub cx: i32,
+    pub cy: i32,
+    pub locale: Option<std::num::NonZeroU64>,
+    pub icon_size: (u16, u16),
+}
+
+impl ChunkKey {
+    #[inline]
+    fn spatial(self) -> SpatialChunkKey {
+        SpatialChunkKey {
+            z: self.z,
+            cx: self.cx,
+            cy: self.cy,
+            locale: self.locale,
+            icon_size: self.icon_size,
+        }
+    }
 }
 
 /// Bitmask with bits `lx0..=lx1` set (`0 <= lx0 <= lx1 < 16`).
@@ -147,235 +177,199 @@ impl ChunkPayload {
     }
 }
 
-const MAX_NON_FLAT_TILES_PER_CHUNK: usize = 64;
+/// Compact per-tile flat dependency storage, heap-allocated only for tiles that
+/// actually have lists, children, multi-Z `turf_children`, interned overlays, or icons.
+struct TileDeps {
+    lists: Box<[Rc<Cell<bool>>]>,
+    children: Box<[(ObjId, proof::Stamp)]>,
+    turf_children: Box<[proof::TurfChildDep]>,
+    interned: Box<[(ObjId, proof::Stamp)]>,
+    icons: Box<[(ObjId, ResourceFile)]>,
+}
 
-#[derive(Clone, Copy)]
-struct TurfWitness {
+/// Self-contained per-tile witness allowing O(dirty_tiles) in-place surgical updates
+/// without copying or sorting untouched tiles' witnesses.
+struct TileWitness {
     turf_id: ObjId,
     turf_stamp: proof::Stamp,
-    contents_len: u32,
-    mov_start: u32,
-    mov_len: u16,
+    movables: smallvec::SmallVec<[(ObjId, proof::Stamp); 1]>,
+    see_min: f32,
+    see_max_excl: f32,
     tile_flat_ok: bool,
-    lists_start: u32,
-    lists_len: u16,
-    children_start: u32,
-    children_len: u16,
-    turf_children_start: u32,
-    turf_children_len: u16,
-    interned_start: u32,
-    interned_len: u16,
-    icons_start: u32,
-    icons_len: u16,
+    has_interned: bool,
+    deps: Option<Box<TileDeps>>,
 }
 
-fn dedup_turf_children(src: &[proof::TurfChildDep]) -> Vec<proof::TurfChildDep> {
-    if src.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<proof::TurfChildDep> = src.to_vec();
-    out.sort_unstable_by_key(|tc| tc.id.0);
-    out.dedup_by(|a, b| a == b);
-    out
+#[derive(Clone, Copy)]
+pub(super) enum PreValidation {
+    Unchecked,
+    Clean {
+        new_interned_epoch: Option<u64>,
+    },
+    DirtyTiles {
+        dirty_mask: [u16; CHUNK_SIZE],
+        areas_ok: bool,
+    },
+    FullRebuild,
 }
 
-fn dedup_lists(src: &[Rc<Cell<bool>>]) -> Vec<Rc<Cell<bool>>> {
-    if src.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<Rc<Cell<bool>>> = src.to_vec();
-    out.sort_unstable_by_key(Rc::as_ptr);
-    out.dedup_by(|a, b| Rc::ptr_eq(a, b));
-    out
-}
-
-fn dedup_stamps(src: &[(ObjId, proof::Stamp)]) -> Vec<(ObjId, proof::Stamp)> {
-    if src.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<(ObjId, proof::Stamp)> = src.to_vec();
-    out.sort_unstable_by_key(|&(id, _)| id.0);
-    out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-    out
-}
-
-fn dedup_icon_resources(src: &[(ObjId, ResourceFile)]) -> Vec<(ObjId, ResourceFile)> {
-    if src.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<(ObjId, ResourceFile)> = src.to_vec();
-    out.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0).then_with(|| a.1.cmp(&b.1)));
-    out.dedup();
-    out
-}
-
-struct ChunkEntry {
+pub(super) struct ChunkEntry {
     pass: u64,
     full_pass: u64,
     grid_chunk_rev: u64,
     content_rev: u64,
-    /// Cross-pass chunk witness covering all populated tiles in `payload`.
+    /// Exact `[see_min, see_max_excl)` interval of `see_invisible` values that produce
+    /// identical rows for every populated non-multi tile in this chunk.
+    see_min: f32,
+    see_max_excl: f32,
+    built_see_bits: u32,
+    /// True iff every populated non-multi tile in `payload` has a valid per-tile witness
+    /// (empty grid slots, flat `TileWitness`, or bounded visible-only non-flat `TileWitness`).
     flat_valid: bool,
     flat_interned_epoch: Cell<u64>,
-    /// Deduplicated chunk-level flat deps for O(unique) cross-pass `validate_flat`.
-    chunk_lists: Vec<Rc<Cell<bool>>>,
-    chunk_children: Vec<(ObjId, proof::Stamp)>,
-    chunk_turf_children: Vec<proof::TurfChildDep>,
-    chunk_interned: Vec<(ObjId, proof::Stamp)>,
-    chunk_icon_resources: Vec<(ObjId, ResourceFile)>,
-    /// Per-tile flat dep storage for zero-pointer-chase surgical reuse when a chunk rebuilds.
-    tile_lists: Vec<Rc<Cell<bool>>>,
-    tile_children: Vec<(ObjId, proof::Stamp)>,
-    tile_turf_children: Vec<proof::TurfChildDep>,
-    tile_interned: Vec<(ObjId, proof::Stamp)>,
-    tile_icon_resources: Vec<(ObjId, ResourceFile)>,
-    /// Multi-turf tiles excluded into `payload.multi_mask` (validated without poisoning the chunk).
+    has_any_interned: bool,
+    non_flat_count: u16,
+    /// Deduplicated `(area_id, area_rev)` across all populated turfs in this chunk (typically 1–4).
+    chunk_areas: smallvec::SmallVec<[(ObjId, u32); 4]>,
+    /// Multi-turf tiles excluded into `payload.multi_mask`.
     multi_tiles: Vec<ObjId>,
-    /// Bounded set of visible-only non-flat tiles (e.g. active animation) validated per-row.
-    non_flat_tiles: Vec<(u8, u8)>,
-    /// Dense index from `ly * 16 + lx` into `turf_witnesses` (`u16::MAX` if empty or unpopulated).
-    tile_witness_idx: [u16; CHUNK_SIZE * CHUNK_SIZE],
-    turf_witnesses: Vec<TurfWitness>,
-    movable_witnesses: Vec<(ObjId, proof::Stamp)>,
+    /// Dense `16×16` per-tile witnesses (`None` for unpopulated, multi, or empty grid slots).
+    tile_witnesses: Box<[Option<TileWitness>; CHUNK_SIZE * CHUNK_SIZE]>,
+    /// Pre-validation result produced in parallel Pre-Phase (valid when `preval_pass == cache.pass`).
+    preval_pass: u64,
+    preval: PreValidation,
     payload: Rc<ChunkPayload>,
+}
+
+fn empty_tile_witnesses() -> Box<[Option<TileWitness>; CHUNK_SIZE * CHUNK_SIZE]> {
+    let mut v = Vec::with_capacity(CHUNK_SIZE * CHUNK_SIZE);
+    v.resize_with(CHUNK_SIZE * CHUNK_SIZE, || None);
+    v.into_boxed_slice().try_into().ok().unwrap()
+}
+
+#[inline]
+fn record_area(areas: &mut smallvec::SmallVec<[(ObjId, u32); 4]>, pair: Option<(ObjId, u32)>) {
+    let Some((aid, rev)) = pair else { return };
+    for &(existing_id, existing_rev) in areas.iter() {
+        if existing_id == aid {
+            if existing_rev == rev {
+                return;
+            }
+            break;
+        }
+    }
+    areas.push((aid, rev));
+}
+
+fn build_tile_witness(
+    vm: &Vm,
+    turf_id: ObjId,
+    tile: &tiles::Tile,
+    non_flat_count: usize,
+) -> Option<TileWitness> {
+    let t_obj = vm.obj(turf_id)?;
+    let turf_stamp = proof::Stamp::of(vm, t_obj);
+    if !turf_stamp.reusable() {
+        return None;
+    }
+    let mut movables: smallvec::SmallVec<[(ObjId, proof::Stamp); 1]> =
+        smallvec::SmallVec::with_capacity(t_obj.contents.len());
+    for cid in t_obj.contents.iter() {
+        let co = vm.obj(cid)?;
+        let st = proof::Stamp::of_non_turf(co);
+        if !st.reusable() {
+            return None;
+        }
+        movables.push((cid, st));
+    }
+    let (see_min, see_max_excl) = tile.see_bounds();
+    if let Some((t_lists, t_children, t_turf_children, t_interned, t_icons)) = tile.flat_deps() {
+        let has_interned = !t_interned.is_empty();
+        let deps = (!t_lists.is_empty()
+            || !t_children.is_empty()
+            || !t_turf_children.is_empty()
+            || has_interned
+            || !t_icons.is_empty())
+        .then(|| {
+            Box::new(TileDeps {
+                lists: t_lists.to_vec().into_boxed_slice(),
+                children: t_children.to_vec().into_boxed_slice(),
+                turf_children: t_turf_children.to_vec().into_boxed_slice(),
+                interned: t_interned.to_vec().into_boxed_slice(),
+                icons: t_icons.to_vec().into_boxed_slice(),
+            })
+        });
+        return Some(TileWitness {
+            turf_id,
+            turf_stamp,
+            movables,
+            see_min,
+            see_max_excl,
+            tile_flat_ok: true,
+            has_interned,
+            deps,
+        });
+    }
+    if !tile.drawn_has_omitted() && non_flat_count < MAX_NON_FLAT_TILES_PER_CHUNK {
+        return Some(TileWitness {
+            turf_id,
+            turf_stamp,
+            movables,
+            see_min,
+            see_max_excl,
+            tile_flat_ok: false,
+            has_interned: false,
+            deps: None,
+        });
+    }
+    None
 }
 
 impl ChunkEntry {
     #[inline]
-    fn chunk_deps_ok(&self, vm: &Vm) -> bool {
-        if !self.chunk_interned.is_empty() {
-            if vm.interned_appearance_changes == u64::MAX {
-                return false;
-            }
-            if self.flat_interned_epoch.get() != vm.interned_appearance_changes {
-                if !self
-                    .chunk_interned
-                    .iter()
-                    .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
-                {
-                    return false;
-                }
-                self.flat_interned_epoch.set(vm.interned_appearance_changes);
-            }
+    fn matches_see(&self, see: f32) -> bool {
+        if self.flat_valid {
+            see >= self.see_min && (see < self.see_max_excl || self.see_max_excl == f32::INFINITY)
+        } else {
+            see.to_bits() == self.built_see_bits
         }
-        self.chunk_lists.iter().all(|v| v.get())
-            && self
-                .chunk_children
-                .iter()
-                .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
-            && self.chunk_turf_children.iter().all(|tc| tc.current(vm))
-            && (self.chunk_icon_resources.is_empty()
-                || self.chunk_icon_resources.iter().all(|(id, file)| {
-                    vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
-                }))
     }
 
-    /// Validate an entire chunk across ticks without touching `Tiles` or `Builder`.
-    fn validate_flat(
+    #[inline]
+    fn tile_valid_readonly(
         &self,
         vm: &Vm,
         multi_turfs: &crate::fast::HashSet<ObjId>,
         chunk_has_multi: bool,
-        builder_inputs: &mut Vec<proof::Input>,
-    ) -> bool {
-        if !self.flat_valid || self.grid_chunk_rev == 0 {
-            return false;
-        }
-        let key = self.payload.key;
-        if self.grid_chunk_rev != vm.grid.view_chunk_rev(key.z, key.cx, key.cy) {
-            return false;
-        }
-        if !self.chunk_deps_ok(vm) {
-            return false;
-        }
-        let has_multi = chunk_has_multi;
-        if !self.multi_tiles.is_empty()
-            && (!has_multi || !self.multi_tiles.iter().all(|id| multi_turfs.contains(id)))
-        {
-            return false;
-        }
-        for tw in &self.turf_witnesses {
-            if has_multi && multi_turfs.contains(&tw.turf_id) {
-                return false;
-            }
-            let Some(t) = vm.obj(tw.turf_id) else {
-                return false;
-            };
-            if !tw.turf_stamp.current(vm, t) {
-                return false;
-            }
-            if t.contents.len() != tw.contents_len as usize {
-                return false;
-            }
-            let ms = tw.mov_start as usize;
-            let ml = tw.mov_len as usize;
-            let expected = &self.movable_witnesses[ms..ms + ml];
-            for (cid, &(eid, estamp)) in t.contents.iter().zip(expected.iter()) {
-                if cid != eid {
-                    return false;
-                }
-                let Some(o) = vm.obj(cid) else {
-                    return false;
-                };
-                if !estamp.current_non_turf(o) {
-                    return false;
-                }
-            }
-        }
-        if !self.non_flat_tiles.is_empty() {
-            let icon_size = key.icon_size;
-            for &(ly, lx) in &self.non_flat_tiles {
-                let Some(rows) = self.payload.tile_rows(usize::from(ly), usize::from(lx)) else {
-                    return false;
-                };
-                if !rows.iter().all(|row| row.world_deps_valid(vm, icon_size, builder_inputs)) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    /// Check whether a single previously populated tile `(ly, lx)` is completely unchanged
-    /// and its retained `Handle`s in `self.payload` can be reused directly without `Tiles`/`Builder`.
-    fn tile_reusable(
-        &self,
-        vm: &Vm,
-        builder_inputs: &mut Vec<proof::Input>,
-        multi_turfs: &crate::fast::HashSet<ObjId>,
-        chunk_has_multi: bool,
+        areas_ok: bool,
+        interned_changed: bool,
         ly: usize,
         lx: usize,
-        turf_id: ObjId,
-        deps_already_valid: bool,
+        scratch: &mut Vec<proof::Input>,
     ) -> bool {
-        let bit = 1u16 << lx;
-        if (self.payload.populated_mask[ly] & bit) == 0 || (self.payload.multi_mask[ly] & bit) != 0 {
-            return false;
-        }
         let local_idx = ly * CHUNK_SIZE + lx;
-        let wi = self.tile_witness_idx[local_idx];
-        if wi == u16::MAX {
-            // Previously empty turf slot — still reusable iff turf_id is still absent (0).
-            return turf_id.0 == 0;
-        }
-        let tw = &self.turf_witnesses[usize::from(wi)];
-        if tw.turf_id != turf_id {
+        let Some(tw) = self.tile_witnesses[local_idx].as_ref() else {
+            // Caller verified `self.flat_valid && grid_chunk_rev == current`, so `None`
+            // on a populated non-multi tile means an empty out-of-bounds grid slot.
+            return true;
+        };
+        if chunk_has_multi && multi_turfs.contains(&tw.turf_id) {
             return false;
         }
-        if chunk_has_multi && multi_turfs.contains(&turf_id) {
-            return false;
-        }
-        let Some(t) = vm.obj(turf_id) else {
+        let Some(t) = vm.obj(tw.turf_id) else {
             return false;
         };
-        if !tw.turf_stamp.current(vm, t) || t.contents.len() != tw.contents_len as usize {
+        if areas_ok {
+            if !tw.turf_stamp.current_turf_with_checked_area(vm, t) {
+                return false;
+            }
+        } else if !tw.turf_stamp.current(vm, t) {
             return false;
         }
-        let ms = tw.mov_start as usize;
-        let ml = tw.mov_len as usize;
-        let expected = &self.movable_witnesses[ms..ms + ml];
-        for (cid, &(eid, estamp)) in t.contents.iter().zip(expected.iter()) {
+        if t.contents.len() != tw.movables.len() {
+            return false;
+        }
+        for (cid, &(eid, estamp)) in t.contents.iter().zip(tw.movables.iter()) {
             if cid != eid {
                 return false;
             }
@@ -387,57 +381,444 @@ impl ChunkEntry {
             }
         }
         if tw.tile_flat_ok {
-            if deps_already_valid {
-                return true;
-            }
-            let ls = tw.lists_start as usize;
-            let ll = tw.lists_len as usize;
-            if !self.tile_lists[ls..ls + ll].iter().all(|v| v.get()) {
-                return false;
-            }
-            let cs = tw.children_start as usize;
-            let cl = tw.children_len as usize;
-            if !self.tile_children[cs..cs + cl]
-                .iter()
-                .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
-            {
-                return false;
-            }
-            let tcs = tw.turf_children_start as usize;
-            let tcl = tw.turf_children_len as usize;
-            if tcl != 0 && !self.tile_turf_children[tcs..tcs + tcl].iter().all(|tc| tc.current(vm)) {
-                return false;
-            }
-            let is = tw.interned_start as usize;
-            let il = tw.interned_len as usize;
-            if il != 0 {
-                if vm.interned_appearance_changes == u64::MAX {
+            if let Some(deps) = tw.deps.as_deref() {
+                if !deps.lists.iter().all(|v| v.get()) {
                     return false;
                 }
-                if self.flat_interned_epoch.get() != vm.interned_appearance_changes
-                    && !self.tile_interned[is..is + il]
+                if !deps
+                    .children
+                    .iter()
+                    .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
+                {
+                    return false;
+                }
+                if !deps.turf_children.iter().all(|tc| tc.current(vm)) {
+                    return false;
+                }
+                if interned_changed
+                    && tw.has_interned
+                    && !deps
+                        .interned
                         .iter()
                         .all(|&(id, stamp)| vm.obj(id).is_some_and(|o| stamp.current_non_turf(o)))
                 {
                     return false;
                 }
+                if !deps.icons.is_empty()
+                    && !deps.icons.iter().all(|(id, file)| {
+                        vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
+                    })
+                {
+                    return false;
+                }
             }
-            let ics = tw.icons_start as usize;
-            let icl = tw.icons_len as usize;
-            if icl != 0
-                && !self.tile_icon_resources[ics..ics + icl].iter().all(|(id, file)| {
-                    vm.ext.icons.get(id).and_then(|i| i.ready_resource()) == Some(file)
-                })
-            {
+            true
+        } else {
+            let Some(rows) = self.payload.tile_rows(ly, lx) else {
                 return false;
-            }
-            return true;
+            };
+            let icon_size = self.payload.key.icon_size;
+            rows.iter()
+                .all(|row| row.world_deps_valid_readonly(vm, icon_size, scratch))
         }
-        let Some(old_rows) = self.payload.tile_rows(ly, lx) else {
-            return false;
+    }
+
+    /// Strict read-only cross-pass validation and per-tile dirty discovery.
+    ///
+    /// Performs ZERO mutations to `Vm`, `ChunkEntry`, `VarLayout`, or any `Cell`,
+    /// making it completely data-race-free to run in parallel across Rayon workers.
+    pub(super) fn validate_or_diff_readonly(
+        &self,
+        vm: &Vm,
+        multi_turfs: &crate::fast::HashSet<ObjId>,
+        chunk_has_multi: bool,
+        scratch: &mut Vec<proof::Input>,
+    ) -> PreValidation {
+        if !self.flat_valid || self.grid_chunk_rev == 0 {
+            return PreValidation::FullRebuild;
+        }
+        let key = self.payload.key;
+        if self.grid_chunk_rev != vm.grid.view_chunk_rev(key.z, key.cx, key.cy) {
+            return PreValidation::FullRebuild;
+        }
+        if !self.multi_tiles.is_empty()
+            && (!chunk_has_multi || !self.multi_tiles.iter().all(|id| multi_turfs.contains(id)))
+        {
+            return PreValidation::FullRebuild;
+        }
+        let interned_changed = if self.has_any_interned {
+            if vm.interned_appearance_changes == u64::MAX {
+                return PreValidation::FullRebuild;
+            }
+            self.flat_interned_epoch.get() != vm.interned_appearance_changes
+        } else {
+            false
         };
-        let icon_size = self.payload.key.icon_size;
-        old_rows.iter().all(|row| row.world_deps_valid(vm, icon_size, builder_inputs))
+        let areas_ok = self.chunk_areas.iter().all(|&(aid, rev)| {
+            vm.obj(aid)
+                .is_some_and(|a| a.kind == Kind::Area && a.vars.rev() == rev)
+        });
+
+        let mut dirty_mask = [0u16; CHUNK_SIZE];
+        let mut any_dirty = false;
+        for ly in 0..CHUNK_SIZE {
+            let mut mask = self.payload.populated_mask[ly] & !self.payload.multi_mask[ly];
+            while mask != 0 {
+                let lx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if !self.tile_valid_readonly(
+                    vm,
+                    multi_turfs,
+                    chunk_has_multi,
+                    areas_ok,
+                    interned_changed,
+                    ly,
+                    lx,
+                    scratch,
+                ) {
+                    dirty_mask[ly] |= 1u16 << lx;
+                    any_dirty = true;
+                }
+            }
+        }
+        if !any_dirty {
+            let new_interned_epoch = interned_changed.then_some(vm.interned_appearance_changes);
+            PreValidation::Clean { new_interned_epoch }
+        } else {
+            PreValidation::DirtyTiles {
+                dirty_mask,
+                areas_ok,
+            }
+        }
+    }
+
+    /// Recompute aggregate chunk metadata (`chunk_areas`, `see_min`, `see_max_excl`,
+    /// `has_any_interned`, `non_flat_count`) from dense per-tile witnesses.
+    fn recompute_aggregates(&mut self, rebuild_areas: bool) {
+        if rebuild_areas {
+            self.chunk_areas.clear();
+        }
+        let mut see_min = f32::NEG_INFINITY;
+        let mut see_max_excl = f32::INFINITY;
+        let mut has_any_interned = false;
+        let mut non_flat_count = 0u16;
+        for ly in 0..CHUNK_SIZE {
+            let mut mask = self.payload.populated_mask[ly] & !self.payload.multi_mask[ly];
+            while mask != 0 {
+                let lx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(tw) = self.tile_witnesses[ly * CHUNK_SIZE + lx].as_ref() {
+                    if rebuild_areas {
+                        record_area(&mut self.chunk_areas, tw.turf_stamp.area_pair());
+                    }
+                    if tw.see_min > see_min {
+                        see_min = tw.see_min;
+                    }
+                    if tw.see_max_excl < see_max_excl {
+                        see_max_excl = tw.see_max_excl;
+                    }
+                    has_any_interned |= tw.has_interned;
+                    if !tw.tile_flat_ok {
+                        non_flat_count = non_flat_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+        self.has_any_interned = has_any_interned;
+        self.non_flat_count = non_flat_count;
+        if usize::from(non_flat_count) > MAX_NON_FLAT_TILES_PER_CHUNK {
+            self.flat_valid = false;
+        }
+        if self.flat_valid {
+            self.see_min = see_min;
+            self.see_max_excl = see_max_excl;
+        } else {
+            // Unwitnessed tile present: pin to exact `built_see_bits`.
+            self.see_min = f32::INFINITY;
+            self.see_max_excl = f32::NEG_INFINITY;
+        }
+    }
+
+    /// In-place surgical patch for an existing `ChunkEntry` whose `populated_mask` already
+    /// covers `needed_mask` and only the bits in `dirty_mask` changed.
+    ///
+    /// Never copies, clones, drops, or sorts witnesses for any untouched tile.
+    #[allow(clippy::too_many_arguments)]
+    fn patch_dirty_tiles(
+        &mut self,
+        vm: &mut Vm,
+        tiles: &mut tiles::Tiles,
+        builder: &mut rows::Builder,
+        multi_turfs: &crate::fast::HashSet<ObjId>,
+        chunk_has_multi: bool,
+        client: ObjId,
+        see: f32,
+        pass: u64,
+        full_pass: u64,
+        dirty_mask: [u16; CHUNK_SIZE],
+        areas_ok: bool,
+        global_light_rev: u64,
+        chunk_light_rev: u64,
+        ty_default_light: &mut Vec<(usize, bool)>,
+        budget: &Rc<Budget>,
+        stats: &mut ChunkStats,
+    ) {
+        let key = self.payload.key;
+        let base_x = chunk_origin(key.cx);
+        let base_y = chunk_origin(key.cy);
+
+        let old_payload = Rc::clone(&self.payload);
+        let mut new_multi_mask = old_payload.multi_mask;
+        let mut dirty_built_rows: Vec<Handle> = Vec::with_capacity(32);
+        let mut dirty_spans: smallvec::SmallVec<[(u8, u8, usize, usize); 16]> = smallvec::SmallVec::new();
+        let mut all_rows_identical = true;
+        let mut need_rebuild_areas = !areas_ok;
+        let mut clean_reused = 0u64;
+
+        for ly in 0..CHUNK_SIZE {
+            let clean_bits = old_payload.populated_mask[ly] & !old_payload.multi_mask[ly] & !dirty_mask[ly];
+            clean_reused += u64::from(clean_bits.count_ones());
+
+            let mut dm = dirty_mask[ly];
+            if dm == 0 {
+                continue;
+            }
+            let wy = base_y + ly as i32;
+            let row_slice = vm.grid.row_slice(wy, key.z);
+            let mut turfs = [None; CHUNK_SIZE];
+            let mut active = dm;
+            while active != 0 {
+                let lx = active.trailing_zeros() as usize;
+                turfs[lx] = vm.grid.get_in_row(row_slice, base_x + lx as i32, wy, key.z);
+                active &= active - 1;
+            }
+            while dm != 0 {
+                let lx = dm.trailing_zeros() as usize;
+                let bit = 1u16 << lx;
+                dm &= dm - 1;
+                let local_idx = ly * CHUNK_SIZE + lx;
+                let wx = base_x + lx as i32;
+                let r0 = dirty_built_rows.len();
+
+                let Some(turf_id) = turfs[lx] else {
+                    self.tile_witnesses[local_idx] = None;
+                    if old_payload.tile_rows(ly, lx).is_some_and(|r| !r.is_empty()) {
+                        all_rows_identical = false;
+                    }
+                    dirty_spans.push((ly as u8, lx as u8, r0, r0));
+                    continue;
+                };
+
+                if let Some(tile) = tiles.at_turf(vm, turf_id, (wx, wy, key.z)) {
+                    if tile.multi || (chunk_has_multi && multi_turfs.contains(&turf_id)) {
+                        new_multi_mask[ly] |= bit;
+                        self.multi_tiles.push(turf_id);
+                        self.tile_witnesses[local_idx] = None;
+                        all_rows_identical = false;
+                        dirty_spans.push((ly as u8, lx as u8, r0, r0));
+                        continue;
+                    }
+                    let old_rows = old_payload.tile_rows(ly, lx);
+                    let drawn = tile.drawn_with_hints(
+                        vm,
+                        builder,
+                        client,
+                        key.locale,
+                        key.z,
+                        see,
+                        key.icon_size,
+                        old_rows,
+                        budget,
+                    );
+                    if all_rows_identical {
+                        let same = old_rows.is_some_and(|prev_r| {
+                            prev_r.len() == drawn.len()
+                                && prev_r.iter().zip(drawn.iter()).all(|(a, b)| Rc::ptr_eq(a, b))
+                        });
+                        if !same {
+                            all_rows_identical = false;
+                        }
+                    }
+                    dirty_built_rows.extend_from_slice(drawn);
+
+                    let old_was_non_flat = self.tile_witnesses[local_idx]
+                        .as_ref()
+                        .is_some_and(|w| !w.tile_flat_ok);
+                    let eff_non_flat = usize::from(self.non_flat_count) - usize::from(old_was_non_flat);
+                    if let Some(tw) = build_tile_witness(vm, turf_id, tile, eff_non_flat) {
+                        if !need_rebuild_areas {
+                            if let Some((aid, rev)) = tw.turf_stamp.area_pair() {
+                                if !self.chunk_areas.iter().any(|&(ea, er)| ea == aid && er == rev) {
+                                    need_rebuild_areas = true;
+                                }
+                            }
+                        }
+                        self.tile_witnesses[local_idx] = Some(tw);
+                    } else {
+                        self.tile_witnesses[local_idx] = None;
+                        self.flat_valid = false;
+                    }
+                } else {
+                    self.tile_witnesses[local_idx] = None;
+                    if old_payload.tile_rows(ly, lx).is_some_and(|r| !r.is_empty()) {
+                        all_rows_identical = false;
+                    }
+                }
+                let r1 = dirty_built_rows.len();
+                dirty_spans.push((ly as u8, lx as u8, r0, r1));
+            }
+        }
+
+        stats.surgical_tile_reuses += clean_reused;
+        self.pass = pass;
+        self.full_pass = full_pass;
+        self.built_see_bits = see.to_bits();
+        self.content_rev = self.content_rev.wrapping_add(1).max(1);
+        self.preval = PreValidation::Unchecked;
+        self.preval_pass = u64::MAX;
+
+        if !all_rows_identical || new_multi_mask != old_payload.multi_mask {
+            let mut rows_out = Vec::with_capacity(old_payload.rows.len() + 16);
+            let mut row_starts = [0u32; CHUNK_SIZE];
+            let mut tile_ends = [[0u32; CHUNK_SIZE]; CHUNK_SIZE];
+            let mut dirty_cursor = 0usize;
+
+            for ly in 0..CHUNK_SIZE {
+                row_starts[ly] = rows_out.len() as u32;
+                let dm = dirty_mask[ly];
+                if dm == 0 {
+                    let old_s = old_payload.row_starts[ly] as usize;
+                    let old_e = old_payload.tile_ends[ly][CHUNK_SIZE - 1] as usize;
+                    let delta = rows_out.len() as i64 - old_s as i64;
+                    rows_out.extend_from_slice(&old_payload.rows[old_s..old_e]);
+                    if delta == 0 {
+                        tile_ends[ly] = old_payload.tile_ends[ly];
+                    } else {
+                        for lx in 0..CHUNK_SIZE {
+                            tile_ends[ly][lx] = (old_payload.tile_ends[ly][lx] as i64 + delta) as u32;
+                        }
+                    }
+                    continue;
+                }
+                let mut lx = 0usize;
+                while lx < CHUNK_SIZE {
+                    let bit = 1u16 << lx;
+                    if (dm & bit) != 0 {
+                        let (dly, dlx, r0, r1) = dirty_spans[dirty_cursor];
+                        debug_assert_eq!((usize::from(dly), usize::from(dlx)), (ly, lx));
+                        dirty_cursor += 1;
+                        rows_out.extend_from_slice(&dirty_built_rows[r0..r1]);
+                        tile_ends[ly][lx] = rows_out.len() as u32;
+                        lx += 1;
+                    } else {
+                        let run_start = lx;
+                        while lx < CHUNK_SIZE && (dm & (1u16 << lx)) == 0 {
+                            lx += 1;
+                        }
+                        let run_end = lx - 1;
+                        let old_s = if run_start == 0 {
+                            old_payload.row_starts[ly]
+                        } else {
+                            old_payload.tile_ends[ly][run_start - 1]
+                        } as usize;
+                        let old_e = old_payload.tile_ends[ly][run_end] as usize;
+                        let delta = rows_out.len() as i64 - old_s as i64;
+                        rows_out.extend_from_slice(&old_payload.rows[old_s..old_e]);
+                        for c in run_start..=run_end {
+                            tile_ends[ly][c] = (old_payload.tile_ends[ly][c] as i64 + delta) as u32;
+                        }
+                    }
+                }
+            }
+
+            // Incrementally preserve `lights_cache`: copy clean tile entries verbatim and
+            // scan only the dirty non-multi tiles in exact row-major `(ly, lx)` order.
+            let lights_cache = {
+                let old_cache = old_payload.lights_cache.borrow();
+                if global_light_rev != 0
+                    && old_cache.0 == global_light_rev
+                    && old_cache.1 == chunk_light_rev
+                {
+                    let old_entries = old_cache.2.as_slice();
+                    let mut merged = Vec::with_capacity(old_entries.len().max(8));
+                    let mut old_idx = 0usize;
+                    for &(dly, dlx, r0, r1) in &dirty_spans {
+                        let dkey = (dly, dlx);
+                        while old_idx < old_entries.len()
+                            && (old_entries[old_idx].0, old_entries[old_idx].1) < dkey
+                        {
+                            merged.push(old_entries[old_idx]);
+                            old_idx += 1;
+                        }
+                        while old_idx < old_entries.len()
+                            && (old_entries[old_idx].0, old_entries[old_idx].1) == dkey
+                        {
+                            old_idx += 1;
+                        }
+                        if (new_multi_mask[usize::from(dly)] & (1u16 << dlx)) == 0 {
+                            for row in &dirty_built_rows[r0..r1] {
+                                if let Some(o) = vm.obj(row.id) {
+                                    if o.kind == Kind::Mob
+                                        || super::eval_obj_has_light_power(o, ty_default_light)
+                                    {
+                                        merged.push((dly, dlx, row.id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if old_idx < old_entries.len() {
+                        merged.extend_from_slice(&old_entries[old_idx..]);
+                    }
+                    std::cell::RefCell::new((global_light_rev, chunk_light_rev, merged))
+                } else {
+                    std::cell::RefCell::new((0, 0, Vec::new()))
+                }
+            };
+
+            self.payload = Rc::new(ChunkPayload {
+                key: ChunkKey { see_bits: see.to_bits(), ..key },
+                grid_chunk_rev: self.grid_chunk_rev,
+                content_rev: self.content_rev,
+                populated_mask: old_payload.populated_mask,
+                multi_mask: new_multi_mask,
+                row_starts,
+                tile_ends,
+                rows: rows_out.into_boxed_slice(),
+                lights_cache,
+            });
+        }
+
+        self.recompute_aggregates(need_rebuild_areas);
+        self.flat_interned_epoch
+            .set(if self.has_any_interned { vm.interned_appearance_changes } else { 0 });
+    }
+}
+
+/// Self-contained read-only chunk pre-validation task for Rayon workers.
+pub(super) struct ChunkPrevalJob {
+    pub spatial_key: SpatialChunkKey,
+    pub entry_idx: usize,
+    entry: *const ChunkEntry,
+    pub chunk_has_multi: bool,
+    pub result: PreValidation,
+}
+
+// SAFETY: `entry` points into `ChunkFanoutCache::chunks` which stays pinned and immutable
+// on the main thread for the entire synchronous `pool.install` call; `validate_or_diff_readonly`
+// reads only immutable `Vm` and `ChunkEntry` fields without touching `VarLayout` or any `Cell`.
+unsafe impl Send for ChunkPrevalJob {}
+unsafe impl Sync for ChunkPrevalJob {}
+
+impl ChunkPrevalJob {
+    #[inline]
+    pub(super) unsafe fn run(
+        &mut self,
+        vm: &Vm,
+        multi_turfs: &crate::fast::HashSet<ObjId>,
+        scratch: &mut Vec<proof::Input>,
+    ) {
+        self.result = (&*self.entry).validate_or_diff_readonly(vm, multi_turfs, self.chunk_has_multi, scratch);
     }
 }
 
@@ -473,9 +854,11 @@ pub(super) fn chunk_fanout_enabled() -> bool {
 /// Cross-pass 16×16 spatial chunk cache owned by `ViewPass`.
 #[derive(Default)]
 pub(super) struct ChunkFanoutCache {
-    chunks: HashMap<ChunkKey, ChunkEntry>,
+    chunks: HashMap<SpatialChunkKey, smallvec::SmallVec<[ChunkEntry; 2]>>,
+    entry_count: usize,
     /// Per-pass union of active viewer viewport rectangles per `(z, cx, cy)`.
-    /// Used on cold clear chunks to build the full visible union ONCE for all viewers.
+    /// Used on cold clear chunks to build the full visible union ONCE for all viewers,
+    /// and to select active chunks for parallel Pre-Phase validation.
     viewport_hints: HashMap<(i32, i32, i32), [u16; CHUNK_SIZE]>,
     pass: u64,
     full_pass: u64,
@@ -511,6 +894,50 @@ impl ChunkFanoutCache {
         }
     }
 
+    /// Collect read-only validation jobs for all cached chunks overlapping any active viewer.
+    pub fn collect_preval_jobs(
+        &self,
+        multi_turf_chunks: &crate::fast::HashSet<(i32, i32, i32)>,
+        out: &mut Vec<ChunkPrevalJob>,
+    ) {
+        out.clear();
+        if self.chunks.is_empty() || self.viewport_hints.is_empty() {
+            return;
+        }
+        let pass = self.pass;
+        let has_any_multi = !multi_turf_chunks.is_empty();
+        for (&skey, entries) in &self.chunks {
+            if !self.viewport_hints.contains_key(&(skey.z, skey.cx, skey.cy)) {
+                continue;
+            }
+            let chunk_has_multi = has_any_multi && multi_turf_chunks.contains(&(skey.z, skey.cx, skey.cy));
+            for (idx, entry) in entries.iter().enumerate() {
+                if entry.pass != pass && entry.preval_pass != pass {
+                    out.push(ChunkPrevalJob {
+                        spatial_key: skey,
+                        entry_idx: idx,
+                        entry: entry as *const ChunkEntry,
+                        chunk_has_multi,
+                        result: PreValidation::Unchecked,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Store completed parallel pre-validation results back into their entries.
+    pub fn apply_preval_jobs(&mut self, jobs: &[ChunkPrevalJob]) {
+        let pass = self.pass;
+        for job in jobs {
+            if let Some(entries) = self.chunks.get_mut(&job.spatial_key) {
+                if let Some(entry) = entries.get_mut(job.entry_idx) {
+                    entry.preval = job.result;
+                    entry.preval_pass = pass;
+                }
+            }
+        }
+    }
+
     /// Advance the in-pass epoch after an early single-client observer subpass
     /// without evicting other clients' cached chunks.
     pub fn finish_subpass(&mut self) {
@@ -521,7 +948,13 @@ impl ChunkFanoutCache {
     /// Evict chunks untouched during the finished full tick pass and advance both counters.
     pub fn clear(&mut self) {
         let finished_full = self.full_pass;
-        self.chunks.retain(|_, entry| entry.full_pass == finished_full);
+        let mut kept = 0usize;
+        self.chunks.retain(|_, entries| {
+            entries.retain(|entry| entry.full_pass == finished_full);
+            kept += entries.len();
+            !entries.is_empty()
+        });
+        self.entry_count = kept;
         self.viewport_hints.clear();
         self.pass = self.pass.checked_add(1).expect("chunk fanout pass overflow");
         self.full_pass = self.full_pass.checked_add(1).expect("chunk fanout full_pass overflow");
@@ -529,19 +962,20 @@ impl ChunkFanoutCache {
 
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
-        self.chunks.len()
+        self.entry_count
     }
 
     /// Obtain an immutable `Rc<ChunkPayload>` covering every tile bit set in `needed_mask`.
     ///
     /// - Fast path 1 (in-pass hit): `entry.pass == self.pass` and `populated_mask` already covers
     ///   `needed_mask` -> O(1) `Rc::clone` with zero VM inspection.
-    /// - Fast path 2 (cross-pass flat witness hit): chunk was populated on a previous pass,
-    ///   `populated_mask` covers `needed_mask`, and `validate_flat` succeeds -> O(chunk) sequential
-    ///   check, reuses the exact same `Rc<ChunkPayload>` with zero rebuild.
-    /// - Rebuild / expansion path: when `fill_all` is true (`EyeSight::All`), pre-populates the
-    ///   full 16×16 chunk once so panning ghosts never rebuild on every leading-edge step; also
-    ///   surgically reuses unchanged tiles and preserves `lights_cache` entries for reused tiles!
+    /// - Fast path 2 (cross-pass flat witness hit): consumes parallel pre-validation result (or
+    ///   validates inline on `T=1`), reuses exact `Rc<ChunkPayload>` with zero rebuild.
+    /// - Fast path 3 (in-place surgical patch): when `populated_mask` covers `needed_mask` and
+    ///   only a subset of tiles changed (`PreValidation::DirtyTiles`), patches ONLY those dirty
+    ///   tiles in place with zero witness copying or sorting!
+    /// - Expansion / cold build path: populates newly visible tiles while moving clean existing
+    ///   `TileWitness`es in-place with zero cloning.
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_populate(
         &mut self,
@@ -564,10 +998,31 @@ impl ChunkFanoutCache {
         }
         let pass = self.pass;
         let full_pass = self.full_pass;
+        let see = f32::from_bits(key.see_bits);
+        let skey = key.spatial();
 
-        // Fast path 1 & 2: existing cache entry already covers `needed_mask`.
+        // Search existing entries in this spatial bucket for one matching `see`.
+        let match_idx = self.chunks.get(&skey).and_then(|entries| {
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.matches_see(see))
+                .max_by_key(|(_, e)| {
+                    (
+                        e.pass == pass && masks_cover(&e.payload.populated_mask, &needed_mask),
+                        e.pass == pass,
+                        masks_cover(&e.payload.populated_mask, &needed_mask),
+                        matches!(e.preval, PreValidation::Clean { .. }) && e.preval_pass == pass,
+                    )
+                })
+                .map(|(i, _)| i)
+        });
+
         let mut prev_tiles_valid = false;
-        if let Some(entry) = self.chunks.get_mut(&key) {
+        let mut prev_dirty: Option<([u16; CHUNK_SIZE], bool)> = None;
+
+        if let Some(idx) = match_idx {
+            let entry = &mut self.chunks.get_mut(&skey).unwrap()[idx];
             let covered = masks_cover(&entry.payload.populated_mask, &needed_mask);
             if entry.pass == pass {
                 if covered {
@@ -576,22 +1031,70 @@ impl ChunkFanoutCache {
                     return Some(Rc::clone(&entry.payload));
                 }
                 prev_tiles_valid = true;
-            } else if entry.validate_flat(vm, multi_turfs, chunk_has_multi, &mut builder.inputs) {
-                if covered {
-                    entry.pass = pass;
-                    entry.full_pass = full_pass;
-                    self.stats.cross_pass_revalidations += 1;
-                    return Some(Rc::clone(&entry.payload));
+            } else {
+                let preval = if entry.preval_pass == pass {
+                    std::mem::replace(&mut entry.preval, PreValidation::Unchecked)
+                } else {
+                    entry.validate_or_diff_readonly(vm, multi_turfs, chunk_has_multi, &mut builder.inputs)
+                };
+                match preval {
+                    PreValidation::Clean { new_interned_epoch } => {
+                        if let Some(ep) = new_interned_epoch {
+                            entry.flat_interned_epoch.set(ep);
+                        }
+                        if covered {
+                            entry.pass = pass;
+                            entry.full_pass = full_pass;
+                            self.stats.cross_pass_revalidations += 1;
+                            return Some(Rc::clone(&entry.payload));
+                        }
+                        prev_tiles_valid = true;
+                    }
+                    PreValidation::DirtyTiles {
+                        dirty_mask,
+                        areas_ok,
+                        ..
+                    } => {
+                        if covered {
+                            // Fast Path 3: In-place surgical patch of ONLY the dirty tiles!
+                            self.stats.rebuilds += 1;
+                            entry.patch_dirty_tiles(
+                                vm,
+                                tiles,
+                                builder,
+                                multi_turfs,
+                                chunk_has_multi,
+                                client,
+                                see,
+                                pass,
+                                full_pass,
+                                dirty_mask,
+                                areas_ok,
+                                global_light_rev,
+                                chunk_light_rev,
+                                ty_default_light,
+                                budget,
+                                &mut self.stats,
+                            );
+                            return Some(Rc::clone(&entry.payload));
+                        }
+                        prev_dirty = Some((dirty_mask, areas_ok));
+                    }
+                    PreValidation::Unchecked | PreValidation::FullRebuild => {}
                 }
-                prev_tiles_valid = true;
             }
-        } else if self.chunks.len() >= MAX_CHUNKS {
+        } else if self.entry_count >= MAX_CHUNKS {
             return None;
         }
 
-        // Rebuild / grow chunk payload cleanly on demand.
+        // Cold build or mask expansion (moving clean witnesses from `prev` in place!).
         self.stats.rebuilds += 1;
-        let prev = self.chunks.remove(&key);
+        let prev = match_idx.map(|idx| {
+            let entries = self.chunks.get_mut(&skey).unwrap();
+            let removed = entries.swap_remove(idx);
+            self.entry_count -= 1;
+            removed
+        });
         let entry = self.build_entry(
             vm,
             tiles,
@@ -603,6 +1106,7 @@ impl ChunkFanoutCache {
             needed_mask,
             fill_all,
             prev_tiles_valid,
+            prev_dirty,
             global_light_rev,
             chunk_light_rev,
             ty_default_light,
@@ -610,7 +1114,8 @@ impl ChunkFanoutCache {
             prev,
         );
         let payload = Rc::clone(&entry.payload);
-        self.chunks.insert(key, entry);
+        self.chunks.entry(skey).or_default().push(entry);
+        self.entry_count += 1;
         Some(payload)
     }
 
@@ -627,11 +1132,12 @@ impl ChunkFanoutCache {
         needed_mask: [u16; CHUNK_SIZE],
         fill_all: bool,
         prev_tiles_valid: bool,
+        prev_dirty: Option<([u16; CHUNK_SIZE], bool)>,
         global_light_rev: u64,
         chunk_light_rev: u64,
         ty_default_light: &mut Vec<(usize, bool)>,
         budget: &Rc<Budget>,
-        prev: Option<ChunkEntry>,
+        mut prev: Option<ChunkEntry>,
     ) -> ChunkEntry {
         let pass = self.pass;
         let full_pass = self.full_pass;
@@ -640,10 +1146,6 @@ impl ChunkFanoutCache {
         let base_y = chunk_origin(key.cy);
         let see = f32::from_bits(key.see_bits);
 
-        // For `EyeSight::All` (unoccluded ghosts), pre-populate all in-bounds tiles of the
-        // 16×16 chunk once so panning across the chunk hits Fast Path 1/2 with 0 rebuilds.
-        // Otherwise union previous populated mask (from same or preceding full tick) and
-        // viewport hints on clear chunks.
         let mut target_mask = if fill_all { [0xFFFF; CHUNK_SIZE] } else { needed_mask };
         if !fill_all {
             if let Some(ref old) = prev {
@@ -662,9 +1164,22 @@ impl ChunkFanoutCache {
             }
         }
 
-        // Check whether previous entry's global flat deps (lists/children/interned) are intact so
-        // surgical tile reuse can skip per-tile dep checks on unchanged flat tiles.
-        let prev_deps_all_ok = prev_tiles_valid || prev.as_ref().is_some_and(|old| old.chunk_deps_ok(vm));
+        // Determine per-tile reusability from `prev` (either pre-computed `prev_tiles_valid` /
+        // `prev_dirty`, or per-tile check for `FullRebuild`).
+        let (prev_areas_ok, prev_interned_changed) = if let Some(ref old) = prev {
+            let areas_ok = prev_tiles_valid
+                || prev_dirty.is_some_and(|(_, a)| a)
+                || old.chunk_areas.iter().all(|&(aid, rev)| {
+                    vm.obj(aid)
+                        .is_some_and(|a| a.kind == Kind::Area && a.vars.rev() == rev)
+                });
+            let int_chg = old.has_any_interned
+                && (vm.interned_appearance_changes == u64::MAX
+                    || old.flat_interned_epoch.get() != vm.interned_appearance_changes);
+            (areas_ok, int_chg)
+        } else {
+            (false, false)
+        };
 
         let mut rows_out: Vec<Handle> = Vec::with_capacity(
             prev.as_ref().map_or(256, |p| p.payload.rows.len().max(64)),
@@ -676,17 +1191,9 @@ impl ChunkFanoutCache {
         let mut built_non_multi_mask = [0u16; CHUNK_SIZE];
 
         let mut flat_valid = grid_chunk_rev != 0;
-        let mut tile_lists: Vec<Rc<Cell<bool>>> = Vec::new();
-        let mut tile_children: Vec<(ObjId, proof::Stamp)> = Vec::new();
-        let mut tile_turf_children: Vec<proof::TurfChildDep> = Vec::new();
-        let mut tile_interned: Vec<(ObjId, proof::Stamp)> = Vec::new();
-        let mut tile_icon_resources: Vec<(ObjId, ResourceFile)> = Vec::new();
         let mut multi_tiles: Vec<ObjId> = Vec::new();
-        let mut non_flat_tiles: Vec<(u8, u8)> = Vec::new();
-        let mut tile_witness_idx = [u16::MAX; CHUNK_SIZE * CHUNK_SIZE];
-        let mut turf_witnesses: Vec<TurfWitness> = Vec::new();
-        let mut movable_witnesses: Vec<(ObjId, proof::Stamp)> = Vec::new();
-        let has_multi_chunk = chunk_has_multi;
+        let mut tile_witnesses = empty_tile_witnesses();
+        let mut non_flat_count = 0usize;
 
         for ly in 0..CHUNK_SIZE {
             row_starts[ly] = rows_out.len() as u32;
@@ -696,8 +1203,6 @@ impl ChunkFanoutCache {
                 continue;
             }
             let wy = base_y + ly as i32;
-            // Drawing can mutably borrow the VM. Snapshot just the active
-            // IDs on the stack before releasing the immutable grid borrow.
             let row_slice = vm.grid.row_slice(wy, key.z);
             let mut turfs = [None; CHUNK_SIZE];
             let mut active = rmask;
@@ -713,123 +1218,68 @@ impl ChunkFanoutCache {
                     continue;
                 }
                 let wx = base_x + lx as i32;
+                let local_idx = ly * CHUNK_SIZE + lx;
                 let Some(turf_id) = turfs[lx] else {
                     tile_ends[ly][lx] = rows_out.len() as u32;
                     continue;
                 };
 
-                // Surgical reuse: if this tile existed in `prev` and is completely untouched,
-                // reuse its retained `Handle`s directly without invoking `Tiles`/`Builder`.
-                let reused = prev.as_ref().is_some_and(|old| {
-                    let local_idx = ly * CHUNK_SIZE + lx;
-                    if prev_tiles_valid
-                        && (old.payload.populated_mask[ly] & bit) != 0
-                        && (old.payload.multi_mask[ly] & bit) == 0
-                        && old.tile_witness_idx[local_idx] != u16::MAX
-                        && old.turf_witnesses[usize::from(old.tile_witness_idx[local_idx])].turf_id == turf_id
+                // Surgical reuse: move `TileWitness` directly out of `prev` with ZERO cloning!
+                let can_reuse = prev.as_ref().is_some_and(|old| {
+                    if (old.payload.populated_mask[ly] & bit) == 0
+                        || (old.payload.multi_mask[ly] & bit) != 0
                     {
+                        return false;
+                    }
+                    let Some(tw) = old.tile_witnesses[local_idx].as_ref() else {
+                        return false;
+                    };
+                    if tw.turf_id != turf_id {
+                        return false;
+                    }
+                    if old.built_see_bits != key.see_bits
+                        && !(see >= tw.see_min && (see < tw.see_max_excl || tw.see_max_excl == f32::INFINITY))
+                    {
+                        return false;
+                    }
+                    if prev_tiles_valid {
                         return true;
                     }
-                    old.tile_reusable(vm, &mut builder.inputs, multi_turfs, has_multi_chunk, ly, lx, turf_id, prev_deps_all_ok)
+                    if let Some((dirty_mask, _)) = prev_dirty {
+                        return (dirty_mask[ly] & bit) == 0;
+                    }
+                    if vm.interned_appearance_changes == u64::MAX && tw.has_interned {
+                        return false;
+                    }
+                    old.tile_valid_readonly(
+                        vm,
+                        multi_turfs,
+                        chunk_has_multi,
+                        prev_areas_ok,
+                        prev_interned_changed,
+                        ly,
+                        lx,
+                        &mut builder.inputs,
+                    )
                 });
-                if reused {
+                if can_reuse {
                     reused_mask[ly] |= bit;
-                    let old = prev.as_ref().unwrap();
+                    let old = prev.as_mut().unwrap();
                     let old_rows = old.payload.tile_rows(ly, lx).unwrap();
                     rows_out.extend_from_slice(old_rows);
                     self.stats.surgical_tile_reuses += 1;
-
-                    let local_idx = ly * CHUNK_SIZE + lx;
-                    let old_wi = usize::from(old.tile_witness_idx[local_idx]);
-                    let old_tw = old.turf_witnesses[old_wi];
-                    let mov_start = movable_witnesses.len() as u32;
-                    let old_ms = old_tw.mov_start as usize;
-                    let old_ml = old_tw.mov_len as usize;
-                    movable_witnesses.extend_from_slice(&old.movable_witnesses[old_ms..old_ms + old_ml]);
-
-                    let (
-                        lists_start,
-                        lists_len,
-                        children_start,
-                        children_len,
-                        turf_children_start,
-                        turf_children_len,
-                        interned_start,
-                        interned_len,
-                        icons_start,
-                        icons_len,
-                    ) = if old_tw.tile_flat_ok {
-                        let ls = tile_lists.len() as u32;
-                        let ols = old_tw.lists_start as usize;
-                        let oll = old_tw.lists_len as usize;
-                        tile_lists.extend_from_slice(&old.tile_lists[ols..ols + oll]);
-
-                        let cs = tile_children.len() as u32;
-                        let ocs = old_tw.children_start as usize;
-                        let ocl = old_tw.children_len as usize;
-                        tile_children.extend_from_slice(&old.tile_children[ocs..ocs + ocl]);
-
-                        let tcs = tile_turf_children.len() as u32;
-                        let otcs = old_tw.turf_children_start as usize;
-                        let otcl = old_tw.turf_children_len as usize;
-                        tile_turf_children.extend_from_slice(&old.tile_turf_children[otcs..otcs + otcl]);
-
-                        let is = tile_interned.len() as u32;
-                        let ois = old_tw.interned_start as usize;
-                        let oil = old_tw.interned_len as usize;
-                        tile_interned.extend_from_slice(&old.tile_interned[ois..ois + oil]);
-
-                        let ics = tile_icon_resources.len() as u32;
-                        let oics = old_tw.icons_start as usize;
-                        let oicl = old_tw.icons_len as usize;
-                        tile_icon_resources.extend_from_slice(&old.tile_icon_resources[oics..oics + oicl]);
-
-                        (
-                            ls,
-                            old_tw.lists_len,
-                            cs,
-                            old_tw.children_len,
-                            tcs,
-                            old_tw.turf_children_len,
-                            is,
-                            old_tw.interned_len,
-                            ics,
-                            old_tw.icons_len,
-                        )
-                    } else {
-                        if non_flat_tiles.len() < MAX_NON_FLAT_TILES_PER_CHUNK {
-                            non_flat_tiles.push((ly as u8, lx as u8));
-                        } else {
-                            flat_valid = false;
-                        }
-                        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-                    };
-                    tile_witness_idx[local_idx] = turf_witnesses.len() as u16;
-                    turf_witnesses.push(TurfWitness {
-                        turf_id,
-                        turf_stamp: old_tw.turf_stamp,
-                        contents_len: old_tw.contents_len,
-                        mov_start,
-                        mov_len: old_tw.mov_len,
-                        tile_flat_ok: old_tw.tile_flat_ok,
-                        lists_start,
-                        lists_len,
-                        children_start,
-                        children_len,
-                        turf_children_start,
-                        turf_children_len,
-                        interned_start,
-                        interned_len,
-                        icons_start,
-                        icons_len,
-                    });
+                    let tw = old.tile_witnesses[local_idx].take().unwrap();
+                    if !tw.tile_flat_ok {
+                        non_flat_count += 1;
+                    }
+                    tile_witnesses[local_idx] = Some(tw);
                     tile_ends[ly][lx] = rows_out.len() as u32;
                     continue;
                 }
 
-                // Fresh / dirty tile build via existing `Tiles` + `Builder` (guarantees identical rows).
+                // Fresh / dirty tile build via `Tiles` + `Builder`.
                 if let Some(tile) = tiles.at_turf(vm, turf_id, (wx, wy, key.z)) {
-                    if tile.multi || (has_multi_chunk && multi_turfs.contains(&turf_id)) {
+                    if tile.multi || (chunk_has_multi && multi_turfs.contains(&turf_id)) {
                         multi_mask[ly] |= bit;
                         multi_tiles.push(turf_id);
                         tile_ends[ly][lx] = rows_out.len() as u32;
@@ -850,103 +1300,12 @@ impl ChunkFanoutCache {
                     rows_out.extend_from_slice(drawn);
                     built_non_multi_mask[ly] |= bit;
 
-                    // Record per-tile witness for future cross-pass chunk validation & surgical reuse.
-                    let mut recorded_witness = false;
-                    if let Some(t_obj) = vm.obj(turf_id) {
-                        let turf_stamp = proof::Stamp::of(vm, t_obj);
-                        if turf_stamp.reusable() {
-                            let mov_start = movable_witnesses.len() as u32;
-                            let mut mov_ok = true;
-                            let mut mov_count = 0usize;
-                            for cid in t_obj.contents.iter() {
-                                if let Some(co) = vm.obj(cid) {
-                                    let st = proof::Stamp::of_non_turf(co);
-                                    if st.reusable() && mov_count < usize::from(u16::MAX) {
-                                        movable_witnesses.push((cid, st));
-                                        mov_count += 1;
-                                        continue;
-                                    }
-                                }
-                                mov_ok = false;
-                                break;
-                            }
-                            if mov_ok && mov_count == t_obj.contents.len() {
-                                if let Some((t_lists, t_children, t_turf_children, t_interned, t_icons)) =
-                                    tile.flat_deps()
-                                {
-                                    if t_lists.len() <= usize::from(u16::MAX)
-                                        && t_children.len() <= usize::from(u16::MAX)
-                                        && t_turf_children.len() <= usize::from(u16::MAX)
-                                        && t_interned.len() <= usize::from(u16::MAX)
-                                        && t_icons.len() <= usize::from(u16::MAX)
-                                    {
-                                        let lists_start = tile_lists.len() as u32;
-                                        tile_lists.extend_from_slice(t_lists);
-                                        let children_start = tile_children.len() as u32;
-                                        tile_children.extend_from_slice(t_children);
-                                        let turf_children_start = tile_turf_children.len() as u32;
-                                        tile_turf_children.extend_from_slice(t_turf_children);
-                                        let interned_start = tile_interned.len() as u32;
-                                        tile_interned.extend_from_slice(t_interned);
-                                        let icons_start = tile_icon_resources.len() as u32;
-                                        tile_icon_resources.extend_from_slice(t_icons);
-                                        let local_idx = ly * CHUNK_SIZE + lx;
-                                        tile_witness_idx[local_idx] = turf_witnesses.len() as u16;
-                                        turf_witnesses.push(TurfWitness {
-                                            turf_id,
-                                            turf_stamp,
-                                            contents_len: mov_count as u32,
-                                            mov_start,
-                                            mov_len: mov_count as u16,
-                                            tile_flat_ok: true,
-                                            lists_start,
-                                            lists_len: t_lists.len() as u16,
-                                            children_start,
-                                            children_len: t_children.len() as u16,
-                                            turf_children_start,
-                                            turf_children_len: t_turf_children.len() as u16,
-                                            interned_start,
-                                            interned_len: t_interned.len() as u16,
-                                            icons_start,
-                                            icons_len: t_icons.len() as u16,
-                                        });
-                                        recorded_witness = true;
-                                    }
-                                } else if !tile.drawn_has_omitted()
-                                    && non_flat_tiles.len() < MAX_NON_FLAT_TILES_PER_CHUNK
-                                {
-                                    // Visible-only non-flat tile (e.g. animated atom or Proof::Graph):
-                                    // validate just this tile per-row without poisoning the other 255 tiles.
-                                    non_flat_tiles.push((ly as u8, lx as u8));
-                                    let local_idx = ly * CHUNK_SIZE + lx;
-                                    tile_witness_idx[local_idx] = turf_witnesses.len() as u16;
-                                    turf_witnesses.push(TurfWitness {
-                                        turf_id,
-                                        turf_stamp,
-                                        contents_len: mov_count as u32,
-                                        mov_start,
-                                        mov_len: mov_count as u16,
-                                        tile_flat_ok: false,
-                                        lists_start: 0,
-                                        lists_len: 0,
-                                        children_start: 0,
-                                        children_len: 0,
-                                        turf_children_start: 0,
-                                        turf_children_len: 0,
-                                        interned_start: 0,
-                                        interned_len: 0,
-                                        icons_start: 0,
-                                        icons_len: 0,
-                                    });
-                                    recorded_witness = true;
-                                }
-                            }
-                            if !recorded_witness {
-                                movable_witnesses.truncate(mov_start as usize);
-                            }
+                    if let Some(tw) = build_tile_witness(vm, turf_id, tile, non_flat_count) {
+                        if !tw.tile_flat_ok {
+                            non_flat_count += 1;
                         }
-                    }
-                    if !recorded_witness {
+                        tile_witnesses[local_idx] = Some(tw);
+                    } else {
                         flat_valid = false;
                     }
                 }
@@ -954,15 +1313,7 @@ impl ChunkFanoutCache {
             }
         }
 
-        let chunk_lists = dedup_lists(&tile_lists);
-        let chunk_children = dedup_stamps(&tile_children);
-        let chunk_turf_children = dedup_turf_children(&tile_turf_children);
-        let chunk_interned = dedup_stamps(&tile_interned);
-        let chunk_icon_resources = dedup_icon_resources(&tile_icon_resources);
-        let flat_interned_epoch = Cell::new(if chunk_interned.is_empty() { 0 } else { vm.interned_appearance_changes });
-
         let content_rev = prev.as_ref().map_or(1, |p| p.content_rev.wrapping_add(1).max(1));
-        // Reuse previous Rc<ChunkPayload> if masks, offsets, and every Handle pointer match identically.
         let payload = if let Some(old) = prev.as_ref().filter(|p| {
             p.payload.populated_mask == target_mask
                 && p.payload.multi_mask == multi_mask
@@ -973,8 +1324,6 @@ impl ChunkFanoutCache {
         }) {
             Rc::clone(&old.payload)
         } else {
-            // Preserve `lights_cache` entries for surgically reused tiles and incrementally
-            // scan only freshly built non-multi tiles in exact row-major `(ly, lx)` order.
             let lights_cache = prev
                 .as_ref()
                 .and_then(|old| {
@@ -1043,29 +1392,29 @@ impl ChunkFanoutCache {
             })
         };
 
-        ChunkEntry {
+        let mut entry = ChunkEntry {
             pass,
             full_pass,
             grid_chunk_rev,
             content_rev,
+            see_min: f32::NEG_INFINITY,
+            see_max_excl: f32::INFINITY,
+            built_see_bits: key.see_bits,
             flat_valid,
-            flat_interned_epoch,
-            chunk_lists,
-            chunk_children,
-            chunk_turf_children,
-            chunk_interned,
-            chunk_icon_resources,
-            tile_lists,
-            tile_children,
-            tile_turf_children,
-            tile_interned,
-            tile_icon_resources,
+            flat_interned_epoch: Cell::new(0),
+            has_any_interned: false,
+            non_flat_count: non_flat_count.min(usize::from(u16::MAX)) as u16,
+            chunk_areas: smallvec::SmallVec::new(),
             multi_tiles,
-            non_flat_tiles,
-            tile_witness_idx,
-            turf_witnesses,
-            movable_witnesses,
+            tile_witnesses,
+            preval_pass: u64::MAX,
+            preval: PreValidation::Unchecked,
             payload,
-        }
+        };
+        entry.recompute_aggregates(true);
+        entry
+            .flat_interned_epoch
+            .set(if entry.has_any_interned { vm.interned_appearance_changes } else { 0 });
+        entry
     }
 }

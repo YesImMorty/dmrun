@@ -240,6 +240,12 @@ struct HudWatch {
     catalog: Option<std::num::NonZeroU64>,
 }
 
+struct ClientImagesWatch {
+    list: std::rc::Weak<crate::value::ListCell>,
+    valid: Rc<std::cell::Cell<bool>>,
+    entries: Vec<parallel::CachedClientImage>,
+}
+
 #[derive(Default)]
 pub struct ViewSnapshot {
     header: Header,
@@ -261,6 +267,7 @@ pub struct ViewSnapshot {
     known_appearances: dictionary::SlotTable,
     known_layers: dictionary::SlotTable,
     hud_valid: std::cell::RefCell<Option<HudWatch>>,
+    images_watch: std::cell::RefCell<Option<ClientImagesWatch>>,
     ext2: Option<std::sync::Arc<dmrun_protocol::binary_view::ViewExtras>>,
     ext2_opaque_key: Option<(i32, i32, i32, i32, i32, u64)>,
     ext2_lights_key: Option<(i32, i32, i32, i32, i32, (u16, u16), u64, u64, u64)>,
@@ -928,6 +935,11 @@ pub(crate) struct ViewPass {
     commits: Vec<parallel::MainCommit<Option<crate::net::ViewStart>>>,
     jobs: Vec<parallel::Phase2Job>,
     row_buffers: Vec<parallel::RowBuffers>,
+    preval_jobs: Vec<chunk_fanout::ChunkPrevalJob>,
+    image_jobs: Vec<parallel::ImageFilterJob>,
+    pre_filtered_images: Vec<Option<Vec<parallel::ImageFilterItem>>>,
+    image_item_scratch: Vec<parallel::ImageFilterItem>,
+    image_buf_pool: Vec<Vec<parallel::ImageFilterItem>>,
     budget: Rc<Budget>,
     clients: Vec<ObjId>,
     appearances: HashMap<ObjId, Option<Rc<str>>>,
@@ -2042,9 +2054,8 @@ impl Vm {
         })
     }
 
-    /// Pre-Phase of parallel view fanout: sample clear grids on the main thread
-    /// and execute all genuinely new/changed LOS visibility masks in parallel.
-    fn precompute_los_parallel(&self, pool: &rayon::ThreadPool, pass: &ViewPass) {
+    /// Collect genuinely new/changed LOS visibility jobs on the main thread.
+    fn collect_los_jobs(&self, pass: &ViewPass) -> Vec<parallel::LosJob> {
         let vm_id = self as *const Vm as usize;
         let pipeline = crate::appearance::render_pipeline();
         let mut jobs: Vec<parallel::LosJob> = Vec::new();
@@ -2242,12 +2253,13 @@ impl Vm {
                 }
             }
         });
+        jobs
+    }
 
+    fn commit_los_jobs(&self, jobs: Vec<parallel::LosJob>) {
         if jobs.is_empty() {
             return;
         }
-        parallel::run_los_jobs(pool, &mut jobs);
-
         LOS_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             for job in jobs {
@@ -2314,6 +2326,103 @@ impl Vm {
                 }
             }
         });
+    }
+
+    /// Pre-Phase helper used by tests to pre-warm LOS misses in parallel.
+    #[cfg(test)]
+    fn precompute_los_parallel(&self, pool: &rayon::ThreadPool, pass: &ViewPass) {
+        let mut jobs = self.collect_los_jobs(pass);
+        if jobs.is_empty() {
+            return;
+        }
+        parallel::run_los_jobs(pool, &mut jobs);
+        self.commit_los_jobs(jobs);
+    }
+
+    /// Unified parallel Pre-Phase: executes LOS misses, cross-pass 16×16 chunk witness
+    /// validation + dirty-tile discovery, and `client.images` spatial pre-filtering
+    /// concurrently across `pool` in a single `pool.install` while `Vm` stays read-only.
+    fn run_parallel_prephase(&self, pool: &rayon::ThreadPool, pass: &mut ViewPass) {
+        let mut los_jobs = self.collect_los_jobs(pass);
+        if chunk_fanout::chunk_fanout_enabled() {
+            pass.chunks.collect_preval_jobs(&pass.multi_turf_chunks, &mut pass.preval_jobs);
+        } else {
+            pass.preval_jobs.clear();
+        }
+
+        for slot in pass.pre_filtered_images.drain(..) {
+            if let Some(mut buf) = slot {
+                buf.clear();
+                pass.image_buf_pool.push(buf);
+            }
+        }
+        pass.pre_filtered_images.resize_with(pass.clients.len(), || None);
+        pass.image_jobs.clear();
+        let has_multi_world = !pass.multi_turfs.is_empty();
+        for (client_idx, (&client, &camera)) in pass.clients.iter().zip(&pass.cameras).enumerate() {
+            let Some(Camera {
+                center: (cx, cy, z),
+                extent: (rx, ry),
+                shift: (min_dx, max_dx, min_dy, max_dy),
+                ..
+            }) = camera
+            else {
+                continue;
+            };
+            let Some(conn) = self.clients.get(&client) else { continue };
+            if conn.native.is_some() || conn.force_full {
+                continue;
+            }
+            let Some(snap) = conn.last_snapshot.as_ref() else { continue };
+            let Some(Value::List(list)) = self.obj(client).and_then(|o| o.vars.get_sym(sym::IMAGES)) else {
+                continue;
+            };
+            let watch_ref = snap.images_watch.borrow();
+            let Some(watch) = watch_ref.as_ref() else { continue };
+            if !watch.valid.get()
+                || watch.list.strong_count() == 0
+                || watch.list.as_ptr() != Rc::as_ptr(list)
+                || watch.entries.is_empty()
+            {
+                continue;
+            }
+            let reuse_buf = pass.image_buf_pool.pop().unwrap_or_default();
+            pass.image_jobs.push(parallel::ImageFilterJob::new(
+                client_idx,
+                &watch.entries,
+                z,
+                cx - rx + min_dx,
+                cx + rx + max_dx,
+                cy - ry + min_dy,
+                cy + ry + max_dy,
+                has_multi_world,
+                reuse_buf,
+            ));
+        }
+
+        if !los_jobs.is_empty() || !pass.preval_jobs.is_empty() || !pass.image_jobs.is_empty() {
+            // SAFETY: `self`, `pass.multi_turfs`, `pass.chunks`, and `self.clients[*].last_snapshot`
+            // remain live and completely immutable for the synchronous duration of `run_prephase_jobs`.
+            unsafe {
+                parallel::run_prephase_jobs(
+                    pool,
+                    self,
+                    &pass.multi_turfs,
+                    &mut los_jobs,
+                    &mut pass.preval_jobs,
+                    &mut pass.image_jobs,
+                );
+            }
+        }
+
+        self.commit_los_jobs(los_jobs);
+        if !pass.preval_jobs.is_empty() {
+            pass.chunks.apply_preval_jobs(&pass.preval_jobs);
+            pass.preval_jobs.clear();
+        }
+        for job in pass.image_jobs.drain(..) {
+            pass.pre_filtered_images[job.client_idx] = Some(job.items);
+        }
     }
 
     /// BYOND's line of sight over the tiles within rx, ry of (cx, cy, cz), as
@@ -2634,6 +2743,14 @@ impl Vm {
         // A continuing step must fit a recently measured view cost and the
         // same tick's remaining budget before starting another build.
         let (allowance, estimate) = if direction.is_some() {
+            let target_ms = self.tick_lag() * 100.0;
+            if target_ms.is_finite()
+                && target_ms > 0.0
+                && self.last_tick_ms > 0.0
+                && (self.last_tick_ms > target_ms * 0.85 || self.avg_tick_ms > target_ms * 0.75)
+            {
+                return false;
+            }
             (Duration::from_secs_f32((self.tick_lag() / 320.0).clamp(0.000_001, 0.001)), Duration::ZERO)
         } else {
             let Some(estimate) = conn.input_observer_view_cost else { return false };
@@ -2909,8 +3026,9 @@ impl Vm {
                     pass.phase_timings = ViewPhaseTimings::default();
                 }
                 let prof_prep_end = prof_phases.then(Instant::now);
-                // Pre-Phase: compute distinct LOS cache misses in parallel across cores.
-                self.precompute_los_parallel(pool, pass);
+                // Pre-Phase (Rayon parallel): LOS misses, cross-pass chunk validation +
+                // dirty-tile discovery, and client.images spatial pre-filtering.
+                self.run_parallel_prephase(pool, pass);
                 let prof_los_end = prof_phases.then(Instant::now);
                 #[cfg(test)]
                 let setup = profile_start.map(|t| t.elapsed());
@@ -2922,12 +3040,13 @@ impl Vm {
                 jobs.reserve(browser_count);
                 for i in 0..pass.clients.len() {
                     let client = pass.clients[i];
+                    let pre_images = pass.pre_filtered_images.get_mut(i).and_then(Option::take);
                     if self.clients[&client].native.is_some() {
                         self.send_native_view(client, &mut pass.appearances);
                     } else {
                         let start = measure.then(Instant::now);
                         let transport = self.clients[&client].out.view_start();
-                        if !self.prepare_view_job(client, transport, pass.cameras[i], pass, &budget, syms, icon_size, start, &mut commits, &mut jobs) {
+                        if !self.prepare_view_job(client, transport, pass.cameras[i], pre_images.as_deref(), pass, &budget, syms, icon_size, start, &mut commits, &mut jobs) {
                             // Shared public window or early fallback ran directly on main thread.
                             self.send_map_cursor(client, syms.mouse_pointer_icon);
                             if let Some(start) = start {
@@ -2937,6 +3056,10 @@ impl Vm {
                                 *sample = Some(sample.map_or(cost, |old| cost.max(old.mul_f32(0.95))));
                             }
                         }
+                    }
+                    if let Some(mut buf) = pre_images {
+                        buf.clear();
+                        pass.image_buf_pool.push(buf);
                     }
                 }
 
@@ -3123,6 +3246,18 @@ impl Vm {
                 pass.chunks.clear();
                 pass.builder.finish_pass();
             }
+            pass.preval_jobs.clear();
+            pass.image_jobs.clear();
+            for slot in pass.pre_filtered_images.drain(..) {
+                if let Some(mut buf) = slot {
+                    buf.clear();
+                    pass.image_buf_pool.push(buf);
+                }
+            }
+            if selected.is_none() {
+                pass.image_buf_pool.truncate(browser_count);
+            }
+            pass.image_item_scratch.clear();
             pass.transitions.clear();
             pass.windows.clear();
             pass.transition_bytes = 0;
@@ -3736,6 +3871,127 @@ impl Vm {
         false
     }
 
+    fn capture_cached_client_image(&self, img: ObjId) -> parallel::CachedClientImage {
+        let Some(img_obj) = self.obj(img) else {
+            return parallel::CachedClientImage {
+                img,
+                img_birth: ObjId(0),
+                img_rev: 0,
+                loc: ObjId(0),
+                loc_birth: ObjId(0),
+                loc_rev: 0,
+                flags: 0,
+            };
+        };
+        let img_birth = img_obj.birth;
+        let img_rev = img_obj.vars.rev();
+        let mut flags = 0u8;
+        if let Some(Value::Num(inv)) = img_obj.vars.get_sym(sym::INVISIBILITY) {
+            if *inv > 100.0 {
+                flags |= parallel::CachedClientImage::FLAG_ABSTRACT_INVIS;
+            }
+        }
+        let Some(loc) = img_obj.vars.get_sym(sym::LOC).and_then(Value::as_ref) else {
+            return parallel::CachedClientImage {
+                img,
+                img_birth,
+                img_rev,
+                loc: ObjId(0),
+                loc_birth: ObjId(0),
+                loc_rev: 0,
+                flags,
+            };
+        };
+        let Some(loc_obj) = self.obj(loc) else {
+            return parallel::CachedClientImage {
+                img,
+                img_birth,
+                img_rev,
+                loc,
+                loc_birth: ObjId(0),
+                loc_rev: 0,
+                flags,
+            };
+        };
+        match loc_obj.kind {
+            Kind::Turf => {
+                if loc_obj.vars.get_own_sym(sym::SCREEN_LOC).is_some() {
+                    flags |= parallel::CachedClientImage::FLAG_OWN_SCREEN_LOC;
+                }
+            }
+            k if k.is_movable() => {
+                if matches!(loc_obj.vars.get_own_sym(sym::SCREEN_LOC), Some(Value::Text(t)) if !t.is_empty()) {
+                    flags |= parallel::CachedClientImage::FLAG_OWN_SCREEN_LOC
+                        | parallel::CachedClientImage::FLAG_ANY_SCREEN_LOC;
+                } else if matches!(loc_obj.vars.get_sym(sym::SCREEN_LOC), Some(Value::Text(t)) if !t.is_empty()) {
+                    flags |= parallel::CachedClientImage::FLAG_ANY_SCREEN_LOC;
+                }
+            }
+            _ => {}
+        }
+        parallel::CachedClientImage {
+            img,
+            img_birth,
+            img_rev,
+            loc,
+            loc_birth: loc_obj.birth,
+            loc_rev: loc_obj.vars.rev(),
+            flags,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_client_image_spatial(
+        &self,
+        loc: ObjId,
+        flags: u8,
+        z: i32,
+        left: i32,
+        right: i32,
+        bottom: i32,
+        top: i32,
+        has_multi_world: bool,
+    ) -> Option<bool> {
+        let loc_obj = self.obj(loc)?;
+        let has_vis_locs = loc_obj.has_vis_locs;
+        match loc_obj.kind {
+            Kind::Turf => {
+                if (flags & parallel::CachedClientImage::FLAG_OWN_SCREEN_LOC) == 0 {
+                    let (lx, ly, lz) = loc_obj.xyz;
+                    if lz != z || lx < left - 1 || lx > right + 1 || ly < bottom - 1 || ly > top + 1 {
+                        return None;
+                    }
+                }
+            }
+            k if k.is_movable() => {
+                if !has_vis_locs {
+                    match loc_obj.loc.and_then(|lid| self.obj(lid)) {
+                        Some(parent) if parent.kind == Kind::Turf => {
+                            let (lx, ly, lz) = parent.xyz;
+                            let out_of_rect = lz != z
+                                || ((lx < left - 1 || lx > right + 1 || ly < bottom - 1 || ly > top + 1)
+                                    && (!has_multi_world || !self.ext.bound_locs.contains_key(&loc)));
+                            if out_of_rect && (flags & parallel::CachedClientImage::FLAG_OWN_SCREEN_LOC) == 0 {
+                                return None;
+                            }
+                        }
+                        _ => {
+                            if (flags & parallel::CachedClientImage::FLAG_ANY_SCREEN_LOC) == 0 {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                if !has_vis_locs {
+                    return None;
+                }
+            }
+        }
+        Some(has_vis_locs)
+    }
+
     /// Collect visible world atoms, private images, edge guards, and HUD screen
     /// rows into `pass.scratch`. Shared identically by both single-threaded and
     /// parallel view paths so wire output is guaranteed byte-for-byte identical.
@@ -3753,6 +4009,7 @@ impl Vm {
         edge_guard: bool,
         sight: &EyeSight,
         transition_after: Option<&[Handle]>,
+        pre_images: Option<&[parallel::ImageFilterItem]>,
         snap: &ViewSnapshot,
         pass: &mut ViewPass,
         budget: &Rc<Budget>,
@@ -3768,77 +4025,196 @@ impl Vm {
         let catalog = self.catalog_for(client).map(crate::i18n::Catalog::id);
         let prof = profile_view_phases_enabled();
         let t_img0 = prof.then(Instant::now);
-        let s = &mut pass.scratch;
-        s.clear();
-        if let Some(Value::List(list)) = self.obj(client).and_then(|o| o.vars.get_sym(sym::IMAGES)) {
-            let has_multi_world = !pass.multi_turfs.is_empty();
-            for img in list.borrow().items.iter().filter_map(Value::as_ref) {
-                let Some(img_obj) = self.obj(img) else { continue };
-                let Some(loc) = img_obj.vars.get_sym(sym::LOC).and_then(Value::as_ref) else {
-                    continue;
-                };
-                let Some(loc_obj) = self.obj(loc) else {
-                    continue;
-                };
-                // Fast O(1) spatial reject for off-screen / other-Z / nullspace images
-                // BEFORE checking `INVISIBILITY`, `SCREEN_LOC`, or `vis_locs_lists`.
-                let has_vis_locs = loc_obj.has_vis_locs;
-                match loc_obj.kind {
-                    Kind::Turf => {
-                        if loc_obj.vars.get_own_sym(sym::SCREEN_LOC).is_none() {
-                            let (lx, ly, lz) = loc_obj.xyz;
-                            if lz != z || lx < left - 1 || lx > right + 1 || ly < bottom - 1 || ly > top + 1 {
-                                continue;
+        {
+            let ViewPass { scratch: s, multi_turfs, image_item_scratch, .. } = pass;
+            s.clear();
+            if let Some(Value::List(list)) = self.obj(client).and_then(|o| o.vars.get_sym(sym::IMAGES)) {
+                let has_multi_world = !multi_turfs.is_empty();
+                let mut watch_guard = snap.images_watch.borrow_mut();
+                let watch_valid = watch_guard.as_ref().is_some_and(|w| {
+                    w.valid.get() && w.list.strong_count() > 0 && w.list.as_ptr() == Rc::as_ptr(list)
+                });
+                if watch_valid {
+                    let watch = watch_guard.as_mut().unwrap();
+                    let items: &[parallel::ImageFilterItem] = if let Some(pre) = pre_images {
+                        pre
+                    } else {
+                        parallel::filter_cached_images_readonly(
+                            self,
+                            &watch.entries,
+                            z,
+                            left,
+                            right,
+                            bottom,
+                            top,
+                            has_multi_world,
+                            image_item_scratch,
+                        );
+                        image_item_scratch
+                    };
+                    for &item in items {
+                        match item {
+                            parallel::ImageFilterItem::Kept { img, loc, has_vis_locs } => {
+                                s.images.push((img, loc));
+                                s.targets.insert(loc, None);
+                                if has_vis_locs {
+                                    if let Some(parents) = self.vis_locs_lists.get(&loc) {
+                                        for parent in parents.borrow().items.iter().filter_map(Value::as_ref) {
+                                            s.vis_candidates.push((loc, parent));
+                                            s.targets.entry(parent).or_insert(None);
+                                        }
+                                    }
+                                }
+                            }
+                            parallel::ImageFilterItem::NeedsRefresh(idx) => {
+                                let img = watch.entries[idx].img;
+                                let updated = self.capture_cached_client_image(img);
+                                watch.entries[idx] = updated;
+                                if (updated.flags & parallel::CachedClientImage::FLAG_ABSTRACT_INVIS) != 0
+                                    || updated.loc.0 == 0
+                                {
+                                    continue;
+                                }
+                                if let Some(has_vis_locs) = self.check_client_image_spatial(
+                                    updated.loc,
+                                    updated.flags,
+                                    z,
+                                    left,
+                                    right,
+                                    bottom,
+                                    top,
+                                    has_multi_world,
+                                ) {
+                                    s.images.push((img, updated.loc));
+                                    s.targets.insert(updated.loc, None);
+                                    if has_vis_locs {
+                                        if let Some(parents) = self.vis_locs_lists.get(&updated.loc) {
+                                            for parent in parents.borrow().items.iter().filter_map(Value::as_ref) {
+                                                s.vis_candidates.push((updated.loc, parent));
+                                                s.targets.entry(parent).or_insert(None);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    k if k.is_movable() => {
-                        if !has_vis_locs {
-                            match loc_obj.loc.and_then(|lid| self.obj(lid)) {
-                                Some(parent) if parent.kind == Kind::Turf => {
-                                    let (lx, ly, lz) = parent.xyz;
-                                    if (lz != z
-                                        || ((lx < left - 1 || lx > right + 1 || ly < bottom - 1 || ly > top + 1)
-                                            && (!has_multi_world || !self.ext.bound_locs.contains_key(&loc))))
-                                        && !matches!(loc_obj.vars.get_own_sym(sym::SCREEN_LOC), Some(Value::Text(t)) if !t.is_empty())
-                                    {
-                                        continue;
+                } else {
+                    *watch_guard = None;
+                    let item_count = list.borrow().items.len();
+                    if item_count >= 16 {
+                        let mut entries = Vec::with_capacity(item_count);
+                        for img in list.borrow().items.iter().filter_map(Value::as_ref) {
+                            let e = self.capture_cached_client_image(img);
+                            entries.push(e);
+                            if (e.flags & parallel::CachedClientImage::FLAG_ABSTRACT_INVIS) != 0
+                                || e.loc.0 == 0
+                            {
+                                continue;
+                            }
+                            if let Some(has_vis_locs) = self.check_client_image_spatial(
+                                e.loc,
+                                e.flags,
+                                z,
+                                left,
+                                right,
+                                bottom,
+                                top,
+                                has_multi_world,
+                            ) {
+                                s.images.push((img, e.loc));
+                                s.targets.insert(e.loc, None);
+                                if has_vis_locs {
+                                    if let Some(parents) = self.vis_locs_lists.get(&e.loc) {
+                                        for parent in parents.borrow().items.iter().filter_map(Value::as_ref) {
+                                            s.vis_candidates.push((e.loc, parent));
+                                            s.targets.entry(parent).or_insert(None);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let valid = Rc::new(std::cell::Cell::new(true));
+                        if let Ok(mut list_mut) = list.try_borrow_mut() {
+                            list_mut.watch_items(&valid);
+                            *watch_guard = Some(ClientImagesWatch {
+                                list: Rc::downgrade(list),
+                                valid,
+                                entries,
+                            });
+                        }
+                    } else {
+                        for img in list.borrow().items.iter().filter_map(Value::as_ref) {
+                            let Some(img_obj) = self.obj(img) else { continue };
+                            let Some(loc) = img_obj.vars.get_sym(sym::LOC).and_then(Value::as_ref) else {
+                                continue;
+                            };
+                            let Some(loc_obj) = self.obj(loc) else {
+                                continue;
+                            };
+                            // Fast O(1) spatial reject for off-screen / other-Z / nullspace images
+                            // BEFORE checking `INVISIBILITY`, `SCREEN_LOC`, or `vis_locs_lists`.
+                            let has_vis_locs = loc_obj.has_vis_locs;
+                            match loc_obj.kind {
+                                Kind::Turf => {
+                                    if loc_obj.vars.get_own_sym(sym::SCREEN_LOC).is_none() {
+                                        let (lx, ly, lz) = loc_obj.xyz;
+                                        if lz != z || lx < left - 1 || lx > right + 1 || ly < bottom - 1 || ly > top + 1 {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                k if k.is_movable() => {
+                                    if !has_vis_locs {
+                                        match loc_obj.loc.and_then(|lid| self.obj(lid)) {
+                                            Some(parent) if parent.kind == Kind::Turf => {
+                                                let (lx, ly, lz) = parent.xyz;
+                                                if (lz != z
+                                                    || ((lx < left - 1 || lx > right + 1 || ly < bottom - 1 || ly > top + 1)
+                                                        && (!has_multi_world || !self.ext.bound_locs.contains_key(&loc))))
+                                                    && !matches!(loc_obj.vars.get_own_sym(sym::SCREEN_LOC), Some(Value::Text(t)) if !t.is_empty())
+                                                {
+                                                    continue;
+                                                }
+                                            }
+                                            _ => {
+                                                if !matches!(loc_obj.vars.get_sym(sym::SCREEN_LOC), Some(Value::Text(t)) if !t.is_empty()) {
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 _ => {
-                                    if !matches!(loc_obj.vars.get_sym(sym::SCREEN_LOC), Some(Value::Text(t)) if !t.is_empty()) {
+                                    if !has_vis_locs {
                                         continue;
                                     }
                                 }
                             }
-                        }
-                    }
-                    _ => {
-                        if !has_vis_locs {
-                            continue;
-                        }
-                    }
-                }
-                if let Some(Value::Num(inv)) = img_obj.vars.get_sym(sym::INVISIBILITY) {
-                    // BYOND client.images bypass mob.see_invisible (e.g. t_ray_scan overlays
-                    // copy underfloor pipes' invisibility = 100 onto images); only abstract
-                    // images (invisibility > 100 / INVISIBILITY_ABSTRACT) stay hidden.
-                    if *inv > 100.0 {
-                        continue;
-                    }
-                }
-                s.images.push((img, loc));
-                s.targets.insert(loc, None);
-                if has_vis_locs {
-                    if let Some(parents) = self.vis_locs_lists.get(&loc) {
-                        for parent in parents.borrow().items.iter().filter_map(Value::as_ref) {
-                            s.vis_candidates.push((loc, parent));
-                            s.targets.entry(parent).or_insert(None);
+                            if let Some(Value::Num(inv)) = img_obj.vars.get_sym(sym::INVISIBILITY) {
+                                // BYOND client.images bypass mob.see_invisible (e.g. t_ray_scan overlays
+                                // copy underfloor pipes' invisibility = 100 onto images); only abstract
+                                // images (invisibility > 100 / INVISIBILITY_ABSTRACT) stay hidden.
+                                if *inv > 100.0 {
+                                    continue;
+                                }
+                            }
+                            s.images.push((img, loc));
+                            s.targets.insert(loc, None);
+                            if has_vis_locs {
+                                if let Some(parents) = self.vis_locs_lists.get(&loc) {
+                                    for parent in parents.borrow().items.iter().filter_map(Value::as_ref) {
+                                        s.vis_candidates.push((loc, parent));
+                                        s.targets.entry(parent).or_insert(None);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+        let s = &mut pass.scratch;
         if let Some(t) = t_img0 {
             pass.phase_timings.images_ns += t.elapsed().as_nanos() as u64;
         }
@@ -4718,6 +5094,7 @@ impl Vm {
         client: ObjId,
         transport: T,
         camera: Option<Camera>,
+        pre_images: Option<&[parallel::ImageFilterItem]>,
         pass: &mut ViewPass,
         budget: &Rc<Budget>,
         syms: ViewSyms,
@@ -4787,6 +5164,7 @@ impl Vm {
         let mut snap = previous.or_else(|| c.spare_snapshot.take()).unwrap_or_default();
         if first {
             snap.hud_valid.take();
+            snap.images_watch.take();
             snap.ext2_opaque_key = None;
             snap.ext2_lights_key = None;
         }
@@ -4820,7 +5198,7 @@ impl Vm {
         };
         let (same_atoms, same_screen) = self.collect_view_inputs(
             client, mob, eye, center, (rx, ry), shift, eye_state, pipeline, edge_guard, &sight,
-            None, &snap, pass, budget, syms, icon_size,
+            None, pre_images, &snap, pass, budget, syms, icon_size,
         );
         let header = Header { cx, cy, rx, ry, tl: self.tick_lag().to_bits(), pipeline };
         let edge_forget = if edge_guard && shift == (0, 0, 0, 0) && ray_fow
@@ -5066,6 +5444,7 @@ impl Vm {
         let mut snap = previous.or_else(|| c.spare_snapshot.take()).unwrap_or_default();
         if first {
             snap.hud_valid.take();
+            snap.images_watch.take();
             snap.ext2_opaque_key = None;
             snap.ext2_lights_key = None;
         }
@@ -5116,7 +5495,7 @@ impl Vm {
         let transition_after = transition.map(|t| t.after.clone());
         let (same_atoms, same_screen) = self.collect_view_inputs(
             client, mob, eye, center, (rx, ry), shift, eye_state, pipeline, edge_guard, &sight,
-            transition_after.as_deref().map(|r| r.order.as_slice()), &snap, pass, budget, syms, icon_size,
+            transition_after.as_deref().map(|r| r.order.as_slice()), None, &snap, pass, budget, syms, icon_size,
         );
         let s = &mut pass.scratch;
         snap.screen_has_images = s.screen_has_images;
@@ -7999,4 +8378,1088 @@ fn moving_eye_pacing_grace_holds_full_rate_through_pending_three() {
     // At pending == 4, moving eye steps down to half rate (not immediately quarter rate)
     // and never triggers a full-resync drop until exceeding MAX_PENDING_VIEWS (12).
     assert!(!vm.clients[&client].out.waiting_for_full());
+}
+
+#[test]
+fn multiz_openspace_particles_generator_and_child_animate_stay_flat_and_invalidate() {
+    let run = |threads: usize| -> (Vec<Vec<String>>, u64, u64) {
+        parallel::set_test_view_threads(Some(threads));
+        chunk_fanout::set_test_chunk_fanout(Some(true));
+        LOS_CACHE.with(|cell| *cell.borrow_mut() = LosCache::default());
+
+        let src = r##"
+/world
+	maxx = 24
+	maxy = 24
+	maxz = 2
+	view = "7x7"
+	turf = /turf/floor
+	mob = /mob/viewer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/turf/openspace
+	icon = 't.dmi'
+	icon_state = "open"
+/mob/viewer
+	icon = 't.dmi'
+	icon_state = "mob"
+/obj/emitter
+	icon = 't.dmi'
+	icon_state = "emit"
+/obj/beacon
+	icon = 't.dmi'
+	icon_state = "beacon"
+/particles/spark
+	count = 32
+	spawning = 4
+	lifespan = 10
+/world/proc/setup_particles(obj/emitter/E)
+	var/particles/spark/P = new /particles/spark()
+	P.position = generator("box", list(-4, -4, 0), list(4, 4, 0))
+	P.velocity = generator("sphere", 0, 2)
+	P.gradient = list(0, "#ffffff", 1, "#ff8800")
+	E.particles = P
+	return P
+/world/proc/mutate_gradient(particles/spark/P)
+	P.gradient += "#00ffff"
+"##;
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("multiz_part_anim.dme");
+        std::fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let open_ty = vm.find_type("/turf/openspace").unwrap();
+        for y in 1..=24 {
+            for x in 1..=24 {
+                let below = *vm.grid.get(&(x, y, 1)).unwrap();
+                let old = *vm.grid.get(&(x, y, 2)).unwrap();
+                let fresh = vm.instantiate(open_ty).unwrap();
+                vm.replace_turf(old, fresh);
+                let vc = vm.get_var(&Value::Ref(old), "vis_contents").unwrap();
+                vm.call_value_method(vc, "Add", vec![Value::Ref(below)]).unwrap();
+            }
+        }
+
+        // Put a particle emitter (with /generator + gradient list) and an animated beacon on Z1 under Z2 openspace.
+        let emitter = vm.instantiate(vm.find_type("/obj/emitter").unwrap()).unwrap();
+        vm.relocate(emitter, Some(*vm.grid.get(&(8, 8, 1)).unwrap()));
+        let p_id = vm
+            .call_proc(Value::Ref(vm.world), "setup_particles", vec![(None, Value::Ref(emitter))], Value::Null)
+            .unwrap()
+            .as_ref()
+            .expect("particles datum");
+
+        let beacon = vm.instantiate(vm.find_type("/obj/beacon").unwrap()).unwrap();
+        vm.relocate(beacon, Some(*vm.grid.get(&(10, 8, 1)).unwrap()));
+        vm.ext.animations.insert(
+            beacon,
+            vec![crate::natives::AnimTrack {
+                start: 0.0,
+                loops: 1,
+                parallel: false,
+                steps: vec![crate::natives::AnimStep {
+                    time: 5.0,
+                    easing: 1,
+                    vars: vec![("alpha", serde_json::json!(255.0), serde_json::json!(120.0))],
+                }],
+            }],
+        );
+
+        let beacon2 = vm.instantiate(vm.find_type("/obj/beacon").unwrap()).unwrap();
+        vm.relocate(beacon2, Some(*vm.grid.get(&(9, 9, 1)).unwrap()));
+
+        // Connect 4 Z2 viewers so threads=8 engages the full parallel Pre-Phase + Phase 2 pipeline.
+        let mut clients = Vec::new();
+        let mut rxs = Vec::new();
+        for i in 0..4 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let login = crate::net::Login {
+                key: format!("Z2Viewer{i}"),
+                locale: "en".into(),
+                token: String::new(),
+                cid: format!("z2_{i}"),
+                address: "127.0.0.1".into(),
+                view_delta: true,
+            };
+            let c = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+            let m = vm.client_mob(c).unwrap();
+            vm.relocate(m, Some(*vm.grid.get(&(8 + (i as i32) % 2, 8 + (i as i32) / 2, 2)).unwrap()));
+            clients.push(c);
+            rxs.push(rx);
+        }
+
+        let mut logs: Vec<Vec<String>> = vec![Vec::new(); clients.len()];
+        // Drain initial handshake messages (which contain random per-connect world_cache_scope UUIDs).
+        for rx in &rxs {
+            for _ in rx.try_iter() {}
+        }
+        let drain = |rxs: &[std::sync::mpsc::Receiver<String>], logs: &mut [Vec<String>]| {
+            for (rx, log) in rxs.iter().zip(logs.iter_mut()) {
+                log.extend(rx.try_iter());
+            }
+        };
+
+        // Tick 1: cold build.
+        vm.tick_count = 1;
+        vm.time = 1.0;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+        // Verify particle generator + gradient + child animation are present in Z2 viewer's snapshot.
+        let z2_open_emit = *vm.grid.get(&(8, 8, 2)).unwrap();
+        let z2_open_beacon = *vm.grid.get(&(10, 8, 2)).unwrap();
+        let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
+        let emit_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_emit]].json;
+        assert!(emit_json.contains("\"gen\":\"box\""), "particle box generator missing: {emit_json}");
+        assert!(emit_json.contains("#ff8800"), "particle gradient missing: {emit_json}");
+        let beacon_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_beacon]].json;
+        assert!(beacon_json.contains("\"an\":["), "child animation missing under openspace: {beacon_json}");
+
+        // Ticks 2..=3: steady state MUST incur ZERO chunk rebuilds!
+        let reb_before_steady = vm.caches.view_pass.as_ref().unwrap().chunks.stats.rebuilds;
+        let reval_before_steady = vm.caches.view_pass.as_ref().unwrap().chunks.stats.cross_pass_revalidations;
+        for t in 2..=3 {
+            vm.tick_count = t;
+            vm.time = t as f32;
+            vm.send_views();
+            drain(&rxs, &mut logs);
+        }
+        let steady_rebuilds = vm.caches.view_pass.as_ref().unwrap().chunks.stats.rebuilds - reb_before_steady;
+        let steady_revals =
+            vm.caches.view_pass.as_ref().unwrap().chunks.stats.cross_pass_revalidations - reval_before_steady;
+        assert_eq!(steady_rebuilds, 0, "steady-state multi-Z particles/anim chunk must NOT rebuild");
+        assert!(steady_revals > 0, "steady-state multi-Z chunk must revalidate cross-pass");
+
+        // Tick 4: mutate scalar particle field (`spawning = 12`).
+        vm.set_var(&Value::Ref(p_id), "spawning", Value::Num(12.0)).unwrap();
+        vm.tick_count = 4;
+        vm.time = 4.0;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+        let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
+        let emit_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_emit]].json;
+        assert!(emit_json.contains("\"spawning\":12"), "particle field mutation did not invalidate: {emit_json}");
+
+        // Tick 5: mutate aliased particle gradient list in place (`P.gradient += "#00ffff"`).
+        vm.call_proc(Value::Ref(vm.world), "mutate_gradient", vec![(None, Value::Ref(p_id))], Value::Null)
+            .unwrap();
+        vm.tick_count = 5;
+        vm.time = 4.5;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+        let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
+        let emit_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_emit]].json;
+        assert!(emit_json.contains("#00ffff"), "particle list alias mutation did not invalidate: {emit_json}");
+
+        // Tick 6: advance `vm.time` past beacon's animation expiry (5.0 -> 6.0) without mutating any vars.
+        vm.tick_count = 6;
+        vm.time = 6.0;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+        let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
+        let beacon_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_beacon]].json;
+        assert!(
+            !beacon_json.contains("\"an\":["),
+            "expired child animation must disappear on expiry tick: {beacon_json}"
+        );
+
+        // Tick 7: start a brand-new animation on previously unanimated `beacon2` under openspace.
+        vm.ext.animations.insert(
+            beacon2,
+            vec![crate::natives::AnimTrack {
+                start: 7.0,
+                loops: 1,
+                parallel: false,
+                steps: vec![crate::natives::AnimStep {
+                    time: 5.0,
+                    easing: 1,
+                    vars: vec![("alpha", serde_json::json!(255.0), serde_json::json!(80.0))],
+                }],
+            }],
+        );
+        vm.tick_count = 7;
+        vm.time = 7.0;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+        let z2_open_beacon2 = *vm.grid.get(&(9, 9, 2)).unwrap();
+        let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
+        let beacon2_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_beacon2]].json;
+        assert!(beacon2_json.contains("\"an\":["), "new child animation must appear: {beacon2_json}");
+
+        parallel::set_test_view_threads(None);
+        chunk_fanout::set_test_chunk_fanout(None);
+        (logs, steady_rebuilds, steady_revals)
+    };
+
+    let (logs_1, reb_1, reval_1) = run(1);
+    let (logs_8, reb_8, reval_8) = run(8);
+    assert_eq!(reb_1, 0);
+    assert_eq!(reb_8, 0);
+    assert!(reval_1 > 0 && reval_8 > 0);
+    assert_eq!(logs_1, logs_8, "T=1 and T=8 wire streams must match byte-for-byte");
+}
+
+#[test]
+fn chunk_fanout_see_invisible_interval_sharing_splits_and_coalesces_exact() {
+    let run = |threads: usize, fanout: bool| -> (Vec<Vec<String>>, usize, usize, usize) {
+        parallel::set_test_view_threads(Some(threads));
+        chunk_fanout::set_test_chunk_fanout(Some(fanout));
+        LOS_CACHE.with(|cell| *cell.borrow_mut() = LosCache::default());
+
+        let src = r#"
+/world
+	maxx = 24
+	maxy = 24
+	maxz = 1
+	view = "7x7"
+	turf = /turf/floor
+	mob = /mob/viewer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/mob/viewer
+	icon = 't.dmi'
+	icon_state = "mob"
+/obj/phantom
+	icon = 't.dmi'
+	icon_state = "phantom_ghost"
+	invisibility = 60
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("see_invis_share.dme");
+        std::fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        // Put ghost viewer FIRST (see=60) before living crew (see=0,5,15,25) AND admin (see=100)
+        // so on Tick 2 when the ghost atom spawns, the ghost patches the shared chunk BEFORE crew!
+        let sees = [60.0_f32, 0.0, 5.0, 15.0, 25.0, 100.0];
+        let mut clients = Vec::new();
+        let mut rxs = Vec::new();
+        for (i, &see) in sees.iter().enumerate() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let login = crate::net::Login {
+                key: format!("SeeClient{i}"),
+                locale: "en".into(),
+                token: String::new(),
+                cid: format!("sc_{i}"),
+                address: "127.0.0.1".into(),
+                view_delta: true,
+            };
+            let c = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+            let m = vm.client_mob(c).unwrap();
+            vm.relocate(m, Some(*vm.grid.get(&(8, 8, 1)).unwrap()));
+            vm.gc_assign_own_sym(m, sym::SEE_INVISIBLE, Value::Num(see));
+            clients.push(c);
+            rxs.push(rx);
+        }
+
+        let mut logs: Vec<Vec<String>> = vec![Vec::new(); clients.len()];
+        for rx in &rxs {
+            for _ in rx.try_iter() {}
+        }
+        let drain = |rxs: &[std::sync::mpsc::Receiver<String>], logs: &mut [Vec<String>]| {
+            for (rx, log) in rxs.iter().zip(logs.iter_mut()) {
+                log.extend(rx.try_iter());
+            }
+        };
+
+        // Tick 1: no invisible atoms in chunk (0,0) -> all 6 viewers share ONE ChunkEntry!
+        vm.tick_count = 1;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+        let chunks_t1 = vm.caches.view_pass.as_ref().unwrap().chunks.len();
+
+        // Tick 2: spawn invisibility=60 phantom at (9, 8, 1) inside chunk (0,0).
+        let phantom = vm.instantiate(vm.find_type("/obj/phantom").unwrap()).unwrap();
+        vm.relocate(phantom, Some(*vm.grid.get(&(9, 8, 1)).unwrap()));
+        vm.tick_count = 2;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+        let chunks_t2 = vm.caches.view_pass.as_ref().unwrap().chunks.len();
+        for (i, (&c, &see)) in clients.iter().zip(&sees).enumerate() {
+            let sees_phantom = vm.clients[&c]
+                .last_snapshot
+                .as_ref()
+                .unwrap()
+                .atoms
+                .index
+                .contains_key(&phantom);
+            assert_eq!(
+                sees_phantom,
+                see >= 60.0,
+                "viewer {i} (see={see}) phantom visibility mismatch on spawn tick"
+            );
+        }
+
+        // Tick 3: move phantom completely out of chunk (0,0) to (22, 22, 1) -> chunks coalesce back!
+        vm.relocate(phantom, Some(*vm.grid.get(&(22, 22, 1)).unwrap()));
+        vm.tick_count = 3;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+        let chunks_t3 = vm.caches.view_pass.as_ref().unwrap().chunks.len();
+        for (i, &c) in clients.iter().enumerate() {
+            let sees_phantom = vm.clients[&c]
+                .last_snapshot
+                .as_ref()
+                .unwrap()
+                .atoms
+                .index
+                .contains_key(&phantom);
+            assert!(!sees_phantom, "viewer {i} must no longer see departed phantom");
+        }
+
+        parallel::set_test_view_threads(None);
+        chunk_fanout::set_test_chunk_fanout(None);
+        (logs, chunks_t1, chunks_t2, chunks_t3)
+    };
+
+    let (legacy, ..) = run(1, false);
+    let (fan_1, c1_1, c2_1, c3_1) = run(1, true);
+    let (fan_8, c1_8, c2_8, c3_8) = run(8, true);
+
+    assert_eq!(c1_1, 1, "all 6 varied see_invisible viewers must share 1 chunk when clear");
+    assert_eq!(c2_1, 2, "invisible=60 atom must split into exactly 2 intervals ([-inf,60) and [60,+inf))");
+    assert_eq!(c3_1, 1, "departed invisible atom must coalesce back to 1 shared chunk");
+    assert_eq!((c1_1, c2_1, c3_1), (c1_8, c2_8, c3_8));
+    assert_eq!(legacy, fan_1, "interval-shared chunk fanout must match legacy strips byte-for-byte");
+    assert_eq!(fan_1, fan_8, "T=1 and T=8 interval-shared chunk fanout must match byte-for-byte");
+}
+
+#[test]
+fn client_images_watch_parallel_prefilter_tracks_all_mutations_and_matches_single_thread() {
+    let run = |threads: usize| -> Vec<Vec<String>> {
+        parallel::set_test_view_threads(Some(threads));
+        chunk_fanout::set_test_chunk_fanout(Some(true));
+        LOS_CACHE.with(|cell| *cell.borrow_mut() = LosCache::default());
+
+        let src = r#"
+/world
+	maxx = 40
+	maxy = 40
+	maxz = 2
+	view = "7x7"
+	turf = /turf/floor
+	mob = /mob/viewer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/mob/viewer
+	icon = 't.dmi'
+	icon_state = "mob"
+/obj/target
+	icon = 't.dmi'
+	icon_state = "box"
+/obj/hud_box
+	icon = 't.dmi'
+	icon_state = "hud"
+	screen_loc = "1,1"
+/image/marker
+	icon = 't.dmi'
+	icon_state = "mark"
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("client_img_watch.dme");
+        std::fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let img_ty = vm.find_type("/image/marker").unwrap();
+        let target_ty = vm.find_type("/obj/target").unwrap();
+        let hud_ty = vm.find_type("/obj/hud_box").unwrap();
+
+        let mut clients = Vec::new();
+        let mut rxs = Vec::new();
+        let mut tracked_imgs = Vec::new();
+        let mut tracked_movs = Vec::new();
+        let mut tracked_huds = Vec::new();
+
+        for i in 0..5 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let login = crate::net::Login {
+                key: format!("ImgClient{i}"),
+                locale: "en".into(),
+                token: String::new(),
+                cid: format!("ic_{i}"),
+                address: "127.0.0.1".into(),
+                view_delta: true,
+            };
+            let c = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+            let m = vm.client_mob(c).unwrap();
+            vm.relocate(m, Some(*vm.grid.get(&(10, 10, 1)).unwrap()));
+
+            let hud = vm.instantiate(hud_ty).unwrap();
+            let scr = vm.get_var(&Value::Ref(c), "screen").unwrap();
+            vm.call_value_method(scr, "Add", vec![Value::Ref(hud)]).unwrap();
+            tracked_huds.push(hud);
+
+            let mov = vm.instantiate(target_ty).unwrap();
+            vm.relocate(mov, Some(*vm.grid.get(&(35, 35, 1)).unwrap()));
+            tracked_movs.push(mov);
+
+            // Create 32 images per client (> 16 watch threshold) covering turf, off-screen, Z2, movable, abstract, HUD.
+            let mut items = Vec::with_capacity(32);
+            let mut special_offscreen_img = ObjId(0);
+            let mut special_abstract_img = ObjId(0);
+            for k in 0..32 {
+                let img = vm.instantiate(img_ty).unwrap();
+                match k {
+                    0 => {
+                        vm.gc_assign_own_sym(img, sym::LOC, Value::Ref(*vm.grid.get(&(11, 10, 1)).unwrap()));
+                    }
+                    1 => {
+                        // Initially off-screen turf; will be relocated into viewport later.
+                        vm.gc_assign_own_sym(img, sym::LOC, Value::Ref(*vm.grid.get(&(36, 36, 1)).unwrap()));
+                        special_offscreen_img = img;
+                    }
+                    2 => {
+                        // Initially abstract (invisibility=101); will become visible later.
+                        vm.gc_assign_own_sym(img, sym::LOC, Value::Ref(*vm.grid.get(&(10, 11, 1)).unwrap()));
+                        vm.gc_assign_own_sym(img, sym::INVISIBILITY, Value::Num(101.0));
+                        special_abstract_img = img;
+                    }
+                    3 => {
+                        // Anchored to movable initially off-screen (35,35,1); movable will walk into (11,11,1)!
+                        vm.gc_assign_own_sym(img, sym::LOC, Value::Ref(mov));
+                    }
+                    4 => {
+                        // Anchored to HUD element (screen_loc).
+                        vm.gc_assign_own_sym(img, sym::LOC, Value::Ref(hud));
+                    }
+                    _ => {
+                        let z = if k % 2 == 0 { 2 } else { 1 };
+                        let x = 25 + (k % 12) as i32;
+                        let y = 25 + (k / 12) as i32;
+                        vm.gc_assign_own_sym(img, sym::LOC, Value::Ref(*vm.grid.get(&(x, y, z)).unwrap()));
+                    }
+                }
+                items.push(Value::Ref(img));
+            }
+            let imgs_val = vm.get_var(&Value::Ref(c), "images").unwrap();
+            if let Value::List(imgs) = imgs_val {
+                imgs.borrow_mut().items.extend(items);
+            }
+            tracked_imgs.push((special_offscreen_img, special_abstract_img));
+            clients.push(c);
+            rxs.push(rx);
+        }
+
+        let mut logs: Vec<Vec<String>> = vec![Vec::new(); clients.len()];
+        for rx in &rxs {
+            for _ in rx.try_iter() {}
+        }
+        let drain = |rxs: &[std::sync::mpsc::Receiver<String>], logs: &mut [Vec<String>]| {
+            for (rx, log) in rxs.iter().zip(logs.iter_mut()) {
+                log.extend(rx.try_iter());
+            }
+        };
+
+        // Tick 1: builds ClientImagesWatch.
+        vm.tick_count = 1;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+        assert!(vm.clients[&clients[0]].last_snapshot.as_ref().unwrap().images_watch.borrow().is_some());
+
+        // Tick 2: steady state (uses parallel pre-filter on T=8, read-only filter on T=1).
+        vm.tick_count = 2;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+
+        // Tick 3: mutate img.loc into viewport AND toggle img.invisibility 101 -> 0!
+        for &(off_img, abs_img) in &tracked_imgs {
+            vm.gc_assign_own_sym(off_img, sym::LOC, Value::Ref(*vm.grid.get(&(12, 10, 1)).unwrap()));
+            vm.gc_assign_own_sym(abs_img, sym::INVISIBILITY, Value::Num(0.0));
+        }
+        vm.tick_count = 3;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+        let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
+        assert!(snap0.atoms.index.contains_key(&tracked_imgs[0].0), "moved img.loc must appear");
+        assert!(snap0.atoms.index.contains_key(&tracked_imgs[0].1), "un-abstracted img must appear");
+
+        // Tick 4: relocate movable target into viewport (WITHOUT mutating img vars!) and clear hud.screen_loc!
+        for (&mov, &hud) in tracked_movs.iter().zip(&tracked_huds) {
+            vm.relocate(mov, Some(*vm.grid.get(&(11, 11, 1)).unwrap()));
+            vm.gc_assign_own_sym(hud, sym::SCREEN_LOC, Value::Null);
+        }
+        vm.tick_count = 4;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+
+        // Tick 5: mutate client.images list (watch_items invalidation) + add a new visible image.
+        for &c in &clients {
+            let extra = vm.instantiate(img_ty).unwrap();
+            vm.gc_assign_own_sym(extra, sym::LOC, Value::Ref(*vm.grid.get(&(9, 10, 1)).unwrap()));
+            let imgs = vm.get_var(&Value::Ref(c), "images").unwrap();
+            vm.call_value_method(imgs, "Add", vec![Value::Ref(extra)]).unwrap();
+        }
+        vm.tick_count = 5;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+
+        // Tick 6: force_full resync clears images_watch and rebuilds cleanly.
+        vm.clients.get_mut(&clients[0]).unwrap().force_full = true;
+        vm.tick_count = 6;
+        vm.send_views();
+        drain(&rxs, &mut logs);
+
+        parallel::set_test_view_threads(None);
+        chunk_fanout::set_test_chunk_fanout(None);
+        logs
+    };
+
+    let logs_1 = run(1);
+    let logs_8 = run(8);
+    assert_eq!(logs_1, logs_8, "ClientImagesWatch T=1 and T=8 wire streams must match byte-for-byte");
+}
+
+#[test]
+fn early_observer_view_sheds_load_when_tick_budget_saturated() {
+    let src = r#"
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+	tick_lag = 0.5
+	view = "5x5"
+	turf = /turf/floor
+	mob = /mob/dead/observer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/mob/dead/observer
+	icon = 't.dmi'
+	icon_state = "ghost"
+	sight = 28
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("early_shed.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let login = crate::net::Login {
+        key: "ShedGhost".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "sg1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let c_ghost = vm.connect(&login, crate::net::WsOut::test_browser_full());
+    let m_ghost = vm.client_mob(c_ghost).unwrap();
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(8, 8, 1)).unwrap()));
+
+    vm.tick_count = 1;
+    vm.send_views();
+    vm.clients[&c_ghost].out.clear_test_views();
+
+    // Under saturated tick load (target = 50ms, last_tick_ms = 45ms > 85%), early observer step sheds load.
+    vm.tick_count = 2;
+    vm.last_tick_ms = 45.0;
+    vm.avg_tick_ms = 30.0;
+    vm.relocate(m_ghost, Some(*vm.grid.get(&(9, 8, 1)).unwrap()));
+    assert!(!vm.publish_observer_view(c_ghost, m_ghost, Some(4)));
+
+    // Under high average tick load (avg_tick_ms = 40ms > 75%), early observer step also sheds load.
+    vm.tick_count = 3;
+    vm.last_tick_ms = 20.0;
+    vm.avg_tick_ms = 40.0;
+    assert!(!vm.publish_observer_view(c_ghost, m_ghost, Some(4)));
+
+    // Once tick load recovers (last_tick_ms = 20ms, avg_tick_ms = 20ms), early observer step succeeds.
+    vm.tick_count = 4;
+    vm.last_tick_ms = 20.0;
+    vm.avg_tick_ms = 20.0;
+    assert!(vm.publish_observer_view(c_ghost, m_ghost, Some(4)));
+}
+
+#[test]
+#[ignore = "release performance benchmark modeling Multi-Z Blueshift (34 clients, openspace vis_contents, lighting, images); run with cargo test --release -p dmrun --lib world::view::bench_multiz_blueshift_34_clients -- --ignored --nocapture"]
+fn bench_multiz_blueshift_34_clients() {
+    use std::time::{Duration, Instant};
+
+    let run_scenario = |label: &str, threads: usize, with_particles_and_anim: bool, images_per_client: usize| {
+        parallel::set_test_view_threads(Some(threads));
+        chunk_fanout::set_test_chunk_fanout(Some(true));
+        LOS_CACHE.with(|cell| *cell.borrow_mut() = LosCache::default());
+
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("blueshift_bench.dme");
+        std::fs::write(
+            &dme,
+            r##"
+/world
+	maxx = 128
+	maxy = 128
+	maxz = 4
+	view = "19x15"
+	turf = /turf/open/floor
+	area = /area/station/hall
+	mob = /mob/living/carbon/human
+/area/station/hall
+	name = "Deck Hallway"
+/area/station/atrium
+	name = "Multi-Z Atrium"
+/turf/open/floor
+	name = "steel floor"
+	icon = 'icons/turf/floors.dmi'
+	icon_state = "floor"
+	var/atom/movable/lighting_object/lighting_object
+/turf/closed/wall
+	name = "reinforced wall"
+	icon = 'icons/turf/walls.dmi'
+	icon_state = "rwall"
+	opacity = 1
+	density = 1
+/turf/open/space/openspace
+	name = "open space"
+	icon = 'icons/turf/space.dmi'
+	icon_state = "openspace"
+	var/atom/movable/lighting_object/lighting_object
+/atom/movable/lighting_object
+	icon = 'icons/effects/lighting.dmi'
+	icon_state = "light"
+	plane = 15
+	layer = 10
+/obj/machinery/door
+	name = "airlock"
+	icon = 'icons/obj/doors.dmi'
+	icon_state = "closed"
+	opacity = 1
+	density = 1
+/obj/machinery/console
+	name = "console"
+	icon = 'icons/obj/machines.dmi'
+	icon_state = "console_on"
+	var/light_on = 1
+	var/light_power = 1.5
+	var/light_range = 4
+	var/light_color = "#66ccff"
+/obj/machinery/lamp
+	name = "light tube"
+	icon = 'icons/obj/lighting.dmi'
+	icon_state = "tube1"
+	pixel_y = 24
+	var/light_on = 1
+	var/light_power = 2
+	var/light_range = 6
+	var/light_color = "#fff4dd"
+/obj/structure/pipe
+	name = "pipe"
+	icon = 'icons/obj/pipes.dmi'
+	icon_state = "pipe"
+	invisibility = 100
+/obj/effect/abstract_marker
+	name = "marker"
+	invisibility = 101
+/obj/structure/sign
+	name = "sign"
+	icon = 'icons/obj/decals.dmi'
+	icon_state = "sign"
+	pixel_y = -32
+/obj/item/flashlight
+	name = "flashlight"
+	icon = 'icons/obj/lighting.dmi'
+	icon_state = "flashlight"
+	var/light_on = 1
+	var/light_power = 2
+	var/light_range = 5
+	var/light_system = 3
+	var/light_angle = 70
+	var/light_color = "#ffffff"
+/obj/hud_btn
+	name = "HUD"
+	icon = 'icons/mob/screen.dmi'
+	icon_state = "btn"
+/obj/plane_master
+	appearance_flags = 128
+	plane = 15
+	render_target = "*lighting"
+/mob/living/carbon/human
+	name = "Crewmember"
+	icon = 'icons/mob/human.dmi'
+	icon_state = "body"
+	glide_size = 8
+	plane = -2
+	see_invisible = 25
+/mob/dead/observer
+	name = "Ghost"
+	icon = 'icons/mob/mob.dmi'
+	icon_state = "ghost"
+	sight = 28
+	see_invisible = 100
+	invisibility = 60
+/particles/smoke
+	width = 32
+	height = 32
+	count = 16
+	lifespan = 10
+	icon = 'icons/effects/smoke.dmi'
+	icon_state = "smoke"
+"##,
+        )
+        .unwrap();
+
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let openspace_ty = vm.find_type("/turf/open/space/openspace").unwrap();
+        let wall_ty = vm.find_type("/turf/closed/wall").unwrap();
+        let light_ty = vm.find_type("/atom/movable/lighting_object").unwrap();
+        let door_ty = vm.find_type("/obj/machinery/door").unwrap();
+        let console_ty = vm.find_type("/obj/machinery/console").unwrap();
+        let lamp_ty = vm.find_type("/obj/machinery/lamp").unwrap();
+        let pipe_ty = vm.find_type("/obj/structure/pipe").unwrap();
+        let marker_ty = vm.find_type("/obj/effect/abstract_marker").unwrap();
+        let sign_ty = vm.find_type("/obj/structure/sign").unwrap();
+        let flashlight_ty = vm.find_type("/obj/item/flashlight").unwrap();
+        let hud_ty = vm.find_type("/obj/hud_btn").unwrap();
+        let pm_ty = vm.find_type("/obj/plane_master").unwrap();
+        let human_ty = vm.find_type("/mob/living/carbon/human").unwrap();
+        let ghost_ty = vm.find_type("/mob/dead/observer").unwrap();
+        let image_ty = vm.find_type("/image").unwrap();
+        let particles_ty = vm.find_type("/particles/smoke").unwrap();
+
+        let mut doors = Vec::new();
+        let mut consoles = Vec::new();
+        let mut light_objs = Vec::new();
+        let mut openspace_count = 0usize;
+
+        // Populate 128x128x4 multi-Z map:
+        // - Z1: station deck (rooms, walls, pipes, lamps, consoles, signs, doors)
+        // - Z2..Z4: heavy openspace (~70-85% of turfs) chained via vis_contents += below
+        // - Every turf in active station area gets a lighting_object with 20-float color matrix
+        let mut color_template = Vec::with_capacity(20);
+        for i in 0..20 {
+            color_template.push(Value::Num(if i % 5 == 0 { 0.85 } else { 0.0 }));
+        }
+
+        for z in 1..=4 {
+            for y in 1..=128 {
+                for x in 1..=128 {
+                    let is_wall = (x == 1 || y == 1 || x == 128 || y == 128)
+                        || (z == 1 && ((x % 16 == 0 && y % 16 != 8) || (y % 16 == 0 && x % 16 != 8)))
+                        || (z == 2 && x <= 48 && ((x % 16 == 0 && y % 16 != 8) || (y % 16 == 0 && x % 16 != 8)));
+                    let is_openspace = !is_wall
+                        && ((z == 2 && x > 48)
+                            || (z == 3 && (x > 24 || y > 24))
+                            || (z == 4 && (x > 16 || y > 16)));
+                    let turf_id = if is_wall {
+                        let old = *vm.grid.get(&(x, y, z)).unwrap();
+                        let fresh = vm.instantiate(wall_ty).unwrap();
+                        vm.replace_turf(old, fresh);
+                        old
+                    } else if is_openspace {
+                        let old = *vm.grid.get(&(x, y, z)).unwrap();
+                        openspace_count += 1;
+                        let fresh = vm.instantiate(openspace_ty).unwrap();
+                        vm.replace_turf(old, fresh);
+                        old
+                    } else {
+                        *vm.grid.get(&(x, y, z)).unwrap()
+                    };
+
+                    if !is_wall {
+                        // Attach lighting_object via vis_contents with 20-element color list.
+                        let lo = vm.instantiate(light_ty).unwrap();
+                        vm.gc_assign_own_sym(lo, sym::COLOR, Value::list(color_template.clone()));
+                        let vc = vm.get_var(&Value::Ref(turf_id), "vis_contents").unwrap();
+                        vm.call_value_method(vc.clone(), "Add", vec![Value::Ref(lo)]).unwrap();
+                        if z <= 3 && (x % 7 == 0 && y % 7 == 0) {
+                            light_objs.push(lo);
+                        }
+                        if is_openspace {
+                            let below = *vm.grid.get(&(x, y, z - 1)).unwrap();
+                            vm.call_value_method(vc, "Add", vec![Value::Ref(below)]).unwrap();
+                        }
+                    }
+
+                    // Populate Z1 & Z2 station interiors with pipes, consoles, lamps, doors, signs, markers.
+                    if z == 1 && !is_wall {
+                        if (x + y) % 3 == 0 {
+                            let p = vm.instantiate(pipe_ty).unwrap();
+                            vm.relocate(p, Some(turf_id));
+                        }
+                        if x % 16 == 8 && y % 16 == 0 {
+                            let d = vm.instantiate(door_ty).unwrap();
+                            vm.relocate(d, Some(turf_id));
+                            doors.push(d);
+                        } else if x % 8 == 3 && y % 8 == 3 {
+                            let c = vm.instantiate(console_ty).unwrap();
+                            vm.relocate(c, Some(turf_id));
+                            consoles.push(c);
+                        } else if x % 8 == 5 && y % 8 == 5 {
+                            let l = vm.instantiate(lamp_ty).unwrap();
+                            vm.relocate(l, Some(turf_id));
+                        } else if x % 12 == 2 && y % 12 == 2 {
+                            let m = vm.instantiate(marker_ty).unwrap();
+                            vm.relocate(m, Some(turf_id));
+                        } else if x % 16 == 1 && y % 16 == 4 {
+                            let s = vm.instantiate(sign_ty).unwrap();
+                            vm.relocate(s, Some(turf_id));
+                        }
+                    } else if z == 2 && !is_wall && !is_openspace && x % 8 == 4 && y % 8 == 4 {
+                        let c = vm.instantiate(console_ty).unwrap();
+                        vm.relocate(c, Some(turf_id));
+                        consoles.push(c);
+                    }
+                }
+            }
+        }
+
+        // Optional: place particles and active animate() on Z1/Z2 consoles underneath visible openspace!
+        if with_particles_and_anim {
+            for (i, &c) in consoles.iter().step_by(7).take(16).enumerate() {
+                if i % 2 == 0 {
+                    let pt = vm.instantiate(particles_ty).unwrap();
+                    vm.gc_assign_own_sym(c, sym::PARTICLES, Value::Ref(pt));
+                } else {
+                    vm.ext.animations.entry(c).or_default().push(crate::natives::AnimTrack {
+                        start: 0.0,
+                        loops: -1,
+                        parallel: false,
+                        steps: vec![crate::natives::AnimStep {
+                            time: 10.0,
+                            easing: 0,
+                            vars: vec![("a", serde_json::json!(255.0), serde_json::json!(180.0))],
+                        }],
+                    });
+                }
+            }
+        }
+
+        // Connect 34 realistic clients across Z1..Z4 with varied see_invisible, overlays, HUD, and client.images.
+        let num_clients = 34usize;
+        let mut mobs = Vec::with_capacity(num_clients);
+        let mut clients = Vec::with_capacity(num_clients);
+        let mut all_mob_targets = Vec::with_capacity(num_clients + 60);
+
+        // Spawn 60 extra NPC/simple mobs across Z1..Z3 as HUD image targets & moving crowd.
+        for i in 0..60 {
+            let npc = vm.instantiate(human_ty).unwrap();
+            let z = 1 + (i as i32 % 3);
+            let x = 20 + ((i as i32 * 13) % 88);
+            let y = 20 + ((i as i32 * 19) % 88);
+            if let Some(&t) = vm.grid.get(&(x, y, z)) {
+                vm.relocate(npc, Some(t));
+            }
+            all_mob_targets.push(npc);
+        }
+
+        // Build shared pool of alt-HUD / overlay /image objects (e.g. medhud/sechud/diaghud/turf images).
+        let mut shared_images = Vec::with_capacity(images_per_client);
+        for i in 0..images_per_client {
+            let img = vm.instantiate(image_ty).unwrap();
+            vm.gc_assign_own_sym(img, sym::ICON, Value::cached_resource("icons/mob/hud.dmi"));
+            vm.gc_assign_own_sym(img, sym::ICON_STATE, Value::str("hudhealth"));
+            let loc = if i % 4 == 0 {
+                all_mob_targets[i % all_mob_targets.len()]
+            } else {
+                let z = 1 + ((i as i32) % 4);
+                let x = 1 + ((i as i32 * 17) % 126);
+                let y = 1 + ((i as i32 * 31) % 126);
+                *vm.grid.get(&(x, y, z)).unwrap()
+            };
+            vm.gc_assign_own_sym(img, sym::LOC, Value::Ref(loc));
+            shared_images.push(Value::Ref(img));
+        }
+
+        // Place 34 players across Z1..Z4:
+        // - Mix of living humans (see=0, 5, 15, 25) and ghosts (see=60, 100, sight=28).
+        // - Overlap multiple players on the same Z2/Z3/Z4 openspace regions AND spread across map.
+        let see_levels = [0.0f32, 5.0, 15.0, 25.0, 25.0, 25.0, 60.0, 100.0];
+        let mut ghost_pairs = Vec::new();
+        for i in 0..num_clients {
+            let login = crate::net::Login {
+                key: format!("BlueshiftP{i:02}"),
+                locale: "en".into(),
+                token: String::new(),
+                cid: format!("c{i}"),
+                address: "127.0.0.1".into(),
+                view_delta: true,
+            };
+            let client = vm.connect(&login, crate::net::WsOut::test_browser_full());
+            let is_ghost = i % 5 == 4;
+            let mob = if is_ghost {
+                let g = vm.instantiate(ghost_ty).unwrap();
+                vm.set_var(&Value::Ref(client), "mob", Value::Ref(g)).unwrap();
+                g
+            } else {
+                vm.client_mob(client).unwrap()
+            };
+            let see = if is_ghost { if i % 2 == 0 { 60.0 } else { 100.0 } } else { see_levels[i % 6] };
+            vm.gc_assign_own_sym(mob, sym::SEE_INVISIBLE, Value::Num(see));
+
+            // Distribute across Z1(8), Z2(10), Z3(10), Z4(6) with realistic clustering over openspace atria.
+            let (px, py, pz) = match i {
+                0..=7 => (52 + (i as i32 % 4) * 6, 52 + (i as i32 / 4) * 8, 1),
+                8..=17 => (52 + ((i - 8) as i32 % 5) * 6, 52 + ((i - 8) as i32 / 5) * 8, 2),
+                18..=27 => (52 + ((i - 18) as i32 % 5) * 6, 52 + ((i - 18) as i32 / 5) * 8, 3),
+                _ => (54 + ((i - 28) as i32 % 3) * 8, 54 + ((i - 28) as i32 / 3) * 8, 4),
+            };
+            vm.relocate(mob, vm.grid.get(&(px, py, pz)).copied());
+            // Realistic 10 overlays per human + handheld flashlight.
+            if !is_ghost {
+                if let Ok(Value::List(ov)) = vm.get_var(&Value::Ref(mob), "overlays") {
+                    let mut l = ov.borrow_mut();
+                    for k in 0..10 {
+                        l.items.push(Value::str(&format!("layer_{k}")));
+                    }
+                }
+                let fl = vm.instantiate(flashlight_ty).unwrap();
+                vm.relocate(fl, Some(mob));
+            }
+            // Realistic 18 HUD buttons + 2 plane masters.
+            if let Ok(Value::List(screen)) = vm.get_var(&Value::Ref(client), "screen") {
+                let mut l = screen.borrow_mut();
+                for b in 0..18 {
+                    let btn = vm.instantiate(hud_ty).unwrap();
+                    vm.set_var(&Value::Ref(btn), "screen_loc", Value::str(&format!("{},1", b + 1))).unwrap();
+                    l.items.push(Value::Ref(btn));
+                }
+                for _ in 0..2 {
+                    let pm = vm.instantiate(pm_ty).unwrap();
+                    l.items.push(Value::Ref(pm));
+                }
+            }
+            // Populate client.images.
+            if !shared_images.is_empty() {
+                if let Ok(Value::List(imgs)) = vm.get_var(&Value::Ref(client), "images") {
+                    imgs.borrow_mut().items.extend(shared_images.iter().cloned());
+                }
+            }
+            if is_ghost {
+                ghost_pairs.push((client, mob));
+            }
+            mobs.push(mob);
+            clients.push(client);
+        }
+
+        let drain = |vm: &Vm| {
+            for c in vm.clients.values() {
+                c.out.clear_test_views();
+            }
+        };
+
+        // Warmup 3 ticks (initial full frames + chunk union masks).
+        for _ in 0..3 {
+            vm.tick_count += 1;
+            vm.time += 0.5;
+            vm.send_views();
+            drain(&vm);
+        }
+
+        // 1. Steady-state multi-Z (15 ticks, zero mutations).
+        if let Some(vp) = vm.caches.view_pass.as_mut() {
+            vp.chunks.stats = chunk_fanout::ChunkStats::default();
+        }
+        let steady_ticks = 15usize;
+        let mut steady_samples = Vec::with_capacity(steady_ticks);
+        for _ in 0..steady_ticks {
+            vm.tick_count += 1;
+            vm.time += 0.5;
+            let t0 = Instant::now();
+            vm.send_views();
+            steady_samples.push(t0.elapsed());
+            drain(&vm);
+        }
+        let steady_stats = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+
+        // 2. Active multi-Z gameplay (25 ticks: 10 players moving incl. Z1 under openspace,
+        //    8 lighting color list updates, 4 console icon_state flips, 2 door opacity toggles).
+        if let Some(vp) = vm.caches.view_pass.as_mut() {
+            vp.chunks.stats = chunk_fanout::ChunkStats::default();
+        }
+        let active_ticks = 25usize;
+        let mut active_samples = Vec::with_capacity(active_ticks);
+        for tick in 0..active_ticks {
+            for m in 0..10 {
+                let idx = (tick * 3 + m * 3) % num_clients;
+                let mob = mobs[idx];
+                if let Some((mx, my, mz)) = vm.coords(mob) {
+                    let nx = if tick % 2 == 0 { (mx + 1).min(120) } else { (mx - 1).max(10) };
+                    if let Some(&dest) = vm.grid.get(&(nx, my, mz)) {
+                        vm.relocate(mob, Some(dest));
+                        vm.gc_assign_own_sym(mob, sym::DIR, Value::Num(if tick % 2 == 0 { 4.0 } else { 8.0 }));
+                    }
+                }
+            }
+            for k in 0..8 {
+                if let Some(&lo) = light_objs.get((tick * 5 + k * 7) % light_objs.len().max(1)) {
+                    if let Some(Value::List(cl)) = vm.obj(lo).and_then(|o| o.vars.get_sym(sym::COLOR)).cloned() {
+                        cl.borrow_mut().items[0] = Value::Num(0.7 + ((tick + k) % 4) as f32 * 0.08);
+                    }
+                }
+            }
+            for k in 0..4 {
+                if let Some(&con) = consoles.get((tick * 3 + k * 5) % consoles.len().max(1)) {
+                    let st = if (tick + k) % 2 == 0 { "console_alt" } else { "console_on" };
+                    vm.gc_assign_own_sym(con, sym::ICON_STATE, Value::str(st));
+                }
+            }
+            if !doors.is_empty() && tick % 3 == 0 {
+                let d = doors[tick % doors.len()];
+                let new_op = if (tick / 3) % 2 == 0 { 0.0 } else { 1.0 };
+                let _ = vm.set_var(&Value::Ref(d), "opacity", Value::Num(new_op));
+            }
+            vm.tick_count += 1;
+            vm.time += 0.5;
+            let t0 = Instant::now();
+            vm.send_views();
+            active_samples.push(t0.elapsed());
+            drain(&vm);
+        }
+        let active_stats = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+        let budget = vm.caches.view_pass.as_ref().unwrap().budget.clone();
+
+        let summarize = |mut v: Vec<Duration>| -> (f64, f64, f64) {
+            v.sort_unstable();
+            let avg = v.iter().map(Duration::as_secs_f64).sum::<f64>() * 1e3 / v.len() as f64;
+            let p50 = v[v.len() / 2].as_secs_f64() * 1e3;
+            let max = v[v.len() - 1].as_secs_f64() * 1e3;
+            (avg, p50, max)
+        };
+        let (s_avg, s_p50, s_max) = summarize(steady_samples);
+        let (a_avg, a_p50, a_max) = summarize(active_samples);
+        println!(
+            "[{label} | T={threads} | openspace={openspace_count} | imgs/c={images_per_client} | pt_anim={with_particles_and_anim}]"
+        );
+        println!(
+            "  STEADY : avg={s_avg:6.3} ms  p50={s_p50:6.3} ms  max={s_max:6.3} ms  (hits={} reval={} reb={} surg={})",
+            steady_stats.in_pass_hits,
+            steady_stats.cross_pass_revalidations,
+            steady_stats.rebuilds,
+            steady_stats.surgical_tile_reuses,
+        );
+        println!(
+            "  ACTIVE : avg={a_avg:6.3} ms  p50={a_p50:6.3} ms  max={a_max:6.3} ms  (hits={} reval={} reb={} surg={} | bud_rows={} bud_mb={})",
+            active_stats.in_pass_hits,
+            active_stats.cross_pass_revalidations,
+            active_stats.rebuilds,
+            active_stats.surgical_tile_reuses,
+            budget.rows.get(),
+            budget.bytes.get() >> 20,
+        );
+
+        parallel::set_test_view_threads(None);
+        chunk_fanout::set_test_chunk_fanout(None);
+    };
+
+    println!("\n================ MULTI-Z BLUESHIFT 34-CLIENT BENCHMARK ================");
+    run_scenario("CleanMultiZ", 1, false, 1500);
+    run_scenario("CleanMultiZ", 8, false, 1500);
+    run_scenario("PartAnimMultiZ", 1, true, 1500);
+    run_scenario("PartAnimMultiZ", 8, true, 1500);
 }

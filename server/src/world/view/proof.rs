@@ -55,6 +55,26 @@ impl Stamp {
             && self.revision == o.vars.rev()
             && self.dir == o.dir_mode
     }
+
+    #[inline]
+    pub(super) fn area_pair(self) -> Option<(ObjId, u32)> {
+        (self.area_id != 0).then_some((ObjId(self.area_id), self.area_rev))
+    }
+
+    /// Fast turf stamp check assuming `(area_id, area_rev)` was already validated
+    /// at the chunk level. Falls back to full `current(vm, o)` when `area_id == 0`.
+    #[inline]
+    pub(super) fn current_turf_with_checked_area(self, vm: &Vm, o: &Obj) -> bool {
+        if self.area_id == 0 {
+            return self.current(vm, o);
+        }
+        self.revision != VarStore::LAST_REV
+            && self.area_rev != VarStore::LAST_REV
+            && self.birth == o.birth
+            && self.revision == o.vars.rev()
+            && self.dir == o.dir_mode
+            && o.loc == Some(ObjId(self.area_id))
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -68,12 +88,20 @@ impl TurfChildDep {
     #[inline]
     pub(super) fn current(&self, vm: &Vm) -> bool {
         vm.obj(self.id).is_some_and(|o| {
-            self.stamp.current(vm, o)
+            self.stamp.current_non_turf(o)
                 && o.contents.len() == self.contents.len()
-                && o.contents.iter().eq(self.contents.iter().copied())
+                && (self.contents.is_empty()
+                    || o.contents.iter().eq(self.contents.iter().copied()))
         })
     }
 }
+
+const PARTICLE_FIELDS: &[&str] = &[
+    "width", "height", "count", "spawning", "bound1", "bound2", "gravity", "gradient",
+    "transform", "lifespan", "fade", "fadein", "icon", "icon_state", "color",
+    "color_change", "position", "velocity", "scale", "grow", "rotation", "spin",
+    "friction", "drift",
+];
 
 #[derive(Default)]
 pub(super) struct Dependencies {
@@ -85,6 +113,7 @@ pub(super) struct Dependencies {
     lists_valid: Option<Rc<std::cell::Cell<bool>>>,
     items: usize,
     animation: Option<Box<[Input]>>,
+    child_animations: Vec<(ObjId, Box<[Input]>)>,
 }
 
 impl Dependencies {
@@ -125,10 +154,90 @@ impl Dependencies {
         Some(())
     }
 
+    fn watch_list(&mut self, list: &ListRef, lists: &mut Vec<ListRef>) -> Option<()> {
+        let len = list.borrow().items.len();
+        self.items += 1 + len;
+        if self.items > MAX_INPUTS {
+            return None;
+        }
+        lists.push(list.clone());
+        Some(())
+    }
+
+    fn particle_gen(
+        &mut self,
+        vm: &Vm,
+        g: &crate::generator::Gen,
+        depth: u32,
+        lists: &mut Vec<ListRef>,
+    ) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        match g {
+            crate::generator::Gen::Base { a, b, .. } => {
+                self.particle_val(vm, a, depth + 1, lists)?;
+                self.particle_val(vm, b, depth + 1, lists)
+            }
+            crate::generator::Gen::Turn(inner, _) => self.particle_gen(vm, inner, depth + 1, lists),
+            crate::generator::Gen::Op(inner, _, v) => {
+                self.particle_gen(vm, inner, depth + 1, lists)?;
+                self.particle_val(vm, v, depth + 1, lists)
+            }
+        }
+    }
+
+    fn particle_val(&mut self, vm: &Vm, val: &Value, depth: u32, lists: &mut Vec<ListRef>) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        match val {
+            v if scalar(v) => Some(()),
+            Value::List(l) => {
+                self.watch_list(l, lists)?;
+                let lb = l.borrow();
+                for item in &lb.items {
+                    self.particle_val(vm, item, depth + 1, lists)?;
+                }
+                for v in lb.assoc.values() {
+                    self.particle_val(vm, v, depth + 1, lists)?;
+                }
+                Some(())
+            }
+            v @ (Value::Ref(ic) | Value::Icon(ic)) if vm.ext.icons.contains_key(ic) => self.icon(vm, v),
+            v if vm.is_vector(v) || vm.is_matrix(v) => self.child(vm, v.as_ref()?),
+            Value::Ref(gid) if vm.ext.generators.contains_key(gid) => {
+                self.child(vm, *gid)?;
+                let g = vm.ext.generators.get(gid)?;
+                self.particle_gen(vm, g, depth + 1, lists)
+            }
+            _ => None,
+        }
+    }
+
+    /// Track a `/particles` datum referenced via `atom.particles` so atoms with
+    /// particle effects (including `/generator`, vectors, matrices, icons, and
+    /// gradient/weighted lists) stay flat-cacheable without falling back to
+    /// `Proof::Graph` (or failing `witness` capture beneath multi-Z openspace).
+    fn particles(&mut self, vm: &Vm, pid: ObjId, lists: &mut Vec<ListRef>) -> Option<()> {
+        self.child(vm, pid)?;
+        if !vm.is_subtype_path(pid, "/particles") {
+            return Some(());
+        }
+        let p = vm.obj(pid)?;
+        for &key in PARTICLE_FIELDS {
+            if let Some(v) = p.vars.get(&vm.syms, key) {
+                self.particle_val(vm, v, 0, lists)?;
+            }
+        }
+        Some(())
+    }
+
     /// Track a `Kind::Turf` referenced through `vis_contents` (such as multi-z
-    /// openspace viewing the turf below). Watches the child turf's full `Stamp`,
-    /// its exact `contents` ID list, every movable's stamp inside `contents`, and
-    /// recursively any rendered movables and nested layers up to `MAX_DEPTH`.
+    /// openspace viewing the turf below). Watches the child turf's own `Stamp`
+    /// (areas are never rendered at `depth > 0`), its exact `contents` ID list,
+    /// every movable's stamp inside `contents`, and recursively any rendered
+    /// movables and nested layers up to `MAX_DEPTH`.
     fn turf_child(&mut self, vm: &Vm, id: ObjId, depth: u32, lists: &mut Vec<ListRef>) -> Option<()> {
         if self.children.len() + self.interned.len() + self.turf_children.len() >= MAX_INPUTS {
             return None;
@@ -137,7 +246,7 @@ impl Dependencies {
         if obj.kind != Kind::Turf {
             return None;
         }
-        let stamp = Stamp::of(vm, obj);
+        let stamp = Stamp::of_non_turf(obj);
         if !stamp.reusable() {
             return None;
         }
@@ -150,7 +259,11 @@ impl Dependencies {
             stamp,
             contents: Rc::clone(&contents),
         });
-        self.atom_inner(vm, id, depth + 1, true, lists)?;
+        let turf_invis = obj.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+        let turf_flags = obj.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
+        if !(turf_invis >= 101.0) && (turf_flags & VIS_HIDE) == 0 {
+            self.atom_inner(vm, id, depth + 1, true, lists)?;
+        }
         for &cid in contents.iter() {
             let co = vm.obj(cid)?;
             if !co.kind.is_movable() {
@@ -161,7 +274,7 @@ impl Dependencies {
             self.child(vm, cid)?;
             let invis = co.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
             let flags = co.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
-            if invis <= 0.0 && (flags & VIS_HIDE) == 0 {
+            if !(invis > 0.0) && (flags & VIS_HIDE) == 0 {
                 self.atom_inner(vm, cid, depth + 1, false, lists)?;
             }
         }
@@ -185,8 +298,13 @@ impl Dependencies {
                 let mut tracks = Vec::new();
                 animation(vm, &mut tracks, id)?;
                 self.animation = Some(tracks.into_boxed_slice());
-            } else {
-                return None;
+            } else if !self.child_animations.iter().any(|(cid, _)| *cid == id) {
+                if self.child_animations.len() >= 16 {
+                    return None;
+                }
+                let mut tracks = Vec::new();
+                animation(vm, &mut tracks, id)?;
+                self.child_animations.push((id, tracks.into_boxed_slice()));
             }
         }
         for &k in APPEARANCE_VAR_SYMS.iter().chain(&[sym::STEP_X, sym::STEP_Y, sym::PARTICLES]) {
@@ -203,15 +321,27 @@ impl Dependencies {
                     self.list(l, lists)?;
                 }
                 Some(v) if k == sym::TRANSFORM && vm.is_matrix(v) => self.child(vm, v.as_ref()?)?,
-                Some(v @ Value::Ref(ic)) if k == sym::ICON && vm.ext.icons.contains_key(ic) => self.icon(vm, v)?,
+                Some(v @ (Value::Ref(ic) | Value::Icon(ic)))
+                    if k == sym::ICON && vm.ext.icons.contains_key(ic) =>
+                {
+                    self.icon(vm, v)?;
+                }
+                Some(Value::Ref(pid)) if k == sym::PARTICLES => self.particles(vm, *pid, lists)?,
                 _ => return None,
             }
         }
         if let Some(Value::List(l)) = o.vars.get_sym(sym::FILTERS) {
             self.list(l, lists)?;
             for fid in l.borrow().items.iter().filter_map(Value::as_ref) {
-                if vm.ext.animations.contains_key(&fid) {
-                    return None;
+                if vm.ext.animations.contains_key(&fid)
+                    && !self.child_animations.iter().any(|(cid, _)| *cid == fid)
+                {
+                    if self.child_animations.len() >= 16 {
+                        return None;
+                    }
+                    let mut tracks = Vec::new();
+                    animation(vm, &mut tracks, fid)?;
+                    self.child_animations.push((fid, tracks.into_boxed_slice()));
                 }
                 self.child(vm, fid)?;
                 let f = vm.obj(fid)?;
@@ -238,11 +368,25 @@ impl Dependencies {
                 };
                 self.list(l, lists)?;
                 for child in l.borrow().items.iter().filter_map(Value::as_ref) {
-                    if k == sym::VIS_CONTENTS && child == id {
-                        continue;
-                    }
-                    if k == sym::VIS_CONTENTS && vm.obj(child).is_some_and(|co| co.kind == Kind::Turf) {
-                        self.turf_child(vm, child, depth, lists)?;
+                    if k == sym::VIS_CONTENTS {
+                        if child == id {
+                            continue;
+                        }
+                        let co = vm.obj(child)?;
+                        if co.kind == Kind::Area {
+                            self.child(vm, child)?;
+                            continue;
+                        }
+                        if co.kind == Kind::Turf {
+                            self.turf_child(vm, child, depth, lists)?;
+                        } else {
+                            self.child(vm, child)?;
+                            let invis = co.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+                            let flags = co.vars.get_sym(sym::VIS_FLAGS).and_then(Value::as_num).unwrap_or(0.0) as i32;
+                            if !(invis >= 101.0) && (flags & VIS_HIDE) == 0 {
+                                self.atom(vm, child, depth + 1, lists)?;
+                            }
+                        }
                     } else {
                         self.child(vm, child)?;
                         self.atom(vm, child, depth + 1, lists)?;
@@ -276,6 +420,18 @@ impl Dependencies {
 
     #[inline]
     fn matches(&self, vm: &Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {
+        self.matches_inner(vm, id, scratch, true)
+    }
+
+    /// Strict read-only dependency check that never writes `interned_epoch` (`Cell<u64>`),
+    /// safe to execute concurrently across worker threads while `&Vm` is immutable.
+    #[inline]
+    fn matches_readonly(&self, vm: &Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {
+        self.matches_inner(vm, id, scratch, false)
+    }
+
+    #[inline]
+    fn matches_inner(&self, vm: &Vm, id: ObjId, scratch: &mut Vec<Input>, update_epoch: bool) -> bool {
         let current = |(id, stamp): &(ObjId, Stamp)| vm.obj(*id).is_some_and(|o| stamp.current_non_turf(o));
         // Interned appearance fields change only on an internal edit or
         // explicit deletion. Aliased lists inside them are watched separately.
@@ -283,7 +439,9 @@ impl Dependencies {
             && (self.interned_epoch.get() != vm.interned_appearance_changes || vm.interned_appearance_changes == u64::MAX)
         {
             if !self.interned.iter().all(current) { return false; }
-            self.interned_epoch.set(vm.interned_appearance_changes);
+            if update_epoch {
+                self.interned_epoch.set(vm.interned_appearance_changes);
+            }
         }
         self.lists_valid.as_ref().is_none_or(|v| v.get())
             && self.children.iter().all(current)
@@ -294,6 +452,11 @@ impl Dependencies {
                 scratch.clear();
                 animation(vm, scratch, id).is_some() && saved.as_ref() == scratch
             })
+            && (self.child_animations.is_empty()
+                || self.child_animations.iter().all(|(cid, saved)| {
+                    scratch.clear();
+                    animation(vm, scratch, *cid).is_some() && saved.as_ref() == scratch
+                }))
     }
 
     fn bytes(&self) -> usize {
@@ -305,6 +468,12 @@ impl Dependencies {
                 .animation
                 .as_ref()
                 .map_or(0, |a| std::mem::size_of_val(&**a) + a.iter().map(Input::heap_bytes).sum::<usize>())
+            + self.child_animations.capacity() * std::mem::size_of::<(ObjId, Box<[Input]>)>()
+            + self
+                .child_animations
+                .iter()
+                .map(|(_, a)| std::mem::size_of_val(&**a) + a.iter().map(Input::heap_bytes).sum::<usize>())
+                .sum::<usize>()
             // Account for the weak subscriptions held by the lists.
             + self.items * std::mem::size_of::<std::rc::Weak<std::cell::Cell<bool>>>()
     }
@@ -329,12 +498,20 @@ impl Proof {
                 deps.lists_valid = Some(valid);
             }
             let deps = (deps.animation.is_some()
+                || !deps.child_animations.is_empty()
                 || !deps.children.is_empty()
                 || !deps.turf_children.is_empty()
                 || !deps.interned.is_empty()
                 || !deps.icon_resources.is_empty()
                 || deps.lists_valid.is_some())
-                .then(|| Box::new(deps));
+                .then(|| {
+                    deps.children.shrink_to_fit();
+                    deps.turf_children.shrink_to_fit();
+                    deps.interned.shrink_to_fit();
+                    deps.icon_resources.shrink_to_fit();
+                    deps.child_animations.shrink_to_fit();
+                    Box::new(deps)
+                });
             return Some(Self::Revision(Stamp::of(vm, vm.obj(id)?), deps));
         }
         scratch.clear();
@@ -375,6 +552,17 @@ impl Proof {
         }
     }
 
+    /// Strict read-only variant of `matches_revision_deps_only` that never mutates
+    /// `interned_epoch` (`Cell<u64>`), safe for parallel chunk pre-validation.
+    #[inline]
+    pub(super) fn matches_revision_deps_only_readonly(&self, vm: &Vm, id: ObjId, scratch: &mut Vec<Input>) -> bool {
+        match self {
+            Self::Revision(_, None) => true,
+            Self::Revision(_, Some(deps)) => deps.matches_readonly(vm, id, scratch),
+            Self::Graph(_) => false,
+        }
+    }
+
     /// Extract flat per-tile dependency checks (`lists_valid`, `children`,
     /// `interned`, `icon_resources`) so `Tile::drawn`, `ChunkEntry`, and HUD fast-paths can
     /// revalidate unchanged entries without chasing `Row -> Box<Witness> -> Rc<Proof> -> Box<Dependencies>`.
@@ -391,7 +579,7 @@ impl Proof {
         match self {
             Self::Revision(_, None) => true,
             Self::Revision(_, Some(d)) => {
-                if d.animation.is_some() {
+                if d.animation.is_some() || !d.child_animations.is_empty() {
                     return false;
                 }
                 if !d.turf_children.is_empty() {
@@ -563,13 +751,14 @@ fn filter(vm: &mut Vm, out: &mut Vec<Input>, id: ObjId) -> Option<()> {
 }
 
 fn animation(vm: &Vm, out: &mut Vec<Input>, id: ObjId) -> Option<()> {
+    let now = vm.caches.view_time.unwrap_or(vm.time);
     for t in vm
         .ext
         .animations
         .get(&id)
         .into_iter()
         .flatten()
-        .filter(|t| t.loops <= 0 || t.start + t.duration() * t.loops as f32 > vm.time)
+        .filter(|t| t.loops <= 0 || t.start + t.duration() * t.loops as f32 > now)
     {
         out.push(Input::Track(t.start.to_bits(), t.loops, t.steps.len()));
         for s in &t.steps {
