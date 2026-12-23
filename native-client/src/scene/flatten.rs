@@ -294,8 +294,6 @@ pub struct MaptextOp {
 struct LayerCtx {
     layer: f32,
     stack_seq: u64,
-    sub: f64,
-    scale: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -442,15 +440,25 @@ pub fn flatten_atom_with_side_map_glide(
         blend: u8,
         transform: Option<Affine2D>,
         top: bool,
-        under: bool,
         groups: &[u64],
         parent_hit: Option<HitCtx>,
         anim_ctx: Option<FlattenAnimCtx<'_>>,
+        stack_sub: &mut u64,
         ops: &mut Vec<DrawOp>,
         maptext: &mut Vec<MaptextOp>,
         seq: &mut u64,
     ) {
-        const BAND: f64 = 200.0;
+        #[inline]
+        fn child_float_layer(capp: &App, anim_ctx: Option<FlattenAnimCtx<'_>>) -> Option<f32> {
+            let eff_l = anim_ctx
+                .and_then(|ac| sample_app_at(capp, ac.world_time).and_then(|s| s.layer))
+                .or(capp.l);
+            match eff_l {
+                Some(l) if l >= 0.0 => None,
+                Some(l) if l.is_finite() => Some(l),
+                _ => Some(-1.0),
+            }
+        }
 
         // Sample `app.an` (and standalone animate overrides on root) at `world_time`.
         let sampled: Option<SampledAnim> = anim_ctx.and_then(|ac| {
@@ -501,6 +509,12 @@ pub fn flatten_atom_with_side_map_glide(
 
         const PENDING_STACK_SEQ: u64 = u64::MAX;
         let is_absolute = top || eff_layer.is_some_and(|l| l >= 0.0);
+        let mut own_stack_sub = 0u64;
+        let cur_stack_sub: &mut u64 = if is_absolute {
+            &mut own_stack_sub
+        } else {
+            stack_sub
+        };
         let mut here = if is_absolute {
             let l = if top {
                 eff_layer.filter(|&l| l >= 0.0).unwrap_or(base_layer)
@@ -510,17 +524,11 @@ pub fn flatten_atom_with_side_map_glide(
             LayerCtx {
                 layer: l,
                 stack_seq: PENDING_STACK_SEQ,
-                sub: 0.0,
-                scale: 1.0,
             }
         } else {
-            let f = f64::from(eff_layer.unwrap_or(-1.0)).clamp(-BAND + 1.0, -1.0);
-            let off = if under { f - BAND } else { BAND + f } * ctx.scale;
             LayerCtx {
                 layer: ctx.layer,
                 stack_seq: ctx.stack_seq,
-                sub: ctx.sub + off,
-                scale: ctx.scale / (BAND * 4.0),
             }
         };
         let ops_start = ops.len();
@@ -690,12 +698,13 @@ pub fn flatten_atom_with_side_map_glide(
                     || app.rt.is_some()));
 
         let mut next_groups = Vec::new();
-        if open_group {
+        let group_anchor_idx = if open_group {
             next_groups.reserve(groups.len() + 1);
             let gid = *seq;
             *seq += 1;
             next_groups.push(gid);
             next_groups.extend_from_slice(groups);
+            let idx = ops.len();
             ops.push(DrawOp {
                 id,
                 icon: icon.to_string(),
@@ -704,7 +713,7 @@ pub fn flatten_atom_with_side_map_glide(
                 plane: pl,
                 layer: here.layer,
                 stack_seq: here.stack_seq,
-                sub: here.sub,
+                sub: 0.0,
                 seq: gid,
                 tx,
                 ty,
@@ -733,7 +742,10 @@ pub fn flatten_atom_with_side_map_glide(
                 flick_elapsed_ds,
                 flick_fallback: flick_fallback.clone(),
             });
-        }
+            Some(idx)
+        } else {
+            None
+        };
         let next_groups = if open_group {
             next_groups.as_slice()
         } else {
@@ -791,8 +803,8 @@ pub fn flatten_atom_with_side_map_glide(
         let child_stack: &[u64] = if keep_together { next_groups } else { groups };
 
         let run_child = |capp: &App,
-                         under_flag: bool,
                          parent_ctx: LayerCtx,
+                         cur_stack_sub: &mut u64,
                          ops: &mut Vec<DrawOp>,
                          maptext: &mut Vec<MaptextOp>,
                          seq: &mut u64| {
@@ -844,20 +856,78 @@ pub fn flatten_atom_with_side_map_glide(
                 if detached || !keep_together { b } else { 0 },
                 if detached { tr } else { member_transform },
                 false,
-                under_flag,
                 stack_for_child,
                 Some(hit),
                 anim_ctx,
+                cur_stack_sub,
                 ops,
                 maptext,
                 seq,
             );
         };
 
-        if let Some(underlays) = &app.u {
-            for u in underlays {
-                run_child(u, true, here, ops, maptext, seq);
+        let run_children_sorted = |children: &[App],
+                                   parent_ctx: LayerCtx,
+                                   cur_stack_sub: &mut u64,
+                                   ops: &mut Vec<DrawOp>,
+                                   maptext: &mut Vec<MaptextOp>,
+                                   seq: &mut u64| {
+            if children.len() <= 1 {
+                for c in children {
+                    run_child(c, parent_ctx, cur_stack_sub, ops, maptext, seq);
+                }
+                return;
             }
+            let mut prev_float = f32::NEG_INFINITY;
+            let mut needs_sort = false;
+            for c in children {
+                if let Some(fl) = child_float_layer(c, anim_ctx) {
+                    if fl.total_cmp(&prev_float) == std::cmp::Ordering::Less {
+                        needs_sort = true;
+                        break;
+                    }
+                    prev_float = fl;
+                }
+            }
+            if !needs_sort {
+                for c in children {
+                    run_child(c, parent_ctx, cur_stack_sub, ops, maptext, seq);
+                }
+                return;
+            }
+            // Sort float-layer siblings stably by ascending layer while preserving
+            // absolute-layer slot positions (so nested float children such as a `-1`
+            // accessory inside a `-14.2` LOW_NECK_LAYER tie never overflow past `-14` SUIT_LAYER).
+            let mut is_float = vec![false; children.len()];
+            let mut float_entries: Vec<(usize, f32)> = Vec::with_capacity(children.len());
+            for (idx, c) in children.iter().enumerate() {
+                if let Some(fl) = child_float_layer(c, anim_ctx) {
+                    is_float[idx] = true;
+                    float_entries.push((idx, fl));
+                }
+            }
+            float_entries.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let mut fi = 0usize;
+            for (idx, c) in children.iter().enumerate() {
+                let target = if is_float[idx] {
+                    let chosen = float_entries[fi].0;
+                    fi += 1;
+                    &children[chosen]
+                } else {
+                    c
+                };
+                run_child(target, parent_ctx, cur_stack_sub, ops, maptext, seq);
+            }
+        };
+
+        if let Some(underlays) = &app.u {
+            run_children_sorted(underlays, here, cur_stack_sub, ops, maptext, seq);
+        }
+
+        let self_sub = *cur_stack_sub as f64;
+        *cur_stack_sub += 1;
+        if let Some(idx) = group_anchor_idx {
+            ops[idx].sub = self_sub;
         }
 
         let emits_sprite = !icon.is_empty() || app.rs.is_some() || hit.opacity == 2;
@@ -896,7 +966,7 @@ pub fn flatten_atom_with_side_map_glide(
                 plane: pl,
                 layer: here.layer,
                 stack_seq: here.stack_seq,
-                sub: here.sub,
+                sub: self_sub,
                 screen: abs.is_some(),
                 alpha: if open_group && keep_together { 1.0 } else { a },
                 html: html.to_string(),
@@ -947,7 +1017,7 @@ pub fn flatten_atom_with_side_map_glide(
                 plane: pl,
                 layer: here.layer,
                 stack_seq: here.stack_seq,
-                sub: here.sub,
+                sub: self_sub,
                 seq: my_seq,
                 tx,
                 ty,
@@ -979,9 +1049,7 @@ pub fn flatten_atom_with_side_map_glide(
         }
 
         if let Some(overlays) = &app.o {
-            for o in overlays {
-                run_child(o, false, here, ops, maptext, seq);
-            }
+            run_children_sorted(overlays, here, cur_stack_sub, ops, maptext, seq);
         }
     }
 
@@ -1000,6 +1068,7 @@ pub fn flatten_atom_with_side_map_glide(
     } else {
         None
     };
+    let mut root_stack_sub = 0u64;
     walk(
         &atom.app,
         atom_id,
@@ -1013,8 +1082,6 @@ pub fn flatten_atom_with_side_map_glide(
         LayerCtx {
             layer: base_layer,
             stack_seq: 0,
-            sub: 0.0,
-            scale: 1.0,
         },
         root_plane,
         anchor_x,
@@ -1032,10 +1099,10 @@ pub fn flatten_atom_with_side_map_glide(
         0,
         None,
         true,
-        false,
         &[],
         None,
         anim_ctx,
+        &mut root_stack_sub,
         ops,
         maptext,
         seq,
@@ -2827,5 +2894,195 @@ mod tests {
 
         let box_op = batch.ops.iter().find(|o| o.hit_id == Some(3003)).expect("iconless mo=2 hitbox preserved");
         assert_eq!(box_op.mo, 2);
+    }
+
+    #[test]
+    fn nested_float_layer_under_fractional_low_neck_stays_below_suit_268() {
+        // Regression #268: uniform accessory at FLOAT_LAYER (-1.0) nested inside a below-suit
+        // tie at -LOW_NECK_LAYER (-14.2) must render above the tie and strictly below
+        // -UNDER_SUIT_LAYER (-14.1) and -SUIT_LAYER (-14.0), never overflowing a fixed sub band.
+        let human = AtomRow {
+            id: 5001,
+            x: 10,
+            y: 10,
+            rank: 2,
+            name: "Crew".into(),
+            app: Arc::new(App {
+                i: Some("human.dmi".into()),
+                s: Some("body".into()),
+                p: Some(-4),
+                l: Some(4.0),
+                o: Some(vec![
+                    App {
+                        i: Some("suit.dmi".into()),
+                        s: Some("labcoat".into()),
+                        l: Some(-14.0),
+                        ..Default::default()
+                    },
+                    App {
+                        i: Some("neck.dmi".into()),
+                        s: Some("tie_low".into()),
+                        l: Some(-14.2),
+                        o: Some(vec![App {
+                            i: Some("acc.dmi".into()),
+                            s: Some("waistcoat_on_tie".into()),
+                            l: Some(-1.0),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    App {
+                        i: Some("under.dmi".into()),
+                        s: Some("undersuit_14_1".into()),
+                        l: Some(-14.1),
+                        ..Default::default()
+                    },
+                    App {
+                        i: Some("under.dmi".into()),
+                        s: Some("jumpsuit".into()),
+                        l: Some(-26.0),
+                        o: Some(vec![App {
+                            i: Some("acc.dmi".into()),
+                            s: Some("waistcoat_on_uniform".into()),
+                            l: Some(-1.0),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    App {
+                        i: Some("under.dmi".into()),
+                        s: Some("bra_26_02".into()),
+                        l: Some(-26.02),
+                        o: Some(vec![App {
+                            i: Some("under.dmi".into()),
+                            s: Some("bra_trim".into()),
+                            l: Some(-1.0),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    App {
+                        i: Some("under.dmi".into()),
+                        s: Some("undershirt_26_01".into()),
+                        l: Some(-26.01),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let mut ops = Vec::new();
+        let mut mt = Vec::new();
+        let mut seq = 1u64;
+        flatten_atom(&human, &mut ops, &mut mt, &mut seq, None);
+        let ordered = order_grouped_ops(ops);
+        let states: Vec<&str> = ordered.iter().map(|o| o.state.as_str()).collect();
+        assert_eq!(
+            states,
+            vec![
+                "body",
+                "bra_26_02",
+                "bra_trim",
+                "undershirt_26_01",
+                "jumpsuit",
+                "waistcoat_on_uniform",
+                "tie_low",
+                "waistcoat_on_tie",
+                "undersuit_14_1",
+                "labcoat",
+            ]
+        );
+    }
+
+    #[test]
+    fn keep_together_tie_group_with_nested_accessory_and_blood_stays_below_suit_268() {
+        let human = AtomRow {
+            id: 5002,
+            x: 10,
+            y: 10,
+            rank: 2,
+            name: "BloodyCrew".into(),
+            app: Arc::new(App {
+                i: Some("human.dmi".into()),
+                s: Some("body".into()),
+                p: Some(-4),
+                l: Some(4.0),
+                o: Some(vec![
+                    App {
+                        i: Some("suit.dmi".into()),
+                        s: Some("suit".into()),
+                        l: Some(-14.0),
+                        ..Default::default()
+                    },
+                    App {
+                        l: Some(-14.2),
+                        f: Some(KEEP_TOGETHER),
+                        u: Some(vec![App {
+                            i: Some("fx.dmi".into()),
+                            s: Some("tie_under_apart".into()),
+                            l: Some(-1.0),
+                            f: Some(KEEP_APART),
+                            ..Default::default()
+                        }]),
+                        o: Some(vec![
+                            App {
+                                i: Some("neck.dmi".into()),
+                                s: Some("tie_low".into()),
+                                l: Some(-14.2),
+                                o: Some(vec![App {
+                                    i: Some("acc.dmi".into()),
+                                    s: Some("pocket_protector".into()),
+                                    l: Some(-1.0),
+                                    ..Default::default()
+                                }]),
+                                ..Default::default()
+                            },
+                            App {
+                                i: Some("blood.dmi".into()),
+                                s: Some("blood_tie".into()),
+                                l: Some(-1.0),
+                                b: Some(5),
+                                ..Default::default()
+                            },
+                        ]),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        };
+        let mut ops = Vec::new();
+        let mut mt = Vec::new();
+        let mut seq = 1u64;
+        flatten_atom(&human, &mut ops, &mut mt, &mut seq, None);
+        let ordered = order_grouped_ops(ops);
+        let states: Vec<&str> = ordered
+            .iter()
+            .filter(|o| !o.group_anchor)
+            .map(|o| o.state.as_str())
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                "body",
+                "tie_under_apart",
+                "tie_low",
+                "pocket_protector",
+                "blood_tie",
+                "suit",
+            ]
+        );
     }
 }

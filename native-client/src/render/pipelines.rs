@@ -546,8 +546,9 @@ impl WgpuCompositor {
     }
 
     /// Background-thread constructor with cooperative cancellation (`cancel` / `device_lost`) and
-    /// eager prewarming of `present_stage_pipeline` (`surface_format`) and `fs_clear_transparent`,
-    /// keeping the Win32/winit UI message pump 100% unblocked during shader compilation.
+    /// eager prewarming of `present_stage_pipeline` (`surface_format`), `fs_clear_transparent`,
+    /// and (when `prewarm_fog` is enabled) the fog-of-war pipelines, keeping the Win32/winit UI
+    /// message pump 100% unblocked during shader compilation.
     #[allow(clippy::too_many_arguments)]
     pub fn new_for_background_init(
         device: &wgpu::Device,
@@ -558,6 +559,7 @@ impl WgpuCompositor {
         memory_tier: GpuMemoryTier,
         dedicated_vram_mb: Option<u64>,
         surface_format: wgpu::TextureFormat,
+        prewarm_fog: bool,
         cancel: &std::sync::atomic::AtomicBool,
         device_lost: &std::sync::atomic::AtomicBool,
     ) -> Option<Self> {
@@ -583,6 +585,16 @@ impl WgpuCompositor {
             return None;
         }
         comp.ensure_clear_transparent_pipeline_entry(device);
+        if prewarm_fog {
+            if should_abort() {
+                return None;
+            }
+            comp.ensure_fog_vis_pipeline(device);
+            if should_abort() {
+                return None;
+            }
+            comp.ensure_fog_composite_pipeline(device);
+        }
         if should_abort() {
             return None;
         }

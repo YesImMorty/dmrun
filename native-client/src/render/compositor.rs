@@ -12670,6 +12670,7 @@ mod tests {
                 gpu.info.memory_tier(),
                 gpu.info.dedicated_vram_mb,
                 wgpu::TextureFormat::Bgra8UnormSrgb,
+                false,
                 &cancelled,
                 &not_lost,
             )
@@ -12688,6 +12689,7 @@ mod tests {
                 gpu.info.memory_tier(),
                 gpu.info.dedicated_vram_mb,
                 wgpu::TextureFormat::Bgra8UnormSrgb,
+                false,
                 &not_cancelled,
                 &lost,
             )
@@ -12715,6 +12717,7 @@ mod tests {
                     tier,
                     vram,
                     wgpu::TextureFormat::Bgra8UnormSrgb,
+                    false,
                     &c,
                     &l,
                 )
@@ -12735,7 +12738,28 @@ mod tests {
         );
         assert!(
             bg_comp.fog_vis_pipeline.is_none() && bg_comp.fog_composite_pipeline.is_none(),
-            "background init must keep fog pipelines lazy"
+            "background init must keep fog pipelines lazy when prewarm_fog is false"
+        );
+
+        let c_fog = AtomicBool::new(false);
+        let l_fog = AtomicBool::new(false);
+        let bg_comp_fog = WgpuCompositor::new_for_background_init(
+            &gpu.device,
+            &gpu.queue,
+            160,
+            160,
+            gpu.supports_view_formats,
+            gpu.info.memory_tier(),
+            gpu.info.dedicated_vram_mb,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            true,
+            &c_fog,
+            &l_fog,
+        )
+        .expect("bg init with prewarm_fog=true must succeed");
+        assert!(
+            bg_comp_fog.fog_vis_pipeline.is_some() && bg_comp_fog.fog_composite_pipeline.is_some(),
+            "background init must prewarm fog pipelines off the UI thread when prewarm_fog is true"
         );
     }
 }

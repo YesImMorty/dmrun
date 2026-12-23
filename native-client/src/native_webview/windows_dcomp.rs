@@ -195,6 +195,36 @@ pub fn apply_frameless_dwm_chrome(window: &winit::window::Window) {
     }
 }
 
+/// Reset frameless DWM frame-extension margins when restoring a standard decorated Win32 window
+/// (e.g., when WebView2 initialization fails and the app falls back to a decorated `egui` window).
+pub fn reset_frameless_dwm_chrome(window: &winit::window::Window) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(h.hwnd.get() as *mut c_void);
+    unsafe {
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 0,
+            cyBottomHeight: 0,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 /// Clear `WS_MAXIMIZE` before entering borderless fullscreen on a frameless (`with_decorations(false)`)
 /// `winit` window. Without this, `winit`'s `WM_NCCALCSIZE` still sees `IsZoomed(hwnd) == true` and
 /// clamps the client rect to `rcWork` (screen minus taskbar) while the outer HWND covers `rcMonitor`
@@ -326,6 +356,7 @@ struct AsyncWebViewState {
     user_data_dir: PathBuf,
     fallback_profile_tag: String,
     used_isolated_user_data_fallback: bool,
+    init_generation: u64,
     browser_args: String,
     last_url: Option<String>,
     allowed_origin: Option<String>,
@@ -483,6 +514,7 @@ impl WindowsDCompHost {
             user_data_dir,
             fallback_profile_tag,
             used_isolated_user_data_fallback: false,
+            init_generation: 0,
             browser_args,
             last_url: config.initial_url.clone(),
             allowed_origin,
@@ -714,6 +746,59 @@ impl WindowsDCompHost {
                 format!("IDCompositionDesktopDevice::Commit failed: {e}")
             })
         }
+    }
+
+    /// Retry a stalled WebView2 startup once using an isolated `<user_data_dir>/<tag>-<pid>`
+    /// profile (guarding against a wedged or locked shared WebView2 environment on Win11).
+    /// Bumps `init_generation` so any late callback from the superseded attempt is ignored.
+    pub fn retry_with_isolated_profile(&mut self) -> Result<bool, String> {
+        let (dir, old_comp, old_ctrl, old_wv, old_env) = {
+            let mut st = self.state.borrow_mut();
+            if st.ready || st.used_isolated_user_data_fallback {
+                return Ok(false);
+            }
+            st.used_isolated_user_data_fallback = true;
+            st.recovering = true;
+            st.suspend_requested = false;
+            st.webview_has_focus = false;
+            st.input_suppressed_until = None;
+            let dir = fallback_isolated_user_data_dir(
+                &st.user_data_dir,
+                &st.fallback_profile_tag,
+                std::process::id(),
+            );
+            st.user_data_dir = dir.clone();
+            if st.pending_content.is_none() {
+                st.pending_content = st.last_url.clone().map(PendingContent::Url);
+            }
+            (
+                dir,
+                st.comp_controller.take(),
+                st.controller.take(),
+                st.webview.take(),
+                st.env.take(),
+            )
+        };
+        if let Some(comp_old) = old_comp {
+            unsafe {
+                let _ = comp_old.SetRootVisualTarget(None::<&IUnknown>);
+            }
+            drop(comp_old);
+        }
+        if let Some(ctrl_old) = old_ctrl {
+            unsafe {
+                let _ = ctrl_old.Close();
+            }
+            drop(ctrl_old);
+        }
+        drop(old_wv);
+        drop(old_env);
+        tracing::warn!(
+            "WebView2 startup stalled on shared profile; retrying with isolated profile {}",
+            dir.display()
+        );
+        start_webview2_environment_creation(self.hwnd, &self.state)?;
+        Ok(true)
     }
 
     pub fn navigate(&mut self, url: &str) -> Result<(), String> {
@@ -1272,11 +1357,41 @@ impl Drop for WindowsDCompHost {
         // Hide the parent HWND BEFORE closing the WebView2 controller so tearing down the
         // DirectComposition visual never flashes the raw Win32 background before DestroyWindow.
         hide_hwnd_before_close(self.hwnd);
-        let controller = self.state.borrow_mut().controller.take();
+        let (comp, controller, webview, env) = {
+            let mut st = self.state.borrow_mut();
+            // Invalidate any in-flight async environment/controller creation callbacks so they
+            // cannot attach a WebView2 controller to `self.hwnd` after fallback to egui.
+            st.init_generation = st.init_generation.wrapping_add(1);
+            st.ready = false;
+            (
+                st.comp_controller.take(),
+                st.controller.take(),
+                st.webview.take(),
+                st.env.take(),
+            )
+        };
+        if let Some(comp) = comp {
+            unsafe {
+                let _ = comp.SetRootVisualTarget(None::<&IUnknown>);
+            }
+            drop(comp);
+        }
         if let Some(ctrl) = controller {
             unsafe {
                 let _ = ctrl.Close();
             }
+            drop(ctrl);
+        }
+        drop(webview);
+        drop(env);
+        // Detach the DirectComposition visual tree from `self.hwnd` synchronously so an egui
+        // fallback can immediately create a standard HWND DXGI swapchain on the same window.
+        unsafe {
+            let _ = self.map_visual.SetContent(None::<&IUnknown>);
+        }
+        let _ = self.dcomp_target.take();
+        unsafe {
+            let _ = self.dcomp_device.Commit();
         }
     }
 }
@@ -1341,9 +1456,14 @@ fn start_webview2_environment_creation(
     hwnd: HWND,
     state: &Rc<RefCell<AsyncWebViewState>>,
 ) -> Result<(), String> {
-    let (user_data_dir, browser_args) = {
-        let st = state.borrow();
-        (st.user_data_dir.clone(), st.browser_args.clone())
+    let (user_data_dir, browser_args, expected_gen) = {
+        let mut st = state.borrow_mut();
+        st.init_generation = st.init_generation.wrapping_add(1);
+        (
+            st.user_data_dir.clone(),
+            st.browser_args.clone(),
+            st.init_generation,
+        )
     };
     let _ = fs::create_dir_all(&user_data_dir);
     let user_data_h = HSTRING::from(user_data_dir.as_os_str());
@@ -1357,6 +1477,9 @@ fn start_webview2_environment_creation(
     let state_env = Rc::clone(state);
     let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |hr, env_opt| {
+            if state_env.borrow().init_generation != expected_gen {
+                return Ok(());
+            }
             if let Err(err) = hr {
                 if err.code().0 == HRESULT_ERROR_INVALID_STATE_RAW {
                     let fallback_dir = {
@@ -1427,6 +1550,16 @@ fn start_webview2_environment_creation(
             let comp_handler =
                 CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
                     move |hr2, comp_opt| {
+                        if state_comp.borrow().init_generation != expected_gen {
+                            if let Some(comp) = comp_opt {
+                                if let Ok(ctrl) = comp.cast::<ICoreWebView2Controller>() {
+                                    unsafe {
+                                        let _ = ctrl.Close();
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
                         if let Err(err) = hr2 {
                             let mut st = state_comp.borrow_mut();
                             st.recovering = false;
@@ -2222,6 +2355,8 @@ fn is_allowed_navigation_uri(uri: &str, allowed_origin: Option<&str>) -> bool {
         || lower.starts_with("about:blank?")
         || lower.starts_with("about:blank#")
         || lower == "about:srcdoc"
+        || lower.starts_with("about:srcdoc?")
+        || lower.starts_with("about:srcdoc#")
         || lower.starts_with("data:")
     {
         return true;

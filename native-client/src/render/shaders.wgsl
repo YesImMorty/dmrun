@@ -1948,7 +1948,9 @@ fn peak_luma(uv:vec2<f32>)->f32{
 fn cs_light_peaks(@builtin(global_invocation_id) gid:vec3<u32>){
     var center=vec2<f32>(0.);
     var weight=0.;
-    for(var i=0;i<64;i++){
+    // Runtime-bounded iteration count prevents DX12 FXC SM 5.1 from statically unrolling 64 iterations.
+    let peak_iters=select(64,0,sources.info.x<-1.0);
+    for(var i=0;i<peak_iters;i++){
         let uv=(vec2<f32>(gid.xy)*8.+vec2<f32>(f32(i%8),f32(i/8))+0.5)/64.;
         let q=vec2<f32>(uv.x,1.-uv.y);
         let dx=vec2<f32>(48./sources.info.x,0.);
@@ -1984,7 +1986,9 @@ fn trace_bulb(p:vec2<i32>,end:vec2<f32>,bulb_r:f32)->f32{
         t=1.5;
     }
     var vis=1.;
-    for(var i=0;i<64;i++){
+    // Runtime-bounded step cap (`t` advances >=0.65/step) prevents DX12 FXC SM 5.1 unroll explosions.
+    let max_bulb_steps=min(64,max(i32(ceil(len*2.0)),1));
+    for(var i=0;i<max_bulb_steps;i++){
         if(t>=len-0.5){break;}
         let pos=start+t*dir;
         if(any(pos<vec2<f32>(0.))||any(pos>=vec2<f32>(256.))){break;}
@@ -2083,7 +2087,9 @@ fn cs_radiance_cascade(@builtin(global_invocation_id) gid: vec3<u32>) {
     var transmittance = 1.0;
     var wall_vis = 1.0;
     var t = rc_u.t_start;
-    for (var step = 0; step < 96; step++) {
+    // Runtime-bounded step cap prevents DX12 FXC SM 5.1 from statically unrolling 96 ray-march steps.
+    let max_rc_steps = select(96, 0, rc_u.scene_size == 0u);
+    for (var step = 0; step < max_rc_steps; step++) {
         if (t >= rc_u.t_end || transmittance <= 0.001) { break; }
         let uv = probe_uv + ray_uv * t;
         if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {

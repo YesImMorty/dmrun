@@ -567,6 +567,80 @@ assert.equal(sideMapRow(10 * 32 - 32), 9);
       assert.ok(prevBase < bIdx, `atom ${i - 1} must precede atom ${i} across grouped/ungrouped mix`);
     }
   }
+  // Regression #268: nested float-layer overlays inside closely spaced fractional float layers
+  // (e.g. uniform accessory at FLOAT_LAYER (-1) nested under a below-suit tie at -LOW_NECK_LAYER
+  // (-14.2) alongside a suit at -SUIT_LAYER (-14.0), and -UNDER_SUIT_LAYER (-14.1)) MUST stay
+  // strictly beneath -SUIT_LAYER instead of overflowing the old +-0.25 scalar band.
+  {
+    const human = [5001, 10, 10, 2, 'Crew', {
+      i: 'human.dmi', s: 'body', p: -4, l: 4,
+      o: [
+        { i: 'suit.dmi', s: 'labcoat', l: -14.0 },
+        {
+          i: 'neck.dmi', s: 'tie_low', l: -14.2,
+          o: [{ i: 'acc.dmi', s: 'waistcoat_on_tie', l: -1 }],
+        },
+        { i: 'under.dmi', s: 'undersuit_14_1', l: -14.1 },
+        {
+          i: 'under.dmi', s: 'jumpsuit', l: -26.0,
+          o: [{ i: 'acc.dmi', s: 'waistcoat_on_uniform', l: -1 }],
+        },
+        {
+          i: 'under.dmi', s: 'bra_26_02', l: -26.02,
+          o: [{ i: 'under.dmi', s: 'bra_trim', l: -1 }],
+        },
+        { i: 'under.dmi', s: 'undershirt_26_01', l: -26.01 },
+      ],
+    }];
+    const ops = [];
+    flatten(human, ops, { n: 1 });
+    const ordered = orderGroupedDrawOps(ops);
+    assert.deepEqual(
+      ordered.map(o => o.state),
+      [
+        'body',
+        'bra_26_02',
+        'bra_trim',
+        'undershirt_26_01',
+        'jumpsuit',
+        'waistcoat_on_uniform',
+        'tie_low',
+        'waistcoat_on_tie',
+        'undersuit_14_1',
+        'labcoat',
+      ],
+      '#268: nested FLOAT_LAYER overlays under -LOW_NECK_LAYER (-14.2) must stay below -UNDER_SUIT_LAYER (-14.1) and -SUIT_LAYER (-14.0)',
+    );
+  }
+
+  // Regression #268 with KEEP_TOGETHER + BLEND_INSET_OVERLAY blood on the tie AND KEEP_APART underlay/overlay.
+  {
+    const humanGrouped = [5002, 10, 10, 2, 'BloodyCrew', {
+      i: 'human.dmi', s: 'body', p: -4, l: 4,
+      o: [
+        { i: 'suit.dmi', s: 'suit', l: -14.0 },
+        {
+          l: -14.2, f: 32, // KEEP_TOGETHER wrapper from build_worn_icon()
+          u: [{ i: 'fx.dmi', s: 'tie_under_apart', l: -1, f: 64 }],
+          o: [
+            {
+              i: 'neck.dmi', s: 'tie_low', l: -14.2,
+              o: [{ i: 'acc.dmi', s: 'pocket_protector', l: -1 }],
+            },
+            { i: 'blood.dmi', s: 'blood_tie', l: -1, b: 5 },
+          ],
+        },
+      ],
+    }];
+    const ops = [];
+    flatten(humanGrouped, ops, { n: 1 });
+    const ordered = orderGroupedDrawOps(ops).filter(o => !o.groupAnchor);
+    assert.deepEqual(
+      ordered.map(o => o.state),
+      ['body', 'tie_under_apart', 'tie_low', 'pocket_protector', 'blood_tie', 'suit'],
+      '#268: KEEP_TOGETHER tie group with nested accessory & blood must draw strictly below suit',
+    );
+  }
 }
 
 console.log('PASS background layer & SIDE_MAP ordering');

@@ -1575,8 +1575,22 @@ struct GpuSurfaceState {
     egui: Option<EguiFallbackState>,
     compositor: Option<WgpuCompositor>,
     pending_compositor: Option<PendingCompositorInit>,
+    bg_compositor_failed: bool,
     native_webview: Option<NativeWebViewHost>,
     pending_gpu_frames: Arc<AtomicU32>,
+}
+
+/// Startup health-check action for an attached Windows DirectComposition / WebView2 host.
+/// Prevents Win11 game/launcher windows from staying stuck on a frameless solid-black screen
+/// if WebView2 initialization stalls on a shared profile, fails asynchronously, or fails to load
+/// the local loopback shell (`http://127.0.0.1:<port>/native-shell.html`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WebViewStartupAction {
+    Healthy,
+    Wait,
+    RetryIsolatedProfile,
+    RetryNavigate,
+    FallbackToEgui,
 }
 
 /// Top-level window & WebView host kept alive while a lost GPU device & swapchain are torn down
@@ -1842,6 +1856,11 @@ pub struct DmrunApp {
     revealed_frame_presented: bool,
     startup_revealed_logged: bool,
     initial_webview_nav_completed: bool,
+    webview_attached_at: Option<Instant>,
+    webview_isolated_retry_at: Option<Instant>,
+    webview_nav_retry_count: u8,
+    webview_nav_retry_at: Option<Instant>,
+    pending_webview_egui_fallback: Option<String>,
     replay: crate::replay::Runtime,
     pending_reconnect: bool,
     warm_rejoin: Option<crate::protocol::ws::RebootNotice>,
@@ -2139,6 +2158,11 @@ impl DmrunApp {
             revealed_frame_presented: false,
             startup_revealed_logged: false,
             initial_webview_nav_completed: false,
+            webview_attached_at: None,
+            webview_isolated_retry_at: None,
+            webview_nav_retry_count: 0,
+            webview_nav_retry_at: None,
+            pending_webview_egui_fallback: None,
             replay: Default::default(),
             pending_reconnect: false,
             warm_rejoin: None,
@@ -3548,6 +3572,7 @@ impl DmrunApp {
     fn start_background_compositor_init(&self, state: &mut GpuSurfaceState) {
         if state.compositor.is_some()
             || state.pending_compositor.is_some()
+            || state.bg_compositor_failed
             || state.gpu.is_device_lost()
         {
             return;
@@ -3561,6 +3586,7 @@ impl DmrunApp {
         let init_width = state.surface_config.width.max(480);
         let init_height = state.surface_config.height.max(480);
         let surface_format = state.surface_config.format;
+        let prewarm_fog = self.config.render.fog_of_war;
         let wake_cb = self.compositor_wake_cb.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
@@ -3581,6 +3607,7 @@ impl DmrunApp {
                     memory_tier,
                     dedicated_vram_mb,
                     surface_format,
+                    prewarm_fog,
                     &cancel_bg,
                     &device_lost,
                 ) else {
@@ -3647,6 +3674,12 @@ impl DmrunApp {
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 state.pending_compositor = None;
+                if !state.gpu.is_device_lost() {
+                    tracing::error!(
+                        "dmrun-compositor-init thread exited without delivering compositor; falling back to synchronous init"
+                    );
+                    state.bg_compositor_failed = true;
+                }
                 false
             }
         }
@@ -3954,6 +3987,7 @@ impl DmrunApp {
             egui: None,
             compositor: None,
             pending_compositor: None,
+            bg_compositor_failed: false,
             native_webview: detached.native_webview,
             pending_gpu_frames: Arc::new(AtomicU32::new(0)),
         })
@@ -5095,6 +5129,134 @@ impl DmrunApp {
         }
         if window_visible_before_present {
             self.revealed_frame_presented = true;
+        }
+    }
+
+    /// Pure startup watchdog decision helper for an attached native WebView host.
+    ///
+    /// Guarantees a Win11 window can NEVER remain stuck on a frameless solid-black screen:
+    /// - If WebView2 controller init stalls on the shared `user_data_dir` for >=6s, retries once
+    ///   with an isolated per-process profile; if still unready after another 6s (or 12s total),
+    ///   falls back to a standard decorated `egui` window.
+    /// - If WebView2 controller is ready but the loopback shell (`native-shell.html`) has not
+    ///   connected (`shell_ready == false`), retries navigation (up to 3 attempts) before falling
+    ///   back cleanly to `egui` at 14s.
+    pub(crate) fn evaluate_webview_startup_watchdog(
+        attached_elapsed: Duration,
+        isolated_retry_elapsed: Option<Duration>,
+        host_ready: bool,
+        shell_ready: bool,
+        nav_retries: u8,
+        nav_retry_due: bool,
+    ) -> WebViewStartupAction {
+        if shell_ready {
+            return WebViewStartupAction::Healthy;
+        }
+        if !host_ready {
+            if isolated_retry_elapsed.is_none() && attached_elapsed >= Duration::from_secs(6) {
+                return WebViewStartupAction::RetryIsolatedProfile;
+            }
+            if isolated_retry_elapsed.is_some_and(|e| e >= Duration::from_secs(6))
+                || attached_elapsed >= Duration::from_secs(12)
+            {
+                return WebViewStartupAction::FallbackToEgui;
+            }
+            return WebViewStartupAction::Wait;
+        }
+        if nav_retries >= 3 {
+            return WebViewStartupAction::FallbackToEgui;
+        }
+        if nav_retry_due {
+            return WebViewStartupAction::RetryNavigate;
+        }
+        if attached_elapsed >= Duration::from_secs(14) {
+            return WebViewStartupAction::FallbackToEgui;
+        }
+        if (nav_retries == 0 && attached_elapsed >= Duration::from_secs(5))
+            || (nav_retries == 1 && attached_elapsed >= Duration::from_secs(9))
+        {
+            return WebViewStartupAction::RetryNavigate;
+        }
+        WebViewStartupAction::Wait
+    }
+
+    /// Tear down a failed or wedged DirectComposition/WebView2 overlay host and switch the window
+    /// cleanly to a standard decorated HWND surface + `egui` UI so the user is NEVER stranded on
+    /// an unresponsive frameless black window.
+    fn fallback_native_webview_to_egui(&mut self, old_state: GpuSurfaceState, reason: &str) {
+        tracing::error!(
+            "Native WebView unavailable ({reason}); falling back to decorated egui window"
+        );
+        self.webview_attached_at = None;
+        self.webview_isolated_retry_at = None;
+        self.webview_nav_retry_count = 0;
+        self.webview_nav_retry_at = None;
+        self.initial_webview_nav_completed = false;
+
+        let GpuSurfaceState {
+            window,
+            surface,
+            surface_config,
+            gpu,
+            egui,
+            compositor,
+            pending_compositor,
+            native_webview,
+            ..
+        } = old_state;
+
+        if let Some(host) = native_webview.as_ref() {
+            let _ = host.detach_map_visual_content();
+        }
+        // Drop GPU resources bound to `map_visual` BEFORE dropping `native_webview` (DComp target).
+        drop(pending_compositor);
+        drop(compositor);
+        drop(egui);
+        drop(surface);
+        drop(gpu);
+        drop(native_webview);
+
+        if let Some(bridge) = self.ui_bridge.take() {
+            bridge.shutdown();
+        }
+
+        // `WindowsDCompHost::drop` hides the HWND to avoid a close flash; restore decorations and
+        // explicitly reveal the fallback window so it is immediately interactive.
+        self.frameless_active = false;
+        self.pending_initial_reveal = None;
+        window.set_decorations(true);
+        crate::native_webview::reset_frameless_chrome(&window);
+        window.set_visible(true);
+        window.focus_window();
+        self.log_window_revealed_once();
+
+        self.cached_webview_backend = "egui-fallback".to_string();
+        self.swapchain_resize_debouncer.clear();
+
+        let detached = DetachedWindowHost {
+            window,
+            native_webview: None,
+            last_surface_size: (surface_config.width.max(1), surface_config.height.max(1)),
+        };
+        match self.recover_gpu_device(detached, false) {
+            Ok(mut recovered) => {
+                self.gpu_recovery.mark_recovery_succeeded();
+                if matches!(self.screen, AppScreen::Workspace)
+                    && self.launch_opts.benchmark_frames.is_none()
+                    && self.bench.is_none()
+                {
+                    self.start_background_compositor_init(&mut recovered);
+                }
+                recovered.window.request_redraw();
+                self.gpu_state = Some(recovered);
+            }
+            Err((detached, err)) => {
+                tracing::error!(
+                    "Immediate standard-surface creation after WebView fallback failed ({err}); scheduling GPU recovery"
+                );
+                self.gpu_recovery_detached = Some(detached);
+                self.gpu_recovery.request_recovery(false);
+            }
         }
     }
 
@@ -7187,6 +7349,10 @@ impl DmrunApp {
         if self.quitting {
             return;
         }
+        if let Some(reason) = self.pending_webview_egui_fallback.take() {
+            self.fallback_native_webview_to_egui(state, &reason);
+            return;
+        }
         if self.gpu_recovery.is_recovery_pending() || state.gpu.is_device_lost() {
             if state.gpu.is_device_lost() {
                 self.gpu_recovery.request_recovery(false);
@@ -7213,6 +7379,17 @@ impl DmrunApp {
         let mut need_bounds_sync = false;
         let mut need_gpu_health_probe = false;
         let mut dcomp_commit_failed = false;
+        let mut webview_fallback_reason: Option<String> = None;
+        let shell_ready_now = self
+            .ui_bridge
+            .as_ref()
+            .is_some_and(|b| b.is_shell_ready());
+        if shell_ready_now && self.webview_attached_at.is_some() {
+            self.webview_attached_at = None;
+            self.webview_isolated_retry_at = None;
+            self.webview_nav_retry_count = 0;
+            self.webview_nav_retry_at = None;
+        }
         if let Some(host) = state.native_webview.as_mut() {
             for ev in host.poll_events() {
                 match ev {
@@ -7224,10 +7401,25 @@ impl DmrunApp {
                         }
                     }
                     NativeWebViewEvent::NavigationCompleted { ok } => {
-                        self.initial_webview_nav_completed = true;
                         need_bounds_sync = true;
-                        if !ok {
+                        if ok {
+                            self.initial_webview_nav_completed = true;
+                            self.webview_nav_retry_at = None;
+                        } else {
                             tracing::warn!("Native WebView shell navigation reported failure");
+                            if !shell_ready_now {
+                                if self.webview_nav_retry_count >= 3 {
+                                    webview_fallback_reason = Some(
+                                        "Native WebView shell navigation failed repeatedly"
+                                            .to_string(),
+                                    );
+                                } else if self.webview_nav_retry_at.is_none() {
+                                    let backoff_ms =
+                                        400u64 * u64::from(self.webview_nav_retry_count + 1);
+                                    self.webview_nav_retry_at =
+                                        Some(Instant::now() + Duration::from_millis(backoff_ms));
+                                }
+                            }
                         }
                     }
                     NativeWebViewEvent::CursorChanged { system_cursor_id } => {
@@ -7273,7 +7465,84 @@ impl DmrunApp {
                         need_bounds_sync = true;
                     }
                     NativeWebViewEvent::Error(err) => {
-                        tracing::warn!("Native WebView error: {err}");
+                        tracing::error!("Native WebView error: {err}");
+                        if !host.is_ready() || !shell_ready_now {
+                            webview_fallback_reason = Some(err);
+                        }
+                    }
+                }
+            }
+            if webview_fallback_reason.is_none() {
+                if let Some(attached_at) = self.webview_attached_at {
+                    let now = Instant::now();
+                    let nav_retry_due = self
+                        .webview_nav_retry_at
+                        .is_some_and(|due| now >= due);
+                    match Self::evaluate_webview_startup_watchdog(
+                        attached_at.elapsed(),
+                        self.webview_isolated_retry_at.map(|t| t.elapsed()),
+                        host.is_ready(),
+                        shell_ready_now,
+                        self.webview_nav_retry_count,
+                        nav_retry_due,
+                    ) {
+                        WebViewStartupAction::Healthy => {
+                            self.webview_attached_at = None;
+                            self.webview_isolated_retry_at = None;
+                            self.webview_nav_retry_count = 0;
+                            self.webview_nav_retry_at = None;
+                        }
+                        WebViewStartupAction::Wait => {}
+                        WebViewStartupAction::RetryIsolatedProfile => {
+                            match host.retry_with_isolated_profile() {
+                                Ok(true) => {
+                                    self.webview_isolated_retry_at = Some(now);
+                                }
+                                Ok(false) => {
+                                    webview_fallback_reason = Some(
+                                        "WebView2 startup stalled and isolated profile retry unavailable"
+                                            .to_string(),
+                                    );
+                                }
+                                Err(err) => {
+                                    webview_fallback_reason = Some(format!(
+                                        "WebView2 isolated profile retry failed: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                        WebViewStartupAction::RetryNavigate => {
+                            self.webview_nav_retry_count =
+                                self.webview_nav_retry_count.saturating_add(1);
+                            self.webview_nav_retry_at = None;
+                            let mode = if matches!(self.screen, AppScreen::Workspace)
+                                || self.launch_opts.is_game_window_mode()
+                            {
+                                NativeMode::InGame
+                            } else {
+                                NativeMode::Launcher
+                            };
+                            if let Some(url) =
+                                self.ui_bridge.as_ref().map(|b| b.url_for_mode(mode))
+                            {
+                                tracing::warn!(
+                                    "Retrying Native WebView shell navigation (attempt {}/3): {url}",
+                                    self.webview_nav_retry_count
+                                );
+                                if let Err(err) = host.navigate(&url) {
+                                    webview_fallback_reason = Some(format!(
+                                        "Native WebView navigation retry failed: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                        WebViewStartupAction::FallbackToEgui => {
+                            webview_fallback_reason = Some(format!(
+                                "Native WebView startup timed out (host_ready={}, shell_ready={shell_ready_now}, nav_retries={})",
+                                host.is_ready(),
+                                self.webview_nav_retry_count,
+                            ));
+                        }
                     }
                 }
             }
@@ -7283,6 +7552,10 @@ impl DmrunApp {
             if host.take_gpu_health_check_needed() {
                 need_gpu_health_probe = true;
             }
+        }
+        if let Some(reason) = webview_fallback_reason {
+            self.pending_webview_egui_fallback = Some(reason);
+            return;
         }
         if dcomp_commit_failed {
             self.gpu_recovery.request_recovery(true);
@@ -7795,7 +8068,8 @@ impl DmrunApp {
                 && (self.pending_initial_reveal.is_some() || !self.revealed_frame_presented);
             let awaiting_bg_compositor = matches!(self.screen, AppScreen::Workspace)
                 && !is_benchmark
-                && state.compositor.is_none();
+                && state.compositor.is_none()
+                && !state.bg_compositor_failed;
             let awaiting_workspace_ready =
                 awaiting_first_view || awaiting_initial_reveal || awaiting_bg_compositor;
             if matches!(self.screen, AppScreen::Launcher) || awaiting_workspace_ready {
@@ -9379,6 +9653,12 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             .as_ref()
             .map_or("egui-fallback", |h| h.backend().as_str())
             .to_string();
+        if native_webview.is_some() {
+            self.webview_attached_at = Some(Instant::now());
+            self.webview_isolated_retry_at = None;
+            self.webview_nav_retry_count = 0;
+            self.webview_nav_retry_at = None;
+        }
         if native_webview.is_some() && matches!(self.screen, AppScreen::Launcher) {
             self.init_web_launcher_if_needed();
         }
@@ -9404,6 +9684,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             egui,
             compositor,
             pending_compositor: None,
+            bg_compositor_failed: false,
             native_webview,
             pending_gpu_frames: Arc::new(AtomicU32::new(0)),
         };
@@ -13603,6 +13884,116 @@ mod tests {
         assert!(!DmrunApp::should_defer_workspace_compositor(
             false, false, false, false, true, false,
         ));
+    }
+
+    #[test]
+    fn webview_startup_watchdog_retries_isolated_profile_and_nav_before_egui_fallback_267() {
+        // Already connected shell -> Healthy immediately regardless of elapsed time.
+        assert_eq!(
+            DmrunApp::evaluate_webview_startup_watchdog(
+                Duration::from_secs(30),
+                None,
+                true,
+                true,
+                0,
+                false,
+            ),
+            WebViewStartupAction::Healthy
+        );
+        // Host still initializing under 6s -> Wait.
+        assert_eq!(
+            DmrunApp::evaluate_webview_startup_watchdog(
+                Duration::from_secs(5),
+                None,
+                false,
+                false,
+                0,
+                false,
+            ),
+            WebViewStartupAction::Wait
+        );
+        // Host stalled >= 6s on shared profile -> retry with isolated profile.
+        assert_eq!(
+            DmrunApp::evaluate_webview_startup_watchdog(
+                Duration::from_secs(6),
+                None,
+                false,
+                false,
+                0,
+                false,
+            ),
+            WebViewStartupAction::RetryIsolatedProfile
+        );
+        // After isolated retry, wait up to 6s more before falling back to egui.
+        assert_eq!(
+            DmrunApp::evaluate_webview_startup_watchdog(
+                Duration::from_secs(9),
+                Some(Duration::from_secs(3)),
+                false,
+                false,
+                0,
+                false,
+            ),
+            WebViewStartupAction::Wait
+        );
+        assert_eq!(
+            DmrunApp::evaluate_webview_startup_watchdog(
+                Duration::from_secs(12),
+                Some(Duration::from_secs(6)),
+                false,
+                false,
+                0,
+                false,
+            ),
+            WebViewStartupAction::FallbackToEgui
+        );
+        // Host ready, navigation failed and retry timer elapsed -> RetryNavigate.
+        assert_eq!(
+            DmrunApp::evaluate_webview_startup_watchdog(
+                Duration::from_secs(2),
+                None,
+                true,
+                false,
+                1,
+                true,
+            ),
+            WebViewStartupAction::RetryNavigate
+        );
+        // Host ready, silent shell hang at 5s -> RetryNavigate; exhausted 3 retries -> FallbackToEgui.
+        assert_eq!(
+            DmrunApp::evaluate_webview_startup_watchdog(
+                Duration::from_secs(5),
+                None,
+                true,
+                false,
+                0,
+                false,
+            ),
+            WebViewStartupAction::RetryNavigate
+        );
+        assert_eq!(
+            DmrunApp::evaluate_webview_startup_watchdog(
+                Duration::from_secs(6),
+                None,
+                true,
+                false,
+                3,
+                false,
+            ),
+            WebViewStartupAction::FallbackToEgui
+        );
+        // Hard 14s ceiling with host_ready && !shell_ready -> FallbackToEgui.
+        assert_eq!(
+            DmrunApp::evaluate_webview_startup_watchdog(
+                Duration::from_secs(14),
+                None,
+                true,
+                false,
+                1,
+                false,
+            ),
+            WebViewStartupAction::FallbackToEgui
+        );
     }
 
     #[test]

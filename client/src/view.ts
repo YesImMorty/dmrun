@@ -301,7 +301,7 @@ export function subMapOps(screen: ScreenObj[], append = flatten): Map<string, Dr
     if (kept.some(op => op.id !== first.id || op.abs?.[0] !== first.abs?.[0] || op.abs?.[1] !== first.abs?.[1])) {
       for (const op of kept) delete op.submapRoot;
     }
-    kept.sort((a, b) => a.plane - b.plane || compareLayers(a.layer, b.layer, a.screen, b.screen) || a.sub - b.sub || a.seq - b.seq);
+    kept.sort((a, b) => a.plane - b.plane || compareLayers(a.layer, b.layer, a.screen, b.screen) || ((a.stackSeq ?? 0) - (b.stackSeq ?? 0)) || a.sub - b.sub || a.seq - b.seq);
     out.set(id, kept);
   }
   return out;

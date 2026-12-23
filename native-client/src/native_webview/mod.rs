@@ -385,6 +385,15 @@ pub fn apply_frameless_chrome(window: &winit::window::Window) {
     let _ = window;
 }
 
+/// Reset platform-specific frameless DWM frame extensions after restoring standard OS window
+/// decorations (e.g., when WebView2 falls back to a decorated `egui` window).
+pub fn reset_frameless_chrome(window: &winit::window::Window) {
+    #[cfg(all(target_os = "windows", feature = "webview"))]
+    windows_dcomp::reset_frameless_dwm_chrome(window);
+    #[cfg(not(all(target_os = "windows", feature = "webview")))]
+    let _ = window;
+}
+
 /// Clear platform maximized state before entering borderless fullscreen so the OS non-client
 /// calculation (`WM_NCCALCSIZE` on Windows) never clamps the client rect to `rcWork` above the
 /// taskbar while the outer window covers the full monitor.
@@ -480,9 +489,11 @@ pub fn devtools_enabled_from_env() -> bool {
 /// Kept identical across Launcher and Game Windows so both share ONE WebView2 browser/GPU
 /// process tree on the unified `user_data_dir`, without disabling Chromium's built-in
 /// occlusion/background throttling (so an occluded Launcher window throttles naturally while
-/// the visible Game Window runs unthrottled).
+/// the visible Game Window runs unthrottled). `--no-proxy-server` isolates the local loopback
+/// UI bridge (`http://127.0.0.1:<port>` / `ws://127.0.0.1:<port>`) from Windows VPN / PAC /
+/// WinHTTP WPAD proxy hijacking or startup stalls (remote assets are proxied by Rust `ui_bridge`).
 pub const WINDOWS_WEBVIEW2_DEFAULT_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --overscroll-history-navigation=0";
+    "--no-proxy-server --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --overscroll-history-navigation=0";
 
 /// Resolve the default persistent WebView profile directory under OS app-local storage.
 pub fn default_user_data_dir(subdir: &str) -> PathBuf {
@@ -685,6 +696,17 @@ impl NativeWebViewHost {
             #[cfg(all(target_os = "windows", feature = "webview"))]
             NativeWebViewInner::Windows(w) => w.rebuild_dcomp_tree(),
             NativeWebViewInner::Stub(_) => Ok(()),
+        }
+    }
+
+    /// Retry a stalled Windows WebView2 startup once using an isolated per-process
+    /// `user_data_dir` (`<base>/<mode>-<pid>`). Returns `Ok(true)` if an isolated retry was
+    /// started, or `Ok(false)` if the backend is already ready, unsupported, or already isolated.
+    pub fn retry_with_isolated_profile(&mut self) -> Result<bool, String> {
+        match &mut self.inner {
+            #[cfg(all(target_os = "windows", feature = "webview"))]
+            NativeWebViewInner::Windows(w) => w.retry_with_isolated_profile(),
+            NativeWebViewInner::Stub(_) => Ok(false),
         }
     }
 
@@ -999,6 +1021,7 @@ mod tests {
         assert!(!WINDOWS_WEBVIEW2_DEFAULT_ARGS.contains("--disable-backgrounding-occluded-windows"));
         assert!(!WINDOWS_WEBVIEW2_DEFAULT_ARGS.contains("--disable-renderer-backgrounding"));
         assert!(!WINDOWS_WEBVIEW2_DEFAULT_ARGS.contains("--disable-background-timer-throttling"));
+        assert!(WINDOWS_WEBVIEW2_DEFAULT_ARGS.contains("--no-proxy-server"));
         assert!(WINDOWS_WEBVIEW2_DEFAULT_ARGS.contains("--overscroll-history-navigation=0"));
 
         let base = PathBuf::from("/tmp/dmrun-client/webview2");
