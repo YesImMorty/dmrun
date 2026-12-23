@@ -202,10 +202,24 @@ impl Supervisor {
     }
 
     /// Called under the deployment lock before submitting a drain.
+    pub(crate) fn running_binary_sha256(&self, id: &str) -> Option<String> {
+        self.processes
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|m| m.binary.sha256.clone())
+    }
+
     pub(crate) fn cancel_pending(&self, id: &str) -> anyhow::Result<()> {
         self.require_mutable(id)?;
-        if let Some(child) = self.processes.lock().unwrap().get(id) {
-            child.plan.lock().unwrap().take();
+        let old_plan = self
+            .processes
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|child| child.plan.lock().unwrap().take());
+        if let Some(plan) = old_plan {
+            self.best_effort_cancel_round_end(id, &plan);
         }
         if self.store.get(id).is_some_and(|rec| rec.runtime.pending_deploy || rec.runtime.deployment.phase == "prepared_offline") {
             self.store.mutate_record(id, true, |r| {
@@ -571,7 +585,7 @@ impl Supervisor {
                 let code = exit_status.and_then(|s| s.code());
                 let mut plan = managed.plan.lock().unwrap().take();
                 let authorized = !was_stopped && code == Some(DRAINED)
-                    && plan.as_ref().is_some_and(|p| p.sent.is_some());
+                    && plan.as_ref().is_some_and(|p| p.sent.is_some() || p.round_end_armed);
                 let accepted = managed.accepted.load(Ordering::Acquire);
                 let reboot = can_resume_reboot(code, reboot_config.is_some(), was_stopped, accepted);
                 let crashed = !was_stopped && !authorized && !reboot && code != Some(0);

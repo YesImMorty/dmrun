@@ -773,6 +773,77 @@ impl OperatorManager {
         }
     }
 
+    /// Arm a zero-disruption engine upgrade for every running Studio-managed instance
+    /// whose live binary differs from the newly staged `dmrun` binary (e.g. after
+    /// `PlatformUpdater` flips `/opt/dmrun/active/game`). Never disrupts connected players
+    /// mid-round: `try_drain()` drains immediately if 0 players are online, or arms
+    /// `Operation::RoundEndDrain` so the next natural `world.Reboot()` hands off cleanly.
+    pub fn arm_staged_engine_upgrades(&self) -> Vec<String> {
+        let mut armed = Vec::new();
+        for rec in self.store.list_records() {
+            let id = rec.config.id.clone();
+            if rec.config.external_managed || !self.supervisor.is_running(&id) {
+                continue;
+            }
+            if !matches!(
+                rec.config.auto_deploy_mode.as_str(),
+                "round_end" | "hot_reload" | "immediate"
+            ) {
+                continue;
+            }
+            let lock = self.supervisor.deployment_lock(&id);
+            let _guard = lock.lock().unwrap();
+            let Some(current) = self.store.get(&id) else {
+                continue;
+            };
+            if current.runtime.pending_deploy
+                || automatic_sync_blocker(&current.runtime.deployment).is_some()
+            {
+                continue;
+            }
+            let Some(running_sha) = self.supervisor.running_binary_sha256(&id) else {
+                continue;
+            };
+            let Ok(staged) = self.supervisor.resolve_binary() else {
+                continue;
+            };
+            if staged.sha256 == running_sha {
+                continue;
+            }
+            // Engine-only upgrade: keep the live checkout untouched (`candidate_commit = None`).
+            if self
+                .store
+                .mutate_record(&id, true, |r| {
+                    r.runtime.deployment.candidate_commit = None;
+                    r.runtime.deployment.base_commit = None;
+                })
+                .is_err()
+            {
+                continue;
+            }
+            match self
+                .supervisor
+                .prewarm_checked(&id)
+                .and_then(|_| self.supervisor.arm_upgrade_locked(&id))
+            {
+                Ok(res) => {
+                    self.supervisor.push_studio_log(
+                        &id,
+                        format!("staged engine auto-armed for round-end swap: {}", res.message),
+                    );
+                    armed.push(id);
+                }
+                Err(err) => {
+                    self.supervisor.push_studio_log(
+                        &id,
+                        format!("auto-arm staged engine skipped: {err:#}"),
+                    );
+                }
+            }
+        }
+        armed
+    }
+
     pub fn delete_instance(&self, instance_id: &str) -> anyhow::Result<bool> {
         let deployment = self.supervisor.deployment_lock(instance_id);
         let _guard = deployment.lock().unwrap();

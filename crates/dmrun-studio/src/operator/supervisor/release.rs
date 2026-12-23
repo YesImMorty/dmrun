@@ -14,7 +14,7 @@ const MAX_OPEN_ATTEMPTS: usize = 3;
 #[derive(Debug, Clone)]
 pub(crate) struct Binary {
     pub(super) path: PathBuf,
-    pub(super) sha256: String,
+    pub(crate) sha256: String,
 }
 
 impl Binary {
@@ -82,6 +82,9 @@ pub(super) struct Plan {
     checkout: Option<(String, String)>,
     live: PathBuf,
     pub(super) sent: Option<Instant>,
+    /// True once `Operation::RoundEndDrain` has been sent to the running world so it
+    /// cleanly hands off (`DRAINED`) on its next natural `world.Reboot()` while players are online.
+    pub(super) round_end_armed: bool,
 }
 
 fn write_control(child: &ManagedChild, message: Request) -> anyhow::Result<()> {
@@ -118,7 +121,7 @@ impl Supervisor {
         Ok(())
     }
 
-    pub(super) fn resolve_binary(&self) -> anyhow::Result<Binary> {
+    pub(crate) fn resolve_binary(&self) -> anyhow::Result<Binary> {
         Binary::pin(&self.dmrun_bin().context("dmrun executable not found; pass --dmrun-bin or build dmrun")?)
     }
 
@@ -240,7 +243,12 @@ impl Supervisor {
             Some((base, target.clone()))
         } else { None };
         let plan = Plan {
-            id: (rand::random::<u64>() >> 12).max(1), binary, checkout, live, sent: None,
+            id: (rand::random::<u64>() >> 12).max(1),
+            binary,
+            checkout,
+            live,
+            sent: None,
+            round_end_armed: false,
         };
         self.store.mutate_record(id, true, |r| {
             r.runtime.pending_deploy = true;
@@ -252,6 +260,36 @@ impl Supervisor {
         *child.plan.lock().unwrap() = Some(plan);
         self.push_studio_log(id, message.clone());
         Ok(ArmUpgradeResult { ok: true, armed_on_server: false, pending_deploy: true, message })
+    }
+
+    pub(super) fn best_effort_cancel_round_end(&self, id: &str, plan: &Plan) {
+        if !plan.round_end_armed {
+            return;
+        }
+        let Some(child) = self.processes.lock().unwrap().get(id).cloned() else {
+            return;
+        };
+        let Some(rec) = self.store.get(id) else {
+            return;
+        };
+        let Some(t) = rec.runtime.telemetry.as_ref() else {
+            return;
+        };
+        let (Some(epoch), Some(serial)) = (t.epoch.filter(|&v| v > 0), t.serial) else {
+            return;
+        };
+        if t.tick == 0 {
+            return;
+        }
+        let request = Request {
+            operation: Operation::CancelRoundEnd,
+            plan: plan.id,
+            epoch,
+            serial,
+            tick: t.tick,
+            issued_ms: dmrun_core::deployment::now_ms(),
+        };
+        let _ = write_control(&child, request);
     }
 
     pub(super) fn try_drain(&self, rec: &InstanceRecord, current: Option<&LiveTelemetry>) -> anyhow::Result<()> {
@@ -282,6 +320,71 @@ impl Supervisor {
             return Ok(());
         }
         if let Some(reason) = blocker(rec.runtime.telemetry.as_ref(), current) {
+            if reason == "players" {
+                if !plan.round_end_armed {
+                    if let Some(sample) = current.filter(|t| {
+                        t.online
+                            && t.ready
+                            && t.epoch.is_some_and(|e| e > 0)
+                            && t.serial.is_some()
+                            && t.tick > 0
+                            && t.save_warnings == Some(0)
+                    }) {
+                        let validate = (|| {
+                            let _workspace = self.live_workspace(&rec.config)?;
+                            child.binary.verify()?;
+                            plan.binary.verify()?;
+                            plan.binary.check_protocol()?;
+                            inspect_storage(&plan.live, false)
+                                .context("check storage before arming round-end handoff")?;
+                            if let Some((base, target)) = &plan.checkout {
+                                git::check_switch(&plan.live, base, target)?;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        })();
+                        if let Err(error) = validate {
+                            self.store.mutate_record(id, true, |r| {
+                                r.runtime.pending_deploy = false;
+                                r.runtime.deployment.transition("failed", Some("candidate_changed"));
+                            })?;
+                            guard.take();
+                            return Err(error);
+                        }
+                        let request = Request {
+                            operation: Operation::RoundEndDrain,
+                            plan: plan.id,
+                            epoch: sample.epoch.unwrap(),
+                            serial: sample.serial.unwrap(),
+                            tick: sample.tick,
+                            issued_ms: sample.sampled_at_ms,
+                        };
+                        if request.fresh(request.epoch, request.tick)
+                            && !self.shutdown.load(Ordering::Relaxed)
+                        {
+                            write_control(&child, request)?;
+                            plan.round_end_armed = true;
+                            self.store.mutate_record(id, false, |r| {
+                                r.runtime.deployment.transition("waiting", Some("round_end"));
+                            })?;
+                            self.push_studio_log(
+                                id,
+                                format!(
+                                    "plan {} armed for zero-disruption round-end swap ({} player(s) online)",
+                                    plan.id, sample.players
+                                ),
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    if rec.runtime.deployment.blocked.as_deref() != Some("round_end") {
+                        self.store.mutate_record(id, false, |r| {
+                            r.runtime.deployment.transition("waiting", Some("round_end"));
+                        })?;
+                    }
+                    return Ok(());
+                }
+            }
             if rec.runtime.deployment.blocked.as_deref() != Some(reason) {
                 self.store.mutate_record(id, false, |r| {
                     r.runtime.deployment.transition("waiting", Some(reason));
@@ -390,7 +493,7 @@ mod tests {
         fs::write(&image, b"never run").unwrap();
         let plan = Plan {
             id: 7, binary: Binary::pin(&image).unwrap(), checkout: None, live,
-            sent: None,
+            sent: None, round_end_armed: false,
         };
         store.mutate_record("game", true, |r| r.runtime.deployment.plan = Some(plan.id)).unwrap();
         let err = sup.activate("game", &plan, None, lock_checkout(&plan.live, false).unwrap()).unwrap_err();
@@ -642,7 +745,12 @@ impl Supervisor {
         let live = live.canonicalize()?;
         inspect_storage(&live, false).context("check live storage")?;
         let plan = Plan {
-            id: (rand::random::<u64>() >> 12).max(1), binary, checkout, live, sent: None,
+            id: (rand::random::<u64>() >> 12).max(1),
+            binary,
+            checkout,
+            live,
+            sent: None,
+            round_end_armed: false,
         };
         self.store.mutate_record(id, true, |r| {
             r.runtime.deployment.plan = Some(plan.id);

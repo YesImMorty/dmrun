@@ -12,6 +12,8 @@ use std::sync::{mpsc, Mutex, OnceLock};
 struct State {
     epoch: u64,
     hold: Option<u64>,
+    /// Armed deployment plan waiting for the next natural `world.Reboot()` round swap.
+    round_end_plan: Mutex<Option<u64>>,
     // Echo the sampled tick alongside the result. Two opens for the same
     // plan/epoch can otherwise mistake an old refusal for the new response.
     last: Mutex<(u64, u64, &'static str)>,
@@ -26,6 +28,16 @@ static STUDIO_LOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 #[cfg(target_os = "linux")]
 pub(crate) fn managed() -> bool {
     STATE.get().is_some()
+}
+
+/// True when Studio has explicitly armed a verified round-end upgrade handoff
+/// for this managed world. Allows `standby` to skip in-process warm swap and
+/// `reboot()` to exit cleanly with `DRAINED` at the natural round boundary.
+pub(crate) fn round_end_drain_armed() -> bool {
+    STATE
+        .get()
+        .and_then(|s| *s.round_end_plan.lock().unwrap())
+        .is_some()
 }
 
 pub(crate) fn studio_logs() -> bool {
@@ -70,6 +82,7 @@ pub(crate) fn configure() -> anyhow::Result<Option<Channel>> {
         // Stay inside the exact JSON integer range for the browser console.
         epoch: (rand::random::<u64>() >> 12).max(1),
         hold,
+        round_end_plan: Mutex::new(None),
         last: Mutex::new((0, 0, "")),
     }).map_err(|_| anyhow::anyhow!("deployment channel already initialized"))?;
     std::thread::Builder::new().name("dmrun-deploy".into()).spawn(move || {
@@ -104,9 +117,11 @@ pub(crate) fn status() -> Option<Value> {
     let state = STATE.get()?;
     let (serial, idle, verifying) = admission::snapshot();
     let (plan, result_tick, result) = *state.last.lock().unwrap();
+    let round_end_plan = *state.round_end_plan.lock().unwrap();
     Some(json!({
         "protocol": PROTOCOL, "epoch": state.epoch, "serial": serial,
         "idle": idle, "holding": verifying, "plan": plan, "result_tick": result_tick, "result": result,
+        "round_end_plan": round_end_plan,
         "save_warnings": metrics::global().binary_savefile_warnings(),
         "runtime_errors": metrics::global().runtime_errors(),
         "round": metrics::global().round.summary(),
@@ -147,36 +162,54 @@ impl Channel {
         let state = STATE.get()?;
         let (serial, idle, verifying) = admission::snapshot();
         let fresh = || request.fresh(state.epoch, tick) && !crate::shutdown::requested();
-        let result = if !fresh() {
-            "expired"
-        } else if busy || !idle || serial != request.serial {
-            "busy"
-        } else if metrics::global().binary_savefile_warnings() > 0 {
-            "volatile_saves"
-        } else {
-            match request.operation {
-                Operation::Open if verifying && state.hold == Some(request.plan) => {
-                    if metrics::global().runtime_errors() > 0 {
-                        "startup_errors"
-                    } else if !flush() {
-                        "flush_failed"
-                    } else if fresh() && admission::open(serial) {
-                        "opened"
-                    } else {
-                        "expired"
-                    }
+        let result = match request.operation {
+            Operation::RoundEndDrain => {
+                if !fresh() {
+                    "expired"
+                } else if verifying {
+                    "wrong_plan"
+                } else if metrics::global().binary_savefile_warnings() > 0 {
+                    "volatile_saves"
+                } else {
+                    *state.round_end_plan.lock().unwrap() = Some(request.plan);
+                    "armed_round_end"
                 }
-                Operation::Drain if !verifying => {
-                    if !flush() {
-                        "flush_failed"
-                    } else if fresh() && admission::close_if_idle(serial) {
-                        "drained"
-                    } else {
-                        "changed"
-                    }
-                }
-                _ => "wrong_plan",
             }
+            Operation::CancelRoundEnd => {
+                if !fresh() {
+                    "expired"
+                } else {
+                    let mut slot = state.round_end_plan.lock().unwrap();
+                    if *slot == Some(request.plan) {
+                        *slot = None;
+                    }
+                    "cancelled_round_end"
+                }
+            }
+            _ if !fresh() => "expired",
+            _ if busy || !idle || serial != request.serial => "busy",
+            _ if metrics::global().binary_savefile_warnings() > 0 => "volatile_saves",
+            Operation::Open if verifying && state.hold == Some(request.plan) => {
+                if metrics::global().runtime_errors() > 0 {
+                    "startup_errors"
+                } else if !flush() {
+                    "flush_failed"
+                } else if fresh() && admission::open(serial) {
+                    "opened"
+                } else {
+                    "expired"
+                }
+            }
+            Operation::Drain if !verifying => {
+                if !flush() {
+                    "flush_failed"
+                } else if fresh() && admission::close_if_idle(serial) {
+                    "drained"
+                } else {
+                    "changed"
+                }
+            }
+            _ => "wrong_plan",
         };
         *state.last.lock().unwrap() = (request.plan, request.tick, result);
         eprintln!("[deploy] plan={} result={result}", request.plan);

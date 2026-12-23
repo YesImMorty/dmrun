@@ -1899,7 +1899,10 @@ fn staged_binary_pending_for(boot_canonical: Option<&Path>, reboot_exe: Option<&
 pub fn staged_binary_pending() -> bool {
     #[cfg(target_os = "linux")]
     if rollout::managed() {
-        return false;
+        return rollout::round_end_drain_armed();
+    }
+    if rollout::round_end_drain_armed() {
+        return true;
     }
     let env_override = std::env::var_os("DMRUN_REBOOT_EXE");
     let target = resolve_reboot_exe(
@@ -1984,6 +1987,12 @@ pub fn reboot() -> ! {
             std::process::exit(0);
         }
         eprintln!("[dmrun] world.Reboot(): restarting");
+        if rollout::round_end_drain_armed()
+            && metrics::global().binary_savefile_warnings() == 0
+        {
+            eprintln!("[dmrun] world.Reboot(): handing off to Studio for armed round-end upgrade");
+            std::process::exit(dmrun_core::deployment::DRAINED);
+        }
         #[cfg(windows)]
         if rollout::studio_logs() {
             use dmrun_core::deployment::{REBOOT_CHANNEL, REBOOT_PROTOCOL, REBOOT_REQUESTED};

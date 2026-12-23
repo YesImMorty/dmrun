@@ -1199,6 +1199,14 @@ impl PlatformUpdater {
         // Immediately notify SelfUpdater so Studio sees the newly staged Studio binary.
         let _ = self.self_updater.check_staged_now();
 
+        // Automatically arm a zero-disruption round-end engine upgrade on any running
+        // Studio-managed game instance whenever the game active link was updated.
+        let armed_instances = if flipped.iter().any(|l| *l == "game") {
+            self.operator.arm_staged_engine_upgrades()
+        } else {
+            Vec::new()
+        };
+
         // Prune older Studio-managed releases while protecting active, previous, and running exe.
         let _ = self.prune_old_releases(releases_dir);
 
@@ -1218,8 +1226,13 @@ impl PlatformUpdater {
             let _ = save_persisted_state(&self.state_path, &st);
         }
 
+        let armed_note = if armed_instances.is_empty() {
+            String::new()
+        } else {
+            format!(" [armed round-end: {}]", armed_instances.join(","))
+        };
         let msg = format!(
-            "engine staged to {} ({}) [links: {}]",
+            "engine staged to {} ({}) [links: {}]{armed_note}",
             art.id,
             short_sha(&art.commit),
             flipped.join(",")

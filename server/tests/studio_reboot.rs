@@ -99,6 +99,125 @@ fn managed_round_reboot_keeps_supervision_without_crash_restart() {
     assert!(!op.supervisor.is_running("game"));
 }
 
+#[test]
+fn armed_round_end_drain_hands_off_on_world_reboot_with_players_online() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let root = tempfile::tempdir().unwrap();
+    let world = root.path().join("game");
+    let instance = fixture(
+        root.path(),
+        r#"/world
+    fps = 20
+/world/New()
+    if(fexists("next"))
+        text2file("started", "second")
+        return
+    spawn(1)
+        while(!fexists("next"))
+            sleep(1)
+        world.Reboot()
+"#,
+    );
+    let op = &instance.0;
+    let port = op.get_view("game").unwrap().config.http_port;
+    let initial = op.supervisor.start("game").unwrap();
+    let started = Instant::now();
+    let first_epoch = loop {
+        op.supervisor.poll_telemetry_tick();
+        if let Some(t) = op
+            .get_view("game")
+            .unwrap()
+            .runtime
+            .telemetry
+            .filter(|t| t.readiness_verified && t.epoch.is_some())
+        {
+            break t.epoch.unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "initial boot timeout");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    // Connect a real WebSocket client so `players > 0` blocks immediate zero-player drain.
+    let mut ws = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    ws.set_read_timeout(Some(Duration::from_millis(500))).ok();
+    write!(
+        ws,
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp = [0u8; 256];
+    let n = ws.read(&mut resp).unwrap_or(0);
+    assert!(
+        std::str::from_utf8(&resp[..n]).unwrap_or("").contains("101"),
+        "expected WebSocket upgrade"
+    );
+
+    // Wait until Studio telemetry observes players > 0.
+    let started = Instant::now();
+    loop {
+        op.supervisor.poll_telemetry_tick();
+        if op
+            .get_view("game")
+            .unwrap()
+            .runtime
+            .telemetry
+            .is_some_and(|t| t.players > 0)
+        {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "player not observed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Prewarm & arm an engine-only upgrade while a player is connected.
+    let deploy = op.deploy_instance("game", Some("round_end")).unwrap();
+    assert!(deploy.arm_upgrade.as_ref().is_some_and(|a| a.pending_deploy));
+
+    // Poll Studio: it must NOT kill or drain mid-round, and must arm `round_end`.
+    let started = Instant::now();
+    loop {
+        op.supervisor.poll_telemetry_tick();
+        let rt = op.get_view("game").unwrap().runtime;
+        assert_eq!(rt.pid, Some(initial), "must not disrupt live player mid-round");
+        if rt.deployment.blocked.as_deref() == Some("round_end") {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "round_end not armed: {:?}", rt.deployment);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Trigger natural `world.Reboot()`: the server must hand off (`DRAINED`) to Studio,
+    // which spawns and verifies a brand-new successor PID (`!= initial`) with zero crashes!
+    std::fs::write(world.join("next"), "go").unwrap();
+    let started = Instant::now();
+    let second_pid = loop {
+        op.supervisor.poll_telemetry_tick();
+        let rt = op.get_view("game").unwrap().runtime;
+        if let Some(t) = rt.telemetry.as_ref().filter(|t| {
+            t.readiness_verified
+                && t.epoch.is_some_and(|e| e != first_epoch)
+                && rt.pid.is_some_and(|p| p != initial)
+        }) {
+            assert_eq!(rt.crash_count, 0);
+            assert!(!rt.pending_deploy);
+            let _ = t;
+            break rt.pid.unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "round-end handoff successor not ready: {:?}",
+            rt
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_ne!(second_pid, initial);
+    assert!(world.join("second").exists());
+    drop(ws);
+    assert!(op.supervisor.stop("game").unwrap());
+}
+
 #[cfg(windows)]
 #[test]
 fn held_reboot_cannot_launch_an_untracked_replacement() {

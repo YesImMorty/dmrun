@@ -52,6 +52,11 @@ pub const REQUEST_LIFETIME_MS: u64 = 5_000;
 pub enum Operation {
     Drain,
     Open,
+    /// Arm the running world to hand off cleanly (`DRAINED`) on its next natural
+    /// `world.Reboot()` round swap without disrupting connected players mid-round.
+    RoundEndDrain,
+    /// Clear a previously armed round-end handoff if the deployment was cancelled.
+    CancelRoundEnd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +74,8 @@ impl Request {
         let op = match self.operation {
             Operation::Drain => "drain",
             Operation::Open => "open",
+            Operation::RoundEndDrain => "round_end_drain",
+            Operation::CancelRoundEnd => "cancel_round_end",
         };
         format!(
             "{PROTOCOL} {op} {} {} {} {} {}\n",
@@ -85,6 +92,8 @@ impl Request {
             operation: match fields.next()? {
                 "drain" => Operation::Drain,
                 "open" => Operation::Open,
+                "round_end_drain" => Operation::RoundEndDrain,
+                "cancel_round_end" => Operation::CancelRoundEnd,
                 _ => return None,
             },
             epoch: fields.next()?.parse().ok()?,
@@ -117,7 +126,12 @@ mod tests {
 
     #[test]
     fn commands_are_bound_to_the_sample_and_expire() {
-        for operation in [Operation::Drain, Operation::Open] {
+        for operation in [
+            Operation::Drain,
+            Operation::Open,
+            Operation::RoundEndDrain,
+            Operation::CancelRoundEnd,
+        ] {
             let request = Request {
                 operation, epoch: 11, serial: 0, tick: 17, plan: 12, issued_ms: 120,
             };
