@@ -7,6 +7,12 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -72,12 +78,21 @@ pub struct Index {
     pub z_levels: Vec<ReplayZLevelMeta>,
 }
 enum Source {
-    Local(File),
-    Remote(String),
+    Local { file: File, path: PathBuf },
+    Remote { url: String, agent: ureq::Agent },
 }
-fn range(url: &str, range: &str, expected: usize) -> Result<(Vec<u8>, u64)> {
-    let resp = ureq::get(url)
-        .timeout(Duration::from_secs(12))
+
+fn build_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(12))
+        .timeout_write(Duration::from_secs(6))
+        .build()
+}
+
+fn range(agent: &ureq::Agent, url: &str, range: &str, expected: usize) -> Result<(Vec<u8>, u64)> {
+    let resp = agent
+        .get(url)
         .set("Accept-Encoding", "identity")
         .set("Range", &format!("bytes={range}"))
         .call()?;
@@ -118,15 +133,34 @@ impl Source {
         }
         let end = off.checked_add(len - 1).ok_or("Range overflow")?;
         match self {
-            Self::Local(f) => {
-                f.seek(SeekFrom::Start(off))?;
+            Self::Local { file, .. } => {
+                file.seek(SeekFrom::Start(off))?;
                 let mut v = vec![0; len as usize];
-                f.read_exact(&mut v)?;
+                file.read_exact(&mut v)?;
                 Ok(v)
             }
-            Self::Remote(url) => Ok(range(url, &format!("{off}-{end}"), len as usize)?.0),
+            Self::Remote { url, agent } => {
+                Ok(range(agent, url, &format!("{off}-{end}"), len as usize)?.0)
+            }
         }
     }
+    fn clone_for_bg(&self) -> Result<Self> {
+        match self {
+            Self::Local { path, .. } => Ok(Self::Local {
+                file: File::open(path)?,
+                path: path.clone(),
+            }),
+            Self::Remote { url, .. } => Ok(Self::Remote {
+                url: url.clone(),
+                agent: build_http_agent(),
+            }),
+        }
+    }
+}
+
+pub struct HydratedBaseBatch {
+    pub seg_idx: usize,
+    pub entries: Vec<((i32, i32, i32), Vec<Value>)>,
 }
 pub struct Archive {
     src: Source,
@@ -143,8 +177,16 @@ impl Archive {
     pub fn open(path: &str) -> Result<Self> {
         let (mut src, tail, total) = if path.starts_with("http://") || path.starts_with("https://")
         {
-            let (tail, n) = range(path, "-52", 52)?;
-            (Source::Remote(path.to_owned()), tail, n)
+            let agent = build_http_agent();
+            let (tail, n) = range(&agent, path, "-52", 52)?;
+            (
+                Source::Remote {
+                    url: path.to_owned(),
+                    agent,
+                },
+                tail,
+                n,
+            )
         } else {
             let mut f = File::open(path)?;
             let n = f.metadata()?.len();
@@ -168,7 +210,14 @@ impl Archive {
             if hash.finish().as_ref() != &tail[20..] {
                 return Err("Replay SHA-256 mismatch".into());
             }
-            (Source::Local(f), tail, n)
+            (
+                Source::Local {
+                    file: f,
+                    path: PathBuf::from(path),
+                },
+                tail,
+                n,
+            )
         };
         let offset = u64::from_le_bytes(tail[..8].try_into()?);
         let len = word(&tail, 8) as u64;
@@ -289,7 +338,111 @@ impl Archive {
     }
 
     pub fn is_remote(&self) -> bool {
-        matches!(self.src, Source::Remote(_))
+        matches!(self.src, Source::Remote { .. })
+    }
+
+    pub fn record_base_segment(
+        &mut self,
+        idx: usize,
+        entries: Vec<((i32, i32, i32), Vec<Value>)>,
+    ) {
+        self.base_cache.entry(idx).or_insert(entries);
+    }
+
+    /// Spawn a dedicated low-priority background thread that decodes remaining `has_base`
+    /// segments using its own file handle / keep-alive HTTP agent so playback commands
+    /// (`pause`, `follow`, `jump`, `minimap`) are never blocked by base-chunk downloads.
+    pub fn spawn_base_hydrator(
+        &self,
+        cancel: Arc<AtomicBool>,
+    ) -> Option<mpsc::Receiver<HydratedBaseBatch>> {
+        if self.flags & POV_SINGLE_VIEW != 0 {
+            return None;
+        }
+        let pending: Vec<(usize, Entry)> = self
+            .index
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|&(i, e)| e.has_base && !self.base_cache.contains_key(&i))
+            .map(|(i, e)| (i, e.clone()))
+            .collect();
+        if pending.is_empty() {
+            return None;
+        }
+        let mut src = self.src.clone_for_bg().ok()?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("dmrun-replay-hydrator".into())
+            .spawn(move || {
+                for (idx, e) in pending {
+                    if cancel.load(Relaxed) {
+                        break;
+                    }
+                    let Ok(b) = src.read(e.offset, e.byte_len) else {
+                        continue;
+                    };
+                    if cancel.load(Relaxed) || b.len() < 24 {
+                        break;
+                    }
+                    let size = word(&b, 16) as usize;
+                    if word(&b, 0) != e.id
+                        || word(&b, 4) > 1
+                        || size > LIMIT
+                        || word(&b, 20) as usize != b.len() - 24
+                    {
+                        continue;
+                    }
+                    let mut out = Vec::new();
+                    let raw = if word(&b, 4) == 1 {
+                        let mut decoder = DeflateDecoder::new(&b[24..]);
+                        if (&mut decoder).take(size as u64 + 1).read_to_end(&mut out).is_err() {
+                            continue;
+                        }
+                        &out[..]
+                    } else {
+                        &b[24..]
+                    };
+                    if raw.len() != size {
+                        continue;
+                    }
+                    #[derive(Deserialize)]
+                    struct BaseBody {
+                        ticks: Vec<Value>,
+                    }
+                    let Ok(body) = serde_json::from_slice::<BaseBody>(raw) else {
+                        continue;
+                    };
+                    let mut entries = Vec::new();
+                    for tick in &body.ticks {
+                        if let Some(chunks) = tick.get("chunks").and_then(Value::as_array) {
+                            for c in chunks {
+                                if c.get("base").and_then(Value::as_bool) != Some(true) {
+                                    continue;
+                                }
+                                let (Some(z), Some(cx), Some(cy)) = (
+                                    c.get("z").and_then(Value::as_i64),
+                                    c.get("cx").and_then(Value::as_i64),
+                                    c.get("cy").and_then(Value::as_i64),
+                                ) else {
+                                    continue;
+                                };
+                                let rows = c
+                                    .get("rows")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                entries.push(((z as i32, cx as i32, cy as i32), rows));
+                            }
+                        }
+                    }
+                    if tx.send(HydratedBaseBatch { seg_idx: idx, entries }).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(rx)
     }
 
     pub fn next_uncached_base_segment(&self) -> Option<usize> {

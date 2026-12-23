@@ -352,11 +352,18 @@ impl DmrunApp {
                     }
                     reply["player"] = Value::Null;
                 } else if let Some(player) = &self.replay.playback {
-                    if matches!(p["action"].as_str(), Some("seek" | "step" | "pause")) {
+                    let act = p["action"].as_str().unwrap_or("");
+                    if matches!(act, "seek" | "step" | "pause") {
                         self.audio.stop_all();
                         self.pending_flicks.clear();
                     }
                     player.control(p.clone());
+                    if act == "pause" {
+                        if let Some(obj) = self.replay.status.as_object_mut() {
+                            obj.insert("playing".into(), json!(false));
+                        }
+                        self.replay_reply(json!({"player": {"playing": false}}));
+                    }
                     return;
                 }
             }
@@ -525,7 +532,15 @@ impl DmrunApp {
                 }
                 Update::Frame(status, ev) => {
                     events.extend(ev);
-                    if let Value::Object(map) = status {
+                    let paused_override = self
+                        .replay
+                        .playback
+                        .as_ref()
+                        .is_some_and(|p| p.is_paused_hint());
+                    if let Value::Object(mut map) = status {
+                        if paused_override && map.get("playing") == Some(&Value::Bool(true)) {
+                            map.insert("playing".into(), Value::Bool(false));
+                        }
                         if !self.replay.status.is_object() {
                             self.replay.status = Value::Object(serde_json::Map::new());
                         }

@@ -100,6 +100,7 @@ export function replayHUD(
 #replay-hud .mini-pill{display:flex;align-items:center;gap:6px;white-space:nowrap}
 #replay-hud .mini-pill output{font-size:12px;margin-right:2px;opacity:.9}
 #replay-hud .bar{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+#replay-hud .bar button.play-btn{min-width:54px;text-align:center}
 #replay-hud :is(button,select){font:inherit;color:#f6f0e5;background-color:#27323f;border:1px solid #ffffff24;border-radius:16px;padding:4px 9px;cursor:pointer;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #replay-hud select{color-scheme:dark;appearance:none;-webkit-appearance:none;background-color:#27323f;color:#f6f0e5;padding-right:24px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath fill='%23e2e8f0' d='M1 1l4 4 4-4'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 8px center;background-size:10px 6px}
 #replay-hud select:hover,#replay-hud select:focus-visible{border-color:#eab77899;background-color:#2f3c4c}
@@ -385,16 +386,47 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
     g.ondblclick=()=>resetHudPosition();
     return g;
   };
+  const bindInstantActivate = (btn: HTMLButtonElement, fn: () => void) => {
+    let pointerFired = false;
+    btn.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      pointerFired = true;
+      ev.preventDefault();
+      fn();
+    });
+    btn.onclick = () => {
+      if (pointerFired) {
+        pointerFired = false;
+        return;
+      }
+      fn();
+    };
+  };
+  const togglePlay = () => {
+    const nextPlaying = !playing;
+    playing = nextPlaying;
+    play.textContent = tr(playing ? 'pause' : 'play');
+    miniPlay.textContent = playing ? '⏸' : '▶';
+    miniPlay.setAttribute('aria-label', tr(playing ? 'pause' : 'play'));
+    control({ action: nextPlaying ? 'play' : 'pause' });
+  };
   const mainGrip=makeGrip(bar);
   const miniGrip=makeGrip(miniPill);
-  const miniPlay=button('▶',()=>control({action:playing?'pause':'play'}),miniPill);
+  const miniPlay=el('button',miniPill);
+  miniPlay.type='button';
+  miniPlay.textContent='▶';
+  bindInstantActivate(miniPlay, togglePlay);
   const miniCounter=el('output',miniPill);
   const showBtn=button('▴ '+tr('showHud'),()=>setCollapsed(false),miniPill);
   showBtn.title=tr('showHudTitle');
 
   const stepBack=button('−1',()=>control({action:'step',delta:-1}));
   stepBack.setAttribute('aria-label', tr('stepBackAria'));
-  const play=button(tr('play'),()=>control({action:playing?'pause':'play'}));
+  const play=el('button',bar);
+  play.type='button';
+  play.className='play-btn';
+  play.textContent=tr('play');
+  bindInstantActivate(play, togglePlay);
   const stepFwd=button('+1',()=>control({action:'step',delta:1}));
   stepFwd.setAttribute('aria-label', tr('stepForwardAria'));
   const counter=el('output',bar);
@@ -1079,6 +1111,12 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
   };
   let lastStatRef: ReplayState['statpanels'] | undefined;
   let lastStatKeyFast = '';
+  let pickerMobRowRefs = new Map<number, {
+    coordEl: HTMLSpanElement;
+    subEl: HTMLSpanElement | null;
+    target: ReplayMinimapHighlight;
+    mob: ReplayMob;
+  }>();
 
   pickerSearch.addEventListener('input', () => {
     pickerQuery = pickerSearch.value;
@@ -1328,18 +1366,38 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
     const zLevels = resolveZLevels(s);
     const classified = classifyReplayMobs(s.mobs);
     const locations = deriveReplayLocations(s.mobs, s.markers, s.z, (k, l) => replayMarkerLabel(locale, k, l), zLevels);
+    // Exclude volatile mob `(x, y)` coordinates from the structural rebuild key so playing
+    // ticks update `.p-coord` in-place instead of destroying `<button class="picker-item">`
+    // nodes mid-click (which previously swallowed clicks on usernames).
     const pickerKey = JSON.stringify([
       locale,
       pickerTab,
       pickerQuery,
       s.follow ?? null,
-      s.z,
       zLevels.map(zl => [zl.z, zl.name, zl.areas?.length ?? 0]),
-      s.mobs.map(m => [m.id, m.name, m.key ?? '', m.player ?? false, m.area ?? '', m.x, m.y, m.z]),
-      s.markers.map(m => [m.tick, m.kind, m.label ?? '', m.x ?? null, m.y ?? null, m.z ?? null]),
+      classified.players.map(m => [m.id, m.name, m.key ?? '', m.area ?? '']),
+      classified.npcs.map(m => [m.id, m.name, m.area ?? '']),
+      locations.map(l => [l.kind, l.name, l.z, l.tick ?? null, l.count ?? 0]),
     ]);
-    if (pickerKey === lastPicker) return;
+    if (pickerKey === lastPicker) {
+      // Fast in-place coordinate refresh without touching DOM tree identity!
+      for (const m of s.mobs) {
+        const ref = pickerMobRowRefs.get(m.id);
+        if (!ref) continue;
+        ref.mob = m;
+        const coordText = formatCoord(m.x, m.y, m.z, zLevels);
+        if (ref.coordEl.textContent !== coordText) ref.coordEl.textContent = coordText;
+        if (Number.isFinite(m.x) && Number.isFinite(m.y) && Number.isFinite(m.z)) {
+          ref.target.x = m.x;
+          ref.target.y = m.y;
+          ref.target.z = m.z;
+          ref.target.areaName = m.area;
+        }
+      }
+      return;
+    }
     lastPicker = pickerKey;
+    pickerMobRowRefs = new Map();
 
     const q = pickerQuery.trim().toLowerCase();
     const matchesQuery = (...fields: (string | number | undefined)[]) => {
@@ -1362,21 +1420,27 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
       { id: 'all', label: tr('pickerTabAll'), count: classified.players.length + locations.length + classified.npcs.length },
     ];
     for (const tab of tabs) {
-      const b = button(`${tab.label} (${tab.count})`, () => {
+      const b = el('button', pickerTabs);
+      b.type = 'button';
+      b.textContent = `${tab.label} (${tab.count})`;
+      b.dataset.pickerTab = tab.id;
+      b.setAttribute('aria-pressed', String(pickerTab === tab.id));
+      bindInstantActivate(b, () => {
         pickerTab = tab.id;
         lastPicker = '';
         renderPicker();
-      }, pickerTabs);
-      b.dataset.pickerTab = tab.id;
-      b.setAttribute('aria-pressed', String(pickerTab === tab.id));
+      });
     }
     if (s.follow != null) {
-      const freeBtn = button(tr('pickerFreeCam'), () => {
+      const freeBtn = el('button', pickerTabs);
+      freeBtn.type = 'button';
+      freeBtn.textContent = tr('pickerFreeCam');
+      freeBtn.className = 'picker-free';
+      bindInstantActivate(freeBtn, () => {
         panelMode = 'none';
         syncPanels();
         control({ action: 'follow', mob_id: undefined });
-      }, pickerTabs);
-      freeBtn.className = 'picker-free';
+      });
     }
 
     pickerList.replaceChildren();
@@ -1410,11 +1474,11 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
       title.className = 'p-title';
       title.textContent = tr('pickerJumpCoords', parsedCoords);
       bindHoverHighlight(row, { x: parsedCoords.x, y: parsedCoords.y, z: parsedCoords.z });
-      row.onclick = () => {
+      bindInstantActivate(row, () => {
         panelMode = 'none';
         syncPanels();
         control({ action: 'jump', x: parsedCoords.x, y: parsedCoords.y, z: parsedCoords.z });
-      };
+      });
       rendered++;
     }
 
@@ -1433,30 +1497,38 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
       const title = el('span', main);
       title.className = 'p-title';
       title.textContent = m.name || `#${m.id}`;
+      let subEl: HTMLSpanElement | null = null;
       const subParts: string[] = [];
       if (m.key && m.key.trim() && m.key.trim().toLowerCase() !== (m.name || '').trim().toLowerCase()) {
         subParts.push(`@${m.key.trim()}`);
       }
       if (m.area && m.area.trim()) subParts.push(m.area.trim());
       if (subParts.length) {
-        const sub = el('span', main);
-        sub.className = 'p-sub';
-        sub.textContent = subParts.join(' · ');
+        subEl = el('span', main);
+        subEl.className = 'p-sub';
+        subEl.textContent = subParts.join(' · ');
       }
-      const coordText = formatCoord(m.x, m.y, m.z, zLevels);
-      if (coordText) {
-        const coordEl = el('span', row);
-        coordEl.className = 'p-coord';
-        coordEl.textContent = coordText;
-      }
+      const coordEl = el('span', row);
+      coordEl.className = 'p-coord';
+      coordEl.textContent = formatCoord(m.x, m.y, m.z, zLevels);
+      const target: ReplayMinimapHighlight = {
+        x: Number.isFinite(m.x) ? m.x : s.x ?? 1,
+        y: Number.isFinite(m.y) ? m.y : s.y ?? 1,
+        z: Number.isFinite(m.z) ? m.z : s.z,
+        areaName: m.area,
+        label: m.name,
+      };
       if (Number.isFinite(m.x) && Number.isFinite(m.y) && Number.isFinite(m.z)) {
-        bindHoverHighlight(row, { x: m.x, y: m.y, z: m.z, areaName: m.area, label: m.name });
+        bindHoverHighlight(row, target);
       }
-      row.onclick = () => {
+      const rowRef = { coordEl, subEl, target, mob: m };
+      pickerMobRowRefs.set(m.id, rowRef);
+      bindInstantActivate(row, () => {
+        const cur = rowRef.mob;
         panelMode = 'none';
         syncPanels();
-        control({ action: 'follow', mob_id: m.id });
-      };
+        control({ action: 'follow', mob_id: cur.id });
+      });
       rendered++;
     };
 
@@ -1492,7 +1564,7 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
         ...(loc.kind === 'area' ? { areaName: loc.name } : {}),
         label: loc.name,
       });
-      row.onclick = () => {
+      bindInstantActivate(row, () => {
         panelMode = 'none';
         syncPanels();
         control({
@@ -1502,7 +1574,7 @@ body[data-replay-mode="true"] #chat-pane > :not(.replay-dock-chat){display:none!
           z: loc.z,
           ...(loc.tick !== undefined ? { tick: loc.tick } : {}),
         });
-      };
+      });
       rendered++;
     };
 

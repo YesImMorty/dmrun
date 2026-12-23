@@ -948,3 +948,62 @@ test('replayHUD chat category filter pills classify and filter chat messages and
   pickerBtn.click();
   assert.deepEqual(cmds.at(-1), { action: 'minimap_close' });
 });
+
+test('replayHUD preserves picker username DOM across mob-move ticks, follows on pointerdown with coords, and toggles pause optimistically', async (t) => {
+  const { replayHUD } = await import('../dist/replay-ui.js');
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM('<!doctype html><html><body><div id="stage"></div></body></html>', { pretendToBeVisual: true });
+  const { window } = dom;
+  const { document } = window;
+  const prevAbort = Object.getOwnPropertyDescriptor(globalThis, 'AbortController');
+  Object.defineProperty(globalThis, 'AbortController', { configurable: true, writable: true, value: window.AbortController });
+
+  const cmds = [];
+  const hud = replayHUD(document, c => cmds.push(c), 'zh-Hans');
+  t.after(() => {
+    hud.dispose();
+    if (prevAbort) Object.defineProperty(globalThis, 'AbortController', prevAbort);
+    else delete globalThis.AbortController;
+    dom.window.close();
+  });
+
+  hud.update({
+    tick: 10, first: 0, last: 100, playing: true, speed: 1,
+    x: 40, y: 50, z: 2, max_x: 128, max_y: 128, max_z: 2,
+    mobs: [{ id: 42, name: 'Captain Alice', player: true, area: 'Bridge', x: 50, y: 60, z: 2 }],
+    markers: [], chat: [], pov: false,
+  });
+
+  // Optimistic pause toggles button label immediately and sends { action: 'pause' }.
+  const playBtn = document.querySelector('#replay-hud button.play-btn');
+  assert.equal(playBtn.textContent, '暂停');
+  playBtn.dispatchEvent(new window.MouseEvent('pointerdown', { button: 0, bubbles: true, cancelable: true }));
+  playBtn.click(); // Trailing click after pointerdown must NOT double-toggle!
+  assert.equal(playBtn.textContent, '播放');
+  assert.equal(cmds.filter(c => c.action === 'pause').length, 1);
+  assert.equal(cmds.filter(c => c.action === 'play').length, 0);
+
+  // Open picker drawer and capture the exact DOM <button> node for Captain Alice.
+  document.querySelector('#replay-hud .picker-btn').click();
+  const rowBefore = document.querySelector('#replay-hud .picker-item[data-mob-id="42"]');
+  assert.ok(rowBefore);
+  assert.match(rowBefore.querySelector('.p-coord').textContent, /50,60/);
+
+  // Next tick moves Captain Alice from (50,60) -> (51,62): DOM node MUST be preserved in-place!
+  hud.update({
+    tick: 11, first: 0, last: 100, playing: true, speed: 1,
+    x: 40, y: 50, z: 2, max_x: 128, max_y: 128, max_z: 2,
+    mobs: [{ id: 42, name: 'Captain Alice', player: true, area: 'Bridge', x: 51, y: 62, z: 2 }],
+    markers: [], chat: [], pov: false,
+  });
+  const rowAfter = document.querySelector('#replay-hud .picker-item[data-mob-id="42"]');
+  assert.strictEqual(rowAfter, rowBefore, 'mob coordinate update must NOT destroy picker button DOM node');
+  assert.match(rowAfter.querySelector('.p-coord').textContent, /51,62/);
+
+  // Pointerdown on username immediately follows without double-firing.
+  rowAfter.dispatchEvent(new window.MouseEvent('pointerdown', { button: 0, bubbles: true, cancelable: true }));
+  rowAfter.click();
+  const followCmds = cmds.filter(c => c.action === 'follow');
+  assert.equal(followCmds.length, 1);
+  assert.deepEqual(followCmds[0], { action: 'follow', mob_id: 42 });
+});

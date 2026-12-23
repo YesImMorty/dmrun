@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, Receiver, Sender, SyncSender},
     },
     time::{Duration, Instant},
 };
@@ -21,9 +21,17 @@ pub enum Update {
     Error(String),
 }
 pub struct Playback {
-    tx: SyncSender<Value>,
+    tx: Sender<Value>,
     pub rx: Receiver<Update>,
     pub source_path: String,
+    paused_hint: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
 }
 
 fn coalesce_camera_command(base: &mut Value, next: &Value) {
@@ -68,8 +76,13 @@ impl Playback {
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let source_path = path.clone();
-        let (tx, commands) = mpsc::sync_channel::<Value>(64);
+        // Unbounded command queue guarantees pause/play/follow/jump/minimap are never dropped.
+        let (tx, commands) = mpsc::channel::<Value>();
         let (frames, rx) = mpsc::sync_channel(8);
+        let paused_hint = Arc::new(AtomicBool::new(false));
+        let paused_worker = Arc::clone(&paused_hint);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         std::thread::spawn(move || {
             let notify = || {
                 if let Some(cb) = wake.as_ref() {
@@ -92,9 +105,15 @@ impl Playback {
                 let mut delta = player::StatusDeltaTracker::default();
                 frames.send(Update::Frame(p.status_delta(&mut delta, true), first))?;
                 notify();
+                // Off-thread base-chunk hydrator streams late static station chunks without ever
+                // blocking pause/play/follow/jump/minimap on synchronous HTTP Range downloads.
+                let mut hydrator = p.archive.spawn_base_hydrator(Arc::clone(&cancel_worker));
                 let mut start = Instant::now();
                 let mut deferred = None;
                 loop {
+                    if cancel_worker.load(Relaxed) {
+                        return Ok(());
+                    }
                     let mut command = if deferred.is_some() {
                         deferred.take()
                     } else {
@@ -104,8 +123,33 @@ impl Playback {
                             Ok(c) => Some(c),
                         }
                     };
-                    // A timeline drag can produce many seeks during a single
-                    // HTTP request. Skip superseded seeks, preserving command order.
+                    // Drain non-blocking background hydrated base chunks (0ms wait).
+                    let mut hydrate_outcome = player::HydrateOutcome::default();
+                    if let Some(hrx) = hydrator.as_ref() {
+                        let mut drained = 0usize;
+                        let mut disconnected = false;
+                        while drained < 8 {
+                            match hrx.try_recv() {
+                                Ok(batch) => {
+                                    let step = p.ingest_hydrated_base_batch(batch);
+                                    hydrate_outcome.viewport_dirty |= step.viewport_dirty;
+                                    hydrate_outcome.minimap_dirty |= step.minimap_dirty;
+                                    hydrate_outcome.z_levels_dirty |= step.z_levels_dirty;
+                                    drained += 1;
+                                }
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if disconnected {
+                            hydrator = None;
+                        }
+                    }
+                    // Coalesce superseded seeks or consecutive camera/pan steps so holding WASD
+                    // or dragging the timeline never builds up lag behind pause/follow/minimap.
                     if command.as_ref().is_some_and(|c| c["action"] == "seek") {
                         while let Ok(next) = commands.try_recv() {
                             if next["action"] != "seek" {
@@ -118,8 +162,6 @@ impl Playback {
                         .as_ref()
                         .is_some_and(|c| matches!(c["action"].as_str(), Some("camera" | "pan")))
                     {
-                        // Coalesce consecutive camera/pan steps so holding WASD never queues
-                        // dozens of redundant slices or delays minimap/pause commands.
                         while let Ok(next) = commands.try_recv() {
                             if !matches!(next["action"].as_str(), Some("camera" | "pan")) {
                                 deferred = Some(next);
@@ -132,8 +174,9 @@ impl Playback {
                     }
                     let dt = start.elapsed().as_secs_f64();
                     start = Instant::now();
-                    // Drag and key repeats may keep the queue permanently busy.
-                    // Charge that elapsed time too, without playing old media on a seek.
+                    // Execute pause/play/step/seek/jump/follow/minimap/lighting/speed directly
+                    // BEFORE advancing time so clicking Pause or Follow responds immediately without
+                    // fetching another segment first.
                     let force_mobs = command.as_ref().is_some_and(|c| {
                         matches!(
                             c["action"].as_str(),
@@ -141,50 +184,86 @@ impl Playback {
                         )
                     });
                     let events = match command.as_ref() {
-                        Some(c) if matches!(c["action"].as_str(), Some("step" | "seek")) => {
-                            p.control(c)?
+                        Some(c)
+                            if matches!(
+                                c["action"].as_str(),
+                                Some(
+                                    "pause"
+                                        | "play"
+                                        | "step"
+                                        | "seek"
+                                        | "jump"
+                                        | "follow"
+                                        | "minimap"
+                                        | "minimap_close"
+                                        | "lighting"
+                                        | "speed"
+                                )
+                            ) =>
+                        {
+                            let ev = p.control(c)?;
+                            paused_worker.store(!p.playing, Relaxed);
+                            ev
                         }
                         Some(c) => {
-                            let mut events = p.advance(dt)?;
+                            let mut events = if paused_worker.load(Relaxed) {
+                                p.playing = false;
+                                Vec::new()
+                            } else {
+                                p.advance(dt)?
+                            };
                             events.extend(p.control(c)?);
                             events
                         }
-                        None => p.advance(dt)?,
-                    };
-                    if command.is_some() || !events.is_empty() {
-                        frames.send(Update::Frame(p.status_delta(&mut delta, force_mobs), events))?;
-                        notify();
-                        continue;
-                    }
-                    // Progressively backfill remaining static base chunks during idle worker
-                    // slices so early/mid-round 16x16 black holes fill in automatically without
-                    // ever freezing playback or minimap clicks.
-                    if !p.is_backfill_complete() {
-                        if let Ok(outcome) = p.hydrate_step(Duration::from_millis(8)) {
-                            if outcome.viewport_dirty {
-                                let ev = p.advance(0.)?;
-                                frames.send(Update::Frame(p.status_delta(&mut delta, false), ev))?;
-                                notify();
-                            } else if outcome.minimap_dirty || outcome.z_levels_dirty {
-                                frames.send(Update::Frame(
-                                    p.status_delta(&mut delta, false),
-                                    Vec::new(),
-                                ))?;
-                                notify();
+                        None => {
+                            if paused_worker.load(Relaxed) {
+                                p.playing = false;
+                                if hydrate_outcome.viewport_dirty {
+                                    p.advance(0.)?
+                                } else {
+                                    Vec::new()
+                                }
+                            } else {
+                                p.advance(dt)?
                             }
                         }
+                    };
+                    if command.is_some()
+                        || !events.is_empty()
+                        || hydrate_outcome.viewport_dirty
+                        || hydrate_outcome.minimap_dirty
+                        || hydrate_outcome.z_levels_dirty
+                    {
+                        frames.send(Update::Frame(p.status_delta(&mut delta, force_mobs), events))?;
+                        notify();
                     }
                 }
             };
-            if let Err(e) = run() {
+            let res = run();
+            cancel_worker.store(true, Relaxed);
+            if let Err(e) = res {
                 let _ = frames.send(Update::Error(e.to_string()));
                 notify();
             }
         });
-        Self { tx, rx, source_path }
+        Self {
+            tx,
+            rx,
+            source_path,
+            paused_hint,
+            cancel,
+        }
     }
     pub fn control(&self, c: Value) {
-        let _ = self.tx.try_send(c);
+        match c["action"].as_str() {
+            Some("pause" | "step") => self.paused_hint.store(true, Relaxed),
+            Some("play") => self.paused_hint.store(false, Relaxed),
+            _ => {}
+        }
+        let _ = self.tx.send(c);
+    }
+    pub fn is_paused_hint(&self) -> bool {
+        self.paused_hint.load(Relaxed)
     }
 }
 

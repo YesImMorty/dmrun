@@ -1284,20 +1284,11 @@ impl Player {
         live ^ back.rotate_left(32)
     }
 
-    fn hydrate_one_base_segment(&mut self) -> Result<HydrateOutcome> {
+    fn ingest_base_entries(
+        &mut self,
+        entries: Vec<((i32, i32, i32), Vec<Value>)>,
+    ) -> HydrateOutcome {
         let mut outcome = HydrateOutcome::default();
-        if self.backfill_complete || self.archive.flags & POV_SINGLE_VIEW != 0 {
-            self.backfill_complete = true;
-            return Ok(outcome);
-        }
-        let Some(idx) = self.archive.next_uncached_base_segment() else {
-            self.backfill_complete = true;
-            return Ok(outcome);
-        };
-        let entries = match self.archive.load_base_segment(idx)? {
-            Some(slice) => slice.to_vec(),
-            None => return Ok(outcome),
-        };
         let [cam_x, cam_y, cam_z] = self.camera;
         let min_cx = (cam_x - 9 - 1).div_euclid(16);
         let max_cx = (cam_x + 9 - 1).div_euclid(16);
@@ -1352,7 +1343,32 @@ impl Player {
         if self.archive.next_uncached_base_segment().is_none() {
             self.backfill_complete = true;
         }
-        Ok(outcome)
+        outcome
+    }
+
+    pub fn ingest_hydrated_base_batch(
+        &mut self,
+        batch: super::archive::HydratedBaseBatch,
+    ) -> HydrateOutcome {
+        self.archive
+            .record_base_segment(batch.seg_idx, batch.entries.clone());
+        self.ingest_base_entries(batch.entries)
+    }
+
+    fn hydrate_one_base_segment(&mut self) -> Result<HydrateOutcome> {
+        if self.backfill_complete || self.archive.flags & POV_SINGLE_VIEW != 0 {
+            self.backfill_complete = true;
+            return Ok(HydrateOutcome::default());
+        }
+        let Some(idx) = self.archive.next_uncached_base_segment() else {
+            self.backfill_complete = true;
+            return Ok(HydrateOutcome::default());
+        };
+        let entries = match self.archive.load_base_segment(idx)? {
+            Some(slice) => slice.to_vec(),
+            None => return Ok(HydrateOutcome::default()),
+        };
+        Ok(self.ingest_base_entries(entries))
     }
 
     pub fn hydrate_step(&mut self, max_budget: Duration) -> Result<HydrateOutcome> {
@@ -2745,8 +2761,14 @@ impl Player {
             return Ok(vec![]);
         }
         match action {
-            "play" => self.playing = self.tick < self.last(),
-            "pause" => self.playing = false,
+            "play" => {
+                self.playing = self.tick < self.last();
+                self.debt = 0.0;
+            }
+            "pause" => {
+                self.playing = false;
+                self.debt = 0.0;
+            }
             "speed" => {
                 if let Some(s) = c["speed"].as_f64().filter(|s| SPEEDS.contains(s)) {
                     self.speed = s
@@ -2754,6 +2776,7 @@ impl Player {
             }
             "step" => {
                 self.playing = false;
+                self.debt = 0.0;
                 return self.seek(
                     self.tick
                         .saturating_add_signed(coord(&c["delta"])?.signum()),
@@ -2773,6 +2796,20 @@ impl Player {
                 self.follow = c["id"].as_u64().or_else(|| c["mob_id"].as_u64());
                 self.initial_camera_placed = true;
                 self.minimap_z = None;
+                // Apply optional fallback coords immediately so clicking a player jumps
+                // cleanly even if they momentarily left `world.mobs` (e.g. inside a pod/locker).
+                let h = &self.archive.header;
+                for (i, (key, max)) in [("x", h.max_x), ("y", h.max_y), ("z", h.max_z)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if let Ok(n) = coord(&c[key]) {
+                        self.camera[i] = n.clamp(1, max.clamp(1, 10_000_000) as i32);
+                        if i < 2 {
+                            self.camera_frac[i] = f64::from(self.camera[i]);
+                        }
+                    }
+                }
                 self.dirty = true;
             }
             "lighting" => {

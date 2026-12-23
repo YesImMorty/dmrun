@@ -1461,6 +1461,12 @@ export class ReplayPlayer {
       case 'follow':
         this.initialCameraPlaced = true;
         s.follow=c.mob_id;
+        if (typeof c.x === 'number' && Number.isFinite(c.x)) this.x = Math.max(1, Math.min(h.max_x, Math.round(c.x)));
+        if (typeof c.y === 'number' && Number.isFinite(c.y)) this.y = Math.max(1, Math.min(h.max_y, Math.round(c.y)));
+        if (typeof c.z === 'number' && Number.isFinite(c.z)) {
+          s.z = Math.max(1, Math.min(h.max_z, Math.round(c.z)));
+          this.minimapZ = s.z;
+        }
         return this.draw();
       case 'lighting':
         if (c.mode && REPLAY_LIGHTING_MODES.includes(c.mode)) {

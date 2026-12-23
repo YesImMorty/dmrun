@@ -1382,3 +1382,90 @@ fn replay_backfill_fills_missing_station_chunks_and_status_delta_skips_redundant
     assert_eq!(base["dx"], 1.0);
     assert_eq!(base["dy"], -1.0);
 }
+
+#[test]
+fn playback_worker_pauses_immediately_and_follows_with_fallback_coords() {
+    let mut hdr = header();
+    hdr.max_x = 64;
+    hdr.max_y = 64;
+    hdr.max_z = 2;
+    let bytes = encode(
+        &hdr,
+        FULL_WORLD,
+        [json!({
+            "keyframe": true,
+            "world_time_start": 0.0,
+            "ticks": [
+                {
+                    "tick": 0,
+                    "wt": 0.0,
+                    "chunks": [{"z": 1, "cx": 0, "cy": 0, "base": true, "rows": [
+                        [10, 5, 5, 0, "floor", {"i": "icons/turf/floors.dmi", "s": "floor", "p": -6}]
+                    ]}],
+                    "mobs": [{"id": 77, "name": "Alice", "player": true, "x": 5, "y": 5, "z": 1}]
+                },
+                {
+                    "tick": 50,
+                    "wt": 25.0,
+                    "chunks": [],
+                    "mobs": [{"id": 77, "name": "Alice", "player": true, "x": 12, "y": 14, "z": 1}]
+                }
+            ]
+        })],
+    )
+    .unwrap();
+    with_file(&bytes, |path| {
+        let woke = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let woke_cb = std::sync::Arc::clone(&woke);
+        let pb = super::Playback::open_with_wake(
+            path.to_owned(),
+            None,
+            Some(std::sync::Arc::new(move || {
+                woke_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+        );
+        // Drain Ready + initial Frame
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut got_frame = false;
+        while !got_frame && std::time::Instant::now() < deadline {
+            if let Ok(super::Update::Frame(_, _)) =
+                pb.rx.recv_timeout(std::time::Duration::from_millis(50))
+            {
+                got_frame = true;
+            }
+        }
+        assert!(got_frame, "expected initial replay frame");
+        assert!(woke.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+
+        // Sending pause sets paused_hint immediately and worker emits playing:false without hanging.
+        pb.control(json!({"action": "pause"}));
+        assert!(pb.is_paused_hint());
+        let mut saw_paused = false;
+        let p_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !saw_paused && std::time::Instant::now() < p_deadline {
+            if let Ok(super::Update::Frame(st, _)) =
+                pb.rx.recv_timeout(std::time::Duration::from_millis(50))
+            {
+                if st["playing"] == false {
+                    saw_paused = true;
+                }
+            }
+        }
+        assert!(saw_paused, "pause must promptly yield playing:false");
+
+        // Following a mob with fallback coordinates jumps immediately even if mob isn't in current world.mobs.
+        pb.control(json!({"action": "follow", "id": 999, "x": 30, "y": 40, "z": 2}));
+        let mut saw_follow = false;
+        let f_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !saw_follow && std::time::Instant::now() < f_deadline {
+            if let Ok(super::Update::Frame(st, _)) =
+                pb.rx.recv_timeout(std::time::Duration::from_millis(50))
+            {
+                if st["follow"] == 999 && st["x"] == 30 && st["y"] == 40 && st["z"] == 2 {
+                    saw_follow = true;
+                }
+            }
+        }
+        assert!(saw_follow, "follow with fallback coords must jump camera immediately");
+    });
+}

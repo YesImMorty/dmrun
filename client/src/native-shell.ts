@@ -1003,7 +1003,19 @@ export class NativeShell extends InGameShellController {
           const payload = c.action==='pan'
             ? {...c,action:'camera'}
             : c.action==='follow'
-              ? {action:'follow',id:c.mob_id}
+              ? (() => {
+                  const mob = c.mob_id !== undefined ? this.playback?.mobs?.find(m => m.id === c.mob_id) : undefined;
+                  const fx = c.x ?? mob?.x;
+                  const fy = c.y ?? mob?.y;
+                  const fz = c.z ?? mob?.z;
+                  return {
+                    action:'follow',
+                    id:c.mob_id,
+                    ...(fx !== undefined && Number.isFinite(fx) ? { x: Math.round(fx) } : {}),
+                    ...(fy !== undefined && Number.isFinite(fy) ? { y: Math.round(fy) } : {}),
+                    ...(fz !== undefined && Number.isFinite(fz) ? { z: Math.round(fz) } : {}),
+                  };
+                })()
               : c.action==='lighting'
                 ? {action:'lighting',mode:c.mode}
                 : c.action==='minimap'
