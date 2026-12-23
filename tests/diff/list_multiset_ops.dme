@@ -1,0 +1,123 @@
+/proc/show(label, list/L)
+	var/list/out = list()
+	for(var/i in 1 to L.len)
+		var/key = L[i]
+		var/value = istext(key) || isdatum(key) ? L[key] : null
+		var/name = isnull(key) ? "null" : "[key]"
+		out += isnull(value) ? name : "[name]=[value]"
+	world.log << "[label]: [jointext(out, " ")]"
+
+/proc/isdatum(x)
+	return istype(x, /datum)
+
+/obj/a
+	name = "a"
+/obj/b
+	name = "b"
+
+/proc/plain()
+	var/list/A = list(2, 1, 2, 3, 1, 2)
+	var/list/B
+	show("and scalar", A & 2)
+	show("and list", A & list(1, 2))
+	show("and dup", A & list(2, 1, 2))
+	show("and more", A & list(2, 2, 2, 2, 2))
+	show("and null", A & null)
+	show("and self", A & A)
+	show("xor scalar", A ^ 2)
+	show("xor list", A ^ list(2))
+	show("xor more", A ^ list(2, 2, 2, 2, 2))
+	show("xor order", A ^ list(5, 2, 6, 2, 2, 2, 7, 5))
+	show("xor null", A ^ null)
+	show("xor self", A ^ A)
+	show("or scalar", A | 2)
+	show("or more", A | list(2, 5, 2, 2, 2, 2, 5))
+	show("or self", A | A)
+	show("sub", A - list(2, 1))
+	B = A.Copy(); B &= 2; show("&= scalar", B)
+	B = A.Copy(); B &= list(1, 2); show("&= list", B)
+	B = A.Copy(); B &= null; show("&= null", B)
+	B = A.Copy(); B &= B; show("&= self", B)
+	B = A.Copy(); B ^= 2; show("^= scalar", B)
+	B = A.Copy(); B ^= list(5, 2, 6, 2, 2, 2, 7, 5); show("^= order", B)
+	B = A.Copy(); B ^= B; show("^= self", B)
+	B = A.Copy(); B |= 2; show("|= scalar", B)
+	B = A.Copy(); B |= list(2, 5, 2, 2, 2, 2, 5); show("|= more", B)
+	B = A.Copy(); B |= B; show("|= self", B)
+	B = A.Copy(); B -= B; show("-= self", B)
+	var/list/N = list(null, 1, null, "", 0)
+	show("null and", N & null)
+	show("null xor", N ^ null)
+	show("null xor list", N ^ list(null))
+	show("mixed", list("1", 1, "a", "A", /obj/a, /obj/b, /obj/a) ^ list(1, "a", /obj/a, "A", "z"))
+
+/proc/assoc()
+	var/list/D = list("a" = 1, "b" = 2, "c" = 3)
+	D += list("b", "a", "b")
+	var/list/E = list("b" = 9, "z" = 8)
+	E += list("b", "b", "b", "z")
+	var/list/B
+	show("D", D)
+	show("D and b", D & "b")
+	show("D and bbb", D & list("b", "b", "b"))
+	show("D and assoc", D & list("b" = 7, "a" = 8))
+	show("D xor b", D ^ "b")
+	show("D xor bbbb", D ^ list("b", "b", "b", "b"))
+	show("D xor E", D ^ E)
+	show("E xor D", E ^ D)
+	show("D or E", D | E)
+	show("E or D", E | D)
+	show("D sub b", D - "b")
+	show("D sub bbb", D - list("b", "b", "b"))
+	B = D.Copy(); B &= "b"; show("D &= b", B)
+	B = D.Copy(); B &= list("c", "a", "a"); show("D &= caa", B)
+	B = D.Copy(); B ^= "b"; show("D ^= b", B)
+	B = D.Copy(); B ^= E; show("D ^= E", B)
+	B = D.Copy(); B |= E; show("D |= E", B)
+	B = D.Copy(); B -= list("b", "a"); show("D -= ba", B)
+	B = D.Copy(); B -= "b"; B["b"] = 5; show("D -= b, b = 5", B)
+	B = D.Copy(); B.Remove("b"); show("D.Remove(b)", B)
+	show("D kept", D)
+
+/proc/objects()
+	var/obj/a/a = new
+	var/obj/b/b = new
+	var/list/O = list()
+	O[a] = 1
+	O[b] = 2
+	O += list(a, b, a, b, a, b, a)
+	show("O sub 4", O - list(a, b, a, b))
+	show("O and", O & list(a, b, b))
+	show("O xor", O ^ list(a, b, b, b, b, b))
+
+/proc/big()
+	var/list/A = list()
+	var/list/B = list()
+	for(var/i in 1 to 30)
+		A += i % 10
+		B += "[i % 12]"
+		B += i % 12
+	show("big and", A & B)
+	show("big or", A | B)
+	show("big xor", A ^ B)
+	show("big sub", A - B)
+	var/list/C
+	C = A.Copy(); C &= B; show("big &=", C)
+	C = A.Copy(); C |= B; show("big |=", C)
+	C = A.Copy(); C ^= B; show("big ^=", C)
+	var/list/K = list()
+	for(var/i in 1 to 12)
+		K["[i]"] = i
+	show("big index or", K | B)
+	show("big index xor", K ^ B)
+	show("signed zero", (list(-0.0, 1, 2) & list(0, 3, 4, 5, 6, 7, 8, 9, 10)) + (list(0) & list(-0.0)))
+
+/world/New()
+	plain()
+	assoc()
+	objects()
+	big()
+	var/alist/X = alist("a" = 1, "b" = 2)
+	var/alist/Y = X | list("b", "b", "q", "q")
+	world.log << "alist or [length(Y)] [Y["b"]] [("q" in Y)] and [length(X & list("b", "b"))]"
+	del world
