@@ -54,6 +54,18 @@ const legacyPixel = '<font face="Fusion Pixel 12px Mono zh_hans, monospace">åƒç
 assert.equal(render(legacyPixel, true).firstChild.style.fontFamily, '"Fusion Pixel 12px Mono zh_hans", monospace');
 assert.equal(render(legacyPixel).firstChild.hasAttribute('style'), false);
 
+const fontSize = (size, attributes = '') => render(`<font size="${size}"${attributes}>x</font>`, true).firstChild.style.fontSize;
+assert.deepEqual(['1', '2', '3', '4', '5', '6', '7'].map(size => fontSize(size)),
+  ['x-small', 'small', 'medium', 'large', 'x-large', 'xx-large', 'xxx-large']);
+assert.deepEqual([' +1 ', '-1', '+0', '+9', '-9', '0', '12'].map(size => fontSize(size)),
+  ['large', 'small', 'medium', 'xxx-large', 'x-small', 'x-small', 'xxx-large']);
+for (const size of ['', 'big', '20px', '3em', '+', '--1', '1;color:red', '1e3', '100']) assert.equal(fontSize(size), '', size);
+assert.equal(fontSize('5', ' style="font-size: 10px"'), '10px');
+const sized = render('<font size="5" color="red" face="Arial">x</font>', true).firstChild;
+assert.deepEqual([sized.style.fontSize, sized.style.color, sized.style.fontFamily], ['x-large', 'red', 'Arial']);
+assert.equal(render('<font size="5">x</font>').firstChild.hasAttribute('style'), false);
+assert.equal(render('<span size="5">x</span>', true).firstChild.hasAttribute('style'), false);
+
 const png = 'data:image/png;base64,iVBORw0KGgo=';
 const gif = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
 const hash = 'asset.0123456789abcdef0123456789abcdef.png';

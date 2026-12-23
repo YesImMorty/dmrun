@@ -8,6 +8,7 @@ const CHAT_CLASSES = new Set(['warning', 'danger', 'userdanger', 'notice', 'info
   'center', 'maptext', 'context', 'subcontext', 'small', 'big', 'italics', 'bold', 'langchat', 'icon', 'dmrun-inline-icon']);
 const TEXT_STYLES = new Set(['color', 'font-family', 'font-size', 'font-weight', 'font-style', 'text-align',
   'line-height', 'text-decoration', 'vertical-align', 'letter-spacing', 'text-shadow', '-dm-text-outline']);
+const FONT_SIZES = ['x-small', 'small', 'medium', 'large', 'x-large', 'xx-large', 'xxx-large'];
 const MAX_HTML = 256 * 1024;
 
 function isColor(value: string): boolean {
@@ -187,6 +188,14 @@ function safeImageSource(value: string, cacheScope?: string): string | undefined
   return serverPath(path.startsWith('/') ? path : '/' + path);
 }
 
+/** Legacy sizes are 1 to 7, a signed value is relative to the default of 3. */
+function fontSize(value: string): string | undefined {
+  const match = /^\s*([+-]?)(\d{1,2})\s*$/.exec(value);
+  if (!match) return;
+  const level = match[1] ? 3 + Number(match[1] + match[2]) : Number(match[2]);
+  return FONT_SIZES[Math.max(1, Math.min(7, level)) - 1];
+}
+
 export interface SanitizeOptions {
   allowStyle?: boolean;
   classes?: ReadonlySet<string>;
@@ -237,6 +246,8 @@ export function sanitize(html: string, onTopic: (href: string) => void, options:
         }).join(', ');
         copy.style.fontFamily = family;
       }
+      const size = allowStyle && tag === 'font' ? fontSize(el.getAttribute('size') ?? '') : undefined;
+      if (size && !copy.style.fontSize) copy.style.fontSize = size;
       const color = el.getAttribute('color')?.trim();
       if (tag !== 'img' && color && isColor(color)) copy.style.color = color;
       if (allowStyle && tag !== 'img') {
