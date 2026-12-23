@@ -1715,11 +1715,7 @@ impl Vm {
             let bytes: usize = frames.iter().map(|f| f.1.len()).sum();
             eprintln!("[native-view] rows={} layers={layer_count} definitions={definitions} frames={} bytes={bytes} us={}", rows.len(), frames.len(), started.elapsed().as_micros());
         }
-        for (kind, body) in frames {
-            if !c.out.send_native(kind, body) {
-                break;
-            }
-        }
+        c.out.send_native_frames(frames);
     }
 }
 

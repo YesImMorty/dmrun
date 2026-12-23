@@ -810,7 +810,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                 Ok(packet) => {
                     if let Some(reply) = reader_lists.lock().unwrap().handle(packet.kind, &packet.data) {
                         match reply {
-                            crate::net::WsPayload::Native(..) | crate::net::WsPayload::BrowserResource(..) => if reply_tx.send(reply).is_err() { break; },
+                            crate::net::WsPayload::Native(..) | crate::net::WsPayload::NativeBatch(..) | crate::net::WsPayload::BrowserResource(..) => if reply_tx.send(reply).is_err() { break; },
                             crate::net::WsPayload::Json(text) => if input_events.send(NetEvent::Input { conn, text }).is_err() { break; },
                         }
                         continue;
@@ -856,6 +856,11 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                 // sequence-less s2c layout and RUNSUB live here.
                 crate::net::WsPayload::Native(kind, body) => {
                     write_frame(&mut stream, kind, &body, key)?;
+                }
+                crate::net::WsPayload::NativeBatch(frames) => {
+                    for (kind, body) in frames {
+                        write_frame(&mut stream, kind, &body, key)?;
+                    }
                 }
             }
         }
