@@ -318,9 +318,28 @@ fn write_value(out: &mut Vec<u8>, value: &SVal, depth: usize) -> Result<(), Stri
                 }
             }
         }
+        SVal::Matrix(m) => {
+            out.push(8);
+            put_numbers(out, m);
+        }
+        SVal::Vector(v, n) => {
+            out.push(if *n == 2 { 9 } else { 10 });
+            put_numbers(out, &v[..*n]);
+        }
+        SVal::Pixloc(x, y, z) => {
+            out.push(11);
+            put_numbers(out, &[*x, *y]);
+            out.extend_from_slice(&z.to_le_bytes());
+        }
         _ => return Err("unsupported new value in DMRun snapshot".into()),
     }
     Ok(())
+}
+
+fn put_numbers(out: &mut Vec<u8>, numbers: &[f32]) {
+    for n in numbers {
+        out.extend_from_slice(&n.to_le_bytes());
+    }
 }
 
 struct Budget {
@@ -394,6 +413,22 @@ fn read_value(input: &mut Cursor<'_>, depth: usize, budget: &mut Budget) -> Resu
                 SVal::Alist(items)
             }
         }
+        8 => {
+            let mut m = [0.; 6];
+            for v in &mut m {
+                *v = input.number()?;
+            }
+            SVal::Matrix(m)
+        }
+        9 | 10 => {
+            let n = usize::from(tag) - 7;
+            let mut v = [0.; 3];
+            for coord in &mut v[..n] {
+                *coord = input.number()?;
+            }
+            SVal::Vector(v, n)
+        }
+        11 => SVal::Pixloc(input.number()?, input.number()?, input.word()? as i32),
         _ => return Err(format!("unsupported snapshot value tag {tag}")),
     })
 }
@@ -519,6 +554,10 @@ mod tests {
                     kind: 3,
                 },
                 SVal::Alist(vec![(SVal::Null, Some(SVal::List(vec![(SVal::Num(7.), None)])))]),
+                SVal::Matrix([1.5, 2., -3., 4., 5., 6.]),
+                SVal::Vector([1., 2., 0.], 2),
+                SVal::List(vec![(SVal::Vector([1., 2., 3.], 3), None)]),
+                SVal::Pixloc(33.5, 64., 2),
             ];
             d.root.child_mut("sp ace").child_mut("test=key").clear_buffer();
             d.root.child_mut("stream").buf.extend(extra.clone());

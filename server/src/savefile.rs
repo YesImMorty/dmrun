@@ -1540,14 +1540,17 @@ fn value_text(out: &mut Vec<u8>, v: &SVal, indent: Option<usize>) {
             }
             out.push(b')');
         }
-        SVal::Matrix(m) => write!(out, "matrix({})", m.map(exact_decimal).join(",")).unwrap(),
-        SVal::Pixloc(x, y, z) => write!(out, "pixloc({},{},{z})", exact_decimal(*x), exact_decimal(*y)).unwrap(),
-        SVal::Vector(v, n) => {
-            write!(out, "vector({})", v[..*n].iter().map(|x| exact_decimal(*x)).collect::<Vec<_>>().join(","))
-                .unwrap()
-        }
+        SVal::Matrix(m) => write!(out, "matrix({})", component_text(m, indent)).unwrap(),
+        SVal::Pixloc(x, y, z) => write!(out, "pixloc({},{z})", component_text(&[*x, *y], indent)).unwrap(),
+        SVal::Vector(v, n) => write!(out, "vector({})", component_text(&v[..*n], indent)).unwrap(),
         SVal::Located(_, v) => value_text(out, v, indent),
     }
+}
+
+// ExportText rounds components like embedded numbers, unlike plain values.
+fn component_text(numbers: &[f32], indent: Option<usize>) -> String {
+    let text = if indent.is_some() { crate::text::fmt_num } else { exact_decimal };
+    numbers.iter().map(|n| text(*n)).collect::<Vec<_>>().join(",")
 }
 
 // A leading '=' is deliberately invalid to earlier readers. They must fail
@@ -1856,18 +1859,40 @@ impl Parser<'_> {
                         if !self.eat(b')') { return None; }
                         filedata(&header, body)
                     }
-                    w if w.starts_with('/') => Some(SVal::Path(w.to_string())),
-                    w => {
-                        let n = if let Some(h) = w.strip_prefix("0x").or_else(|| w.strip_prefix("0X")) {
-                            i64::from_str_radix(h, 16).ok()? as f32
-                        } else {
-                            w.parse::<f32>().ok()?
-                        };
-                        Some(SVal::Num(n))
+                    "matrix" => self.numbers()?.try_into().ok().map(SVal::Matrix),
+                    "vector" => {
+                        let n = self.numbers()?;
+                        if !(2..=3).contains(&n.len()) { return None; }
+                        let mut v = [0.; 3];
+                        v[..n.len()].copy_from_slice(&n);
+                        Some(SVal::Vector(v, n.len()))
                     }
+                    "pixloc" => {
+                        let [x, y, z] = self.numbers()?.try_into().ok()?;
+                        Some(SVal::Pixloc(x, y, z as i32))
+                    }
+                    w if w.starts_with('/') => Some(SVal::Path(w.to_string())),
+                    w => number(w).map(SVal::Num),
                 }
             }
         }
+    }
+
+    fn numbers(&mut self) -> Option<Vec<f32>> {
+        if !self.eat(b'(') { return None; }
+        let mut out = Vec::new();
+        loop {
+            out.push(number(self.word()?)?);
+            if self.eat(b')') { return Some(out); }
+            if out.len() == 6 || !self.eat(b',') { return None; }
+        }
+    }
+}
+
+fn number(word: &str) -> Option<f32> {
+    match word.strip_prefix("0x").or_else(|| word.strip_prefix("0X")) {
+        Some(hex) => i64::from_str_radix(hex, 16).ok().map(|n| n as f32),
+        None => word.parse().ok(),
     }
 }
 
@@ -2327,7 +2352,7 @@ mod binary {
 const SAVED_BUILTINS: &[&str] = &[
     "screen_loc", "step_x", "step_y", "tag", "name", "desc", "suffix", "icon", "icon_state", "dir", "opacity", "density",
     "layer", "gender", "contents", "invisibility", "pixel_x", "pixel_y", "pixel_w", "pixel_z", "maptext", "maptext_width",
-    "maptext_height", "maptext_x", "maptext_y", "alpha", "color", "plane", "key", "see_invisible", "see_in_dark", "sight",
+    "maptext_height", "maptext_x", "maptext_y", "transform", "alpha", "color", "plane", "key", "see_invisible", "see_in_dark", "sight",
     "luminosity", "infra_luminosity", "mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer", "bound_x",
     "bound_y", "bound_width", "bound_height", "step_size", "glide_size", "blend_mode", "render_source", "render_target",
     "vis_flags", "appearance_flags", "overlays", "underlays",
@@ -2873,6 +2898,16 @@ impl Vm {
                 }
                 if l.borrow().alist { SVal::Alist(out) } else { SVal::List(out) }
             }
+            v if self.is_matrix(v) => SVal::Matrix(self.mat_of(v.as_ref().unwrap())),
+            v if self.is_vector(v) => {
+                // A vector restored from an old object record has no length.
+                let (parts, len) = self.vector_parts(v.as_ref().unwrap());
+                SVal::Vector(parts, len.clamp(2, 3))
+            }
+            v if self.is_pixloc(v) => {
+                let (x, y, z) = self.pixloc_parts(v.as_ref().unwrap());
+                SVal::Pixloc(x, y, z)
+            }
             Value::Ref(oid) if self.obj(*oid).is_some() => {
                 let oid = *oid;
                 if let Some(dir) = self.graph(sf).written.get(&oid) {
@@ -3145,6 +3180,12 @@ impl Vm {
             } else {
                 self.get_var(&Value::Ref(obj), &name)?
             };
+            // BYOND saves an identity matrix held in a var as null.
+            let v = if self.is_matrix(&v) && self.mat_of(v.as_ref().unwrap()) == crate::natives::matrix::IDENTITY {
+                Value::Null
+            } else {
+                v
+            };
             let initial = self.initial_var(obj, &name);
             let changed = match (&v, &initial) {
                 (Value::List(l), _) => self.list_len(l) > 0 || !matches!(initial, Value::Null),
@@ -3215,8 +3256,8 @@ impl Vm {
         let snapshot = o.kind == Kind::Appearance;
         for b in SAVED_BUILTINS {
             // Appearance snapshots stored in overlay lists keep their basic
-            // icon geometry, but BYOND rebuilds alpha and nested overlay lists.
-            if snapshot && matches!(*b, "alpha" | "overlays" | "underlays") {
+            // icon geometry, but BYOND rebuilds the rest.
+            if snapshot && matches!(*b, "alpha" | "transform" | "overlays" | "underlays") {
                 continue;
             }
             let image_var = image && crate::appearance::APPEARANCE_VARS.contains(b);
@@ -3424,6 +3465,51 @@ mod tests {
         assert!(std::fs::read_to_string(path).unwrap().contains("after = 99"));
     }
 
+
+    #[test]
+    fn math_values_round_trip_through_save_text() {
+        let text = "m = matrix(1.5,2,-3,4,5,16)\nl = list(vector(1,2) = vector(1,2,3))\np = pixloc(33.5,64,2)\n";
+        for format in [TextFormat::ByondString, TextFormat::ByondFile, TextFormat::Legacy] {
+            let mut root = Node::default();
+            read_text(text.replace("16", "0x10").as_bytes(), &mut root, format).unwrap();
+            assert_eq!(root.child("m").unwrap().buf, [SVal::Matrix([1.5, 2., -3., 4., 5., 16.])]);
+            assert_eq!(root.child("l").unwrap().buf,
+                [SVal::List(vec![(SVal::Vector([1., 2., 0.], 2), Some(SVal::Vector([1., 2., 3.], 3)))])]);
+            assert_eq!(root.child("p").unwrap().buf, [SVal::Pixloc(33.5, 64., 2)]);
+            let written = String::from_utf8(write_text(&root, format)).unwrap();
+            assert!(text.lines().all(|line| written.contains(line)), "{written}");
+        }
+        // Only the exported text is rounded, the file on disk is exact.
+        let mut root = Node::default();
+        root.child_mut("m").buf = vec![SVal::Matrix([0.1, 1e10, 1.0 / 3.0, 1234567., -1e-20, 0.])];
+        assert_eq!(write_text(&root, TextFormat::ByondFile), b"\nm = matrix(0.1,1e+10,0.333333,1234567,-1e-20,0)\n");
+        let mut back = Node::default();
+        read_text(&write_text(&root, TextFormat::Legacy), &mut back, TextFormat::Legacy).unwrap();
+        assert_eq!(back.child("m").unwrap().buf, root.child("m").unwrap().buf);
+        for bad in ["matrix()", "matrix(1,2,3)", "matrix(1,2,3,4,5,6,7)", "matrix(1,,3,4,5,6)", "vector(1)",
+            "vector(1,2,3,4)", "vector(null,2)", "pixloc(1,2)"] {
+            let line = format!("x = {bad}\n");
+            assert!(read_text(line.as_bytes(), &mut Node::default(), TextFormat::ByondString).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_vector_without_length_is_saved_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let handle = ObjId(100);
+        vm.savefile_open(handle, &[]).unwrap();
+        let ty = vm.find_type("/vector").unwrap();
+        let bare = Value::Ref(vm.instantiate(ty).unwrap());
+        vm.savefile_write(handle, Some("v"), &bare).unwrap();
+        let data = vm.ext.sf.handles[&handle].data.clone();
+        assert_eq!(data.borrow().root.child("v").unwrap().buf, [SVal::Vector([0.; 3], 2)]);
+    }
 
     #[test]
     fn savefile_resource_reopens_mixed_unicode_keys() {
