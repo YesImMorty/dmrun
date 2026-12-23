@@ -442,6 +442,30 @@ var/const/many = ARGS(1, 2, 3)
 }
 
 #[test]
+fn nested_stringify_keeps_argument_layout_with_compact_tokens() {
+    let dir = temp_dir("nested_stringify");
+    let main = dir.join("main.dme");
+    fs::write(&main, r#"
+#define STR(x) #x
+#define WRAP(x) x
+#define FORWARD(x) STR( x )
+#define CONSTANT STR(a == 2)
+var/const/wrapped = WRAP( STR( a == 2 ) )
+var/const/forwarded = FORWARD(0x10 + 1.50)
+var/const/constant = WRAP(CONSTANT)
+"#).unwrap();
+    let ctx = Context::default();
+    let mut pp = Preprocessor::new(&ctx, main).unwrap();
+    pp.set_compact_tokens(true);
+    let tree = Parser::new(&ctx, IndentProcessor::new(&ctx, pp.by_ref())).parse_object_tree();
+    assert_eq!(error_count(&ctx), 0, "{:?}", ctx.errors());
+    for (name, text) in [("wrapped", "a == 2 "), ("forwarded", "0x10 + 1.50 "), ("constant", "a == 2")] {
+        assert_eq!(tree.root().get_value(name).unwrap().constant, Some(Constant::String(text.into())), "{name}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn indexed_members_relative_procs_and_inheritance_survive_image_reload() {
     use std::fmt::Write;
     let mut source = String::from("/datum/Base\n/datum/Base/Sub\n/datum/Base/Sub/Leaf\n");
