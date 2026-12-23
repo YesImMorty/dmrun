@@ -98,8 +98,10 @@ export function hasNativeWorldSurfaces(q: GraphicsQuality): boolean {
 export function applyQualityPreset(current: GraphicsQuality, preset: NamedPreset): GraphicsQuality {
   const next = qualityPreset(preset);
   const { fpsLimit, scalingMode, resolutionScale } = current;
+  // Loading a saved Original profile also reads 100% as its default.
+  const isDefault = resolutionScale === 'auto-integer' || (preset === 'original' && resolutionScale === '100%');
   return { ...next, fpsLimit, scalingMode,
-    resolutionScale: resolutionScale === 'auto-integer' ? next.resolutionScale
+    resolutionScale: isDefault ? next.resolutionScale
       : preset === 'performance' && parseFloat(resolutionScale) > 100 ? '100%' : resolutionScale };
 }
 

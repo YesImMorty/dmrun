@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hasNativeWorldSurfaces, loadQuality, overrideQuality, qualityPreset, saveQuality } from '../dist/graphics-quality.js';
+import { applyQualityPreset, hasNativeWorldSurfaces, loadQuality, overrideQuality, qualityPreset, saveQuality } from '../dist/graphics-quality.js';
 
 test('raytracing quality defaults, legacy Ultra settings and independent overrides', () => {
   let saved = '{"preset":"ultra"}';
@@ -29,6 +29,20 @@ test('native world surfaces follow the saved resolution and reconstruction choic
   assert.equal(hasNativeWorldSurfaces(overrideQuality(high, 'antiAliasing', 'off')), false);
   assert.equal(hasNativeWorldSurfaces(overrideQuality(custom, 'resolutionScale', '125%')), false);
   assert.ok(hasNativeWorldSurfaces(overrideQuality(high, 'antiAliasing', 'xbr-lite')));
+});
+
+test('returning to Original restores its resolution and survives a reload', () => {
+  let saved = '';
+  const storage = { getItem: () => saved, setItem: (_, value) => { saved = value; } };
+  const original = qualityPreset('original');
+  for (const preset of ['high', 'ultra', 'performance']) {
+    const back = applyQualityPreset(applyQualityPreset(original, preset), 'original');
+    assert.deepEqual(back, original, preset);
+    saveQuality(back, storage);
+    assert.deepEqual(loadQuality(storage), back, preset);
+  }
+  const scaled = overrideQuality(qualityPreset('high'), 'resolutionScale', '125%');
+  assert.equal(applyQualityPreset(scaled, 'original').resolutionScale, '125%');
 });
 
 test('performance preset enables reducePlaneFilters and disables heavy post-FX/bloom/GI', () => {
