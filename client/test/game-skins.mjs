@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { activeSkinMacros, controlBox, editSkinMacros, isDetachedParent, loadSkinMacros, mapOverlayControls, parseWinsetParams, skinMacroProperty, skinMacroWildcardProperties, skinTopActionButtons, skinWindowOptions } from '../dist/skin.js';
+import { activeSkinMacros, controlBox, editSkinMacros, isDetachedParent, loadSkinMacros, mapOverlayControls, mapPaneShown, parseWinsetParams, runtimeMapControl, skinMacroProperty, skinMacroWildcardProperties, skinTopActionButtons, skinWindowOptions } from '../dist/skin.js';
 import { clampBounds, FloatingWindowManager, raiseWindow, resizeBounds, snapBounds } from '../dist/window-manager.js';
 
 const bounds = { x: 40, y: 50, width: 300, height: 200 };
@@ -24,6 +24,35 @@ test('skin flags support DMF and winset values, including empty parent', () => {
   ] } } });
   assert.equal(browser.visible, false);
   assert.deepEqual(controlBox(browser, 840, 580), [120, 40, 100, 40]);
+});
+
+test('runtime browsers in a lobby pane share the map area while its CHILD shows that pane', () => {
+  // CrimsonGrid: mapwindow swaps lobby_screen and map_screen through one CHILD.
+  const skin = { windows: {
+    mainwindow: { elems: [{ id: 'mainwindow', type: 'MAIN', 'is-default': 'true' }, { id: 'split', type: 'CHILD', left: 'mapwindow', right: 'info' }] },
+    mapwindow: { elems: [
+      { id: 'mapwindow', type: 'MAIN', size: '640x480', 'is-pane': 'true' },
+      { id: 'map_lobby_selector', type: 'CHILD', anchor1: '0,0', anchor2: '100,100', left: 'lobby_screen' },
+      { id: 'escape_menu', type: 'BROWSER', 'is-visible': 'false' },
+    ] },
+    map_screen: { elems: [{ id: 'map_screen', type: 'MAIN', size: '640x480', 'is-pane': 'true' }, { id: 'map', type: 'MAP' }] },
+    lobby_screen: { elems: [{ id: 'lobby_screen', type: 'MAIN', size: '640x480', 'is-pane': 'true' }] },
+    info: { elems: [{ id: 'info', type: 'MAIN', 'is-pane': 'true' }, { id: 'statbrowser', type: 'BROWSER' }] },
+  } };
+  assert.deepEqual(mapOverlayControls(skin).map(c => [c.id, c.host]), [['escape_menu', 'mapwindow']]);
+  const props = { parent: 'lobby_screen', type: 'BROWSER', pos: '0,0', size: '640x480', anchor1: '0,0', anchor2: '100,100' };
+  const lobby = runtimeMapControl(skin, 'lobby_menu', props);
+  assert.equal(lobby.host, 'lobby_screen');
+  assert.equal(lobby.runtime, true);
+  assert.deepEqual(controlBox(lobby, 900, 700), [0, 0, 900, 700]);
+  const glass = runtimeMapControl(skin, 'lobby_menu', { ...props, parent: 'map_screen', 'inner-background-color': 'transparent' });
+  assert.equal(glass.transparent, true);
+  assert.equal(runtimeMapControl(skin, 'lobby_menu', { ...props, parent: 'info' }), undefined);
+
+  assert.equal(mapPaneShown(skin, 'lobby_screen', new Map()), true);
+  assert.equal(mapPaneShown(skin, 'lobby_screen', new Map([['mapwindow.map_lobby_selector', { left: 'map_screen' }]])), false);
+  assert.equal(mapPaneShown(skin, 'lobby_screen', new Map([['map_lobby_selector', { left: 'LOBBY_SCREEN' }]])), true);
+  assert.equal(mapPaneShown(skin, 'map_screen', new Map([['map_lobby_selector', { left: 'lobby_screen' }]])), true);
 });
 
 test('macro bindings use the default main window and preserve unnamed and disabled entries for queries', () => {

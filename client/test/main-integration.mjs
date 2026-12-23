@@ -414,6 +414,33 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     ws.receive({ t: 'skin', skin: { windows: {} } });
   });
 
+  await t.test('a winset-created lobby browser fills the map area while its CHILD shows the lobby pane', () => {
+    ws.receive({ t: 'skin', skin: { windows: {
+      mainwindow: { elems: [{ id: 'mainwindow', type: 'MAIN', 'is-default': 'true' }, { id: 'split', type: 'CHILD', left: 'mapwindow', right: 'info' }] },
+      mapwindow: { elems: [
+        { id: 'mapwindow', type: 'MAIN', size: '640x480', 'is-pane': 'true' },
+        { id: 'map_lobby_selector', type: 'CHILD', anchor1: '0,0', anchor2: '100,100', left: 'lobby_screen' },
+      ] },
+      map_screen: { elems: [{ id: 'map_screen', type: 'MAIN', size: '640x480', 'is-pane': 'true' }, { id: 'map', type: 'MAP' }] },
+      lobby_screen: { elems: [{ id: 'lobby_screen', type: 'MAIN', size: '640x480', 'is-pane': 'true' }] },
+    } } });
+    winset('lobby_menu', 'parent=');
+    winset('lobby_menu', 'parent=lobby_screen&type=BROWSER&pos=0%2C0&size=640x480&anchor1=0%2C0&anchor2=100%2C100');
+    const lobby = game.windows.get('lobby_menu');
+    assert.equal(lobby.box.parentElement, get('overlays'));
+    assert.equal(game.shown(lobby), false);
+    ws.receive({ t: 'browse', options: 'window=lobby_menu', html: '<div>LOBBY</div>' });
+    assert.equal(game.shown(lobby), true);
+    winset('mapwindow.map_lobby_selector', 'left=map_screen');
+    assert.equal(game.shown(lobby), false);
+    winset('mapwindow.map_lobby_selector', 'left=lobby_screen');
+    assert.equal(game.shown(lobby), true);
+    winset('lobby_menu', 'parent=');
+    assert.equal(game.windows.has('lobby_menu'), false);
+    assert.equal(lobby.box.isConnected, false);
+    ws.receive({ t: 'skin', skin: { windows: {} } });
+  });
+
   await t.test('T opens and focuses the preloaded TGUI Say browser through either skin name', async st => {
     const open = encodeURIComponent(JSON.stringify({ type: 'open', payload: { channel: 'Say' } }));
     ws.receive({ t: 'skin', skin: {

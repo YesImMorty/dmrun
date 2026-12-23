@@ -213,6 +213,10 @@ export interface MapControl {
   design: [number, number];
   visible: boolean;
   transparent?: boolean;
+  /** The skin window holding the control */
+  host?: string;
+  /** Created by winset, so `parent=""` removes it */
+  runtime?: boolean;
 }
 
 const pair = (s: string | undefined, sep: string): [number, number] | null => {
@@ -220,39 +224,77 @@ const pair = (s: string | undefined, sep: string): [number, number] | null => {
   return m && m.length === 2 && m.every(Number.isFinite) ? [m[0], m[1]] : null;
 };
 
-/**
- * Browser controls that share the map's area: those in the window holding the
- * MAP control, or in a pane that shows that window over its whole area
- * (Nova's mapwindow shows map_screen through a CHILD control).
- */
+/** Browser controls declared in the windows that share the map's area */
 export function mapOverlayControls(skin: Skin): MapControl[] {
+  return mapAreaWindows(skin).flatMap((host) => skin.windows[host].elems
+    .filter((e) => e.type === 'BROWSER')
+    .map((e) => browserMapControl(e.id, e, host, windowDesign(skin, host))));
+}
+
+/** A browser that `winset(..., "parent=<pane>;type=browser")` creates in a window sharing the map's area */
+export function runtimeMapControl(skin: Skin, id: string, props: Record<string, string>): MapControl | undefined {
+  const parent = props.parent?.trim().toLowerCase();
+  const host = mapAreaWindows(skin).find((name) => name.toLowerCase() === parent);
+  return host ? { ...browserMapControl(id, props, host, windowDesign(skin, host)), runtime: true } : undefined;
+}
+
+/** False once a CHILD that shows this pane over the map's area switches to another pane */
+export function mapPaneShown(skin: Skin, pane: string, overrides: ReadonlyMap<string, Record<string, string>>): boolean {
+  for (const [window, child, side] of coveringChildren(skin)) {
+    if (child[side] !== pane) continue;
+    const live = { ...overrides.get(child.id.toLowerCase()), ...overrides.get(qualifiedControl(window, child.id)) }[side];
+    if (live !== undefined && live.trim().toLowerCase() !== pane.toLowerCase()) return false;
+  }
+  return true;
+}
+
+/**
+ * The window holding the MAP control, panes that show a map window over their
+ * whole area (Nova's mapwindow shows map_screen through a CHILD control) and
+ * panes such a CHILD shows instead of the map (lobby screens)
+ */
+function mapAreaWindows(skin: Skin): string[] {
   const windows = Object.entries(skin.windows);
   const mapWindow = windows.find(([, w]) => w.elems.some((e) => e.type === 'MAP'))?.[0];
   if (!mapWindow) return [];
   const hosts = [mapWindow];
+  const shown = (name: string) => windows.some(([, w]) => w.elems.some((e) => e.type === 'CHILD' && (e.left === name || e.right === name)));
+  const mapPane = skin.windows[mapWindow].elems.find((e) => e.id === mapWindow);
+  if (!shown(mapWindow) && skinFlag(mapPane?.['is-pane'], false)) {
+    // A pane no CHILD shows is swapped in at runtime, and dmrun draws the map in the main split's left pane.
+    const main = loadSkinMacros(skin).main;
+    const root = windows.find(([name]) => name.toLowerCase() === main)?.[1];
+    const left = root?.elems.find((e) => e.type === 'CHILD' && e.left && e.right)?.left;
+    if (left && skin.windows[left]) hosts.push(left);
+  }
+  const children = coveringChildren(skin);
   for (let i = 0; i < hosts.length; i++) {
-    for (const [name, w] of windows) {
-      if (hosts.includes(name)) continue;
-      const covers = w.elems.some((e) => e.type === 'CHILD' && !(e.left && e.right) && (e.left === hosts[i] || e.right === hosts[i])
-        && e.anchor1 === '0,0' && e.anchor2 === '100,100');
-      if (covers) hosts.push(name);
+    for (const [window, child, side] of children) {
+      const pane = child[side];
+      if (pane === hosts[i] && !hosts.includes(window)) hosts.push(window);
+      if (window === hosts[i] && !hosts.includes(pane) && skin.windows[pane]) hosts.push(pane);
     }
   }
-  const out: MapControl[] = [];
-  for (const host of hosts) {
-    const elems = skin.windows[host].elems;
-    const design = pair(elems.find((e) => e.id === host)?.size, 'x') ?? [640, 480];
-    for (const e of elems) {
-      if (e.type !== 'BROWSER') continue;
-      const anchor = (s?: string) => { const a = pair(s, ','); return a && a[0] >= 0 && a[1] >= 0 ? a : null; };
-      out.push({
-        id: e.id, pos: pair(e.pos, ',') ?? [0, 0], size: pair(e.size, 'x') ?? design,
-        anchor1: anchor(e.anchor1), anchor2: anchor(e.anchor2), design, visible: skinFlag(e['is-visible'], true),
-        transparent: ['none', 'transparent'].includes(e['inner-background-color'] ?? e['background-color']),
-      });
-    }
-  }
-  return out;
+  return hosts;
+}
+
+function coveringChildren(skin: Skin): [string, SkinElem, 'left' | 'right'][] {
+  return Object.entries(skin.windows).flatMap(([window, w]) => w.elems
+    .filter((e) => e.type === 'CHILD' && !(e.left && e.right) && (e.left || e.right) && e.anchor1 === '0,0' && e.anchor2 === '100,100')
+    .map((e): [string, SkinElem, 'left' | 'right'] => [window, e, e.left ? 'left' : 'right']));
+}
+
+function windowDesign(skin: Skin, window: string): [number, number] {
+  return pair(skin.windows[window].elems.find((e) => e.id === window)?.size, 'x') ?? [640, 480];
+}
+
+function browserMapControl(id: string, e: Record<string, string | undefined>, host: string, design: [number, number]): MapControl {
+  const anchor = (s?: string) => { const a = pair(s, ','); return a && a[0] >= 0 && a[1] >= 0 ? a : null; };
+  return {
+    id, pos: pair(e.pos, ',') ?? [0, 0], size: pair(e.size, 'x') ?? design,
+    anchor1: anchor(e.anchor1), anchor2: anchor(e.anchor2), design, visible: skinFlag(e['is-visible'], true),
+    transparent: ['none', 'transparent'].includes(e['inner-background-color'] ?? e['background-color'] ?? ''), host,
+  };
 }
 
 /** A control's box at the host's actual size, following BYOND's anchors. */
