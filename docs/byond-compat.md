@@ -142,3 +142,4 @@ datum-specific fields on these values.
 - Some niche plane filter combinations and submap particle transformations fall back from GPU to Canvas or remain partial.
 - External C/C++ extensions that rely on private BYOND process memory layouts cannot run directly inside DMRun.
 - `server/assets/icon-turn-5161689.bin` is a compact zlib-compressed table of empirically measured source-pixel coordinate mappings (`(x, y)` geometry indices only, no BYOND code or artwork) used by `server/src/icons/turn.rs` to match BYOND 516's exact `icon.Turn()` pixel tie-breaking on square power-of-two icons.
+- For the registry of intentional BYOND 516 language and runtime quirks implemented in DMRun (including `null +/+= list` reference aliasing, `null |=/^= list`, appearance normalization, and `for-in`/`catch` edge cases), see [`docs/byond-quirks.md`](byond-quirks.md).

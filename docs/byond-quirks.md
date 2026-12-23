@@ -1,0 +1,160 @@
+# BYOND 516 Language & Runtime Quirks in DMRun
+
+DMRun targets behavioral parity with stock BYOND 516 (`DreamMaker` / `DreamDaemon` **516.1689**). Many behaviors in DreamMaker look surprising or even bug-like when read in isolation, yet real SS13 codebases (`/tg/station`, Skyrat, NovaSector, Goonstation, TianGuan13) either rely on them directly or exhibit observable side effects governed by them.
+
+This document is the canonical registry of **intentional BYOND 516 quirks** implemented in DMRun, paired with the exact source locations and differential tests (`tests/diff/*.dme`, verified against stock BYOND 516.1689 via `tests/difftest.sh`) so contributors never accidentally "fix" an intentional parity behavior.
+
+For interoperability modes (native `DreamSeeker`, `dmrun bridge`, savefiles, `rust-g`, and `dmrun.json` switches), see [`docs/byond-compat.md`](byond-compat.md).
+
+---
+
+## 1. Lists & Operators
+
+### 1.1 `null` Left-Operand Algebra (`null + L`, `null += L`, `null | L`, `null ^ L`, `null & L`, `null |= L`, `null ^= L`)
+
+Empirically verified against stock BYOND **516.1689**:
+
+| Expression (with `var/list/L = list(1, 2)`) | BYOND 516.1689 Result | Aliases `L`? | Notes |
+| --- | --- | --- | --- |
+| `null + L` | Returns `L` | **Yes (by reference)** | Mutating the result mutates `L` (`(null + L) == L` is `1`). |
+| `x = null; x += L` | Assigns `L` to `x` | **Yes (by reference)** | Mutating `x` later mutates `L` in place (`x == L` is `1`). |
+| `null \| L` | Returns `L` | **Yes (by reference)** | Same pass-through rule as `null + L`. |
+| `null ^ L` | Returns `L` | **Yes (by reference)** | Same pass-through rule as `null + L`. |
+| `null & L` | Numeric `0` (`isnum == 1`) | No | `isnull(null & L)` is `0`. |
+| `x = null; x &= L` | Assigns numeric `0` (`isnum == 1`) | No | Same for non-list RHS (datums, text, null). |
+| `x = null; x \|= L` | **Runtime error** `type mismatch: 0 \|= /list` | No (`x` stays `null`) | Compound `\|=` coerces `null` LHS to numeric `0`, diverging from binary `\|`. |
+| `x = null; x ^= L` | **Runtime error** `type mismatch: 0 ^= /list` | No (`x` stays `null`) | Compound `^=` coerces `null` LHS to numeric `0`, diverging from binary `^`. |
+| `0 + L` / `x = 0; x += L` | **Runtime error** `type mismatch: 0 + /list` | No | Numeric `0` is **not** `null` for list algebra (`0 \| L`, `0 ^ L`, `0 & L` also error). |
+| `null - L` / `x = null; x -= L` | **Runtime error** `type mismatch` | No | Only `+`, `\|`, `^` pass `r` through. |
+
+**General rule in DreamDaemon 516:**
+- For **binary `+`, `|`, and `^`**, a `null` left operand returns the right operand `r` **verbatim by reference** — with no list copy, no proxy materialization (`null + atom.contents` returns the live `contents` proxy; `null + args` returns the live `args` proxy; `null + alist(...)` returns the `alist` reference), no 24-bit integer truncation (`null | 1.5 == 1.5`, `null ^ -1 == -1`), no operator-overload dispatch on `r`, and no type rejection for `/matrix`, `/vector`, `/pixloc`, `/icon`, or `/generator`.
+- For **binary `&`** and **compound `&=`**, a `null` left operand yields numeric `0` (`isnum == 1`) regardless of `r`.
+- For **compound `+=`**, a `null` left operand follows `null + r` and stores `r` **by reference**.
+- For **compound `|=` and `^=`**, DreamDaemon instead coerces a `null` left operand to numeric `0` before evaluating `0 |= r` / `0 ^= r`:
+  - `null |= null` and `null ^= null` write numeric `0` (`isnum == 1`, `isnull == 0`), unlike binary `null | null` / `null ^ null` which remain `null`.
+  - Numeric RHS values are masked to 24-bit integers (`x = null; x |= 1.5` -> `1`; `x = null; x ^= -1` -> `16777215`).
+  - Non-numeric RHS values (lists, datums, text, etc.) raise a runtime `type mismatch` error and leave the LHS `null`.
+
+#### Real-World Case Study: Skyrat / Kahraman `frontier_colonist` Corrupting `GLOB.personal_carry_allowed`
+
+This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equipment code (present in downstream SS13 servers such as TianGuan13):
+
+```dm
+// Base jacket initializes `allowed` as a list and appends personal-carry items:
+/obj/item/clothing/suit/jacket
+    allowed = list(/obj/item/flashlight, ...)
+
+/obj/item/clothing/suit/jacket/Initialize(mapload)
+    . = ..()
+    allowed += GLOB.personal_carry_allowed
+
+// Subtype clears `allowed = null`, then calls `..()` before adding its own global list:
+/obj/item/clothing/suit/jacket/frontier_colonist
+    allowed = null
+
+/obj/item/clothing/suit/jacket/frontier_colonist/Initialize(mapload)
+    . = ..()                           // <-- `null += GLOB.personal_carry_allowed` ALIASES GLOB.personal_carry_allowed!
+    allowed += GLOB.colonist_suit_allowed  // <-- MUTATES GLOB.personal_carry_allowed IN PLACE!
+```
+
+1. Because `/obj/item/clothing/suit/jacket/frontier_colonist` overrides `allowed = null`, the parent `/obj/item/clothing/suit/jacket/Initialize()` runs `null += GLOB.personal_carry_allowed`.
+2. On BYOND 516, `null += GLOB.personal_carry_allowed` assigns the global list **by reference** to `src.allowed` rather than allocating a copy.
+3. When control returns to `frontier_colonist/Initialize()`, `allowed += GLOB.colonist_suit_allowed` mutates `src.allowed` in place — silently appending every entry of `GLOB.colonist_suit_allowed` directly into `GLOB.personal_carry_allowed` (and duplicating those entries every time another frontier jacket initializes).
+4. Likewise, `/obj/item/clothing/suit/frontier_colonist_flak` sets `allowed = null` and runs `allowed += GLOB.colonist_suit_allowed`, making every flak jacket's `allowed` an alias of `GLOB.colonist_suit_allowed`.
+
+**Why DMRun keeps exact BYOND 516 reference semantics:**
+- **Engine parity**: Copying on `null + L` / `null += L` would diverge from stock BYOND on code checking list identity (`(null + L) == L`), on live proxy pass-through (`null + args`, `null + atom.contents`), and would mask aliasing bugs when testing DM code on DMRun before deploying to DreamDaemon.
+- **Guidance for DM / SS13 authors**: Never write `null += GLOB.*` or rely on `+=` to initialize a `null` list. Always initialize the destination list first (`allowed = list()`), copy explicitly (`allowed = GLOB.personal_carry_allowed.Copy()`), or use `LAZYADD(L, I)` (which expands to `L ||= list(); L += I;`).
+
+**DMRun implementation & verification:**
+- Implementation: [`server/src/interp/eval.rs`](../server/src/interp/eval.rs) (`Vm::binop` and `Vm::apply_compound_place`). Both the bytecode VM (`server/src/vm_exec.rs`, including quickened `SlotAddNum`/`SlotAddNumFast` deopt paths) and the Cranelift JIT (`server/src/vm_jit.rs`, which bails out on null/non-numeric operands) delegate these paths to `eval.rs`.
+- Unit tests: `interp::eval::tests::null_list_and_bitwise_ops_match_byond_516_in_vm_and_ast` in [`server/src/interp/eval.rs`](../server/src/interp/eval.rs) (runs in both bytecode VM and AST interpreter modes with `compiled_fallback == 0`).
+- Diff tests: [`tests/diff/null_list_ops.dme`](../tests/diff/null_list_ops.dme), [`tests/diff/null_union.dme`](../tests/diff/null_union.dme), [`tests/diff/bit_null.dme`](../tests/diff/bit_null.dme).
+
+---
+
+### 1.2 Other List, Operator & Math Quirks
+
+- **`null + null` vs `null - null`**: `null + null` stays `null`, whereas `null - null` returns numeric `0` (`isnum == 1`).
+  - *Source*: [`server/src/interp/eval.rs`](../server/src/interp/eval.rs) (`Vm::binop`) · *Diff test*: [`tests/diff/vm_modern_optimizations.dme`](../tests/diff/vm_modern_optimizations.dme).
+- **Float remainder `%%` sign**: `a %% b` retains the dividend's sign (e.g. `-7.5 %% 2 == -1.5`).
+  - *Source*: [`server/src/interp/eval.rs`](../server/src/interp/eval.rs) · *Diff test*: [`tests/diff/vm_modern_optimizations.dme`](../tests/diff/vm_modern_optimizations.dme).
+- **24-bit bitwise arithmetic & exact cardinal trig**: Bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`) operate on 24-bit unsigned-masked integers (`& 0xFF_FFFF`). Degree trig (`sin`/`cos`) preserves exact values at multiples of 90°.
+  - *Source*: [`server/src/interp/eval.rs`](../server/src/interp/eval.rs), [`server/src/natives/math.rs`](../server/src/natives/math.rs) · *Diff tests*: [`tests/diff/numbers.dme`](../tests/diff/numbers.dme), [`tests/diff/ops_all.dme`](../tests/diff/ops_all.dme).
+- **`alist()` sorted key enumeration & deduplicating writes**: Unlike plain lists (insertion order), `alist()` iterates, joins, and JSON-encodes keys in sorted order (text keys before numeric keys) and deduplicates keys on `+=`, `|=`, and `.Add()`.
+  - *Source*: [`server/src/value.rs`](../server/src/value.rs) (`DmList`) · *Diff test*: [`tests/diff/alist_ops.dme`](../tests/diff/alist_ops.dme).
+- **`list.Insert()` pre-reserves slots before copying self**: `L.Insert(index, ...)` allocates one slot per argument *first*; inserting `L` into itself copies the list *including* those reserved slots and earlier inserted arguments. On overlay lists, `Insert()` ignores position and appends.
+  - *Source*: [`server/src/natives/lists.rs`](../server/src/natives/lists.rs) · *Diff test*: [`tests/diff/listinsert.dme`](../tests/diff/listinsert.dme).
+- **`list.Cut()` / `list.Splice()` bounds**: Negative indices or bounds past `len + 1` raise runtime errors; `Splice()` with ≤ 2 arguments delegates to `Cut()`'s checked bounds.
+  - *Source*: [`server/src/natives/lists.rs`](../server/src/natives/lists.rs) · *Diff tests*: [`tests/diff/listcut.dme`](../tests/diff/listcut.dme), [`tests/diff/list_splice.dme`](../tests/diff/list_splice.dme), [`tests/diff/list_method_ranges.dme`](../tests/diff/list_method_ranges.dme).
+- **`args` is a fixed-size live proxy list**: Indexed reads/writes (`args[i]`) and `Copy`/`Find`/`Join` mirror the active frame's parameters live, while structural mutations (`+=`, `|=`, `-=`, `&=`, `.Add()`, `.Remove()`, `.Cut()`) fail with `"cannot append to list"` / `"cannot remove from list"`.
+  - *Source*: [`server/src/natives/lists.rs`](../server/src/natives/lists.rs), [`server/src/interp/eval.rs`](../server/src/interp/eval.rs) · *Diff test*: [`tests/diff/args_live.dme`](../tests/diff/args_live.dme).
+- **`clamp()` on lists mutates right-to-left and keeps associations**: `clamp(L, lo, hi)` updates items from right to left and preserves the association table (including associations of replaced keys); `NaN` bounds follow BYOND's ordering comparison.
+  - *Source*: [`server/src/natives/math.rs`](../server/src/natives/math.rs) · *Diff test*: [`tests/diff/clamp_values.dme`](../tests/diff/clamp_values.dme).
+- **Text 1-based byte offsets, mid-codepoint `U+FFFD`, reversed multibyte ranges, and caseless sort**: String indexing uses 1-based byte positions with `0` at end; slicing or `text2ascii` inside a multi-byte UTF-8 sequence yields `U+FFFD`; `text2ascii` treats `0` as `1` and counts negatives from the end; `sorttext` compares punctuation relative to uppercase letters.
+  - *Source*: [`server/src/natives/text.rs`](../server/src/natives/text.rs), [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) · *Diff tests*: [`tests/diff/utf8_indices.dme`](../tests/diff/utf8_indices.dme), [`tests/diff/sorttext.dme`](../tests/diff/sorttext.dme), [`tests/diff/text_span_offsets.dme`](../tests/diff/text_span_offsets.dme).
+
+---
+
+## 2. Objects, Variables, Types & References
+
+- **Deleted references vs. stale `DeletedSrc` inside `catch`**: Reading any normal reference to a `del()`-ed object evaluates to `null`. However, if a proc deletes `src` and throws an exception caught by an enclosing `catch` on that receiver, `src` inside the `catch` remains a stale deleted receiver: copying it yields a value that is falsy (`!!copy == 0`) yet **not** `null` (`isnull(copy) == 0`), and field reads on it raise a runtime error.
+  - *Source*: [`server/src/interp/objects.rs`](../server/src/interp/objects.rs), [`server/src/value.rs`](../server/src/value.rs) (`Value::DeletedSrc`) · *Diff tests*: [`tests/diff/deleted_sleep_src.dme`](../tests/diff/deleted_sleep_src.dme), [`tests/diff/deleted_global_ref.dme`](../tests/diff/deleted_global_ref.dme).
+- **`/dm_filter` and immutable `/appearance` reflection**: Filters and immutable appearances expose fields without `/datum` membership or datum methods (`istype(F, /datum)` is `0`, even though `ispath(/dm_filter, /datum)` is true). An atom's `filters` collection passes `islist()` while failing `istype(O.filters, /list)`.
+  - *Source*: [`server/src/interp/objects.rs`](../server/src/interp/objects.rs), [`server/src/interp/vars.rs`](../server/src/interp/vars.rs) · *Diff test*: [`tests/diff/filter_reflection.dme`](../tests/diff/filter_reflection.dme).
+- **`/mutable_appearance`, `/image`, and immutable appearance `.overlays`/`.underlays`**:
+  - `/mutable_appearance.overlays` starts as a plain list until snapshotted (`.appearance`, `new /mutable_appearance(src)`, `image(src)`). Snapshotting normalizes `M.overlays` **in place** to a fresh plain list of immutable appearances and **detaches existing aliases** — even when the list is empty.
+  - Reading `.overlays`/`.underlays` on an immutable appearance returns a fresh plain list copy on every read (mutating the copy does not error or mutate the appearance).
+  - Non-MA `/image.overlays` is a live appearance list that converts items and rejects indexed writes.
+  - Assigning an immutable appearance to an atom preserves the atom's existing `dir` and `screen_loc`.
+  - Unpinned `dir` writes on `/image` stay visible in `I.appearance`, but collapse to `0` when entering a layer.
+  - *Source*: [`server/src/appearance.rs`](../server/src/appearance.rs), [`server/src/interp/vars.rs`](../server/src/interp/vars.rs) · *Diff tests*: [`tests/diff/mutable_appearance_overlays.dme`](../tests/diff/mutable_appearance_overlays.dme), [`tests/diff/appearance.dme`](../tests/diff/appearance.dme), [`tests/diff/image_layer_direction.dme`](../tests/diff/image_layer_direction.dme).
+- **Non-atom `/datum` stringification**: Interpolating or converting a non-atom `/datum` to text uses its `name` var when `name` is text, falling back to its type path otherwise (except `/savefile` and `/dm_filter`).
+  - *Source*: [`server/src/interp/display.rs`](../server/src/interp/display.rs) · *Diff test*: [`tests/diff/stringify_layout.dme`](../tests/diff/stringify_layout.dme).
+- **`in world` iteration order, `locate()`, areas, and `view`**:
+  - `for(var/atom/A in world)` enumerates mobs, then objs, then areas, then turfs (`/tg/station` depends on objects initializing before their turfs).
+  - `locate(type) in list` matches both instances (`istype`) and subtype paths; BYOND also supports the two-argument `locate(type, container)` form.
+  - Removing a turf from an area's `contents` leaves the turf with no area.
+  - Setting a square `view = "15x15"` reads back as the numeric radius `7`.
+  - *Source*: [`server/src/interp/objects.rs`](../server/src/interp/objects.rs), [`server/src/natives/lists.rs`](../server/src/natives/lists.rs), [`server/src/interp/vars.rs`](../server/src/interp/vars.rs) · *Diff tests*: [`tests/diff/worldorder.dme`](../tests/diff/worldorder.dme), [`tests/diff/locate_typepath.dme`](../tests/diff/locate_typepath.dme), [`tests/diff/locate_in_area.dme`](../tests/diff/locate_in_area.dme).
+- **Disjoint `ref()` / `\ref[]` namespaces**: Objects, lists, strings, resources, and proc refs occupy disjoint hex ref tag ranges; every distinct string and every live list receives a unique reference (used by `/tg/station` element keying).
+  - *Source*: [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) (`RefInterner`, `list_ref_string`) · *Diff tests*: [`tests/diff/ref_all_types.dme`](../tests/diff/ref_all_types.dme), [`tests/diff/ref_width.dme`](../tests/diff/ref_width.dme), [`tests/diff/list_ref.dme`](../tests/diff/list_ref.dme).
+- **Map pre-init datums & bracket-sized list scheduling**: Initial values on map turfs/areas are constructed before statics, and BYOND does **not** invoke `New()` on datums constructed by those map pre-init values. Bracket-sized declarations (`var/list/a[N]`) schedule using only their dimensions' dependencies, so they can execute before deferred initializers.
+  - *Source*: [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) (`map_preinit`), [`server/src/interp/vars.rs`](../server/src/interp/vars.rs) · *Diff tests*: [`tests/diff/init_order_compat.dme`](../tests/diff/init_order_compat.dme), [`tests/diff/init_goon_premap_list.dme`](../tests/diff/init_goon_premap_list.dme).
+
+---
+
+## 3. Movement, Icons, Colors & Resources
+
+- **`icon.Turn()` tie-breaking on square power-of-two icons**: Stock 516.1689 exhibits angle-specific pixel tie-breaking when rotating square power-of-two icons; DMRun matches it via empirically measured `(x, y)` geometry tables.
+  - *Source*: [`server/src/icons/turn.rs`](../server/src/icons/turn.rs), `server/assets/icon-turn-5161689.bin` · *Diff test*: [`tests/diff/turn_angles.dme`](../tests/diff/turn_angles.dme).
+- **Icon rasterization (`Multiply`, `Scale`, `Blend`) & `.icon` resource coercion**:
+  - 516.1689's Linux rasterizer multiplies complete 16-pixel batches in `f32` and processes the trailing `1..16` pixels separately.
+  - `Scale(w, h)` uses nearest-neighbor when upscaling and box-averaging when downscaling, chosen independently per axis.
+  - `Blend()` falls back when one side has fewer dirs or animation frames.
+  - Assigning `atom.icon = icon_obj` stores a cached resource rather than the live `/icon` object (except on `/icon` itself).
+  - *Source*: [`server/src/icons.rs`](../server/src/icons.rs), [`server/src/interp/vars.rs`](../server/src/interp/vars.rs) · *Diff tests*: [`tests/diff/icon_multiply_save.dme`](../tests/diff/icon_multiply_save.dme), [`tests/diff/icon_scale_alpha.dme`](../tests/diff/icon_scale_alpha.dme), [`tests/diff/icon_blend_bounds.dme`](../tests/diff/icon_blend_bounds.dme), [`tests/diff/icon_facings.dme`](../tests/diff/icon_facings.dme), [`tests/diff/fcopy_icon.dme`](../tests/diff/fcopy_icon.dme).
+- **Color spaces & diagonal RGBA color matrices**: Forward `COLORSPACE_HCY` conversion uses BYOND's specific green luma weight. An in-range diagonal RGBA color matrix collapses to byte color channels on readback, while cross-channel coefficients or offsets preserve the matrix.
+  - *Source*: [`server/src/natives/color.rs`](../server/src/natives/color.rs), [`server/src/appearance.rs`](../server/src/appearance.rs) · *Diff tests*: [`tests/diff/colorspace.dme`](../tests/diff/colorspace.dme), [`tests/diff/color_spaces_arctan.dme`](../tests/diff/color_spaces_arctan.dme), [`tests/diff/alpha_matrix_read.dme`](../tests/diff/alpha_matrix_read.dme).
+- **`step_to()` tie-breaking & `sound()` / `image()` optional `loc` skipping**: `step_to()` selects the shortest-path neighbor closest to the target in a straight line. `sound()` and `image()` permit omitting `loc` — a text second argument is interpreted as `icon_state`.
+  - *Source*: [`server/src/natives/movement.rs`](../server/src/natives/movement.rs), [`server/src/natives/sound.rs`](../server/src/natives/sound.rs) · *Diff tests*: [`tests/diff/step_to_path.dme`](../tests/diff/step_to_path.dme), [`tests/diff/sound_args.dme`](../tests/diff/sound_args.dme), [`tests/diff/image_new.dme`](../tests/diff/image_new.dme).
+- **`world.Export()` HTTP `POST` & JSON/UTF-8 tolerances**: Uppercase `"POST"` in `world.Export()` requires a non-empty associative list. Built-in `json_decode` accepts raw control characters and relaxed syntax; built-in `rust-g` `json_is_valid` enforces the exact 7-container depth limit of rust-g 6.2.0 on 516.1689.
+  - *Source*: [`server/src/natives/net.rs`](../server/src/natives/net.rs), [`server/src/natives/json.rs`](../server/src/natives/json.rs), [`server/src/natives/rust_g.rs`](../server/src/natives/rust_g.rs) · *Diff tests*: [`tests/diff/world_export_ext.dme`](../tests/diff/world_export_ext.dme), [`tests/diff/json_wire_values.dme`](../tests/diff/json_wire_values.dme), [`tests/diff/extension_refs.dme`](../tests/diff/extension_refs.dme).
+
+---
+
+## 4. Procs, Control Flow & Overloads
+
+- **Explicit `null` triggers default arguments & self-referential defaults**: Passing `null` for a parameter evaluates its default expression just as if the argument were omitted. The parameter is already in scope while evaluating its default, so `proc/foo(x = x)` reads `null` rather than `src.x`.
+  - *Source*: [`server/src/interp/call.rs`](../server/src/interp/call.rs) · *Diff tests*: [`tests/diff/param_self_default.dme`](../tests/diff/param_self_default.dme), [`tests/diff/blankargs.dme`](../tests/diff/blankargs.dme).
+- **Operator overload implicit `.` and comparison fallbacks**: Compound assignment overloads (`operator+=`, `operator|=`, etc.) initialize implicit return `.` to `src` and assign the return value back to the LHS — except `operator<<=` and `operator>>=`, which keep `src`. Missing relational overloads fall back to their logical inverse (`<` <-> `>=`, `>` <-> `<=`, `~=` <-> `~!`) and finally to `operator<=>`.
+  - *Source*: [`server/src/interp/call.rs`](../server/src/interp/call.rs), [`server/src/interp/eval.rs`](../server/src/interp/eval.rs) · *Diff tests*: [`tests/diff/operator_overloads_full.dme`](../tests/diff/operator_overloads_full.dme), [`tests/diff/dm_operators_syntax.dme`](../tests/diff/dm_operators_syntax.dme).
+- **Uncaught runtime errors unwind only the failing proc**: An uncaught runtime error aborts the current proc and returns `null` to its caller, which continues executing.
+  - *Source*: [`server/src/interp/call.rs`](../server/src/interp/call.rs) · *Diff test*: [`tests/diff/runtimes.dme`](../tests/diff/runtimes.dme).
+- **`/mob/New()` built-in chains into `/atom/New()`**: A user-defined `/mob/New()` calling `..()` continues through to `/atom/New()` rather than stopping at a native `/mob` stub.
+  - *Source*: [`server/src/interp/call.rs`](../server/src/interp/call.rs) · *Diff test*: [`tests/diff/mob_new_parent.dme`](../tests/diff/mob_new_parent.dme).
+- **`for-in` over non-containers & loop variable exit state**: Iterating over `null`, numbers, text, or paths executes zero iterations without raising an error. Normal loop completion resets the loop variable(s) to `null`, whereas `break` or `goto` preserves the last bound value.
+  - *Source*: [`server/src/interp/exec.rs`](../server/src/interp/exec.rs) · *Diff tests*: [`tests/diff/bit_null.dme`](../tests/diff/bit_null.dme), [`tests/diff/for_exit_null.dme`](../tests/diff/for_exit_null.dme).
+- **`goto` scoping**: `goto label` can only unwind to a label declared in the current or an enclosing block.
+  - *Source*: [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) · *Diff test*: [`tests/diff/goto.dme`](../tests/diff/goto.dme).

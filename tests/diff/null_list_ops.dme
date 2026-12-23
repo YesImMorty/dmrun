@@ -1,0 +1,85 @@
+// BYOND 516: null +/+= /|/^ with a list returns/assigns the list by reference,
+// null &/&= list yields numeric 0, and null |=/^= list raises a type mismatch.
+/proc/check_args(a, b)
+	var/R = null + args
+	var/X = null
+	X += args
+	var/R_or = null | args
+	var/R_xor = null ^ args
+	R[1] = 77
+	world.log << "args [R == args] [X == args] [R_or == args] [R_xor == args] [a] [args[1]]"
+
+/proc/check_err(label, code)
+	var/list/L = list(1, 2)
+	var/X = null
+	var/Z = 0
+	try
+		switch(code)
+			if(1)
+				var/r1 = 0 + L
+				world.log << "[label] ok [r1]"
+			if(2)
+				Z += L
+				world.log << "[label] ok [Z]"
+			if(3)
+				X |= L
+				world.log << "[label] ok [X]"
+			if(4)
+				X ^= L
+				world.log << "[label] ok [X]"
+	catch(var/exception/e)
+		world.log << "[label] err [findtext(e.name, "type mismatch") == 1] xnull=[isnull(X)] znum=[Z == 0]"
+
+/world/New()
+	var/list/L1 = list(1, 2)
+	var/R1 = null + L1
+	R1 += 3
+	world.log << "add [R1 == L1] [L1.len]"
+
+	var/list/L2 = list(1, 2)
+	var/X2 = null
+	X2 += L2
+	X2 += 3
+	world.log << "addassign [X2 == L2] [L2.len]"
+
+	var/list/L3 = list(1, 2)
+	var/R3 = null | L3
+	R3 += 3
+	world.log << "bitor [R3 == L3] [L3.len]"
+
+	var/list/L4 = list(1, 2)
+	var/R4 = null ^ L4
+	R4 += 3
+	world.log << "bitxor [R4 == L4] [L4.len]"
+
+	var/list/L5 = list(1, 2)
+	var/R5 = null & L5
+	var/X5 = null
+	X5 &= L5
+	world.log << "bitand [isnum(R5)] [R5] [isnum(X5)] [X5]"
+
+	var/obj/A = new()
+	var/obj/B = new(A)
+	var/R_c = null + A.contents
+	var/obj/C = new()
+	R_c += C
+	world.log << "contents [R_c == A.contents] [C.loc == A] [A.contents.len] [B in A.contents]"
+
+	check_args(10, 20)
+
+	var/alist/AL = alist("k" = 1)
+	var/R_al = null + AL
+	R_al["m"] = 2
+	world.log << "alist [R_al == AL] [AL["m"]]"
+
+	var/f_or = null
+	f_or |= 1.5
+	var/f_xor = null
+	f_xor ^= -1
+	world.log << "num [null | 1.5] [null ^ -1] [f_or] [f_xor]"
+
+	check_err("0+L", 1)
+	check_err("0+=L", 2)
+	check_err("null|=L", 3)
+	check_err("null^=L", 4)
+	shutdown()

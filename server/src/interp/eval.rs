@@ -257,6 +257,19 @@ impl Vm {
                 }
             }
         }
+        // BYOND 516 quirk (see docs/byond-quirks.md): with a `null` left operand,
+        // binary `+`, `|`, and `^` return `r` verbatim by reference (no list copy,
+        // no contents/args proxy materialization, no 24-bit int truncation, and no
+        // matrix/pixloc/vector error), while `&` returns numeric `0`. Compound
+        // `|=` / `^=` on `null` diverge from binary `|` / `^` and are handled in
+        // `apply_compound_place`.
+        if matches!(l, Value::Null) {
+            match op {
+                Add | BitOr | BitXor => return Ok(r),
+                BitAnd => return Ok(Value::Num(0.0)),
+                _ => {}
+            }
+        }
         if matches!(op, Add | Mul) {
             if let Some(result) = self.icon_arithmetic(&l, &r, op) { return result; }
         }
@@ -292,18 +305,12 @@ impl Vm {
         let int = |x: f32| (x as i64 as i32) & 0xFF_FFFF;
         Ok(match op {
             Add => match (&l, &r) {
-                // BYOND: null + null is null (while null - null is 0).
-                (Value::Null, Value::Null) => Value::Null,
-                // null + x is x for any x (text, num, list copy below, datum).
-                (Value::Null, Value::Ref(_) | Value::Path(_) | Value::Resource(_)) => r.clone(),
-                (Value::Null, Value::List(b)) => Value::List(ListCell::new_rc(b.borrow().copy())),
                 (Value::List(a), _) => {
                     let mut c = a.borrow().copy();
                     c.add_all(&r);
                     Value::List(ListCell::new_rc(c))
                 }
                 (Value::Text(a), Value::Null) => Value::Text(a.clone()),
-                (Value::Null, Value::Text(b)) => Value::Text(b.clone()),
                 (Value::Text(a), b) => Value::Text(Text::concat(a, &self.to_text(b))),
                 _ => match nums(&l, &r) {
                     Some((a, b)) => Value::Num(a + b),
@@ -370,17 +377,7 @@ impl Vm {
                     }),
                 }
             }
-            BitOr | BitXor if matches!((&l, &r), (Value::Null, Value::Null)) => Value::Null,
             BitAnd | BitOr | BitXor | RShift => {
-                // With a null left operand, BYOND's intersection is numeric
-                // zero; union and symmetric difference copy the right list.
-                if let (Value::Null, Value::List(list)) = (&l, &r) {
-                    match op {
-                        BitAnd => return Ok(Value::Num(0.0)),
-                        BitOr | BitXor => return Ok(Value::List(ListCell::new_rc(list.borrow().copy()))),
-                        _ => {}
-                    }
-                }
                 let Some((a, b)) = nums(&l, &r) else {
                     if let (Value::List(x), BitAnd | BitXor) = (&l, op) {
                         // list & other: items of x also in other; list ^ other: symmetric difference.
@@ -968,9 +965,19 @@ impl Vm {
             }
         }
         let vector_id = cur.as_ref().filter(|_| self.is_vector(&cur));
-        // Compound bitwise assignment writes numeric zero for two nulls.
-        let mut v = if matches!(bin, BinaryOp::BitOr | BinaryOp::BitXor) && matches!((&cur, &r), (Value::Null, Value::Null)) {
-            Value::Num(0.0)
+        // BYOND 516 quirk (see docs/byond-quirks.md): compound `|=` and `^=` on
+        // a `null` LHS coerce `null` to numeric `0` instead of returning `r` by
+        // reference like binary `null | r` / `null ^ r`. Numeric/null RHS yields
+        // a 24-bit integer; non-numeric RHS (including lists) raises a runtime
+        // `type mismatch` error and leaves the LHS unchanged.
+        let mut v = if matches!(bin, BinaryOp::BitOr | BinaryOp::BitXor) && matches!(cur, Value::Null) {
+            match r.as_num() {
+                Some(b) => Value::Num(((b as i64 as i32) & 0xFF_FFFF) as f32),
+                None => {
+                    let sym = if bin == BinaryOp::BitOr { "|=" } else { "^=" };
+                    return err(format!("type mismatch: 0 {} {}", sym, self.mismatch_operand(&r)));
+                }
+            }
         } else {
             self.binop(bin, cur, r)?
         };
@@ -1988,6 +1995,203 @@ var/OUT = ""
         for vm_enabled in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let dme = dir.path().join("dynamic_new_text.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            if vm_enabled {
+                assert_eq!(vm.vm_stats.compiled_fallback, 0);
+            }
+            let val = vm.get_global("OUT").unwrap().unwrap();
+            assert_eq!(vm.flat(&val).to_string(), expected, "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn null_list_and_bitwise_ops_match_byond_516_in_vm_and_ast() {
+        let src = r#"
+var/OUT = ""
+var/list/GLOB_A = list("pistol")
+var/list/GLOB_B = list("ammo")
+var/GLOB_TARGET = null
+
+/datum/jacket
+    var/list/allowed = list("base")
+    proc/init_allowed()
+        allowed += GLOB_A
+
+/datum/jacket/frontier
+    allowed = null
+    init_allowed()
+        ..()
+        allowed += GLOB_B
+
+/proc/check_args(a, b)
+    var/R = null + args
+    var/X = null
+    X += args
+    var/R_or = null | args
+    var/R_xor = null ^ args
+    R[1] = 77
+    return "[R == args]:[X == args]:[R_or == args]:[R_xor == args]:[a]:[args[1]]"
+
+/proc/check_quickened_slot_add()
+    var/x = 0
+    for(var/i in 1 to 10)
+        x += 1
+    var/list/L = list(10)
+    x = null
+    x += L
+    x += 20
+    return "[x == L]:[L.len]:[L[2]]"
+
+/proc/try_err(code)
+    var/list/L = list(1, 2)
+    try
+        switch(code)
+            if(1)
+                var/a = 0 + L
+                return "NOERR:[a]"
+            if(2)
+                var/b = 0
+                b += L
+                return "NOERR:[b]"
+            if(3)
+                var/c = null
+                c |= L
+                return "NOERR:[c]"
+            if(4)
+                var/d = null
+                d ^= L
+                return "NOERR:[d]"
+            if(5)
+                var/e = null
+                e |= "hi"
+                return "NOERR:[e]"
+    catch(var/exception/ex)
+        return "ERR:[ex.name]"
+
+/proc/check_unchanged_after_err()
+    var/list/L = list(1)
+    var/c = null
+    var/d = null
+    try
+        c |= L
+    catch(var/exception/e1)
+    try
+        d ^= L
+    catch(var/exception/e2)
+    return "[isnull(c)]:[isnull(d)]"
+
+/world/New()
+    // Binary +, |, ^ alias list by reference
+    var/list/L1 = list(1, 2)
+    var/R_add = null + L1
+    R_add += 3
+    var/list/L2 = list(1, 2)
+    var/X_add = null
+    X_add += L2
+    X_add += 3
+    var/list/L3 = list(1, 2)
+    var/R_or = null | L3
+    R_or += 3
+    var/list/L4 = list(1, 2)
+    var/R_xor = null ^ L4
+    R_xor += 3
+
+    // Global & value-used compound +=
+    var/list/L5 = list("g")
+    GLOB_TARGET = null
+    var/ret = (GLOB_TARGET += L5)
+    ret += "h"
+
+    // null & L and null &= L yield numeric 0
+    var/list/L6 = list(1, 2)
+    var/R_and = null & L6
+    var/X_and = null
+    X_and &= L6
+
+    // Compound |= / ^= on null with null or numeric RHS
+    var/n_or = null; n_or |= null
+    var/n_xor = null; n_xor ^= null
+    var/f_or = null; f_or |= 1.5
+    var/f_xor = null; f_xor ^= -1
+
+    // Binary | / ^ on null with float/negative RHS preserve RHS verbatim
+    var/b_or = null | 1.5
+    var/b_xor = null ^ -1
+
+    // Proxy lists (contents, args) and alist preserve live reference
+    var/obj/A = new()
+    var/obj/B = new(A)
+    var/C_ref = null + A.contents
+    var/obj/C = new()
+    C_ref += C
+    var/alist/AL = alist("k" = 1)
+    var/AL_ref = null + AL
+    AL_ref["m"] = 2
+
+    // Frontier colonist inheritance aliasing case
+    var/datum/jacket/frontier/F = new()
+    F.init_allowed()
+
+    // Special ref types (matrix, vector) return RHS by reference
+    var/matrix/M = matrix(1, 2, 3, 4, 5, 6)
+    var/M_ref = null + M
+    var/vector/V = vector(3, 4)
+    var/V_ref = null + V
+
+    var/parts = list(
+        "add=[R_add == L1]:[L1.len]",
+        "addassign=[X_add == L2]:[L2.len]",
+        "bitor=[R_or == L3]:[L3.len]",
+        "bitxor=[R_xor == L4]:[L4.len]",
+        "glob=[GLOB_TARGET == L5]:[ret == L5]:[L5.len]",
+        "and=[isnum(R_and)]:[R_and]:[isnum(X_and)]:[X_and]",
+        "nullbit=[isnum(n_or)]:[n_or]:[isnum(n_xor)]:[n_xor]:[f_or]:[f_xor]",
+        "binbit=[b_or]:[b_xor]",
+        "contents=[C_ref == A.contents]:[C.loc == A]:[A.contents.len]",
+        "args=[check_args(10, 20)]",
+        "alist=[AL_ref == AL]:[AL["m"]]",
+        "frontier=[F.allowed == GLOB_A]:[GLOB_A.len]:[("ammo" in GLOB_A)]",
+        "quickened=[check_quickened_slot_add()]",
+        "matvec=[M_ref == M]:[V_ref == V]",
+        "e1=[try_err(1)]",
+        "e2=[try_err(2)]",
+        "e3=[try_err(3)]",
+        "e4=[try_err(4)]",
+        "e5=[try_err(5)]",
+        "unchanged=[check_unchanged_after_err()]"
+    )
+    OUT = jointext(parts, "|")
+"#;
+        let expected = [
+            "add=1:3",
+            "addassign=1:3",
+            "bitor=1:3",
+            "bitxor=1:3",
+            "glob=1:1:2",
+            "and=1:0:1:0",
+            "nullbit=1:0:1:0:1:16777215",
+            "binbit=1.5:-1",
+            "contents=1:1:2",
+            "args=1:1:1:1:77:77",
+            "alist=1:2",
+            "frontier=1:2:1",
+            "quickened=1:2:20",
+            "matvec=1:1",
+            "e1=ERR:type mismatch: 0 + /list",
+            "e2=ERR:type mismatch: 0 + /list",
+            "e3=ERR:type mismatch: 0 |= /list",
+            "e4=ERR:type mismatch: 0 ^= /list",
+            "e5=ERR:type mismatch: 0 |= \"hi\"",
+            "unchanged=1:1",
+        ]
+        .join("|");
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("null_list_ops.dme");
             std::fs::write(&dme, src).unwrap();
             let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
             let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
