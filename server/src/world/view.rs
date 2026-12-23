@@ -807,6 +807,7 @@ struct ViewScratch {
     screen_chain: Vec<ObjId>,
     screen_has_images: bool,
     light_candidates: Vec<ObjId>,
+    cached_lights: Vec<(ObjId, i32, i32, f32, dmrun_protocol::binary_view::VisibleLight)>,
     light_candidates_complete: bool,
 }
 
@@ -841,6 +842,7 @@ impl ViewScratch {
         self.screen_chain.clear();
         self.screen_has_images = false;
         self.light_candidates.clear();
+        self.cached_lights.clear();
         self.light_candidates_complete = false;
     }
 }
@@ -929,6 +931,28 @@ fn profile_view_phases_enabled() -> bool {
     *ENABLED.get_or_init(|| crate::settings::env_var_os("DMRUN_PROFILE_VIEW_PHASES").is_some())
 }
 
+/// Pre-extracted `VisibleLight` descriptor cached per tile inside `ChunkPayload`.
+#[derive(Clone)]
+pub(super) struct CachedChunkLight {
+    pub ly: u8,
+    pub lx: u8,
+    pub owner_id: ObjId,
+    pub score: f32,
+    pub light: dmrun_protocol::binary_view::VisibleLight,
+}
+
+/// Per-chunk perimeter shifted-object cache for offscreen 1-tile viewport rings not
+/// already covered by a current-pass `ChunkPayload`. Eliminates ~80 per-turf HashMap
+/// lookups per moving client in favor of 4–6 O(1) chunk bitmask checks.
+#[derive(Default)]
+struct PerimChunkEntry {
+    pass: u64,
+    scanned_mask: [u16; super::grid::CHUNK_SIZE],
+    shifted_mask: [u16; super::grid::CHUNK_SIZE],
+    has_any_shifted: bool,
+    shifts: smallvec::SmallVec<[(u8, u8, ObjId, i16, i16); 4]>,
+}
+
 #[derive(Default)]
 pub(crate) struct ViewPass {
     cameras: Vec<Option<Camera>>,
@@ -957,7 +981,8 @@ pub(crate) struct ViewPass {
     ty_opacity: Vec<(usize, bool)>,
     ty_default_light: Vec<(usize, bool)>,
     ty_default_pixel: Vec<(usize, bool)>,
-    perim_scan: HashMap<ObjId, smallvec::SmallVec<[(i32, i32); 2]>>,
+    perim_chunks: HashMap<(i32, i32, i32, (u16, u16)), PerimChunkEntry>,
+    perim_pass: u64,
     mob_dir_lights: HashMap<ObjId, smallvec::SmallVec<[ObjId; 2]>>,
     syms: Option<ViewSyms>,
     phase_timings: ViewPhaseTimings,
@@ -1047,6 +1072,148 @@ fn eval_obj_has_default_pixel(o: &Obj, ty_cache: &mut Vec<(usize, bool)>) -> boo
     }
     ty_cache[ty] = (ptr, val);
     val
+}
+
+/// Scan drawn rows on one chunk tile `(ly, lx)` for pixel-shifted `Kind::Obj` atoms
+/// that could project onto an adjacent viewport tile. Returns `true` if any shifted obj matched.
+#[inline]
+fn scan_rows_perim_shifts(
+    vm: &Vm,
+    rows: &[Handle],
+    icon_size: (u16, u16),
+    ty_default_pixel: &mut Vec<(usize, bool)>,
+    ly: u8,
+    lx: u8,
+    out: &mut Vec<(u8, u8, i16, i16)>,
+) -> bool {
+    let iw = icon_size.0.max(1) as f32;
+    let ih = icon_size.1.max(1) as f32;
+    let half_w = iw * 0.5;
+    let half_h = ih * 0.5;
+    let before = out.len();
+    for row in rows {
+        let Some(obj) = vm.obj(row.id) else { continue };
+        if obj.kind != Kind::Obj {
+            continue;
+        }
+        if !obj.vars.may_have_own_pixel_shift() && !eval_obj_has_default_pixel(obj, ty_default_pixel) {
+            continue;
+        }
+        let num = |k| obj.vars.get_sym(k).and_then(Value::as_num).unwrap_or(0.0);
+        let ox = num(sym::PIXEL_X) + num(sym::PIXEL_W);
+        let oy = num(sym::PIXEL_Y) + num(sym::PIXEL_Z);
+        if ox.abs() < half_w && oy.abs() < half_h {
+            continue;
+        }
+        let inv = obj.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+        if inv >= 101.0 {
+            continue;
+        }
+        let dx = (ox / iw).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        let dy = (oy / ih).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        out.push((ly, lx, dx, dy));
+    }
+    out.len() > before
+}
+
+/// Extract a single `VisibleLight` descriptor from `(source, anchor)` at tile `(x, y)`.
+#[inline]
+pub(super) fn extract_light_from_pair(
+    source: &Obj,
+    anchor: &Obj,
+    x: i32,
+    y: i32,
+    icon_size: (u16, u16),
+    force_directional_only: bool,
+) -> Option<(f32, dmrun_protocol::binary_view::VisibleLight)> {
+    let power = source
+        .vars
+        .get_sym(sym::LIGHT_POWER)
+        .and_then(Value::as_num)
+        .unwrap_or_default();
+    if power <= 0. {
+        return None;
+    }
+    if source.vars.get_sym(sym::LIGHT_ON).is_some_and(|v| !v.truthy()) {
+        return None;
+    }
+    let (w, height) = (icon_size.0 as f32, icon_size.1 as f32);
+    let snum = |k: Sym| source.vars.get_sym(k).and_then(Value::as_num).unwrap_or_default();
+    let radius = snum(sym::LIGHT_RANGE) * w;
+    if radius <= 0. {
+        return None;
+    }
+    let light_system = snum(sym::LIGHT_SYSTEM) as i32;
+    let angle = snum(sym::LIGHT_ANGLE);
+    let cone_half_deg = resolve_light_cone_half_deg(light_system, angle);
+    if force_directional_only && cone_half_deg >= 180 {
+        return None;
+    }
+    let (r, g, b) = match source.vars.get_sym(sym::LIGHT_COLOR) {
+        Some(Value::Text(t)) => parse_dm_light_color(&t.flat()),
+        _ => (255, 255, 255),
+    };
+    let anum = |k: Sym| anchor.vars.get_sym(k).and_then(Value::as_num).unwrap_or_default();
+    let dir_deg = byond_dir_to_deg(anum(sym::DIR) as i32);
+    // Keep wall-mounted fixtures (APCs, wall tubes, alarms with pixel_x/y = ±24..32)
+    // on their open turf so they never land inside an adjacent opaque wall cell.
+    let px = anum(sym::PIXEL_X).clamp(-w * 0.35, w * 0.35);
+    let py = anum(sym::PIXEL_Y).clamp(-height * 0.35, height * 0.35);
+    Some((
+        power * radius,
+        dmrun_protocol::binary_view::VisibleLight {
+            x_px: (x as f32 - 0.5) * w + px + anum(sym::STEP_X),
+            y_px: (y as f32 - 0.5) * height + py + anum(sym::STEP_Y),
+            radius_px: radius,
+            bulb_r: power,
+            r,
+            g,
+            b,
+            flags: 0,
+            dir_deg,
+            cone_half_deg,
+        },
+    ))
+}
+
+/// Pre-extract all `VisibleLight` descriptors (including mob-carried directional flashlights)
+/// for drawn rows on a single chunk tile `(wx, wy)` at local offset `(ly, lx)`.
+#[allow(clippy::too_many_arguments)]
+fn extract_tile_chunk_lights(
+    vm: &Vm,
+    wx: i32,
+    wy: i32,
+    ly: u8,
+    lx: u8,
+    icon_size: (u16, u16),
+    rows: &[Handle],
+    ty_default_light: &mut Vec<(usize, bool)>,
+    out: &mut Vec<CachedChunkLight>,
+) {
+    for row in rows {
+        let Some(o) = vm.obj(row.id) else { continue };
+        let self_lit = eval_obj_has_light_power(o, ty_default_light);
+        let is_mob = o.kind == Kind::Mob;
+        if !self_lit && !is_mob {
+            continue;
+        }
+        if self_lit {
+            if let Some((score, light)) = extract_light_from_pair(o, o, wx, wy, icon_size, false) {
+                out.push(CachedChunkLight { ly, lx, owner_id: row.id, score, light });
+            }
+        }
+        if is_mob {
+            for child_id in o.contents.iter() {
+                let Some(child) = vm.obj(child_id) else { continue };
+                if !eval_obj_has_light_power(child, ty_default_light) {
+                    continue;
+                }
+                if let Some((score, light)) = extract_light_from_pair(child, o, wx, wy, icon_size, true) {
+                    out.push(CachedChunkLight { ly, lx, owner_id: row.id, score, light });
+                }
+            }
+        }
+    }
 }
 
 fn sync_grid_opacity_rect_raw(
@@ -1381,6 +1548,7 @@ impl Vm {
         eye: Eye,
         h: Header,
         rows: &[Handle],
+        cached_lights: Option<&[(ObjId, i32, i32, f32, dmrun_protocol::binary_view::VisibleLight)]>,
         light_candidates: Option<&[ObjId]>,
         hidden: &crate::fast::HashSet<ObjId>,
         same_atoms: bool,
@@ -1498,124 +1666,101 @@ impl Vm {
             BitMask { nibbles, bytes }
         });
 
-        let (w, height) = (self.icon_size.0 as f32, self.icon_size.1 as f32);
+        let icon_size = self.icon_size;
         let mut lights: Vec<(f32, VisibleLight)> = Vec::new();
-        let mut push_light = |source: &crate::interp::Obj,
-                              anchor: &crate::interp::Obj,
-                              x: i32,
-                              y: i32,
-                              force_directional_only: bool| {
-            let power = source
-                .vars
-                .get_sym(sym::LIGHT_POWER)
-                .and_then(Value::as_num)
-                .unwrap_or_default();
-            if power <= 0. {
-                return;
+        if light_candidates.is_some() {
+            if let Some(pre) = cached_lights {
+                let has_hidden = !hidden.is_empty();
+                lights.reserve(pre.len());
+                for (owner_id, wx, wy, score, light) in pre {
+                    if has_hidden && hidden.contains(owner_id) {
+                        continue;
+                    }
+                    if self.grid.opacity_at((*wx, *wy, eye.z)) & super::grid::OPACITY_TURF_BIT != 0 {
+                        continue;
+                    }
+                    lights.push((*score, light.clone()));
+                }
             }
-            if source.vars.get_sym(sym::LIGHT_ON).is_some_and(|v| !v.truthy()) {
-                return;
-            }
-            let snum = |k: Sym| source.vars.get_sym(k).and_then(Value::as_num).unwrap_or_default();
-            let radius = snum(sym::LIGHT_RANGE) * w;
-            if radius <= 0. {
-                return;
-            }
-            let light_system = snum(sym::LIGHT_SYSTEM) as i32;
-            let angle = snum(sym::LIGHT_ANGLE);
-            let cone_half_deg = resolve_light_cone_half_deg(light_system, angle);
-            if force_directional_only && cone_half_deg >= 180 {
-                return;
-            }
-            let (r, g, b) = match source.vars.get_sym(sym::LIGHT_COLOR) {
-                Some(Value::Text(t)) => parse_dm_light_color(&t.flat()),
-                _ => (255, 255, 255),
-            };
-            let anum = |k: Sym| anchor.vars.get_sym(k).and_then(Value::as_num).unwrap_or_default();
-            let dir_deg = byond_dir_to_deg(anum(sym::DIR) as i32);
-            // Keep wall-mounted fixtures (APCs, wall tubes, alarms with pixel_x/y = ±24..32)
-            // on their open turf so they never land inside an adjacent opaque wall cell.
-            let px = anum(sym::PIXEL_X).clamp(-w * 0.35, w * 0.35);
-            let py = anum(sym::PIXEL_Y).clamp(-height * 0.35, height * 0.35);
-            lights.push((
-                power * radius,
-                VisibleLight {
-                    x_px: (x as f32 - 0.5) * w + px + anum(sym::STEP_X),
-                    y_px: (y as f32 - 0.5) * height + py + anum(sym::STEP_Y),
-                    radius_px: radius,
-                    bulb_r: power,
-                    r,
-                    g,
-                    b,
-                    flags: 0,
-                    dir_deg,
-                    cone_half_deg,
-                },
-            ));
+        }
+        let need_visit = match light_candidates {
+            Some(cands) => !cands.is_empty(),
+            None => true,
         };
-        let mut visit_atom = |id: ObjId| {
-            let Some(o) = self.obj(id) else { return };
-            let self_lit = eval_obj_has_light_power(o, ty_default_light);
-            let is_mob = o.kind == Kind::Mob;
-            if !self_lit && !is_mob {
-                return;
-            }
-            let Some((x, y, z)) = self.coords(id) else { return };
-            if z != eye.z || (x - h.cx).abs() > h.rx || (y - h.cy).abs() > h.ry {
-                return;
-            }
-            // Skip lights embedded inside solid opaque wall turfs (keep open-floor lamps even if
-            // the lamp object itself carries opacity=1).
-            if self.grid.opacity_at((x, y, z)) & super::grid::OPACITY_TURF_BIT != 0 {
-                return;
-            }
-            if self_lit {
-                push_light(o, o, x, y, false);
-            }
-            // Handheld flashlights, headlamps, and worn suit lights live directly inside a visible
-            // mob's `contents` and follow the mob's position & facing direction (`dir`).
-            // Cache active directional light children per mob once per pass across all overlapping viewers.
-            if is_mob {
-                let lit_children = mob_dir_lights.entry(id).or_insert_with(|| {
-                    let mut found = smallvec::SmallVec::new();
-                    for child_id in o.contents.iter() {
-                        if let Some(child) = self.obj(child_id) {
-                            if eval_obj_has_light_power(child, ty_default_light)
-                                && !child.vars.get_sym(sym::LIGHT_ON).is_some_and(|v| !v.truthy())
-                            {
-                                let cnum = |k: Sym| {
-                                    child.vars.get_sym(k).and_then(Value::as_num).unwrap_or_default()
-                                };
-                                if resolve_light_cone_half_deg(
-                                    cnum(sym::LIGHT_SYSTEM) as i32,
-                                    cnum(sym::LIGHT_ANGLE),
-                                ) < 180
+        if need_visit {
+            let mut push_light = |source: &crate::interp::Obj,
+                                  anchor: &crate::interp::Obj,
+                                  x: i32,
+                                  y: i32,
+                                  force_directional_only: bool| {
+                if let Some(entry) = extract_light_from_pair(source, anchor, x, y, icon_size, force_directional_only) {
+                    lights.push(entry);
+                }
+            };
+            let mut visit_atom = |id: ObjId| {
+                let Some(o) = self.obj(id) else { return };
+                let self_lit = eval_obj_has_light_power(o, ty_default_light);
+                let is_mob = o.kind == Kind::Mob;
+                if !self_lit && !is_mob {
+                    return;
+                }
+                let Some((x, y, z)) = self.coords(id) else { return };
+                if z != eye.z || (x - h.cx).abs() > h.rx || (y - h.cy).abs() > h.ry {
+                    return;
+                }
+                // Skip lights embedded inside solid opaque wall turfs (keep open-floor lamps even if
+                // the lamp object itself carries opacity=1).
+                if self.grid.opacity_at((x, y, z)) & super::grid::OPACITY_TURF_BIT != 0 {
+                    return;
+                }
+                if self_lit {
+                    push_light(o, o, x, y, false);
+                }
+                // Handheld flashlights, headlamps, and worn suit lights live directly inside a visible
+                // mob's `contents` and follow the mob's position & facing direction (`dir`).
+                // Cache active directional light children per mob once per pass across all overlapping viewers.
+                if is_mob {
+                    let lit_children = mob_dir_lights.entry(id).or_insert_with(|| {
+                        let mut found = smallvec::SmallVec::new();
+                        for child_id in o.contents.iter() {
+                            if let Some(child) = self.obj(child_id) {
+                                if eval_obj_has_light_power(child, ty_default_light)
+                                    && !child.vars.get_sym(sym::LIGHT_ON).is_some_and(|v| !v.truthy())
                                 {
-                                    found.push(child_id);
+                                    let cnum = |k: Sym| {
+                                        child.vars.get_sym(k).and_then(Value::as_num).unwrap_or_default()
+                                    };
+                                    if resolve_light_cone_half_deg(
+                                        cnum(sym::LIGHT_SYSTEM) as i32,
+                                        cnum(sym::LIGHT_ANGLE),
+                                    ) < 180
+                                    {
+                                        found.push(child_id);
+                                    }
                                 }
                             }
                         }
-                    }
-                    found
-                });
-                for &child_id in lit_children.iter() {
-                    if let Some(child) = self.obj(child_id) {
-                        push_light(child, o, x, y, true);
+                        found
+                    });
+                    for &child_id in lit_children.iter() {
+                        if let Some(child) = self.obj(child_id) {
+                            push_light(child, o, x, y, true);
+                        }
                     }
                 }
-            }
-        };
-        if let Some(cands) = light_candidates {
-            let has_hidden = !hidden.is_empty();
-            for &id in cands {
-                if has_hidden && hidden.contains(&id) {
-                    continue;
+            };
+            if let Some(cands) = light_candidates {
+                let has_hidden = !hidden.is_empty();
+                for &id in cands {
+                    if has_hidden && hidden.contains(&id) {
+                        continue;
+                    }
+                    visit_atom(id);
                 }
-                visit_atom(id);
-            }
-        } else {
-            for row in rows {
-                visit_atom(row.id);
+            } else {
+                for row in rows {
+                    visit_atom(row.id);
+                }
             }
         }
         lights.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -3241,10 +3386,14 @@ impl Vm {
                 pass.tiles.finish_subpass();
                 pass.chunks.finish_subpass();
                 pass.builder.finish_subpass();
+                pass.perim_pass = pass.perim_pass.wrapping_add(1).max(1);
             } else {
                 pass.tiles.clear();
-                pass.chunks.clear();
                 pass.builder.finish_pass();
+                pass.chunks.clear_with_budget(&budget);
+                let finished_perim = pass.perim_pass;
+                pass.perim_chunks.retain(|_, e| e.pass == finished_perim);
+                pass.perim_pass = pass.perim_pass.wrapping_add(1).max(1);
             }
             pass.preval_jobs.clear();
             pass.image_jobs.clear();
@@ -3264,7 +3413,6 @@ impl Vm {
             pass.clients.clear();
             pass.cameras.clear();
             pass.appearances.clear();
-            pass.perim_scan.clear();
             pass.mob_dir_lights.clear();
             pass.scratch.clear();
             pass.builder.inputs.clear();
@@ -4023,6 +4171,7 @@ impl Vm {
         let (bottom, top) = (cy - ry + min_dy, cy + ry + max_dy);
         let see = self.obj(mob).and_then(|o| o.vars.get_sym(sym::SEE_INVISIBLE)).and_then(Value::as_num).unwrap_or(0.0);
         let catalog = self.catalog_for(client).map(crate::i18n::Catalog::id);
+        let want_ext2 = self.clients[&client].out.ext2();
         let prof = profile_view_phases_enabled();
         let t_img0 = prof.then(Instant::now);
         {
@@ -4323,6 +4472,7 @@ impl Vm {
                                 global_light_rev,
                                 chunk_light_rev,
                                 &mut pass.ty_default_light,
+                                &mut pass.ty_default_pixel,
                                 budget,
                             );
                         }
@@ -4415,10 +4565,12 @@ impl Vm {
                                 let Some(tile) = pass.tiles.at_turf(self, turf, (x, y, z)) else { continue };
                                 if tile_full && !tile.multi {
                                     let drawn = tile.drawn(self, &mut pass.builder, client, catalog, z, see, icon_size, budget);
-                                    for row in drawn {
-                                        if let Some(o) = self.obj(row.id) {
-                                            if o.kind == Kind::Mob || eval_obj_has_light_power(o, &mut pass.ty_default_light) {
-                                                s.light_candidates.push(row.id);
+                                    if want_ext2 {
+                                        for row in drawn {
+                                            if let Some(o) = self.obj(row.id) {
+                                                if o.kind == Kind::Mob || eval_obj_has_light_power(o, &mut pass.ty_default_light) {
+                                                    s.light_candidates.push(row.id);
+                                                }
                                             }
                                         }
                                     }
@@ -4432,9 +4584,11 @@ impl Vm {
                                     if a.invisibility >= 101.0 || !(a.invisibility <= 0.0 || a.invisibility <= see || self_visible) { continue; }
                                     if (!tile_full || a.multi) && !sight.sees_atom(a.id, a.kind, a.x, a.y) { continue; }
                                     if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
-                                        if let Some(o) = self.obj(row.id) {
-                                            if o.kind == Kind::Mob || eval_obj_has_light_power(o, &mut pass.ty_default_light) {
-                                                s.light_candidates.push(row.id);
+                                        if want_ext2 {
+                                            if let Some(o) = self.obj(row.id) {
+                                                if o.kind == Kind::Mob || eval_obj_has_light_power(o, &mut pass.ty_default_light) {
+                                                    s.light_candidates.push(row.id);
+                                                }
                                             }
                                         }
                                         incoming.push(row);
@@ -4444,18 +4598,24 @@ impl Vm {
                         }
                     }
 
-                    for (ci, chunk_x) in (cx_lo..=cx_hi).enumerate() {
-                        if let Some(p) = band_chunks[ci].as_deref() {
-                            if !chunk_fanout::mask_is_empty(&band_used[ci]) {
-                                let chunk_light_rev = self.grid.chunk_light_rev(z, chunk_x, chunk_y);
-                                p.collect_light_candidates(
-                                    self,
-                                    &mut pass.ty_default_light,
-                                    global_light_rev,
-                                    chunk_light_rev,
-                                    &band_used[ci],
-                                    &mut s.light_candidates,
-                                );
+                    if want_ext2 {
+                        for (ci, chunk_x) in (cx_lo..=cx_hi).enumerate() {
+                            if let Some(p) = band_chunks[ci].as_deref() {
+                                if !chunk_fanout::mask_is_empty(&band_used[ci]) {
+                                    let chunk_light_rev = self.grid.chunk_light_rev(z, chunk_x, chunk_y);
+                                    p.collect_visible_lights(
+                                        self,
+                                        &mut pass.ty_default_light,
+                                        global_light_rev,
+                                        chunk_light_rev,
+                                        &band_used[ci],
+                                        cx,
+                                        cy,
+                                        rx,
+                                        ry,
+                                        &mut s.cached_lights,
+                                    );
+                                }
                             }
                         }
                     }
@@ -4558,71 +4718,226 @@ impl Vm {
             let half_h = ih * 0.5;
             let top_y = top + 1;
             let bot_y = bottom - 1;
-            let mut perim_turfs: smallvec::SmallVec<[(i32, i32, ObjId); 96]> = smallvec::SmallVec::new();
-            {
-                let top_row = self.grid.row_slice(top_y, z);
-                let bot_row = self.grid.row_slice(bot_y, z);
-                for px in left - 1..=right + 1 {
-                    if let Some(t) = self.grid.get_in_row(top_row, px, top_y, z) {
-                        perim_turfs.push((px, top_y, t));
+            let left_x = left - 1;
+            let right_x = right + 1;
+            let perim_pass = pass.perim_pass.max(1);
+            pass.perim_pass = perim_pass;
+            let fanout_on = chunk_fanout::chunk_fanout_enabled();
+            let (pcx_lo, _) = super::grid::tile_to_chunk(left_x);
+            let (pcx_hi, _) = super::grid::tile_to_chunk(right_x);
+            let (pcy_lo, _) = super::grid::tile_to_chunk(bot_y);
+            let (pcy_hi, _) = super::grid::tile_to_chunk(top_y);
+            // Collect ONLY the few (typically 0–2) perimeter tiles that actually hold a
+            // pixel-shifted `Kind::Obj` projecting into `[left..=right, bottom..=top]`.
+            let mut perim_hits: smallvec::SmallVec<[(i32, i32, ObjId); 8]> = smallvec::SmallVec::new();
+            for pcy in pcy_lo..=pcy_hi {
+                let cy_origin = super::grid::chunk_origin(pcy);
+                let cy_end = cy_origin + (super::grid::CHUNK_SIZE as i32) - 1;
+                let has_top = top_y >= cy_origin && top_y <= cy_end;
+                let has_bot = bot_y >= cy_origin && bot_y <= cy_end;
+                let side_y0 = cy_origin.max(bottom);
+                let side_y1 = cy_end.min(top);
+                for pcx in pcx_lo..=pcx_hi {
+                    let cx_origin = super::grid::chunk_origin(pcx);
+                    let cx_end = cx_origin + (super::grid::CHUNK_SIZE as i32) - 1;
+                    let has_left = left_x >= cx_origin && left_x <= cx_end;
+                    let has_right = right_x >= cx_origin && right_x <= cx_end;
+                    if !has_top && !has_bot && !(side_y0 <= side_y1 && (has_left || has_right)) {
+                        continue;
                     }
-                    if let Some(t) = self.grid.get_in_row(bot_row, px, bot_y, z) {
-                        perim_turfs.push((px, bot_y, t));
+                    let mut need = [0u16; super::grid::CHUNK_SIZE];
+                    if has_top || has_bot {
+                        let hx0 = cx_origin.max(left_x);
+                        let hx1 = cx_end.min(right_x);
+                        if hx0 <= hx1 {
+                            let hmask = chunk_fanout::span_mask((hx0 - cx_origin) as usize, (hx1 - cx_origin) as usize);
+                            if has_top {
+                                need[(top_y - cy_origin) as usize] |= hmask;
+                            }
+                            if has_bot {
+                                need[(bot_y - cy_origin) as usize] |= hmask;
+                            }
+                        }
                     }
-                }
-                for py in bottom..=top {
-                    let row = self.grid.row_slice(py, z);
-                    if let Some(t) = self.grid.get_in_row(row, left - 1, py, z) {
-                        perim_turfs.push((left - 1, py, t));
+                    if side_y0 <= side_y1 && (has_left || has_right) {
+                        let mut vmask = 0u16;
+                        if has_left {
+                            vmask |= 1u16 << ((left_x - cx_origin) as usize);
+                        }
+                        if has_right {
+                            vmask |= 1u16 << ((right_x - cx_origin) as usize);
+                        }
+                        let ly0 = (side_y0 - cy_origin) as usize;
+                        let ly1 = (side_y1 - cy_origin) as usize;
+                        for slot in &mut need[ly0..=ly1] {
+                            *slot |= vmask;
+                        }
                     }
-                    if let Some(t) = self.grid.get_in_row(row, right + 1, py, z) {
-                        perim_turfs.push((right + 1, py, t));
+                    if chunk_fanout::mask_is_empty(&need) {
+                        continue;
+                    }
+
+                    // Step 1: O(1) bitmask check against any already-validated current-pass `ChunkPayload`
+                    // covering part or all of this perimeter edge (zero HashMap / grid / VM lookups!).
+                    if fanout_on {
+                        if let Some(payload) = pass.chunks.current_pass_payload(z, pcx, pcy, catalog, see, icon_size) {
+                            let mut hit_mask = [0u16; super::grid::CHUNK_SIZE];
+                            let mut any_hit = false;
+                            for ly in 0..super::grid::CHUNK_SIZE {
+                                let n = need[ly];
+                                if n == 0 {
+                                    continue;
+                                }
+                                let covered = n & payload.populated_mask[ly] & !payload.multi_mask[ly];
+                                if covered != 0 {
+                                    need[ly] = n & !covered;
+                                    if payload.has_any_perim_shifted {
+                                        let h = covered & payload.perim_shifted_mask[ly];
+                                        if h != 0 {
+                                            hit_mask[ly] = h;
+                                            any_hit = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if any_hit {
+                                let mut emitted = [0u16; super::grid::CHUNK_SIZE];
+                                for &(sly, slx, dx, dy) in payload.perim_shifts.as_ref() {
+                                    let ly_u = usize::from(sly);
+                                    let bit = 1u16 << slx;
+                                    if (hit_mask[ly_u] & bit) == 0 || (emitted[ly_u] & bit) != 0 {
+                                        continue;
+                                    }
+                                    let px = cx_origin + i32::from(slx);
+                                    let py = cy_origin + i32::from(sly);
+                                    if (left..=right).contains(&(px + i32::from(dx)))
+                                        && (bottom..=top).contains(&(py + i32::from(dy)))
+                                    {
+                                        emitted[ly_u] |= bit;
+                                        if let Some(&t) = self.grid.get(&(px, py, z)) {
+                                            perim_hits.push((px, py, t));
+                                        }
+                                    }
+                                }
+                            }
+                            if chunk_fanout::mask_is_empty(&need) {
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Step 2: Per-chunk perimeter cache for tiles outside current-pass `ChunkPayload`s
+                    // (1 chunk lookup instead of ~16–32 per-turf HashMap lookups).
+                    let entry = pass.perim_chunks.entry((z, pcx, pcy, icon_size)).or_default();
+                    if entry.pass != perim_pass {
+                        entry.pass = perim_pass;
+                        entry.scanned_mask = [0u16; super::grid::CHUNK_SIZE];
+                        entry.shifted_mask = [0u16; super::grid::CHUNK_SIZE];
+                        entry.has_any_shifted = false;
+                        entry.shifts.clear();
+                    }
+                    let mut hit_mask = [0u16; super::grid::CHUNK_SIZE];
+                    let mut any_hit = false;
+                    for ly in 0..super::grid::CHUNK_SIZE {
+                        let n = need[ly];
+                        if n == 0 {
+                            continue;
+                        }
+                        let mut missing = n & !entry.scanned_mask[ly];
+                        if missing != 0 {
+                            let wy = cy_origin + ly as i32;
+                            let row_slice = self.grid.row_slice(wy, z);
+                            entry.scanned_mask[ly] |= missing;
+                            while missing != 0 {
+                                let lx = missing.trailing_zeros() as usize;
+                                let bit = 1u16 << lx;
+                                missing &= missing - 1;
+                                let wx = cx_origin + lx as i32;
+                                let Some(turf) = self.grid.get_in_row(row_slice, wx, wy, z) else {
+                                    continue;
+                                };
+                                let Some(turf_obj) = self.obj(turf) else {
+                                    continue;
+                                };
+                                if turf_obj.contents.is_empty() {
+                                    continue;
+                                }
+                                let before = entry.shifts.len();
+                                for cid in turf_obj.contents.iter() {
+                                    let Some(obj) = self.obj(cid) else { continue };
+                                    if obj.kind != Kind::Obj {
+                                        continue;
+                                    }
+                                    if !obj.vars.may_have_own_pixel_shift()
+                                        && !eval_obj_has_default_pixel(obj, &mut pass.ty_default_pixel)
+                                    {
+                                        continue;
+                                    }
+                                    let num = |k| obj.vars.get_sym(k).and_then(Value::as_num).unwrap_or(0.0);
+                                    let ox = num(sym::PIXEL_X) + num(sym::PIXEL_W);
+                                    let oy = num(sym::PIXEL_Y) + num(sym::PIXEL_Z);
+                                    if ox.abs() < half_w && oy.abs() < half_h {
+                                        continue;
+                                    }
+                                    let inv = obj.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
+                                    if inv >= 101.0 {
+                                        continue;
+                                    }
+                                    let dx = (ox / iw).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+                                    let dy = (oy / ih).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+                                    entry.shifts.push((ly as u8, lx as u8, turf, dx, dy));
+                                }
+                                if entry.shifts.len() > before {
+                                    entry.shifted_mask[ly] |= bit;
+                                    entry.has_any_shifted = true;
+                                }
+                            }
+                        }
+                        if entry.has_any_shifted {
+                            let h = n & entry.shifted_mask[ly];
+                            if h != 0 {
+                                hit_mask[ly] = h;
+                                any_hit = true;
+                            }
+                        }
+                    }
+                    if any_hit {
+                        let mut emitted = [0u16; super::grid::CHUNK_SIZE];
+                        for &(sly, slx, turf, dx, dy) in &entry.shifts {
+                            let ly_u = usize::from(sly);
+                            let bit = 1u16 << slx;
+                            if (hit_mask[ly_u] & bit) == 0 || (emitted[ly_u] & bit) != 0 {
+                                continue;
+                            }
+                            let px = cx_origin + i32::from(slx);
+                            let py = cy_origin + i32::from(sly);
+                            if (left..=right).contains(&(px + i32::from(dx)))
+                                && (bottom..=top).contains(&(py + i32::from(dy)))
+                            {
+                                emitted[ly_u] |= bit;
+                                perim_hits.push((px, py, turf));
+                            }
+                        }
                     }
                 }
             }
-            let mut expanded_los: Option<(i32, i32, i32, i32, Rc<[bool]>)> = None;
-            let mut collect_perimeter = |px: i32, py: i32, turf: ObjId| {
-                // Fast per-pass cached pre-check on `turf.contents` without allocating/updating
-                // `pass.tiles` for the ~74/76 offscreen perimeter tiles that hold no
-                // pixel-shifted wall-mounted objects projecting into the viewport.
-                let shifts = pass.perim_scan.entry(turf).or_insert_with(|| {
-                    let mut out = smallvec::SmallVec::new();
-                    let Some(turf_obj) = self.obj(turf) else { return out };
-                    if turf_obj.contents.is_empty() {
-                        return out;
+            if perim_hits.len() > 1 {
+                // Preserve exact canonical `(top/bottom by px, then left/right by py)` emission order.
+                perim_hits.sort_unstable_by_key(|&(px, py, _)| {
+                    if py == top_y {
+                        (0u8, px - left_x, 0u8)
+                    } else if py == bot_y {
+                        (0u8, px - left_x, 1u8)
+                    } else if px == left_x {
+                        (1u8, py - bottom, 0u8)
+                    } else {
+                        (1u8, py - bottom, 1u8)
                     }
-                    for cid in turf_obj.contents.iter() {
-                        let Some(obj) = self.obj(cid) else { continue };
-                        if obj.kind != Kind::Obj {
-                            continue;
-                        }
-                        if !obj.vars.may_have_own_pixel_shift()
-                            && !eval_obj_has_default_pixel(obj, &mut pass.ty_default_pixel)
-                        {
-                            continue;
-                        }
-                        let num = |k| obj.vars.get_sym(k).and_then(Value::as_num).unwrap_or(0.0);
-                        let ox = num(sym::PIXEL_X) + num(sym::PIXEL_W);
-                        let oy = num(sym::PIXEL_Y) + num(sym::PIXEL_Z);
-                        if ox.abs() < half_w && oy.abs() < half_h {
-                            continue;
-                        }
-                        let inv = obj.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0);
-                        if inv >= 101.0 {
-                            continue;
-                        }
-                        out.push(((ox / iw).round() as i32, (oy / ih).round() as i32));
-                    }
-                    out
                 });
-                if shifts.is_empty()
-                    || !shifts
-                        .iter()
-                        .any(|&(dx, dy)| (left..=right).contains(&(px + dx)) && (bottom..=top).contains(&(py + dy)))
-                {
-                    return;
-                }
-                let Some(tile) = pass.tiles.at_turf(self, turf, (px, py, z)) else { return };
+            }
+            let mut expanded_los: Option<(i32, i32, i32, i32, Rc<[bool]>)> = None;
+            for (px, py, turf) in perim_hits {
+                let Some(tile) = pass.tiles.at_turf(self, turf, (px, py, z)) else { continue };
                 let tile_pass = tile.pass();
                 for a in &mut tile.atoms {
                     if a.kind != Kind::Obj {
@@ -4678,7 +4993,7 @@ impl Vm {
                         continue;
                     }
                     if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
-                        if s.light_candidates_complete {
+                        if want_ext2 && s.light_candidates_complete {
                             if let Some(o) = self.obj(row.id) {
                                 if o.kind == Kind::Mob || eval_obj_has_light_power(o, &mut pass.ty_default_light) {
                                     s.light_candidates.push(row.id);
@@ -4688,9 +5003,6 @@ impl Vm {
                         incoming.push(row);
                     }
                 }
-            };
-            for (px, py, t) in perim_turfs {
-                collect_perimeter(px, py, t);
             }
             if let Some(t) = t_perim0 {
                 pass.phase_timings.perim_ns += t.elapsed().as_nanos() as u64;
@@ -4785,7 +5097,7 @@ impl Vm {
                     if !self.edge_guard_visuals_are_local(a.id, syms) { continue; }
                     if let Some(row) = a.visible_row(self, &mut pass.builder, client, catalog, z, tile_pass, icon_size, budget) {
                         s.edge_guard.insert(row.id);
-                        if s.light_candidates_complete {
+                        if want_ext2 && s.light_candidates_complete {
                             if let Some(o) = self.obj(row.id) {
                                 if o.kind == Kind::Mob || eval_obj_has_light_power(o, &mut pass.ty_default_light) {
                                     s.light_candidates.push(row.id);
@@ -5259,16 +5571,18 @@ impl Vm {
         }
         let header_changed = header != snap.header;
         let t_ext2 = prof.then(Instant::now);
+        let cached_lights = s.light_candidates_complete.then_some(s.cached_lights.as_slice());
         let light_cands = s.light_candidates_complete.then_some(s.light_candidates.as_slice());
         let (ext2, ext_changed, ext2_row_count) = if same_atoms || !s.atom_patches.is_empty() {
             // Borrow `snap.atoms` via `Rc::clone` briefly so `snap` can be updated mutably.
             let atoms_rc = Rc::clone(&snap.atoms);
-            let n = light_cands.map_or(atoms_rc.order.len(), |c| c.len());
+            let n = light_cands.map_or(atoms_rc.order.len(), |c| c.len() + s.cached_lights.len());
             let (e, chg) = self.update_view_extensions(
                 client,
                 eye_state,
                 header,
                 &atoms_rc.order,
+                cached_lights,
                 light_cands,
                 &s.hidden,
                 same_atoms,
@@ -5278,12 +5592,13 @@ impl Vm {
             );
             (e, chg, n)
         } else {
-            let n = light_cands.map_or(s.atoms.len(), |c| c.len());
+            let n = light_cands.map_or(s.atoms.len(), |c| c.len() + s.cached_lights.len());
             let (e, chg) = self.update_view_extensions(
                 client,
                 eye_state,
                 header,
                 &s.atoms,
+                cached_lights,
                 light_cands,
                 &s.hidden,
                 false,
@@ -5591,12 +5906,14 @@ impl Vm {
         let replayable = replayable && !shade_changed && !opaque_changed && !turf_opaque_changed && !flags_changed && !anim_changed;
         eye_state.mount = mount.filter(|id| snap.atoms.index.contains_key(id) && !snap.edge_guard.contains(id));
         let atoms_rc = Rc::clone(&snap.atoms);
+        let cached_lights = s.light_candidates_complete.then_some(s.cached_lights.as_slice());
         let light_cands = s.light_candidates_complete.then_some(s.light_candidates.as_slice());
         let (_, ext_changed) = self.update_view_extensions(
             client,
             eye_state,
             header,
             &atoms_rc.order,
+            cached_lights,
             light_cands,
             &s.hidden,
             same_atoms,
@@ -8512,10 +8829,10 @@ fn multiz_openspace_particles_generator_and_child_animate_stay_flat_and_invalida
         let z2_open_emit = *vm.grid.get(&(8, 8, 2)).unwrap();
         let z2_open_beacon = *vm.grid.get(&(10, 8, 2)).unwrap();
         let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
-        let emit_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_emit]].json;
+        let emit_json = &*snap0.atoms.order[snap0.atoms.index[&z2_open_emit]].json;
         assert!(emit_json.contains("\"gen\":\"box\""), "particle box generator missing: {emit_json}");
         assert!(emit_json.contains("#ff8800"), "particle gradient missing: {emit_json}");
-        let beacon_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_beacon]].json;
+        let beacon_json = &*snap0.atoms.order[snap0.atoms.index[&z2_open_beacon]].json;
         assert!(beacon_json.contains("\"an\":["), "child animation missing under openspace: {beacon_json}");
 
         // Ticks 2..=3: steady state MUST incur ZERO chunk rebuilds!
@@ -8540,7 +8857,7 @@ fn multiz_openspace_particles_generator_and_child_animate_stay_flat_and_invalida
         vm.send_views();
         drain(&rxs, &mut logs);
         let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
-        let emit_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_emit]].json;
+        let emit_json = &*snap0.atoms.order[snap0.atoms.index[&z2_open_emit]].json;
         assert!(emit_json.contains("\"spawning\":12"), "particle field mutation did not invalidate: {emit_json}");
 
         // Tick 5: mutate aliased particle gradient list in place (`P.gradient += "#00ffff"`).
@@ -8551,7 +8868,7 @@ fn multiz_openspace_particles_generator_and_child_animate_stay_flat_and_invalida
         vm.send_views();
         drain(&rxs, &mut logs);
         let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
-        let emit_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_emit]].json;
+        let emit_json = &*snap0.atoms.order[snap0.atoms.index[&z2_open_emit]].json;
         assert!(emit_json.contains("#00ffff"), "particle list alias mutation did not invalidate: {emit_json}");
 
         // Tick 6: advance `vm.time` past beacon's animation expiry (5.0 -> 6.0) without mutating any vars.
@@ -8560,7 +8877,7 @@ fn multiz_openspace_particles_generator_and_child_animate_stay_flat_and_invalida
         vm.send_views();
         drain(&rxs, &mut logs);
         let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
-        let beacon_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_beacon]].json;
+        let beacon_json = &*snap0.atoms.order[snap0.atoms.index[&z2_open_beacon]].json;
         assert!(
             !beacon_json.contains("\"an\":["),
             "expired child animation must disappear on expiry tick: {beacon_json}"
@@ -8586,7 +8903,7 @@ fn multiz_openspace_particles_generator_and_child_animate_stay_flat_and_invalida
         drain(&rxs, &mut logs);
         let z2_open_beacon2 = *vm.grid.get(&(9, 9, 2)).unwrap();
         let snap0 = vm.clients[&clients[0]].last_snapshot.as_ref().unwrap();
-        let beacon2_json = &snap0.atoms.order[snap0.atoms.index[&z2_open_beacon2]].json;
+        let beacon2_json = &*snap0.atoms.order[snap0.atoms.index[&z2_open_beacon2]].json;
         assert!(beacon2_json.contains("\"an\":["), "new child animation must appear: {beacon2_json}");
 
         parallel::set_test_view_threads(None);
@@ -9462,4 +9779,379 @@ fn bench_multiz_blueshift_34_clients() {
     run_scenario("CleanMultiZ", 8, false, 1500);
     run_scenario("PartAnimMultiZ", 1, true, 1500);
     run_scenario("PartAnimMultiZ", 8, true, 1500);
+}
+
+#[test]
+fn chunk_lights_and_perimeter_caches_stay_consistent_across_mutations_and_evictions() {
+    let src = r##"
+/world
+	maxx = 48
+	maxy = 48
+	maxz = 1
+	view = 4
+	turf = /turf/floor
+	mob = /mob/viewer
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/lamp
+	icon = 't.dmi'
+	icon_state = "lamp"
+	var/light_on = 1
+	var/light_power = 2
+	var/light_range = 5
+	var/light_color = "#ff8844"
+/obj/flashlight
+	icon = 't.dmi'
+	icon_state = "flash"
+	var/light_on = 1
+	var/light_power = 3
+	var/light_range = 6
+	var/light_color = "#44ccff"
+	var/light_system = 3
+	var/light_angle = 90
+/obj/wallsign
+	icon = 't.dmi'
+	icon_state = "sign"
+	pixel_y = -32
+/mob/viewer
+	icon = 't.dmi'
+	icon_state = "human"
+	dir = 2
+"##;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("chunk_lights_perim.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+
+    let lamp_ty = vm.find_type("/obj/lamp").unwrap();
+    let flash_ty = vm.find_type("/obj/flashlight").unwrap();
+    let sign_ty = vm.find_type("/obj/wallsign").unwrap();
+
+    let lamp = vm.create(lamp_ty, Vec::new(), Value::Null).unwrap();
+    let lamp_turf = *vm.grid.get(&(16, 16, 1)).unwrap();
+    vm.relocate(lamp, Some(lamp_turf));
+
+    let carrier_mob = vm.create(vm.find_type("/mob/viewer").unwrap(), Vec::new(), Value::Null).unwrap();
+    vm.relocate(carrier_mob, Some(*vm.grid.get(&(17, 16, 1)).unwrap()));
+    let flash = vm.create(flash_ty, Vec::new(), Value::Null).unwrap();
+    vm.relocate(flash, Some(carrier_mob));
+
+    // Perimeter sign sits at (15, 21) = 1 tile north of viewer's top edge (y=20) when viewer is at (15, 16) with view=4.
+    // Its pixel_y = -32 projects onto visible tile (15, 20).
+    let sign = vm.create(sign_ty, Vec::new(), Value::Null).unwrap();
+    vm.relocate(sign, Some(*vm.grid.get(&(15, 21, 1)).unwrap()));
+
+    let login = crate::net::Login {
+        key: "LightPerimViewer".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::test_browser_full());
+    let mob = vm.client_mob(client).unwrap();
+    vm.relocate(mob, Some(*vm.grid.get(&(15, 16, 1)).unwrap()));
+
+    let expect_lights = |vm: &Vm, c: ObjId| -> Vec<dmrun_protocol::binary_view::VisibleLight> {
+        vm.clients[&c]
+            .last_snapshot
+            .as_ref()
+            .unwrap()
+            .ext2
+            .as_ref()
+            .unwrap()
+            .visible_lights
+            .clone()
+    };
+    let has_atom = |vm: &Vm, c: ObjId, id: ObjId| -> bool {
+        vm.clients[&c].last_snapshot.as_ref().unwrap().atoms.index.contains_key(&id)
+    };
+
+    // Step 1: Initial view across chunk boundary (cx=0 & cx=1, cy=0 & cy=1).
+    vm.send_views();
+    let l1 = expect_lights(&vm, client);
+    assert_eq!(l1.len(), 2, "expected both lamp and mob-carried directional flashlight");
+    assert!(l1.iter().any(|l| (l.r, l.g, l.b) == (0xff, 0x88, 0x44) && l.cone_half_deg == 180));
+    assert!(l1.iter().any(|l| (l.r, l.g, l.b) == (0x44, 0xcc, 0xff) && l.cone_half_deg < 180));
+    assert!(has_atom(&vm, client, sign), "shifted perimeter wallsign must be visible on initial pass");
+
+    // Step 2: Mutate lamp light_color, light_power, light_range -> chunk_light_rev invalidates cached VisibleLight.
+    vm.clients[&client].out.clear_test_views();
+    vm.set_var_sym(&Value::Ref(lamp), sym::LIGHT_COLOR, Value::str("#112233")).unwrap();
+    vm.set_var_sym(&Value::Ref(lamp), sym::LIGHT_POWER, Value::Num(4.0)).unwrap();
+    vm.set_var_sym(&Value::Ref(lamp), sym::LIGHT_RANGE, Value::Num(7.0)).unwrap();
+    vm.send_views();
+    let l2 = expect_lights(&vm, client);
+    let lamp_l2 = l2.iter().find(|l| l.cone_half_deg == 180).expect("lamp light");
+    assert_eq!((lamp_l2.r, lamp_l2.g, lamp_l2.b), (0x11, 0x22, 0x33));
+    assert!((lamp_l2.bulb_r - 4.0).abs() < 1e-4);
+    assert!((lamp_l2.radius_px - 7.0 * 32.0).abs() < 1e-3);
+
+    // Step 3: Surgical visual mutation on lamp (`pixel_x`) & mob rotation (`dir`) + viewer step!
+    // Must update cached light coordinates and flashlight beam direction even without light_rev bump.
+    vm.clients[&client].out.clear_test_views();
+    vm.set_var_sym(&Value::Ref(lamp), sym::PIXEL_X, Value::Num(8.0)).unwrap();
+    vm.set_var_sym(&Value::Ref(carrier_mob), sym::DIR, Value::Num(4.0)).unwrap(); // EAST
+    vm.relocate(mob, Some(*vm.grid.get(&(16, 16, 1)).unwrap())); // step east: sign at (15, 21) still projects onto (15, 20)
+    vm.send_views();
+    let l3 = expect_lights(&vm, client);
+    let lamp_l3 = l3.iter().find(|l| l.cone_half_deg == 180).expect("lamp after pixel_x");
+    let flash_l3 = l3.iter().find(|l| l.cone_half_deg < 180).expect("flashlight after dir");
+    assert!((lamp_l3.x_px - ((16.0 - 0.5) * 32.0 + 8.0)).abs() < 1e-3);
+    assert_eq!(flash_l3.dir_deg, byond_dir_to_deg(4));
+    assert!(has_atom(&vm, client, sign), "perimeter sign must stay visible after moving 1 tile east");
+
+    // Step 4: Turn off lamp (`light_on = 0`) and toggle turf opacity under lamp (`opacity = 1 -> 0`).
+    vm.clients[&client].out.clear_test_views();
+    vm.set_var_sym(&Value::Ref(lamp), sym::LIGHT_ON, Value::Num(0.0)).unwrap();
+    vm.send_views();
+    let l4 = expect_lights(&vm, client);
+    assert_eq!(l4.len(), 1, "lamp turned off must vanish from cached chunk lights");
+
+    vm.clients[&client].out.clear_test_views();
+    vm.set_var_sym(&Value::Ref(lamp), sym::LIGHT_ON, Value::Num(1.0)).unwrap();
+    vm.set_var(&Value::Ref(lamp_turf), "opacity", Value::Num(1.0)).unwrap();
+    vm.send_views();
+    let l4_opaque = expect_lights(&vm, client);
+    assert!(
+        !l4_opaque.iter().any(|l| l.cone_half_deg == 180),
+        "lamp embedded inside opaque wall turf must be suppressed dynamically"
+    );
+
+    vm.clients[&client].out.clear_test_views();
+    vm.set_var(&Value::Ref(lamp_turf), "opacity", Value::Num(0.0)).unwrap();
+    vm.send_views();
+    let l4_clear = expect_lights(&vm, client);
+    assert!(
+        l4_clear.iter().any(|l| l.cone_half_deg == 180),
+        "lamp must reappear immediately when turf opacity clears"
+    );
+
+    // Step 5: Shift perimeter sign `pixel_y` back to 0 (no longer projects onto viewport) -> must disappear!
+    vm.clients[&client].out.clear_test_views();
+    vm.set_var_sym(&Value::Ref(sign), sym::PIXEL_Y, Value::Num(0.0)).unwrap();
+    vm.send_views();
+    assert!(!has_atom(&vm, client, sign), "unshifted perimeter sign must disappear");
+
+    // Shift it back to -32 -> must reappear immediately!
+    vm.clients[&client].out.clear_test_views();
+    vm.set_var_sym(&Value::Ref(sign), sym::PIXEL_Y, Value::Num(-32.0)).unwrap();
+    vm.send_views();
+    assert!(has_atom(&vm, client, sign), "re-shifted perimeter sign must reappear");
+
+    // Step 6A: Idle-chunk retention — teleport viewer far away to (42, 42) for 1 pass (chunks
+    // (0..=1, 0..=1) stay idle-retained!), mutate lamp + flashlight + sign while idle, then
+    // teleport back to (15, 16) and verify 100% fresh consistency!
+    vm.clients[&client].out.clear_test_views();
+    vm.relocate(mob, Some(*vm.grid.get(&(42, 42, 1)).unwrap()));
+    vm.send_views();
+    assert!(expect_lights(&vm, client).is_empty());
+    assert!(!has_atom(&vm, client, sign));
+
+    vm.set_var_sym(&Value::Ref(lamp), sym::LIGHT_COLOR, Value::str("#00ff99")).unwrap();
+    vm.relocate(flash, None); // carrier drops flashlight while chunk is idle-retained
+    let sign2 = vm.create(sign_ty, Vec::new(), Value::Null).unwrap();
+    vm.relocate(sign2, Some(*vm.grid.get(&(14, 21, 1)).unwrap()));
+    vm.relocate(sign, None); // remove old sign while idle-retained
+
+    vm.clients[&client].out.clear_test_views();
+    vm.relocate(mob, Some(*vm.grid.get(&(15, 16, 1)).unwrap()));
+    vm.send_views();
+    let l6 = expect_lights(&vm, client);
+    assert_eq!(l6.len(), 1, "dropped flashlight must stay gone after idle-retained chunk return");
+    assert_eq!((l6[0].r, l6[0].g, l6[0].b), (0x00, 0xff, 0x99));
+    assert!(!has_atom(&vm, client, sign), "removed perimeter sign must stay gone after idle return");
+    assert!(has_atom(&vm, client, sign2), "newly placed perimeter sign must appear after idle return");
+
+    // Step 6B: Hard eviction — teleport away again, evict all idle chunks via TTL=0, mutate
+    // lamp + sign2 while genuinely evicted, then return and verify cold rebuild consistency!
+    vm.clients[&client].out.clear_test_views();
+    vm.relocate(mob, Some(*vm.grid.get(&(42, 42, 1)).unwrap()));
+    vm.send_views();
+    {
+        let pass = vm.caches.view_pass.as_mut().unwrap();
+        let budget = pass.budget.clone();
+        pass.chunks.evict_idle_for_test(
+            &budget,
+            0,
+            chunk_fanout::SOFT_MAX_CHUNKS,
+            chunk_fanout::SOFT_MAX_BUDGET_BYTES,
+        );
+    }
+    vm.set_var_sym(&Value::Ref(lamp), sym::LIGHT_COLOR, Value::str("#aa33ff")).unwrap();
+    vm.relocate(sign2, None);
+
+    vm.clients[&client].out.clear_test_views();
+    vm.relocate(mob, Some(*vm.grid.get(&(15, 16, 1)).unwrap()));
+    vm.send_views();
+    let l6b = expect_lights(&vm, client);
+    assert_eq!(l6b.len(), 1);
+    assert_eq!((l6b[0].r, l6b[0].g, l6b[0].b), (0xaa, 0x33, 0xff));
+    assert!(!has_atom(&vm, client, sign2), "removed sign2 must stay gone after full chunk eviction");
+}
+
+#[test]
+fn chunk_fanout_idle_retention_reuses_reentered_chunks_and_evicts_by_ttl_and_budget() {
+    let src = r##"
+/world
+	maxx = 80
+	maxy = 80
+	maxz = 1
+	view = 4
+	turf = /turf/floor
+	mob = /mob/walker
+/turf/floor
+	icon = 't.dmi'
+	icon_state = "floor"
+/obj/crate
+	icon = 't.dmi'
+	icon_state = "crate"
+/mob/walker
+	icon = 't.dmi'
+	icon_state = "human"
+"##;
+    let dir = tempfile::tempdir().unwrap();
+    let dme = dir.path().join("idle_chunk_retention.dme");
+    std::fs::write(&dme, src).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+    vm.headless = true;
+    vm.boot(&[]).unwrap();
+    chunk_fanout::set_test_chunk_fanout(Some(true));
+
+    let crate_ty = vm.find_type("/obj/crate").unwrap();
+    let crate_a = vm.create(crate_ty, Vec::new(), Value::Null).unwrap();
+    vm.relocate(crate_a, Some(*vm.grid.get(&(8, 8, 1)).unwrap()));
+
+    let login = crate::net::Login {
+        key: "IdleRetentionWalker".into(),
+        locale: "en".into(),
+        token: String::new(),
+        cid: "1".into(),
+        address: "127.0.0.1".into(),
+        view_delta: true,
+    };
+    let client = vm.connect(&login, crate::net::WsOut::test_browser_full());
+    let mob = vm.client_mob(client).unwrap();
+
+    // 1. Warm room A at (14, 8) with view=4 (x=10..=18, y=4..=12) -> populates chunk (0, 0)
+    //    (contains the walking mob) AND clean adjacent chunk (1, 0) (contains only static turfs).
+    vm.relocate(mob, Some(*vm.grid.get(&(14, 8, 1)).unwrap()));
+    vm.send_views();
+    assert_eq!(vm.caches.view_pass.as_ref().unwrap().chunks.len(), 2);
+
+    // 2. Walk to room B at (40, 40) -> chunk (2, 2) active, chunks (0, 0) & (1, 0) retained idle for 10 ticks!
+    vm.relocate(mob, Some(*vm.grid.get(&(40, 40, 1)).unwrap()));
+    for _ in 0..10 {
+        vm.clients[&client].out.clear_test_views();
+        vm.send_views();
+    }
+    assert_eq!(
+        vm.caches.view_pass.as_ref().unwrap().chunks.len(),
+        3,
+        "chunks (0,0) & (1,0) must stay idle-retained across 10 untouched passes"
+    );
+
+    // 3. Return to room A at (14, 8):
+    //    - Clean chunk (1, 0) must hit `cross_pass_revalidations` with 0 rebuilds!
+    //    - Chunk (0, 0) (where the returning mob landed on 1 tile) must surgically patch ONLY
+    //      that 1 tile and reuse all other ~62 clean tiles (`surgical_tile_reuses`)!
+    let stats_before_return = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    vm.clients[&client].out.clear_test_views();
+    vm.relocate(mob, Some(*vm.grid.get(&(14, 8, 1)).unwrap()));
+    vm.send_views();
+    let stats_after_return = vm.caches.view_pass.as_ref().unwrap().chunks.stats;
+    assert!(
+        stats_after_return.cross_pass_revalidations > stats_before_return.cross_pass_revalidations,
+        "returning to idle-retained clean chunk (1,0) must revalidate cross-pass without rebuilding"
+    );
+    assert_eq!(
+        stats_after_return.rebuilds,
+        stats_before_return.rebuilds + 1,
+        "only the 1 chunk where the returning mob landed may surgically patch (clean chunk must have 0 rebuilds)"
+    );
+    assert!(
+        stats_after_return.surgical_tile_reuses >= stats_before_return.surgical_tile_reuses + 50,
+        "returning mob chunk must surgically reuse untouched tiles instead of cold-rebuilding"
+    );
+
+    // 4. Visit room C at (72, 72) (chunk (4, 4)) so we now have 4 chunks:
+    //    oldest idle = (2, 2), newer idle = (0, 0) & (1, 0), active = (4, 4).
+    vm.clients[&client].out.clear_test_views();
+    vm.relocate(mob, Some(*vm.grid.get(&(72, 72, 1)).unwrap()));
+    vm.send_views();
+    assert_eq!(vm.caches.view_pass.as_ref().unwrap().chunks.len(), 4);
+
+    // 5. Soft chunk-count cap eviction: enforce soft_max_chunks = 3 -> oldest idle chunk (2, 2)
+    //    is evicted, active chunk (4, 4) and newer idle chunks (0, 0) & (1, 0) remain!
+    {
+        let pass = vm.caches.view_pass.as_mut().unwrap();
+        let budget = pass.budget.clone();
+        pass.chunks.evict_idle_for_test(
+            &budget,
+            chunk_fanout::IDLE_CHUNK_TTL_PASSES,
+            3,
+            chunk_fanout::SOFT_MAX_BUDGET_BYTES,
+        );
+        assert_eq!(pass.chunks.len(), 3, "soft_max_chunks=3 must evict oldest idle chunk only");
+    }
+
+    // Verify active chunk (4, 4) survived soft_max_chunks eviction (0 rebuilds on next view).
+    let reb_before_active = vm.caches.view_pass.as_ref().unwrap().chunks.stats.rebuilds;
+    vm.clients[&client].out.clear_test_views();
+    vm.send_views();
+    assert_eq!(
+        vm.caches.view_pass.as_ref().unwrap().chunks.stats.rebuilds,
+        reb_before_active,
+        "active chunk (4,4) must survive soft_max_chunks eviction"
+    );
+
+    // 6. Soft byte-budget pressure eviction: soft_max_bytes = 1 (and even soft_max_chunks = 0)
+    //    must evict remaining idle chunks (0, 0) & (1, 0) while NEVER evicting active chunk (4, 4)!
+    assert_eq!(vm.caches.view_pass.as_ref().unwrap().chunks.len(), 3);
+    {
+        let pass = vm.caches.view_pass.as_mut().unwrap();
+        let budget = pass.budget.clone();
+        assert!(budget.bytes.get() > 1);
+        pass.chunks.evict_idle_for_test(&budget, chunk_fanout::IDLE_CHUNK_TTL_PASSES, 0, 1);
+        assert_eq!(
+            pass.chunks.len(),
+            1,
+            "budget/count pressure must evict all idle chunks while never evicting active current-pass chunks"
+        );
+    }
+    let reb_after_pressure = vm.caches.view_pass.as_ref().unwrap().chunks.stats.rebuilds;
+    vm.clients[&client].out.clear_test_views();
+    vm.send_views();
+    assert_eq!(
+        vm.caches.view_pass.as_ref().unwrap().chunks.stats.rebuilds,
+        reb_after_pressure,
+        "active chunk (4,4) must remain cached with 0 rebuilds after budget pressure"
+    );
+
+    // 7. Real TTL expiry: warm (8, 8), move to (40, 40), advance IDLE_CHUNK_TTL_PASSES + 1
+    //    real passes -> idle chunk (0, 0) expires while active chunk (2, 2) stays!
+    vm.clients[&client].out.clear_test_views();
+    vm.relocate(mob, Some(*vm.grid.get(&(8, 8, 1)).unwrap()));
+    vm.send_views();
+    vm.clients[&client].out.clear_test_views();
+    vm.relocate(mob, Some(*vm.grid.get(&(40, 40, 1)).unwrap()));
+    vm.send_views();
+    assert!(vm.caches.view_pass.as_ref().unwrap().chunks.len() >= 2);
+    for _ in 0..=chunk_fanout::IDLE_CHUNK_TTL_PASSES {
+        vm.clients[&client].out.clear_test_views();
+        vm.send_views();
+    }
+    assert_eq!(
+        vm.caches.view_pass.as_ref().unwrap().chunks.len(),
+        1,
+        "idle chunk must expire once idle age exceeds IDLE_CHUNK_TTL_PASSES while active chunk stays"
+    );
+
+    chunk_fanout::set_test_chunk_fanout(None);
 }

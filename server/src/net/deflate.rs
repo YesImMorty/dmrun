@@ -4,6 +4,10 @@ use libz_sys as z;
 use std::io;
 use std::ptr::null_mut;
 
+/// Upper bound on retained per-socket scratch capacity; larger bursts shrink back
+/// down to `COMPRESSED_FRAGMENT` once flushed so a login/keyframe burst never pins RAM.
+const MAX_SCRATCH_CAPACITY: usize = 256 * 1024;
+
 /// zlib keeps a back-pointer to z_stream. The box stays at the same address
 /// from deflateInit2 through deflateEnd and is owned by one socket writer.
 pub(super) struct Encoder {
@@ -12,6 +16,9 @@ pub(super) struct Encoder {
     // zlib allocates its five working buffers at initialization and releases
     // them together at deflateEnd. Keep their pages adjacent on the writer.
     _arena: Box<Arena>,
+    // Persistent sync-flush output buffer reused across messages instead of
+    // allocating a fresh 4 KiB Vec per fragment inside the deflate loop.
+    scratch: Vec<u8>,
 }
 
 struct Arena {
@@ -83,6 +90,7 @@ impl Encoder {
             level: 4,
             stream,
             _arena: arena,
+            scratch: Vec::with_capacity(super::COMPRESSED_FRAGMENT),
         })
     }
 
@@ -111,22 +119,34 @@ impl Encoder {
         self.frames_bytes(text.as_bytes(), write)
     }
 
+    #[inline]
+    fn trim_scratch(&mut self) {
+        self.scratch.clear();
+        if self.scratch.capacity() > MAX_SCRATCH_CAPACITY {
+            self.scratch.shrink_to(super::COMPRESSED_FRAGMENT);
+        }
+    }
+
     pub(super) fn frames_bytes<E: From<io::Error>>(
         &mut self,
         data: &[u8],
         mut write: impl FnMut(Vec<u8>, bool, bool) -> Result<(), E>,
     ) -> Result<(), E> {
         let len = u32::try_from(data.len()).map_err(io::Error::other)?;
+        self.scratch.clear();
+        if self.scratch.capacity() < super::COMPRESSED_FRAGMENT {
+            self.scratch.reserve(super::COMPRESSED_FRAGMENT);
+        }
+        self.scratch.extend_from_slice(&len.to_be_bytes());
         self.stream.next_in = data.as_ptr().cast_mut();
         self.stream.avail_in = len;
-        let mut first = true;
         loop {
-            let mut bytes = Vec::with_capacity(super::COMPRESSED_FRAGMENT);
-            if first {
-                bytes.extend_from_slice(&len.to_be_bytes());
+            if self.scratch.len() == self.scratch.capacity() {
+                let grow = self.scratch.len().clamp(super::COMPRESSED_FRAGMENT, 64 * 1024);
+                self.scratch.reserve(grow);
             }
-            let spare = bytes.spare_capacity_mut();
-            let available = spare.len() as u32;
+            let spare = self.scratch.spare_capacity_mut();
+            let available = spare.len().min(u32::MAX as usize) as u32;
             self.stream.next_out = spare.as_mut_ptr().cast();
             self.stream.avail_out = available;
             // next_in is read-only and remains live until this function returns.
@@ -136,19 +156,33 @@ impl Encoder {
             self.stream.next_out = null_mut();
             if status != z::Z_OK {
                 self.stream.next_in = null_mut();
+                self.trim_scratch();
                 return Err(io::Error::other(format!("deflate: {status}")).into());
             }
             unsafe {
-                bytes.set_len(bytes.len() + n);
+                let new_len = self.scratch.len() + n;
+                self.scratch.set_len(new_len);
             }
-            let last = self.stream.avail_in == 0 && self.stream.avail_out != 0;
-            let result = write(bytes, first, last);
-            if last || result.is_err() {
-                self.stream.next_in = null_mut();
-                return result;
+            if self.stream.avail_in == 0 && self.stream.avail_out != 0 {
+                break;
             }
-            first = false;
         }
+        self.stream.next_in = null_mut();
+        let total = self.scratch.len();
+        let mut offset = 0usize;
+        let mut result = Ok(());
+        while offset < total {
+            let end = (offset + super::COMPRESSED_FRAGMENT).min(total);
+            let first = offset == 0;
+            let last = end == total;
+            result = write(self.scratch[offset..end].to_vec(), first, last);
+            if result.is_err() {
+                break;
+            }
+            offset = end;
+        }
+        self.trim_scratch();
+        result
     }
 }
 
@@ -229,5 +263,73 @@ mod tests {
         // Large payload >= 16 KiB uses fast level 1 even solo with zero backlog.
         enc.adapt(0, 1, 16_384);
         assert_eq!(enc.level, 1);
+    }
+
+    #[test]
+    fn scratch_buffer_reuses_allocation_and_shrinks_after_oversized_burst() {
+        use rand::{Rng, SeedableRng};
+
+        let mut enc = Encoder::new().unwrap();
+        let mut dec = Decompress::new(false);
+        let initial_ptr = enc.scratch.as_ptr();
+        let initial_cap = enc.scratch.capacity();
+        assert!(initial_cap >= super::super::COMPRESSED_FRAGMENT);
+
+        let mut roundtrip = |enc: &mut Encoder, payload: &[u8]| {
+            let mut wire = Vec::new();
+            let mut fragments = 0usize;
+            enc.frames_bytes(payload, |chunk, first, last| {
+                assert_eq!(first, fragments == 0);
+                if !last {
+                    assert_eq!(chunk.len(), super::super::COMPRESSED_FRAGMENT);
+                } else {
+                    assert!(!chunk.is_empty() && chunk.len() <= super::super::COMPRESSED_FRAGMENT);
+                }
+                wire.extend_from_slice(&chunk);
+                fragments += 1;
+                Ok::<_, io::Error>(())
+            })
+            .unwrap();
+            assert_eq!(u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize, payload.len());
+            assert!(wire.ends_with(&[0, 0, 255, 255]));
+            let mut out = Vec::with_capacity(payload.len() + 1);
+            dec.decompress_vec(&wire[4..], &mut out, FlushDecompress::Sync).unwrap();
+            assert_eq!(out, payload);
+        };
+
+        // Empty + consecutive small frames reuse the exact same scratch allocation.
+        roundtrip(&mut enc, b"");
+        for i in 0..32 {
+            let msg = format!(r#"{{"t":"view_delta","seq":{i},"atoms":[[1,2,3,0,"floor",0]]}}"#);
+            roundtrip(&mut enc, msg.as_bytes());
+        }
+        assert_eq!(enc.scratch.as_ptr(), initial_ptr, "small frames must reuse scratch buffer in place");
+        assert_eq!(enc.scratch.capacity(), initial_cap);
+
+        // Medium frame (~32 KiB incompressible) grows scratch <= MAX_SCRATCH_CAPACITY and keeps it warm.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let medium: Vec<u8> = (0..32 * 1024).map(|_| rng.random()).collect();
+        roundtrip(&mut enc, &medium);
+        let warm_cap = enc.scratch.capacity();
+        assert!(warm_cap > initial_cap && warm_cap <= MAX_SCRATCH_CAPACITY);
+        let warm_ptr = enc.scratch.as_ptr();
+        roundtrip(&mut enc, b"small after medium");
+        assert_eq!(enc.scratch.as_ptr(), warm_ptr, "warm scratch under cap should stay reusable");
+
+        // Oversized burst (> 256 KiB incompressible) streams cleanly and shrinks scratch back down.
+        let huge: Vec<u8> = (0..400 * 1024).map(|_| rng.random()).collect();
+        roundtrip(&mut enc, &huge);
+        assert!(
+            enc.scratch.capacity() <= MAX_SCRATCH_CAPACITY,
+            "oversized scratch capacity {} should shrink below cap {}",
+            enc.scratch.capacity(),
+            MAX_SCRATCH_CAPACITY
+        );
+
+        // Stream history remains intact after shrinking.
+        for i in 0..16 {
+            let msg = format!("post-burst-frame-{i}-{}", "abcde".repeat(20));
+            roundtrip(&mut enc, msg.as_bytes());
+        }
     }
 }

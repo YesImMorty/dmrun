@@ -24,6 +24,15 @@ use super::super::grid::{chunk_origin, CHUNK_SIZE};
 use super::*;
 
 const MAX_CHUNKS: usize = 2048;
+/// Retain untouched chunks for up to 30 s at 20 Hz so moving players walking back
+/// into recently visited rooms/departments reuse clean tiles instead of paying
+/// cold 16–18 chunk rebuild spikes.
+pub(super) const IDLE_CHUNK_TTL_PASSES: u64 = 600;
+/// Soft upper bound on retained chunk entries before oldest idle entries are evicted.
+pub(super) const SOFT_MAX_CHUNKS: usize = 512;
+/// Soft upper bound on cached row bytes (`64 MiB` of the `96 MiB` global cap)
+/// before oldest idle chunk entries are evicted.
+pub(super) const SOFT_MAX_BUDGET_BYTES: usize = rows::CACHE_BYTES * 2 / 3;
 const MAX_NON_FLAT_TILES_PER_CHUNK: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -101,10 +110,19 @@ pub(super) struct ChunkPayload {
     pub tile_ends: [[u32; CHUNK_SIZE]; CHUNK_SIZE],
     /// Immutable row-major handles across all populated non-multi tiles in this chunk.
     pub rows: Box<[Handle]>,
-    /// Lazily populated per-chunk index of `(ly, lx, ObjId)` for rows that are light
-    /// emitters (`light_power > 0`) or `Kind::Mob` (potential handheld lights),
-    /// keyed by `(global_light_rev, chunk_light_rev)` and shared across all viewers & ticks.
-    lights_cache: std::cell::RefCell<(u64, u64, Vec<(u8, u8, ObjId)>)>,
+    /// Bit `lx` of `perim_shifted_mask[ly]` is 1 iff populated non-multi tile `(lx, ly)`
+    /// contains at least one drawn `Kind::Obj` with a pixel shift `>= half tile` that
+    /// could project onto an adjacent viewport tile.
+    pub perim_shifted_mask: [u16; CHUNK_SIZE],
+    /// O(1) whole-chunk flag: `true` iff any bit in `perim_shifted_mask` is set.
+    pub has_any_perim_shifted: bool,
+    /// Pre-collected `(ly, lx, dx_tiles, dy_tiles)` for tiles in `perim_shifted_mask`.
+    /// Empty (zero heap allocation) on chunks with no shifted wall-mounted objects.
+    pub perim_shifts: Box<[(u8, u8, i16, i16)]>,
+    /// Lazily populated per-chunk pre-extracted `VisibleLight` descriptors (including
+    /// mob-carried directional flashlights), keyed by `(global_light_rev, chunk_light_rev)`
+    /// and shared across all viewers & movement steps.
+    lights_cache: std::cell::RefCell<(u64, u64, Vec<super::CachedChunkLight>)>,
 }
 
 impl ChunkPayload {
@@ -136,17 +154,26 @@ impl ChunkPayload {
         Some(&self.rows[start..end])
     }
 
-    /// Append every light-emitting or mob `ObjId` in this chunk whose tile bit is set in `used_mask`.
-    /// Scans `self.rows` at most once per `(global_light_rev, chunk_light_rev)` across all viewers.
-    pub fn collect_light_candidates(
+    /// Append pre-extracted `VisibleLight` descriptors from this chunk whose tile bit is
+    /// set in `used_mask` and whose world coordinate lies inside `[cx-rx..=cx+rx, cy-ry..=cy+ry]`.
+    /// Evaluates light vars at most once per `(global_light_rev, chunk_light_rev)` across all
+    /// viewers and tile steps instead of re-reading 6 DM vars per light on every movement step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_visible_lights(
         &self,
         vm: &Vm,
         ty_default_light: &mut Vec<(usize, bool)>,
         global_light_rev: u64,
         chunk_light_rev: u64,
         used_mask: &[u16; CHUNK_SIZE],
-        out: &mut Vec<ObjId>,
+        cx: i32,
+        cy: i32,
+        rx: i32,
+        ry: i32,
+        out: &mut Vec<(ObjId, i32, i32, f32, dmrun_protocol::binary_view::VisibleLight)>,
     ) {
+        let base_x = chunk_origin(self.key.cx);
+        let base_y = chunk_origin(self.key.cy);
         let mut cache = self.lights_cache.borrow_mut();
         if cache.0 != global_light_rev || cache.1 != chunk_light_rev {
             cache.2.clear();
@@ -157,22 +184,32 @@ impl ChunkPayload {
                     mask &= mask - 1;
                     let start = if lx == 0 { self.row_starts[ly] } else { self.tile_ends[ly][lx - 1] } as usize;
                     let end = self.tile_ends[ly][lx] as usize;
-                    for row in &self.rows[start..end] {
-                        if let Some(o) = vm.obj(row.id) {
-                            if o.kind == Kind::Mob || super::eval_obj_has_light_power(o, ty_default_light) {
-                                cache.2.push((ly as u8, lx as u8, row.id));
-                            }
-                        }
-                    }
+                    super::extract_tile_chunk_lights(
+                        vm,
+                        base_x + lx as i32,
+                        base_y + ly as i32,
+                        ly as u8,
+                        lx as u8,
+                        self.key.icon_size,
+                        &self.rows[start..end],
+                        ty_default_light,
+                        &mut cache.2,
+                    );
                 }
             }
             cache.0 = global_light_rev;
             cache.1 = chunk_light_rev;
         }
-        for &(ly, lx, id) in &cache.2 {
-            if (used_mask[usize::from(ly)] & (1u16 << lx)) != 0 {
-                out.push(id);
+        for entry in &cache.2 {
+            if (used_mask[usize::from(entry.ly)] & (1u16 << entry.lx)) == 0 {
+                continue;
             }
+            let wx = base_x + i32::from(entry.lx);
+            let wy = base_y + i32::from(entry.ly);
+            if (wx - cx).abs() > rx || (wy - cy).abs() > ry {
+                continue;
+            }
+            out.push((entry.owner_id, wx, wy, entry.score, entry.light.clone()));
         }
     }
 }
@@ -560,6 +597,7 @@ impl ChunkEntry {
         global_light_rev: u64,
         chunk_light_rev: u64,
         ty_default_light: &mut Vec<(usize, bool)>,
+        ty_default_pixel: &mut Vec<(usize, bool)>,
         budget: &Rc<Budget>,
         stats: &mut ChunkStats,
     ) {
@@ -731,8 +769,52 @@ impl ChunkEntry {
                 }
             }
 
-            // Incrementally preserve `lights_cache`: copy clean tile entries verbatim and
-            // scan only the dirty non-multi tiles in exact row-major `(ly, lx)` order.
+            // Incrementally update `perim_shifted_mask` and `perim_shifts`: copy clean tile
+            // entries verbatim and scan only the dirty non-multi tiles in row-major order.
+            let mut perim_shifted_mask = old_payload.perim_shifted_mask;
+            let mut perim_shifts_vec: Vec<(u8, u8, i16, i16)> = Vec::new();
+            {
+                let old_shifts = old_payload.perim_shifts.as_ref();
+                let mut old_idx = 0usize;
+                for &(dly, dlx, r0, r1) in &dirty_spans {
+                    let dkey = (dly, dlx);
+                    while old_idx < old_shifts.len()
+                        && (old_shifts[old_idx].0, old_shifts[old_idx].1) < dkey
+                    {
+                        perim_shifts_vec.push(old_shifts[old_idx]);
+                        old_idx += 1;
+                    }
+                    while old_idx < old_shifts.len()
+                        && (old_shifts[old_idx].0, old_shifts[old_idx].1) == dkey
+                    {
+                        old_idx += 1;
+                    }
+                    let ly_u = usize::from(dly);
+                    let bit = 1u16 << dlx;
+                    if (new_multi_mask[ly_u] & bit) == 0
+                        && super::scan_rows_perim_shifts(
+                            vm,
+                            &dirty_built_rows[r0..r1],
+                            key.icon_size,
+                            ty_default_pixel,
+                            dly,
+                            dlx,
+                            &mut perim_shifts_vec,
+                        )
+                    {
+                        perim_shifted_mask[ly_u] |= bit;
+                    } else {
+                        perim_shifted_mask[ly_u] &= !bit;
+                    }
+                }
+                if old_idx < old_shifts.len() {
+                    perim_shifts_vec.extend_from_slice(&old_shifts[old_idx..]);
+                }
+            }
+            let has_any_perim_shifted = !perim_shifts_vec.is_empty();
+
+            // Incrementally preserve pre-extracted `lights_cache`: copy clean tile descriptors
+            // verbatim and re-extract only the dirty non-multi tiles in row-major `(ly, lx)` order.
             let lights_cache = {
                 let old_cache = old_payload.lights_cache.borrow();
                 if global_light_rev != 0
@@ -745,26 +827,28 @@ impl ChunkEntry {
                     for &(dly, dlx, r0, r1) in &dirty_spans {
                         let dkey = (dly, dlx);
                         while old_idx < old_entries.len()
-                            && (old_entries[old_idx].0, old_entries[old_idx].1) < dkey
+                            && (old_entries[old_idx].ly, old_entries[old_idx].lx) < dkey
                         {
-                            merged.push(old_entries[old_idx]);
+                            merged.push(old_entries[old_idx].clone());
                             old_idx += 1;
                         }
                         while old_idx < old_entries.len()
-                            && (old_entries[old_idx].0, old_entries[old_idx].1) == dkey
+                            && (old_entries[old_idx].ly, old_entries[old_idx].lx) == dkey
                         {
                             old_idx += 1;
                         }
                         if (new_multi_mask[usize::from(dly)] & (1u16 << dlx)) == 0 {
-                            for row in &dirty_built_rows[r0..r1] {
-                                if let Some(o) = vm.obj(row.id) {
-                                    if o.kind == Kind::Mob
-                                        || super::eval_obj_has_light_power(o, ty_default_light)
-                                    {
-                                        merged.push((dly, dlx, row.id));
-                                    }
-                                }
-                            }
+                            super::extract_tile_chunk_lights(
+                                vm,
+                                base_x + i32::from(dlx),
+                                base_y + i32::from(dly),
+                                dly,
+                                dlx,
+                                key.icon_size,
+                                &dirty_built_rows[r0..r1],
+                                ty_default_light,
+                                &mut merged,
+                            );
                         }
                     }
                     if old_idx < old_entries.len() {
@@ -785,6 +869,9 @@ impl ChunkEntry {
                 row_starts,
                 tile_ends,
                 rows: rows_out.into_boxed_slice(),
+                perim_shifted_mask,
+                has_any_perim_shifted,
+                perim_shifts: perim_shifts_vec.into_boxed_slice(),
                 lights_cache,
             });
         }
@@ -945,19 +1032,134 @@ impl ChunkFanoutCache {
         self.pass = self.pass.checked_add(1).expect("chunk fanout pass overflow");
     }
 
-    /// Evict chunks untouched during the finished full tick pass and advance both counters.
-    pub fn clear(&mut self) {
+    /// Retain active current-pass chunks and recently idle chunks (up to `IDLE_CHUNK_TTL_PASSES`),
+    /// coalescing any idle entry whose `see_invisible` interval is now overlapped by a fresher
+    /// active entry in the same spatial bucket, and evicting the oldest idle chunks first when
+    /// `entry_count > SOFT_MAX_CHUNKS` or `budget.bytes > SOFT_MAX_BUDGET_BYTES`.
+    pub fn clear_with_budget(&mut self, budget: &Budget) {
+        self.clear_with_limits(budget, IDLE_CHUNK_TTL_PASSES, SOFT_MAX_CHUNKS, SOFT_MAX_BUDGET_BYTES);
+    }
+
+    pub(super) fn clear_with_limits(
+        &mut self,
+        budget: &Budget,
+        idle_ttl: u64,
+        soft_max_chunks: usize,
+        soft_max_bytes: usize,
+    ) {
         let finished_full = self.full_pass;
         let mut kept = 0usize;
         self.chunks.retain(|_, entries| {
-            entries.retain(|entry| entry.full_pass == finished_full);
+            if entries.len() == 1 {
+                let e = &entries[0];
+                let keep = e.full_pass == finished_full
+                    || finished_full.saturating_sub(e.full_pass) <= idle_ttl;
+                if keep {
+                    kept += 1;
+                    return true;
+                }
+                entries.clear();
+                return false;
+            }
+            let mut active_ranges: smallvec::SmallVec<[(f32, f32); 4]> = smallvec::SmallVec::new();
+            for e in entries.iter() {
+                if e.full_pass == finished_full {
+                    active_ranges.push((e.see_min, e.see_max_excl));
+                }
+            }
+            entries.retain(|entry| {
+                if entry.full_pass == finished_full {
+                    return true;
+                }
+                if finished_full.saturating_sub(entry.full_pass) > idle_ttl {
+                    return false;
+                }
+                // Evict stale idle intervals subsumed/overlapped by a current-pass entry
+                // so `see_invisible` splits still coalesce back immediately.
+                !active_ranges
+                    .iter()
+                    .any(|&(amin, amax)| entry.see_min < amax && amin < entry.see_max_excl)
+            });
             kept += entries.len();
             !entries.is_empty()
         });
         self.entry_count = kept;
+
+        if self.entry_count > soft_max_chunks || budget.bytes.get() > soft_max_bytes {
+            // Collect idle entries only (`entry.full_pass < finished_full`); never evict active
+            // current-pass entries. Evict oldest idle entries first until within both soft caps.
+            let mut idle: Vec<(u64, SpatialChunkKey, u32, u32)> = Vec::new();
+            for (&skey, entries) in &self.chunks {
+                for entry in entries {
+                    if entry.full_pass < finished_full {
+                        idle.push((
+                            entry.full_pass,
+                            skey,
+                            entry.see_min.to_bits(),
+                            entry.see_max_excl.to_bits(),
+                        ));
+                    }
+                }
+            }
+            idle.sort_unstable_by_key(|&(fp, ..)| fp);
+            for (idle_fp, skey, min_bits, max_bits) in idle {
+                if self.entry_count <= soft_max_chunks && budget.bytes.get() <= soft_max_bytes {
+                    break;
+                }
+                let mut remove_bucket = false;
+                if let Some(entries) = self.chunks.get_mut(&skey) {
+                    if let Some(pos) = entries.iter().position(|e| {
+                        e.full_pass == idle_fp
+                            && e.see_min.to_bits() == min_bits
+                            && e.see_max_excl.to_bits() == max_bits
+                    }) {
+                        entries.swap_remove(pos);
+                        self.entry_count -= 1;
+                    }
+                    remove_bucket = entries.is_empty();
+                }
+                if remove_bucket {
+                    self.chunks.remove(&skey);
+                }
+            }
+        }
+
         self.viewport_hints.clear();
         self.pass = self.pass.checked_add(1).expect("chunk fanout pass overflow");
         self.full_pass = self.full_pass.checked_add(1).expect("chunk fanout full_pass overflow");
+    }
+
+    #[cfg(test)]
+    pub(super) fn evict_idle_for_test(
+        &mut self,
+        budget: &Budget,
+        idle_ttl: u64,
+        soft_max_chunks: usize,
+        soft_max_bytes: usize,
+    ) {
+        self.full_pass = self.full_pass.saturating_sub(1);
+        self.clear_with_limits(budget, idle_ttl, soft_max_chunks, soft_max_bytes);
+    }
+
+    /// Borrow an already-validated current-pass `ChunkPayload` for `(z, cx, cy, locale, icon_size)`
+    /// matching `see` without populating any new tiles (used by O(1) perimeter shifted-object lookup).
+    #[inline]
+    pub fn current_pass_payload(
+        &self,
+        z: i32,
+        cx: i32,
+        cy: i32,
+        locale: Option<std::num::NonZeroU64>,
+        see: f32,
+        icon_size: (u16, u16),
+    ) -> Option<&ChunkPayload> {
+        let skey = SpatialChunkKey { z, cx, cy, locale, icon_size };
+        let pass = self.pass;
+        self.chunks
+            .get(&skey)?
+            .iter()
+            .find(|e| e.pass == pass && e.matches_see(see))
+            .map(|e| e.payload.as_ref())
     }
 
     #[allow(dead_code)]
@@ -991,6 +1193,7 @@ impl ChunkFanoutCache {
         global_light_rev: u64,
         chunk_light_rev: u64,
         ty_default_light: &mut Vec<(usize, bool)>,
+        ty_default_pixel: &mut Vec<(usize, bool)>,
         budget: &Rc<Budget>,
     ) -> Option<Rc<ChunkPayload>> {
         if mask_is_empty(&needed_mask) {
@@ -1073,6 +1276,7 @@ impl ChunkFanoutCache {
                                 global_light_rev,
                                 chunk_light_rev,
                                 ty_default_light,
+                                ty_default_pixel,
                                 budget,
                                 &mut self.stats,
                             );
@@ -1110,6 +1314,7 @@ impl ChunkFanoutCache {
             global_light_rev,
             chunk_light_rev,
             ty_default_light,
+            ty_default_pixel,
             budget,
             prev,
         );
@@ -1136,6 +1341,7 @@ impl ChunkFanoutCache {
         global_light_rev: u64,
         chunk_light_rev: u64,
         ty_default_light: &mut Vec<(usize, bool)>,
+        ty_default_pixel: &mut Vec<(usize, bool)>,
         budget: &Rc<Budget>,
         mut prev: Option<ChunkEntry>,
     ) -> ChunkEntry {
@@ -1149,7 +1355,7 @@ impl ChunkFanoutCache {
         let mut target_mask = if fill_all { [0xFFFF; CHUNK_SIZE] } else { needed_mask };
         if !fill_all {
             if let Some(ref old) = prev {
-                if old.full_pass == full_pass || old.full_pass.saturating_add(1) == full_pass {
+                if full_pass.saturating_sub(old.full_pass) <= IDLE_CHUNK_TTL_PASSES {
                     for ly in 0..CHUNK_SIZE {
                         target_mask[ly] |= old.payload.populated_mask[ly];
                     }
@@ -1324,6 +1530,61 @@ impl ChunkFanoutCache {
         }) {
             Rc::clone(&old.payload)
         } else {
+            // Build per-chunk perimeter shifted-object bitmask & shift list, copying clean
+            // reused tiles verbatim from `prev` and scanning only freshly built tiles.
+            let mut perim_shifted_mask = [0u16; CHUNK_SIZE];
+            let mut perim_shifts_vec: Vec<(u8, u8, i16, i16)> = Vec::new();
+            {
+                let old_shifts = prev.as_ref().map(|p| p.payload.perim_shifts.as_ref()).unwrap_or(&[]);
+                let old_has_any = prev.as_ref().is_some_and(|p| p.payload.has_any_perim_shifted);
+                let mut old_idx = 0usize;
+                for ly in 0..CHUNK_SIZE {
+                    let mut active = (reused_mask[ly] | built_non_multi_mask[ly]) & !multi_mask[ly];
+                    while active != 0 {
+                        let lx = active.trailing_zeros() as usize;
+                        let bit = 1u16 << lx;
+                        active &= active - 1;
+                        let key_pos = (ly as u8, lx as u8);
+                        if old_has_any {
+                            while old_idx < old_shifts.len()
+                                && (old_shifts[old_idx].0, old_shifts[old_idx].1) < key_pos
+                            {
+                                old_idx += 1;
+                            }
+                        }
+                        if (reused_mask[ly] & bit) != 0 {
+                            if old_has_any {
+                                let before = perim_shifts_vec.len();
+                                while old_idx < old_shifts.len()
+                                    && (old_shifts[old_idx].0, old_shifts[old_idx].1) == key_pos
+                                {
+                                    perim_shifts_vec.push(old_shifts[old_idx]);
+                                    old_idx += 1;
+                                }
+                                if perim_shifts_vec.len() > before {
+                                    perim_shifted_mask[ly] |= bit;
+                                }
+                            }
+                        } else {
+                            let start = if lx == 0 { row_starts[ly] } else { tile_ends[ly][lx - 1] } as usize;
+                            let end = tile_ends[ly][lx] as usize;
+                            if super::scan_rows_perim_shifts(
+                                vm,
+                                &rows_out[start..end],
+                                key.icon_size,
+                                ty_default_pixel,
+                                ly as u8,
+                                lx as u8,
+                                &mut perim_shifts_vec,
+                            ) {
+                                perim_shifted_mask[ly] |= bit;
+                            }
+                        }
+                    }
+                }
+            }
+            let has_any_perim_shifted = !perim_shifts_vec.is_empty();
+
             let lights_cache = prev
                 .as_ref()
                 .and_then(|old| {
@@ -1345,15 +1606,15 @@ impl ChunkFanoutCache {
                             active &= active - 1;
                             let key_pos = (ly as u8, lx as u8);
                             while old_idx < old_entries.len()
-                                && (old_entries[old_idx].0, old_entries[old_idx].1) < key_pos
+                                && (old_entries[old_idx].ly, old_entries[old_idx].lx) < key_pos
                             {
                                 old_idx += 1;
                             }
                             if (reused_mask[ly] & bit) != 0 {
                                 while old_idx < old_entries.len()
-                                    && (old_entries[old_idx].0, old_entries[old_idx].1) == key_pos
+                                    && (old_entries[old_idx].ly, old_entries[old_idx].lx) == key_pos
                                 {
-                                    merged.push(old_entries[old_idx]);
+                                    merged.push(old_entries[old_idx].clone());
                                     old_idx += 1;
                                 }
                             } else {
@@ -1363,15 +1624,17 @@ impl ChunkFanoutCache {
                                     tile_ends[ly][lx - 1]
                                 } as usize;
                                 let end = tile_ends[ly][lx] as usize;
-                                for row in &rows_out[start..end] {
-                                    if let Some(o) = vm.obj(row.id) {
-                                        if o.kind == Kind::Mob
-                                            || super::eval_obj_has_light_power(o, ty_default_light)
-                                        {
-                                            merged.push((ly as u8, lx as u8, row.id));
-                                        }
-                                    }
-                                }
+                                super::extract_tile_chunk_lights(
+                                    vm,
+                                    base_x + lx as i32,
+                                    base_y + ly as i32,
+                                    ly as u8,
+                                    lx as u8,
+                                    key.icon_size,
+                                    &rows_out[start..end],
+                                    ty_default_light,
+                                    &mut merged,
+                                );
                             }
                         }
                     }
@@ -1388,6 +1651,9 @@ impl ChunkFanoutCache {
                 row_starts,
                 tile_ends,
                 rows: rows_out.into_boxed_slice(),
+                perim_shifted_mask,
+                has_any_perim_shifted,
+                perim_shifts: perim_shifts_vec.into_boxed_slice(),
                 lights_cache,
             })
         };
