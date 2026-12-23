@@ -424,4 +424,36 @@ mod tests {
         assert_eq!(result.exit_code, 124);
         assert!(result.elapsed_ms < 5000);
     }
+
+    #[test]
+    fn studio_inspects_archive_with_include_inputs_without_error() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = File::create(dir.path().join("with_inputs.dmrec")).unwrap();
+        let header = br#"{"round_id":"r99","world_name":"SS13","map_name":"Meta","include_inputs":true}"#;
+        let seg_payload = br#"{"keyframe":true,"world_time_start":0,"ticks":[{"tick":0,"wt":0,"inputs":[{"t":100,"kind":"verb","mob_id":42,"verb":"drop"}]}]}"#;
+        let index = br#"{"total_ticks":10,"duration_ms":5000,"markers":[],"mobs":[{"id":42}]}"#;
+        // Flags = 1 (FLAG_FULL_WORLD); must stay within flags & !7 == 0.
+        file.write_all(b"DMRREC1\0\x01\0\0\0\x01\0\0\0").unwrap();
+        file.write_all(&(header.len() as u32).to_le_bytes()).unwrap();
+        file.write_all(header).unwrap();
+        for n in [0u32, 0u32, 0u32, 0u32, seg_payload.len() as u32, seg_payload.len() as u32] {
+            file.write_all(&n.to_le_bytes()).unwrap();
+        }
+        file.write_all(seg_payload).unwrap();
+        let idx_offset = file.stream_position().unwrap();
+        file.write_all(index).unwrap();
+        file.write_all(&idx_offset.to_le_bytes()).unwrap();
+        file.write_all(&(index.len() as u32).to_le_bytes()).unwrap();
+        file.write_all(INDEX_MAGIC).unwrap();
+        file.write_all(&[0; 32]).unwrap();
+
+        let listed = list(dir.path());
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].get("error").is_none(), "unexpected studio inspect error: {}", listed[0]);
+        assert_eq!(listed[0]["flags"], 1);
+        assert_eq!(listed[0]["round_id"], "r99");
+        assert_eq!(listed[0]["total_ticks"], 10);
+        assert_eq!(listed[0]["mobs_count"], 1);
+    }
 }

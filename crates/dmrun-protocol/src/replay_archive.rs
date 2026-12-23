@@ -757,4 +757,72 @@ mod tests {
         assert!(lr.index.get("z_levels").is_none());
         assert!(z_levels_from_json(&lr.index["z_levels"]).is_empty());
     }
+
+    #[test]
+    fn inputs_metadata_and_tick_payload_roundtrip_verify_and_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial_path = dir.path().join("inputs_roundtrip.dmrec.partial");
+        let recovered_path = dir.path().join("inputs_roundtrip.recovered.dmrec");
+        let sample_inputs = json!([
+            {"t": 500, "kind": "click", "mob_id": 101, "target_id": 501, "button": "right", "shift": false, "ctrl": false, "alt": false, "is_hud": false, "hud_name": "", "target_name": "supply crate"},
+            {"t": 600, "kind": "drag", "mob_id": 101, "from_id": 101, "to_id": 502},
+            {"t": 700, "kind": "tgui", "mob_id": 101, "window_id": "tgui-window-1", "interface": "CargoConsole", "action": "order"},
+            {"t": 800, "kind": "verb", "mob_id": 101, "verb": "swap_hand"}
+        ]);
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&partial_path)
+            .unwrap();
+        let mut w = ReplayArchiveWriter::new(
+            file,
+            FLAG_FULL_WORLD,
+            json!({
+                "round_id": "inputs-test-1",
+                "world_name": "TestWorld",
+                "map_name": "MetaStation",
+                "max_x": 32,
+                "max_y": 32,
+                "max_z": 1,
+                "icon_size": 32,
+                "tick_lag": 0.5,
+                "record_hz": 2,
+                "started_unix_ms": 1700000000000u64,
+                "ended_unix_ms": 0,
+                "include_inputs": true
+            }),
+        )
+        .unwrap();
+        w.write_segment(&json!({
+            "keyframe": true,
+            "world_time_start": 0.0,
+            "ticks": [{"tick": 0, "wt": 0.0, "chunks": [{"z": 1, "cx": 0, "cy": 0, "base": true, "rows": [[1, 1, 1, 0, "floor", {}]]}]}]
+        }))
+        .unwrap();
+        w.write_segment(&json!({
+            "keyframe": false,
+            "world_time_start": 5.0,
+            "ticks": [{"tick": 1, "wt": 5.0, "inputs": sample_inputs}]
+        }))
+        .unwrap();
+        w.finish(1700000001000).unwrap();
+
+        let mut reader = ReplayArchiveReader::new(File::open(&partial_path).unwrap()).unwrap();
+        reader.verify().unwrap();
+        assert_eq!(reader.flags & !7, 0);
+        assert_eq!(reader.header["include_inputs"], true);
+        let seg1 = reader.read_segment(1).unwrap();
+        assert_eq!(seg1["ticks"][0]["inputs"], sample_inputs);
+
+        // Recovery must preserve sealed segment payloads including `"inputs"` and header `"include_inputs"`.
+        let report = recover_archive(&partial_path, &recovered_path).unwrap();
+        assert_eq!(report.recovered_segments, 2);
+        let mut rec_reader = ReplayArchiveReader::new(File::open(&recovered_path).unwrap()).unwrap();
+        rec_reader.verify().unwrap();
+        assert_eq!(rec_reader.header["include_inputs"], true);
+        assert_eq!(rec_reader.read_segment(1).unwrap()["ticks"][0]["inputs"], sample_inputs);
+    }
 }

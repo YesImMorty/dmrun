@@ -339,6 +339,163 @@ impl Vm {
         Value::str("mapwindow.map")
     }
 
+    pub(super) fn replay_tick_ms(&self) -> u64 {
+        (self.time.max(0.0) * 100.0).round() as u64
+    }
+
+    fn replay_atom_name(&self, id: ObjId) -> String {
+        let Some(obj) = self.obj(id) else {
+            return String::new();
+        };
+        if let Some(Value::Text(t)) = obj.vars.get_sym(sym::NAME) {
+            let flat = t.flat();
+            if !flat.trim().is_empty() {
+                return flat.to_string();
+            }
+        }
+        self.type_path(obj.ty)
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    fn replay_parse_click_mods(
+        msg: &serde_json::Value,
+        raw_params: Option<&str>,
+    ) -> (&'static str, bool, bool, bool) {
+        let mut button = match msg["button"].as_str() {
+            Some("right") => "right",
+            Some("middle") => "middle",
+            _ => "left",
+        };
+        let mut shift = msg["shift"].as_bool() == Some(true);
+        let mut ctrl = msg["ctrl"].as_bool() == Some(true);
+        let mut alt = msg["alt"].as_bool() == Some(true);
+        if let Some(raw) = raw_params {
+            for part in raw.split([';', '&']) {
+                let Some((k, v)) = part.split_once('=') else {
+                    continue;
+                };
+                let k = k.trim();
+                let v = v.trim();
+                let truthy = !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false");
+                if k.eq_ignore_ascii_case("button") {
+                    if v.eq_ignore_ascii_case("right") {
+                        button = "right";
+                    } else if v.eq_ignore_ascii_case("middle") {
+                        button = "middle";
+                    } else if v.eq_ignore_ascii_case("left") {
+                        button = "left";
+                    }
+                } else if k.eq_ignore_ascii_case("right") && truthy {
+                    button = "right";
+                } else if k.eq_ignore_ascii_case("middle") && truthy {
+                    button = "middle";
+                } else if k.eq_ignore_ascii_case("shift") && truthy {
+                    shift = true;
+                } else if k.eq_ignore_ascii_case("ctrl") && truthy {
+                    ctrl = true;
+                } else if k.eq_ignore_ascii_case("alt") && truthy {
+                    alt = true;
+                }
+            }
+        }
+        (button, shift, ctrl, alt)
+    }
+
+    fn replay_extract_tgui_topic(
+        &self,
+        client: ObjId,
+        params: &Value,
+        hsrc: &Value,
+    ) -> Option<(String, String, String)> {
+        let Value::List(l) = params else {
+            return None;
+        };
+        let param_str = |key: &str| -> Option<String> {
+            let b = l.borrow();
+            match b.assoc.get(&Value::str(key).key())? {
+                Value::Text(t) => Some(t.flat().to_string()),
+                Value::Num(n) => Some(crate::text::fmt_num(*n)),
+                _ => None,
+            }
+        };
+        let obj_str_var = |id: ObjId, name: &str| -> Option<String> {
+            let o = self.obj(id)?;
+            let Value::Text(t) = o.vars.get(&self.syms, name)? else {
+                return None;
+            };
+            let s = t.flat();
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let lookup_client_tgui_interface = |win_id: &str| -> Option<String> {
+            if win_id.is_empty() {
+                return None;
+            }
+            let co = self.obj(client)?;
+            let Value::List(wins) = co.vars.get(&self.syms, "tgui_windows")? else {
+                return None;
+            };
+            let win_ref = wins.borrow().assoc.get(&Value::str(win_id).key())?.as_ref()?;
+            let win_obj = self.obj(win_ref)?;
+            let ui_ref = win_obj
+                .vars
+                .get(&self.syms, "locked_by")
+                .and_then(Value::as_ref)
+                .or_else(|| win_obj.vars.get(&self.syms, "active_ui").and_then(Value::as_ref))?;
+            obj_str_var(ui_ref, "interface")
+        };
+
+        let is_tgui_param = param_str("tgui").as_deref() == Some("1");
+        let hsrc_id = hsrc.as_ref();
+        let hsrc_is_tgui = hsrc_id.is_some_and(|id| {
+            self.obj(id)
+                .is_some_and(|o| self.type_path(o.ty).to_ascii_lowercase().contains("tgui"))
+        });
+        if !is_tgui_param && !hsrc_is_tgui {
+            return None;
+        }
+        let window_id = param_str("window_id").unwrap_or_default();
+        let action = if let Some(typ) = param_str("type") {
+            let t = typ.trim();
+            if let Some(rest) = t.strip_prefix("act/").or_else(|| t.strip_prefix("ACT/")) {
+                rest.to_owned()
+            } else if t.eq_ignore_ascii_case("action") {
+                let payload_raw = param_str("payload").unwrap_or_default();
+                if payload_raw.len() <= 4096 {
+                    serde_json::from_str::<serde_json::Value>(&payload_raw)
+                        .ok()
+                        .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_owned))
+                        .filter(|a| {
+                            !a.is_empty()
+                                && a.len() <= 64
+                                && a.bytes().all(|b| {
+                                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.')
+                                })
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            param_str("action").unwrap_or_default()
+        };
+        if action.is_empty() {
+            return None;
+        }
+        let interface = param_str("interface")
+            .filter(|s| !s.is_empty())
+            .or_else(|| hsrc_id.and_then(|id| obj_str_var(id, "interface")))
+            .or_else(|| lookup_client_tgui_interface(&window_id))
+            .unwrap_or_default();
+        Some((window_id, interface, action))
+    }
+
     /// Everything a client sends goes through here; treat it as hostile.
     pub fn handle_input(&mut self, client: ObjId, raw: &str) {
         if crate::replay::is_recording() {
@@ -441,6 +598,19 @@ impl Vm {
                     };
                     args.push((None, val));
                 }
+                if crate::replay_visual::capturing_inputs() {
+                    let first_arg = args.first().and_then(|(_, v)| match v {
+                        Value::Text(t) => Some(t.flat().to_string()),
+                        _ => None,
+                    });
+                    crate::replay_visual::record_input_verb(
+                        self.replay_tick_ms(),
+                        mob.0,
+                        &verb.proc,
+                        first_arg.as_deref(),
+                        None,
+                    );
+                }
                 (target, Some(verb.owner), verb.proc, args)
             }
             Some(kind @ ("cmd" | "command")) => 'arm: {
@@ -460,11 +630,21 @@ impl Vm {
                     .find_object_verb(mob, &verb)
                     .map(|(n, o)| (Value::Ref(mob), n, o))
                     .or_else(|| self.find_object_verb(client, &verb).map(|(n, o)| (Value::Ref(client), n, o)));
+                let raw_verb_cmd = verb.clone();
                 if found.is_none() {
                     // A command no verb understands goes to client.Command() when the game defines it.
                     let mut t = Some(client_ty);
                     while let Some(ty) = t {
                         if self.ty(ty).procs.get("Command").is_some_and(|p| p.value.iter().any(|v| self.active_proc(v).code.is_some())) {
+                            if crate::replay_visual::capturing_inputs() {
+                                crate::replay_visual::record_input_verb(
+                                    self.replay_tick_ms(),
+                                    mob.0,
+                                    &raw_verb_cmd,
+                                    (!text_arg.is_empty()).then_some(text_arg.as_str()),
+                                    None,
+                                );
+                            }
                             let line = if text_arg.is_empty() { verb.clone() } else { format!("{verb} {text_arg}") };
                             break 'arm (Value::Ref(client), None, "Command".to_string(), vec![(None, Value::str(&line))]);
                         }
@@ -477,6 +657,26 @@ impl Vm {
                     }
                     return;
                 };
+                if crate::replay_visual::capturing_inputs() {
+                    let first_arg = (!text_arg.is_empty()).then_some(text_arg.as_str());
+                    if crate::replay_visual::canonical_gameplay_verb(&raw_verb_cmd, first_arg).is_some() {
+                        crate::replay_visual::record_input_verb(
+                            self.replay_tick_ms(),
+                            mob.0,
+                            &raw_verb_cmd,
+                            first_arg,
+                            None,
+                        );
+                    } else {
+                        crate::replay_visual::record_input_verb(
+                            self.replay_tick_ms(),
+                            mob.0,
+                            &verb,
+                            first_arg,
+                            None,
+                        );
+                    }
+                }
                 let params = &self.active_proc(self.ty(owner).procs[verb.as_str()].value.last().unwrap()).parameters;
                 // Words of the command line; "quoted text" is one word.
                 let mut words: Vec<String> = Vec::new();
@@ -526,6 +726,28 @@ impl Vm {
                     "native_mouse_down" => "MouseDown",
                     _ => "MouseUp",
                 };
+                if crate::replay_visual::capturing_inputs()
+                    && matches!(kind, "native_click" | "native_dblclick")
+                {
+                    if let Some(target_id) = obj_opt {
+                        let (button, shift, ctrl, alt) = Self::replay_parse_click_mods(&msg, Some(&params));
+                        let is_hud = matches!(location, Value::Null);
+                        let target_name = self.replay_atom_name(target_id);
+                        let hud_name = if is_hud { target_name.as_str() } else { "" };
+                        crate::replay_visual::record_input_click(
+                            self.replay_tick_ms(),
+                            mob.0,
+                            target_id.0,
+                            button,
+                            shift,
+                            ctrl,
+                            alt,
+                            is_hud,
+                            hud_name,
+                            &target_name,
+                        );
+                    }
+                }
                 (
                     Value::Ref(client),
                     None,
@@ -616,6 +838,16 @@ impl Vm {
                 let over_ctrl = msg["over_control"].as_str().map(Value::str).unwrap_or(Value::Null);
                 let params = Self::resolve_native_params(&msg);
                 let proc_name = if kind == "native_mouse_drag" { "MouseDrag" } else { "MouseDrop" };
+                if kind == "native_mouse_drop" && crate::replay_visual::capturing_inputs() {
+                    if let (Some(from_id), Some(to_id)) = (src_opt, over_opt) {
+                        crate::replay_visual::record_input_drag(
+                            self.replay_tick_ms(),
+                            mob.0,
+                            from_id.0,
+                            to_id.0,
+                        );
+                    }
+                }
                 (
                     Value::Ref(client),
                     None,
@@ -634,10 +866,28 @@ impl Vm {
             Some("click") => {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
                 // Clicks require a visible atom or this client's own HUD.
-                let Some((object @ Value::Ref(_), location)) = self.mouse_target(client, mob, id) else { return };
+                let Some((object @ Value::Ref(target_id), location)) = self.mouse_target(client, mob, id) else { return };
                 let params = Self::mouse_params(&msg);
                 let control = Self::mouse_control(&msg);
                 let kind = if msg["double"].as_bool() == Some(true) { "DblClick" } else { "Click" };
+                if crate::replay_visual::capturing_inputs() {
+                    let (button, shift, ctrl, alt) = Self::replay_parse_click_mods(&msg, None);
+                    let is_hud = matches!(location, Value::Null);
+                    let target_name = self.replay_atom_name(target_id);
+                    let hud_name = if is_hud { target_name.as_str() } else { "" };
+                    crate::replay_visual::record_input_click(
+                        self.replay_tick_ms(),
+                        mob.0,
+                        target_id.0,
+                        button,
+                        shift,
+                        ctrl,
+                        alt,
+                        is_hud,
+                        hud_name,
+                        &target_name,
+                    );
+                }
                 (
                     Value::Ref(client),
                     None,
@@ -692,6 +942,16 @@ impl Vm {
                 }
                 let (name, args) = if kind == "mouse_drag" || kind == "mouse_drop" {
                     let Some((src, src_loc, src_ctrl)) = self.mouse_down.get(&client).cloned() else { return };
+                    if kind == "mouse_drop" && crate::replay_visual::capturing_inputs() {
+                        if let (Some(from_id), Some(to_id)) = (src.as_ref(), object.as_ref()) {
+                            crate::replay_visual::record_input_drag(
+                                self.replay_tick_ms(),
+                                mob.0,
+                                from_id.0,
+                                to_id.0,
+                            );
+                        }
+                    }
                     let name = if kind == "mouse_drag" { "MouseDrag" } else { "MouseDrop" };
                     (name, vec![src, object, src_loc, location, src_ctrl, control, Value::str(&params)])
                 } else {
@@ -735,6 +995,21 @@ impl Vm {
                 let id = ObjId(msg["id"].as_u64().unwrap_or(0) as u32);
                 if self.obj(id).is_none() || !self.clients.get(&client).is_some_and(|c| c.stat_ids.contains(&id)) {
                     return;
+                }
+                if crate::replay_visual::capturing_inputs() {
+                    let target_name = self.replay_atom_name(id);
+                    crate::replay_visual::record_input_click(
+                        self.replay_tick_ms(),
+                        mob.0,
+                        id.0,
+                        "left",
+                        false,
+                        false,
+                        false,
+                        false,
+                        "",
+                        &target_name,
+                    );
                 }
                 (Value::Ref(client), None, "Click".into(), vec![(None, Value::Ref(id)), (None, Value::Null), (None, Value::str("statwindow.stat")), (None, Value::str("left=1"))])
             }
@@ -836,6 +1111,19 @@ impl Vm {
                     }
                     _ => Value::Null,
                 };
+                if crate::replay_visual::capturing_inputs() {
+                    if let Some((window_id, interface, action)) =
+                        self.replay_extract_tgui_topic(client, &params, &hsrc)
+                    {
+                        crate::replay_visual::record_input_tgui(
+                            self.replay_tick_ms(),
+                            mob.0,
+                            &window_id,
+                            &interface,
+                            &action,
+                        );
+                    }
+                }
                 (Value::Ref(client), None, "Topic".into(), vec![(None, Value::str(query)), (None, params), (None, hsrc)])
             }
             Some("locale") => {

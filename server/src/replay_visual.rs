@@ -63,6 +63,8 @@ pub struct Config {
     pub include_chat: bool,
     #[serde(default = "default_true")]
     pub include_statpanel: bool,
+    #[serde(default)]
+    pub include_inputs: bool,
 }
 
 impl Default for Config {
@@ -79,6 +81,7 @@ impl Default for Config {
             include_admin_track: false,
             include_chat: true,
             include_statpanel: true,
+            include_inputs: false,
         }
     }
 }
@@ -98,6 +101,7 @@ pub struct ConfigPatch {
     pub include_admin_track: Option<bool>,
     pub include_chat: Option<bool>,
     pub include_statpanel: Option<bool>,
+    pub include_inputs: Option<bool>,
     /// When `enabled` is toggled live, start/stop active capture immediately (default true).
     pub apply_now: Option<bool>,
 }
@@ -122,12 +126,14 @@ static CONFIG_STATE: RwLock<Option<Config>> = RwLock::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static INCLUDE_CHAT: AtomicBool = AtomicBool::new(true);
 static INCLUDE_STATPANEL: AtomicBool = AtomicBool::new(true);
+static INCLUDE_INPUTS: AtomicBool = AtomicBool::new(false);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static CURRENT_TICKS: AtomicU64 = AtomicU64::new(0);
 static CURRENT_BYTES: AtomicU64 = AtomicU64::new(0);
 static CURRENT_STARTED_MS: AtomicU64 = AtomicU64::new(0);
 static CURRENT_CHAT_COUNT: AtomicU64 = AtomicU64::new(0);
 static CURRENT_STAT_COUNT: AtomicU64 = AtomicU64::new(0);
+static CURRENT_INPUT_COUNT: AtomicU64 = AtomicU64::new(0);
 static COMMANDS: Mutex<VecDeque<Command>> = Mutex::new(VecDeque::new());
 pub static DETERMINISTIC: AtomicBool = AtomicBool::new(false);
 
@@ -153,6 +159,17 @@ pub fn include_chat_enabled() -> bool {
 #[inline]
 pub fn include_statpanel_enabled() -> bool {
     INCLUDE_STATPANEL.load(Relaxed)
+}
+
+#[inline]
+pub fn include_inputs_enabled() -> bool {
+    INCLUDE_INPUTS.load(Relaxed)
+}
+
+/// Lock-free fast-path check before constructing any anonymous client input telemetry.
+#[inline]
+pub fn capturing_inputs() -> bool {
+    INCLUDE_INPUTS.load(Relaxed) && ACTIVE.load(Relaxed)
 }
 
 pub fn enqueue(cmd: Command) -> bool {
@@ -226,9 +243,13 @@ pub fn update_config(patch: ConfigPatch) -> Result<Config> {
     if let Some(stat) = patch.include_statpanel {
         cfg.include_statpanel = stat;
     }
+    if let Some(inputs) = patch.include_inputs {
+        cfg.include_inputs = inputs;
+    }
     validate_config(&cfg)?;
     INCLUDE_CHAT.store(cfg.include_chat, Release);
     INCLUDE_STATPANEL.store(cfg.include_statpanel, Release);
+    INCLUDE_INPUTS.store(cfg.include_inputs, Release);
     *guard = Some(cfg.clone());
     drop(guard);
 
@@ -347,6 +368,7 @@ pub fn status() -> Json {
         "duration_ms": duration_ms,
         "chat_count": CURRENT_CHAT_COUNT.load(Relaxed),
         "stat_snapshots": CURRENT_STAT_COUNT.load(Relaxed),
+        "input_count": CURRENT_INPUT_COUNT.load(Relaxed),
         "config": cfg.as_ref().map(|c| json!(c)),
         "storage": cfg.as_ref().map(storage_stats),
     })
@@ -492,6 +514,9 @@ pub fn configure(mut cfg: Config, args: &[String], root: &Path) -> Result<Config
     if let Some(stat) = env_bool("DMRUN_REPLAY_STATPANEL") {
         cfg.include_statpanel = stat;
     }
+    if let Some(inputs) = env_bool("DMRUN_REPLAY_INPUTS") {
+        cfg.include_inputs = inputs;
+    }
     if let Some(admin) = env_bool("DMRUN_REPLAY_ADMIN_TRACK") {
         cfg.include_admin_track = admin;
     }
@@ -507,6 +532,7 @@ pub fn configure(mut cfg: Config, args: &[String], root: &Path) -> Result<Config
     cfg.dir = root.join(cfg.dir);
     INCLUDE_CHAT.store(cfg.include_chat, Release);
     INCLUDE_STATPANEL.store(cfg.include_statpanel, Release);
+    INCLUDE_INPUTS.store(cfg.include_inputs, Release);
     if let Ok(mut guard) = CONFIG_STATE.write() {
         *guard = Some(cfg.clone());
     }
@@ -526,6 +552,7 @@ struct Sample {
     chunks: Vec<Chunk>,
     mobs: Vec<Json>,
     events: Vec<(&'static str, Json)>,
+    inputs: Vec<Json>,
     statpanels: Option<Json>,
     z_levels: Option<Vec<ReplayZLevelMeta>>,
 }
@@ -550,9 +577,12 @@ struct Capture {
     z_levels_maxz: i32,
 }
 
+const MAX_INPUTS_PER_SAMPLE: usize = 512;
+
 thread_local! {
     static CAP: RefCell<Option<Capture>> = const { RefCell::new(None) };
     static EVENTS: RefCell<Vec<(&'static str, Json)>> = const { RefCell::new(Vec::new()) };
+    static INPUTS: RefCell<Vec<Json>> = const { RefCell::new(Vec::new()) };
     static CHAT_DEDUP: RefCell<HashSet<(bool, String)>> = RefCell::new(HashSet::new());
     static LAST_STAT_KEY: RefCell<String> = const { RefCell::new(String::new()) };
     static LATEST_STAT: RefCell<Option<Json>> = const { RefCell::new(None) };
@@ -616,6 +646,255 @@ pub fn event(kind: &'static str, value: Json) {
 
 fn marker(kind: &str, label: &str) {
     event("markers", json!({"kind":kind,"label":label,"vis":"public"}));
+}
+
+fn sanitize_input_text(raw: &str, max_chars: usize) -> String {
+    let stripped = crate::text::strip_markers(raw);
+    stripped
+        .chars()
+        .filter(|&c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn is_sensitive_ui_or_admin(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "browseroutput" | "statbrowser" | "tgui_say" | "tooltip" | "chat" | "ahelp" | "asay" | "msay"
+    ) || lower.contains("admin")
+        || lower.contains("ahelp")
+        || lower.contains("ticket")
+        || lower.contains("mentor")
+        || lower.contains("tgui_say")
+        || lower.contains("browseroutput")
+        || lower.contains("statbrowser")
+        || lower.contains("sdql")
+        || lower.contains("view_var")
+        || lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("ban_")
+        || lower.contains("_ban")
+        || lower == "ban"
+        || lower == "vv"
+        || lower == "debug"
+}
+
+fn is_internal_tgui_lifecycle_action(action: &str) -> bool {
+    let lower = action.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "ready"
+                | "ping"
+                | "ping/reply"
+                | "log"
+                | "resize"
+                | "drag"
+                | "update"
+                | "focus"
+                | "blur"
+                | "set-tab"
+                | "update-verbs"
+                | "open"
+                | "close"
+        )
+        || lower.starts_with("asset/")
+        || lower.starts_with("stat/")
+        || lower.starts_with("chat/")
+}
+
+/// Strictly allowlist and canonicalize discrete gameplay verbs/hotkeys.
+/// Never records chat (`say`/`whisper`/`ooc`/`me`), admin commands, movement keys,
+/// or arbitrary user-supplied strings.
+pub fn canonical_gameplay_verb(verb_raw: &str, first_arg: Option<&str>) -> Option<&'static str> {
+    let norm: String = verb_raw
+        .trim()
+        .chars()
+        .take(64)
+        .map(|c| match c {
+            '-' | ' ' => '_',
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect();
+    if norm == "keydown" || norm == "key_down" {
+        let key = first_arg?
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | ' '))
+            .to_ascii_lowercase();
+        return match key.as_str() {
+            "q" => Some("drop"),
+            "x" => Some("swap_hand"),
+            "r" => Some("throw"),
+            "z" => Some("wield"),
+            "4" | "1" | "f" => Some("toggle_combat"),
+            "b" => Some("resist"),
+            "e" => Some("equip"),
+            "c" => Some("rest"),
+            _ => None,
+        };
+    }
+    match norm.as_str() {
+        "drop" | "drop_item" | "drop_active_hand" | "put_down" => Some("drop"),
+        "swap" | "swap_hand" | "swap_hands" | "switch_hand" => Some("swap_hand"),
+        "throw" | "throw_mode" | "toggle_throw" | "toggle_throw_mode" => Some("throw"),
+        "toggle_combat"
+        | "combat"
+        | "combat_mode"
+        | "toggle_combat_mode"
+        | "enable_combat_mode"
+        | "disable_combat_mode"
+        | "a_intent"
+        | "change_intent" => Some("toggle_combat"),
+        "wield"
+        | "activate_held"
+        | "activate_held_object"
+        | "use_held"
+        | "use_hand"
+        | "activate_in_hand"
+        | "mode" => Some("wield"),
+        "resist" => Some("resist"),
+        "rest" | "toggle_rest" | "lay_down" => Some("rest"),
+        "equip" | "quick_equip" => Some("equip"),
+        "stop_pulling" | "stop_pull" => Some("stop_pulling"),
+        "pull" => Some("pull"),
+        "pickup" | "pick_up" => Some("pickup"),
+        "reload" => Some("reload"),
+        "point" => Some("point"),
+        "examine" => Some("examine"),
+        _ => None,
+    }
+}
+
+fn push_input(item: Json) {
+    INPUTS.with_borrow_mut(|q| {
+        if q.len() < MAX_INPUTS_PER_SAMPLE {
+            q.push(item);
+            CURRENT_INPUT_COUNT.fetch_add(1, Relaxed);
+        } else {
+            DROPPED.fetch_add(1, Relaxed);
+        }
+    });
+}
+
+/// Record an anonymous client click event keyed solely by ephemeral in-round `mob_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_input_click(
+    tick_ms: u64,
+    mob_id: u32,
+    target_id: u32,
+    button: &str,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    is_hud: bool,
+    hud_name: &str,
+    target_name: &str,
+) {
+    if !capturing_inputs() || !recording() {
+        return;
+    }
+    let btn = match button {
+        "right" => "right",
+        "middle" => "middle",
+        _ => "left",
+    };
+    let clean_target = sanitize_input_text(target_name, 64);
+    let clean_hud = if is_hud {
+        sanitize_input_text(hud_name, 64)
+    } else {
+        String::new()
+    };
+    push_input(json!({
+        "t": tick_ms,
+        "kind": "click",
+        "mob_id": mob_id,
+        "target_id": target_id,
+        "button": btn,
+        "shift": shift,
+        "ctrl": ctrl,
+        "alt": alt,
+        "is_hud": is_hud,
+        "hud_name": clean_hud,
+        "target_name": clean_target,
+    }));
+}
+
+/// Record an anonymous client drag-drop event (`MouseDrop`) keyed solely by `mob_id`.
+pub fn record_input_drag(tick_ms: u64, mob_id: u32, from_id: u32, to_id: u32) {
+    if !capturing_inputs() || !recording() {
+        return;
+    }
+    push_input(json!({
+        "t": tick_ms,
+        "kind": "drag",
+        "mob_id": mob_id,
+        "from_id": from_id,
+        "to_id": to_id,
+    }));
+}
+
+/// Record an anonymous TGUI gameplay action without dumping arbitrary/private payload text.
+pub fn record_input_tgui(
+    tick_ms: u64,
+    mob_id: u32,
+    window_id: &str,
+    interface: &str,
+    action: &str,
+) {
+    if !capturing_inputs() || !recording() {
+        return;
+    }
+    let clean_win = sanitize_input_text(window_id, 64);
+    let clean_iface = sanitize_input_text(interface, 64);
+    let clean_action = sanitize_input_text(action, 64);
+    if is_internal_tgui_lifecycle_action(&clean_action)
+        || is_sensitive_ui_or_admin(&clean_win)
+        || is_sensitive_ui_or_admin(&clean_iface)
+        || is_sensitive_ui_or_admin(&clean_action)
+    {
+        return;
+    }
+    push_input(json!({
+        "t": tick_ms,
+        "kind": "tgui",
+        "mob_id": mob_id,
+        "window_id": clean_win,
+        "interface": clean_iface,
+        "action": clean_action,
+    }));
+}
+
+/// Record an anonymous allowlisted discrete gameplay verb/hotkey keyed solely by `mob_id`.
+pub fn record_input_verb(
+    tick_ms: u64,
+    mob_id: u32,
+    verb_raw: &str,
+    first_arg: Option<&str>,
+    target_id: Option<u32>,
+) {
+    if !capturing_inputs() || !recording() {
+        return;
+    }
+    let Some(canonical) = canonical_gameplay_verb(verb_raw, first_arg) else {
+        return;
+    };
+    let mut item = json!({
+        "t": tick_ms,
+        "kind": "verb",
+        "mob_id": mob_id,
+        "verb": canonical,
+    });
+    if let Some(tid) = target_id {
+        item["target_id"] = tid.into();
+    }
+    push_input(item);
 }
 
 fn is_raw_tgui_ipc_payload(text: &str) -> bool {
@@ -1217,6 +1496,9 @@ fn start(vm: &mut Vm) -> Result<()> {
         "include_chat": cfg.include_chat,
         "include_statpanel": cfg.include_statpanel,
     });
+    if cfg.include_inputs {
+        header["include_inputs"] = Json::Bool(true);
+    }
     if !initial_z_levels.is_empty() {
         let zl_json = Json::Array(z_levels_to_json(&initial_z_levels));
         if serde_json::to_vec(&zl_json).is_ok_and(|b| b.len() <= 512 * 1024) {
@@ -1246,10 +1528,13 @@ fn start(vm: &mut Vm) -> Result<()> {
     CURRENT_STARTED_MS.store(started_ms, Relaxed);
     CURRENT_CHAT_COUNT.store(0, Relaxed);
     CURRENT_STAT_COUNT.store(0, Relaxed);
+    CURRENT_INPUT_COUNT.store(0, Relaxed);
     LAST_STAT_KEY.with_borrow_mut(|s| s.clear());
     LATEST_STAT.set(None);
     PENDING_STAT.set(None);
     CHAT_DEDUP.with_borrow_mut(|s| s.clear());
+    INPUTS.with_borrow_mut(|q| q.clear());
+    INCLUDE_INPUTS.store(cfg.include_inputs, Release);
     let io = thread::Builder::new()
         .name("dmrun-replay-io".into())
         .spawn(move || {
@@ -1598,6 +1883,10 @@ fn start(vm: &mut Vm) -> Result<()> {
                                         raw_buf.extend_from_slice(b",\"statpanels\":");
                                         serde_json::to_writer(&mut raw_buf, stat)?;
                                     }
+                                    if !sample.inputs.is_empty() {
+                                        raw_buf.extend_from_slice(b",\"inputs\":");
+                                        serde_json::to_writer(&mut raw_buf, &sample.inputs)?;
+                                    }
                                     for (k, list) in &grouped {
                                         write!(raw_buf, ",\"{k}\":")?;
                                         serde_json::to_writer(&mut raw_buf, list)?;
@@ -1693,6 +1982,10 @@ fn start(vm: &mut Vm) -> Result<()> {
                             if let Some(stat) = sample.statpanels.as_ref() {
                                 tick_buf.extend_from_slice(b",\"statpanels\":");
                                 serde_json::to_writer(&mut tick_buf, stat)?;
+                            }
+                            if !sample.inputs.is_empty() {
+                                tick_buf.extend_from_slice(b",\"inputs\":");
+                                serde_json::to_writer(&mut tick_buf, &sample.inputs)?;
                             }
                             for (k, list) in &grouped {
                                 write!(tick_buf, ",\"{k}\":")?;
@@ -2429,6 +2722,12 @@ fn sample(vm: &mut Vm, finishing: bool) {
         };
         let captured_z_levels_now = sampled_z_levels.is_some();
         CHAT_DEDUP.with_borrow_mut(|s| s.clear());
+        let inputs = if cfg.include_inputs {
+            INPUTS.take()
+        } else {
+            INPUTS.with_borrow_mut(|q| q.clear());
+            Vec::new()
+        };
         let frame = Sample {
             key,
             prune_empty: large_map,
@@ -2437,6 +2736,7 @@ fn sample(vm: &mut Vm, finishing: bool) {
             chunks,
             mobs,
             events: EVENTS.take(),
+            inputs,
             statpanels,
             z_levels: sampled_z_levels,
         };
@@ -2457,10 +2757,22 @@ fn sample(vm: &mut Vm, finishing: bool) {
                     c.key = vm.time + 10. * cfg.keyframe_secs as f32;
                 }
             }
-            Err(mpsc::TrySendError::Full(f)) => {
+            Err(mpsc::TrySendError::Full(mut f)) => {
                 c.queued.fetch_sub(1, Relaxed);
                 DROPPED.fetch_add(1, Relaxed);
                 EVENTS.set(f.events);
+                if !f.inputs.is_empty() {
+                    INPUTS.with_borrow_mut(|cur| {
+                        let extra = std::mem::take(cur);
+                        f.inputs.extend(extra);
+                        if f.inputs.len() > MAX_INPUTS_PER_SAMPLE {
+                            let overflow = f.inputs.len() - MAX_INPUTS_PER_SAMPLE;
+                            f.inputs.drain(..overflow);
+                            DROPPED.fetch_add(overflow as u64, Relaxed);
+                        }
+                        *cur = f.inputs;
+                    });
+                }
                 if let Some(s) = f.statpanels {
                     PENDING_STAT.set(Some(s));
                 }
@@ -2493,6 +2805,7 @@ fn stop(vm: &mut Vm) {
     sample(vm, true);
     let c = CAP.take().unwrap();
     EVENTS.take();
+    INPUTS.take();
     CHAT_DEDUP.with_borrow_mut(|s| s.clear());
     ORIGINS.with_borrow_mut(|m| m.clear());
     drop(c.tx);
@@ -3131,5 +3444,338 @@ var/global/datum/controller/subsystem/mapping/SSmapping
             .filter_map(|v| v.get(4).and_then(Json::as_str).map(str::to_owned))
             .collect();
         assert!(names_after.iter().any(|n| n == "power cable"), "exposed pipe (invisibility=0) must be captured: {names_after:?}");
+    }
+
+    #[test]
+    fn canonical_gameplay_verb_allowlist_blocks_chat_and_admin() {
+        // Allowed discrete gameplay verbs & TG KeyDown hotkeys
+        assert_eq!(canonical_gameplay_verb("drop", None), Some("drop"));
+        assert_eq!(canonical_gameplay_verb("Drop-Item", None), Some("drop"));
+        assert_eq!(canonical_gameplay_verb("swap_hand", None), Some("swap_hand"));
+        assert_eq!(canonical_gameplay_verb("Swap-Hands", None), Some("swap_hand"));
+        assert_eq!(canonical_gameplay_verb("throw_mode", None), Some("throw"));
+        assert_eq!(canonical_gameplay_verb("toggle-combat", None), Some("toggle_combat"));
+        assert_eq!(canonical_gameplay_verb("wield", None), Some("wield"));
+        assert_eq!(canonical_gameplay_verb("activate_held_object", None), Some("wield"));
+        assert_eq!(canonical_gameplay_verb("resist", None), Some("resist"));
+        assert_eq!(canonical_gameplay_verb("KeyDown", Some("\"Q\"")), Some("drop"));
+        assert_eq!(canonical_gameplay_verb("KeyDown", Some("\"X\"")), Some("swap_hand"));
+        assert_eq!(canonical_gameplay_verb("KeyDown", Some("\"R\"")), Some("throw"));
+        assert_eq!(canonical_gameplay_verb("KeyDown", Some("\"Z\"")), Some("wield"));
+        assert_eq!(canonical_gameplay_verb("KeyDown", Some("\"4\"")), Some("toggle_combat"));
+        assert_eq!(canonical_gameplay_verb("KeyDown", Some("\"1\"")), Some("toggle_combat"));
+        assert_eq!(canonical_gameplay_verb("KeyDown", Some("\"B\"")), Some("resist"));
+
+        // Strictly blocked chat, admin, movement, and unknown commands (ZERO PII)
+        for blocked in [
+            ("say", Some("hello secret")),
+            ("whisper", Some("secret password")),
+            ("me", Some("emotes")),
+            ("ooc", Some("private ooc")),
+            ("looc", Some("local ooc")),
+            ("asay", Some("admin chat")),
+            ("msay", Some("mentor chat")),
+            ("ahelp", Some("help me")),
+            ("adminpm", Some("secret")),
+            ("ban", Some("player")),
+            ("login", Some("hunter2")),
+            ("KeyUp", Some("\"Q\"")),
+            ("KeyDown", Some("\"W\"")),
+            ("KeyDown", Some("\"T\"")),
+            ("KeyDown", Some("\"F8\"")),
+        ] {
+            assert_eq!(
+                canonical_gameplay_verb(blocked.0, blocked.1),
+                None,
+                "command {:?} must never be recorded in anonymous inputs",
+                blocked
+            );
+        }
+    }
+
+    #[test]
+    fn input_telemetry_opt_in_default_off_and_anonymous_roundtrip() {
+        let _guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("inputs_replay.dme");
+        let src = r#"
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+	mob = /mob/player_hero
+/obj/wrench
+	name = "wrench"
+	icon = 't.dmi'
+	icon_state = "wrench"
+/obj/supply_crate
+	name = "supply crate"
+	icon = 't.dmi'
+	icon_state = "crate_closed"
+/obj/hud_spell
+	name = "Fireball Spell"
+	icon = 't.dmi'
+	icon_state = "fireball"
+	screen_loc = "NORTH-1,WEST+1"
+/datum/tgui_mock
+	var/interface = "CargoConsole"
+/mob/player_hero
+	name = "Jane Engineer"
+	icon = 't.dmi'
+	icon_state = "hero"
+	verb/drop()
+		return
+	verb/swap_hand()
+		return
+	verb/resist()
+		return
+	verb/say(msg as text)
+		return
+	verb/ooc(msg as text)
+		return
+	verb/ahelp(msg as text)
+		return
+/client
+	var/datum/tgui_mock/mock_ui
+	verb/KeyDown(k as text)
+		return
+	Topic(href, href_list, hsrc)
+		return
+/mob/player_hero/Login()
+	..()
+	loc = locate(5, 5, 1)
+/world/New()
+	..()
+	new /obj/wrench(locate(6, 5, 1))
+	new /obj/supply_crate(locate(5, 6, 1))
+"#;
+        fs::write(&dme, src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let client = vm.connect(
+            &crate::net::Login {
+                key: "SecretPlayerCkey42".into(),
+                locale: "en".into(),
+                token: String::new(),
+                cid: String::new(),
+                address: "203.0.113.77".into(),
+                view_delta: false,
+            },
+            crate::net::WsOut::from_channel(tx),
+        );
+        let mob = vm.client_mob(client).expect("mob");
+        let wrench = vm.world_by_kind[Kind::Obj as usize]
+            .iter()
+            .find(|&id| vm.obj(id).is_some_and(|o| vm.type_path(o.ty) == "/obj/wrench"))
+            .expect("wrench");
+        let crate_obj = vm.world_by_kind[Kind::Obj as usize]
+            .iter()
+            .find(|&id| vm.obj(id).is_some_and(|o| vm.type_path(o.ty) == "/obj/supply_crate"))
+            .expect("crate");
+        let hud_ty = vm.tree.find("/obj/hud_spell").unwrap().index();
+        let hud_spell = vm.create(hud_ty, vec![], Value::Null).unwrap();
+        vm.set_var(
+            &Value::Ref(client),
+            "screen",
+            Value::list(vec![Value::Ref(hud_spell)]),
+        )
+        .unwrap();
+        let ui_ty = vm.tree.find("/datum/tgui_mock").unwrap().index();
+        let ui_id = vm.create(ui_ty, vec![], Value::Null).unwrap();
+        vm.set_var(&Value::Ref(client), "mock_ui", Value::Ref(ui_id))
+            .unwrap();
+        vm.tick();
+
+        let prev_cfg = CONFIG_STATE.read().unwrap().clone();
+        let prev_env = std::env::var_os("DMRUN_REPLAY_INPUTS");
+
+        // 1. Default OFF (env unset): zero `"include_inputs"` in header and zero `"inputs"` in ticks.
+        std::env::remove_var("DMRUN_REPLAY_INPUTS");
+        let dir_off = dir.path().join("replays_off");
+        let cfg_off = configure(
+            Config {
+                enabled: true,
+                mode: "visual".into(),
+                dir: dir_off.clone(),
+                record_hz: 2,
+                ..Config::default()
+            },
+            &[],
+            dir.path(),
+        )
+        .unwrap();
+        assert!(!cfg_off.include_inputs);
+        assert!(!include_inputs_enabled());
+        begin(&mut vm).unwrap();
+        assert!(!capturing_inputs());
+        vm.time = 5.0;
+        vm.tick_count = 1;
+        vm.handle_input(client, &json!({"t": "click", "id": wrench.0, "button": "left"}).to_string());
+        vm.handle_input(client, &json!({"t": "command", "text": "drop"}).to_string());
+        tick(&mut vm);
+        finish(&mut vm).unwrap();
+
+        let off_archive = fs::read_dir(&dir_off)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .expect("off archive");
+        let mut off_reader = ReplayArchiveReader::new(File::open(&off_archive).unwrap()).unwrap();
+        off_reader.verify().unwrap();
+        assert!(off_reader.header.get("include_inputs").is_none());
+        let seg_count = off_reader.index["segments"].as_array().unwrap().len();
+        for sid in 0..seg_count {
+            let body = off_reader.read_segment(sid as u32).unwrap();
+            for t in body["ticks"].as_array().unwrap() {
+                assert!(t.get("inputs").is_none(), "inputs must not be written when opt-in is OFF");
+            }
+        }
+
+        // 2. Opt-in ON via `DMRUN_REPLAY_INPUTS=1`: captures exact anonymous click/drag/tgui/verb inputs.
+        std::env::set_var("DMRUN_REPLAY_INPUTS", "1");
+        let dir_on = dir.path().join("replays_on");
+        let cfg_on = configure(
+            Config {
+                enabled: true,
+                mode: "visual".into(),
+                dir: dir_on.clone(),
+                record_hz: 2,
+                ..Config::default()
+            },
+            &[],
+            dir.path(),
+        )
+        .unwrap();
+        assert!(cfg_on.include_inputs);
+        assert!(include_inputs_enabled());
+        begin(&mut vm).unwrap();
+        assert!(capturing_inputs());
+
+        vm.time = 12.0;
+        vm.tick_count = 2;
+        // World clicks (left, right, shift, ctrl, alt)
+        vm.handle_input(client, &json!({"t": "click", "id": wrench.0, "button": "left"}).to_string());
+        vm.handle_input(client, &json!({"t": "click", "id": crate_obj.0, "button": "right"}).to_string());
+        vm.handle_input(client, &json!({"t": "click", "id": crate_obj.0, "button": "left", "shift": true}).to_string());
+        vm.handle_input(client, &json!({"t": "click", "id": crate_obj.0, "button": "left", "ctrl": true}).to_string());
+        vm.handle_input(client, &json!({"t": "click", "id": crate_obj.0, "button": "left", "alt": true}).to_string());
+        // HUD click
+        vm.handle_input(client, &json!({"t": "click", "id": hud_spell.0, "button": "left"}).to_string());
+        // Drag-drop (self -> crate)
+        vm.handle_input(client, &json!({"t": "mouse_down", "id": mob.0, "button": "left"}).to_string());
+        vm.handle_input(client, &json!({"t": "mouse_drop", "id": crate_obj.0, "button": "left"}).to_string());
+        // TGUI gameplay act (with secret payload that MUST NOT be dumped) + filtered lifecycle/chat/admin topics
+        let ui_ref = format!("[0x{:x}]", ui_id.0);
+        vm.handle_input(
+            client,
+            &json!({"t": "topic", "href": format!("?tgui=1&src={ui_ref}&window_id=tgui-window-1&type=act/order&payload=%7B%22secret%22%3A%22do_not_log%22%7D")}).to_string(),
+        );
+        vm.handle_input(
+            client,
+            &json!({"t": "topic", "href": "?tgui=1&window_id=tgui-window-1&type=ready"}).to_string(),
+        );
+        vm.handle_input(
+            client,
+            &json!({"t": "topic", "href": "?tgui=1&window_id=tgui_say&type=act/submit&payload=%7B%22text%22%3A%22private_chat%22%7D"}).to_string(),
+        );
+        vm.handle_input(
+            client,
+            &json!({"t": "topic", "href": "?tgui=1&window_id=admin_panel&type=act/ban"}).to_string(),
+        );
+        // Discrete gameplay verbs + hotkeys AND forbidden chat/admin/movement commands
+        vm.handle_input(client, &json!({"t": "command", "text": "drop"}).to_string());
+        vm.handle_input(client, &json!({"t": "cmd", "verb": "swap_hand"}).to_string());
+        vm.handle_input(client, &json!({"t": "command", "text": "KeyDown \"R\""}).to_string());
+        vm.handle_input(client, &json!({"t": "command", "text": "KeyDown \"Z\""}).to_string());
+        vm.handle_input(client, &json!({"t": "command", "text": "KeyDown \"4\""}).to_string());
+        vm.handle_input(client, &json!({"t": "command", "text": "resist"}).to_string());
+        vm.handle_input(client, &json!({"t": "command", "text": "say super secret chat password"}).to_string());
+        vm.handle_input(client, &json!({"t": "command", "text": "ooc private ooc leak"}).to_string());
+        vm.handle_input(client, &json!({"t": "command", "text": "ahelp admin leak"}).to_string());
+        vm.handle_input(client, &json!({"t": "command", "text": "KeyDown \"W\""}).to_string());
+        vm.handle_input(client, &json!({"t": "command", "text": "KeyDown \"F8\""}).to_string());
+
+        tick(&mut vm);
+        finish(&mut vm).unwrap();
+
+        let on_archive = fs::read_dir(&dir_on)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("dmrec"))
+            .expect("on archive");
+        let mut on_reader = ReplayArchiveReader::new(File::open(&on_archive).unwrap()).unwrap();
+        on_reader.verify().unwrap();
+        assert_eq!(on_reader.flags & !7, 0, "must never set unknown DMRREC1 flag bits");
+        assert_eq!(on_reader.header["include_inputs"], true);
+
+        let mut all_inputs: Vec<Json> = Vec::new();
+        let on_segs = on_reader.index["segments"].as_array().unwrap().len();
+        for sid in 0..on_segs {
+            let body = on_reader.read_segment(sid as u32).unwrap();
+            for t in body["ticks"].as_array().unwrap() {
+                if let Some(arr) = t.get("inputs").and_then(Json::as_array) {
+                    all_inputs.extend(arr.iter().cloned());
+                }
+            }
+        }
+
+        // Verify all expected anonymous events were captured with exact schema
+        assert!(all_inputs.iter().any(|e| e["kind"] == "click" && e["mob_id"] == mob.0 && e["target_id"] == wrench.0 && e["button"] == "left" && e["is_hud"] == false && e["target_name"] == "wrench"));
+        assert!(all_inputs.iter().any(|e| e["kind"] == "click" && e["target_id"] == crate_obj.0 && e["button"] == "right" && e["target_name"] == "supply crate"));
+        assert!(all_inputs.iter().any(|e| e["kind"] == "click" && e["target_id"] == crate_obj.0 && e["shift"] == true));
+        assert!(all_inputs.iter().any(|e| e["kind"] == "click" && e["target_id"] == crate_obj.0 && e["ctrl"] == true));
+        assert!(all_inputs.iter().any(|e| e["kind"] == "click" && e["target_id"] == crate_obj.0 && e["alt"] == true));
+        assert!(all_inputs.iter().any(|e| e["kind"] == "click" && e["target_id"] == hud_spell.0 && e["is_hud"] == true && e["hud_name"] == "Fireball Spell"));
+        assert!(all_inputs.iter().any(|e| e["kind"] == "drag" && e["mob_id"] == mob.0 && e["from_id"] == mob.0 && e["to_id"] == crate_obj.0));
+        assert!(
+            all_inputs.iter().any(|e| e["kind"] == "tgui"
+                && e["mob_id"] == mob.0
+                && e["window_id"] == "tgui-window-1"
+                && e["interface"] == "CargoConsole"
+                && e["action"] == "order"),
+            "missing expected tgui event in {all_inputs:?}"
+        );
+        for expected_verb in ["drop", "swap_hand", "throw", "wield", "toggle_combat", "resist"] {
+            assert!(
+                all_inputs.iter().any(|e| e["kind"] == "verb" && e["mob_id"] == mob.0 && e["verb"] == expected_verb),
+                "missing expected verb '{expected_verb}' in {all_inputs:?}"
+            );
+        }
+        assert_eq!(all_inputs.len(), 14, "expected exactly 14 clean gameplay inputs (6 clicks + 1 drag + 1 tgui + 6 verbs), got {all_inputs:?}");
+
+        // ZERO PII / ZERO private command or payload leakage check
+        let serialized_inputs = serde_json::to_string(&all_inputs).unwrap();
+        for forbidden in [
+            "SecretPlayerCkey42",
+            "203.0.113.77",
+            "do_not_log",
+            "private_chat",
+            "tgui_say",
+            "admin_panel",
+            "super secret",
+            "ooc",
+            "ahelp",
+            "ready",
+            "F8",
+        ] {
+            assert!(
+                !serialized_inputs.contains(forbidden),
+                "forbidden/PII token '{forbidden}' leaked into recorded inputs: {serialized_inputs}"
+            );
+        }
+
+        // Restore global env & config cleanly
+        match prev_env {
+            Some(v) => std::env::set_var("DMRUN_REPLAY_INPUTS", v),
+            None => std::env::remove_var("DMRUN_REPLAY_INPUTS"),
+        }
+        INCLUDE_INPUTS.store(false, Release);
+        *CONFIG_STATE.write().unwrap() = prev_cfg;
     }
 }

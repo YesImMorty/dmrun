@@ -117,6 +117,8 @@ pub struct InstanceConfig {
     pub replay_include_chat: bool,
     #[serde(default = "default_true")]
     pub replay_include_statpanel: bool,
+    #[serde(default)]
+    pub replay_include_inputs: bool,
     #[serde(default = "default_replay_hz")]
     pub replay_record_hz: u32,
     #[serde(default = "default_replay_keyframe_secs")]
@@ -389,6 +391,8 @@ pub struct CreateInstanceRequest {
     #[serde(default)]
     pub replay_include_statpanel: Option<bool>,
     #[serde(default)]
+    pub replay_include_inputs: Option<bool>,
+    #[serde(default)]
     pub replay_record_hz: Option<u32>,
     #[serde(default)]
     pub replay_keyframe_secs: Option<u32>,
@@ -457,6 +461,7 @@ pub struct UpdateInstanceRequest {
     pub replay_publish: Option<bool>,
     pub replay_include_chat: Option<bool>,
     pub replay_include_statpanel: Option<bool>,
+    pub replay_include_inputs: Option<bool>,
     pub replay_record_hz: Option<u32>,
     pub replay_keyframe_secs: Option<u32>,
     pub replay_max_disk_mib: Option<u64>,
@@ -830,6 +835,7 @@ impl Store {
             replay_publish: req.replay_publish.unwrap_or(true),
             replay_include_chat: req.replay_include_chat.unwrap_or(true),
             replay_include_statpanel: req.replay_include_statpanel.unwrap_or(true),
+            replay_include_inputs: req.replay_include_inputs.unwrap_or(false),
             replay_record_hz: req
                 .replay_record_hz
                 .unwrap_or_else(default_replay_hz)
@@ -997,6 +1003,9 @@ impl Store {
         }
         if let Some(v) = patch.replay_include_statpanel {
             rec.config.replay_include_statpanel = v;
+        }
+        if let Some(v) = patch.replay_include_inputs {
+            rec.config.replay_include_inputs = v;
         }
         if let Some(v) = patch.replay_record_hz {
             rec.config.replay_record_hz = v.clamp(1, 100);

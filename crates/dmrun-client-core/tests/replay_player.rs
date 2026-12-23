@@ -487,3 +487,87 @@ fn header_and_seek_index_roundtrip_optional_z_levels_backwards_compat() {
     let parsed_idx = parse_seek_index(&rich_idx_bytes).unwrap();
     assert_eq!(parsed_idx.z_levels, z_levels);
 }
+
+#[test]
+fn replay_player_ignores_include_inputs_header_and_tick_inputs_harmlessly() {
+    let hdr_json = serde_json::to_vec(&json!({
+        "round_id": "inputs-compat-1",
+        "world_name": "World",
+        "map_name": "Station",
+        "max_x": 64,
+        "max_y": 64,
+        "max_z": 1,
+        "icon_size": 32,
+        "tick_lag": 0.5,
+        "record_hz": 2,
+        "started_unix_ms": 1700000000000u64,
+        "ended_unix_ms": 1700000002000u64,
+        "asset_base_url": "/icons",
+        "asset_hash": "abc",
+        "include_inputs": true
+    }))
+    .unwrap();
+    let mut file = b"DMRREC1\0".to_vec();
+    for n in [1u32, FLAG_FULL_WORLD, hdr_json.len() as u32] {
+        file.extend(n.to_le_bytes());
+    }
+    file.extend(&hdr_json);
+
+    let seg_start = file.len();
+    let raw_seg = serde_json::to_vec(&json!({
+        "keyframe": true,
+        "world_time_start": 0.0,
+        "ticks": [
+            {
+                "tick": 0,
+                "wt": 0.0,
+                "chunks": [{"z": 1, "cx": 0, "cy": 0, "base": true, "rows": [[10, 4, 5, 1, "wrench", {}]]}],
+                "mobs": [{"id": 101, "name": "Alice", "key": "alice", "x": 4, "y": 5, "z": 1}],
+                "inputs": [
+                    {"t": 100, "kind": "click", "mob_id": 101, "target_id": 10, "button": "left", "shift": false, "ctrl": false, "alt": false, "is_hud": false, "hud_name": "", "target_name": "wrench"},
+                    {"t": 200, "kind": "drag", "mob_id": 101, "from_id": 101, "to_id": 10},
+                    {"t": 300, "kind": "tgui", "mob_id": 101, "window_id": "tgui-window-1", "interface": "CargoConsole", "action": "order"},
+                    {"t": 400, "kind": "verb", "mob_id": 101, "verb": "drop"}
+                ]
+            },
+            {
+                "tick": 1,
+                "wt": 5.0,
+                "inputs": [
+                    {"t": 500, "kind": "click", "mob_id": 101, "target_id": 77001, "button": "left", "shift": false, "ctrl": false, "alt": false, "is_hud": true, "hud_name": "Fireball Spell", "target_name": "Fireball Spell"}
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    for v in [0u32, 0u32, 0u32, 1u32, raw_seg.len() as u32, raw_seg.len() as u32] {
+        file.extend(v.to_le_bytes());
+    }
+    file.extend(&raw_seg);
+    let seg_end = file.len();
+
+    let idx_bytes = serde_json::to_vec(&json!({
+        "segments": [entry(0, 0, 1, true, seg_start, seg_end - seg_start)],
+        "markers": [],
+        "mobs": [{"id": 101, "name": "Alice", "key": "alice", "x": 4, "y": 5, "z": 1}],
+        "total_ticks": 1,
+        "duration_ms": 2000
+    }))
+    .unwrap();
+    file.extend(&idx_bytes);
+    file.extend((seg_end as u64).to_le_bytes());
+    file.extend((idx_bytes.len() as u32).to_le_bytes());
+    file.extend(b"DMRIDX1\0");
+    file.extend([7u8; 32]);
+
+    let mut player = ReplayPlayer::open_verified(&file, |_| [7u8; 32]).unwrap();
+    assert_eq!(player.header.round_id, "inputs-compat-1");
+    player
+        .load_segment_bytes(0, &file[seg_start..seg_end], |_, _| unreachable!())
+        .unwrap();
+    player.seek_tick(1).unwrap();
+    let vp = player.world.slice_viewport(4, 5, 1, 7, 7, Some(101), false);
+    assert_eq!(vp.tick, 1);
+    assert_eq!(vp.atoms.len(), 1);
+    assert_eq!(vp.atoms[0][0], 10);
+}

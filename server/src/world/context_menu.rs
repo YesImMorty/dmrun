@@ -361,6 +361,15 @@ impl Vm {
             return;
         };
         let Some((owner, index)) = self.find_proc(v.owner, &v.name) else { return };
+        if crate::replay_visual::capturing_inputs() {
+            crate::replay_visual::record_input_verb(
+                self.replay_tick_ms(),
+                mob.0,
+                &v.name,
+                None,
+                Some(id.0),
+            );
+        }
         self.top_level(move |vm| {
             let params = &vm.active_proc(&vm.ty(owner).procs[v.name.as_str()].value[index]).parameters;
             let mut args: Vec<_> = v.argument.into_iter().map(Value::Ref).collect();

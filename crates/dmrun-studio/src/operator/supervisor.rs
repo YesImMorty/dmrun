@@ -1143,6 +1143,9 @@ pub fn build_run_command(
     cmd.env("DMRUN_REPLAY_PUBLISH", if config.replay_publish { "1" } else { "0" });
     cmd.env("DMRUN_REPLAY_CHAT", if config.replay_include_chat { "1" } else { "0" });
     cmd.env("DMRUN_REPLAY_STATPANEL", if config.replay_include_statpanel { "1" } else { "0" });
+    if config.replay_include_inputs {
+        cmd.env("DMRUN_REPLAY_INPUTS", "1");
+    }
     cmd.env("DMRUN_REPLAY_HZ", config.replay_record_hz.clamp(1, 100).to_string());
     cmd.env("DMRUN_REPLAY_KEYFRAME_SECS", config.replay_keyframe_secs.max(1).to_string());
     cmd.env("DMRUN_REPLAY_MAX_DISK_MIB", config.replay_max_disk_mib.to_string());
@@ -1616,6 +1619,7 @@ mod tests {
             replay_publish: true,
             replay_include_chat: true,
             replay_include_statpanel: true,
+            replay_include_inputs: false,
             replay_record_hz: 5,
             replay_keyframe_secs: 15,
             replay_max_disk_mib: 4096,
@@ -1678,5 +1682,20 @@ mod tests {
         assert_eq!(envs.get("DMRUN_ADMIN_TOKEN").map(String::as_str), Some("adm-secret"));
         assert_eq!(envs.get("DMRUN_HUB_PUBLIC_KEY").map(String::as_str), Some("abc123"));
         assert_eq!(envs.get("CUSTOM_VAR").map(String::as_str), Some("42"));
+        assert_eq!(envs.get("DMRUN_REPLAY_INPUTS"), None);
+
+        let mut opt_in_cfg = cfg;
+        opt_in_cfg.replay_include_inputs = true;
+        let cmd_in = build_run_command(Path::new("/usr/bin/dmrun"), Path::new("/srv/nova"), &opt_in_cfg);
+        let envs_in: HashMap<String, String> = cmd_in
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(envs_in.get("DMRUN_REPLAY_INPUTS").map(String::as_str), Some("1"));
     }
 }
