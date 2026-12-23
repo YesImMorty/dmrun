@@ -9,6 +9,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATOMIC_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Default effective FPS cap applied on software/CPU adapters (Windows DX12 WARP, Mesa
+/// llvmpipe/Lavapipe, SwiftShader) when `render.max_fps == 0` so multi-threaded software
+/// rasterization does not burn 6–8 CPU cores rendering redundant 60–165 Hz frames.
+pub const SOFTWARE_ADAPTER_DEFAULT_MAX_FPS: u32 = 30;
+
+/// Resolve effective FPS cap for the active GPU adapter:
+/// - Explicit user caps (`max_fps > 0`) are always preserved.
+/// - On software/CPU adapters, `max_fps == 0` defaults to [`SOFTWARE_ADAPTER_DEFAULT_MAX_FPS`] (30 FPS).
+/// - On hardware GPUs, `max_fps == 0` stays `0` (follow display VSync / uncapped).
+#[inline]
+pub const fn effective_max_fps(max_fps: u32, is_software_adapter: bool) -> u32 {
+    if max_fps > 0 {
+        max_fps
+    } else if is_software_adapter {
+        SOFTWARE_ADAPTER_DEFAULT_MAX_FPS
+    } else {
+        0
+    }
+}
+
 /// Saved station entry displayed in Discover & Favorites.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FavoriteServer {
@@ -712,6 +732,44 @@ impl AppConfig {
         self.render.vsync = true;
         self.render.max_fps = 0;
         true
+    }
+
+    /// Runtime low-CPU auto-tuning for software/CPU adapters (DX12 WARP, llvmpipe, Lavapipe,
+    /// SwiftShader). Disables 2D Radiance Cascades GI (unless explicitly forced via CLI
+    /// `--radiance-cascades`) and heavy blur/bloom/post-processing passes in memory so software
+    /// fallback stays responsive without overwriting explicit `max_fps` overrides or saved
+    /// hardware GPU profiles.
+    pub fn auto_tune_for_software_adapter(&mut self, force_radiance_cascades: bool) -> bool {
+        let mut changed = false;
+        if !force_radiance_cascades && self.render.radiance_cascades {
+            self.render.radiance_cascades = false;
+            changed = true;
+        }
+        if !self.render.reduce_plane_filters {
+            self.render.reduce_plane_filters = true;
+            changed = true;
+        }
+        if self.render.bloom != crate::render::Bloom::Off {
+            self.render.bloom = crate::render::Bloom::Off;
+            changed = true;
+        }
+        if self.render.volumetric_beams {
+            self.render.volumetric_beams = false;
+            changed = true;
+        }
+        if self.render.fog_of_war {
+            self.render.fog_of_war = false;
+            changed = true;
+        }
+        if self.render.anti_aliasing != crate::render::AntiAliasing::Off {
+            self.render.anti_aliasing = crate::render::AntiAliasing::Off;
+            changed = true;
+        }
+        if self.render.resolution_scale > 1.0 {
+            self.render.resolution_scale = 1.0;
+            changed = true;
+        }
+        changed
     }
 
     /// Persist only window geometry (`window_size`, `side_pane_width`) on exit by merging into
@@ -1688,6 +1746,48 @@ mod tests {
         assert!(!low_cfg.auto_tune_for_low_vram_v5(GpuMemoryTier::Low));
         assert_eq!(low_cfg.render.preset, GraphicsPreset::High);
         assert!(!low_cfg.render.reduce_plane_filters);
+    }
+
+    #[test]
+    fn software_adapter_auto_tune_caps_default_fps_and_disables_rc_unless_forced() {
+        use crate::render::{AntiAliasing, Bloom, GraphicsPreset};
+
+        // Effective FPS cap defaults to 30 FPS when max_fps == 0 on software adapters,
+        // preserves 0 on hardware GPUs, and always respects explicit user overrides.
+        assert_eq!(effective_max_fps(0, true), SOFTWARE_ADAPTER_DEFAULT_MAX_FPS);
+        assert_eq!(effective_max_fps(0, true), 30);
+        assert_eq!(effective_max_fps(0, false), 0);
+        assert_eq!(effective_max_fps(60, true), 60);
+        assert_eq!(effective_max_fps(20, true), 20);
+        assert_eq!(effective_max_fps(120, false), 120);
+
+        // Software auto-tune disables Radiance Cascades + heavy bloom/blur/AA/FoW by default.
+        let mut cfg = AppConfig::default();
+        cfg.render.apply_preset(GraphicsPreset::Ultra);
+        cfg.render.resolution_scale = 1.5;
+        cfg.render.max_fps = 45;
+        assert!(cfg.render.radiance_cascades);
+        assert_ne!(cfg.render.bloom, Bloom::Off);
+        assert!(cfg.auto_tune_for_software_adapter(false));
+        assert!(!cfg.render.radiance_cascades);
+        assert!(cfg.render.reduce_plane_filters);
+        assert_eq!(cfg.render.bloom, Bloom::Off);
+        assert!(!cfg.render.volumetric_beams);
+        assert!(!cfg.render.fog_of_war);
+        assert_eq!(cfg.render.anti_aliasing, AntiAliasing::Off);
+        assert_eq!(cfg.render.resolution_scale, 1.0);
+        // Explicit user FPS cap is never overwritten.
+        assert_eq!(cfg.render.max_fps, 45);
+        // Second call is a no-op once already tuned.
+        assert!(!cfg.auto_tune_for_software_adapter(false));
+
+        // Explicit CLI `--radiance-cascades` keeps Radiance Cascades enabled even on software GPU.
+        let mut forced = AppConfig::default();
+        forced.render.apply_preset(GraphicsPreset::Ultra);
+        assert!(forced.auto_tune_for_software_adapter(true));
+        assert!(forced.render.radiance_cascades);
+        assert_eq!(forced.render.bloom, Bloom::Off);
+        assert!(forced.render.reduce_plane_filters);
     }
 
     #[test]

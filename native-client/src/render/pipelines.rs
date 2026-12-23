@@ -127,6 +127,29 @@ impl WgpuCompositor {
         label: &str,
         entry: &str,
     ) -> wgpu::RenderPipeline {
+        let disk_cache = crate::render::pipeline::pipeline_cache_for_device(device);
+        let pipe = Self::create_post_pipeline_with_cache(
+            device,
+            post_layout,
+            shader,
+            label,
+            entry,
+            disk_cache.as_ref().map(|c| c.wgpu_cache()),
+        );
+        if let Some(c) = disk_cache.as_ref() {
+            c.persist_async();
+        }
+        pipe
+    }
+
+    fn create_post_pipeline_with_cache(
+        device: &wgpu::Device,
+        post_layout: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        label: &str,
+        entry: &str,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::RenderPipeline {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(post_layout),
@@ -153,7 +176,7 @@ impl WgpuCompositor {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
-            cache: None,
+            cache: pipeline_cache,
         })
     }
 
@@ -165,6 +188,7 @@ impl WgpuCompositor {
         if self.transformed_relay_pipelines[pipe_idx].is_some() {
             return;
         }
+        let disk_cache = crate::render::pipeline::pipeline_cache_for_device(device);
         let blend = Self::BLEND_STATES[pipe_idx];
         self.transformed_relay_pipelines[pipe_idx] = Some(device.create_render_pipeline(
             &wgpu::RenderPipelineDescriptor {
@@ -193,15 +217,19 @@ impl WgpuCompositor {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
-                cache: None,
+                cache: disk_cache.as_ref().map(|c| c.wgpu_cache()),
             },
         ));
+        if let Some(c) = disk_cache.as_ref() {
+            c.persist_async();
+        }
     }
 
     pub(super) fn ensure_color_filter_pipeline(&mut self, device: &wgpu::Device) {
         if self.color_filter_pipeline.is_some() {
             return;
         }
+        let disk_cache = crate::render::pipeline::pipeline_cache_for_device(device);
         self.color_filter_pipeline = Some(device.create_render_pipeline(
             &wgpu::RenderPipelineDescriptor {
                 label: Some("color_filter_pipeline"),
@@ -229,9 +257,12 @@ impl WgpuCompositor {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
-                cache: None,
+                cache: disk_cache.as_ref().map(|c| c.wgpu_cache()),
             },
         ));
+        if let Some(c) = disk_cache.as_ref() {
+            c.persist_async();
+        }
     }
 
     pub(super) fn ensure_fog_vis_pipeline(&mut self, device: &wgpu::Device) {
@@ -266,6 +297,7 @@ impl WgpuCompositor {
         if self.present_pipelines.contains_key(&surface_format) {
             return;
         }
+        let disk_cache = crate::render::pipeline::pipeline_cache_for_device(device);
         let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("present_stage_pipeline"),
             layout: Some(&self.post_layout),
@@ -292,9 +324,12 @@ impl WgpuCompositor {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
-            cache: None,
+            cache: disk_cache.as_ref().map(|c| c.wgpu_cache()),
         });
         self.present_pipelines.insert(surface_format, pipe);
+        if let Some(c) = disk_cache.as_ref() {
+            c.persist_async();
+        }
     }
 
     /// Pre-compile interactive Frame #1 presentation & plane-clear pipelines (used on the
@@ -307,46 +342,51 @@ impl WgpuCompositor {
     ) {
         self.ensure_present_pipeline(device, surface_format);
         self.ensure_clear_transparent_pipeline_entry(device);
+        crate::render::pipeline::persist_pipeline_cache_for_device(device);
     }
 
     fn ensure_clear_transparent_pipeline_entry(&mut self, device: &wgpu::Device) {
-        self.world_pipelines
-            .entry("fs_clear_transparent")
-            .or_insert_with(|| {
-                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("dmrun_clear_transparent_layout"),
-                    bind_group_layouts: &[],
-                    push_constant_ranges: &[],
-                });
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("dmrun_clear_transparent_pipeline"),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &self.shader_module,
-                        entry_point: Some("vs_quad"),
-                        buffers: &[],
-                        compilation_options: Default::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &self.shader_module,
-                        entry_point: Some("fs_clear_transparent"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: TARGET_FORMAT,
-                            blend: Some(wgpu::BlendState::REPLACE),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: Default::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleStrip,
-                        ..Default::default()
-                    },
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                    cache: None,
-                })
-            });
+        if self.world_pipelines.contains_key("fs_clear_transparent") {
+            return;
+        }
+        let disk_cache = crate::render::pipeline::pipeline_cache_for_device(device);
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("dmrun_clear_transparent_layout"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("dmrun_clear_transparent_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader_module,
+                entry_point: Some("vs_quad"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader_module,
+                entry_point: Some("fs_clear_transparent"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: TARGET_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: disk_cache.as_ref().map(|c| c.wgpu_cache()),
+        });
+        self.world_pipelines.insert("fs_clear_transparent", pipe);
+        if let Some(c) = disk_cache.as_ref() {
+            c.persist_async();
+        }
     }
 
     pub(super) fn ensure_blur_pipeline(&mut self, device: &wgpu::Device) {
@@ -598,6 +638,7 @@ impl WgpuCompositor {
         if should_abort() {
             return None;
         }
+        crate::render::pipeline::persist_pipeline_cache_for_device(device);
         Some(comp)
     }
 
@@ -804,6 +845,8 @@ impl WgpuCompositor {
         });
 
         let blend_states = Self::BLEND_STATES;
+        let disk_cache = crate::render::pipeline::pipeline_cache_for_device(device);
+        let pipeline_cache = disk_cache.as_ref().map(|c| c.wgpu_cache());
 
         let mut atlas_pipelines_vec = Vec::with_capacity(blend_states.len());
         for blend in blend_states {
@@ -837,7 +880,7 @@ impl WgpuCompositor {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     multiview: None,
-                    cache: None,
+                    cache: pipeline_cache,
                 },
             ));
         }
@@ -881,7 +924,7 @@ impl WgpuCompositor {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     multiview: None,
-                    cache: None,
+                    cache: pipeline_cache,
                 },
             ));
         }
@@ -895,22 +938,24 @@ impl WgpuCompositor {
         if should_abort() {
             return None;
         }
-        let composite_pipeline = Self::create_post_pipeline(
+        let composite_pipeline = Self::create_post_pipeline_with_cache(
             device,
             &post_layout,
             &shader,
             "composite_pipeline",
             "fs_composite",
+            pipeline_cache,
         );
         if should_abort() {
             return None;
         }
-        let alpha_mask_pipeline = Self::create_post_pipeline(
+        let alpha_mask_pipeline = Self::create_post_pipeline_with_cache(
             device,
             &post_layout,
             &shader,
             "alpha_mask_pipeline",
             "fs_alpha_mask",
+            pipeline_cache,
         );
 
         let plane_color_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -947,8 +992,11 @@ impl WgpuCompositor {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
-            cache: None,
+            cache: pipeline_cache,
         });
+        if let Some(c) = disk_cache.as_ref() {
+            c.persist_async();
+        }
 
         let color_filter_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("color_filter_pipeline_layout"),

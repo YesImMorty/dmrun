@@ -1,10 +1,357 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
+
+/// Maximum on-disk size (64 MiB) accepted when loading or persisting a `wgpu::PipelineCache`.
+pub const MAX_PIPELINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(any(target_os = "linux", test))]
+const MIN_TRUSTED_PCI_REBAR_VRAM_MB: u64 = 1024;
+static PIPELINE_CACHE_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Deterministic SHA-256 hex key identifying a `wgpu::PipelineCache` blob for the exact
+/// client build version, GPU backend/vendor/device/driver, and WGSL shader source.
+pub fn pipeline_cache_key_hex(
+    adapter_info: &wgpu::AdapterInfo,
+    shader_source: &[u8],
+) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"dmrun-pipeline-cache-v1\0");
+    ctx.update(env!("CARGO_PKG_VERSION").as_bytes());
+    ctx.update(b"\0");
+    ctx.update(format!("{:?}", adapter_info.backend).as_bytes());
+    ctx.update(b"\0");
+    ctx.update(&adapter_info.vendor.to_le_bytes());
+    ctx.update(&adapter_info.device.to_le_bytes());
+    ctx.update(adapter_info.driver.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(adapter_info.driver_info.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(shader_source);
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Build the on-disk `wgpu::PipelineCache` file path under `cache_root`.
+pub fn pipeline_cache_file_path(
+    cache_root: &Path,
+    adapter_info: &wgpu::AdapterInfo,
+    shader_source: &[u8],
+) -> PathBuf {
+    cache_root
+        .join("dmrun-client")
+        .join("pipeline-cache")
+        .join(format!(
+            "{}.bin",
+            pipeline_cache_key_hex(adapter_info, shader_source)
+        ))
+}
+
+/// Resolve the default platform cache path (`<cache_dir>/dmrun-client/pipeline-cache/<key>.bin`),
+/// honoring `DMRUN_DISK_CACHE=0|false|off` opt-out.
+pub fn default_pipeline_cache_path(adapter_info: &wgpu::AdapterInfo) -> Option<PathBuf> {
+    if let Ok(val) = std::env::var("DMRUN_DISK_CACHE") {
+        let trimmed = val.trim();
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return None;
+        }
+    }
+    let root = dirs::cache_dir()?;
+    Some(pipeline_cache_file_path(
+        &root,
+        adapter_info,
+        crate::render::SHADERS_WGSL.as_bytes(),
+    ))
+}
+
+/// Load a persisted pipeline cache blob if it exists, is non-empty, and fits within
+/// [`MAX_PIPELINE_CACHE_BYTES`].
+pub fn load_pipeline_cache_bytes(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    if meta.len() > MAX_PIPELINE_CACHE_BYTES as u64 {
+        tracing::warn!(
+            "[pipeline-cache] ignoring oversized cache file {} ({} bytes > {} cap)",
+            path.display(),
+            meta.len(),
+            MAX_PIPELINE_CACHE_BYTES
+        );
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_PIPELINE_CACHE_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Atomically persist pipeline cache bytes via a sibling temp file + rename so concurrent
+/// launches or abrupt exits never leave a truncated cache file on disk.
+pub fn write_pipeline_cache_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    if data.is_empty() || data.len() > MAX_PIPELINE_CACHE_BYTES {
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "Failed to create pipeline cache dir {}: {e}",
+            parent.display()
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pipeline-cache.bin");
+    let seq = PIPELINE_CACHE_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    std::fs::write(&tmp, data)
+        .map_err(|e| format!("Failed writing temp pipeline cache {}: {e}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(path);
+        if let Err(err2) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "Failed replacing pipeline cache {} ({err}; retry: {err2})",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Disk-persisted `wgpu::PipelineCache` wrapper with zero-overhead background atomic saves.
+pub struct DiskPipelineCache {
+    cache: wgpu::PipelineCache,
+    path: Option<PathBuf>,
+    loaded_hit: bool,
+    loaded_bytes: usize,
+    last_saved_hash: parking_lot::Mutex<Option<[u8; 32]>>,
+    save_in_flight: Arc<AtomicBool>,
+}
+
+impl DiskPipelineCache {
+    /// Open or create a `wgpu::PipelineCache` for `device` when `wgpu::Features::PIPELINE_CACHE`
+    /// is enabled, loading any existing on-disk blob with `fallback: true`.
+    pub fn open_for_device(
+        device: &wgpu::Device,
+        adapter_info: &wgpu::AdapterInfo,
+        path: Option<PathBuf>,
+    ) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            tracing::info!(
+                "[pipeline-cache] unsupported on backend={:?} adapter='{}' (wgpu::Features::PIPELINE_CACHE unavailable)",
+                adapter_info.backend,
+                adapter_info.name,
+            );
+            return None;
+        }
+        let initial_data = path.as_deref().and_then(load_pipeline_cache_bytes);
+        let loaded_hit = initial_data.is_some();
+        let loaded_bytes = initial_data.as_ref().map_or(0, Vec::len);
+        let initial_hash = initial_data.as_deref().map(sha256_bytes);
+        // SAFETY: `fallback: true` guarantees `wgpu` cleanly discards corrupt or driver-mismatched
+        // cache data and falls back to an empty cache without panicking.
+        let cache = unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("dmrun_disk_pipeline_cache"),
+                data: initial_data.as_deref(),
+                fallback: true,
+            })
+        };
+        if loaded_hit {
+            tracing::info!(
+                "[pipeline-cache] hit: loaded {} bytes from {} (backend={:?}, adapter='{}')",
+                loaded_bytes,
+                path.as_ref()
+                    .map_or_else(|| "<none>".to_string(), |p| p.display().to_string()),
+                adapter_info.backend,
+                adapter_info.name,
+            );
+        } else {
+            tracing::info!(
+                "[pipeline-cache] miss: starting fresh cache at {} (backend={:?}, adapter='{}')",
+                path.as_ref()
+                    .map_or_else(|| "<disabled>".to_string(), |p| p.display().to_string()),
+                adapter_info.backend,
+                adapter_info.name,
+            );
+        }
+        Some(Self {
+            cache,
+            path,
+            loaded_hit,
+            loaded_bytes,
+            last_saved_hash: parking_lot::Mutex::new(initial_hash),
+            save_in_flight: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[inline]
+    pub fn wgpu_cache(&self) -> &wgpu::PipelineCache {
+        &self.cache
+    }
+
+    #[inline]
+    pub fn was_hit(&self) -> bool {
+        self.loaded_hit
+    }
+
+    #[inline]
+    pub fn loaded_bytes(&self) -> usize {
+        self.loaded_bytes
+    }
+
+    #[inline]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Snapshot `wgpu::PipelineCache::get_data()` and, if non-empty and changed since load/save,
+    /// atomically persist it on a background thread so saving adds 0 ms to startup.
+    pub fn persist_async(&self) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let Some(data) = self.cache.get_data() else {
+            return;
+        };
+        if data.is_empty() || data.len() > MAX_PIPELINE_CACHE_BYTES {
+            return;
+        }
+        let digest = sha256_bytes(&data);
+        {
+            let mut last = self.last_saved_hash.lock();
+            if *last == Some(digest) {
+                return;
+            }
+            if self
+                .save_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            *last = Some(digest);
+        }
+        let target_path = path.clone();
+        let in_flight = Arc::clone(&self.save_in_flight);
+        let spawn_res = std::thread::Builder::new()
+            .name("dmrun-pipeline-cache-save".into())
+            .spawn(move || {
+                let res = write_pipeline_cache_atomic(&target_path, &data);
+                in_flight.store(false, Ordering::Release);
+                match res {
+                    Ok(()) => {
+                        tracing::info!(
+                            "[pipeline-cache] saved {} bytes to {}",
+                            data.len(),
+                            target_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "[pipeline-cache] failed to persist {}: {err}",
+                            target_path.display()
+                        );
+                    }
+                }
+            });
+        if spawn_res.is_err() {
+            self.save_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    /// Synchronously persist changed pipeline cache bytes to disk (returns `Ok(true)` if written).
+    #[cfg(test)]
+    pub fn persist_sync(&self) -> Result<bool, String> {
+        let Some(path) = self.path.as_ref() else {
+            return Ok(false);
+        };
+        let Some(data) = self.cache.get_data() else {
+            return Ok(false);
+        };
+        if data.is_empty() || data.len() > MAX_PIPELINE_CACHE_BYTES {
+            return Ok(false);
+        }
+        let digest = sha256_bytes(&data);
+        {
+            let last = self.last_saved_hash.lock();
+            if *last == Some(digest) {
+                return Ok(false);
+            }
+        }
+        write_pipeline_cache_atomic(path, &data)?;
+        *self.last_saved_hash.lock() = Some(digest);
+        Ok(true)
+    }
+}
+
+fn pipeline_cache_registry() -> &'static parking_lot::Mutex<HashMap<wgpu::Device, Weak<DiskPipelineCache>>> {
+    static REGISTRY: OnceLock<parking_lot::Mutex<HashMap<wgpu::Device, Weak<DiskPipelineCache>>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+struct PipelineCacheRegistration {
+    device: wgpu::Device,
+    cache: Arc<DiskPipelineCache>,
+}
+
+impl PipelineCacheRegistration {
+    fn register(device: wgpu::Device, cache: Arc<DiskPipelineCache>) -> Self {
+        let mut map = pipeline_cache_registry().lock();
+        map.retain(|_, v| v.strong_count() > 0);
+        map.insert(device.clone(), Arc::downgrade(&cache));
+        Self { device, cache }
+    }
+}
+
+impl Drop for PipelineCacheRegistration {
+    fn drop(&mut self) {
+        let mut map = pipeline_cache_registry().lock();
+        let target_ptr = Arc::as_ptr(&self.cache);
+        if let Some(weak) = map.get(&self.device) {
+            if weak.strong_count() == 0 || weak.as_ptr() == target_ptr {
+                map.remove(&self.device);
+            }
+        }
+    }
+}
+
+/// Look up the disk-persisted [`DiskPipelineCache`] associated with `device`, if available.
+pub(crate) fn pipeline_cache_for_device(device: &wgpu::Device) -> Option<Arc<DiskPipelineCache>> {
+    let map = pipeline_cache_registry().lock();
+    map.get(device).and_then(Weak::upgrade)
+}
+
+/// Persist any newly compiled pipelines for `device` asynchronously in the background.
+pub(crate) fn persist_pipeline_cache_for_device(device: &wgpu::Device) {
+    if let Some(cache) = pipeline_cache_for_device(device) {
+        cache.persist_async();
+    }
+}
 
 /// Coarse GPU VRAM / memory budget classification used to size Mega-Atlas layers,
 /// offscreen plane targets, asset RAM caps, and `wgpu::MemoryHints`.
@@ -136,7 +483,9 @@ impl GpuBackendInfo {
 /// Query exact dedicated video memory in MiB via DXGI `IDXGIFactory1::EnumAdapters1` +
 /// `IDXGIAdapter1::GetDesc1()` matching `(vendor_id, device_id)` on Windows.
 #[cfg(target_os = "windows")]
-fn query_dedicated_vram_mb(vendor_id: u32, device_id: u32) -> Option<u64> {
+fn query_dedicated_vram_mb(_adapter: &wgpu::Adapter, info: &wgpu::AdapterInfo) -> Option<u64> {
+    let vendor_id = info.vendor;
+    let device_id = info.device;
     if vendor_id == 0 && device_id == 0 {
         return None;
     }
@@ -162,43 +511,260 @@ fn query_dedicated_vram_mb(vendor_id: u32, device_id: u32) -> Option<u64> {
     None
 }
 
+/// Parse `Model:` and `Video Memory:` (MB / MiB / GB / GiB / KB / KiB) from an NVIDIA
+/// `/proc/driver/nvidia/gpus/*/information` document.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_nvidia_proc_information(text: &str) -> (Option<String>, Option<u64>) {
+    let mut model: Option<String> = None;
+    let mut vram_mb: Option<u64> = None;
+    for line in text.lines() {
+        let Some((key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let key_norm = key.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key_norm == "model" {
+            model = Some(val.to_string());
+        } else if key_norm == "video memory" {
+            let mut parts = val.split_whitespace();
+            let Some(num_str) = parts.next() else {
+                continue;
+            };
+            let Ok(num) = num_str.replace(',', "").parse::<u64>() else {
+                continue;
+            };
+            if num == 0 {
+                continue;
+            }
+            let unit = parts.next().unwrap_or("mb").to_ascii_lowercase();
+            let mb = match unit.as_str() {
+                "mb" | "mib" => num,
+                "gb" | "gib" => num.saturating_mul(1024),
+                "kb" | "kib" => num / 1024,
+                "b" | "bytes" => num / (1024 * 1024),
+                _ => num,
+            };
+            if mb > 0 {
+                vram_mb = Some(mb);
+            }
+        }
+    }
+    (model, vram_mb)
+}
+
+/// Match parsed `/proc/driver/nvidia/gpus/*/information` `(model, vram_mb)` records against
+/// the selected `wgpu::AdapterInfo::name`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn select_nvidia_vram_mb(
+    entries: &[(Option<String>, Option<u64>)],
+    adapter_name: &str,
+) -> Option<u64> {
+    let target = adapter_name.trim().to_ascii_lowercase();
+    if !target.is_empty() {
+        // Exact case-insensitive model match first.
+        if let Some(mb) = entries.iter().find_map(|(model, vram)| {
+            let m = model.as_deref()?.trim().to_ascii_lowercase();
+            if m == target { *vram } else { None }
+        }) {
+            return Some(mb);
+        }
+        // Substring match (e.g. Vulkan name vs procfs model string).
+        if let Some(mb) = entries.iter().find_map(|(model, vram)| {
+            let m = model.as_deref()?.trim().to_ascii_lowercase();
+            if !m.is_empty() && (m.contains(&target) || target.contains(&m)) {
+                *vram
+            } else {
+                None
+            }
+        }) {
+            return Some(mb);
+        }
+    }
+    entries.iter().filter_map(|(_, vram)| *vram).max()
+}
+
+/// Parse `/sys/class/drm/card*/device/resource` PCI BAR table and return the largest
+/// 64-bit prefetchable memory BAR size in MiB when it is at least 1 GiB (Resizable BAR).
+/// Smaller apertures (e.g. legacy 256 MiB non-ReBAR BAR1) are ignored so high-VRAM GPUs
+/// without Resizable BAR are never misclassified as Low VRAM.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_pci_rebar_vram_mb(resource_text: &str) -> Option<u64> {
+    const IORESOURCE_MEM: u64 = 0x0000_0200;
+    const IORESOURCE_PREFETCH: u64 = 0x0000_2000;
+    let mut max_mb = 0u64;
+    for line in resource_text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(start_s), Some(end_s), Some(flags_s)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(start) = u64::from_str_radix(start_s.trim_start_matches("0x"), 16) else {
+            continue;
+        };
+        let Ok(end) = u64::from_str_radix(end_s.trim_start_matches("0x"), 16) else {
+            continue;
+        };
+        let Ok(flags) = u64::from_str_radix(flags_s.trim_start_matches("0x"), 16) else {
+            continue;
+        };
+        if end <= start || (flags & (IORESOURCE_MEM | IORESOURCE_PREFETCH))
+            != (IORESOURCE_MEM | IORESOURCE_PREFETCH)
+        {
+            continue;
+        }
+        let size_bytes = (end - start).saturating_add(1);
+        let mb = size_bytes / (1024 * 1024);
+        if mb >= MIN_TRUSTED_PCI_REBAR_VRAM_MB {
+            max_mb = max_mb.max(mb);
+        }
+    }
+    (max_mb >= MIN_TRUSTED_PCI_REBAR_VRAM_MB).then_some(max_mb)
+}
+
 #[cfg(target_os = "linux")]
-fn query_dedicated_vram_mb(vendor: u32, device: u32) -> Option<u64> {
-    if vendor == 0 || device == 0 {
+fn query_vulkan_dedicated_vram_mb(
+    adapter: &wgpu::Adapter,
+    info: &wgpu::AdapterInfo,
+) -> Option<u64> {
+    if info.device_type != wgpu::DeviceType::DiscreteGpu
+        || info.backend != wgpu::Backend::Vulkan
+    {
         return None;
     }
-    std::fs::read_dir("/sys/class/drm")
-        .ok()?
-        .flatten()
-        .filter_map(|card| {
-            let name = card.file_name();
-            name.to_str()?.strip_prefix("card")?.parse::<u32>().ok()?;
-            let path = card.path().join("device");
-            let pci = |key: &str| {
-                u32::from_str_radix(
-                    std::fs::read_to_string(path.join(key))
+    // SAFETY: `as_hal` holds wgpu's adapter lock for the duration of the closure, and
+    // `vkGetPhysicalDeviceMemoryProperties` is a pure read-only Vulkan physical device query.
+    let bytes: Option<u64> = unsafe {
+        adapter.as_hal::<wgpu::hal::api::Vulkan, _, _>(|hal_adapter| {
+            hal_adapter.map(|a| {
+                let props = a
+                    .shared_instance()
+                    .raw_instance()
+                    .get_physical_device_memory_properties(a.raw_physical_device());
+                // VK_MEMORY_HEAP_DEVICE_LOCAL_BIT == 0x1
+                let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+                props.memory_heaps[..count]
+                    .iter()
+                    .filter(|heap| (heap.flags.as_raw() & 0x1) != 0)
+                    .map(|heap| heap.size)
+                    .max()
+                    .unwrap_or(0)
+            })
+        })
+    };
+    bytes.filter(|&b| b > 0).map(|b| b.div_ceil(1024 * 1024))
+}
+
+#[cfg(target_os = "linux")]
+fn query_nvidia_proc_vram_mb(adapter_name: &str) -> Option<u64> {
+    let entries: Vec<(Option<String>, Option<u64>)> =
+        std::fs::read_dir("/proc/driver/nvidia/gpus")
+            .ok()?
+            .flatten()
+            .filter_map(|gpu_dir| {
+                let text = std::fs::read_to_string(gpu_dir.path().join("information")).ok()?;
+                Some(parse_nvidia_proc_information(&text))
+            })
+            .collect();
+    select_nvidia_vram_mb(&entries, adapter_name)
+}
+
+#[cfg(target_os = "linux")]
+fn query_dedicated_vram_mb(adapter: &wgpu::Adapter, info: &wgpu::AdapterInfo) -> Option<u64> {
+    // 1. Direct Vulkan HAL `vkGetPhysicalDeviceMemoryProperties` (works across NVIDIA
+    //    proprietary/open kernel modules, AMD RADV, and Intel Arc discrete GPUs regardless
+    //    of procfs or Resizable BAR).
+    if let Some(mb) = query_vulkan_dedicated_vram_mb(adapter, info) {
+        return Some(mb);
+    }
+
+    let vendor = info.vendor;
+    let device = info.device;
+
+    // 2. AMD DRM sysfs `mem_info_vram_total`.
+    if vendor != 0 && device != 0 {
+        if let Ok(dir) = std::fs::read_dir("/sys/class/drm") {
+            let sysfs_mb = dir
+                .flatten()
+                .filter_map(|card| {
+                    let name = card.file_name();
+                    name.to_str()?.strip_prefix("card")?.parse::<u32>().ok()?;
+                    let path = card.path().join("device");
+                    let pci = |key: &str| {
+                        u32::from_str_radix(
+                            std::fs::read_to_string(path.join(key))
+                                .ok()?
+                                .trim()
+                                .trim_start_matches("0x"),
+                            16,
+                        )
+                        .ok()
+                    };
+                    if pci("vendor") != Some(vendor) || pci("device") != Some(device) {
+                        return None;
+                    }
+                    let bytes = std::fs::read_to_string(path.join("mem_info_vram_total"))
                         .ok()?
                         .trim()
-                        .trim_start_matches("0x"),
-                    16,
-                )
-                .ok()
-            };
-            if pci("vendor") != Some(vendor) || pci("device") != Some(device) {
-                return None;
+                        .parse::<u64>()
+                        .ok()?;
+                    Some(bytes / (1024 * 1024))
+                })
+                .max();
+            if sysfs_mb.is_some() {
+                return sysfs_mb;
             }
-            let bytes = std::fs::read_to_string(path.join("mem_info_vram_total"))
-                .ok()?
-                .trim()
-                .parse::<u64>()
-                .ok()?;
-            Some(bytes / (1024 * 1024))
-        })
-        .max()
+        }
+    }
+
+    // 3. NVIDIA procfs `/proc/driver/nvidia/gpus/*/information` (`Video Memory:` line).
+    if vendor == 0x10de || info.name.to_ascii_lowercase().contains("nvidia") {
+        if let Some(mb) = query_nvidia_proc_vram_mb(&info.name) {
+            return Some(mb);
+        }
+    }
+
+    // 4. Discrete NVIDIA PCI Resizable BAR (`resource` >= 1 GiB) fallback (e.g. OpenGL backend
+    //    on modern NVIDIA open kernel drivers where procfs omits `Video Memory:`).
+    if info.device_type == wgpu::DeviceType::DiscreteGpu
+        && vendor == 0x10de
+        && device != 0
+    {
+        if let Ok(dir) = std::fs::read_dir("/sys/class/drm") {
+            return dir
+                .flatten()
+                .filter_map(|card| {
+                    let name = card.file_name();
+                    name.to_str()?.strip_prefix("card")?.parse::<u32>().ok()?;
+                    let path = card.path().join("device");
+                    let pci = |key: &str| {
+                        u32::from_str_radix(
+                            std::fs::read_to_string(path.join(key))
+                                .ok()?
+                                .trim()
+                                .trim_start_matches("0x"),
+                            16,
+                        )
+                        .ok()
+                    };
+                    if pci("vendor") != Some(vendor) || pci("device") != Some(device) {
+                        return None;
+                    }
+                    let res = std::fs::read_to_string(path.join("resource")).ok()?;
+                    parse_pci_rebar_vram_mb(&res)
+                })
+                .max();
+        }
+    }
+
+    None
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn query_dedicated_vram_mb(_vendor_id: u32, _device_id: u32) -> Option<u64> {
+fn query_dedicated_vram_mb(_adapter: &wgpu::Adapter, _info: &wgpu::AdapterInfo) -> Option<u64> {
     None
 }
 
@@ -672,6 +1238,7 @@ pub struct GpuContext {
     pub supports_view_formats: bool,
     pub device_lost: Arc<AtomicBool>,
     pub uncaptured_gpu_error: Arc<AtomicBool>,
+    pipeline_cache: Option<PipelineCacheRegistration>,
 }
 
 impl GpuContext {
@@ -813,6 +1380,12 @@ impl GpuContext {
     ) -> Result<(wgpu::Device, wgpu::Queue, Arc<AtomicBool>, Arc<AtomicBool>), String> {
         let adapter_limits = adapter.limits();
         let memory_hints = memory_hints_for_tier(memory_tier);
+        let want_pipeline_cache = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
+        let feature_passes: &[wgpu::Features] = if want_pipeline_cache {
+            &[wgpu::Features::PIPELINE_CACHE, wgpu::Features::empty()]
+        } else {
+            &[wgpu::Features::empty()]
+        };
         let candidates = [
             (
                 "DMRun Native GPU Device",
@@ -833,57 +1406,61 @@ impl GpuContext {
         ];
 
         let mut last_err = None;
-        for (label, required_limits) in candidates {
-            match pollster::block_on(adapter.request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some(label),
-                    required_features: wgpu::Features::empty(),
-                    required_limits,
-                    memory_hints: memory_hints.clone(),
-                },
-                None,
-            )) {
-                Ok((device, queue)) => {
-                    let device_lost = Arc::new(AtomicBool::new(false));
-                    let uncaptured_gpu_error = Arc::new(AtomicBool::new(false));
+        for &required_features in feature_passes {
+            for (label, required_limits) in &candidates {
+                match pollster::block_on(adapter.request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some(label),
+                        required_features,
+                        required_limits: required_limits.clone(),
+                        memory_hints: memory_hints.clone(),
+                    },
+                    None,
+                )) {
+                    Ok((device, queue)) => {
+                        let device_lost = Arc::new(AtomicBool::new(false));
+                        let uncaptured_gpu_error = Arc::new(AtomicBool::new(false));
 
-                    let lost_cb_flag = Arc::clone(&device_lost);
-                    device.set_device_lost_callback(move |reason, message| {
-                        let was_lost = lost_cb_flag.swap(true, Ordering::AcqRel);
-                        if !was_lost {
-                            match reason {
-                                wgpu::DeviceLostReason::Destroyed => {
-                                    tracing::info!("GPU device destroyed: {message}");
+                        let lost_cb_flag = Arc::clone(&device_lost);
+                        device.set_device_lost_callback(move |reason, message| {
+                            let was_lost = lost_cb_flag.swap(true, Ordering::AcqRel);
+                            if !was_lost {
+                                match reason {
+                                    wgpu::DeviceLostReason::Destroyed => {
+                                        tracing::info!("GPU device destroyed: {message}");
+                                    }
+                                    wgpu::DeviceLostReason::Unknown => {
+                                        tracing::error!(
+                                            "GPU device lost (TDR / driver reset): {message}"
+                                        );
+                                    }
                                 }
-                                wgpu::DeviceLostReason::Unknown => {
+                            }
+                        });
+
+                        let err_cb_flag = Arc::clone(&uncaptured_gpu_error);
+                        let err_lost_flag = Arc::clone(&device_lost);
+                        device.on_uncaptured_error(Box::new(move |err| {
+                            err_cb_flag.store(true, Ordering::Release);
+                            if is_fatal_uncaptured_gpu_error(&err) {
+                                if !err_lost_flag.swap(true, Ordering::AcqRel) {
                                     tracing::error!(
-                                        "GPU device lost (TDR / driver reset): {message}"
+                                        "Uncaptured fatal GPU error (flagging device lost for recovery): {err}"
                                     );
                                 }
+                            } else {
+                                tracing::error!("Uncaptured GPU error: {err}");
                             }
-                        }
-                    });
+                        }));
 
-                    let err_cb_flag = Arc::clone(&uncaptured_gpu_error);
-                    let err_lost_flag = Arc::clone(&device_lost);
-                    device.on_uncaptured_error(Box::new(move |err| {
-                        err_cb_flag.store(true, Ordering::Release);
-                        if is_fatal_uncaptured_gpu_error(&err) {
-                            if !err_lost_flag.swap(true, Ordering::AcqRel) {
-                                tracing::error!(
-                                    "Uncaptured fatal GPU error (flagging device lost for recovery): {err}"
-                                );
-                            }
-                        } else {
-                            tracing::error!("Uncaptured GPU error: {err}");
-                        }
-                    }));
-
-                    return Ok((device, queue, device_lost, uncaptured_gpu_error));
-                }
-                Err(e) => {
-                    tracing::debug!("request_device('{label}') failed: {e}");
-                    last_err = Some(e);
+                        return Ok((device, queue, device_lost, uncaptured_gpu_error));
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "request_device('{label}', features={required_features:?}) failed: {e}"
+                        );
+                        last_err = Some(e);
+                    }
                 }
             }
         }
@@ -902,7 +1479,7 @@ impl GpuContext {
     ) -> Result<Self, String> {
         let adapter_info = adapter.get_info();
         let mut info = GpuBackendInfo::from_adapter_info(&adapter_info);
-        info.dedicated_vram_mb = query_dedicated_vram_mb(adapter_info.vendor, adapter_info.device);
+        info.dedicated_vram_mb = query_dedicated_vram_mb(&adapter, &adapter_info);
         let mem_tier = info.memory_tier();
         let (device, queue, device_lost, uncaptured_gpu_error) =
             Self::try_request_device(&adapter, mem_tier)?;
@@ -910,10 +1487,16 @@ impl GpuContext {
             .get_downlevel_capabilities()
             .flags
             .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+        let pipeline_cache = DiskPipelineCache::open_for_device(
+            &device,
+            &adapter_info,
+            default_pipeline_cache_path(&adapter_info),
+        )
+        .map(|cache| PipelineCacheRegistration::register(device.clone(), Arc::new(cache)));
 
         if info.is_software() {
             tracing::warn!(
-                "Selected software fallback GPU adapter [{}]: '{}' (device_type={}, backend={:?}, vram_mb={:?}, tier={}, driver='{}', view_formats={})",
+                "Selected software fallback GPU adapter [{}]: '{}' (device_type={}, backend={:?}, vram_mb={:?}, tier={}, driver='{}', view_formats={}, pipeline_cache={})",
                 tier.as_str(),
                 info.adapter_name,
                 info.device_type,
@@ -922,10 +1505,11 @@ impl GpuContext {
                 mem_tier.as_str(),
                 info.driver,
                 supports_view_formats,
+                pipeline_cache.is_some(),
             );
         } else {
             tracing::info!(
-                "Selected GPU adapter [{}]: '{}' (device_type={}, backend={:?}, vram_mb={:?}, tier={}, driver='{}', view_formats={})",
+                "Selected GPU adapter [{}]: '{}' (device_type={}, backend={:?}, vram_mb={:?}, tier={}, driver='{}', view_formats={}, pipeline_cache={})",
                 tier.as_str(),
                 info.adapter_name,
                 info.device_type,
@@ -934,6 +1518,7 @@ impl GpuContext {
                 mem_tier.as_str(),
                 info.driver,
                 supports_view_formats,
+                pipeline_cache.is_some(),
             );
         }
 
@@ -946,7 +1531,14 @@ impl GpuContext {
             supports_view_formats,
             device_lost,
             uncaptured_gpu_error,
+            pipeline_cache,
         })
+    }
+
+    /// Access the active disk-persisted [`DiskPipelineCache`] when supported by this device.
+    #[inline]
+    pub fn pipeline_cache(&self) -> Option<&Arc<DiskPipelineCache>> {
+        self.pipeline_cache.as_ref().map(|reg| &reg.cache)
     }
 
     fn try_select_adapter_on_instance(
@@ -1777,5 +2369,222 @@ mod tests {
         assert_eq!(st.next_action(now), GpuRecoveryAction::Exhausted);
         assert!(st.take_exhausted_log_once());
         assert!(!st.take_exhausted_log_once());
+    }
+
+    #[test]
+    fn nvidia_proc_information_parsing_and_adapter_matching() {
+        let rtx4070_text = "\
+Model: \t\t NVIDIA GeForce RTX 4070 Laptop GPU
+IRQ:   \t\t 205
+Video Memory: \t 8188 MB
+Bus Location: \t 0000:01:00.0
+";
+        let (model, vram) = parse_nvidia_proc_information(rtx4070_text);
+        assert_eq!(model.as_deref(), Some("NVIDIA GeForce RTX 4070 Laptop GPU"));
+        assert_eq!(vram, Some(8188));
+
+        let gtx960_text = "Model: NVIDIA GeForce GTX 960\nVideo Memory: 2 GB\n";
+        let (model_960, vram_960) = parse_nvidia_proc_information(gtx960_text);
+        assert_eq!(model_960.as_deref(), Some("NVIDIA GeForce GTX 960"));
+        assert_eq!(vram_960, Some(2048));
+
+        let mib_text = "Model: NVIDIA GeForce RTX 4090\nVideo Memory: 24564 MiB\n";
+        assert_eq!(parse_nvidia_proc_information(mib_text).1, Some(24564));
+
+        // Modern open-kernel-module NVIDIA drivers omit `Video Memory:` cleanly.
+        let open_kmod_text = "\
+Model: \t\t NVIDIA GeForce RTX 4070 Laptop GPU
+GPU Firmware: \t 620.85.02
+GPU Excluded:\t No
+";
+        let (open_model, open_vram) = parse_nvidia_proc_information(open_kmod_text);
+        assert_eq!(
+            open_model.as_deref(),
+            Some("NVIDIA GeForce RTX 4070 Laptop GPU")
+        );
+        assert_eq!(open_vram, None);
+
+        // Multi-GPU matching selects the exact adapter name rather than max VRAM.
+        let entries = vec![
+            (Some("NVIDIA GeForce RTX 4070 Laptop GPU".to_string()), Some(8188)),
+            (Some("NVIDIA GeForce GTX 960".to_string()), Some(2048)),
+        ];
+        assert_eq!(
+            select_nvidia_vram_mb(&entries, "NVIDIA GeForce GTX 960"),
+            Some(2048)
+        );
+        assert_eq!(
+            select_nvidia_vram_mb(&entries, "NVIDIA GeForce RTX 4070 Laptop GPU"),
+            Some(8188)
+        );
+    }
+
+    #[test]
+    fn pci_rebar_vram_parsing_accepts_large_bar_and_ignores_small_bar() {
+        // Real RTX 4070 Laptop GPU PCI resource table with 8 GiB Resizable BAR1.
+        let rebar_8g = "\
+0x0000000081000000 0x0000000081ffffff 0x0000000000040200
+0x0000006000000000 0x00000061ffffffff 0x000000000014220c
+0x0000006200000000 0x0000006201ffffff 0x000000000014220c
+";
+        assert_eq!(parse_pci_rebar_vram_mb(rebar_8g), Some(8192));
+
+        // Legacy 256 MiB non-ReBAR BAR1 must return None (never misclassify 8 GB GPU as Low!).
+        let non_rebar_256m = "\
+0x0000000081000000 0x0000000081ffffff 0x0000000000040200
+0x0000006000000000 0x000000600fffffff 0x000000000014220c
+";
+        assert_eq!(parse_pci_rebar_vram_mb(non_rebar_256m), None);
+    }
+
+    #[test]
+    fn pipeline_cache_key_and_atomic_disk_roundtrip() {
+        let mut info = fake_adapter("RTX 4070", wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan);
+        info.vendor = 0x10de;
+        info.device = 0x2820;
+
+        let k1 = pipeline_cache_key_hex(&info, b"shader_v1");
+        let k2 = pipeline_cache_key_hex(&info, b"shader_v1");
+        let k3 = pipeline_cache_key_hex(&info, b"shader_v2");
+        assert_eq!(k1.len(), 64);
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+
+        let mut info_drv2 = info.clone();
+        info_drv2.driver_info = "2.0".to_string();
+        assert_ne!(k1, pipeline_cache_key_hex(&info_drv2, b"shader_v1"));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dmrun-pipe-cache-test-{}-{}",
+            std::process::id(),
+            PIPELINE_CACHE_SAVE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = pipeline_cache_file_path(&tmp_dir, &info, b"shader_v1");
+        assert!(load_pipeline_cache_bytes(&path).is_none());
+
+        write_pipeline_cache_atomic(&path, b"cached-pso-bytes").expect("atomic write succeeds");
+        assert_eq!(
+            load_pipeline_cache_bytes(&path).as_deref(),
+            Some(b"cached-pso-bytes".as_slice())
+        );
+
+        // Overwriting replaces cleanly without leaving temp files behind.
+        write_pipeline_cache_atomic(&path, b"updated-pso-bytes").expect("atomic overwrite succeeds");
+        assert_eq!(
+            load_pipeline_cache_bytes(&path).as_deref(),
+            Some(b"updated-pso-bytes".as_slice())
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pipeline_cache_live_gpu_miss_save_and_hit_roundtrip() {
+        let Ok(gpu) = GpuContext::initialize_headless() else {
+            return;
+        };
+        if !gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return;
+        }
+        let adapter_info = gpu.adapter.get_info();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dmrun-pipe-cache-live-{}-{}",
+            std::process::id(),
+            PIPELINE_CACHE_SAVE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cache_path = pipeline_cache_file_path(&tmp_dir, &adapter_info, b"trivial_vs_fs");
+
+        // 1. Cold start -> miss, compile a minimal render pipeline, persist synchronously.
+        let cold = DiskPipelineCache::open_for_device(
+            &gpu.device,
+            &adapter_info,
+            Some(cache_path.clone()),
+        )
+        .expect("PIPELINE_CACHE enabled on device");
+        assert!(!cold.was_hit());
+
+        let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pipeline_cache_test_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+                    .into(),
+            ),
+        });
+        let layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pipeline_cache_test_layout"),
+                bind_group_layouts: &[],
+                push_constant_ranges: &[],
+            });
+        let _pipe1 = gpu
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("pipeline_cache_test_pipe_1"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: Some(cold.wgpu_cache()),
+            });
+
+        let wrote = cold.persist_sync().expect("persist_sync succeeds");
+        if wrote {
+            // 2. Warm start -> hit from disk!
+            let warm = DiskPipelineCache::open_for_device(
+                &gpu.device,
+                &adapter_info,
+                Some(cache_path.clone()),
+            )
+            .expect("warm pipeline cache opens");
+            assert!(warm.was_hit());
+            assert!(warm.loaded_bytes() > 0);
+
+            let _pipe2 = gpu
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("pipeline_cache_test_pipe_2"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: Some(warm.wgpu_cache()),
+                });
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

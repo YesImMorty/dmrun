@@ -3,7 +3,7 @@ use crate::render::MapScalingMode;
 use crate::audio::{AudioEngine, AudioHost, BackgroundAudio};
 use crate::config::{
     AppConfig, FavoriteServer, SsoDomainSession, SsoProviderConfig, canonical_sso_domain_key,
-    decode_hub_passport_summary, default_directory_mirrors,
+    decode_hub_passport_summary, default_directory_mirrors, effective_max_fps,
 };
 use crate::native_webview::{
     NativeWebViewBackend, NativeWebViewConfig, NativeWebViewEvent, NativeWebViewHost,
@@ -1323,6 +1323,22 @@ pub fn compute_target_frame_interval(
     })
 }
 
+/// Compute the minimum interval between rendered GPU frames for the active GPU & window state,
+/// automatically applying the software/CPU adapter 30 FPS default when `max_fps == 0` while
+/// strictly honoring explicit user `max_fps > 0` overrides.
+#[inline]
+pub fn compute_target_frame_interval_for_gpu(
+    max_fps: u32,
+    vsync: bool,
+    is_constrained_gpu: bool,
+    is_software_gpu: bool,
+    window_focused: bool,
+) -> Option<Duration> {
+    let eff_fps = effective_max_fps(sanitize_max_fps(max_fps), is_software_gpu);
+    let eff_vsync = effective_swapchain_vsync(vsync, eff_fps);
+    compute_target_frame_interval(eff_fps, eff_vsync, is_constrained_gpu, window_focused)
+}
+
 /// Resolve whether the top-level DMRun window is actively focused by the user.
 ///
 /// On Windows with DirectComposition + WebView2, focusing an element inside the WebView sends
@@ -1457,46 +1473,121 @@ pub fn compute_backpressure_retry_delay(
     }
 }
 
-/// RAII guard requesting 1 ms Windows multimedia timer resolution (`timeBeginPeriod(1)`) so
-/// `winit`'s `ControlFlow::WaitUntil` wakes accurately for 90 / 120 / 144 / 165 / 240 FPS caps
-/// instead of quantizing to Windows' default 15.625 ms (64 Hz) scheduler tick.
 #[cfg(target_os = "windows")]
-struct WindowsHighResTimer(bool);
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
 
+/// On Windows 11 (21H2 / 24H2 / Build 26300+), processes without a visible foreground window
+/// (including `--headless-gpu` and `--agent-api`) have `timeBeginPeriod(1)` ignored unless
+/// `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` is explicitly cleared via
+/// `SetProcessInformation(ProcessPowerThrottling)`.
 #[cfg(target_os = "windows")]
-impl WindowsHighResTimer {
-    fn acquire() -> Self {
-        #[link(name = "winmm")]
-        unsafe extern "system" {
-            fn timeBeginPeriod(uPeriod: u32) -> u32;
+fn set_win11_timer_resolution_throttling(allow_os_throttling: bool) {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: if allow_os_throttling {
+            0
+        } else {
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        },
+        StateMask: 0,
+    };
+    // SAFETY: `state` is a valid `PROCESS_POWER_THROTTLING_STATE` matching `size_of` bytes.
+    // Older Windows versions that do not recognize this flag return an error which we ignore.
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+}
+
+/// Decide whether the 1 ms high-resolution multimedia timer should be active.
+///
+/// Active ONLY while the Game Window is actively rendering in the foreground or during
+/// headless/paced benchmark loops; released when minimized, unfocused-idle, occluded, or
+/// in Launcher mode so laptop battery is never drained unnecessarily.
+#[inline]
+pub(crate) fn should_activate_high_res_timer(
+    is_workspace: bool,
+    window_focused: bool,
+    window_minimized: bool,
+    window_occluded: bool,
+    is_headless_or_bench: bool,
+) -> bool {
+    is_headless_or_bench
+        || (is_workspace && window_focused && !window_minimized && !window_occluded)
+}
+
+/// Zero-dependency RAII guard managing Windows 1 ms multimedia timer resolution
+/// (`timeBeginPeriod(1)` / `timeEndPeriod(1)` + Win11 timer-throttling opt-out) so
+/// `ControlFlow::WaitUntil`, `std::thread::sleep`, and `recv_timeout` wake accurately
+/// for 60 / 90 / 120 / 144 / 165 / 240 FPS caps instead of quantizing to 15.625 ms.
+///
+/// `set_active(bool)` is strictly idempotent and `Drop` ALWAYS balances any active
+/// `timeBeginPeriod(1)` with `timeEndPeriod(1)`.
+pub(crate) struct HighResTimerGuard {
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    pub(crate) fn new(initial_active: bool) -> Self {
+        let mut guard = Self { active: false };
+        guard.set_active(initial_active);
+        guard
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn set_active(&mut self, active: bool) {
+        if active == self.active {
+            return;
         }
-        let ok = unsafe { timeBeginPeriod(1) } == 0;
-        Self(ok)
+        #[cfg(target_os = "windows")]
+        {
+            if active {
+                set_win11_timer_resolution_throttling(false);
+                // SAFETY: `timeBeginPeriod(1)` is a thread-safe WinMM API balanced 1:1 by
+                // `timeEndPeriod(1)` in `set_active(false)` and `Drop`.
+                let ok = unsafe { timeBeginPeriod(1) } == 0;
+                if ok {
+                    self.active = true;
+                } else {
+                    set_win11_timer_resolution_throttling(true);
+                }
+            } else {
+                // SAFETY: Only reached when a matching `timeBeginPeriod(1)` previously succeeded.
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+                set_win11_timer_resolution_throttling(true);
+                self.active = false;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.active = active;
+        }
     }
 }
 
-#[cfg(target_os = "windows")]
-impl Drop for WindowsHighResTimer {
+impl Drop for HighResTimerGuard {
     fn drop(&mut self) {
-        if self.0 {
-            #[link(name = "winmm")]
-            unsafe extern "system" {
-                fn timeEndPeriod(uPeriod: u32) -> u32;
-            }
-            unsafe {
-                let _ = timeEndPeriod(1);
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-struct WindowsHighResTimer;
-
-#[cfg(not(target_os = "windows"))]
-impl WindowsHighResTimer {
-    fn acquire() -> Self {
-        Self
+        self.set_active(false);
     }
 }
 
@@ -1787,7 +1878,8 @@ pub struct DmrunApp {
     pending_clock_sync: Option<(f64, f64, f64)>,
     pending_flicks: Vec<FlickMsg>,
     pending_animates: Vec<serde_json::Value>,
-    _high_res_timer: WindowsHighResTimer,
+    high_res_timer: HighResTimerGuard,
+    egui_needs_repaint: bool,
 
     // Automated benchmark state
     bench: Option<BenchmarkDriver>,
@@ -2095,7 +2187,16 @@ impl DmrunApp {
             pending_clock_sync: None,
             pending_flicks: Vec::new(),
             pending_animates: Vec::new(),
-            _high_res_timer: WindowsHighResTimer::acquire(),
+            high_res_timer: HighResTimerGuard::new(should_activate_high_res_timer(
+                matches!(initial_screen, AppScreen::Workspace),
+                true,
+                false,
+                false,
+                launch_opts.headless_gpu
+                    || launch_opts.benchmark_frames.is_some()
+                    || launch_opts.agent_api_port.is_some(),
+            )),
+            egui_needs_repaint: true,
             bench: None,
             bench_error: None,
             auto_observe_topic_sent: false,
@@ -2438,6 +2539,17 @@ impl DmrunApp {
 
         let target_dims = launch_opts.viewport_size.unwrap_or([1280, 800]);
         let mut app = Self::new(launch_opts.clone())?;
+        if gpu.info.is_software()
+            && app
+                .config
+                .auto_tune_for_software_adapter(launch_opts.radiance_cascades)
+        {
+            tracing::info!(
+                "Auto-tuned headless render settings for software adapter '{}' (radiance_cascades={})",
+                gpu.info.adapter_name,
+                app.config.render.radiance_cascades,
+            );
+        }
         let mut compositor = WgpuCompositor::new_for_gpu(&gpu, target_dims[0], target_dims[1]);
 
         if let Some(ws) = app.ws.as_ref() {
@@ -2537,8 +2649,10 @@ impl DmrunApp {
         };
 
         // 3. Execute warmup + measured real GPU frames with hardware completion synchronization.
+        let _headless_timer_guard = HighResTimerGuard::new(true);
         let mut measured_ms = Vec::with_capacity(target_frames as usize);
         let total_iters = BENCHMARK_WARMUP_FRAMES + target_frames;
+        let mut next_frame_due = frame_budget.map(|b| Instant::now() + b);
         for frame_idx in 0..total_iters {
             let now_s = app.start_instant.elapsed().as_secs_f64();
             let now_ms = now_s * 1000.0;
@@ -2585,7 +2699,12 @@ impl DmrunApp {
             }
             if let Some(budget) = frame_budget {
                 if frame_idx + 1 < total_iters {
-                    let remaining = budget.saturating_sub(frame_t0.elapsed());
+                    let now_after = Instant::now();
+                    let prev_due = next_frame_due.unwrap_or(frame_t0);
+                    let next_due =
+                        advance_headless_frame_deadline(prev_due, frame_t0, now_after, budget);
+                    next_frame_due = Some(next_due);
+                    let remaining = next_due.saturating_duration_since(now_after);
                     if !remaining.is_zero() {
                         std::thread::sleep(remaining);
                     }
@@ -3374,7 +3493,18 @@ impl DmrunApp {
         let w = dims[0].max(320);
         let h = dims[1].max(240);
 
-        let app = Self::new(launch_opts)?;
+        let mut app = Self::new(launch_opts.clone())?;
+        if gpu.info.is_software()
+            && app
+                .config
+                .auto_tune_for_software_adapter(launch_opts.radiance_cascades)
+        {
+            tracing::info!(
+                "Auto-tuned headless agent-api render settings for software adapter '{}' (radiance_cascades={})",
+                gpu.info.adapter_name,
+                app.config.render.radiance_cascades,
+            );
+        }
         let mut runtime = HeadlessAgentRuntime::new(gpu, app, w, h, headless_fps, frame_budget);
 
         // Warm up fonts, initial egui layout, and map_rect before accepting agent HTTP commands.
@@ -3917,9 +4047,22 @@ impl DmrunApp {
             .copied()
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
+        let is_software_gpu = gpu.info.is_software();
+        if is_software_gpu
+            && self
+                .config
+                .auto_tune_for_software_adapter(self.launch_opts.radiance_cascades)
+        {
+            tracing::info!(
+                "Auto-tuned render settings after GPU recovery onto software adapter '{}' (radiance_cascades={})",
+                gpu.info.adapter_name,
+                self.config.render.radiance_cascades,
+            );
+        }
+        let eff_max_fps = effective_max_fps(self.config.render.max_fps, is_software_gpu);
         let present_mode = select_present_mode(
             &caps.present_modes,
-            effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps),
+            effective_swapchain_vsync(self.config.render.vsync, eff_max_fps),
         );
         let present_modes = caps.present_modes;
         let is_launcher_only = detached.native_webview.is_some()
@@ -4221,8 +4364,10 @@ impl DmrunApp {
         self.screen = AppScreen::Workspace;
         self.swapchain_dirty = true;
         self.static_present_count = 0;
+        self.egui_needs_repaint = true;
         self.next_redraw_at = None;
         self.sync_native_webview_visibility();
+        self.sync_high_res_timer();
     }
 
     fn open_external_url(url: &str) -> Result<(), String> {
@@ -4982,6 +5127,7 @@ impl DmrunApp {
         self.pending_release_gpu_caches = true;
         self.swapchain_dirty = true;
         self.static_present_count = 0;
+        self.egui_needs_repaint = true;
         self.next_redraw_at = None;
         if let Some(state) = self.gpu_state.as_mut() {
             if let Some(comp) = state.compositor.as_mut() {
@@ -4992,6 +5138,30 @@ impl DmrunApp {
         if send_launcher_mode {
             self.sync_native_webview_visibility();
         }
+        self.sync_high_res_timer();
+    }
+
+    /// Synchronize the Windows 1 ms high-resolution timer guard with live window/screen state
+    /// so active Game Window rendering & headless/benchmark loops get accurate 1 ms wakeups
+    /// while Launcher, minimized, occluded, and unfocused-idle windows release the timer.
+    fn sync_high_res_timer(&mut self) {
+        let is_minimized = self
+            .gpu_state
+            .as_ref()
+            .and_then(|s| s.window.is_minimized())
+            .unwrap_or(false);
+        let is_headless_or_bench = self.launch_opts.headless_gpu
+            || self.launch_opts.benchmark_frames.is_some()
+            || self.launch_opts.agent_api_port.is_some()
+            || self.bench.is_some();
+        let active = should_activate_high_res_timer(
+            matches!(self.screen, AppScreen::Workspace),
+            self.window_focused,
+            is_minimized,
+            self.window_occluded,
+            is_headless_or_bench,
+        );
+        self.high_res_timer.set_active(active);
     }
 
     /// Synchronize both the wgpu swapchain and the WebView2 composition bounds to the live
@@ -5383,6 +5553,7 @@ impl DmrunApp {
         self.quitting = true;
         self.pending_quit = false;
         self.pending_initial_reveal = None;
+        self.high_res_timer.set_active(false);
 
         if let Some(st) = active_state.as_deref_mut().or(self.gpu_state.as_mut()) {
             let _ = st.pending_compositor.take();
@@ -5471,6 +5642,7 @@ impl DmrunApp {
         if events.is_empty() {
             return;
         }
+        self.egui_needs_repaint = true;
         let last_view_idx = events
             .iter()
             .rposition(|(_, ev)| matches!(ev, SessionEvent::View(_)));
@@ -7779,9 +7951,11 @@ impl DmrunApp {
         }
         if self.pending_vsync_reconfigure {
             self.pending_vsync_reconfigure = false;
+            let eff_max_fps =
+                effective_max_fps(self.config.render.max_fps, state.gpu.info.is_software());
             let desired_mode = select_present_mode(
                 &state.present_modes,
-                effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps),
+                effective_swapchain_vsync(self.config.render.vsync, eff_max_fps),
             );
             if state.surface_config.present_mode != desired_mode {
                 state.surface_config.present_mode = desired_mode;
@@ -7876,11 +8050,13 @@ impl DmrunApp {
         }
 
         // Skip all GPU work while minimized, occluded, or zero-sized (network/UI/audio already polled above).
-        if state.window.is_minimized() == Some(true)
+        let is_minimized = state.window.is_minimized() == Some(true);
+        if is_minimized
             || self.window_occluded
             || state.surface_config.width == 0
             || state.surface_config.height == 0
         {
+            self.high_res_timer.set_active(false);
             self.maybe_reveal_initial_window(state);
             if state.pending_gpu_frames.load(Ordering::Acquire) > 0 && !state.gpu.is_device_lost() {
                 state.gpu.device.poll(wgpu::Maintain::Poll);
@@ -7898,6 +8074,7 @@ impl DmrunApp {
         // buffers, avoid 60 Hz wakeups and skip DX12 `device.poll` completely while no GPU frames
         // are in flight so an idle Launcher behind a running game stays isolated from GPU contention.
         if self.is_launcher_gpu_idle(state) {
+            self.high_res_timer.set_active(false);
             if state.pending_gpu_frames.load(Ordering::Acquire) > 0 && !state.gpu.is_device_lost() {
                 state.gpu.device.poll(wgpu::Maintain::Poll);
             }
@@ -7922,6 +8099,7 @@ impl DmrunApp {
                 if os_fg {
                     self.swapchain_dirty = true;
                     self.static_present_count = 0;
+                    self.egui_needs_repaint = true;
                     self.last_rendered_at = None;
                 } else {
                     let mut acts = Vec::new();
@@ -7936,8 +8114,19 @@ impl DmrunApp {
                 }
             }
         }
-        let effective_vsync =
-            effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps);
+        let want_high_res = should_activate_high_res_timer(
+            matches!(self.screen, AppScreen::Workspace),
+            self.window_focused,
+            is_minimized,
+            self.window_occluded,
+            self.launch_opts.headless_gpu
+                || self.launch_opts.benchmark_frames.is_some()
+                || self.launch_opts.agent_api_port.is_some()
+                || self.bench.is_some(),
+        );
+        self.high_res_timer.set_active(want_high_res);
+        let eff_max_fps = effective_max_fps(self.config.render.max_fps, is_software_gpu);
+        let effective_vsync = effective_swapchain_vsync(self.config.render.vsync, eff_max_fps);
         // Non-blocking GPU backpressure: drive completed work callbacks and skip encoding/present
         // if the GPU already has `max_in_flight` frames queued so the Win32 main thread NEVER blocks
         // inside `get_current_texture()`/`present()`.
@@ -7948,7 +8137,7 @@ impl DmrunApp {
         {
             self.maybe_reveal_initial_window(state);
             let pacing = compute_target_frame_interval(
-                self.config.render.max_fps,
+                eff_max_fps,
                 effective_vsync,
                 state.gpu.info.is_low_vram(),
                 self.window_focused,
@@ -7965,7 +8154,7 @@ impl DmrunApp {
 
         let frame_start = Instant::now();
         let target_frame_interval = compute_target_frame_interval(
-            self.config.render.max_fps,
+            eff_max_fps,
             effective_vsync,
             is_low_vram,
             self.window_focused,
@@ -8319,9 +8508,17 @@ impl DmrunApp {
                 self.last_rendered_at = Some(frame_start);
                 // Keep static-skip wakeup aligned to `frame_start` (and target FPS interval)
                 // instead of `Instant::now() + 16ms`, avoiding Win32 timer drift to ~47 FPS.
-                let static_interval = target_frame_interval
-                    .unwrap_or(Duration::from_millis(16))
-                    .min(Duration::from_millis(16));
+                // On software/WARP adapters, stay at >= 33 ms (~30 Hz) so idle/lobby static
+                // scenes do not spin multi-core software threads.
+                let static_interval = if is_software_gpu {
+                    target_frame_interval
+                        .unwrap_or(Duration::from_millis(33))
+                        .max(Duration::from_millis(33))
+                } else {
+                    target_frame_interval
+                        .unwrap_or(Duration::from_millis(16))
+                        .min(Duration::from_millis(16))
+                };
                 let next_due = scheduled_next_deadline
                     .unwrap_or(frame_start + static_interval)
                     .max(Instant::now() + Duration::from_millis(4));
@@ -8467,6 +8664,58 @@ impl DmrunApp {
             self.poll_background_compositor_init(state, now_s, time_ds);
             if state.compositor.is_none() {
                 self.start_background_compositor_init(state);
+            }
+        }
+
+        // Static-frame skip for egui fallback mode (critical on software/WARP adapters where
+        // re-rasterizing an unchanged lobby/workspace UI every VSync burns 6–7 CPU cores!).
+        if !is_benchmark
+            && !self.swapchain_dirty
+            && !self.egui_needs_repaint
+            && self.static_present_count >= 2
+            && self.pending_initial_reveal.is_none()
+            && self.revealed_frame_presented
+        {
+            let scene_static = match self.screen {
+                AppScreen::Launcher => true,
+                AppScreen::Workspace => state.compositor.as_ref().is_some_and(|comp| {
+                    let client_anim = self.camera.has_active_client_anim(comp.anim().world_time());
+                    !client_anim
+                        && comp.can_skip_present(
+                            &self.camera,
+                            &self.assets,
+                            &self.config.render,
+                            &live_extras,
+                            now_ms,
+                            time_ds,
+                            dpi_scale,
+                        )
+                }),
+            };
+            if scene_static {
+                if state.pending_gpu_frames.load(Ordering::Acquire) > 0
+                    && !state.gpu.is_device_lost()
+                {
+                    state.gpu.device.poll(wgpu::Maintain::Poll);
+                }
+                self.last_rendered_at = Some(frame_start);
+                let idle_sleep = if matches!(self.screen, AppScreen::Launcher) {
+                    self.launcher_idle_interval()
+                } else if is_software_gpu {
+                    target_frame_interval
+                        .unwrap_or(Duration::from_millis(33))
+                        .max(Duration::from_millis(33))
+                } else {
+                    target_frame_interval
+                        .unwrap_or(Duration::from_millis(16))
+                        .min(Duration::from_millis(16))
+                };
+                self.next_redraw_at = Some(
+                    scheduled_next_deadline
+                        .unwrap_or(frame_start + idle_sleep)
+                        .max(Instant::now() + Duration::from_millis(8)),
+                );
+                return;
             }
         }
 
@@ -8758,6 +9007,20 @@ impl DmrunApp {
             egui_state.renderer.free_texture(id);
         }
 
+        let egui_wants_soon = full_output
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay < Duration::from_millis(50));
+        self.egui_needs_repaint = egui_wants_soon
+            || settings_changed
+            || !launcher_actions.is_empty()
+            || !workspace_actions.is_empty();
+        let egui_scene_cache_hit = matches!(self.screen, AppScreen::Launcher)
+            || state
+                .compositor
+                .as_ref()
+                .is_some_and(|c| c.telemetry.frame_cache_hit);
+
         submit_frame_tracked(
             &state.gpu.queue,
             encoder.finish(),
@@ -8768,7 +9031,13 @@ impl DmrunApp {
         self.gpu_recovery.record_present_success(Instant::now());
         self.mark_dark_frame_presented(visible_before_present);
         let just_revealed = self.maybe_reveal_initial_window(state);
+        self.swapchain_dirty = false;
         self.last_rendered_at = Some(frame_start);
+        if !self.egui_needs_repaint && egui_scene_cache_hit {
+            self.static_present_count = self.static_present_count.saturating_add(1);
+        } else {
+            self.static_present_count = 0;
+        }
         state.gpu.device.poll(wgpu::Maintain::Poll);
         if just_revealed {
             // `maybe_reveal_initial_window` already cleared `next_redraw_at` and requested redraw.
@@ -8800,9 +9069,11 @@ impl DmrunApp {
             self.camera.smooth_camera = self.config.render.smooth_camera;
             self.workspace.developer_mode = self.config.developer_mode;
             self.audio.update_mixer(&self.config.audio);
+            let updated_eff_max_fps =
+                effective_max_fps(self.config.render.max_fps, is_software_gpu);
             let desired_mode = select_present_mode(
                 &state.present_modes,
-                effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps),
+                effective_swapchain_vsync(self.config.render.vsync, updated_eff_max_fps),
             );
             if state.surface_config.present_mode != desired_mode {
                 state.surface_config.present_mode = desired_mode;
@@ -9536,9 +9807,10 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             }
         }
 
-        // Configure RAM asset cache budget and one-time low-VRAM preset auto-tuning.
+        // Configure RAM asset cache budget and one-time low-VRAM / software adapter auto-tuning.
         let memory_tier = gpu.info.memory_tier();
         let is_low_vram = gpu.info.is_low_vram();
+        let is_software_gpu = gpu.info.is_software();
         self.assets.set_ram_budget_bytes(if is_low_vram {
             LOW_VRAM_ASSET_RAM_BYTES
         } else {
@@ -9553,6 +9825,18 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 gpu.info.dedicated_vram_mb,
             );
         }
+        if is_software_gpu
+            && self
+                .config
+                .auto_tune_for_software_adapter(self.launch_opts.radiance_cascades)
+        {
+            tracing::info!(
+                "Auto-tuned runtime render settings for software adapter '{}' (effective_max_fps={}, radiance_cascades={})",
+                gpu.info.adapter_name,
+                effective_max_fps(self.config.render.max_fps, true),
+                self.config.render.radiance_cascades,
+            );
+        }
 
         let caps = surface.get_capabilities(&gpu.adapter);
         let format = caps
@@ -9562,6 +9846,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
+        let eff_max_fps = effective_max_fps(self.config.render.max_fps, is_software_gpu);
         let present_mode = if self.launch_opts.benchmark_frames.is_some() {
             let prefer_mailbox = native_webview.is_some();
             if prefer_mailbox && caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
@@ -9576,7 +9861,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
         } else {
             select_present_mode(
                 &caps.present_modes,
-                effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps),
+                effective_swapchain_vsync(self.config.render.vsync, eff_max_fps),
             )
         };
         let present_modes = caps.present_modes;
@@ -9753,6 +10038,8 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                 if let Some(egui) = state.egui.as_mut() {
                     let response = egui.winit.on_window_event(&state.window, &event);
                     if response.repaint {
+                        self.egui_needs_repaint = true;
+                        self.static_present_count = 0;
                         state.window.request_redraw();
                     }
                 }
@@ -9937,6 +10224,7 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     }
                 }
                 self.sync_launcher_webview_suspension();
+                self.sync_high_res_timer();
             }
             WindowEvent::KeyboardInput { event, .. }
                 if !webview_visible && event.state == ElementState::Pressed && !event.repeat =>
@@ -10091,15 +10379,18 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
                     }
                 }
                 self.sync_launcher_webview_suspension();
+                self.sync_high_res_timer();
             }
             WindowEvent::Occluded(occluded) => {
                 self.window_occluded = occluded;
                 if !occluded {
                     self.swapchain_dirty = true;
                     self.static_present_count = 0;
+                    self.egui_needs_repaint = true;
                     self.next_redraw_at = None;
                 }
                 self.sync_launcher_webview_suspension();
+                self.sync_high_res_timer();
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame(event_loop);
@@ -10158,13 +10449,13 @@ impl ApplicationHandler<AppWakeup> for DmrunApp {
             } else if launcher_idle {
                 self.launcher_idle_interval()
             } else if matches!(self.screen, AppScreen::Workspace) && self.current_view.is_some() {
-                let effective_vsync =
-                    effective_swapchain_vsync(self.config.render.vsync, self.config.render.max_fps);
+                let is_software_gpu = self.cached_gpu_info.is_software();
                 let low_vram = self.cached_gpu_info.is_low_vram();
-                match compute_target_frame_interval(
+                match compute_target_frame_interval_for_gpu(
                     self.config.render.max_fps,
-                    effective_vsync,
+                    self.config.render.vsync,
                     low_vram,
+                    is_software_gpu,
                     self.window_focused,
                 ) {
                     Some(interval) => (interval / 2).clamp(Duration::from_millis(1), Duration::from_millis(8)),
@@ -14188,6 +14479,53 @@ mod tests {
         assert!(!effective_swapchain_vsync(true, 120));
         assert!(!effective_swapchain_vsync(false, 0));
         assert!(!effective_swapchain_vsync(false, 60));
+    }
+
+    #[test]
+    fn software_adapter_frame_interval_defaults_to_30_fps_and_respects_overrides() {
+        // Software/WARP adapter with max_fps == 0 defaults to 30 FPS (~33.33 ms).
+        let sw_default = compute_target_frame_interval_for_gpu(0, true, true, true, true)
+            .expect("software adapter must pace by default");
+        assert!(
+            sw_default >= Duration::from_millis(33) && sw_default <= Duration::from_millis(34),
+            "expected ~33.3 ms (30 FPS) for software adapter default, got {sw_default:?}"
+        );
+        // Explicit user override (e.g. 60 FPS) is respected even on software adapters.
+        let sw_60 = compute_target_frame_interval_for_gpu(60, true, true, true, true)
+            .expect("explicit 60 FPS cap");
+        assert!(
+            sw_60 >= Duration::from_micros(16_600) && sw_60 <= Duration::from_micros(16_700),
+            "expected ~16.67 ms (60 FPS) override, got {sw_60:?}"
+        );
+        // Hardware discrete GPU with max_fps == 0 + vsync == true stays Display VSync (None).
+        assert!(compute_target_frame_interval_for_gpu(0, true, false, false, true).is_none());
+    }
+
+    #[test]
+    fn high_res_timer_guard_is_idempotent_and_tracks_window_lifecycle() {
+        // Active ONLY for foreground Workspace or headless/benchmark loops.
+        assert!(should_activate_high_res_timer(true, true, false, false, false));
+        assert!(should_activate_high_res_timer(false, false, true, true, true));
+        // Released in Launcher mode, when minimized, occluded, or unfocused-idle.
+        assert!(!should_activate_high_res_timer(false, true, false, false, false));
+        assert!(!should_activate_high_res_timer(true, false, false, false, false));
+        assert!(!should_activate_high_res_timer(true, true, true, false, false));
+        assert!(!should_activate_high_res_timer(true, true, false, true, false));
+
+        // Idempotent activation/deactivation and clean drop.
+        let mut guard = HighResTimerGuard::new(false);
+        assert!(!guard.is_active());
+        guard.set_active(false);
+        assert!(!guard.is_active());
+        guard.set_active(true);
+        assert!(guard.is_active());
+        guard.set_active(true);
+        assert!(guard.is_active());
+        guard.set_active(false);
+        assert!(!guard.is_active());
+        guard.set_active(true);
+        assert!(guard.is_active());
+        drop(guard);
     }
 
     #[test]
