@@ -1045,8 +1045,7 @@ impl Vm {
             if !list.iter().any(|vi| vi.name == sym::NAME)
                 && !matches!(defaults.get(&sym::NAME), Some(Value::Text(_)))
             {
-                let last = self.type_path(ty).rsplit('/').next().unwrap_or("");
-                defaults.insert(sym::NAME, Value::str(last));
+                defaults.insert(sym::NAME, self.implicit_atom_name(ty));
                 self.caches.synthesized_name_types.insert(ty);
             }
         }
@@ -1189,8 +1188,8 @@ impl Vm {
             let o = self.obj_mut(id).unwrap();
             let name_missing = !o.vars.get_sym(sym::NAME).is_some_and(|v| matches!(v, Value::Text(_)));
             if name_missing {
-                let last = self.type_path(ty).rsplit('/').next().unwrap_or("").to_string();
-                self.obj_mut(id).unwrap().vars.insert_sym(sym::NAME, Value::str(&last));
+                let name = self.implicit_atom_name(ty);
+                self.obj_mut(id).unwrap().vars.insert_sym(sym::NAME, name);
             }
             let n = match self.obj(id).unwrap().vars.get_sym(sym::NAME) {
                 Some(Value::Text(t)) => t.flattened(),
@@ -1234,6 +1233,25 @@ impl Vm {
         }
         if let Some(value) = self.caches.initial_literals.get(&(ty, sym)) {
             return Ok(value.clone());
+        }
+        let value = self.read_declared_default(ty, sym, initial)?;
+        if sym == sym::NAME && !matches!(value, Some(Value::Text(_))) && self.kind_of_type(ty).is_atom() {
+            let name = self.implicit_atom_name(ty);
+            self.caches.initial_literals.insert((ty, sym), Some(name.clone()));
+            return Ok(Some(name));
+        }
+        Ok(value)
+    }
+
+    /// Atoms are named after their type unless they set a name.
+    fn implicit_atom_name(&self, ty: NodeIndex) -> Value {
+        Value::str(&self.type_path(ty).rsplit('/').next().unwrap_or("").replace('_', " "))
+    }
+
+    fn read_declared_default(&mut self, ty: NodeIndex, sym: Sym, initial: bool) -> RtResult<Option<Value>> {
+        // A static has no per-type default, only its current value.
+        if let Some(owner) = self.static_owner_sym(ty, sym) {
+            return self.get_static_sym(owner, sym).map(Some);
         }
         let mut cur = Some(ty);
         while let Some(t) = cur {

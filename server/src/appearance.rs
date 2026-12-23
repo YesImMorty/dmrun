@@ -428,14 +428,9 @@ impl Vm {
                     let (color, _) = normalize_color(&f[IDX_COLOR]);
                     f[IDX_COLOR] = color;
                 }
-                // Atoms are named after their type unless they set a name.
                 let atom = self.kind_of_type(t).is_atom();
                 if (atom || self.has_type_flag(t, crate::interp::tflags::IMAGE)) && matches!(f[IDX_DIR], Value::Num(0.0)) {
                     f[IDX_DIR] = Value::Num(2.0);
-                }
-                if atom && !matches!(f[IDX_NAME], Value::Text(_)) {
-                    let last = self.type_path(t).rsplit('/').next().unwrap_or("").to_string();
-                    f[IDX_NAME] = Value::str(&last);
                 }
                 f
             }

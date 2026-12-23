@@ -2986,11 +2986,22 @@ impl<'a> CompProc<'a> {
                 return Ok(());
             }
             ("initial", 1) => {
-                if let Expression::Base { term, follow } = &args[0] {
+                let mut arg = &args[0];
+                while let Some(Term::Expr(inner)) = arg.as_term() {
+                    arg = inner;
+                }
+                if let Expression::Base { term, follow } = arg {
                     if let Some((last, prefix)) = follow.split_last() {
                         if let Follow::Field(_, name) = &last.elem {
                             self.emit_base(bctx, &term.elem, prefix)?;
                             bctx.emit(Op::InitialField(self.intern_sym(name.as_str())));
+                            return Ok(());
+                        }
+                        if let Follow::Index(_, idx) = &last.elem {
+                            self.emit_base(bctx, &term.elem, prefix)?;
+                            bctx.emit(Op::KeepExprRoot);
+                            self.emit_expr(bctx, idx)?;
+                            bctx.emit(Op::InitialIndex);
                             return Ok(());
                         }
                     } else if let Term::Ident(name) = &term.elem {
@@ -2998,7 +3009,7 @@ impl<'a> CompProc<'a> {
                         return Ok(());
                     }
                 }
-                return self.emit_expr(bctx, &args[0]);
+                return self.emit_expr(bctx, arg);
             }
             ("nameof", 1) => {
                 let mut arg = &args[0];

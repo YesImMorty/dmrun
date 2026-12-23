@@ -570,6 +570,8 @@ pub enum Op {
     ExecAssign(u32),
     InitialField(u32),
     InitialIdent(u32),
+    /// Pops the index and the base of `initial(base[index])`.
+    InitialIndex,
     AstIssaved(u32),
     IsTypeDeclared(u32),
     SavefileRShift(u32),

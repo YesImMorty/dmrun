@@ -1,0 +1,73 @@
+/proc/show(x)
+	if(isnull(x)) return "null"
+	return istext(x) ? "'[x]'" : "[x]"
+
+/proc/noted(x)
+	world.log << "index [x]"
+	return x
+
+var/top = 3
+
+/obj/big_box
+	var/v = 5
+	var/tmp/t = 1
+	var/static/st = 4
+	var/obj/big_box/other
+
+	proc/own(key)
+		v = 8
+		t = 2
+		name = "own"
+		var/list/V = vars
+		world.log << "own [show(initial(vars[key]))] [show(initial(src.vars[key]))] [show(initial(V[key]))] [show(initial(vars[noted("t")]))]"
+		world.log << "own name [show(initial(vars["name"]))] [show(initial(name))] [show(initial(src.name))]"
+		world.log << "own unknown [show(initial(vars["nope"]))]"
+		world.log << "own saved [issaved(vars[key])] [issaved(vars["t"])] [issaved(vars["st"])] [issaved(vars["nope"])]"
+
+/obj/big_box/kid
+	v = 6
+/obj/big_box/named
+	name = "given"
+/obj/nulled
+	name = null
+/obj/Mixed_Case
+/mob/some_mob
+/datum/plain
+	var/name
+	var/a = 1
+
+/world/New()
+	var/obj/big_box/T = new
+	T.v = 7
+	T.name = "renamed"
+	world.log << "vars [show(initial(T.v))] [show(initial(T.vars["v"]))] [show(initial((T.vars["v"])))] [initial(T.vars["v"]) + 1]"
+	world.log << "name [show(initial(T.vars["name"]))] unknown [show(initial(T.vars["nope"]))]"
+	world.log << "saved [issaved(T.vars["v"])] [issaved(T.vars["t"])] [issaved(T.vars["nope"])]"
+	world.log << "object [show(initial(T["v"]))] [show(initial(T["nope"]))]"
+	T.own("v")
+	T.other = new /obj/big_box/kid
+	T.other.v = 1
+	world.log << "nested [show(initial(T.other.vars["v"]))] [show(initial(T.other.vars["name"]))]"
+	T.st = 11
+	var/obj/big_box/P = /obj/big_box
+	world.log << "static [initial(T.st)] [initial(T.vars["st"])] [initial(P.st)] [P:st]"
+	for(var/type in list(/obj/big_box, /obj/big_box/kid, /obj/big_box/named, /obj/nulled, /obj/Mixed_Case, /mob/some_mob, /datum/plain))
+		var/datum/D = new type
+		var/obj/N = type
+		var/before = D:name
+		D:name = "changed"
+		world.log << "[type] [show(before)] [show(initial(D.vars["name"]))] [show(initial(D:name))] [show(initial(N.name))]"
+	var/image/I = image(/obj/big_box)
+	world.log << "image [I.name]"
+	var/list/L = list("v" = 3, 4)
+	L[T] = 5
+	world.log << "list [show(initial(L["v"]))] [show(initial(L[2]))] [show(initial(L[T]))]"
+	try
+		world.log << initial(L[9])
+	catch(var/exception/e)
+		world.log << e.name
+	var/list/pair = list(list("v" = 1), T.vars)
+	world.log << "mixed [show(initial(pair[1]["v"]))] [show(initial(pair[2]["v"]))]"
+	top = 9
+	world.log << "global [initial(top)]"
+	del world

@@ -3032,14 +3032,19 @@ impl Vm {
                     }
                     Op::InitialIdent(idx) => {
                         let (sym, name) = cp.syms[idx as usize];
-                        let ty = f.src.as_ref().and_then(|id| self.obj(id)).map(|o| o.ty);
-                        let value = if let Some(ty) = ty.filter(|_| !f.has_local(sym)) {
-                            vtry!(self.initial_type_var(ty, name))
-                        } else {
-                            let place = vtry!(self.ident_place_read_sym(f, sym, name));
-                            vtry!(self.read(f, &place))
+                        let value = match vtry!(self.initial_src_var(f, sym)) {
+                            Some(value) => value,
+                            None => {
+                                let place = vtry!(self.ident_place_read_sym(f, sym, name));
+                                vtry!(self.read(f, &place))
+                            }
                         };
                         stack.push(value);
+                    }
+                    Op::InitialIndex => {
+                        let idx = stack.pop().unwrap();
+                        let base = stack.pop().unwrap();
+                        stack.push(vtry!(self.initial_index(&base, &idx)));
                     }
                     Op::AstIssaved(idx) => {
                         self.vm_stats.count("ast", "issaved");
