@@ -1,0 +1,82 @@
+// A lone name in a proc is a label: the colon is optional and a variable of that name does not matter.
+#define KEEP(x) x
+/datum/a
+	var/v = 1
+	proc/f()
+		v
+		return "v [v]"
+/proc/back()
+	var/i = 0
+	again
+	i++
+	if(i < 3) goto again
+	return i
+/proc/forward()
+	goto done
+	return 1
+	done
+	return 2
+/proc/last()
+	. = "last"
+	goto done
+	. = "skipped"
+	done
+/proc/attached()
+	for(var/i in 1 to 3)
+		if(i == 2) goto out
+	out
+		return "block"
+/proc/loops()
+	. = ""
+	outer
+		for(var/i in 1 to 3)
+			for(var/j in 1 to 3)
+				if(j == 2) continue outer
+				if(i == 3) break outer
+				. += "[i][j] "
+/proc/leave()
+	. = "in"
+	blk
+		break blk
+		. = "no"
+	blk2 { . += " braces"; }
+/proc/semicolons()
+	first; . = "x"; goto second
+	return 0
+	second; return "[.] 2"
+/proc/names(x)
+	x
+	src
+	KEEP(unused)
+	unused
+	return "names [x]"
+/proc/in_try()
+	try
+		var/x = 1
+		if(x) goto inner
+		return "skipped"
+		inner
+		. = "inner"
+	catch
+		return "caught"
+/proc/in_switch()
+	. = 0
+	switch(1)
+		if(1)
+			lab
+			.++
+			if(. < 3) goto lab
+/world/New()
+	var/datum/a/a = new
+	world.log << a.f()
+	world.log << back()
+	world.log << forward()
+	world.log << last()
+	world.log << attached()
+	world.log << loops()
+	world.log << leave()
+	world.log << semicolons()
+	world.log << names(3)
+	world.log << in_try()
+	world.log << in_switch()
+	del world

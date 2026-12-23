@@ -29,6 +29,8 @@ pub struct Parser<'ctx> {
     ternary_depth: usize,
     ternary_bases: Vec<usize>,
     paren_depth: usize,
+    labels: Vec<Ident2>,
+    label_uses: Vec<(Ident2, Location)>,
     c_switch_counter: usize,
     has_relative_prefabs: bool,
     relative_procs: std::collections::BTreeSet<(crate::objtree::NodeIndex, usize)>,
@@ -168,6 +170,7 @@ impl<'ctx> Parser<'ctx> {
             names: Default::default(), body: Default::default(), type_paths,
             empty_type_path, list_type_path,
             ternary_depth: 0, ternary_bases: Vec::new(), paren_depth: 0,
+            labels: Vec::new(), label_uses: Vec::new(),
             c_switch_counter: 0,
             has_relative_prefabs: false,
             relative_procs: Default::default(),
@@ -499,6 +502,7 @@ impl<'ctx> Parser<'ctx> {
         } else {
             Some(self.parse_inline_block())
         };
+        self.check_label_uses();
         std::mem::take(&mut self.body).finish();
         let ty = self.tree.require_type(location, owner);
         let declaration = kind.map(|kind| ProcDeclBuilder::new(kind, flags));
@@ -509,6 +513,16 @@ impl<'ctx> Parser<'ctx> {
             self.relative_procs.insert((ty, self.tree.proc_slot(ty, name)));
         }
         self.has_relative_prefabs = outer_relative;
+    }
+
+    fn check_label_uses(&mut self) {
+        for (name, location) in self.label_uses.drain(..) {
+            if !self.labels.contains(&name) {
+                self.had_error = true;
+                DMError::new(location, format!("undefined label {name}")).register(self.ctx);
+            }
+        }
+        self.labels.clear();
     }
 
     fn parse_proc_return_type(&mut self) -> ProcReturnType {

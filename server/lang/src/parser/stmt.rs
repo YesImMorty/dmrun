@@ -142,19 +142,17 @@ impl Parser<'_> {
             };
             Statement::Crash(value.map(|expr| self.body.store(&mut self.names, expr)))
         } else if self.consume_ident("goto") {
-            let name = self.take_ident().map(|v| v.0).unwrap_or_else(|| { self.error("expected a label after goto"); "<error>".into() });
+            let name = self.take_label_target(location).unwrap_or_else(|| { self.error("expected a label after goto"); "<error>".into() });
             Statement::Goto(name)
         } else if self.consume_ident("continue") {
-            Statement::Continue(self.take_ident().map(|v| v.0))
+            Statement::Continue(self.take_label_target(location))
         } else if self.consume_ident("break") {
-            Statement::Break(self.take_ident().map(|v| v.0))
-        } else if matches!(self.token(), Token::Ident(_, _))
-            && self.next_at_punct(Punctuation::Colon)
-            && self.tokens.get(self.pos + 2).is_some_and(|t| matches!(t.token,
-                Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::LBrace | Punctuation::RBrace)))
-        {
-            let (name, _) = self.take_ident().unwrap();
-            self.advance(); // ':'
+            Statement::Break(self.take_label_target(location))
+        } else if self.at_label() {
+            let name = self.take_shared_ident().unwrap();
+            self.consume_punct(Punctuation::Colon);
+            self.labels.push(name.clone());
+            let name = name.into();
             let block = if self.at_punct(Punctuation::LBrace) { self.parse_block() } else if self.expression_boundary() { Box::new([]) } else { self.parse_inline_block() };
             Statement::Label { name, block }
         } else if self.at_punct(Punctuation::RBrace) {
@@ -377,6 +375,21 @@ impl Parser<'_> {
         } else if !self.consume_punct(Punctuation::Comma) && !self.consume_punct(Punctuation::Semicolon) {
             self.error("expected `,` or `;` between for-loop slots");
         }
+    }
+
+    fn take_label_target(&mut self, location: Location) -> Option<Ident> {
+        let name = self.take_shared_ident()?;
+        self.label_uses.push((name.clone(), location));
+        Some(name.into())
+    }
+
+    /// A lone name is a label even without its colon, and even if a variable has that name.
+    fn at_label(&self) -> bool {
+        let Token::Ident(name, _) = self.token() else { return false };
+        let end = self.pos + 1 + usize::from(self.next_at_punct(Punctuation::Colon));
+        !matches!(name.as_str(), "else" | "catch")
+            && self.tokens.get(end).is_some_and(|t| matches!(t.token,
+                Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::LBrace | Punctuation::RBrace)))
     }
 
     fn parse_switch(&mut self, switch_location: Location) -> Statement {
