@@ -4,7 +4,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread;
@@ -110,6 +110,140 @@ pub enum WsPayload {
     BrowserResource(crate::byond_native::browser_resource::Event),
 }
 
+impl WsPayload {
+    /// Approximate queued memory footprint used to bound stalled native sockets.
+    pub(crate) fn queued_bytes(&self) -> usize {
+        match self {
+            Self::Json(text) => text.len(),
+            Self::Native(_, body) => body.len().saturating_add(16),
+            Self::NativeBatch(frames) => frames.iter().fold(
+                frames
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u16, Vec<u8>)>()),
+                |acc, (_, body)| acc.saturating_add(body.len()),
+            ),
+            Self::BrowserResource(event) => match event {
+                ResourceEvent::Announced(frames) => frames.iter().fold(
+                    frames
+                        .len()
+                        .saturating_mul(std::mem::size_of::<(u16, Vec<u8>)>()),
+                    |acc, (_, body)| acc.saturating_add(body.len()),
+                ),
+                ResourceEvent::Request(bytes) | ResourceEvent::Ack(bytes) => bytes.len(),
+            },
+        }
+    }
+}
+
+pub(crate) const MAX_NATIVE_QUEUED_ITEMS: usize = 512;
+pub(crate) const MAX_NATIVE_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+
+struct NativeSocketState {
+    queued_bytes: AtomicUsize,
+    closed: AtomicBool,
+    max_bytes: usize,
+}
+
+pub(crate) struct QueuedBytesGuard {
+    bytes: usize,
+    state: Arc<NativeSocketState>,
+}
+
+impl Drop for QueuedBytesGuard {
+    fn drop(&mut self) {
+        let prev = self.state.queued_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        debug_assert!(prev >= self.bytes, "native queued_bytes underflow");
+    }
+}
+
+pub(crate) struct NativeQueueItem {
+    pub(crate) payload: WsPayload,
+    _guard: QueuedBytesGuard,
+}
+
+#[derive(Clone)]
+pub(crate) struct NativeSocketSender {
+    tx: std::sync::mpsc::SyncSender<NativeQueueItem>,
+    socket: Arc<TcpStream>,
+    state: Arc<NativeSocketState>,
+}
+
+impl NativeSocketSender {
+    fn close(&self) {
+        self.state.closed.store(true, Ordering::Release);
+        // Dropping an ordered frame would corrupt the native baseline.
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+
+    fn try_reserve(&self, bytes: usize) -> bool {
+        let mut current = self.state.queued_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.state.max_bytes {
+                return false;
+            }
+            match self.state.queued_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn send(&self, p: WsPayload) -> Result<(), std::sync::mpsc::SendError<WsPayload>> {
+        if self.state.closed.load(Ordering::Acquire) {
+            return Err(std::sync::mpsc::SendError(p));
+        }
+        let bytes = p.queued_bytes();
+        if !self.try_reserve(bytes) {
+            self.close();
+            return Err(std::sync::mpsc::SendError(p));
+        }
+        let item = NativeQueueItem {
+            payload: p,
+            _guard: QueuedBytesGuard {
+                bytes,
+                state: Arc::clone(&self.state),
+            },
+        };
+        self.tx.try_send(item).map_err(|e| {
+            self.close();
+            let item = match e {
+                TrySendError::Full(item) | TrySendError::Disconnected(item) => item,
+            };
+            std::sync::mpsc::SendError(item.payload)
+        })
+    }
+}
+
+pub(crate) struct NativeSocketReceiver {
+    rx: Receiver<NativeQueueItem>,
+    state: Arc<NativeSocketState>,
+}
+
+impl NativeSocketReceiver {
+    pub(crate) fn recv(&self) -> Result<NativeQueueItem, std::sync::mpsc::RecvError> {
+        self.rx.recv()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv(&self) -> Result<NativeQueueItem, TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+impl Drop for NativeSocketReceiver {
+    fn drop(&mut self) {
+        self.state.closed.store(true, Ordering::Release);
+    }
+}
+
 /// Where a session's outbound messages go.
 #[derive(Clone)]
 enum OutSink {
@@ -122,7 +256,7 @@ enum OutSink {
 #[derive(Clone)]
 pub(crate) enum NativeSender {
     Local(Sender<WsPayload>),
-    Socket(std::sync::mpsc::SyncSender<WsPayload>, Arc<std::net::TcpStream>),
+    Socket(NativeSocketSender),
 }
 impl From<Sender<WsPayload>> for NativeSender {
     fn from(tx: Sender<WsPayload>) -> Self {
@@ -130,23 +264,60 @@ impl From<Sender<WsPayload>> for NativeSender {
     }
 }
 impl NativeSender {
+    pub(crate) fn socket_channel(socket: Arc<TcpStream>) -> (Self, NativeSocketReceiver) {
+        Self::socket_channel_with_limits(socket, MAX_NATIVE_QUEUED_ITEMS, MAX_NATIVE_QUEUED_BYTES)
+    }
+
+    pub(crate) fn socket_channel_with_limits(
+        socket: Arc<TcpStream>,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> (Self, NativeSocketReceiver) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(max_items);
+        let state = Arc::new(NativeSocketState {
+            queued_bytes: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            max_bytes,
+        });
+        (
+            Self::Socket(NativeSocketSender {
+                tx,
+                socket,
+                state: Arc::clone(&state),
+            }),
+            NativeSocketReceiver { rx, state },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_bytes(&self) -> usize {
+        match self {
+            Self::Local(_) => 0,
+            Self::Socket(inner) => inner.state.queued_bytes.load(Ordering::Acquire),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Socket(inner) => inner.state.closed.load(Ordering::Acquire),
+        }
+    }
+
     pub(crate) fn send(&self, p: WsPayload) -> Result<(), std::sync::mpsc::SendError<WsPayload>> {
         match self {
             Self::Local(tx) => tx.send(p),
-            Self::Socket(tx, socket) => tx.try_send(p).map_err(|e| {
-                // Dropping an ordered frame would corrupt the native baseline.
-                let _ = socket.shutdown(std::net::Shutdown::Both);
-                std::sync::mpsc::SendError(match e {
-                    std::sync::mpsc::TrySendError::Full(p) | std::sync::mpsc::TrySendError::Disconnected(p) => p,
-                })
-            }),
+            Self::Socket(inner) => inner.send(p),
         }
     }
 
     fn send_frames(&self, frames: Vec<(u16, Vec<u8>)>) -> bool {
+        if frames.is_empty() {
+            return !self.is_closed();
+        }
         match self {
             Self::Local(tx) => frames.into_iter().all(|(kind, body)| tx.send(WsPayload::Native(kind, body)).is_ok()),
-            Self::Socket(..) => self.send(WsPayload::NativeBatch(frames)).is_ok(),
+            Self::Socket(inner) => inner.send(WsPayload::NativeBatch(frames)).is_ok(),
         }
     }
 }
@@ -395,7 +566,7 @@ impl WsOut {
     /// Queue an ordered run of native bodies, such as one map view update
     pub fn send_native_frames(&self, frames: Vec<(u16, Vec<u8>)>) -> bool {
         let OutSink::Payload(tx) = &self.sink else { return false };
-        frames.is_empty() || tx.send_frames(frames)
+        tx.send_frames(frames)
     }
 
     pub(crate) fn send_browser_resource(&self, alias: &str, asset: std::sync::Arc<crate::byond_native::browser_resource::Asset>) {
@@ -2049,14 +2220,92 @@ mod native_queue_tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (socket, _) = listener.accept().unwrap();
-        let (tx, rx) = std::sync::mpsc::sync_channel(512);
-        let out = WsOut::with_native_catalog(NativeSender::Socket(tx, Arc::new(socket)), Default::default());
+        let (tx, rx) = NativeSender::socket_channel(Arc::new(socket));
+        let tx_probe = tx.clone();
+        let out = WsOut::with_native_catalog(tx, Default::default());
         let frames: Vec<_> = (0..1302u16).map(|i| (38, i.to_le_bytes().to_vec())).collect();
 
+        assert!(out.send_native_frames(Vec::new()));
+        assert!(rx.try_recv().is_err());
+
         assert!(out.send_native_frames(frames.clone()));
-        let Ok(WsPayload::NativeBatch(queued)) = rx.try_recv() else { panic!("expected one batch") };
-        assert_eq!(queued, frames);
+        assert!(tx_probe.queued_bytes() > 0);
+        let item = rx.try_recv().unwrap();
+        let WsPayload::NativeBatch(queued) = &item.payload else { panic!("expected one batch") };
+        assert_eq!(*queued, frames);
+        drop(item);
+        assert_eq!(tx_probe.queued_bytes(), 0);
         peer.set_nonblocking(true).unwrap();
         assert_eq!(peer.read(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        // Dropping the receiver marks the sender closed so even empty batches return false.
+        drop(rx);
+        assert!(!out.send_native_frames(Vec::new()));
+    }
+
+    #[test]
+    fn oversized_queued_bytes_disconnect_stalled_socket_and_release_accounting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let (tx, rx) = NativeSender::socket_channel_with_limits(
+            Arc::new(socket),
+            MAX_NATIVE_QUEUED_ITEMS,
+            256 * 1024,
+        );
+        let tx_probe = tx.clone();
+        let out = WsOut::with_native_catalog(tx, Default::default());
+
+        // Queue batches until just below the byte cap.
+        let chunk = || vec![(38, vec![0x5au8; 64 * 1024])];
+        assert!(out.send_native_frames(chunk()));
+        assert!(out.send_native_frames(chunk()));
+        assert!(out.send_native_frames(chunk()));
+        let peak = tx_probe.queued_bytes();
+        assert!(peak > 192 * 1024 && peak <= 256 * 1024);
+
+        // Next batch exceeds 256 KiB cap: must fail, keep queued_bytes <= cap, and shut down peer.
+        assert!(!out.send_native_frames(vec![(38, vec![0x5au8; 80 * 1024])]));
+        assert_eq!(tx_probe.queued_bytes(), peak);
+
+        // Subsequent small frames must also be rejected once backpressure closed the session.
+        assert!(!out.send_native(24, Vec::new()));
+        assert!(!out.send_native_frames(Vec::new()));
+
+        // Peer observes clean EOF from Shutdown::Both.
+        let mut buf = [0u8; 1];
+        assert_eq!(peer.read(&mut buf).unwrap(), 0);
+
+        // Dropping the receiver with still-queued items returns queued_bytes cleanly to zero.
+        drop(rx);
+        assert_eq!(tx_probe.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn default_byte_cap_rejects_flood_of_multi_megabyte_views_without_exceeding_cap() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let (tx, rx) = NativeSender::socket_channel(Arc::new(socket));
+        let tx_probe = tx.clone();
+        let out = WsOut::with_native_catalog(tx, Default::default());
+
+        let mut accepted = 0usize;
+        for _ in 0..32 {
+            let batch = vec![(38, vec![0x11u8; 1024 * 1024])];
+            if out.send_native_frames(batch) {
+                accepted += 1;
+                assert!(tx_probe.queued_bytes() <= MAX_NATIVE_QUEUED_BYTES);
+            } else {
+                break;
+            }
+        }
+        assert!(accepted >= 15 && accepted <= 16);
+        assert!(tx_probe.queued_bytes() <= MAX_NATIVE_QUEUED_BYTES);
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
+        drop(rx);
+        assert_eq!(tx_probe.queued_bytes(), 0);
     }
 }

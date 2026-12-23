@@ -627,3 +627,204 @@ fn stock_png_icon_slot_is_announced_before_its_screen_appearance() {
     }
     assert!(definition.is_some());
 }
+
+#[test]
+fn invisible_areas_stay_in_area_table_with_lighting_without_leaking_clicks() {
+    let root = tempfile::tempdir().unwrap();
+    let dme = root.path().join("areas.dme");
+    std::fs::write(
+        root.path().join("equipment.dmi"),
+        include_bytes!("../../../../tests/native/equipment.dmi"),
+    )
+    .unwrap();
+    std::fs::write(
+        &dme,
+        r#"
+/client/authenticate = 0
+/world
+    maxx = 5
+    maxy = 5
+    maxz = 1
+    view = 2
+/turf/icon = 'equipment.dmi'
+/area/dim_invis
+    name = "Dim Invis"
+    invisibility = 20
+    luminosity = 1
+/area/hidden_invis
+    name = "Hidden Invis"
+    invisibility = 101
+    luminosity = 1
+/area/ghost_turf_area
+    name = "Ghost Turf Area"
+    invisibility = 20
+    luminosity = 1
+/mob/Login()
+    ..()
+    loc = locate(3,3,1)
+"#,
+    )
+    .unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+    vm.ext.native_resources = Some(
+        crate::byond_resources::Resources::load(
+            root.path(),
+            vec!["equipment.dmi".into()],
+            &root.path().join("areas.rsc"),
+            false,
+        )
+        .unwrap()
+        .into(),
+    );
+    vm.boot(&[]).unwrap();
+
+    let dim_area = create(&mut vm, "/area/dim_invis");
+    let hidden_area = create(&mut vm, "/area/hidden_invis");
+    let ghost_area = create(&mut vm, "/area/ghost_turf_area");
+
+    let t_dim = *vm.grid.get(&(2, 3, 1)).unwrap();
+    let t_hidden = *vm.grid.get(&(4, 3, 1)).unwrap();
+    let t_ghost = *vm.grid.get(&(3, 4, 1)).unwrap();
+    vm.relocate(t_dim, Some(dim_area));
+    vm.relocate(t_hidden, Some(hidden_area));
+    vm.relocate(t_ghost, Some(ghost_area));
+    vm.set_var(&Value::Ref(t_ghost), "invisibility", Value::Num(20.))
+        .unwrap();
+
+    let (client, rx) = connect(&mut vm, "viewer");
+    let mob = vm.client_mob(client).unwrap();
+
+    // Decode type-32: RLE area grid (size_w * size_h cells) followed by
+    // u16 count and (area_id: u32, app_id: u32) table pairs.
+    fn decode_type_32(body: &[u8], cell_count: usize) -> (Vec<u32>, std::collections::BTreeMap<u32, u32>) {
+        let mut cursor = body;
+        let mut grid = Vec::with_capacity(cell_count);
+        while grid.len() < cell_count {
+            let token = u32::from_le_bytes(cursor[..4].try_into().unwrap());
+            cursor = &cursor[4..];
+            if token == TURF_GRID_SENTINEL {
+                let run = usize::from(cursor[0]) + 1;
+                cursor = &cursor[1..];
+                let prev = *grid.last().unwrap();
+                grid.extend(std::iter::repeat_n(prev, run));
+            } else {
+                grid.push(token);
+            }
+        }
+        assert_eq!(grid.len(), cell_count);
+        let count = usize::from(u16::from_le_bytes(cursor[..2].try_into().unwrap()));
+        cursor = &cursor[2..];
+        let mut table = std::collections::BTreeMap::new();
+        for _ in 0..count {
+            let slot = u32::from_le_bytes(cursor[..4].try_into().unwrap());
+            let app = u32::from_le_bytes(cursor[4..8].try_into().unwrap());
+            cursor = &cursor[8..];
+            table.insert(slot, app);
+        }
+        assert!(cursor.is_empty());
+        (grid, table)
+    }
+
+    // Parse type-38 appearance body enough to inspect (app_id, flags, luminosity, invisibility).
+    fn decode_type_38_area_fields(body: &[u8]) -> (u32, u8, u8, u8) {
+        fn take_cstr<'a>(s: &mut &'a [u8]) -> &'a [u8] {
+            let end = s.iter().position(|&b| b == 0).unwrap();
+            let out = &s[..end];
+            *s = &s[end + 1..];
+            out
+        }
+        let mut s = body;
+        let app_id = u32::from_le_bytes(s[..4].try_into().unwrap());
+        s = &s[4..];
+        let _name = take_cstr(&mut s);
+        assert_eq!(s[0], 0);
+        s = &s[1..];
+        s = &s[4..]; // icon slot
+        let _state = take_cstr(&mut s);
+        let _initial = take_cstr(&mut s);
+        let _maptext = take_cstr(&mut s);
+        s = &s[8..]; // maptext w/h/x/y
+        let _dir = s[0];
+        let flags = s[1];
+        s = &s[2..];
+        s = &s[10..]; // fixed0, fixed12, [0,0], [1,255,255,0,0]
+        let verbs = usize::from(u16::from_le_bytes(s[..2].try_into().unwrap()));
+        s = &s[2 + verbs * 2..];
+        let overlays = usize::from(u16::from_le_bytes(s[..2].try_into().unwrap()));
+        s = &s[2 + overlays * 4..];
+        let underlays = usize::from(u16::from_le_bytes(s[..2].try_into().unwrap()));
+        s = &s[2 + underlays * 4..];
+        s = &s[4..]; // layer f32
+        let _screen_loc = take_cstr(&mut s);
+        let ext = if s[0] & 0x80 != 0 {
+            let v = u32::from_le_bytes(s[..4].try_into().unwrap());
+            s = &s[4..];
+            v
+        } else {
+            let v = u32::from(s[0]);
+            s = &s[1..];
+            v
+        };
+        let luminosity = if ext & 2 != 0 {
+            let v = s[0];
+            s = &s[1..];
+            v
+        } else {
+            0
+        };
+        let invisibility = if ext & 4 != 0 { s[0] } else { 0 };
+        (app_id, flags, luminosity, invisibility)
+    }
+
+    let frames = view(&mut vm, client, &rx);
+    let resize = &frames.iter().find(|(t, _)| *t == T_VIEW_RESIZE).unwrap().1;
+    let max_x = usize::from(u16::from_le_bytes(resize[0..2].try_into().unwrap()));
+    let max_y = usize::from(u16::from_le_bytes(resize[2..4].try_into().unwrap()));
+    let outer_w = usize::from(u16::from_le_bytes(resize[4..6].try_into().unwrap()));
+    let outer_h = usize::from(u16::from_le_bytes(resize[6..8].try_into().unwrap()));
+    let cell_count = max_x.min(outer_w) * max_y.min(outer_h);
+    let type32 = &frames.iter().find(|(t, _)| *t == 32).unwrap().1;
+    let (area_grid, area_table) = decode_type_32(type32, cell_count);
+
+    // Every area referenced by a turf cell in type 32 must be defined in the area table.
+    for &cell_area in &area_grid {
+        assert!(area_table.contains_key(&cell_area), "missing area {cell_area} in type 32 table");
+    }
+    let dim_app = *area_table.get(&dim_area.0).expect("dim_invis area missing from table");
+    let hidden_app = *area_table.get(&hidden_area.0).expect("hidden_invis area missing from table");
+    assert!(area_grid.contains(&dim_area.0));
+    assert!(area_grid.contains(&hidden_area.0));
+    // Turf t_ghost is invisible at see_invisible == 0, so its area must not be emitted.
+    assert!(!area_grid.contains(&ghost_area.0));
+    assert!(!area_table.contains_key(&ghost_area.0));
+
+    let apps: std::collections::BTreeMap<u32, (u8, u8, u8)> = frames
+        .iter()
+        .filter(|(t, _)| *t == T_APPEARANCE)
+        .map(|(_, b)| {
+            let (id, flags, lum, inv) = decode_type_38_area_fields(b);
+            (id, (flags, lum, inv))
+        })
+        .collect();
+    assert_eq!(apps.get(&dim_app), Some(&(8, 1, 20)));
+    assert_eq!(apps.get(&hidden_app), Some(&(8, 1, 101)));
+
+    // Neither invisible area leaks into view_ids when mob.see_invisible == 0.
+    assert!(!vm.clients[&client].view_ids.contains(&dim_area));
+    assert!(!vm.clients[&client].view_ids.contains(&hidden_area));
+    assert!(!vm.clients[&client].view_ids.contains(&ghost_area));
+
+    // Raising see_invisible to 20 exposes dim_area (and t_ghost + ghost_area),
+    // while invisibility = 101 stays excluded from clickable view_ids.
+    vm.set_var(&Value::Ref(mob), "see_invisible", Value::Num(20.))
+        .unwrap();
+    let updated = view(&mut vm, client, &rx);
+    let updated32 = &updated.iter().find(|(t, _)| *t == 32).unwrap().1;
+    let (updated_grid, updated_table) = decode_type_32(updated32, cell_count);
+    assert!(updated_grid.contains(&ghost_area.0));
+    assert!(updated_table.contains_key(&ghost_area.0));
+    assert!(vm.clients[&client].view_ids.contains(&dim_area));
+    assert!(vm.clients[&client].view_ids.contains(&ghost_area));
+    assert!(!vm.clients[&client].view_ids.contains(&hidden_area));
+}

@@ -30,6 +30,12 @@ const READY: u16 = 0x00b7;
 const QUIT: u16 = 0x0000;
 const QUIT_AUTH_FAILED: u16 = 9;
 const QUIT_BANNED: u16 = 10;
+const CERT_REPLY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Non-member DreamSeeker clients display an ad screen after resource transfer
+/// before sending `READY`; 120s covers the ad wait without stalling forever.
+const PRE_READY_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_PRE_READY_UNKNOWN_FRAMES: usize = 32;
+const MAX_RETAINED_BATCH_BUF: usize = 256 * 1024;
 
 struct Frame {
     sequence: u16,
@@ -63,6 +69,36 @@ fn read_frame<R: Read>(reader: &mut R, has_sequence: bool, key: Option<u32>) -> 
 fn write_frame<W: Write>(writer: &mut W, kind: u16, data: &[u8], key: u32) -> io::Result<()> {
     let encrypted = runsub_encrypt(data, key);
     write_plain(writer, kind, &encrypted)
+}
+
+/// Coalesce an ordered batch of native frames into a reusable buffer and submit
+/// them in one write/flush pass instead of per-frame syscalls on `TCP_NODELAY`.
+fn write_native_batch<W: Write>(
+    writer: &mut W,
+    frames: &[(u16, Vec<u8>)],
+    key: u32,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    if frames.is_empty() {
+        return Ok(());
+    }
+    buf.clear();
+    let total = frames.iter().fold(0usize, |acc, (_, body)| {
+        let overhead = if body.len() < u16::MAX as usize { 5 } else { 11 };
+        acc.saturating_add(body.len()).saturating_add(overhead)
+    });
+    if buf.capacity() < total {
+        buf.reserve(total - buf.len());
+    }
+    for (kind, body) in frames {
+        write_frame(buf, *kind, body, key)?;
+    }
+    let write_res = writer.write_all(buf).and_then(|()| writer.flush());
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_BATCH_BUF {
+        *buf = Vec::new();
+    }
+    write_res
 }
 
 fn write_plain<W: Write>(writer: &mut W, kind: u16, data: &[u8]) -> io::Result<()> {
@@ -529,13 +565,12 @@ fn begin_native_entry(
                         let bypass_hub = crate::auth::get().is_some_and(|a| a.bypass_hub(peer));
                         let require_hub = crate::auth::get().is_some_and(|a| a.require_hub(peer));
                         if !bypass_hub && (policy.authenticate || require_hub) && !auth.is_guest {
-                            stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+                            stream.set_read_timeout(Some(CERT_REPLY_READ_TIMEOUT))?;
                             write_frame(stream, CERT_REQUEST, &[0u8], *key)?;
                             let cert = read_frame(stream, true, Some(*key)).map_err(|err| {
                                 eprintln!("[byond-native] phase=cert_reply conn={conn} ckey={} err={err}", auth.ckey);
                                 io::Error::new(err.kind(), format!("cert_reply: {err}"))
                             })?;
-                            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
                             if cert.kind == QUIT {
                                 return Ok(None);
                             }
@@ -601,9 +636,8 @@ fn begin_native_entry(
                                     return Ok(None);
                                 }
                             }
-                        } else {
-                            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
                         }
+                        stream.set_read_timeout(Some(PRE_READY_READ_TIMEOUT))?;
                         send_initial(stream, *key, resources, caps)?;
                         return Ok(Some(NativeAdmission { guest, hub_verified }));
                     }
@@ -633,6 +667,63 @@ fn hello_version(hello: &Frame) -> io::Result<ByondVersion> {
 
 fn phase_err(phase: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{phase}: {err}"))
+}
+
+/// Drive the pre-`READY` resource transfer and ad-screen wait loop.
+/// Returns `Ok(Some(requested_slots))` on `READY` or `Ok(None)` on `QUIT`.
+fn wait_for_ready<S: Read + Write>(
+    stream: &mut S,
+    key: u32,
+    expected: &mut u16,
+    resources: &Resources,
+) -> io::Result<Option<usize>> {
+    let mut transfer = None;
+    let mut transfer_started = false;
+    let mut requested_slots = 0;
+    let mut unknown_frames = 0usize;
+    loop {
+        let packet = read_frame(stream, true, Some(key)).map_err(|e| phase_err("resources", e))?;
+        if packet.kind == QUIT {
+            return Ok(None);
+        }
+        if packet.sequence != *expected {
+            return Err(invalid("resources: unexpected native initialization sequence"));
+        }
+        *expected = next_sequence(*expected);
+        match packet.kind {
+            60 if !transfer_started => {
+                let batch = resources.transfer(&packet.data)?;
+                requested_slots = packet.data.len() / 4;
+                write_frame(stream, 159, &batch.offer(), key).map_err(|e| phase_err("resources", e))?;
+                transfer_started = true;
+                if !batch.is_finished() {
+                    transfer = Some(batch);
+                }
+            }
+            159 => {
+                let body = transfer
+                    .as_mut()
+                    .and_then(|batch| batch.chunk(&packet.data))
+                    .ok_or_else(|| invalid("resources: unexpected native resource acknowledgement"))?;
+                write_frame(stream, 159, &body, key).map_err(|e| phase_err("resources", e))?;
+                if transfer
+                    .as_ref()
+                    .is_some_and(crate::byond_resources::Transfer::is_finished)
+                {
+                    // Drop the bundle/file handle as soon as the final chunk is
+                    // sent so it is not held during a non-member ad screen wait.
+                    transfer = None;
+                }
+            }
+            READY => return Ok(Some(requested_slots)),
+            _ => {
+                unknown_frames += 1;
+                if unknown_frames > MAX_PRE_READY_UNKNOWN_FRAMES {
+                    return Err(invalid("resources: too many unexpected pre-READY frames"));
+                }
+            }
+        }
+    }
 }
 
 fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Handshake, conn: u64, events: Sender<NetEvent>, world_name: String, initial_view: Arc<std::sync::RwLock<Arc<Vec<u8>>>>, resources: Arc<Resources>, skin: Arc<EntrySkin>, allow_topic: bool, tick_ms: u32, icon_size: u16, caps: ClientCapabilities) -> io::Result<()> {
@@ -711,32 +802,9 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     } else {
         None
     };
-    let mut transfer = None;
-    let mut requested_slots = 0;
-    loop {
-        let packet = read_frame(&mut stream, true, Some(key)).map_err(|e| phase_err("resources", e))?;
-        if packet.kind == QUIT { return Ok(()); }
-        if packet.sequence != expected { return Err(invalid("resources: unexpected native initialization sequence")); }
-        expected = next_sequence(expected);
-        match packet.kind {
-            60 if transfer.is_none() => {
-                let batch = resources.transfer(&packet.data)?;
-                requested_slots = packet.data.len() / 4;
-                write_frame(&mut stream, 159, &batch.offer(), key).map_err(|e| phase_err("resources", e))?;
-                transfer = Some(batch);
-            }
-            159 => {
-                let body = transfer.as_mut().and_then(|batch| batch.chunk(&packet.data))
-                    .ok_or_else(|| invalid("resources: unexpected native resource acknowledgement"))?;
-                write_frame(&mut stream, 159, &body, key).map_err(|e| phase_err("resources", e))?;
-            }
-            READY => break,
-            _ => {}
-        }
-    }
-    // READY ends the initial transfer. Its reader otherwise holds a file
-    // descriptor (and potentially an old cached bundle) for the whole session.
-    drop(transfer);
+    let Some(requested_slots) = wait_for_ready(&mut stream, key, &mut expected, &resources)? else {
+        return Ok(());
+    };
     if crate::settings::env_var_os("DMRUN_NATIVE_RESOURCE_STATS").is_some() {
         eprintln!("[native-cache] announced={} requested={requested_slots} ready=1", resources.len());
     }
@@ -751,8 +819,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
     }
     eprintln!("[byond] native map: static DMI equipment layers, turf grids and movables");
 
-    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<crate::net::WsPayload>(512);
-    let out_tx=crate::net::NativeSender::Socket(out_tx,Arc::new(stream.try_clone()?));
+    let (out_tx, out_rx) = crate::net::NativeSender::socket_channel(Arc::new(stream.try_clone()?));
     let catalog = Arc::new(std::sync::Mutex::new(browser_resource::Catalog::new(resources.len())));
     let mut browser_resources = browser_resource::Session::new(catalog.clone());
     let reply_tx = out_tx.clone();
@@ -842,8 +909,9 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
         let _ = input_socket.shutdown(Shutdown::Both);
     });
     let result = (|| {
-        while let Ok(payload) = out_rx.recv() {
-            match payload {
+        let mut batch_buf = Vec::new();
+        while let Ok(item) = out_rx.recv() {
+            match item.payload {
                 crate::net::WsPayload::Json(raw) => {
                     if !translate_output(&mut stream, &raw, key, &lists)? { break; }
                 }
@@ -858,9 +926,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
                     write_frame(&mut stream, kind, &body, key)?;
                 }
                 crate::net::WsPayload::NativeBatch(frames) => {
-                    for (kind, body) in frames {
-                        write_frame(&mut stream, kind, &body, key)?;
-                    }
+                    write_native_batch(&mut stream, &frames, key, &mut batch_buf)?;
                 }
             }
         }
@@ -1509,5 +1575,315 @@ var/entered = 0
         let frame = read_frame(&mut peer, false, Some(key)).unwrap();
         assert_eq!(frame.kind, crate::byond_ui::SEND_PAGE);
         assert_eq!(frame.data, b"\x00\x00\x00\x00hello\0\x01\x00Nobody\0\0");
+    }
+
+    #[test]
+    fn native_batch_coalesces_writes_and_matches_single_frame_wire_bytes() {
+        #[derive(Default)]
+        struct CountingWriter {
+            bytes: Vec<u8>,
+            writes: usize,
+            flushes: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let key = 0x9234_5678u32;
+        let mut frames: Vec<(u16, Vec<u8>)> = (0..1302u16)
+            .map(|i| (38, vec![(i & 0xff) as u8, (i >> 8) as u8, 0x42]))
+            .collect();
+        // Also cover extended >65534-byte framing inside a coalesced batch.
+        frames.push((97, vec![0x7au8; 70_000]));
+
+        let mut expected_wire = Vec::new();
+        for (kind, body) in &frames {
+            write_frame(&mut expected_wire, *kind, body, key).unwrap();
+        }
+
+        let mut writer = CountingWriter::default();
+        let mut scratch = Vec::new();
+        write_native_batch(&mut writer, &frames, key, &mut scratch).unwrap();
+        assert_eq!(writer.writes, 1);
+        assert_eq!(writer.flushes, 1);
+        assert_eq!(writer.bytes, expected_wire);
+
+        // Large scratch buffers (> MAX_RETAINED_BATCH_BUF) are released after flush.
+        let huge_frames = vec![(97, vec![0x33u8; MAX_RETAINED_BATCH_BUF + 1024])];
+        let mut huge_writer = CountingWriter::default();
+        write_native_batch(&mut huge_writer, &huge_frames, key, &mut scratch).unwrap();
+        assert_eq!(huge_writer.writes, 1);
+        assert_eq!(scratch.capacity(), 0);
+
+        // Empty batch is a complete no-op.
+        let mut empty_writer = CountingWriter::default();
+        write_native_batch(&mut empty_writer, &[], key, &mut scratch).unwrap();
+        assert_eq!(empty_writer.writes, 0);
+        assert_eq!(empty_writer.flushes, 0);
+    }
+
+    #[test]
+    fn pre_ready_read_timeout_is_120s_while_cert_reply_stays_60s() {
+        use crate::interp::Vm;
+
+        let hwid = [0x34u8; 16];
+        let auth_bytes = crate::byond_auth::encode_named_auth("AdWatcher", 88, hwid, "").unwrap();
+        let parsed = crate::byond_auth::parse_auth_packet(&auth_bytes, "").unwrap();
+
+        // 1. Non-auth path sets PRE_READY_READ_TIMEOUT (120s).
+        {
+            let root = tempfile::tempdir().unwrap();
+            let room = root.path().join("noauth.dme");
+            std::fs::write(&room, "/client/authenticate = 0\n").unwrap();
+            let (ctx, tree, _) = crate::load(&room, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+            vm.boot(&[]).unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let (events, requests) = channel();
+            let auth_copy = parsed.clone();
+            let worker = thread::spawn(move || {
+                let mut seq = 10;
+                let mut key = 99;
+                let res = begin_native_entry(
+                    &mut socket,
+                    1,
+                    &events,
+                    &auth_copy,
+                    ByondVersion { major: 516, build: 1689 },
+                    &mut key,
+                    &mut seq,
+                    &Resources::default(),
+                    ClientCapabilities::default(),
+                    None,
+                );
+                (res, socket.read_timeout().unwrap())
+            });
+            let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
+                requests.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!()
+            };
+            vm.check_native_login(conn, key, cid, ip, version, reply);
+            vm.tick();
+            let (res, timeout) = worker.join().unwrap();
+            assert!(res.unwrap().is_some());
+            assert_eq!(timeout, Some(PRE_READY_READ_TIMEOUT));
+            assert_eq!(timeout, Some(Duration::from_secs(120)));
+            let first = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(first.kind, T_CLIENT_SETTINGS);
+        }
+
+        // 2. Auth path uses 60s during CERT_REPLY and switches to PRE_READY_READ_TIMEOUT (120s) before READY.
+        for send_quit_during_cert in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let room = root.path().join("auth.dme");
+            std::fs::write(&room, "/client/authenticate = 1\n").unwrap();
+            let (ctx, tree, _) = crate::load(&room, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+            vm.boot(&[]).unwrap();
+
+            let hub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let hub_addr = hub_listener.local_addr().unwrap().to_string();
+            let hub_server = (!send_quit_during_cert).then(|| {
+                thread::spawn(move || {
+                    let (mut sock, _) = hub_listener.accept().unwrap();
+                    let mut hdr = [0u8; 4];
+                    sock.read_exact(&mut hdr).unwrap();
+                    let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                    let mut body = vec![0u8; len];
+                    sock.read_exact(&mut body).unwrap();
+                    let hub_key = 0x5566_7788u32;
+                    let mut hello = [0u8; 20];
+                    hello[12..16].copy_from_slice(&hub_key.to_le_bytes());
+                    let mut f = vec![0x00, 0x42, 0x00, 20];
+                    f.extend_from_slice(&hello);
+                    sock.write_all(&f).unwrap();
+                    sock.read_exact(&mut hdr).unwrap();
+                    let ack_len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                    let mut ack = vec![0u8; ack_len];
+                    sock.read_exact(&mut ack).unwrap();
+                    sock.read_exact(&mut hdr).unwrap();
+                    let vlen = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                    let mut vbody = vec![0u8; vlen];
+                    sock.read_exact(&mut vbody).unwrap();
+                    let _ = crate::byond::runsub_decrypt(&vbody, hub_key).unwrap();
+                    let enc = crate::byond::runsub_encrypt(b"\x010101234567;gender=neuter\0", hub_key);
+                    let mut rf = Vec::with_capacity(4 + enc.len());
+                    rf.extend_from_slice(&0x0043u16.to_be_bytes());
+                    rf.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+                    rf.extend_from_slice(&enc);
+                    sock.write_all(&rf).unwrap();
+                    sock.flush().unwrap();
+                })
+            });
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let (events, requests) = channel();
+            let auth_copy = parsed.clone();
+            let worker = thread::spawn(move || {
+                let mut seq = 10;
+                let mut key = 99;
+                let res = begin_native_entry(
+                    &mut socket,
+                    1,
+                    &events,
+                    &auth_copy,
+                    ByondVersion { major: 516, build: 1689 },
+                    &mut key,
+                    &mut seq,
+                    &Resources::default(),
+                    ClientCapabilities::default(),
+                    Some(&hub_addr),
+                );
+                (res, socket.read_timeout().unwrap())
+            });
+            let NetEvent::CheckNativeLogin { conn, key, cid, peer: ip, version, reply } =
+                requests.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!()
+            };
+            vm.check_native_login(conn, key, cid, ip, version, reply);
+            vm.tick();
+
+            let challenge = read_frame(&mut peer, false, Some(99)).unwrap();
+            assert_eq!(challenge.kind, CERT_REQUEST);
+            if send_quit_during_cert {
+                let quit_frame = crate::byond_client::encode_client_frame(10, QUIT, &[], 99).unwrap();
+                peer.write_all(&quit_frame).unwrap();
+                peer.flush().unwrap();
+                let (res, timeout) = worker.join().unwrap();
+                assert!(res.unwrap().is_none());
+                assert_eq!(timeout, Some(CERT_REPLY_READ_TIMEOUT));
+                assert_eq!(timeout, Some(Duration::from_secs(60)));
+            } else {
+                let mut cert_body = [0u8; 5];
+                cert_body[1..5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+                let cert_frame = crate::byond_client::encode_client_frame(10, CERT_REPLY, &cert_body, 99).unwrap();
+                peer.write_all(&cert_frame).unwrap();
+                peer.flush().unwrap();
+                let (res, timeout) = worker.join().unwrap();
+                hub_server.unwrap().join().unwrap();
+                assert!(res.unwrap().is_some());
+                assert_eq!(timeout, Some(PRE_READY_READ_TIMEOUT));
+                assert_eq!(timeout, Some(Duration::from_secs(120)));
+            }
+        }
+    }
+
+    #[test]
+    fn wait_for_ready_handles_delayed_ad_screen_timeout_and_unknown_opcode_flood() {
+        let key = 0x2468_ace0u32;
+
+        // (a) Delayed client completing resource transfer + 0x0069 ad-screen frame + READY succeeds.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("equipment.dmi"),
+                include_bytes!("../../tests/native/equipment.dmi"),
+            )
+            .unwrap();
+            let resources = Resources::load(
+                dir.path(),
+                vec!["equipment.dmi".into()],
+                &dir.path().join("test.rsc"),
+                false,
+            )
+            .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let server_res = Arc::new(resources);
+            let res_clone = Arc::clone(&server_res);
+            let handle = thread::spawn(move || {
+                let mut expected = 1u16;
+                wait_for_ready(&mut server, key, &mut expected, &res_clone)
+            });
+
+            let mut seq = 1u16;
+            // Request slot 0, receive offer, ack chunk 1, receive final chunk.
+            client
+                .write_all(&crate::byond_client::encode_client_frame(seq, 60, &0u32.to_le_bytes(), key).unwrap())
+                .unwrap();
+            seq = next_sequence(seq);
+            let offer = read_frame(&mut client, false, Some(key)).unwrap();
+            assert_eq!(offer.kind, 159);
+            let mut ack = offer.data[..8].to_vec();
+            ack.push(0);
+            ack.extend(1u32.to_le_bytes());
+            client
+                .write_all(&crate::byond_client::encode_client_frame(seq, 159, &ack, key).unwrap())
+                .unwrap();
+            seq = next_sequence(seq);
+            let chunk = read_frame(&mut client, false, Some(key)).unwrap();
+            assert_eq!(chunk.kind, 159);
+
+            // Simulate non-member ad-screen delay + 0x0069 frame before READY.
+            thread::sleep(Duration::from_millis(50));
+            client
+                .write_all(&crate::byond_client::encode_client_frame(seq, 0x0069, &[1, 0], key).unwrap())
+                .unwrap();
+            seq = next_sequence(seq);
+            client
+                .write_all(&crate::byond_client::encode_client_frame(seq, READY, &[], key).unwrap())
+                .unwrap();
+            client.flush().unwrap();
+
+            assert_eq!(handle.join().unwrap().unwrap(), Some(1));
+        }
+
+        // (b) Silent client exceeding timeout errors cleanly with resources phase prefix.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _silent_client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            server.set_read_timeout(Some(Duration::from_millis(60))).unwrap();
+            let mut expected = 1u16;
+            let err = wait_for_ready(&mut server, key, &mut expected, &Resources::default()).unwrap_err();
+            assert!(
+                matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+                "unexpected error kind: {err}"
+            );
+            assert!(err.to_string().starts_with("resources:"), "{err}");
+        }
+
+        // (c) Flooding unknown opcodes pre-READY is rejected once the cap is exceeded.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let handle = thread::spawn(move || {
+                let mut expected = 1u16;
+                wait_for_ready(&mut server, key, &mut expected, &Resources::default())
+            });
+
+            let mut seq = 1u16;
+            for _ in 0..=MAX_PRE_READY_UNKNOWN_FRAMES {
+                let frame = crate::byond_client::encode_client_frame(seq, 0x0069, &[], key).unwrap();
+                if client.write_all(&frame).is_err() {
+                    break;
+                }
+                seq = next_sequence(seq);
+            }
+            let _ = client.flush();
+            let err = handle.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("too many unexpected pre-READY frames"), "{err}");
+        }
     }
 }

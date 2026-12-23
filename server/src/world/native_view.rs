@@ -1231,14 +1231,21 @@ impl Vm {
         // own appearance, image host and animation identity on the wire.
         let areas: std::collections::BTreeSet<_> = atoms.iter().filter_map(|&id| {
             let tile = self.obj(id)?;
-            (tile.kind == Kind::Turf).then_some(tile.loc).flatten()
+            if tile.kind != Kind::Turf || !self.visible_to(mob, id) {
+                return None;
+            }
+            let area = tile.loc?;
+            self.obj(area).is_some_and(|o| o.kind == Kind::Area).then_some(area)
         }).collect();
         atoms.extend(areas);
         for id in atoms {
-            if !self.visible_to(mob, id) {
+            let Some(kind) = self.obj(id).map(|o| o.kind) else { continue };
+            // Invisible areas still carry area lighting and turf references in
+            // the type-32 area table; DreamSeeker hides their sprite client-side
+            // via the type-38 invisibility field while view_ids blocks clicks.
+            if kind != Kind::Area && !self.visible_to(mob, id) {
                 continue;
             }
-            let Some(kind) = self.obj(id).map(|o| o.kind) else { continue };
             let (x,y,z) = if kind == Kind::Area { (0,0,0) } else {
                 let Some(coords) = self.coords(id) else { continue }; coords
             };
@@ -1524,7 +1531,11 @@ impl Vm {
                     continue;
                 };
                 cells.push((cell, row.appearance));
-                if let Some(area) = self.obj(row.id).and_then(|o| o.loc) {
+                if let Some(area) = self
+                    .obj(row.id)
+                    .and_then(|o| o.loc)
+                    .filter(|&area| self.obj(area).is_some_and(|o| o.kind == Kind::Area))
+                {
                     area_cells.push((cell, area.0));
                 }
             }

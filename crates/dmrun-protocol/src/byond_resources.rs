@@ -545,6 +545,10 @@ impl Transfer {
         self.next += 1;
         Some(body)
     }
+
+    pub fn is_finished(&self) -> bool {
+        (self.next as usize - 1).saturating_mul(CHUNK) >= self.bundle.packed_len as usize
+    }
 }
 
 #[cfg(test)]
@@ -920,11 +924,17 @@ mod tests {
         let mut ack = a.offer()[..8].to_vec();
         ack.push(0);
         ack.extend(1u32.to_le_bytes());
+        assert!(!a.is_finished());
+        assert!(!b.is_finished());
         assert!(a.chunk(&ack).unwrap()[20..].iter().all(|&byte| byte == 1));
         assert!(b.chunk(&ack).unwrap()[20..].iter().all(|&byte| byte == 1));
+        assert!(!a.is_finished());
+        assert!(!b.is_finished());
         ack[9] = 2;
         assert_eq!(&a.chunk(&ack).unwrap()[20..], &[2; 16]);
         assert_eq!(&b.chunk(&ack).unwrap()[20..], &[2; 16]);
+        assert!(a.is_finished());
+        assert!(b.is_finished());
     }
 
     #[test]
