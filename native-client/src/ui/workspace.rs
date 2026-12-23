@@ -259,9 +259,17 @@ impl WorkspaceState {
     }
 
     fn held_move_dir(&self) -> u8 {
-        self.held_move_keys
+        let mut dir = self
+            .held_move_keys
             .values()
-            .fold(0u8, |acc, &bit| acc | bit)
+            .fold(0u8, |acc, &bit| acc | bit);
+        // Opposite keys cancel out, the server rejects a direction holding both.
+        for axis in [3, 12] {
+            if dir & axis == axis {
+                dir &= !axis;
+            }
+        }
+        dir
     }
 
     /// Handle a physical key press on the map canvas (matches `client/src/input.ts::GameInput`).
@@ -5953,6 +5961,28 @@ mod workspace_tests {
         ws.handle_key_down("W", true, false, false, 0.0, &mut actions);
         ws.reset_for_connection("Next".into());
         assert_eq!(ws.move_repeat_period_ms(), 100.0);
+    }
+
+    #[test]
+    fn opposite_held_directions_cancel_out() {
+        let mut ws = WorkspaceState::new();
+        let mut actions = Vec::new();
+        for (key, sent) in [("W", Some(1)), ("A", Some(9)), ("D", Some(1)), ("S", None)] {
+            assert!(ws.handle_key_down(key, false, false, false, 0.0, &mut actions));
+            let dir = actions.pop().map(|action| match action {
+                WorkspaceAction::SendPacket(ClientPacket::Move { dir, .. }) => dir,
+                _ => panic!("{key} must only move"),
+            });
+            assert_eq!(dir, sent, "{key}");
+        }
+        ws.tick_held_movement(500.0, &mut actions);
+        assert!(actions.is_empty());
+        ws.handle_key_up("A", &mut actions);
+        ws.tick_held_movement(1000.0, &mut actions);
+        assert!(matches!(
+            actions.as_slice(),
+            [WorkspaceAction::SendPacket(ClientPacket::Move { dir: 4, .. })]
+        ));
     }
 
     #[test]

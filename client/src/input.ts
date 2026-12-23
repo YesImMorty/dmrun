@@ -46,6 +46,9 @@ export class HeldMovement {
   get direction(): number {
     let direction = 0;
     for (const held of this.keys.values()) direction |= held;
+    // Opposite keys cancel out, the server rejects a direction holding both.
+    if ((direction & 3) === 3) direction &= ~3;
+    if ((direction & 12) === 12) direction &= ~12;
     return direction;
   }
 
@@ -81,7 +84,7 @@ export class HeldMovement {
     }
     this.dueAt = now + delay;
     this.timer = setTimeout(() => this.repeat(), Math.ceil(delay));
-    this.send(dir);
+    if (dir) this.send(dir);
   }
 }
 
