@@ -64,8 +64,9 @@ const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const INITIAL_INSTANCE_CAPACITY: usize = 4096;
 const INITIAL_CM_CAPACITY: usize = 256;
 const UNIFORM_SLOT_STRIDE: u64 = 256;
-const MAX_POST_SLOTS: usize = 1024;
-const MAX_PLANE_COLOR_SLOTS: usize = 256;
+const INITIAL_POST_SLOTS: usize = 2048;
+const INITIAL_PLANE_COLOR_SLOTS: usize = 1024;
+const MAX_UNIFORM_RING_SLOTS: usize = 65_536;
 /// Direct-copy / alpha-scale mode in `fs_composite` (`i32(-2.0 + 0.5) == -1 < 0`).
 const COMPOSITE_MODE_DIRECT_COPY: f32 = -2.0;
 /// Bit flag packed into `blend_bucket` to force crisp nearest-neighbor Mega-Atlas sampling
@@ -874,9 +875,13 @@ pub struct WgpuCompositor {
     atlas_scene_bg: wgpu::BindGroup,
 
     post_buf: wgpu::Buffer,
+    post_capacity: usize,
+    present_post_buf: wgpu::Buffer,
     plane_color_buf: wgpu::Buffer,
+    plane_color_capacity: usize,
     post_staging: Vec<u8>,
     plane_color_staging: Vec<u8>,
+    frame_retired_buffers: Vec<wgpu::Buffer>,
     nearest_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
 
@@ -884,6 +889,7 @@ pub struct WgpuCompositor {
     // steady frame; capped well below DX12's hard 2,048-slot shader-visible sampler heap!).
     cached_post_bgs: BoundedFrameCache<(BgTexKey, BgTexKey), wgpu::BindGroup>,
     cached_post_linear_bgs: BoundedFrameCache<(BgTexKey, BgTexKey), wgpu::BindGroup>,
+    cached_present_bgs: [Option<wgpu::BindGroup>; 4],
     cached_plane_color_bgs: BoundedFrameCache<BgTexKey, wgpu::BindGroup>,
     cached_color_filter_bgs: BoundedFrameCache<BgTexKey, wgpu::BindGroup>,
     filter_icon_textures: Vec<FilterIconEntry>,
@@ -1112,8 +1118,10 @@ impl WgpuCompositor {
         self.transient_pool.clear();
         self.cached_post_bgs.clear();
         self.cached_post_linear_bgs.clear();
+        self.cached_present_bgs = [None, None, None, None];
         self.cached_plane_color_bgs.clear();
         self.cached_color_filter_bgs.clear();
+        self.frame_retired_buffers.clear();
         self.filter_icon_textures.clear();
         self.filter_icon_map.clear();
         self.icon_to_sheet.clear();
@@ -1306,33 +1314,41 @@ impl WgpuCompositor {
             ],
             color: [0.0; 4],
         };
-        // Write into the dedicated last post slot so it never clobbers scene post uniforms.
-        let present_slot_offset = ((MAX_POST_SLOTS - 1) * (UNIFORM_SLOT_STRIDE as usize)) as u64;
-        queue.write_buffer(
-            &self.post_buf,
-            present_slot_offset,
-            bytemuck::bytes_of(&uniform),
-        );
+        // Write into the dedicated `present_post_buf` so presentation can never collide with
+        // scene post uniforms in `post_buf` regardless of how many post slots were staged.
+        queue.write_buffer(&self.present_post_buf, 0, bytemuck::bytes_of(&uniform));
 
         // `output_target` stores sRGB-encoded bytes (rendered via `Rgba8Unorm`). When presenting
         // onto an sRGB swapchain (`Bgra8UnormSrgb`/`Rgba8UnormSrgb`), sample through the hardware
         // `Rgba8UnormSrgb` view (`OutputSrgb`) so sRGB->linear decode cancels linear->sRGB encode
         // with zero double-gamma washout!
-        let src_key = if surface_format.is_srgb() {
+        let is_srgb = surface_format.is_srgb();
+        let src_key = if is_srgb {
             BgTexKey::OutputSrgb
         } else {
             BgTexKey::Output
         };
-        if use_linear {
-            self.ensure_post_bg_linear(device, src_key, src_key);
-        } else {
-            self.ensure_post_bg(device, src_key, src_key);
+        let bg_idx = (usize::from(is_srgb) << 1) | usize::from(use_linear);
+        if self.cached_present_bgs[bg_idx].is_none() {
+            let src_view = self.resolve_bg_tex_view(src_key);
+            let sampler = if use_linear {
+                &self.linear_sampler
+            } else {
+                &self.nearest_sampler
+            };
+            self.cached_present_bgs[bg_idx] = Some(create_post_bg(
+                device,
+                &self.post_bgl,
+                src_view,
+                src_view,
+                sampler,
+                &self.present_post_buf,
+                "cached_present_bg",
+            ));
         }
-        let bg = if use_linear {
-            &self.cached_post_linear_bgs[&(src_key, src_key)]
-        } else {
-            &self.cached_post_bgs[&(src_key, src_key)]
-        };
+        let bg = self.cached_present_bgs[bg_idx]
+            .as_ref()
+            .expect("cached_present_bg initialized");
         let pipe = &self.present_pipelines[&surface_format];
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1353,7 +1369,7 @@ impl WgpuCompositor {
             rpass.set_viewport(px as f32, py as f32, pw as f32, ph as f32, 0.0, 1.0);
             rpass.set_scissor_rect(px, py, pw, ph);
             rpass.set_pipeline(pipe);
-            rpass.set_bind_group(0, bg, &[present_slot_offset as u32]);
+            rpass.set_bind_group(0, bg, &[0]);
             rpass.draw(0..4, 0..1);
         }
     }
@@ -1462,6 +1478,7 @@ impl WgpuCompositor {
             self.filter_half_targets = None;
             self.cached_post_bgs.clear();
             self.cached_post_linear_bgs.clear();
+            self.cached_present_bgs = [None, None, None, None];
             self.cached_plane_color_bgs.clear();
             self.cached_color_filter_bgs.clear();
             self.last_transient_sig = (0, 0, 0);
@@ -1702,6 +1719,7 @@ impl WgpuCompositor {
         extras: Option<&SceneExtras>,
     ) {
         self.frame_id = self.frame_id.wrapping_add(1);
+        self.frame_retired_buffers.clear();
         self.cached_post_bgs.prune_at_frame_start();
         self.cached_post_linear_bgs.prune_at_frame_start();
         self.cached_plane_color_bgs.prune_at_frame_start();
@@ -2500,6 +2518,7 @@ impl WgpuCompositor {
             };
             self.world_post(
                 device,
+                queue,
                 encoder,
                 settings,
                 logical.raw(),
@@ -2514,6 +2533,7 @@ impl WgpuCompositor {
                 let pipe = self.composite_pipeline.clone();
                 self.draw_fx(
                     device,
+                    queue,
                     encoder,
                     &pipe,
                     dst,
@@ -2587,11 +2607,13 @@ impl WgpuCompositor {
 
         // 13. Flush all staged post & plane-color uniform slots in ONE single write_buffer each!
         if post_slot_cursor > 0 {
-            let bytes = post_slot_cursor * (UNIFORM_SLOT_STRIDE as usize);
+            let bytes =
+                post_slot_cursor.min(self.post_capacity) * (UNIFORM_SLOT_STRIDE as usize);
             queue.write_buffer(&self.post_buf, 0, &self.post_staging[..bytes]);
         }
         if color_slot_cursor > 0 {
-            let bytes = color_slot_cursor * (UNIFORM_SLOT_STRIDE as usize);
+            let bytes = color_slot_cursor.min(self.plane_color_capacity)
+                * (UNIFORM_SLOT_STRIDE as usize);
             queue.write_buffer(&self.plane_color_buf, 0, &self.plane_color_staging[..bytes]);
         }
 
@@ -5834,9 +5856,125 @@ impl WgpuCompositor {
     }
 
     #[inline]
-    fn stage_post_slot(&mut self, cursor: &mut usize, uniform: PostUniformRaw) -> u32 {
-        let slot = (*cursor).min(MAX_POST_SLOTS - 1);
-        *cursor = (*cursor + 1).min(MAX_POST_SLOTS);
+    fn max_uniform_ring_slots(device: &wgpu::Device) -> usize {
+        let limit_slots = (device.limits().max_buffer_size / UNIFORM_SLOT_STRIDE)
+            .min(u32::MAX as u64 / UNIFORM_SLOT_STRIDE);
+        (limit_slots as usize).clamp(1, MAX_UNIFORM_RING_SLOTS)
+    }
+
+    /// Grow `post_buf` / `post_staging` mid-frame without corrupting already-recorded passes:
+    /// flush all already-staged prefix slots into the retiring `old_buf` via `queue.write_buffer`
+    /// (which WebGPU executes strictly before the upcoming `queue.submit`), keep `old_buf` alive
+    /// for the rest of the frame, allocate a 2× larger buffer, preserve `post_staging` contents,
+    /// and invalidate cached `post_buf` bind groups so subsequent passes bind the new buffer.
+    fn ensure_post_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        needed_slots: usize,
+        staged_slots: usize,
+    ) {
+        if needed_slots <= self.post_capacity {
+            return;
+        }
+        let max_slots = Self::max_uniform_ring_slots(device);
+        if self.post_capacity >= max_slots {
+            return;
+        }
+        let flush_slots = staged_slots.min(self.post_capacity);
+        if flush_slots > 0 {
+            let flush_bytes = flush_slots * (UNIFORM_SLOT_STRIDE as usize);
+            queue.write_buffer(&self.post_buf, 0, &self.post_staging[..flush_bytes]);
+        }
+        let new_cap = needed_slots
+            .next_power_of_two()
+            .max(self.post_capacity.saturating_mul(2))
+            .max(INITIAL_POST_SLOTS)
+            .min(max_slots);
+        let new_bytes = new_cap * (UNIFORM_SLOT_STRIDE as usize);
+        let new_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post_uniform_ring"),
+            size: new_bytes as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let old_buf = std::mem::replace(&mut self.post_buf, new_buf);
+        self.frame_retired_buffers.push(old_buf);
+        self.post_capacity = new_cap;
+        self.post_staging.resize(new_bytes, 0);
+        self.cached_post_bgs.clear();
+        self.cached_post_linear_bgs.clear();
+    }
+
+    /// Grow `plane_color_buf` / `plane_color_staging` mid-frame using the same retired-prefix
+    /// flush invariant as [`Self::ensure_post_capacity`].
+    fn ensure_plane_color_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        needed_slots: usize,
+        staged_slots: usize,
+    ) {
+        if needed_slots <= self.plane_color_capacity {
+            return;
+        }
+        let max_slots = Self::max_uniform_ring_slots(device);
+        if self.plane_color_capacity >= max_slots {
+            return;
+        }
+        let flush_slots = staged_slots.min(self.plane_color_capacity);
+        if flush_slots > 0 {
+            let flush_bytes = flush_slots * (UNIFORM_SLOT_STRIDE as usize);
+            queue.write_buffer(
+                &self.plane_color_buf,
+                0,
+                &self.plane_color_staging[..flush_bytes],
+            );
+        }
+        let new_cap = needed_slots
+            .next_power_of_two()
+            .max(self.plane_color_capacity.saturating_mul(2))
+            .max(INITIAL_PLANE_COLOR_SLOTS)
+            .min(max_slots);
+        let new_bytes = new_cap * (UNIFORM_SLOT_STRIDE as usize);
+        let new_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("plane_color_uniform_ring"),
+            size: new_bytes as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let old_buf = std::mem::replace(&mut self.plane_color_buf, new_buf);
+        self.frame_retired_buffers.push(old_buf);
+        self.plane_color_capacity = new_cap;
+        self.plane_color_staging.resize(new_bytes, 0);
+        self.cached_plane_color_bgs.clear();
+        self.cached_color_filter_bgs.clear();
+    }
+
+    #[inline]
+    fn stage_post_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cursor: &mut usize,
+        uniform: PostUniformRaw,
+    ) -> u32 {
+        let needed = (*cursor).saturating_add(1);
+        if needed > self.post_capacity {
+            self.ensure_post_capacity(device, queue, needed, *cursor);
+        }
+        let slot = if *cursor < self.post_capacity {
+            *cursor
+        } else {
+            if *cursor == self.post_capacity {
+                tracing::warn!(
+                    capacity = self.post_capacity,
+                    "post_uniform_ring reached hard slot ceiling; clamping overflow slot"
+                );
+            }
+            self.post_capacity - 1
+        };
+        *cursor = (*cursor).saturating_add(1);
         let byte_offset = slot * (UNIFORM_SLOT_STRIDE as usize);
         let src = bytemuck::bytes_of(&uniform);
         self.post_staging[byte_offset..byte_offset + src.len()].copy_from_slice(src);
@@ -5846,12 +5984,16 @@ impl WgpuCompositor {
     #[inline]
     fn stage_plane_color_slot(
         &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         cursor: &mut usize,
         cm: ColorMatrixGpu,
         straight_in: bool,
         straight_out: bool,
     ) -> u32 {
         self.stage_color_filter_slot(
+            device,
+            queue,
             cursor,
             ColorFilterUniformRaw {
                 cm0: cm.cm0,
@@ -5870,9 +6012,29 @@ impl WgpuCompositor {
     }
 
     #[inline]
-    fn stage_color_filter_slot(&mut self, cursor: &mut usize, u: ColorFilterUniformRaw) -> u32 {
-        let slot = (*cursor).min(MAX_PLANE_COLOR_SLOTS - 1);
-        *cursor = (*cursor + 1).min(MAX_PLANE_COLOR_SLOTS);
+    fn stage_color_filter_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cursor: &mut usize,
+        u: ColorFilterUniformRaw,
+    ) -> u32 {
+        let needed = (*cursor).saturating_add(1);
+        if needed > self.plane_color_capacity {
+            self.ensure_plane_color_capacity(device, queue, needed, *cursor);
+        }
+        let slot = if *cursor < self.plane_color_capacity {
+            *cursor
+        } else {
+            if *cursor == self.plane_color_capacity {
+                tracing::warn!(
+                    capacity = self.plane_color_capacity,
+                    "plane_color_uniform_ring reached hard slot ceiling; clamping overflow slot"
+                );
+            }
+            self.plane_color_capacity - 1
+        };
+        *cursor = (*cursor).saturating_add(1);
         let byte_offset = slot * (UNIFORM_SLOT_STRIDE as usize);
         let src = bytemuck::bytes_of(&u);
         self.plane_color_staging[byte_offset..byte_offset + src.len()].copy_from_slice(src);
@@ -6141,9 +6303,11 @@ impl WgpuCompositor {
             })
             .clone()
     }
+    #[allow(clippy::too_many_arguments)]
     fn world_post(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         settings: &RenderSettings,
         logical_size: [f32; 2],
@@ -6177,6 +6341,7 @@ impl WgpuCompositor {
             let pipe = self.world_pipe(device, "fs_down_emission");
             self.draw_fx(
                 device,
+                queue,
                 encoder,
                 &pipe,
                 src,
@@ -6190,14 +6355,16 @@ impl WgpuCompositor {
         }
         let pipe = self.world_pipe(device, "fs_up_resolve");
         self.draw_fx(
-            device, encoder, &pipe, src, glow, dst, u, true, cursor, draws,
+            device, queue, encoder, &pipe, src, glow, dst, u, true, cursor, draws,
         );
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn draw_fx(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         pipe: &wgpu::RenderPipeline,
         src: BgTexKey,
@@ -6208,7 +6375,7 @@ impl WgpuCompositor {
         cursor: &mut usize,
         draws: &mut usize,
     ) {
-        let offset = self.stage_post_slot(cursor, u);
+        let offset = self.stage_post_slot(device, queue, cursor, u);
         let bg = if linear {
             self.ensure_post_bg_linear(device, src, aux);
             &self.cached_post_linear_bgs[&(src, aux)]
@@ -6711,6 +6878,8 @@ impl WgpuCompositor {
         let fog_eye = [eye_q[0] as f32 / 128.0, eye_q[1] as f32 / 128.0];
 
         let offset = self.stage_post_slot(
+            device,
+            queue,
             post_slot_cursor,
             PostUniformRaw {
                 logical_size,
@@ -12760,6 +12929,547 @@ mod tests {
         assert!(
             bg_comp_fog.fog_vis_pipeline.is_some() && bg_comp_fog.fog_composite_pipeline.is_some(),
             "background init must prewarm fog pipelines off the UI thread when prewarm_fog is true"
+        );
+    }
+
+    fn readback_texture_rgba(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        let unpadded_bpr = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_tex_readback_staging"),
+            size: (padded_bpr * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range();
+        let mut out = vec![0u8; (unpadded_bpr * h) as usize];
+        for row in 0..h as usize {
+            let src = row * padded_bpr as usize;
+            let dst = row * unpadded_bpr as usize;
+            out[dst..dst + unpadded_bpr as usize]
+                .copy_from_slice(&mapped[src..src + unpadded_bpr as usize]);
+        }
+        drop(mapped);
+        staging.unmap();
+        out
+    }
+
+    #[test]
+    fn uniform_rings_grow_dynamically_without_clamping_or_clobbering_earlier_passes() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 32, 32);
+        assert_eq!(comp.post_capacity, INITIAL_POST_SLOTS);
+        assert_eq!(comp.plane_color_capacity, INITIAL_PLANE_COLOR_SLOTS);
+
+        // Allocate 6 offscreen targets: [0]=white src, [1]=color before grow, [2]=color after grow,
+        // [3]=post before grow, [4]=post after grow.
+        comp.ensure_plane_targets(device, 6);
+        let present_surface =
+            create_offscreen_target(device, "test_present_surface", 32, 32, gpu.supports_view_formats);
+
+        let mut enc = device.create_command_encoder(&Default::default());
+        // Seed slot 0 with solid opaque white.
+        {
+            let _clr = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_seed_white"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &comp.plane_targets[0].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+
+        // 1. Record a plane_color pass at slot 0 BEFORE growth (white -> pure RED).
+        let mut color_cursor = 0usize;
+        let red_cm = ColorMatrixGpu {
+            cm0: [1.0, 0.0, 0.0, 0.0],
+            cm1: [0.0, 0.0, 0.0, 0.0],
+            cm2: [0.0, 0.0, 0.0, 0.0],
+            cm3: [0.0, 0.0, 0.0, 1.0],
+            cm_offset: [0.0; 4],
+        };
+        let red_off = comp.stage_plane_color_slot(device, queue, &mut color_cursor, red_cm, false, false);
+        assert_eq!(red_off, 0);
+        comp.ensure_plane_color_bg(device, BgTexKey::PlaneTarget(0));
+        {
+            let bg = &comp.cached_plane_color_bgs[&BgTexKey::PlaneTarget(0)];
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_color_before_grow"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &comp.plane_targets[1].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&comp.plane_color_pipeline);
+            rpass.set_bind_group(0, bg, &[red_off]);
+            rpass.draw(0..4, 0..1);
+        }
+
+        // Stage 1,500 distinct color filter slots (exceeding INITIAL_PLANE_COLOR_SLOTS = 1024)
+        // in the SAME encoder to force mid-frame `plane_color_buf` growth.
+        let color_count = INITIAL_PLANE_COLOR_SLOTS + 476; // 1500 total additional slots
+        for i in 1..=color_count {
+            let tag = i as f32;
+            let u = ColorFilterUniformRaw {
+                cm0: [tag, 0.0, 0.0, 0.0],
+                cm1: [0.0, tag * 0.5, 0.0, 0.0],
+                cm2: [0.0, 0.0, tag * 0.25, 0.0],
+                cm3: [0.0, 0.0, 0.0, 1.0],
+                cm_offset: [tag, -tag, 0.0, 0.0],
+                params: [0.0, 0.0, 0.0, tag],
+            };
+            let off = comp.stage_color_filter_slot(device, queue, &mut color_cursor, u);
+            assert_eq!(off, (i * UNIFORM_SLOT_STRIDE as usize) as u32);
+        }
+        assert!(comp.plane_color_capacity > INITIAL_PLANE_COLOR_SLOTS);
+        assert!(comp.plane_color_capacity >= color_count + 2);
+
+        // Record a plane_color pass AFTER growth (white -> pure BLUE).
+        let blue_cm = ColorMatrixGpu {
+            cm0: [0.0, 0.0, 0.0, 0.0],
+            cm1: [0.0, 0.0, 0.0, 0.0],
+            cm2: [0.0, 0.0, 1.0, 0.0],
+            cm3: [0.0, 0.0, 0.0, 1.0],
+            cm_offset: [0.0; 4],
+        };
+        let blue_slot = color_cursor;
+        let blue_off =
+            comp.stage_plane_color_slot(device, queue, &mut color_cursor, blue_cm, false, false);
+        assert_eq!(blue_off, (blue_slot * UNIFORM_SLOT_STRIDE as usize) as u32);
+        comp.ensure_plane_color_bg(device, BgTexKey::PlaneTarget(0));
+        {
+            let bg = &comp.cached_plane_color_bgs[&BgTexKey::PlaneTarget(0)];
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_color_after_grow"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &comp.plane_targets[2].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&comp.plane_color_pipeline);
+            rpass.set_bind_group(0, bg, &[blue_off]);
+            rpass.draw(0..4, 0..1);
+        }
+
+        // Verify EVERY staged color filter slot `0..color_cursor` is intact in staging.
+        for i in 1..=color_count {
+            let off = i * (UNIFORM_SLOT_STRIDE as usize);
+            let stored: ColorFilterUniformRaw =
+                *bytemuck::from_bytes(&comp.plane_color_staging[off..off + std::mem::size_of::<ColorFilterUniformRaw>()]);
+            assert_eq!(stored.cm0[0], i as f32);
+            assert_eq!(stored.params[3], i as f32);
+        }
+
+        // 2. Record a post pass at slot 0 BEFORE growth (white * 0.5 alpha -> ~128 grey).
+        let mut post_cursor = 0usize;
+        let half_off = comp.stage_post_slot(
+            device,
+            queue,
+            &mut post_cursor,
+            PostUniformRaw {
+                logical_size: [32.0, 32.0],
+                offset_xy: [0.0, 0.0],
+                p0: [COMPOSITE_MODE_DIRECT_COPY, 0.5, 0.0, 0.0],
+                p1: [0.0; 4],
+                color: [1.0; 4],
+            },
+        );
+        assert_eq!(half_off, 0);
+        comp.ensure_post_bg(device, BgTexKey::PlaneTarget(0), BgTexKey::PlaneTarget(0));
+        {
+            let bg = &comp.cached_post_bgs[&(BgTexKey::PlaneTarget(0), BgTexKey::PlaneTarget(0))];
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_post_before_grow"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &comp.plane_targets[3].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&comp.composite_pipeline);
+            rpass.set_bind_group(0, bg, &[half_off]);
+            rpass.draw(0..4, 0..1);
+        }
+
+        // Stage 2,500 distinct post slots (exceeding INITIAL_POST_SLOTS = 2048) to force mid-frame growth.
+        let post_count = INITIAL_POST_SLOTS + 452; // 2500 additional slots
+        for i in 1..=post_count {
+            let tag = i as f32;
+            let u = PostUniformRaw {
+                logical_size: [32.0, 32.0],
+                offset_xy: [tag, -tag],
+                p0: [COMPOSITE_MODE_DIRECT_COPY, 1.0, tag, 0.0],
+                p1: [tag, 0.0, 0.0, 0.0],
+                color: [1.0; 4],
+            };
+            let off = comp.stage_post_slot(device, queue, &mut post_cursor, u);
+            assert_eq!(off, (i * UNIFORM_SLOT_STRIDE as usize) as u32);
+        }
+        assert!(comp.post_capacity > INITIAL_POST_SLOTS);
+        assert!(comp.post_capacity >= post_count + 2);
+        assert!(
+            comp.frame_retired_buffers.len() >= 2,
+            "both grown uniform rings must retain their retired buffers until frame end"
+        );
+
+        // Record a post pass AFTER growth (copying RED plane_targets[1] into output_target at full alpha).
+        let full_slot = post_cursor;
+        let full_off = comp.stage_post_slot(
+            device,
+            queue,
+            &mut post_cursor,
+            PostUniformRaw {
+                logical_size: [32.0, 32.0],
+                offset_xy: [0.0, 0.0],
+                p0: [COMPOSITE_MODE_DIRECT_COPY, 1.0, 0.0, 0.0],
+                p1: [0.0; 4],
+                color: [1.0; 4],
+            },
+        );
+        assert_eq!(full_off, (full_slot * UNIFORM_SLOT_STRIDE as usize) as u32);
+        comp.ensure_post_bg(device, BgTexKey::PlaneTarget(1), BgTexKey::PlaneTarget(1));
+        {
+            let bg = &comp.cached_post_bgs[&(BgTexKey::PlaneTarget(1), BgTexKey::PlaneTarget(1))];
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_post_after_grow"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &comp.output_target.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&comp.composite_pipeline);
+            rpass.set_bind_group(0, bg, &[full_off]);
+            rpass.draw(0..4, 0..1);
+        }
+
+        // Verify EVERY staged post slot `1..=post_count` is intact in staging.
+        for i in 1..=post_count {
+            let off = i * (UNIFORM_SLOT_STRIDE as usize);
+            let stored: PostUniformRaw =
+                *bytemuck::from_bytes(&comp.post_staging[off..off + std::mem::size_of::<PostUniformRaw>()]);
+            assert_eq!(stored.offset_xy[0], i as f32);
+            assert_eq!(stored.p0[2], i as f32);
+        }
+
+        // Flush staged rings to the current buffers (exactly like render_scene_with_extras step 13),
+        // then call present_to_surface_view() on the SAME CommandEncoder BEFORE submit!
+        queue.write_buffer(
+            &comp.post_buf,
+            0,
+            &comp.post_staging[..post_cursor * (UNIFORM_SLOT_STRIDE as usize)],
+        );
+        queue.write_buffer(
+            &comp.plane_color_buf,
+            0,
+            &comp.plane_color_staging[..color_cursor * (UNIFORM_SLOT_STRIDE as usize)],
+        );
+        comp.present_to_surface_view(
+            device,
+            queue,
+            &mut enc,
+            &present_surface.view,
+            TARGET_FORMAT,
+            [32, 32],
+            wgpu::Color::BLACK,
+            &RenderSettings::default(),
+        );
+        queue.submit(Some(enc.finish()));
+
+        // Verify GPU readbacks for BOTH pre-grow passes (old buffers), post-grow passes (new buffers),
+        // and dedicated present_post_buf output!
+        let px_red_before = readback_texture_rgba(device, queue, &comp.plane_targets[1]._texture, 32, 32);
+        assert_eq!(
+            &px_red_before[..4],
+            &[255, 0, 0, 255],
+            "pre-grow plane_color pass must read flushed prefix from retired buffer, not zeroes"
+        );
+        let px_blue_after = readback_texture_rgba(device, queue, &comp.plane_targets[2]._texture, 32, 32);
+        assert_eq!(
+            &px_blue_after[..4],
+            &[0, 0, 255, 255],
+            "post-grow plane_color pass must read exact slot from grown buffer"
+        );
+        let px_post_before = readback_texture_rgba(device, queue, &comp.plane_targets[3]._texture, 32, 32);
+        assert!(
+            (px_post_before[0] as i32 - 128).abs() <= 2 && (px_post_before[3] as i32 - 128).abs() <= 2,
+            "pre-grow post pass must read flushed alpha=0.5 prefix from retired buffer, got {:?}",
+            &px_post_before[..4]
+        );
+        let px_output = readback_texture_rgba(device, queue, &comp.output_target.texture, 32, 32);
+        assert_eq!(
+            &px_output[..4],
+            &[255, 0, 0, 255],
+            "post-grow composite pass must read exact slot from grown post_buf"
+        );
+        let px_present = readback_texture_rgba(device, queue, &present_surface.texture, 32, 32);
+        assert_eq!(
+            &px_present[..4],
+            &[255, 0, 0, 255],
+            "present_to_surface_view must render cleanly via dedicated present_post_buf without colliding with scene post slots"
+        );
+    }
+
+    #[test]
+    fn many_color_filter_sprites_do_not_clobber_lighting_plane_or_present() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet("floor.dmi", 32, 32, [60, 220, 80, 255]));
+        assets.insert_sheet(make_solid_sheet("white.dmi", 32, 32, [255, 255, 255, 255]));
+
+        // Build a 3x3 world with:
+        // - Green floor on plane 0 at center tile (1, 1)
+        // - 600 sprites at corner tile (0, 0), each with 2 chained `color` filters and 4 `outline`
+        //   filters -> >1,200 color filter slots (> INITIAL_PLANE_COLOR_SLOTS = 1024) AND >3,000
+        //   post slots (> INITIAL_POST_SLOTS = 2048), triggering mid-frame growth of BOTH rings!
+        // - Lighting plane (plane 15, BLEND_MULTIPLY) with a trailing `alpha` mask filter sourcing
+        //   `*emissive_mask` (plane 16) + a bright white light at center tile (1, 1) and plane color
+        //   matrix — the exact SS13 pattern that previously turned pitch black on slot 1023/255 collision!
+        let mut atoms = Vec::with_capacity(605);
+        atoms.push(make_tile_atom(1, 1, 1, "floor.dmi", None));
+
+        let identity_color_filter = AppearanceFilter {
+            filter_type: Some("color".into()),
+            color: Some(WireColor::Matrix(
+                [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0,
+                    0.0, 0.0, 0.0, 0.0,
+                ]
+                .into_iter()
+                .map(crate::protocol::WireColorEntry::Num)
+                .collect(),
+            )),
+            ..Default::default()
+        };
+        let outline_filter = AppearanceFilter {
+            filter_type: Some("outline".into()),
+            size: Some(1.0),
+            color: Some(WireColor::Hex("#ff00ff".into())),
+            ..Default::default()
+        };
+        let heavy_filters = vec![
+            identity_color_filter.clone(),
+            identity_color_filter,
+            outline_filter.clone(),
+            outline_filter.clone(),
+            outline_filter.clone(),
+            outline_filter,
+        ];
+        for idx in 0..600u64 {
+            atoms.push(AtomRow {
+                id: 100 + idx,
+                x: 0,
+                y: 0,
+                rank: 0,
+                name: format!("dyed_{idx}").into(),
+                app: Arc::new(App {
+                    i: Some("white.dmi".into()),
+                    p: Some(0),
+                    l: Some(3.0),
+                    filters: Some(heavy_filters.clone()),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+        }
+        // Bright white lighting tile covering center tile (1, 1) on lighting plane 15.
+        atoms.push(AtomRow {
+            id: 2000,
+            x: 1,
+            y: 1,
+            rank: 0,
+            name: "light_center".into(),
+            app: Arc::new(App {
+                i: Some("white.dmi".into()),
+                p: Some(15),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        // Emissive mask sprite on tile (2, 2) so `*emissive_mask` is non-empty and alpha mask runs.
+        atoms.push(AtomRow {
+            id: 2001,
+            x: 2,
+            y: 2,
+            rank: 0,
+            name: "emissive_corner".into(),
+            app: Arc::new(App {
+                i: Some("white.dmi".into()),
+                p: Some(16),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        let mut view = make_3x3_view(atoms);
+        view.pipeline = true;
+        view.screen = vec![
+            // Emissive mask plane (`*emissive_mask`)
+            test_master(App {
+                p: Some(16),
+                rt: Some("*emissive_mask".into()),
+                ..Default::default()
+            }),
+            // Lighting plane (`BLEND_MULTIPLY = 4`) with inverse alpha mask against `*emissive_mask`
+            // and a plane color matrix (both `post_buf` and `plane_color_buf` after overflow!).
+            test_master(App {
+                p: Some(15),
+                b: Some(4),
+                c: Some(WireColor::Hex("#ffffff".into())),
+                filters: Some(vec![AppearanceFilter {
+                    filter_type: Some("alpha".into()),
+                    render_source: Some("*emissive_mask".into()),
+                    flags: Some(1), // MASK_INVERSE: keep lighting everywhere outside emissive corner
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+        ];
+
+        let mut camera = CameraFollow::new(false);
+        camera.on_view(&view, 0.0);
+        let present_surface =
+            create_offscreen_target(device, "test_heavy_present", 96, 96, gpu.supports_view_formats);
+        let mut enc = device.create_command_encoder(&Default::default());
+        comp.render_scene_with_extras(
+            device,
+            queue,
+            &mut enc,
+            Some(&view),
+            &camera,
+            &assets,
+            &RenderSettings::default(),
+            DpiScale::new(1.0),
+            0.0,
+            0.0,
+            None,
+        );
+        comp.present_to_surface_view(
+            device,
+            queue,
+            &mut enc,
+            &present_surface.view,
+            TARGET_FORMAT,
+            [96, 96],
+            wgpu::Color::BLACK,
+            &RenderSettings::default(),
+        );
+        queue.submit(Some(enc.finish()));
+
+        assert!(
+            comp.post_capacity > INITIAL_POST_SLOTS,
+            "expected >{INITIAL_POST_SLOTS} post slots to grow post_buf, got capacity {}",
+            comp.post_capacity
+        );
+        assert!(
+            comp.plane_color_capacity > INITIAL_PLANE_COLOR_SLOTS,
+            "expected >{INITIAL_PLANE_COLOR_SLOTS} color slots to grow plane_color_buf, got capacity {}",
+            comp.plane_color_capacity
+        );
+
+        let rgba = readback_texture_rgba(device, queue, &present_surface.texture, 96, 96);
+        let center_off = ((48 * 96) + 48) * 4;
+        let center_px = &rgba[center_off..center_off + 4];
+        assert!(
+            center_px[1] >= 200 && center_px[0] <= 80 && center_px[2] <= 100 && center_px[3] == 255,
+            "lit green floor at center must stay bright green (not black-screened by ring overflow or present collision), got {center_px:?}"
         );
     }
 }

@@ -765,7 +765,8 @@ impl WgpuCompositor {
     }
 
     fn flush_pending_scene_composites(
-        &self,
+        &mut self,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         scene_target_key: BgTexKey,
         scene_cleared: &mut bool,
@@ -774,6 +775,14 @@ impl WgpuCompositor {
     ) {
         if pending.is_empty() {
             return;
+        }
+        // Re-ensure every pending slot's bind group right before starting the render pass so a
+        // mid-frame `post_buf` growth (which clears `cached_post_bgs`) can never cause a missing
+        // key or bind an outdated buffer. `post_staging` retains all prior slots `0..cursor`, so
+        // the end-of-frame upload populates these offsets in the current `post_buf`.
+        for &(src_slot, _, _) in pending.iter() {
+            let src_key = BgTexKey::PlaneTarget(src_slot);
+            self.ensure_post_bg(device, src_key, src_key);
         }
         let load_op = if *scene_cleared {
             wgpu::LoadOp::Load
@@ -1365,6 +1374,7 @@ impl WgpuCompositor {
                 };
                 self.world_post(
                     device,
+                    queue,
                     encoder,
                     settings,
                     logical_size,
@@ -1402,6 +1412,8 @@ impl WgpuCompositor {
             }
             if cur_key != BgTexKey::Output {
                 let offset = self.stage_post_slot(
+                    device,
+                    queue,
                     post_slot_cursor,
                     PostUniformRaw {
                         logical_size,
@@ -1558,17 +1570,18 @@ impl WgpuCompositor {
             };
 
             if is_simple(pid) {
+                let start_idx = idx;
+                while idx < order_len && is_simple(plane_slice[idx]) {
+                    idx += 1;
+                }
                 self.flush_pending_scene_composites(
+                    device,
                     encoder,
                     scene_target_key,
                     scene_cleared,
                     &mut pending_composites,
                     draw_calls,
                 );
-                let start_idx = idx;
-                while idx < order_len && is_simple(plane_slice[idx]) {
-                    idx += 1;
-                }
                 let load_op = if *scene_cleared {
                     wgpu::LoadOp::Load
                 } else {
@@ -1668,6 +1681,7 @@ impl WgpuCompositor {
                 if has_pending_star {
                     if pending_composites.iter().any(|&(s, _, _)| s >= scratch_base) {
                         self.flush_pending_scene_composites(
+                            device,
                             encoder,
                             scene_target_key,
                             scene_cleared,
@@ -1826,6 +1840,8 @@ impl WgpuCompositor {
                             };
                             let pipe_idx = blend_mode_pipeline_index(*blend) as usize;
                             let offset = self.stage_post_slot(
+                                device,
+                                queue,
                                 post_slot_cursor,
                                 PostUniformRaw {
                                     logical_size,
@@ -1835,8 +1851,6 @@ impl WgpuCompositor {
                                     color: [1.0; 4],
                                 },
                             );
-                            let src_key = BgTexKey::PlaneTarget(src_slot);
-                            self.ensure_post_bg(device, src_key, src_key);
                             pending_composites.push((src_slot, pipe_idx, offset));
                         }
                     }
@@ -1851,6 +1865,7 @@ impl WgpuCompositor {
                     .any(|&(s, _, _)| s >= scratch_base || Some(s) == ded_slot)
                 {
                     self.flush_pending_scene_composites(
+                        device,
                         encoder,
                         scene_target_key,
                         scene_cleared,
@@ -1921,6 +1936,7 @@ impl WgpuCompositor {
                         let pipe = self.composite_pipeline.clone();
                         self.draw_fx(
                             device,
+                            queue,
                             encoder,
                             &pipe,
                             src,
@@ -1947,6 +1963,7 @@ impl WgpuCompositor {
                         let pipe = self.world_pipe(device, "fs_smooth_light");
                         self.draw_fx(
                             device,
+                            queue,
                             encoder,
                             &pipe,
                             src,
@@ -2014,6 +2031,7 @@ impl WgpuCompositor {
                     let key = BgTexKey::PlaneTarget(plane_cur);
                     self.draw_fx(
                         device,
+                        queue,
                         encoder,
                         &pipe,
                         key,
@@ -2081,6 +2099,7 @@ impl WgpuCompositor {
                         };
                         self.world_post(
                             device,
+                            queue,
                             encoder,
                             settings,
                             logical_size,
@@ -2129,6 +2148,8 @@ impl WgpuCompositor {
                 if let Some(ds) = ded_slot {
                     if plane_cur != ds {
                         let offset = self.stage_post_slot(
+                            device,
+                            queue,
                             post_slot_cursor,
                             PostUniformRaw {
                                 logical_size,
@@ -2185,6 +2206,8 @@ impl WgpuCompositor {
                 let blend_mode = pm.as_ref().map_or(0, |m| m.blend_mode);
                 let pipe_idx = blend_mode_pipeline_index(blend_mode) as usize;
                 let offset = self.stage_post_slot(
+                    device,
+                    queue,
                     post_slot_cursor,
                     PostUniformRaw {
                         logical_size,
@@ -2194,12 +2217,11 @@ impl WgpuCompositor {
                         color: [1.0; 4],
                     },
                 );
-                let src_key = BgTexKey::PlaneTarget(plane_cur);
-                self.ensure_post_bg(device, src_key, src_key);
                 pending_composites.push((plane_cur, pipe_idx, offset));
             }
         }
         self.flush_pending_scene_composites(
+            device,
             encoder,
             scene_target_key,
             scene_cleared,
@@ -2383,6 +2405,8 @@ impl WgpuCompositor {
                             let pipe_idx = blend_mode_pipeline_index(*blend) as usize;
                             let (uniform_offset, use_linear_bg) = if direct_fullscreen {
                                 let offset = self.stage_post_slot(
+                                    device,
+                                    queue,
                                     post_slot_cursor,
                                     PostUniformRaw {
                                         logical_size,
@@ -2392,7 +2416,6 @@ impl WgpuCompositor {
                                         color: [1.0; 4],
                                     },
                                 );
-                                self.ensure_post_bg(device, src_key, src_key);
                                 (offset, false)
                             } else {
                                 let eff_pivot = mp
@@ -2408,13 +2431,8 @@ impl WgpuCompositor {
                                     *alpha,
                                     use_linear,
                                 );
-                                let offset = self.stage_post_slot(post_slot_cursor, u);
+                                let offset = self.stage_post_slot(device, queue, post_slot_cursor, u);
                                 self.ensure_transformed_relay_pipeline(device, pipe_idx);
-                                if use_linear {
-                                    self.ensure_post_bg_linear(device, src_key, src_key);
-                                } else {
-                                    self.ensure_post_bg(device, src_key, src_key);
-                                }
                                 (offset, use_linear)
                             };
                             prepared_relays.push((
@@ -2432,6 +2450,16 @@ impl WgpuCompositor {
 
                     if !has_sprite && prepared_relays.is_empty() {
                         continue;
+                    }
+
+                    // Populate post BindGroups strictly AFTER all `stage_post_slot` calls in this
+                    // batch so a mid-batch `post_buf` grow can never evict an earlier relay's BG.
+                    for (_, rel) in &prepared_relays {
+                        if !rel.direct_fullscreen && rel.use_linear_bg {
+                            self.ensure_post_bg_linear(device, rel.src_key, rel.src_key);
+                        } else {
+                            self.ensure_post_bg(device, rel.src_key, rel.src_key);
+                        }
                     }
 
                     let eff_scissor = if prepared_relays.is_empty() {
@@ -2590,6 +2618,8 @@ impl WgpuCompositor {
                             relay_cm_slot
                         };
                         let cm_off = self.stage_plane_color_slot(
+                            device,
+                            queue,
                             color_slot_cursor,
                             cm_gpu,
                             idx != 0,
@@ -2637,6 +2667,8 @@ impl WgpuCompositor {
 
                     if direct_fullscreen {
                         let offset = self.stage_post_slot(
+                            device,
+                            queue,
                             post_slot_cursor,
                             PostUniformRaw {
                                 logical_size,
@@ -2680,7 +2712,7 @@ impl WgpuCompositor {
                             *alpha,
                             use_linear,
                         );
-                        let offset = self.stage_post_slot(post_slot_cursor, u);
+                        let offset = self.stage_post_slot(device, queue, post_slot_cursor, u);
                         self.ensure_transformed_relay_pipeline(device, pipe_idx);
                         let bg = if use_linear {
                             self.ensure_post_bg_linear(device, src_key, src_key);
@@ -2871,6 +2903,8 @@ impl WgpuCompositor {
             for (idx, &cm_gpu) in run.as_slice().iter().enumerate() {
                 let alt = next_grp_alt(grp_cur);
                 let offset = self.stage_plane_color_slot(
+                    device,
+                    queue,
                     color_slot_cursor,
                     cm_gpu,
                     idx != 0,
@@ -2926,6 +2960,8 @@ impl WgpuCompositor {
                 let use_tr = group.transform.is_some();
                 let offset = if use_tr {
                     self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_transformed_relay_uniform_aa(
                             logical_size,
@@ -2938,6 +2974,8 @@ impl WgpuCompositor {
                     )
                 } else {
                     self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         PostUniformRaw {
                             logical_size,
@@ -3058,6 +3096,8 @@ impl WgpuCompositor {
                 let use_tr = final_transform.is_some();
                 let offset = if use_tr {
                     self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_transformed_relay_uniform_aa(
                             logical_size,
@@ -3070,6 +3110,8 @@ impl WgpuCompositor {
                     )
                 } else {
                     self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         PostUniformRaw {
                             logical_size,
@@ -3176,6 +3218,8 @@ impl WgpuCompositor {
 
         if final_transform.is_some() {
             let offset = self.stage_post_slot(
+                device,
+                queue,
                 post_slot_cursor,
                 build_transformed_relay_uniform_aa(
                     logical_size,
@@ -3226,6 +3270,8 @@ impl WgpuCompositor {
             *draw_calls += 1;
         } else {
             let offset = self.stage_post_slot(
+                device,
+                queue,
                 post_slot_cursor,
                 PostUniformRaw {
                     logical_size,
@@ -3324,6 +3370,8 @@ impl WgpuCompositor {
         if let Some(cm_gpu) = leading_cm {
             let alt = next_alt(cur);
             let offset = self.stage_plane_color_slot(
+                device,
+                queue,
                 color_slot_cursor,
                 cm_gpu,
                 false,
@@ -3408,6 +3456,8 @@ impl WgpuCompositor {
                         continue;
                     };
                     let offset = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_alpha_mask_uniform(logical_size, f, mask_size, mask_shift),
                     );
@@ -3454,7 +3504,8 @@ impl WgpuCompositor {
                     straight = passes.peek().is_some_and(|(_, _, color)| color.is_some());
                     u.params[1] = u8::from(straight_in) as f32;
                     u.params[2] = u8::from(straight) as f32;
-                    let offset = self.stage_color_filter_slot(color_slot_cursor, u);
+                    let offset =
+                        self.stage_color_filter_slot(device, queue, color_slot_cursor, u);
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_color_filter_pipeline(device);
                     self.ensure_color_filter_bg(device, src_key);
@@ -3504,6 +3555,8 @@ impl WgpuCompositor {
                     self.ensure_blur_pipeline(device);
                     // Pass 1: Horizontal (`cur` -> `s2`)
                     let off_h = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_blur_uniform(logical_size, kernel, 0),
                     );
@@ -3549,6 +3602,8 @@ impl WgpuCompositor {
                     }
                     // Pass 2: Vertical (`s2` -> `alt`)
                     let off_v = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_blur_uniform(logical_size, kernel, 1),
                     );
@@ -3632,7 +3687,8 @@ impl WgpuCompositor {
                             } else {
                                 0.0
                             };
-                            let off_down = self.stage_post_slot(post_slot_cursor, u_down);
+                            let off_down =
+                                self.stage_post_slot(device, queue, post_slot_cursor, u_down);
                             self.ensure_post_bg_linear(device, src_key, src_key);
                             let bg_down = &self.cached_post_linear_bgs[&(src_key, src_key)];
                             {
@@ -3677,6 +3733,8 @@ impl WgpuCompositor {
                                 .clamp(1.0, FULL_RES_MAX_DROP_SHADOW_DILATE_R as f32)
                                 as u32;
                             let off_dil = self.stage_post_slot(
+                                device,
+                                queue,
                                 post_slot_cursor,
                                 build_drop_shadow_uniform(
                                     [hw as f32, hh as f32],
@@ -3727,6 +3785,8 @@ impl WgpuCompositor {
                             if half_kernel.radius > 0 {
                                 self.ensure_blur_pipeline(device);
                                 let off_bh = self.stage_post_slot(
+                                    device,
+                                    queue,
                                     post_slot_cursor,
                                     build_blur_uniform([hw as f32, hh as f32], half_kernel, 0),
                                 );
@@ -3768,6 +3828,8 @@ impl WgpuCompositor {
                                 }
 
                                 let off_bv = self.stage_post_slot(
+                                    device,
+                                    queue,
                                     post_slot_cursor,
                                     build_blur_uniform([hw as f32, hh as f32], half_kernel, 1),
                                 );
@@ -3818,7 +3880,8 @@ impl WgpuCompositor {
                             } else {
                                 0.0
                             };
-                            let off_h = self.stage_post_slot(post_slot_cursor, u_h);
+                            let off_h =
+                                self.stage_post_slot(device, queue, post_slot_cursor, u_h);
                             self.ensure_post_bg_linear(device, src_key, src_key);
                             let bg_h = &self.cached_post_linear_bgs[&(src_key, src_key)];
                             {
@@ -3859,6 +3922,8 @@ impl WgpuCompositor {
                             if half_kernel.radius > 0 {
                                 self.ensure_blur_pipeline(device);
                                 let off_v = self.stage_post_slot(
+                                    device,
+                                    queue,
                                     post_slot_cursor,
                                     build_blur_uniform([hw as f32, hh as f32], half_kernel, 1),
                                 );
@@ -3903,6 +3968,8 @@ impl WgpuCompositor {
                         };
 
                         let off_comp = self.stage_post_slot(
+                            device,
+                            queue,
                             post_slot_cursor,
                             build_drop_shadow_uniform(logical_size, f, half_kernel, 4, None),
                         );
@@ -3962,6 +4029,8 @@ impl WgpuCompositor {
                     // Optional Pass 0: Circular alpha dilation (`cur` -> `s2`)
                     let blur_in = if full_dilate_r > 0 {
                         let off_d = self.stage_post_slot(
+                            device,
+                            queue,
                             post_slot_cursor,
                             build_drop_shadow_uniform(
                                 logical_size,
@@ -4017,6 +4086,8 @@ impl WgpuCompositor {
 
                     // Pass 1: Horizontal alpha blur (`blur_in` -> `s3`)
                     let off_h = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_drop_shadow_uniform(logical_size, f, kernel, 1, None),
                     );
@@ -4064,6 +4135,8 @@ impl WgpuCompositor {
 
                     // Pass 2: Vertical alpha blur + offset + composite behind `aux = cur` (`s3`, `cur` -> `alt`)
                     let off_v = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_drop_shadow_uniform(logical_size, f, kernel, 2, None),
                     );
@@ -4115,8 +4188,12 @@ impl WgpuCompositor {
                     if f.size.is_some_and(|s| !s.is_finite() || s <= 0.0) {
                         continue;
                     }
-                    let offset = self
-                        .stage_post_slot(post_slot_cursor, build_outline_uniform(logical_size, f));
+                    let offset = self.stage_post_slot(
+                        device,
+                        queue,
+                        post_slot_cursor,
+                        build_outline_uniform(logical_size, f),
+                    );
                     let src_key = BgTexKey::PlaneTarget(cur);
                     self.ensure_outline_pipeline(device);
                     self.ensure_post_bg(device, src_key, src_key);
@@ -4199,6 +4276,8 @@ impl WgpuCompositor {
 
                     // Pass 0: Threshold + circular extract into half-res target (`cur` -> `half[0]`)
                     let off_ext = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         PostUniformRaw {
                             logical_size,
@@ -4246,6 +4325,8 @@ impl WgpuCompositor {
                     // Pass 1 & 2: Separable Gaussian blur on compact half-res targets (`half[0]` -> `half[1]` -> `half[0]`)
                     if kernel.radius > 0 {
                         let off_h = self.stage_post_slot(
+                            device,
+                            queue,
                             post_slot_cursor,
                             build_blur_uniform([hw as f32, hh as f32], kernel, 0),
                         );
@@ -4283,6 +4364,8 @@ impl WgpuCompositor {
                             *draw_calls += 1;
                         }
                         let off_v = self.stage_post_slot(
+                            device,
+                            queue,
                             post_slot_cursor,
                             build_blur_uniform([hw as f32, hh as f32], kernel, 1),
                         );
@@ -4323,6 +4406,8 @@ impl WgpuCompositor {
 
                     // Pass 3: Additive bilinear-upsampled bloom composite (`half[0]` over `aux = cur` -> `alt`)
                     let off_comp = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         PostUniformRaw {
                             logical_size,
@@ -4406,6 +4491,8 @@ impl WgpuCompositor {
                         continue;
                     };
                     let offset = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_displace_uniform(logical_size, f, mask_size, mask_shift),
                     );
@@ -4452,6 +4539,8 @@ impl WgpuCompositor {
                 }
                 "wave" => {
                     let offset = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_wave_uniform(logical_size, f, origin_shift),
                     );
@@ -4494,6 +4583,8 @@ impl WgpuCompositor {
                 }
                 "ripple" => {
                     let offset = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_ripple_uniform(logical_size, f, origin_shift),
                     );
@@ -4540,6 +4631,8 @@ impl WgpuCompositor {
                 }
                 "rays" => {
                     let offset = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_rays_uniform(logical_size, f, is_plane, origin_shift),
                     );
@@ -4612,6 +4705,8 @@ impl WgpuCompositor {
                         continue;
                     };
                     let offset = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_layer_filter_uniform(logical_size, f, layer_size, layer_shift),
                     );
@@ -4663,6 +4758,8 @@ impl WgpuCompositor {
                         _ => 2,
                     };
                     let offset = self.stage_post_slot(
+                        device,
+                        queue,
                         post_slot_cursor,
                         build_directional_blur_uniform(logical_size, f, mode, origin_shift),
                     );

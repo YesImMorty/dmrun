@@ -2141,3 +2141,85 @@ test('GLPlaneGraph WebGL2 adaptiveFast caps world backing, skips GI/SMAA and nea
   ], 'blendOpaque scales logical world surface directly onto display output');
   graph.dispose();
 });
+
+test('WebGPUCompositor.ensureRecordCapacity flushes staged records into retiring buffer before mid-encoder growth', () => {
+  globalThis.GPUBufferUsage ??= { STORAGE: 0x80, COPY_DST: 0x08 };
+  const events = [];
+  let nextBufId = 0;
+  const makeBuf = (size) => {
+    const buf = {
+      id: ++nextBufId,
+      size,
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
+        events.push({ type: 'destroy', id: this.id });
+      },
+    };
+    return buf;
+  };
+  const oldBuf = makeBuf(40 * 4);
+  const comp = Object.assign(Object.create(WebGPUCompositor.prototype), {
+    device: {
+      createBuffer: ({ size }) => makeBuf(size),
+      queue: {
+        writeBuffer(buf, offset, data, dataOffset, size) {
+          events.push({
+            type: 'write',
+            id: buf.id,
+            offset,
+            floats: Array.from(data.subarray(dataOffset, dataOffset + size)),
+          });
+        },
+        submit() {
+          events.push({ type: 'submit' });
+        },
+      },
+    },
+    encoder: { finish: () => ({}) },
+    computeBatchPass: undefined,
+    recordBuffer: oldBuf,
+    records: new Float32Array(40),
+    recordFloats: 0,
+    matrixIds: new Map(),
+    vertexBuffer: makeBuf(64),
+    vertexStaging: new Float32Array(16),
+    vertexBytes: 0,
+    uniformBuffer: makeBuf(256),
+    uniformStaging: new Float32Array(64),
+    uniformOffset: 0,
+    encoderSurfaces: new Set(),
+    pendingDestroy: [],
+    spriteGroups: [{ cached: true }, { cached: true }],
+  });
+
+  // Fill initial 40 floats (2 records of 20 floats) while encoder is open.
+  const m0 = Array.from({ length: 20 }, (_, i) => i + 1);
+  const m1 = Array.from({ length: 20 }, (_, i) => i + 101);
+  const m2 = Array.from({ length: 20 }, (_, i) => i + 201);
+  assert.equal(comp.matrixRecord(m0), 0);
+  assert.equal(comp.matrixRecord(m1), 1);
+  assert.equal(comp.recordBuffer, oldBuf);
+  assert.equal(events.length, 0);
+
+  // 3rd record overflows 40 floats mid-encoder -> must flush 40 staged floats into oldBuf first!
+  assert.equal(comp.matrixRecord(m2), 2);
+  assert.notEqual(comp.recordBuffer, oldBuf, 'recordBuffer must grow to a fresh GPU buffer');
+  assert.equal(oldBuf.destroyed, false, 'retiring recordBuffer must stay alive until after submit');
+  assert.deepEqual(comp.pendingDestroy, [oldBuf], 'retiring recordBuffer must be queued in pendingDestroy');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'write');
+  assert.equal(events[0].id, oldBuf.id, 'pre-growth prefix must be uploaded to retiring buffer');
+  assert.deepEqual(events[0].floats, [...m0, ...m1]);
+
+  // Flushing uploads all 60 floats to the new recordBuffer, submits, then destroys oldBuf.
+  comp.flush();
+  assert.deepEqual(events.map(e => `${e.type}:${e.id ?? ''}`), [
+    `write:${oldBuf.id}`,
+    `write:${comp.recordBuffer.id}`,
+    'submit:',
+    `destroy:${oldBuf.id}`,
+  ]);
+  assert.deepEqual(events[1].floats, [...m0, ...m1, ...m2]);
+  assert.equal(oldBuf.destroyed, true);
+});

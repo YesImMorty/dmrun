@@ -448,7 +448,16 @@ export class WebGPUCompositor implements GPUBackend {
     grown.set(this.records);
     this.records = grown;
     if (this.recordBuffer && this.records.byteLength > this.recordBuffer.size) {
-      this.pendingDestroy.push(this.recordBuffer);
+      const oldBuf = this.recordBuffer;
+      if (this.encoder) {
+        const stagedFloats = Math.min(this.recordFloats, oldBuf.size >> 2);
+        if (stagedFloats > 0) {
+          this.device.queue.writeBuffer(oldBuf, 0, this.records, 0, stagedFloats);
+        }
+        this.pendingDestroy.push(oldBuf);
+      } else {
+        oldBuf.destroy();
+      }
       this.recordBuffer = this.device.createBuffer({
         size: this.records.byteLength,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -703,9 +712,11 @@ export class WebGPUCompositor implements GPUBackend {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       this.vertexStaging = new Float32Array(newBytes >> 2);
-      this.records = new Float32Array(newBytes >> 1);
-      this.recordBuffer.destroy();
-      this.recordBuffer = this.device.createBuffer({size:this.records.byteLength, usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
+      if ((newBytes >> 1) > this.records.length) {
+        this.records = new Float32Array(newBytes >> 1);
+        this.recordBuffer.destroy();
+        this.recordBuffer = this.device.createBuffer({size:this.records.byteLength, usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
+      }
       this.spriteGroups = [{}, {}];
     } else if (this.vertexBytes + totalBytes > this.vertexBuffer.size) {
       this.flush();

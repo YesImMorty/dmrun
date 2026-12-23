@@ -999,11 +999,20 @@ impl WgpuCompositor {
             &color_matrix_buf,
         );
 
-        let post_buf_bytes = MAX_POST_SLOTS * (UNIFORM_SLOT_STRIDE as usize);
-        let plane_color_buf_bytes = MAX_PLANE_COLOR_SLOTS * (UNIFORM_SLOT_STRIDE as usize);
+        let max_slots = Self::max_uniform_ring_slots(device);
+        let post_capacity = INITIAL_POST_SLOTS.min(max_slots);
+        let plane_color_capacity = INITIAL_PLANE_COLOR_SLOTS.min(max_slots);
+        let post_buf_bytes = post_capacity * (UNIFORM_SLOT_STRIDE as usize);
+        let plane_color_buf_bytes = plane_color_capacity * (UNIFORM_SLOT_STRIDE as usize);
         let post_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("post_uniform_ring"),
             size: post_buf_bytes as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let present_post_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present_post_uniform"),
+            size: UNIFORM_SLOT_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1097,13 +1106,18 @@ impl WgpuCompositor {
             cm_capacity: INITIAL_CM_CAPACITY,
             atlas_scene_bg,
             post_buf,
+            post_capacity,
+            present_post_buf,
             plane_color_buf,
+            plane_color_capacity,
             post_staging: vec![0u8; post_buf_bytes],
             plane_color_staging: vec![0u8; plane_color_buf_bytes],
+            frame_retired_buffers: Vec::new(),
             nearest_sampler,
             linear_sampler,
             cached_post_bgs: BoundedFrameCache::new(MAX_CACHED_POST_BGS),
             cached_post_linear_bgs: BoundedFrameCache::new(MAX_CACHED_POST_LINEAR_BGS),
+            cached_present_bgs: [None, None, None, None],
             cached_plane_color_bgs: BoundedFrameCache::new(MAX_CACHED_PLANE_COLOR_BGS),
             cached_color_filter_bgs: BoundedFrameCache::new(MAX_CACHED_COLOR_FILTER_BGS),
             filter_icon_textures: Vec::new(),
