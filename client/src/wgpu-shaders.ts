@@ -890,14 +890,16 @@ fn outline_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let a = loadSrc(pos + vec2i(x, 0), dims, false).a;
       remaining *= select(1.0 - a, select(0.0, 1.0, a <= 0.002), sharp);
     }
-    textureStore(dstTex, pos, unpack4x8unorm(bitcast<u32>(remaining)));
+    // Store horizontal coverage (1 - remaining) so transparent pixels encode 0x00000000
+    // (RGBA 0,0,0,0) instead of 0x3f800000 (translucent blue 0,0,128/255,63/255).
+    textureStore(dstTex, pos, unpack4x8unorm(bitcast<u32>(1.0 - remaining)));
     return;
   }
   if (u.i0.y == 3) {
     for (var y = -radius; y <= radius; y++) {
       let py = pos.y + y;
       if (py >= 0 && py < dims.y) {
-        remaining *= bitcast<f32>(pack4x8unorm(textureLoad(auxTex, vec2i(pos.x, py), 0)));
+        remaining *= 1.0 - bitcast<f32>(pack4x8unorm(textureLoad(auxTex, vec2i(pos.x, py), 0)));
       }
     }
     maxA = 1.0 - remaining;

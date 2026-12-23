@@ -2045,7 +2045,35 @@ test('GLCompositor scissors HiDPI outline and premultiply to contentBounds and i
   assert.deepEqual(draws[0].damage, [698, 900, 902, 940], 'horizontal outline pass scissors to expanded X and source Y');
   assert.deepEqual(draws[1].damage, [698, 898, 902, 942], 'vertical outline pass scissors to expanded contentBounds');
   assert.deepEqual(dst.contentBounds, [698, 898, 902, 942], 'outline preserves expanded contentBounds');
-  assert.deepEqual(clears[1].rgba, [0, 0, 128 / 255, 63 / 255], '2-pass square outline clears scratch to transmittance 1.0f');
+  assert.deepEqual(clears[1].rgba, [0, 0, 0, 0], '2-pass square outline clears scratch to zero coverage (0x00000000)');
+
+  // WebGPUCompositor.outline() must isolate its 2-pass scratch surface from both caller intermediate and scratchPool.
+  const wgDispatches = [];
+  const wgFloats = new Float32Array(44);
+  const wgCtx = {
+    paramFloats: wgFloats,
+    paramInts: new Int32Array(wgFloats.buffer),
+    scratchPool: [],
+    outlineScratchPool: [],
+    create: (w, h) => ({ tex: {}, width: w, height: h, premultiplied: false }),
+    destroy() {},
+    takeOutlineScratch: WebGPUCompositor.prototype.takeOutlineScratch,
+    releaseOutlineScratch: WebGPUCompositor.prototype.releaseOutlineScratch,
+    dispatchCompute(entry, _src, aux, out) {
+      wgDispatches.push({ entry, mode: this.paramInts[13], aux, out });
+    },
+  };
+  const wgSrc = { ...surface(640, 480), tex: {} };
+  const wgDst = { ...surface(640, 480), tex: {} };
+  const callerIntermediate = { ...surface(640, 480), tex: {} };
+  WebGPUCompositor.prototype.outline.call(wgCtx, wgDst, wgSrc, 2, true, [0, 0, 0, 1], false, callerIntermediate);
+  assert.equal(wgDispatches.length, 2);
+  assert.equal(wgDispatches[0].mode, 2);
+  assert.equal(wgDispatches[1].mode, 3);
+  assert.notEqual(wgDispatches[0].out, callerIntermediate, 'WebGPU outline must not write packed coverage bytes into caller pooled surface');
+  assert.equal(wgDispatches[1].aux, wgDispatches[0].out, 'WebGPU outline vertical pass reads horizontal scratch');
+  assert.equal(wgCtx.scratchPool.length, 0, 'WebGPU outline scratch must stay isolated from shared scratchPool');
+  assert.equal(wgCtx.outlineScratchPool.length, 1, 'WebGPU outline reuses dedicated outlineScratchPool');
 
   draws.length = 0;
   const pre = surface(1920, 1080);

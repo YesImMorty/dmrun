@@ -942,9 +942,7 @@ export class GLPlaneGraph {
         output = next; owned = true;
       } else if (filter.type === 'outline') {
         const next = this.takeFor(w, h);
-        const scratch = filter.square && filter.radius >= 2 ? this.takeFor(w, h) : undefined;
-        this.gpu.outline(next, output, filter.radius, filter.square, filter.color, filter.sharp, scratch);
-        if (scratch) this.release(scratch);
+        this.gpu.outline(next, output, filter.radius, filter.square, filter.color, filter.sharp);
         if (owned) this.release(output);
         output = next; owned = true;
       } else if (filter.type === 'shadow' || filter.type === 'blur' || filter.type === 'bloom') {

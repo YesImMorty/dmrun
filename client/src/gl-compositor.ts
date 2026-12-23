@@ -346,14 +346,15 @@ export class GLCompositor implements GPUBackend {
           float remaining = 1.0;
           float maxA = 0.0;
           if (mode == 2) {
-            // Store the horizontal transmittance losslessly in an RGBA8 scratch texel.
+            // Store horizontal coverage (1 - remaining) losslessly in an RGBA8 scratch texel
+            // so transparent pixels encode 0x00000000 (RGBA 0,0,0,0) instead of translucent blue.
             for (int x = -radius; x <= radius; x++) {
               int px = pos.x + x;
               if (px < 0 || px >= dimensions.x) continue;
               float a = texelFetch(src, ivec2(px, pos.y), 0).a;
               remaining *= (flags & 1) != 0 ? float(a <= 0.002) : 1.0 - a;
             }
-            uint bits = floatBitsToUint(remaining);
+            uint bits = floatBitsToUint(1.0 - remaining);
             result = vec4(uvec4(bits, bits >> 8, bits >> 16, bits >> 24) & 255u) / 255.0;
             return;
           } else if (mode == 3) {
@@ -361,7 +362,7 @@ export class GLCompositor implements GPUBackend {
               int py = pos.y + y;
               if (py < 0 || py >= dimensions.y) continue;
               uvec4 bytes = uvec4(round(texelFetch(dst, ivec2(pos.x, py), 0) * 255.0));
-              remaining *= uintBitsToFloat(bytes.x | (bytes.y << 8) | (bytes.z << 16) | (bytes.w << 24));
+              remaining *= 1.0 - uintBitsToFloat(bytes.x | (bytes.y << 8) | (bytes.z << 16) | (bytes.w << 24));
             }
             maxA = 1.0 - remaining;
           } else for (int y = -radius; y <= radius; y++) for (int x = -radius; x <= radius; x++) {
@@ -1769,13 +1770,13 @@ export class GLCompositor implements GPUBackend {
     gl.uniform1i(this.uniforms.radius, radius);
     if (square && radius >= 2) {
       // Always use a compositor-private scratch texture for mode 2/3 IEEE-754 float-packed
-      // transmittance bytes so `[0, 0, 128/255, 63/255]` never leaks into GLPlaneGraph's shared pool.
+      // coverage bytes so outline intermediates never leak into GLPlaneGraph's shared pool.
       const ownScratch = typeof this.takeScratch === 'function';
       const scratch = ownScratch ? this.takeScratch(source.width, source.height) : (intermediate as GLSurface);
       try {
         if (scissorBounds && srcBounds) {
-          // Mode 2 encodes remaining transmittance 1.0 as IEEE-754 0x3f800000 -> RGBA (0, 0, 128, 63)/255.
-          this.clear(scratch, [0, 0, 128 / 255, 63 / 255]);
+          // Mode 2 encodes horizontal coverage 0.0 (transparent) as IEEE-754 0x00000000 -> RGBA (0, 0, 0, 0).
+          this.clear(scratch, [0, 0, 0, 0]);
           const horizBox = finishSpriteBounds(
             [scissorBounds[0], srcBounds[1], scissorBounds[2], srcBounds[3]],
             gs.width, gs.height,

@@ -148,6 +148,7 @@ export class WebGPUCompositor implements GPUBackend {
   private paramInts = new Int32Array(this.paramFloats.buffer);
 
   private scratchPool: WGPUSurface[] = [];
+  private outlineScratchPool: WGPUSurface[] = [];
   private uploadCanvas: HTMLCanvasElement | null = null;
   private uploadCtx: CanvasRenderingContext2D | null = null;
   private timestampQuery: GPUQuerySet | null = null;
@@ -566,6 +567,17 @@ export class WebGPUCompositor implements GPUBackend {
   private releaseScratch(s: WGPUSurface): void {
     if (this.scratchPool.length >= 16) this.destroy(s);
     else this.scratchPool.push(s);
+  }
+
+  private takeOutlineScratch(w: number, h: number): WGPUSurface {
+    const idx = this.outlineScratchPool.findIndex(s => s.width === w && s.height === h);
+    if (idx >= 0) return this.outlineScratchPool.splice(idx, 1)[0];
+    return this.create(w, h);
+  }
+
+  private releaseOutlineScratch(s: WGPUSurface): void {
+    if (this.outlineScratchPool.length >= 4) this.destroy(s);
+    else this.outlineScratchPool.push(s);
   }
 
   create(width: number, height: number, hdr = false): WGPUSurface {
@@ -1219,13 +1231,17 @@ export class WebGPUCompositor implements GPUBackend {
     this.paramInts[14] = ws.premultiplied ? 1 : 0;
     this.paramInts[15] = sharp ? 1 : 0;
     if (square && radius >= 2) {
-      const scratch = (intermediate as WGPUSurface | undefined) ?? this.takeScratch(ws.width, ws.height);
+      // Always use a dedicated outline-only scratch texture for mode 2/3 packed coverage bytes
+      // so compute-written storage textures never re-enter GLPlaneGraph's shared render pool
+      // (avoiding pool leaks and Intel ANV CCS fast-clear desync on reused render targets).
+      const ownScratch = typeof this.takeOutlineScratch === 'function';
+      const scratch = ownScratch ? this.takeOutlineScratch(ws.width, ws.height) : (intermediate as WGPUSurface);
       try {
         this.paramInts[13] = 2;
         this.dispatchCompute('outline_main', ws, ws, scratch);
         this.paramInts[13] = 3;
         this.dispatchCompute('outline_main', ws, scratch, wt);
-      } finally { if (!intermediate) this.releaseScratch(scratch); }
+      } finally { if (ownScratch) this.releaseOutlineScratch(scratch); }
       return;
     }
     this.dispatchCompute('outline_main', ws, ws, wt);
@@ -1702,6 +1718,8 @@ export class WebGPUCompositor implements GPUBackend {
     this.flush();
     for (const s of this.scratchPool) s.tex.destroy();
     this.scratchPool = [];
+    for (const s of this.outlineScratchPool) s.tex.destroy();
+    this.outlineScratchPool = [];
     if (this.fogVisSurface) {
       this.fogVisSurface.tex.destroy();
       this.fogVisSurface = undefined;
