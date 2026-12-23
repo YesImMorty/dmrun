@@ -300,7 +300,7 @@ impl MaptextEngine {
     }
 
     #[cfg(test)]
-    fn wait_for_cjk_fallback_for_test(&mut self) {
+    pub(crate) fn wait_for_cjk_fallback_for_test(&mut self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while SYSTEM_CJK_FONT.get().is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -328,6 +328,14 @@ impl MaptextEngine {
         } else {
             self.font_rev
         }
+    }
+
+    /// Synchronize any completed background system CJK font probe and return the active
+    /// `font_rev` that subsequent `rasterize()` calls in this frame will use.
+    #[inline]
+    pub(crate) fn sync_cjk_fallback_and_revision(&mut self) -> u64 {
+        self.sync_cjk_fallback();
+        self.font_rev
     }
 
     /// Number of unique registered BYOND font blobs.

@@ -2189,6 +2189,15 @@ impl WgpuCompositor {
         );
     }
 
+    #[inline]
+    fn effective_maptext_rev(&self) -> u64 {
+        if self.cached_static_maptext.is_empty() && self.scratch_dynamic_maptext.is_empty() {
+            0
+        } else {
+            self.maptext.revision()
+        }
+    }
+
     fn frame_signature(
         &self,
         camera: &CameraFollow,
@@ -2204,7 +2213,7 @@ impl WgpuCompositor {
             assets_rev,
             atlas_rev: self.mega_atlas.revision(),
             flick_rev: cur_flick_rev,
-            maptext_rev: self.maptext.revision(),
+            maptext_rev: self.effective_maptext_rev(),
             view_pipeline: self.cached_view_pipeline,
             output_size: (self.output_target.width, self.output_target.height),
             logical_bits: (logical.x.get().to_bits(), logical.y.get().to_bits()),
@@ -2728,7 +2737,8 @@ impl WgpuCompositor {
         } else {
             1.
         };
-        self.prepare_frame_maptext(device, queue, camera, now_ms, maptext_dpr, use_cached_departing);
+        let mut rendered_maptext_rev =
+            self.prepare_frame_maptext(device, queue, camera, now_ms, maptext_dpr, use_cached_departing);
 
         // 7c. Step BYOND sprite-based particle emitters & upload referenced particle sprites.
         let mut sprite_particles_active =
@@ -2883,7 +2893,7 @@ impl WgpuCompositor {
                     self.prepared_static_dirty = true;
                     self.rebuild_prepared_static(device, queue, assets, assets_rev, Some(camera));
                 }
-                self.prepare_frame_maptext(
+                rendered_maptext_rev = self.prepare_frame_maptext(
                     device,
                     queue,
                     camera,
@@ -3286,6 +3296,7 @@ impl WgpuCompositor {
         {
             let mut updated_sig = cur_frame_sig;
             updated_sig.atlas_rev = self.mega_atlas.revision();
+            updated_sig.maptext_rev = rendered_maptext_rev;
             self.last_frame_sig = Some(updated_sig);
             self.last_dmi_frame_hash = dmi_frame_hash;
             self.last_dynamic_anim_hash = final_dynamic_anim_hash;
@@ -4161,6 +4172,10 @@ impl WgpuCompositor {
     }
 
     /// Rasterize all active static & dynamic BYOND `maptext` boxes and upload them to Mega-Atlas.
+    ///
+    /// Returns the effective `maptext_rev` captured right before rasterizing (`0` when this frame
+    /// renders no stationary maptext) so async background CJK font probing never invalidates
+    /// maptext-free scenes while reliably waking any frame that actually displays maptext.
     fn prepare_frame_maptext(
         &mut self,
         device: &wgpu::Device,
@@ -4169,7 +4184,7 @@ impl WgpuCompositor {
         now_ms: f64,
         dpr: f32,
         include_cached_departing: bool,
-    ) {
+    ) -> u64 {
         self.scratch_ready_maptext.clear();
         let ephemeral_cap = if self.memory_tier == GpuMemoryTier::Low {
             256
@@ -4186,8 +4201,9 @@ impl WgpuCompositor {
         let total =
             self.cached_static_maptext.len() + dep_mt_len + self.scratch_dynamic_maptext.len();
         if total == 0 {
-            return;
+            return 0;
         }
+        let used_maptext_rev = self.maptext.sync_cjk_fallback_and_revision();
         let tile = crate::scene::TILE_LOGICAL.get();
         let cam_off = camera.camera_offset_at(now_ms, self.anim.world_time());
         let motion = self.raster_motion(cam_off);
@@ -4296,6 +4312,11 @@ impl WgpuCompositor {
                 alpha_bits: mt.alpha.clamp(0.0, 1.0).to_bits(),
                 pixelated: raster.pixelated,
             });
+        }
+        if self.cached_static_maptext.is_empty() && self.scratch_dynamic_maptext.is_empty() {
+            0
+        } else {
+            used_maptext_rev
         }
     }
 
@@ -15872,6 +15893,101 @@ mod tests {
         assert!(
             !comp.can_skip_present(&cam, &assets, &settings, &extras, 860.0, 18.1, dpi),
             "active camera glide must disable stationary frame cache skipping"
+        );
+    }
+
+    #[test]
+    fn async_maptext_rev_bump_ignores_maptext_free_scenes_and_wakes_maptext_scenes() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut comp = WgpuCompositor::new(&gpu.device, &gpu.queue, 160, 160);
+        let assets = AssetManager::new(16);
+        assets.insert_sheet(make_solid_sheet("icons/obj/box.dmi", 32, 32, [180, 120, 60, 255]));
+        let mut cam = CameraFollow::new(false);
+        let mut settings = RenderSettings::default();
+        settings.fog_of_war = false;
+        settings.radiance_cascades = false;
+        settings.smooth_camera = false;
+        let extras = SceneExtras::default();
+        let dpi = DpiScale::new(1.0);
+
+        // 1. Scene WITHOUT maptext: bumping `maptext.revision()` (as happens when async
+        //    `dmrun-cjk-font-probe` completes mid-frame) must NEVER invalidate frame skipping.
+        let plain_view = make_test_view(
+            10,
+            10,
+            vec![AtomRow {
+                id: 1,
+                x: 10,
+                y: 10,
+                rank: 0,
+                name: "box".into(),
+                app: Arc::new(App {
+                    i: Some("icons/obj/box.dmi".into()),
+                    p: Some(0),
+                    l: Some(2.0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            }],
+            Vec::new(),
+        );
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &plain_view, 1, &mut cam, &assets, &settings, 100.0, 1.0);
+        assert!(comp.can_skip_present(&cam, &assets, &settings, &extras, 150.0, 1.5, dpi));
+        // Simulate async CJK probe bumping `maptext.revision()` without touching `last_frame_sig`.
+        comp.maptext.set_skin_maptext_style("font-size: 10px;");
+        assert!(
+            comp.can_skip_present(&cam, &assets, &settings, &extras, 200.0, 2.0, dpi),
+            "maptext-free scene must still skip after async maptext revision bump"
+        );
+
+        // 2. Scene WITH maptext: wait for the one-time background CJK probe to settle first so
+        //    only our explicit `maptext` revision bump triggers the wake assertion below.
+        comp.maptext.wait_for_cjk_fallback_for_test();
+        let mt_view = make_test_view(
+            10,
+            10,
+            vec![AtomRow {
+                id: 2,
+                x: 10,
+                y: 10,
+                rank: 0,
+                name: "label".into(),
+                app: Arc::new(App {
+                    i: Some("icons/obj/box.dmi".into()),
+                    p: Some(0),
+                    l: Some(2.0),
+                    mt: Some("<span>hi</span>".into()),
+                    mw: Some(64.0),
+                    mh: Some(24.0),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            }],
+            Vec::new(),
+        );
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &mt_view, 2, &mut cam, &assets, &settings, 250.0, 2.5);
+        assert!(comp.can_skip_present(&cam, &assets, &settings, &extras, 300.0, 3.0, dpi));
+        comp.maptext.set_skin_maptext_style("font-size: 12px;");
+        assert!(
+            !comp.can_skip_present(&cam, &assets, &settings, &extras, 350.0, 3.5, dpi),
+            "scene with visible maptext must wake when maptext revision bumps"
+        );
+        let _ = render_and_readback_rgba(&gpu, &mut comp, &mt_view, 2, &mut cam, &assets, &settings, 350.0, 3.5);
+        assert!(
+            comp.can_skip_present(&cam, &assets, &settings, &extras, 400.0, 4.0, dpi),
+            "scene with visible maptext must resume skipping after re-rasterizing"
         );
     }
 
