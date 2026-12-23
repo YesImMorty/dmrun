@@ -1085,6 +1085,8 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
     let mut out = String::new();
     let mut pending: Option<Macro> = None;
     let mut last_arg: Option<usize> = None;
+    // `\s` follows the last number printed as such, not `\th` or a number after an article.
+    let mut last_num: Option<f32> = None;
     let mut sentence = SentenceStart::new();
     for (i, seg) in tpl.segs.iter().enumerate() {
         match seg {
@@ -1096,7 +1098,7 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
             Seg::Macro(Macro::Icon) => {}
             Seg::Macro(Macro::Th) => {}
             Seg::Macro(Macro::S) => {
-                if !matches!(last_arg.map(|i| &args[i]), Some(Arg::Num(n)) if *n == 1.0) {
+                if last_num != Some(1.0) {
                     out.push('s');
                 }
             }
@@ -1132,6 +1134,7 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                 if let Some(Macro::Roman { cap }) = pending {
                     pending = None;
                     if let Arg::Num(x) = &args[*a] {
+                        last_num = Some(*x);
                         let n = *x as i64;
                         if n != 0 {
                             if n.abs() >= 10_000 {
@@ -1173,6 +1176,7 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                         if matches!(pending.take(), Some(Macro::The { .. } | Macro::A { .. })) {
                             continue;
                         }
+                        last_num = Some(*n);
                         out.push_str(&fmt_num(*n));
                     }
                 }
@@ -1337,6 +1341,25 @@ mod num2text_tests {
         assert_eq!(fmt_num_prec(f32::NAN, 6), "nan");
         assert_eq!(fmt_num_prec(f32::INFINITY, 6), "inf");
         assert_eq!(fmt_num_prec(f32::NEG_INFINITY, 6), "-inf");
+    }
+}
+
+#[cfg(test)]
+mod plural_macro_tests {
+    use super::{render_template_en, Arg, Template, Text};
+
+    #[test]
+    fn plural_follows_the_last_number_across_later_text() {
+        let render = |tails: &[&str], args: &[Arg]| {
+            render_template_en(&Template::new("", tails.iter().copied()), args)
+        };
+        let cat = || Arg::Text(Text::plain("cat"));
+        assert_eq!(render(&[" ", "\\s"], &[Arg::Num(1.0), cat()]), "1 cat");
+        assert_eq!(render(&[" ", "\\s"], &[Arg::Num(2.0), cat()]), "2 cats");
+        assert_eq!(render(&["\\s"], &[cat()]), "cats");
+        assert_eq!(render(&[" ", "\\s"], &[Arg::Num(1.0), Arg::Text(Text::plain("2"))]), "1 2");
+        assert_eq!(render(&[" ", "\\th ", "\\s"], &[Arg::Num(1.0), Arg::Num(2.0), cat()]), "1 2nd cat");
+        assert_eq!(render(&["\\th ", "\\s"], &[Arg::Num(1.0), cat()]), "1st cats");
     }
 }
 
