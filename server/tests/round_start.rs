@@ -267,6 +267,8 @@ fn game_signal_and_supervisor_must_both_allow_players_and_hub() {
     // Loopback-only native Hub. Verify the first publication is a visible
     // listing for this world, not just a TCP connection or a withdrawal.
     fn check_native_listing(mut peer: TcpStream) {
+        // macOS hands the listener's non-blocking mode on to accepted sockets.
+        peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let read = |peer: &mut TcpStream, kind: u16| {
             let mut header = [0; 4];
