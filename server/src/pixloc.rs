@@ -4,6 +4,7 @@
 
 use crate::interp::{err, sym, Kind, RtResult, Sym, Vm};
 use crate::value::{ObjId, Value};
+use dm::bits;
 
 /// The tile (1-based, clamped to 1..=max) and step of a world pixel coordinate.
 fn split(p: f32, max: i32, tile_px: f32) -> (i32, f32) {
@@ -261,7 +262,10 @@ impl Vm {
             (Sub, Some((ax, ay, _)), Some((bx, by, _)), _) => self.new_vector([ax - bx, ay - by, 0.0], 2),
             (Mod | FloatMod, Some((x, y, _)), None, None) => match r.as_num() {
                 Some(m) if m != 0.0 => {
-                    let f = |a: f32| if op == Mod { ((a as i64) % (m as i64)) as f32 } else { a % m };
+                    if op == Mod && bits::rem(0.0, m).is_none() {
+                        return Some(err("division by zero"));
+                    }
+                    let f = |a: f32| if op == Mod { bits::rem(a, m).unwrap_or(0.0) } else { a % m };
                     self.new_vector([f(x), f(y), 0.0], 2)
                 }
                 _ => undefined(self),
@@ -383,7 +387,9 @@ impl Vm {
                 self.new_vector(out, len)
             }
             "floor" | "ceil" | "trunc" | "fract" => {
-                let (base, len) = self.spatial_parts(&items[0]).unwrap();
+                let Some((base, len)) = self.spatial_parts(&items[0]) else {
+                    return err(format!("unsupported vector operation {name}"));
+                };
                 let out = match name {
                     "floor" => base.map(f32::floor),
                     "ceil" => base.map(f32::ceil),

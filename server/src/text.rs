@@ -13,6 +13,8 @@ use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::{Rc, Weak};
 
+use dm::bits;
+
 use crate::i18n::Catalog;
 
 /// Fixed seed so cached text hashes can skip byte scans and equality checks
@@ -1138,8 +1140,11 @@ pub fn fmt_num_prec(n: f32, prec: usize) -> String {
             return whole.to_string();
         }
     }
-    fmt_g(n as f64, prec.max(1))
+    fmt_g(n as f64, prec.clamp(1, EXACT_DIGITS))
 }
+
+/// Enough significant digits for every f32 to print exactly.
+const EXACT_DIGITS: usize = 120;
 
 fn fmt_g(x: f64, prec: usize) -> String {
     if x == 0.0 {
@@ -1255,38 +1260,31 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                 if matches!(tpl.segs.get(i + 1), Some(Seg::Macro(Macro::Th))) {
                     let _ = pending.take();
                     let n = match &args[*a] {
-                        Arg::Num(x) => *x as i64,
+                        Arg::Num(x) => bits::whole32(*x),
                         _ => 0,
                     };
+                    if n == i32::MAX {
+                        out.push_str("umpteenth");
+                        continue;
+                    }
                     use std::fmt::Write;
-                    let _ = write!(out, "{n}{}", ordinal_suffix_i64(n));
+                    let _ = write!(out, "{n}{}", ordinal_suffix_i64(n.into()));
                     continue;
                 }
                 let active = pending.take();
                 if let Some(Macro::Roman { cap }) = active {
                     if let Arg::Num(x) = &args[*a] {
                         last_num = Some(*x);
-                        if !x.is_finite() {
-                            if x.is_nan() {
+                        if x.is_nan() {
+                            out.push('-');
+                        } else if x.abs() >= 10_000.0 {
+                            out.push_str(&fmt_num(*x));
+                        } else {
+                            let n = *x as i64;
+                            if n < 0 {
                                 out.push('-');
-                            } else if x.is_sign_negative() {
-                                out.push_str("-inf");
-                            } else {
-                                out.push_str("inf");
                             }
-                            continue;
-                        }
-                        let n = *x as i64;
-                        if n != 0 {
-                            if n.abs() >= 10_000 {
-                                use std::fmt::Write;
-                                let _ = write!(out, "{n}");
-                            } else {
-                                if n < 0 {
-                                    out.push('-');
-                                }
-                                push_roman(&mut out, n.abs(), cap);
-                            }
+                            push_roman(&mut out, n.abs(), cap);
                         }
                     }
                     continue;

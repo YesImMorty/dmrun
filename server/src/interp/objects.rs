@@ -2399,7 +2399,7 @@ impl Vm {
             let d1 = if size <= 0 {
                 d0
             } else {
-                ((p0 + f64::from(size)) / tile).ceil() as i32 - 1
+                (((p0 + f64::from(size)) / tile).ceil() as i32).saturating_sub(1)
             };
             (d0, d1.max(d0))
         };
@@ -2808,15 +2808,16 @@ impl Vm {
     pub(crate) fn new_value(&mut self, ty: NodeIndex, args: CallArgs<'_>, usr: Value, global: Option<Sym>) -> RtResult<Value> {
         if self.type_path(ty) == "/list" {
             // new /list(2, 3): two lists of three nulls each (any depth).
-            fn dims(d: &[usize]) -> Value {
-                match d {
-                    [] => Value::list(Vec::new()),
-                    [n] => Value::list(vec![Value::Null; *n]),
-                    [n, rest @ ..] => Value::list((0..*n).map(|_| dims(rest)).collect()),
+            fn dims(vm: &Vm, d: &[f32]) -> Value {
+                let [len, rest @ ..] = d else { return Value::list(Vec::new()) };
+                let Some(len) = vm.list_room(*len) else { return Value::Null };
+                if rest.is_empty() {
+                    return Value::list(vec![Value::Null; len]);
                 }
+                Value::list((0..len).map(|_| dims(vm, rest)).collect())
             }
-            let d: Vec<usize> = args.into_values().iter().map(|v| v.as_num().unwrap_or(0.0).max(0.0) as usize).collect();
-            return Ok(dims(&d));
+            let d: Vec<f32> = args.into_values().iter().map(|v| v.as_num().unwrap_or(0.0)).collect();
+            return Ok(dims(self, &d));
         }
         if self.type_path(ty) == "/alist" {
             let l = Value::list(Vec::new());

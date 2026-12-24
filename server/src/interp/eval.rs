@@ -16,34 +16,6 @@ macro_rules! frame_call {
     }};
 }
 
-/// BYOND 516.1689 integer modulo (`%`): clamps out-of-range finite/infinite floats
-/// to `±i32::MAX`, maps `NaN` to `i32::MIN`, never panics on `MIN % -1`, and errors
-/// on zero divisor.
-#[inline]
-pub(crate) fn dm_int_mod(a: f32, b: f32) -> RtResult<f32> {
-    #[inline]
-    fn to_byond_mod_i64(x: f32) -> i64 {
-        if x.is_nan() {
-            i64::from(i32::MIN)
-        } else if x >= 2147483648.0 {
-            i64::from(i32::MAX)
-        } else if x < -2147483648.0 {
-            i64::from(-i32::MAX)
-        } else {
-            x as i64
-        }
-    }
-    let ia = to_byond_mod_i64(a);
-    let ib = to_byond_mod_i64(b);
-    if ib == 0 {
-        return err("Modulo by zero");
-    }
-    if ia == i64::MIN && ib == -1 {
-        return Ok(0.0);
-    }
-    Ok((ia % ib) as f32)
-}
-
 impl Vm {
     pub(crate) fn eval_in(&mut self, l: Value, r: Value) -> RtResult<Value> {
         // An image counts as in the contents of its loc (BYOND), though
@@ -436,7 +408,8 @@ impl Vm {
                     return err(format!("type mismatch: {} {:?} {}", l.type_name(), op, r.type_name()));
                 };
                 Value::Num(if op == Mod {
-                    dm_int_mod(a, b)?
+                    let Some(rem) = bits::rem(a, b) else { return err("Division by zero") };
+                    rem
                 } else {
                     // %%: the float remainder, with the dividend's sign (BYOND: -7.5 %% 2 = -1.5).
                     if b == 0.0 {
@@ -2375,6 +2348,45 @@ var/OUT = ""
             }
             let val = vm.get_global("OUT").unwrap().unwrap();
             assert_eq!(vm.flat(&val).to_string(), expected, "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn huge_numbers_neither_panic_nor_hang() {
+        let src = r#"
+var/OUT
+/proc/try_radix(base)
+    try
+        return num2text(35, 40, base)
+    catch(var/exception/e)
+        return e.name
+/world/New()
+    var/huge = 1.#INF
+    var/list/L = list(1)
+    L.len = huge
+    var/obj/O = new
+    O.step_x = -1e30
+    var/icon/I = icon()
+    I.Crop(1, 1, 5000, 5)
+    OUT = "[-huge % -1] [huge % 7] [2147483648 % 7]"
+    OUT += "|\roman[-huge] [huge]\th [-huge]\th"
+    OUT += "|[num2text(1.5, huge)] [num2text(huge, huge, 2)] [try_radix(36)] [try_radix(37)]"
+    OUT += "|[roll(huge, 1)] [L.len] [I.Width()]"
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("huge.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            let val = vm.get_global("OUT").unwrap().unwrap();
+            assert_eq!(
+                vm.flat(&val).to_string(),
+                format!("0 1 -2|-inf umpteenth -2147483647th|1.5 {} {:0>32} bad radix|2.14748e+09 0 0", "1".repeat(32), "z"),
+                "vm={vm_enabled}",
+            );
         }
     }
 
