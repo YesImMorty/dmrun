@@ -1,0 +1,30 @@
+// `/**/` is a complete comment, not the start of a doc comment.
+#define FOUR 4 /**/
+#define ADD(x) x/**/ + 1
+#if FOUR == 4 /**/
+/proc/defined()
+	return FOUR + ADD(2)
+#endif /**/
+#if 0
+/**/
+/proc/skipped()
+#else
+/proc/skipped()
+#endif
+	return 3
+/obj/hud
+	choice/**/
+		layer = 9
+		New()
+			return
+	sel/**/
+		layer = 8
+/proc/nested()/**/
+	return 1/**/+2 /* a /**/ + 5 */ /***/ + 3 /*/**/*/ + 4 /*!*/
+/world/New()
+	var/obj/hud/choice/C = new
+	var/obj/hud/sel/S = new
+	world.log << "[C.layer] [S.layer]"
+	world.log << "[defined()] [skipped()] [nested()]"
+	world.log << "a/**/b"
+	del world
