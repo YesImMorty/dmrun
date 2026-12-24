@@ -12,6 +12,7 @@ impl Parser<'_> {
         if !self.consume_punct(Punctuation::LBrace) {
             return self.parse_inline_block();
         }
+        let inside_if_body = std::mem::replace(&mut self.inside_if_body, false);
         let mut statements = Vec::new();
         loop {
             self.skip_separators();
@@ -29,6 +30,7 @@ impl Parser<'_> {
                 self.advance();
             }
         }
+        self.inside_if_body = inside_if_body;
         statements.into_boxed_slice()
     }
 
@@ -50,7 +52,7 @@ impl Parser<'_> {
                 Statement::Vars(vars.into_boxed_slice())
             }
         } else if self.consume_ident("if") {
-            self.parse_if()
+            self.parse_if(location)
         } else if self.consume_ident("while") {
             let condition = self.parse_parenthesized_expression();
             let block = self.parse_block();
@@ -65,7 +67,10 @@ impl Parser<'_> {
         } else if self.consume_ident("for") {
             self.parse_for()
         } else if self.consume_ident("switch") {
-            self.parse_switch(location)
+            let nested = std::mem::replace(&mut self.inside_if_body, false);
+            let statement = self.parse_switch(location);
+            self.inside_if_body = nested;
+            statement
         } else if self.consume_ident("try") {
             let try_block = self.parse_block();
             self.skip_separators();
@@ -167,21 +172,24 @@ impl Parser<'_> {
         Spanned { location, elem: statement }
     }
 
-    fn parse_if(&mut self) -> Statement {
+    fn parse_if(&mut self, if_location: Location) -> Statement {
         let condition_location = self.location();
         let condition = self.parse_parenthesized_expression();
-        let block = self.parse_block();
+        let nested = self.inside_if_body;
+        let block = self.parse_if_body();
         let mut arms = vec![(Spanned { location: condition_location, elem: self.body.store(&mut self.names, condition) }, block)];
         let mut else_arm = None;
         loop {
             self.skip_separators();
-            if !self.consume_ident("else") {
+            // An `else` on a later source line belongs to the outermost open `if`.
+            if !self.at_ident("else") || nested && self.location().line != if_location.line {
                 break;
             }
+            self.advance();
             if self.consume_ident("if") {
                 let location = self.location();
                 let condition = self.parse_parenthesized_expression();
-                let block = self.parse_block();
+                let block = self.parse_if_body();
                 arms.push((Spanned { location, elem: self.body.store(&mut self.names, condition) }, block));
             } else {
                 else_arm = Some(self.parse_block());
@@ -189,6 +197,13 @@ impl Parser<'_> {
             }
         }
         Statement::If { arms: arms.into_boxed_slice(), else_arm }
+    }
+
+    fn parse_if_body(&mut self) -> Block {
+        let nested = std::mem::replace(&mut self.inside_if_body, true);
+        let block = self.parse_block();
+        self.inside_if_body = nested;
+        block
     }
 
     fn parse_for(&mut self) -> Statement {
@@ -404,7 +419,7 @@ impl Parser<'_> {
                     if !self.consume_punct(Punctuation::Comma) { break; }
                 }
                 self.expect_punct(Punctuation::RParen, "`)` after switch case");
-                let block = self.parse_block();
+                let block = self.parse_if_body();
                 cases.push((Spanned { location, elem: values.into_boxed_slice() }, block));
             } else if self.consume_ident("else") {
                 default = Some(self.parse_block());

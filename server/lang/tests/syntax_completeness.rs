@@ -370,6 +370,42 @@ fn pragma_syntax_c_switch_and_for_desugaring() {
 }
 
 #[test]
+fn later_line_else_binds_to_the_outermost_if_of_a_line() {
+    let (ctx, tree, _, _) = compile_files("dangling_else", &[("main.dme", r#"
+/proc/later(a, b)
+    if(a) if(b) return 1
+    else return 2
+/proc/same(a, b)
+    if(a) if(b) return 1; else return 2
+/proc/loop(a, b)
+    if(a) for(var/i in 1 to 2) if(b) return 1
+    else return 2
+/proc/arm(a, b)
+    switch(a)
+        if(1) if(b) return 1
+        else return 2
+/proc/braced(a, b, c)
+    if(a) { if(b) if(c) return 1
+        else return 2
+    }
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let first = |name: &str| tree.root().get_proc(name).unwrap().code.as_ref().unwrap()[0].elem.clone();
+    let parts = |statement: &Statement| match statement {
+        Statement::If { arms, else_arm } => (arms[0].1.clone(), else_arm.is_some()),
+        other => panic!("expected if, got {other:?}"),
+    };
+    for (name, outer_else) in [("later", true), ("same", false)] {
+        let (body, has_else) = parts(&first(name));
+        assert_eq!((has_else, parts(&body[0].elem).1), (outer_else, !outer_else), "{name}");
+    }
+    assert!(parts(&first("loop")).1);
+    assert!(matches!(first("arm"), Statement::Switch { default: Some(_), .. }));
+    let (body, has_else) = parts(&first("braced"));
+    assert!(!has_else && parts(&body[0].elem).1);
+}
+
+#[test]
 fn mixed_case_includes_resources_and_probes_use_the_same_search_order() {
     let dir = temp_dir("mixed_case");
     fs::create_dir_all(dir.join("Code")).unwrap();

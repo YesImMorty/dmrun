@@ -168,6 +168,8 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
   - *Source*: [`server/src/interp/call.rs`](../server/src/interp/call.rs) · *Diff test*: [`tests/diff/runtimes.dme`](../tests/diff/runtimes.dme).
 - **`/mob/New()` built-in chains into `/atom/New()`**: A user-defined `/mob/New()` calling `..()` continues through to `/atom/New()` rather than stopping at a native `/mob` stub.
   - *Source*: [`server/src/interp/call.rs`](../server/src/interp/call.rs) · *Diff test*: [`tests/diff/mob_new_parent.dme`](../tests/diff/mob_new_parent.dme).
+- **`else` on a later line binds to the first `if` of its line**: In `if(a) if(b) x` with `else` on the next line, the `else` belongs to `if(a)`, also through inline `for`, `while`, `do`, `spawn` and `try` bodies and inside a `switch` arm. An `else` on the same source line as the inner `if` belongs to the inner one, and a macro expansion counts as one line.
+  - *Source*: [`server/lang/src/parser/stmt.rs`](../server/lang/src/parser/stmt.rs) (`parse_if`) · *Diff test*: [`tests/diff/dangling_else.dme`](../tests/diff/dangling_else.dme).
 - **`for-in` over non-containers & loop variable exit state**: Iterating over `null`, numbers, text, or paths executes zero iterations without raising an error. Normal loop completion resets the loop variable(s) to `null`, whereas `break` or `goto` preserves the last bound value.
   - *Source*: [`server/src/interp/exec.rs`](../server/src/interp/exec.rs) · *Diff tests*: [`tests/diff/bit_null.dme`](../tests/diff/bit_null.dme), [`tests/diff/for_exit_null.dme`](../tests/diff/for_exit_null.dme).
 - **`goto` scoping**: `goto label` can only unwind to a label declared in the current or an enclosing block.

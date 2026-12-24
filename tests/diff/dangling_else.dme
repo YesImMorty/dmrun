@@ -1,0 +1,137 @@
+// Which `if` an `else` binds to when several share one line.
+#define GUARD(q) if(q)
+#define BOTH if(a) if(b) return "x"; else return "y"
+#define ELSE else return "y"
+/proc/later_line(a, b, c)
+	if(a) if(b) return "x"
+	else return "y"
+	return "end"
+/proc/same_line(a, b, c)
+	if(a) if(b) return "x"; else return "y"
+	return "end"
+/proc/same_then_later(a, b, c)
+	if(a) if(b) if(c) return "x"; else return "y"
+	else return "z"
+	return "end"
+/proc/later_semicolon(a, b, c)
+	if(a) if(b) return "x"; \
+	else return "y"
+	return "end"
+/proc/line_comment(a, b, c)
+	if(a) if(b) return "x"
+
+	// comment
+	else return "y"
+	return "end"
+/proc/block_comment(a, b, c)
+	if(a) if(b) return "x"; /*
+	*/ else return "y"
+	return "end"
+/proc/split_condition(a, b, c)
+	if(a) if(
+		b
+	) return "x"; else return "y"
+	return "end"
+/proc/braces(a, b, c)
+	if(a) if(b) {
+		return "x"
+	} else return "y"
+	return "end"
+/proc/braces_same_line(a, b, c)
+	if(a) if(b) { return "x" } else return "y"
+	return "end"
+/proc/braces_reset(a, b, c)
+	if(a) { if(b) if(c) return "x"
+		else return "y"
+	}
+	else return "z"
+	return "end"
+/proc/indented(a, b, c)
+	if(a) if(b)
+		return "x"
+	else if(c)
+		return "y"
+	else
+		return "z"
+	return "end"
+/proc/else_if(a, b, c)
+	if(a) return "w"
+	else if(b) if(c) return "x"
+	else return "y"
+	return "end"
+/proc/else_if_same(a, b, c)
+	if(a) if(b) return "x"; else if(c) return "y"
+	else return "z"
+	return "end"
+/proc/else_used(a, b, c)
+	if(a) return "w"
+	else for(var/i in 1 to 1) if(b) if(c) return "x"
+	else return "y"
+	return "end"
+/proc/through_for(a, b, c)
+	if(a) for(var/i in 1 to 1) if(b) return "x"
+	else return "y"
+	return "end"
+/proc/for_first(a, b, c)
+	for(var/i in 1 to 1) if(b) if(c) return "x"
+	else return "y"
+	return "end"
+/proc/through_while(a, b, c)
+	if(a) while(1) if(b) return "x"; else return "y"
+	else return "z"
+	return "end"
+/proc/through_do(a, b, c)
+	if(a) do if(b) return "x"
+	while(0)
+	else return "y"
+	return "end"
+/proc/through_spawn(a, b, c)
+	if(a) spawn(0) if(b) return "x"
+	else return "y"
+	return "end"
+/proc/through_try(a, b, c)
+	if(a) try throw 1
+	catch if(c) return "x"
+	else return "y"
+	return "end"
+/proc/switch_arm(a, b, c)
+	switch(a)
+		if(1) if(b) return "x"
+		else return "y"
+	return "end"
+/proc/switch_arm_same(a, b, c)
+	switch(a)
+		if(1) if(b) return "x"; else return "y"
+		else return "z"
+	return "end"
+/proc/switch_default(a, b, c)
+	switch(a)
+		if(1) return "w"
+		else if(b) if(c) return "x"
+		else return "y"
+	return "end"
+/proc/switch_nested(a, b, c)
+	if(a) switch(b)
+		if(2) if(c) return "x"
+		else return "y"
+	else return "z"
+	return "end"
+/proc/macro_guard(a, b, c)
+	GUARD(a) if(b) return "x"
+	else return "y"
+	return "end"
+/proc/macro_both(a, b, c)
+	if(c) BOTH
+	else return "z"
+	return "end"
+/proc/macro_else(a, b, c)
+	if(a) if(b) return "x"
+	ELSE
+	return "end"
+/world/New()
+	for(var/p in list(/proc/later_line, /proc/same_line, /proc/same_then_later, /proc/later_semicolon, /proc/line_comment, /proc/block_comment, /proc/split_condition, /proc/braces, /proc/braces_same_line, /proc/braces_reset, /proc/indented, /proc/else_if, /proc/else_if_same, /proc/else_used, /proc/through_for, /proc/for_first, /proc/through_while, /proc/through_do, /proc/through_spawn, /proc/through_try, /proc/switch_arm, /proc/switch_arm_same, /proc/switch_default, /proc/switch_nested, /proc/macro_guard, /proc/macro_both, /proc/macro_else))
+		var/out = "[p]:"
+		for(var/i in 0 to 7)
+			out += " [call(p)(i & 1, i & 2, i & 4)]"
+		world.log << out
+	del world
