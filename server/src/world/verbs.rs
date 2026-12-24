@@ -325,19 +325,17 @@ impl Vm {
     }
 
     /// Prepend items from `value` to a `.verbs` list without introducing duplicates (BYOND LIFO order).
-    pub(crate) fn verb_list_add_unique(&mut self, target: &ListRef, value: &Value) {
+    /// The verbs in front of an entry that is not one are still added.
+    pub(crate) fn verb_list_add_unique(&mut self, target: &ListRef, value: &Value) -> RtResult<()> {
         if matches!(value, Value::List(o) if Rc::ptr_eq(target, o)) {
-            return;
+            return Ok(());
         }
         let mode = self.gc_list_mode(target);
-        let incoming = self.verb_flatten_arg(value);
+        let (incoming, only_verbs) = leading_verbs(self.verb_flatten_arg(value));
         let mut to_add: Vec<Value> = {
             let existing = target.borrow();
             let mut acc: Vec<Value> = Vec::new();
             for item in incoming {
-                if matches!(item, Value::Null) {
-                    continue;
-                }
                 if existing.items.iter().any(|e| self.verb_entry_eq(e, &item))
                     || acc.iter().any(|e| self.verb_entry_eq(e, &item))
                 {
@@ -347,31 +345,27 @@ impl Vm {
             }
             acc
         };
-        if to_add.is_empty() {
-            return;
-        }
         for item in &to_add {
             self.gc_retain_in_mode(target, mode, item);
         }
         to_add.reverse();
         target.borrow_mut().items.insert_many(0, to_add);
+        only_verbs
     }
 
     /// Prepend items into a `.verbs` list without introducing duplicates (BYOND ignores insertion index).
     /// Returns the 0-based index corresponding to the resulting length for `verbs.Insert()`.
-    pub(crate) fn verb_list_insert_unique(&mut self, target: &ListRef, _at: usize, args: &[Value]) -> usize {
+    pub(crate) fn verb_list_insert_unique(&mut self, target: &ListRef, _at: usize, args: &[Value]) -> RtResult<usize> {
         let mode = self.gc_list_mode(target);
         let mut flattened = Vec::new();
         for a in args {
             flattened.extend(self.verb_flatten_arg(a));
         }
+        let (flattened, only_verbs) = leading_verbs(flattened);
         let mut to_insert: Vec<Value> = {
             let existing = target.borrow();
             let mut acc: Vec<Value> = Vec::new();
             for item in flattened {
-                if matches!(item, Value::Null) {
-                    continue;
-                }
                 if existing.items.iter().any(|e| self.verb_entry_eq(e, &item))
                     || acc.iter().any(|e| self.verb_entry_eq(e, &item))
                 {
@@ -381,16 +375,13 @@ impl Vm {
             }
             acc
         };
-        if to_insert.is_empty() {
-            return target.borrow().items.len().saturating_sub(1);
-        }
         for item in &to_insert {
             self.gc_retain_in_mode(target, mode, item);
         }
         to_insert.reverse();
         let mut list = target.borrow_mut();
         list.items.insert_many(0, to_insert);
-        list.items.len().saturating_sub(1)
+        only_verbs.map(|()| list.items.len().saturating_sub(1))
     }
 
     /// Remove all matching verb entries from a `.verbs` list. Returns whether any entry was removed.
@@ -449,8 +440,9 @@ impl Vm {
     }
 
     /// Toggle verb entries in `value` (`verbs ^= rhs`), preserving set uniqueness.
-    pub(crate) fn verb_list_xor(&mut self, target: &ListRef, value: &Value) {
-        let rhs = self.verb_dedup_values(self.verb_flatten_arg(value));
+    pub(crate) fn verb_list_xor(&mut self, target: &ListRef, value: &Value) -> RtResult<()> {
+        let (rhs, only_verbs) = leading_verbs(self.verb_flatten_arg(value));
+        let rhs = self.verb_dedup_values(rhs);
         let mut to_add = Vec::new();
         let mut to_remove = Vec::new();
         {
@@ -467,8 +459,20 @@ impl Vm {
             self.verb_list_remove_all(target, &Value::list(to_remove));
         }
         if !to_add.is_empty() {
-            self.verb_list_add_unique(target, &Value::list(to_add));
+            self.verb_list_add_unique(target, &Value::list(to_add))?;
         }
+        only_verbs
+    }
+}
+
+/// The entries up to the first one that is not a proc or verb, and the error for that one.
+fn leading_verbs(mut entries: Vec<Value>) -> (Vec<Value>, RtResult<()>) {
+    match entries.iter().position(|v| !matches!(v, Value::ProcRef(verb) if !verb.is_group())) {
+        Some(at) => {
+            entries.truncate(at);
+            (entries, err("wrong type of value for list"))
+        }
+        None => (entries, Ok(())),
     }
 }
 
@@ -619,14 +623,14 @@ mod tests {
         // Re-adding a removed own verb prepends it to the front.
         let first_ref = vm.declared_proc_ref(Some(v_ty), "first_v");
         vm.verb_list_remove_all(&list, &first_ref);
-        vm.verb_list_add_unique(&list, &first_ref);
+        vm.verb_list_add_unique(&list, &first_ref).unwrap();
         assert_eq!(names(&vm, &list), vec!["/obj/v/verb/first_v", "/obj/v/verb/second_v"]);
 
         // Insert(1, e1) then Insert(1, e2) leaves e2 at index 0, e1 at index 1.
         let e1 = vm.declared_proc_ref(Some(vm.find_type("/obj/e1").unwrap()), "ev1");
         let e2 = vm.declared_proc_ref(Some(vm.find_type("/obj/e2").unwrap()), "ev2");
-        vm.verb_list_insert_unique(&list, 0, &[e1]);
-        vm.verb_list_insert_unique(&list, 0, &[e2]);
+        vm.verb_list_insert_unique(&list, 0, &[e1]).unwrap();
+        vm.verb_list_insert_unique(&list, 0, &[e2]).unwrap();
         assert_eq!(
             names(&vm, &list),
             vec!["/obj/e2/verb/ev2", "/obj/e1/verb/ev1", "/obj/v/verb/first_v", "/obj/v/verb/second_v"]
@@ -661,5 +665,41 @@ mod tests {
         assert_eq!(settings.display.as_deref(), Some("Hot Verb Label"));
         assert_eq!(settings.desc.as_deref(), Some("Fresh Desc"));
         assert_eq!(settings.category.as_deref(), Some("HotCat"));
+    }
+
+    #[test]
+    fn verbs_list_takes_only_procs_and_verbs() {
+        let code = r#"
+/obj/a/verb/own()
+/obj/b/verb/ext()
+/obj/b/proc/ext_p()
+/obj/a/proc/add(value)
+    try
+        verbs += value
+    catch(var/exception/e)
+        return "[e.name] [length(verbs)]"
+    return length(verbs)
+"#;
+        for compiled in [true, false] {
+            let mut vm = vm_for(code);
+            vm.vm_enabled = compiled;
+            let ty = vm.find_type("/obj/a").unwrap();
+            let ext = vm.find_type("/obj/b").unwrap();
+            let [verb, plain] = ["ext", "ext_p"].map(|name| vm.declared_proc_ref(Some(ext), name));
+            let wrong = Value::str("nope");
+            for (value, expected) in [
+                (verb.clone(), "2"),
+                (Value::list(vec![verb.clone(), plain.clone()]), "3"),
+                (Value::list(vec![verb.clone(), wrong.clone(), plain.clone()]), "wrong type of value for list 2"),
+                (wrong.clone(), "wrong type of value for list 1"),
+                (Value::Num(5.0), "wrong type of value for list 1"),
+                (Value::Path(ty), "wrong type of value for list 1"),
+                (Value::Null, "wrong type of value for list 1"),
+            ] {
+                let obj = vm.instantiate(ty).unwrap();
+                let result = vm.call_proc(Value::Ref(obj), "add", vec![(None, value)], Value::Null).unwrap();
+                assert_eq!(&*vm.flat(&result), expected, "compiled {compiled}");
+            }
+        }
     }
 }

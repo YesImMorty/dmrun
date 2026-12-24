@@ -1,0 +1,53 @@
+// Only procs and verbs can be added to `verbs`: the entries in front of a wrong one stay added, removing a wrong value is fine.
+/obj/a/verb/one()
+/obj/a/verb/two()
+/obj/b/verb/ext()
+/obj/b/proc/ext_p()
+/proc/glob()
+/datum/d
+
+/proc/names(list/L)
+	. = ""
+	for(var/v in list(/obj/a/verb/one, /obj/a/verb/two, /obj/b/verb/ext, /obj/b/proc/ext_p, /proc/glob))
+		if(v in L)
+			. += " [v]"
+
+/proc/change(op, what, v)
+	var/obj/a/O = new
+	var/result = "ok"
+	try
+		switch(op)
+			if("+=")
+				O.verbs += v
+			if("|=")
+				O.verbs |= v
+			if("^=")
+				O.verbs ^= v
+			if("Add")
+				O.verbs.Add(v)
+			if("Add after a verb")
+				O.verbs.Add(/obj/b/verb/ext, v)
+			if("Insert")
+				O.verbs.Insert(1, v)
+			if("-=")
+				O.verbs -= v
+			if("Remove")
+				result = "[O.verbs.Remove(v)]"
+			if("&=")
+				O.verbs &= v
+	catch(var/exception/e)
+		result = e.name
+	world.log << "[op] [what]: [result], [length(O.verbs)][names(O.verbs)]"
+
+/world/New()
+	var/list/values = list(
+		"text" = "ext", "empty text" = "", "number" = 5, "null" = null, "type" = /obj/b, "object" = new /obj/b,
+		"datum" = new /datum/d, "world" = world, "verb group" = /obj/b/verb,
+		"verb" = /obj/b/verb/ext, "proc" = /obj/b/proc/ext_p, "global proc" = /proc/glob, "own verb" = /obj/a/verb/one,
+		"empty list" = list(), "wrong in the middle" = list(/obj/b/verb/ext, "nope", /obj/b/proc/ext_p),
+		"wrong at the start" = list(5, /obj/b/verb/ext), "null in a list" = list(/obj/b/verb/ext, null),
+		"nested list" = list(list(/obj/b/verb/ext)), "typesof" = typesof(/obj/b/verb))
+	for(var/op in list("+=", "|=", "^=", "Add", "Add after a verb", "Insert", "-=", "Remove", "&="))
+		for(var/what in values)
+			change(op, what, values[what])
+	del(world)
