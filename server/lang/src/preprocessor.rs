@@ -831,10 +831,16 @@ impl<'ctx> Preprocessor<'ctx> {
                 self.output = outer;
                 continue;
             }
-            if !self.active() {
+            // The condition of an #elif is read while the branch before it is inactive.
+            if !self.active() && !self.evaluating_condition {
                 continue;
             }
             match token.token {
+                Token::Punct(Punctuation::Newline) if self.evaluating_condition => {
+                    self.report(location, format!("missing ) in the call of macro {name}"));
+                    self.pushback.push_front(token);
+                    return None;
+                }
                 Token::Punct(Punctuation::Newline) => {}
                 Token::Punct(Punctuation::LParen) => { parens += 1; current.push((token.token, raw)); }
                 Token::Punct(Punctuation::RParen) if parens == 0 && brackets == 0 && braces == 0 => {
