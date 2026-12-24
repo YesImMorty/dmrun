@@ -726,8 +726,8 @@ impl Default for ObjectTreeBuilder {
     }
 }
 impl ObjectTreeBuilder {
-    // Member slots are append-only. Mark the entire overload set so late
-    // declarations that insert a definition at the front cannot shift a mark.
+    // Member slots are append-only. Mark the entire overload set so a
+    // global declaration that drops earlier overrides cannot shift a mark.
     pub(crate) fn proc_slot(&self, owner: NodeIndex, name: &str) -> usize {
         self.inner[owner].procs.position(name).expect("registered procedure")
     }
@@ -1201,16 +1201,16 @@ impl ObjectTreeBuilder {
             }
         }
         let value = ProcValue { declaration_order: self.declaration_node, location, parameters: parameters.into_boxed_slice(), docs: DocCollection::default(), code, body_range: body_range.map(Box::new) };
-        let len = proc.value.len();
-        if declaration.is_some() && len != 0 {
+        let global = parent == NodeIndex::new(0) && proc.declaration.as_ref().is_some_and(|d| !d.location.is_builtins());
+        if declaration.is_some() && !proc.value.is_empty() {
             DMError::new(proc.value[0].location, format!("override of {}/{} precedes definition", owner.path, name))
                 .set_severity(Severity::Hint).register(context);
-            proc.value.insert(0, value);
-            Ok((len, proc.value.first_mut().expect("inserted proc")))
-        } else {
-            proc.value.push(value);
-            Ok((len, proc.value.last_mut().expect("pushed proc")))
+            // Global procs have no parent, overrides of a declared one never run.
+            if global { proc.value.clear(); }
         }
+        if !global || proc.value.is_empty() { proc.value.push(value); }
+        let slot = proc.value.len() - 1;
+        Ok((slot, &mut proc.value[slot]))
     }
 
     pub fn add_builtin_type(&mut self, elems: &[&str]) -> &mut Type {

@@ -1,0 +1,63 @@
+/datum/a/f()
+	return "o1([..()])"
+/datum/a/proc/f()
+	return "decl([..()])"
+/datum/a/f()
+	return "o2([..()])"
+/datum/a/b/f()
+	return "b([..()])"
+
+/datum/last/f()
+	return "o1([..()])"
+/datum/last/f()
+	return "o2([..()])"
+/datum/last/proc/f()
+	return "decl([..()])"
+/datum/last/child/f()
+	return "child([..()])"
+
+/datum/block
+	f(x)
+		return "override [x]"
+	proc/f(x, y = 4)
+		return "declared [x] [y]"
+
+/datum/empty/f()
+	return "override"
+/datum/empty/proc/f()
+
+/proc/declared_first()
+	return "declared"
+/declared_first()
+	return "override"
+
+/declared_last()
+	return "override"
+/proc/declared_last()
+	return "declared([..()])"
+
+/declared_between()
+	return "o1"
+/proc/declared_between()
+	return "declared"
+/declared_between()
+	return "o2"
+
+/world/New()
+	..()
+	var/datum/a/A = new
+	world.log << A.f()
+	A = new /datum/a/b
+	world.log << A.f()
+	var/datum/last/L = new
+	world.log << L.f()
+	L = new /datum/last/child
+	world.log << L.f()
+	var/datum/block/B = new
+	world.log << B.f(1)
+	var/datum/empty/E = new
+	world.log << "empty: [isnull(E.f())]"
+	world.log << declared_first()
+	world.log << declared_last()
+	world.log << declared_between()
+	del world
