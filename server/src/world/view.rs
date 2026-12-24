@@ -430,6 +430,101 @@ pub(super) struct ClientMap {
     pub atoms: Vec<ObjId>,
 }
 
+/// How far a spatial query reaches from its center tile to each side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QueryBox {
+    pub west: i32,
+    pub east: i32,
+    pub south: i32,
+    pub north: i32,
+}
+
+impl QueryBox {
+    const MAX_SIDE: i32 = 255;
+    const MAX_TILES: i32 = 71 * 71;
+
+    pub fn around(rx: i32, ry: i32) -> Self {
+        Self { west: rx, east: rx, south: ry, north: ry }
+    }
+
+    /// An even size has its extra tile in the west and south. Too many tiles shorten the longer side.
+    fn sized(w: i32, h: i32) -> Self {
+        if w <= 0 || h <= 0 {
+            return Self { west: 0, east: -1, south: 0, north: -1 };
+        }
+        let (mut w, mut h) = (w.min(Self::MAX_SIDE), h.min(Self::MAX_SIDE));
+        if w * h > Self::MAX_TILES {
+            let short = w.min(h).min(71);
+            let long = Self::MAX_TILES / short;
+            (w, h) = if w < h { (short, long) } else { (long, short) };
+        }
+        Self { west: w / 2, east: w - 1 - w / 2, south: h / 2, north: h - 1 - h / 2 }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.east < 0
+    }
+
+    pub fn clipped(self, (cx, cy): (i32, i32), maxx: i32, maxy: i32) -> Self {
+        Self {
+            west: self.west.min(cx - 1),
+            east: self.east.min(maxx - cx),
+            south: self.south.min(cy - 1),
+            north: self.north.min(maxy - cy),
+        }
+    }
+
+    /// Offsets in the order of range() and view(): ring by ring from the center, each by x, then y.
+    #[inline]
+    pub fn for_each_ring(self, mut visit: impl FnMut(i32, i32)) {
+        if self.east < 0 || self.north < 0 {
+            return;
+        }
+        visit(0, 0);
+        for r in 1..=self.west.max(self.east).max(self.south).max(self.north) {
+            let (y0, y1) = (-r.min(self.south), r.min(self.north));
+            if r <= self.west {
+                for y in y0..=y1 { visit(-r, y); }
+            }
+            if r <= self.south || r <= self.north {
+                for x in -(r - 1).min(self.west)..=(r - 1).min(self.east) {
+                    if r <= self.south { visit(x, -r); }
+                    if r <= self.north { visit(x, r); }
+                }
+            }
+            if r <= self.east {
+                for y in y0..=y1 { visit(r, y); }
+            }
+        }
+    }
+
+    /// Offsets in the order of viewers() and hearers(): by x, then y.
+    pub fn for_each_column(self, mut visit: impl FnMut(i32, i32)) {
+        for x in -self.west..=self.east {
+            for y in -self.south..=self.north {
+                visit(x, y);
+            }
+        }
+    }
+}
+
+/// "WxH" as sscanf's `%dx%d` reads it, so anything may follow the height.
+fn parse_view_size(text: &str) -> Option<(i32, i32)> {
+    fn number(text: &str) -> Option<(i32, &str)> {
+        let text = text.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+        if len == 0 {
+            return None;
+        }
+        let (digits, rest) = digits.split_at(len);
+        let n = digits.parse().unwrap_or(i32::MAX);
+        Some((if text.starts_with('-') { -n } else { n }, rest))
+    }
+    let (w, rest) = number(text)?;
+    Some((w, number(rest.strip_prefix('x')?)?.0))
+}
+
 struct LosPlan {
     w: i32,
     h: i32,
@@ -441,7 +536,8 @@ struct LosPlan {
 }
 
 impl LosPlan {
-    fn new(rx: i32, ry: i32) -> Self {
+    fn new(area: QueryBox) -> Self {
+        let (rx, ry) = (area.west, area.south);
         let (w, h) = (2 * rx + 1, 2 * ry + 1);
         let n = (w * h) as usize;
         let max_len = (rx.max(ry) + 1) as usize;
@@ -453,8 +549,10 @@ impl LosPlan {
             for x in 0..w {
                 let (dx, dy) = ((x - rx).abs(), (y - ry).abs());
                 let cell = (y * w + x) as u16;
-                by_max[dx.max(dy) as usize].push(cell);
-                by_sum[(dx + dy) as usize].push(cell);
+                if x - rx <= area.east && y - ry <= area.north {
+                    by_max[dx.max(dy) as usize].push(cell);
+                    by_sum[(dx + dy) as usize].push(cell);
+                }
                 let mut adj = [0u16; 8];
                 let mut len = 0u8;
                 for (a, b) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
@@ -1801,6 +1899,25 @@ impl Vm {
         Some((x.clamp(0, 30), y.clamp(0, 30)))
     }
 
+    /// The tiles range(), view() and the like cover for a distance or a "WxH" size.
+    pub fn query_box(&self, v: &Value) -> RtResult<QueryBox> {
+        let (w, h) = match v {
+            Value::Num(n) => {
+                let d = (*n as i32).clamp(-1, QueryBox::MAX_SIDE);
+                (2 * d + 1, 2 * d + 1)
+            }
+            Value::Text(t) => parse_view_size(&t.flat()).map_or_else(|| err("invalid view size"), Ok)?,
+            _ => return err("invalid view size"),
+        };
+        Ok(QueryBox::sized(w, h))
+    }
+
+    /// The same for a call without a size: client.view, else world.view.
+    pub fn default_query_box(&self, client: Option<ObjId>) -> QueryBox {
+        let of = |id: ObjId| self.obj(id)?.vars.get_sym(sym::VIEW).and_then(|v| self.query_box(v).ok());
+        client.and_then(of).or_else(|| of(self.world)).unwrap_or(QueryBox::around(5, 5))
+    }
+
     pub fn world_view_extent(&self) -> (i32, i32) {
         self.obj(self.world).and_then(|w| w.vars.get_sym(sym::VIEW)).and_then(|v| self.view_extent(v)).unwrap_or((5, 5))
     }
@@ -2575,13 +2692,15 @@ impl Vm {
     /// shadow pass by max(dx,dy), a straight shadow pass by dx+dy, then opaque
     /// tiles between visible ones (walls and corners) become visible.
     /// Lighting is not modeled: every tile counts as lit. Row-major from
-    /// (cx-rx, cy-ry). tests/diff/view_los.dme.
-    pub fn line_of_sight(&self, cx: i32, cy: i32, cz: i32, rx: i32, ry: i32) -> Rc<[bool]> {
+    /// the southwest corner, as wide and high as if the box was symmetric. tests/diff/view_los.dme.
+    pub fn line_of_sight(&self, cx: i32, cy: i32, cz: i32, area: QueryBox) -> Rc<[bool]> {
+        let (rx, ry) = (area.west, area.south);
         let (w, h) = (2 * rx + 1, 2 * ry + 1);
         let n = (w * h) as usize;
         let vm_id = self as *const Vm as usize;
         let rev = self.opacity_rev;
-        let key = (cx, cy, cz, rx, ry);
+        let size = (area.west + area.east + 1, area.south + area.north + 1);
+        let key = (cx, cy, cz, size.0, size.1);
         LOS_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             Self::sync_los_cache_header(&mut cache, vm_id, rev);
@@ -2609,10 +2728,10 @@ impl Vm {
             cache.vis.clear();
             cache.vis.resize(n, 0);
             cache.marked.clear();
-            cache.plans.entry((rx, ry)).or_insert_with(|| LosPlan::new(rx, ry));
+            cache.plans.entry(size).or_insert_with(|| LosPlan::new(area));
 
             let LosCache { plans, clear, vis2, vis, marked, .. } = &mut *cache;
-            let plan = &plans[&(rx, ry)];
+            let plan = &plans[&size];
             let (pw, ph) = (plan.w, plan.h);
             let idx = |x: i32, y: i32| (y * pw + x) as usize;
 
@@ -2676,7 +2795,7 @@ impl Vm {
 
     /// view()/range() contents: `los` limits turfs to the line of sight
     /// (view, viewers, hearers), as opposed to range().
-    pub fn atoms_in_view(&self, center: ObjId, rx: i32, ry: i32, exclude_center: bool, los: bool) -> Vec<ObjId> {
+    pub fn atoms_in_view(&self, center: ObjId, area: QueryBox, by_column: bool, exclude_center: bool, los: bool) -> Vec<ObjId> {
         let Some(origin) = self.obj(center) else { return Vec::new() };
         let mut out = Vec::new();
         if !exclude_center && origin.kind != Kind::Turf {
@@ -2695,10 +2814,12 @@ impl Vm {
             if !exclude_center { out.push(center); }
             return out;
         };
+        // The west and south sides are never the shorter ones.
+        let (rx, ry) = (area.west, area.south);
         // A mob's sight flags: SEE_THRU ignores opacity; SEE_TURFS/OBJS/MOBS see those anyway.
         let sight = self.obj(center).filter(|o| o.kind == Kind::Mob).and_then(|o| o.vars.get_sym(sym::SIGHT)).and_then(Value::as_num).unwrap_or(0.0) as i32;
         let (see_turfs, see_objs, see_mobs, see_thru) = (sight & SEE_TURFS != 0, sight & 8 != 0, sight & 4 != 0, sight & SEE_THRU != 0);
-        let seen = if los && !see_thru { Some(self.line_of_sight(cx, cy, cz, rx, ry)) } else { None };
+        let seen = if los && !see_thru { Some(self.line_of_sight(cx, cy, cz, area)) } else { None };
         let in_sight = |x: i32, y: i32| seen.as_ref().is_none_or(|s| s[((y - cy + ry) * (2 * rx + 1) + (x - cx + rx)) as usize]);
         let has_multi = !self.ext.bound_locs.is_empty();
         let mut seen_multi = crate::fast::HashSet::default();
@@ -2741,11 +2862,11 @@ impl Vm {
                 }
             }
         };
-        add_turf(cx, cy);
-        for x in cx - rx..=cx + rx {
-            for y in cy - ry..=cy + ry {
-                if x != cx || y != cy { add_turf(x, y); }
-            }
+        let tiles = area.clipped((cx, cy), self.maxx, self.maxy);
+        if by_column {
+            tiles.for_each_column(|x, y| add_turf(cx + x, cy + y));
+        } else {
+            tiles.for_each_ring(|x, y| add_turf(cx + x, cy + y));
         }
         out
     }
@@ -6514,14 +6635,14 @@ mod view_delta_tests {
                 }
             }
         }
-        let first = vm.line_of_sight(3, 3, 1, 2, 2);
-        let second = vm.line_of_sight(3, 3, 1, 2, 2);
+        let first = vm.line_of_sight(3, 3, 1, QueryBox::around(2, 2));
+        let second = vm.line_of_sight(3, 3, 1, QueryBox::around(2, 2));
         assert!(Rc::ptr_eq(&first, &second), "unchanged LOS should hit cache");
         // With clear (4,3), (5,3) is visible (row dy=2 => y=3, dx=4 => x=5 => index 2*5+4 = 14).
         assert!(first[14]);
 
         vm.set_var(&Value::Ref(mid), "opacity", Value::Num(1.0)).unwrap();
-        let third = vm.line_of_sight(3, 3, 1, 2, 2);
+        let third = vm.line_of_sight(3, 3, 1, QueryBox::around(2, 2));
         assert!(!Rc::ptr_eq(&first, &third), "opacity mutation must invalidate LOS cache");
         assert!(!third[14], "(5,3) must now be shadowed behind (4,3)");
     }

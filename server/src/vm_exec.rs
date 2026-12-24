@@ -2374,8 +2374,9 @@ impl Vm {
                         }
                         for v in args.iter().take(arg_count) {
                             match v {
-                                Value::Num(_) | Value::Text(_) => dist = self.view_extent(v),
+                                Value::Null => {}
                                 Value::Ref(id) => center = Some(*id),
+                                _ if dist.is_none() => dist = Some(vtry!(self.query_box(v))),
                                 _ => {}
                             }
                         }
@@ -2385,7 +2386,7 @@ impl Vm {
                         if let Some(c) = center {
                             if self.obj(c).is_some_and(|o| o.kind == Kind::Client) {
                                 if dist.is_none() {
-                                    dist = Some(self.client_view_extent(c));
+                                    dist = Some(self.default_query_box(Some(c)));
                                 }
                                 center = self.obj(c).and_then(|o| o.vars.get_sym(sym::MOB)).and_then(Value::as_ref);
                                 if center.is_none() {
@@ -2430,17 +2431,16 @@ impl Vm {
                                     }
                                 } else if let Some((cx, cy, cz)) = self.coords(c) {
                                     self.gc_push_id_root(c);
-                                    let (rx, ry) = dist.unwrap_or_else(|| self.world_view_extent());
-                                    let x0 = (cx - rx).max(1);
-                                    let x1 = (cx + rx).min(self.maxx);
-                                    let y0 = (cy - ry).max(1);
-                                    let y1 = (cy + ry).min(self.maxy);
-                                    let count_bound = ((x1 - x0 + 1).max(0) * (y1 - y0 + 1).max(0)) as usize;
+                                    let tiles = dist
+                                        .unwrap_or_else(|| self.default_query_box(None))
+                                        .clipped((cx, cy), self.maxx, self.maxy);
+                                    let count_bound = ((tiles.west + tiles.east + 1).max(0)
+                                        * (tiles.south + tiles.north + 1).max(0)) as usize;
                                     if count_bound > buf.len() {
                                         big = Some(Vec::with_capacity(count_bound));
                                     }
-                                    let mut try_push = |x: i32, y: i32| {
-                                        if let Some(&tid) = self.grid.get(&(x, y, cz)) {
+                                    let try_push = |x: i32, y: i32| {
+                                        if let Some(&tid) = self.grid.get(&(cx + x, cy + y, cz)) {
                                             if spec.exclude_center && tid == c {
                                                 return;
                                             }
@@ -2457,16 +2457,7 @@ impl Vm {
                                             }
                                         }
                                     };
-                                    if (cx - rx..=cx + rx).contains(&cx) && (cy - ry..=cy + ry).contains(&cy) {
-                                        try_push(cx, cy);
-                                    }
-                                    for x in x0..=x1 {
-                                        for y in y0..=y1 {
-                                            if x != cx || y != cy {
-                                                try_push(x, y);
-                                            }
-                                        }
-                                    }
+                                    tiles.for_each_ring(try_push);
                                 }
                             }
                         }

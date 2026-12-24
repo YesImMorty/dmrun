@@ -22,7 +22,7 @@ impl Vm {
         if let Some(v) = self.ext_math(name, a)? { return Ok(Some(v)); }
         if let Some(v) = self.ext_steps(f, name, a)? { return Ok(Some(v)); }
         if let Some(v) = self.ext_noise(name, a)? { return Ok(Some(v)); }
-        if let Some(v) = self.ext_bounds(name, a)? { return Ok(Some(v)); }
+        if let Some(v) = self.ext_bounds(f, name, a)? { return Ok(Some(v)); }
         if let Some(v) = self.ext_stat(name, a)? { return Ok(Some(v)); }
         if let Some(v) = self.ext_hints(name, a)? { return Ok(Some(v)); }
         if let Some(v) = self.ext_rand(name, a)? { return Ok(Some(v)); }

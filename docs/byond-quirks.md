@@ -134,6 +134,13 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
   - Removing a turf from an area's `contents` leaves the turf with no area.
   - Setting a square `view = "15x15"` reads back as the numeric radius `7`.
   - *Source*: [`server/src/interp/objects.rs`](../server/src/interp/objects.rs), [`server/src/natives/lists.rs`](../server/src/natives/lists.rs), [`server/src/interp/vars.rs`](../server/src/interp/vars.rs) · *Diff tests*: [`tests/diff/worldorder.dme`](../tests/diff/worldorder.dme), [`tests/diff/locate_typepath.dme`](../tests/diff/locate_typepath.dme), [`tests/diff/locate_in_area.dme`](../tests/diff/locate_in_area.dme).
+- **Order and sizes of `range()`, `view()`, `viewers()` and `bounds()`**:
+  - `range`, `orange`, `view` and `oview` list the center tile, then ring after ring outwards, each ring by `x`, then `y`. `viewers` and `hearers` go by `x`, then `y`, without starting at the center.
+  - An even size such as `"4x3"` reaches one tile further west (and south) than east (and north). A query never covers more than 5041 tiles (71 x 71): the longer side is shortened.
+  - The size is read like `sscanf("%dx%d")`: `"3x3abc"` works, `"3X3"` or `"3"` raises "invalid view size".
+  - `bounds()`, `obounds()` and `bounds(5)` without a reference are around `src`, but `obounds(5)` raises "invalid bounds", as does a reference without a place on the map.
+  - `bounds()` keeps fractions of a pixel, shrinks a box with negative size to a point, and counts a box off the map for the nearest edge tile.
+  - *Source*: [`server/src/world/view.rs`](../server/src/world/view.rs) (`QueryBox`), [`server/src/natives/movement.rs`](../server/src/natives/movement.rs) (`ext_bounds`) · *Diff test*: [`tests/diff/range_shapes.dme`](../tests/diff/range_shapes.dme).
 - **`typesof(/type/proc)` and `typesof(/type/verb)`**: Each lists only the procs or only the verbs that the type itself declares in the code, without inherited ones, overrides, or built-ins. Bare `/proc` lists the global procs. Text paths work the same way.
   - *Source*: [`server/src/natives/types.rs`](../server/src/natives/types.rs) · *Diff test*: [`tests/diff/typesof_procs.dme`](../tests/diff/typesof_procs.dme).
 - **Path of an overriding proc**: `/type/proc/name` is only valid on the type that declares the proc. A redefinition on a subtype is `/sub/name`, that is also how `/sub::name()`, `__PROC__`, `callee.proc` and `json_encode()` print it, while `text2path()` gives `null` for it.
