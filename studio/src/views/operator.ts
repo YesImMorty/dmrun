@@ -314,15 +314,8 @@ function git(
 ) {
   const repo = input(i.repo_url),
     branch = input(i.branch),
-    interval = select(
-      [0, 1, 5, 15, 30, 60, 360].map(
-        (n) => [
-          String(n),
-          n === 0 ? t("manual") : n < 60 ? t("minutes", { n }) : t("hours", { n: n / 60 }),
-        ],
-      ),
-      String(i.auto_pull_interval_mins),
-    );
+    interval = numeric(i.auto_pull_interval_mins, 0);
+  interval.step = "1";
   const modeOptions = i.external_managed
     ? (["hot_reload", "manual"] as const)
     : (["hot_reload", "round_end", "immediate", "manual"] as const);
@@ -367,7 +360,7 @@ function git(
     const body: Record<string, unknown> = {
       repo_url: studioPath(repo.value),
       branch: branch.value,
-      auto_pull_interval_mins: Number(interval.value),
+      auto_pull_interval_mins: Math.max(0, Math.round(Number(interval.value) || 0)),
       auto_deploy_mode: mode.value,
     };
     if (ctx.can("manage_instances")) body.webhook_secret = secret.value;

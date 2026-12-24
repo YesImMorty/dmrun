@@ -1,6 +1,6 @@
 import {
   action, api, badge, btn, confirmModal, copy, el, field, grid, input, mono,
-  muted, panel, row, run, select, stack, t, toast,
+  muted, numeric, panel, row, run, select, stack, t, toast,
 } from "../tools-host";
 import type { Context } from "../context";
 import type { AuditEntry, StudioRole, TokenSummary } from "../types";
@@ -22,7 +22,7 @@ const AC_COPY: Record<string, [string, string]> = {
   label: ["令牌名称 / 成员备注", "Token label / member"],
   labelPh: ["例如：副服主-小明 / 巡查组-回放", "e.g. Co-Host Alice / Mod Team"],
   role: ["角色权限", "Role"],
-  expiry: ["有效期", "Expiration"],
+  expiry: ["有效期（小时，0 = 永不过期）", "Expiration (hours, 0 = never)"],
   expNever: ["永不过期", "Never expires"],
   exp24h: ["24 小时", "24 hours"],
   exp7d: ["7 天", "7 days"],
@@ -179,16 +179,8 @@ export function access(ctx: Context) {
     const roleSel = select(ROLE_LIST.map((r) => [r, roleLabel(r)] as const), "operator");
     const roleHint = muted(roleDesc(roleSel.value));
     roleSel.onchange = () => { roleHint.textContent = roleDesc(roleSel.value); };
-    const expSel = select(
-      [
-        ["0", ac("expNever")],
-        ["24", ac("exp24h")],
-        ["168", ac("exp7d")],
-        ["720", ac("exp30d")],
-        ["2160", ac("exp90d")],
-      ],
-      "720",
-    );
+    const expIn = numeric(720, 0);
+    expIn.step = "1";
 
     const selectedScope = new Set<string>();
     const scopeBox = row();
@@ -211,7 +203,7 @@ export function access(ctx: Context) {
         labelIn.focus();
         return;
       }
-      const hours = Number(expSel.value) || 0;
+      const hours = Math.max(0, Math.round(Number(expIn.value) || 0));
       const res = await api.request<{ token: string; record: TokenSummary }>("access/tokens", {
         method: "POST",
         body: {
@@ -239,7 +231,7 @@ export function access(ctx: Context) {
           grid(
             el("label", "field", el("span", "", ac("label")), labelIn),
             el("label", "field", el("span", "", ac("role")), roleSel),
-            el("label", "field", el("span", "", ac("expiry")), expSel),
+            el("label", "field", el("span", "", ac("expiry")), expIn),
           ),
           roleHint,
           el("div", "field", el("span", "", ac("scope")), scopeBox),

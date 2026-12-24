@@ -104,7 +104,7 @@ git|Git 与定时更新|Git & scheduling|Git 与定時更新
 engine|引擎与游戏配置|Engine & configuration
 console|实时控制台与指标|Console & metrics|實時控制臺与指標
 policy|仓库同步策略|Repository sync policy
-interval|定时拉取周期|Pull interval|定時拉取周期
+interval|定时拉取周期（分钟，0 = 手动）|Pull interval (min, 0 = manual)|定時拉取週期（分鐘，0 = 手動）
 minutes|每 {n} 分钟|Every {n} min
 hours|每 {n} 小时|Every {n} h|每 {n} 小時
 manual|手动|Manual|手動
@@ -294,7 +294,9 @@ replayEnabled|自动录制整局|Auto-record rounds
 replayPublish|回合结束公开|Publish to players
 replayIncludeChat|采集聊天|Record chat
 replayIncludeStatpanel|采集状态栏|Record status panel
-hotWatchInterval|轮询间隔|Poll interval
+replayMaxDisk|回放磁盘配额（0 = 不限制）|Replay disk quota (0 = unlimited)
+replayMaxRounds|回放保留局数（0 = 不限制）|Max replay rounds (0 = unlimited)
+hotWatchInterval|轮询间隔 (ms)|Poll interval (ms)
 access|权限与令牌|Access & Tokens
 liveOps|实时运维|Live Ops
 externalManaged|外部托管|External
@@ -315,7 +317,7 @@ platformUpdateChannel|更新通道|Channel|更新通道
 platformChannelOff|关闭（手动）|Off (manual)|關閉（手動）
 platformChannelMain|主干滚动 (main)|Main rolling (main)|主幹滾動 (main)
 platformChannelStable|稳定发布 (stable)|Stable release (stable)|穩定發佈 (stable)
-platformPollInterval|轮询间隔|Poll interval|輪詢間隔
+platformPollInterval|轮询间隔（秒，0 = 手动）|Poll interval (s, 0 = manual)|輪詢間隔（秒，0 = 手動）
 platformPollManual|仅手动|Manual only|僅手動
 platformAutoWeb|自动更新 Web 客户端|Auto-update Web client|自動更新 Web 客戶端
 platformAutoEngine|自动更新 DMRun 引擎|Auto-update DMRun engine|自動更新 DMRun 引擎

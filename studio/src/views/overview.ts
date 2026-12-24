@@ -11,6 +11,7 @@ import {
   modal,
   mono,
   muted,
+  numeric,
   poll,
   row,
   select,
@@ -358,18 +359,13 @@ function platformUpdatePanel(ctx: Context) {
       );
       chSel.onchange = () => void savePolicy({ channel: chSel.value });
 
-      const pollOpts: [string, string][] = [
-        ["0", t("platformPollManual")],
-        ["60", "60 s"],
-        ["120", "120 s"],
-        ["300", "300 s"],
-        ["600", "600 s"],
-      ];
-      if (!pollOpts.some(([v]) => v === String(pu.poll_interval_secs))) {
-        pollOpts.push([String(pu.poll_interval_secs), `${pu.poll_interval_secs} s`]);
-      }
-      const pollSel = select(pollOpts, String(pu.poll_interval_secs));
-      pollSel.onchange = () => void savePolicy({ poll_interval_secs: Number(pollSel.value) });
+      const pollIn = numeric(pu.poll_interval_secs, 0);
+      pollIn.step = "1";
+      pollIn.onchange = () => {
+        const secs = Math.max(0, Math.round(Number(pollIn.value) || 0));
+        pollIn.value = String(secs);
+        void savePolicy({ poll_interval_secs: secs });
+      };
 
       controls.push(
         el(
@@ -377,7 +373,7 @@ function platformUpdatePanel(ctx: Context) {
           "stack pu-controls",
           row(
             field("platformUpdateChannel", chSel),
-            field("platformPollInterval", pollSel),
+            field("platformPollInterval", pollIn),
             !pu.busy && action(
               t("platformUpdateCheck"),
               () => trigger("studio/platform-update/check", { apply: false, async: false }),

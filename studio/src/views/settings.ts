@@ -132,18 +132,31 @@ export function configuration(
     return field(key, holder);
   }
 
+  const initDiskMib = i.replay_max_disk_mib ?? 4096;
+  const initDiskGiB = initDiskMib <= 0 || initDiskMib % 1024 === 0;
   const auth = select(["legacy", "pubkey", "email", "email-verify", "sso"], i.auth_mode),
-    hotInterval = select(
-      [250, 500, 1000, 2000, 5000].map((n) => [String(n), n + " ms"] as const),
-      String(i.hot_reload_interval_ms ?? 500),
-    ),
+    hotInterval = numeric(i.hot_reload_interval_ms ?? 500, 250, 10000),
+    diskVal = numeric(initDiskMib <= 0 ? 0 : initDiskGiB ? initDiskMib / 1024 : initDiskMib, 0),
+    diskUnit = select([["GiB", "GiB"], ["MiB", "MiB"]], initDiskGiB ? "GiB" : "MiB"),
+    maxRounds = numeric(i.replay_max_rounds ?? 50, 0),
     extra = area(i.extra_args.join("\n"));
-  getters.hot_reload_interval_ms = () => Number(hotInterval.value) || 500;
+  hotInterval.step = "50";
+  diskVal.step = "any";
+  maxRounds.step = "1";
+  getters.hot_reload_interval_ms = () => Math.min(10000, Math.max(250, Math.round(Number(hotInterval.value) || 500)));
+  getters.replay_max_disk_mib = () => {
+    const n = Number(diskVal.value);
+    return Number.isFinite(n) && n > 0 ? Math.round(n * (diskUnit.value === "GiB" ? 1024 : 1)) : 0;
+  };
+  getters.replay_max_rounds = () => Math.max(0, Math.round(Number(maxRounds.value) || 0));
   resetters.push(() => {
     auth.value = i.auth_mode;
     auth.dispatchEvent(new Event("change"));
     hotInterval.value = String(i.hot_reload_interval_ms ?? 500);
-    hotInterval.dispatchEvent(new Event("change"));
+    diskVal.value = String(initDiskMib <= 0 ? 0 : initDiskGiB ? initDiskMib / 1024 : initDiskMib);
+    diskUnit.value = initDiskGiB ? "GiB" : "MiB";
+    diskUnit.dispatchEvent(new Event("change"));
+    maxRounds.value = String(i.replay_max_rounds ?? 50);
     extra.value = i.extra_args.join("\n");
   });
 
@@ -196,6 +209,8 @@ export function configuration(
     grid(
       field("auth_mode", auth),
       field("hotWatchInterval", hotInterval),
+      field("replayMaxDisk", row(diskVal, diskUnit)),
+      field("replayMaxRounds", maxRounds),
       text("bind_addr"),
       text("http_port"),
     ),

@@ -1,6 +1,6 @@
 import {
   action, api, badge, btn, buildApiUrl, confirmModal, copy, disclosure, el, grid, HttpError, input, mono,
-  muted, panel, row, run, select, stack, t, toast, toggle, withBridgeToken,
+  muted, numeric, panel, row, run, select, stack, t, toast, toggle, withBridgeToken,
 } from "../tools-host";
 import { byteSize, replayLinks, replaySummary, standbyKey } from "../replays";
 import type { Hot, Instance, Recording, ReplayArchive, ReplayConfig, ReplayStorage, Telemetry } from "../types";
@@ -8,10 +8,11 @@ import { blackbox, roundError } from "./blackbox";
 
 const RT_COPY: Record<string, [string, string]> = {
   replaySettings: ["整局回放配置", "Full-round replay settings"],
-  replayHz: ["采样频率", "Sample rate"],
-  replayKeyframeSecs: ["关键帧间隔", "Keyframe interval"],
-  replayMaxDisk: ["磁盘配额", "Disk quota"],
-  replayMaxRounds: ["最大保留回合数", "Max archived rounds"],
+  replayHz: ["采样频率 (Hz，1–100)", "Sample rate (Hz, 1–100)"],
+  replayKeyframeSecs: ["关键帧间隔 (秒)", "Keyframe interval (s)"],
+  replayMaxDisk: ["磁盘配额（0 = 不限制）", "Disk quota (0 = unlimited)"],
+  replayMaxRounds: ["最大保留回合数（0 = 不限制）", "Max archived rounds (0 = unlimited)"],
+  hotWatchIntervalMs: ["轮询间隔 (ms，250–10000)", "Poll interval (ms, 250–10000)"],
   saveReplayConfig: ["保存并实时生效", "Save & apply live"],
   replayConfigSaved: ["回放配置已保存并实时生效", "Replay settings saved & applied"],
   replayStorage: ["回放存储占用", "Replay storage usage"],
@@ -85,10 +86,19 @@ export interface RoundControlsOptions {
   onInstanceUpdated?: () => Promise<void>;
 }
 
-function ensureOption(sel: HTMLSelectElement, val: string, label: string) {
-  if (![...sel.options].some(o => o.value === val)) {
-    sel.add(new Option(label, val));
-  }
+function splitDiskMib(mib: number): [string, "GiB" | "MiB"] {
+  if (!Number.isFinite(mib) || mib <= 0) return ["0", "GiB"];
+  if (mib % 1024 === 0) return [String(mib / 1024), "GiB"];
+  return [String(mib), "MiB"];
+}
+
+function joinDiskMib(raw: string, unit: string): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n * (unit === "GiB" ? 1024 : 1));
+}
+
+function setSelectValue(sel: HTMLSelectElement, val: string) {
   sel.value = val;
   sel.dispatchEvent(new Event("change", { bubbles: false }));
 }
@@ -186,56 +196,34 @@ export function roundControls(
   const cfgPublish = toggle("replayPublish", inst?.replay_publish ?? true, markReplayDirty);
   const cfgChat = toggle("replayIncludeChat", inst?.replay_include_chat ?? true, markReplayDirty);
   const cfgStat = toggle("replayIncludeStatpanel", inst?.replay_include_statpanel ?? true, markReplayDirty);
-  const cfgHz = select(
-    [["1", "1 Hz"], ["2", "2 Hz"], ["5", "5 Hz"], ["10", "10 Hz"]],
-    String(inst?.replay_record_hz ?? 2),
-  );
-  const cfgKf = select(
-    [["15", "15 s"], ["30", "30 s"], ["60", "60 s"], ["120", "120 s"], ["180", "180 s"], ["300", "300 s"]],
-    String(inst?.replay_keyframe_secs ?? 180),
-  );
-  const cfgDisk = select(
-    [
-      ["1024", "1 GiB"],
-      ["2048", "2 GiB"],
-      ["4096", "4 GiB"],
-      ["8192", "8 GiB"],
-      ["16384", "16 GiB"],
-      ["0", rt("unlimited")],
-    ],
-    String(inst?.replay_max_disk_mib ?? 4096),
-  );
-  const cfgRounds = select(
-    [
-      ["10", "10"],
-      ["30", "30"],
-      ["50", "50"],
-      ["100", "100"],
-      ["0", rt("unlimited")],
-    ],
-    String(inst?.replay_max_rounds ?? 50),
-  );
-  for (const s of [cfgHz, cfgKf, cfgDisk, cfgRounds]) {
-    s.addEventListener("change", markReplayDirty);
+  const cfgHz = numeric(inst?.replay_record_hz ?? 2, 1, 100);
+  cfgHz.step = "1";
+  const cfgKf = numeric(inst?.replay_keyframe_secs ?? 180, 1);
+  cfgKf.step = "1";
+  const [initDiskVal, initDiskUnit] = splitDiskMib(inst?.replay_max_disk_mib ?? 4096);
+  const cfgDiskVal = numeric(initDiskVal, 0);
+  cfgDiskVal.step = "any";
+  const cfgDiskUnit = select([["GiB", "GiB"], ["MiB", "MiB"]], initDiskUnit);
+  const cfgDisk = row(cfgDiskVal, cfgDiskUnit);
+  const cfgRounds = numeric(inst?.replay_max_rounds ?? 50, 0);
+  cfgRounds.step = "1";
+  for (const ctrl of [cfgHz, cfgKf, cfgDiskVal, cfgRounds]) {
+    ctrl.addEventListener("input", markReplayDirty);
+    ctrl.addEventListener("change", markReplayDirty);
   }
+  cfgDiskUnit.addEventListener("change", markReplayDirty);
   function syncReplayConfigFromServer(cfg?: ReplayConfig | null) {
     if (!cfg || replayDirty) return;
     setCheckbox(cfgEnabled, cfg.enabled);
     setCheckbox(cfgPublish, cfg.publish_after_round_end);
     setCheckbox(cfgChat, cfg.include_chat);
     setCheckbox(cfgStat, cfg.include_statpanel);
-    ensureOption(cfgHz, String(cfg.record_hz), cfg.record_hz + " Hz");
-    ensureOption(cfgKf, String(cfg.keyframe_secs), cfg.keyframe_secs + " s");
-    ensureOption(
-      cfgDisk,
-      String(cfg.max_disk_mib),
-      cfg.max_disk_mib === 0 ? rt("unlimited") : byteSize(cfg.max_disk_mib * 1024 * 1024),
-    );
-    ensureOption(
-      cfgRounds,
-      String(cfg.max_rounds),
-      cfg.max_rounds === 0 ? rt("unlimited") : String(cfg.max_rounds),
-    );
+    cfgHz.value = String(cfg.record_hz);
+    cfgKf.value = String(cfg.keyframe_secs);
+    const [dv, du] = splitDiskMib(cfg.max_disk_mib);
+    cfgDiskVal.value = dv;
+    setSelectValue(cfgDiskUnit, du);
+    cfgRounds.value = String(cfg.max_rounds);
     replayDirty = false;
   }
 
@@ -244,10 +232,13 @@ export function roundControls(
     const publish = getCheckbox(cfgPublish);
     const includeChat = getCheckbox(cfgChat);
     const includeStat = getCheckbox(cfgStat);
-    const hz = Number(cfgHz.value) || 2;
-    const kf = Number(cfgKf.value) || 180;
-    const diskMib = Number(cfgDisk.value) || 0;
-    const rounds = Number(cfgRounds.value) || 0;
+    const hz = Math.min(100, Math.max(1, Math.round(Number(cfgHz.value) || 2)));
+    const kf = Math.max(1, Math.round(Number(cfgKf.value) || 180));
+    const diskMib = joinDiskMib(cfgDiskVal.value, cfgDiskUnit.value);
+    const rounds = Math.max(0, Math.round(Number(cfgRounds.value) || 0));
+    cfgHz.value = String(hz);
+    cfgKf.value = String(kf);
+    cfgRounds.value = String(rounds);
     await api.request(path, {
       method: "PUT",
       signal,
@@ -316,16 +307,9 @@ export function roundControls(
   const hrBootEnabled = toggle("flag_hot_reload", inst?.hot_reload ?? true, markHotDirty);
   const hrWatch = rToggle("hotWatchAuto", inst?.hot_reload_watch ?? true, markHotDirty);
   const hrWatchClient = rToggle("hotWatchClient", true, markHotDirty);
-  const hrInterval = select(
-    [
-      ["250", "250 ms"],
-      ["500", "500 ms"],
-      ["1000", "1000 ms"],
-      ["2000", "2000 ms"],
-      ["5000", "5000 ms"],
-    ],
-    String(inst?.hot_reload_interval_ms ?? 500),
-  );
+  const hrInterval = numeric(inst?.hot_reload_interval_ms ?? 500, 250, 10000);
+  hrInterval.step = "50";
+  hrInterval.addEventListener("input", markHotDirty);
   hrInterval.addEventListener("change", markHotDirty);
 
   async function refreshHot() {
@@ -354,7 +338,7 @@ export function roundControls(
         if (typeof h.watch_client === "boolean") setCheckbox(hrWatchClient, h.watch_client);
         const ms = h.configured_interval_ms ?? h.interval_ms;
         if (typeof ms === "number" && ms > 0) {
-          ensureOption(hrInterval, String(ms), ms + " ms");
+          hrInterval.value = String(ms);
         }
         hotDirty = false;
       }
@@ -378,7 +362,8 @@ export function roundControls(
     const bootEnabled = getCheckbox(hrBootEnabled);
     const watch = getCheckbox(hrWatch);
     const watchClient = getCheckbox(hrWatchClient);
-    const intervalMs = Number(hrInterval.value) || 500;
+    const intervalMs = Math.min(10000, Math.max(250, Math.round(Number(hrInterval.value) || 500)));
+    hrInterval.value = String(intervalMs);
     await api.request(path, {
       method: "PUT",
       signal,
@@ -424,7 +409,7 @@ export function roundControls(
     row(hotBadge, hotMetrics),
     hotHint,
     el("div", "toggle-row", hrBootEnabled, hrWatch, hrWatchClient),
-    grid(rField("hotWatchInterval", hrInterval)),
+    grid(rField("hotWatchIntervalMs", hrInterval)),
     row(saveHotBtn, reloadNowBtn, reloadClientBtn),
     hotDiag,
   );
