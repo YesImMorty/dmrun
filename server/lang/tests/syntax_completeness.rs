@@ -546,6 +546,35 @@ fn later_line_else_binds_to_the_outermost_if_of_a_line() {
 }
 
 #[test]
+fn else_needs_an_if_of_its_own() {
+    for body in [
+        "else\n\t\tx()",
+        "else if(1) x()",
+        "if(1) x()\n\telse x()\n\telse x()",
+        "if(1) x()\n\tx()\n\telse x()",
+        "for(var/i in 1 to 2)\n\t\tif(i) x()\n\telse x()",
+        "if(1)\n\t\telse x()",
+        "if(1) {x(); else x()}",
+        "switch(1)\n\t\tif(1) x()\n\t\telse x()\n\t\telse x()",
+    ] {
+        let source = format!("/proc/x()\n/proc/test()\n\t{body}\n");
+        let (ctx, _, _, _) = compile_files("stray_else", &[("main.dme", &source)]);
+        assert_eq!(error_count(&ctx), 1, "{body}: {:?}", &*ctx.errors());
+    }
+    for body in [
+        "if(0);;else x()",
+        "if(0)\n\telse x()",
+        "if(0) {x()}; else {x()}",
+        "for(var/i in 1 to 2) if(i) x()\n\telse x()",
+        "switch(1)\n\t\telse x()\n\t\tif(1) x()",
+    ] {
+        let source = format!("/proc/x()\n/proc/test()\n\t{body}\n");
+        let (ctx, _, _, _) = compile_files("bound_else", &[("main.dme", &source)]);
+        assert_eq!(error_count(&ctx), 0, "{body}: {:?}", &*ctx.errors());
+    }
+}
+
+#[test]
 fn mixed_case_includes_resources_and_probes_use_the_same_search_order() {
     let dir = temp_dir("mixed_case");
     fs::create_dir_all(dir.join("Code")).unwrap();
