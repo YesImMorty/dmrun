@@ -548,6 +548,10 @@ impl Parser<'_> {
                 self.parse_label_target(location, "break")
             };
             Statement::Break(target)
+        } else if self.at_bare_sleep() {
+            let sleep = self.take_shared_ident().unwrap();
+            let delay = self.parse_expression_inner();
+            Statement::Expr(self.body.store(&mut self.names, base_expression(location, Term::Call(sleep, Box::new([delay])))))
         } else if self.at_label() {
             if is_tight_colon(self.token()) { self.advance(); }
             let name = self.take_shared_ident().unwrap();
@@ -1175,6 +1179,16 @@ impl Parser<'_> {
             }
         } else if !self.consume_punct(Punctuation::Comma) && !self.consume_punct(Punctuation::Semicolon) {
             self.error("expected `,` or `;` between for-loop slots");
+        }
+    }
+
+    /// `sleep 5`. A variable may also be named `sleep`, so `sleep = 5` and `sleep.x` are not that.
+    fn at_bare_sleep(&mut self) -> bool {
+        self.tokens.ensure(self.pos + 2);
+        self.at_ident("sleep") && match self.next_token() {
+            Token::Int(_) | Token::Float(_) | Token::Ident(..) | Token::String(_) | Token::InterpStringBegin(_) | Token::Punct(Punctuation::Sub) => true,
+            Token::Punct(Punctuation::Dot) => !matches!(self.tokens.get(self.pos + 2).map(|t| &t.token), Some(Token::Ident(..))),
+            _ => false,
         }
     }
 
