@@ -1,0 +1,125 @@
+// Assigning a smaller world.maxx, maxy or maxz deletes the cut off tiles and what stands on them.
+/world
+	maxx = 5
+	maxy = 6
+	maxz = 2
+
+/var/obj/o/other
+/var/quiet = FALSE
+
+/turf/Del()
+	if(!quiet)
+		world.log << "turf [x],[y],[z] in [loc], [length(contents)] inside, world [world.maxx]x[world.maxy]x[world.maxz], placed [locate(x, y, z) == src]"
+	if(name == "late")
+		var/obj/o/O = new(src)
+		O.name = "late"
+	if(name == "stubborn")
+		return
+	..()
+
+/turf/Exited(atom/movable/A)
+	world.log << "exited [A]"
+
+/area/Exited(atom/movable/A)
+	world.log << "area exited [A]"
+
+/area/b
+	name = "area b"
+
+/obj/o/Del()
+	world.log << "obj [name], loc [isnull(loc) ? "null" : loc], [length(contents)] inside"
+	switch(name)
+		if("mover")
+			other.loc = locate(1, 2, 1)
+		if("dropper")
+			for(var/obj/O in src)
+				O.loc = locate(1, 4, 1)
+		if("maker")
+			var/obj/o/N = new(src)
+			N.name = "made"
+		if("back")
+			loc = locate(1, 1, 1)
+	..()
+
+/mob/m/Del()
+	world.log << "mob [name], loc [isnull(loc) ? "null" : loc]"
+	..()
+
+/proc/put(atom/where, name)
+	var/obj/o/O = new(where)
+	O.name = name
+	return O
+
+/proc/state(atom/A)
+	return isnull(A) ? "gone" : "[A.name] at [isnull(A.loc) ? "null" : "[A.x],[A.y],[A.z]"]"
+
+/proc/turfs(where = world)
+	. = 0
+	for(var/turf/T in where)
+		.++
+
+/world/New()
+	var/area/b/B = new
+	B.contents += block(locate(4, 5, 1), locate(5, 6, 1))
+	var/turf/edge = locate(5, 1, 1)
+	edge.tag = "edge"
+	var/obj/o/a = put(edge, "a")
+	var/obj/o/a1 = put(a, "a1")
+	var/obj/o/a11 = put(a1, "a11")
+	var/obj/o/a2 = put(a, "a2")
+	put(edge, "b")
+	put(locate(5, 2, 1), "mover")
+	other = put(locate(5, 2, 1), "moved")
+	put(locate(5, 3, 1), "maker")
+	var/obj/o/dropper = put(locate(5, 4, 1), "dropper")
+	var/obj/o/dropped = put(dropper, "dropped")
+	var/obj/o/back = put(locate(5, 5, 1), "back")
+	var/turf/late = locate(5, 6, 1)
+	late.name = "late"
+	var/turf/stubborn = locate(5, 1, 2)
+	stubborn.name = "stubborn"
+	var/mob/m/M = new(locate(5, 2, 2))
+	M.name = "M"
+	var/obj/o/wide = put(locate(4, 6, 1), "wide")
+	wide.bound_width = 64
+	var/obj/holder = new
+	holder.vis_contents += locate(5, 6, 1)
+	var/list/L = list(edge, a, locate(4, 1, 1))
+	world.log << "area [turfs(B)], turfs [turfs()], wide on [length(wide.locs)]"
+
+	world.maxx = 4
+	world.log << "world [world.maxx]x[world.maxy]x[world.maxz], turfs [turfs()], area [turfs(B)]"
+	world.log << "edge [state(edge)], tag [isnull(locate("edge"))], list [length(L)] [isnull(L[1])] [isnull(L[2])] [isnull(L[3])]"
+	world.log << "[state(a)], [state(a1)], [state(a11)], [state(a2)], [state(other)], [state(back)]"
+	world.log << "[state(dropper)], [state(dropped)], [state(stubborn)], [state(M)]"
+	world.log << "[state(wide)] on [length(wide.locs)], vis [length(holder.vis_contents)]"
+	world.log << "locate [isnull(locate(5, 1, 1))], step [step(wide, EAST)], get_step [isnull(get_step(wide, EAST))]"
+	world.log << "range [length(range(5, locate(4, 3, 2)))], view [length(view(5, locate(4, 3, 2)))], block [length(block(1, 1, 1, 9, 9, 9))]"
+
+	quiet = TRUE
+	world.maxz = 1
+	world.log << "world [world.maxx]x[world.maxy]x[world.maxz], turfs [turfs()], [isnull(locate(1, 1, 2))]"
+	world.maxy = 5.9
+	world.log << "world [world.maxx]x[world.maxy]x[world.maxz], turfs [turfs()], [state(wide)]"
+
+	wide = put(locate(4, 5, 1), "wide again")
+	wide.bound_width = 64
+	world.log << "wide on [length(wide.locs)]"
+	world.maxx = 6
+	world.log << "world [world.maxx]x[world.maxy]x[world.maxz], turfs [turfs()], wide on [length(wide.locs)], [state(edge)], [locate(5, 1, 1)] in [locate(5, 1, 1):loc]"
+
+	try
+		world.maxx = "5"
+		world.log << "text [world.maxx], turfs [turfs()], [state(dropped)], [state(other)]"
+	catch(var/exception/e)
+		world.log << e.name
+	world.maxx = 3
+	world.log << "world [world.maxx]x[world.maxy]x[world.maxz], turfs [turfs()]"
+	world.maxy = null
+	world.log << "world [world.maxx]x[world.maxy]x[world.maxz], turfs [turfs()], [isnull(locate(1, 1, 1))]"
+	world.maxy = 2
+	world.maxz = 0
+	world.log << "world [world.maxx]x[world.maxy]x[world.maxz], turfs [turfs()]"
+	world.maxz = 1
+	world.log << "world [world.maxx]x[world.maxy]x[world.maxz], turfs [turfs()]"
+	del(world)

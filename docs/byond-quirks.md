@@ -147,6 +147,8 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
 
 ## 3. Movement, Icons, Colors & Resources
 
+- **A smaller `world.maxx`, `maxy` or `maxz` deletes tile by tile**: Each cut off turf gets `Del()` while it is still placed and `world` still has its old size, then everything on it gets `Del()` with a null `loc`, each object before its own contents. There are no `Exit()` or `Exited()` calls. What another `Del()` moves back onto the map before its turn stays.
+  - *Source*: [`server/src/world/map.rs`](../server/src/world/map.rs) (`cut_tiles`) · *Diff test*: [`tests/diff/world_shrink.dme`](../tests/diff/world_shrink.dme).
 - **`Move()` to the current turf is silent, to the current container it is not**: `M.Move(M.loc)` returns `1` on a turf without `Exit()`, `Enter()`, `Exited()` or `Entered()`, even if `M` and the turf are dense. When `M.loc` is an object, all four still run on it.
   - *Source*: [`server/src/world/movement.rs`](../server/src/world/movement.rs) (`default_move`) · *Diff test*: [`tests/diff/move_same_loc.dme`](../tests/diff/move_same_loc.dme).
 - **`icon.Turn()` tie-breaking on square power-of-two icons**: Stock 516.1689 exhibits angle-specific pixel tie-breaking when rotating square power-of-two icons; DMRun matches it via empirically measured `(x, y)` geometry tables.

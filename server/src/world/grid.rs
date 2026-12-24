@@ -531,6 +531,14 @@ impl TurfGrid {
         level.chunk_density_rev[ci] = 0;
     }
 
+    pub fn remove(&mut self, pos: Position) {
+        if !Self::direct(pos) {
+            self.sparse.remove(&pos);
+        } else if self.get(&pos).is_some() {
+            self.insert(pos, ObjId(0));
+        }
+    }
+
     /// O(1) update of a tile's SoA opacity bitmask (bit 0 = turf opaque, bit 1 = has opaque movable).
     /// Bumps the enclosing 16×16 chunk's `chunk_rev` when the stored value changes.
     #[inline]

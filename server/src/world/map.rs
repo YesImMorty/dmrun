@@ -442,13 +442,14 @@ impl Vm {
         Some(a)
     }
 
-    /// Setting world.maxx/maxy/maxz grows the map with `world.turf` turfs.
+    /// Setting world.maxx/maxy/maxz cuts the map or grows it with `world.turf` turfs.
     pub fn resize_world(&mut self, which: &str, n: i32) -> RtResult<()> {
+        self.cut_tiles(which, n)?;
         let (old_x, old_y, old_z) = (self.maxx, self.maxy, self.maxz);
         match which {
-            "maxx" => self.maxx = self.maxx.max(n),
-            "maxy" => self.maxy = self.maxy.max(n),
-            _ => self.maxz = self.maxz.max(n),
+            "maxx" => self.maxx = n,
+            "maxy" => self.maxy = n,
+            _ => self.maxz = n,
         }
         let turf_ty = match self.obj(self.world).and_then(|w| w.vars.get_sym(sym::TURF)) {
             Some(Value::Path(p)) => *p,
@@ -486,6 +487,49 @@ impl Vm {
         for t in created {
             let loc = self.obj(t).and_then(|o| o.loc).map(Value::Ref).unwrap_or(Value::Null);
             self.call_proc_pos(Value::Ref(t), new_sym, "New", &[loc], Value::Null)?;
+        }
+        Ok(())
+    }
+
+    fn cut_tiles(&mut self, which: &str, n: i32) -> RtResult<()> {
+        let first = n.saturating_add(1);
+        let (x0, y0, z0) = match which {
+            "maxx" => (first, 1, 1),
+            "maxy" => (1, first, 1),
+            _ => (1, 1, first),
+        };
+        let (maxx, maxy, maxz) = (self.maxx, self.maxy, self.maxz);
+        if x0 > maxx || y0 > maxy || z0 > maxz {
+            return Ok(());
+        }
+        // A failing Del() does not stop the cut.
+        let try_depth = std::mem::replace(&mut self.try_depth, 0);
+        let mut tiles = (z0..=maxz).flat_map(|z| (y0..=maxy).flat_map(move |y| (x0..=maxx).map(move |x| (x, y, z))));
+        let result = tiles.try_for_each(|pos| self.cut_tile(pos));
+        self.try_depth = try_depth;
+        self.opacity_rev = self.opacity_rev.wrapping_add(1);
+        result
+    }
+
+    /// Deletes a turf, then everything that was on it, each before its own contents.
+    fn cut_tile(&mut self, pos: (i32, i32, i32)) -> RtResult<()> {
+        let Some(&turf) = self.grid.get(&pos) else { return Ok(()) };
+        let _roots = crate::gc::TemporaryRoots::new(self);
+        let mut doomed = match self.obj(turf) {
+            Some(o) if o.kind == Kind::Turf => self.delete_detaching(turf)?,
+            _ => Vec::new(),
+        };
+        self.grid.remove(pos);
+        doomed.iter().for_each(|&id| self.gc_push_id_root(id));
+        doomed.reverse();
+        while let Some(id) = doomed.pop() {
+            // Another Del() may have put it back on the map.
+            if self.obj(id).is_none_or(|o| o.loc.is_some()) {
+                continue;
+            }
+            let inner = self.delete_detaching(id)?;
+            inner.iter().for_each(|&id| self.gc_push_id_root(id));
+            doomed.extend(inner.into_iter().rev());
         }
         Ok(())
     }
@@ -642,6 +686,59 @@ abac
         };
         for compiled in [true, false] {
             assert_eq!(run(compiled, false), run(compiled, true));
+        }
+    }
+
+    #[test]
+    fn smaller_world_deletes_the_cut_off_tiles_and_their_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 4
+    maxy = 2
+    maxz = 1
+/var/obj/o/saved
+/turf/Del()
+    world.log << "turf [x],[y] of [world.maxx]"
+    ..()
+/obj/o/Del()
+    world.log << "[name] [isnull(loc)] [length(contents)]"
+    if(name == "broken")
+        saved.loc = locate(1, 1, 1)
+        CRASH("bang")
+    ..()
+/proc/put(where, name)
+    var/obj/o/O = new(where)
+    O.name = name
+    return O
+/world/New()
+    var/turf/edge = locate(4, 1, 1)
+    var/obj/bag = put(edge, "bag")
+    put(put(bag, "box"), "coin")
+    put(edge, "broken")
+    saved = put(edge, "saved")
+    world.maxx = 3
+    world.log << "[world.maxx] [isnull(edge)] [isnull(bag)] [saved.x] [isnull(locate(4, 1, 1))] [length(block(1, 1, 1, 9, 9, 1))]"
+    world.maxx = 4
+    world.log << "[locate(4, 2, 1)]"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let output = vm.log_sink.take().unwrap().into_inner();
+            let output: Vec<&str> = output.iter().map(String::as_str).filter(|l| !l.starts_with("  ") && !l.starts_with("proc") && !l.contains("()")).collect();
+            assert_eq!(
+                output,
+                ["turf 4,1 of 4", "bag 1 1", "box 1 1", "coin 1 0", "broken 1 0", "runtime error: bang", "turf 4,2 of 4",
+                 "3 1 1 1 1 6", "The turf"],
+                "compiled {compiled}"
+            );
         }
     }
 }

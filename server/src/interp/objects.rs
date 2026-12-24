@@ -1424,17 +1424,22 @@ impl Vm {
     }
 
     pub fn delete(&mut self, id: ObjId) -> RtResult<()> {
+        self.delete_detaching(id).map(|_| ())
+    }
+
+    /// Deletes `id` and returns its contents, which are now nowhere.
+    pub(crate) fn delete_detaching(&mut self, id: ObjId) -> RtResult<Vec<ObjId>> {
         if let Some(o) = self.obj(id) { o.vars.invalidate_huds(); }
         if crate::replay_visual::recording(){if let Some(pos)=self.coords(id){self.grid.bump_chunk_rev(pos);}}
         if self.obj(id).is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if id == self.world {
             if self.standby_mode {
                 crate::standby::abort_standby("del(world)");
             }
             // del(world) shuts the server down.
-            if self.defer_savefile_exit(false) { return Ok(()); }
+            if self.defer_savefile_exit(false) { return Ok(Vec::new()); }
             self.flush_extension_audit();
             self.flush_savefiles_at_exit()?;
             self.finalize_recordings()?;
@@ -1444,20 +1449,22 @@ impl Vm {
         // cached reference counts incrementally; deleting the object itself
         // does not require rescanning every other live object.
         let is_client = self.obj(id).is_some_and(|o| o.kind == Kind::Client);
-        let del_result = self.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null).map(|_| ());
+        let del_result = self.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null).map(|_| Vec::new());
         if is_client {
             // Also release a closed connection if the override never reached ..().
             // detach_client removes the connection before dispatching Logout.
             self.detach_client(id);
             if self.obj(id).is_none() { return del_result; }
-        } else if let Err(e) = del_result {
-            return Err(e);
+        } else if del_result.is_err() {
+            return del_result;
         }
         self.relocate(id, None);
         let contents = self.obj(id).map(|o| o.contents.to_vec()).unwrap_or_default();
+        let mut detached = Vec::new();
         for c in contents {
             if self.obj(c).and_then(|o| o.loc) == Some(id) {
                 self.relocate(c, None);
+                detached.push(c);
             } else if let Some(extra) = self.ext.bound_locs.get_mut(&c) {
                 if let Some(pos) = extra.iter().position(|&t| t == id) {
                     extra.swap_remove(pos);
@@ -1564,7 +1571,7 @@ impl Vm {
             self.gc_release(&value);
         }
         // References elsewhere become dangling ids; reads treat them as null.
-        del_result
+        del_result.map(|_| detached)
     }
 
     /// Adds in order up to the first item that does not fit. An area runs Enter(), so the rest is rooted.
