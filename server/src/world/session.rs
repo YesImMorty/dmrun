@@ -260,7 +260,7 @@ impl Vm {
                 let _ = out.send(serde_json::json!({"t": "map_format", "format": map_format}).to_string());
             }
         }
-        self.clients.insert(client, ClientConn { extent_cache:Default::default(),last_input_seq:None,force_full:false, cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, view_ids: Default::default(), last_stat: String::new(), stat_ids: Default::default(), delta_enabled: login.view_delta, binary_seq: 0, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_sent_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, native: native.then(crate::world::native_view::NativeView::default) });
+        self.clients.insert(client, ClientConn { extent_cache:Default::default(),last_input_seq:None,force_full:false, cache_scope, out, locale: locale.to_string(), last_view: String::new(), last_map_format, view_ids: Default::default(), last_stat: String::new(), stat_ids: Default::default(), stat_tabs: Vec::new(), delta_enabled: login.view_delta, binary_seq: 0, last_snapshot: None, spare_snapshot: None, early_observer_view_tick: None, early_observer_sent_tick: None, early_observer_view_order: None, input_observer_view_cost: None, move_trace_seq: 0, move_trace: None, native: native.then(crate::world::native_view::NativeView::default) });
         // New sees the returning mob as usr before its parent attaches client.mob.
         self.top_level(move |vm| {
             let usr = vm.returning_mob(client).map(Value::Ref).unwrap_or(Value::Null);

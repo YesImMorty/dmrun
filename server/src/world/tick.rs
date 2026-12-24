@@ -57,22 +57,29 @@ impl Vm {
     }
 
     /// Run one client's Stat() and send its panels if they changed.
-    fn refresh_stat(&mut self, client: ObjId) {
-        self.stat_collect = Some(("Stats".to_string(), Vec::new()));
-        self.stat_for = Some(client);
-        let mob = self.client_mob(client).map(Value::Ref).unwrap_or(Value::Null);
-        self.top_level(move |vm| vm.call_proc(Value::Ref(client), "Stat", Vec::new(), mob));
-        self.stat_for = None;
-        let Some((_, panels)) = self.stat_collect.take() else { return };
-        let active = self.obj(client).and_then(|o| o.vars.get_sym(crate::interp::sym::STATPANEL)).map(|v| self.flat(v).to_string());
+    pub(super) fn refresh_stat(&mut self, client: ObjId) {
+        let Some(mut panels) = self.run_stat(client) else { return };
+        if self.follow_stat_panels(client, &panels) {
+            let Some(again) = self.run_stat(client) else { return };
+            self.follow_stat_panels(client, &again);
+            panels = again;
+        }
+        let bare = Self::bare_panel_label(panels.iter().map(|(n, _)| n));
+        let mut active = self.open_stat_panel(client);
+        if let Some((name, _)) = panels.iter_mut().find(|(n, _)| n.is_empty()) {
+            *name = bare.to_string();
+            if active.is_empty() {
+                active = bare.to_string();
+            }
+        }
         if crate::replay_visual::recording() && crate::replay_visual::include_statpanel_enabled() && !panels.is_empty() {
-            crate::replay_visual::record_stat_panels(active.as_deref(), panels.clone());
+            crate::replay_visual::record_stat_panels(Some(&active), panels.clone());
         }
         if self.clients.get(&client).is_some_and(|c| c.native.is_some()) {
             let tabs: Vec<String> = panels.iter().map(|(n, _)| n.clone()).collect();
-            let active_idx = active
-                .as_deref()
-                .and_then(|name| tabs.iter().position(|t| t == name))
+            let active_idx = tabs
+                .iter()
+                .position(|t| *t == active)
                 .unwrap_or(0)
                 .min(u16::MAX as usize) as u16;
             let active_lines = panels
@@ -130,6 +137,50 @@ impl Vm {
                 let _ = c.out.send(msg);
             }
         }
+    }
+
+    /// Call the client's Stat() and return the panels it filled.
+    fn run_stat(&mut self, client: ObjId) -> Option<Vec<(String, Vec<serde_json::Value>)>> {
+        self.stat_collect = Some((String::new(), Vec::new()));
+        self.stat_for = Some(client);
+        let mob = self.client_mob(client).map(Value::Ref).unwrap_or(Value::Null);
+        self.top_level(move |vm| vm.call_proc(Value::Ref(client), "Stat", Vec::new(), mob));
+        self.stat_for = None;
+        self.stat_collect.take().map(|(_, panels)| panels)
+    }
+
+    /// When the set of panels changed without the open one in it, open the first.
+    /// Returns true if that moved client.statpanel, BYOND then calls Stat() once more.
+    fn follow_stat_panels(&mut self, client: ObjId, panels: &[(String, Vec<serde_json::Value>)]) -> bool {
+        let open = self.open_stat_panel(client);
+        let Some(conn) = self.clients.get_mut(&client) else { return false };
+        if conn.stat_tabs.iter().eq(panels.iter().map(|(n, _)| n)) {
+            return false;
+        }
+        conn.stat_tabs = panels.iter().map(|(n, _)| n.clone()).collect();
+        if panels.iter().any(|(n, _)| *n == open) {
+            return false;
+        }
+        let first = panels.first().map_or("", |(n, _)| n.as_str());
+        self.select_stat_panel(client, first);
+        first != open
+    }
+
+    /// client.statpanel as text, "" when null.
+    pub(crate) fn open_stat_panel(&self, client: ObjId) -> String {
+        self.obj(client).and_then(|o| o.vars.get_sym(crate::interp::sym::STATPANEL)).map(|v| self.flat(v).to_string()).unwrap_or_default()
+    }
+
+    pub(crate) fn select_stat_panel(&mut self, client: ObjId, name: &str) {
+        let value = if name.is_empty() { Value::Null } else { Value::str(name) };
+        if let Some(o) = self.obj_mut(client) {
+            o.vars.insert_sym(crate::interp::sym::STATPANEL, value);
+        }
+    }
+
+    /// The tab label of the unnamed panel, unless the game has a "Stats" of its own.
+    pub(crate) fn bare_panel_label<'a>(mut panels: impl Iterator<Item = &'a String>) -> &'static str {
+        if panels.any(|n| n == "Stats") { "" } else { "Stats" }
     }
 
     /// Does the game define world/Tick()? (Cached: checked every tick.)

@@ -618,13 +618,18 @@ impl Vm {
             // legacy info panels, filled while Stat() runs (see Vm::refresh_stat).
             "stat" | "statpanel" => {
                 let (panel, rest) = if name == "statpanel" { (Some(s(self, 0).to_string()), &a[a.len().min(1)..]) } else { (None, a) };
-                let shown = match &panel {
-                    Some(p) => {
-                        let client = self.stat_client();
-                        let current = client.and_then(|c| self.obj(c)).and_then(|o| o.vars.get_sym(sym::STATPANEL)).map(|v| self.flat(v).to_string());
-                        Value::bool(current.as_deref().is_none_or(|c| c == p))
+                if let Some(client) = self.stat_client() {
+                    // With no panels shown yet, the first one Stat() names is opened.
+                    if (panel.is_some() || !rest.is_empty())
+                        && self.stat_collect.as_ref().is_some_and(|(_, panels)| panels.is_empty())
+                        && self.clients.get(&client).is_some_and(|c| c.stat_tabs.is_empty())
+                    {
+                        self.select_stat_panel(client, panel.as_deref().unwrap_or(""));
                     }
-                    None => Value::bool(true),
+                }
+                let shown = match (&panel, self.stat_client()) {
+                    (Some(p), Some(client)) => Value::bool(self.open_stat_panel(client) == *p),
+                    _ => Value::bool(true),
                 };
                 if let Some(p) = panel {
                     if let Some((current, panels)) = self.stat_collect.as_mut() {

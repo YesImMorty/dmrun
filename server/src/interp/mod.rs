@@ -1694,6 +1694,8 @@ pub struct ClientConn {
     /// and the objects listed there (the only ones a panel click may name).
     pub last_stat: String,
     pub stat_ids: crate::fast::HashSet<ObjId>,
+    /// The panels of the last Stat() in order, "" is the one bare stat() lines go to.
+    pub(crate) stat_tabs: Vec<String>,
     pub locale: String,
     pub last_view: String,
     /// Last BYOND `world.map_format` sent to a browser/WebSocket client (0 = TOPDOWN_MAP, 2 = SIDE_MAP).
