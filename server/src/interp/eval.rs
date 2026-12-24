@@ -1561,13 +1561,13 @@ impl Vm {
                                     if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
                                         let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
                                         if let Value::Text(txt) = t {
-                                            args.push(Arg::Text(txt));
+                                            args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
                                             continue;
                                         }
                                     }
                                 }
                             }
-                            args.push(self.to_arg(&v));
+                            args.push(self.interpolated_arg(&tpl, &v, None));
                         }
                         None => args.push(Arg::Datum("".into(), crate::interp::REF_NULL.into())),
                     }
@@ -1833,13 +1833,13 @@ impl Vm {
                             if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
                                 let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
                                 if let Value::Text(txt) = t {
-                                    args.push(Arg::Text(txt));
+                                    args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
                                     continue;
                                 }
                             }
                         }
                     }
-                    args.push(self.to_arg(&v));
+                    args.push(self.interpolated_arg(&tpl, &v, None));
                 }
                 return Ok(Value::Text(Text::interp(tpl, args)));
             }

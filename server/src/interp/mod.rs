@@ -16,7 +16,7 @@ use dm::objtree::{NodeIndex, ObjectTree, Type};
 use dm::Location;
 
 use crate::i18n::Catalog;
-use crate::text::{self, Arg, AtomSnap, Template, Text};
+use crate::text::{self, Arg, AtomSnap, GenderedArg, Template, Text};
 use crate::value::*;
 
 mod vm;

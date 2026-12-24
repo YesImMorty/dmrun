@@ -5,7 +5,7 @@ use dm::ast::{AssignOp, BinaryOp, UnaryOp};
 use dm::bits;
 
 use crate::interp::{err, sym, CallArgs, Frame, Kind, Obj, Place, RtResult, Special, Sym, Vm, tflags};
-use crate::text::{self, Text};
+use crate::text::Text;
 use crate::value::{DmList, ListCell, ObjId, Value};
 use crate::vm_code::*;
 
@@ -2885,13 +2885,13 @@ impl Vm {
                                     if let Some((pt, pidx)) = self.find_proc(ty, "operator\"\"") {
                                         let t = vtry!(self.invoke(pt, pidx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
                                         if let Value::Text(txt) = t {
-                                            args.push(text::Arg::Text(txt));
+                                            args.push(self.interpolated_arg(&spec.template, &v, Some(txt)));
                                             continue;
                                         }
                                     }
                                 }
                             }
-                            args.push(self.to_arg(&v));
+                            args.push(self.interpolated_arg(&spec.template, &v, None));
                         }
                         if spec.pop_scope {
                             if let Some(m) = extra.interp_marks.pop() {
