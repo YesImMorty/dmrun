@@ -745,6 +745,77 @@ var/const/many = ARGS(1, 2, 3)
 }
 
 #[test]
+fn a_line_break_separates_a_pick_weight_from_its_value() {
+    let (ctx, tree, _, _) = compile_files("pick_lines", &[("main.dme", r#"
+/proc/test(x)
+	return pick(
+		prob(50)
+			-1,
+		prob(20)
+			/obj,
+		x
+			"b", 5)
+	return pick("a",
+		x ? 1 :
+			2,
+		"b"
+		)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let code = tree.root().get_proc("test").unwrap().code.clone().unwrap();
+    let weights: Vec<Vec<bool>> = code.iter().map(|statement| match &statement.elem {
+        Statement::Return(Some(value)) => match &**value {
+            Expression::Base { term, .. } => match &term.elem {
+                Term::Pick(choices) => choices.iter().map(|(weight, _)| weight.is_some()).collect(),
+                other => panic!("unexpected term {other:?}"),
+            },
+            other => panic!("unexpected expression {other:?}"),
+        },
+        other => panic!("expected a return, got {other:?}"),
+    }).collect();
+    assert_eq!(weights, [vec![true, true, true, false], vec![false; 3]]);
+
+    for bad in ["pick(prob(50) 1, 2)", "pick(prob(50)\n\t\t1)", "pick(1\n\t\t2\n\t\t3, 4)", "pick(1\n\t\t+ 2, 3)", "max(1\n\t\t2, 3)"] {
+        let (ctx, _, _, _) = compile_files("pick_lines_bad", &[("main.dme", &format!("/proc/f()\n\treturn {bad}\n"))]);
+        assert_ne!(error_count(&ctx), 0, "accepted {bad:?}");
+    }
+}
+
+#[test]
+fn a_stray_parent_call_and_a_slash_before_a_proc_block_are_ignored() {
+    let (ctx, tree, _, _) = compile_files("stray_parent_call", &[("main.dme", r#"
+/datum/a
+	New()
+	..()
+	proc/first()
+		return 1
+	else ..()
+	verb/
+		second()
+			return 2
+proc/
+	third()
+		return 3
+..()
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let ty = tree.expect("/datum/a");
+    assert!(ty.get_proc("first").is_some() && ty.get_proc("second").is_some());
+    assert!(tree.root().get_proc("third").is_some());
+
+    for bad in ["..().x", "..() x = 5", "..(1)", "var/x ..()", "else return 5", "..()\n\t\tx = 5"] {
+        let (ctx, _, _, _) = compile_files("stray_parent_call_bad", &[("main.dme", &format!("/datum/a\n\t{bad}\n"))]);
+        assert_ne!(error_count(&ctx), 0, "accepted {bad:?}");
+    }
+    let many = format!("/datum/a\n{}\t..()\n\tvar/last\n", "\tvar/x\n\t..()\n".repeat(700));
+    let (ctx, tree, _, _) = compile_files("stray_parent_call_far", &[("main.dme", &many)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert!(tree.expect("/datum/a").get_var_declaration("last").is_some());
+    let (ctx, _, _, _) = compile_files("empty_proc_slash", &[("main.dme", "/datum/a\n\tproc/\n\tvar/x\n")]);
+    assert_ne!(error_count(&ctx), 0);
+}
+
+#[test]
 fn nested_stringify_keeps_argument_layout_with_compact_tokens() {
     let dir = temp_dir("nested_stringify");
     let main = dir.join("main.dme");
