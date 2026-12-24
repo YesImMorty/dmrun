@@ -160,6 +160,10 @@ impl Parser<'_> {
             let name = name.into();
             let block = if self.at_punct(Punctuation::LBrace) { self.parse_block() } else if self.expression_boundary() { Box::new([]) } else { self.parse_inline_block() };
             Statement::Label { name, block }
+        } else if self.at_ident("else") {
+            self.error("`else` without a preceding `if`");
+            self.advance();
+            Statement::Label { name: "else".into(), block: self.parse_block() }
         } else if self.at_punct(Punctuation::RBrace) {
             self.error("unexpected `}`");
             self.advance();
@@ -468,7 +472,9 @@ impl Parser<'_> {
                 self.expect_punct(Punctuation::RParen, "`)` after switch case");
                 let block = self.parse_if_body();
                 cases.push((Spanned { location, elem: values.into_boxed_slice() }, block));
-            } else if self.consume_ident("else") {
+            } else if self.at_ident("else") {
+                if default.is_some() { self.error("duplicate `else` in switch"); }
+                self.advance();
                 default = Some(self.parse_block());
             } else {
                 self.error("expected `if` or `else` in switch");
