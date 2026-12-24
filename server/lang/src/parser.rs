@@ -12,6 +12,9 @@ use crate::{Context, DMError, FastSet, Location, SyntaxMode, SyntaxState};
 mod expr;
 mod stmt;
 
+/// Reported by `parse_fragment`, which has no tree to look a relative path up in.
+pub const RELATIVE_PATH_NEEDS_TREE: &str = "relative path requires the full object tree";
+
 /// A token-stream parser. Diagnostics are accumulated in the shared context;
 /// malformed constructs are replaced with null/empty nodes where recovery is
 /// safe so the remainder of the source can still contribute to the tree.
@@ -185,6 +188,9 @@ impl<'ctx> Parser<'ctx> {
     where I: IntoIterator<Item = LocatedToken>, I::IntoIter: 'ctx {
         let mut parser = Self::new_without_builtins(ctx, input);
         parser.parse_declarations("", false, None);
+        if parser.has_relative_prefabs || !parser.relative_procs.is_empty() {
+            DMError::new(Location::builtins(), RELATIVE_PATH_NEEDS_TREE).register(ctx);
+        }
         parser.names.finish();
         parser.tree.skip_finish()
     }
@@ -198,7 +204,7 @@ impl<'ctx> Parser<'ctx> {
         let fatal = false;
         drop(self.tokens);
         drop(self.type_paths);
-        self.tree.resolve_relative_prefabs(&mut self.names, self.has_relative_prefabs, self.relative_procs);
+        self.tree.resolve_relative_prefabs(self.ctx, &mut self.names, self.has_relative_prefabs, self.relative_procs);
         self.tree.compact(&mut self.names);
         self.names.finish();
         (fatal, self.tree.finish(self.ctx, fatal))

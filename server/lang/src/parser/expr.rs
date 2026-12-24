@@ -197,6 +197,13 @@ impl Parser<'_> {
                             Term::Ident(name)
                         }
                     }
+                    "nameof" if self.at_punct(Punctuation::LParen) => {
+                        // Only the last name counts, so the path needs no lookup.
+                        let relative = self.has_relative_prefabs;
+                        let arguments = self.parse_arguments();
+                        self.has_relative_prefabs = relative;
+                        Term::Call(name, arguments)
+                    }
                     _ if self.at_punct(Punctuation::LParen) => Term::Call(name, self.parse_arguments()),
                     _ => Term::Ident(name),
                 }
@@ -217,7 +224,7 @@ impl Parser<'_> {
                 self.advance();
                 if self.at_punct(Punctuation::LParen) {
                     Term::SelfCall(self.parse_arguments())
-                } else if (self.at_ident("proc") || self.at_ident("verb")) && matches!(self.next_token(), Token::Punct(Punctuation::Slash)) {
+                } else if self.at_relative_path(location) {
                     Term::Prefab(Box::new(self.parse_prefab(PathOp::Dot)))
                 } else {
                     Term::Ident(".".into())
@@ -287,6 +294,15 @@ impl Parser<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// A name that touches the `.` starts a relative path, unless it is called.
+    fn at_relative_path(&mut self, dot: Location) -> bool {
+        let Token::Ident(name, _) = self.token() else { return false };
+        if matches!(name.as_str(), "as" | "to" | "step" | "else") || self.next_at_punct(Punctuation::LParen) { return false; }
+        let name = self.location();
+        if name.line != dot.line || name.column > dot.column + 1 { self.error("expected the end of the statement after `.`"); }
+        true
     }
 
     fn parse_follows(&mut self, term: &Term, follows: &mut Vec<Spanned<Follow>>) {
@@ -522,9 +538,7 @@ impl Parser<'_> {
                 None => { self.error("expected a path component"); break; }
             }
         }
-        if path.iter().any(|(op, name)| {
-            *op == PathOp::Colon || (*op == PathOp::Dot && !matches!(name.as_str(), "proc" | "verb"))
-        }) {
+        if path.iter().any(|(op, _)| *op != PathOp::Slash) {
             self.has_relative_prefabs = true;
         }
         let vars = if self.consume_punct(Punctuation::LBrace) {

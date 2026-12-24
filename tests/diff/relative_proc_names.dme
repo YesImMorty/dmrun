@@ -1,0 +1,38 @@
+// `.name` is also a proc that the enclosing type declares or overrides, or that a parent by path overrides.
+/datum/a/proc/who()
+	return "a"
+/datum/a/proc/go()
+	return call(src, .who)()
+/datum/a/b/who()
+	return "b"
+/datum/a/b/proc/own()
+	return "[call(src, .who)()] [call(src, .a/b/who)()] [.a]"
+/datum/a/b/c/proc/own_c()
+	return "[call(src, .who)()] [.kid]"
+/datum/a/b/c/who()
+	return "c"
+/datum/a/b/c/d/proc/own_d()
+	return call(src, .who)()
+/datum/a/b/c/d/e/who()
+	return "e"
+/datum/a/b/c/kid
+/datum/a/b/c/proc/kid()
+/obj/proc/turn_off()
+	return "off"
+/obj/turn_off()
+	return "obj off"
+/obj/lamp/turn_off()
+	return "lamp off"
+/obj/lamp/proc/cut()
+	return "[call(src, .obj/turn_off)()] [call(src, .turn_off)()]"
+/proc/glob()
+	return "glob"
+/proc/top()
+	return "[.glob] [call(.glob)()]"
+/world/New()
+	var/datum/a/b/c/d/e/E = new
+	world.log << "[E.go()] [E.own()] [E.own_c()] [E.own_d()]"
+	var/obj/lamp/L = new
+	world.log << L.cut()
+	world.log << top()
+	del world

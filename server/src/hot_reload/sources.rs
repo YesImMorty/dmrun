@@ -215,7 +215,7 @@ impl Sources {
         let raw_errors = ctx.take_errors();
         let include_changed = raw_errors.iter().any(|e| {
             e.severity() == dm::Severity::Error
-                && e.description() == "changed or ambiguous include requires reboot"
+                && matches!(e.description(), "changed or ambiguous include requires reboot" | dm::parser::RELATIVE_PATH_NEEDS_TREE)
         });
         if directives_changed || include_changed {
             return Ok(ParseOutcome::NeedsFullTreeDiff);
