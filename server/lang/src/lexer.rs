@@ -842,10 +842,6 @@ impl<'ctx> Lexer<'ctx> {
         }
     }
 
-    pub(crate) fn in_directive(&self) -> bool {
-        self.directive != Directive::None
-    }
-
     /// Verbatim source slice covered by the most recently emitted token.
     pub(crate) fn last_token_raw(&self) -> Cow<'_, str> {
         let start = self.last_token_start.min(self.input.offset);
@@ -1369,14 +1365,6 @@ impl<'ctx> Lexer<'ctx> {
 
         self.directive = saved_directive;
         if drop_doc_comments {
-            let end_line = self.input.location().line;
-            if self.directive == Directive::None && end_line > start.line {
-                self.at_line_head = true;
-                return Some(LocatedToken::new(
-                    Location { file: start.file, line: end_line, column: 1 },
-                    Token::Punct(Punctuation::Newline),
-                ));
-            }
             return None;
         }
 

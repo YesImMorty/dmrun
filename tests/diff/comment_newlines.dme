@@ -1,0 +1,46 @@
+// A newline inside a block comment does not start a line, only the whitespace before the comment is indentation.
+/* one
+*/#define VALUE 7
+/proc/early(a, b)
+	if(a) /* one
+		*/ return "a"
+	if(b)
+		return "b"
+	return "none"
+/proc/branches(a, b)
+	if(a)
+		/*if(b)
+			return "x"
+		else
+			*/if(b)
+			return "ab"
+		else
+			return "a"
+	return "end"
+/proc/shallow(a, b)
+	if(a)
+		/* one
+*/if(b)
+			return "ab"
+		return "a"
+	return "end"
+/proc/joined()
+	var/a = 1 /* one
+	*/ + 2
+	a += 1 /* two
+*/; a *= 10
+	return "[a] [1 /* three
+	*/ + 1]"
+/* one
+	*/ /proc/top()
+	return VALUE
+/world/New()
+	for(var/a in 0 to 1)
+		for(var/b in 0 to 1)
+			world.log << "[early(a, b)] [branches(a, b)] [shallow(a, b)]"
+	world.log << "[joined()] [top()]"
+	world.log << "[__LINE__]" /* one
+
+*/; world.log << "[__LINE__]"
+	world.log << "[__LINE__]"
+	del world
