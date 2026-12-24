@@ -1045,10 +1045,12 @@ impl Vm {
             }
             // A legacy info panel tab picked: client.statpanel.
             Some("statpanel") => {
-                let name: String = msg["name"].as_str().unwrap_or("").chars().take(64).collect();
-                if let Some(o) = self.obj_mut(client) {
-                    o.vars.insert_sym(crate::interp::sym::STATPANEL, Value::str(&name));
+                let mut name: String = msg["name"].as_str().unwrap_or("").chars().take(64).collect();
+                let tabs = self.clients.get(&client).map_or(&[][..], |c| c.stat_tabs.as_slice());
+                if tabs.iter().any(String::is_empty) && name == Self::bare_panel_label(tabs.iter()) {
+                    name.clear();
                 }
+                self.select_stat_panel(client, &name);
                 return;
             }
             // Clicking an object listed in an info panel: client.Click(object).
@@ -2216,6 +2218,61 @@ world/maxz = 1
         assert!(menu(&mut vm, mob)["items"].as_array().unwrap().is_empty());
         invoke(&mut vm, mob, "self_use");
         assert_eq!(read(&mut vm, mob, "count"), 3.);
+    }
+
+    #[test]
+    fn first_stat_panel_opens_by_itself_and_replaces_a_vanished_one() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+/client
+    var/list/tabs = list("Status", "Gear")
+    var/calls = 0
+    Stat()
+        calls++
+        for(var/p in tabs)
+            if(p == "")
+                stat("bare", 1)
+            else if(statpanel(p))
+                stat("in", p)
+"#);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = vm.connect(&Login { key: "Tester".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false }, crate::net::WsOut::from_channel(tx));
+        let stat = |vm: &mut Vm, tabs: &[&str]| {
+            let tabs = Value::list(tabs.iter().map(|t| Value::str(t)).collect());
+            vm.set_var(&Value::Ref(client), "tabs", tabs).unwrap();
+            vm.set_var(&Value::Ref(client), "calls", Value::Num(0.)).unwrap();
+            let _ = rx.try_iter().count();
+            vm.refresh_stat(client);
+            let shown = rx.try_iter().filter_map(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .find(|m| m["t"] == "statpanels").map_or(json!(null), |m| json!([m["active"], m["panels"]]));
+            let calls = vm.get_var(&Value::Ref(client), "calls").unwrap().as_num().unwrap();
+            (shown, vm.open_stat_panel(client), calls)
+        };
+        let tab = |name: &str, open: bool| json!({"name": name, "lines": if open { json!([["in", name]]) } else { json!([]) }});
+
+        // Nothing was shown yet, so the first panel opens, even over a value the game set.
+        vm.set_var(&Value::Ref(client), "statpanel", Value::str("Gear")).unwrap();
+        assert_eq!(stat(&mut vm, &["Status", "Gear"]), (json!(["Status", [tab("Status", true), tab("Gear", false)]]), "Status".into(), 1.));
+        // The open panel stays open wherever it stands.
+        assert_eq!(stat(&mut vm, &["Gear", "Status"]), (json!(["Status", [tab("Gear", false), tab("Status", true)]]), "Status".into(), 1.));
+        // It vanished: the first panel takes over and Stat() runs again to fill it.
+        assert_eq!(stat(&mut vm, &["Gear", "Other"]), (json!(["Gear", [tab("Gear", true), tab("Other", false)]]), "Gear".into(), 2.));
+        // It does not come back by itself.
+        assert_eq!(stat(&mut vm, &["Status", "Gear"]).1, "Gear");
+        // A name without a panel stays until the panels change.
+        vm.set_var(&Value::Ref(client), "statpanel", Value::str("nope")).unwrap();
+        assert_eq!(stat(&mut vm, &["Status", "Gear"]).1, "nope");
+        assert_eq!(stat(&mut vm, &["Gear", "Status"]).1, "Gear");
+        assert_eq!(stat(&mut vm, &[]).1, "");
+        // Lines outside any panel form an unnamed one.
+        assert_eq!(stat(&mut vm, &["", "Gear"]), (json!(["Stats", [{"name": "Stats", "lines": [["bare", "1"]]}, tab("Gear", false)]]), "".into(), 1.));
+        vm.handle_input(client, &json!({"t": "statpanel", "name": "Gear"}).to_string());
+        assert_eq!(stat(&mut vm, &["", "Gear"]).0[0], "Gear");
+        vm.handle_input(client, &json!({"t": "statpanel", "name": "Stats"}).to_string());
+        assert_eq!(stat(&mut vm, &["", "Gear"]).1, "");
     }
 
     #[test]
