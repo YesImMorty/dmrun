@@ -226,7 +226,7 @@ impl Vm {
     }
 
     pub(crate) fn call_overload(&mut self, v: &Value, name: &str, args: Vec<Value>) -> RtResult<Value> {
-        self.call_proc(v.clone(), name, args.into_iter().map(|a| (None, a)).collect(), Value::Null)
+        self.outside_try(|vm| vm.call_proc(v.clone(), name, args.into_iter().map(|a| (None, a)).collect(), Value::Null))
     }
 
     pub fn binop(&mut self, op: BinaryOp, l: Value, r: Value) -> RtResult<Value> {
@@ -1761,7 +1761,7 @@ impl Vm {
                         if let Value::Ref(id) = v {
                             if let Some(ty) = self.obj(id).map(|o| o.ty) {
                                 if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
-                                    let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
+                                    let t = frame_call!(self, f, self.outside_try(|vm| vm.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new())));
                                     if let Value::Text(txt) = t {
                                         args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
                                         continue;
@@ -2056,7 +2056,7 @@ impl Vm {
                         if let Value::Ref(id) = v {
                             if let Some(ty) = self.obj(id).map(|o| o.ty) {
                                 if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
-                                    let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
+                                    let t = frame_call!(self, f, self.outside_try(|vm| vm.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new())));
                                     if let Value::Text(txt) = t {
                                         args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
                                         continue;
@@ -2775,6 +2775,43 @@ var/GLOB_TARGET = null
             }
             let val = vm.get_global("OUT").unwrap().unwrap();
             assert_eq!(vm.flat(&val).to_string(), expected, "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn an_error_in_an_operator_does_not_reach_the_try_around_it() {
+        let src = r#"
+/datum/op/proc/operator+(x)
+    . = 1
+    fail()
+    world.log << "operator goes on"
+/datum/op/proc/operator[](x)
+    throw 5
+/datum/op/proc/operator""()
+    . = "text"
+    throw 6
+/proc/fail()
+    CRASH("bang")
+/world/New()
+    var/datum/op/D = new
+    try
+        world.log << "[D + 1] [isnull(D[1])] [D] [jointext(list(D), "")]"
+        D.operator+(1)
+        world.log << "not here"
+    catch(var/exception/e)
+        world.log << "caught [e.name]"
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("operator_errors.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let log = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(log, ["operator goes on", "1 1 text text", "caught bang"], "vm={vm_enabled}");
         }
     }
 }
