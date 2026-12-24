@@ -216,6 +216,7 @@ fn native_op_name(op: NativeOp) -> &'static str {
         NativeOp::IsTurf => "isturf",
         NativeOp::IsArea => "isarea",
         NativeOp::IsLoc => "isloc",
+        NativeOp::IsMovable => "ismovable",
         NativeOp::Length => "length",
         NativeOp::LowerText => "lowertext",
         NativeOp::UpperText => "uppertext",
@@ -271,6 +272,8 @@ pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
             | sym::IMAGES
             | sym::VERBS
             | sym::TRANSFORM
+            | sym::MAPTEXT_WIDTH
+            | sym::MAPTEXT_HEIGHT
             | sym::CLIENT
             | sym::MOB
             | sym::KEY
@@ -2365,23 +2368,17 @@ impl Vm {
                     Op::IterStartRangeTurfs(spec_idx) => {
                         let extra = lease.get();
                         let spec = &cp.iter_range_turfs[spec_idx as usize];
-                        let mut dist = None;
-                        let mut center = None;
                         let arg_count = spec.arg_count as usize;
                         let mut args = [Value::Null, Value::Null];
                         for i in (0..arg_count).rev() {
                             args[i] = stack.pop().unwrap();
                         }
-                        for v in args.iter().take(arg_count) {
-                            match v {
-                                Value::Null => {}
-                                Value::Ref(id) => center = Some(*id),
-                                _ if dist.is_none() => dist = Some(vtry!(self.query_box(v))),
-                                _ => {}
-                            }
-                        }
+                        let (mut dist, center_val) = vtry!(self.parse_spatial_args(&args[..arg_count], &f.usr));
                         let mark = self.gc_root_lens(task);
-                        let mut center = center.or_else(|| f.usr.as_ref());
+                        let mut center = center_val.and_then(|v| match v {
+                            Value::Ref(id) if self.obj(id).is_some_and(|o| o.kind.is_atom() || o.kind == Kind::Client) => Some(id),
+                            _ => None,
+                        });
                         let mut empty = center.is_none();
                         if let Some(c) = center {
                             if self.obj(c).is_some_and(|o| o.kind == Kind::Client) {
@@ -2402,7 +2399,25 @@ impl Vm {
                             let c = center.unwrap();
                             if let Some(origin) = self.obj(c) {
                                 let loc = origin.loc;
-                                if origin.kind != Kind::Turf
+                                if origin.kind == Kind::Area {
+                                    let area_matches: Vec<ObjId> = origin.contents.iter().filter(|&tid| {
+                                        self.obj(tid).is_some_and(|o| {
+                                            o.kind == Kind::Turf
+                                                && (all_turfs || self.is_subtype(o.ty, spec.filter_ty))
+                                        }) && self.atom_invisibility(tid) <= 100.0
+                                    }).collect();
+                                    if area_matches.len() > buf.len() {
+                                        big = Some(area_matches.clone());
+                                    } else {
+                                        for (i, &tid) in area_matches.iter().enumerate() {
+                                            buf[i] = tid;
+                                        }
+                                        small_len = area_matches.len() as u8;
+                                    }
+                                    for tid in area_matches {
+                                        self.gc_push_id_root(tid);
+                                    }
+                                } else if origin.kind != Kind::Turf
                                     && loc.and_then(|id| self.obj(id)).is_some_and(|obj| obj.kind != Kind::Turf)
                                 {
                                     let parent = loc.unwrap();
@@ -2415,6 +2430,7 @@ impl Vm {
                                                         o.kind == Kind::Turf
                                                             && (all_turfs || self.is_subtype(o.ty, spec.filter_ty))
                                                     })
+                                                    && self.atom_invisibility(tid) <= 100.0
                                             }).collect()
                                         })
                                         .unwrap_or_default();
@@ -2444,8 +2460,9 @@ impl Vm {
                                             if spec.exclude_center && tid == c {
                                                 return;
                                             }
-                                            let ok = all_turfs
-                                                || self.obj(tid).is_some_and(|o| self.is_subtype(o.ty, spec.filter_ty));
+                                            let ok = (all_turfs
+                                                || self.obj(tid).is_some_and(|o| self.is_subtype(o.ty, spec.filter_ty)))
+                                                && self.atom_invisibility(tid) <= 100.0;
                                             if ok {
                                                 self.gc_push_id_root(tid);
                                                 if let Some(v) = &mut big {
@@ -2994,7 +3011,7 @@ impl Vm {
                         let value = match base {
                             Value::Path(_) => vtry!(self.get_var_sym(&base, sym)),
                             Value::Null => Value::Null,
-                            Value::List(ref l) => self.initial_list_var(l, name),
+                            Value::List(ref l) => vtry!(self.initial_list_var(l, name)),
                             _ => match self.type_of_value(&base) {
                                 Some(t) => vtry!(self.initial_type_var(t, name)),
                                 None => break 'step err(format!("initial() of {}.{name}", base.type_name())),
@@ -3501,9 +3518,9 @@ impl Vm {
                     Ok(Value::bool(matches!(v0, Value::Path(_))))
                 } else {
                     let parent = a.get(1).unwrap_or(&Value::Null);
-                    match (v0, parent) {
-                        (Value::Path(p), Value::Path(t)) => Ok(Value::bool(self.is_subtype(*p, *t))),
-                        _ => self.native_global_pos(f, "ispath", a),
+                    match v0 {
+                        Value::Path(p) => Ok(Value::bool(self.ispath_parent(*p, parent))),
+                        _ => Ok(Value::bool(false)),
                     }
                 }
             }
@@ -3512,13 +3529,10 @@ impl Vm {
             NativeOp::IsTurf => Ok(Value::bool(self.kind(v0) == Some(Kind::Turf))),
             NativeOp::IsArea => Ok(Value::bool(self.kind(v0) == Some(Kind::Area))),
             NativeOp::IsLoc => Ok(Value::bool(self.kind(v0).is_some_and(|k| k.is_atom()))),
+            NativeOp::IsMovable => Ok(Value::bool(self.kind(v0).is_some_and(|k| k.is_movable()))),
             NativeOp::IsType => {
-                let t = a.get(1).unwrap_or(&Value::Null);
-                if let Value::Path(ty) = t {
-                    Ok(Value::bool(self.istype(v0, *ty)))
-                } else {
-                    self.native_global_pos(f, "istype", a)
-                }
+                let target = a.get(1).unwrap_or(&Value::Null);
+                Ok(Value::bool(self.istype_against(v0, target)))
             }
             NativeOp::Length => match v0 {
                 Value::Text(t) => Ok(Value::Num(t.dm_byte_len() as f32)),

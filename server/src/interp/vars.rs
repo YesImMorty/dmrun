@@ -40,7 +40,7 @@ fn visit_static_statement<'a>(statement: &'a Statement, visible: &mut Vec<&'a Va
             for (_, block) in arms { visit_static_block(block, visible, visit); }
             if let Some(block) = else_arm { visit_static_block(block, visible, visit); }
         }
-        Statement::ForLoop { init, block, .. } => {
+        Statement::ForLoop { init, inc, block, .. } => {
             let outer = visible.len();
             if let Some(init) = init {
                 match init.as_ref() {
@@ -50,16 +50,20 @@ fn visit_static_statement<'a>(statement: &'a Statement, visible: &mut Vec<&'a Va
                             visible.push(v);
                         }
                     }
+                    Statement::Block(init_block) => push_direct_block_statics(init_block, visible),
                     _ => {}
                 }
                 visit_static_statement(init, visible, visit);
             }
             visit_static_block(block, visible, visit);
+            if let Some(inc) = inc {
+                visit_static_statement(inc, visible, visit);
+            }
             visible.truncate(outer);
         }
         Statement::While { block, .. } | Statement::DoWhile { block, .. }
         | Statement::ForInfinite { block } | Statement::Spawn { block, .. }
-        | Statement::Label { block, .. } => visit_static_block(block, visible, visit),
+        | Statement::Label { block, .. } | Statement::Block(block) => visit_static_block(block, visible, visit),
         Statement::Switch { cases, default, .. } => {
             for (_, block) in cases.iter() { visit_static_block(block, visible, visit); }
             if let Some(block) = default { visit_static_block(block, visible, visit); }
@@ -767,15 +771,34 @@ impl Vm {
             // Reading a var through a type path gives the compile-time default.
             // A var read on a type path at run time (`path:var`) gives its
             // compile-time default, or null if the type has no such var.
-            Value::Path(t) => return Ok(self.type_var_default_opt(*t, sym)?.unwrap_or(Value::Null)),
+            Value::Path(t) => {
+                let t = *t;
+                let Some(val) = self.type_var_default_opt(t, sym)? else {
+                    return Ok(Value::Null);
+                };
+                if matches!(sym, sym::DIR | sym::TRANSFORM)
+                    && (self.kind_of_type(t).is_atom() || self.has_type_flag(t, tflags::IMAGE))
+                {
+                    return if sym == sym::DIR {
+                        Ok(compile_time_dir(&val))
+                    } else {
+                        self.transform_matrix_or_identity(val)
+                    };
+                }
+                return Ok(val);
+            }
             Value::List(l) if sym == sym::LEN => {
                 return Ok(Value::Num(self.list_len(l) as f32));
             }
-            Value::List(l) if sym == sym::TYPE => return Ok(Value::Path(self.list_type(l))),
-            Value::List(_) if matches!(sym, sym::PARENT_TYPE | sym::TAG) => return Ok(Value::Null),
+            Value::List(l) if sym == sym::TYPE && l.borrow().filters_of().is_none() => {
+                return Ok(Value::Path(self.list_type(l)));
+            }
+            Value::List(l) if matches!(sym, sym::PARENT_TYPE | sym::TAG) && l.borrow().filters_of().is_none() => {
+                return Ok(Value::Null);
+            }
             // A verb or proc used as a value (`for(var/procpath/P in verbs)`):
             // its `set` settings, as BYOND exposes them on /procpath.
-            Value::ProcRef(pr) => return Ok(self.proc_var(pr.ty, &pr.name, self.sym_str(sym))),
+            Value::ProcRef(pr) => return Ok(self.proc_var(pr, self.sym_str(sym))),
             Value::Null => return err(format!("Cannot read null.{}", self.sym_str(sym))),
             other => return err(format!("Cannot read {}.{}", other.type_name(), self.sym_str(sym))),
         };
@@ -872,13 +895,13 @@ impl Vm {
                 _ => {}
             }
         }
-        // view = "15x15" reads back as 7: a square view is a number (BYOND).
+        // Odd square view = "15x15" reads back as 7; even squares like "4x4" stay text (BYOND).
         if sym == sym::VIEW && matches!(kind, Kind::World | Kind::Client) {
             if let Some(Value::Text(t)) = o.vars.get_sym(sym::VIEW) {
                 let t = t.flat();
                 if let Some((w, h)) = t.split_once(['x', 'X']) {
                     if let (Ok(w), Ok(h)) = (w.trim().parse::<i32>(), h.trim().parse::<i32>()) {
-                        if w == h {
+                        if w == h && w > 0 && w % 2 == 1 {
                             return Ok(Value::Num(((w - 1) / 2) as f32));
                         }
                     }
@@ -895,11 +918,20 @@ impl Vm {
         // `transform` reads as a new matrix (identity when unset), never null.
         if sym == sym::TRANSFORM && (kind.is_atom() || kind == Kind::Appearance || self.has_type_flag(o.ty, tflags::IMAGE)) {
             let cur = o.vars.get_sym(sym::TRANSFORM).cloned();
-            let m = match cur {
-                Some(v) if self.is_matrix(&v) => self.mat_of(v.as_ref().unwrap()),
-                _ => [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            };
+            let m = cur.as_ref().and_then(|v| self.as_matrix(v)).unwrap_or(crate::natives::matrix::IDENTITY);
             return self.new_matrix(m);
+        }
+        // `maptext_width`/`maptext_height` store `0` internally and expand to
+        // `world.icon_size` on read for atoms, images, and immutable appearances.
+        if matches!(sym, sym::MAPTEXT_WIDTH | sym::MAPTEXT_HEIGHT)
+            && (kind.is_atom()
+                || kind == Kind::Appearance
+                || (self.has_type_flag(o.ty, tflags::IMAGE) && !self.has_type_flag(o.ty, tflags::MUTABLE_APPEARANCE)))
+        {
+            if matches!(o.vars.get_sym(sym), Some(Value::Num(0.0))) {
+                let (w, h) = self.world_icon_size();
+                return Ok(Value::Num(f32::from(if sym == sym::MAPTEXT_WIDTH { w } else { h })));
+            }
         }
         if sym == sym::ALPHA && (kind.is_atom() || kind == Kind::Appearance || self.has_type_flag(o.ty, tflags::IMAGE)) {
             if let Some(Value::List(color)) = o.vars.get_sym(sym::COLOR) {
@@ -1339,15 +1371,33 @@ impl Vm {
         self.stored_value(o.kind, self.type_flags.get(o.ty.index()).copied().unwrap_or(0), sym, v)
     }
 
-    /// A matrix is copied, a list of six numbers becomes one.
-    pub(super) fn stored_transform(&mut self, v: Value) -> RtResult<Value> {
+    /// A matrix is copied, a list of six numbers becomes one. Invalid values
+    /// (and the identity matrix) become `null` so no dead references are
+    /// retained and appearances deduplicate cleanly.
+    pub(crate) fn stored_transform(&mut self, v: Value) -> RtResult<Value> {
         let m = match &v {
             Value::Ref(id) if self.is_matrix(&v) => self.mat_of(*id),
             Value::List(list) if !list.borrow().alist && list.borrow().items.len() == 6 => {
                 let list = list.borrow();
                 std::array::from_fn(|i| list.items[i].as_num().unwrap_or(0.0))
             }
-            _ => return Ok(v),
+            _ => return Ok(Value::Null),
+        };
+        if m == crate::natives::matrix::IDENTITY {
+            return Ok(Value::Null);
+        }
+        self.new_matrix(m)
+    }
+
+    /// Resolve a default `transform` value to a fresh `/matrix` (or identity).
+    pub(crate) fn transform_matrix_or_identity(&mut self, v: Value) -> RtResult<Value> {
+        let m = match &v {
+            Value::Ref(id) if self.is_matrix(&v) => self.mat_of(*id),
+            Value::List(list) if !list.borrow().alist && list.borrow().items.len() == 6 => {
+                let list = list.borrow();
+                std::array::from_fn(|i| list.items[i].as_num().unwrap_or(0.0))
+            }
+            _ => crate::natives::matrix::IDENTITY,
         };
         self.new_matrix(m)
     }

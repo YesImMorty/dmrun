@@ -178,7 +178,7 @@ impl Vm {
         use dm::ast::BinaryOp::*;
         let lp = l.as_ref().filter(|_| self.is_pixloc(l)).map(|id| self.pixloc_parts(id));
         let rp = r.as_ref().filter(|_| self.is_pixloc(r)).map(|id| self.pixloc_parts(id));
-        if lp.is_none() && rp.is_none() {
+        if lp.is_none() && rp.is_none() || self.is_matrix(l) && matches!(op, Mul | Div | Add | Sub) {
             return None;
         }
         let rv = r.as_ref().filter(|_| self.is_vector(r)).map(|id| self.vector_parts(id).0);

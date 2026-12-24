@@ -180,9 +180,18 @@ impl Vm {
                 Value::ProcRef(pr) => {
                     let args = (0..c.len()).map(|i| (None, group(i)
                         .map(|g| Value::Text(Text::from_dm_bytes(g))).unwrap_or(Value::Null))).collect();
-                    let name = pr.name.clone();
+                    let pr = pr.clone();
                     let mut f = Frame::new(Value::Null, usr.clone());
-                    let r = self.call_global_pub(&mut f, &name, args)?;
+                    let r = if pr.global {
+                        self.call_global_procref(&mut f, Value::Null, &pr, args)?
+                    } else if let Some(owner) = pr.ty {
+                        let Some((ty, idx)) = self.resolve_procref_target(owner, &pr.name, pr.idx) else {
+                            return err(format!("undefined proc {}.{}()", self.type_path(owner), pr.name));
+                        };
+                        self.invoke(ty, idx, &pr.name, Value::Null, usr.clone(), args)?
+                    } else {
+                        self.call_global_pub(&mut f, &pr.name, args)?
+                    };
                     out.extend_from_slice(self.flat(&r).as_bytes());
                 }
                 other => {

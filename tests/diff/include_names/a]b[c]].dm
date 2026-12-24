@@ -1,0 +1,2 @@
+/proc/third()
+	return "third"

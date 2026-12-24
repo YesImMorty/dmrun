@@ -5,6 +5,16 @@
 	maxz = 2
 
 /var/obj/o/other
+/var/obj/o/sib_to_null
+/var/obj/o/sib_to_nullbox
+/var/obj/o/nullbox
+/var/obj/o/mover_prev_turf
+/var/obj/o/parent_keep
+/var/obj/o/child_rescued
+/var/obj/o/sleeper
+/var/obj/o/sleeper_child
+/var/turf/t51_ref
+/var/area/b/area_b_ref
 /var/quiet = FALSE
 
 /turf/Del()
@@ -13,6 +23,13 @@
 	if(name == "late")
 		var/obj/o/O = new(src)
 		O.name = "late"
+	if(name == "self_del")
+		name = "self_del_done"
+		del(src)
+		return
+	if(name == "turf_sleep")
+		sleep(1)
+		return
 	if(name == "stubborn")
 		return
 	..()
@@ -39,6 +56,32 @@
 			N.name = "made"
 		if("back")
 			loc = locate(1, 1, 1)
+		if("rescuer")
+			world.log << "rescuer sees sib_null_on_turf=[sib_to_null.loc == t51_ref] t51_placed=[locate(5, 1, 1) == t51_ref]"
+			sib_to_null.loc = null
+			sib_to_nullbox.loc = nullbox
+		if("mover_to_t51")
+			world.log << "mover_to_t51 sees t51_null=[isnull(t51_ref)] t51_placed=[locate(5, 1, 1) == t51_ref] in_area=[t51_ref in area_b_ref.contents]"
+			mover_prev_turf.loc = t51_ref
+		if("child_rescuer")
+			world.log << "child_rescuer sees parent_null=[isnull(parent_keep)] sib_in_parent=[child_rescued.loc == parent_keep]"
+			child_rescued.loc = null
+		if("noparent")
+			return
+		if("unheld_noparent")
+			return
+		if("sleeper")
+			sleep(1)
+			world.log << "sleeper woke null=[isnull(src)] child_null=[isnull(sleeper_child)]"
+			..()
+			return
+	..()
+
+/obj/sub_base/Del()
+	world.log << "sub_base [name]"
+
+/obj/sub_base/sub_child/Del()
+	world.log << "sub_child [name]"
 	..()
 
 /mob/m/Del()
@@ -122,4 +165,52 @@
 	world.log << "world [world.maxx]x[world.maxy]x[world.maxz], turfs [turfs()]"
 	world.maxz = 1
 	world.log << "world [world.maxx]x[world.maxy]x[world.maxz], turfs [turfs()]"
+
+	// Two-phase shrink semantics: sibling loc=null/nullbox/already-cut-turf rescue,
+	// parent alive during child Del, turf self-del, bypassing ..(), and sleep() in Del().
+	quiet = TRUE
+	world.maxx = 5
+	world.maxy = 4
+	world.maxz = 1
+	quiet = FALSE
+	area_b_ref = new
+	t51_ref = locate(5, 1, 1)
+	area_b_ref.contents += t51_ref
+	nullbox = put(null, "nullbox")
+	put(t51_ref, "rescuer")
+	sib_to_null = put(t51_ref, "sib_to_null")
+	sib_to_nullbox = put(t51_ref, "sib_to_nullbox")
+
+	var/turf/t52 = locate(5, 2, 1)
+	put(t52, "mover_to_t51")
+	mover_prev_turf = put(t52, "mover_prev_turf")
+	parent_keep = put(t52, "parent_keep")
+	put(parent_keep, "child_rescuer")
+	child_rescued = put(parent_keep, "child_rescued")
+
+	var/turf/t53 = locate(5, 3, 1)
+	t53.name = "self_del"
+	var/obj/o/self_del_child = put(t53, "self_del_child")
+
+	var/turf/t54 = locate(5, 4, 1)
+	t54.name = "turf_sleep"
+	var/obj/o/noparent = put(t54, "noparent")
+	var/obj/o/noparent_child = put(noparent, "noparent_child")
+	var/obj/sub_base/sub_child/sc = new(t54)
+	sc.name = "sc"
+	var/obj/o/sc_child = put(sc, "sc_child")
+	var/obj/o/unheld = put(t54, "unheld_noparent")
+	var/obj/o/unheld_child = put(unheld, "unheld_child")
+	unheld = null
+	sleeper = put(t54, "sleeper")
+	sleeper_child = put(sleeper, "sleeper_child")
+
+	world.maxx = 4
+	world.log << "phase2: t51=[state(t51_ref)] t53=[state(t53)] t54=[state(t54)]"
+	world.log << "rescued: null=[state(sib_to_null)] box=[sib_to_nullbox.loc == nullbox] prev=[state(mover_prev_turf)] child=[state(child_rescued)]"
+	world.log << "self_del_child=[state(self_del_child)]"
+	world.log << "bypass: np=[state(noparent)] np_c=[noparent_child.loc == noparent] sc=[state(sc)] sc_c=[sc_child.loc == sc] unheld_c=[isnull(unheld_child.loc)]"
+	world.log << "sleep_now: sleeper=[state(sleeper)] child=[sleeper_child.loc == sleeper]"
+	sleep(2)
+	world.log << "sleep_done: sleeper=[state(sleeper)] child=[state(sleeper_child)]"
 	del(world)

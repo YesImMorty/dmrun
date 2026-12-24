@@ -68,8 +68,51 @@ const INITIAL_INSTANCE_CAPACITY: usize = 4096;
 const INITIAL_CM_CAPACITY: usize = 256;
 const UNIFORM_SLOT_STRIDE: u64 = 256;
 const INITIAL_POST_SLOTS: usize = 2048;
-const MAX_DRAW_CALLS_PER_SUBMIT: usize = 256;
+/// Maximum uncommitted render/compute passes per `CommandEncoder` on Metal before chunked
+/// submission. `wgpu-hal`'s Metal backend caps queues at 2,048 active `MTLCommandBuffer`s and
+/// consumes 2 per pass via `close_and_swap`; 256 passes (~512 command buffers) keeps ample
+/// headroom for multi-pass filters and Radiance Cascades.
+const MAX_PASSES_PER_SUBMIT: usize = 256;
 const INITIAL_PLANE_COLOR_SLOTS: usize = 1024;
+
+#[inline]
+pub(super) fn default_passes_per_submit_for_backend(backend: &str) -> usize {
+    if backend == "Metal" {
+        MAX_PASSES_PER_SUBMIT
+    } else {
+        usize::MAX
+    }
+}
+
+#[inline]
+pub(super) fn default_passes_per_submit_for_platform() -> usize {
+    if cfg!(target_os = "macos") {
+        MAX_PASSES_PER_SUBMIT
+    } else {
+        usize::MAX
+    }
+}
+
+/// Compute the `(slot_start..slot_end)` slice of a uniform ring buffer that must be uploaded via
+/// `queue.write_buffer` given the cursor already flushed to the current GPU buffer (`flushed`),
+/// the total staged cursor (`staged_slots`), and the current GPU buffer slot capacity (`capacity`).
+///
+/// Returns `None` if no new slots were staged since `flushed`. When `staged_slots` has exceeded
+/// the hard ceiling `capacity`, `stage_*_slot` overwrites only the single clamped tail slot
+/// `capacity - 1`; if `flushed` already reached `capacity`, this uploads strictly that tail slot.
+#[inline]
+fn uniform_flush_slot_range(
+    flushed: usize,
+    staged_slots: usize,
+    capacity: usize,
+) -> Option<Range<usize>> {
+    if capacity == 0 || staged_slots <= flushed {
+        return None;
+    }
+    let end = staged_slots.min(capacity);
+    let start = flushed.min(capacity - 1);
+    (end > start).then_some(start..end)
+}
 const MAX_UNIFORM_RING_SLOTS: usize = 65_536;
 /// Direct-copy / alpha-scale mode in `fs_composite` (`i32(-2.0 + 0.5) == -1 < 0`).
 const COMPOSITE_MODE_DIRECT_COPY: f32 = -2.0;
@@ -1473,8 +1516,11 @@ pub struct WgpuCompositor {
     post_staging: Vec<u8>,
     plane_color_staging: Vec<u8>,
     frame_retired_buffers: Vec<wgpu::Buffer>,
-    submitted_draw_calls: usize,
-    draw_calls_per_submit: usize,
+    flushed_post_slots: usize,
+    flushed_color_slots: usize,
+    unsubmitted_passes: usize,
+    submitted_passes: usize,
+    passes_per_submit: usize,
     nearest_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
 
@@ -1987,6 +2033,8 @@ impl WgpuCompositor {
             rpass.set_bind_group(0, bg, &[0]);
             rpass.draw(0..4, 0..1);
         }
+        drop(rpass);
+        self.record_render_pass();
     }
 
     /// Access the compositor's runtime `animate()` & `flick()` state (immutable).
@@ -2163,6 +2211,13 @@ impl WgpuCompositor {
 
     /// Render the current DMRun scene directly into the offscreen `wgpu::Texture`.
     /// Preserves 100% backwards-compatible signature for `DmrunApp` & integration tests.
+    ///
+    /// # Encoder Lifecycle
+    /// On long frames (by default on Metal, or whenever `passes_per_submit` is reached), this
+    /// method may finish and submit `encoder` to `queue` mid-frame and replace `*encoder` in place
+    /// with a fresh `wgpu::CommandEncoder`. Callers must therefore pass an encoder without open
+    /// debug groups and must not defer `queue.write_buffer` uploads for passes encoded prior to
+    /// calling this method.
     #[allow(clippy::too_many_arguments)]
     pub fn render_scene(
         &mut self,
@@ -2361,6 +2416,13 @@ impl WgpuCompositor {
     }
 
     /// Full 3A render path with optional synthetic planes, emitters, and Radiance Cascades lights.
+    ///
+    /// # Encoder Lifecycle
+    /// On long frames (by default on Metal, or whenever `passes_per_submit` is reached), this
+    /// method may finish and submit `encoder` to `queue` mid-frame and replace `*encoder` in place
+    /// with a fresh `wgpu::CommandEncoder`. Callers must therefore pass an encoder without open
+    /// debug groups and must not defer `queue.write_buffer` uploads for passes encoded prior to
+    /// calling this method.
     #[allow(clippy::too_many_arguments)]
     pub fn render_scene_with_extras(
         &mut self,
@@ -2378,6 +2440,10 @@ impl WgpuCompositor {
     ) {
         self.frame_id = self.frame_id.wrapping_add(1);
         self.frame_retired_buffers.clear();
+        self.flushed_post_slots = 0;
+        self.flushed_color_slots = 0;
+        self.unsubmitted_passes = 0;
+        self.submitted_passes = 0;
         self.cached_post_bgs.prune_at_frame_start();
         self.cached_post_linear_bgs.prune_at_frame_start();
         self.cached_plane_color_bgs.prune_at_frame_start();
@@ -2970,7 +3036,7 @@ impl WgpuCompositor {
             let particles = self
                 .particles
                 .get_or_insert_with(|| GpuParticleSystem::new(device, shader, TARGET_FORMAT));
-            particles.simulate(
+            let active = particles.simulate(
                 queue,
                 encoder,
                 &emitters,
@@ -2978,14 +3044,17 @@ impl WgpuCompositor {
                 cam_off.raw(),
                 dt,
                 (now_ms * 0.001) as f32,
-            )
+            );
+            if active > 0 {
+                self.record_compute_pass();
+            }
+            active
         } else {
             0
         };
         let total_particles_active = gpu_particles_active.saturating_add(sprite_particles_active);
 
         let mut draw_calls = 0usize;
-        self.submitted_draw_calls = 0;
         let mut sprite_draw_calls = 0usize;
         let mut post_slot_cursor = 0usize;
         let mut color_slot_cursor = 0usize;
@@ -3098,6 +3167,7 @@ impl WgpuCompositor {
                     draw_calls += 1;
                 }
             }
+            self.record_render_pass();
 
             match scene_slot_idx {
                 Some(s) => BgTexKey::Transient(s),
@@ -3152,7 +3222,7 @@ impl WgpuCompositor {
             let rc_pass = self
                 .radiance_cascades
                 .get_or_insert_with(|| RadianceCascadesPass::new(device, shader, TARGET_FORMAT));
-            self.reuse_static_gi = rc_pass.execute_with_scene(
+            let (reused, rc_passes) = rc_pass.execute_with_scene_counted(
                 device,
                 queue,
                 encoder,
@@ -3165,6 +3235,8 @@ impl WgpuCompositor {
                 logical.raw(),
                 settings.gi_intensity,
             );
+            self.reuse_static_gi = reused;
+            self.record_passes(rc_passes);
             self.rc_grid.cached = Some(grid);
             draw_calls += 1;
             scene_src_key = dst_key;
@@ -3265,6 +3337,8 @@ impl WgpuCompositor {
                 draw_calls += 1;
                 sprite_draw_calls += 1;
             }
+            drop(rpass);
+            self.record_render_pass();
         }
 
         // 13. Flush all staged post & plane-color uniform slots in ONE single write_buffer each!
@@ -6762,21 +6836,46 @@ impl WgpuCompositor {
         self.dmi_timelines.end_frame_prune();
     }
 
-    /// Submit what a long frame has recorded so far and go on in a new encoder. Metal takes 2048
-    /// unfinished command buffers, wgpu uses two per pass, and past that it blocks forever
-    fn submit_long_frame(
+    #[inline]
+    pub(super) fn record_render_pass(&mut self) {
+        self.unsubmitted_passes = self.unsubmitted_passes.saturating_add(1);
+    }
+
+    #[inline]
+    pub(super) fn record_compute_pass(&mut self) {
+        self.unsubmitted_passes = self.unsubmitted_passes.saturating_add(1);
+    }
+
+    #[inline]
+    pub(super) fn record_passes(&mut self, count: usize) {
+        self.unsubmitted_passes = self.unsubmitted_passes.saturating_add(count);
+    }
+
+    #[inline]
+    pub(super) fn should_submit_long_frame(&self) -> bool {
+        self.passes_per_submit > 0
+            && self.unsubmitted_passes > 0
+            && self.unsubmitted_passes >= self.passes_per_submit
+    }
+
+    /// Submit what a long frame has recorded so far and continue in a fresh encoder. Metal allows
+    /// 2048 unfinished command buffers per queue, wgpu uses two per render/compute pass via
+    /// `close_and_swap`, and exceeding the limit blocks indefinitely.
+    pub(super) fn submit_long_frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         post_slots: usize,
         color_slots: usize,
-        draw_calls: usize,
     ) {
-        if draw_calls - self.submitted_draw_calls < self.draw_calls_per_submit {
+        if !self.should_submit_long_frame() {
             return;
         }
-        self.submitted_draw_calls = draw_calls;
+        self.submitted_passes = self
+            .submitted_passes
+            .saturating_add(self.unsubmitted_passes);
+        self.unsubmitted_passes = 0;
         self.flush_uniform_slots(queue, post_slots, color_slots);
         let next = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("dmrun_long_frame"),
@@ -6784,15 +6883,32 @@ impl WgpuCompositor {
         queue.submit(Some(std::mem::replace(encoder, next).finish()));
     }
 
-    fn flush_uniform_slots(&self, queue: &wgpu::Queue, post_slots: usize, color_slots: usize) {
+    /// Incrementally upload only newly staged uniform slots `[flushed..end]` to `post_buf` and
+    /// `plane_color_buf` so chunked mid-frame submits perform O(N) total staging traffic rather
+    /// than O(K * N) prefix re-uploads.
+    fn flush_uniform_slots(&mut self, queue: &wgpu::Queue, post_slots: usize, color_slots: usize) {
         let stride = UNIFORM_SLOT_STRIDE as usize;
-        if post_slots > 0 {
-            let bytes = post_slots.min(self.post_capacity) * stride;
-            queue.write_buffer(&self.post_buf, 0, &self.post_staging[..bytes]);
+        if let Some(range) =
+            uniform_flush_slot_range(self.flushed_post_slots, post_slots, self.post_capacity)
+        {
+            queue.write_buffer(
+                &self.post_buf,
+                (range.start * stride) as u64,
+                &self.post_staging[range.start * stride..range.end * stride],
+            );
+            self.flushed_post_slots = post_slots;
         }
-        if color_slots > 0 {
-            let bytes = color_slots.min(self.plane_color_capacity) * stride;
-            queue.write_buffer(&self.plane_color_buf, 0, &self.plane_color_staging[..bytes]);
+        if let Some(range) = uniform_flush_slot_range(
+            self.flushed_color_slots,
+            color_slots,
+            self.plane_color_capacity,
+        ) {
+            queue.write_buffer(
+                &self.plane_color_buf,
+                (range.start * stride) as u64,
+                &self.plane_color_staging[range.start * stride..range.end * stride],
+            );
+            self.flushed_color_slots = color_slots;
         }
     }
 
@@ -6804,10 +6920,12 @@ impl WgpuCompositor {
     }
 
     /// Grow `post_buf` / `post_staging` mid-frame without corrupting already-recorded passes:
-    /// flush all already-staged prefix slots into the retiring `old_buf` via `queue.write_buffer`
-    /// (which WebGPU executes strictly before the upcoming `queue.submit`), keep `old_buf` alive
-    /// for the rest of the frame, allocate a 2× larger buffer, preserve `post_staging` contents,
-    /// and invalidate cached `post_buf` bind groups so subsequent passes bind the new buffer.
+    /// flush only the unflushed suffix `flushed_post_slots..flush_slots` into the retiring
+    /// `old_buf` via `queue.write_buffer` (which WebGPU executes strictly before the upcoming
+    /// `queue.submit`), keep `old_buf` alive for the rest of the frame, allocate a 2× larger
+    /// buffer, preserve `post_staging` contents, reset `flushed_post_slots = 0` so pre-growth
+    /// deferred offsets (`pending_composites`) are uploaded into `new_buf` on the next flush,
+    /// and invalidate cached `post_buf` bind groups so subsequent passes bind `new_buf`.
     fn ensure_post_capacity(
         &mut self,
         device: &wgpu::Device,
@@ -6822,10 +6940,15 @@ impl WgpuCompositor {
         if self.post_capacity >= max_slots {
             return;
         }
-        let flush_slots = staged_slots.min(self.post_capacity);
-        if flush_slots > 0 {
-            let flush_bytes = flush_slots * (UNIFORM_SLOT_STRIDE as usize);
-            queue.write_buffer(&self.post_buf, 0, &self.post_staging[..flush_bytes]);
+        if let Some(range) =
+            uniform_flush_slot_range(self.flushed_post_slots, staged_slots, self.post_capacity)
+        {
+            let stride = UNIFORM_SLOT_STRIDE as usize;
+            queue.write_buffer(
+                &self.post_buf,
+                (range.start * stride) as u64,
+                &self.post_staging[range.start * stride..range.end * stride],
+            );
         }
         let new_cap = needed_slots
             .next_power_of_two()
@@ -6842,13 +6965,14 @@ impl WgpuCompositor {
         let old_buf = std::mem::replace(&mut self.post_buf, new_buf);
         self.frame_retired_buffers.push(old_buf);
         self.post_capacity = new_cap;
+        self.flushed_post_slots = 0;
         self.post_staging.resize(new_bytes, 0);
         self.cached_post_bgs.clear();
         self.cached_post_linear_bgs.clear();
     }
 
-    /// Grow `plane_color_buf` / `plane_color_staging` mid-frame using the same retired-prefix
-    /// flush invariant as [`Self::ensure_post_capacity`].
+    /// Grow `plane_color_buf` / `plane_color_staging` mid-frame using the same incremental
+    /// retired-suffix flush and reset invariant as [`Self::ensure_post_capacity`].
     fn ensure_plane_color_capacity(
         &mut self,
         device: &wgpu::Device,
@@ -6863,13 +6987,16 @@ impl WgpuCompositor {
         if self.plane_color_capacity >= max_slots {
             return;
         }
-        let flush_slots = staged_slots.min(self.plane_color_capacity);
-        if flush_slots > 0 {
-            let flush_bytes = flush_slots * (UNIFORM_SLOT_STRIDE as usize);
+        if let Some(range) = uniform_flush_slot_range(
+            self.flushed_color_slots,
+            staged_slots,
+            self.plane_color_capacity,
+        ) {
+            let stride = UNIFORM_SLOT_STRIDE as usize;
             queue.write_buffer(
                 &self.plane_color_buf,
-                0,
-                &self.plane_color_staging[..flush_bytes],
+                (range.start * stride) as u64,
+                &self.plane_color_staging[range.start * stride..range.end * stride],
             );
         }
         let new_cap = needed_slots
@@ -6887,6 +7014,7 @@ impl WgpuCompositor {
         let old_buf = std::mem::replace(&mut self.plane_color_buf, new_buf);
         self.frame_retired_buffers.push(old_buf);
         self.plane_color_capacity = new_cap;
+        self.flushed_color_slots = 0;
         self.plane_color_staging.resize(new_bytes, 0);
         self.cached_plane_color_bgs.clear();
         self.cached_color_filter_bgs.clear();
@@ -7383,7 +7511,9 @@ impl WgpuCompositor {
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, bg, &[offset]);
         pass.draw(0..4, 0..1);
+        drop(pass);
         *draws += 1;
+        self.record_render_pass();
     }
 
     fn ensure_post_bg(&mut self, device: &wgpu::Device, src: BgTexKey, aux: BgTexKey) {
@@ -7907,7 +8037,9 @@ impl WgpuCompositor {
                 rpass.set_pipeline(fog_vis_pipe);
                 rpass.set_bind_group(0, bg_mask, &[offset]);
                 rpass.draw(0..4, 0..1);
+                drop(rpass);
                 *draw_calls += 1;
+                self.record_render_pass();
                 self.fog_vis_cache_key = Some(vis_cache_key);
             }
         }
@@ -7938,7 +8070,9 @@ impl WgpuCompositor {
         rpass.set_pipeline(fog_comp_pipe);
         rpass.set_bind_group(0, bg_comp, &[offset]);
         rpass.draw(0..4, 0..1);
+        drop(rpass);
         *draw_calls += 1;
+        self.record_render_pass();
         true
     }
 
@@ -14955,10 +15089,14 @@ mod tests {
         view.pipeline = true;
         let mut camera = CameraFollow::new(false);
         camera.on_view(&view, 0.0);
-        let render = |draw_calls_per_submit| {
+        let render = |passes_per_submit| {
             let (device, queue) = (&gpu.device, &gpu.queue);
             let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
-            comp.draw_calls_per_submit = draw_calls_per_submit;
+            assert_eq!(
+                comp.passes_per_submit,
+                default_passes_per_submit_for_backend(&gpu.info.backend)
+            );
+            comp.passes_per_submit = passes_per_submit;
             let assets = AssetManager::new(16);
             assets.insert_sheet(make_solid_sheet("white.dmi", 32, 32, [255, 255, 255, 255]));
             let settings = RenderSettings::default();
@@ -14995,16 +15133,737 @@ mod tests {
             );
             queue.submit(Some(enc.finish()));
             (
-                comp.submitted_draw_calls,
+                comp.submitted_passes,
                 readback_texture_rgba(device, queue, &surface.texture, 96, 96),
             )
         };
         let (split_at, whole) = render(usize::MAX);
         assert_eq!(split_at, 0);
+        let (zero_split, zero_px) = render(0);
+        assert_eq!(zero_split, 0, "passes_per_submit == 0 must not submit empty encoders");
+        assert!(whole == zero_px, "zero threshold must match single submit");
         let (split_at, parts) = render(1);
         assert!(split_at > 0);
         assert!(whole.iter().any(|&byte| byte != whole[0]));
         assert!(whole == parts, "splitting a frame changed its pixels");
+    }
+
+    #[test]
+    fn long_frames_split_matches_single_with_ring_growth_relays_and_star_targets() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let mut atoms = Vec::with_capacity(620);
+        // Plane -2 (`early_target`, non-star visible plane referenced by plane 10): renders into
+        // its own dedicated slot and queues into `pending_composites` BEFORE plane 0 grows both
+        // uniform rings and submits mid-frame chunks!
+        atoms.push(AtomRow {
+            id: 1,
+            x: 1,
+            y: 1,
+            rank: 0,
+            name: "early_tile".into(),
+            app: Arc::new(App {
+                i: Some("blue.dmi".into()),
+                p: Some(-2),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        // Plane 0: green floor at center (1, 1) + 600 sprites with chained `color -> color`
+        // (straight-alpha intermediate) and 4 `outline` filters to exceed BOTH
+        // INITIAL_PLANE_COLOR_SLOTS (1024) and INITIAL_POST_SLOTS (2048).
+        atoms.push(make_tile_atom(2, 1, 1, "floor.dmi", None));
+        let tint_a = AppearanceFilter {
+            filter_type: Some("color".into()),
+            color: Some(WireColor::Matrix(
+                [
+                    0.8, 0.2, 0.0, 0.0,
+                    0.0, 0.9, 0.1, 0.0,
+                    0.1, 0.0, 0.9, 0.0,
+                    0.0, 0.0, 0.0, 1.0,
+                    0.0, 0.0, 0.0, 0.0,
+                ]
+                .into_iter()
+                .map(crate::protocol::WireColorEntry::Num)
+                .collect(),
+            )),
+            ..Default::default()
+        };
+        let tint_b = AppearanceFilter {
+            filter_type: Some("color".into()),
+            color: Some(WireColor::Matrix(
+                [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 0.75, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0,
+                    0.05, 0.0, 0.0, 0.0,
+                ]
+                .into_iter()
+                .map(crate::protocol::WireColorEntry::Num)
+                .collect(),
+            )),
+            ..Default::default()
+        };
+        let outline_filter = AppearanceFilter {
+            filter_type: Some("outline".into()),
+            size: Some(1.0),
+            color: Some(WireColor::Hex("#ff6600".into())),
+            ..Default::default()
+        };
+        let heavy_filters = vec![
+            tint_a,
+            tint_b,
+            outline_filter.clone(),
+            outline_filter.clone(),
+            outline_filter.clone(),
+            outline_filter,
+        ];
+        for idx in 0..600u64 {
+            atoms.push(AtomRow {
+                id: 100 + idx,
+                x: 0,
+                y: 0,
+                rank: 0,
+                name: format!("heavy_{idx}").into(),
+                app: Arc::new(App {
+                    i: Some("white.dmi".into()),
+                    p: Some(0),
+                    l: Some(3.0),
+                    a: Some(200.0),
+                    filters: Some(heavy_filters.clone()),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            });
+        }
+        // Plane 5 (`*backdrop_star`): star-target plane consumed via render_source relay on plane 10.
+        atoms.push(AtomRow {
+            id: 900,
+            x: 2,
+            y: 0,
+            rank: 0,
+            name: "star_producer".into(),
+            app: Arc::new(App {
+                i: Some("blue.dmi".into()),
+                p: Some(5),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        // Plane 10: relays both `early_target` (shifted) and `*backdrop_star` + hosts a `*` sprite
+        // target producer/consumer pair.
+        atoms.push(AtomRow {
+            id: 910,
+            x: 0,
+            y: 2,
+            rank: 0,
+            name: "relay_early".into(),
+            app: Arc::new(App {
+                rs: Some("early_target".into()),
+                p: Some(10),
+                l: Some(2.0),
+                a: Some(160.0),
+                x: Some(4.0),
+                y: Some(-4.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        atoms.push(AtomRow {
+            id: 911,
+            x: 2,
+            y: 0,
+            rank: 0,
+            name: "relay_star".into(),
+            app: Arc::new(App {
+                rs: Some("*backdrop_star".into()),
+                p: Some(10),
+                l: Some(3.0),
+                a: Some(220.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        atoms.push(AtomRow {
+            id: 912,
+            x: 2,
+            y: 1,
+            rank: 0,
+            name: "sprite_star_prod".into(),
+            app: Arc::new(App {
+                i: Some("white.dmi".into()),
+                rt: Some("*sprite_star_mask".into()),
+                p: Some(10),
+                l: Some(4.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        atoms.push(AtomRow {
+            id: 913,
+            x: 2,
+            y: 1,
+            rank: 0,
+            name: "sprite_star_cons".into(),
+            app: Arc::new(App {
+                i: Some("floor.dmi".into()),
+                p: Some(10),
+                l: Some(5.0),
+                filters: Some(vec![AppearanceFilter {
+                    filter_type: Some("alpha".into()),
+                    render_source: Some("*sprite_star_mask".into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        // Plane 15 (lighting, BLEND_MULTIPLY) & Plane 16 (`*emissive_mask`).
+        atoms.push(AtomRow {
+            id: 920,
+            x: 1,
+            y: 1,
+            rank: 0,
+            name: "light_center".into(),
+            app: Arc::new(App {
+                i: Some("white.dmi".into()),
+                p: Some(15),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        atoms.push(AtomRow {
+            id: 921,
+            x: 2,
+            y: 2,
+            rank: 0,
+            name: "emissive_corner".into(),
+            app: Arc::new(App {
+                i: Some("white.dmi".into()),
+                p: Some(16),
+                l: Some(2.0),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        let mut view = make_3x3_view(atoms);
+        view.pipeline = true;
+        view.screen = vec![
+            test_master(App {
+                p: Some(-2),
+                rt: Some("early_target".into()),
+                a: Some(200.0),
+                ..Default::default()
+            }),
+            test_master(App {
+                p: Some(5),
+                rt: Some("*backdrop_star".into()),
+                ..Default::default()
+            }),
+            test_master(App {
+                p: Some(16),
+                rt: Some("*emissive_mask".into()),
+                ..Default::default()
+            }),
+            test_master(App {
+                p: Some(15),
+                b: Some(4),
+                c: Some(WireColor::Hex("#f0fff0".into())),
+                filters: Some(vec![AppearanceFilter {
+                    filter_type: Some("alpha".into()),
+                    render_source: Some("*emissive_mask".into()),
+                    flags: Some(1),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+        ];
+
+        let mut camera = CameraFollow::new(false);
+        camera.on_view(&view, 0.0);
+
+        let render = |passes_per_submit| {
+            let (device, queue) = (&gpu.device, &gpu.queue);
+            let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+            comp.passes_per_submit = passes_per_submit;
+            let assets = AssetManager::new(16);
+            assets.insert_sheet(make_solid_sheet("floor.dmi", 32, 32, [60, 220, 80, 255]));
+            assets.insert_sheet(make_solid_sheet("white.dmi", 32, 32, [255, 255, 255, 255]));
+            assets.insert_sheet(make_solid_sheet("blue.dmi", 32, 32, [40, 120, 255, 255]));
+            let settings = RenderSettings::default();
+            let surface = create_offscreen_target(
+                device,
+                "test_ring_growth_split",
+                96,
+                96,
+                gpu.supports_view_formats,
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            comp.render_scene_with_extras(
+                device,
+                queue,
+                &mut enc,
+                Some(&view),
+                &camera,
+                &assets,
+                &settings,
+                DpiScale::new(1.0),
+                0.0,
+                0.0,
+                None,
+            );
+            comp.present_to_surface_view(
+                device,
+                queue,
+                &mut enc,
+                &surface.view,
+                TARGET_FORMAT,
+                [96, 96],
+                wgpu::Color::BLACK,
+                &settings,
+            );
+            queue.submit(Some(enc.finish()));
+            assert!(
+                comp.post_capacity > INITIAL_POST_SLOTS,
+                "expected post_buf growth, got capacity {}",
+                comp.post_capacity
+            );
+            assert!(
+                comp.plane_color_capacity > INITIAL_PLANE_COLOR_SLOTS,
+                "expected plane_color_buf growth, got capacity {}",
+                comp.plane_color_capacity
+            );
+            assert!(comp.flushed_post_slots > INITIAL_POST_SLOTS);
+            assert!(comp.flushed_color_slots > INITIAL_PLANE_COLOR_SLOTS);
+            (
+                comp.submitted_passes,
+                readback_texture_rgba(device, queue, &surface.texture, 96, 96),
+            )
+        };
+
+        let (single_submits, whole) = render(usize::MAX);
+        assert_eq!(single_submits, 0);
+        let (split_submits, parts) = render(64);
+        assert!(
+            split_submits > 2000,
+            "expected many passes split across mid-frame submits, got {split_submits}"
+        );
+        // Verify the lit green center tile (1, 1) and relayed `*backdrop_star` tile (2, 0) actually
+        // rendered non-black pixels (not silently culled or zeroed by buffer growth).
+        let center_px = &whole[((48 * 96) + 48) * 4..((48 * 96) + 48) * 4 + 4];
+        assert!(
+            center_px[1] >= 180 && center_px[3] == 255,
+            "lit center green floor must render brightly, got {center_px:?}"
+        );
+        assert!(whole.iter().any(|&b| b != whole[0]));
+        assert!(
+            whole == parts,
+            "mid-frame splitting with uniform ring growth + relays + star targets diverged from single submit"
+        );
+    }
+
+    #[test]
+    fn incremental_uniform_flush_tracks_ranges_growth_and_ceiling_clamping() {
+        // 1. Pure range/offset unit verification.
+        assert_eq!(uniform_flush_slot_range(0, 0, 2048), None);
+        assert_eq!(uniform_flush_slot_range(0, 100, 2048), Some(0..100));
+        assert_eq!(uniform_flush_slot_range(100, 100, 2048), None);
+        assert_eq!(uniform_flush_slot_range(100, 250, 2048), Some(100..250));
+        assert_eq!(uniform_flush_slot_range(250, 2048, 2048), Some(250..2048));
+        assert_eq!(uniform_flush_slot_range(2048, 2048, 2048), None);
+        // Hard ceiling clamp: re-upload strictly the single tail slot `capacity - 1`.
+        assert_eq!(uniform_flush_slot_range(2048, 2049, 2048), Some(2047..2048));
+        assert_eq!(uniform_flush_slot_range(2049, 2049, 2048), None);
+        assert_eq!(uniform_flush_slot_range(2049, 2055, 2048), Some(2047..2048));
+        // Jumping across the ceiling in a single chunk uploads `[flushed..capacity]`.
+        assert_eq!(uniform_flush_slot_range(500, 2055, 2048), Some(500..2048));
+        // Degenerate capacities.
+        assert_eq!(uniform_flush_slot_range(0, 5, 0), None);
+        assert_eq!(uniform_flush_slot_range(0, 1, 1), Some(0..1));
+        assert_eq!(uniform_flush_slot_range(1, 2, 1), Some(0..1));
+        assert_eq!(uniform_flush_slot_range(2, 2, 1), None);
+
+        // 2. Live GPU test verifying incremental flush across a chunk submit AND mid-frame grow.
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 16, 16);
+        comp.ensure_plane_targets(device, 6);
+
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let _clr = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_inc_seed_white"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &comp.plane_targets[0].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+
+        // Chunk 1: stage slot 0 (pure red), draw to target[1], flush ONLY 0..1, and submit!
+        let mut color_cursor = 0usize;
+        let red_cm = ColorMatrixGpu {
+            cm0: [1.0, 0.0, 0.0, 0.0],
+            cm1: [0.0; 4],
+            cm2: [0.0; 4],
+            cm3: [0.0, 0.0, 0.0, 1.0],
+            cm_offset: [0.0; 4],
+        };
+        let red_off =
+            comp.stage_plane_color_slot(device, queue, &mut color_cursor, red_cm, false, false);
+        comp.ensure_plane_color_bg(device, BgTexKey::PlaneTarget(0));
+        {
+            let bg = &comp.cached_plane_color_bgs[&BgTexKey::PlaneTarget(0)];
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_inc_chunk1_red"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &comp.plane_targets[1].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&comp.plane_color_pipeline);
+            rpass.set_bind_group(0, bg, &[red_off]);
+            rpass.draw(0..4, 0..1);
+        }
+        comp.flush_uniform_slots(queue, 0, color_cursor);
+        assert_eq!(comp.flushed_color_slots, 1);
+        assert_eq!(comp.flushed_post_slots, 0);
+        queue.submit(Some(enc.finish()));
+
+        // Chunk 2: stage slot 1 (pure green) on the SAME old buffer, record pass to target[2],
+        // then stage past INITIAL_PLANE_COLOR_SLOTS so `ensure_plane_color_capacity` flushes ONLY
+        // the incremental suffix `1..INITIAL_PLANE_COLOR_SLOTS` to old_buf and resets flushed to 0.
+        let mut enc2 = device.create_command_encoder(&Default::default());
+        let green_cm = ColorMatrixGpu {
+            cm0: [0.0; 4],
+            cm1: [0.0, 1.0, 0.0, 0.0],
+            cm2: [0.0; 4],
+            cm3: [0.0, 0.0, 0.0, 1.0],
+            cm_offset: [0.0; 4],
+        };
+        let green_off =
+            comp.stage_plane_color_slot(device, queue, &mut color_cursor, green_cm, false, false);
+        assert_eq!(green_off, UNIFORM_SLOT_STRIDE as u32);
+        comp.ensure_plane_color_bg(device, BgTexKey::PlaneTarget(0));
+        {
+            let bg = &comp.cached_plane_color_bgs[&BgTexKey::PlaneTarget(0)];
+            let mut rpass = enc2.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_inc_chunk2_green_pre_grow"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &comp.plane_targets[2].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&comp.plane_color_pipeline);
+            rpass.set_bind_group(0, bg, &[green_off]);
+            rpass.draw(0..4, 0..1);
+        }
+
+        // Trigger growth of `plane_color_buf`.
+        let blue_cm = ColorMatrixGpu {
+            cm0: [0.0; 4],
+            cm1: [0.0; 4],
+            cm2: [0.0, 0.0, 1.0, 0.0],
+            cm3: [0.0, 0.0, 0.0, 1.0],
+            cm_offset: [0.0; 4],
+        };
+        let mut blue_off = 0u32;
+        while color_cursor <= INITIAL_PLANE_COLOR_SLOTS {
+            blue_off = comp.stage_plane_color_slot(
+                device,
+                queue,
+                &mut color_cursor,
+                blue_cm,
+                false,
+                false,
+            );
+        }
+        assert!(comp.plane_color_capacity > INITIAL_PLANE_COLOR_SLOTS);
+        assert_eq!(
+            comp.flushed_color_slots, 0,
+            "swapping in grown buffer must reset flushed_color_slots to 0"
+        );
+
+        // Draw BOTH pre-growth `red_off` (deferred-offset invariant!) and post-growth `blue_off`
+        // using the NEW grown buffer.
+        comp.ensure_plane_color_bg(device, BgTexKey::PlaneTarget(0));
+        {
+            let bg = &comp.cached_plane_color_bgs[&BgTexKey::PlaneTarget(0)];
+            let mut rpass = enc2.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_inc_chunk2_deferred_red_on_new_buf"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &comp.plane_targets[3].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&comp.plane_color_pipeline);
+            rpass.set_bind_group(0, bg, &[red_off]);
+            rpass.draw(0..4, 0..1);
+        }
+        {
+            let bg = &comp.cached_plane_color_bgs[&BgTexKey::PlaneTarget(0)];
+            let mut rpass = enc2.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_inc_chunk2_blue_post_grow"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &comp.plane_targets[4].view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&comp.plane_color_pipeline);
+            rpass.set_bind_group(0, bg, &[blue_off]);
+            rpass.draw(0..4, 0..1);
+        }
+        comp.flush_uniform_slots(queue, 0, color_cursor);
+        assert_eq!(comp.flushed_color_slots, color_cursor);
+        queue.submit(Some(enc2.finish()));
+
+        assert_eq!(
+            &readback_texture_rgba(device, queue, &comp.plane_targets[1]._texture, 16, 16)[..4],
+            &[255, 0, 0, 255],
+            "chunk 1 pre-grow slot 0 must read pure red"
+        );
+        assert_eq!(
+            &readback_texture_rgba(device, queue, &comp.plane_targets[2]._texture, 16, 16)[..4],
+            &[0, 255, 0, 255],
+            "chunk 2 pre-grow slot 1 flushed incrementally into retired buffer must read pure green"
+        );
+        assert_eq!(
+            &readback_texture_rgba(device, queue, &comp.plane_targets[3]._texture, 16, 16)[..4],
+            &[255, 0, 0, 255],
+            "deferred pre-growth offset 0 bound against grown buffer must read pure red"
+        );
+        assert_eq!(
+            &readback_texture_rgba(device, queue, &comp.plane_targets[4]._texture, 16, 16)[..4],
+            &[0, 0, 255, 255],
+            "post-grow slot on grown buffer must read pure blue"
+        );
+    }
+
+    #[test]
+    fn pass_based_submit_counts_empty_group_clears_and_gates_chunking_to_metal() {
+        // 1. Default chunking policy is gated strictly to Metal.
+        assert_eq!(
+            default_passes_per_submit_for_backend("Metal"),
+            MAX_PASSES_PER_SUBMIT
+        );
+        assert_eq!(default_passes_per_submit_for_backend("DX12"), usize::MAX);
+        assert_eq!(default_passes_per_submit_for_backend("Vulkan"), usize::MAX);
+        assert_eq!(default_passes_per_submit_for_backend("OpenGL"), usize::MAX);
+
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+
+        // 2. Zero-draw empty groups with unresolved alpha masks still open
+        //    `dmrun_ss13_empty_group_clear` render passes; pass-based counting MUST track and
+        //    chunk them so Metal cannot deadlock even when `draw_calls == 0`.
+        let empty_group_atoms: Vec<AtomRow> = (0..20u64)
+            .map(|idx| AtomRow {
+                id: 500 + idx,
+                x: (idx % 3) as i32,
+                y: (idx / 3 % 3) as i32,
+                rank: 0,
+                name: format!("unstreamed_{idx}").into(),
+                app: Arc::new(App {
+                    i: Some("unstreamed_missing.dmi".into()),
+                    p: Some(0),
+                    l: Some(2.0),
+                    filters: Some(vec![AppearanceFilter {
+                        filter_type: Some("alpha".into()),
+                        render_source: Some("*unresolved_mask".into()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            })
+            .collect();
+        let mut empty_view = make_3x3_view(empty_group_atoms);
+        empty_view.pipeline = true;
+        let mut cam = CameraFollow::new(false);
+        cam.on_view(&empty_view, 0.0);
+        let assets = AssetManager::new(16);
+        let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        comp.passes_per_submit = 4;
+        let mut enc = device.create_command_encoder(&Default::default());
+        comp.render_scene_with_extras(
+            device,
+            queue,
+            &mut enc,
+            Some(&empty_view),
+            &cam,
+            &assets,
+            &RenderSettings::default(),
+            DpiScale::new(1.0),
+            0.0,
+            0.0,
+            None,
+        );
+        queue.submit(Some(enc.finish()));
+        assert_eq!(
+            comp.telemetry.draw_calls, 0,
+            "unstreamed empty alpha-masked groups must emit 0 draw calls"
+        );
+        assert!(
+            comp.submitted_passes >= 16,
+            "20 empty-group clear passes at threshold 4 must trigger mid-frame submits, got {}",
+            comp.submitted_passes
+        );
+
+        // 3. Conversely, a single coalesced render pass containing many blend-bucket draw calls
+        //    must count as 1 pass and NOT trigger spurious mid-frame submits.
+        assets.insert_sheet(make_solid_sheet("white.dmi", 32, 32, [255, 255, 255, 255]));
+        let blend_modes = [0u8, 2, 4, 2, 0, 4];
+        let coalesced_atoms: Vec<AtomRow> = (0..24u64)
+            .map(|idx| AtomRow {
+                id: 700 + idx,
+                x: (idx % 3) as i32,
+                y: (idx / 3 % 3) as i32,
+                rank: 0,
+                name: format!("blend_{idx}").into(),
+                app: Arc::new(App {
+                    i: Some("white.dmi".into()),
+                    p: Some(0),
+                    l: Some(2.0 + idx as f32 * 0.01),
+                    b: Some(blend_modes[idx as usize % blend_modes.len()]),
+                    ..Default::default()
+                }),
+                glide: None,
+                loc: None,
+                anchor_x: None,
+                anchor_y: None,
+                loc_mouse: None,
+                loc_plane: None,
+            })
+            .collect();
+        let mut coalesced_view = make_3x3_view(coalesced_atoms);
+        coalesced_view.pipeline = true;
+        let mut cam2 = CameraFollow::new(false);
+        cam2.on_view(&coalesced_view, 0.0);
+        let mut comp2 = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+        comp2.passes_per_submit = 4;
+        let mut enc2 = device.create_command_encoder(&Default::default());
+        comp2.render_scene_with_extras(
+            device,
+            queue,
+            &mut enc2,
+            Some(&coalesced_view),
+            &cam2,
+            &assets,
+            &RenderSettings::default(),
+            DpiScale::new(1.0),
+            0.0,
+            0.0,
+            None,
+        );
+        queue.submit(Some(enc2.finish()));
+        assert!(
+            comp2.telemetry.draw_calls >= 16,
+            "expected >=16 draw calls across blend-bucket switches, got {}",
+            comp2.telemetry.draw_calls
+        );
+        assert_eq!(
+            comp2.submitted_passes, 0,
+            "single coalesced render pass must NOT trigger spurious mid-frame submits"
+        );
+        assert_eq!(
+            comp2.unsubmitted_passes, 1,
+            "single coalesced world plane pass must count as exactly 1 pass"
+        );
     }
 
     #[test]

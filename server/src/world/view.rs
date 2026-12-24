@@ -440,7 +440,7 @@ pub struct QueryBox {
 }
 
 impl QueryBox {
-    const MAX_SIDE: i32 = 255;
+    pub(crate) const MAX_SIDE: i32 = 255;
     const MAX_TILES: i32 = 71 * 71;
 
     pub fn around(rx: i32, ry: i32) -> Self {
@@ -448,7 +448,7 @@ impl QueryBox {
     }
 
     /// An even size has its extra tile in the west and south. Too many tiles shorten the longer side.
-    fn sized(w: i32, h: i32) -> Self {
+    pub(crate) fn sized(w: i32, h: i32) -> Self {
         if w <= 0 || h <= 0 {
             return Self { west: 0, east: -1, south: 0, north: -1 };
         }
@@ -2765,7 +2765,9 @@ impl Vm {
                 }
                 start = end;
             }
-            vis[idx(rx, ry)] = 1;
+            if !area.is_empty() {
+                vis[idx(rx, ry)] = 1;
+            }
             // Opaque tiles between seen ones: walls (both sides seen) and corners.
             let g = |x: i32, y: i32| x >= 0 && y >= 0 && x < pw && y < ph && vis[idx(x, y)] != 0;
             let opaque = |x: i32, y: i32| x >= 0 && y >= 0 && x < pw && y < ph && clear[idx(x, y)] == 0;
@@ -2796,9 +2798,30 @@ impl Vm {
     /// view()/range() contents: `los` limits turfs to the line of sight
     /// (view, viewers, hearers), as opposed to range().
     pub fn atoms_in_view(&self, center: ObjId, area: QueryBox, by_column: bool, exclude_center: bool, los: bool) -> Vec<ObjId> {
+        self.atoms_in_view_with_contents(center, area, by_column, exclude_center, los, true)
+    }
+
+    pub(crate) fn atoms_in_view_with_contents(
+        &self,
+        center: ObjId,
+        area: QueryBox,
+        by_column: bool,
+        exclude_center: bool,
+        los: bool,
+        include_contents: bool,
+    ) -> Vec<ObjId> {
         let Some(origin) = self.obj(center) else { return Vec::new() };
+        if origin.kind == Kind::Area {
+            if !include_contents {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(origin.contents.len() + 1);
+            out.push(center);
+            out.extend(self.atom_contents(center));
+            return out;
+        }
         let mut out = Vec::new();
-        if !exclude_center && origin.kind != Kind::Turf {
+        if include_contents && !exclude_center && origin.kind != Kind::Turf {
             origin.contents.extend_into(&mut out);
         }
         let loc = origin.loc;
@@ -2811,7 +2834,7 @@ impl Vm {
             return out;
         }
         let Some((cx, cy, cz)) = self.coords(center) else {
-            if !exclude_center { out.push(center); }
+            if include_contents && !exclude_center { out.push(center); }
             return out;
         };
         // The west and south sides are never the shorter ones.

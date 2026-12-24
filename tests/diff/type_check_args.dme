@@ -10,8 +10,16 @@
 /datum/d
 /datum/d/e
 
+var/SE = 0
+/proc/side(v)
+	SE++
+	return v
+
 /proc/show(list/L)
 	return "[L.len]:[jointext(L, ",")]"
+
+/proc/check_ispath_args()
+	return ispath(/list, args)
 
 /world/New()
 	var/obj/a/A = new
@@ -28,11 +36,69 @@
 	world.log << "isarea [isarea(R)] [isarea(R, R)] [isarea(R, T)]"
 	world.log << "isloc [isloc(A)] [isloc(A, M, T, R)] [isloc(A, n)] [isloc(A, D)]"
 	world.log << "ismovable [ismovable(A)] [ismovable(A, M)] [ismovable(A, T)]"
+
+	// Short-circuiting multi-argument predicates: later args must not evaluate on earlier failure.
+	var/obj/N = null
+	world.log << "sc_null [ismob(N, N.loc)] [isobj(N, N.loc)] [isturf(N, N.loc)] [isarea(N, N.loc)] [isloc(N, N.loc)] [ismovable(N, N.loc)]"
+	SE = 0
+	var/r1 = ismob(A, side(M))
+	var/s1 = SE
+	SE = 0
+	var/r2 = ismob(M, side(A))
+	var/s2 = SE
+	SE = 0
+	var/r3 = ismob(M, A, side(M))
+	var/s3 = SE
+	SE = 0
+	var/r4 = ismob(M, M, side(M))
+	var/s4 = SE
+	world.log << "sc_mob [r1]/[s1] [r2]/[s2] [r3]/[s3] [r4]/[s4]"
+	SE = 0
+	var/ro = isobj(M, side(A))
+	var/so = SE
+	SE = 0
+	var/rt = isturf(A, side(T))
+	var/st = SE
+	SE = 0
+	var/ra = isarea(T, side(R))
+	var/sa = SE
+	SE = 0
+	var/rl = isloc(n, side(A))
+	var/sl = SE
+	SE = 0
+	var/rm = ismovable(T, side(A))
+	var/sm = SE
+	SE = 0
+	var/rm2 = ismovable(A, M, side(A))
+	var/sm2 = SE
+	world.log << "sc_other [ro]/[so] [rt]/[st] [ra]/[sa] [rl]/[sl] [rm]/[sm] [rm2]/[sm2]"
+
 	world.log << "ispath [ispath(path)] [ispath(path, n)] [ispath(path, /obj)] [ispath(path, A)] [ispath(path, B)] [ispath(path, "/obj")]"
 	world.log << "ispath [ispath(n)] [ispath(n, n)] [ispath(A)] [ispath(A, /obj)] [ispath(A, n)]"
+
+	// ispath(path, instance) for lists, alists, appearance, images, filters, and non-datum refs.
+	var/image/IMG = image(null)
+	var/image/MA = new /mutable_appearance
+	var/F = filter(type="alpha")
+	var/V = vector(1, 2)
+	var/PL = pixloc(T)
+	var/SF = new /savefile
+	var/C = callee
+	var/MX = matrix()
+	var/EX = EXCEPTION("x")
+	world.log << "ispath_lists [ispath(/list, list())] [ispath(/alist, alist())] [ispath(/list, alist())] [ispath(/alist, list())] [ispath(/datum, list())] [ispath(/list, A.filters)] [ispath(/list, A.contents)] [ispath(/list, A.overlays)] [ispath(/list, A.underlays)] [ispath(/list, A.vis_contents)] [ispath(/list, A.vars)] [ispath(/list, A.verbs)] [check_ispath_args()]"
+	world.log << "ispath_app [ispath(/image, A.appearance)] [ispath(/mutable_appearance, A.appearance)] [ispath(/datum, A.appearance)] [ispath(/atom, A.appearance)]"
+	world.log << "ispath_img [ispath(/image, IMG)] [ispath(/mutable_appearance, IMG)] [ispath(/image, MA)] [ispath(/mutable_appearance, MA)]"
+	world.log << "ispath_other [ispath(text2path("/world"), world)] [ispath(/dm_filter, F)] [ispath(/datum, F)] [ispath(/vector, V)] [ispath(/pixloc, PL)] [ispath(/savefile, SF)] [ispath(/callee, C)] [ispath(/matrix, MX)] [ispath(/exception, EX)]"
+
 	world.log << "typesof [show(typesof(A))] [show(typesof(B))] [show(typesof(D))] [show(typesof(M))]"
 	world.log << "typesof [show(typesof(A, B, /obj/a/b))] [show(typesof(A, n, 5, "x", M))]"
 	world.log << "typesof [show(typesof(n))] [show(typesof(list(A)))] [show(typesof(world))] [show(typesof(matrix()))]"
+	world.log << "typesof_inst app=[show(typesof(A.appearance))] img=[show(typesof(IMG))] ma=[show(typesof(MA))] f=[show(typesof(F))]"
+	world.log << "typesof_nondatum v=[show(typesof(V))] pl=[show(typesof(PL))] sf=[show(typesof(SF))] c=[show(typesof(C))] l=[show(typesof(list()))] al=[show(typesof(alist()))]"
+	world.log << "typesof_paths v=[show(typesof(/vector))] pl=[show(typesof(/pixloc))] sf=[show(typesof(/savefile))] c=[show(typesof(/callee))] cl=[show(typesof(/client))] l=[show(typesof(/list))] al=[show(typesof(/alist))] dmf=[show(typesof(/dm_filter))]"
+	world.log << "typesof_text w=[show(typesof("/world"))] v=[show(typesof("/vector"))] cl=[show(typesof("/client"))] l=[show(typesof("/list"))] dmf=[show(typesof("/dm_filter"))]"
+
 	del(A)
 	world.log << "deleted [show(typesof(A))] [isobj(A)] [isobj(B, A)]"
 	del world

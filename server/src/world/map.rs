@@ -404,11 +404,31 @@ impl Vm {
     }
 
     fn apply_map_vars(&mut self, id: ObjId, vars: &[(String, String)]) {
+        let (is_atom, is_atom_or_img) = self.obj(id).map_or((false, false), |o| {
+            let atom = o.kind.is_atom();
+            (atom, atom || self.has_type_flag(o.ty, crate::interp::tflags::IMAGE))
+        });
         for (k, raw) in vars {
             match literal_value(self, raw) {
                 Some(v) => {
                     let sym = self.intern(k.as_str());
-                    let v = self.stored_var(id, sym, v);
+                    if sym == sym::DIR && is_atom_or_img {
+                        let dir = v.as_num().unwrap_or_default() as u8;
+                        let same = self.obj(id).is_some_and(|o| {
+                            matches!(o.vars.get_sym(sym), Some(Value::Num(n)) if *n == f32::from(dir))
+                        });
+                        if is_atom && (dir == 0 || same) {
+                            continue;
+                        }
+                        self.obj_mut(id).unwrap().dir_mode.set_overridden(dir != 0);
+                        self.gc_assign_own_sym(id, sym, Value::Num(f32::from(dir)));
+                        continue;
+                    }
+                    let v = if sym == sym::TRANSFORM && is_atom_or_img {
+                        self.stored_transform(v).unwrap_or(Value::Null)
+                    } else {
+                        self.stored_var(id, sym, v)
+                    };
                     self.gc_retain(&v);
                     let is_light = crate::interp::VarStore::is_light_sym(sym);
                     let (old, is_atom) = {
@@ -445,7 +465,18 @@ impl Vm {
 
     /// Setting world.maxx/maxy/maxz cuts the map or grows it with `world.turf` turfs.
     pub fn resize_world(&mut self, which: &str, n: i32) -> RtResult<()> {
-        self.cut_tiles(which, n)?;
+        let cur = match which {
+            "maxx" => self.maxx,
+            "maxy" => self.maxy,
+            _ => self.maxz,
+        };
+        if self.resizing_world {
+            if n == cur {
+                return Ok(());
+            }
+            return err("cannot resize world while shrinking");
+        }
+        self.cut_tiles(which, n);
         let (old_x, old_y, old_z) = (self.maxx, self.maxy, self.maxz);
         match which {
             "maxx" => self.maxx = n,
@@ -476,7 +507,7 @@ impl Vm {
             }
         }
         if !created.is_empty() {
-            self.opacity_rev = self.opacity_rev.wrapping_add(1);
+            self.opacity_rev = self.opacity_rev.wrapping_add(1).max(1);
             if !self.non_default_bounds.is_empty() {
                 let bound_candidates: Vec<ObjId> = self.non_default_bounds.iter().copied().collect();
                 for id in bound_candidates {
@@ -486,13 +517,16 @@ impl Vm {
         }
         let new_sym = self.intern("New");
         for t in created {
+            if self.obj(t).is_none() {
+                continue;
+            }
             let loc = self.obj(t).and_then(|o| o.loc).map(Value::Ref).unwrap_or(Value::Null);
             self.call_proc_pos(Value::Ref(t), new_sym, "New", &[loc], Value::Null)?;
         }
         Ok(())
     }
 
-    fn cut_tiles(&mut self, which: &str, n: i32) -> RtResult<()> {
+    fn cut_tiles(&mut self, which: &str, n: i32) {
         let first = n.saturating_add(1);
         let (x0, y0, z0) = match which {
             "maxx" => (first, 1, 1),
@@ -501,38 +535,141 @@ impl Vm {
         };
         let (maxx, maxy, maxz) = (self.maxx, self.maxy, self.maxz);
         if x0 > maxx || y0 > maxy || z0 > maxz {
-            return Ok(());
+            return;
         }
-        // A failing Del() does not stop the cut.
-        let try_depth = std::mem::replace(&mut self.try_depth, 0);
-        let mut tiles = (z0..=maxz).flat_map(|z| (y0..=maxy).flat_map(move |y| (x0..=maxx).map(move |x| (x, y, z))));
-        let result = tiles.try_for_each(|pos| self.cut_tile(pos));
-        self.try_depth = try_depth;
-        self.opacity_rev = self.opacity_rev.wrapping_add(1);
-        result
+        let mut cut = Vec::new();
+        for z in z0..=maxz {
+            for y in y0..=maxy {
+                for x in x0..=maxx {
+                    let pos = (x, y, z);
+                    if let Some(&turf) = self.grid.get(&pos) {
+                        cut.push((pos, turf));
+                    }
+                }
+            }
+        }
+        if cut.is_empty() {
+            if which == "maxz" {
+                self.grid.truncate_z(n);
+            }
+            return;
+        }
+
+        // RAII guard guarantees re-entrancy state is restored even on unwind.
+        struct ShrinkGuard(*mut Vm);
+        impl Drop for ShrinkGuard {
+            fn drop(&mut self) {
+                let vm = unsafe { &mut *self.0 };
+                vm.resizing_world = false;
+                vm.shrink_turfs.clear();
+            }
+        }
+        self.resizing_world = true;
+        self.shrink_turfs.clear();
+        for &(_, turf) in &cut {
+            self.shrink_turfs.insert(turf);
+        }
+        let _guard = ShrinkGuard(self);
+
+        // Phase 1: keep all cut turfs live in `grid`, `objs`, and `area.contents`
+        // while running each turf's `Del()` and draining its owned contents one by one.
+        let _roots = crate::gc::TemporaryRoots::new(self);
+        for &(_, turf) in &cut {
+            self.gc_push_id_root(turf);
+        }
+        for &(_, turf) in &cut {
+            self.cut_tile(turf);
+        }
+
+        // Phase 2: remove every cut turf from `grid`, detach any remaining contents
+        // (such as objects moved onto already-cut turfs) to null, and destroy the turfs.
+        self.shrink_turfs.clear();
+        for &(pos, turf) in &cut {
+            self.grid.remove(pos);
+            if self.obj(turf).is_some() {
+                let _detached = self.destroy_without_del(turf);
+            }
+        }
+        if which == "maxz" {
+            self.grid.truncate_z(n);
+        }
+        self.opacity_rev = self.opacity_rev.wrapping_add(1).max(1);
     }
 
-    /// Deletes a turf, then everything that was on it, each before its own contents.
-    fn cut_tile(&mut self, pos: (i32, i32, i32)) -> RtResult<()> {
-        let Some(&turf) = self.grid.get(&pos) else { return Ok(()) };
-        let _roots = crate::gc::TemporaryRoots::new(self);
-        let mut doomed = match self.obj(turf) {
-            Some(o) if o.kind == Kind::Turf => self.delete_detaching(turf)?,
-            _ => Vec::new(),
-        };
-        self.grid.remove(pos);
-        doomed.iter().for_each(|&id| self.gc_push_id_root(id));
-        doomed.reverse();
-        while let Some(id) = doomed.pop() {
-            // Another Del() may have put it back on the map.
-            if self.obj(id).is_none_or(|o| o.loc.is_some()) {
-                continue;
-            }
-            let inner = self.delete_detaching(id)?;
-            inner.iter().for_each(|&id| self.gc_push_id_root(id));
-            doomed.extend(inner.into_iter().rev());
+    /// Runs `Del()` on a cut turf while keeping it placed, then drains its owned
+    /// movables one by one so siblings remain observable and rescuable until their turn.
+    fn cut_tile(&mut self, turf: ObjId) {
+        if self.obj(turf).is_none_or(|o| o.kind != Kind::Turf) {
+            return;
         }
-        Ok(())
+        self.run_shrink_del_task(turf, false);
+        self.drain_shrink_contents(turf);
+    }
+
+    /// Runs a single shrink `Del()` inside an isolated task so `sleep()` detaches
+    /// instead of suspending `resize_world` mid-cut, and any uncaught error (including
+    /// `MAX_DEPTH`) is reported without aborting the remaining tiles.
+    fn run_shrink_del_task(&mut self, id: ObjId, track_movable: bool) {
+        if track_movable {
+            self.shrink_survived.remove(&id);
+            self.shrink_deleting.insert(id);
+        }
+        let res = self.run_task(move |vm| {
+            let r = vm.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null);
+            if track_movable && vm.shrink_deleting.remove(&id) && vm.obj(id).is_some() {
+                // Movable's `Del()` returned or errored without reaching base `..()`:
+                // BYOND leaves it alive in nullspace without re-running `Del()` via GC.
+                vm.shrink_survived.insert(id);
+            }
+            r
+        });
+        if let Some(Err(e)) = res {
+            if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                self.runtime_error(&e, ty, "Del", &Value::Ref(id), &Value::Null);
+            } else {
+                self.report(&e);
+            }
+        }
+    }
+
+    /// Drains `parent`'s owned contents (`o.loc == Some(parent)`) one item at a time.
+    fn drain_shrink_contents(&mut self, parent: ObjId) {
+        let mut seen = crate::fast::HashSet::default();
+        loop {
+            let next = self.obj(parent).and_then(|o| {
+                o.contents
+                    .iter()
+                    .find(|&c| !seen.contains(&c) && self.obj(c).and_then(|co| co.loc) == Some(parent))
+            });
+            let Some(child) = next else { break };
+            seen.insert(child);
+            self.shrink_delete_movable(child);
+        }
+    }
+
+    /// Detaches a single movable from its container to null and runs its shrink `Del()`.
+    fn shrink_delete_movable(&mut self, id: ObjId) {
+        if self.obj(id).is_none() {
+            return;
+        }
+        let _roots = crate::gc::TemporaryRoots::new(self);
+        self.gc_push_id_root(id);
+        self.relocate(id, None);
+        self.run_shrink_del_task(id, true);
+    }
+
+    /// Called from base `Del()` (`..()`) for a movable undergoing map shrink:
+    /// drains its owned contents one by one while keeping `id` alive, then destroys `id`.
+    pub(crate) fn shrink_finish_movable(&mut self, id: ObjId) {
+        if self.obj(id).is_none() {
+            return;
+        }
+        let _roots = crate::gc::TemporaryRoots::new(self);
+        self.gc_push_id_root(id);
+        self.drain_shrink_contents(id);
+        if self.obj(id).is_some() {
+            let _detached = self.destroy_without_del(id);
+        }
     }
 
     /// `new /turf/x(old)`: the freshly built turf moves into the old turf's
@@ -740,6 +877,105 @@ abac
                  "3 1 1 1 1 6", "The turf"],
                 "compiled {compiled}"
             );
+        }
+    }
+
+    #[test]
+    fn shrink_guards_reentrant_resize_handles_max_depth_and_truncates_z() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 5
+    maxy = 2
+    maxz = 3
+/var/mode = ""
+/var/obj/o/crash_obj
+/var/obj/o/crash_child
+/var/obj/o/throw_obj
+/var/obj/o/throw_child
+/turf/Del()
+    if(mode == "grow" && x == 4 && y == 1 && z == 1)
+        world.maxx = 6
+    if(mode == "shrink" && x == 4 && y == 1 && z == 1)
+        world.maxx = 2
+    ..()
+/obj/o/Del()
+    if(name == "crash_obj")
+        CRASH("boom")
+    if(name == "throw_obj")
+        throw "thrown"
+    ..()
+/world/New()
+    crash_obj = new /obj/o(locate(5, 1, 1))
+    crash_obj.name = "crash_obj"
+    crash_child = new /obj/o(crash_obj)
+    crash_child.name = "crash_child"
+    throw_obj = new /obj/o(locate(5, 2, 1))
+    throw_obj.name = "throw_obj"
+    throw_child = new /obj/o(throw_obj)
+    throw_child.name = "throw_child"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+
+            // 1. Re-entrant grow attempt inside turf/Del() must not orphan turfs at x=6.
+            let mode_sym = vm.intern("mode");
+            vm.set_var_sym(&Value::Global, mode_sym, Value::str("grow")).unwrap();
+            vm.resize_world("maxx", 3).unwrap();
+            assert_eq!(vm.maxx, 3);
+            assert!(vm.grid.get(&(4, 1, 1)).is_none());
+            assert!(vm.grid.get(&(5, 1, 1)).is_none());
+            assert!(vm.grid.get(&(6, 1, 1)).is_none());
+            assert!(vm.opacity_rev >= 1);
+
+            // Movables whose Del() crashed or threw before ..() survive in nullspace with contents intact.
+            let c_sym = vm.intern("crash_obj");
+            let cc_sym = vm.intern("crash_child");
+            let t_sym = vm.intern("throw_obj");
+            let tc_sym = vm.intern("throw_child");
+            let c_id = vm.get_global_sym(c_sym).unwrap().unwrap().as_ref().unwrap();
+            let cc_id = vm.get_global_sym(cc_sym).unwrap().unwrap().as_ref().unwrap();
+            let t_id = vm.get_global_sym(t_sym).unwrap().unwrap().as_ref().unwrap();
+            let tc_id = vm.get_global_sym(tc_sym).unwrap().unwrap().as_ref().unwrap();
+            assert_eq!(vm.obj(c_id).unwrap().loc, None);
+            assert_eq!(vm.obj(cc_id).unwrap().loc, Some(c_id));
+            assert_eq!(vm.obj(t_id).unwrap().loc, None);
+            assert_eq!(vm.obj(tc_id).unwrap().loc, Some(t_id));
+
+            // 2. Re-grow to 5, then re-entrant shrink attempt inside turf/Del() must not desync dims.
+            vm.set_var_sym(&Value::Global, mode_sym, Value::str("")).unwrap();
+            vm.resize_world("maxx", 5).unwrap();
+            vm.set_var_sym(&Value::Global, mode_sym, Value::str("shrink")).unwrap();
+            vm.resize_world("maxx", 3).unwrap();
+            assert_eq!(vm.maxx, 3);
+            assert!(vm.grid.get(&(3, 1, 1)).is_some());
+            assert!(vm.grid.get(&(4, 1, 1)).is_none());
+
+            // 3. MAX_DEPTH reached during cut_tiles must NOT abort the cut or skip dimension updates.
+            vm.set_var_sym(&Value::Global, mode_sym, Value::str("")).unwrap();
+            let saved_depth = vm.depth;
+            vm.depth = 400;
+            vm.resize_world("maxx", 2).unwrap();
+            vm.depth = saved_depth;
+            assert_eq!(vm.maxx, 2);
+            assert!(vm.grid.get(&(3, 1, 1)).is_none());
+            assert!(vm.grid.get(&(2, 1, 1)).is_some());
+
+            // 4. Shrinking maxz truncates TurfGrid levels and clears cut Z-levels.
+            vm.resize_world("maxz", 1).unwrap();
+            assert_eq!(vm.maxz, 1);
+            assert!(vm.grid.get(&(1, 1, 2)).is_none());
+            assert!(vm.grid.get(&(1, 1, 3)).is_none());
+            assert!(vm.grid.get(&(1, 1, 1)).is_some());
+            assert!(vm.grid.first_matching(|id| vm.obj(id).is_some_and(|o| o.xyz.2 > 1)).is_none());
+            assert!(vm.opacity_rev >= 1);
         }
     }
 }

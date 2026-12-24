@@ -258,7 +258,7 @@ impl Vm {
                 Some(obj) => obj.ty,
                 None => return Value::Null,
             },
-            Value::List(l) => self.list_type(l),
+            Value::List(l) if l.borrow().filters_of().is_none() => self.list_type(l),
             value @ Value::Num(_) => {
                 let found = matches!(&container, Some(Value::List(list)) if list.borrow().items.iter().any(|item| item.dm_eq(value)));
                 return if found { value.clone() } else { Value::Null };
@@ -319,6 +319,31 @@ impl Vm {
         }
     }
 
+    pub(crate) fn resolve_procref_target(&self, owner: NodeIndex, name: &str, idx: Option<usize>) -> Option<(NodeIndex, usize)> {
+        if let Some(i) = idx {
+            if i < self.active_proc_chain_len(owner, name) {
+                return Some((owner, i));
+            }
+        }
+        self.find_proc(owner, name)
+    }
+
+    pub(crate) fn call_global_procref(
+        &mut self,
+        f: &mut Frame,
+        src: Value,
+        pr: &crate::value::ProcRef,
+        args: Vec<(Option<String>, Value)>,
+    ) -> RtResult<Value> {
+        if let Some(idx) = pr.idx {
+            let root = self.tree.root().index();
+            if idx < self.active_proc_chain_len(root, &pr.name) {
+                return self.invoke(root, idx, &pr.name, src, f.usr.clone(), args);
+            }
+        }
+        self.call_global_on(f, src, &pr.name, args)
+    }
+
     pub(crate) fn dynamic_call(&mut self, f: &mut Frame, a: &[(Option<String>, Value)], args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
         match (a.first().map(|x| &x.1), a.get(1).map(|x| &x.1)) {
             (Some(Value::Text(library)), Some(Value::Text(symbol))) => {
@@ -330,11 +355,11 @@ impl Vm {
                 self.call_proc(obj.clone(), name, args, f.usr.clone())
             }
             (Some(obj @ Value::Ref(_)), Some(Value::ProcRef(pr))) if pr.global => {
-                self.call_global_on(f, obj.clone(), &pr.name, args)
+                self.call_global_procref(f, obj.clone(), pr, args)
             }
             (Some(obj @ Value::Ref(_)), Some(Value::ProcRef(pr))) => {
                 if let Some(owner) = pr.ty {
-                    let Some((ty, idx)) = self.find_proc(owner, &pr.name) else {
+                    let Some((ty, idx)) = self.resolve_procref_target(owner, &pr.name, pr.idx) else {
                         return err(format!("undefined proc {}.{}()", self.type_path(owner), pr.name));
                     };
                     self.invoke(ty, idx, &pr.name, obj.clone(), f.usr.clone(), args)
@@ -343,11 +368,11 @@ impl Vm {
                 }
             }
             (Some(Value::Null), Some(Value::ProcRef(pr))) if pr.global => {
-                self.call_global(f, &pr.name, args)
+                self.call_global_procref(f, Value::Null, pr, args)
             }
             (Some(Value::Null), Some(Value::ProcRef(pr))) if pr.ty.is_some() => {
                 let owner = pr.ty.unwrap();
-                let Some((ty, idx)) = self.find_proc(owner, &pr.name) else {
+                let Some((ty, idx)) = self.resolve_procref_target(owner, &pr.name, pr.idx) else {
                     return err(format!("undefined proc {}.{}()", self.type_path(owner), pr.name));
                 };
                 self.invoke(ty, idx, &pr.name, Value::Null, f.usr.clone(), args)
@@ -360,15 +385,15 @@ impl Vm {
                 err(format!("Cannot execute null.{}().", name.as_str()))
             }
             (Some(Value::ProcRef(pr)), None) if pr.global => {
-                self.call_global(f, &pr.name, args)
+                self.call_global_procref(f, Value::Null, pr, args)
             }
             (Some(Value::Global), Some(Value::ProcRef(pr))) => {
-                self.call_global(f, &pr.name, args)
+                self.call_global_procref(f, Value::Null, pr, args)
             }
             (Some(Value::ProcRef(pr)), None) if !pr.global && pr.ty.is_some() => {
                 let owner = pr.ty.unwrap();
                 let name = pr.name.clone();
-                let Some((ty, idx)) = self.find_proc(owner, &name) else {
+                let Some((ty, idx)) = self.resolve_procref_target(owner, &name, pr.idx) else {
                     return err(format!("undefined proc {}.{name}()", self.type_path(owner)));
                 };
                 self.invoke(ty, idx, &name, Value::Null, f.usr.clone(), args)

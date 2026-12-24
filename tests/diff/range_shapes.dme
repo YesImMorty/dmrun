@@ -176,6 +176,150 @@
 			catch(var/exception/e)
 				world.log << "[label]: [e.name]"
 
+/datum/non_atom
+	var/name = "D"
+
+/area/test_area
+
+/proc/fmt_any(list/L)
+	var/list/out = list()
+	for(var/x in L)
+		if(isturf(x)) out += "T[x:x],[x:y]"
+		else if(isarea(x)) out += "A[x:type]"
+		else if(ismob(x)) out += "M([x:x],[x:y])"
+		else if(isobj(x)) out += "O([x:x],[x:y])"
+		else if(islist(x)) out += "L([length(x)])"
+		else if(ispath(x)) out += "P:[x]"
+		else if(istype(x, /datum/non_atom)) out += "D"
+		else if(istype(x, /pixloc)) out += "PL"
+		else out += "V:[x]"
+	return "[length(L)]:[out.Join(" ")]"
+
+/proc/try_pair_range(a, b)
+	try
+		return fmt_any(range(a, b))
+	catch(var/exception/e)
+		return e.name
+
+/proc/try_pair_for(a, b)
+	try
+		var/cnt = 0
+		for(var/turf/T in range(a, b))
+			cnt++
+		return "[cnt]"
+	catch(var/exception/e)
+		return e.name
+
+/proc/arg_combinations()
+	var/turf/T1 = locate(15, 15, 1)
+	var/turf/T2 = locate(16, 15, 1)
+	var/mob/m/U = new(locate(20, 20, 1))
+	var/datum/non_atom/D = new
+	var/list/L0 = list()
+	usr = U
+	// 1-arg non-atom centers must NOT error or fall back to usr
+	for(var/a in list(/obj, L0, D))
+		world.log << "arg1 [islist(a) ? "list" : "[a]"]: r=[fmt_any(range(a))] or=[fmt_any(orange(a))] v=[fmt_any(view(a))] ov=[fmt_any(oview(a))] vs=[fmt_any(viewers(a))] hs=[fmt_any(hearers(a))]"
+		var/cnt = 0
+		for(var/turf/T in range(a))
+			cnt++
+		world.log << "arg1 for [islist(a) ? "list" : "[a]"]: [cnt]"
+	// 2-arg (ref, ref) and (non_dist, ref) must raise invalid view size
+	for(var/list/pair in list(list(T1, T2), list(U, T1), list(D, T1), list(/obj, T1), list(L0, T1)))
+		world.log << "pair range: [try_pair_range(pair[1], pair[2])] for: [try_pair_for(pair[1], pair[2])]"
+	// 2-arg (dist, non_atom) and (non_atom, dist) must NOT fall back to usr
+	for(var/list/pair in list(
+		list(0, "bad"), list(0, 1), list("2x2", "3x3"), list(0, /obj), list(0, L0), list(0, D), list(-1, D),
+		list(/obj, 0), list(/obj, "2x2"), list(/obj, null), list(null, /obj), list(D, 0), list(D, null)
+	))
+		var/a = pair[1]
+		var/b = pair[2]
+		world.log << "p2: r=[fmt_any(range(a, b))] or=[fmt_any(orange(a, b))] ov=[fmt_any(oview(a, b))] vs=[fmt_any(viewers(a, b))] hs=[fmt_any(hearers(a, b))]"
+		var/cnt = 0
+		for(var/turf/T in range(a, b))
+			cnt++
+		world.log << "p2 for: [cnt]"
+	// (null, 0) and (0, null) use usr
+	world.log << "null_0: [fmt_any(range(null, 0))] 0_null: [fmt_any(range(0, null))]"
+	usr = null
+
+/proc/pixloc_and_fractional_bounds()
+	var/turf/TP = locate(70, 70, 1)
+	new /mob/m(TP)
+	new /mob/m(locate(71, 70, 1))
+	var/pixloc/PL = pixloc(TP, 16, 16)
+	var/pixloc/PL_edge = pixloc(TP, 0, 0)
+	var/pixloc/PL2 = pixloc(locate(71, 70, 1), 16, 16)
+	var/pixloc/PL_z2 = pixloc(locate(70, 70, 2), 16, 16)
+	show("pl0", bounds(PL))
+	show("pl16", bounds(PL, 16))
+	show("pl17", bounds(PL, 17))
+	show("pl_rev", bounds(16, PL))
+	show("pl_off", bounds(PL, 0, 0, 20, 20))
+	show("pl_edge0", bounds(PL_edge, 0))
+	show("pl_edge1", bounds(PL_edge, 1))
+	show("pl_pair", bounds(PL, PL2))
+	show("pl_pair_rev", bounds(PL2, PL))
+	for(var/i in 1 to 5)
+		try
+			switch(i)
+				if(1) show("ob_pl", obounds(PL))
+				if(2) show("ob_pl0", obounds(PL, 0))
+				if(3) show("ob_pl_rev", obounds(16, PL))
+				if(4) show("ob_pl_off", obounds(PL, 0, 0, 20, 20))
+				if(5) show("pl_diffz", bounds(PL, PL_z2))
+		catch(var/exception/e)
+			world.log << "pl_err [i]: [e.name]"
+	// Fractional step_x/step_y in bounds() and locs
+	var/obj/SF = new(locate(75, 75, 1))
+	SF.step_x = 0.5
+	show("sf_locs", SF.locs)
+	show("sf_b0", bounds(SF, 0))
+	show("sf_next", bounds(locate(76, 75, 1), 0))
+	// Tile 75 starts at (74*32)+1 = 2369, ends at 2400; SF covers [2368.5, 2400.5)
+	show("sf_px_in", bounds(2401.25, 2369, 1, 32, 1))
+	show("sf_px_out", bounds(2401.5, 2369, 1, 32, 1))
+	world.log << "sf_bdist: [bounds_dist(SF, locate(76, 75, 1))]"
+	var/obj/SFN = new(locate(75, 78, 1))
+	SFN.step_x = -0.5
+	show("sfn_locs", SFN.locs)
+	show("sfn_prev", bounds(locate(74, 78, 1), 0))
+
+/proc/loops_invis_area_and_viewers()
+	// Turf invisibility > 100 excluded in for-in range() (VM + AST parity)
+	var/turf/C = locate(80, 80, 1)
+	var/turf/Tinv = locate(81, 80, 1)
+	Tinv.invisibility = 101
+	var/list/ft = list()
+	for(var/turf/T in range(1, C))
+		ft += "[T.x],[T.y]"
+	world.log << "for_invis: [ft.Join(" ")]"
+	// Area center in for-in range/orange
+	var/area/test_area/A = new
+	A.contents += locate(85, 80, 1)
+	A.contents += locate(85, 81, 1)
+	locate(85, 81, 1):invisibility = 101
+	var/list/fa = list()
+	for(var/turf/T in range(1, A))
+		fa += "[T.x],[T.y]"
+	world.log << "for_area_r: [fa.Join(" ")]"
+	var/list/fao = list()
+	for(var/turf/T in orange(1, A))
+		fao += "[T.x],[T.y]"
+	world.log << "for_area_or: [fao.Join(" ")]"
+	// viewers/hearers exclude contained mobs and return empty on negative distance
+	var/turf/TV = locate(80, 70, 1)
+	var/mob/m/Outer = new(TV)
+	var/mob/m/Inner = new(Outer)
+	show("vs_neg", viewers(-1, Outer))
+	show("hs_neg", hearers(-1, Outer))
+	show("vs_0", viewers(0, Outer))
+	show("hs_0", hearers(0, Outer))
+	show("ovs_0", oviewers(0, Outer))
+	show("ohs_0", ohearers(0, Outer))
+	// keep Inner referenced so GC doesn't collect it mid-test
+	world.log << "inner_loc: [Inner.loc == Outer]"
+
 /world/New()
 	shapes()
 	sizes()
@@ -185,4 +329,7 @@
 	boxes()
 	bad_boxes()
 	without_reference()
+	arg_combinations()
+	pixloc_and_fractional_bounds()
+	loops_invis_area_and_viewers()
 	del world

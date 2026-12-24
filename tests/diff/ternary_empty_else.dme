@@ -1,5 +1,6 @@
 // `x ? y :` without a last operand gives null before a closing bracket, a comma or the end of a block.
 #define FIVE(x) (x ? 5 :)
+#define SEMI_MACRO(x) . = x ? 1 :;
 /mob/var/age = 4
 /obj/last
 	name = 1 ? "last" :
@@ -13,6 +14,10 @@
 	return "<[x ? "a" : y ? "b" :]> <[x ? (y ? "a" :) : "c"]>"
 /proc/braced(x)
 	if(1) {. = x ? "yes" :}
+/proc/braced_double_semi(x)
+	if(1) { . = x ? 1 :;; }
+/proc/semi_macro_call(x)
+	SEMI_MACRO(x);
 /proc/tail(x)
 	if(x < 5)
 		. = x ? "yes" :
@@ -34,6 +39,9 @@
 /world/New()
 	test(1, new /mob)
 	test(0, null)
+	world.log << "[show(braced_double_semi(1))] [show(braced_double_semi(0))] [show(semi_macro_call(1))] [show(semi_macro_call(0))] [show(eof_semi(1))] [show(eof_semi(0))]"
 	var/obj/last/o = new
 	world.log << o.name
 	del world
+/proc/eof_semi(x)
+	. = x ? 1 :;

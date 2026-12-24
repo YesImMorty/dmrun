@@ -186,8 +186,25 @@ impl Vm {
                 }
             },
             Statement::ForLoop { init, test, inc, block } => {
+                let mut run_inc_first = false;
                 if let Some(init) = init {
-                    self.exec_stmt(f, init)?;
+                    match self.exec_stmt(f, init)? {
+                        Flow::Normal => {}
+                        Flow::Continue(None) => run_inc_first = true,
+                        Flow::Continue(Some(ref l)) if labels.contains(&l.as_str()) => run_inc_first = true,
+                        Flow::Break(None) => return Ok(Flow::Normal),
+                        Flow::Break(Some(ref l)) if labels.contains(&l.as_str()) => return Ok(Flow::Normal),
+                        other => return Ok(other),
+                    }
+                }
+                if run_inc_first {
+                    if let Some(inc) = inc {
+                        match Self::loop_step(self.exec_stmt(f, inc)?, labels) {
+                            LoopStep::Continue => {}
+                            LoopStep::Break => return Ok(Flow::Normal),
+                            LoopStep::Propagate(out) => return Ok(out),
+                        }
+                    }
                 }
                 loop {
                     if let Some(t) = test {
@@ -202,7 +219,11 @@ impl Vm {
                         LoopStep::Propagate(out) => return Ok(out),
                     }
                     if let Some(inc) = inc {
-                        self.exec_stmt(f, inc)?;
+                        match Self::loop_step(self.exec_stmt(f, inc)?, labels) {
+                            LoopStep::Continue => {}
+                            LoopStep::Break => break,
+                            LoopStep::Propagate(out) => return Ok(out),
+                        }
                     }
                 }
             }
@@ -552,6 +573,7 @@ impl Vm {
                     other => other,
                 });
             }
+            Statement::Block(block) => return self.exec_block(f, block),
             Statement::Goto(label) => return Ok(Flow::Goto(label.as_str())),
             Statement::Del(e) => {
                 if let Value::Ref(id) = self.eval(f, e)? {

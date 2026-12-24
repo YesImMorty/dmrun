@@ -1432,6 +1432,40 @@ impl RadianceCascadesPass {
         logical_size: [f32; 2],
         gi_intensity: f32,
     ) -> bool {
+        self.execute_with_scene_counted(
+            device,
+            queue,
+            encoder,
+            grid,
+            src_scene_view,
+            dst_view,
+            lighting_view,
+            emissive_view,
+            use_scene_bounce,
+            logical_size,
+            gi_intensity,
+        )
+        .0
+    }
+
+    /// Execute the complete 2D Radiance Cascades pipeline and return
+    /// `(reused_static_gi, passes_encoded)`, counting every compute and render pass recorded
+    /// into `encoder` so Metal's command-buffer budget tracks Radiance Cascades accurately.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_with_scene_counted(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        grid: &RadianceSceneGrid,
+        src_scene_view: &wgpu::TextureView,
+        dst_view: &wgpu::TextureView,
+        lighting_view: Option<&wgpu::TextureView>,
+        emissive_view: Option<&wgpu::TextureView>,
+        use_scene_bounce: bool,
+        logical_size: [f32; 2],
+        gi_intensity: f32,
+    ) -> (bool, usize) {
         let views = [
             src_scene_view.clone(),
             lighting_view.unwrap_or(&self.dummy_black_view).clone(),
@@ -1449,7 +1483,7 @@ impl RadianceCascadesPass {
                     logical_size,
                     gi_intensity,
                 );
-                return true;
+                return (true, 1);
             }
         }
         // 1. Upload sub-pixel wall occluder + explicit light grid only when changed.
@@ -1640,6 +1674,7 @@ impl RadianceCascadesPass {
             *cache = Some((views, extract_bg, comp_bg, peaks_bg));
         }
         let (_, extract_bg, comp_bg, peaks_bg) = cache.as_ref().unwrap();
+        let mut passes = 0usize;
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rc_extract_scene_compute"),
@@ -1649,6 +1684,7 @@ impl RadianceCascadesPass {
             cpass.set_bind_group(0, extract_bg, &[]);
             let groups = RC_SCENE_SIZE.div_ceil(8);
             cpass.dispatch_workgroups(groups, groups, 1);
+            passes += 1;
         }
 
         // 2. Compute pass: jump-flood full distance field from wall opacity alone
@@ -1684,6 +1720,7 @@ impl RadianceCascadesPass {
                 cpass.set_bind_group(0, &self.shadow_bg, &[]);
                 cpass.dispatch_workgroups(groups, groups, 1);
             }
+            passes += 1;
         }
 
         // 3. Compute passes: top-down Radiance Cascades raymarching + bilinear merge (3 -> 2 -> 1 -> 0).
@@ -1712,6 +1749,7 @@ impl RadianceCascadesPass {
             cpass.set_pipeline(&self.cascade_pipeline);
             cpass.set_bind_group(0, &self.cascade_bgs[level], &[]);
             cpass.dispatch_workgroups(cascade_groups, cascade_groups, 1);
+            passes += 1;
         }
 
         // 3b. Angularly resolve Cascade 0's 4×4 direction tiles into 128×128 Rgba16Float
@@ -1725,6 +1763,7 @@ impl RadianceCascadesPass {
             cpass.set_bind_group(0, &self.resolve_c0_bg, &[]);
             let resolve_groups = RC_RESOLVED_C0_SIZE.div_ceil(8);
             cpass.dispatch_workgroups(resolve_groups, resolve_groups, 1);
+            passes += 1;
         }
 
         self.resolve(
@@ -1736,7 +1775,8 @@ impl RadianceCascadesPass {
             logical_size,
             gi_intensity,
         );
-        false
+        passes += 1;
+        (false, passes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2118,38 +2158,65 @@ fn radiance_cascades_resolved_c0_and_sdf_cache_keys_execute_cleanly() {
     grid.sdf_key = Some(99);
 
     let mut enc = gpu.device.create_command_encoder(&Default::default());
-    // Frame 1 populates cached_scene_key=42, cached_sdf_key=99, cached_cascade_logical=[480, 480].
-    assert!(!rc.execute_with_scene(
-        &gpu.device,
-        &gpu.queue,
-        &mut enc,
-        &grid,
-        &src,
-        &dst,
-        None,
-        None,
-        true,
-        [480.0, 480.0],
-        1.0,
-    ));
+    // Frame 1 populates cached_scene_key=42, cached_sdf_key=99, cached_cascade_logical=[480, 480]
+    // and encodes 8 passes: extract + sdf + 4 cascades + resolve_c0 + composite.
+    assert_eq!(
+        rc.execute_with_scene_counted(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &grid,
+            &src,
+            &dst,
+            None,
+            None,
+            true,
+            [480.0, 480.0],
+            1.0,
+        ),
+        (false, 8)
+    );
     assert_eq!(*rc.cached_scene_key.lock(), Some(42));
     assert_eq!(*rc.cached_sdf_key.lock(), Some(99));
 
-    // Frame 2 with identical keys skips scene upload, 8-pass JFA SDF, and cascade uniform writes.
+    // Frame 2 with identical keys skips scene upload, 8-pass JFA SDF, and cascade uniform writes
+    // -> 7 passes (extract + 4 cascades + resolve_c0 + composite).
     grid.time_ms = 100.0;
-    assert!(!rc.execute_with_scene(
-        &gpu.device,
-        &gpu.queue,
-        &mut enc,
-        &grid,
-        &src,
-        &dst,
-        None,
-        None,
-        true,
-        [480.0, 480.0],
-        1.0,
-    ));
+    assert_eq!(
+        rc.execute_with_scene_counted(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &grid,
+            &src,
+            &dst,
+            None,
+            None,
+            true,
+            [480.0, 480.0],
+            1.0,
+        ),
+        (false, 7)
+    );
+
+    // Frame 3 reusing static GI encodes strictly the single resolve render pass.
+    grid.reuse_static_gi = true;
+    assert_eq!(
+        rc.execute_with_scene_counted(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            &grid,
+            &src,
+            &dst,
+            None,
+            None,
+            true,
+            [480.0, 480.0],
+            1.0,
+        ),
+        (true, 1)
+    );
     gpu.queue.submit(Some(enc.finish()));
     gpu.device.poll(wgpu::Maintain::Wait);
 

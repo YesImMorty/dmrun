@@ -162,16 +162,27 @@ fn oggenc_available() -> bool {
 
 /// Some ffmpeg builds, such as Homebrew's, have no libvorbis
 fn ffmpeg_can_encode(target: AudioTarget) -> bool {
-    static ENCODERS: OnceLock<String> = OnceLock::new();
-    let encoders = ENCODERS.get_or_init(|| {
-        media_command("ffmpeg")
+    static ENCODERS: OnceLock<(bool, bool)> = OnceLock::new();
+    let &(opus, vorbis) = ENCODERS.get_or_init(|| {
+        let Some(out) = media_command("ffmpeg")
             .args(["-hide_banner", "-encoders"])
             .stderr(Stdio::null())
             .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default()
+            .ok()
+            .filter(|out| out.status.success())
+        else {
+            return (false, false);
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        (
+            lists_encoder(&stdout, AudioTarget::Opus.ffmpeg_encoder()),
+            lists_encoder(&stdout, AudioTarget::Vorbis.ffmpeg_encoder()),
+        )
     });
-    lists_encoder(encoders, target.ffmpeg_encoder())
+    match target {
+        AudioTarget::Opus => opus,
+        AudioTarget::Vorbis => vorbis,
+    }
 }
 
 fn lists_encoder(encoders: &str, name: &str) -> bool {
@@ -1060,11 +1071,34 @@ mod tests {
 
     #[test]
     fn ffmpeg_encoder_list_is_matched_by_exact_name() {
-        let encoders = " A....D libopus              libopus Opus (codec opus)\n \
-             A..X.D vorbis               Vorbis\n";
-        assert!(lists_encoder(encoders, "libopus"));
-        assert!(!lists_encoder(encoders, "libvorbis"));
+        let header = "Encoders:\n A..... = Audio\n ------\n";
+        let opus_only = format!(
+            "{header} A..X.D opus                 Opus\n \
+             A....D libopus              libopus Opus (codec opus)\n \
+             A..X.D vorbis               Vorbis\n"
+        );
+        assert!(lists_encoder(&opus_only, "libopus"));
+        assert!(!lists_encoder(&opus_only, "libvorbis"));
+
+        let experimental_only = format!(
+            "{header} A..X.D opus                 Opus\n \
+             A..X.D vorbis               Vorbis\n"
+        );
+        assert!(!lists_encoder(&experimental_only, "libopus"));
+        assert!(!lists_encoder(&experimental_only, "libvorbis"));
+
+        let crlf_both = "Encoders:\r\n A..... = Audio\r\n ------\r\n \
+             A..X.D opus                 Opus\r\n \
+             A....D libopus              libopus Opus (codec opus)\r\n \
+             A..X.D vorbis               Vorbis\r\n \
+             A....D libvorbis            libvorbis (codec vorbis)\r\n";
+        assert!(lists_encoder(crlf_both, "libopus"));
+        assert!(lists_encoder(crlf_both, "libvorbis"));
+        assert!(!lists_encoder(crlf_both, "Audio"));
+        assert!(!lists_encoder(crlf_both, "Encoders:"));
+        assert!(!lists_encoder(crlf_both, "------"));
         assert!(!lists_encoder("", "libopus"));
+        assert!(!lists_encoder("", "libvorbis"));
     }
 
     #[test]

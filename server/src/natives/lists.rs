@@ -116,7 +116,14 @@ impl Vm {
             }
         }
         if l.borrow().alist {
-            let some_items = || num(&args, 0, 1.0) as i64 > 1 || num(&args, 1, 0.0) as i64 != 0;
+            let some_items = || {
+                let (start, end) = (num(&args, 0, 1.0), num(&args, 1, 0.0));
+                if !start.is_finite() || !end.is_finite() {
+                    return true;
+                }
+                let (s, e) = (start as i64, end as i64);
+                !(0..=1).contains(&s) || e != 0
+            };
             if let Some(message) = match name {
                 "Insert" if args.len() < 2 => Some("not enough arguments"),
                 "Insert" => Some("insert not allowed for this list"),
@@ -194,8 +201,9 @@ impl Vm {
                 }
                 "Cut" => {
                     let len = l.borrow().items.len();
-                    let (s0, e0) = (num(&args, 0, 1.0) as i64, num(&args, 1, 0.0) as i64);
-                    if s0 < 0 || e0 < 0 || s0 > len as i64 + 1 || e0 > len as i64 + 1 {
+                    let (sf, ef) = (num(&args, 0, 1.0), num(&args, 1, 0.0));
+                    let (s0, e0) = (sf as i64, ef as i64);
+                    if !sf.is_finite() || !ef.is_finite() || s0 < 0 || e0 < 0 || s0 > len as i64 + 1 || e0 > len as i64 + 1 {
                         return err("list index out of bounds");
                     }
                     let start = (num(&args, 0, 1.0).max(1.0) as usize - 1).min(len);
@@ -278,8 +286,9 @@ impl Vm {
                 }
                 "Copy" | "Cut" => {
                     let len = self.atom_contents_len(owner);
-                    let (s0, e0) = (num(&args, 0, 1.0) as i64, num(&args, 1, 0.0) as i64);
-                    if s0 < 0 || e0 < 0 || s0 > len as i64 + 1 || e0 > len as i64 + 1 {
+                    let (sf, ef) = (num(&args, 0, 1.0), num(&args, 1, 0.0));
+                    let (s0, e0) = (sf as i64, ef as i64);
+                    if !sf.is_finite() || !ef.is_finite() || s0 < 0 || e0 < 0 || s0 > len as i64 + 1 || e0 > len as i64 + 1 {
                         return err("list index out of bounds");
                     }
                     let start = (num(&args, 0, 1.0).max(1.0) as usize - 1).min(len);
@@ -449,21 +458,23 @@ impl Vm {
                 let mut released = Vec::new();
                 {
                     let mut lm = l.borrow_mut();
+                    let (items, assoc) = lm.entries_mut();
                     for a in &args {
-                        let before = lm.items.len();
-                        lm.items.retain(|item| {
-                            let keep = !item.dm_eq(a);
+                        let before = items.len();
+                        let has_assoc = !assoc.is_empty();
+                        items.retain(|item| {
+                            let keep = !item.list_eq(a);
                             if !keep {
+                                if has_assoc {
+                                    if let Some(association) = assoc.remove(&item.key()) {
+                                        released.push(association);
+                                    }
+                                }
                                 released.push(item.clone());
                             }
                             keep
                         });
-                        removed += before - lm.items.len();
-                        if before != lm.items.len() {
-                            if let Some(association) = lm.assoc.remove(&a.key()) {
-                                released.push(association);
-                            }
-                        }
+                        removed += before - items.len();
                     }
                 }
                 for old in released {
@@ -473,9 +484,10 @@ impl Vm {
             }
             "Copy" | "Cut" => {
                 let len = l.borrow().items.len();
-                // Negative bounds and bounds past len + 1 are errors in BYOND.
-                let (s0, e0) = (num(&args, 0, 1.0) as i64, num(&args, 1, 0.0) as i64);
-                if s0 < 0 || e0 < 0 || s0 > len as i64 + 1 || e0 > len as i64 + 1 {
+                // Non-finite, negative, and > len + 1 bounds are errors in BYOND.
+                let (sf, ef) = (num(&args, 0, 1.0), num(&args, 1, 0.0));
+                let (s0, e0) = (sf as i64, ef as i64);
+                if !sf.is_finite() || !ef.is_finite() || s0 < 0 || e0 < 0 || s0 > len as i64 + 1 || e0 > len as i64 + 1 {
                     return err("list index out of bounds");
                 }
                 let start = (num(&args, 0, 1.0).max(1.0) as usize - 1).min(len);
@@ -673,7 +685,7 @@ impl Vm {
                 Some(obj) => obj.ty,
                 None => return Ok(Value::Null),
             },
-            Some(Value::List(l)) => self.list_type(l),
+            Some(Value::List(l)) if l.borrow().filters_of().is_none() => self.list_type(l),
             Some(value @ Value::Num(_)) => {
                 let found = matches!(&container, Some(Value::List(list)) if list.borrow().items.iter().any(|item| item.dm_eq(value)));
                 return Ok(if found { value.clone() } else { Value::Null });

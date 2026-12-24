@@ -216,6 +216,7 @@ enum SnapValue {
     Pointer(u32),
     LazyEmptyList,
     EmptyListInitializer(u8),
+    ProcRefAt { ty: Option<u32>, name: u32, global: bool, idx: u32 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -253,6 +254,9 @@ enum SnapAssocKey {
     RawLog,
     RawLazyEmptyList,
     RawEmptyListInit(u8),
+    RawProcAt { ty: Option<u32>, name: u32, global: bool, idx: u32 },
+    RawDeletedSrc(u32),
+    RawGlobal,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -479,17 +483,21 @@ fn walk_static_statement<'a>(stmt: &'a Statement, visit: &mut impl FnMut(&'a Var
                 walk_static_block(b, visit);
             }
         }
-        Statement::ForLoop { init, block, .. } => {
+        Statement::ForLoop { init, inc, block, .. } => {
             if let Some(init) = init {
                 walk_static_statement(init, visit);
             }
             walk_static_block(block, visit);
+            if let Some(inc) = inc {
+                walk_static_statement(inc, visit);
+            }
         }
         Statement::While { block, .. }
         | Statement::DoWhile { block, .. }
         | Statement::ForInfinite { block }
         | Statement::Spawn { block, .. }
-        | Statement::Label { block, .. } => walk_static_block(block, visit),
+        | Statement::Label { block, .. }
+        | Statement::Block(block) => walk_static_block(block, visit),
         Statement::Switch { cases, default, .. } => {
             for (_, b) in cases.iter() {
                 walk_static_block(b, visit);
@@ -539,16 +547,20 @@ fn walk_spawn_statement(stmt: &'static Statement, visit: &mut impl FnMut(&'stati
                 walk_spawn_block(b, visit);
             }
         }
-        Statement::ForLoop { init, block, .. } => {
+        Statement::ForLoop { init, inc, block, .. } => {
             if let Some(init) = init {
                 walk_spawn_statement(init, visit);
             }
             walk_spawn_block(block, visit);
+            if let Some(inc) = inc {
+                walk_spawn_statement(inc, visit);
+            }
         }
         Statement::While { block, .. }
         | Statement::DoWhile { block, .. }
         | Statement::ForInfinite { block }
-        | Statement::Label { block, .. } => walk_spawn_block(block, visit),
+        | Statement::Label { block, .. }
+        | Statement::Block(block) => walk_spawn_block(block, visit),
         Statement::Switch { cases, default, .. } => {
             for (_, b) in cases.iter() {
                 walk_spawn_block(b, visit);
@@ -835,10 +847,18 @@ impl<'a> Serializer<'a> {
             Value::Icon(id) => SnapValue::Icon(id.0),
             Value::WorldLog => SnapValue::WorldLog,
             Value::Global => SnapValue::Global,
-            Value::ProcRef(pr) => SnapValue::ProcRef {
-                ty: pr.ty.map(|t| t.index() as u32),
-                name: self.intern_str(pr.name.as_ref()),
-                global: pr.global,
+            Value::ProcRef(pr) => match pr.idx {
+                Some(idx) => SnapValue::ProcRefAt {
+                    ty: pr.ty.map(|t| t.index() as u32),
+                    name: self.intern_str(pr.name.as_ref()),
+                    global: pr.global,
+                    idx: idx as u32,
+                },
+                None => SnapValue::ProcRef {
+                    ty: pr.ty.map(|t| t.index() as u32),
+                    name: self.intern_str(pr.name.as_ref()),
+                    global: pr.global,
+                },
             },
             Value::External(ext) => {
                 let a = self.intern_str(&ext.0);
@@ -857,6 +877,7 @@ impl<'a> Serializer<'a> {
             Key::Num(bits) => SnapAssocKey::RawNum(*bits),
             Key::Text(tk) => SnapAssocKey::RawText(self.intern_str(tk.as_str())),
             Key::Ref(id) => SnapAssocKey::RawRef(id.0),
+            Key::DeletedSrc(id) => SnapAssocKey::RawDeletedSrc(id.0),
             Key::Path(idx) => SnapAssocKey::RawPath(*idx as u32),
             Key::Res(ResourceFile::Cached(p)) => SnapAssocKey::RawRes {
                 cached: true,
@@ -867,12 +888,21 @@ impl<'a> Serializer<'a> {
                 path: self.intern_str(p.as_ref()),
             },
             Key::Icon(id) => SnapAssocKey::RawIcon(id.0),
-            Key::Proc(pr) => SnapAssocKey::RawProc {
-                ty: pr.ty.map(|t| t.index() as u32),
-                name: self.intern_str(pr.name.as_ref()),
-                global: pr.global,
+            Key::Proc(pr) => match pr.idx {
+                Some(idx) => SnapAssocKey::RawProcAt {
+                    ty: pr.ty.map(|t| t.index() as u32),
+                    name: self.intern_str(pr.name.as_ref()),
+                    global: pr.global,
+                    idx: idx as u32,
+                },
+                None => SnapAssocKey::RawProc {
+                    ty: pr.ty.map(|t| t.index() as u32),
+                    name: self.intern_str(pr.name.as_ref()),
+                    global: pr.global,
+                },
             },
             Key::Log => SnapAssocKey::RawLog,
+            Key::Global => SnapAssocKey::RawGlobal,
             Key::LazyEmptyList => SnapAssocKey::RawLazyEmptyList,
             Key::EmptyListInitializer(init) => SnapAssocKey::RawEmptyListInit(*init as u8),
             // Key::List / Key::External orphan keys (absent from items) have no recoverable identity.
@@ -1186,7 +1216,13 @@ impl<'a> Serializer<'a> {
             .proc_refs
             .borrow()
             .values_by_id()
-            .map(|pr| (pr.ty.map(|t| t.index() as u32), self.intern_str(pr.name.as_ref()), pr.global))
+            .map(|pr| {
+                let name = match pr.idx {
+                    Some(idx) => self.intern_str(&format!("{}\0{idx}", pr.name)),
+                    None => self.intern_str(pr.name.as_ref()),
+                };
+                (pr.ty.map(|t| t.index() as u32), name, pr.global)
+            })
             .collect();
 
         let mut ext_walks = Vec::with_capacity(vm.ext.walks.len());
@@ -1880,7 +1916,15 @@ impl Restorer {
                     None => None,
                 };
                 let name = SharedName::from(self.get_str(*name)?);
-                Value::ProcRef(Rc::new(ProcRef { ty, name, global: *global }))
+                Value::ProcRef(Rc::new(ProcRef { ty, name, global: *global, idx: None }))
+            }
+            SnapValue::ProcRefAt { ty, name, global, idx } => {
+                let ty = match ty {
+                    Some(t) => Some(self.node_idx(vm.tree, *t)?),
+                    None => None,
+                };
+                let name = SharedName::from(self.get_str(*name)?);
+                Value::ProcRef(Rc::new(ProcRef { ty, name, global: *global, idx: Some(*idx as usize) }))
             }
             SnapValue::External(a, b) => {
                 let sa = self.get_str(*a)?.to_owned();
@@ -2109,8 +2153,15 @@ fn restore_heap_into_vm(
                 Some(t) => Some(restorer.node_idx(vm.tree, t)?),
                 None => None,
             };
-            let name = SharedName::from(restorer.get_str(name_idx)?);
-            prefs.intern(&Rc::new(ProcRef { ty, name, global }));
+            let raw = restorer.get_str(name_idx)?;
+            let (name, idx) = match raw.split_once('\0') {
+                Some((n, i)) => (
+                    SharedName::from(n),
+                    Some(i.parse::<usize>().with_context(|| format!("invalid proc_ref slot {i}"))?),
+                ),
+                None => (SharedName::from(raw), None),
+            };
+            prefs.intern(&Rc::new(ProcRef { ty, name, global, idx }));
         }
     }
     if let Some(maps)=maps {vm.snapshot_declared_resources(maps)?;}
@@ -2166,6 +2217,7 @@ fn restore_heap_into_vm(
                 SnapAssocKey::RawNum(bits) => Key::Num(*bits),
                 SnapAssocKey::RawText(si) => Value::Text(restorer.text(*si)?).key(),
                 SnapAssocKey::RawRef(id) => Key::Ref(ObjId(*id)),
+                SnapAssocKey::RawDeletedSrc(id) => Key::DeletedSrc(ObjId(*id)),
                 SnapAssocKey::RawPath(ty) => Key::Path(*ty as usize),
                 SnapAssocKey::RawRes { cached, path } => {
                     let sn = restorer.shared_name(*path)?;
@@ -2182,9 +2234,18 @@ fn restore_heap_into_vm(
                         None => None,
                     };
                     let name = SharedName::from(restorer.get_str(*name)?);
-                    Key::Proc(Rc::new(ProcRef { ty, name, global: *global }))
+                    Key::Proc(Rc::new(ProcRef { ty, name, global: *global, idx: None }))
+                }
+                SnapAssocKey::RawProcAt { ty, name, global, idx } => {
+                    let ty = match ty {
+                        Some(t) => Some(restorer.node_idx(vm.tree, *t)?),
+                        None => None,
+                    };
+                    let name = SharedName::from(restorer.get_str(*name)?);
+                    Key::Proc(Rc::new(ProcRef { ty, name, global: *global, idx: Some(*idx as usize) }))
                 }
                 SnapAssocKey::RawLog => Key::Log,
+                SnapAssocKey::RawGlobal => Key::Global,
                 SnapAssocKey::RawLazyEmptyList => Key::LazyEmptyList,
                 SnapAssocKey::RawEmptyListInit(b) => Key::EmptyListInitializer(match b {
                     0 => EmptyListInitializer::Literal,
@@ -3378,5 +3439,93 @@ mod tests {
         let b = restored.call_global_pub(&mut fb, "query_counts", Vec::new()).unwrap();
         assert_eq!(vm.flat(&a).as_ref(), "1:1:0");
         assert_eq!(restored.flat(&b).as_ref(), "1:1:0");
+    }
+
+    #[test]
+    fn snapshot_preserves_procref_slots_and_interned_refs() {
+        let fixture = SnapFixture::build(r#"
+/datum/redef/proc/g()
+    return "r1"
+/datum/redef/g()
+    return "r2([..()])"
+
+/datum/a/proc/f(x)
+    return "a[x]"
+/datum/a/b2/f(x)
+    return "b1:[x]"
+/datum/a/b2/f(x)
+    return "b2([..()])"
+
+/proc/gp()
+    return "gp1"
+/gp()
+    return "gp2"
+
+var/global/p_decl
+var/global/p_ov
+var/global/b_first
+var/global/b_last
+var/global/g_decl
+var/global/g_ov
+var/global/list/assoc_map
+var/global/ref_p_decl
+var/global/ref_p_ov
+var/global/ref_g_ov
+
+/world/New()
+    ..()
+    p_decl = /datum/redef/proc/g
+    p_ov = /datum/redef/g
+    b_first = /datum/a/b2/f
+    b_last = /datum/a/b2::f()
+    g_decl = /proc/gp
+    g_ov = /gp
+    assoc_map = list()
+    assoc_map[p_decl] = "decl"
+    assoc_map[p_ov] = "ov"
+    assoc_map[b_first] = "first"
+    assoc_map[b_last] = "last"
+    assoc_map[g_decl] = "gdecl"
+    assoc_map[g_ov] = "gov"
+    ref_p_decl = ref(p_decl)
+    ref_p_ov = ref(p_ov)
+    ref_g_ov = ref(g_ov)
+
+/proc/verify_procrefs()
+    var/datum/redef/R = new
+    var/datum/a/b2/B = new
+    var/list/parts = list(
+        "[p_decl]|[p_ov]|[p_decl == p_ov]|[call(R, p_decl)()]|[call(R, p_ov)()]",
+        "[b_first]|[b_last]|[b_first == b_last]|[call(B, b_first)(1)]|[call(B, b_last)(1)]",
+        "[g_decl]|[g_ov]|[g_decl == g_ov]|[call(g_decl)()]|[call(g_ov)()]",
+        "[assoc_map[p_decl]]|[assoc_map[p_ov]]|[assoc_map[b_first]]|[assoc_map[b_last]]|[assoc_map[g_decl]]|[assoc_map[g_ov]]",
+        "[locate(ref_p_decl) == p_decl]|[locate(ref_p_ov) == p_ov]|[locate(ref_g_ov) == g_ov]|[ref_p_decl == ref_p_ov]"
+    )
+    return jointext(parts, " || ")
+"#);
+        let tmp = tempfile::tempdir().unwrap();
+        let snap_path = tmp.path().join("procrefs.dmsnap");
+
+        let mut vm = fixture.fresh_vm();
+        vm.boot(&[]).unwrap();
+        save_snapshot(&mut vm, &snap_path, "procrefs.dme", fixture.fingerprint, Vec::new()).unwrap();
+
+        let mut restored = fixture.fresh_vm();
+        let summary = load_and_restore(&mut restored, &snap_path, &fixture.fingerprint, &[]).unwrap();
+        assert!(summary.gc_verified);
+        assert_eq!(
+            crate::replay::compute_world_state_hash(&vm),
+            crate::replay::compute_world_state_hash(&restored)
+        );
+
+        let mut fa = crate::interp::Frame::new(Value::Null, Value::Null);
+        let mut fb = crate::interp::Frame::new(Value::Null, Value::Null);
+        let a = vm.call_global_pub(&mut fa, "verify_procrefs", Vec::new()).unwrap();
+        let b = restored.call_global_pub(&mut fb, "verify_procrefs", Vec::new()).unwrap();
+        assert_eq!(vm.flat(&a), restored.flat(&b));
+        assert_eq!(
+            restored.flat(&b).as_ref(),
+            "/datum/redef/proc/g|/datum/redef/g|0|r1|r2(r1) || /datum/a/b2/f|/datum/a/b2/f|0|b1:1|b2(b1:1) || /proc/gp|/gp|0|gp1|gp2 || decl|ov|first|last|gdecl|gov || 1|1|1|0"
+        );
     }
 }

@@ -8,6 +8,12 @@
 	mob = /mob/thing
 
 /datum/other
+/datum/gc_probe
+	var/label
+/datum/gc_probe/New(l)
+	label = l
+/datum/gc_probe/Del()
+	world.log << "gc_del [label]"
 /turf/thing
 /area/thing
 /mob/thing
@@ -18,6 +24,12 @@
 	luminosity = 2.7
 	infra_luminosity = 300
 	transform = list(1, 2, 3, 4, 5, 6)
+/obj/dir_300
+	dir = 300
+/obj/dir_frac
+	dir = 4.9
+/obj/dir_zero
+	dir = 0
 
 /obj/custom
 	var/sight = "a"
@@ -97,6 +109,31 @@
 	O.desc = null
 	O.desc += 5
 	world.log << "desc [d(O.desc)]"
+	var/list/V = O.vars
+	O.alpha = 200
+	world.log << "V+= [V["alpha"] += 100] [O.alpha]"
+	O.name = null
+	world.log << "Vname+= [d(V["name"] += 5)] [d(O.name)]"
+	O.alpha = 200
+	var/pa = &O.alpha
+	world.log << "*p+= [*pa += 100] [O.alpha]"
+	O.alpha = 200
+	var/pv = &V["alpha"]
+	world.log << "*pv+= [*pv += 200] [O.alpha]"
+	O.alpha = 10
+	world.log << ":= [O.alpha := 300] [O.vars["alpha"] := 300] [V["alpha"] := 300] [*pa := 300] [O.alpha]"
+	O.dir = 2
+	world.log << "dir+= [O.dir += 300] [O.dir]"
+	O.dir = 2
+	world.log << "dir|= [O.dir |= 256] [O.dir]"
+	O.dir = 2
+	world.log << "dir-= [O.dir -= 2] [O.dir]"
+	O.dir = 4
+	world.log << "dir*= [O.dir *= 0] [O.dir]"
+	O.dir = 2
+	world.log << "dir:= [O.dir := 300] [O.dir := 0] [O.dir]"
+	O.pixel_x = 0
+	world.log << "px+= [O.pixel_x += 40000] [O.pixel_x := "a"] [O.pixel_x]"
 	O = new /obj/thing{alpha = 300; density = 5; layer = "a"; maptext = 7; invisibility = 50.5}
 	world.log << "modified [O.alpha] [O.density] [O.layer] [d(O.maptext)] [O.invisibility]"
 	animate(O, alpha = 300, layer = "a", maptext = 5, time = 5)
@@ -149,16 +186,95 @@
 	transforms()
 	ordinary()
 	var/obj/fractions/F = new
-	world.log << "compiled [F.alpha] [initial(F.alpha)] [F.invisibility] [F.luminosity] [F.infra_luminosity] [d(F.transform)]"
+	var/FP = /obj/fractions
+	world.log << "compiled [F.alpha] [initial(F.alpha)] [F.invisibility] [F.luminosity] [F.infra_luminosity] [d(F.transform)] [d(initial(F.transform))] [d(FP:transform)]"
 	var/obj/thing/O = new
 	O.overlays = list(/obj/fractions, F)
 	var/image/I = image(/obj/fractions)
 	var/mob/thing/M = new
-	world.log << "type [O.overlays[1]:alpha] [O.overlays[2]:alpha] [I.alpha] [I.invisibility] [/obj/fractions::alpha]"
-	world.log << "defaults [d(initial(O.vis_flags))] [d(initial(M.sight))] [d(initial(M.see_invisible))] [d(initial(I.opacity))] [d(initial(I.maptext_x))]"
+	world.log << "type [O.overlays[1]:alpha] [O.overlays[2]:alpha] [d(O.overlays[1]:transform)] [I.alpha] [I.invisibility] [d(I.transform)] [/obj/fractions::alpha] [islist(/obj/fractions::transform)]"
+	var/image/IB = new
+	world.log << "defaults [d(initial(O.vis_flags))] [d(initial(M.sight))] [d(initial(M.see_invisible))] [d(initial(I.opacity))] [d(initial(I.maptext_x))] [d(IB.glide_size)] [d(initial(IB.glide_size))] [d(IB.infra_luminosity)] [d(initial(IB.infra_luminosity))]"
 	var/savefile/S = new
 	S["f"] << F
-	world.log << "saved [S["f/.0/alpha"]] [S["f/.0/invisibility"]]"
+	world.log << "saved [S["f/.0/alpha"]] [S["f/.0/invisibility"]] [d(S["f/.0/transform"])]"
+	// Invalid transform / pixel_* / step_* GC release and appearance deduplication
+	var/obj/thing/G1 = new
+	var/obj/thing/G2 = new
+	var/datum/gc_probe/GP1 = new("xform")
+	G1.transform = GP1
+	GP1 = null
+	var/datum/gc_probe/GP2 = new("pixel_x")
+	G1.pixel_x = GP2
+	GP2 = null
+	var/datum/gc_probe/GP3 = new("step_x")
+	G1.step_x = GP3
+	GP3 = null
+	var/datum/gc_probe/GP4 = new("step_size")
+	G1.step_size = GP4
+	GP4 = null
+	G1.transform = 5
+	G2.transform = null
+	var/eq5 = (G1.appearance == G2.appearance)
+	G1.transform = list(1, 2, 3)
+	var/eql3 = (G1.appearance == G2.appearance)
+	G1.transform = matrix()
+	var/eqid = (G1.appearance == G2.appearance)
+	G1.alpha = -1 * 0
+	G2.alpha = 0
+	var/eqneg0 = (G1.appearance == G2.appearance)
+	world.log << "dedup [eq5] [eql3] [eqid] [eqneg0]"
+	// pixel_* non-numeric/clamp and step_* conversion
+	var/inf = 1e40
+	var/ninf = -1e40
+	var/nan = inf - inf
+	var/obj/thing/PS = new
+	for(var/v in list(null, "", "a", list(), /obj, 0, -5, 32768, -32768, inf, ninf))
+		PS.pixel_x = 9
+		PS.pixel_x = v
+		PS.step_x = 9
+		PS.step_x = v
+		PS.step_size = 9
+		PS.step_size = v
+		world.log << "ps [d(PS.pixel_x)] [d(PS.step_x)] [d(PS.step_size)]"
+	PS.pixel_x = nan
+	PS.step_x = nan
+	PS.step_size = nan
+	world.log << "ps_nan [d(PS.pixel_x)] [isnan(PS.step_x)] [isnan(PS.step_size)]"
+	PS.step_x = 1.5
+	PS.step_size = -1.5
+	world.log << "step_frac [PS.step_x] [PS.step_size]"
+	// maptext_width/height = 0 across appearance copy directions
+	var/obj/thing/MO = new
+	MO.maptext_width = 0
+	MO.maptext_height = 0
+	var/mutable_appearance/MA_from_0 = new(MO)
+	var/obj/thing/MO48 = new
+	MO48.maptext_width = 48
+	MO48.maptext_height = 40
+	var/mutable_appearance/MA_from_48 = new(MO48)
+	var/mutable_appearance/MMA = new
+	MMA.maptext_width = 0
+	MMA.maptext_height = 0
+	var/image/I_from_MA = image(MMA)
+	var/image/NI_from_MA = new /image(MMA)
+	var/obj/thing/MO3 = new
+	MO3.appearance = MMA
+	world.log << "mtzero [MO.maptext_width],[MO.maptext_height] [MO.appearance:maptext_width],[MO.appearance:maptext_height] [MA_from_0.maptext_width],[MA_from_0.maptext_height] [MA_from_48.maptext_width],[MA_from_48.maptext_height] [I_from_MA.maptext_width],[I_from_MA.maptext_height] [NI_from_MA.maptext_width],[NI_from_MA.maptext_height] [MO3.maptext_width],[MO3.maptext_height] eq=[MO.appearance == MO48.appearance]"
+	// Compile-time dir defaults across instance, initial, P:dir, overlays, image(/type), savefile
+	for(var/T in list(/obj/dir_300, /obj/dir_frac, /obj/dir_zero))
+		var/obj/D = new T
+		O.overlays = list(T)
+		var/image/DI = image(T)
+		S["d"] << D
+		world.log << "cdir [T] [D.dir] [initial(D.dir)] [T:dir] [O.overlays[1]:dir] [DI.dir] [d(S["d/.0/dir"])]"
+	// plane and animate_movement overflow boundaries
+	for(var/v in list(ninf, -5e9, -2147483904, -2147483648, -2147483520, 2147483520, 2147483648, 2147483904, 5e9, inf))
+		O.plane = v
+		world.log << "plane_ovf [O.plane]"
+	for(var/v in list(ninf, -1, 2147483648, 3000000000, 4294967040, 4294967296, 4294967808, 5e9, inf))
+		O.animate_movement = v
+		world.log << "am_ovf [O.animate_movement]"
 	I = image(null, null, 5, "a", 4)
 	world.log << "image [d(I.icon_state)] [I.layer] [I.dir]"
 	I = image(5, icon_state = 5, layer = 2.5)

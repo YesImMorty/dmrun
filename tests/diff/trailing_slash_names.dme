@@ -3,8 +3,12 @@
 /obj/instance
 var/obj/global_a/
 var/obj/global_b/ = 5
+var/obj/global_as/ as obj
+var/ret_inline_g = 0
+#define RET_SL /obj/ return 44
 /obj/holder
 	var/obj/aa/
+	var/obj/member_as/ as obj
 	var/bb/ = 3
 	var/
 		cc/ = 4
@@ -20,6 +24,10 @@ var/obj/global_b/ = 5
 	return "[carbon] [x]"
 /proc/three(obj/a/ = 3, list/b/[], obj/c/ as obj, mob/d/ as mob in world) as /obj/
 	return "[a] [isnull(b)] [c] [isnull(d)]"
+/proc/ret_inline() as /obj/ return 42
+/proc/ret_inline_assign() as /obj/ ret_inline_g = 99
+/proc/ret_inline_macro() as RET_SL
+/proc/ret_inline_brace() as /obj/{ return 45 }
 /world/New()
 	world.log << "[one(3)] [one(instance = 4)] [two(1, 2)] [two(x = 2, carbon = 1)]"
 	world.log << "[three()] [three(1, 2, 3, 4)] [three(c = 5)]"
@@ -36,4 +44,6 @@ var/obj/global_b/ = 5
 		u = 7
 		t/
 	world.log << "[isnull(x)] [y] [z.len] [v] [w] [u] [isnull(t)]"
+	ret_inline_assign()
+	world.log << "[ret_inline()] [ret_inline_g] [ret_inline_macro()] [ret_inline_brace()] [isnull(global_as)] [isnull(H.member_as)]"
 	del world

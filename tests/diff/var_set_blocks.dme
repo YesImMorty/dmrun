@@ -10,10 +10,17 @@ mob
 	name = "bob"
 	proc/flat()
 		return "[cooldown] [skills.len] [name] [q] [w] [global_flat]"
+/obj/vsb_item
+	var/tag_val = 77
 mob/other
 	var
 	deep
 		er = 6
+	var/
+	f_flat = 6
+	var/
+	ma = 1, mb = 2
+	var/{ var/obj/vsb_item/mi = new; mc = 8 }
 /proc/braces()
 	var/{a=1;b=2;c;d="x"}
 	var/list/{e=list(1);f}
@@ -59,6 +66,47 @@ mob/other
 		waitfor = 0
 	sleep(1)
 	return "late"
+/proc/var_extended()
+	var
+	var
+	b = 3
+	var
+	var/obj/vsb_item/a1 = new
+	var/{ var/obj/vsb_item/a2 = new }
+	var/var/obj/vsb_item/a3 = new
+	var/
+	f = 6
+	var/
+	p = 1, q = 2
+	var
+	/obj/vsb_item/e = new
+	var
+	/{ g = 7; h = 8 }
+	var; { i = 9; j = 10 }
+	return "[b] [istype(a1, /obj/vsb_item)]:[a1.tag_val] [istype(a2, /obj/vsb_item)] [istype(a3, /obj/vsb_item)] [f] [p] [q] [istype(e, /obj/vsb_item)] [g] [h] [i] [j]"
+/mob/verb/v_slash()
+	set/name = "from_slash"
+/mob/verb/v_slash_brace()
+	set/{ name = "from_slash_brace"; desc = "d_sb" }
+/mob/verb/v_slash_indent()
+	set/
+		name = "from_slash_indent"
+		desc = "d_si"
+/mob/verb/v_slash_nl()
+	set/
+	name = "from_slash_nl"
+/mob/verb/v_semi_brace()
+	set; { name = "from_semi_brace"; desc = "d_semi" }
+/mob/verb/v_tc_next()
+	set name = "from_tc_next",
+	desc = "d_tcn"
+/mob/verb/v_tc_end()
+	set name = "from_tc_end",
+/mob/verb/v_bare_set()
+	set
+/proc/if_bare_set()
+	if(1) { set }
+	return 42
 /world/New()
 	var/mob/M = new
 	var/mob/other/O = new
@@ -70,6 +118,8 @@ mob/other
 	var/list/seen = list()
 	for(var/v in M.verbs)
 		seen["[v:name]"] = "[v:category]|[v:desc]"
-	for(var/n in list("block a", "block b", "comma", "next line"))
+	for(var/n in list("block a", "block b", "comma", "next line", "from_slash", "from_slash_brace", "from_slash_indent", "from_slash_nl", "from_semi_brace", "from_tc_next", "from_tc_end"))
 		world.log << "[n]: [seen[n]]"
+	world.log << "[O.f_flat] [O.ma] [O.mb] [istype(O.mi, /obj/vsb_item)] [O.mc]"
+	world.log << "[var_extended()] [if_bare_set()]"
 	del world

@@ -3056,7 +3056,7 @@ impl Vm {
                 if let Some((owner, name)) = p.split_once("/proc/").or_else(|| p.split_once("/verb/")) {
                     let ty = if owner.is_empty() { Some(self.tree.root().index()) } else { self.find_type(owner) };
                     ty.filter(|&ty| if owner.is_empty() { self.ty(ty).procs.contains_key(name) } else { self.find_proc(ty, name).is_some() })
-                        .map(|ty| Value::proc_ref((!owner.is_empty()).then_some(ty), name, owner.is_empty()))
+                        .map(|ty| self.declared_proc_ref((!owner.is_empty()).then_some(ty), name))
                         .unwrap_or(Value::Null)
                 } else {
                     self.find_type(p).map(Value::Path).unwrap_or(Value::Null)
@@ -3224,6 +3224,7 @@ impl Vm {
             let initial = self.initial_var(obj, &name);
             let changed = match (&v, &initial) {
                 (Value::List(l), _) => self.list_len(l) > 0 || !matches!(initial, Value::Null),
+                _ if self.is_matrix(&v) || self.is_matrix(&initial) => !self.equiv(&v, &initial),
                 _ => !v.dm_eq(&initial),
             };
             if !changed || (name == "contents" && matches!(&v, Value::List(l) if self.list_len(l) == 0)) {
@@ -3313,8 +3314,20 @@ impl Vm {
             return Value::Text(o.initial_name.clone());
         }
         let ty = o.ty;
+        let kind = o.kind;
         let sym = self.intern(name);
-        self.type_var_default_opt(ty, sym).ok().flatten().unwrap_or(Value::Null)
+        let Some(val) = self.type_var_default_opt(ty, sym).ok().flatten() else {
+            return Value::Null;
+        };
+        if kind.is_atom() || self.has_type_flag(ty, crate::interp::tflags::IMAGE) {
+            if sym == crate::interp::sym::DIR {
+                return crate::interp::compile_time_dir(&val);
+            }
+            if sym == crate::interp::sym::TRANSFORM {
+                return self.stored_transform(val).unwrap_or(Value::Null);
+            }
+        }
+        val
     }
 
     // Topic and client resources are reopened through Data::load, not

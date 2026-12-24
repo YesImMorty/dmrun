@@ -207,7 +207,11 @@ impl DefineMap {
 
     fn install_builtins(&mut self) {
         for &(name, value) in crate::builtins::NUMBERS {
-            self.constant(name, Token::Int(value as i32));
+            // DM_VERSION is expanded dynamically from pragma compatibility state
+            // so `#ifdef DM_VERSION` is false and `#undef DM_VERSION` never breaks it.
+            if name != "DM_VERSION" {
+                self.constant(name, Token::Int(value));
+            }
         }
         for &(name, value) in crate::builtins::STRINGS {
             self.constant(name, Token::String(StrLit::Cooked(value.into())));
@@ -511,8 +515,6 @@ impl<'ctx> Preprocessor<'ctx> {
     pub fn is_defined(&self, name: &str) -> bool {
         match name {
             "__MAIN__" => self.current_source_path().is_some_and(|path| path == self.env_file.as_path()),
-            // BYOND expands it but does not count it as defined.
-            "DM_VERSION" => self.defines.get(name).is_some_and(|(location, _)| !location.is_builtins()),
             _ => self.defines.contains_key(name),
         }
     }
@@ -671,9 +673,7 @@ impl<'ctx> Preprocessor<'ctx> {
                     } else if bytes == b"__LINE__" {
                         return self.emit_or_push(location, Token::Int(location.line as i32), inside_condition);
                     }
-                } else if bytes == b"DM_VERSION"
-                    && self.defines.get("DM_VERSION").is_some_and(|(loc, _)| loc.is_builtins())
-                {
+                } else if bytes == b"DM_VERSION" && !self.defines.contains_key("DM_VERSION") {
                     return self.emit_or_push(location, Token::Int(self.pragma_state.compatibility), inside_condition);
                 }
                 self.expand_or_emit(name, whitespace, location, inside_condition)
@@ -781,7 +781,7 @@ impl<'ctx> Preprocessor<'ctx> {
             if !is_horizontal_space(&token.token) && token.token != Token::Punct(Punctuation::Newline) {
                 last_location = token.location;
             }
-            if new_line && token.token == Token::Punct(Punctuation::Hash) {
+            if !self.evaluating_condition && new_line && token.token == Token::Punct(Punctuation::Hash) {
                 // Only a directive can redefine the macro during argument
                 // collection. Preserve its call-site definition in that case.
                 saved.get_or_insert_with(|| self.defines.get(name).unwrap().1.clone());
@@ -977,11 +977,18 @@ impl<'ctx> Preprocessor<'ctx> {
                         result.pop_back()
                     };
                     match (left, right.front()) {
-                        (Some(left), Some(first)) => {
+                        (Some(mut left), Some(first)) => {
                             if let Some(pasted) = paste_tokens(&left.0, &first.0) {
                                 result.push_back((pasted, None));
                                 right.pop_front();
                             } else {
+                                // `##` removes whitespace between adjacent tokens even when they do
+                                // not merge into one token (e.g. `#define MARK(x) : ## x`).
+                                match &mut left.0 {
+                                    Token::Punct(p @ Punctuation::Colon) => *p = Punctuation::LeadingColon,
+                                    Token::Punct(p @ Punctuation::Dot) => *p = Punctuation::TightDot,
+                                    _ => {}
+                                }
                                 result.push_back(left);
                             }
                             last_was_empty_param = false;
@@ -1091,17 +1098,17 @@ impl<'ctx> Preprocessor<'ctx> {
                     self.line_tokens().for_each(drop);
                 } else {
                     let parent = self.parent_active();
-                    let condition = if parent {
+                    let already_taken = self.conditionals.last().is_some_and(|conditional| conditional.taken);
+                    let condition = if parent && !already_taken {
                         self.evaluate_condition(hash_location)
                     } else {
                         self.line_tokens().for_each(drop);
                         false
                     };
-                    let previous = self.conditionals.last().unwrap();
-                    let active = parent && !previous.taken && condition;
-                    let taken = previous.taken || condition;
-                    self.conditionals.last_mut().unwrap().active = active;
-                    self.conditionals.last_mut().unwrap().taken = taken;
+                    if let Some(conditional) = self.conditionals.last_mut() {
+                        conditional.active = parent && !already_taken && condition;
+                        conditional.taken |= condition;
+                    }
                 }
             }
             "else" => {
@@ -1365,7 +1372,7 @@ impl<'ctx> Preprocessor<'ctx> {
             if name == "FILE_DIR" {
                 self.file_dirs.pop();
             }
-        } else {
+        } else if name != "DM_VERSION" {
             DMError::new(location, format!("macro undefined while not defined: {name}"))
                 .set_severity(Severity::Warning)
                 .register(self.context);
@@ -1882,7 +1889,7 @@ impl<'a, 'ctx> ConditionParser<'a, 'ctx> {
         if self.punct(Punctuation::QuestionMark) {
             let cond_truthy = condition.truthy();
             let if_true = self.ternary(eval && cond_truthy)?;
-            if !self.punct(Punctuation::Colon) && !self.punct(Punctuation::CloseColon) {
+            if !self.punct(Punctuation::Colon) && !self.punct(Punctuation::LeadingColon) && !self.punct(Punctuation::CloseColon) {
                 return Err(DMError::new(self.location, "expected : in #if expression"));
             }
             let if_false = self.ternary(eval && !cond_truthy)?;

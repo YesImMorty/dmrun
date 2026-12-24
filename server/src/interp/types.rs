@@ -65,37 +65,157 @@ impl Vm {
         r
     }
 
+    fn lookup_type_path_uncached(&self, path: &[(PathOp, dm::ast::Ident)]) -> Option<NodeIndex> {
+        let mut s = String::with_capacity(path.iter().map(|(_, n)| n.len() + 1).sum());
+        for (op, name) in path {
+            s.push(if matches!(op, PathOp::Slash) { '/' } else { '.' });
+            s.push_str(name);
+        }
+        self.find_type(&s)
+    }
+
     pub(super) fn resolve_type_path_uncached(&self, path: &[(PathOp, dm::ast::Ident)]) -> RtResult<NodeIndex> {
-        let s: String = path
-            .iter()
-            .map(|(op, name)| format!("{}{}", if matches!(op, PathOp::Slash) { "/" } else { "." }, name))
-            .collect();
+        let mut s = String::with_capacity(path.iter().map(|(_, n)| n.len() + 1).sum());
+        for (op, name) in path {
+            s.push(if matches!(op, PathOp::Slash) { '/' } else { '.' });
+            s.push_str(name);
+        }
         match self.find_type(&s) {
             Some(t) => Ok(t),
             None => err(format!("unknown type {s}")),
         }
     }
 
+    /// If `ty` shares its path with a user-written overriding proc on its lexical parent
+    /// (proc defined before subtype), BYOND resolves the path to that overriding proc.
+    pub(crate) fn path_or_override(&self, ty: NodeIndex) -> Value {
+        let t = self.ty(ty);
+        if let Some(parent) = t.parent_path_index() {
+            let name = t.name();
+            if let Some(idx) = self.first_override_slot(parent, name) {
+                let is_root = parent == self.tree.root().index();
+                return Value::proc_ref_at((!is_root).then_some(parent), name, is_root, Some(idx));
+            }
+        }
+        Value::Path(ty)
+    }
+
     /// `/type/name` is a type, or else the override of the proc `name` on that type.
     pub(crate) fn resolve_path_value(&self, path: &'static [(PathOp, dm::ast::Ident)]) -> RtResult<Value> {
-        self.resolve_type_path(path).map(Value::Path).or_else(|e| {
-            self.override_ref(path.iter().map(|(_, name)| name.as_str())).ok_or(e)
-        })
+        let key = path.as_ptr() as usize ^ (path.len() << 48);
+        if let Some(Some(t)) = self.caches.ast_paths.borrow().get(&key) {
+            return Ok(self.path_or_override(*t));
+        }
+        if let Some(t) = self.lookup_type_path_uncached(path) {
+            self.caches.ast_paths.borrow_mut().insert(key, Some(t));
+            return Ok(self.path_or_override(t));
+        }
+        if path.iter().all(|(op, _)| matches!(op, PathOp::Slash)) {
+            if let Some(v) = self.override_ref_path(path) {
+                return Ok(v);
+            }
+        }
+        self.resolve_type_path_uncached(path).map(Value::Path)
+    }
+
+    pub(crate) fn override_ref_path(&self, path: &[(PathOp, dm::ast::Ident)]) -> Option<Value> {
+        let ((_, name), owner) = path.split_last()?;
+        if owner.is_empty() {
+            let root = self.tree.root().index();
+            let idx = self.first_override_slot(root, name.as_str())?;
+            return Some(Value::proc_ref_at(None, name.as_str(), true, Some(idx)));
+        }
+        let mut buf = String::with_capacity(owner.iter().map(|(_, s)| s.len() + 1).sum());
+        for (_, seg) in owner {
+            buf.push('/');
+            buf.push_str(seg);
+        }
+        let ty = self.find_type(&buf)?;
+        let idx = self.first_override_slot(ty, name.as_str())?;
+        Some(Value::proc_ref_at(Some(ty), name.as_str(), false, Some(idx)))
     }
 
     pub(crate) fn override_ref<'p>(&self, path: impl Iterator<Item = &'p str>) -> Option<Value> {
         let path: Vec<_> = path.collect();
-        let (name, owner) = path.split_last().filter(|(_, owner)| !owner.is_empty())?;
-        let ty = self.find_type(&format!("/{}", owner.join("/")))?;
-        self.overrides_proc(ty, name).then(|| Value::proc_ref(Some(ty), *name, false))
+        let (name, owner) = path.split_last()?;
+        if owner.is_empty() {
+            let root = self.tree.root().index();
+            let idx = self.first_override_slot(root, name)?;
+            return Some(Value::proc_ref_at(None, *name, true, Some(idx)));
+        }
+        let mut buf = String::with_capacity(owner.iter().map(|s| s.len() + 1).sum());
+        for seg in owner {
+            buf.push('/');
+            buf.push_str(seg);
+        }
+        let ty = self.find_type(&buf)?;
+        let idx = self.first_override_slot(ty, name)?;
+        Some(Value::proc_ref_at(Some(ty), *name, false, Some(idx)))
+    }
+
+    /// User-written `proc/` or `verb/` declaration kind on `ty` itself (ignoring builtins).
+    pub(crate) fn user_proc_decl(&self, ty: NodeIndex, name: &str) -> Option<dm::ast::ProcDeclKind> {
+        self.ty(ty)
+            .procs
+            .get(name)
+            .and_then(|p| p.declaration.as_deref())
+            .filter(|d| !d.location.is_builtins())
+            .map(|d| d.kind)
+    }
+
+    /// Returns `(declared_slot, first_override_slot)` for `name` on `ty`, respecting `hot_proc_chains`.
+    fn proc_slot_info(&self, ty: NodeIndex, name: &str) -> Option<(Option<usize>, Option<usize>)> {
+        let has_user_decl = self.user_proc_decl(ty, name).is_some();
+        let mut decl_slot = None;
+        let mut first_override = None;
+        let mut visit = |idx: usize, is_builtin: bool| {
+            if is_builtin {
+                return;
+            }
+            if has_user_decl && decl_slot.is_none() {
+                decl_slot = Some(idx);
+            } else if first_override.is_none() {
+                first_override = Some(idx);
+            }
+        };
+        if !self.hot_proc_chains.is_empty() {
+            if let Some(sym) = self.sym_opt(name) {
+                if let Some((_, chain)) = self.hot_proc_chains.get(&(ty, sym)) {
+                    for (idx, pv) in chain.iter().enumerate() {
+                        visit(idx, pv.location.is_builtins());
+                    }
+                    return Some((decl_slot, first_override));
+                }
+            }
+        }
+        let p = self.ty(ty).procs.get(name)?;
+        for (idx, pv) in p.value.iter().enumerate() {
+            visit(idx, self.active_proc(pv).location.is_builtins());
+        }
+        Some((decl_slot, first_override))
+    }
+
+    /// Slot index of the user-written `proc/` or `verb/` declaration on `ty`, if any.
+    pub(crate) fn declared_proc_slot(&self, ty: NodeIndex, name: &str) -> Option<usize> {
+        self.proc_slot_info(ty, name).and_then(|(decl, _)| decl)
+    }
+
+    /// Slot index of the first user-written override (without `proc`/`verb`) on `ty`, if any.
+    pub(crate) fn first_override_slot(&self, ty: NodeIndex, name: &str) -> Option<usize> {
+        self.proc_slot_info(ty, name).and_then(|(_, ov)| ov)
+    }
+
+    /// Build a `ProcRef` for a `/type/proc/name`, `/type/verb/name`, `/proc/name`, or `/verb/name` reference.
+    pub(crate) fn declared_proc_ref(&self, ty: Option<NodeIndex>, name: impl Into<SharedName>) -> Value {
+        let name: SharedName = name.into();
+        let owner = ty.unwrap_or_else(|| self.tree.root().index());
+        let idx = self.declared_proc_slot(owner, name.as_ref());
+        Value::proc_ref_at(ty, name, ty.is_none(), idx)
     }
 
     /// Whether the code of `ty` itself has a definition of the proc without `proc` or `verb`.
     pub(crate) fn overrides_proc(&self, ty: NodeIndex, name: &str) -> bool {
-        self.ty(ty).procs.get(name).is_some_and(|p| {
-            let written = p.value.iter().filter(|v| !v.location.is_builtins()).count();
-            written > usize::from(p.declaration.as_ref().is_some_and(|d| !d.location.is_builtins()))
-        })
+        self.first_override_slot(ty, name).is_some()
     }
 
     pub(crate) fn tree_path_type(&self, path: &[String]) -> Option<NodeIndex> {
@@ -228,68 +348,80 @@ impl Vm {
     }
 
     pub(super) fn type_verbs_list(&self, ty: NodeIndex) -> Value {
-        Value::list(self.verbs_of(ty).into_iter().map(|(n, owner)| Value::proc_ref(Some(owner), n.as_str(), false)).collect())
+        Value::list(self.verbs_of(ty).into_iter().map(|(n, owner)| self.declared_proc_ref(Some(owner), n.as_str())).collect())
     }
 
     /// `set name/category/desc/hidden/...` of a proc, read from the top of its body.
     pub fn proc_settings(&self, owner: NodeIndex, name: &str) -> Vec<(&'static str, Value)> {
-        let tree: &'static ObjectTree = self.tree;
+        self.proc_settings_at(owner, name, None)
+    }
+
+    fn proc_settings_at(&self, owner: NodeIndex, name: &str, max_idx: Option<usize>) -> Vec<(&'static str, Value)> {
         let mut out = Vec::new();
-        let pv = if !self.hot_proc_chains.is_empty() {
-            self.sym_opt(name)
-                .and_then(|s| self.hot_proc_chains.get(&(owner, s)))
-                .and_then(|(_, chain)| chain.last().copied())
-        } else {
-            None
-        }
-        .or_else(|| {
-            tree[owner]
-                .procs
-                .get(name)
-                .and_then(|p| p.value.last())
-                .map(|v| self.active_proc(v))
-        });
-        let Some(code) = pv.and_then(|v| v.code.as_ref()) else {
-            return out;
-        };
-        for st in code.iter() {
-            if let dm::ast::Statement::Setting { name: n, value, .. } = &st.elem {
-                let v = match value {
-                    dm::ast::Expression::Base { term, follow } if follow.is_empty() => match &term.elem {
-                        dm::ast::Term::String(s) => Value::str(s),
-                        dm::ast::Term::Int(i) => Value::Num(*i as f32),
-                        dm::ast::Term::Float(f) => Value::Num(*f),
-                        dm::ast::Term::Null => Value::Null,
+        let mut collect_from = |pv: &'static dm::objtree::ProcValue| {
+            let Some(code) = pv.code.as_ref() else { return };
+            for st in code.iter() {
+                if let dm::ast::Statement::Setting { name: n, value, .. } = &st.elem {
+                    let key = n.as_str();
+                    if out.iter().any(|(existing, _)| *existing == key) {
+                        continue;
+                    }
+                    let v = match value {
+                        dm::ast::Expression::Base { term, follow } if follow.is_empty() => match &term.elem {
+                            dm::ast::Term::String(s) => Value::str(s),
+                            dm::ast::Term::Int(i) => Value::Num(*i as f32),
+                            dm::ast::Term::Float(f) => Value::Num(*f),
+                            dm::ast::Term::Null => Value::Null,
+                            _ => continue,
+                        },
                         _ => continue,
-                    },
-                    _ => continue,
-                };
-                out.push((n.as_str(), v));
+                    };
+                    out.push((key, v));
+                }
+            }
+        };
+        if !self.hot_proc_chains.is_empty() {
+            if let Some(sym) = self.sym_opt(name) {
+                if let Some((_, chain)) = self.hot_proc_chains.get(&(owner, sym)) {
+                    let end = max_idx.map_or(chain.len(), |i| (i + 1).min(chain.len()));
+                    for &pv in chain[..end].iter().rev() {
+                        collect_from(pv);
+                    }
+                    return out;
+                }
+            }
+        }
+        if let Some(p) = self.ty(owner).procs.get(name) {
+            let end = max_idx.map_or(p.value.len(), |i| (i + 1).min(p.value.len()));
+            for pv in p.value[..end].iter().rev() {
+                collect_from(self.active_proc(pv));
             }
         }
         out
     }
 
-    pub(super) fn proc_var(&self, owner: Option<NodeIndex>, proc_name: &str, var: &str) -> Value {
-        let owner = owner.unwrap_or_else(|| self.tree.root().index());
-        // The proc may be declared on a parent type.
-        let sym = (!self.hot_proc_chains.is_empty()).then(|| self.sym_opt(proc_name)).flatten();
-        let mut t = Some(owner);
-        while let Some(ty) = t {
-            if sym.is_some_and(|s| self.hot_proc_chains.contains_key(&(ty, s)))
-                || self.ty(ty).procs.contains_key(proc_name)
-            {
-                break;
-            }
-            t = self.ty(ty).parent_type_index();
+    pub(super) fn proc_var(&self, pr: &Rc<ProcRef>, var: &str) -> Value {
+        let proc_name = pr.name.as_ref();
+        if var == "type" {
+            return Value::Text(self.to_text(&Value::ProcRef(pr.clone())));
         }
-        let settings = t.map(|ty| self.proc_settings(ty, proc_name)).unwrap_or_default();
+        let owner = pr.ty.unwrap_or_else(|| self.tree.root().index());
+        // Walk up the parent_type_index() chain, most-derived setting winning per key.
+        let mut settings: Vec<(&'static str, Value)> = Vec::new();
+        let mut cur = Some((owner, pr.idx));
+        while let Some((ty, max_idx)) = cur {
+            for (k, v) in self.proc_settings_at(ty, proc_name, max_idx) {
+                if !settings.iter().any(|(existing, _)| *existing == k) {
+                    settings.push((k, v));
+                }
+            }
+            cur = self.ty(ty).parent_type_index().map(|parent| (parent, None));
+        }
         let set = |k: &str| settings.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
         match var {
             "name" => set("name").unwrap_or_else(|| Value::str(proc_name)),
             "category" | "desc" => set(var).unwrap_or(Value::Null),
             "hidden" | "instant" | "invisibility" => set(var).unwrap_or(Value::Num(0.0)),
-            "type" => Value::proc_ref(Some(owner), proc_name, false),
             _ => Value::Null,
         }
     }
@@ -345,6 +477,9 @@ impl Vm {
     }
 
     pub(crate) fn parent_proc(&self, ty: NodeIndex, idx: usize, name: &str) -> Option<(NodeIndex, usize)> {
+        if ty == self.tree.root().index() {
+            return None;
+        }
         if idx > 0 {
             return Some((ty, idx - 1));
         }

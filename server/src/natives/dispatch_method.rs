@@ -142,8 +142,13 @@ impl Vm {
     fn native_method_inner(&mut self, src: &Value, name: &str, args: &[Value], usr: Value, is_builtin: bool) -> RtResult<Value> {
         if name == "Del" {
             // client/Del disconnects the mob when the override calls ..().
+            // Movables deleted by map shrink drain their contents and destroy themselves in ..().
             if let Value::Ref(id) = src {
-                if self.kind(src) == Some(Kind::Client) { self.detach_client(*id); }
+                if self.kind(src) == Some(Kind::Client) {
+                    self.detach_client(*id);
+                } else if self.shrink_deleting.remove(id) {
+                    self.shrink_finish_movable(*id);
+                }
             }
             return Ok(Value::Null);
         }

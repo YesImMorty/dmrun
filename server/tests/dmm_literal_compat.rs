@@ -144,6 +144,54 @@ var/probe = 0
     );
 }
 
+#[test]
+fn dmm_map_literals_resolve_proc_verb_and_override_proc_paths() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("station.dme"),
+        r#"
+/area/station
+/turf/deck
+/datum/a/proc/f()
+    return "a"
+/datum/a/b/f()
+    return "b"
+/mob/verb/mv()
+    return "mv"
+/proc/g()
+    return "g1"
+/g()
+    return "g2"
+/obj/map_holder
+    var/p1
+    var/p2
+    var/p3
+    var/p4
+    var/p5
+    New()
+        ..()
+        var/datum/a/b/B = new
+        var/mob/M = new
+        world.log << "dmm: [p1]([p1 == /datum/a/proc/f],[call(B, p1)()]) [p2]([p2 == /datum/a/b/f],[call(B, p2)()]) [p3]([p3 == /mob/verb/mv],[call(M, p3)()]) [p4]([p4 == /proc/g],[call(p4)()]) [p5]([p5 == /g],[call(p5)()])"
+#include "station.dmm"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("station.dmm"),
+        r#""a" = (/obj/map_holder{p1 = /datum/a/proc/f; p2 = /datum/a/b/f; p3 = /mob/verb/mv; p4 = /proc/g; p5 = /g},/turf/deck,/area/station)
+(1,1,1) = {"
+a
+"}
+"#,
+    )
+    .unwrap();
+    check_world(
+        &root,
+        &["dmm: /datum/a/proc/f(1,a) /datum/a/b/f(1,b) /mob/verb/mv(1,mv) /proc/g(1,g1) /g(1,g2)"],
+    );
+}
+
 fn check_world(root: &tempfile::TempDir, expected: &[&str]) {
     for mode in ["off", "on"] {
         let mut run = Command::new(env!("CARGO_BIN_EXE_dmrun"));

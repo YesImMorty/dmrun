@@ -24,7 +24,7 @@ impl WgpuCompositor {
         init_width: u32,
         init_height: u32,
     ) -> Self {
-        Self::new_with_memory_tier_and_vram(
+        Self::new_with_memory_tier_and_vram_inner(
             &gpu.device,
             &gpu.queue,
             init_width,
@@ -32,7 +32,10 @@ impl WgpuCompositor {
             gpu.supports_view_formats,
             gpu.info.memory_tier(),
             gpu.info.dedicated_vram_mb,
+            default_passes_per_submit_for_backend(&gpu.info.backend),
+            None,
         )
+        .expect("uncancelled WgpuCompositor initialization must succeed")
     }
 
     pub fn new_with_capabilities(
@@ -580,6 +583,7 @@ impl WgpuCompositor {
             supports_view_formats,
             memory_tier,
             dedicated_vram_mb,
+            default_passes_per_submit_for_platform(),
             None,
         )
         .expect("uncancelled WgpuCompositor initialization must succeed")
@@ -615,6 +619,7 @@ impl WgpuCompositor {
             supports_view_formats,
             memory_tier,
             dedicated_vram_mb,
+            default_passes_per_submit_for_platform(),
             Some((cancel, device_lost)),
         )?;
         if should_abort() {
@@ -651,6 +656,7 @@ impl WgpuCompositor {
         supports_view_formats: bool,
         memory_tier: GpuMemoryTier,
         dedicated_vram_mb: Option<u64>,
+        passes_per_submit: usize,
         abort_flags: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicBool)>,
     ) -> Option<Self> {
         let should_abort = || {
@@ -1161,8 +1167,11 @@ impl WgpuCompositor {
             post_staging: vec![0u8; post_buf_bytes],
             plane_color_staging: vec![0u8; plane_color_buf_bytes],
             frame_retired_buffers: Vec::new(),
-            submitted_draw_calls: 0,
-            draw_calls_per_submit: MAX_DRAW_CALLS_PER_SUBMIT,
+            flushed_post_slots: 0,
+            flushed_color_slots: 0,
+            unsubmitted_passes: 0,
+            submitted_passes: 0,
+            passes_per_submit,
             nearest_sampler,
             linear_sampler,
             cached_post_bgs: BoundedFrameCache::new(MAX_CACHED_POST_BGS),

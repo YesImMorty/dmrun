@@ -23,6 +23,46 @@
 var/global_kind = .mob/frozen
 /proc/param(a, b = .mob/frozen/)
 	return "[a] [b]"
+/datum/bt/a/sub
+/datum/bt/x/a
+/datum/bt/x/proc/bt_a()
+	return "[.a] [.a/sub]"
+/datum/bt/s/sub/x
+/datum/bt/s/proc/sub()
+	return 1
+/datum/bt/s/proc/bt_sub()
+	return "[.sub] [.sub/x]"
+/datum/bt/r/x/a
+/datum/bt/r/y/a/sub
+/datum/bt/r1/z/deep/target
+/datum/bt/r1/a/target
+/datum/bt/r5/sub/proc/p()
+	return "r5p"
+/datum/bt/c/verb/ownv()
+	return "ownv"
+/datum/bt/c/sub/verb/sv()
+	return "sv"
+/datum/bt/c/proc/both()
+	return "b_decl"
+/datum/bt/c/both()
+	return "b_ov"
+/datum/bt/c/sub/clash
+/datum/bt/c/proc/clash()
+	return "p_clash"
+/datum/bt/kw/step/sub
+/datum/bt/kw/else
+/datum/bt/kw/proc/bar()
+	return "bar_ran"
+/datum/bt/kw/proc/check_kw()
+	if(1) .mob/frozen::shared = 5
+	for(var/i = 1 to 1) .mob/frozen::shared = 6
+	. = "init"
+	var/bx = .bar()
+	var/saved_dot = .
+	. = /mob
+	var/m_new = new . as mob
+	return "[/mob/frozen::shared] [saved_dot] [bx] [istype(m_new, /mob)] [.step] [.step/sub] [.else] [.\
+		mob/frozen] [.mob/.frozen]"
 /world/New()
 	var/mob/frozen/deep/D = new
 	var/obj/holder/H = new
@@ -56,4 +96,9 @@ var/global_kind = .mob/frozen
 	. = "x"
 	var/t = . as text
 	world.log << t
+	var/datum/bt/x/BX = new
+	var/datum/bt/s/BS = new
+	var/datum/bt/kw/BK = new
+	world.log << "[BX.bt_a()] | [BS.bt_sub()] | [BK.check_kw()]"
+	world.log << "[/datum/bt/r:a/sub] [/datum/bt/r1:target] [/datum/bt/r5:proc/p] [/datum/bt/c:ownv] [/datum/bt/c:sv] [/datum/bt/c:verb/sv] [/datum/bt/c:both] [/datum/bt/c:clash]"
 	del world

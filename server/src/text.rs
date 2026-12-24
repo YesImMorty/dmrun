@@ -272,6 +272,7 @@ impl TextHeap {
                     self.pending.push(name.clone());
                     self.string(reference);
                 }
+                Arg::Null(reference) => self.string(reference),
                 Arg::Num(_) | Arg::Gendered(_) => {}
             }
         }
@@ -299,35 +300,93 @@ pub struct Template {
     pub key: Rc<str>,
     pub segs: Vec<Seg>,
     icon_args: Vec<usize>,
-    has_pronouns: bool,
+    uses_gender: bool,
 }
 
 impl Template {
     pub fn new<'a>(lead: &str, tails: impl Iterator<Item = &'a str>) -> Self {
         let mut segs = Vec::new();
         let mut key = String::new();
-        let mut icon_args = Vec::new();
         parse_literal(lead, &mut segs, &mut key);
-        let mut from = 0;
         for (i, tail) in tails.enumerate() {
-            if segs[from..].iter().any(|seg| matches!(seg, Seg::Macro(Macro::Icon))) {
-                icon_args.push(i);
-            }
             segs.push(Seg::Arg(i));
-            from = segs.len();
             key.push_str(&format!("{{{i}}}"));
             parse_literal(tail, &mut segs, &mut key);
         }
-        let has_pronouns = segs.iter().any(|seg| matches!(seg, Seg::Macro(m) if m.is_pronoun()));
-        Self { key: key.into(), segs, icon_args, has_pronouns }
+        let mut icon_args = Vec::new();
+        let mut pending = PendingMacros::default();
+        for (i, seg) in segs.iter().enumerate() {
+            match seg {
+                Seg::Macro(m) => pending.push(*m),
+                Seg::Arg(a) => {
+                    if matches!(segs.get(i + 1), Some(Seg::Macro(Macro::Th))) {
+                        let _ = pending.take();
+                    } else if pending.take() == Some(Macro::Icon) {
+                        icon_args.push(*a);
+                    }
+                }
+                Seg::Lit(_) => {}
+            }
+        }
+        let uses_gender = segs.iter().any(|seg| matches!(seg, Seg::Macro(m) if m.uses_gender()));
+        Self { key: key.into(), segs, icon_args, uses_gender }
     }
 
     pub fn is_icon_arg(&self, index: usize) -> bool {
         self.icon_args.binary_search(&index).is_ok()
     }
 
-    pub fn has_pronouns(&self) -> bool {
-        self.has_pronouns
+    pub fn uses_gender(&self) -> bool {
+        self.uses_gender
+    }
+}
+
+/// Prefix macros waiting for upcoming embedded arguments.
+/// BYOND resolves competing prefixes in a fixed priority order (article > `\ref` >
+/// `\icon` > `\roman` > `\Roman`) and keeps unconsumed lower-priority prefixes
+/// queued for subsequent arguments.
+#[derive(Default)]
+struct PendingMacros {
+    article: Option<Macro>,
+    refs: usize,
+    icons: usize,
+    roman_lower: usize,
+    roman_upper: usize,
+}
+
+impl PendingMacros {
+    fn push(&mut self, m: Macro) {
+        match m {
+            Macro::The { .. } | Macro::A { .. } => self.article = Some(m),
+            Macro::Ref => self.refs += 1,
+            Macro::Icon => self.icons += 1,
+            Macro::Roman { cap: false } => self.roman_lower += 1,
+            Macro::Roman { cap: true } => self.roman_upper += 1,
+            _ => {}
+        }
+    }
+
+    fn take(&mut self) -> Option<Macro> {
+        if let Some(m) = self.article.take() {
+            return Some(m);
+        }
+        if self.refs > 0 {
+            self.refs -= 1;
+            return Some(Macro::Ref);
+        }
+        if self.icons > 0 {
+            self.icons -= 1;
+            return Some(Macro::Icon);
+        }
+        if self.roman_lower > 0 {
+            self.roman_lower -= 1;
+            return Some(Macro::Roman { cap: false });
+        }
+        if self.roman_upper > 0 {
+            self.roman_upper -= 1;
+            return Some(Macro::Roman { cap: true });
+        }
+        None
     }
 }
 
@@ -364,6 +423,10 @@ impl Macro {
     fn is_pronoun(self) -> bool {
         matches!(self, Macro::He { .. } | Macro::His { .. } | Macro::Him | Macro::Himself | Macro::Hers { .. })
     }
+
+    fn uses_gender(self) -> bool {
+        self.is_pronoun() || matches!(self, Macro::A { .. })
+    }
 }
 
 #[derive(Clone)]
@@ -376,9 +439,14 @@ pub enum Arg {
     /// A non-atom `/datum` with a text `name` var: behaves like text for
     /// interpolation and explicit articles, while `\ref` gives its datum id.
     NamedDatum(Text, Rc<str>),
-    /// Another kind of argument with the gender its pronouns take.
+    /// Null or deleted reference: prints nothing, `\ref` gives its id, and
+    /// clears the pronoun referent after an article.
+    Null(Rc<str>),
+    /// A non-atom object carrying the gender its pronouns and indefinite articles take.
     Gendered(Box<GenderedArg>),
 }
+
+const _: () = assert!(std::mem::size_of::<Arg>() <= 40);
 
 impl Arg {
     /// The argument as it is printed.
@@ -394,8 +462,6 @@ impl Arg {
 pub struct GenderedArg {
     pub arg: Arg,
     pub gender: Rc<str>,
-    /// Pronouns refer to an atom always, to anything else only after an article.
-    pub is_atom: bool,
 }
 
 /// What an embedded atom looked like when the string was built (BYOND also
@@ -638,7 +704,7 @@ impl Text {
                 Arg::NamedDatum(t, _) => t.append_interpolated(&mut out),
                 Arg::Num(n) => out.push_str(&fmt_num(*n)),
                 Arg::Datum(r, _) => out.push_str(r),
-                Arg::Gendered(_) => {}
+                Arg::Null(_) | Arg::Gendered(_) => {}
             }
         }
         out.into()
@@ -1130,7 +1196,7 @@ impl SentenceStart {
 
 fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
     let mut out = String::new();
-    let mut pending: Option<Macro> = None;
+    let mut pending = PendingMacros::default();
     let mut referent: Option<&str> = None;
     // `\s` follows the last number printed as such, not `\th` or a number after an article.
     let mut last_num: Option<f32> = None;
@@ -1141,8 +1207,9 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                 sentence.literal(s);
                 out.push_str(s);
             }
-            Seg::Macro(m @ (Macro::The { .. } | Macro::A { .. } | Macro::Ref | Macro::Roman { .. })) => pending = Some(*m),
-            Seg::Macro(Macro::Icon) => {}
+            Seg::Macro(m @ (Macro::The { .. } | Macro::A { .. } | Macro::Ref | Macro::Icon | Macro::Roman { .. })) => {
+                pending.push(*m);
+            }
             Seg::Macro(Macro::Th) => {}
             Seg::Macro(Macro::S) => {
                 if last_num != Some(1.0) {
@@ -1150,7 +1217,9 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                 }
             }
             Seg::Macro(m) => {
-                sentence.embedded();
+                if !matches!(m, Macro::He { cap: false }) {
+                    sentence.embedded();
+                }
                 out.push_str(&referent.map(|gender| pronoun(*m, gender)).unwrap_or_default());
             }
             Seg::Arg(a) => {
@@ -1159,7 +1228,7 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                 // `[expr]\th`: formats the preceding expression as an integer ordinal
                 // (truncating floats toward zero, non-numbers as 0, negatives as "th").
                 if matches!(tpl.segs.get(i + 1), Some(Seg::Macro(Macro::Th))) {
-                    pending = None;
+                    let _ = pending.take();
                     let n = match &args[*a] {
                         Arg::Num(x) => *x as i64,
                         _ => 0,
@@ -1168,8 +1237,8 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                     let _ = write!(out, "{n}{}", ordinal_suffix_i64(n));
                     continue;
                 }
-                if let Some(Macro::Roman { cap }) = pending {
-                    pending = None;
+                let active = pending.take();
+                if let Some(Macro::Roman { cap }) = active {
                     if let Arg::Num(x) = &args[*a] {
                         last_num = Some(*x);
                         let n = *x as i64;
@@ -1187,32 +1256,36 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                     }
                     continue;
                 }
-                if pending == Some(Macro::Ref) {
-                    pending = None;
+                if active == Some(Macro::Icon) {
+                    if let Arg::Text(t) = args[*a].shown() {
+                        t.append_interpolated(&mut out);
+                    }
+                    continue;
+                }
+                if active == Some(Macro::Ref) {
                     out.push_str(&match args[*a].shown() {
                         Arg::Atom(s) => crate::interp::ref_string(s.id),
-                        Arg::Datum(_, r) | Arg::NamedDatum(_, r) => r.to_string(),
+                        Arg::Datum(_, r) | Arg::NamedDatum(_, r) | Arg::Null(r) => r.to_string(),
                         Arg::Text(t) => crate::interp::text_ref_string(t.as_str()),
                         Arg::Num(n) => crate::interp::num_ref_string(*n),
                         Arg::Gendered(_) => String::new(),
                     });
                     continue;
                 }
-                referent = pronoun_referent(&args[*a], pending.is_some_and(Macro::is_article), referent);
+                referent = pronoun_referent(&args[*a], active.is_some_and(Macro::is_article), referent);
+                let plural = matches!(&args[*a], Arg::Gendered(g) if &*g.gender == "plural");
                 match args[*a].shown() {
-                    Arg::Datum(shown, _) => {
-                        pending = None;
-                        out.push_str(shown);
-                    }
-                    Arg::Atom(s) => out.push_str(&article_name(s, pending.take(), at_start)),
-                    Arg::Text(t) | Arg::NamedDatum(t, _) => match pending.take() {
+                    Arg::Datum(shown, _) => out.push_str(shown),
+                    Arg::Null(_) => {}
+                    Arg::Atom(s) => out.push_str(&article_name(s, active, at_start)),
+                    Arg::Text(t) | Arg::NamedDatum(t, _) => match active {
                         Some(art @ (Macro::The { .. } | Macro::A { .. })) => {
-                            out.push_str(&article_text(t.as_str(), art));
+                            out.push_str(&article_text(t.as_str(), art, plural));
                         }
                         _ => t.append_interpolated(&mut out),
                     },
                     Arg::Num(n) => {
-                        if matches!(pending.take(), Some(Macro::The { .. } | Macro::A { .. })) {
+                        if matches!(active, Some(Macro::The { .. } | Macro::A { .. })) {
                             continue;
                         }
                         last_num = Some(*n);
@@ -1230,9 +1303,9 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
 fn pronoun_referent<'a>(arg: &'a Arg, articled: bool, current: Option<&'a str>) -> Option<&'a str> {
     match arg {
         Arg::Atom(s) => Some(&s.gender),
-        Arg::Gendered(gendered) if gendered.is_atom || articled => Some(&gendered.gender),
+        Arg::Gendered(gendered) if articled => Some(&gendered.gender),
         _ if !articled => current,
-        Arg::Datum(shown, _) if shown.is_empty() => None,
+        Arg::Null(_) => None,
         _ => Some("neuter"),
     }
 }
@@ -1262,14 +1335,16 @@ fn article_name(s: &AtomSnap, article: Option<Macro>, at_start: bool) -> String 
     format!("{art} {bare}")
 }
 
-fn article_text(text: &str, article: Macro) -> String {
+fn article_text(text: &str, article: Macro, plural: bool) -> String {
     let (proper, bare) = classify_name(text);
     if proper || bare.is_empty() {
         return bare;
     }
     let art = match article {
         Macro::A { cap } => {
-            let word = if bare.chars().next().is_some_and(|c| "aeiouAEIOU".contains(c)) {
+            let word = if plural {
+                "some"
+            } else if bare.chars().next().is_some_and(|c| "aeiouAEIOU".contains(c)) {
                 "an"
             } else {
                 "a"
@@ -1371,7 +1446,7 @@ fn render_arg(a: &Arg, cat: &Catalog) -> String {
         Arg::Num(n) => fmt_num(*n),
         Arg::Datum(r, _) => r.to_string(),
         Arg::Atom(s) => cat.atom_name(s),
-        Arg::Gendered(_) => String::new(),
+        Arg::Null(_) | Arg::Gendered(_) => String::new(),
     }
 }
 
@@ -1398,7 +1473,8 @@ mod num2text_tests {
 
 #[cfg(test)]
 mod plural_macro_tests {
-    use super::{render_template_en, Arg, GenderedArg, Template, Text};
+    use super::{render_template_en, Arg, AtomSnap, GenderedArg, Template, Text};
+    use crate::value::ObjId;
 
     #[test]
     fn plural_follows_the_last_number_across_later_text() {
@@ -1419,18 +1495,69 @@ mod plural_macro_tests {
         let render = |lead: &str, tails: &[&str], args: &[Arg]| {
             render_template_en(&Template::new(lead, tails.iter().copied()), args)
         };
-        let gendered = |gender: &str, is_atom| {
-            Arg::Gendered(Box::new(GenderedArg { arg: Arg::Text(Text::plain("Eve")), gender: gender.into(), is_atom }))
+        let atom = |name: &str, gender: &str, id: u32| {
+            Arg::Atom(Box::new(AtomSnap {
+                type_path: "/mob",
+                name: name.into(),
+                initial_name: name.into(),
+                gender: gender.into(),
+                id: ObjId(id),
+            }))
         };
-        let (atom, datum) = (|| gendered("male", true), || gendered("female", false));
-        let null = || Arg::Datum("".into(), "[0x0]".into());
-        assert_eq!(render("", &[" ", " \\he"], &[atom(), Arg::Num(2.0)]), "Eve 2 he");
-        assert_eq!(render("", &[" ", " \\he"], &[atom(), datum()]), "Eve Eve he");
-        assert_eq!(render("", &[" \\the ", " \\he"], &[atom(), datum()]), "Eve Eve she");
-        assert_eq!(render("", &[" \\the ", " \\His"], &[atom(), Arg::Num(2.0)]), "Eve  Its");
-        assert_eq!(render("", &[" \\the ", " \\he"], &[atom(), null()]), "Eve  ");
-        assert_eq!(render("", &[" ", "\\th \\himself"], &[atom(), Arg::Num(2.0)]), "Eve 2nd himself");
-        assert_eq!(render("", &[" \\he"], &[datum()]), "Eve ");
+        let datum = |name: &str, gender: &str| {
+            Arg::Gendered(Box::new(GenderedArg {
+                arg: Arg::NamedDatum(Text::plain(name), "[0x2000001]".into()),
+                gender: gender.into(),
+            }))
+        };
+        let bob = || atom("Bob", "male", 1);
+        let alice = || atom("Alice", "female", 2);
+        let box_obj = || atom("box", "neuter", 3);
+        let eve = || datum("Eve", "female");
+        let gloves = || datum("gloves", "plural");
+        let apple = || datum("apple", "plural");
+        let null = || Arg::Null("[0x0]".into());
+        let empty_non_null = || Arg::Datum("".into(), "[0x0]".into());
+
+        assert_eq!(render("", &[" ", " \\he"], &[bob(), Arg::Num(2.0)]), "Bob 2 he");
+        assert_eq!(render("", &[" ", " \\he"], &[bob(), eve()]), "Bob Eve he");
+        assert_eq!(render("", &[" \\the ", " \\he"], &[bob(), eve()]), "Bob Eve she");
+        assert_eq!(render("", &[" \\the ", " \\His"], &[bob(), Arg::Num(2.0)]), "Bob  Its");
+        assert_eq!(render("", &[" \\the ", " \\he"], &[bob(), null()]), "Bob  ");
+        assert_eq!(render("", &[" \\the ", " \\he"], &[bob(), empty_non_null()]), "Bob  it");
+        assert_eq!(render("", &[" ", "\\th \\himself"], &[bob(), Arg::Num(2.0)]), "Bob 2nd himself");
+        assert_eq!(render("", &[" \\he"], &[eve()]), "Eve ");
+
+        // Plural non-atom datums take "some"/"Some" with \a/\A/\an/\An.
+        assert_eq!(render("\\a ", &[""], &[gloves()]), "some gloves");
+        assert_eq!(render("\\A ", &[""], &[gloves()]), "Some gloves");
+        assert_eq!(render("\\an ", &[""], &[apple()]), "some apple");
+        assert_eq!(render("\\An ", &[""], &[apple()]), "Some apple");
+        assert_eq!(render("", &[" \\a ", " \\he"], &[bob(), gloves()]), "Bob some gloves they");
+        assert!(Template::new("\\a ", [""].into_iter()).uses_gender());
+        assert!(!Template::new("\\the ", [""].into_iter()).uses_gender());
+
+        // Article outranks \icon/\ref/\roman, leaving lower-priority prefixes for later args.
+        let tpl_art_icon = Template::new("", [" \\the \\icon", " \\he"].into_iter());
+        assert!(!tpl_art_icon.is_icon_arg(1));
+        assert_eq!(render_template_en(&tpl_art_icon, &[bob(), alice()]), "Bob Alice she");
+
+        let tpl_art_icon_two = Template::new("", [" \\the \\icon", " ", " \\he"].into_iter());
+        assert!(!tpl_art_icon_two.is_icon_arg(1));
+        assert!(tpl_art_icon_two.is_icon_arg(2));
+        assert_eq!(
+            render_template_en(&tpl_art_icon_two, &[bob(), box_obj(), Arg::Text(Text::plain("<IMG>"))]),
+            "Bob the box <IMG> it"
+        );
+        assert_eq!(render("", &[" \\the \\ref", " \\he"], &[bob(), alice()]), "Bob Alice she");
+        assert_eq!(render("", &[" \\the \\roman", " \\he"], &[bob(), alice()]), "Bob Alice she");
+        assert_eq!(render("", &[" \\the \\roman", " \\he"], &[bob(), Arg::Num(5.0)]), "Bob  it");
+
+        // Lowercase \he/\she do not clear sentence-start capitalization.
+        assert_eq!(render("", &[". \\he ", ""], &[Arg::Num(5.0), box_obj()]), "5.  The box");
+        assert_eq!(render("", &[". \\she ", ""], &[alice(), box_obj()]), "Alice. she The box");
+        assert_eq!(render("", &[". \\He ", ""], &[alice(), box_obj()]), "Alice. She the box");
+        assert_eq!(render("", &[". \\his ", ""], &[alice(), box_obj()]), "Alice. her the box");
     }
 }
 

@@ -870,7 +870,10 @@ fn collect_shared_inputs(fixture: &Path, out_dir: &Path) -> Result<Vec<PathBuf>>
         if path.is_dir() {
             shared.push(path);
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if matches!(ext, "dm" | "dmi" | "dmf" | "dmm" | "txt") {
+            if matches!(ext, "dm" | "dmi" | "dmf" | "dmm" | "dmp" | "txt")
+                || ext.eq_ignore_ascii_case("dmm")
+                || ext.eq_ignore_ascii_case("dmp")
+            {
                 shared.push(path);
             } else if ext == "dme" {
                 if let Ok(text) = fs::read_to_string(&path) {
@@ -1177,5 +1180,23 @@ mod tests {
         let tsv_path = dir.path().join("m.tsv");
         fs::write(&tsv_path, "# comment\na\ta.dme\t\ta.byond\n").unwrap();
         assert_eq!(load_manifest(&tsv_path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn collect_shared_inputs_includes_dmp_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let dmm = dir.path().join("a.dmm");
+        let dmp = dir.path().join("b.dmp");
+        let upper_dmp = dir.path().join("c.DMP");
+        let ignored = dir.path().join("notes.md");
+        for path in [&dmm, &dmp, &upper_dmp, &ignored] {
+            fs::write(path, "").unwrap();
+        }
+        let shared = collect_shared_inputs(dir.path(), &out).unwrap();
+        assert!(shared.contains(&dmm));
+        assert!(shared.contains(&dmp));
+        assert!(shared.contains(&upper_dmp));
+        assert!(!shared.contains(&ignored));
     }
 }

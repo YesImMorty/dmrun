@@ -84,11 +84,11 @@ impl Vm {
     }
 
     /// A matrix, or a plain list of six entries where anything but a number counts as 0.
-    fn as_matrix(&self, v: &Value) -> Option<Mat> {
+    pub(crate) fn as_matrix(&self, v: &Value) -> Option<Mat> {
         match v {
             Value::List(l) => {
                 let l = l.borrow();
-                (l.items.len() == 6 && !l.alist && l.args_of().is_none())
+                (l.items.len() == 6 && l.is_plain())
                     .then(|| std::array::from_fn(|i| l.items[i].as_num().unwrap_or(0.0)))
             }
             v if self.is_matrix(v) => Some(self.mat_of(v.as_ref().unwrap())),
@@ -102,14 +102,14 @@ impl Vm {
 
     pub fn mat_of(&self, id: ObjId) -> Mat {
         let o = self.obj(id).unwrap();
-        let g = |k: &str, d: f32| o.vars.get(&self.syms, k).and_then(|v| v.as_num()).unwrap_or(d);
+        let g = |k: &str, d: f32| o.vars.get(&self.syms, k).map_or(d, |v| v.as_num().unwrap_or(0.0));
         [g("a", 1.0), g("b", 0.0), g("c", 0.0), g("d", 0.0), g("e", 1.0), g("f", 0.0)]
     }
 
     pub fn set_mat(&mut self, id: ObjId, m: Mat) {
         for (k, v) in ["a", "b", "c", "d", "e", "f"].iter().zip(m) {
             let sym = self.intern(k);
-            self.obj_mut(id).unwrap().vars.insert_sym(sym, Value::Num(v));
+            self.gc_assign_own_sym(id, sym, Value::Num(v));
         }
     }
 
@@ -158,17 +158,35 @@ impl Vm {
 
     /// `matrix *= x` and the like change the matrix itself, so every reference to it sees the result.
     pub(crate) fn matrix_compound(&mut self, op: AssignOp, l: &Value, r: &Value) -> Option<RtResult<Value>> {
-        let (op, symbol) = match op {
-            AssignOp::MulAssign => (BinaryOp::Mul, "*="),
-            AssignOp::DivAssign => (BinaryOp::Div, "/="),
-            AssignOp::AddAssign => (BinaryOp::Add, "+="),
-            AssignOp::SubAssign => (BinaryOp::Sub, "-="),
+        let (op, symbol, overload) = match op {
+            AssignOp::MulAssign => (BinaryOp::Mul, "*=", "operator*"),
+            AssignOp::DivAssign => (BinaryOp::Div, "/=", "operator/"),
+            AssignOp::AddAssign => (BinaryOp::Add, "+=", "operator+"),
+            AssignOp::SubAssign => (BinaryOp::Sub, "-=", "operator-"),
             _ => return None,
         };
         if !self.is_matrix(l) {
-            // Unlike the binary form, `null /= matrix` is an error.
-            return (op == BinaryOp::Div && matches!(l, Value::Null) && self.is_matrix(r))
-                .then(|| self.vector_op_error("Undefined operation", symbol, &Value::Num(0.0), r));
+            if !self.is_matrix(r)
+                || (op == BinaryOp::Add && matches!(l, Value::Null))
+                || (op == BinaryOp::Mul && matches!(l, Value::Null | Value::Num(_)))
+                || matches!(l, Value::List(_) | Value::Resource(_) | Value::Icon(_))
+                || self.is_vector(l)
+                || self.is_pixloc(l)
+                || self.is_generator(l)
+                || self.is_icon_obj(l).is_some()
+                || (matches!(l, Value::Ref(_)) && self.overload(l, overload))
+            {
+                return None;
+            }
+            let (reason, lhs) = match op {
+                BinaryOp::Mul | BinaryOp::Div => {
+                    // Unlike the binary form, `null /= matrix` is an error with `0` on the LHS.
+                    let lhs = if op == BinaryOp::Div && matches!(l, Value::Null) { &Value::Num(0.0) } else { l };
+                    ("Undefined operation", lhs)
+                }
+                _ => ("type mismatch", l),
+            };
+            return Some(self.vector_op_error(reason, symbol, lhs, r));
         }
         let id = l.as_ref().unwrap();
         Some(self.matrix_op(op, symbol, self.mat_of(id), l, r).map(|m| {
@@ -313,11 +331,22 @@ impl Vm {
                 }
                 if m == "New" {
                     match args {
-                        [first, _, _, _, _, _] if !self.is_matrix(first) => {
+                        [_, _, _, _, _, _] => {
                             for (k, v) in ["a", "b", "c", "d", "e", "f"].iter().zip(args) {
                                 let sym = self.intern(k);
-                                let val = if matches!(v, Value::Null) { Value::Null } else { Value::Num(v.as_num().unwrap_or(0.0)) };
-                                self.obj_mut(id).unwrap().vars.insert_sym(sym, val);
+                                self.gc_assign_own_sym(id, sym, v.clone());
+                            }
+                        }
+                        [] | [Value::Null, ..] => {
+                            for (k, default) in [("a", 1.0), ("b", 0.0), ("c", 0.0), ("d", 0.0), ("e", 1.0), ("f", 0.0)] {
+                                let sym = self.intern(k);
+                                let missing = self.obj(id).is_some_and(|o| {
+                                    o.vars.get_own_sym(sym).is_none()
+                                        && matches!(o.vars.get_sym(sym), None | Some(Value::Null))
+                                });
+                                if missing {
+                                    self.gc_assign_own_sym(id, sym, Value::Num(default));
+                                }
                             }
                         }
                         _ => {
@@ -512,6 +541,59 @@ mod tests {
                 "12: 1 0 1 2 3 4 5",
                 "13: Invalid matrix",
                 "14: Invalid matrix",
+            ],
+        );
+    }
+
+    #[test]
+    fn matrix_gc_overwrite_and_verbatim_new_pass_gc_verify() {
+        let src = r#"
+/datum/d
+/matrix/sub_def
+	a = 99
+	e = 88
+
+/proc/show_mat(matrix/M)
+	return "[M.a] [M.b] [M.c] [M.d] [M.e] [M.f]"
+
+/world/New()
+	var/matrix/M = matrix(1, 2, 3, 4, 5, 6)
+	M.a = new /datum/d
+	M.b = list(1, 2)
+	M *= 2
+	world.log << "mul: [show_mat(M)]"
+
+	M.a = new /datum/d
+	M.e = "non_num"
+	world.log << "non_num_mul: [show_mat(M * 2)]"
+	world.log << "non_num_add: [show_mat(M + null)]"
+
+	M.New(new /datum/d, list(3), matrix(7, 8, 9, 10, 11, 12), null, 5, 6)
+	world.log << "new6: [istype(M.a, /datum/d)] [islist(M.b)] [istype(M.c, /matrix)] [isnull(M.d)] [M.e] [M.f]"
+	M.New(list(2, 1, 3, 0, 4, 5))
+	world.log << "new1: [show_mat(M)]"
+
+	var/matrix/M2 = new /matrix(matrix(1, 0, 0, 0, 1, 0), new /datum/d, list(4), "s", 5, 6)
+	world.log << "ctor6: [istype(M2.a, /matrix)] [istype(M2.b, /datum/d)] [islist(M2.c)] [M2.d] [M2.e] [M2.f]"
+	M2 += matrix()
+	world.log << "ctor6_add: [show_mat(M2)]"
+
+	var/matrix/sub_def/S1 = new()
+	var/matrix/sub_def/S2 = new(null)
+	world.log << "sub_def: [show_mat(S1)] | [show_mat(S2)]"
+	del world
+"#;
+        assert_dm_log(
+            src,
+            &[
+                "mul: 0 0 6 8 10 12",
+                "non_num_mul: 0 0 12 16 0 24",
+                "non_num_add: 1 0 6 8 1 12",
+                "new6: 1 1 1 1 5 6",
+                "new1: 2 1 3 0 4 5",
+                "ctor6: 1 1 1 s 5 6",
+                "ctor6_add: 1 0 0 0 6 6",
+                "sub_def: 99 0 0 0 88 0 | 99 0 0 0 88 0",
             ],
         );
     }

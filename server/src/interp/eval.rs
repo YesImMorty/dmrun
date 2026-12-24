@@ -60,7 +60,7 @@ impl Vm {
             Some(Follow::Field(_, name)) => {
                 let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
                 if matches!(base, Value::Path(_)) { return self.get_var(&base, name); }
-                if let Value::List(l) = &base { return Ok(self.initial_list_var(l, name)); }
+                if let Value::List(l) = &base { return self.initial_list_var(l, name); }
                 // BYOND: initial() through a null reference is null.
                 match self.type_of_value(&base) {
                     Some(t) => self.initial_type_var(t, name),
@@ -549,8 +549,14 @@ impl Vm {
                 let (vb, lb) = self.vector_parts(*ib);
                 la == lb && va[..la] == vb[..lb]
             }
-            (Value::Ref(ia), Value::Ref(ib)) if self.is_matrix(a) && self.is_matrix(b) => {
-                self.mat_of(*ia) == self.mat_of(*ib)
+            (Value::Ref(ia), Value::Null) if self.is_matrix(a) => {
+                self.mat_of(*ia) == crate::natives::matrix::IDENTITY
+            }
+            (Value::Null, Value::Ref(ib)) if self.is_matrix(b) => {
+                self.mat_of(*ib) == crate::natives::matrix::IDENTITY
+            }
+            (Value::Ref(ia), _) if self.is_matrix(a) => {
+                self.as_matrix(b).is_some_and(|mb| self.mat_of(*ia) == mb)
             }
             _ => self.pixloc_equiv(a, b).unwrap_or_else(|| a.dm_eq(b)),
         }
@@ -647,7 +653,7 @@ impl Vm {
                 return Ok(res);
             }
             self.write(f, place, r.clone())?;
-            return Ok(r);
+            return self.stored_compound_result(f, place, r);
         }
         // `a += b` on a datum: a.operator+=(b) defaults `.` to `src` and writes
         // its return value back into `a` (except `<<=` / `>>=`, which keep `src`);
@@ -738,8 +744,21 @@ impl Vm {
                     v => vec![v.clone()],
                 };
                 match op {
-                    AssignOp::AddAssign | AssignOp::BitOrAssign => {
+                    AssignOp::AddAssign => {
                         self.contents_add_all(owner, &items)?;
+                    }
+                    AssignOp::BitOrAssign => {
+                        if self.obj(owner).is_some_and(|o| o.kind == Kind::Area) {
+                            let current: crate::fast::HashSet<ObjId> =
+                                self.atom_contents(owner).into_iter().collect();
+                            let to_add: Vec<Value> = items
+                                .into_iter()
+                                .filter(|v| !v.as_ref().is_some_and(|id| current.contains(&id)))
+                                .collect();
+                            self.contents_add_all(owner, &to_add)?;
+                        } else {
+                            self.contents_add_all(owner, &items)?;
+                        }
                     }
                     AssignOp::SubAssign => {
                         for it in &items {
@@ -747,11 +766,15 @@ impl Vm {
                         }
                     }
                     AssignOp::BitXorAssign => {
-                        let current = self.atom_contents(owner);
-                        let (inside, missing): (Vec<Value>, Vec<Value>) =
-                            items.into_iter().partition(|v| v.as_ref().is_some_and(|id| current.contains(&id)));
-                        for it in &inside {
-                            self.contents_remove(owner, it);
+                        let mut remaining: crate::fast::HashSet<ObjId> =
+                            self.atom_contents(owner).into_iter().collect();
+                        let mut missing = Vec::new();
+                        for it in items {
+                            if it.as_ref().is_some_and(|id| remaining.remove(&id)) {
+                                self.contents_remove(owner, &it);
+                            } else {
+                                missing.push(it);
+                            }
                         }
                         self.contents_add_all(owner, &missing)?;
                     }
@@ -959,10 +982,30 @@ impl Vm {
             v = Value::Ref(id);
         }
         self.write(f, place, v.clone())?;
-        match place {
-            Place::Var(target, sym) if converts_on_write(*sym) && !kept_as_written(*sym, &v) => self.get_var_sym(target, *sym),
-            _ => Ok(v),
+        self.stored_compound_result(f, place, v)
+    }
+
+    /// Compound assignments (`op=` and `:=`) on built-in converting vars or
+    /// `dir` return the stored value after conversion, even through `*ptr`
+    /// dereferences or aliased `vars` lists.
+    fn stored_compound_result(&mut self, f: &mut Frame, place: &Place, v: Value) -> RtResult<Value> {
+        let mut target = place;
+        while let Place::Deref(ptr) = target {
+            target = &ptr.place;
         }
+        let sym = match target {
+            Place::Var(_, sym) => Some(*sym),
+            Place::ListIdx(list, Value::Text(name)) if list.borrow().vars_of().is_some() => {
+                self.sym_opt(&name.flat())
+            }
+            _ => None,
+        };
+        if let Some(sym) = sym {
+            if (converts_on_write(sym) || sym == sym::DIR) && !kept_as_written(sym, &v) {
+                return self.read(f, place);
+            }
+        }
+        Ok(v)
     }
 
     pub(crate) fn place_of(&mut self, f: &mut Frame, e: &'static Expression) -> RtResult<Place> {
@@ -1343,8 +1386,11 @@ impl Vm {
         let Some(ty) = self.type_of_value(base) else {
             return err(format!("unsupported proc reference on {}", base.type_name()));
         };
-        let owner = self.find_proc_sym(ty, sym).map_or(ty, |(owner, _)| owner);
-        Ok(Value::proc_ref(Some(owner), name, false))
+        let (owner, idx) = match self.find_proc_sym(ty, sym) {
+            Some((owner, idx)) => (owner, Some(idx)),
+            None => (ty, None),
+        };
+        Ok(Value::proc_ref_at(Some(owner), name, false, idx))
     }
 
     pub(crate) fn unary(&mut self, f: &mut Frame, op: UnaryOp, val: Value, place: Option<Place>) -> RtResult<Value> {
@@ -1526,19 +1572,26 @@ impl Vm {
                     let name: &str = pf.path[i + 1].1.as_str();
                     if i == 0 {
                         // `/proc/x` is global; `.proc/x` resolves on the target.
-                        Value::proc_ref(None, name, matches!(pf.path[0].0, PathOp::Slash))
+                        if matches!(pf.path[0].0, PathOp::Slash) {
+                            self.declared_proc_ref(None, name)
+                        } else {
+                            Value::proc_ref(None, name, false)
+                        }
                     } else {
-                        Value::proc_ref(Some(self.resolve_type_path(&pf.path[..i])?), name, false)
+                        self.declared_proc_ref(Some(self.resolve_type_path(&pf.path[..i])?), name)
                     }
                 }
                 _ => self.resolve_path_value(&pf.path)?,
             },
             Term::InterpString(lead, parts) => {
                 let tpl = self.template(lead, parts);
-                let mut args = Vec::with_capacity(parts.len());
                 // BYOND keeps the receiver of an interpolated field access
-                // alive until the entire string has been evaluated.
+                // alive until the entire string has been evaluated, and
+                // evaluates all embedded expressions before snapshotting
+                // display names / genders for rendering.
                 let _string_roots = crate::gc::TemporaryRoots::new(self);
+                enum InterpSlot { Empty, Icon(Text), Val(Value) }
+                let mut slots = Vec::with_capacity(parts.len());
                 for (i, (e, _)) in parts.iter().enumerate() {
                     match e {
                         Some(e) => {
@@ -1555,30 +1608,47 @@ impl Vm {
                                     (self.eval(f, e)?, None)
                                 }
                             };
-                            if let Some(receiver) = receiver {
-                                self.gc_push_root(receiver);
-                            }
                             if tpl.is_icon_arg(i) {
-                                args.push(Arg::Text(self.inline_icon(&v)));
-                                continue;
+                                // Snapshot `\icon[...]` immediately before later embeds can mutate it.
+                                slots.push(InterpSlot::Icon(self.inline_icon(&v)));
+                            } else {
+                                if let Some(receiver) = receiver {
+                                    self.gc_push_root(receiver);
+                                }
+                                self.gc_push_expression_root(v.clone());
+                                slots.push(InterpSlot::Val(v));
                             }
-                            // operator"" overload: the object chooses its own text.
-                            // Non-text return values fall back to default object formatting.
-                            if let Value::Ref(id) = v {
-                                if let Some(ty) = self.obj(id).map(|o| o.ty) {
-                                    if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
-                                        let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
-                                        if let Value::Text(txt) = t {
-                                            args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
-                                            continue;
-                                        }
-                                    }
+                        }
+                        None => slots.push(InterpSlot::Empty),
+                    }
+                }
+                let mut args = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    let v = match slot {
+                        InterpSlot::Empty => {
+                            args.push(Arg::Null(crate::interp::REF_NULL.into()));
+                            continue;
+                        }
+                        InterpSlot::Icon(icon) => {
+                            args.push(Arg::Text(icon));
+                            continue;
+                        }
+                        InterpSlot::Val(v) => v,
+                    };
+                    // operator"" overload: the object chooses its own text.
+                    // Non-text return values fall back to default object formatting.
+                    if let Value::Ref(id) = v {
+                        if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                            if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
+                                let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
+                                if let Value::Text(txt) = t {
+                                    args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
+                                    continue;
                                 }
                             }
-                            args.push(self.interpolated_arg(&tpl, &v, None));
                         }
-                        None => args.push(Arg::Datum("".into(), crate::interp::REF_NULL.into())),
                     }
+                    args.push(self.interpolated_arg(&tpl, &v, None));
                 }
                 Value::Text(Text::interp(tpl, args))
             }
@@ -1668,6 +1738,7 @@ impl Vm {
                     if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = item {
                         let key = match lhs.as_term() {
                             Some(Term::Ident(name)) => Value::str(name),
+                            Some(Term::Null) => Value::str("null"),
                             _ => self.eval(f, lhs)?,
                         };
                         let v = self.eval(f, rhs)?;
@@ -1807,8 +1878,8 @@ impl Vm {
                 }
             }
             Term::__PROC__ => match f.proc {
-                Some((t, _, name)) if t == self.tree.root().index() => Value::proc_ref(None, name, true),
-                Some((t, _, name)) => Value::proc_ref(Some(t), name, false),
+                Some((t, idx, name)) if t == self.tree.root().index() => Value::proc_ref_at(None, name, true, Some(idx)),
+                Some((t, idx, name)) => Value::proc_ref_at(Some(t), name, false, Some(idx)),
                 None => Value::Null,
             },
             Term::__TYPE__ => match f.proc {
@@ -1824,18 +1895,34 @@ impl Vm {
         if name == "text" && arg_exprs.len() > 1 {
             if let Some(Term::InterpString(lead, parts)) = arg_exprs[0].as_term() {
                 let tpl = self.template(lead, parts);
+                let _string_roots = crate::gc::TemporaryRoots::new(self);
+                enum TextSlot { Icon(Text), Val(Value) }
                 let mut extra = arg_exprs[1..].iter();
-                let mut args = Vec::with_capacity(parts.len());
+                let mut slots = Vec::with_capacity(parts.len());
                 for (i, (e, _)) in parts.iter().enumerate() {
-                    let _roots = crate::gc::TemporaryRoots::new(self);
                     let v = match e.as_ref().or_else(|| extra.next()) {
-                        Some(e) => self.eval(f, e)?,
+                        Some(e) => {
+                            let _roots = crate::gc::TemporaryRoots::new(self);
+                            self.eval(f, e)?
+                        }
                         None => Value::Null,
                     };
                     if tpl.is_icon_arg(i) {
-                        args.push(Arg::Text(self.inline_icon(&v)));
-                        continue;
+                        slots.push(TextSlot::Icon(self.inline_icon(&v)));
+                    } else {
+                        self.gc_push_expression_root(v.clone());
+                        slots.push(TextSlot::Val(v));
                     }
+                }
+                let mut args = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    let v = match slot {
+                        TextSlot::Icon(icon) => {
+                            args.push(Arg::Text(icon));
+                            continue;
+                        }
+                        TextSlot::Val(v) => v,
+                    };
                     if let Value::Ref(id) = v {
                         if let Some(ty) = self.obj(id).map(|o| o.ty) {
                             if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
@@ -1878,6 +1965,7 @@ impl Vm {
                 if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = item {
                     let key = match lhs.as_term() {
                         Some(Term::Ident(n)) => Value::str(n),
+                        Some(Term::Null) => Value::str("null"),
                         _ => self.eval(f, lhs)?,
                     };
                     let v = self.eval(f, rhs)?;
@@ -1904,6 +1992,30 @@ impl Vm {
                 }
             }
             return Ok(l);
+        }
+        // Multi-argument atom predicates short-circuit left-to-right like &&.
+        if arg_exprs.len() >= 2
+            && matches!(name, "ismob" | "isobj" | "isturf" | "isarea" | "isloc" | "ismovable")
+            && !arg_exprs.iter().any(|a| {
+                matches!(a.as_term(), Some(Term::Call(n, inner)) if n.as_str() == "arglist" && inner.len() == 1)
+            })
+        {
+            for expr in arg_exprs {
+                let v = self.eval(f, expr)?;
+                let k = self.kind(&v);
+                let matched = match name {
+                    "ismob" => k == Some(Kind::Mob),
+                    "isobj" => matches!(k, Some(Kind::Obj | Kind::Movable)),
+                    "isturf" => k == Some(Kind::Turf),
+                    "isarea" => k == Some(Kind::Area),
+                    "ismovable" => k.is_some_and(|k| k.is_movable()),
+                    _ => k.is_some_and(|k| k.is_atom()),
+                };
+                if !matched {
+                    return Ok(Value::bool(false));
+                }
+            }
+            return Ok(Value::bool(true));
         }
         let args = self.eval_args(f, arg_exprs)?;
         let sym = self.intern(name);

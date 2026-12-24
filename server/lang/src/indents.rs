@@ -22,7 +22,8 @@ pub struct IndentProcessor<'ctx, I> {
     columns_per_level: Option<usize>,
     depth: usize,
     parentheses: usize,
-    /// Parenthesis depths of the open `pick()` calls, and `IN_BRACES` for braces in them.
+    /// Parenthesis depths of open `pick()` calls, plus sentinels for nested braces,
+    /// brackets, and string interpolations inside them.
     picks: Vec<usize>,
     previous: Previous,
     finished: bool,
@@ -75,6 +76,7 @@ where
     }
 
     fn begin_source_line(&mut self, columns: usize) {
+        self.previous = Previous::Other;
         let previous = self.depth;
         let next = if columns == 0 {
             0
@@ -119,6 +121,9 @@ where
                 self.comment_layout = false;
                 if self.parentheses == 0 {
                     self.line_columns = Some(0);
+                }
+                if self.previous == Previous::Pick {
+                    self.previous = Previous::Other;
                 }
                 if self.newline_location.is_none() {
                     self.newline_location = Some(self.last_location);
@@ -175,6 +180,18 @@ where
                     self.set_depth(depth);
                 }
             }
+            Token::Punct(Punctuation::LBracket | Punctuation::SafeLBracket) => {
+                if !self.picks.is_empty() { self.picks.push(IN_BRACKETS); }
+            }
+            Token::Punct(Punctuation::RBracket) => {
+                self.picks.pop_if(|depth| *depth == IN_BRACKETS);
+            }
+            Token::InterpStringBegin(_) => {
+                if !self.picks.is_empty() { self.picks.push(IN_INTERP); }
+            }
+            Token::InterpStringEnd(_) => {
+                self.picks.pop_if(|depth| *depth == IN_INTERP);
+            }
             Token::Punct(Punctuation::LParen) => {
                 self.parentheses += 1;
                 if self.previous == Previous::Pick { self.picks.push(self.parentheses); }
@@ -187,10 +204,17 @@ where
         }
 
         self.previous = match &token {
-            Token::Ident(name, _) if name == "pick" => Previous::Pick,
+            Token::Ident(name, _) if name == "pick" && self.previous != Previous::Qualifier => Previous::Pick,
             token if is_pick_separator(token) => Previous::Separator,
-            // A line may also end after the `:` of a conditional
-            Token::Punct(Punctuation::LParen | Punctuation::Colon) => Previous::Separator,
+            // A line may also end after the `:` of a conditional (including CloseColon before a comment)
+            Token::Punct(Punctuation::LParen | Punctuation::Colon | Punctuation::CloseColon) => Previous::Separator,
+            Token::Punct(
+                Punctuation::Dot
+                | Punctuation::TightDot
+                | Punctuation::Scope
+                | Punctuation::SafeDot
+                | Punctuation::SafeColon,
+            ) => Previous::Qualifier,
             _ => Previous::Other,
         };
         self.newline_location = None;
@@ -214,10 +238,13 @@ where
 }
 
 const IN_BRACES: usize = usize::MAX;
+const IN_BRACKETS: usize = usize::MAX - 1;
+const IN_INTERP: usize = usize::MAX - 2;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Previous {
     Pick,
+    Qualifier,
     Separator,
     Other,
 }

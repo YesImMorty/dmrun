@@ -9,6 +9,7 @@ use super::util::{arg, num};
 const COMPASS: [i32; 8] = [1, 5, 4, 6, 2, 10, 8, 9];
 
 type PixelBox = (i32, i32, i32, i32, i32);
+type PixelBoxF64 = (f64, f64, f64, f64, i32);
 
 fn overlap(a: PixelBox, b: PixelBox) -> bool {
     a.4 == b.4 && a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
@@ -56,7 +57,7 @@ const SIGHT_SEE_ALL_MATTER: i32 = SIGHT_SEE_MOBS | SIGHT_SEE_OBJS | SIGHT_SEE_TU
 
 impl Vm {
     #[inline]
-    fn atom_invisibility(&self, id: ObjId) -> f32 {
+    pub(crate) fn atom_invisibility(&self, id: ObjId) -> f32 {
         self.obj(id)
             .and_then(|o| o.vars.get_sym(sym::INVISIBILITY))
             .and_then(Value::as_num)
@@ -109,7 +110,7 @@ impl Vm {
         self.sight_matches_kind(sight, target)
     }
 
-    /// Collect atoms within `(rx, ry)` of `center` using pure line-of-sight
+    /// Collect atoms within `area` of `center` using pure line-of-sight
     /// (without the individual `SEE_MOBS`/`SEE_OBJS`/`SEE_TURFS` wall bypass),
     /// returning the cached LOS grid so oversized checks never recompute LOS.
     fn atoms_in_pure_los_with_los(
@@ -118,10 +119,20 @@ impl Vm {
         area: QueryBox,
         by_column: bool,
         exclude_center: bool,
+        include_contents: bool,
     ) -> (Vec<ObjId>, Option<std::rc::Rc<[bool]>>) {
         let Some(origin) = self.obj(center) else { return (Vec::new(), None) };
+        if origin.kind == Kind::Area {
+            if !include_contents {
+                return (Vec::new(), None);
+            }
+            let mut out = Vec::with_capacity(origin.contents.len() + 1);
+            out.push(center);
+            out.extend(self.atom_contents(center));
+            return (out, None);
+        }
         let mut out = Vec::new();
-        if !exclude_center && origin.kind != Kind::Turf {
+        if include_contents && !exclude_center && origin.kind != Kind::Turf {
             origin.contents.extend_into(&mut out);
         }
         let loc = origin.loc;
@@ -134,7 +145,7 @@ impl Vm {
             return (out, None);
         }
         let Some((cx, cy, cz)) = self.coords(center) else {
-            if !exclude_center { out.push(center); }
+            if include_contents && !exclude_center { out.push(center); }
             return (out, None);
         };
         let (rx, ry) = (area.west, area.south);
@@ -496,7 +507,10 @@ impl Vm {
             }
             // Fast-skip: if the atom's center turf was ALREADY visited by the grid scan,
             // it is already present in `atoms` (or intentionally filtered out by visibility/kind).
-            let center_in_grid = (entry.x - cx).abs() <= rx && (entry.y - cy).abs() <= ry;
+            let center_in_grid = entry.x >= cx - area.west
+                && entry.x <= cx + area.east
+                && entry.y >= cy - area.south
+                && entry.y <= cy + area.north;
             if center_in_grid {
                 if !need_los {
                     return;
@@ -551,13 +565,13 @@ impl Vm {
                 let oy1 = aabb[1].max(qy1);
                 let ox2 = aabb[2].min(qx2);
                 let oy2 = aabb[3].min(qy2);
-                let mut tx_lo = ((ox1 / tw + 0.5).floor() as i32 + 1).clamp(cx - rx, cx + rx);
-                let mut tx_hi = ((ox2 / tw + 1.5).ceil() as i32 - 1).clamp(cx - rx, cx + rx);
+                let mut tx_lo = ((ox1 / tw + 0.5).floor() as i32 + 1).clamp(cx - area.west, cx + area.east);
+                let mut tx_hi = ((ox2 / tw + 1.5).ceil() as i32 - 1).clamp(cx - area.west, cx + area.east);
                 if tx_lo > tx_hi {
                     std::mem::swap(&mut tx_lo, &mut tx_hi);
                 }
-                let mut ty_lo = ((oy1 / th + 0.5).floor() as i32 + 1).clamp(cy - ry, cy + ry);
-                let mut ty_hi = ((oy2 / th + 1.5).ceil() as i32 - 1).clamp(cy - ry, cy + ry);
+                let mut ty_lo = ((oy1 / th + 0.5).floor() as i32 + 1).clamp(cy - area.south, cy + area.north);
+                let mut ty_hi = ((oy2 / th + 1.5).ceil() as i32 - 1).clamp(cy - area.south, cy + area.north);
                 if ty_lo > ty_hi {
                     std::mem::swap(&mut ty_lo, &mut ty_hi);
                 }
@@ -644,26 +658,32 @@ impl Vm {
                     let (mut atoms, los) = if bypass_los {
                         (self.atoms_in_view(center, area, false, exclude_center, false), None)
                     } else {
-                        self.atoms_in_pure_los_with_los(center, area, false, exclude_center)
+                        self.atoms_in_pure_los_with_los(center, area, false, exclude_center, true)
                     };
                     atoms.retain(|&x| self.mob_can_see_atom(center, x, sight, see_invis));
                     self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), &mut atoms);
                     atoms
                 } else {
-                    let (mut atoms, los) = self.atoms_in_pure_los_with_los(center, area, false, exclude_center);
+                    let (mut atoms, los) = self.atoms_in_pure_los_with_los(center, area, false, exclude_center, true);
                     atoms.retain(|&x| self.atom_invisibility(x) <= 100.0);
                     self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), &mut atoms);
                     atoms
                 }
             }
             "hearers" | "ohearers" => {
-                let (mut atoms, los) = self.atoms_in_pure_los_with_los(center, area, true, exclude_center);
+                if area.is_empty() {
+                    return Vec::new();
+                }
+                let (mut atoms, los) = self.atoms_in_pure_los_with_los(center, area, true, exclude_center, false);
                 atoms.retain(|&x| self.obj(x).is_some_and(|o| o.kind == Kind::Mob));
                 self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), &mut atoms);
                 atoms
             }
             "viewers" | "oviewers" => {
-                let mut atoms = self.atoms_in_view(center, area, true, exclude_center, false);
+                if area.is_empty() {
+                    return Vec::new();
+                }
+                let mut atoms = self.atoms_in_view_with_contents(center, area, true, exclude_center, false, false);
                 atoms.retain(|&x| self.obj(x).is_some_and(|o| o.kind == Kind::Mob));
                 let (rx, ry) = (area.west, area.south);
                 let origin_turf_los = self.obj(center).and_then(|origin| {
@@ -895,6 +915,74 @@ impl Vm {
         Some((px, py, px + bw, py + bh, z))
     }
 
+    /// An atom's bounding box in world pixels preserving fractional `step_x`/`step_y`
+    /// while truncating `bound_x`/`bound_y`/`bound_width`/`bound_height` as BYOND does.
+    pub fn pixel_box_f64(&self, id: ObjId) -> Option<PixelBoxF64> {
+        let (x, y, z) = self.coords(id)?;
+        let o = self.obj(id)?;
+        let (tw, th) = (f64::from(self.icon_size.0), f64::from(self.icon_size.1));
+        let n_i32 = |k, d: f32| o.vars.get_sym(k).and_then(|v| v.as_num()).unwrap_or(d) as i32;
+        let n_f64 = |k| o.vars.get_sym(k).and_then(|v| v.as_num()).map_or(0.0, f64::from);
+        let movable = o.kind.is_movable();
+        let (sx, sy) = if movable { (n_f64(sym::STEP_X), n_f64(sym::STEP_Y)) } else { (0.0, 0.0) };
+        let (bx, by, bw, bh) = if movable {
+            (
+                f64::from(n_i32(sym::BOUND_X, 0.0)),
+                f64::from(n_i32(sym::BOUND_Y, 0.0)),
+                f64::from(n_i32(sym::BOUND_WIDTH, tw as f32)),
+                f64::from(n_i32(sym::BOUND_HEIGHT, th as f32)),
+            )
+        } else {
+            (0.0, 0.0, tw, th)
+        };
+        let (px, py) = (f64::from(x - 1) * tw + sx + bx, f64::from(y - 1) * th + sy + by);
+        Some((px, py, px + bw, py + bh, z))
+    }
+
+    /// Parse 0, 1, or 2 positional arguments to `range`/`view`/`viewers`/`hearers`
+    /// (and their `o*` variants), matching BYOND 516.1689's exact argument rules.
+    pub(crate) fn parse_spatial_args(
+        &self,
+        args: &[Value],
+        usr: &Value,
+    ) -> RtResult<(Option<QueryBox>, Option<Value>)> {
+        let is_null = |v: &Value| {
+            matches!(v, Value::Null | Value::DeletedSrc(_))
+                || matches!(v, Value::Ref(id) if self.obj(*id).is_none())
+        };
+        let usr_center = || (!is_null(usr)).then(|| usr.clone());
+        match args {
+            [] => Ok((None, usr_center())),
+            [a] => {
+                if is_null(a) {
+                    Ok((None, usr_center()))
+                } else if matches!(a, Value::Num(_) | Value::Text(_)) {
+                    Ok((Some(self.query_box(a)?), usr_center()))
+                } else {
+                    Ok((None, Some(a.clone())))
+                }
+            }
+            [a, b, ..] => {
+                if is_null(a) {
+                    if is_null(b) {
+                        Ok((None, usr_center()))
+                    } else if matches!(b, Value::Num(_) | Value::Text(_)) {
+                        Ok((Some(self.query_box(b)?), usr_center()))
+                    } else {
+                        Ok((None, Some(b.clone())))
+                    }
+                } else if matches!(a, Value::Num(_) | Value::Text(_)) {
+                    let dist = self.query_box(a)?;
+                    let center = if is_null(b) { usr_center() } else { Some(b.clone()) };
+                    Ok((Some(dist), center))
+                } else {
+                    let dist = if is_null(b) { None } else { Some(self.query_box(b)?) };
+                    Ok((dist, Some(a.clone())))
+                }
+            }
+        }
+    }
+
     fn clear_random_step(&self, id: ObjId, before: PixelBox, after: PixelBox, pixels: bool) -> bool {
         let (tw, th) = (i32::from(self.icon_size.0), i32::from(self.icon_size.1));
         let (x0, y0, x1, y1, z) = after;
@@ -1019,18 +1107,20 @@ impl Vm {
                 Value::bool(self.call_proc(Value::Ref(id), "Move", vec![(None, Value::Ref(t)), (None, Value::Num(dir as f32))], f.usr.clone())?.truthy())
             }
             "view" | "oview" | "range" | "orange" | "viewers" | "oviewers" | "hearers" | "ohearers" => {
-                let mut dist = None;
-                let mut center = None;
-                for v in a {
-                    match v {
-                        Value::Null => {}
-                        Value::Ref(id) => center = Some(*id),
-                        _ if dist.is_none() => dist = Some(self.query_box(v)?),
-                        _ => {}
+                let (mut dist, center_val) = self.parse_spatial_args(a, &f.usr)?;
+                let Some(center_val) = center_val else {
+                    return Ok(Some(Value::list(Vec::new())));
+                };
+                let mut center = match center_val {
+                    Value::Ref(id) if self.obj(id).is_some_and(|o| o.kind.is_atom() || o.kind == Kind::Client) => id,
+                    other => {
+                        let out = match name {
+                            "range" | "orange" | "view" | "oview" => vec![other],
+                            _ => Vec::new(),
+                        };
+                        return Ok(Some(Value::list(out)));
                     }
-                }
-                let center = center.or_else(|| f.usr.as_ref());
-                let Some(mut center) = center else { return Ok(Some(Value::list(Vec::new()))) };
+                };
                 // view(client): what that player sees, from their mob.
                 if self.obj(center).is_some_and(|o| o.kind == Kind::Client) {
                     if dist.is_none() {
@@ -1184,7 +1274,7 @@ impl Vm {
     pub(crate) fn ext_bounds(&mut self, f: &Frame, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         Ok(Some(match name {
             // Pixel bounding boxes: a tile plus step_x/y and bound_x/y/width/height.
-            "bounds_dist" => match (arg(a, 0).as_ref().and_then(|x| self.pixel_box(x)), arg(a, 1).as_ref().and_then(|x| self.pixel_box(x))) {
+            "bounds_dist" => match (arg(a, 0).as_ref().and_then(|x| self.pixel_box_f64(x)), arg(a, 1).as_ref().and_then(|x| self.pixel_box_f64(x))) {
                 (Some(p), Some(q)) if p.4 == q.4 => {
                     let gx = (q.0 - p.2).max(p.0 - q.2);
                     let gy = (q.1 - p.3).max(p.1 - q.3);
@@ -1193,46 +1283,83 @@ impl Vm {
                 _ => Value::Num(f32::INFINITY),
             },
             "bounds" | "obounds" => {
-                // bounds(Ref = src, Dist = 0) in any order | bounds(Ref, dx, dy, dw, dh) | bounds(x, y, w, h, z)
-                let from_src;
-                let a: &[Value] = match a {
-                    [] => { from_src = [f.src.clone(), Value::Num(0.0)]; &from_src }
-                    [d @ Value::Num(_)] if name == "bounds" => { from_src = [f.src.clone(), d.clone()]; &from_src }
-                    [d @ Value::Num(_), of @ Value::Ref(_)] => { from_src = [of.clone(), d.clone()]; &from_src }
-                    _ => a,
-                };
-                let mut n = [0.0f64; 5];
-                for (n, v) in n.iter_mut().zip(a).skip(usize::from(matches!(a.first(), Some(Value::Ref(_))))) {
-                    let Value::Num(v) = v else { return err("invalid bounds") };
-                    *n = f64::from(*v).clamp(-1e9, 1e9);
-                }
-                let (x0, y0, x1, y1, z, center) = match a.first() {
-                    Some(&Value::Ref(id)) => {
-                        let on_map = self.obj(id).is_some_and(|o| {
-                            o.kind == Kind::Turf || o.loc.and_then(|l| self.obj(l)).is_some_and(|l| l.kind == Kind::Turf)
-                        });
-                        let Some(b) = self.pixel_box(id).filter(|_| on_map) else { return err("invalid bounds") };
-                        let [_, dx, dy, dw, dh] = if a.len() >= 3 { n } else { [0.0, -n[1], -n[1], 2.0 * n[1], 2.0 * n[1]] };
-                        let (x, y) = (f64::from(b.0) + dx, f64::from(b.1) + dy);
-                        (x, y, f64::from(b.2) + dx + dw, f64::from(b.3) + dy + dh, b.4, Some(id))
+                // bounds(Ref = src, Dist = 0) in any order | bounds(Ref, dx, dy, dw, dh)
+                // | bounds(pixloc1, pixloc2) | bounds(x, y, w, h, z)
+                let (x0, y0, x1, y1, z, center) = if name == "bounds"
+                    && a.len() == 2
+                    && self.is_pixloc(&a[0])
+                    && self.is_pixloc(&a[1])
+                {
+                    let (px1, py1, z1) = self.pixloc_parts(a[0].as_ref().unwrap());
+                    let (px2, py2, z2) = self.pixloc_parts(a[1].as_ref().unwrap());
+                    if z1 != z2 {
+                        return err("invalid bounds");
                     }
-                    // x, y are 1-based pixel coordinates of the world.
-                    Some(_) if name == "bounds" && a.len() >= 4 => {
-                        let z = if a.len() > 4 { n[4] } else { 1.0 };
-                        if z.fract() != 0.0 || z < 1.0 || z > f64::from(self.maxz) {
-                            return err("invalid bounds");
+                    if z1 < 1 || z1 > self.maxz {
+                        return Ok(Some(Value::list(Vec::new())));
+                    }
+                    (
+                        f64::from(px1.min(px2)) - 1.0,
+                        f64::from(py1.min(py2)) - 1.0,
+                        f64::from(px1.max(px2)) - 1.0,
+                        f64::from(py1.max(py2)) - 1.0,
+                        z1,
+                        None,
+                    )
+                } else {
+                    let from_src;
+                    let a: &[Value] = match a {
+                        [] => { from_src = [f.src.clone(), Value::Num(0.0)]; &from_src }
+                        [d @ Value::Num(_)] if name == "bounds" => { from_src = [f.src.clone(), d.clone()]; &from_src }
+                        [d @ Value::Num(_), of @ Value::Ref(_)] => { from_src = [of.clone(), d.clone()]; &from_src }
+                        _ => a,
+                    };
+                    let mut n = [0.0f64; 5];
+                    for (n, v) in n.iter_mut().zip(a).skip(usize::from(matches!(a.first(), Some(Value::Ref(_))))) {
+                        let Value::Num(v) = v else { return err("invalid bounds") };
+                        *n = f64::from(*v).clamp(-1e9, 1e9);
+                    }
+                    match a.first() {
+                        Some(&Value::Ref(id)) => {
+                            let (b, center) = if name == "bounds" && self.is_pixloc(&Value::Ref(id)) {
+                                let (px, py, z) = self.pixloc_parts(id);
+                                if z < 1 || z > self.maxz {
+                                    return Ok(Some(Value::list(Vec::new())));
+                                }
+                                let (x, y) = (f64::from(px) - 1.0, f64::from(py) - 1.0);
+                                ((x, y, x, y, z), None)
+                            } else {
+                                let on_map = self.obj(id).is_some_and(|o| {
+                                    o.kind == Kind::Turf || o.loc.and_then(|l| self.obj(l)).is_some_and(|l| l.kind == Kind::Turf)
+                                });
+                                let Some(b) = self.pixel_box_f64(id).filter(|_| on_map) else { return err("invalid bounds") };
+                                (b, Some(id))
+                            };
+                            let [_, dx, dy, dw, dh] = if a.len() >= 3 { n } else { [0.0, -n[1], -n[1], 2.0 * n[1], 2.0 * n[1]] };
+                            let (x, y) = (b.0 + dx, b.1 + dy);
+                            (x, y, b.2 + dx + dw, b.3 + dy + dh, b.4, center)
                         }
-                        let (x, y) = (n[0] - 1.0, n[1] - 1.0);
-                        (x, y, x + n[2], y + n[3], z as i32, None)
+                        // x, y are 1-based pixel coordinates of the world.
+                        Some(_) if name == "bounds" && a.len() >= 4 => {
+                            let z = if a.len() > 4 { n[4] } else { 1.0 };
+                            if z.fract() != 0.0 || z < 1.0 || z > f64::from(self.maxz) {
+                                return err("invalid bounds");
+                            }
+                            let (x, y) = (n[0] - 1.0, n[1] - 1.0);
+                            (x, y, x + n[2], y + n[3], z as i32, None)
+                        }
+                        _ => return err("invalid bounds"),
                     }
-                    _ => return err("invalid bounds"),
                 };
-                // A negative size leaves a point.
+                // A negative width or height clamps that axis to zero.
                 let (x1, y1) = (x1.max(x0), y1.max(y0));
                 let (tx0, tx1) = bounds_tiles(x0, x1, self.icon_size.0, self.maxx);
                 let (ty0, ty1) = bounds_tiles(y0, y1, self.icon_size.1, self.maxy);
                 let skip = center.filter(|_| name == "obounds");
-                let mut out = Vec::new();
+                let has_multi = !self.ext.bound_locs.is_empty();
+                let mut seen_multi = crate::fast::HashSet::default();
+                let cap = ((tx1 - tx0 + 1).max(0) as usize).saturating_mul((ty1 - ty0 + 1).max(0) as usize);
+                let mut out = Vec::with_capacity(cap);
                 for ty in ty0..=ty1.max(ty0) {
                     for tx in tx0..=tx1.max(tx0) {
                         let Some(&turf) = self.grid.get(&(tx, ty, z)) else { continue };
@@ -1243,9 +1370,9 @@ impl Vm {
                             if Some(c) == skip {
                                 continue;
                             }
-                            let Some(b) = self.pixel_box(c) else { continue };
-                            let overlaps = f64::from(b.0) < x1 && x0 < f64::from(b.2) && f64::from(b.1) < y1 && y0 < f64::from(b.3);
-                            if overlaps && !out.iter().any(|v: &Value| v.as_ref() == Some(c)) {
+                            let Some(b) = self.pixel_box_f64(c) else { continue };
+                            let overlaps = b.0 < x1 && x0 < b.2 && b.1 < y1 && y0 < b.3;
+                            if overlaps && (!has_multi || !self.ext.bound_locs.contains_key(&c) || seen_multi.insert(c)) {
                                 out.push(Value::Ref(c));
                             }
                         }
@@ -1951,5 +2078,91 @@ mod tests {
             assert_eq!(num("res_giant_in_orange"), 1.0, "bytecode={bytecode}");
             assert_eq!(num("res_giant_dist"), 1.0, "bytecode={bytecode}");
         }
+    }
+
+    #[test]
+    fn even_query_box_includes_oversized_atoms_on_east_and_north_edges() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 15
+    maxy = 15
+    maxz = 1
+/mob/viewer
+/obj/giant_east
+/obj/giant_north
+"#,
+        );
+        let t55 = *vm.grid.get(&(5, 5, 1)).unwrap();
+        // For "2x2" around (5,5): west=1, east=0, south=1, north=0 -> grid scans x=4..=5, y=4..=5.
+        // Oversized atoms centered at (6,5) (cx + area.east + 1) and (5,6) (cy + area.north + 1)
+        // are outside the grid scan, yet their 3x AABB reaches into (5,5).
+        let t65 = *vm.grid.get(&(6, 5, 1)).unwrap();
+        let t56 = *vm.grid.get(&(5, 6, 1)).unwrap();
+        let viewer = vm.instantiate(vm.find_type("/mob/viewer").unwrap()).unwrap();
+        let g_east = vm.instantiate(vm.find_type("/obj/giant_east").unwrap()).unwrap();
+        let g_north = vm.instantiate(vm.find_type("/obj/giant_north").unwrap()).unwrap();
+        vm.relocate(viewer, Some(t55));
+        vm.relocate(g_east, Some(t65));
+        vm.relocate(g_north, Some(t56));
+        let scale3 = vm.new_matrix([3.0, 0.0, 0.0, 0.0, 3.0, 0.0]).unwrap();
+        vm.set_var(&Value::Ref(g_east), "transform", scale3.clone()).unwrap();
+        vm.set_var(&Value::Ref(g_north), "transform", scale3).unwrap();
+
+        for qname in ["range", "orange", "view", "oview"] {
+            let res = list_refs(&call_global(&mut vm, qname, &[Value::str("2x2"), Value::Ref(viewer)]));
+            assert_eq!(
+                res.iter().filter(|&&id| id == g_east).count(),
+                1,
+                "{qname}(2x2) must include oversized atom centered on east edge (cx + east + 1)"
+            );
+            assert_eq!(
+                res.iter().filter(|&&id| id == g_north).count(),
+                1,
+                "{qname}(2x2) must include oversized atom centered on north edge (cy + north + 1)"
+            );
+        }
+    }
+
+    #[test]
+    fn world_view_readback_collapses_only_odd_squares_and_bounds_dedups_large_queries() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 12
+    maxy = 12
+    maxz = 1
+    view = "4x4"
+/obj/wide
+    bound_width = 64
+    bound_height = 64
+/mob/m
+"#,
+        );
+        // Even square "4x4" stays text so range(world.view, C) matches range(C).
+        let wv = vm.get_var(&Value::Ref(vm.world), "view").unwrap();
+        assert!(matches!(&wv, Value::Text(t) if &*t.flat() == "4x4"), "got {wv:?}");
+        let center = *vm.grid.get(&(6, 6, 1)).unwrap();
+        let r_default = list_refs(&call_global(&mut vm, "range", &[Value::Ref(center)]));
+        let r_explicit = list_refs(&call_global(&mut vm, "range", &[wv, Value::Ref(center)]));
+        assert_eq!(r_default, r_explicit);
+
+        // Odd square "15x15" collapses to numeric radius 7; "0x0" stays text.
+        vm.set_var(&Value::Ref(vm.world), "view", Value::str("15x15")).unwrap();
+        assert_eq!(vm.get_var(&Value::Ref(vm.world), "view").unwrap().as_num(), Some(7.0));
+        vm.set_var(&Value::Ref(vm.world), "view", Value::str("0x0")).unwrap();
+        let wv0 = vm.get_var(&Value::Ref(vm.world), "view").unwrap(); assert!(matches!(&wv0, Value::Text(t) if &*t.flat() == "0x0"), "got {wv0:?}");
+
+        // Large bounds() with multi-tile objects deduplicates via HashSet without duplicating wide objects.
+        let wide = vm.instantiate(vm.find_type("/obj/wide").unwrap()).unwrap();
+        vm.relocate(wide, Some(*vm.grid.get(&(5, 5, 1)).unwrap()));
+        let corner = *vm.grid.get(&(1, 1, 1)).unwrap();
+        let all = list_refs(&call_global(&mut vm, "bounds", &[Value::Ref(corner), Value::Num(1e9)]));
+        assert_eq!(all.iter().filter(|&&id| id == wide).count(), 1);
+        assert_eq!(all.len(), 12 * 12 + 1);
     }
 }

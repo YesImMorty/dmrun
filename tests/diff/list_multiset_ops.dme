@@ -165,4 +165,140 @@
 	var/alist/X = alist("a" = 1, "b" = 2)
 	var/alist/Y = X | list("b", "b", "q", "q")
 	world.log << "alist or [length(Y)] [Y["b"]] [("q" in Y)] and [length(X & list("b", "b"))]"
+	signed_zero()
+	nan_ops()
 	del world
+
+/proc/fmt_elem(v)
+	if(isnull(v))
+		return "null"
+	if(isnum(v) && isnan(v))
+		return "NaN"
+	return "[v]"
+
+/proc/show_any(label, list/L)
+	var/list/out = list()
+	if(istype(L, /alist))
+		for(var/k in L)
+			var/val = L[k]
+			out += "[fmt_elem(k)]=[fmt_elem(val)]"
+	else
+		for(var/i in 1 to L.len)
+			out += fmt_elem(L[i])
+	world.log << "[label]: len=[L.len] [jointext(out, " ")]"
+
+/proc/signed_zero()
+	var/alist/AZ = alist()
+	AZ[-0.0] = "neg"
+	world.log << "z_alist get=[AZ[0.0]] in=[0.0 in AZ] find=[AZ.Find(0.0)]"
+	AZ[0.0] = "pos"
+	show_any("z_alist overwrite", AZ)
+	var/alist/AZR = alist()
+	AZR[-0.0] = "neg"
+	AZR["a"] = 1
+	world.log << "z_alist RemoveAll=[AZR.RemoveAll(0.0)] in=[0.0 in AZR] val=[isnull(AZR[-0.0])]"
+	show_any("z_alist after RemoveAll", AZR)
+	var/alist/AZ1 = alist()
+	var/alist/AZ2 = alist()
+	AZ1[-0.0] = "neg"
+	AZ2[0.0] = "pos"
+	for(var/i in 1 to 12)
+		AZ1[i] = i
+		AZ2[i] = -i
+	show_any("z_alist or", AZ1 | AZ2)
+	show_any("z_alist xor", AZ1 ^ AZ2)
+	show_any("z_alist and", AZ1 & AZ2)
+	show_any("z_alist sub", AZ1 - AZ2)
+	var/alist/AC = AZ1.Copy(); AC |= AZ2; show_any("z_alist |=", AC)
+	AC = AZ1.Copy(); AC ^= AZ2; show_any("z_alist ^=", AC)
+	var/list/PZ_BIG = list(0.0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+	show_any("z_alist or big", AZ1 | PZ_BIG)
+	show_any("z_alist xor big", AZ1 ^ PZ_BIG)
+	var/list/PZ_DUP = list(0.0, -0.0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+	show_any("z_alist or dup", AZ1 | PZ_DUP)
+	show_any("z_alist xor dup", AZ1 ^ PZ_DUP)
+	AC = AZ1.Copy(); AC ^= PZ_DUP; show_any("z_alist ^= dup", AC)
+	var/list/LZ = list(-0.0, 1, -0.0)
+	world.log << "z_plain in=[0.0 in LZ] find=[LZ.Find(0.0)]"
+	show_any("z_plain xor scalar", LZ ^ 0.0)
+	show_any("z_plain sub scalar", LZ - 0.0)
+	var/list/LZR = LZ.Copy()
+	world.log << "z_plain RemoveAll=[LZR.RemoveAll(0.0)] len=[LZR.len]"
+
+/proc/nan_ops()
+	var/inf = 1.#INF
+	var/n1 = inf - inf
+	var/n2 = inf * 0
+	var/n3 = -n1
+	var/list/LN = list(n1, 1, n1)
+	world.log << "nan_plain in=[n1 in LN],[n2 in LN],[n3 in LN] find=[LN.Find(n1)]"
+	show_any("nan_plain sub s", LN - n1)
+	show_any("nan_plain sub l", LN - list(n1))
+	show_any("nan_plain sub n2", LN - list(n2))
+	show_any("nan_plain sub n3", LN - list(n3))
+	show_any("nan_plain and s", LN & n1)
+	show_any("nan_plain and l", LN & list(n1))
+	show_any("nan_plain and n3", LN & list(n3))
+	show_any("nan_plain or s", LN | n1)
+	show_any("nan_plain or l", LN | list(n1))
+	show_any("nan_plain or n3", LN | list(n3))
+	show_any("nan_plain xor s", LN ^ n1)
+	show_any("nan_plain xor l", LN ^ list(n1))
+	show_any("nan_plain xor n3", LN ^ list(n3))
+	var/list/C
+	C = LN.Copy(); C -= n1; show_any("nan_plain -= s", C)
+	C = LN.Copy(); C -= list(n1); show_any("nan_plain -= l", C)
+	C = LN.Copy(); C &= n1; show_any("nan_plain &= s", C)
+	C = LN.Copy(); C |= n1; show_any("nan_plain |= s", C)
+	C = LN.Copy(); C ^= n1; show_any("nan_plain ^= s", C)
+	C = LN.Copy(); C ^= list(n1); show_any("nan_plain ^= l", C)
+	C = LN.Copy(); world.log << "nan_plain Remove s=[C.Remove(n1)] len=[C.len]"
+	C = LN.Copy(); world.log << "nan_plain Remove l=[C.Remove(list(n1))] len=[C.len]"
+	C = LN.Copy(); world.log << "nan_plain Remove n3=[C.Remove(n3)] len=[C.len]"
+	C = LN.Copy(); world.log << "nan_plain RemoveAll n1=[C.RemoveAll(n1)] len=[C.len]"
+	C = LN.Copy(); world.log << "nan_plain RemoveAll n3=[C.RemoveAll(n3)] len=[C.len]"
+	// Large plain lists (> PAIR_SCAN_LIMIT)
+	var/list/BIG1 = list(n1, 1, n1, n3)
+	var/list/BIG2 = list(n1, n3)
+	for(var/k in 10 to 30)
+		BIG1 += k
+		BIG2 += k + 100
+	show_any("nan_big sub", BIG1 - BIG2)
+	show_any("nan_big and", BIG1 & BIG2)
+	world.log << "nan_big or=[length(BIG1 | BIG2)] xor=[length(BIG1 ^ BIG2)]"
+	C = BIG1.Copy(); C -= BIG2; show_any("nan_big -=", C)
+	C = BIG1.Copy(); C &= BIG2; show_any("nan_big &=", C)
+	C = BIG1.Copy(); C ^= BIG2; world.log << "nan_big ^= len=[C.len]"
+	C = BIG1.Copy(); world.log << "nan_big Remove(BIG2)=[C.Remove(BIG2)] len=[C.len]"
+	// Alist with NaN (small and large fully_indexed)
+	var/alist/AN = alist("a" = 1)
+	AN[n1] = "nanval"
+	world.log << "nan_alist get=[AN[n1]],[AN[n2]] in=[n1 in AN] find=[AN.Find(n1)]"
+	show_any("nan_alist sub s", AN - n1)
+	show_any("nan_alist sub l", AN - list(n1))
+	show_any("nan_alist and s", AN & n1)
+	show_any("nan_alist and l", AN & list(n1))
+	show_any("nan_alist or s", AN | n1)
+	show_any("nan_alist or l", AN | list(n1))
+	show_any("nan_alist xor s", AN ^ n1)
+	show_any("nan_alist xor l", AN ^ list(n1))
+	var/alist/AC
+	AC = AN.Copy(); AC -= n1; show_any("nan_alist -= s", AC)
+	AC = AN.Copy(); AC &= list(n1); show_any("nan_alist &= l", AC)
+	AC = AN.Copy(); AC |= list(n1); show_any("nan_alist |= l", AC)
+	AC = AN.Copy(); AC ^= n1; show_any("nan_alist ^= s", AC)
+	AC = AN.Copy(); AC ^= list(n1); show_any("nan_alist ^= l", AC)
+	AC = AN.Copy(); world.log << "nan_alist RemoveAll=[AC.RemoveAll(n1)] len=[AC.len]"
+	var/alist/AL1 = alist()
+	var/alist/AL2 = alist()
+	for(var/k in 1 to 15)
+		AL1["k[k]"] = k
+		AL2["k[k]"] = -k
+	AL1[n1] = "v1"
+	AL2[n1] = "v2"
+	show_any("nan_big_alist xor", AL1 ^ AL2)
+	world.log << "nan_big_alist or=[length(AL1 | AL2)] and=[length(AL1 & AL2)] sub=[length(AL1 - AL2)]"
+	AC = AL1.Copy(); AC ^= AL2; show_any("nan_big_alist ^=", AC)
+	AC = AL1.Copy(); AC ^= list(n1); world.log << "nan_big_alist ^= list(n1) len=[AC.len] in=[n1 in AC]"
+	AC = AL1.Copy(); AC ^= n1; world.log << "nan_big_alist ^= n1 len=[AC.len] in=[n1 in AC]"
+	AC = AL1.Copy(); AC ^= list(n1, n1); world.log << "nan_big_alist ^= dup len=[AC.len] in=[n1 in AC] val=[isnull(AC[n1])]"

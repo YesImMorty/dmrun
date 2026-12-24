@@ -2,9 +2,9 @@
 #define ONE(x) x = 1
 /datum/a/b
 	var/q = 3
-var/ga = 1, list/gb = list(2, 3), gc[4]
+var/ga = 1, list/gb = list(2, 3), gc[4], /var/list/gd = list(9, 10)
 /datum/holder
-	var/xa = 1, list/xb = list(2)
+	var/xa = 1, list/xb = list(2), /var/list/g_from_datum = list(77), xc = 5
 	var/tmp/ta = 1, tb = 2, tmp/tc = 3
 	var/sa = 1, var/static/sb = 2, sc = 3
 /proc/counter()
@@ -34,9 +34,11 @@ var/ga = 1, list/gb = list(2, 3), gc[4]
 	counter()
 	world.log << counter()
 	world.log << "[ga] [gb.len] [gc:len]"
+	var/pa = 1, /var/list/g_from_proc = list(88), var/var/datum/a/b/vv = new
+	world.log << "[pa] [g_from_proc.len] [g_from_proc[1]] [vv.q]"
 	var/datum/holder/h = new, datum/holder/i = new
 	h.sb = 20
 	h.sc = 30
-	world.log << "[h.xa] [h.xb[1]] [i.sb] [i.sc]"
+	world.log << "[h.xa] [h.xb[1]] [h.xc] [i.sb] [i.sc] [gd.len] [g_from_datum[1]]"
 	world.log << "[issaved(h.ta)] [issaved(h.tb)] [issaved(h.tc)]"
 	del world

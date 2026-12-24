@@ -75,6 +75,7 @@ struct LabelTarget {
 struct CompProc<'a> {
     vm: &'a mut Vm,
     owner_ty: NodeIndex,
+    proc_idx: usize,
     pname: &'static str,
     slot_syms: Vec<Sym>,
     slot_types: Vec<Option<NodeIndex>>,
@@ -199,10 +200,11 @@ impl BlockCtx {
 }
 
 impl<'a> CompProc<'a> {
-    fn new(vm: &'a mut Vm, owner_ty: NodeIndex, pname: &'static str) -> Self {
+    fn new(vm: &'a mut Vm, owner_ty: NodeIndex, proc_idx: usize, pname: &'static str) -> Self {
         Self {
             vm,
             owner_ty,
+            proc_idx,
             pname,
             slot_syms: Vec::new(),
             slot_types: Vec::new(),
@@ -338,7 +340,8 @@ impl<'a> CompProc<'a> {
             | Statement::DoWhile { block, .. }
             | Statement::ForInfinite { block }
             | Statement::Spawn { block, .. }
-            | Statement::Label { block, .. } => self.collect_local_names_block(block),
+            | Statement::Label { block, .. }
+            | Statement::Block(block) => self.collect_local_names_block(block),
             Statement::ForLoop { init, inc, block, .. } => {
                 if let Some(init) = init {
                     self.collect_local_names_stmt(init);
@@ -772,10 +775,18 @@ impl<'a> CompProc<'a> {
             Statement::ForLoop { init, test, inc, block } => {
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
+                let loop_idx = bctx.loops.len();
+                bctx.loops.push(LoopScope {
+                    labels: loop_labels,
+                    is_label_block: false,
+                    iter_depth: bctx.iter_depth,
+                    range_depth: bctx.range_depth,
+                    switch_depth: bctx.switch_depth,
+                    try_depth: bctx.try_depth,
+                });
                 if let Some(init) = init {
                     self.compile_sub_stmt(bctx, init, has_goto, loc)?;
                 }
-                let loop_idx = bctx.loops.len();
                 let test_pc = bctx.code.len();
                 let jf = if let Some(t) = test {
                     if let Some(cv) = try_fold_const(t) {
@@ -792,14 +803,6 @@ impl<'a> CompProc<'a> {
                     None
                 };
                 bctx.emit(Op::StmtEnd);
-                bctx.loops.push(LoopScope {
-                    labels: loop_labels,
-                    is_label_block: false,
-                    iter_depth: bctx.iter_depth,
-                    range_depth: bctx.range_depth,
-                    switch_depth: bctx.switch_depth,
-                    try_depth: bctx.try_depth,
-                });
                 self.compile_block_body(bctx, block)?;
                 let cont_pc = bctx.code.len();
                 if let Some(inc) = inc {
@@ -1262,6 +1265,9 @@ impl<'a> CompProc<'a> {
                     self.patch_loop(bctx, loop_idx, end_pc, end_pc);
                     bctx.loops.pop();
                 }
+            }
+            Statement::Block(block) => {
+                self.compile_block_body(bctx, block)?;
             }
             Statement::Goto(name) => {
                 if let Some(target) = bctx.labels.iter().rfind(|l| l.name == name.as_str()).cloned() {
@@ -2508,9 +2514,14 @@ impl<'a> CompProc<'a> {
             Term::__PROC__ => {
                 let root = self.vm.tree.root().index();
                 let is_root = self.owner_ty == root;
-                let k = (self.owner_ty.index() << 1) | (is_root as usize);
+                let k = (self.owner_ty.index() << 16) ^ (self.proc_idx << 1) ^ (is_root as usize);
                 let idx = self.add_const(8, k, |this| {
-                    ConstVal::ProcRef(Value::proc_ref(if is_root { None } else { Some(this.owner_ty) }, this.pname, is_root))
+                    ConstVal::ProcRef(Value::proc_ref_at(
+                        if is_root { None } else { Some(this.owner_ty) },
+                        this.pname,
+                        is_root,
+                        Some(this.proc_idx),
+                    ))
                 });
                 bctx.emit(Op::LoadConst(idx));
             }
@@ -2578,18 +2589,31 @@ impl<'a> CompProc<'a> {
                     if i + 1 < pf.path.len() {
                         let pname = intern_static_str(pf.path[i + 1].1.as_str());
                         if i == 0 {
-                            Ok(ConstVal::ProcRef(Value::proc_ref(None, pname, matches!(pf.path[0].0, PathOp::Slash))))
+                            if matches!(pf.path[0].0, PathOp::Slash) {
+                                Ok(ConstVal::ProcRef(self.vm.declared_proc_ref(None, pname)))
+                            } else {
+                                Ok(ConstVal::ProcRef(Value::proc_ref(None, pname, false)))
+                            }
                         } else {
                             self.resolve_prefab_path(&pf.path[..i])
-                                .map(|t| ConstVal::ProcRef(Value::proc_ref(Some(t), pname, false)))
+                                .map(|t| ConstVal::ProcRef(self.vm.declared_proc_ref(Some(t), pname)))
                         }
                     } else {
                         self.resolve_prefab_path(&pf.path).map(ConstVal::Path)
                     }
                 } else {
-                    self.resolve_prefab_path(&pf.path).map(ConstVal::Path).or_else(|e| {
-                        self.vm.override_ref(pf.path.iter().map(|(_, name)| name.as_str())).map(ConstVal::ProcRef).ok_or(e)
-                    })
+                    self.resolve_prefab_path(&pf.path)
+                        .map(|t| match self.vm.path_or_override(t) {
+                            Value::Path(t) => ConstVal::Path(t),
+                            v => ConstVal::ProcRef(v),
+                        })
+                        .or_else(|e| {
+                            if pf.path.iter().all(|(op, _)| matches!(op, PathOp::Slash)) {
+                                self.vm.override_ref_path(&pf.path).map(ConstVal::ProcRef).ok_or(e)
+                            } else {
+                                Err(e)
+                            }
+                        })
                 };
                 match resolved {
                     Ok(val) => {
@@ -2662,6 +2686,10 @@ impl<'a> CompProc<'a> {
                         match lhs.as_term() {
                             Some(Term::Ident(name)) => {
                                 let idx = self.add_const(6, name.as_ptr() as usize, |_| ConstVal::Text(crate::text::Text::plain(name.as_str())));
+                                bctx.emit(Op::LoadConst(idx));
+                            }
+                            Some(Term::Null) => {
+                                let idx = self.add_const(6, "null".as_ptr() as usize, |_| ConstVal::Text(crate::text::Text::plain("null")));
                                 bctx.emit(Op::LoadConst(idx));
                             }
                             _ => self.emit_expr(bctx, lhs)?,
@@ -3077,6 +3105,10 @@ impl<'a> CompProc<'a> {
                                 let idx = self.add_const(6, n.as_ptr() as usize, |_| ConstVal::Text(crate::text::Text::plain(n.as_str())));
                                 bctx.emit(Op::LoadConst(idx));
                             }
+                            Some(Term::Null) => {
+                                let idx = self.add_const(6, "null".as_ptr() as usize, |_| ConstVal::Text(crate::text::Text::plain("null")));
+                                bctx.emit(Op::LoadConst(idx));
+                            }
                             _ => self.emit_expr(bctx, lhs)?,
                         }
                         bctx.emit(Op::KeepExprRoot);
@@ -3093,6 +3125,23 @@ impl<'a> CompProc<'a> {
                 self.list_specs.push(ListSpec { is_alist: true, is_assoc: assoc_flags.into_boxed_slice() });
                 bctx.emit(Op::MakeListSpec(idx));
                 return Ok(());
+            }
+            (name, n) if n >= 2 && !has_arglist(args) => {
+                if let Some(op) = predicate_native_op(name) {
+                    let mut jumps = Vec::with_capacity(args.len() - 1);
+                    for (i, arg) in args.iter().enumerate() {
+                        self.emit_expr(bctx, arg)?;
+                        bctx.emit(Op::CallNative(op, 1));
+                        if i + 1 < args.len() {
+                            jumps.push(bctx.emit(Op::JumpIfFalseKeep(0)));
+                        }
+                    }
+                    let end = bctx.code.len();
+                    for j in jumps {
+                        bctx.patch_jump(j, end);
+                    }
+                    return Ok(());
+                }
             }
             _ => {}
         }
@@ -3243,6 +3292,7 @@ pub(crate) fn literal_list(items: &[Expression]) -> Option<DmList> {
         if let Expression::AssignOp { op: AssignOp::Assign, lhs, rhs } = expr {
             let key = match lhs.as_term() {
                 Some(Term::Ident(s)) => Value::str(s.as_str()),
+                Some(Term::Null) => Value::str("null"),
                 _ => scalar(lhs)?,
             };
             let known = list.contains(&key);
@@ -3273,6 +3323,24 @@ fn is_pure_pos_args(args: &[Expression]) -> bool {
     true
 }
 
+fn has_arglist(args: &[Expression]) -> bool {
+    args.iter().any(|a| {
+        matches!(a.as_term(), Some(Term::Call(name, inner)) if name.as_str() == "arglist" && inner.len() == 1)
+    })
+}
+
+fn predicate_native_op(name: &str) -> Option<NativeOp> {
+    match name {
+        "ismob" => Some(NativeOp::IsMob),
+        "isobj" => Some(NativeOp::IsObj),
+        "isturf" => Some(NativeOp::IsTurf),
+        "isarea" => Some(NativeOp::IsArea),
+        "isloc" => Some(NativeOp::IsLoc),
+        "ismovable" => Some(NativeOp::IsMovable),
+        _ => None,
+    }
+}
+
 fn try_native_op(name: &str, argc: usize) -> Option<NativeOp> {
     match (name, argc) {
         ("values_sum", 1) => Some(NativeOp::ValuesSum),
@@ -3287,6 +3355,7 @@ fn try_native_op(name: &str, argc: usize) -> Option<NativeOp> {
         ("isturf", 1) => Some(NativeOp::IsTurf),
         ("isarea", 1) => Some(NativeOp::IsArea),
         ("isloc", 1) => Some(NativeOp::IsLoc),
+        ("ismovable", 1) => Some(NativeOp::IsMovable),
         ("length" | "lentext", 1) => Some(NativeOp::Length),
         ("lowertext", 1) => Some(NativeOp::LowerText),
         ("uppertext", 1) => Some(NativeOp::UpperText),
@@ -3588,8 +3657,13 @@ fn contains_goto_or_label(s: &Statement) -> bool {
         Statement::While { block, .. }
         | Statement::DoWhile { block, .. }
         | Statement::ForInfinite { block }
-        | Statement::ForLoop { block, .. }
-        | Statement::Spawn { block, .. } => block.iter().any(|x| contains_goto_or_label(&x.elem)),
+        | Statement::Spawn { block, .. }
+        | Statement::Block(block) => block.iter().any(|x| contains_goto_or_label(&x.elem)),
+        Statement::ForLoop { init, inc, block, .. } => {
+            init.as_deref().is_some_and(contains_goto_or_label)
+                || inc.as_deref().is_some_and(contains_goto_or_label)
+                || block.iter().any(|x| contains_goto_or_label(&x.elem))
+        }
         Statement::ForList(f) => f.block.iter().any(|x| contains_goto_or_label(&x.elem)),
         Statement::ForKeyValue(f) => f.block.iter().any(|x| contains_goto_or_label(&x.elem)),
         Statement::ForRange(f) => f.block.iter().any(|x| contains_goto_or_label(&x.elem)),
@@ -3827,7 +3901,7 @@ fn compile_proc(
     pv: &'static ProcValue,
 ) -> CResult<CProc> {
     let code = pv.code.as_ref().ok_or(Unsupported("missing body"))?;
-    let mut comp = CompProc::new(vm, ty, pname);
+    let mut comp = CompProc::new(vm, ty, idx, pname);
     let mut param_defaults = Vec::new();
     let mut param_has_code = false;
     let mut initial_bound = HashMap::default();
@@ -5279,5 +5353,158 @@ var/global/G_HOT = 42
             .call_global_pub(&mut frame, "check_folded", vec![(None, Value::Null)])
             .expect_err("else if after folded if(0) must fail on null.truthy_no()");
         assert_eq!(err3.loc.map(|l| l.line), Some(17), "err3={err3:?}");
+    }
+
+    #[test]
+    fn hot_proc_chains_updates_overrides_proc_refs_display_and_dispatch() {
+        let v1_src = r#"
+/datum/base
+    proc/greet()
+        return "base:[__PROC__]:[callee.proc]"
+
+/datum/base/mid
+
+/world/New()
+    return
+"#;
+        let v2_src = r#"
+/datum/base
+    proc/greet()
+        return "base:[__PROC__]:[callee.proc]"
+    greet()
+        return "base2:[__PROC__]:[callee.proc]([..()])"
+
+/datum/base/mid
+    greet()
+        return "mid:[__PROC__]:[callee.proc]([..()])"
+
+/world/New()
+    return
+"#;
+        let dir1 = tempfile::tempdir().unwrap();
+        let dme1 = dir1.path().join("v1.dme");
+        std::fs::write(&dme1, v1_src).unwrap();
+        let (ctx1, tree1, _) = crate::load(&dme1, false, None).unwrap();
+        let mut vm = Vm::new(ctx1, tree1, dir1.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let dme2 = dir2.path().join("v2.dme");
+        std::fs::write(&dme2, v2_src).unwrap();
+        let (_ctx2, tree2, _) = crate::load(&dme2, false, None).unwrap();
+
+        let ty_base = vm.find_type("/datum/base").unwrap();
+        let ty_mid = vm.find_type("/datum/base/mid").unwrap();
+        assert!(!vm.overrides_proc(ty_base, "greet"));
+        assert!(!vm.overrides_proc(ty_mid, "greet"));
+        assert!(vm.override_ref(["datum", "base", "mid", "greet"].into_iter()).is_none());
+
+        let v2_base = tree2.find("/datum/base").unwrap().index();
+        let v2_mid = tree2.find("/datum/base/mid").unwrap().index();
+        let mut affected = crate::fast::HashSet::default();
+        let mut names = crate::fast::HashSet::default();
+        for (ty, values) in [
+            (ty_base, tree2[v2_base].procs["greet"].value.clone()),
+            (ty_mid, tree2[v2_mid].procs["greet"].value.clone()),
+        ] {
+            let pname = vm
+                .install_proc_chain(crate::interp::HotProcChainPatch {
+                    ty,
+                    name: "greet".to_owned(),
+                    values,
+                })
+                .expect("chain install must succeed");
+            affected.insert(ty);
+            names.insert(pname);
+        }
+        vm.invalidate_structural_procs(&affected, &names);
+
+        assert!(vm.overrides_proc(ty_base, "greet"));
+        assert!(vm.overrides_proc(ty_mid, "greet"));
+
+        let decl_base = vm.declared_proc_ref(Some(ty_base), "greet");
+        let ov_base = vm.override_ref(["datum", "base", "greet"].into_iter()).expect("base override ref");
+        let ov_mid = vm.override_ref(["datum", "base", "mid", "greet"].into_iter()).expect("mid override ref");
+        let greet_sym = vm.intern("greet");
+        let scope_base = vm.proc_reference(&Value::Path(ty_base), greet_sym, "greet").unwrap();
+        let scope_mid = vm.proc_reference(&Value::Path(ty_mid), greet_sym, "greet").unwrap();
+
+        assert_eq!(vm.flat(&decl_base).as_ref(), "/datum/base/proc/greet");
+        assert_eq!(vm.flat(&ov_base).as_ref(), "/datum/base/greet");
+        assert_eq!(vm.flat(&ov_mid).as_ref(), "/datum/base/mid/greet");
+        assert_eq!(vm.flat(&scope_base).as_ref(), "/datum/base/greet");
+        assert_eq!(vm.flat(&scope_mid).as_ref(), "/datum/base/mid/greet");
+        assert!(!decl_base.dm_eq(&ov_base));
+        assert!(ov_base.dm_eq(&scope_base));
+        assert!(ov_mid.dm_eq(&scope_mid));
+
+        let mid_obj = Value::Ref(vm.instantiate(ty_mid).unwrap());
+        let mut frame = crate::interp::Frame::new(Value::Null, Value::Null);
+        let r_decl = vm.dynamic_call(&mut frame, &[(None, mid_obj.clone()), (None, decl_base)], vec![]).unwrap();
+        let r_ov_base = vm.dynamic_call(&mut frame, &[(None, mid_obj.clone()), (None, ov_base)], vec![]).unwrap();
+        let r_ov_mid = vm.dynamic_call(&mut frame, &[(None, mid_obj), (None, ov_mid)], vec![]).unwrap();
+        assert_eq!(vm.flat(&r_decl).as_ref(), "base:/datum/base/proc/greet:/datum/base/proc/greet");
+        assert_eq!(
+            vm.flat(&r_ov_base).as_ref(),
+            "base2:/datum/base/greet:/datum/base/greet(base:/datum/base/proc/greet:/datum/base/proc/greet)"
+        );
+        assert_eq!(
+            vm.flat(&r_ov_mid).as_ref(),
+            "mid:/datum/base/mid/greet:/datum/base/mid/greet(base2:/datum/base/greet:/datum/base/greet(base:/datum/base/proc/greet:/datum/base/proc/greet))"
+        );
+    }
+
+    #[test]
+    fn leading_colon_override_paths_are_rejected_in_vm_ast_and_vars() {
+        // Leading-colon override paths fail at compile time with `undefined type path`
+        // in var initializers, global procs, and type procs (matching BYOND 516.1689).
+        for snippet in [
+            r#"/datum/a/proc/f()
+	return "a"
+/datum/a/b/f()
+	return "b"
+/datum/holder
+	var/bad = :datum/a/b/f
+"#,
+            r#"/datum/a/proc/f()
+	return "a"
+/datum/a/b/f()
+	return "b"
+/proc/read_bad_in_global()
+	return :datum/a/b/f
+"#,
+            r#"/datum/a/proc/f()
+	return "a"
+/datum/a/b/f()
+	return "b"
+/datum/a/proc/read_bad_in_type()
+	return :datum/a/b/f
+"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("test.dme");
+            std::fs::write(&dme, snippet).unwrap();
+            let err = crate::load(&dme, false, None)
+                .err()
+                .expect("leading-colon override path must fail to compile");
+            assert!(err.to_string().contains("failed to parse"), "{snippet}: {err}");
+        }
+
+        // Defense-in-depth: runtime path resolution also refuses unresolved non-slash override paths.
+        let vm = vm_for(r#"/datum/a/proc/f()
+	return "a"
+/datum/a/b/f()
+	return "b"
+"#);
+        let colon_path: &'static [(dm::ast::PathOp, dm::ast::Ident)] = Box::leak(Box::new([
+            (dm::ast::PathOp::Colon, "datum".to_owned()),
+            (dm::ast::PathOp::Slash, "a".to_owned()),
+            (dm::ast::PathOp::Slash, "b".to_owned()),
+            (dm::ast::PathOp::Slash, "f".to_owned()),
+        ]));
+        let err = vm
+            .resolve_path_value(colon_path)
+            .expect_err("resolve_path_value must reject leading-colon override path");
+        assert!(err.msg.contains("unknown type"), "{err:?}");
     }
 }

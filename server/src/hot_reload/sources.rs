@@ -208,7 +208,8 @@ impl Sources {
             }
         };
         let tokens = dm::indents::IndentProcessor::new(ctx, pp.by_ref());
-        let tree = dm::parser::Parser::parse_fragment(ctx, tokens);
+        let baseline = self.active_tree.as_ref().unwrap_or(self.world);
+        let tree = dm::parser::Parser::parse_fragment_against(ctx, tokens, Some(baseline));
         let directives_changed = pp
             .take_history()
             .is_none_or(|frag| history.directives_changed(id, &frag));
@@ -1260,6 +1261,7 @@ fn stmt_eq_no_loc(a: &Statement, b: &Statement) -> bool {
                 block: bb,
             },
         ) => na == nb && block_eq_no_loc(ba, bb),
+        (Statement::Block(ba), Statement::Block(bb)) => block_eq_no_loc(ba, bb),
         (Statement::Del(ea), Statement::Del(eb)) => expr_eq_no_loc(ea, eb),
         (Statement::Crash(ea), Statement::Crash(eb)) => {
             opt_expr_eq_no_loc(ea.as_deref(), eb.as_deref())

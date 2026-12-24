@@ -693,7 +693,7 @@ impl Vm {
                         let ty = if global { self.tree.root().index() } else { self.find_type(owner)? };
                         let declaration = self.ty(ty).procs.get(name)?.declaration.as_deref()?;
                         (declaration.kind == kind && !declaration.location.is_builtins())
-                            .then(|| Value::proc_ref((!global).then_some(ty), name, global))
+                            .then(|| self.declared_proc_ref((!global).then_some(ty), name))
                     })
                     .unwrap_or(Value::Null)
             }
@@ -858,9 +858,9 @@ mod tests {
         let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
         let mob = vm.find_type("/mob").unwrap();
         let cases = [
-            ("/proc/global_test", Value::proc_ref(None, "global_test", true)),
-            ("/mob/proc/local_test", Value::proc_ref(Some(mob), "local_test", false)),
-            ("/mob/verb/say_verb", Value::proc_ref(Some(mob), "say_verb", false)),
+            ("/proc/global_test", vm.declared_proc_ref(None, "global_test")),
+            ("/mob/proc/local_test", vm.declared_proc_ref(Some(mob), "local_test")),
+            ("/mob/verb/say_verb", vm.declared_proc_ref(Some(mob), "say_verb")),
             ("/mob", Value::Path(mob)),
             ("/mob/proc/say_verb", Value::Null),
             ("/mob/verb/local_test", Value::Null),

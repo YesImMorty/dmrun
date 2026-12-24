@@ -358,8 +358,17 @@ fn count_block_stmts(block: &[dm::ast::Spanned<dm::ast::Statement>]) -> usize {
             | Statement::DoWhile { block, .. }
             | Statement::ForInfinite { block }
             | Statement::Spawn { block, .. }
-            | Statement::Label { block, .. } => count += count_block_stmts(block),
-            Statement::ForLoop { block, .. } => count += count_block_stmts(block),
+            | Statement::Label { block, .. }
+            | Statement::Block(block) => count += count_block_stmts(block),
+            Statement::ForLoop { init, inc, block, .. } => {
+                if let Some(Statement::Block(b)) = init.as_deref() {
+                    count += count_block_stmts(b);
+                }
+                if let Some(Statement::Block(b)) = inc.as_deref() {
+                    count += count_block_stmts(b);
+                }
+                count += count_block_stmts(block);
+            }
             Statement::ForList(fl) => count += count_block_stmts(&fl.block),
             Statement::ForKeyValue(kv) => count += count_block_stmts(&kv.block),
             Statement::ForRange(fr) => count += count_block_stmts(&fr.block),

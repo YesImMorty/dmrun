@@ -23,8 +23,40 @@
 	return "obj off"
 /obj/lamp/turn_off()
 	return "lamp off"
+/obj/verb/ov()
+	return "ov_decl"
+/obj/ov()
+	return "ov_ov"
 /obj/lamp/proc/cut()
-	return "[call(src, .obj/turn_off)()] [call(src, .turn_off)()]"
+	return "[call(src, .obj/turn_off)()] [call(src, .turn_off)()] | [.obj/proc/turn_off] [.obj/turn_off] [.obj/proc/turn_off == .obj/turn_off] [call(src, .obj/proc/turn_off)()] | [.obj/verb/ov] [.obj/ov] [call(src, .obj/verb/ov)()] [call(src, .obj/ov)()]"
+/datum/st/proc/f()
+	return "[.f] [.st/f] [.proc/f]"
+/datum/st/f()
+	return "[.f] [.st/f] [.proc/f]"
+/datum/st/verb/v()
+	return "[.v] [.st/v] [.verb/v]"
+/datum/st/v()
+	return "[.v] [.st/v] [.verb/v]"
+/datum/scope/vsame
+/datum/scope/psame
+/datum/scope/verb/vsame()
+	return "v"
+/datum/scope/proc/psame()
+	return "p"
+/datum/scope/verb/check_v()
+	return "[.vsame] [.psame]"
+/datum/scope/proc/check_p()
+	return "[.vsame] [.psame]"
+/datum/scope/sub/same
+/datum/scope/sub/proc/same()
+	return "sp"
+/datum/scope/proc/ovr()
+/datum/scope/sub/ovr()
+	return "[.same]"
+/verb/gv1()
+	return "gv1"
+/verb/gv_check()
+	return "[.gv1]"
 /proc/glob()
 	return "glob"
 /proc/top()
@@ -35,4 +67,9 @@
 	var/obj/lamp/L = new
 	world.log << L.cut()
 	world.log << top()
+	var/datum/st/ST = new
+	world.log << "ST_F: [call(ST, /datum/st/proc/f)()] || [call(ST, /datum/st/f)()]"
+	world.log << "ST_V: [call(ST, /datum/st/verb/v)()] || [call(ST, /datum/st/v)()]"
+	var/datum/scope/sub/SC = new
+	world.log << "SC: [SC.check_v()] || [SC.check_p()] || [SC.ovr()] || [call(/verb/gv_check)()]"
 	del world

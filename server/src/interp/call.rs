@@ -174,8 +174,8 @@ impl Vm {
         let Some(ty) = self.find_type("/callee") else { return Ok(Value::Null) };
         let id = self.instantiate(ty)?;
         let (proc_ref, name) = match proc {
-            Some((t, _, n)) if t == self.tree.root().index() => (Value::proc_ref(None, n, true), n),
-            Some((t, _, n)) => (Value::proc_ref(Some(t), n, false), n),
+            Some((t, idx, n)) if t == self.tree.root().index() => (Value::proc_ref_at(None, n, true, Some(idx)), n),
+            Some((t, idx, n)) => (Value::proc_ref_at(Some(t), n, false, Some(idx)), n),
             None => (Value::Null, ""),
         };
         self.gc_retain(&src);
@@ -607,14 +607,16 @@ impl Vm {
             }
             chain.push(leaked);
         }
-        if let Some(new_top_idx) = chain
-            .iter()
-            .rposition(|v| v.code.is_some() || !v.location.is_builtins())
-        {
-            self.user_proc_names.insert(sym);
-            if ty == self.tree.root().index() {
-                self.root_user_procs.insert(sym, (new_top_idx, pname, u32::MAX));
+        if ty == self.tree.root().index() {
+            if let Some(decl_idx) = chain
+                .iter()
+                .position(|v| v.code.is_some() || !v.location.is_builtins())
+            {
+                self.user_proc_names.insert(sym);
+                self.root_user_procs.insert(sym, (decl_idx, pname, u32::MAX));
             }
+        } else if chain.iter().any(|v| v.code.is_some() || !v.location.is_builtins()) {
+            self.user_proc_names.insert(sym);
         }
         self.hot_proc_chains.insert((ty, sym), (pname, chain));
         self.hot_proc_types.insert(ty);

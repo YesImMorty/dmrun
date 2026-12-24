@@ -31,4 +31,24 @@
 	world.log << "inner elif"
 #endif
 #endif
+#ifndef UNDEF_M
+	world.log << "skip undef"
+#elif UNDEF_M >= 2
+	world.log << "bad undef"
+#endif
+#if 1
+	world.log << "skip arity"
+#elif SAME(1, 2)
+	world.log << "bad arity"
+#elif SAME(1
+	world.log << "bad open"
+#endif
+#if 0
+#elif 1
+	world.log << "skip chain"
+#elif 0
+	world.log << "bad chain0"
+#elif SAME(1, 2)
+	world.log << "bad chain1"
+#endif
 	del world

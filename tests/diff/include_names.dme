@@ -2,6 +2,8 @@
 #define v1 5
 #include "include_names/[0.01]Rolling System.dm"
 #include "include_names\[v1] parts/a[1].dm" // comment
+#include "include_names\a]b[c]]\
+	.dm"
 #include "include_names/map.dmp"
 /world/New()
 	var/list/names = list()
@@ -9,6 +11,6 @@
 		var/turf/T = locate(x, 1, 1)
 		names += "[T.name] [T.type]"
 	world.log << "[world.maxx] [world.maxy] [world.maxz] [names.Join(", ")]"
-	world.log << first()
+	world.log << "[first()] [third()]"
 	world.log << "[v1] [1 + 1]"
 	del world

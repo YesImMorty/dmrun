@@ -96,6 +96,7 @@ pub enum Punctuation {
     MinusMinus,
     SubAssign,
     Dot,
+    TightDot,
     Super,
     Ellipsis,
     Slash,
@@ -103,6 +104,7 @@ pub enum Punctuation {
     LineComment,
     DivAssign,
     Colon,
+    LeadingColon,
     CloseColon,
     Scope,
     AssignInto,
@@ -173,14 +175,14 @@ impl Punctuation {
             Self::Sub => "-",
             Self::MinusMinus => "--",
             Self::SubAssign => "-=",
-            Self::Dot => ".",
+            Self::Dot | Self::TightDot => ".",
             Self::Super => "..",
             Self::Ellipsis => "...",
             Self::Slash => "/",
             Self::BlockComment => "/*",
             Self::LineComment => "//",
             Self::DivAssign => "/=",
-            Self::Colon | Self::CloseColon => ":",
+            Self::Colon | Self::LeadingColon | Self::CloseColon => ":",
             Self::Scope => "::",
             Self::AssignInto => ":=",
             Self::Semicolon => ";",
@@ -250,14 +252,14 @@ impl Punctuation {
             Self::Sub => "'-'",
             Self::MinusMinus => "'--'",
             Self::SubAssign => "'-='",
-            Self::Dot => "'.'",
+            Self::Dot | Self::TightDot => "'.'",
             Self::Super => "'..'",
             Self::Ellipsis => "'...'",
             Self::Slash => "'/'",
             Self::BlockComment => "'/*'",
             Self::LineComment => "'//'",
             Self::DivAssign => "'/='",
-            Self::Colon | Self::CloseColon => "':'",
+            Self::Colon | Self::LeadingColon | Self::CloseColon => "':'",
             Self::Scope => "'::'",
             Self::AssignInto => "':='",
             Self::Semicolon => "';'",
@@ -928,6 +930,89 @@ impl<'ctx> Lexer<'ctx> {
         }
     }
 
+    /// Whether the next non-comment, non-continuation byte is not horizontal
+    /// whitespace or end-of-line/file. Block comments and `\` line continuations
+    /// are transparent, matching BYOND's adjacency rules for `:label` and `.path`.
+    fn peek_touches_next(&self) -> bool {
+        let bytes = self.remaining();
+        let mut i = 0;
+        let mut after_continuation = false;
+        loop {
+            match bytes.get(i).copied() {
+                None | Some(b'\r' | b'\n') => return false,
+                Some(b' ' | b'\t') => {
+                    if after_continuation {
+                        i += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                Some(b'/') if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    let mut depth = 1usize;
+                    while i < bytes.len() && depth > 0 {
+                        if bytes[i..].starts_with(b"/*") {
+                            depth += 1;
+                            i += 2;
+                        } else if bytes[i..].starts_with(b"*/") {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                Some(b'/') if bytes.get(i + 1) == Some(&b'/') => return false,
+                Some(b'\\') => {
+                    let mut j = i + 1;
+                    while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'\r') {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'\n') {
+                        j += 1;
+                        after_continuation = true;
+                        i = j;
+                    } else {
+                        return true;
+                    }
+                }
+                Some(_) => return true,
+            }
+        }
+    }
+
+    /// Whether horizontal whitespace follows after skipping any immediately
+    /// adjacent block comments (matching BYOND for `goto a/*hi*/ :`, `a/*hi*/ :`,
+    /// and `#define FOO/*hi*/ (x)`).
+    fn peek_has_trailing_hspace(&self) -> bool {
+        let bytes = self.remaining();
+        let mut i = 0;
+        loop {
+            match bytes.get(i).copied() {
+                Some(b' ' | b'\t' | b'\r' | b'\n') => return true,
+                Some(b'/') if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    let mut depth = 1usize;
+                    while i < bytes.len() && depth > 0 {
+                        if bytes[i..].starts_with(b"/*") {
+                            depth += 1;
+                            i += 2;
+                        } else if bytes[i..].starts_with(b"*/") {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
     fn read_punctuation(&mut self, first: u8) -> Option<Punctuation> {
         let (start, end) = PUNCTUATION_RANGES[first as usize];
         for &(literal, punctuation) in &PUNCTUATION_TABLE[start..end] {
@@ -961,7 +1046,11 @@ impl<'ctx> Lexer<'ctx> {
         if text == "in" {
             return Token::Punct(Punctuation::In);
         }
-        let whitespace = matches!(self.peek(), Some(b' ' | b'\t'));
+        let whitespace = match self.peek() {
+            Some(b' ' | b'\t' | b'\r' | b'\n') => true,
+            Some(b'/') => self.peek_has_trailing_hspace(),
+            _ => false,
+        };
         let mut names = self.names.borrow_mut();
         let name = if let Some(shared) = names.get(text) {
             shared.clone()
@@ -1050,15 +1139,69 @@ impl<'ctx> Lexer<'ctx> {
 
     /// Brackets in the file name of an `#include` are plain text, but have to be paired.
     fn read_bracketed_file_name(&mut self) -> Option<Token> {
-        if self.directive != Directive::Include { return None; }
+        if self.directive != Directive::Include {
+            return None;
+        }
         let rem = self.remaining();
-        let len = rem.iter().position(|byte| matches!(byte, b'"' | b'\n')).filter(|&len| rem[len] == b'"')?;
-        let name = &rem[..len];
-        let count = |bracket| name.iter().filter(|&&byte| byte == bracket).count();
-        if count(b'[') == 0 || count(b'[') != count(b']') { return None; }
-        let text = from_utf8_or_latin1_borrowed(name).into_owned();
-        self.input.advance_on_line(len + 1);
-        Some(Token::String(StrLit::Cooked(text.into_boxed_str())))
+        let mut i = 0usize;
+        let mut depth = 0usize;
+        let mut saw_open_bracket = false;
+        let mut joined = Vec::new();
+        let mut segment = 0usize;
+        let mut crossed_line = false;
+        while i < rem.len() {
+            match rem[i] {
+                b'"' => {
+                    if depth != 0 || !saw_open_bracket {
+                        return None;
+                    }
+                    let tail = &rem[segment..i];
+                    let text = if joined.is_empty() {
+                        from_utf8_or_latin1_borrowed(tail).into_owned()
+                    } else {
+                        joined.extend_from_slice(tail);
+                        from_utf8_or_latin1(joined)
+                    };
+                    let consumed = i + 1;
+                    if crossed_line {
+                        for _ in 0..consumed {
+                            self.next_byte();
+                        }
+                    } else {
+                        self.input.advance_on_line(consumed);
+                    }
+                    return Some(Token::String(StrLit::Cooked(text.into_boxed_str())));
+                }
+                b'\n' => return None,
+                b'\\' => match rem.get(i + 1).copied() {
+                    Some(byte @ (b'\r' | b'\n')) if depth == 0 => {
+                        joined.extend_from_slice(&rem[segment..i]);
+                        i += 2;
+                        if byte == b'\r' && rem.get(i) == Some(&b'\n') {
+                            i += 1;
+                        }
+                        while matches!(rem.get(i), Some(b' ' | b'\t' | b'\r')) {
+                            i += 1;
+                        }
+                        segment = i;
+                        crossed_line = true;
+                    }
+                    Some(b'\r' | b'\n') | None => return None,
+                    Some(_) => i += 2,
+                },
+                b'[' => {
+                    saw_open_bracket = true;
+                    depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        None
     }
 
     fn read_cooked_string(
@@ -1596,15 +1739,12 @@ impl<'ctx> Lexer<'ctx> {
                 return Some(locate(self.read_number(location, first)));
             }
 
-            let punctuation = self.read_punctuation(first).map(|punctuation| {
-                if punctuation == P::Colon
-                    && self.close_allowed
-                    && !matches!(self.peek(), None | Some(b'\r' | b'\n' | b' ' | b'\t'))
-                {
-                    P::CloseColon
-                } else {
-                    punctuation
+            let punctuation = self.read_punctuation(first).map(|punctuation| match punctuation {
+                P::Colon if self.peek_touches_next() => {
+                    if self.close_allowed { P::CloseColon } else { P::LeadingColon }
                 }
+                P::Dot if self.peek_touches_next() => P::TightDot,
+                other => other,
             });
 
             return match punctuation {
@@ -1698,13 +1838,15 @@ impl<'ctx> Lexer<'ctx> {
     }
 }
 
-/// DreamMaker puts everything after the eighth digit into a separate low word.
+/// DreamMaker puts everything after the eighth digit into a separate wrapping 32-bit low word.
 fn long_hex(digits: &str) -> Token {
     let (high, low) = digits.split_at(8);
-    let word = |digits| u32::from_str_radix(digits, 16).unwrap_or(u32::MAX);
-    match (word(high), word(low)) {
+    let low = &low[low.len().saturating_sub(8)..];
+    let high = u32::from_str_radix(high, 16).unwrap();
+    let low = u32::from_str_radix(low, 16).unwrap();
+    match (high, low) {
         (0, low @ 0..=0x7FFF_FFFF) => Token::Int(low as i32),
-        (high, low) => Token::Float(high as f32 * 4294967296.0 + low as f32),
+        (high, low) => Token::Float((f64::from(high) * 4294967296.0 + f64::from(low)) as f32),
     }
 }
 
@@ -1780,6 +1922,25 @@ mod tests {
         assert!(ctx.errors().is_empty());
         let long = Lexer::new(&ctx, file, &b"0x123456789"[..]).next().unwrap();
         assert_eq!(long.token, Token::Float(1311768499227459584.0));
+        // >16-digit low words wrap mod 2^32 and combine in f64 before rounding to f32.
+        let extra: Vec<_> = Lexer::new(
+            &ctx,
+            file,
+            &b"0x00000000100000000 0x00000000123456789 0x00000001100000000 0x00000001123456789 0x00000000FFFFFFFF00000005 0x01000001FFFFFFFF 0x0100000100000008 0x0100000100000009"[..],
+        )
+        .map(|t| t.token)
+        .filter(|t| !matches!(t, Token::Punct(_)))
+        .collect();
+        assert_eq!(extra, [
+            Token::Int(0),
+            Token::Int(0x2345_6789),
+            Token::Float(4294967296.0),
+            Token::Float(4886718464.0),
+            Token::Int(5),
+            Token::Float(72057602627862528.0),
+            Token::Float(72057594037927936.0),
+            Token::Float(72057602627862528.0),
+        ]);
         assert!(ctx.errors().is_empty());
         Lexer::new(&ctx, file, &b"020000000000"[..]).for_each(drop);
         assert_eq!(ctx.errors().len(), 1);

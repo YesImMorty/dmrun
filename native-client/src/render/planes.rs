@@ -1397,6 +1397,8 @@ impl WgpuCompositor {
             rpass.draw(0..4, 0..1);
             *draw_calls += 1;
         }
+        drop(rpass);
+        self.record_render_pass();
     }
     /// Execute the real SS13 multi-plane + `KEEP_TOGETHER` group + 14-filter composition DAG
     /// (`PLANE_MASTER`, `BLEND_MULTIPLY`/`ADD`/`SUBTRACT`/`INSET`, `*` plane & sprite render targets,
@@ -1429,6 +1431,11 @@ impl WgpuCompositor {
         draw_calls: &mut usize,
         sprite_draw_calls: &mut usize,
     ) -> (BgTexKey, bool, f32, bool) {
+        self.flushed_post_slots = 0;
+        self.flushed_color_slots = 0;
+        self.unsubmitted_passes = usize::from(gpu_particles_active > 0);
+        self.submitted_passes = 0;
+
         // 1. Compile or O(1)-reuse the multi-plane DAG topology + slot allocation across glide frames!
         let mut mp = std::mem::take(&mut self.mp_scratch);
         let (plan, _dag_hit) = compile_or_reuse_plane_dag(
@@ -1523,6 +1530,8 @@ impl WgpuCompositor {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            drop(_clr);
+            self.record_render_pass();
         }
 
         // Draw any synthetic GPU compute particles (from `extras.extra_emitters`) onto the world.
@@ -1549,12 +1558,21 @@ impl WgpuCompositor {
             {
                 *draw_calls += 1;
             }
+            drop(rpass);
+            self.record_render_pass();
         }
 
         // 7. Non-tg multi-plane world-only GI & GPU 2D DDA Fog -> `BgTexKey::Output`,
         //    followed by pure HUD planes composited cleanly ON TOP of `BgTexKey::Output`!
         let mut final_key = scene_target_key;
         if use_world_hud_split {
+            self.submit_long_frame(
+                device,
+                queue,
+                encoder,
+                *post_slot_cursor,
+                *color_slot_cursor,
+            );
             let mut cur_key = BgTexKey::PlaneTarget(0);
             if gi_enabled {
                 let rc_t0 = Instant::now();
@@ -1587,7 +1605,7 @@ impl WgpuCompositor {
                 let rc_pass = self.radiance_cascades.get_or_insert_with(|| {
                     RadianceCascadesPass::new(device, shader, TARGET_FORMAT)
                 });
-                self.reuse_static_gi = rc_pass.execute_with_scene(
+                let (reused, rc_passes) = rc_pass.execute_with_scene_counted(
                     device,
                     queue,
                     encoder,
@@ -1600,6 +1618,8 @@ impl WgpuCompositor {
                     logical_size,
                     settings.gi_intensity,
                 );
+                self.reuse_static_gi = reused;
+                self.record_passes(rc_passes);
                 self.rc_grid.cached = Some(grid);
                 *draw_calls += 1;
                 cur_key = dst_key;
@@ -1682,7 +1702,9 @@ impl WgpuCompositor {
                 rpass.set_pipeline(&self.composite_pipeline);
                 rpass.set_bind_group(0, bg, &[offset]);
                 rpass.draw(0..4, 0..1);
+                drop(rpass);
                 *draw_calls += 1;
+                self.record_render_pass();
             }
             final_key = BgTexKey::Output;
 
@@ -1778,6 +1800,23 @@ impl WgpuCompositor {
         let order_len = plane_slice.len();
         let mut idx = 0usize;
         while idx < order_len {
+            if self.should_submit_long_frame() {
+                self.flush_pending_scene_composites(
+                    device,
+                    encoder,
+                    scene_target_key,
+                    scene_cleared,
+                    &mut pending_composites,
+                    draw_calls,
+                );
+                self.submit_long_frame(
+                    device,
+                    queue,
+                    encoder,
+                    *post_slot_cursor,
+                    *color_slot_cursor,
+                );
+            }
             let pid = plane_slice[idx];
             let is_simple = |p: i32| -> bool {
                 if active_game_plate == Some(p)
@@ -1899,6 +1938,8 @@ impl WgpuCompositor {
                     *draw_calls += 1;
                     *sprite_draw_calls += 1;
                 }
+                drop(rpass);
+                self.record_render_pass();
                 continue;
             }
 
@@ -1943,6 +1984,13 @@ impl WgpuCompositor {
                                     && mp.sprite_target_slots.contains_key(t)
                                     && !mp.rendered_sprite_targets.contains(t)
                             }) {
+                                self.submit_long_frame(
+                                    device,
+                                    queue,
+                                    encoder,
+                                    *post_slot_cursor,
+                                    *color_slot_cursor,
+                                );
                                 self.execute_group_item(
                                     device,
                                     queue,
@@ -2311,7 +2359,7 @@ impl WgpuCompositor {
                         let rc_pass = self.radiance_cascades.get_or_insert_with(|| {
                             RadianceCascadesPass::new(device, shader, TARGET_FORMAT)
                         });
-                        self.reuse_static_gi = rc_pass.execute_with_scene(
+                        let (reused, rc_passes) = rc_pass.execute_with_scene_counted(
                             device,
                             queue,
                             encoder,
@@ -2324,6 +2372,8 @@ impl WgpuCompositor {
                             logical_size,
                             settings.gi_intensity,
                         );
+                        self.reuse_static_gi = reused;
+                        self.record_passes(rc_passes);
                         self.rc_grid.cached = Some(grid);
                         mark_slot_full_dirty(&mut mp.slot_dirty_rect, alt_slot);
                         plane_cur = alt_slot;
@@ -2419,7 +2469,9 @@ impl WgpuCompositor {
                         rpass.set_pipeline(&self.composite_pipeline);
                         rpass.set_bind_group(0, bg, &[offset]);
                         rpass.draw(0..4, 0..1);
+                        drop(rpass);
                         *draw_calls += 1;
+                        self.record_render_pass();
                         mark_slot_full_dirty(&mut mp.slot_dirty_rect, ds);
                     }
                     mp.rendered_nonempty.insert(pid, ds);
@@ -2555,6 +2607,13 @@ impl WgpuCompositor {
                     .as_deref()
                     .is_some_and(|t| t.starts_with('*') && !mp.rendered_sprite_targets.contains(t))
                 {
+                    self.submit_long_frame(
+                        device,
+                        queue,
+                        encoder,
+                        *post_slot_cursor,
+                        *color_slot_cursor,
+                    );
                     self.execute_group_item(
                         device,
                         queue,
@@ -2590,7 +2649,6 @@ impl WgpuCompositor {
                 encoder,
                 *post_slot_cursor,
                 *color_slot_cursor,
-                *draw_calls,
             );
             match &items[i] {
                 PlaneDrawItem::Sprites { .. }
@@ -2822,6 +2880,8 @@ impl WgpuCompositor {
                             PlaneDrawItem::Group(_) => unreachable!(),
                         }
                     }
+                    drop(rpass);
+                    self.record_render_pass();
                 }
                 PlaneDrawItem::Relay {
                     source_target,
@@ -2855,6 +2915,13 @@ impl WgpuCompositor {
                     let mut eff_src_slot = src_slot;
                     let mut wrote_directly = false;
                     for (idx, &cm_gpu) in run_slice.iter().enumerate() {
+                        self.submit_long_frame(
+                            device,
+                            queue,
+                            encoder,
+                            *post_slot_cursor,
+                            *color_slot_cursor,
+                        );
                         let is_last = idx + 1 == run_slice.len();
                         let direct_last = can_write_direct && is_last && eff_src_slot != dst_slot;
                         let dst = if direct_last {
@@ -2893,7 +2960,9 @@ impl WgpuCompositor {
                         rpass.set_pipeline(&self.plane_color_pipeline);
                         rpass.set_bind_group(0, cm_bg, &[cm_off]);
                         rpass.draw(0..4, 0..1);
+                        drop(rpass);
                         *draw_calls += 1;
+                        self.record_render_pass();
                         mark_slot_full_dirty(&mut mp.slot_dirty_rect, dst);
                         eff_src_slot = dst;
                     }
@@ -2945,7 +3014,9 @@ impl WgpuCompositor {
                         rpass.set_pipeline(&self.plane_composite_pipelines[pipe_idx]);
                         rpass.set_bind_group(0, bg, &[offset]);
                         rpass.draw(0..4, 0..1);
+                        drop(rpass);
                         *draw_calls += 1;
+                        self.record_render_pass();
                     } else {
                         let eff_pivot = mp
                             .named_target_pivots
@@ -2990,7 +3061,9 @@ impl WgpuCompositor {
                         );
                         rpass.set_bind_group(0, bg, &[offset]);
                         rpass.draw(0..4, 0..1);
+                        drop(rpass);
                         *draw_calls += 1;
+                        self.record_render_pass();
                     }
                 }
                 PlaneDrawItem::Group(group) => {
@@ -3131,6 +3204,8 @@ impl WgpuCompositor {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            drop(_clr);
+            self.record_render_pass();
             mark_slot_clean(&mut mp.slot_dirty_rect, child_base);
         }
 
@@ -3149,6 +3224,13 @@ impl WgpuCompositor {
         //      `Some(filter_origin)` (`group.pivot`) instead of viewport center.
         if let Some(run) = &group.composed_cm {
             for (idx, &cm_gpu) in run.as_slice().iter().enumerate() {
+                self.submit_long_frame(
+                    device,
+                    queue,
+                    encoder,
+                    *post_slot_cursor,
+                    *color_slot_cursor,
+                );
                 let alt = next_grp_alt(grp_cur);
                 let offset = self.stage_plane_color_slot(
                     device,
@@ -3196,7 +3278,9 @@ impl WgpuCompositor {
                 }
                 rpass.set_bind_group(0, bg, &[offset]);
                 rpass.draw(0..4, 0..1);
+                drop(rpass);
                 *draw_calls += 1;
+                self.record_render_pass();
                 grp_cur = alt;
             }
         }
@@ -3287,7 +3371,9 @@ impl WgpuCompositor {
                 }
                 rpass.set_bind_group(0, bg, &[offset]);
                 rpass.draw(0..4, 0..1);
+                drop(rpass);
                 *draw_calls += 1;
+                self.record_render_pass();
                 grp_cur = alt;
                 group_alpha_applied = true;
                 group_transform_applied = true;
@@ -3424,7 +3510,9 @@ impl WgpuCompositor {
                 }
                 rpass.set_bind_group(0, bg, &[offset]);
                 rpass.draw(0..4, 0..1);
+                drop(rpass);
                 *draw_calls += 1;
+                self.record_render_pass();
                 mp.named_target_slots.insert(tname.clone(), tslot);
                 mp.named_target_origins
                     .insert(tname.clone(), group.origin_xy);
@@ -3515,7 +3603,9 @@ impl WgpuCompositor {
             }
             rpass.set_bind_group(0, bg, &[offset]);
             rpass.draw(0..4, 0..1);
+            drop(rpass);
             *draw_calls += 1;
+            self.record_render_pass();
         } else {
             let offset = self.stage_post_slot(
                 device,
@@ -3556,7 +3646,9 @@ impl WgpuCompositor {
             }
             rpass.set_bind_group(0, bg, &[offset]);
             rpass.draw(0..4, 0..1);
+            drop(rpass);
             *draw_calls += 1;
+            self.record_render_pass();
         }
     }
 
@@ -3658,7 +3750,9 @@ impl WgpuCompositor {
             }
             rpass.set_bind_group(0, bg, &[offset]);
             rpass.draw(0..4, 0..1);
+            drop(rpass);
             *draw_calls += 1;
+            self.record_render_pass();
             cur = alt;
         }
 
@@ -3670,7 +3764,6 @@ impl WgpuCompositor {
                 encoder,
                 *post_slot_cursor,
                 *color_slot_cursor,
-                *draw_calls,
             );
             let straight_in = straight;
             straight = false;
@@ -3750,7 +3843,9 @@ impl WgpuCompositor {
                     }
                     rpass.set_bind_group(0, bg, &[offset]);
                     rpass.draw(0..4, 0..1);
+                    drop(rpass);
                     *draw_calls += 1;
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "color" => {
@@ -3800,7 +3895,9 @@ impl WgpuCompositor {
                     }
                     rpass.set_bind_group(0, bg, &[offset]);
                     rpass.draw(0..4, 0..1);
+                    drop(rpass);
                     *draw_calls += 1;
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "blur" => {
@@ -3856,6 +3953,7 @@ impl WgpuCompositor {
                         rpass.draw(0..4, 0..1);
                         *draw_calls += 1;
                     }
+                    self.record_render_pass();
                     // Pass 2: Vertical (`s2` -> `alt`)
                     let off_v = self.stage_post_slot(
                         device,
@@ -3903,6 +4001,7 @@ impl WgpuCompositor {
                         rpass.draw(0..4, 0..1);
                         *draw_calls += 1;
                     }
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "drop_shadow" => {
@@ -3981,6 +4080,7 @@ impl WgpuCompositor {
                                 rpass.draw(0..4, 0..1);
                                 *draw_calls += 1;
                             }
+                            self.record_render_pass();
 
                             // Step 1: Circular alpha dilation on compact `half[0]` -> `half[1]`,
                             // scaled by `down_ratio` and clamped to <= 6 px (TDR-proof!).
@@ -4036,6 +4136,7 @@ impl WgpuCompositor {
                                 rpass.draw(0..4, 0..1);
                                 *draw_calls += 1;
                             }
+                            self.record_render_pass();
 
                             // Step 2: Optional separable H/V blur on `half[1]` -> `half[0]` -> `half[1]`.
                             if half_kernel.radius > 0 {
@@ -4082,6 +4183,7 @@ impl WgpuCompositor {
                                     rpass.draw(0..4, 0..1);
                                     *draw_calls += 1;
                                 }
+                                self.record_render_pass();
 
                                 let off_bv = self.stage_post_slot(
                                     device,
@@ -4125,6 +4227,7 @@ impl WgpuCompositor {
                                     rpass.draw(0..4, 0..1);
                                     *draw_calls += 1;
                                 }
+                                self.record_render_pass();
                             }
                             half1_key
                         } else {
@@ -4174,6 +4277,7 @@ impl WgpuCompositor {
                                 rpass.draw(0..4, 0..1);
                                 *draw_calls += 1;
                             }
+                            self.record_render_pass();
 
                             if half_kernel.radius > 0 {
                                 self.ensure_blur_pipeline(device);
@@ -4216,7 +4320,9 @@ impl WgpuCompositor {
                                 );
                                 rpass.set_bind_group(0, bg_v, &[off_v]);
                                 rpass.draw(0..4, 0..1);
+                                drop(rpass);
                                 *draw_calls += 1;
+                                self.record_render_pass();
                                 half1_key
                             } else {
                                 half0_key
@@ -4273,6 +4379,7 @@ impl WgpuCompositor {
                             rpass.draw(0..4, 0..1);
                             *draw_calls += 1;
                         }
+                        self.record_render_pass();
                         cur = alt;
                         continue;
                     }
@@ -4334,7 +4441,9 @@ impl WgpuCompositor {
                         }
                         rpass.set_bind_group(0, bg_d, &[off_d]);
                         rpass.draw(0..4, 0..1);
+                        drop(rpass);
                         *draw_calls += 1;
+                        self.record_render_pass();
                         BgTexKey::PlaneTarget(s2)
                     } else {
                         src_key
@@ -4388,6 +4497,7 @@ impl WgpuCompositor {
                         rpass.draw(0..4, 0..1);
                         *draw_calls += 1;
                     }
+                    self.record_render_pass();
 
                     // Pass 2: Vertical alpha blur + offset + composite behind `aux = cur` (`s3`, `cur` -> `alt`)
                     let off_v = self.stage_post_slot(
@@ -4438,6 +4548,7 @@ impl WgpuCompositor {
                         rpass.draw(0..4, 0..1);
                         *draw_calls += 1;
                     }
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "outline" => {
@@ -4488,7 +4599,9 @@ impl WgpuCompositor {
                     }
                     rpass.set_bind_group(0, bg, &[offset]);
                     rpass.draw(0..4, 0..1);
+                    drop(rpass);
                     *draw_calls += 1;
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "bloom" => {
@@ -4577,6 +4690,7 @@ impl WgpuCompositor {
                         rpass.draw(0..4, 0..1);
                         *draw_calls += 1;
                     }
+                    self.record_render_pass();
 
                     // Pass 1 & 2: Separable Gaussian blur on compact half-res targets (`half[0]` -> `half[1]` -> `half[0]`)
                     if kernel.radius > 0 {
@@ -4619,6 +4733,7 @@ impl WgpuCompositor {
                             rpass.draw(0..4, 0..1);
                             *draw_calls += 1;
                         }
+                        self.record_render_pass();
                         let off_v = self.stage_post_slot(
                             device,
                             queue,
@@ -4658,6 +4773,7 @@ impl WgpuCompositor {
                             rpass.draw(0..4, 0..1);
                             *draw_calls += 1;
                         }
+                        self.record_render_pass();
                     }
 
                     // Pass 3: Additive bilinear-upsampled bloom composite (`half[0]` over `aux = cur` -> `alt`)
@@ -4714,6 +4830,7 @@ impl WgpuCompositor {
                         rpass.draw(0..4, 0..1);
                         *draw_calls += 1;
                     }
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "displace" => {
@@ -4790,7 +4907,9 @@ impl WgpuCompositor {
                     }
                     rpass.set_bind_group(0, bg, &[offset]);
                     rpass.draw(0..4, 0..1);
+                    drop(rpass);
                     *draw_calls += 1;
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "wave" => {
@@ -4834,7 +4953,9 @@ impl WgpuCompositor {
                     }
                     rpass.set_bind_group(0, bg, &[offset]);
                     rpass.draw(0..4, 0..1);
+                    drop(rpass);
                     *draw_calls += 1;
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "ripple" => {
@@ -4882,7 +5003,9 @@ impl WgpuCompositor {
                     }
                     rpass.set_bind_group(0, bg, &[offset]);
                     rpass.draw(0..4, 0..1);
+                    drop(rpass);
                     *draw_calls += 1;
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "rays" => {
@@ -4926,7 +5049,9 @@ impl WgpuCompositor {
                     }
                     rpass.set_bind_group(0, bg, &[offset]);
                     rpass.draw(0..4, 0..1);
+                    drop(rpass);
                     *draw_calls += 1;
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "layer" => {
@@ -5004,7 +5129,9 @@ impl WgpuCompositor {
                     }
                     rpass.set_bind_group(0, bg, &[offset]);
                     rpass.draw(0..4, 0..1);
+                    drop(rpass);
                     *draw_calls += 1;
+                    self.record_render_pass();
                     cur = alt;
                 }
                 "angular_blur" | "radial_blur" | "motion_blur" => {
@@ -5057,7 +5184,9 @@ impl WgpuCompositor {
                     }
                     rpass.set_bind_group(0, bg, &[offset]);
                     rpass.draw(0..4, 0..1);
+                    drop(rpass);
                     *draw_calls += 1;
+                    self.record_render_pass();
                     cur = alt;
                 }
                 _ => {}

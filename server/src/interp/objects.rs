@@ -154,14 +154,14 @@ impl Vm {
             Some(HotVarKind::PrefabExpr(pf)) => {
                 if let Some(i) = pf.path.iter().position(|(_, n)| n == "proc" || n == "verb") {
                     if i == 0 && pf.path.len() > 1 {
-                        Value::proc_ref(
-                            None,
-                            pf.path[1].1.as_str(),
-                            matches!(pf.path[0].0, PathOp::Slash),
-                        )
+                        if matches!(pf.path[0].0, PathOp::Slash) {
+                            self.declared_proc_ref(None, pf.path[1].1.as_str())
+                        } else {
+                            Value::proc_ref(None, pf.path[1].1.as_str(), false)
+                        }
                     } else if i + 1 < pf.path.len() {
                         let ty = self.resolve_type_path_uncached(&pf.path[..i]).ok();
-                        ty.map(|t| Value::proc_ref(Some(t), pf.path[i + 1].1.as_str(), false))
+                        ty.map(|t| self.declared_proc_ref(Some(t), pf.path[i + 1].1.as_str()))
                             .unwrap_or(Value::Null)
                     } else if i > 0 {
                         self.resolve_type_path_uncached(&pf.path[..i])
@@ -454,14 +454,16 @@ impl Vm {
             let mut changed_names = HashSet::default();
             for ((ty, _old_sym), (pname, chain)) in prev_proc_chains {
                 let sym = self.intern(pname);
-                if let Some(new_top_idx) = chain
-                    .iter()
-                    .rposition(|v| v.code.is_some() || !v.location.is_builtins())
-                {
-                    self.user_proc_names.insert(sym);
-                    if ty == root {
-                        self.root_user_procs.insert(sym, (new_top_idx, pname, u32::MAX));
+                if ty == root {
+                    if let Some(decl_idx) = chain
+                        .iter()
+                        .position(|v| v.code.is_some() || !v.location.is_builtins())
+                    {
+                        self.user_proc_names.insert(sym);
+                        self.root_user_procs.insert(sym, (decl_idx, pname, u32::MAX));
                     }
+                } else if chain.iter().any(|v| v.code.is_some() || !v.location.is_builtins()) {
+                    self.user_proc_names.insert(sym);
                 }
                 self.hot_proc_chains.insert((ty, sym), (pname, chain));
                 self.hot_proc_types.insert(ty);
@@ -987,6 +989,17 @@ impl Vm {
             for (sym, v) in defaults.iter_mut().filter(|(sym, _)| converts_on_write(**sym)) {
                 *v = self.stored_value(kind, flags, *sym, std::mem::replace(v, Value::Null));
             }
+            if let Some(v) = defaults.get_mut(&sym::TRANSFORM) {
+                *v = Value::Null;
+            }
+            if !list.iter().any(|vi| vi.name == sym::DIR) {
+                if let Some(v) = defaults.get_mut(&sym::DIR) {
+                    *v = compile_time_dir(v);
+                }
+            }
+        } else if let Some(v) = defaults.get_mut(&sym::TAG) {
+            let kind = self.kind_of_type(ty);
+            *v = self.stored_value(kind, flags, sym::TAG, std::mem::replace(v, Value::Null));
         }
         // Color assignments can set alpha even if a descendant later replaces
         // the color with an RGB-only value or null. Walk the type overrides
@@ -1032,11 +1045,6 @@ impl Vm {
                 }
                 if alpha.is_some() { break 'types; }
                 current = self.ty(t).parent_type_index();
-            }
-            if !list.iter().any(|vi| vi.name == sym::DIR)
-                && matches!(defaults.get(&sym::DIR), Some(Value::Num(0.0)))
-            {
-                defaults.insert(sym::DIR, Value::Num(2.0));
             }
             if !list.iter().any(|vi| vi.name == sym::COLOR) {
                 if let Some(original @ Value::Text(_)) = defaults.get(&sym::COLOR) {
@@ -1172,8 +1180,10 @@ impl Vm {
                 let mut v = self.eval_var_value(&mut frame, vi.value)?;
                 if converts_on_write(vi.name) {
                     v = self.stored_var(id, vi.name, v);
-                } else if vi.name == sym::TRANSFORM && matches!(v, Value::List(_)) && (kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE)) {
+                } else if vi.name == sym::TRANSFORM && (kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE)) {
                     v = self.stored_transform(v)?;
+                } else if vi.name == sym::DIR && (kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE)) {
+                    v = compile_time_dir(&v);
                 }
                 if kind == Kind::World && self.sym_str(vi.name) == "hub_password" {
                     self.hub_password_written = true;
@@ -1219,19 +1229,38 @@ impl Vm {
     }
 
     pub(crate) fn initial_type_var_opt(&mut self, ty: NodeIndex, sym: Sym) -> RtResult<Option<Value>> {
-        self.read_type_var_default(ty, sym, true)
+        let Some(value) = self.read_type_var_default(ty, sym, true)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.convert_type_var_default(ty, sym, value, true)?))
     }
 
     fn type_var_default_named(&mut self, ty: NodeIndex, name: &str, initial: bool) -> RtResult<Value> {
         let sym = self.intern(name);
         match self.read_type_var_default(ty, sym, initial)? {
-            Some(value) if !initial && converts_on_write(sym) => {
-                let flags = self.type_flags.get(ty.index()).copied().unwrap_or(0);
-                Ok(self.stored_value(self.kind_of_type(ty), flags, sym, value))
-            }
-            Some(value) => Ok(value),
+            Some(value) => self.convert_type_var_default(ty, sym, value, initial),
             None => err(format!("undefined var {}::{name}", self.type_path(ty))),
         }
+    }
+
+    fn convert_type_var_default(&mut self, ty: NodeIndex, sym: Sym, value: Value, initial: bool) -> RtResult<Value> {
+        let kind = self.kind_of_type(ty);
+        let flags = self.type_flags.get(ty.index()).copied().unwrap_or(0);
+        let atom_or_img = kind.is_atom() || flags & tflags::IMAGE != 0;
+        if atom_or_img && sym == sym::TRANSFORM {
+            return if initial {
+                self.transform_matrix_or_identity(value)
+            } else {
+                self.stored_transform(value)
+            };
+        }
+        if atom_or_img && sym == sym::DIR {
+            return Ok(compile_time_dir(&value));
+        }
+        if !initial && converts_on_write(sym) {
+            return Ok(self.stored_value(kind, flags, sym, value));
+        }
+        Ok(value)
     }
 
     pub(crate) fn type_var_default_opt(&mut self, ty: NodeIndex, sym: Sym) -> RtResult<Option<Value>> {
@@ -1347,14 +1376,16 @@ impl Vm {
             Constant::Resource(r) => Value::cached_resource(r.as_str()),
             Constant::Prefab(pop) => match pop.path.iter().position(|n| n == "proc" || n == "verb") {
                 // `/type/proc/x` as a compile-time value (var defaults): same as in code.
-                Some(0) if pop.path.len() > 1 => Value::proc_ref(None, pop.path[1].as_str(), true),
+                Some(0) if pop.path.len() > 1 => self.declared_proc_ref(None, pop.path[1].as_str()),
                 Some(0) if pop.path[0] == "proc" => Value::proc_ref(None, "proc", true),
                 Some(i) if i > 0 => {
                     let ty = self.tree_path_type(&pop.path[..i]);
-                    let name: SharedName = pop.path.get(i + 1).unwrap_or(&pop.path[i]).as_str().into();
-                    ty.map(|t| Value::proc_ref(Some(t), name, false)).unwrap_or(Value::Null)
+                    match pop.path.get(i + 1) {
+                        Some(name) => ty.map(|t| self.declared_proc_ref(Some(t), name.as_str())).unwrap_or(Value::Null),
+                        None => ty.map(|t| Value::proc_ref(Some(t), pop.path[i].as_str(), false)).unwrap_or(Value::Null),
+                    }
                 }
-                _ => self.tree_path_type(&pop.path).map(Value::Path)
+                _ => self.tree_path_type(&pop.path).map(|t| self.path_or_override(t))
                     .or_else(|| self.override_ref(pop.path.iter().map(String::as_str)))
                     .unwrap_or(Value::Null),
             },
@@ -1461,6 +1492,12 @@ impl Vm {
             self.finalize_recordings()?;
             crate::exit_world(0, None);
         }
+        if self.shrink_turfs.contains(&id) {
+            // A cut turf stays live in grid/objs/area.contents throughout Phase 1 of map shrink;
+            // `del(src)` inside `turf/Del()` still invokes `Del()` without premature teardown.
+            self.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null)?;
+            return Ok(Vec::new());
+        }
         // Del() edits and the relocation/value releases below update the
         // cached reference counts incrementally; deleting the object itself
         // does not require rescanning every other live object.
@@ -1474,6 +1511,24 @@ impl Vm {
         } else if del_result.is_err() {
             return del_result;
         }
+        if self.obj(id).is_none() {
+            return del_result;
+        }
+        let detached = self.destroy_without_del(id);
+        del_result.map(|_| detached)
+    }
+
+    /// Destroys `id` without invoking `Del()`, detaching any remaining owned contents to null.
+    pub(crate) fn destroy_without_del(&mut self, id: ObjId) -> Vec<ObjId> {
+        if let Some(o) = self.obj(id) { o.vars.invalidate_huds(); }
+        if crate::replay_visual::recording() {
+            if let Some(pos) = self.coords(id) { self.grid.bump_chunk_rev(pos); }
+        }
+        if self.obj(id).is_none() {
+            return Vec::new();
+        }
+        self.shrink_deleting.remove(&id);
+        self.shrink_survived.remove(&id);
         self.relocate(id, None);
         let contents = self.obj(id).map(|o| o.contents.to_vec()).unwrap_or_default();
         let mut detached = Vec::new();
@@ -1587,19 +1642,22 @@ impl Vm {
             self.gc_release(&value);
         }
         // References elsewhere become dangling ids; reads treat them as null.
-        del_result.map(|_| detached)
+        detached
     }
 
     /// Adds in order up to the first item that does not fit. An area runs Enter(), so the rest is rooted.
     pub fn contents_add_all(&mut self, owner: ObjId, items: &[Value]) -> RtResult<()> {
-        let _roots = crate::gc::TemporaryRoots::new(self);
-        for v in items {
-            self.gc_push_root(v.clone());
+        if !items.is_empty() && self.obj(owner).is_some_and(|o| o.kind == Kind::Area) {
+            let _roots = crate::gc::TemporaryRoots::new(self);
+            for v in items {
+                self.gc_push_expression_root(v.clone());
+            }
+            return items.iter().try_for_each(|v| self.contents_add(owner, v));
         }
         items.iter().try_for_each(|v| self.contents_add(owner, v))
     }
 
-    /// `owner.contents += v`: v moves into owner (a turf into an area).
+    /// `owner.contents += v`: v moves into owner (a turf into an area, an image updates its loc).
     fn contents_add(&mut self, owner: ObjId, v: &Value) -> RtResult<()> {
         let Some(ok) = self.obj(owner).map(|o| o.kind) else { return Ok(()) };
         let Some((id, ik)) = v.as_ref().and_then(|id| Some((id, self.obj(id)?.kind))) else { return err("cannot append to list") };
@@ -1608,11 +1666,13 @@ impl Vm {
             Kind::Obj | Kind::Mob | Kind::Movable => ok.is_atom(),
             _ => false,
         };
-        // An image is let through without being moved.
-        if !fits && !self.obj_has_type_flag(v, tflags::IMAGE) {
+        let is_image = ik != Kind::Appearance && self.obj_has_type_flag(v, tflags::IMAGE);
+        if !fits && !is_image {
             return err("cannot append to list");
         }
-        if fits && ((ok == Kind::Area && ik.is_movable()) || self.obj(id).and_then(|o| o.loc) != Some(owner)) {
+        if is_image {
+            self.gc_assign_own_sym(id, sym::LOC, Value::Ref(owner));
+        } else if (ok == Kind::Area && ik.is_movable()) || self.obj(id).and_then(|o| o.loc) != Some(owner) {
             self.place_at(id, Some(owner))?;
         }
         Ok(())
@@ -1943,20 +2003,20 @@ impl Vm {
                 && self.obj(loc).is_some_and(|t| t.kind == Kind::Turf && t.loc == Some(container)))
     }
 
-    /// `owner.contents = list(...)`: what is not in the list leaves (to a null
-    /// loc, also an area's turfs), the rest moves in.
+    /// `owner.contents = list(...)` (or another atom/world): existing direct
+    /// contents leave to a null loc first (including an area's turfs), then
+    /// the RHS items are added in order.
     pub fn contents_assign(&mut self, owner: ObjId, v: &Value) -> RtResult<()> {
         let items: Vec<Value> = match v {
             Value::List(l) => self.list_items_vec(l),
+            Value::Ref(src) if self.obj(*src).is_some_and(|o| o.kind.is_atom() || o.kind == Kind::World) => {
+                self.atom_contents(*src).into_iter().map(Value::Ref).collect()
+            }
             _ => Vec::new(),
         };
-        let keep: crate::fast::HashSet<ObjId> = items.iter().filter_map(|x| x.as_ref()).collect();
         let current = self.obj(owner).map(|o| o.contents.to_vec()).unwrap_or_default();
         let area = self.obj(owner).is_some_and(|o| o.kind == Kind::Area);
         for c in current {
-            if keep.contains(&c) {
-                continue;
-            }
             if self.obj(c).and_then(|o| o.loc) != Some(owner) {
                 continue;
             }
@@ -1970,11 +2030,20 @@ impl Vm {
         self.contents_add_all(owner, &items)
     }
 
-    /// `owner.contents -= v`: a movable inside owner leaves to null.
+    /// `owner.contents -= v`: a movable (or a turf in an area, or an image at owner) leaves to null.
     pub fn contents_remove(&mut self, owner: ObjId, v: &Value) -> bool {
         let Some(id) = v.as_ref() else { return false };
-        if self.obj(id).is_some_and(|o| o.kind.is_movable() && o.loc == Some(owner)) {
+        let owner_is_area = self.obj(owner).is_some_and(|o| o.kind == Kind::Area);
+        let Some(o) = self.obj(id) else { return false };
+        if (o.kind.is_movable() || (owner_is_area && o.kind == Kind::Turf)) && o.loc == Some(owner) {
             self.relocate(id, None);
+            return true;
+        }
+        if o.kind != Kind::Appearance
+            && self.has_type_flag(o.ty, tflags::IMAGE)
+            && o.vars.get_sym(sym::LOC).and_then(|v| v.as_ref()) == Some(owner)
+        {
+            self.gc_assign_own_sym(id, sym::LOC, Value::Null);
             return true;
         }
         false
@@ -2018,10 +2087,25 @@ impl Vm {
     }
 
     #[inline]
+    pub(crate) fn atom_bounds_f64(&self, o: &Obj) -> (f64, f64, i32, i32, i32, i32) {
+        let num_f64 = |s: Sym| o.vars.get_sym(s).and_then(Value::as_num).map_or(0.0, f64::from);
+        let num_i32 = |s: Sym, d: i32| o.vars.get_sym(s).and_then(Value::as_num).map_or(d, |n| n as i32);
+        let (tw, th) = (i32::from(self.icon_size.0), i32::from(self.icon_size.1));
+        (
+            num_f64(sym::STEP_X),
+            num_f64(sym::STEP_Y),
+            num_i32(sym::BOUND_X, 0),
+            num_i32(sym::BOUND_Y, 0),
+            num_i32(sym::BOUND_WIDTH, tw),
+            num_i32(sym::BOUND_HEIGHT, th),
+        )
+    }
+
+    #[inline]
     pub(crate) fn has_default_bounds(&self, o: &Obj) -> bool {
         let (tw, th) = (i32::from(self.icon_size.0), i32::from(self.icon_size.1));
-        let (sx, sy, bx, by, bw, bh) = self.atom_bounds_i32(o);
-        o.cell_step || (sx, sy, bx, by, bw, bh) == (0, 0, 0, 0, tw, th)
+        let (sx, sy, bx, by, bw, bh) = self.atom_bounds_f64(o);
+        o.cell_step || (sx == 0.0 && sy == 0.0 && (bx, by, bw, bh) == (0, 0, tw, th))
     }
 
     #[inline]
@@ -2044,23 +2128,39 @@ impl Vm {
         if o.cell_step && offset.is_none() {
             return vec![loc_turf];
         }
-        let (tw, th) = (i32::from(self.icon_size.0), i32::from(self.icon_size.1));
-        let (sx, sy, bx, by, bw, bh) = self.atom_bounds_i32(o);
-        let (sx, sy) = offset.unwrap_or((sx, sy));
-        if (sx, sy, bx, by, bw, bh) == (0, 0, 0, 0, tw, th) {
+        let (tw_i, th_i) = (i32::from(self.icon_size.0), i32::from(self.icon_size.1));
+        let (sx, sy, bx, by, bw, bh) = self.atom_bounds_f64(o);
+        let (sx, sy) = offset.map_or((sx, sy), |(ox, oy)| (f64::from(ox), f64::from(oy)));
+        if sx == 0.0 && sy == 0.0 && (bx, by, bw, bh) == (0, 0, tw_i, th_i) {
+            return vec![loc_turf];
+        }
+        if !sx.is_finite() || !sy.is_finite() {
             return vec![loc_turf];
         }
         let (lx, ly, lz) = to.xyz;
-        let px0 = sx + bx;
-        let py0 = sy + by;
-        let px1 = px0 + (bw - 1).max(0);
-        let py1 = py0 + (bh - 1).max(0);
-        let (dx0, dx1) = (px0.div_euclid(tw), px1.div_euclid(tw));
-        let (dy0, dy1) = (py0.div_euclid(th), py1.div_euclid(th));
-        let mut out = Vec::with_capacity(((dx1 - dx0 + 1).max(0) * (dy1 - dy0 + 1).max(0)).min(64) as usize);
-        for dy in dy0..=dy1 {
-            for dx in dx0..=dx1 {
-                if let Some(&t) = self.grid.get(&(lx + dx, ly + dy, lz)) {
+        let (tw, th) = (f64::from(tw_i), f64::from(th_i));
+        let span = |p0: f64, size: i32, tile: f64| -> (i32, i32) {
+            let d0 = (p0 / tile).floor() as i32;
+            let d1 = if size <= 0 {
+                d0
+            } else {
+                ((p0 + f64::from(size)) / tile).ceil() as i32 - 1
+            };
+            (d0, d1.max(d0))
+        };
+        let (dx0, dx1) = span(sx + f64::from(bx), bw, tw);
+        let (dy0, dy1) = span(sy + f64::from(by), bh, th);
+        let x0 = lx.saturating_add(dx0).max(1);
+        let x1 = lx.saturating_add(dx1).min(self.maxx);
+        let y0 = ly.saturating_add(dy0).max(1);
+        let y1 = ly.saturating_add(dy1).min(self.maxy);
+        if x0 > x1 || y0 > y1 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(((x1 - x0 + 1) * (y1 - y0 + 1)).min(64) as usize);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if let Some(&t) = self.grid.get(&(x, y, lz)) {
                     out.push(t);
                 }
             }
@@ -2499,9 +2599,15 @@ impl Vm {
         self.find_type(l.borrow().type_path()).unwrap()
     }
 
-    /// `initial(L.name)`: only an alist knows its type.
-    pub(crate) fn initial_list_var(&self, l: &ListRef, name: &str) -> Value {
-        if name == "type" && l.borrow().alist { Value::Path(self.list_type(l)) } else { Value::Null }
+    /// `initial(L.name)`: a `.vars` proxy delegates to the owner's type;
+    /// otherwise only an `/alist` knows its `.type`.
+    pub(crate) fn initial_list_var(&mut self, l: &ListRef, name: &str) -> RtResult<Value> {
+        if let Some(owner) = l.borrow().vars_of() {
+            let Some(ty) = self.obj(owner).map(|o| o.ty) else { return Ok(Value::Null) };
+            let sym = self.intern(name);
+            return Ok(self.initial_type_var_opt(ty, sym)?.unwrap_or(Value::Null));
+        }
+        Ok(if name == "type" && l.borrow().alist { Value::Path(self.list_type(l)) } else { Value::Null })
     }
 
     /// `locate(type_or_proto) in list` matches both instances (`istype`) and

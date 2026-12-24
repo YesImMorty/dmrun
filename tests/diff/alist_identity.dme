@@ -79,4 +79,98 @@
 	loops()
 	for(var/i in 1 to 25)
 		edit(i)
+	instance_checks()
+	bounds_nonfinite()
+	filters_and_initial_vars()
 	del world
+
+/obj/box
+	name = "mybox"
+	layer = 5
+
+/proc/instance_checks()
+	var/obj/box/B = new
+	var/list/L = list(1)
+	var/alist/A = alist("a" = 1)
+	world.log << "istype_inst: LL=[istype(L, L)] AA=[istype(A, A)] AL=[istype(A, L)] LA=[istype(L, A)] LF=[istype(L, B.filters)] FF=[istype(B.filters, B.filters)] FL=[istype(B.filters, L)] LC=[istype(L, B.contents)] LV=[istype(L, B.vars)] LArgs=[istype(L, args)] LGV=[istype(L, global.vars)]"
+	world.log << "ispath_inst: L_L=[ispath(/list, L)] A_A=[ispath(/alist, A)] L_A=[ispath(/list, A)] A_L=[ispath(/alist, L)] L_F=[ispath(/list, B.filters)] A_F=[ispath(/alist, B.filters)] L_GV=[ispath(/list, global.vars)]"
+
+/proc/try_alist_op(op, s, e, has_e)
+	var/alist/A = alist("a" = 1, "b" = 2)
+	try
+		switch(op)
+			if("Copy")
+				var/alist/R = has_e ? A.Copy(s, e) : A.Copy(s)
+				return "OK:[R.len]:kept=[A.len]"
+			if("Cut")
+				if(has_e) A.Cut(s, e)
+				else A.Cut(s)
+				return "OK:kept=[A.len]"
+			if("Splice")
+				if(has_e) A.Splice(s, e)
+				else A.Splice(s)
+				return "OK:kept=[A.len]"
+	catch(var/exception/ex)
+		return "ERR:[ex.name]:kept=[A.len]"
+
+/proc/try_plain_op(op, s, e, has_e)
+	var/list/L = list(1, 2)
+	try
+		switch(op)
+			if("Copy")
+				var/list/R = has_e ? L.Copy(s, e) : L.Copy(s)
+				return "OK:[R.len]:kept=[L.len]"
+			if("Cut")
+				if(has_e) L.Cut(s, e)
+				else L.Cut(s)
+				return "OK:kept=[L.len]"
+			if("Splice")
+				if(has_e) L.Splice(s, e)
+				else L.Splice(s)
+				return "OK:kept=[L.len]"
+	catch(var/exception/ex)
+		return "ERR:[ex.name]:kept=[L.len]"
+
+/proc/bounds_nonfinite()
+	var/inf = 1.#INF
+	var/nan = inf - inf
+	var/list/cases = list(
+		list("nan", nan, 0, 0),
+		list("1_nan", 1, nan, 1),
+		list("inf", inf, 0, 0),
+		list("ninf", -inf, 0, 0),
+		list("1_inf", 1, inf, 1),
+		list("1_ninf", 1, -inf, 1),
+		list("neg1", -1, 0, 0),
+		list("1_neg1", 1, -1, 1),
+		list("neg05", -0.5, 0, 0),
+		list("1_5", 1.5, 0, 0)
+	)
+	for(var/list/c in cases)
+		world.log << "alist_bounds [c[1]]: Copy=[try_alist_op("Copy", c[2], c[3], c[4])] Cut=[try_alist_op("Cut", c[2], c[3], c[4])] Splice=[try_alist_op("Splice", c[2], c[3], c[4])]"
+	for(var/list/c in list(list("nan", nan, 0, 0), list("1_nan", 1, nan, 1), list("inf", inf, 0, 0), list("ninf", -inf, 0, 0)))
+		world.log << "plain_bounds [c[1]]: Copy=[try_plain_op("Copy", c[2], c[3], c[4])] Cut=[try_plain_op("Cut", c[2], c[3], c[4])] Splice=[try_plain_op("Splice", c[2], c[3], c[4])]"
+
+/proc/try_read_filter_field(list/F, which)
+	try
+		switch(which)
+			if("type") return "[F:type]"
+			if("parent_type") return "[F:parent_type]"
+			if("tag") return "[F:tag]"
+	catch(var/exception/ex)
+		return findtext(ex.name, "Cannot read") ? "ERR" : ex.name
+
+/proc/filters_and_initial_vars()
+	var/obj/box/B = new
+	var/list/L = list(1)
+	var/alist/A = alist("a" = 1)
+	world.log << "filters: type=[try_read_filter_field(B.filters, "type")] pt=[try_read_filter_field(B.filters, "parent_type")] tag=[try_read_filter_field(B.filters, "tag")] len=[B.filters.len] hascall=[hascall(B.filters, "Add")]"
+	world.log << "filters_locate: proto=[isnull(locate(B.filters) in list(L, A, B.filters))] path=[isnull(locate(/list) in list(B.filters))]"
+	var/list/V = B.vars
+	B.name = "renamed"
+	B.layer = 99
+	world.log << "initial_vars: B.vars.type=[initial(B.vars.type)] V.type=[initial(V.type)] V:name=[initial(V:name)] B.vars:layer=[initial(B.vars:layer)] B.vars:len=[isnull(initial(B.vars:len))] filters=[isnull(initial(B.filters.type))]"
+	var/obj/box/B2 = new
+	var/list/V2 = B2.vars
+	del(B2)
+	world.log << "initial_dead_vars: type=[isnull(initial(V2.type))] name=[isnull(initial(V2:name))]"

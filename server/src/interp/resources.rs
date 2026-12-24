@@ -339,7 +339,7 @@ impl Vm {
         String::from_utf8(self.read_resource(resource)?).map_err(io::Error::other)
     }
 
-    /// Return the byte size of a DM file/resource for `length()` / `length_char()` / `lentext()`,
+    /// Return the byte size of a DM file/resource for `length()` / `length_char()` / `lentext()` / `lentext_char()`,
     /// or `None` if the resource does not exist (matching BYOND's `null` return).
     pub(crate) fn resource_byte_len(&self, resource: &ResourceFile) -> Option<u64> {
         let normalized = resource.normalized();

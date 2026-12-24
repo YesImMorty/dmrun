@@ -1,5 +1,7 @@
 // The colon of a label can stand before the name, touch the block's brace, or follow the name in goto, break and continue.
 #define MARK(x) :##x
+#define MARK_SP(x) : ## x
+#define L_TIGHT :tight_macro
 #define JUMP(x) goto x:
 /proc/leading(x)
 	. = 0
@@ -63,6 +65,60 @@
 /proc/param(x)
 	:x
 	return "param [x]"
+/proc/colon_stmts()
+	var/a = 0
+	:var/x = 5
+	a += x
+	for(var/i in 1 to 5)
+		if(i == 2) :continue
+		if(i == 4) :break
+		a += i
+	:goto after_skip
+	a += 1000
+	after_skip:
+	var/crashed = 0
+	try
+		:CRASH
+	catch(var/exception/e)
+		crashed = 1
+	:return "[a] [crashed]"
+/proc/nested_and_comments()
+	. = ""
+	goto (one:)
+	. += "BAD"
+	one:
+	. += "1"
+	goto ((two))
+	. += "BAD"
+	two:
+	. += "2"
+	goto ((three:))
+	. += "BAD"
+	three:
+	. += "3"
+	goto cmnt
+	. += "BAD"
+	:/*hi*/cmnt
+	. += "4"
+	goto bsl
+	. += "BAD"
+	:\
+	bsl
+	. += "5"
+	goto tight_macro
+	. += "BAD"
+	L_TIGHT
+	. += "6"
+	goto paste_sp
+	. += "BAD"
+	MARK_SP(paste_sp)
+	. += "7"
+	outer:
+		for(var/i in 1 to 3)
+			for(var/j in 1 to 3)
+				if(j == 2) continue(outer:)
+				if(i == 3) break((outer))
+				. += "([i],[j])"
 /world/New()
 	world.log << "[leading(0)] [leading(1)]"
 	world.log << "[leading_deep(0)] [leading_deep(2)]"
@@ -73,4 +129,6 @@
 	world.log << "[macros(0)] [macros(1)]"
 	world.log << braces()
 	world.log << param(5)
+	world.log << colon_stmts()
+	world.log << nested_and_comments()
 	del world

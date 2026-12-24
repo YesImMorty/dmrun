@@ -317,10 +317,17 @@ impl Vm {
                     let backing = self.resolve_args_list(l);
                     let l = backing.as_ref().unwrap_or(l);
                     let l = l.borrow();
-                    let is_assoc = l.items.iter().any(|k| l.assoc.contains_key(&k.key()));
+                    let is_assoc = l.alist || l.items.iter().any(|k| l.assoc.contains_key(&k.key()));
                     if is_assoc {
                         let mut m = serde_json::Map::new();
-                        for k in &l.items {
+                        let ordered;
+                        let items: &[Value] = if l.alist {
+                            ordered = l.iter_order();
+                            &ordered
+                        } else {
+                            &l.items
+                        };
+                        for k in items {
                             let v = l.assoc.get(&k.key()).cloned().unwrap_or(Value::Null);
                             m.insert(self.flat(k).to_string(), self.json_encode(&v));
                         }

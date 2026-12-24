@@ -6411,7 +6411,7 @@ var/global/datum/controller/subsystem/mapping/SSmapping
             }
             // Dirty the remaining 10 player chunks via fixture icon_state
             // A state that repeats would equal the last recorded one when captures skip samples
-            let light_state = format!("tube{step}");
+            let light_state = format!("tube{}", step + 1);
             for p in 24..34usize {
                 if let Some(&l) = chunk_lights.get(&player_chunks_pos[p]) {
                     vm.set_var(&Value::Ref(l), "icon_state", Value::str(&light_state))

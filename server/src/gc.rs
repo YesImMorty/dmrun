@@ -826,9 +826,11 @@ impl Census {
 
 impl Vm {
     pub(crate) fn gc_eligible(&self, id: ObjId) -> bool {
-        self.obj(id).is_some_and(|object| {
-            !matches!(object.kind, Kind::Client | Kind::World | Kind::Area | Kind::Turf | Kind::Appearance)
-        })
+        !self.shrink_deleting.contains(&id)
+            && !self.shrink_survived.contains(&id)
+            && self.obj(id).is_some_and(|object| {
+                !matches!(object.kind, Kind::Client | Kind::World | Kind::Area | Kind::Turf | Kind::Appearance)
+            })
     }
 
     #[inline]

@@ -10,7 +10,9 @@
 
 /area/other
 
+var/ENTERS = 0
 /turf/Enter(atom/movable/O)
+	ENTERS++
 	var/list/keep = list()
 	for(var/i in 1 to 200)
 		keep += list(new /datum/d)
@@ -54,24 +56,145 @@
 		if("number, item") return list(5, I)
 		if("nested") return list(list(I))
 
+/proc/try_edit(op, atom/A, V)
+	try
+		edit(op, A, V)
+		return "ok"
+	catch(var/exception/e)
+		return e.name
+
 /world/New()
 	for(var/op in list("+=", "|=", "^=", "Add", "=", "-=", "&="))
 		for(var/k in list("number", "null", "text", "path", "datum", "turf", "image", "empty", "item", "inside", "inside, item", "item, number", "number, item", "nested"))
-			if(op == "=" && k == "turf")
-				continue
 			var/obj/box/B = new
 			var/obj/item/I = new
 			I.name = "I"
 			var/obj/item/J = new(B)
 			J.name = "J"
-			var/result = "ok"
-			try
-				edit(op, B, value(k, I, J))
-			catch(var/exception/e)
-				result = e.name
+			var/result = try_edit(op, B, value(k, I, J))
 			world.log << "[op] [k]: [result] [names(B.contents)] [I.loc == B] [J.loc == B]"
+
+	// Image, mutable_appearance, and atom.appearance in contents.
+	var/obj/box/B = new
+	var/obj/item/I = new
+	I.name = "I"
+	var/obj/item/J = new(B)
+	J.name = "J"
+	var/turf/T1 = locate(1, 1, 1)
+	var/turf/T2 = locate(2, 1, 1)
 	var/area/other/R = new
-	R.contents += locate(1, 1, 1)
+	R.contents += T1
+	var/image/IMG = image(null)
+	var/image/MA = new /mutable_appearance
+
+	world.log << "app_add B=[try_edit("+=", B, B.appearance)] R=[try_edit("+=", R, B.appearance)]"
+	B.contents += IMG
+	world.log << "img_add locB=[IMG.loc == B] in=[IMG in B.contents] len=[B.contents.len]"
+	B.contents ^= IMG
+	world.log << "img_xor_in locB=[IMG.loc == B]"
+	B.contents -= IMG
+	world.log << "img_sub locNull=[isnull(IMG.loc)]"
+	B.contents ^= IMG
+	world.log << "img_xor_out locB=[IMG.loc == B]"
+	B.contents.Remove(IMG)
+	world.log << "img_rem locNull=[isnull(IMG.loc)]"
+	B.contents += IMG
+	var/rma_img = B.contents.RemoveAll(IMG)
+	world.log << "img_remall rma=[rma_img] locNull=[isnull(IMG.loc)]"
+	B.contents += MA
+	world.log << "ma_add locB=[MA.loc == B] in=[MA in B.contents]"
+	B.contents ^= MA
+	world.log << "ma_xor locB=[MA.loc == B]"
+	B.contents -= MA
+	world.log << "ma_sub locNull=[isnull(MA.loc)]"
+	ENTERS = 0
+	R.contents += IMG
+	world.log << "area_img_add locR=[IMG.loc == R] enters=[ENTERS]"
+	R.contents -= IMG
+	world.log << "area_img_sub locNull=[isnull(IMG.loc)]"
+	IMG.loc = T1
+	R.contents -= IMG
+	world.log << "area_img_sub_on_turf locT1=[IMG.loc == T1]"
+	R.contents ^= IMG
+	world.log << "area_img_xor_on_turf locR=[IMG.loc == R]"
+	IMG.loc = T1
+	ENTERS = 0
+	R.contents |= IMG
+	world.log << "area_img_or_on_turf locR=[IMG.loc == R] enters=[ENTERS]"
+
+	// contents ^= duplicate items and error ordering.
+	B.contents = list(J)
+	B.contents ^= list(J, J)
+	world.log << "xor_JJ J=[J.loc == B] len=[B.contents.len]"
+	B.contents ^= list(J, J, J)
+	world.log << "xor_JJJ J=[J.loc == B] len=[B.contents.len]"
+	var/r_x5j = try_edit("^=", B, list(5, J))
+	world.log << "xor_5J res=[r_x5j] J=[J.loc == B] len=[B.contents.len]"
+	B.contents = list(J)
+	var/r_xi5j = try_edit("^=", B, list(I, 5, J))
+	world.log << "xor_I5J res=[r_xi5j] I=[I.loc == B] J=[J.loc == B] len=[B.contents.len]"
+
+	// contents = eviction order and atom RHS.
+	B.contents = list(J)
+	var/r_eq5j = try_edit("=", B, list(5, J))
+	world.log << "eq_5J res=[r_eq5j] J=[J.loc == B] len=[B.contents.len]"
+	B.contents = list(J)
+	var/r_eqj5 = try_edit("=", B, list(J, 5))
+	world.log << "eq_J5 res=[r_eqj5] J=[J.loc == B] len=[B.contents.len]"
+	var/obj/box/SRC = new
+	var/obj/item/K = new(SRC)
+	K.name = "K"
+	B.contents = list(J)
+	B.contents = SRC
+	world.log << "eq_box J=[J.loc == B] K=[K.loc == B] lenSRC=[SRC.contents.len] lenB=[B.contents.len]"
+	B.contents = B
+	world.log << "eq_self K=[K.loc == B] lenB=[B.contents.len]"
+	K.loc = T2
+	B.contents = list(J)
+	B.contents = T2
+	world.log << "eq_turf J=[J.loc == B] K=[K.loc == B] lenB=[B.contents.len]"
+	B.contents = list(J)
+	var/r_eq_area = try_edit("=", B, R)
+	world.log << "eq_area res=[r_eq_area] J=[J.loc == B] lenB=[B.contents.len]"
+
+	// Area contents -=, ^=, |=, = on turfs and movables.
+	R.contents -= T1
+	world.log << "area_sub_turf locNull=[isnull(T1.loc)]"
+	R.contents ^= T1
+	world.log << "area_xor_turf_out locR=[T1.loc == R]"
+	R.contents ^= T1
+	world.log << "area_xor_turf_in locNull=[isnull(T1.loc)]"
+	R.contents += T1
+	R.contents ^= list(T1, T1)
+	world.log << "area_xor_turf_dup locR=[T1.loc == R]"
+	var/rma_t = R.contents.RemoveAll(T1)
+	world.log << "area_remall_turf rma=[rma_t] locNull=[isnull(T1.loc)]"
+	R.contents += T1
+	var/obj/item/M = new(T1)
+	R.contents -= M
+	world.log << "area_sub_M locT1=[M.loc == T1]"
+	ENTERS = 0
+	R.contents |= M
+	world.log << "area_or_M locT1=[M.loc == T1] enters=[ENTERS]"
+	ENTERS = 0
+	R.contents += M
+	world.log << "area_add_M locT1=[M.loc == T1] enters=[ENTERS]"
+	ENTERS = 0
+	R.contents ^= M
+	world.log << "area_xor_M locT1=[M.loc == T1] enters=[ENTERS]"
+	ENTERS = 0
+	R.contents ^= list(M, M)
+	world.log << "area_xor_MM locT1=[M.loc == T1] enters=[ENTERS]"
+	var/obj/item/X = new
+	ENTERS = 0
+	R.contents |= list(X, X)
+	world.log << "area_or_XX locT1=[X.loc == T1] enters=[ENTERS]"
+	ENTERS = 0
+	R.contents = list(T1, M)
+	world.log << "area_eq_TM T1=[T1.loc == R] M=[M.loc == T1] enters=[ENTERS]"
+	M.loc = null
+	X.loc = null
+
 	R.contents += make(5)
 	R.contents ^= make(5)
 	R.contents.Add(make(5))

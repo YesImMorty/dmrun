@@ -23,6 +23,26 @@
 	return "[b] [isnull(c)] [isnull(d)]"
 /proc/size_input(L[3] as null|num, M[2] in list(1))
 	return "[isnull(L)] [isnull(M)]"
+/datum/box
+/proc/typed_size_new(datum/box/B[2], datum/A[], datum/C[/turf, /area])
+	A = new
+	B = new
+	C = new
+	return "[islist(A)]/[istype(A, /datum)] [islist(B)]/[istype(B, /datum/box)] [islist(C)]/[istype(C, /datum)]"
+/proc/key_helper(bar)
+	return bar
+/proc/named_key_ok(foo.bar)
+	var/list/L = list(bar = 10)
+	var/alist/AL = alist(bar = 20)
+	return "[key_helper(bar = 5)] [L["bar"]] [AL["bar"]]"
+var/param_G = 1
+var/const/param_C = 2
+/proc/call_form_ext(a(src), b(-1), c(-1.5), d(null), e(world), f(args), g(/mob), h(global), i(param_G), j(param_C), k(a), l(,1), m()())
+	return "[isnull(a)] [isnull(m)] [args.len]"
+/proc/size_comma_defaults(P[3,] = 99, M[1, 2] = 77, Q[, 3] = 55, A[1, 2] as num, B[1, 2] in world)
+	return "[P] [isnull(M)] [isnull(Q)] [isnull(A)] [isnull(B)]"
+/proc/member_adj_ok(mob./* */x, mob:/* */y, mob/* */.z)
+	return "[x] [y] [z]"
 /world/New()
 	world.maxx = 3
 	var/mob/M/M = new
@@ -34,4 +54,7 @@
 	world.log << "[sizes()] [sizes(1, 2, 3, 4, 5)] [sizes(null)]"
 	world.log << "[size_default()] [size_default(1)] [size_default(O = 2)]"
 	world.log << "[size_of(2)] [size_of(2, 3)] [size_input()] [size_input(4)]"
+	world.log << typed_size_new()
+	world.log << named_key_ok()
+	world.log << "[call_form_ext()] [size_comma_defaults()] [size_comma_defaults(1, 2, 3)] [member_adj_ok(4, 5, 6)]"
 	del world

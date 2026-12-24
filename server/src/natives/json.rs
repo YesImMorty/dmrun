@@ -114,8 +114,7 @@ impl Encoder<'_> {
             if associative {
                 let associated = contents.assoc.get(&item.key());
                 match item {
-                    Value::Num(n) => self.number(*n),
-                    Value::Null if associated.is_some() => self.string("null"),
+                    Value::Num(n) => self.out.push_str(&fmt_num(*n)),
                     _ => self.string(&self.vm.flat(item)),
                 }
                 self.out.push_str(if self.pretty { ": " } else { ":" });
@@ -470,6 +469,56 @@ var/OUT = ""
             let sym = vm.intern("OUT");
             let out = vm.get_global_sym(sym).unwrap().unwrap();
             assert_eq!(&*vm.flat(&out), expected, "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn alist_nonfinite_null_and_encoding_json_match_byond_516() {
+        let src = r#"
+var/OUT = ""
+var/EMPTY_ALIST
+var/VALUELESS_ALIST
+/world/New()
+    EMPTY_ALIST = alist()
+    VALUELESS_ALIST = alist("b", "a")
+    var/alist/AN1 = alist()
+    AN1[null] = 1
+    var/alist/AN2 = alist()
+    AN2[null] = null
+    var/alist/AK = alist(null = 1)
+    var/list/LK = list(null = 1)
+    var/alist/AM = alist(null = 1)
+    AM[null] = null
+    var/alist/BIG = alist(null, /obj, 2, -1)
+    for(var/i in 1 to 25)
+        BIG["k[i < 10 ? "0[i]" : "[i]"]"] = i
+    var/prefix = "{\"\":null,\"k01\":1,"
+    OUT = "[json_encode(alist(1.#INF))] [json_encode(alist(-1.#INF))] [json_encode(alist(1.#IND))] [json_encode(AN1)] [json_encode(AN2)] [json_encode(AK)] ["null" in AK] [null in AK] [json_encode(LK)] ["null" in LK] [null in LK] [json_encode(AM)] [json_encode(alist(alist()))] [json_encode(alist(alist() = 3))] [BIG.len] [findtext(json_encode(BIG), prefix)]"
+"#;
+        let expected = r#"{inf:null} {-inf:null} {nan:null} {"":1} {"":null} {"null":1} 1 0 {"null":1} 1 0 {"":null,"null":1} {"/alist":null} {"/alist":3} 29 1"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("json_alist_audit.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            let sym = vm.intern("OUT");
+            let out = vm.get_global_sym(sym).unwrap().unwrap();
+            assert_eq!(&*vm.flat(&out), expected, "vm={vm_enabled}");
+
+            let empty_sym = vm.intern("EMPTY_ALIST");
+            let empty_val = vm.get_global_sym(empty_sym).unwrap().unwrap();
+            assert_eq!(vm.json_encode(&empty_val), serde_json::json!({}), "vm={vm_enabled}");
+
+            let valueless_sym = vm.intern("VALUELESS_ALIST");
+            let valueless_val = vm.get_global_sym(valueless_sym).unwrap().unwrap();
+            assert_eq!(
+                vm.json_encode(&valueless_val),
+                serde_json::json!({"a": null, "b": null}),
+                "vm={vm_enabled}"
+            );
         }
     }
 }

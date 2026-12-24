@@ -628,6 +628,7 @@ pub enum Statement {
         name: Ident,
         block: Block,
     },
+    Block(Block),
     Del(BodyExpr),
     Crash(Option<BodyExpr>),
 }

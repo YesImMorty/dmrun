@@ -539,6 +539,17 @@ impl TurfGrid {
         }
     }
 
+    /// Release Z-level allocations above `maxz` after `world.maxz` shrinks.
+    pub fn truncate_z(&mut self, maxz: i32) {
+        let keep = maxz.max(0) as usize;
+        if self.levels.len() > keep {
+            self.levels.truncate(keep);
+        }
+        if !self.sparse.is_empty() {
+            self.sparse.retain(|&(_, _, z), _| z <= maxz);
+        }
+    }
+
     /// O(1) update of a tile's SoA opacity bitmask (bit 0 = turf opaque, bit 1 = has opaque movable).
     /// Bumps the enclosing 16×16 chunk's `chunk_rev` when the stored value changes.
     #[inline]

@@ -178,6 +178,10 @@ async function scenario(watch) {
     file('game.dm',game('v3')+'    var/new_field = "hot"\n');
     const clean = await run('reload',['game.dm']);
     assert.ok(clean.ok && clean.needs_reboot.length===0 && clean.vars_reloaded>=(watch ? 0 : 1),JSON.stringify(clean));
+    const statusRes = await fetch(base+'/admin/hot-reload/status',{headers:watch?{}:{Authorization:'Bearer fixture-secret'}});
+    assert.equal(statusRes.status,200);
+    const reloadStatus = await statusRes.json();
+    assert.ok(reloadStatus.ok && reloadStatus.total_vars_reloaded >= 1,JSON.stringify(reloadStatus));
     await query('v3');
     const meta = async () => (await fetch(base+'/meta/art.dmi')).json();
     const oldMeta = await meta();

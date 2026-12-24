@@ -41,6 +41,8 @@ pub struct Parser<'ctx> {
     /// Name and type path of the current proc's parameters that are written like `src:key`.
     member_parameters: Vec<(Ident2, std::sync::Arc<[Ident]>)>,
     member_parameter_uses: Vec<(std::sync::Arc<[Ident]>, Location)>,
+    /// Deferred identifier references inside call-form parameter suffixes like `a(G)`.
+    call_parameter_ident_uses: Vec<(String, Ident2, Location)>,
 }
 
 // Pull tokens in monomorphic batches so LLVM can inline the concrete
@@ -184,6 +186,7 @@ impl<'ctx> Parser<'ctx> {
             has_relative_prefabs: false,
             relative_procs: Default::default(),
             member_parameters: Vec::new(), member_parameter_uses: Vec::new(),
+            call_parameter_ident_uses: Vec::new(),
         }
     }
 
@@ -191,9 +194,58 @@ impl<'ctx> Parser<'ctx> {
     /// inheritance or evaluating constants against an incomplete world.
     pub fn parse_fragment<I>(ctx: &'ctx Context, input: I) -> ObjectTree
     where I: IntoIterator<Item = LocatedToken>, I::IntoIter: 'ctx {
+        Self::parse_fragment_against(ctx, input, None)
+    }
+
+    /// Parse declarations from one preprocessed include, optionally resolving
+    /// relative paths and parameter checks against an existing baseline tree so
+    /// hot-reload edits stay on the fast path when structure has not changed.
+    pub fn parse_fragment_against<I>(
+        ctx: &'ctx Context,
+        input: I,
+        baseline: Option<&ObjectTree>,
+    ) -> ObjectTree
+    where I: IntoIterator<Item = LocatedToken>, I::IntoIter: 'ctx {
         let mut parser = Self::new_without_builtins(ctx, input);
         parser.parse_declarations("", false, None);
-        if parser.has_relative_prefabs || !parser.relative_procs.is_empty() {
+        let mut needs_tree = false;
+        match baseline {
+            Some(base) => {
+                if parser.has_relative_prefabs || !parser.relative_procs.is_empty() {
+                    let relative_procs = std::mem::take(&mut parser.relative_procs);
+                    if !parser.tree.resolve_fragment_relative_prefabs(
+                        base,
+                        &mut parser.names,
+                        parser.has_relative_prefabs,
+                        relative_procs,
+                    ) {
+                        needs_tree = true;
+                    }
+                }
+                for (path, _) in &parser.member_parameter_uses {
+                    if validate_member_parameter_type(base, path).is_some() {
+                        needs_tree = true;
+                        break;
+                    }
+                }
+                for (owner, ident, _) in &parser.call_parameter_ident_uses {
+                    if !validate_call_parameter_ident(base, owner, ident) {
+                        needs_tree = true;
+                        break;
+                    }
+                }
+            }
+            None => {
+                if parser.has_relative_prefabs
+                    || !parser.relative_procs.is_empty()
+                    || !parser.member_parameter_uses.is_empty()
+                    || !parser.call_parameter_ident_uses.is_empty()
+                {
+                    needs_tree = true;
+                }
+            }
+        }
+        if needs_tree {
             DMError::new(Location::builtins(), RELATIVE_PATH_NEEDS_TREE).register(ctx);
         }
         parser.names.finish();
@@ -214,8 +266,13 @@ impl<'ctx> Parser<'ctx> {
         self.names.finish();
         let tree = self.tree.finish(self.ctx, fatal);
         for (path, location) in self.member_parameter_uses {
-            if tree.type_by_path(path.iter()).is_none() {
-                DMError::new(location, format!("undefined type: /{}", path.join("/"))).register(self.ctx);
+            if let Some(message) = validate_member_parameter_type(&tree, &path) {
+                DMError::new(location, message).register(self.ctx);
+            }
+        }
+        for (owner, ident, location) in self.call_parameter_ident_uses {
+            if !validate_call_parameter_ident(&tree, &owner, &ident) {
+                DMError::new(location, format!("undefined var: {ident}")).register(self.ctx);
             }
         }
         (fatal, tree)
@@ -273,6 +330,15 @@ impl<'ctx> Parser<'ctx> {
         }
     }
 
+    fn consume_colon(&mut self) -> bool {
+        if is_colon(self.token()) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
     fn expect_punct(&mut self, punct: Punctuation, description: &str) -> bool {
         if self.consume_punct(punct) {
             true
@@ -302,6 +368,13 @@ impl<'ctx> Parser<'ctx> {
         Some(name)
     }
 
+    fn take_shared_ident_ws(&mut self) -> Option<(Ident2, bool)> {
+        let Token::Ident(name, had_ws) = self.token() else { return None };
+        let result = (name.clone(), *had_ws);
+        self.advance();
+        Some(result)
+    }
+
     fn take_ident(&mut self) -> Option<(String, Location)> {
         let location = self.location();
         self.take_shared_ident().map(|name| (name.into(), location))
@@ -325,7 +398,7 @@ impl<'ctx> Parser<'ctx> {
         DMError::new(self.location(), message).register(self.ctx);
     }
 
-    fn parse_declarations(&mut self, current_type: &str, stop_at_brace: bool, group: Option<ProcDeclKind>) {
+    fn parse_declarations(&mut self, current_type: &str, stop_at_brace: bool, group: Option<(ProcDeclKind, Option<ProcFlags>)>) {
         loop {
             self.skip_separators();
             if self.at_punct(Punctuation::RBrace) {
@@ -356,24 +429,51 @@ impl<'ctx> Parser<'ctx> {
         }
     }
 
-    fn parse_member_vars(&mut self, owner: &str, prefix: &[Ident2], location: Location) {
+    fn parse_member_vars(&mut self, owner: &str, prefix: &[Ident2], location: Location, allow_multiple: bool) -> bool {
         let mut components = prefix.to_vec();
+        while self.at_ident("var")
+            && matches!(
+                self.next_token(),
+                Token::Punct(Punctuation::Slash | Punctuation::LBrace | Punctuation::Semicolon) | Token::Ident(_, _)
+            )
+        {
+            self.advance();
+            if self.at_punct(Punctuation::Semicolon)
+                || (self.at_punct(Punctuation::Slash) && self.next_at_punct(Punctuation::Semicolon))
+            {
+                self.consume_punct(Punctuation::Slash);
+                self.skip_separators();
+            }
+        }
         let path = self.parse_decl_path();
+        if !allow_multiple
+            && path.segments.is_empty()
+            && matches!(path.first, Some(PathOp::Dot | PathOp::Colon))
+            && matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace))
+        {
+            return false;
+        }
         for part in &path.segments { self.tree.enter_declaration(Some(part)); }
         components.extend(path.segments);
         if self.consume_punct(Punctuation::LBrace) {
+            let mut declared_any = false;
             loop {
                 self.skip_separators();
                 if self.consume_punct(Punctuation::RBrace) {
-                    return;
+                    if !declared_any {
+                        self.error("expected a variable name");
+                    }
+                    return declared_any;
                 }
                 if matches!(self.token(), Token::Eof) {
                     self.error("unterminated variable declaration block");
-                    return;
+                    return declared_any;
                 }
                 let before = self.pos;
                 let parent = self.tree.declaration_node;
-                self.parse_member_vars(owner, &components, self.location());
+                if self.parse_member_vars(owner, &components, self.location(), false) {
+                    declared_any = true;
+                }
                 self.tree.declaration_node = parent;
                 if self.pos == before {
                     self.advance();
@@ -383,40 +483,88 @@ impl<'ctx> Parser<'ctx> {
         if components.len() == prefix.len() {
             self.error("expected a variable name");
             self.synchronize_declaration();
-            return;
+            return false;
         }
         let name = components.pop().unwrap();
+        if name == "var" {
+            self.error("expected a variable name");
+            self.synchronize_declaration();
+            return false;
+        }
         let ty = self.tree.require_type(location, owner);
         let var_type = self.var_type_from_components(&components);
-        for var in self.parse_var_list_tail(var_type, name, true) {
-            self.tree.declare_var(ty, &var.name, location, DocCollection::default(), var.var_type, var.value);
+        for (var, root_scope) in self.parse_var_list_tail(var_type, name, allow_multiple, true) {
+            if root_scope && !owner.is_empty() {
+                self.declare_root_var(location, var);
+            } else {
+                self.tree.declare_var(ty, &var.name, location, DocCollection::default(), var.var_type, var.value);
+            }
         }
+        true
     }
 
-    fn parse_declaration(&mut self, current_type: &str, group: Option<ProcDeclKind>) {
+    fn declare_root_var(&mut self, location: Location, var: VarStatement) {
+        let saved = self.tree.declaration_node;
+        self.tree.declaration_node = 0;
+        self.tree.enter_declaration(Some("var"));
+        self.tree.enter_declaration(Some(var.name.as_str()));
+        let root = self.tree.require_type(location, "");
+        self.tree.declare_var(root, &var.name, location, DocCollection::default(), var.var_type, var.value);
+        self.tree.declaration_node = saved;
+    }
+
+    fn at_member_proc_header(&self) -> bool {
+        if self.at_ident("proc") || self.at_ident("verb") {
+            return matches!(
+                self.next_token(),
+                Token::Punct(Punctuation::Slash | Punctuation::LBrace) | Token::Ident(_, _)
+            );
+        }
+        matches!(self.token(), Token::Ident(_, _)) && self.next_at_punct(Punctuation::LParen)
+    }
+
+    fn parse_declaration(&mut self, current_type: &str, group: Option<(ProcDeclKind, Option<ProcFlags>)>) {
         let location = self.location();
         if self.consume_ident("var") {
             // A bare var declaration belongs at this point in its block. It
             // does not reopen the shared explicit /var path.
             self.tree.enter_declaration(None);
-            if self.at_punct(Punctuation::Semicolon) {
-                // Alone on its line it takes the next declaration of the block
+            if self.at_punct(Punctuation::Semicolon)
+                || (self.at_punct(Punctuation::Slash) && self.next_at_punct(Punctuation::Semicolon))
+            {
+                // Alone on its line (`var` or `var/`), it takes the next declaration of the block.
+                self.consume_punct(Punctuation::Slash);
                 self.skip_separators();
-                while self.consume_ident("var") { self.skip_separators(); }
+                while self.consume_ident("var") {
+                    if self.at_punct(Punctuation::Slash) && self.next_at_punct(Punctuation::Semicolon) {
+                        self.advance();
+                    }
+                    self.skip_separators();
+                }
+                if self.at_member_proc_header() {
+                    self.error("expected a variable name");
+                    return;
+                }
             }
-            self.parse_member_vars(current_type, &[], location);
+            self.parse_member_vars(current_type, &[], location, true);
             return;
         }
         if self.at_ident("proc") || self.at_ident("verb") {
             let kind = if self.consume_ident("verb") { ProcDeclKind::Verb } else { self.expect_ident("proc"); ProcDeclKind::Proc };
             self.tree.enter_declaration(Some(if kind == ProcDeclKind::Verb { "verb" } else { "proc" }));
             if self.consume_punct(Punctuation::LBrace) {
-                self.parse_declarations(current_type, true, Some(kind));
+                self.parse_declarations(current_type, true, Some((kind, None)));
                 return;
             }
             let mut path = self.parse_decl_path();
-            if path.first == Some(PathOp::Slash) && path.segments.is_empty() && self.consume_punct(Punctuation::LBrace) {
-                self.parse_declarations(current_type, true, Some(kind));
+            let is_final_block = path.first == Some(PathOp::Slash)
+                && path.segments.len() == 1
+                && path.segments[0] == "final";
+            if path.first == Some(PathOp::Slash)
+                && (path.segments.is_empty() || is_final_block)
+                && self.consume_punct(Punctuation::LBrace)
+            {
+                self.parse_declarations(current_type, true, Some((kind, is_final_block.then_some(ProcFlags::FINAL))));
                 return;
             }
             self.finish_operator_name(&mut path);
@@ -438,9 +586,21 @@ impl<'ctx> Parser<'ctx> {
 
         let mut path = self.parse_decl_path();
         if path.segments.is_empty() {
-            // A separator alone on its line declares nothing
-            if path.first.is_some() && matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
-                return;
+            // A separator alone on its line declares nothing, or introduces a scoped declaration block.
+            if let Some(first) = path.first {
+                if matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
+                    return;
+                }
+                if self.consume_punct(Punctuation::LBrace) {
+                    let target = if first == PathOp::Slash {
+                        self.tree.declaration_node = 0;
+                        ""
+                    } else {
+                        current_type
+                    };
+                    self.parse_declarations(target, true, group);
+                    return;
+                }
             }
             if self.skip_stray_parent_call() { return; }
             self.error("expected a type, var, or proc declaration");
@@ -456,29 +616,35 @@ impl<'ctx> Parser<'ctx> {
         // owner. A parameter list also makes the final component a proc name,
         // including `/world/New()` and bare `name()` overrides.
         let marker = path.segments.iter().rposition(|part| matches!(part.as_str(), "var" | "proc" | "verb"));
-        if let Some(i) = marker.filter(|i| *i + 1 == path.segments.len() && path.segments[*i] != "var" && self.at_punct(Punctuation::LBrace)) {
+        if let Some(i) = marker.filter(|i| {
+            path.segments[*i] != "var"
+                && self.at_punct(Punctuation::LBrace)
+                && (*i + 1 == path.segments.len()
+                    || (*i + 2 == path.segments.len() && path.segments[*i + 1] == "final"))
+        }) {
             let owner = self.owner_path(current_type, &path, &path.segments[..i]);
             let kind = if path.segments[i] == "verb" { ProcDeclKind::Verb } else { ProcDeclKind::Proc };
+            let flags = (i + 2 == path.segments.len()).then_some(ProcFlags::FINAL);
             self.advance();
-            self.parse_declarations(&owner, true, Some(kind));
+            self.parse_declarations(&owner, true, Some((kind, flags)));
             return;
         }
         if let Some(i) = marker.filter(|i| path.segments[*i] == "var" && self.at_punct(Punctuation::LBrace)) {
             let owner = self.owner_path(current_type, &path, &path.segments[..i]);
-            self.parse_member_vars(&owner, &path.segments[i + 1..], location);
+            self.parse_member_vars(&owner, &path.segments[i + 1..], location, false);
             return;
         }
         if self.at_punct(Punctuation::LParen) || marker.is_some_and(|i| i + 1 < path.segments.len() && path.segments[i] != "var") {
             let marker = marker.filter(|i| path.segments[*i] != "var");
-            let (mut name_index, kind) = match marker {
-                Some(i) => (i + 1, if path.segments[i] == "verb" { Some(ProcDeclKind::Verb) } else { Some(ProcDeclKind::Proc) }),
-                None => (path.segments.len() - 1, group),
+            let (mut name_index, kind, group_flags) = match marker {
+                Some(i) => (i + 1, if path.segments[i] == "verb" { Some(ProcDeclKind::Verb) } else { Some(ProcDeclKind::Proc) }, None),
+                None => (path.segments.len() - 1, group.map(|(k, _)| k), group.and_then(|(_, f)| f)),
             };
             let flags = if path.segments.get(name_index).map(Ident2::as_str) == Some("final") && name_index + 1 < path.segments.len() {
                 name_index += 1;
                 Some(ProcFlags::FINAL)
             } else {
-                None
+                group_flags
             };
             if name_index >= path.segments.len() {
                 self.error("expected a proc name");
@@ -499,8 +665,12 @@ impl<'ctx> Parser<'ctx> {
             let owner = self.owner_path(current_type, &path, &path.segments[..i]);
             let var_type = self.var_type_from_components(&path.segments[i + 1..path.segments.len() - 1]);
             let ty = self.tree.require_type(location, &owner);
-            for var in self.parse_var_list_tail(var_type, name, false) {
-                self.tree.declare_var(ty, &var.name, location, DocCollection::default(), var.var_type, var.value);
+            for (var, root_scope) in self.parse_var_list_tail(var_type, name, false, true) {
+                if root_scope && !owner.is_empty() {
+                    self.declare_root_var(location, var);
+                } else {
+                    self.tree.declare_var(ty, &var.name, location, DocCollection::default(), var.var_type, var.value);
+                }
             }
             return;
         }
@@ -538,7 +708,7 @@ impl<'ctx> Parser<'ctx> {
     fn parse_proc_tail(&mut self, owner: &str, name: &str, kind: Option<ProcDeclKind>, flags: Option<ProcFlags>, location: Location) {
         let outer_relative = std::mem::take(&mut self.has_relative_prefabs);
         self.expect_punct(Punctuation::LParen, "`(` after proc name");
-        let parameters = self.parse_parameters();
+        let parameters = self.parse_parameters(owner);
         let return_type = if self.at_ident("as") {
             self.parse_proc_return_type()
         } else {
@@ -577,14 +747,30 @@ impl<'ctx> Parser<'ctx> {
         self.expect_ident("as");
         if self.consume_punct(Punctuation::Slash) {
             let mut path = Vec::new();
-            if let Some((name, _)) = self.take_ident() {
-                path.push(name);
+            let mut prev_had_ws = true;
+            if let Some((name, had_ws)) = self.take_shared_ident_ws() {
+                path.push(name.into());
+                prev_had_ws = had_ws;
             } else {
                 self.error("expected a return type path");
             }
-            while self.consume_punct(Punctuation::Slash) {
-                let Some((name, _)) = self.take_ident() else { break };
-                path.push(name);
+            while !prev_had_ws && self.at_punct(Punctuation::Slash) {
+                let slash_loc = self.location();
+                self.advance();
+                let next_loc = self.location();
+                let touches = next_loc.line == slash_loc.line && next_loc.column <= slash_loc.column + 1;
+                if !touches {
+                    break;
+                }
+                let Token::Ident(name, had_ws) = self.token() else { break };
+                if stmt::is_statement_keyword(name) {
+                    break;
+                }
+                let name = name.clone();
+                let had_ws = *had_ws;
+                self.advance();
+                path.push(name.into());
+                prev_had_ws = had_ws;
             }
             ProcReturnType::TypePath(path)
         } else {
@@ -597,8 +783,8 @@ impl<'ctx> Parser<'ctx> {
     fn parse_decl_path(&mut self) -> DeclPath {
         let first = match self.token() {
             Token::Punct(Punctuation::Slash) => { self.advance(); Some(PathOp::Slash) }
-            Token::Punct(Punctuation::Dot) => { self.advance(); Some(PathOp::Dot) }
-            Token::Punct(Punctuation::Colon | Punctuation::CloseColon) => { self.advance(); Some(PathOp::Colon) }
+            Token::Punct(Punctuation::Dot | Punctuation::TightDot) => { self.advance(); Some(PathOp::Dot) }
+            Token::Punct(Punctuation::Colon | Punctuation::LeadingColon | Punctuation::CloseColon) => { self.advance(); Some(PathOp::Colon) }
             _ => None,
         };
         let mut segments = Vec::new();
@@ -607,19 +793,23 @@ impl<'ctx> Parser<'ctx> {
         }
         loop {
             if path_operator_prefix(&segments)
-                && matches!(self.token(), Token::Punct(Punctuation::Slash | Punctuation::Dot | Punctuation::Colon | Punctuation::CloseColon))
+                && matches!(self.token(), Token::Punct(Punctuation::Slash | Punctuation::Dot | Punctuation::TightDot | Punctuation::Colon | Punctuation::LeadingColon | Punctuation::CloseColon))
                 && !matches!(self.next_token(), Token::Ident(_, _))
             {
                 break;
             }
-            if self.at_punct(Punctuation::Slash) && !matches!(self.next_token(), Token::Ident(_, _)) {
+            if !segments.is_empty()
+                && self.at_punct(Punctuation::Slash)
+                && matches!(self.tokens.get(self.pos - 1).map(|t| &t.token), Some(Token::Ident(_, false)))
+                && !matches!(self.next_token(), Token::Ident(name, _) if name != "as")
+            {
                 self.advance();
                 break;
             }
             let separator = match self.token() {
                 Token::Punct(Punctuation::Slash) => PathOp::Slash,
-                Token::Punct(Punctuation::Dot) => PathOp::Dot,
-                Token::Punct(Punctuation::Colon | Punctuation::CloseColon) => PathOp::Colon,
+                Token::Punct(Punctuation::Dot | Punctuation::TightDot) => PathOp::Dot,
+                Token::Punct(Punctuation::Colon | Punctuation::LeadingColon | Punctuation::CloseColon) => PathOp::Colon,
                 _ => break,
             };
             self.advance();
@@ -667,6 +857,9 @@ impl<'ctx> Parser<'ctx> {
         }
         let mut path_parts: Vec<Ident> = Vec::new();
         for component in components {
+            if component.as_str() == "var" {
+                continue;
+            }
             let flag = match component.as_str() {
                 "static" | "global" => VarTypeFlags::STATIC,
                 "const" => VarTypeFlags::CONST,
@@ -689,13 +882,30 @@ impl<'ctx> Parser<'ctx> {
         VarType { flags, type_path, input_type: InputType::empty() }
     }
 
-    fn parse_var_list(&mut self, allow_multiple: bool) -> Vec<VarStatement> {
-        let (var_type, name) = self.parse_var_name();
-        self.parse_var_list_tail(var_type, name, allow_multiple)
+    fn parse_var_list(&mut self, allow_multiple: bool, location: Location, allow_trailing_slash: bool) -> Vec<VarStatement> {
+        let Some((var_type, name)) = self.try_parse_var_name(allow_trailing_slash) else {
+            return Vec::new();
+        };
+        let mut locals = Vec::with_capacity(1);
+        for (var, root_scope) in self.parse_var_list_tail(var_type, name, allow_multiple, allow_trailing_slash) {
+            if root_scope {
+                self.declare_root_var(location, var);
+            } else {
+                locals.push(var);
+            }
+        }
+        locals
     }
 
-    fn parse_var_list_tail(&mut self, mut var_type: VarType, mut name: Ident2, allow_multiple: bool) -> Vec<VarStatement> {
+    fn parse_var_list_tail(
+        &mut self,
+        mut var_type: VarType,
+        mut name: Ident2,
+        allow_multiple: bool,
+        allow_trailing_slash: bool,
+    ) -> Vec<(VarStatement, bool)> {
         let mut result = Vec::with_capacity(1);
+        let mut root_scope = false;
         loop {
             let suffix = self.parse_var_suffix();
             if suffix.list.iter().any(Option::is_none) && var_type.type_path.is_empty() {
@@ -715,47 +925,116 @@ impl<'ctx> Parser<'ctx> {
                 var_type.input_type = self.parse_as_input_type();
             }
             let name_id = self.names.intern_shared(&name);
-            result.push(VarStatement { var_type, name: name_id, value });
+            result.push((VarStatement { var_type, name: name_id, value }, root_scope));
             if !allow_multiple || !self.consume_punct(Punctuation::Comma) {
                 break;
             }
-            if !matches!(self.token(), Token::Ident(_, _)) {
+            // The type and modifiers of the previous name do not carry over.
+            root_scope = self.at_punct(Punctuation::Slash)
+                && matches!(self.next_token(), Token::Ident(s, _) if s == "var");
+            if root_scope {
+                self.advance(); // `/`
+                self.advance(); // `var`
+                if !self.consume_punct(Punctuation::Slash) {
+                    self.error("expected `/` after `/var`");
+                    break;
+                }
+                while self.at_ident("var") && self.next_at_punct(Punctuation::Slash) {
+                    self.advance();
+                    self.advance();
+                }
+                if !matches!(self.token(), Token::Ident(_, _)) {
+                    self.error("expected a variable name");
+                    break;
+                }
+            } else if !matches!(self.token(), Token::Ident(_, _)) {
                 self.error("expected a variable name after `,`");
                 break;
+            } else if self.consume_ident("var") {
+                if self.consume_punct(Punctuation::Slash) {
+                    while self.at_ident("var") && self.next_at_punct(Punctuation::Slash) {
+                        self.advance();
+                        self.advance();
+                    }
+                    if !matches!(self.token(), Token::Ident(_, _)) {
+                        self.error("expected a variable name");
+                        break;
+                    }
+                } else if !matches!(self.token(), Token::Ident(_, _)) {
+                    self.error("expected a variable name");
+                    break;
+                }
             }
-            // The type and modifiers of the previous name do not carry over.
-            self.consume_ident("var");
-            (var_type, name) = self.parse_var_name();
+            let Some((next_type, next_name)) = self.try_parse_var_name(allow_trailing_slash) else {
+                break;
+            };
+            if next_name == "var" {
+                self.error("expected a variable name");
+                break;
+            }
+            var_type = next_type;
+            name = next_name;
         }
         result
     }
 
-    fn parse_var_name(&mut self) -> (VarType, Ident2) {
+    fn try_parse_var_name(&mut self, allow_trailing_slash: bool) -> Option<(VarType, Ident2)> {
         let mut components = Vec::new();
-        self.parse_var_components(&mut components);
-        self.var_name_from_components(components)
+        self.parse_var_components(&mut components, allow_trailing_slash);
+        self.try_var_name_from_components(components)
     }
 
-    fn var_name_from_components(&mut self, mut components: Vec<Ident2>) -> (VarType, Ident2) {
+    fn try_var_name_from_components(&mut self, mut components: Vec<Ident2>) -> Option<(VarType, Ident2)> {
         if components.is_empty() {
             self.error("expected a variable name");
-            return (VarType::default(), Ident2::from("<error>"));
+            return None;
         }
         let name = components.pop().unwrap();
-        (self.var_type_from_components(&components), name)
+        Some((self.var_type_from_components(&components), name))
     }
 
-    fn parse_var_components(&mut self, components: &mut Vec<Ident2>) {
-        if let Some(name) = self.take_shared_ident() {
+    fn var_name_from_components(&mut self, components: Vec<Ident2>) -> (VarType, Ident2) {
+        self.try_var_name_from_components(components)
+            .unwrap_or_else(|| (VarType::default(), Ident2::from("<error>")))
+    }
+
+    fn parse_var_name(&mut self, allow_trailing_slash: bool) -> (VarType, Ident2) {
+        self.try_parse_var_name(allow_trailing_slash).unwrap_or_else(|| (VarType::default(), Ident2::from("<error>")))
+    }
+
+    fn parse_var_components(&mut self, components: &mut Vec<Ident2>, allow_trailing_slash: bool) {
+        let mut prev_had_ws = false;
+        let mut had_ident = false;
+        if let Some((name, had_ws)) = self.take_shared_ident_ws() {
             components.push(name);
+            prev_had_ws = had_ws;
+            had_ident = true;
         }
-        while self.consume_punct(Punctuation::Slash) {
-            // `var/obj/x/ as obj`: the slash ends the name.
-            if !components.is_empty() && self.at_ident("as") { break; }
-            match self.take_shared_ident() {
-                Some(name) => components.push(name),
-                None if !components.is_empty() || self.at_punct(Punctuation::LBrace) => break,
-                None => { self.error("expected a name in variable type"); break; }
+        while self.at_punct(Punctuation::Slash) {
+            if allow_trailing_slash && !had_ident && self.next_at_punct(Punctuation::LBrace) {
+                self.advance();
+                break;
+            }
+            let can_trail = allow_trailing_slash && had_ident && !prev_had_ws;
+            if can_trail && is_trailing_var_slash_follower(self.next_token()) {
+                self.advance();
+                break;
+            }
+            if had_ident && prev_had_ws && !matches!(self.next_token(), Token::Ident(_, _)) {
+                self.error("expected a name in variable type");
+                break;
+            }
+            self.advance();
+            match self.take_shared_ident_ws() {
+                Some((name, had_ws)) => {
+                    components.push(name);
+                    prev_had_ws = had_ws;
+                    had_ident = true;
+                }
+                None => {
+                    self.error("expected a name in variable type");
+                    break;
+                }
             }
         }
     }
@@ -773,8 +1052,15 @@ impl<'ctx> Parser<'ctx> {
         VarSuffix { list }
     }
 
-    fn parse_parameters(&mut self) -> Vec<Parameter> {
+    pub(super) fn record_member_parameter_use(&mut self, name: &str, location: Location) {
+        if let Some((_, path)) = self.member_parameters.iter().find(|(parameter, _)| parameter.as_str() == name) {
+            self.member_parameter_uses.push((path.clone(), location));
+        }
+    }
+
+    fn parse_parameters(&mut self, owner: &str) -> Vec<Parameter> {
         let mut parameters = Vec::new();
+        let mut pending_call_idents = Vec::new();
         while !self.at_punct(Punctuation::RParen) && !matches!(self.token(), Token::Eof) {
             let location = self.location();
             if self.consume_punct(Punctuation::Ellipsis) {
@@ -782,15 +1068,38 @@ impl<'ctx> Parser<'ctx> {
             } else {
                 self.consume_ident("var");
                 let (mut var_type, name) = self.parse_parameter_name();
-                let suffix = if self.at_punct(Punctuation::LParen) { self.skip_parameter_call(); None } else { self.parse_parameter_size() };
-                if suffix.is_some() && var_type.type_path.is_empty() {
-                    var_type.type_path = self.list_type_path.clone();
+                let suffix = if self.at_punct(Punctuation::LParen) {
+                    self.skip_parameter_call(&mut pending_call_idents);
+                    None
+                } else {
+                    self.parse_parameter_size()
+                };
+                if suffix.is_some()
+                    && !matches!(var_type.type_path.first().map(String::as_str), Some("list" | "alist"))
+                {
+                    if var_type.type_path.is_empty() {
+                        var_type.type_path = self.list_type_path.clone();
+                    } else {
+                        let mut path = Vec::with_capacity(var_type.type_path.len() + 1);
+                        path.push(String::from("list"));
+                        path.extend(var_type.type_path.iter().cloned());
+                        var_type.type_path = self.type_path(&path);
+                    }
                 }
-                // A list of bounds or types has to end the parameter
-                if suffix == Some(ParameterSize::Several) && !matches!(self.token(), Token::Punct(Punctuation::Comma | Punctuation::RParen)) {
+                // Multi-bracket suffixes or type lists must end the parameter.
+                if suffix == Some(ParameterSize::Restricted)
+                    && !matches!(self.token(), Token::Punct(Punctuation::Comma | Punctuation::RParen))
+                {
                     self.error("expected `,` or `)` after a list of types");
                 }
-                let default = if self.consume_punct(Punctuation::Assign) { Some(self.parse_expression_inner()) } else { None };
+                let mut default = if self.consume_punct(Punctuation::Assign) {
+                    Some(self.parse_expression_inner())
+                } else {
+                    None
+                };
+                if suffix == Some(ParameterSize::CommaDimensions) {
+                    default = None;
+                }
                 let input_type = if self.at_ident("as") { Some(self.parse_as_input_type()) } else { None };
                 if let Some(input_type) = input_type {
                     var_type.input_type = input_type;
@@ -806,17 +1115,22 @@ impl<'ctx> Parser<'ctx> {
             }
         }
         self.expect_punct(Punctuation::RParen, "`)` after parameters");
+        for (ident, loc) in pending_call_idents {
+            if !parameters.iter().any(|p| p.name == ident.as_str()) {
+                self.call_parameter_ident_uses.push((owner.to_owned(), ident, loc));
+            }
+        }
         parameters
     }
 
     /// `src:key` and `mob/M.key` declare `key`, like `src/key` and `mob/M/key`.
     fn parse_parameter_name(&mut self) -> (VarType, Ident2) {
         let mut components = Vec::new();
-        self.parse_var_components(&mut components);
+        self.parse_var_components(&mut components, true);
         let mut member = false;
         while !components.is_empty() && self.at_tight_member() {
             self.advance();
-            self.parse_var_components(&mut components);
+            self.parse_var_components(&mut components, true);
             member = true;
         }
         let (var_type, name) = self.var_name_from_components(components);
@@ -828,20 +1142,53 @@ impl<'ctx> Parser<'ctx> {
 
     fn at_tight_member(&self) -> bool {
         self.pos > 0
-            && matches!(self.token(), Token::Punct(Punctuation::Dot | Punctuation::Colon | Punctuation::CloseColon))
+            && matches!(self.token(), Token::Punct(Punctuation::TightDot | Punctuation::LeadingColon | Punctuation::CloseColon))
             && matches!(self.tokens.get(self.pos - 1).map(|t| &t.token), Some(Token::Ident(_, false)))
             && matches!(self.next_token(), Token::Ident(..))
-            && self.tokens.get(self.pos + 1).is_some_and(|next| next.location.line == self.location().line && next.location.column <= self.location().column + 1)
     }
 
     /// `M.act(src)` has the form of a call, but the arguments mean nothing.
-    fn skip_parameter_call(&mut self) {
-        self.advance();
-        while matches!(self.token(), Token::Int(_) | Token::Float(_) | Token::String(_)) || self.at_ident("src") || self.at_ident("usr") {
-            self.advance();
-            if !self.consume_punct(Punctuation::Comma) { break; }
+    fn skip_parameter_call(&mut self, pending_idents: &mut Vec<(Ident2, Location)>) {
+        while self.consume_punct(Punctuation::LParen) {
+            while !self.at_punct(Punctuation::RParen) && !matches!(self.token(), Token::Eof) {
+                if self.consume_punct(Punctuation::Comma) {
+                    continue;
+                }
+                if self.at_punct(Punctuation::Sub)
+                    && matches!(self.next_token(), Token::Int(_) | Token::Float(_))
+                {
+                    self.advance();
+                    self.advance();
+                } else if matches!(self.token(), Token::Int(_) | Token::Float(_) | Token::String(_)) {
+                    self.advance();
+                } else if self.consume_punct(Punctuation::Slash) {
+                    if self.take_shared_ident().is_none() {
+                        self.error("expected a type path in parameter");
+                        break;
+                    }
+                    while self.consume_punct(Punctuation::Slash) {
+                        if self.take_shared_ident().is_none() {
+                            break;
+                        }
+                    }
+                } else if let Token::Ident(name, _) = self.token() {
+                    let name = name.clone();
+                    let loc = self.location();
+                    self.advance();
+                    if !matches!(name.as_str(), "src" | "usr" | "null" | "world" | "args" | "global") {
+                        pending_idents.push((name, loc));
+                    }
+                } else {
+                    break;
+                }
+                if !self.consume_punct(Punctuation::Comma) {
+                    break;
+                }
+            }
+            if !self.expect_punct(Punctuation::RParen, "`)` after parameter name") {
+                break;
+            }
         }
-        self.expect_punct(Punctuation::RParen, "`)` after parameter name");
         if self.at_punct(Punctuation::LBracket) || self.at_ident("as") {
             self.error("expected `,` or `)` after parameter");
         }
@@ -849,23 +1196,37 @@ impl<'ctx> Parser<'ctx> {
 
     /// The size is only a note for the reader, the parameter stays null without an argument.
     fn parse_parameter_size(&mut self) -> Option<ParameterSize> {
-        let mut size = None;
+        let mut groups = 0usize;
+        let mut has_prefab = false;
+        let mut has_comma_dim = false;
         while self.consume_punct(Punctuation::LBracket) {
-            size.get_or_insert(ParameterSize::Single);
-            while !self.at_punct(Punctuation::RBracket) {
+            groups += 1;
+            let mut after_comma = false;
+            while !self.at_punct(Punctuation::RBracket) && !matches!(self.token(), Token::Eof) {
                 if self.consume_punct(Punctuation::Comma) {
-                    size = Some(ParameterSize::Several);
+                    after_comma = true;
                     continue;
                 }
                 let expression = self.parse_expression_inner();
-                if matches!(&expression, Expression::Base { term, .. } if matches!(term.elem, Term::Prefab(_))) {
-                    size = Some(ParameterSize::Several);
+                if expr_contains_prefab(&expression) {
+                    has_prefab = true;
+                }
+                if after_comma {
+                    has_comma_dim = true;
                 }
                 if !self.at_punct(Punctuation::Comma) { break; }
             }
             if !self.expect_punct(Punctuation::RBracket, "`]` after list size") { break; }
         }
-        size
+        if groups == 0 {
+            None
+        } else if groups > 1 || has_prefab {
+            Some(ParameterSize::Restricted)
+        } else if has_comma_dim {
+            Some(ParameterSize::CommaDimensions)
+        } else {
+            Some(ParameterSize::Single)
+        }
     }
 
     fn finish_operator_name(&mut self, path: &mut DeclPath) {
@@ -911,7 +1272,95 @@ impl<'ctx> Parser<'ctx> {
 #[derive(PartialEq)]
 enum ParameterSize {
     Single,
-    Several,
+    CommaDimensions,
+    Restricted,
+}
+
+fn validate_member_parameter_type(tree: &ObjectTree, path: &[Ident]) -> Option<String> {
+    let check = if path.first().map(String::as_str) == Some("list") && path.len() > 1 {
+        &path[1..]
+    } else {
+        path
+    };
+    if tree.type_by_path(check.iter()).is_none() {
+        Some(format!("undefined type: /{}", check.join("/")))
+    } else {
+        None
+    }
+}
+
+fn validate_call_parameter_ident(tree: &ObjectTree, owner: &str, name: &str) -> bool {
+    if tree.root().get_var_declaration(name).is_some() {
+        return true;
+    }
+    if !owner.is_empty() {
+        if let Some(ty) = tree.find(owner) {
+            if ty.get_var_declaration(name).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_trailing_var_slash_follower(token: &Token) -> bool {
+    match token {
+        Token::Eof => true,
+        Token::Ident(name, _) => name == "as",
+        Token::Punct(
+            Punctuation::Assign
+            | Punctuation::LBracket
+            | Punctuation::Comma
+            | Punctuation::In
+            | Punctuation::LBrace
+            | Punctuation::Semicolon
+            | Punctuation::RBrace
+            | Punctuation::RParen,
+        ) => true,
+        _ => false,
+    }
+}
+
+fn expr_contains_prefab(expr: &Expression) -> bool {
+    match expr {
+        Expression::Base { term, follow } => {
+            let in_term = match &term.elem {
+                Term::Prefab(_) | Term::NewPrefab { .. } => true,
+                Term::Expr(inner) => expr_contains_prefab(inner),
+                Term::InterpString(_, parts) => parts.iter().any(|(e, _)| e.as_ref().is_some_and(expr_contains_prefab)),
+                Term::Call(_, args)
+                | Term::GlobalCall(_, args)
+                | Term::SelfCall(args)
+                | Term::ParentCall(args)
+                | Term::List(args) => args.iter().any(expr_contains_prefab),
+                Term::NewImplicit { args: Some(args) } | Term::NewMiniExpr { args: Some(args), .. } => {
+                    args.iter().any(expr_contains_prefab)
+                }
+                Term::Pick(choices) => choices.iter().any(|(w, v)| w.as_ref().is_some_and(expr_contains_prefab) || expr_contains_prefab(v)),
+                Term::Input { args, in_list, .. } | Term::Locate { args, in_list } => {
+                    args.iter().any(expr_contains_prefab) || in_list.as_deref().is_some_and(expr_contains_prefab)
+                }
+                Term::DynamicCall(a, b) => a.iter().any(expr_contains_prefab) || b.iter().any(expr_contains_prefab),
+                Term::ExternalCall { library, function, args } => {
+                    library.as_deref().is_some_and(expr_contains_prefab)
+                        || expr_contains_prefab(function)
+                        || args.iter().any(expr_contains_prefab)
+                }
+                _ => false,
+            };
+            in_term || follow.iter().any(|f| match &f.elem {
+                Follow::Index(_, idx) => expr_contains_prefab(idx),
+                Follow::Call(_, _, args) => args.iter().any(expr_contains_prefab),
+                _ => false,
+            })
+        }
+        Expression::BinaryOp { lhs, rhs, .. } | Expression::AssignOp { lhs, rhs, .. } => {
+            expr_contains_prefab(lhs) || expr_contains_prefab(rhs)
+        }
+        Expression::TernaryOp { cond, if_, else_ } => {
+            expr_contains_prefab(cond) || expr_contains_prefab(if_) || expr_contains_prefab(else_)
+        }
+    }
 }
 
 struct DeclPath {
@@ -923,6 +1372,22 @@ fn path_operator_prefix(segments: &[Ident2]) -> bool {
     segments.last().map(Ident2::as_str) == Some("operator")
 }
 
+pub(super) fn is_colon(token: &Token) -> bool {
+    matches!(token, Token::Punct(Punctuation::Colon | Punctuation::LeadingColon | Punctuation::CloseColon))
+}
+
+pub(super) fn is_tight_colon(token: &Token) -> bool {
+    matches!(token, Token::Punct(Punctuation::LeadingColon | Punctuation::CloseColon))
+}
+
+pub(super) fn is_dot(token: &Token) -> bool {
+    matches!(token, Token::Punct(Punctuation::Dot | Punctuation::TightDot))
+}
+
+pub(super) fn is_tight_dot(token: &Token) -> bool {
+    matches!(token, Token::Punct(Punctuation::TightDot))
+}
+
 
 
 pub(super) fn operator_punctuation(punct: Punctuation) -> Option<&'static str> {
@@ -931,8 +1396,8 @@ pub(super) fn operator_punctuation(punct: Punctuation) -> Option<&'static str> {
         Punctuation::Sub => "-",
         Punctuation::Mul => "*",
         Punctuation::Slash => "/",
-        Punctuation::Dot => ".",
-        Punctuation::Colon => ":",
+        Punctuation::Dot | Punctuation::TightDot => ".",
+        Punctuation::Colon | Punctuation::LeadingColon | Punctuation::CloseColon => ":",
         Punctuation::Scope => "::",
         Punctuation::Mod => "%",
         Punctuation::FloatMod => "%%",

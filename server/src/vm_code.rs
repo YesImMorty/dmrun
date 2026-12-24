@@ -24,6 +24,7 @@ pub enum NativeOp {
     IsTurf,
     IsArea,
     IsLoc,
+    IsMovable,
     Length,
     LowerText,
     UpperText,

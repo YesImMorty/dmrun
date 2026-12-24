@@ -1214,10 +1214,7 @@ fn format_vv_value(vm: &Vm, val: &Value) -> String {
         Value::DeletedSrc(_) => "null".to_owned(),
         Value::Icon(id) => format!("icon(#{})", id.0),
         Value::List(lr) => format!("list[{}]", vm.list_len(lr)),
-        Value::ProcRef(pr) => match pr.ty {
-            Some(ty) => format!("{}/proc/{}", vm.type_path(ty), pr.name),
-            None => format!("/proc/{}", pr.name),
-        },
+        Value::ProcRef(_) => vm.flat(val).to_string(),
         Value::WorldLog => "world.log".to_owned(),
         Value::Global => "global".to_owned(),
         Value::External(ext) => format!("external({}:{})", ext.0, ext.1),
@@ -5217,5 +5214,32 @@ var/global/datum/controller/subsystem/mapping/SSmapping
                 .is_some_and(|l| l.borrow().items.iter().any(|v| v.as_ref() == Some(orig_lo))),
             "lighting_object must remain in turf.vis_contents after ChangeTurf"
         );
+    }
+
+    #[test]
+    fn format_vv_value_delegates_procref_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("vv_procs.dme");
+        std::fs::write(&dme, r#"
+/datum/a/proc/f()
+/datum/a/b/f()
+/mob/verb/mv()
+/mob/kid/mv()
+/proc/g()
+/g()
+/world/New()
+    ..()
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let a = vm.find_type("/datum/a").unwrap();
+        let mob = vm.find_type("/mob").unwrap();
+        assert_eq!(format_vv_value(&vm, &vm.declared_proc_ref(Some(a), "f")), "/datum/a/proc/f");
+        assert_eq!(format_vv_value(&vm, &vm.override_ref(["datum", "a", "b", "f"].into_iter()).unwrap()), "/datum/a/b/f");
+        assert_eq!(format_vv_value(&vm, &vm.declared_proc_ref(Some(mob), "mv")), "/mob/verb/mv");
+        assert_eq!(format_vv_value(&vm, &vm.override_ref(["mob", "kid", "mv"].into_iter()).unwrap()), "/mob/kid/mv");
+        assert_eq!(format_vv_value(&vm, &vm.declared_proc_ref(None, "g")), "/proc/g");
+        assert_eq!(format_vv_value(&vm, &vm.override_ref(["g"].into_iter()).unwrap()), "/g");
     }
 }

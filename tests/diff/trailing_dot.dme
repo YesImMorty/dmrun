@@ -1,5 +1,7 @@
 // A dot that touches the name before it and has no name after it is ignored.
 #define DOT(x) x.
+#define T1(a) (a. ? 5 : 6)
+#define T2(a) (a ? a. : 6)
 /datum/a
 	var/len = 3
 	var/datum/a/n
@@ -58,4 +60,19 @@
 		if(9)
 			world.log << "switch [z] [w]"
 	if(z.) world.log << z.
+	world.log << "[T1(z)] [T2(z)] [T1(0)] [T2(0)]"
+	var/acc = 0
+	for(var/i = 1. to 3)
+		acc += i
+	for(var/i = 1 to z. step 2)
+		acc += i
+	var/list/nl = null
+	var/list/L2 = list(10, 20)
+	var/p_pick = pick(
+		z.
+			"yes",
+		0; "no")
+	var/p_ty = /datum/a
+	var/datum/a/made = new p_ty.()
+	world.log << "[acc] [z. as num] [z.as num] [L2.?[2]] [isnull(nl.?[2])] [p_pick] [/datum/a. == /datum/a] [made.len]"
 	del world

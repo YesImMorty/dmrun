@@ -329,7 +329,11 @@ impl Vm {
             let Some(raw) = o.vars.get_sym(sym_k) else { continue };
             let part = if i == IDX_TRANSFORM && self.is_matrix(raw) {
                 let m = self.mat_of(raw.as_ref().unwrap());
-                AKey::L(m.iter().map(|n| Key::Num(n.to_bits())).collect())
+                if m == crate::natives::matrix::IDENTITY {
+                    AKey::V(Key::Null)
+                } else {
+                    AKey::L(m.iter().map(|n| Key::Num(n.to_bits())).collect())
+                }
             } else {
                 let k = match raw {
                     Value::Ref(r) if self.obj(*r).is_none() => Key::Null,
@@ -580,7 +584,11 @@ impl Vm {
                 }
                 "transform" if self.is_matrix(&fields[i]) => {
                     let m = self.mat_of(fields[i].as_ref().unwrap());
-                    AKey::L(m.iter().map(|n| Key::Num(n.to_bits())).collect())
+                    if m == crate::natives::matrix::IDENTITY {
+                        AKey::V(Key::Null)
+                    } else {
+                        AKey::L(m.iter().map(|n| Key::Num(n.to_bits())).collect())
+                    }
                 }
                 _ => match &fields[i] {
                     Value::List(l) => AKey::L(l.borrow().items.iter().map(|x| x.key()).collect()),
@@ -1412,7 +1420,14 @@ impl Vm {
                                 (sym::MAPTEXT_X, "mx", 0.0, 0.0),
                                 (sym::MAPTEXT_Y, "my", 0.0, 0.0),
                             ] {
-                                if let Some(n) = num(k).filter(|n| *n != wire_default || *n != world_default) {
+                                let value = num(k).map(|n| {
+                                    if n == 0.0 && matches!(k, sym::MAPTEXT_WIDTH | sym::MAPTEXT_HEIGHT) {
+                                        world_default
+                                    } else {
+                                        n
+                                    }
+                                });
+                                if let Some(n) = value.filter(|n| *n != wire_default || *n != world_default) {
                                     write_field(out, start_len, key);
                                     push_json_f32(out, n);
                                 }

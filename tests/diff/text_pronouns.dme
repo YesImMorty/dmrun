@@ -12,6 +12,18 @@
 /mob/female/worded
 	proc/operator""()
 		return "shown"
+/mob/plural/worded
+	gender = PLURAL
+	proc/operator""()
+		return "gloves"
+/mob/improper/worded
+	gender = FEMALE
+	proc/operator""()
+		return "\improper Shown"
+/mob/proper/worded
+	gender = FEMALE
+	proc/operator""()
+		return "\proper shown"
 /datum/bare
 /datum/named
 	var/name = "Eve"
@@ -22,9 +34,33 @@
 	var/gender = "female"
 	proc/operator""()
 		return "shown"
+/datum/plural_named
+	var/name = "gloves"
+	var/gender = PLURAL
+/datum/plural_apple
+	var/name = "apple"
+	var/gender = PLURAL
+/datum/plural_improper
+	var/name = "\improper Gloves"
+	var/gender = PLURAL
+/datum/plural_worded
+	var/gender = PLURAL
+	proc/operator""()
+		return "gloves"
+/datum/box_gender
+	var/name = "box"
+	var/gender = FEMALE
 
 /proc/inner(mob/M)
 	return "([M] \he)"
+
+/proc/set_gender(datum/D, g)
+	D.vars["gender"] = g
+	return "MUT"
+
+/proc/kill_obj(datum/D)
+	del(D)
+	return "DEL"
 
 /world/New()
 	var/mob/A = new /mob/male
@@ -47,10 +83,54 @@
 		world.log << "datum [A] \the [D] \he|[B] [D] \he"
 	world.log << "nested [A] [inner(B)] \he ["\the [G]"] \he"
 	world.log << "worded [B] \the [new /datum/worded] \he [A] [new /datum/worded] \he"
-	world.log << "worded [!!findtext("[A] [new /mob/female/worded] \he", "she")]"
+	var/mob/MW = new /mob/female/worded
+	var/mob/MPW = new /mob/plural/worded
+	var/mob/MIW = new /mob/improper/worded
+	var/mob/MPPW = new /mob/proper/worded
+	world.log << "worded_atom [A] [MW] \he|x. [MW]|\a [MPW]|\A [MPW]|[A] [MPW] \he|mid [MIW]|\a [MIW]|mid [MPPW]|\a [MPPW]|[locate("\ref[MW]") == MW]"
+	world.log << "[MW]"
+	world.log << "empty_nonnull [A] \the [world.log] \he|[A] \a [world.log] \he|[A] \the [file("")] \he|[A] \a [file("")] \he"
+	var/datum/plural_named/DP = new
+	var/datum/plural_apple/DPA = new
+	var/datum/plural_improper/DPI = new
+	var/datum/plural_worded/DPW = new
+	world.log << "plural_datum \a [DP]|\A [DP]|\an [DP]|\An [DP]|[A] \a [DP] \he|\a [DPA]|\an [DPA]|\a [DPI]|\A [DPI]|\a [DPW]|\A [DPW]|[A] \a [DPW] \he"
+	var/image/IM = new
+	IM.name = "gloves"
+	IM.gender = PLURAL
+	var/mutable_appearance/MA = new
+	MA.name = "gloves"
+	MA.gender = PLURAL
+	var/list/app_parts = splittext("[A] \the [G.appearance]|\he", "|")
+	world.log << "image_gender [A] \a [IM] \he|\A [IM]|[A] \a [MA] \he|[app_parts[2]]"
+	world.log << "prefix_the_icon [A] \the \icon[B] \he"
+	world.log << "prefix_the_foo_icon [A] \the foo \icon[B] \he"
+	world.log << "prefix_the_ref [A] \the \ref[B] \he"
+	world.log << "prefix_the_roman_mob [A] \the \roman[B] \he"
+	world.log << "prefix_the_roman_num [A] \the \roman[5] \he"
+	world.log << "prefix_the_icon_2nd [A] \the \icon[N] [B] \he"
+	world.log << "prefix_the_ref_2nd ["[A] \the \ref[N] [B] \he" == "Bob the box \ref[B] it"]"
+	world.log << "prefix_the_roman_2nd [A] \the \roman[N] [5] \he"
+	world.log << "prefix_icon_the [A] \icon \the [B] \he"
+	world.log << "prefix_ref_the [A] \ref \the [B] \he"
+	world.log << "prefix_roman_the [A] \roman \the [5] \he"
+	world.log << "prefix_roman_order \roman\Roman[5] [6]|\Roman\roman[5] [6]"
+	world.log << "prefix_icon_roman [A] \icon \roman[N] [5] \he"
+	world.log << "prefix_roman_icon [A] \roman \icon[N] [5] \he"
 	world.log << "capital [5]. \He [A]. \He \the [5]. \He"
+	world.log << "ss_he_noref [5]. \he [N]"
+	world.log << "ss_she_noref [5]. \she [N]"
+	world.log << "ss_He_noref [5]. \He [N]"
+	world.log << "ss_ref [B]. \he [N]|[B]. \she [N]|[B]. \He [N]|[B]. \his [N]|[B]. \him [N]|[B]. \himself [N]|[B]. \Hers [N]"
 	world.log << text("text [] [] \he \the [] \he [] \he", A, 5, 6, B)
 	world.log << text("text [] \the [] \he", A, null)
+	var/mob/M1 = new /mob/male
+	var/datum/box_gender/DM1 = new
+	world.log << "deferred [M1] [set_gender(M1, FEMALE)] \he|\the [DM1] [set_gender(DM1, MALE)] \he"
+	world.log << text("deferred_text [] [] \he|\the [] [] \he", M1, set_gender(M1, PLURAL), DM1, set_gender(DM1, FEMALE))
+	var/mob/M2 = new /mob/male
+	var/datum/box_gender/DM2 = new
+	world.log << "deferred_del [M2] [kill_obj(M2)] \he|\the [DM2] [kill_obj(DM2)] \he"
 	A.gender = PLURAL
 	world.log << "changed [A] [3] \he run\s"
 	del(D)

@@ -63,10 +63,42 @@ proc/
 		+ 1; 5, 0;2)
 	. += pick("same",
 		"same", "same")
+	var/list/L = list(100, 200)
+	. += pick(L[
+		1], L[1
+		], L?[
+		1
+		])
+	. += pick(L[
+		1]
+		"ok", 0; "no")
+	. += pick("a [L[
+		1]]", "a [L[1]]")
+	. += pick(0 ? (x)://comment
+		"cc_ok", 0 ? L[1]://comment
+		"cc_ok")
+	. += pick\
+		(100
+		"bs_ok", 0; "no")
+	. += 0 ? "t_no" : pick(
+		100
+			"t_pick",
+		0; "no")
+	. += 10 / pick(
+		100
+			2,
+		0; 1)
+/proc/stale_pick_check(pick)
+	if(0) return pick
+	var/list/L = list(10)
+	var/z = pick
+	return (L[
+		1] + z)
 /world/New()
 	var/datum/parent/G/G = new
 	world.log << "[G.L(1)] [G.L(0)] [G.G()] [G:H()]"
 	world.log << "[Check(1)] [Next()] [length(typesof(/datum/parent))]"
 	for(var/x in lines(3))
 		world.log << x
+	world.log << stale_pick_check(5)
 	del world

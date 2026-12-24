@@ -224,6 +224,7 @@ pub struct ProcRef {
     pub ty: Option<NodeIndex>,
     pub name: SharedName,
     pub global: bool,
+    pub idx: Option<usize>,
 }
 
 impl ProcRef {
@@ -305,6 +306,7 @@ pub enum Key {
     Num(u32),
     Text(TextKey),
     Ref(ObjId),
+    DeletedSrc(ObjId),
     List(usize),
     Path(usize),
     Res(ResourceFile),
@@ -313,6 +315,7 @@ pub enum Key {
     Proc(Rc<ProcRef>),
     External(usize),
     Log,
+    Global,
     LazyEmptyList,
     EmptyListInitializer(EmptyListInitializer),
 }
@@ -433,13 +436,7 @@ impl DmList {
     pub(crate) fn iter_order_into(&self, out: &mut Vec<Value>) {
         out.extend(self.items.iter().cloned());
         if self.alist {
-            out.sort_by(|a, b| match (a, b) {
-                (Value::Num(x), Value::Num(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
-                (Value::Num(_), _) => std::cmp::Ordering::Greater,
-                (_, Value::Num(_)) => std::cmp::Ordering::Less,
-                (Value::Text(x), Value::Text(y)) => x.as_str().cmp(y.as_str()),
-                _ => std::cmp::Ordering::Equal,
-            });
+            out.sort_by(alist_key_cmp);
         }
     }
 }
@@ -716,7 +713,12 @@ impl Value {
 
     #[inline]
     pub fn proc_ref(ty: Option<NodeIndex>, name: impl Into<SharedName>, global: bool) -> Value {
-        Value::ProcRef(Rc::new(ProcRef { ty, name: name.into(), global }))
+        Value::ProcRef(Rc::new(ProcRef { ty, name: name.into(), global, idx: None }))
+    }
+
+    #[inline]
+    pub fn proc_ref_at(ty: Option<NodeIndex>, name: impl Into<SharedName>, global: bool, idx: Option<usize>) -> Value {
+        Value::ProcRef(Rc::new(ProcRef { ty, name: name.into(), global, idx }))
     }
 
     #[inline(always)]
@@ -729,14 +731,16 @@ impl Value {
             Value::Null => Key::Null,
             Value::LazyEmptyList => Key::LazyEmptyList,
             Value::EmptyListInitializer(init) => Key::EmptyListInitializer(*init),
-            Value::Num(n) => Key::Num(n.to_bits()),
+            Value::Num(n) => Key::Num(num_key_bits(*n)),
             Value::Text(t) => Key::Text(TextKey(t.flattened())),
-            Value::Ref(r) | Value::DeletedSrc(r) => Key::Ref(*r),
+            Value::Ref(r) => Key::Ref(*r),
+            Value::DeletedSrc(r) => Key::DeletedSrc(*r),
             Value::List(l) => Key::List(Rc::as_ptr(l) as usize),
             Value::Path(p) => Key::Path(p.index()),
             Value::Resource(r) => Key::Res(r.clone()),
             Value::Icon(id) => Key::Icon(*id),
-            Value::WorldLog | Value::Global => Key::Log,
+            Value::WorldLog => Key::Log,
+            Value::Global => Key::Global,
             Value::ProcRef(p) => Key::Proc(p.clone()),
             Value::External(r) => Key::External(Rc::as_ptr(r) as usize),
             // Pointers compare by identity.
@@ -803,8 +807,20 @@ impl Value {
             (Value::Icon(a), Value::Icon(b)) => a == b,
             (Value::WorldLog, Value::WorldLog) | (Value::Global, Value::Global) => true,
             (Value::External(a), Value::External(b)) => Rc::ptr_eq(a, b),
-            (Value::ProcRef(a), Value::ProcRef(b)) => Rc::ptr_eq(a, b) || (a.ty == b.ty && a.name == b.name && a.global == b.global),
+            (Value::ProcRef(a), Value::ProcRef(b)) => Rc::ptr_eq(a, b) || a == b,
             _ => false,
+        }
+    }
+
+    /// Element equality for list membership (`in`) and multiset operations
+    /// (`-`, `&`, `|`, `^`, `Remove`, `RemoveAll`). Matches `dm_eq` except
+    /// that `NaN` values match identical float bit patterns (and `-0.0`
+    /// matches `+0.0`), agreeing with BYOND 516 and `equality_key`.
+    #[inline]
+    pub fn list_eq(&self, o: &Value) -> bool {
+        match (self, o) {
+            (Value::Num(a), Value::Num(b)) => num_key_bits(*a) == num_key_bits(*b),
+            _ => self.dm_eq(o),
         }
     }
 
@@ -927,20 +943,15 @@ impl DmList {
         self.extra.get_or_insert_with(Default::default).args_of = Some(frame);
     }
 
-    /// Iteration order. BYOND enumerates an alist's keys sorted (text before
-    /// numbers); a normal list in insertion order.
+    /// Iteration order. BYOND enumerates an alist's keys sorted (null, then
+    /// text, then other non-numeric values, then numbers); a normal list in
+    /// insertion order.
     pub fn iter_order(&self) -> Vec<Value> {
         if !self.alist {
             return self.items.to_vec();
         }
         let mut v = self.items.to_vec();
-        v.sort_by(|a, b| match (a, b) {
-            (Value::Num(x), Value::Num(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
-            (Value::Num(_), _) => std::cmp::Ordering::Greater,
-            (_, Value::Num(_)) => std::cmp::Ordering::Less,
-            (Value::Text(x), Value::Text(y)) => x.as_str().cmp(y.as_str()),
-            _ => std::cmp::Ordering::Equal,
-        });
+        v.sort_by(alist_key_cmp);
         v
     }
 
@@ -962,20 +973,25 @@ impl DmList {
 
     pub fn contains(&self, v: &Value) -> bool {
         if !self.assoc.is_empty() {
-            if self.assoc.contains_key(&v.key()) {
-                return true;
-            }
-            // Every item has an association, so the assoc map is a full index.
-            if self.fully_indexed() {
-                return false;
+            if let Some(key) = equality_key(v) {
+                if self.assoc.contains_key(&key) {
+                    return true;
+                }
+                // Every item has an association, so the assoc map is a full index.
+                if self.fully_indexed() {
+                    return false;
+                }
             }
         }
         match v {
             Value::Ref(id) => self.items.iter().any(|i| matches!(i, Value::Ref(x) if x == id)),
-            Value::Num(n) => self.items.iter().any(|i| matches!(i, Value::Num(x) if x == n)),
+            Value::Num(n) => {
+                let bits = num_key_bits(*n);
+                self.items.iter().any(|i| matches!(i, Value::Num(x) if num_key_bits(*x) == bits))
+            }
             Value::Null => self.items.iter().any(|i| matches!(i, Value::Null)),
             Value::Path(p) => self.items.iter().any(|i| matches!(i, Value::Path(x) if x == p)),
-            _ => self.items.iter().any(|i| i.dm_eq(v)),
+            _ => self.items.iter().any(|i| i.list_eq(v)),
         }
     }
 
@@ -991,10 +1007,13 @@ impl DmList {
         // DM removes the *last* matching element.
         let pos = match v {
             Value::Ref(id) => self.items.iter().rposition(|i| matches!(i, Value::Ref(x) if x == id)),
-            Value::Num(n) => self.items.iter().rposition(|i| matches!(i, Value::Num(x) if x == n)),
+            Value::Num(n) => {
+                let bits = num_key_bits(*n);
+                self.items.iter().rposition(|i| matches!(i, Value::Num(x) if num_key_bits(*x) == bits))
+            }
             Value::Null => self.items.iter().rposition(|i| matches!(i, Value::Null)),
             Value::Path(p) => self.items.iter().rposition(|i| matches!(i, Value::Path(x) if x == p)),
-            _ => self.items.iter().rposition(|i| i.dm_eq(v)),
+            _ => self.items.iter().rposition(|i| i.list_eq(v)),
         };
         if let Some(p) = pos {
             self.remove_at(p, removed);
@@ -1003,8 +1022,14 @@ impl DmList {
     }
 
     /// `L ^ x` drops the first copy of a plain value, unlike `L - x` and `L ^ list(x)`.
+    /// Plain lists match like `Find()` (`dm_eq`, so `NaN` does not match);
+    /// `/alist` looks up the key directly (`list_eq`).
     pub(crate) fn remove_first_collecting(&mut self, v: &Value, removed: Option<&mut Vec<Value>>) -> bool {
-        let pos = self.items.iter().position(|i| i.dm_eq(v));
+        let pos = if self.alist {
+            self.items.iter().position(|i| i.list_eq(v))
+        } else {
+            self.items.iter().position(|i| i.dm_eq(v))
+        };
         if let Some(p) = pos {
             self.remove_at(p, removed);
         }
@@ -1064,11 +1089,11 @@ impl DmList {
         if self.fully_indexed() {
             if values.len() <= PAIR_SCAN_LIMIT {
                 return values.iter().enumerate()
-                    .map(|(i, v)| !self.contains(v) || values[i + 1..].iter().any(|later| later.dm_eq(v))).collect();
+                    .map(|(i, v)| !self.contains(v) || values[i + 1..].iter().any(|later| later.list_eq(v))).collect();
             }
             let mut seen = HashSet::with_capacity_and_hasher(values.len().min(self.items.len()), Default::default());
             let mut missing: PairFlags = values.iter().rev().map(|v| {
-                let key = v.key();
+                let Some(key) = equality_key(v) else { return true };
                 !(self.assoc.contains_key(&key) && seen.insert(key))
             }).collect();
             missing.reverse();
@@ -1197,7 +1222,7 @@ impl DmList {
     /// Removes the last copy of each of `items`, returns whether there was any.
     pub fn remove_all_slice(&mut self, items: &[Value], mut removed: Option<&mut Vec<Value>>) -> bool {
         let len = self.items.len();
-        if items.len() < 4 || items.len() * len <= 1600 {
+        if items.len() < 4 || items.len().saturating_mul(len) <= 1600 {
             for item in items {
                 self.remove_one_collecting(item, removed.as_deref_mut());
             }
@@ -1231,6 +1256,13 @@ impl DmList {
     }
 }
 
+/// Canonical float bits for list keys and multiset equality: `-0.0` and
+/// `+0.0` share `0`, while all other bit patterns (including `NaN`) stay intact.
+#[inline]
+fn num_key_bits(n: f32) -> u32 {
+    if n == 0.0 { 0 } else { n.to_bits() }
+}
+
 const PAIR_SCAN_LIMIT: usize = 8;
 type PairFlags = smallvec::SmallVec<[bool; 32]>;
 
@@ -1238,8 +1270,11 @@ type PairFlags = smallvec::SmallVec<[bool; 32]>;
 fn pair_off(items: &[Value], other: &[Value], from_end: bool) -> PairFlags {
     let mut paired: PairFlags = smallvec::smallvec![false; items.len()];
     let order = (0..items.len()).map(|n| if from_end { items.len() - 1 - n } else { n });
-    let scan_pairs = if items.iter().any(|v| matches!(v, Value::Text(_))) { 400 } else { 1024 };
-    if items.len().min(other.len()) <= PAIR_SCAN_LIMIT || items.len() * other.len() <= scan_pairs {
+    let pairs = items.len().saturating_mul(other.len());
+    let use_scan = items.len().min(other.len()) <= PAIR_SCAN_LIMIT
+        || pairs <= 400
+        || (pairs <= 1024 && !items.iter().any(|v| matches!(v, Value::Text(_))));
+    if use_scan {
         let mut used: PairFlags = smallvec::smallvec![false; other.len()];
         let mut left = other.len();
         for i in order {
@@ -1282,17 +1317,19 @@ fn find_unused(v: &Value, other: &[Value], used: &[bool]) -> Option<usize> {
     }
     match v {
         Value::Ref(id) => first(other, used, |o| matches!(o, Value::Ref(x) if x == id)),
-        Value::Num(n) => first(other, used, |o| matches!(o, Value::Num(x) if x == n)),
+        Value::Num(n) => {
+            let bits = num_key_bits(*n);
+            first(other, used, |o| matches!(o, Value::Num(x) if num_key_bits(*x) == bits))
+        }
         Value::Path(p) => first(other, used, |o| matches!(o, Value::Path(x) if x == p)),
-        _ => first(other, used, |o| o.dm_eq(v)),
+        _ => first(other, used, |o| o.list_eq(v)),
     }
 }
 
-/// Agrees with `dm_eq`: zeroes share a key, values unequal to themselves have none.
+/// Agrees with `list_eq`: zeroes share a key, NaNs match by float bit pattern,
+/// and values unequal to themselves have none.
 fn equality_key(v: &Value) -> Option<Key> {
     match v {
-        Value::Num(n) if n.is_nan() => None,
-        Value::Num(n) => Some(Key::Num((n + 0.0).to_bits())),
         Value::Pointer(_) => None,
         v => Some(v.key()),
     }
@@ -1385,13 +1422,14 @@ mod compact_list_tests {
 
     #[test]
     fn bulk_removal_equals_removal_one_by_one() {
-        let value = |n: usize| match n % 6 {
+        let value = |n: usize| match n % 7 {
             0 => Value::Null,
             1 => Value::Num((n % 9) as f32),
             2 => Value::str(&format!("{}", n % 11)),
             3 => Value::Ref(ObjId((n % 13) as u32)),
             4 => Value::Num(if n % 4 == 0 { 0.0 } else { -0.0 }),
-            _ => Value::Num(f32::NAN),
+            5 => Value::Num(f32::NAN),
+            _ => Value::Num(-f32::NAN),
         };
         let read = |list: &DmList| -> Vec<String> { list.items.iter().map(|item| format!("{:?}", item.key())).collect() };
         for (len, count) in [(3, 40), (40, 3), (9, 5), (60, 90), (200, 70)] {
@@ -1406,6 +1444,111 @@ mod compact_list_tests {
             assert_eq!(read(&bulk), read(&single));
             assert_eq!(any, bulk.items.len() < len);
             assert_eq!((bulk.assoc.len(), from_bulk.len()), (single.assoc.len(), from_single.len()));
+        }
+        // NaN matches identical float bit patterns and leaves distinct NaN bits alone.
+        for pad_len in [0usize, 50] {
+            let mut list = DmList::default();
+            list.items.extend([Value::Num(f32::NAN), Value::Num(-f32::NAN), Value::Num(f32::NAN)]);
+            list.items.extend((0..pad_len).map(|n| Value::Num((n + 10) as f32)));
+            let mut batch = vec![Value::Num(f32::NAN), Value::Num(f32::NAN)];
+            batch.extend((0..pad_len).map(|n| Value::Num((n + 1000) as f32)));
+            assert!(list.remove_all_slice(&batch, None));
+            assert_eq!(list.items.len(), 1 + pad_len);
+            assert_eq!(list.items[0].as_num().unwrap().to_bits(), (-f32::NAN).to_bits());
+        }
+    }
+
+    #[test]
+    fn signed_zero_and_nan_match_consistently_on_fully_indexed_lists() {
+        assert_eq!(Value::Num(-0.0).key(), Value::Num(0.0).key());
+        assert_ne!(Value::Num(f32::NAN).key(), Value::Num(-f32::NAN).key());
+
+        let mut indexed = DmList::default();
+        indexed.alist = true;
+        indexed.items.push(Value::Num(-0.0));
+        indexed.assoc.insert(Value::Num(-0.0).key(), Value::str("neg"));
+        indexed.items.push(Value::Num(f32::NAN));
+        indexed.assoc.insert(Value::Num(f32::NAN).key(), Value::str("nan"));
+        for i in 1..=12 {
+            let k = Value::str(&format!("k{i}"));
+            indexed.assoc.insert(k.key(), Value::Num(i as f32));
+            indexed.items.push(k);
+        }
+        assert!(indexed.fully_indexed());
+        assert!(indexed.contains(&Value::Num(0.0)));
+        assert!(indexed.contains(&Value::Num(f32::NAN)));
+        assert!(!indexed.contains(&Value::Num(-f32::NAN)));
+
+        // Both distinct and non-distinct (small and large) missing_from agree on -0.0 and NaN.
+        let mut right = DmList::default();
+        right.alist = true;
+        right.items.push(Value::Num(0.0));
+        right.assoc.insert(Value::Num(0.0).key(), Value::str("pos"));
+        right.items.push(Value::Num(f32::NAN));
+        right.assoc.insert(Value::Num(f32::NAN).key(), Value::str("nan2"));
+        for i in 1..=12 {
+            let k = Value::str(&format!("k{i}"));
+            right.assoc.insert(k.key(), Value::Num(-(i as f32)));
+            right.items.push(k);
+        }
+        let missing_distinct = indexed.missing_from(&right.items, true);
+        let missing_general = indexed.missing_from(&right.items, false);
+        assert_eq!(missing_distinct, missing_general);
+        assert!(missing_distinct.iter().all(|&m| !m));
+
+        // XOR on fully_indexed lists cancels both -0.0 and NaN cleanly (no split-brain).
+        let mut xored = indexed.copy();
+        assert!(xored.remove_all_slice(&right.items, None));
+        assert!(xored.items.is_empty());
+        assert!(xored.assoc.is_empty());
+
+        // Duplicate 0.0 / -0.0 and duplicate NaN in non-distinct RHS (both <= 8 and > 8).
+        for pad in [0usize, 10] {
+            let mut rhs = vec![Value::Num(0.0), Value::Num(-0.0), Value::Num(f32::NAN), Value::Num(f32::NAN)];
+            rhs.extend((0..pad).map(|i| Value::str(&format!("extra{i}"))));
+            let missing = indexed.missing_from(&rhs, false);
+            assert_eq!(&missing[..4], &[true, false, true, false]);
+            assert!(missing[4..].iter().all(|&m| m));
+        }
+
+        // Scalar XOR (`remove_first_collecting`): alist matches NaN, plain list does not.
+        let mut alist_copy = indexed.copy();
+        assert!(alist_copy.remove_first_collecting(&Value::Num(f32::NAN), None));
+        assert!(!alist_copy.contains(&Value::Num(f32::NAN)));
+        let mut plain = DmList::default();
+        plain.items.extend([Value::Num(f32::NAN), Value::Num(-0.0)]);
+        assert!(!plain.remove_first_collecting(&Value::Num(f32::NAN), None));
+        assert!(plain.remove_first_collecting(&Value::Num(0.0), None));
+        assert_eq!(plain.items.len(), 1);
+    }
+
+    #[test]
+    fn pair_off_distinguishes_deleted_src_from_ref_and_global_from_world_log() {
+        assert_ne!(Value::Ref(ObjId(7)).key(), Value::DeletedSrc(ObjId(7)).key());
+        assert_ne!(Value::WorldLog.key(), Value::Global.key());
+
+        for pad in [0usize, 40] {
+            let mut left = DmList::default();
+            left.items.extend([Value::Ref(ObjId(7)), Value::WorldLog]);
+            left.items.extend((0..pad).map(|i| Value::Num((i + 1) as f32)));
+
+            let mut other = vec![Value::DeletedSrc(ObjId(7)), Value::Global];
+            other.extend((0..pad).map(|i| Value::Num((i + 1000) as f32)));
+
+            assert!(left.intersection(&other).items.is_empty());
+            let mut copy = left.copy();
+            assert!(!copy.remove_all_slice(&other, None));
+            assert_eq!(copy.items.len(), left.items.len());
+
+            // Exact same variant matches on both scan and hash paths.
+            let mut same = vec![Value::DeletedSrc(ObjId(7)), Value::Global];
+            same.extend((0..pad).map(|i| Value::Num((i + 2000) as f32)));
+            let mut ds_list = DmList::default();
+            ds_list.items.extend([Value::DeletedSrc(ObjId(7)), Value::Global]);
+            ds_list.items.extend((0..pad).map(|i| Value::Num((i + 3000) as f32)));
+            assert_eq!(ds_list.intersection(&same).items.len(), 2);
+            assert!(ds_list.remove_all_slice(&same, None));
+            assert_eq!(ds_list.items.len(), pad);
         }
     }
 
@@ -1507,4 +1650,73 @@ mod compact_list_tests {
         assert_eq!(list.args_of(), Some(u64::MAX));
         assert!(list.copy().is_plain());
     }
+
+    #[test]
+    fn alist_iter_order_is_a_strict_total_order_on_large_mixed_keys() {
+        let mut list = DmList::default();
+        list.alist = true;
+        // >25 mixed keys across Null, Text, Path, and finite/non-finite Num
+        // so driftsort exercises its non-smallsort paths without panicking.
+        for i in (0..26).rev() {
+            let label = format!("k{:02}", i);
+            list.items.push(Value::str(&label));
+            if i == 13 {
+                list.items.push(Value::Null);
+            }
+            if i == 7 {
+                list.items.push(Value::Path(NodeIndex::new(3)));
+            }
+            if i == 19 {
+                list.items.push(Value::Path(NodeIndex::new(1)));
+            }
+        }
+        for n in [f32::INFINITY, f32::NAN, 10.0, -0.0, 0.0, -5.0, f32::NEG_INFINITY, -f32::NAN] {
+            list.items.push(Value::Num(n));
+        }
+
+        let ordered = list.iter_order();
+        let mut into = Vec::new();
+        list.iter_order_into(&mut into);
+        assert_eq!(ordered.len(), into.len());
+        for (a, b) in ordered.iter().zip(&into) {
+            assert_eq!(alist_key_cmp(a, b), std::cmp::Ordering::Equal);
+        }
+
+        // Verify Null < Text (sorted) < Path (stable order preserved) < Num (total_cmp).
+        assert!(matches!(ordered[0], Value::Null));
+        for i in 0..26 {
+            let expected = format!("k{:02}", i);
+            assert!(matches!(&ordered[1 + i], Value::Text(t) if t.as_str() == expected));
+        }
+        assert!(matches!(ordered[27], Value::Path(p) if p == NodeIndex::new(1)));
+        assert!(matches!(ordered[28], Value::Path(p) if p == NodeIndex::new(3)));
+        let nums: Vec<f32> = ordered[29..].iter().map(|v| match v {
+            Value::Num(n) => *n,
+            other => panic!("expected Num, got {other:?}"),
+        }).collect();
+        assert!(nums[0].is_nan() && nums[0].is_sign_negative());
+        assert_eq!(nums[1], f32::NEG_INFINITY);
+        assert_eq!(nums[2], -5.0);
+        assert_eq!(nums[3].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(nums[4].to_bits(), 0.0f32.to_bits());
+        assert_eq!(nums[5], 10.0);
+        assert_eq!(nums[6], f32::INFINITY);
+        assert!(nums[7].is_nan() && nums[7].is_sign_positive());
+    }
+}
+
+fn alist_key_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    fn rank(v: &Value) -> u8 {
+        match v {
+            Value::Null => 0,
+            Value::Text(_) => 1,
+            Value::Num(_) => 3,
+            _ => 2,
+        }
+    }
+    rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
+        (Value::Text(x), Value::Text(y)) => x.as_str().cmp(y.as_str()),
+        (Value::Num(x), Value::Num(y)) => x.total_cmp(y),
+        _ => std::cmp::Ordering::Equal,
+    })
 }

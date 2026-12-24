@@ -37,6 +37,29 @@
 #if 0xFFFFFFFF == 4294967295 && 0xFF000000 > 0 && 0x1FFFFFFFF > 0xFFFFFFFF
 	world.log << "hex"
 #endif
+#if 0x00000000100000000 == 0 && 0x00000000123456789 == 0x23456789 && 0x00000000FFFFFFFF00000005 == 5
+	world.log << "hex wrap"
+#endif
 	world.log << "[num2text(0xFFFFFFFF, 30)] [num2text(0x1FFFFFFFF, 30)] [num2text(0x123456789, 30)]"
 	world.log << "[num2text(0x0000000012, 30)] [num2text(0x000000011FFFFFFFFF, 30)] [num2text(0xFFFFFFFFFFFFFFFFFF, 30)]"
+	world.log << "[num2text(0x00000000100000000, 30)] [num2text(0x00000000123456789, 30)] [num2text(0x00000001100000000, 30)] [num2text(0x00000001123456789, 30)]"
+	world.log << "[num2text(0x01000001FFFFFFFF, 30)] [num2text(0x0100000100000008, 30)] [num2text(0x0100000100000009, 30)]"
+#undef DM_VERSION
+#if !defined(DM_VERSION) && DM_VERSION == 516
+	world.log << "undef ver [DM_VERSION]"
+#endif
+#pragma compatibility 515
+#if !defined(DM_VERSION) && DM_VERSION == 515
+	world.log << "compat ver [DM_VERSION]"
+#endif
+#define DM_VERSION 999
+#if defined(DM_VERSION) && DM_VERSION == 999
+	world.log << "custom ver [DM_VERSION]"
+#endif
+#pragma compatibility 516
+	world.log << "still custom [DM_VERSION]"
+#undef DM_VERSION
+#if !defined(DM_VERSION) && DM_VERSION == 516
+	world.log << "restored ver [DM_VERSION]"
+#endif
 	del world

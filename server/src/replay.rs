@@ -607,6 +607,13 @@ impl<'a> StateHasher<'a> {
                     None => self.u8(0),
                 }
                 self.str(pr.name.as_ref());
+                match pr.idx {
+                    Some(idx) => {
+                        self.u8(1);
+                        self.u32(idx as u32);
+                    }
+                    None => self.u8(0),
+                }
             }
             Value::External(ext) => {
                 self.u8(11);
@@ -965,7 +972,7 @@ pub fn diff_world_states(a: &Vm, b: &Vm) -> String {
             Value::Icon(id) => format!("icon(#{})", id.0),
             Value::WorldLog => "world.log".into(),
             Value::Global => "global".into(),
-            Value::ProcRef(pr) => format!("proc({:?}:{}:{})", pr.ty, pr.name, pr.global),
+            Value::ProcRef(pr) => format!("proc({:?}:{}:{}:{:?})", pr.ty, pr.name, pr.global, pr.idx),
             Value::External(e) => format!("ext({}:{})", e.0, e.1),
             Value::Pointer(_) => "ptr".into(),
             Value::LazyEmptyList => "lazy_empty_list".into(),

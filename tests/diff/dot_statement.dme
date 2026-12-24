@@ -1,4 +1,30 @@
 // A `.` or `:` between a statement and its block means nothing, and a lone one between declarations is skipped.
+#define GUARD(c, b) if(c): b
+#define DOT_ASSIGN(c) if(c): . = 5
+/
+	datum
+		root_sub
+			var
+				.
+				ra = 1
+				:
+				rb = 2
+/datum/root_sub
+	.
+		var/rc = 3
+	:
+		var/rd = 4
+/datum/sup_base/proc/call_sup(x)
+	return "SUP"
+/datum/sup_base/child/call_sup(x)
+	if(x == 1): return ..()
+	if(x == 2). return ..()
+	return "NONE"
+/proc/helper_p()
+	return 9
+/proc/touch_else(x)
+	if(x):return 1
+	else:return 2
 mob/var/a = 1
 .
 mob
@@ -67,6 +93,46 @@ mob
 	if(x == 4): . = "colon dot"
 	else . . += "!"
 	if(x == 5) . += "?"
+/proc/extended_marks(x)
+	var
+		.
+		a = 1
+		:
+		b = 2
+	. = 0
+	GUARD(x == 1, return 101)
+	GUARD(x == 2, a = 9)
+	DOT_ASSIGN(x == 3)
+	if(x == 4) : \
+		return 104
+	if(x == 5):return 105
+	else : a += 1
+	if(x == 6) . a = 7
+	if(x == 7) .helper_p()
+	if(x == 8).return 108
+	if(x == 9) .proc/helper_p
+	if(x == 9) . as num
+	if(x == 9) . = ispath(.proc/helper_p)
+	:
+	.
+	:
+		. += 10
+	.
+		. += 20
+	: { . += 30 }
+	. { . += 40 }
+	switch(x)
+		.
+		if(2)
+			. += a
+		:
+		if(6)
+			. += a
+		else
+			. += b
+	lbl:.
+		. += 1
+	return .
 /world/New()
 	var/mob/M = new
 	world.log << M.sum()
@@ -75,5 +141,11 @@ mob
 	world.log << "[blocks(1)] [blocks(2)]"
 	for(var/i in 1 to 5)
 		world.log << same_line(i)
+	var/datum/root_sub/rs = new
+	world.log << "[rs.ra] [rs.rb] [rs.rc] [rs.rd]"
+	var/datum/sup_base/child/sc = new
+	world.log << "[sc.call_sup(1)] [sc.call_sup(2)] [sc.call_sup(3)] [touch_else(1)] [touch_else(0)]"
+	for(var/i in 1 to 9)
+		world.log << "[i]:[extended_marks(i)]"
 	del world
 .

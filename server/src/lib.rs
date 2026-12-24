@@ -1211,13 +1211,13 @@ fn resolve_cli_map_overrides(
     let mut out = Vec::with_capacity(raw_maps.len());
     for raw in raw_maps {
         let trimmed = raw.trim();
-        anyhow::ensure!(!trimmed.is_empty(), "--map requires a .dmm file path");
+        anyhow::ensure!(!trimmed.is_empty(), "--map requires a .dmm or .dmp file path");
         let p = Path::new(trimmed);
-        let is_dmm = p
+        let is_map = p
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("dmm"));
-        anyhow::ensure!(is_dmm, "--map file must have a .dmm extension: {trimmed}");
+            .is_some_and(|e| e.eq_ignore_ascii_case("dmm") || e.eq_ignore_ascii_case("dmp"));
+        anyhow::ensure!(is_map, "--map file must have a .dmm or .dmp extension: {trimmed}");
         let resolved = if p.is_absolute() {
             std::path::absolute(p)?
         } else {
@@ -3195,7 +3195,7 @@ secret = "sso-secret"
         let dme_dir = dir.path().join("project");
         std::fs::create_dir_all(&dme_dir).unwrap();
         let m1 = dme_dir.join("station_a.dmm");
-        let m2 = dme_dir.join("station_b.dmm");
+        let m2 = dme_dir.join("station_b.dmp");
         let not_dmm = dme_dir.join("readme.txt");
         std::fs::write(&m1, "// map a\n").unwrap();
         std::fs::write(&m2, "// map b\n").unwrap();

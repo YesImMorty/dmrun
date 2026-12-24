@@ -21,9 +21,120 @@
 	var/scoped = /datum/a/b::f()
 	var/list/both = list(/datum/a/b/f, /datum/a/b/c/f = 2)
 	var/static/shared = /datum/a/b/f
+	var/g_decl = /proc/g
+	var/g_ov = /g
 var/global_ref = /datum/a/b/f
 /proc/default(x = /datum/a/b/f)
 	return "[x]"
+
+// Same-type declaration + override (2 defs and 3 defs) and same-type verb redef.
+/datum/redef/proc/g()
+	world.log << "redef_1 [__PROC__] [callee.proc] [__PROC__ == /datum/redef/proc/g] [__PROC__ == /datum/redef/g]"
+	return "r1"
+/datum/redef/g()
+	world.log << "redef_2 [__PROC__] [callee.proc] [__PROC__ == /datum/redef/proc/g] [__PROC__ == /datum/redef/g]"
+	return "r2([..()])"
+
+/datum/redef3/proc/f()
+	return "r3_1"
+/datum/redef3/f()
+	return "r3_2([..()])"
+/datum/redef3/f()
+	return "r3_3([..()])"
+
+/mob/verb/rv()
+	return "rv1"
+/mob/rv()
+	return "rv2"
+
+// Multiple overrides on a subtype.
+/datum/a/b2/f(x)
+	return "b2_1:[x]"
+/datum/a/b2/f(x)
+	return "b2_2([..()])"
+
+// Builtin override on builtin type.
+/atom/Click()
+	return "aclick"
+
+// Global proc and global verb overrides.
+/proc/g(x)
+	world.log << "g_decl [__PROC__] [callee.proc] [__PROC__ == /proc/g] [__PROC__ == /g]"
+	return "g1:[x]"
+/g(x)
+	world.log << "g_ov [__PROC__] [callee.proc] [__PROC__ == /proc/g] [__PROC__ == /g]"
+	return "g2([..()]):[x]"
+
+/verb/gv()
+	return "gv1"
+/gv()
+	return "gv2"
+
+// Relative override paths in proc bodies and var initializers.
+/datum/rel/proc/f()
+	return "ra"
+/datum/rel/f
+/datum/rel/rb
+	f()
+		return "rb"
+	var/vf = .f
+	var/vg = .g
+	proc/check_rb()
+		world.log << "rel_rb: [.f] [ispath(.f)] [.f == /datum/rel/rb/f] [vf] [vf == /datum/rel/rb/f] [.rc:rd/f] [.rc:rd/f == /datum/rel/rb/rc/rd/f] [.g] [.g == /g] [vg == /g]"
+/datum/rel/rb/rc
+	vf = .f
+	var/vf_rc = .f
+	proc/check_rc()
+		world.log << "rel_rc: [.f] [ispath(.f)] [.f == /datum/rel/rb/f] [vf] [vf == /datum/rel/rb/f] [vf_rc == /datum/rel/rb/f]"
+/datum/rel/rb/rc/rd/f()
+	return "rd"
+/datum/rel/rb/proc/decl_only()
+	return "rdo"
+/datum/rel
+	var/v_bf = .rb/f
+	var/v_bdf = .rb:rd/f
+	var/v_abs_bf = /datum:rb/f
+	var/v_abs_df = /datum:rd/f
+	var/v_bproc = .rb/proc/decl_only
+	proc/check_rel()
+		world.log << "rel_a: [.rb/f]([.rb/f == /datum/rel/rb/f]) [.rb:rd/f]([.rb:rd/f == /datum/rel/rb/rc/rd/f]) [/datum:rb/f]([/datum:rb/f == /datum/rel/rb/f]) [/datum:rd/f]([/datum:rd/f == /datum/rel/rb/rc/rd/f]) [.rb/proc/decl_only]([.rb/proc/decl_only == /datum/rel/rb/proc/decl_only])"
+		world.log << "rel_v: [v_bf]([v_bf == /datum/rel/rb/f]) [v_bdf]([v_bdf == /datum/rel/rb/rc/rd/f]) [v_abs_bf]([v_abs_bf == /datum/rel/rb/f]) [v_abs_df]([v_abs_df == /datum/rel/rb/rc/rd/f]) [v_bproc]([v_bproc == /datum/rel/rb/proc/decl_only])"
+
+/datum/walk/proc/w()
+	return "w0"
+/datum/walk/p/w()
+	return "wp"
+/datum/walk/p/q/w
+/datum/walk/p/q/r
+	proc/check_w()
+		world.log << "walk_w: [.w] [ispath(.w)] [.w == /datum/walk/p/q/w]"
+
+// Verb/proc set metadata inheritance via proc_var.
+/mob/verb/mv()
+	set name = "MobName"
+	set desc = "MobDesc"
+	set category = "Cat"
+	return "m1"
+/mob/kid/mv()
+	return "m2"
+/mob/kid/grand/mv()
+	set desc = "GrandDesc"
+	return "m3"
+
+/proc/gmeta()
+	set name = "GName"
+	set desc = "GDesc"
+	return 1
+/gmeta()
+	return 2
+
+// Overriding proc defined before subtype at the same path.
+/datum/c1/proc/sub()
+	return "base"
+/datum/c1/sub/sub()
+	return "ov"
+/datum/c1/sub/sub
+
 /world/New()
 	var/datum/a/b/c/d/D = new
 	world.log << "[/datum/a/b/f] [/datum/a/b::f()] [/datum/a/b/c/d::f()] [/datum/a/proc/f] [/datum/a::f()]"
@@ -40,4 +151,54 @@ var/global_ref = /datum/a/b/f
 		if(/datum/a/b/f)
 			world.log << "case"
 	D.trace()
+
+	// Same-type decl+override & multi-override
+	var/datum/redef/R = new
+	world.log << "redef_disp: [/datum/redef/proc/g] [/datum/redef/g] [/datum/redef::g()]"
+	world.log << "redef_eq: [/datum/redef/g == /datum/redef/proc/g] [/datum/redef/g == /datum/redef::g()] [/datum/redef/proc/g == /datum/redef::g()]"
+	world.log << "redef_call: [call(R, /datum/redef/proc/g)()] [call(R, /datum/redef/g)()] [call(R, /datum/redef::g())()]"
+	world.log << "redef_call0: [call(/datum/redef/proc/g)()] [call(null, /datum/redef/g)()]"
+	world.log << "redef_ref: [ref(/datum/redef/proc/g) == ref(/datum/redef/g)] [locate(ref(/datum/redef/proc/g)) == /datum/redef/proc/g] [locate(ref(/datum/redef/g)) == /datum/redef/g]"
+	world.log << "redef_t2p: [text2path("/datum/redef/proc/g") == /datum/redef/proc/g] [text2path("/datum/redef/proc/g") == /datum/redef/g] [isnull(text2path("/datum/redef/g"))]"
+	var/datum/redef3/R3 = new
+	world.log << "redef3_eq: [/datum/redef3/proc/f == /datum/redef3/f] [/datum/redef3/f == /datum/redef3::f()] [/datum/redef3/proc/f == /datum/redef3::f()]"
+	world.log << "redef3_call: [call(R3, /datum/redef3/proc/f)()] [call(R3, /datum/redef3/f)()] [call(R3, /datum/redef3::f())()]"
+	var/mob/M = new
+	world.log << "mob_rv: [/mob/verb/rv] [/mob/rv] [/mob::rv()] [/mob/rv == /mob/verb/rv] [/mob/rv == /mob::rv()]"
+	world.log << "mob_rv_call: [call(M, /mob/verb/rv)()] [call(M, /mob/rv)()] [call(M, /mob::rv())()]"
+	var/datum/a/b2/B2 = new
+	world.log << "b2: [/datum/a/b2/f] [/datum/a/b2::f()] [/datum/a/b2/f == /datum/a/b2::f()]"
+	world.log << "b2_call: [call(B2, /datum/a/b2/f)(1)] [call(B2, /datum/a/b2::f())(1)]"
+	world.log << "atom_click: [/atom/Click] [/atom::Click()] [/atom/Click == /atom::Click()]"
+
+	// Global proc and global verb overrides
+	world.log << "glob: [/proc/g] [/g] [/proc/g == /g] [H.g_decl == /proc/g] [H.g_ov == /g] [H.g_decl == H.g_ov]"
+	world.log << "glob_call: [g(1)] [call(/proc/g)(2)] [call(/g)(3)] [call(null, /g)(4)] [call(D, /g)(5)]"
+	world.log << "glob_misc: [json_encode(list(/proc/g, /g))] [text2path("/proc/g") == /proc/g] [isnull(text2path("/g"))] [(/proc/g in typesof(/proc))] [(/g in typesof(/proc))]"
+	world.log << "glob_ref: [ref(/proc/g) == ref(/g)] [locate(ref(/proc/g)) == /proc/g] [locate(ref(/g)) == /g]"
+	world.log << "gverb: [/verb/gv] [/gv] [/verb/gv == /gv] [call(/verb/gv)()] [call(/gv)()]"
+
+	// Relative override paths
+	var/datum/rel/RA = new
+	var/datum/rel/rb/RB = new
+	var/datum/rel/rb/rc/RC = new
+	var/datum/walk/p/q/r/WR = new
+	RA.check_rel()
+	RB.check_rb()
+	RC.check_rc()
+	WR.check_w()
+
+	// proc_var metadata inheritance
+	var/p1 = /mob/verb/mv
+	var/p2 = /mob/kid/mv
+	var/p3 = /mob/kid/grand/mv
+	world.log << "p1: [p1:name]|[p1:desc]|[p1:category]|[p1:type]|[istext(p1:type)]"
+	world.log << "p2: [p2:name]|[p2:desc]|[p2:category]|[p2:type]|[istext(p2:type)]"
+	world.log << "p3: [p3:name]|[p3:desc]|[p3:category]|[p3:type]|[istext(p3:type)]"
+	var/gm1 = /proc/gmeta
+	var/gm2 = /gmeta
+	world.log << "gmeta: [gm1:name]|[gm1:desc]|[gm1:type] / [gm2:name]|[gm2:desc]|[gm2:type]"
+
+	// Proc-before-type clash
+	world.log << "clash: [/datum/c1/sub/sub] [ispath(/datum/c1/sub/sub)] [/datum/c1/sub/sub == /datum/c1/sub::sub()]"
 	del world

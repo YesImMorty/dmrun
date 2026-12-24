@@ -1668,7 +1668,8 @@ fn inspect_block(
             | Statement::DoWhile { block, .. }
             | Statement::ForInfinite { block }
             | Statement::Spawn { block, .. }
-            | Statement::Label { block, .. } => {
+            | Statement::Label { block, .. }
+            | Statement::Block(block) => {
                 inspect_block(block, file, max_line, locals);
             }
             Statement::If { arms, else_arm } => {
@@ -1682,17 +1683,37 @@ fn inspect_block(
                     inspect_block(else_block, file, max_line, locals);
                 }
             }
-            Statement::ForLoop { init, block, .. } => {
+            Statement::ForLoop { init, inc, block, .. } => {
                 if let Some(init_stmt) = init.as_deref() {
-                    if let Statement::Var(v) = init_stmt {
-                        locals.push(LocalVarInfo {
-                            name: v.name.as_str().to_owned(),
-                            type_path: v.var_type.type_path.to_vec(),
-                            location: stmt.location,
-                            is_param: false,
-                            input_type: None,
-                        });
+                    match init_stmt {
+                        Statement::Var(v) => {
+                            locals.push(LocalVarInfo {
+                                name: v.name.as_str().to_owned(),
+                                type_path: v.var_type.type_path.to_vec(),
+                                location: stmt.location,
+                                is_param: false,
+                                input_type: None,
+                            });
+                        }
+                        Statement::Vars(vs) => {
+                            for v in vs.iter() {
+                                locals.push(LocalVarInfo {
+                                    name: v.name.as_str().to_owned(),
+                                    type_path: v.var_type.type_path.to_vec(),
+                                    location: stmt.location,
+                                    is_param: false,
+                                    input_type: None,
+                                });
+                            }
+                        }
+                        Statement::Block(init_block) => {
+                            inspect_block(init_block, file, max_line, locals);
+                        }
+                        _ => {}
                     }
+                }
+                if let Some(Statement::Block(inc_block)) = inc.as_deref() {
+                    inspect_block(inc_block, file, max_line, locals);
                 }
                 inspect_block(block, file, max_line, locals);
             }

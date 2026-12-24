@@ -173,10 +173,13 @@ impl<'a> Menu<'a> {
                 .ranges
                 .entry(scope)
                 .or_insert_with(|| {
-                    let (rx, ry) = distance
-                        .map(|d| (d.clamp(0, 30), d.clamp(0, 30)))
-                        .unwrap_or_else(|| vm.world_view_extent());
-                    vm.atoms_in_view(self.mob, QueryBox::around(rx, ry), false, others, sight).into_iter().collect()
+                    let area = distance
+                        .map(|d| {
+                            let d = d.clamp(-1, QueryBox::MAX_SIDE);
+                            QueryBox::sized(2 * d + 1, 2 * d + 1)
+                        })
+                        .unwrap_or_else(|| vm.default_query_box(None));
+                    vm.atoms_in_view(self.mob, area, false, others, sight).into_iter().collect()
                 })
                 .contains(&id),
             Scope::Unsupported => false,

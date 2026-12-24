@@ -175,8 +175,75 @@ fn elif_conditions_can_call_macros() {
     assert!(tree.root().get_value("one").is_some());
     assert!(tree.root().get_value("zero").is_none() && tree.root().get_value("other").is_none());
 
-    let (ctx, _, _, _) = compile_files("elif_macro_open", &[("main.dme", "#define SAME(x) x\n#if 0\n#elif SAME(1\n#endif\n")]);
-    assert_ne!(error_count(&ctx), 0);
+    // Unclosed macro calls (including line-continued #endif) report clean errors without panicking.
+    for bad in [
+        "#define SAME(x) x\n#if 0\n#elif SAME(1\n#endif\n",
+        "#define F(x) x\n#if 0\n#elif F(1 \\\n#endif\n",
+        "#define F(x) x\n#if 1\n#if 0\n#elif F(1 \\\n#endif\n#endif\n",
+        "#define F(x) x\n#if F(1 \\\n#endif\n",
+        "#define F(x) x\n#if 0\n#elif F(1 \\\n#endif)\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("elif_macro_open", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad:?}");
+    }
+
+    // Skipped #elif branches after an already-taken branch must not expand macros or evaluate conditions.
+    let (ctx, tree, _, _) = compile_files("elif_skipped_after_taken", &[("main.dme", r#"
+#define F(x) x
+#ifndef UNDEF_M
+/var/ok_ifndef = 1
+#elif UNDEF_M >= 2
+/var/bad_ifndef = 1
+#endif
+#if 1
+/var/ok_arity = 1
+#elif F(1, 2)
+/var/bad_arity = 1
+#endif
+#if 1
+/var/ok_unclosed = 1
+#elif F(1
+/var/bad_unclosed = 1
+#endif
+#if 1
+/var/ok_undef_call = 1
+#elif NO_SUCH_MACRO(1)
+/var/bad_undef_call = 1
+#endif
+#if 1
+/var/ok_syntax = 1
+#elif 1 + + *
+/var/bad_syntax = 1
+#endif
+#if 0
+#elif 1
+/var/ok_chain = 1
+#elif 0
+/var/bad_chain1 = 1
+#elif F(1, 2)
+/var/bad_chain2 = 1
+#endif
+#if 1
+/var/ok_cont = 1
+#elif 1 \
+	+ UNDEF_M /* multi
+#endif
+*/ + F(1, 2)
+/var/bad_cont = 1
+#endif
+#if 1
+/var/ok_empty = 1
+#elif
+/var/bad_empty = 1
+#endif
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    for ok in ["ok_ifndef", "ok_arity", "ok_unclosed", "ok_undef_call", "ok_syntax", "ok_chain", "ok_cont", "ok_empty"] {
+        assert!(tree.root().get_value(ok).is_some(), "missing {ok}");
+    }
+    for bad in ["bad_ifndef", "bad_arity", "bad_unclosed", "bad_undef_call", "bad_syntax", "bad_chain1", "bad_chain2", "bad_cont", "bad_empty"] {
+        assert!(tree.root().get_value(bad).is_none(), "unexpected {bad}");
+    }
 }
 
 #[test]
@@ -215,18 +282,61 @@ var/const/in_sub = 0
 #[test]
 fn include_names_may_have_brackets_and_dmp_is_a_map() {
     let (ctx, tree, _, _) = compile_files("include_brackets", &[
-        ("main.dme", "#include \"[0.01]Roll.dm\"\n#include \"d[1]/a[2][b.dm].dm\"\n#include \"map.dmp\"\n/proc/last()\n"),
+        ("main.dme", concat!(
+            "#include \"[0.01]Roll.dm\"\n",
+            "#include \"d[1]/a[2][b.dm].dm\"\n",
+            "#include \"a[b]].dm\"\n",
+            "#include \"a[[b]]].dm\"\n",
+            "#include \"a]b[c].dm\"\n",
+            "#include \"dir\\[a[b].dm\"\n",
+            "#include \"dir\\\\[a].dm\"\n",
+            "#include \"[a]\\\nb.dm\"\n",
+            "#include \"[a]\\\r\n  c.dm\"\n",
+            "#include \"a\\\n[d].dm\"\n",
+            "#include \"a[b\\]c].dm\"\n",
+            "#include \"a[b\\[c].dm\"\n",
+            "#include \"dir\\n[a].dm\"\n",
+            "#include \"map.dmp\"\n",
+            "/proc/last()\n",
+        )),
         ("[0.01]Roll.dm", "/proc/rolled()\n"),
         ("d[1]/a[2][b.dm].dm", "/proc/nested()\n"),
+        ("a[b]].dm", "/proc/extra_close()\n"),
+        ("a[[b]]].dm", "/proc/nested_extra_close()\n"),
+        ("a]b[c].dm", "/proc/leading_close()\n"),
+        ("dir/[a[b].dm", "/proc/sep_escaped_open()\n"),
+        ("dir/[a].dm", "/proc/double_sep()\n"),
+        ("[a]b.dm", "/proc/cont_lf()\n"),
+        ("[a]c.dm", "/proc/cont_crlf()\n"),
+        ("a[d].dm", "/proc/cont_before()\n"),
+        ("a[b/]c].dm", "/proc/escaped_close_inside()\n"),
+        ("a[b/[c].dm", "/proc/escaped_open_inside()\n"),
+        ("dir/n[a].dm", "/proc/sep_before_n()\n"),
         ("map.dmp", ""),
     ]);
     assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
-    for name in ["rolled", "nested", "last"] {
+    for name in [
+        "rolled", "nested", "extra_close", "nested_extra_close", "leading_close",
+        "sep_escaped_open", "double_sep", "cont_lf", "cont_crlf", "cont_before",
+        "escaped_close_inside", "escaped_open_inside", "sep_before_n", "last",
+    ] {
         assert!(tree.root().get_proc(name).is_some(), "{name}");
     }
 
-    let (ctx, _, _, _) = compile_files("include_open_bracket", &[("main.dme", "#include \"[Roll.dm\"\n"), ("[Roll.dm", "/proc/rolled()\n")]);
-    assert_ne!(error_count(&ctx), 0);
+    for (src, file) in [
+        ("#include \"[Roll.dm\"\n", "[Roll.dm"),
+        ("#include \"]a[.dm\"\n", "]a[.dm"),
+        ("#include \"][][.dm\"\n", "][][.dm"),
+        ("#include \"a]b[c]d[e.dm\"\n", "a]b[c]d[e.dm"),
+        ("#include \"a[[b].dm\"\n", "a[[b].dm"),
+        ("#include \"dir/[a\\].dm\"\n", "dir/[a/].dm"),
+        ("#include \"dir\\\\[a.dm\"\n", "dir/[a.dm"),
+        ("#include \"a[[b\\]].dm\"\n", "a[[b/]].dm"),
+        ("#include \"[a\\\nb].dm\"\n", "[ab].dm"),
+    ] {
+        let (ctx, _, _, _) = compile_files("include_open_bracket", &[("main.dme", src), (file, "/proc/rolled()\n")]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {src:?}");
+    }
 }
 
 #[test]
@@ -274,8 +384,9 @@ fn conditions_know_the_built_in_constants() {
 #ifndef NORTH
 /var/undefined = 1
 #endif
-#if 0xFF000000 > 0 && 0x1FFFFFFFF > 0xFFFFFFFF
+#if 0xFF000000 > 0 && 0x1FFFFFFFF > 0xFFFFFFFF && 0x00000000100000000 == 0 && 0x00000000123456789 == 0x23456789 && 0x00000000FFFFFFFF00000005 == 5
 /var/const/hex = 0x123456789
+/var/const/hex_f64 = 0x01000001FFFFFFFF
 #endif
 "#)]);
     assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
@@ -283,6 +394,43 @@ fn conditions_know_the_built_in_constants() {
         assert!(tree.root().get_value(name).is_some(), "{name}");
     }
     assert_eq!(tree.root().get_value("hex").unwrap().constant, Some(Constant::Float(1_311_768_499_227_459_584.0)));
+    assert_eq!(tree.root().get_value("hex_f64").unwrap().constant, Some(Constant::Float(72_057_602_627_862_528.0)));
+
+    // `#undef DM_VERSION` and `#define DM_VERSION` must emit 0 warnings and keep `#pragma compatibility` working.
+    let (ctx, tree, _, _) = compile_files("dm_version_lifecycle", &[("main.dme", r#"
+#undef DM_VERSION
+#ifndef DM_VERSION
+#if DM_VERSION == 516
+/var/const/after_undef = DM_VERSION
+#endif
+#endif
+#pragma compatibility 515
+#ifndef DM_VERSION
+#if DM_VERSION == 515
+/var/const/compat_515 = DM_VERSION
+#endif
+#endif
+#define DM_VERSION 999
+#ifdef DM_VERSION
+#if DM_VERSION == 999
+/var/const/user_def = DM_VERSION
+#endif
+#endif
+#pragma compatibility 516
+/var/const/still_user = DM_VERSION
+#undef DM_VERSION
+#ifndef DM_VERSION
+#if DM_VERSION == 516
+/var/const/restored = DM_VERSION
+#endif
+#endif
+"#)]);
+    assert!(ctx.errors().is_empty(), "expected 0 errors and 0 warnings, got: {:?}", &*ctx.errors());
+    assert_eq!(tree.root().get_value("after_undef").unwrap().constant, Some(Constant::Float(516.0)));
+    assert_eq!(tree.root().get_value("compat_515").unwrap().constant, Some(Constant::Float(515.0)));
+    assert_eq!(tree.root().get_value("user_def").unwrap().constant, Some(Constant::Float(999.0)));
+    assert_eq!(tree.root().get_value("still_user").unwrap().constant, Some(Constant::Float(999.0)));
+    assert_eq!(tree.root().get_value("restored").unwrap().constant, Some(Constant::Float(516.0)));
 }
 
 #[test]
@@ -487,10 +635,30 @@ var/const/neg_pow = -2 ** 2
 
 #[test]
 fn a_ternary_may_omit_its_else_before_a_boundary() {
-    for body in ["return (x ? 1 :)", "x = \"[x ? 1 :]\"", "x = list(x ? 1 :, x ? 2 :)", "x = x ? 1 :", "if(x) {x = x ? 1 :}", "x = x[x ? 1 :]"] {
+    for body in [
+        "return (x ? 1 :)",
+        "x = \"[x ? 1 :]\"",
+        "x = list(x ? 1 :, x ? 2 :)",
+        "x = x ? 1 :",
+        "if(x) {x = x ? 1 :}",
+        "if(1) { . = x ? 1 :;; }",
+        ". = x ? 1 :;;",
+        "x = x[x ? 1 :]",
+    ] {
         let source = format!("/proc/test(x)\n\t{body}\n");
         let (ctx, _, _, _) = compile_files("empty_else", &[("main.dme", &source)]);
         assert_eq!(error_count(&ctx), 0, "{body}: {:?}", &*ctx.errors());
+    }
+    // Trailing `;` at EOF (both with and without newline) and semicolon-terminated macros.
+    for source in [
+        "/proc/f(x)\n\t. = x ? 1 :;",
+        "/proc/f(x)\n\t. = x ? 1 :;\n",
+        "var/ga = 0 ? 1 :;",
+        "var/ga = 0 ? 1 :;\n",
+        "#define M(x) . = x ? 1 :;\n/proc/f(x)\n\tM(x);\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("empty_else_eof", &[("main.dme", source)]);
+        assert_eq!(error_count(&ctx), 0, "{source}: {:?}", &*ctx.errors());
     }
     for body in ["x = x ? 1 :\n\treturn x", "x = x ? 1 :; return x", "x = (x ? : 1)"] {
         let source = format!("/proc/test(x)\n\t{body}\n");
@@ -553,8 +721,56 @@ fn var_lists_reset_the_type_after_each_comma() {
         ("obj".into(), true, false), ("".into(), false, false),
     ]);
 
-    let (ctx, _, _, _) = compile_files("var_list_slash", &[("main.dme", "/proc/a()\n\tvar/x, /list/y\n")]);
+    for bad in [
+        "/proc/a()\n\tvar/x, /list/y\n",
+        "/proc/a()\n\tvar/x, /datum/y\n",
+        "/proc/a()\n\tvar/x, /var = 2\n",
+        "/proc/a()\n\tvar/x, /var b = 2\n",
+        "/proc/a()\n\tvar/x, /var/ = 2\n",
+        // Commas inside `var` / `var/<prefix>` blocks are rejected by BYOND.
+        "/datum/d\n\tvar/tmp\n\t\ta = 1, b = 2\n",
+        "/datum/d\n\tvar\n\t\ta = 1, b = 2\n",
+        "/datum/d\n\tvar { a = 1, b = 2 }\n",
+        "/mob/var/tmp\n\ta = 1, b = 2\n",
+        "/proc/f()\n\tvar/static\n\t\ta = 1, b = 2\n",
+        "/proc/f()\n\tvar\n\t\ta = 1, b = 2\n",
+        "/proc/f()\n\tvar { a = 1, b = 2 }\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("var_list_bad", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad}");
+    }
+
+    // Optional `/var/...` after `,` works in global, datum (declares global), and proc (declares global) scopes.
+    let (ctx, tree, _, _) = compile_files("var_list_slash_var", &[("main.dme", r#"
+var/ga = 1, /var/list/gb = list(2), gc = 3
+/datum/d
+	var/da = 1, /var/list/g_datum = list(2), dc = 3
+/proc/f()
+	var/pa = 1, /var/list/g_proc = list(2)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert_eq!(shape(&tree.root().get_var_declaration("gb").unwrap().var_type), ("list".into(), false, false));
+    assert_eq!(shape(&tree.root().get_var_declaration("g_datum").unwrap().var_type), ("list".into(), false, false));
+    assert_eq!(shape(&tree.root().get_var_declaration("g_proc").unwrap().var_type), ("list".into(), false, false));
+    let d = tree.expect("/datum/d");
+    assert!(d.get_var_declaration("da").is_some());
+    assert!(d.get_var_declaration("dc").is_some());
+    assert!(d.get_var_declaration("g_datum").is_none());
+
+    // Malformed `, var` must not inject a synthetic `<error>` var into the tree or proc locals.
+    let (ctx, tree, _, _) = compile_files("var_list_malformed_member", &[("main.dme", "/datum/d\n\tvar/a = 1, var = 2\n")]);
     assert_ne!(error_count(&ctx), 0);
+    assert!(tree.expect("/datum/d").get_var_declaration("<error>").is_none());
+
+    let (ctx, tree, _, _) = compile_files("var_list_malformed_local", &[("main.dme", "/proc/f()\n\tvar/a = 1, var = 2\n")]);
+    assert_ne!(error_count(&ctx), 0);
+    let f_proc = tree.root().get_proc("f").unwrap();
+    let f_code = f_proc.code.as_ref().unwrap();
+    match &f_code[0].elem {
+        Statement::Var(v) => assert_eq!(v.name.as_str(), "a"),
+        Statement::Vars(vs) => assert!(vs.iter().all(|v| v.name.as_str() != "<error>")),
+        other => panic!("unexpected stmt: {other:?}"),
+    }
 }
 
 #[test]
@@ -651,7 +867,7 @@ fn a_dot_and_a_name_is_a_relative_path() {
         _ => "operator".to_owned(),
     };
     assert_eq!([path(0), path(1), path(2)], ["/mob/frozen", "/mob/frozen/deep/proc/test", "/mob/proc/foo"]);
-    assert_eq!([path(3), path(4), path(5)], ["/mob/frozen/proc/foo", ".", "operator"]);
+    assert_eq!([path(3), path(4), path(5)], ["/mob/frozen/foo", ".", "operator"]);
 }
 
 #[test]
@@ -862,19 +1078,83 @@ var/const/sprite = 'Icons\Ship.dmi'
 }
 
 #[test]
-fn for_slot_blocks_take_only_expressions() {
-    let source = |init: &str, step: &str| format!("/proc/f()\n\tvar/i\n\tvar/j\n\tfor({init},i<4,{step})\n\t\ti += 0\n");
-    for (init, step) in [("i=0", "{i++;j+=3}"), ("i=0", "{i++;}"), ("{i=1;j=2}", "i++"), ("i=0", "{\n\ti++\n\tj++}")] {
-        let (ctx, tree, _, _) = compile_files("for_block", &[("main.dme", &source(init, step))]);
-        assert_eq!(error_count(&ctx), 0, "{init} {step}: {:?}", &*ctx.errors());
+fn for_slot_blocks_accept_non_block_statements_and_braced_conditions() {
+    let source = |init: &str, cond: &str, step: &str| format!(
+        "/proc/g(a, b)\n\treturn a + b\n/proc/f()\n\tvar/i\n\tvar/j\n\touter:\n\t\tfor({init},{cond},{step})\n\t\t\ti += 0\n\tdone:\n"
+    );
+    for (init, cond, step) in [
+        ("i=0", "i<4", "{i++;j+=3}"),
+        ("i=0", "i<4", "{i++;}"),
+        ("{i=1;j=2}", "i<4", "i++"),
+        ("i=0", "i<4", "{\n\ti++\n\tj++}"),
+        ("i=0", "i<4", "{i++ j++}"),
+        ("i=0", "i<4", "{g(1,\n2) j++}"),
+        ("{var/a=0; var/b=10}", "{a < 4}", "{a++; b++}"),
+        ("{var/a=0; var/b=10}", "{a < 4;}", "{var/k = 2 a++ b += k}"),
+        ("i=0", "{}", "{i++; break}"),
+        ("i=0", "{;}", "{i++; break outer}"),
+        ("i=0", "i<4", "{i++; continue outer}"),
+        ("i=0", "i<4", "{goto done}"),
+        ("i=0", "i<4", "{goto skip; j++; skip: i++}"),
+        ("i=0", "i<4", "{lbl: i++}"),
+        ("{del(i); i=0}", "i<4", "{del i; i++}"),
+        ("{set name = \"x\"; i=0}", "i<4", "{CRASH(\"boom\"); i++}"),
+        ("{throw 1}", "i<4", "{return 42}"),
+    ] {
+        let (ctx, tree, _, _) = compile_files("for_block_ok", &[("main.dme", &source(init, cond, step))]);
+        assert_eq!(error_count(&ctx), 0, "{init} | {cond} | {step}: {:?}", &*ctx.errors());
         let proc = tree.root().get_proc("f").unwrap();
         assert!(matches!(&proc.code.as_ref().unwrap()[2].elem,
-            Statement::ForLoop { init: Some(_), test: Some(_), inc: Some(_), block } if block.len() == 1), "{init} {step}");
+            Statement::Label { block, .. } if matches!(&block[0].elem, Statement::ForLoop { .. })),
+            "{init} | {cond} | {step}");
     }
-    for (init, step) in [("i=0", "{i++,j++}"), ("i=0", "{i++ j++}"), ("i=0", "{i++"), ("i=0", "{if(i) j++}"), ("i=0", "{i++;break}"), ("i=0", "i++;j++")] {
-        let (ctx, _, _, _) = compile_files("bad_for_block", &[("main.dme", &source(init, step))]);
-        assert_ne!(error_count(&ctx), 0, "{init} {step}");
+    // Verify `del` and `CRASH` parse as dedicated statements, not `Term::Call`, and `lbl: i++` as `Statement::Label`.
+    let (ctx, tree, _, _) = compile_files("for_block_ast", &[("main.dme", r#"
+/proc/f()
+	for(var/i = 0, i < 2, {del(i); CRASH("boom"); lbl: i++})
+		i += 0
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "{:?}", &*ctx.errors());
+    let f_proc = tree.root().get_proc("f").unwrap();
+    let Statement::ForLoop { inc: Some(inc), .. } = &f_proc.code.as_ref().unwrap()[0].elem else {
+        panic!("expected ForLoop");
+    };
+    let Statement::Block(stmts) = inc.as_ref() else { panic!("expected Block in inc, got {inc:?}") };
+    assert!(matches!(stmts[0].elem, Statement::Del(_)), "{:?}", stmts[0]);
+    assert!(matches!(stmts[1].elem, Statement::Crash(Some(_))), "{:?}", stmts[1]);
+    assert!(matches!(stmts[2].elem, Statement::Label { ref name, .. } if name == "lbl"), "{:?}", stmts[2]);
+
+    // Disallowed forms inside braced slots and 1-clause `for({ ... })`.
+    for (init, cond, step) in [
+        ("i=0", "i<4", "{i++,j++}"),
+        ("{var/a=0, b=1}", "a<4", "a++"),
+        ("i=0", "i<4", "{i++"),
+        ("i=0", "i<4", "{if(i) j++}"),
+        ("i=0", "i<4", "{for(var/k in 1 to 1) j++}"),
+        ("i=0", "i<4", "{while(0) j++}"),
+        ("i=0", "i<4", "{do j++ while(0)}"),
+        ("i=0", "i<4", "{switch(i) { if(0) j++ }}"),
+        ("i=0", "i<4", "{spawn(0) j++}"),
+        ("i=0", "i<4", "{try { j++ } catch {}}"),
+        ("i=0", "i<4", "{{j++}}"),
+        ("i=0", "{j++; i<4}", "i++"),
+        ("i=0", "i<4", "i++;j++"),
+    ] {
+        let (ctx, _, _, _) = compile_files("bad_for_block", &[("main.dme", &source(init, cond, step))]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {init} | {cond} | {step}");
     }
+    let (ctx, _, _, _) = compile_files("bad_for_1clause", &[("main.dme", "/proc/f()\n\tvar/i\n\tfor({i=1; i<3})\n\t\tbreak\n")]);
+    assert_ne!(error_count(&ctx), 0, "1-clause for({{...}}) must fail");
+    // Error recovery inside braced slot should not cascade into subsequent statements.
+    let (ctx, tree, _, _) = compile_files("for_slot_recovery", &[("main.dme", r#"
+/proc/f()
+	var/i = 0
+	for(i = 0, i < 2, {if(i) i++})
+		i++
+	return i
+"#)]);
+    assert_eq!(error_count(&ctx), 1, "errors: {:?}", &*ctx.errors());
+    assert!(matches!(tree.root().get_proc("f").unwrap().code.as_ref().unwrap().last().unwrap().elem, Statement::Return(Some(_))));
 }
 
 #[test]
@@ -1089,6 +1369,124 @@ fn a_dot_or_colon_before_a_block_is_skipped() {
         let (ctx, _, _, _) = compile_files("bad_block_mark", &[("main.dme", &source(mark))]);
         assert_ne!(error_count(&ctx), 0, "{mark}");
     }
+
+    // PR #54 regression cases: macros, backslash continuations, touching keywords,
+    // `.proc/`/`.verb/` prefabs, `. to`/`. as`, `..()`, standalone `.`/`:` lines/blocks,
+    // var-block separators, declaration block headers, and `lbl:.`.
+    let (ctx, tree, _, _) = compile_files("block_mark_extended", &[("main.dme", r#"
+#define GUARD(c, b) if(c): b
+#define DOT_MACRO(x) if(x): . = 5
+/
+	datum
+		sub1
+			var
+				.
+				a = 1
+				:
+				b = 2
+/datum/sub1
+	.
+		var/c = 3
+	:
+		var/d = 4
+	/
+		datum/sub2
+			var/e = 5
+/proc/foo()
+	return 1
+/verb/vfoo()
+	return 1
+/proc/g()
+	return 2
+/datum/base/proc/sup(x)
+	return "SUP"
+/datum/base/child/sup(x)
+	if(x): ..()
+	if(x). ..()
+/proc/edge_cases(x)
+	var
+		.
+		a = 1
+		:
+		b = 2
+	GUARD(x, return 1)
+	GUARD(x, a = 9)
+	DOT_MACRO(x)
+	if(x) : \
+		return 1
+	if(x): \
+		a = 9
+	if(x):return 1
+	else:return 2
+	if(x):break
+	if(x):continue
+	if(x):goto done
+	if(x):set name = "a"
+	if(x) .proc/foo == /proc/foo
+	if(x) .verb/vfoo
+	if(x) . to 5
+	if(x) . as num
+	if(x) .g()
+	if(x).return 7
+	if(x) . a = 7
+	:
+	.
+	:
+		. += 1
+	.
+		. += 2
+	: { . += 3 }
+	. { . += 4 }
+	switch(x)
+		.
+		if(1)
+			return 1
+		:
+		else
+			return 2
+	lbl:.
+		return 42
+	done:
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert!(tree.expect("/datum/sub1").get_var_declaration("a").is_some());
+    assert!(tree.expect("/datum/sub1").get_var_declaration("c").is_some());
+    assert!(tree.expect("/datum/sub1").get_var_declaration("d").is_some());
+    assert!(tree.expect("/datum/sub2").get_var_declaration("e").is_some());
+    // Verify `if(x) .proc/foo == /proc/foo` parsed `.proc/foo` as Term::Prefab, not BinaryOp::Div.
+    let edge_proc = tree.root().get_proc("edge_cases").unwrap();
+    let edge = edge_proc.code.as_ref().unwrap();
+    let has_dot_proc_prefab = edge.iter().any(|s| match &s.elem {
+        Statement::If { arms, .. } => match &arms[0].1.first().map(|st| &st.elem) {
+            Some(Statement::Expr(expr)) => matches!(&**expr, Expression::BinaryOp { op: BinaryOp::Eq, lhs, .. }
+                if matches!(lhs.as_term(), Some(Term::Prefab(p)) if p.path.first().map(|(_, name)| name.as_str()) == Some("proc"))),
+            _ => false,
+        },
+        _ => false,
+    });
+    assert!(has_dot_proc_prefab, "expected `.proc/foo` to parse as Term::Prefab");
+
+    // Rejected declaration separator pairs and over-accepted `skip_block_mark()` forms.
+    for bad in [
+        "/ /\n",
+        ". /\n",
+        ": /\n",
+        "/proc/f(x)\n\tif(x) : lbl\n\t\treturn 1\n",
+        "/proc/f(x)\n\tif(x) : lbl:\n\t\t. += 1\n",
+        "/proc/f(x)\n\tif(x) . lbl:\n\t\t. += 1\n",
+        "/proc/f(x)\n\tvar/a = 1\n\tif(x) .a = 7\n",
+        "#define M(x) if(x) .a = 7\n/proc/f(x)\n\tvar/a = 1\n\tM(x)\n",
+        "/proc/f(x)\n\tif(x): spawn(0) return 1\n",
+        "/proc/f(x)\n\tif(x). spawn(0) return 1\n",
+        "/proc/f(x)\n\tif(x): throw 1\n",
+        "/proc/f(x)\n\tif(x). throw 1\n",
+        "/proc/f(x)\n\tif(x): set name = \"a\"\n",
+        "/proc/f(x)\n\tif(x). set name = \"a\"\n",
+        "/proc/f()\n\ttry . catch return 1\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("bad_dot_colon", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad}");
+    }
 }
 
 #[test]
@@ -1153,11 +1551,123 @@ fn label_colon_can_lead_touch_a_brace_or_follow_a_jump_target() {
     }).collect();
     assert_eq!(labels, [("lead", 0), ("both", 0), ("block", 1), ("tight", 1)]);
 
-    for line in [": b\n\tgoto b", ":a()", "goto :a", "goto a()", "goto()"] {
+    for line in [
+        ": b\n\tgoto b",
+        ":a()",
+        "goto :a",
+        "goto a()",
+        "goto()",
+        "goto (a):",
+        "goto ((a):)",
+        "goto a :",
+        "goto (a :)",
+        "break :a",
+        "continue :a",
+        "break(1)",
+        "continue(1)",
+        "break()",
+        "continue()",
+        "break a()",
+        "continue a()",
+        "break (a):",
+        "break a :",
+        "continue (a):",
+        "continue a :",
+        ":else\n\t\treturn 1",
+        ":if(1) return 1",
+        ":for(var/i in 1 to 1) return 1",
+        ":while(0) return 1",
+        ":do { return 1 } while(0)",
+        ":switch(1) { if(1) return 1 }",
+        ":try { return 1 } catch {}",
+        ":spawn(0) return 1",
+        ":del(null)",
+        ": /*hi*/b\n\tgoto b",
+        ":/*hi*/ b\n\tgoto b",
+        ":\tb\n\tgoto b",
+        ":\tb:\n\tgoto b",
+        ":/*hi*/\tb\n\tgoto b",
+        ":\t/*hi*/b\n\tgoto b",
+        ": \\\n\tb\n\tgoto b",
+        "goto a\t:",
+        "goto a/*hi*/ :",
+        "goto a/*hi\n*/ :",
+        "b :\n\tgoto b",
+        "b/*hi*/ :\n\tgoto b",
+        "b/*hi\n*/ :\n\tgoto b",
+    ] {
         let source = format!("/proc/f()\n\ta:\n\t{line}\n");
         let (ctx, _, _, _) = compile_files("bad_label", &[("main.dme", &source)]);
-        assert_ne!(error_count(&ctx), 0, "{line}");
+        assert_ne!(error_count(&ctx), 0, "expected error for: {line}");
     }
+
+    // Macros `#define L : b` and `#define L :\tb` must NOT produce tight leading-colon labels.
+    for def in ["#define L : b", "#define L :\tb"] {
+        let source = format!("{def}\n/proc/f()\n\tgoto b\n\tL\n");
+        let (ctx, _, _, _) = compile_files("bad_macro_space_label", &[("main.dme", &source)]);
+        assert_ne!(error_count(&ctx), 0, "{def} must fail");
+    }
+
+    // Valid PR #57 forms: `:CRASH`, leading-colon non-block statements, nested parens &
+    // trailing colon inside parens, `:/*hi*/b`, backslash-continued colon, `#define L :b`, `#define MARK(x) : ## x`.
+    let (ctx, tree, _, _) = compile_files("good_label_extended", &[("main.dme", r#"
+#define L :m_lbl
+#define MARK2(x) : ## x
+/proc/f()
+	:CRASH
+	:return 1
+	:break
+	:continue
+	:goto end
+	:var/x = 5
+	:throw 1
+	:set name = "hi"
+	goto (end:)
+	goto ((end))
+	goto ((end:))
+	goto end/*hi*/:
+	goto end/*hi
+*/:
+	goto end\
+	:
+	goto end\
+	 :
+	outer:
+		while(1)
+			break(outer:)
+			continue(outer:)
+			break((outer))
+			continue((outer))
+	goto c_lbl
+	:/*hi*/c_lbl
+	goto c2_lbl
+	c2_lbl/*hi*/:
+	goto bs_lbl
+	:\
+	bs_lbl
+	goto bs_cmnt_lbl
+	:\
+	/*hi*/ bs_cmnt_lbl
+	goto bs_cmnt2_lbl
+	:/*hi*/\
+	 bs_cmnt2_lbl
+	goto m_lbl
+	L
+	goto p_lbl
+	MARK2(p_lbl)
+	end:
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let f_proc = tree.root().get_proc("f").unwrap();
+    let code = f_proc.code.as_ref().unwrap();
+    assert!(matches!(code[0].elem, Statement::Crash(None)), "expected Crash, got {:?}", code[0]);
+    assert!(matches!(code[1].elem, Statement::Return(Some(_))), "expected Return, got {:?}", code[1]);
+    assert!(matches!(code[2].elem, Statement::Break(None)), "expected Break, got {:?}", code[2]);
+    assert!(matches!(code[3].elem, Statement::Continue(None)), "expected Continue, got {:?}", code[3]);
+    assert!(matches!(&code[4].elem, Statement::Goto(n) if n == "end"), "expected Goto, got {:?}", code[4]);
+    assert!(matches!(code[5].elem, Statement::Var(_)), "expected Var, got {:?}", code[5]);
+    assert!(matches!(code[6].elem, Statement::Throw(_)), "expected Throw, got {:?}", code[6]);
+    assert!(matches!(code[7].elem, Statement::Setting { .. }), "expected Setting, got {:?}", code[7]);
 }
 
 #[test]
@@ -1190,8 +1700,8 @@ fn var_and_set_take_a_block_a_list_or_only_the_next_line() {
     assert!(matches!(code[5].elem, Statement::Var(_)));
     assert!(matches!(code[6].elem, Statement::Expr(_)));
 
-    for line in ["var\n\treturn", "var\n\tif(1) return", "var\n\tworld.log << 1", "var", "var/{a, b}", "set", "set\n\treturn",
-        "set {name = \"a\", desc = \"b\"}", "set name = \"a\", 5", "set name = \"a\","] {
+    for line in ["var\n\treturn", "var\n\tif(1) return", "var\n\tworld.log << 1", "var", "var/{a, b}", "set name", "set\n\treturn",
+        "set {name = \"a\", desc = \"b\"}", "set {name = \"a\",}", "set name = \"a\", 5", "set name = \"a\",\n\treturn 1"] {
         let source = format!("/proc/f()\n\t{line}\n");
         let (ctx, _, _, _) = compile_files("bad_var_set", &[("main.dme", &source)]);
         assert_ne!(error_count(&ctx), 0, "{line}");
@@ -1238,4 +1748,523 @@ fn a_slash_may_follow_a_variable_name() {
 
     let (ctx, _, _, _) = compile_files("name_missing", &[("main.dme", "/proc/test()\n\tvar/\n\treturn\n")]);
     assert_ne!(error_count(&ctx), 0);
+}
+
+#[test]
+fn pr59_parameter_forms_parity_and_member_uses() {
+    // Typed bracketed parameters get `/list` implied type (`list/...`).
+    let (ctx, tree, _, _) = compile_files("pr59_typed_brackets", &[("main.dme", r#"
+/datum/box
+/proc/f(datum/box/B[2], datum/A[], datum/C[/turf, /area], list/L[3], alist/AL[])
+    return list(A, B, C, L, AL)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let f = tree.root().get_proc("f").unwrap();
+    let paths: Vec<_> = f.parameters.iter().map(|p| p.var_type.type_path.join("/")).collect();
+    assert_eq!(paths, ["list/datum/box", "list/datum", "list/datum", "list", "alist"]);
+
+    // Named call arguments and associative list keys must not trigger false-positive undefined type errors.
+    let (ctx, _, _, _) = compile_files("pr59_named_keys_ok", &[("main.dme", r#"
+/proc/g(bar)
+    return bar
+/proc/f1(foo.bar)
+    return g(bar = 1)
+/proc/f2(foo.bar)
+    return list(bar = 1)
+/proc/f3(foo.bar)
+    return alist(bar = 1)
+/world/IsBanned(src:ckey, src:address)
+    return list(ckey = 1, address = 2)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+
+    // Actual reads (including RHS of `bar = bar`, `for`, `new`, `list/nosuch.bar`) must still error.
+    for bad in [
+        "/proc/g(bar)\n\treturn bar\n/proc/f(foo.bar)\n\treturn g(bar = bar)\n",
+        "/proc/f(list/nosuch.bar)\n\treturn bar\n",
+        "/proc/f(foo.x)\n\tfor(x in list(1))\n\t\treturn 1\n",
+        "/proc/f(foo.x)\n\tfor(x = 1 to 3)\n\t\treturn 1\n",
+        "/proc/f(foo.x)\n\tvar/y = new x()\n\treturn y\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("pr59_member_use_err", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad}");
+    }
+
+    // Valid `list/mob.bar` passes.
+    let (ctx, _, _, _) = compile_files("pr59_list_mob_ok", &[("main.dme", "/proc/f(list/mob.bar)\n\treturn bar\n")]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+
+    // Broadened `skip_parameter_call`, comma-bracket defaults, and tight member comments/continuations.
+    let (ctx, tree, _, _) = compile_files("pr59_call_and_size_ok", &[("main.dme", r#"
+var/G = 1
+var/const/C = 2
+/proc/call_ok(a(src), b(-1), c(-1.5), d(null), e(world), f(args), g(/mob), h(global), i(G), j(C), k(a), l(,1), m()())
+    return 1
+/proc/size_ok(P[3,] = 99, M[1, 2] = 77, Q[, 3] = 55, A[1, 2] as num, B[1, 2] in world)
+    return P
+/proc/member_adj(mob./* */a, mob:/* */b, mob/* */.c, mob\
+.d)
+    return list(a, b, c, d)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let size_ok = tree.root().get_proc("size_ok").unwrap();
+    assert!(size_ok.parameters[0].default.is_some(), "P[3,] = 99 keeps default");
+    assert!(size_ok.parameters[1].default.is_none(), "M[1, 2] = 77 drops default");
+    assert!(size_ok.parameters[2].default.is_none(), "Q[, 3] = 55 drops default");
+
+    // Rejected multi-bracket suffixes, compound prefab sizes, invalid call-form args, and spaced/newline member params.
+    for bad in [
+        "/proc/f(L[2][4] = 5)\n\treturn 1\n",
+        "/proc/f(L[2][4] as num)\n\treturn 1\n",
+        "/proc/f(L[2][4] in world)\n\treturn 1\n",
+        "/proc/f(L[][] = 5)\n\treturn 1\n",
+        "/proc/f(L[1 + /turf] = 5)\n\treturn 1\n",
+        "/proc/f(a(1+2))\n\treturn 1\n",
+        "/proc/f(a(g()))\n\treturn 1\n",
+        "/proc/f(a(x = 1))\n\treturn 1\n",
+        "/proc/f(a(src.x))\n\treturn 1\n",
+        "/proc/f(mob\n.x)\n\treturn x\n",
+        "#define BAD mob: x\n/proc/f(BAD)\n\treturn x\n",
+        "/proc/f(mob. /* */x)\n\treturn x\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("pr59_bad", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad}");
+    }
+
+    // `parse_fragment` without a baseline escalates when member parameters are used.
+    let dir = temp_dir("pr59_fragment");
+    let dme = dir.join("main.dme");
+    fs::write(&dme, "/proc/f(foo.x)\n\treturn x\n").unwrap();
+    let ctx = Context::default();
+    let mut pp = Preprocessor::new(&ctx, dme).unwrap();
+    let tokens: Vec<_> = pp.by_ref().collect();
+    let _ = Parser::parse_fragment(&ctx, IndentProcessor::new(&ctx, tokens));
+    assert!(ctx.errors().iter().any(|e| e.description() == dm::parser::RELATIVE_PATH_NEEDS_TREE));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr65_trailing_slash_return_type_member_as_and_rejections() {
+    let (ctx, tree, _, _) = compile_files("pr65_ok", &[("main.dme", r#"
+#define RET_SL /obj/ return 44
+var/G = 0
+var/obj/gx/ as obj
+/datum/a
+    var/obj/mx/ as obj
+/proc/f1() as /obj/ return 42
+/proc/f2() as /obj/ G = 99
+/proc/f3() as RET_SL
+/proc/f4() as /obj/{ return 45 }
+/proc/f5() as /obj/ { return 46 }
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert!(tree.root().get_var_declaration("gx").is_some());
+    assert!(tree.expect("/datum/a").get_var_declaration("mx").is_some());
+    let f1 = tree.root().get_proc("f1").unwrap();
+    assert!(matches!(f1.code.as_ref().unwrap()[0].elem, Statement::Return(Some(_))));
+    let f3 = tree.root().get_proc("f3").unwrap();
+    assert!(matches!(f3.code.as_ref().unwrap()[0].elem, Statement::Return(Some(_))));
+
+    for bad in [
+        "/proc/f() as /obj /\n\treturn 1\n",
+        "/proc/f()\n\tfor(var/mob/M/ in world)\n\t\treturn 1\n",
+        "/proc/f()\n\tvar/M\n\tfor(M/ in world)\n\t\treturn 1\n",
+        "/proc/f()\n\tfor(var/i/ = 1 to 3)\n\t\treturn 1\n",
+        "/proc/f()\n\tfor(var/i/ = 0, i < 3, i++)\n\t\treturn 1\n",
+        "/proc/f()\n\tvar/obj/x / = 1\n",
+        "var/obj/x / = 1\n",
+        "/proc/f()\n\tvar/x/ - 1\n",
+        "/proc/f()\n\tvar/x/ (1)\n",
+        "/proc/f()\n\tvar/x/ \"a\"\n",
+        "/proc/f()\n\tvar/{a = 1, b = 2}\n",
+        "/proc/f()\n\tvar/\n\t\ta = 1, b = 2\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("pr65_bad", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad}");
+    }
+}
+
+#[test]
+fn pr67_and_pr74_trailing_dot_and_pick_edge_cases() {
+    let (ctx, tree, _, _) = compile_files("pr67_pr74_ok", &[("main.dme", r#"
+#define T1(a) (a. ? 5 : 6)
+#define T2(a) (a ? a. : 6)
+/datum/a
+    proc/final/
+        fp()
+            return 1
+    verb/final/
+        fv()
+            return 2
+/proc/id(x)
+    return x
+/proc/test(x, list/L, pick)
+    var/a = T1(x) + T2(x)
+    for(var/i = x. to 5)
+        a += i
+    for(var/i = x.to 5)
+        a += i
+    for(var/i = 1 to x. step 2)
+        a += i
+    var/b = x. as num
+    var/c = x.as num
+    var/d = L.?[2]
+    var/e = (x\
+. + 1)
+    var/f = pick(
+        x.
+            "yes",
+        0; "no")
+    var/g = pick(L[
+        1], L[1
+        ], L?[
+        1
+        ], L[
+        1]
+        "ok", 0; "no")
+    var/h = pick(0 ? (x)://comment
+        "no", 0 ? L[1]://comment
+        "no", "ok")
+    var/j = pick("a [L[
+        1]]", "b")
+    var/k = x ? "a" : pick(
+        100
+            "yes",
+        0; "no")
+    var/m = 1 / pick(
+        100
+            2,
+        0; 1)
+    if(0) return pick
+    var/n = (L[
+        1] + 5)
+    var/p = /datum/a
+    var/datum/a/o = new p.()
+    return list(a, b, c, d, e, f, g, h, j, k, m, n, o, /datum/a. == /datum/a)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert!(tree.expect("/datum/a").get_proc_declaration("fp").unwrap().flags.is_final());
+    assert!(tree.expect("/datum/a").get_proc_declaration("fv").unwrap().flags.is_final());
+
+    for bad in [
+        "/proc/f(x)\n\treturn x. :y\n",
+        "/proc/f(x)\n\treturn x. : y\n",
+        "/proc/f(x)\n\treturn 1 ? (x. :y) : 2\n",
+        "#define BAD(a) (a.?5:6)\n/proc/f(x)\n\treturn BAD(x)\n",
+        "/proc/f(x)\n\tfor(var/i = 1 to x.step 2)\n\t\t. += i\n",
+        "/proc/f(list/L)\n\treturn L. ?[2]\n",
+        "/proc/f(x)\n\treturn (x\n\t\t. + 1)\n",
+        "/proc/f()\n\treturn pick(prob(50); 1)\n",
+        "/proc/f()\n\treturn pick(100; \"a\")\n",
+        "/proc/f()\n\treturn pick(100; \"a\",)\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("pr67_pr74_bad", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad}");
+    }
+}
+
+#[test]
+fn pr70_inline_switch_multiline_else_and_bare_bounds() {
+    let (ctx, tree, _, _) = compile_files("pr70_multiline", &[("main.dme", r#"
+/proc/s_bind_switch(a, n)
+    if(a) switch(
+        n
+    ) if(1) . += "1"; else . += "e"
+/proc/s_bind_outer(a, n)
+    if(a) switch(
+        n
+    ) if(1) . += "1"
+    else . += "e"
+/proc/s_cont_switch(a, n)
+    if(a) switch(n) \
+        if(1) . += "1"; else . += "e"
+/proc/s_cont_outer(a, n)
+    if(a) switch(n) \
+        if(1) . += "1"
+    else . += "e"
+/proc/s_ok_bare(n)
+    switch(n);
+    if(1) { switch(n); }
+    switch(n) .
+    switch(n) :
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let has_outer_else = |name: &str| {
+        let proc_ref = tree.root().get_proc(name).unwrap();
+        let code = proc_ref.code.as_ref().unwrap();
+        matches!(&code[0].elem, Statement::If { else_arm: Some(_), .. })
+    };
+    assert!(!has_outer_else("s_bind_switch"));
+    assert!(has_outer_else("s_bind_outer"));
+    assert!(!has_outer_else("s_cont_switch"));
+    assert!(has_outer_else("s_cont_outer"));
+
+    for bad in [
+        "/proc/f(n)\n\tswitch(n)\n",
+        "/proc/f(n)\n\t. = \"0\"\n\tswitch(n)\n/proc/g()\n",
+        "/proc/f(n)\n\tif(1) { switch(n) }\n",
+        "/proc/f(n)\n\tif(1)\n\t\tswitch(n)\n\treturn 1\n",
+        "/proc/f(n)\n\tswitch(n) . else . = \"e\"\n",
+        "/proc/f(n)\n\tswitch(n) : else . = \"e\"\n",
+        "/proc/f(a)\n\tif(a) . else . = \"e\"\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("pr70_bad", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad}");
+    }
+}
+
+#[test]
+fn pr71_var_and_set_forms_and_member_guards() {
+    let (ctx, tree, _, _) = compile_files("pr71_ok", &[("main.dme", r#"
+/obj/item
+/mob/m
+    var/
+    f = 6
+    var/
+    a = 1, b = 2
+    var/{ var/obj/item/mi = new; mb = 2 }
+/mob/verb/v1()
+    set/name = "s1"
+/mob/verb/v2()
+    set/{ name = "s2"; desc = "d2" }
+/mob/verb/v3()
+    set/
+        name = "s3"
+        desc = "d3"
+/mob/verb/v4()
+    set/
+    name = "s4"
+/mob/verb/v5()
+    set; { name = "s5"; desc = "d5" }
+/mob/verb/v6()
+    set name = "s6",
+    desc = "d6"
+/mob/verb/v7()
+    set name = "s7",
+/mob/verb/v8()
+    set
+/mob/verb/v9()
+    set;
+/proc/local_vars()
+    var
+    var
+    b = 3
+    var
+    var/obj/item/a = new
+    var/{ var/obj/item/d = new }
+    var/var/obj/item/c = new
+    var/
+    f = 6
+    var/
+    p = 1, q = 2
+    var
+    /obj/item/e = new
+    var
+    /{ g = 7; h = 8 }
+    var; { i = 9; j = 10 }
+    if(0) set
+    else return b
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let m = tree.expect("/mob/m");
+    assert_eq!(m.get_var_declaration("mi").unwrap().var_type.type_path.join("/"), "obj/item");
+    assert!(m.get_var_declaration("f").is_some());
+    assert!(m.get_var_declaration("a").is_some());
+    assert!(m.get_var_declaration("b").is_some());
+    let local = tree.root().get_proc("local_vars").unwrap();
+    let code = local.code.as_ref().unwrap();
+    match &code[0].elem {
+        Statement::Var(v) => assert_eq!(v.name.as_str(), "b"),
+        other => panic!("expected var b, got {other:?}"),
+    }
+    match &code[1].elem {
+        Statement::Var(v) => {
+            assert_eq!(v.name.as_str(), "a");
+            assert_eq!(v.var_type.type_path.join("/"), "obj/item");
+        }
+        other => panic!("expected var/obj/item/a, got {other:?}"),
+    }
+    match &code[2].elem {
+        Statement::Var(v) => assert_eq!(v.var_type.type_path.join("/"), "obj/item"),
+        other => panic!("expected var/obj/item/d, got {other:?}"),
+    }
+    match &code[3].elem {
+        Statement::Var(v) => assert_eq!(v.var_type.type_path.join("/"), "obj/item"),
+        other => panic!("expected var/obj/item/c, got {other:?}"),
+    }
+
+    for bad in [
+        "/mob\n\tvar/{}\n",
+        "/mob\n\tvar {}\n",
+        "/mob\n\tvar/{ a = 1, b = 2 }\n",
+        "/mob/var/{ a = 1, b = 2 }\n",
+        "/proc/f()\n\tvar/list\n\t\ta = 1, b = 2\n",
+        "/proc/f()\n\tvar/list { a = 1, b = 2 }\n",
+        "/proc/f()\n\tset\n\tvar/x = 1\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("pr71_bad", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad}");
+    }
+
+    // Bare member `var` before `proc/f()` must error and not pollute `/mob` with a bogus var.
+    let (ctx, tree, _, _) = compile_files("pr71_mem_var_proc", &[("main.dme", "/mob\n\tvar\n\tproc/f()\n\t\treturn 1\n")]);
+    assert_ne!(error_count(&ctx), 0);
+    assert!(tree.expect("/mob").get_var_declaration("f").is_none());
+    assert!(tree.expect("/mob").get_proc("f").is_some());
+}
+
+#[test]
+fn pr72_lexical_scope_backtracking_colon_and_fragment_resolution() {
+    let (ctx, tree, _, _) = compile_files("pr72_full", &[("main.dme", r#"
+/proc/g()
+    return 1
+/g()
+    return 2
+/verb/gv1()
+    return 1
+/verb/gv2()
+    return .gv1
+/mob/frozen
+    var/static/shared = 1
+/obj/mob
+/obj/proc/bt_mob()
+    return list(.mob, .mob/frozen)
+/datum/a/sub
+/datum/x/a
+/datum/x/proc/bt_a()
+    return .a/sub
+/datum/a/b/sub/x
+/datum/a/b/proc/sub()
+    return 1
+/datum/a/b/proc/bt_sub()
+    return list(.sub, .sub/x)
+/datum/r/x/a
+/datum/r/y/a/sub
+/datum/r1/z/deep/target
+/datum/r1/a/target
+/datum/r5/sub/proc/p()
+    return 1
+/datum/c/sub/verb/sv()
+    return 1
+/datum/c/verb/ownv()
+    return 1
+/datum/c/proc/both()
+    return 1
+/datum/c/both()
+    return 2
+/datum/c/sub/clash
+/datum/c/proc/clash()
+    return 1
+/datum/st/proc/f()
+    return list(.f, .st/f, .proc/f)
+/datum/st/f()
+    return list(.f, .st/f, .proc/f)
+/datum/st/verb/v()
+    return list(.v, .st/v, .verb/v)
+/datum/st/v()
+    return list(.v, .st/v, .verb/v)
+/datum/kw/step/sub
+/datum/kw/else
+/datum/kw/proc/test_kw()
+    if(1) .mob/frozen::shared = 5
+    var/x = new . as mob
+    return list(.step, .step/sub, .else, .\
+        mob/frozen, .mob/.frozen, /datum/r:a/sub, /datum/r1:target, /datum/r5:proc/p, /datum/c:verb/sv, /datum/c:ownv, /datum/c:sv, /datum/c:both, /datum/c:clash, x)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+
+    let extract_list_paths = |ty_path: &str, proc_name: &str, def_idx: usize| -> Vec<String> {
+        let ty = tree.expect(ty_path);
+        let code = ty.procs.get(proc_name).unwrap().value[def_idx].code.as_ref().unwrap();
+        let Statement::Return(Some(expr)) = &code.last().unwrap().elem else { panic!("expected return") };
+        let Some(Term::List(items)) = expr.as_term() else { panic!("expected list") };
+        items.iter().filter_map(|e| match e.as_term() {
+            Some(Term::Prefab(p)) => Some(p.path.iter().map(|(_, n)| format!("/{n}")).collect()),
+            _ => None,
+        }).collect()
+    };
+    assert_eq!(extract_list_paths("/obj", "bt_mob", 0), ["/obj/mob", "/mob/frozen"]);
+    assert_eq!(extract_list_paths("/datum/a/b", "bt_sub", 0), ["/datum/a/b/proc/sub", "/datum/a/b/sub/x"]);
+    assert_eq!(extract_list_paths("/datum/st", "f", 0), ["/datum/st/proc/f", "/datum/st/f", "/datum/st/proc/f"]);
+    assert_eq!(extract_list_paths("/datum/st", "f", 1), ["/datum/st/f", "/datum/st/f", "/datum/st/proc/f"]);
+    assert_eq!(extract_list_paths("/datum/st", "v", 0), ["/datum/st/verb/v", "/datum/st/v", "/datum/st/verb/v"]);
+    assert_eq!(extract_list_paths("/datum/st", "v", 1), ["/datum/st/v", "/datum/st/v", "/datum/st/verb/v"]);
+    assert_eq!(
+        extract_list_paths("/datum/kw", "test_kw", 0),
+        [
+            "/datum/kw/step",
+            "/datum/kw/step/sub",
+            "/datum/kw/else",
+            "/mob/frozen",
+            "/mob/frozen",
+            "/datum/r/y/a/sub",
+            "/datum/r1/z/deep/target",
+            "/datum/r5/sub/proc/p",
+            "/datum/c/sub/verb/sv",
+            "/datum/c/verb/ownv",
+            "/datum/c/sub/verb/sv",
+            "/datum/c/both",
+            "/datum/c/sub/clash",
+        ]
+    );
+
+    // Lexical scope & validation errors matching BYOND 516.1689.
+    for bad in [
+        "/datum/a/proc/my_p()\n/datum/a/verb/v()\n\treturn .my_p\n",
+        "/datum/a/verb/my_v()\n/datum/a/proc/p()\n\treturn .my_v\n",
+        "/datum/a/proc/my_p()\n/datum/a/proc/o()\n/datum/a/b/proc/my_p2()\n/datum/a/b/o()\n\treturn .my_p2\n",
+        "/proc/gproc()\nvar/x = .gproc\n",
+        "/datum/a/proc/my_p()\n/datum/a/var/x = .my_p\n",
+        "/proc/gproc()\n/verb/gv()\n\treturn .gproc\n",
+        "/proc/f()\n\treturn nameof(.nosuch)\n",
+        "/proc/f()\n\treturn nameof(.proc/nosuch)\n",
+        "/proc/f()\n\treturn nameof(.proc/Click)\n",
+        "/proc/f()\n\treturn nameof(.proc/New)\n",
+        "var/x = nameof(.proc/nosuch)\n",
+        "/proc/f()\n\treturn :nosuch\n",
+        "/proc/f()\n\treturn /datum:nosuch\n",
+        "/datum/a\n/proc/f()\n\treturn /datum/a.nosuch\n",
+        "/proc/f()\n\t. foo\n\tgoto foo\n",
+        "/proc/f()\n\t. foo:\n\tgoto foo\n",
+        "/proc/f()\n\t. :foo\n\tgoto foo\n",
+        "/proc/f()\n\t.var\n\tx = 1\n",
+        "/proc/f()\n\t.set\n\tname = \"a\"\n",
+        "/proc/bar()\n/proc/f()\n\treturn . bar()\n",
+        "/proc/f()\n\tvar/x = new . mob()\n",
+        "/proc/f()\n\tvar/x = new . step()\n",
+        "#define M . mob\n/proc/f()\n\treturn M\n",
+        "/datum/a/step\n/datum/a/proc/f()\n\tfor(var/i in 1 to .step 2)\n\t\t. += i\n",
+        "/mob/frozen\n/proc/f()\n\treturn /mob. frozen\n",
+        "/mob/frozen\n/proc/f()\n\treturn .mob .frozen\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("pr72_bad", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad}");
+    }
+
+    // Fragment parsing against a baseline resolves `.proc/...` cleanly without escalating.
+    let dir = temp_dir("pr72_fragment_fast");
+    let dme = dir.join("main.dme");
+    fs::write(&dme, "/datum/a/proc/target()\n\treturn 1\n/datum/a/proc/caller()\n\treturn .proc/target\n").unwrap();
+    let base_ctx = Context::default();
+    let mut pp = Preprocessor::new(&base_ctx, dme.clone()).unwrap();
+    let baseline = Parser::new(&base_ctx, IndentProcessor::new(&base_ctx, pp.by_ref())).parse_object_tree();
+    assert_eq!(error_count(&base_ctx), 0);
+
+    let frag_ctx = Context::default();
+    let mut pp = Preprocessor::new(&frag_ctx, dme.clone()).unwrap();
+    let frag = Parser::parse_fragment_against(&frag_ctx, IndentProcessor::new(&frag_ctx, pp.by_ref()), Some(&baseline));
+    assert_eq!(error_count(&frag_ctx), 0, "fragment should resolve against baseline: {:?}", &*frag_ctx.errors());
+    let caller = frag.expect("/datum/a").get_proc("caller").unwrap();
+    let Statement::Return(Some(expr)) = &caller.code.as_ref().unwrap()[0].elem else { panic!("expected return") };
+    let Some(Term::Prefab(prefab)) = expr.as_term() else { panic!("expected prefab") };
+    let resolved: String = prefab.path.iter().map(|(_, n)| format!("/{n}")).collect();
+    assert_eq!(resolved, "/datum/a/proc/target");
+
+    // Unresolvable `.proc/nosuch` in a fragment escalates via RELATIVE_PATH_NEEDS_TREE.
+    fs::write(&dme, "/datum/a/proc/caller()\n\treturn .proc/nosuch\n").unwrap();
+    let frag_ctx2 = Context::default();
+    let mut pp2 = Preprocessor::new(&frag_ctx2, dme.clone()).unwrap();
+    let _ = Parser::parse_fragment_against(&frag_ctx2, IndentProcessor::new(&frag_ctx2, pp2.by_ref()), Some(&baseline));
+    assert!(frag_ctx2.errors().iter().any(|e| e.description() == dm::parser::RELATIVE_PATH_NEEDS_TREE));
+    let _ = fs::remove_dir_all(&dir);
 }

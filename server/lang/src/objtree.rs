@@ -320,6 +320,9 @@ impl Type {
         if self.is_root() { "" } else { &self.path[self.path_last_slash + 1..] }
     }
     pub fn parent_path_str(&self) -> &str { &self.path[..self.path_last_slash] }
+    pub fn parent_path_index(&self) -> Option<NodeIndex> {
+        (!self.is_root()).then_some(self.parent_path)
+    }
     pub fn parent_type_index(&self) -> Option<NodeIndex> {
         (self.parent_type != NodeIndex::end()).then_some(self.parent_type)
     }
@@ -736,20 +739,54 @@ impl ObjectTreeBuilder {
         include_vars: bool,
         procs: std::collections::BTreeSet<(NodeIndex, usize)>,
     ) {
+        if !include_vars && procs.is_empty() {
+            return;
+        }
+        let decl_order = self.build_decl_order();
         if include_vars {
             for owner in self.inner.node_indices() {
                 for slot in 0..self.inner[owner].vars.len() {
                     let Some(mut expr) = self.inner[owner].vars.entries[slot].1.value.expression.take() else { continue };
-                    resolve_prefabs_in_expr(PathScope { context, tree: &self.inner, owner }, &mut expr);
+                    let scope = PathScope {
+                        context,
+                        tree: &self.inner,
+                        owner,
+                        scope_kind: ScopeKind::Type,
+                        active_proc: None,
+                        decl_order: Some(&decl_order),
+                    };
+                    resolve_prefabs_in_expr(scope, &mut expr);
                     self.inner[owner].vars.entries[slot].1.value.expression = Some(expr);
                 }
             }
         }
         let mut visited = FastSet::default();
         for (owner, slot) in procs {
+            let decl_kind = self.inner[owner].procs.entries[slot].1.declaration
+                .as_deref()
+                .filter(|d| !d.location.is_builtins())
+                .map(|d| d.kind);
             let mut definitions = std::mem::take(&mut self.inner[owner].procs.entries[slot].1.value);
-            let scope = PathScope { context, tree: &self.inner, owner };
-            for proc in &mut definitions {
+            let non_builtin_count = definitions.iter().filter(|v| !v.location.is_builtins()).count();
+            let active_proc = Some((owner, slot, non_builtin_count));
+            for (def_idx, proc) in definitions.iter_mut().enumerate() {
+                let scope_kind = if def_idx == 0 && !proc.location.is_builtins() {
+                    match decl_kind {
+                        Some(ProcDeclKind::Proc) => ScopeKind::Proc,
+                        Some(ProcDeclKind::Verb) => ScopeKind::Verb,
+                        None => ScopeKind::Type,
+                    }
+                } else {
+                    ScopeKind::Type
+                };
+                let scope = PathScope {
+                    context,
+                    tree: &self.inner,
+                    owner,
+                    scope_kind,
+                    active_proc,
+                    decl_order: Some(&decl_order),
+                };
                 for param in &mut proc.parameters {
                     if let Some(expr) = &mut param.default {
                         resolve_prefabs_in_expr(scope, expr);
@@ -765,6 +802,129 @@ impl ObjectTreeBuilder {
             }
             self.inner[owner].procs.entries[slot].1.value = definitions;
         }
+    }
+
+    /// Resolve relative prefabs in a single-file fragment against an existing
+    /// baseline tree. Returns `false` if any owner or path cannot be resolved
+    /// cleanly (so hot reload falls back to a full-tree diff).
+    pub(crate) fn resolve_fragment_relative_prefabs(
+        &mut self,
+        baseline: &ObjectTree,
+        names: &mut crate::body_store::Names,
+        include_vars: bool,
+        procs: std::collections::BTreeSet<(NodeIndex, usize)>,
+    ) -> bool {
+        if !include_vars && procs.is_empty() {
+            return true;
+        }
+        let tmp_ctx = Context::default();
+        if include_vars {
+            for owner in self.inner.node_indices() {
+                let has_var_expr = self.inner[owner].vars.values().any(|v| v.value.expression.is_some());
+                if !has_var_expr {
+                    continue;
+                }
+                let Some(base_owner) = baseline.find(&self.inner[owner].path) else {
+                    return false;
+                };
+                for slot in 0..self.inner[owner].vars.len() {
+                    let Some(mut expr) = self.inner[owner].vars.entries[slot].1.value.expression.take() else { continue };
+                    let scope = PathScope {
+                        context: &tmp_ctx,
+                        tree: baseline,
+                        owner: base_owner.index(),
+                        scope_kind: ScopeKind::Type,
+                        active_proc: None,
+                        decl_order: None,
+                    };
+                    resolve_prefabs_in_expr(scope, &mut expr);
+                    self.inner[owner].vars.entries[slot].1.value.expression = Some(expr);
+                    if !tmp_ctx.errors().is_empty() {
+                        return false;
+                    }
+                }
+            }
+        }
+        let mut visited = FastSet::default();
+        for (owner, slot) in procs {
+            let Some(base_owner) = baseline.find(&self.inner[owner].path) else {
+                return false;
+            };
+            let decl_kind = self.inner[owner].procs.entries[slot].1.declaration
+                .as_deref()
+                .filter(|d| !d.location.is_builtins())
+                .map(|d| d.kind);
+            let mut definitions = std::mem::take(&mut self.inner[owner].procs.entries[slot].1.value);
+            for (def_idx, proc) in definitions.iter_mut().enumerate() {
+                let scope_kind = if def_idx == 0 && !proc.location.is_builtins() {
+                    match decl_kind {
+                        Some(ProcDeclKind::Proc) => ScopeKind::Proc,
+                        Some(ProcDeclKind::Verb) => ScopeKind::Verb,
+                        None => ScopeKind::Type,
+                    }
+                } else {
+                    ScopeKind::Type
+                };
+                let scope = PathScope {
+                    context: &tmp_ctx,
+                    tree: baseline,
+                    owner: base_owner.index(),
+                    scope_kind,
+                    active_proc: None,
+                    decl_order: None,
+                };
+                for param in &mut proc.parameters {
+                    if let Some(expr) = &mut param.default {
+                        resolve_prefabs_in_expr(scope, expr);
+                    }
+                    if let Some(expr) = &mut param.in_list {
+                        resolve_prefabs_in_expr(scope, expr);
+                    }
+                }
+                if let Some(block) = &mut proc.code {
+                    visited.clear();
+                    resolve_prefabs_in_block(scope, block, names, &mut visited);
+                }
+            }
+            self.inner[owner].procs.entries[slot].1.value = definitions;
+            if !tmp_ctx.errors().is_empty() {
+                return false;
+            }
+        }
+        let ok = tmp_ctx.errors().is_empty();
+        ok
+    }
+
+    fn build_decl_order(&self) -> DeclOrder {
+        let count = self.inner.graph.len();
+        let mut nodes: Vec<Option<u32>> = Vec::with_capacity(count);
+        let mut types = Vec::with_capacity(count);
+        let mut proc_groups = Vec::with_capacity(count);
+        let mut verb_groups = Vec::with_capacity(count);
+        let proc_part = self.declaration_parts.get("proc").copied();
+        let verb_part = self.declaration_parts.get("verb").copied();
+        for ty in &self.inner.graph {
+            let node = if ty.is_root() {
+                Some(0u32)
+            } else {
+                let parent = nodes[ty.parent_path.index()];
+                parent.and_then(|parent| {
+                    let &part = self.declaration_parts.get(ty.name())?;
+                    self.declaration_names.get(&(parent, part)).copied()
+                })
+            };
+            nodes.push(node);
+            types.push(node.unwrap_or(u32::MAX));
+            proc_groups.push(
+                node.and_then(|n| proc_part.and_then(|p| self.declaration_names.get(&(n, p)).copied()))
+                    .unwrap_or(u32::MAX),
+            );
+            verb_groups.push(
+                node.and_then(|n| verb_part.and_then(|p| self.declaration_names.get(&(n, p)).copied()))
+                    .unwrap_or(u32::MAX),
+            );
+        }
+        DeclOrder { types, proc_groups, verb_groups }
     }
 
     pub(crate) fn compact(&mut self, names: &mut crate::body_store::Names) {
@@ -1359,6 +1519,9 @@ impl Folder<'_> {
     }
 
     fn pop(&mut self, prefab: &crate::ast::Prefab) -> Result<Pop, FoldFailure> {
+        if prefab.path.iter().any(|(op, _)| !matches!(op, PathOp::Slash)) {
+            return Err(FoldFailure::Dynamic);
+        }
         let mut path = Vec::with_capacity(prefab.path.len());
         for (_, part) in &prefab.path { path.push(part.clone()); }
         let mut vars = Vec::with_capacity(prefab.vars.len());
@@ -1545,20 +1708,38 @@ impl ObjectTree {
     }
 }
 
-/// The type whose code is being resolved.
+/// The enclosing lexical node kind for relative `.` lookups.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ScopeKind {
+    Type,
+    Proc,
+    Verb,
+}
+
+struct DeclOrder {
+    types: Vec<u32>,
+    proc_groups: Vec<u32>,
+    verb_groups: Vec<u32>,
+}
+
+/// The type and lexical node whose code is being resolved.
 #[derive(Copy, Clone)]
 struct PathScope<'a> {
     context: &'a Context,
     tree: &'a ObjectTree,
     owner: NodeIndex,
+    scope_kind: ScopeKind,
+    /// Moved-out proc slot `(owner, slot, non_builtin_def_count)` while resolving its own bodies.
+    active_proc: Option<(NodeIndex, usize, usize)>,
+    /// Source declaration order for `:` descendant traversal (`None` during fragment resolution).
+    decl_order: Option<&'a DeclOrder>,
 }
 
 fn resolve_prefab_path(scope: PathScope<'_>, prefab: &mut crate::ast::Prefab, location: Location) {
     if prefab.path.iter().any(|(op, _)| *op != PathOp::Slash) {
-        match absolute_path(TypeRef::new(scope.tree, scope.owner), &prefab.path) {
+        match absolute_path(scope, &prefab.path) {
             Some(path) => prefab.path = path,
-            None if prefab.path[0].0 == PathOp::Dot => DMError::new(location, "undefined type path").register(scope.context),
-            None => {}
+            None => DMError::new(location, "undefined type path").register(scope.context),
         }
     }
     for (_, val) in prefab.vars.iter_mut() {
@@ -1566,57 +1747,194 @@ fn resolve_prefab_path(scope: PathScope<'_>, prefab: &mut crate::ast::Prefab, lo
     }
 }
 
-fn absolute_path(owner: TypeRef<'_>, path: &[(PathOp, Ident)]) -> Option<Box<[(PathOp, Ident)]>> {
-    let mut ty = if path.first()?.0 == PathOp::Slash { owner.tree().root() } else { owner };
-    for (i, (op, name)) in path.iter().enumerate() {
-        if let Some(kind) = proc_kind(name) {
-            return match &path[i + 1..] {
-                [] => Some(slash_path(ty, &[name])),
-                [(_, proc)] if *op == PathOp::Dot => {
-                    let declaring = path_parents(ty).find(|ty| declared_kind(*ty, proc) == Some(kind))?;
-                    Some(slash_path(declaring, &[name, proc]))
-                }
-                [(_, proc)] if declared_kind(ty, proc) == Some(kind) => Some(slash_path(ty, &[name, proc])),
-                _ => None,
-            };
-        }
-        let last = i + 1 == path.len();
-        match find_type_or_proc(ty, *op, name, i == 0) {
-            Some((found, false)) => ty = found,
-            Some((found, true)) if last => return Some(slash_path(found, &["proc", name])),
-            _ => return None,
-        }
+fn absolute_path(scope: PathScope<'_>, path: &[(PathOp, Ident)]) -> Option<Box<[(PathOp, Ident)]>> {
+    let first = path.first()?;
+    let (start, in_initial_scope) = if first.0 == PathOp::Slash {
+        (scope.tree.root(), false)
+    } else {
+        (TypeRef::new(scope.tree, scope.owner), true)
+    };
+    let resolved = resolve_from(scope, start, path, in_initial_scope)?;
+    if first.0 == PathOp::Colon
+        && scope.tree.type_by_path(resolved.iter().map(|(_, s)| s.as_str())).is_none()
+    {
+        return None;
     }
-    (!ty.is_root()).then(|| slash_path(ty, &[]))
+    Some(resolved)
 }
 
-/// The child type `name`, or with `true` the type whose own proc has that name.
-fn find_type_or_proc<'a>(from: TypeRef<'a>, op: PathOp, name: &str, first: bool) -> Option<(TypeRef<'a>, bool)> {
-    let here = |ty: TypeRef<'a>, declared: bool| {
-        // Global procs are only visible from global code.
-        let proc = has_own_proc(ty, name, declared) && (!ty.is_root() || from.is_root());
-        let child = ty.child(name).map(|child| (child, false));
-        let proc = proc.then_some((ty, true));
-        if op == PathOp::Dot && declared && declared_kind(ty, name).is_some() { proc.or(child) } else { child.or(proc) }
-    };
-    match op {
-        PathOp::Slash => here(from, false),
-        PathOp::Dot => path_parents(from).find_map(|ty| here(ty, first && ty == from)),
-        PathOp::Colon => here(from, true).or_else(|| from.children().find_map(|child| find_type_or_proc(child, op, name, first))),
+fn resolve_from(
+    scope: PathScope<'_>,
+    ty: TypeRef<'_>,
+    path: &[(PathOp, Ident)],
+    in_initial_scope: bool,
+) -> Option<Box<[(PathOp, Ident)]>> {
+    let ((op, name), rest) = path.split_first()?;
+    if let Some(kind) = proc_kind(name) {
+        return match rest {
+            [] => Some(slash_path(ty, &[name])),
+            [(_, proc_name)] => match op {
+                PathOp::Slash => {
+                    (declared_kind(ty, proc_name) == Some(kind))
+                        .then(|| slash_path(ty, &[proc_kind_name(kind), proc_name]))
+                }
+                PathOp::Dot => {
+                    let declaring = path_parents(ty).find(|anc| declared_kind(*anc, proc_name) == Some(kind))?;
+                    Some(slash_path(declaring, &[proc_kind_name(kind), proc_name]))
+                }
+                PathOp::Colon => {
+                    // Escalate `:` during fragment resolution if full declaration order is unavailable.
+                    let order = scope.decl_order?;
+                    let declaring = find_colon_proc(ty, kind, proc_name, order)?;
+                    Some(slash_path(declaring, &[proc_kind_name(kind), proc_name]))
+                }
+            },
+            _ => None,
+        };
     }
+
+    let last = rest.is_empty();
+    match op {
+        PathOp::Slash => {
+            if let Some(child) = ty.child(name) {
+                if last {
+                    return Some(slash_path(child, &[]));
+                }
+                if let Some(found) = resolve_from(scope, child, rest, false) {
+                    return Some(found);
+                }
+            }
+            if last && has_override_proc(scope, ty, name) {
+                return Some(slash_path(ty, &[name]));
+            }
+            None
+        }
+        PathOp::Dot => {
+            // Walk up from the true enclosing lexical node (`/type/proc`, `/type/verb`, or `/type`).
+            if in_initial_scope && last {
+                let wanted = match scope.scope_kind {
+                    ScopeKind::Proc => Some(ProcDeclKind::Proc),
+                    ScopeKind::Verb => Some(ProcDeclKind::Verb),
+                    ScopeKind::Type => None,
+                };
+                if let Some(kind) = wanted {
+                    if declared_kind(ty, name) == Some(kind) {
+                        return Some(slash_path(ty, &[proc_kind_name(kind), name]));
+                    }
+                }
+            }
+            for ancestor in path_parents(ty) {
+                if let Some(child) = ancestor.child(name) {
+                    if last {
+                        return Some(slash_path(child, &[]));
+                    }
+                    if let Some(found) = resolve_from(scope, child, rest, false) {
+                        return Some(found);
+                    }
+                } else if last && has_override_proc(scope, ancestor, name) {
+                    return Some(slash_path(ancestor, &[name]));
+                }
+            }
+            None
+        }
+        PathOp::Colon => {
+            let order = scope.decl_order?;
+            resolve_colon(scope, ty, name, rest, order)
+        }
+    }
+}
+
+fn find_colon_proc<'a>(
+    ty: TypeRef<'a>,
+    kind: ProcDeclKind,
+    proc_name: &str,
+    order: &DeclOrder,
+) -> Option<TypeRef<'a>> {
+    if declared_kind(ty, proc_name) == Some(kind) {
+        return Some(ty);
+    }
+    let mut children: Vec<TypeRef<'a>> = ty.children().collect();
+    children.sort_by_key(|c| (order.types[c.index().index()], c.index().index()));
+    for child in children {
+        if let Some(found) = find_colon_proc(child, kind, proc_name, order) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_colon(
+    scope: PathScope<'_>,
+    ty: TypeRef<'_>,
+    name: &str,
+    rest: &[(PathOp, Ident)],
+    order: &DeclOrder,
+) -> Option<Box<[(PathOp, Ident)]>> {
+    let last = rest.is_empty();
+    // Direct children of `ty` (subtypes and overrides) take precedence over deeper nodes
+    // (including `ty`'s own `proc/` and `verb/` groups, which live one level below `ty`).
+    if let Some(child) = ty.child(name) {
+        if last {
+            return Some(slash_path(child, &[]));
+        }
+        if let Some(found) = resolve_from(scope, child, rest, false) {
+            return Some(found);
+        }
+    }
+    if last && has_override_proc(scope, ty, name) {
+        return Some(slash_path(ty, &[name]));
+    }
+
+    // Visit `ty`'s `proc` group, `verb` group, and child subtrees in declaration order.
+    #[derive(Clone, Copy)]
+    enum Entry<'a> {
+        ProcGroup,
+        VerbGroup,
+        Child(TypeRef<'a>),
+    }
+    let mut entries: Vec<((u32, usize), Entry<'_>)> = Vec::with_capacity(ty.children.len() + 2);
+    if last {
+        if let Some(kind) = declared_kind(ty, name) {
+            let ty_idx = ty.index().index();
+            match kind {
+                ProcDeclKind::Proc => entries.push(((order.proc_groups[ty_idx], 0), Entry::ProcGroup)),
+                ProcDeclKind::Verb => entries.push(((order.verb_groups[ty_idx], 0), Entry::VerbGroup)),
+            }
+        }
+    }
+    for child in ty.children() {
+        let idx = child.index().index();
+        entries.push(((order.types[idx], idx), Entry::Child(child)));
+    }
+    entries.sort_by_key(|(key, _)| *key);
+    for (_, entry) in entries {
+        match entry {
+            Entry::ProcGroup => return Some(slash_path(ty, &["proc", name])),
+            Entry::VerbGroup => return Some(slash_path(ty, &["verb", name])),
+            Entry::Child(child) => {
+                if let Some(found) = resolve_colon(scope, child, name, rest, order) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn path_parents(ty: TypeRef<'_>) -> impl Iterator<Item = TypeRef<'_>> {
     std::iter::successors(Some(ty), |ty| ty.parent_path())
 }
 
-/// Whether the code of `ty` overrides the proc, or if `declared` also whether it declares it.
-fn has_own_proc(ty: TypeRef<'_>, name: &str, declared: bool) -> bool {
-    let Some(proc) = ty.procs.get(name) else { return false };
+/// Whether user code on `ty` itself overrides `name` (a definition without `proc/` or `verb/`).
+fn has_override_proc(scope: PathScope<'_>, ty: TypeRef<'_>, name: &str) -> bool {
+    let Some(slot) = ty.procs.position(name) else { return false };
+    let count = match scope.active_proc {
+        Some((active_owner, active_slot, count)) if ty.index() == active_owner && slot == active_slot => count,
+        _ => ty.procs.entries[slot].1.value.iter().filter(|v| !v.location.is_builtins()).count(),
+    };
     match declared_kind(ty, name) {
-        Some(kind) => proc.value.len() > 1 || declared && kind == ProcDeclKind::Proc,
-        // The definitions of the proc that is being resolved are taken out of the tree.
-        None => proc.value.is_empty() || proc.value.iter().any(|v| !v.location.is_builtins()),
+        Some(_) => count > 1,
+        None => count > 0,
     }
 }
 
@@ -1774,7 +2092,7 @@ fn resolve_prefabs_in_stmt(
                 resolve_prefabs_in_block(scope, block, names, visited);
             }
         }
-        Statement::ForInfinite { block } | Statement::Label { block, .. } => {
+        Statement::ForInfinite { block } | Statement::Label { block, .. } | Statement::Block(block) => {
             resolve_prefabs_in_block(scope, block, names, visited);
         }
         Statement::ForLoop { init, test, inc, block } => {

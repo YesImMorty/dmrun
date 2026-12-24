@@ -84,18 +84,26 @@ impl Vm {
     /// `v` as an argument of `tpl`; `shown` is the text its `operator""` gave.
     pub(crate) fn interpolated_arg(&self, tpl: &Template, v: &Value, shown: Option<Text>) -> Arg {
         let arg = match shown {
-            Some(text) => Arg::Text(text),
+            Some(text) => {
+                if let Some(id) = v.as_ref() {
+                    if self.obj(id).is_some_and(|o| o.kind.is_atom()) {
+                        let mut snap = self.snapshot(id).unwrap();
+                        snap.name = text.flat();
+                        return Arg::Atom(Box::new(snap));
+                    }
+                }
+                Arg::Text(text)
+            }
             None => self.to_arg(v),
         };
-        if !tpl.has_pronouns() || matches!(arg, Arg::Atom(_)) {
+        if !tpl.uses_gender() || matches!(arg, Arg::Atom(_)) {
             return arg;
         }
         let Some(o) = v.as_ref().and_then(|id| self.obj(id)) else { return arg };
-        let is_atom = o.kind.is_atom();
-        if !is_atom && self.has_type_flag(o.ty, tflags::IMAGE) {
+        if self.has_type_flag(o.ty, tflags::IMAGE) {
             return arg;
         }
-        Arg::Gendered(Box::new(GenderedArg { arg, gender: Self::gender_rc(o), is_atom }))
+        Arg::Gendered(Box::new(GenderedArg { arg, gender: Self::gender_rc(o) }))
     }
 
     pub fn to_arg(&self, v: &Value) -> Arg {
@@ -103,10 +111,10 @@ impl Vm {
             Value::LazyEmptyList => unreachable!("unmaterialized instance field"),
             Value::EmptyListInitializer(_) => Arg::Datum("".into(), self.value_ref_string(v).into()),
             Value::Pointer(_) => Arg::Datum("/pointer".into(), REF_NULL.into()),
-            Value::Null => Arg::Datum("".into(), REF_NULL.into()),
+            Value::Null => Arg::Null(REF_NULL.into()),
             Value::Num(n) => Arg::Num(*n),
             Value::Text(t) => Arg::Text(t.clone()),
-            Value::DeletedSrc(id) => Arg::Datum("".into(), ref_string(*id).into()),
+            Value::DeletedSrc(id) => Arg::Null(ref_string(*id).into()),
             Value::Ref(id) => match self.obj(*id) {
                 Some(o) if o.kind.is_atom() => Arg::Atom(Box::new(self.snapshot(*id).unwrap())),
                 Some(o) if o.kind == Kind::Client => Arg::Datum(
@@ -136,7 +144,7 @@ impl Vm {
                     Some(name) => Arg::NamedDatum(name.clone(), ref_string(*id).into()),
                     None => Arg::Datum(self.type_path(o.ty).into(), ref_string(*id).into()),
                 },
-                None => Arg::Datum("".into(), ref_string(*id).into()),
+                None => Arg::Null(ref_string(*id).into()),
             },
             Value::List(l) => Arg::Datum(l.borrow().type_path().into(), self.list_ref_string(l).into()),
             Value::Path(p) => Arg::Datum(self.type_path(*p).into(), path_ref_string(*p).into()),
@@ -197,16 +205,30 @@ impl Vm {
                 Some(t) if pr.is_group() => format!("{}/{}", self.type_path(t), pr.name),
                 None if pr.is_group() => format!("/{}", pr.name),
                 Some(t) => {
-                    let declared = self.ty(t).procs.get(&pr.name).and_then(|p| p.declaration.as_deref())
-                        .filter(|d| !d.location.is_builtins());
-                    let keyword = match declared.map(|d| d.kind) {
-                        Some(dm::ast::ProcDeclKind::Verb) => "/verb",
-                        None if self.overrides_proc(t, &pr.name) => "",
-                        _ => "/proc",
+                    let decl_slot = self.declared_proc_slot(t, &pr.name);
+                    let is_override = pr.idx.is_some_and(|i| Some(i) != decl_slot)
+                        || (pr.idx.is_none() && decl_slot.is_none() && self.overrides_proc(t, &pr.name));
+                    let keyword = if is_override {
+                        ""
+                    } else if self.user_proc_decl(t, &pr.name) == Some(dm::ast::ProcDeclKind::Verb) {
+                        "/verb"
+                    } else {
+                        "/proc"
                     };
                     format!("{}{keyword}/{}", self.type_path(t), pr.name)
                 }
-                None => format!("/proc/{}", pr.name),
+                None => {
+                    let root = self.tree.root().index();
+                    let decl_slot = pr.global.then(|| self.declared_proc_slot(root, &pr.name)).flatten();
+                    let is_override = pr.global && pr.idx.is_some_and(|i| Some(i) != decl_slot);
+                    if is_override {
+                        format!("/{}", pr.name)
+                    } else if pr.global && self.user_proc_decl(root, &pr.name) == Some(dm::ast::ProcDeclKind::Verb) {
+                        format!("/verb/{}", pr.name)
+                    } else {
+                        format!("/proc/{}", pr.name)
+                    }
+                }
             }),
         }
     }

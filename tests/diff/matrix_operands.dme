@@ -1,4 +1,24 @@
+/world
+	maxx = 5
+	maxy = 5
+	maxz = 1
+
 /matrix/sub
+/matrix/sub_def
+	a = 99
+	e = 88
+/datum/mat_d
+/datum/mat_ov
+/datum/mat_ov/proc/operator+(x)
+	return "ov_add:[x]"
+/datum/mat_ov/proc/operator-(x)
+	return "ov_sub:[x]"
+/datum/mat_ov/proc/operator*(x)
+	return "ov_mul:[x]"
+/datum/mat_ov/proc/operator/(x)
+	return "ov_div:[x]"
+/proc/mat_helper()
+	return 1
 
 /proc/show(V)
 	if(!istype(V, /matrix)) return isnull(V) ? "null" : "[V]"
@@ -73,11 +93,65 @@
 		if(28)
 			var/list/L = six + M
 			return "[L.len] [L[7] == M]"
+		if(29)
+			var/obj/O = new
+			for(var/k in 1 to 6)
+				O.overlays += image(icon = null, icon_state = "s[k]")
+			return show(matrix(O.overlays))
+		if(30)
+			var/obj/O = new
+			for(var/k in 1 to 6)
+				O.overlays += image(icon = null, icon_state = "s[k]")
+			return show(M + O.overlays)
+		if(31)
+			var/obj/O = new
+			for(var/k in 1 to 6)
+				O.overlays += image(icon = null, icon_state = "s[k]")
+			return show(M / O.overlays)
+		if(32)
+			var/matrix/N = new /matrix(M, 2, 3, 4, 5, 6)
+			return "[istype(N.a, /matrix)] [N.b] [N.c] [N.d] [N.e] [N.f]"
+		if(33)
+			var/matrix/N = new /matrix(six, 2, 3, 4, 5, 6)
+			return "[islist(N.a)] [N.b] [N.c] [N.d] [N.e] [N.f]"
+		if(34)
+			var/matrix/N = new /matrix("foo", list(1), new /datum/mat_d, null, "bar", 6)
+			return "[N.a] [islist(N.b)] [istype(N.c, /datum/mat_d)] [isnull(N.d)] [N.e] [N.f] | [show(N * 2)] | [show(N + null)]"
+		if(35)
+			M.New("x", list(1), new /datum/mat_d, null, 5, 6)
+			return "[M.a] [islist(M.b)] [istype(M.c, /datum/mat_d)] [isnull(M.d)] [M.e] [M.f]"
+		if(36)
+			var/matrix/sub_def/S1 = new()
+			var/matrix/sub_def/S2 = new(null)
+			S1.a = 5
+			S1.New()
+			S2.New(null)
+			return "[show(S1)] | [show(S2)]"
+		if(37)
+			var/matrix/I = matrix()
+			var/obj/O = new
+			for(var/k in 1 to 6)
+				O.overlays += image(icon = null, icon_state = "s[k]")
+			return "[M ~= list(1, 2, 3, 4, 5, 6)] [list(1, 2, 3, 4, 5, 6) ~= M] [I ~= null] [null ~= I] [M ~= null] [null ~= M] [M ~= O.overlays] [matrix(0, 0, 0, 0, 0, 0) ~= list("a", null, /obj, 0, 0, 0)] [M ~= alist(1, 2, 3, 4, 5, 6)]"
+		if(38)
+			var/obj/O = new
+			var/list/Ltr = list(2, 1, 3, 0, 4, 5)
+			O.transform = Ltr
+			Ltr[1] = 99
+			O.transform *= 2
+			O.transform += list(1, 0, 0, 0, 1, 0)
+			var/r1 = show(O.transform)
+			O.transform = list(2, 1, 3, 0, 4)
+			var/r2 = show(O.transform)
+			var/image/IM = image(null)
+			IM.transform = list(2, 1, 3, 0, 4, 5)
+			return "[r1] | [r2] | [show(IM.transform)]"
 
 /world/New()
 	var/list/operands = list("null" = null, "0" = 0, "2" = 2, "text" = "a", "singular" = matrix(1, 2, 3, 2, 4, 6),
 		"matrix" = matrix(2, 1, 3, 0, 4, 5), "list6" = list(2, 1, 3, 0, 4, 5), "list5" = list(2, 1, 3, 0, 4),
-		"nulls" = list(null, null, null, null, null, null), "vector" = vector(2, 4), "path" = /obj)
+		"nulls" = list(null, null, null, null, null, null), "vector" = vector(2, 4), "pixloc" = pixloc(2, 3, 1),
+		"path" = /obj, "proc" = /proc/mat_helper)
 	for(var/op in list("*", "/", "+", "-"))
 		for(var/name in operands)
 			var/matrix/M = matrix(1, 2, 3, 4, 5, 6)
@@ -94,7 +168,15 @@
 				world.log << "[show(left)] [op] M: [show(binary(op, left, matrix(1, 2, 3, 4, 5, 6)))]"
 			catch(var/exception/g)
 				world.log << "[show(left)] [op] M: [g.name]"
-	for(var/i in 1 to 28)
+	var/list/lhs_cases = list("null" = null, "0" = 0, "2" = 2, "text" = "a",
+		"datum" = new /datum/mat_d, "ov" = new /datum/mat_ov, "path" = /obj, "proc" = /proc/mat_helper)
+	for(var/op in list("*", "/", "+", "-"))
+		for(var/lname in lhs_cases)
+			try
+				world.log << "[lname] [op]= M: [show(compound(op, lhs_cases[lname], matrix(1, 2, 3, 4, 5, 6)))]"
+			catch(var/exception/cl)
+				world.log << "[lname] [op]= M: [cl.name]"
+	for(var/i in 1 to 38)
 		try
 			world.log << "[i]: [case(i)]"
 		catch(var/exception/h)

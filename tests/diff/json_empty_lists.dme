@@ -43,8 +43,49 @@
 		if(18) return json_encode(A & list("b"))
 		if(19) return json_encode(A.Copy())
 		if(20) return json_encode(json_decode("{}"))
+		if(21) return json_encode(alist(1.#INF))
+		if(22) return json_encode(alist(-1.#INF))
+		if(23) return json_encode(alist(1.#IND))
+		if(24) return json_encode(alist(1.#INF = 1.#INF))
+		if(25) return json_encode(alist(1.#INF = 1), JSON_PRETTY_PRINT)
+		if(26) return json_encode(alist(-1.#INF = 2, 0 = 0, 1.#INF = 1))
+		if(27) return json_encode(alist(-0.0 = 1))
+		if(28)
+			var/alist/AN = alist()
+			AN[null] = 1
+			return json_encode(AN)
+		if(29)
+			var/alist/AN = alist()
+			AN[null] = null
+			return json_encode(AN)
+		if(30)
+			var/list/LN = list()
+			LN[null] = 1
+			return json_encode(LN)
+		if(31)
+			var/alist/AK = alist(null = 1)
+			return "["null" in AK] [null in AK] [json_encode(AK)]"
+		if(32)
+			var/list/LK = list(null = 1)
+			return "["null" in LK] [null in LK] [json_encode(LK)]"
+		if(33)
+			var/alist/AK = alist(null = 1)
+			AK[null] = null
+			return json_encode(AK)
+		if(34)
+			var/alist/AP = alist((null) = 1)
+			var/list/LP = list((null) = 1)
+			return "["null" in AP] [null in AP] [json_encode(AP)] | ["null" in LP] [null in LP] [json_encode(LP)]"
+		if(35) return json_encode(alist("b", null, "a"))
+		if(36) return json_encode(alist(2, "b", null, /obj, "a", -1))
+		if(37)
+			var/alist/BIG = alist(null, /obj, 2, -1)
+			for(var/k in 1 to 25)
+				BIG["k[k]"] = k
+			return "[BIG.len] [length(json_encode(BIG))]"
+		if(38) return "[alist()] | [json_encode(alist(alist()))] | [json_encode(alist(alist() = 3))]"
 
 /world/New()
-	for(var/i in 1 to 20)
+	for(var/i in 1 to 38)
 		world.log << "[i]: [case(i)]"
 	del world

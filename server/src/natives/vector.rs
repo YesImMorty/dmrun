@@ -181,7 +181,7 @@ impl Vm {
             Value::Ref(id) if !self.is_vector(value) && !self.is_pixloc(value) => {
                 self.obj(*id).map_or_else(|| "null".to_owned(), |o| format!("{shown} ({})", self.type_path(o.ty)))
             }
-            Value::Path(_) | Value::List(_) => format!("{shown} ({shown})"),
+            Value::Path(_) | Value::List(_) | Value::ProcRef(_) => format!("{shown} ({shown})"),
             _ => shown.to_string(),
         }
     }

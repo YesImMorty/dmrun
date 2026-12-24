@@ -35,10 +35,9 @@ pub(super) fn literal_value(vm: &Vm, raw: &str) -> Option<Value> {
             if entry.trim().is_empty() { continue; }
             let pair = split_map_literal(entry, '=')?;
             let raw_key = pair[0].trim();
-            // Match DM's list(name = value) before f32 parsing can turn a
-            // name like Inf or NaN into a number. Keep null a literal.
+            // Match DM's list(name = value) before literal/f32 parsing can turn
+            // a name like Inf, NaN, or null into a number or Value::Null.
             let key = if pair.len() == 2
-                && raw_key != "null"
                 && raw_key.len() <= 128
                 && raw_key.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
                 && raw_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -65,7 +64,31 @@ pub(super) fn literal_value(vm: &Vm, raw: &str) -> Option<Value> {
         return Some(Value::cached_resource(s));
     }
     if raw.starts_with('/') {
-        return vm.find_type(raw).map(Value::Path);
+        let segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            return None;
+        }
+        if let Some(i) = segs.iter().position(|&s| s == "proc" || s == "verb") {
+            if i == 0 {
+                if let Some(&name) = segs.get(1) {
+                    return Some(vm.declared_proc_ref(None, name));
+                }
+                if segs[0] == "proc" {
+                    return Some(Value::proc_ref(None, "proc", true));
+                }
+            } else {
+                let owner_path = format!("/{}", segs[..i].join("/"));
+                let ty = vm.find_type(&owner_path)?;
+                return match segs.get(i + 1) {
+                    Some(&name) => Some(vm.declared_proc_ref(Some(ty), name)),
+                    None => Some(Value::proc_ref(Some(ty), segs[i], false)),
+                };
+            }
+        }
+        if let Some(ty) = vm.find_type(raw) {
+            return Some(vm.path_or_override(ty));
+        }
+        return vm.override_ref(segs.iter().copied());
     }
     raw.parse::<f32>().ok().map(Value::Num)
 }

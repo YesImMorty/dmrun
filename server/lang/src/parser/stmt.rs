@@ -35,21 +35,60 @@ impl Parser<'_> {
         statements.into_boxed_slice()
     }
 
-    /// A `.` or `:` between `if (x)` and its block means nothing.
-    fn skip_block_mark(&mut self) {
-        let mark = self.current();
-        let next = self.next_token();
+    /// A `.` or `:` between a header (`if (x)`, `else`, `for`, `while`, `do`, `switch`, `try`,
+    /// `catch`, `spawn`) and its block means nothing, unless it begins a relative path,
+    /// `. to`/`. as` expression, `:label`, or disallowed touching/keyword combination.
+    fn skip_block_mark(&mut self) -> bool {
+        self.tokens.ensure(self.pos + 3);
+        let mark = self.token().clone();
+        let next = self.next_token().clone();
+        let after_next = self.tokens.get(self.pos + 2).map(|t| t.token.clone());
         let ends = matches!(next, Token::Eof | Token::Punct(Punctuation::LBrace | Punctuation::RBrace | Punctuation::Semicolon));
-        let starts_statement = matches!(next, Token::Punct(Punctuation::Dot))
-            || matches!(next, Token::Ident(name, _) if !matches!(name.as_str(), "var" | "if" | "for" | "while" | "do" | "switch" | "try"));
-        let skip = match mark.token {
-            Token::Punct(Punctuation::Dot) => ends || starts_statement,
-            // A colon touching a name makes a path or a label
-            Token::Punct(Punctuation::Colon | Punctuation::CloseColon) => ends || starts_statement
-                && self.tokens.get(self.pos + 1).is_some_and(|t| t.location.column > mark.location.column + 1),
+        let skip = match mark {
+            Token::Punct(Punctuation::Dot) => {
+                ends || matches!(next, Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Super))
+                    || match &next {
+                        Token::Ident(name, _) => {
+                            !matches!(name.as_str(),
+                                "to" | "as" | "var" | "if" | "for" | "while" | "do"
+                                | "switch" | "try" | "spawn" | "throw" | "else" | "catch" | "set")
+                                && !self.is_label_start_at(self.pos + 1)
+                        }
+                        _ => false,
+                    }
+            }
+            // A dot touching a name starts a relative path (e.g. `if(1) .mob/frozen::shared = 5`
+            // or `if(1) .g()`), except before non-block statement keywords that BYOND allows.
+            Token::Punct(Punctuation::TightDot) => {
+                ends || matches!(next, Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Super))
+                    || match &next {
+                        Token::Ident(name, _) if matches!(name.as_str(), "return" | "break" | "continue" | "goto") => true,
+                        Token::Ident(name, _) if matches!(name.as_str(), "var" | "set") => {
+                            !matches!(after_next, None | Some(Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)))
+                        }
+                        _ => false,
+                    }
+            }
+            Token::Punct(Punctuation::Colon) => {
+                ends || matches!(next, Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Super))
+                    || match &next {
+                        Token::Ident(name, _) => {
+                            !matches!(name.as_str(),
+                                "var" | "if" | "for" | "while" | "do" | "switch" | "try"
+                                | "spawn" | "throw" | "else" | "catch" | "set")
+                                && !self.is_label_start_at(self.pos + 1)
+                        }
+                        _ => false,
+                    }
+            }
+            // A colon touching a name makes a path or a label, except before non-block statement keywords.
+            Token::Punct(Punctuation::LeadingColon | Punctuation::CloseColon) => {
+                ends || matches!(&next, Token::Ident(name, _) if is_leading_colon_statement_keyword(name) && name != "else")
+            }
             _ => false,
         };
         if skip { self.advance(); }
+        skip
     }
 
     pub(super) fn parse_inline_block(&mut self) -> Block {
@@ -61,27 +100,266 @@ impl Parser<'_> {
         statements.into_boxed_slice()
     }
 
-    /// One `set` can hold several settings, and only the statements directly in a proc's body are read as settings.
+    /// One `set` can hold several settings. Flattening them directly into `statements`
+    /// feeds DMRun's top-level `Statement::Setting` metadata scan.
     fn parse_statement_into(&mut self, statements: &mut Vec<Spanned<Statement>>) {
+        let location = self.location();
+        // `.name` alone is a label too (only when `.` touches the label name).
+        if self.at_punct(Punctuation::TightDot) && self.is_label_start_at(self.pos + 1) {
+            self.advance();
+        }
+        // Handle standalone `.` / `:` marks, blocks, and leading-colon/dot statement keywords.
+        if is_colon(self.token()) {
+            self.tokens.ensure(self.pos + 3);
+            let tight = is_tight_colon(self.token());
+            let next = self.next_token().clone();
+            match &next {
+                Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace) => {
+                    self.advance();
+                    statements.push(Spanned { location, elem: Statement::Block(Box::new([])) });
+                    return;
+                }
+                Token::Punct(Punctuation::LBrace) => {
+                    self.advance();
+                    statements.push(Spanned { location, elem: Statement::Block(self.parse_block()) });
+                    return;
+                }
+                Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Super) if !tight => {
+                    self.advance();
+                    self.parse_statement_into(statements);
+                    return;
+                }
+                Token::Ident(name, _) if tight && is_leading_colon_statement_keyword(name) => {
+                    self.advance();
+                    self.parse_statement_into(statements);
+                    return;
+                }
+                Token::Ident(name, _) if tight && is_rejected_leading_colon_keyword(name) => {
+                    self.error(format!("unexpected `:` before `{name}`"));
+                    self.advance();
+                    if name == "catch" {
+                        statements.push(Spanned { location, elem: Statement::Block(Box::new([])) });
+                        return;
+                    }
+                    self.parse_statement_into(statements);
+                    return;
+                }
+                Token::Ident(name, _) if !tight => {
+                    if matches!(name.as_str(),
+                        "var" | "if" | "for" | "while" | "do" | "switch" | "try"
+                        | "spawn" | "throw" | "else" | "catch" | "set")
+                    {
+                        self.error(format!("unexpected `:` before `{name}`"));
+                        self.advance();
+                        if name == "catch" || name == "else" {
+                            statements.push(Spanned { location, elem: Statement::Block(Box::new([])) });
+                            return;
+                        }
+                        self.parse_statement_into(statements);
+                        return;
+                    }
+                    if self.is_label_start_at(self.pos + 1) {
+                        self.error(format!("unexpected `:` before label `{name}`"));
+                        self.advance();
+                        self.advance();
+                        if is_colon(self.token()) {
+                            self.advance();
+                        }
+                        if self.at_punct(Punctuation::LBrace) {
+                            let _ = self.parse_block();
+                        }
+                        statements.push(Spanned { location, elem: Statement::Block(Box::new([])) });
+                        return;
+                    }
+                    self.advance();
+                    self.parse_statement_into(statements);
+                    return;
+                }
+                _ => {}
+            }
+        } else if is_dot(self.token()) {
+            self.tokens.ensure(self.pos + 3);
+            let tight = is_tight_dot(self.token());
+            let next = self.next_token().clone();
+            let after_next = self.tokens.get(self.pos + 2).map(|t| t.token.clone());
+            match &next {
+                Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace) => {
+                    self.advance();
+                    statements.push(Spanned { location, elem: Statement::Block(Box::new([])) });
+                    return;
+                }
+                Token::Punct(Punctuation::LBrace) => {
+                    self.advance();
+                    statements.push(Spanned { location, elem: Statement::Block(self.parse_block()) });
+                    return;
+                }
+                Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Super) => {
+                    self.advance();
+                    self.parse_statement_into(statements);
+                    return;
+                }
+                tok if !tight && is_colon(tok) => {
+                    self.error("unexpected `.` before `:`");
+                    self.advance();
+                    self.parse_statement_into(statements);
+                    return;
+                }
+                Token::Ident(name, _) if !tight => {
+                    if matches!(name.as_str(), "to" | "as") {
+                        // Fall through to expression parser (`. to 5`, `. as num`).
+                    } else if matches!(name.as_str(),
+                        "var" | "if" | "for" | "while" | "do" | "switch" | "try"
+                        | "spawn" | "throw" | "else" | "catch" | "set")
+                    {
+                        self.error(format!("unexpected `.` before `{name}`"));
+                        self.advance();
+                        if name == "catch" || name == "else" {
+                            statements.push(Spanned { location, elem: Statement::Block(Box::new([])) });
+                            return;
+                        }
+                        self.parse_statement_into(statements);
+                        return;
+                    } else if self.is_label_start_at(self.pos + 1) {
+                        self.error(format!("unexpected `.` before label `{name}`"));
+                        self.advance();
+                        self.advance();
+                        if is_colon(self.token()) {
+                            self.advance();
+                        }
+                        if self.at_punct(Punctuation::LBrace) {
+                            let _ = self.parse_block();
+                        }
+                        statements.push(Spanned { location, elem: Statement::Block(Box::new([])) });
+                        return;
+                    } else {
+                        self.advance();
+                        self.parse_statement_into(statements);
+                        return;
+                    }
+                }
+                Token::Ident(name, _) if tight => {
+                    if matches!(name.as_str(), "return" | "break" | "continue" | "goto") {
+                        self.advance();
+                        self.parse_statement_into(statements);
+                        return;
+                    } else if matches!(name.as_str(), "var" | "set") {
+                        if !matches!(after_next, None | Some(Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace))) {
+                            self.advance();
+                            self.parse_statement_into(statements);
+                            return;
+                        }
+                        self.error(format!("unexpected `.` before `{name}`"));
+                        self.advance();
+                        self.advance();
+                        statements.push(Spanned { location, elem: Statement::Block(Box::new([])) });
+                        return;
+                    } else if matches!(name.as_str(), "catch" | "else") {
+                        self.error(format!("unexpected `.` before `{name}`"));
+                        self.advance();
+                        statements.push(Spanned { location, elem: Statement::Block(Box::new([])) });
+                        return;
+                    }
+                    // Otherwise fall through to expression parser (e.g. `.mob/frozen::shared = 5`, `.g()`, `.proc/foo`).
+                }
+                _ => {}
+            }
+        }
         if self.consume_ident("set") {
             self.parse_settings(statements);
-        } else {
-            statements.push(self.parse_statement());
+            return;
         }
+        let statement = self.parse_statement_body(location);
+        statements.push(Spanned { location, elem: statement });
     }
 
     fn parse_settings(&mut self, statements: &mut Vec<Spanned<Statement>>) {
+        // Optional `/` after `set` (`set/name = "a"`, `set/{ ... }`, `set/\n...`).
+        self.consume_punct(Punctuation::Slash);
         if self.consume_punct(Punctuation::LBrace) {
-            loop {
-                self.skip_separators();
-                if self.consume_punct(Punctuation::RBrace) { break; }
-                if matches!(self.token(), Token::Eof) { self.error("unterminated `set` block"); break; }
-                if !self.parse_setting(statements) { self.synchronize_declaration(); }
-            }
+            self.parse_setting_block(statements);
             return;
         }
-        self.skip_bare_keyword_line();
-        while self.parse_setting(statements) && self.consume_punct(Punctuation::Comma) {}
+        if self.at_punct(Punctuation::Semicolon) {
+            let mut pos = self.pos;
+            while self.tokens.get(pos).is_some_and(|t| t.token == Token::Punct(Punctuation::Semicolon)) {
+                pos += 1;
+                self.tokens.ensure(pos + 2);
+            }
+            match self.tokens.get(pos).map(|t| &t.token) {
+                Some(Token::Eof | Token::Punct(Punctuation::RBrace)) | None => {
+                    self.tokens.ensure(pos + 2);
+                    self.pos = pos;
+                    return;
+                }
+                Some(Token::Ident(name, _)) if name == "else" => {
+                    self.tokens.ensure(pos + 2);
+                    self.pos = pos;
+                    return;
+                }
+                Some(Token::Punct(Punctuation::LBrace)) => {
+                    self.tokens.ensure(pos + 3);
+                    self.pos = pos + 1;
+                    self.parse_setting_block(statements);
+                    return;
+                }
+                Some(Token::Ident(name, _)) if !is_statement_keyword(name) && self.is_setting_after_ident(pos) => {
+                    self.tokens.ensure(pos + 2);
+                    self.pos = pos;
+                }
+                _ => {
+                    self.error("expected a setting name");
+                    return;
+                }
+            }
+        } else if matches!(self.token(), Token::Eof | Token::Punct(Punctuation::RBrace)) || self.at_ident("else") {
+            return;
+        }
+
+        loop {
+            if !self.parse_setting(statements) {
+                break;
+            }
+            if !self.consume_punct(Punctuation::Comma) {
+                break;
+            }
+            let mut pos = self.pos;
+            while self.tokens.get(pos).is_some_and(|t| t.token == Token::Punct(Punctuation::Semicolon)) {
+                pos += 1;
+                self.tokens.ensure(pos + 2);
+            }
+            match self.tokens.get(pos).map(|t| &t.token) {
+                Some(Token::Eof | Token::Punct(Punctuation::RBrace)) | None => {
+                    self.tokens.ensure(pos + 2);
+                    self.pos = pos;
+                    break;
+                }
+                Some(Token::Ident(name, _)) if !is_statement_keyword(name) && self.is_setting_after_ident(pos) => {
+                    self.tokens.ensure(pos + 2);
+                    self.pos = pos;
+                }
+                _ => {
+                    self.tokens.ensure(pos + 2);
+                    self.pos = pos;
+                    self.error("expected a setting name");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn parse_setting_block(&mut self, statements: &mut Vec<Spanned<Statement>>) {
+        loop {
+            self.skip_separators();
+            if self.consume_punct(Punctuation::RBrace) { break; }
+            if matches!(self.token(), Token::Eof) { self.error("unterminated `set` block"); break; }
+            if !self.parse_setting(statements) { self.synchronize_declaration(); }
+        }
+    }
+
+    fn is_setting_after_ident(&self, ident_pos: usize) -> bool {
+        self.tokens.get(ident_pos + 1).is_some_and(|t| {
+            matches!(t.token, Token::Punct(Punctuation::Assign | Punctuation::In))
+        })
     }
 
     fn parse_setting(&mut self, statements: &mut Vec<Spanned<Statement>>) -> bool {
@@ -100,31 +378,74 @@ impl Parser<'_> {
         true
     }
 
-    /// `var` or `set` alone on its line takes the next statement of the block, and only that one.
-    fn skip_bare_keyword_line(&mut self) {
-        if !self.at_punct(Punctuation::Semicolon) { return; }
+    /// `var` (or `var/`) alone on its line takes the next declaration of the block, and only that one.
+    fn skip_bare_var_line(&mut self) -> bool {
         let mut pos = self.pos;
+        self.tokens.ensure(pos + 2);
+        if self.tokens.get(pos).is_some_and(|t| t.token == Token::Punct(Punctuation::Slash)) {
+            pos += 1;
+            self.tokens.ensure(pos + 2);
+        }
+        if !self.tokens.get(pos).is_some_and(|t| t.token == Token::Punct(Punctuation::Semicolon)) {
+            return false;
+        }
         while self.tokens.get(pos).is_some_and(|t| t.token == Token::Punct(Punctuation::Semicolon)) {
             pos += 1;
-            self.tokens.ensure(pos + 1);
+            self.tokens.ensure(pos + 2);
         }
-        let name = matches!(self.tokens.get(pos).map(|t| &t.token), Some(Token::Ident(name, _)) if name == "var" || !is_statement_keyword(name));
-        let declares = self.tokens.get(pos + 1).is_some_and(|t| match &t.token {
-            Token::Ident(name, _) => name == "as",
-            token => matches!(token, Token::Punct(Punctuation::Assign | Punctuation::In | Punctuation::Slash | Punctuation::LBracket
-                | Punctuation::LBrace | Punctuation::Comma | Punctuation::Semicolon | Punctuation::RBrace)),
-        });
-        if name && declares { self.pos = pos; }
+        let valid = match self.tokens.get(pos).map(|t| &t.token) {
+            Some(Token::Punct(Punctuation::LBrace)) => true,
+            Some(Token::Punct(Punctuation::Slash)) => {
+                self.tokens.ensure(pos + 3);
+                match self.tokens.get(pos + 1).map(|t| &t.token) {
+                    Some(Token::Punct(Punctuation::LBrace)) => true,
+                    Some(Token::Ident(name, _)) if name == "var" || !is_statement_keyword(name) => {
+                        self.is_var_decl_after_ident(pos + 1)
+                    }
+                    _ => false,
+                }
+            }
+            Some(Token::Ident(name, _)) if name == "var" => true,
+            Some(Token::Ident(name, _)) if !is_statement_keyword(name) => {
+                self.is_var_decl_after_ident(pos)
+            }
+            _ => false,
+        };
+        if valid {
+            self.tokens.ensure(pos + 2);
+            self.pos = pos;
+            true
+        } else {
+            false
+        }
     }
 
-    fn parse_statement(&mut self) -> Spanned<Statement> {
-        let location = self.location();
-        // `.name` alone is a label too.
-        if self.at_punct(Punctuation::Dot) && self.label_at(self.pos + 1) { self.advance(); }
-        let statement = if self.at_ident("var") {
-            self.advance();
-            self.skip_bare_keyword_line();
-            let mut vars = self.parse_local_vars(&[], true);
+    fn is_var_decl_after_ident(&self, ident_pos: usize) -> bool {
+        self.tokens.get(ident_pos + 1).is_some_and(|t| match &t.token {
+            Token::Ident(name, _) => name == "as",
+            token => matches!(
+                token,
+                Token::Punct(
+                    Punctuation::Assign
+                        | Punctuation::Slash
+                        | Punctuation::LBracket
+                        | Punctuation::LBrace
+                        | Punctuation::Comma
+                        | Punctuation::Semicolon
+                        | Punctuation::RBrace
+                )
+            ),
+        })
+    }
+
+    fn parse_statement_body(&mut self, location: Location) -> Statement {
+        if self.at_ident("var") {
+            while self.consume_ident("var") {
+                if !self.skip_bare_var_line() {
+                    break;
+                }
+            }
+            let mut vars = self.parse_local_vars(&[], true, location);
             if vars.len() == 1 {
                 Statement::Var(Box::new(vars.pop().unwrap()))
             } else {
@@ -211,16 +532,33 @@ impl Parser<'_> {
             };
             Statement::Crash(value.map(|expr| self.body.store(&mut self.names, expr)))
         } else if self.consume_ident("goto") {
-            let name = self.take_label_target(location).unwrap_or_else(|| { self.error("expected a label after goto"); "<error>".into() });
+            let name = self.parse_label_target(location, "goto").unwrap_or_else(|| "<error>".into());
             Statement::Goto(name)
         } else if self.consume_ident("continue") {
-            Statement::Continue(self.take_label_target(location))
+            let target = if matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
+                None
+            } else {
+                self.parse_label_target(location, "continue")
+            };
+            Statement::Continue(target)
         } else if self.consume_ident("break") {
-            Statement::Break(self.take_label_target(location))
-        } else if self.label_at(self.pos) {
-            if self.colon_at(self.pos) { self.advance(); }
+            let target = if matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
+                None
+            } else {
+                self.parse_label_target(location, "break")
+            };
+            Statement::Break(target)
+        } else if self.at_label() {
+            if is_tight_colon(self.token()) { self.advance(); }
             let name = self.take_shared_ident().unwrap();
-            if self.colon_at(self.pos) { self.advance(); }
+            let trailing_close = self.at_punct(Punctuation::CloseColon);
+            if is_colon(self.token()) { self.advance(); }
+            if trailing_close
+                && is_dot(self.token())
+                && matches!(self.next_token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::LBrace | Punctuation::RBrace))
+            {
+                self.advance();
+            }
             self.labels.push(name.clone());
             let name = name.into();
             let block = if self.at_punct(Punctuation::LBrace) { self.parse_block() } else if self.expression_boundary() { Box::new([]) } else { self.parse_inline_block() };
@@ -235,8 +573,7 @@ impl Parser<'_> {
             Statement::Expr(self.body.store(&mut self.names, null_expression()))
         } else {
             Statement::Expr(self.stored_expression())
-        };
-        Spanned { location, elem: statement }
+        }
     }
 
     fn parse_if(&mut self, if_location: Location) -> Statement {
@@ -282,8 +619,12 @@ impl Parser<'_> {
 
         let saved = self.pos;
         if !self.for_slot_end(c_syntax) && matches!(self.token(), Token::Ident(_, _)) {
+            let var_loc = self.location();
             let (var_type, name) = self.parse_loop_variable();
             if self.consume_punct(Punctuation::RParen) {
+                if var_type.is_none() {
+                    self.record_member_parameter_use(&name, var_loc);
+                }
                 return Statement::ForList(Box::new(ForListStatement {
                     var_type,
                     name: self.names.intern(&name),
@@ -295,6 +636,9 @@ impl Parser<'_> {
             if self.consume_punct(Punctuation::Assign) {
                 let assigned = self.parse_expression_inner();
                 if let Expression::BinaryOp { op: BinaryOp::To, lhs: start, rhs: end } = assigned {
+                    if var_type.is_none() {
+                        self.record_member_parameter_use(&name, var_loc);
+                    }
                     let step = if self.consume_ident("step") { Some(self.parse_expression_inner()) } else { None };
                     self.expect_punct(Punctuation::RParen, "`)` after for range");
                     return Statement::ForRange(Box::new(ForRangeStatement {
@@ -307,6 +651,9 @@ impl Parser<'_> {
                     }));
                 }
             } else if self.at_punct(Punctuation::In) || self.at_ident("as") {
+                if var_type.is_none() {
+                    self.record_member_parameter_use(&name, var_loc);
+                }
                 let input_type = if self.at_ident("as") { Some(self.parse_as_input_type()) } else { None };
                 if !self.at_punct(Punctuation::RParen) {
                     self.expect_punct(Punctuation::In, "`in` in for loop");
@@ -342,8 +689,12 @@ impl Parser<'_> {
                     block: self.parse_block(),
                 }));
             } else if self.consume_punct(Punctuation::Comma) {
-                if let Some((value, _)) = self.take_ident() {
+                if let Some((value, val_loc)) = self.take_ident() {
                     if self.consume_punct(Punctuation::In) {
+                        if var_type.is_none() {
+                            self.record_member_parameter_use(&name, var_loc);
+                        }
+                        self.record_member_parameter_use(&value, val_loc);
                         let in_list = if self.at_punct(Punctuation::RParen) { None } else { Some(self.parse_expression_inner()) };
                         self.expect_punct(Punctuation::RParen, "`)` after key/value loop");
                         return Statement::ForKeyValue(Box::new(ForKeyValueStatement {
@@ -360,10 +711,12 @@ impl Parser<'_> {
 
         // Not a range/list loop: rewind and parse the three-slot form.
         self.pos = saved;
+        let init_braced = self.at_punct(Punctuation::LBrace);
         let init = if self.for_slot_end(c_syntax) {
             None
         } else if self.consume_ident("var") {
-            let mut vars = self.parse_var_list(c_syntax);
+            let var_location = self.location();
+            let mut vars = self.parse_var_list(c_syntax, var_location, false);
             if vars.is_empty() {
                 None
             } else if vars.len() == 1 {
@@ -371,7 +724,7 @@ impl Parser<'_> {
             } else {
                 Some(Box::new(Statement::Vars(vars.into_boxed_slice())))
             }
-        } else if self.at_punct(Punctuation::LBrace) {
+        } else if init_braced {
             self.parse_for_slot_block()
         } else if c_syntax {
             let expr = self.parse_comma_expression();
@@ -379,11 +732,13 @@ impl Parser<'_> {
         } else {
             Some(Box::new(Statement::Expr(self.stored_expression())))
         };
-        if !self.at_punct(Punctuation::RParen) {
+        if init_braced || !self.at_punct(Punctuation::RParen) {
             self.consume_for_separator(c_syntax);
         }
         let test = if self.for_slot_end(c_syntax) {
             None
+        } else if self.at_punct(Punctuation::LBrace) {
+            self.parse_for_cond_block()
         } else if c_syntax {
             Some(Box::new(self.parse_comma_expression()))
         } else {
@@ -411,28 +766,195 @@ impl Parser<'_> {
         }
     }
 
-    /// `for (i = 0, i < 4, { i++; j += 3 })`: DreamMaker takes only plain expressions there.
+    /// `for ({ var/i = 0; var/j = 10 }, i < 4, { i++; j += 3 })`:
+    /// braced `init` and `inc` slots accept non-block statements and reject
+    /// block-structured statements (`if`, `for`, `while`, `do`, `switch`, `spawn`, `try`, `{}`).
     fn parse_for_slot_block(&mut self) -> Option<Box<Statement>> {
-        self.advance();
-        let mut slot = None;
+        self.advance(); // `{`
+        let mut statements = Vec::new();
         loop {
             self.skip_separators();
-            if self.at_punct(Punctuation::RBrace) || matches!(self.token(), Token::Eof) { break; }
-            if matches!(self.token(), Token::Ident(name, _) if matches!(name.as_str(), "var" | "if" | "for" | "while" | "do" | "switch" | "spawn" | "return" | "break" | "continue" | "goto")) {
-                self.error("expected an expression in a for-loop block");
+            if self.at_punct(Punctuation::RBrace) || matches!(self.token(), Token::Eof) {
                 break;
             }
-            let location = self.location();
-            let next = self.parse_expression_inner();
-            slot = Some(match slot {
-                Some(previous) => sequence_expression(previous, next, location),
-                None => next,
-            });
-            // Line breaks inside the parentheses do not become separators
-            if !self.at_punct(Punctuation::Semicolon) && self.location().line == location.line { break; }
+            if is_disallowed_for_slot_start(self.token()) {
+                self.error("block statement is not allowed in a for-loop slot");
+                self.synchronize_braced_slot();
+                return None;
+            }
+            let before = self.pos;
+            let stmt = self.parse_for_slot_statement();
+            if self.pos == before {
+                self.error("expected a statement in a for-loop block");
+                self.synchronize_braced_slot();
+                return None;
+            }
+            statements.push(stmt);
         }
-        self.expect_punct(Punctuation::RBrace, "`}` after for-loop block");
-        slot.map(|expr| Box::new(Statement::Expr(self.body.store(&mut self.names, expr))))
+        if !self.consume_punct(Punctuation::RBrace) {
+            self.error("expected `}` after for-loop block");
+        }
+        match statements.len() {
+            0 => None,
+            1 => Some(Box::new(statements.pop().unwrap().elem)),
+            _ => Some(Box::new(Statement::Block(statements.into_boxed_slice()))),
+        }
+    }
+
+    fn parse_for_slot_statement(&mut self) -> Spanned<Statement> {
+        let location = self.location();
+        if is_colon(self.token()) {
+            self.tokens.ensure(self.pos + 3);
+            let tight = is_tight_colon(self.token());
+            let next = self.next_token().clone();
+            match &next {
+                Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace) => {
+                    self.advance();
+                    return Spanned { location, elem: Statement::Block(Box::new([])) };
+                }
+                Token::Ident(name, _) if tight && is_leading_colon_statement_keyword(name) && name != "else" => {
+                    self.advance();
+                    return self.parse_for_slot_statement();
+                }
+                Token::Ident(name, _) if is_rejected_leading_colon_keyword(name) || name == "else" => {
+                    self.error(format!("unexpected `:` before `{name}` in a for-loop slot"));
+                    self.advance();
+                    return Spanned { location, elem: Statement::Block(Box::new([])) };
+                }
+                _ => {}
+            }
+        }
+        let statement = if self.at_ident("var") {
+            self.advance();
+            let mut vars = self.parse_local_vars(&[], false, location);
+            if vars.len() == 1 {
+                Statement::Var(Box::new(vars.pop().unwrap()))
+            } else {
+                Statement::Vars(vars.into_boxed_slice())
+            }
+        } else if self.consume_ident("set") {
+            let Some((name, _)) = self.take_ident() else {
+                self.error("expected a setting name");
+                return Spanned { location, elem: Statement::Expr(self.body.store(&mut self.names, null_expression())) };
+            };
+            let mode = if self.consume_punct(Punctuation::Assign) {
+                SettingMode::Assign
+            } else if self.consume_punct(Punctuation::In) {
+                SettingMode::In
+            } else {
+                self.error("expected `=` or `in` after setting name");
+                SettingMode::Assign
+            };
+            let value = self.parse_expression_inner();
+            Statement::Setting { name: self.names.intern(&name), mode, value }
+        } else if self.consume_ident("return") {
+            let value = if self.expression_boundary() { None } else { Some(self.parse_expression_inner()) };
+            Statement::Return(value.map(|expr| self.body.store(&mut self.names, expr)))
+        } else if self.consume_ident("throw") {
+            Statement::Throw(self.stored_expression())
+        } else if self.consume_ident("del") {
+            let value = if self.consume_punct(Punctuation::LParen) {
+                let value = if self.at_punct(Punctuation::RParen) { null_expression() } else { self.parse_expression_inner() };
+                self.expect_punct(Punctuation::RParen, "`)` after del");
+                value
+            } else if self.expression_boundary() {
+                null_expression()
+            } else {
+                self.parse_expression_inner()
+            };
+            Statement::Del(self.body.store(&mut self.names, value))
+        } else if self.consume_ident("CRASH") {
+            let value = if self.consume_punct(Punctuation::LParen) {
+                let value = if self.at_punct(Punctuation::RParen) { None } else { Some(self.parse_expression_inner()) };
+                self.expect_punct(Punctuation::RParen, "`)` after CRASH");
+                value
+            } else if self.expression_boundary() {
+                None
+            } else {
+                Some(self.parse_expression_inner())
+            };
+            Statement::Crash(value.map(|expr| self.body.store(&mut self.names, expr)))
+        } else if self.consume_ident("goto") {
+            let name = self.parse_label_target(location, "goto").unwrap_or_else(|| "<error>".into());
+            Statement::Goto(name)
+        } else if self.consume_ident("continue") {
+            let target = if matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
+                None
+            } else {
+                self.parse_label_target(location, "continue")
+            };
+            Statement::Continue(target)
+        } else if self.consume_ident("break") {
+            let target = if matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
+                None
+            } else {
+                self.parse_label_target(location, "break")
+            };
+            Statement::Break(target)
+        } else if self.at_label() {
+            if is_tight_colon(self.token()) { self.advance(); }
+            let name = self.take_shared_ident().unwrap();
+            if is_colon(self.token()) { self.advance(); }
+            self.labels.push(name.clone());
+            let name = name.into();
+            let block: Block = if self.expression_boundary() || matches!(self.token(), Token::Eof) {
+                Box::new([])
+            } else if is_disallowed_for_slot_start(self.token()) {
+                self.error("block statement is not allowed in a for-loop slot");
+                Box::new([])
+            } else {
+                Box::new([self.parse_for_slot_statement()])
+            };
+            Statement::Label { name, block }
+        } else {
+            Statement::Expr(self.stored_expression())
+        };
+        Spanned { location, elem: statement }
+    }
+
+    fn parse_for_cond_block(&mut self) -> Option<Box<Expression>> {
+        self.advance(); // `{`
+        self.skip_separators();
+        if self.consume_punct(Punctuation::RBrace) {
+            return None;
+        }
+        let expr = self.parse_expression_inner();
+        self.skip_separators();
+        if !self.consume_punct(Punctuation::RBrace) {
+            self.error("expected `}` after for-loop condition");
+            self.synchronize_braced_slot();
+        }
+        Some(Box::new(expr))
+    }
+
+    /// Consume balanced tokens up to and including the closing `}` of a braced
+    /// for-loop slot (stopping before an unbalanced `)` or `Eof`).
+    fn synchronize_braced_slot(&mut self) {
+        let mut depth = 1usize;
+        let mut parens = 0usize;
+        while !matches!(self.token(), Token::Eof) {
+            if self.at_punct(Punctuation::LBrace) {
+                depth += 1;
+                self.advance();
+            } else if self.at_punct(Punctuation::RBrace) {
+                self.advance();
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            } else if self.at_punct(Punctuation::LParen) {
+                parens += 1;
+                self.advance();
+            } else if self.at_punct(Punctuation::RParen) {
+                if depth == 1 && parens == 0 {
+                    break;
+                }
+                parens = parens.saturating_sub(1);
+                self.advance();
+            } else {
+                self.advance();
+            }
+        }
     }
 
     fn parse_comma_expression(&mut self) -> Expression {
@@ -445,18 +967,60 @@ impl Parser<'_> {
         expr
     }
 
-    fn parse_local_vars(&mut self, prefix: &[Ident2], allow_multiple: bool) -> Vec<VarStatement> {
+    fn parse_local_vars(&mut self, prefix: &[Ident2], allow_multiple: bool, location: Location) -> Vec<VarStatement> {
         let mut components = prefix.to_vec();
-        self.parse_var_components(&mut components);
-        let after_slash = self.pos > 0 && self.tokens.get(self.pos - 1).is_some_and(|t| t.token == Token::Punct(Punctuation::Slash));
+        loop {
+            if self.consume_ident("var") {
+                if self.at_punct(Punctuation::Slash) {
+                    if self.next_at_punct(Punctuation::LBrace) {
+                        self.advance();
+                        break;
+                    }
+                    if matches!(self.next_token(), Token::Ident(_, _)) {
+                        self.advance();
+                        continue;
+                    }
+                }
+                if self.skip_bare_var_line() {
+                    continue;
+                }
+                break;
+            }
+            if self.at_punct(Punctuation::Slash)
+                && (self.next_at_punct(Punctuation::LBrace) || matches!(self.next_token(), Token::Ident(_, _)))
+            {
+                self.advance();
+                break;
+            }
+            break;
+        }
+        self.parse_var_components(&mut components, true);
         if !self.consume_punct(Punctuation::LBrace) {
             if components.len() == prefix.len() {
                 self.error("expected a variable name");
+                if !allow_multiple {
+                    self.synchronize_declaration();
+                }
                 return Vec::new();
             }
             let name = components.pop().unwrap();
+            if name == "var" {
+                self.error("expected a variable name");
+                if !allow_multiple {
+                    self.synchronize_declaration();
+                }
+                return Vec::new();
+            }
             let var_type = self.var_type_from_components(&components);
-            return self.parse_var_list_tail(var_type, name, allow_multiple);
+            let mut locals = Vec::with_capacity(1);
+            for (var, root_scope) in self.parse_var_list_tail(var_type, name, allow_multiple, true) {
+                if root_scope {
+                    self.declare_root_var(location, var);
+                } else {
+                    locals.push(var);
+                }
+            }
+            return locals;
         }
         let mut vars = Vec::new();
         loop {
@@ -468,8 +1032,18 @@ impl Parser<'_> {
                 self.error("unterminated variable declaration block");
                 break;
             }
+            if (is_dot(self.token()) || is_colon(self.token()))
+                && matches!(self.next_token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace))
+            {
+                self.advance();
+                continue;
+            }
+            if (is_dot(self.token()) || is_colon(self.token())) && self.next_at_punct(Punctuation::LBrace) {
+                self.advance();
+            }
             let before = self.pos;
-            vars.extend(self.parse_local_vars(&components, allow_multiple && !after_slash));
+            let entry_loc = self.location();
+            vars.extend(self.parse_local_vars(&components, false, entry_loc));
             if self.pos == before {
                 self.advance();
             }
@@ -482,7 +1056,7 @@ impl Parser<'_> {
 
     fn parse_loop_variable(&mut self) -> (Option<VarType>, String) {
         let declared = self.consume_ident("var");
-        let (mut var_type, name) = self.parse_var_name();
+        let (mut var_type, name) = self.parse_var_name(false);
         let suffix = self.parse_var_suffix();
         if !suffix.list.is_empty() && var_type.type_path.is_empty() {
             var_type.type_path = self.list_type_path.clone();
@@ -513,44 +1087,99 @@ impl Parser<'_> {
         }
     }
 
-    fn take_label_target(&mut self, location: Location) -> Option<Ident> {
-        self.tokens.ensure(self.pos + 2);
-        let parenthesized = self.at_punct(Punctuation::LParen)
-            && matches!(self.next_token(), Token::Ident(_, _))
-            && self.tokens.get(self.pos + 2).is_some_and(|t| t.token == Token::Punct(Punctuation::RParen));
-        if parenthesized { self.advance(); }
-        let name = self.take_shared_ident()?;
-        if parenthesized {
+    fn parse_label_target(&mut self, location: Location, keyword: &str) -> Option<Ident> {
+        let mut depth = 0usize;
+        while self.consume_punct(Punctuation::LParen) {
+            depth += 1;
+        }
+        let Some((name, had_ws)) = self.take_shared_ident_ws() else {
+            self.error(format!("expected a label after `{keyword}`"));
+            if depth > 0 {
+                self.skip_until_rparen(depth);
+            } else {
+                self.synchronize_declaration();
+            }
+            return None;
+        };
+        if is_colon(self.token()) {
+            if had_ws {
+                self.error(format!("unexpected whitespace before `:` in `{keyword}` label"));
+                self.advance();
+            } else {
+                self.advance();
+            }
+        }
+        for _ in 0..depth {
+            if !self.consume_punct(Punctuation::RParen) {
+                self.error(format!("expected `)` after `{keyword}` label"));
+                self.skip_until_rparen(1);
+                break;
+            }
+        }
+        if depth > 0 && is_colon(self.token()) {
+            self.error(format!("unexpected `:` after `)` in `{keyword}` label"));
             self.advance();
-        } else if self.colon_at(self.pos) && matches!(self.next_token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
-            self.advance();
+        }
+        if !matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
+            self.error(format!("unexpected token after `{keyword}` label"));
+            self.synchronize_declaration();
         }
         self.label_uses.push((name.clone(), location));
         Some(name.into())
     }
 
-    /// A lone name is a label even without its colon, and even if a variable has that name.
-    /// The colon can also touch the front of the name.
-    fn label_at(&mut self, start: usize) -> bool {
-        self.tokens.ensure(start + 3);
-        let mut pos = start;
-        if self.colon_at(pos) {
-            let touching = self.tokens.get(pos).zip(self.tokens.get(pos + 1))
-                .is_some_and(|(colon, name)| name.location.line == colon.location.line && name.location.column <= colon.location.column + 1);
-            if !touching { return false; }
-            pos += 1;
+    fn skip_until_rparen(&mut self, mut depth: usize) {
+        while depth > 0 && !matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
+            if self.at_punct(Punctuation::LParen) {
+                depth += 1;
+            } else if self.at_punct(Punctuation::RParen) {
+                depth -= 1;
+            }
+            self.advance();
         }
-        let Some(Token::Ident(name, _)) = self.tokens.get(pos).map(|t| &t.token) else { return false };
-        if matches!(name.as_str(), "else" | "catch") || pos > start && is_statement_keyword(name) {
-            return false;
-        }
-        let end = pos + 1 + usize::from(self.colon_at(pos + 1));
-        self.tokens.get(end).is_some_and(|t| matches!(t.token,
-            Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::LBrace | Punctuation::RBrace)))
     }
 
-    fn colon_at(&self, pos: usize) -> bool {
-        self.tokens.get(pos).is_some_and(|t| matches!(t.token, Token::Punct(Punctuation::Colon | Punctuation::CloseColon)))
+    /// Whether the token at `pos` starts a label (`lbl;`, `lbl { ... }`, `lbl:`,
+    /// `lbl: stmt`, `lbl:. { ... }`), excluding statement keywords and `else`/`catch`.
+    fn is_label_start_at(&mut self, pos: usize) -> bool {
+        self.tokens.ensure(pos + 3);
+        let Some(Token::Ident(name, had_ws)) = self.tokens.get(pos).map(|t| &t.token) else {
+            return false;
+        };
+        if matches!(name.as_str(), "else" | "catch") || is_statement_keyword(name) {
+            return false;
+        }
+        match self.tokens.get(pos + 1).map(|t| &t.token) {
+            Some(Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::LBrace | Punctuation::RBrace)) => true,
+            Some(Token::Punct(Punctuation::Colon)) if !had_ws => {
+                // Spaced `lbl: ...` is a label unless followed by `=` or a standalone `.`/`:` block mark.
+                match self.tokens.get(pos + 2).map(|t| &t.token) {
+                    Some(Token::Punct(Punctuation::Assign)) => false,
+                    Some(tok) if is_dot(tok) || is_colon(tok) => {
+                        !matches!(self.tokens.get(pos + 3).map(|t| &t.token), Some(Token::Punct(Punctuation::LBrace)))
+                    }
+                    _ => true,
+                }
+            }
+            Some(Token::Punct(Punctuation::CloseColon)) if !had_ws => {
+                match self.tokens.get(pos + 2).map(|t| &t.token) {
+                    Some(Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::LBrace | Punctuation::RBrace)) => true,
+                    Some(Token::Punct(Punctuation::Dot | Punctuation::TightDot)) => matches!(
+                        self.tokens.get(pos + 3).map(|t| &t.token),
+                        Some(Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::LBrace | Punctuation::RBrace))
+                    ),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// A lone name is a label even without its colon, and even if a variable has that name.
+    /// A tight leading colon (`:lead`, `:/*hi*/b`, `:\` + newline + `done`) also introduces a label.
+    fn at_label(&mut self) -> bool {
+        let pos = if is_tight_colon(self.token()) { self.pos + 1 } else { self.pos };
+        self.is_label_start_at(pos)
     }
 
     fn parse_switch(&mut self, switch_location: Location) -> Statement {
@@ -558,9 +1187,9 @@ impl Parser<'_> {
             return self.parse_c_switch(switch_location);
         }
         let input = Box::new(self.parse_parenthesized_expression());
-        self.skip_block_mark();
+        let had_block_mark = self.skip_block_mark();
         if !self.at_punct(Punctuation::LBrace) {
-            return self.parse_inline_switch(input, switch_location);
+            return self.parse_inline_switch(input, had_block_mark);
         }
         self.advance();
         let nested = std::mem::replace(&mut self.inside_if_body, false);
@@ -570,6 +1199,12 @@ impl Parser<'_> {
             self.skip_separators();
             if self.consume_punct(Punctuation::RBrace) { break; }
             if matches!(self.token(), Token::Eof) { self.error("unterminated switch"); break; }
+            if (is_dot(self.token()) || is_colon(self.token()))
+                && matches!(self.next_token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace))
+            {
+                self.advance();
+                continue;
+            }
             if self.consume_ident("if") {
                 cases.push(self.parse_switch_case());
             } else if self.at_ident("else") {
@@ -586,15 +1221,29 @@ impl Parser<'_> {
     }
 
     /// Without a block the body is a single `if`, plus an `else` that binds as for any `if`.
-    fn parse_inline_switch(&mut self, input: Box<Expression>, switch_location: Location) -> Statement {
+    fn parse_inline_switch(&mut self, input: Box<Expression>, had_block_mark: bool) -> Statement {
+        let body_line = self.location().line;
         let mut cases = Vec::new();
         if self.consume_ident("if") {
             cases.push(self.parse_switch_case());
             self.skip_separators();
-        } else if !self.at_ident("else") && !self.expression_boundary() {
-            self.error("expected `{`, `if` or `else` after switch input");
+        } else if !self.at_ident("else") {
+            let has_explicit_semi = self.at_punct(Punctuation::Semicolon) && {
+                let mut pos = self.pos + 1;
+                loop {
+                    self.tokens.ensure(pos);
+                    match self.tokens.get(pos).map(|t| &t.token) {
+                        Some(Token::Punct(Punctuation::RBrace)) => pos += 1,
+                        Some(Token::Eof) | None => break false,
+                        _ => break true,
+                    }
+                }
+            };
+            if !(had_block_mark || has_explicit_semi) {
+                self.error("expected `{`, `if` or `else` after switch input");
+            }
         }
-        let default = if self.at_ident("else") && !(self.inside_if_body && self.location().line != switch_location.line) {
+        let default = if self.at_ident("else") && !(self.inside_if_body && self.location().line != body_line) {
             self.advance();
             Some(self.parse_block())
         } else {
@@ -647,12 +1296,12 @@ impl Parser<'_> {
                     }
                     if !self.consume_punct(Punctuation::Comma) { break; }
                 }
-                if !self.consume_punct(Punctuation::Colon) && !self.consume_punct(Punctuation::CloseColon) {
+                if !self.consume_colon() {
                     self.error("expected `:` after switch case");
                 }
                 Some(values.into_boxed_slice())
             } else if self.consume_ident("default") {
-                if !self.consume_punct(Punctuation::Colon) && !self.consume_punct(Punctuation::CloseColon) {
+                if !self.consume_colon() {
                     self.error("expected `:` after default");
                 }
                 None
@@ -747,9 +1396,25 @@ impl Parser<'_> {
     }
 }
 
-fn is_statement_keyword(name: &str) -> bool {
+pub(super) fn is_statement_keyword(name: &str) -> bool {
     matches!(name, "var" | "if" | "else" | "for" | "while" | "do" | "switch" | "try" | "catch" | "throw" | "spawn" | "set"
-        | "return" | "del" | "goto" | "break" | "continue")
+        | "return" | "del" | "goto" | "break" | "continue" | "CRASH")
+}
+
+fn is_leading_colon_statement_keyword(name: &str) -> bool {
+    matches!(name, "return" | "break" | "continue" | "goto" | "var" | "throw" | "set" | "CRASH" | "else")
+}
+
+fn is_rejected_leading_colon_keyword(name: &str) -> bool {
+    matches!(name, "if" | "for" | "while" | "do" | "switch" | "try" | "spawn" | "del" | "catch")
+}
+
+fn is_disallowed_for_slot_start(token: &Token) -> bool {
+    matches!(token, Token::Punct(Punctuation::LBrace))
+        || matches!(token, Token::Ident(name, _) if matches!(
+            name.as_str(),
+            "if" | "for" | "while" | "do" | "switch" | "spawn" | "try" | "else" | "catch"
+        ))
 }
 
 fn rewrite_c_switch_breaks(stmts: &mut [Spanned<Statement>], switch_label: &str) {
@@ -779,6 +1444,9 @@ fn rewrite_c_switch_breaks(stmts: &mut [Spanned<Statement>], switch_label: &str)
                 rewrite_c_switch_breaks(catch_block, switch_label);
             }
             Statement::Label { name, block } if !name.starts_with("__cswitch_") => {
+                rewrite_c_switch_breaks(block, switch_label);
+            }
+            Statement::Block(block) => {
                 rewrite_c_switch_breaks(block, switch_label);
             }
             _ => {}

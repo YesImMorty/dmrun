@@ -142,6 +142,7 @@ fn stmt_name(s: &Statement) -> &'static str {
         Statement::Break(_) => "break",
         Statement::Goto(_) => "goto",
         Statement::Label { .. } => "label",
+        Statement::Block(_) => "block",
         Statement::Del(_) => "del",
         Statement::Crash(_) => "CRASH",
     }
@@ -174,7 +175,7 @@ fn walk_stmt(cx: &Ctx, st: &mut Stats, s: &Statement) {
                 walk_block(cx, st, b);
             }
         }
-        Statement::ForInfinite { block } | Statement::Label { block, .. } => walk_block(cx, st, block),
+        Statement::ForInfinite { block } | Statement::Label { block, .. } | Statement::Block(block) => walk_block(cx, st, block),
         Statement::ForLoop { init, test, inc, block } => {
             if let Some(i) = init {
                 walk_stmt(cx, st, i);

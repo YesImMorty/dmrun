@@ -25,7 +25,7 @@ mod objects;
 mod display;
 mod vars;
 mod stored;
-pub(crate) use stored::{converts_on_write, kept_as_written};
+pub(crate) use stored::{compile_time_dir, converts_on_write, kept_as_written};
 mod eval;
 mod exec;
 mod call;
@@ -1776,6 +1776,14 @@ pub struct Vm {
     pub builtin_overridden: HashMap<&'static str, bool>,
     pub maxy: i32,
     pub maxz: i32,
+    /// True while `cut_tiles` is actively shrinking the map (blocks re-entrant world resize).
+    pub(crate) resizing_world: bool,
+    /// Cut turfs kept live during Phase 1 of `cut_tiles` so `del(src)` inside `Del()` cannot prematurely tear them down.
+    pub(crate) shrink_turfs: HashSet<ObjId>,
+    /// Movables undergoing map-shrink `Del()` whose base `..()` triggers content drain and destruction.
+    pub(crate) shrink_deleting: HashSet<ObjId>,
+    /// Movables whose map-shrink `Del()` bypassed `..()` and survived in nullspace (excluded from auto-GC).
+    pub(crate) shrink_survived: HashSet<ObjId>,
     pub icon_size: (u16, u16),
     pub areas: HashMap<NodeIndex, ObjId>,
     /// Initial values on map turfs and areas are constructed before statics;
