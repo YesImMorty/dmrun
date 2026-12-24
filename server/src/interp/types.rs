@@ -264,6 +264,14 @@ impl Vm {
         self.declared_type(self.tree.root().index(), name)
     }
 
+    /// Declared type of the last `target` in the `target = null` of a for loop.
+    pub(super) fn reset_decl_type(&self, f: &Frame, reset: &[Expression]) -> Option<NodeIndex> {
+        match reset.last() {
+            Some(Expression::AssignOp { lhs, .. }) => self.expr_decl_type(f, lhs),
+            _ => None,
+        }
+    }
+
     /// Compile-time type of a variable or a chain of typed fields. This is
     /// also meaningful when a field's value happens to be null.
     pub(crate) fn expr_decl_type(&self, f: &Frame, expr: &Expression) -> Option<NodeIndex> {
