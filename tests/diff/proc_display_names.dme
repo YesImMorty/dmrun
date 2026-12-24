@@ -1,0 +1,105 @@
+// A proc is shown as its `set name`, or its path name with spaces for underscores. hascall() and call(object, "text") take both forms, exactly.
+/obj/a/proc/do_it(first, second)
+	return "do_it [first] [second]"
+/obj/a/proc/_two__und()
+	return "_two__und"
+/obj/a/proc/clash_me()
+	return "clash_me"
+/obj/a/proc/own_p()
+	return "own_p"
+/obj/a/verb/verb_one()
+	set desc = "some desc"
+	set category = "Cat"
+	return "verb_one"
+/obj/a/verb/verb_two()
+	set name = "Say-It"
+	return "verb_two"
+/obj/a/verb/verb_three()
+	set name = "clash_me"
+	return "verb_three"
+/obj/a/b/verb_one()
+	return "child " + ..()
+/obj/a/b/verb_two()
+	return "child " + ..()
+/obj/a/b/proc/child_only()
+	set name = "do it"
+	return "child_only"
+/obj/a/proc/crash_it()
+	CRASH("boom")
+/obj/a/proc/names()
+	return "[callee.name], [caller.name]"
+/obj/a/proc/ask_names()
+	set name = "Ask"
+	return names()
+/obj/other/verb/ext_v()
+	return "ext_v"
+/obj/other/verb/ext_w()
+	set name = "own_p"
+	return "ext_w"
+/obj/other/proc/ext_p()
+	return "ext_p"
+/obj/third/verb/ext_v()
+	return "third ext_v"
+/turf/verb/turf_verb()
+	return "turf_verb"
+/world/proc/world_proc()
+	return "world_proc"
+/proc/global_one()
+	return "global_one"
+/world
+	maxx = 1
+	maxy = 1
+	maxz = 1
+/proc/test(what, datum/D, list/names)
+	for(var/n in names)
+		var/r
+		try
+			r = call(D, n)()
+		catch(var/exception/e)
+			r = "'[e.name]'"
+		world.log << "[what] '[n]' [hascall(D, n)] [r]"
+/proc/show(v)
+	world.log << "[v] '[v:name]' '[v:desc]' '[v:category]'"
+/world/New()
+	show(/obj/a/proc/do_it)
+	show(/obj/a/proc/_two__und)
+	show(/obj/a/verb/verb_one)
+	show(/obj/a/verb/verb_two)
+	show(/obj/a/b/verb_one)
+	show(/obj/a/b/verb_two)
+	show(/proc/global_one)
+	var/obj/a/A = new
+	var/obj/a/b/B = new
+	test("a", A, list("do_it", "do it", "do-it", "Do It", "do it ", "doit", "_two__und", " two  und", " two__und", "two  und", "clash_me", "clash me", "own p", "verb_one", "verb one", "verb-one", "verb_two", "verb two", "Say-It", "say-it", "Say It", "Say_It", "verb_three", "no_pe", "no pe", ""))
+	test("b", B, list("do_it", "do it", "verb one", "Say-It", "verb_two", "child_only", "child only", "clash_me"))
+	test("world", world, list("world proc", "world_proc"))
+	test("turf", locate(1, 1, 1), list("turf verb", "turf_verb"))
+	world.log << call(A, "do it")(second = "s", first = "f")
+	world.log << call(A, "do it")(arglist(list(1, 2)))
+	A.verbs += list(/obj/other/verb/ext_v, /obj/other/verb/ext_w, /obj/other/proc/ext_p)
+	test("added", A, list("ext_v", "ext v", "ext_w", "ext w", "own_p", "own p", "ext p", "Say-It"))
+	A.verbs += /obj/third/verb/ext_v
+	test("newest", A, list("ext_v", "ext v"))
+	A.verbs -= A.verbs
+	test("removed", A, list("ext_v", "own_p", "verb one", "Say-It", "clash_me"))
+	world.log << "[A.names()]; [A.ask_names()]; [call(A, "Ask")()]"
+	for(var/n in list(5, null))
+		try
+			call(A, n)()
+		catch(var/exception/e1)
+			world.log << "'[e1.name]'"
+	for(var/n in list("/proc/global_one", "/proc/global one", "/proc/no_such", "/proc/sin", "global one", "/obj/a/proc/do it"))
+		try
+			world.log << call(n)()
+		catch(var/exception/e2)
+			world.log << "[n]: [e2.name]"
+	var/datum/other = new
+	try
+		other:own_p()
+	catch(var/exception/e3)
+		world.log << "'[e3.name]'"
+	try
+		A.crash_it()
+	catch(var/exception/e4)
+		world.log << "[splittext(e4.desc, "\n")[1]]"
+	del world

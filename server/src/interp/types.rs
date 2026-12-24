@@ -473,7 +473,7 @@ impl Vm {
         }
         let set = |k: &str| settings.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
         match var {
-            "name" => set("name").unwrap_or_else(|| Value::str(proc_name)),
+            "name" => set("name").unwrap_or_else(|| Value::str(&proc_name.replace('_', " "))),
             "category" | "desc" => set(var).unwrap_or(Value::Null),
             "hidden" | "instant" | "invisibility" => set(var).unwrap_or(Value::Num(0.0)),
             _ => Value::Null,

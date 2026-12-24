@@ -15,7 +15,7 @@ impl Vm {
         let owner = self.type_path(ty).trim_end_matches('/');
         let path = if declared || ty == self.tree.root().index() { format!("{owner}/proc/{name}") } else { format!("{owner}/{name}") };
         vec![
-            format!("proc name: {name} ({path})"),
+            format!("proc name: {} ({path})", self.proc_shown_name(ty, name)),
             format!("  usr: {usr_text}"),
             format!("  src: {src_text}"),
         ]

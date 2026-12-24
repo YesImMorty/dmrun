@@ -173,24 +173,37 @@ impl Vm {
         let (src, usr, args, proc) = (fr.src.clone(), fr.usr.clone(), self.current_arguments(fr), fr.proc);
         let Some(ty) = self.find_type("/callee") else { return Ok(Value::Null) };
         let id = self.instantiate(ty)?;
-        let (proc_ref, name) = match proc {
-            Some((t, idx, n)) if t == self.tree.root().index() => (Value::proc_ref_at(None, n, true, Some(idx)), n),
-            Some((t, idx, n)) => (Value::proc_ref_at(Some(t), n, false, Some(idx)), n),
-            None => (Value::Null, ""),
+        let proc_ref = match proc {
+            Some((t, idx, n)) if t == self.tree.root().index() => Value::proc_ref_at(None, n, true, Some(idx)),
+            Some((t, idx, n)) => Value::proc_ref_at(Some(t), n, false, Some(idx)),
+            None => Value::Null,
         };
+        let name = proc.map(|(t, _, n)| self.proc_shown_name(t, n)).unwrap_or_default();
         self.gc_retain(&src);
         self.gc_retain(&usr);
         let args = Value::list(args);
         self.gc_retain(&args);
         let o = self.obj_mut(id).unwrap();
         o.vars.insert_sym(sym::PROC, proc_ref);
-        o.vars.insert_sym(sym::NAME, Value::str(name));
+        o.vars.insert_sym(sym::NAME, Value::str(&name));
         o.vars.insert_sym(sym::SRC, src);
         o.vars.insert_sym(sym::USR, usr);
         o.vars.insert_sym(sym::ARGS, args);
         self.callee_depth.insert(id, depth);
         self.gc_queue_candidate(id);
         Ok(Value::Ref(id))
+    }
+
+    /// call(object, "name")(args).
+    pub(crate) fn call_text(&mut self, id: ObjId, obj: &Value, name: &str, args: Vec<(Option<String>, Value)>, usr: Value) -> RtResult<Value> {
+        let Some(ty) = self.obj(id).map(|o| o.ty) else { return self.call_proc(obj.clone(), name, args, usr) };
+        let sym = self.intern(name);
+        let direct = if self.proc_text_contested(id, sym) { None } else { self.resolve_proc_dispatch(ty, sym, name) };
+        match direct.or_else(|| self.proc_by_text(id, ty, name)) {
+            Some(entry) => self.invoke_proc_entry_args(entry, obj.clone(), usr, CallArgs::Named(args)),
+            None if name.contains('_') => err(format!("undefined proc or verb {}/{name}().\n", self.type_path(ty))),
+            None => self.call_proc(obj.clone(), name, args, usr),
+        }
     }
 
     /// Call `src.name(args)`, falling back to the native implementation.
@@ -717,6 +730,7 @@ impl Vm {
         self.caches.verb_settings.get_mut().clear();
         self.caches.type_verbs.get_mut().clear();
         self.caches.resolved_verbs.get_mut().clear();
+        self.caches.proc_names = None;
         self.builtin_overridden.retain(|name,_| !names.contains(name));
         self.world_tick_cache = None;
         self.stat_defined = None;
@@ -1572,7 +1586,7 @@ impl Vm {
             // Innermost frame: remember the DM call stack for the report.
             let mut frames: Vec<(NodeIndex, &str)> = self.call_stack.clone();
             frames.push((ty, pname));
-            e.trace = frames.iter().rev().take(40).map(|(t, n)| stack_frame(self.type_path(*t), n)).collect();
+            e.trace = frames.iter().rev().take(40).map(|(t, n)| stack_frame(self.type_path(*t), &self.proc_shown_name(*t, n))).collect();
             e.origin = self.error_origin(ty, pname, &f.src, &f.usr);
         }
         if self.try_depth > 0 {
