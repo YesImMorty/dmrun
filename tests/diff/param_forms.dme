@@ -1,0 +1,37 @@
+// Parameters can be written like a member, a call, or with a size or a list of types that means nothing.
+/mob/M
+	var/power = 7
+	proc/Cast(var/mob/M/MA.Act(src))
+		var/mob/M/MA = src
+		return "[MA.power] [args.len]"
+	proc/blocked(a, deny[/turf,/area], w = "map")
+		return "[a] [isnull(deny)] [w]"
+	proc/typed(mob/M.power, mob:other)
+		return "[isnull(other)] [args.len]"
+/world/IsBanned(src:ckey,src:address)
+	return "[src:maxx] [args.len]"
+/proc/member(mob.target, src.b = 4, obj:c)
+	return "[target] [isnull(c)] [args.len]"
+/proc/call_form(a(3), mob/b() = 5, usr.c(1, "x"), d)
+	return "[isnull(a)] [b] [d]"
+/proc/sizes(L[3], K[], N[2][4], P[/turf][], Q[,3])
+	return "[isnull(L)] [isnull(K)] [isnull(N)] [isnull(P)] [isnull(Q)]"
+/proc/size_default(L[3] = 5, K[] = list(1, 2), mob/N[3], list/O[4])
+	return "[L] [length(K)] [isnull(N)] [isnull(O)]"
+/proc/size_of(a, b[a], c[world.maxx], d["x"])
+	b = b || "none"
+	return "[b] [isnull(c)] [isnull(d)]"
+/proc/size_input(L[3] as null|num, M[2] in list(1))
+	return "[isnull(L)] [isnull(M)]"
+/world/New()
+	world.maxx = 3
+	var/mob/M/M = new
+	world.log << "[M.Cast()] [M.Cast(1)] [M.typed(1, 2)]"
+	world.log << "[M.blocked(1)] [M.blocked(1, 2, 3)] [M.blocked(w = 4)]"
+	world.log << IsBanned("k", "a")
+	world.log << "[member(1)] [member(target = 2)] [member(1, 2, 3)]"
+	world.log << "[call_form()] [call_form(1, 2, 3, 4)] [call_form(d = 6)]"
+	world.log << "[sizes()] [sizes(1, 2, 3, 4, 5)] [sizes(null)]"
+	world.log << "[size_default()] [size_default(1)] [size_default(O = 2)]"
+	world.log << "[size_of(2)] [size_of(2, 3)] [size_input()] [size_input(4)]"
+	del world

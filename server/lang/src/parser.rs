@@ -35,6 +35,9 @@ pub struct Parser<'ctx> {
     inside_if_body: bool,
     has_relative_prefabs: bool,
     relative_procs: std::collections::BTreeSet<(crate::objtree::NodeIndex, usize)>,
+    /// Name and type path of the current proc's parameters that are written like `src:key`.
+    member_parameters: Vec<(Ident2, std::sync::Arc<[Ident]>)>,
+    member_parameter_uses: Vec<(std::sync::Arc<[Ident]>, Location)>,
 }
 
 // Pull tokens in monomorphic batches so LLVM can inline the concrete
@@ -176,6 +179,7 @@ impl<'ctx> Parser<'ctx> {
             inside_if_body: false,
             has_relative_prefabs: false,
             relative_procs: Default::default(),
+            member_parameters: Vec::new(), member_parameter_uses: Vec::new(),
         }
     }
 
@@ -201,7 +205,13 @@ impl<'ctx> Parser<'ctx> {
         self.tree.resolve_relative_prefabs(&mut self.names, self.has_relative_prefabs, self.relative_procs);
         self.tree.compact(&mut self.names);
         self.names.finish();
-        (fatal, self.tree.finish(self.ctx, fatal))
+        let tree = self.tree.finish(self.ctx, fatal);
+        for (path, location) in self.member_parameter_uses {
+            if tree.type_by_path(path.iter()).is_none() {
+                DMError::new(location, format!("undefined type: /{}", path.join("/"))).register(self.ctx);
+            }
+        }
+        (fatal, tree)
     }
 
     pub fn parse_object_tree(self) -> ObjectTree {
@@ -509,6 +519,7 @@ impl<'ctx> Parser<'ctx> {
             Some(self.parse_inline_block())
         };
         self.check_label_uses();
+        self.member_parameters.clear();
         std::mem::take(&mut self.body).finish();
         let ty = self.tree.require_type(location, owner);
         let declaration = kind.map(|kind| ProcDeclBuilder::new(kind, flags));
@@ -693,6 +704,10 @@ impl<'ctx> Parser<'ctx> {
     fn parse_var_name(&mut self) -> (VarType, Ident2) {
         let mut components = Vec::new();
         self.parse_var_components(&mut components);
+        self.var_name_from_components(components)
+    }
+
+    fn var_name_from_components(&mut self, mut components: Vec<Ident2>) -> (VarType, Ident2) {
         if components.is_empty() {
             self.error("expected a variable name");
             return (VarType::default(), Ident2::from("<error>"));
@@ -735,18 +750,16 @@ impl<'ctx> Parser<'ctx> {
                 parameters.push(Parameter { var_type: VarType::default(), name: "...".into(), default: None, input_type: None, in_list: None, location });
             } else {
                 self.consume_ident("var");
-                let (mut var_type, name) = self.parse_var_name();
-                let suffix = self.parse_var_suffix();
-                if !suffix.list.is_empty() && var_type.type_path.is_empty() {
+                let (mut var_type, name) = self.parse_parameter_name();
+                let suffix = if self.at_punct(Punctuation::LParen) { self.skip_parameter_call(); None } else { self.parse_parameter_size() };
+                if suffix.is_some() && var_type.type_path.is_empty() {
                     var_type.type_path = self.list_type_path.clone();
                 }
-                let default = if self.consume_punct(Punctuation::Assign) {
-                    Some(self.parse_expression_inner())
-                } else if suffix.list.iter().any(Option::is_some) {
-                    Some(list_suffix_expression(suffix))
-                } else {
-                    None
-                };
+                // A list of bounds or types has to end the parameter
+                if suffix == Some(ParameterSize::Several) && !matches!(self.token(), Token::Punct(Punctuation::Comma | Punctuation::RParen)) {
+                    self.error("expected `,` or `)` after a list of types");
+                }
+                let default = if self.consume_punct(Punctuation::Assign) { Some(self.parse_expression_inner()) } else { None };
                 let input_type = if self.at_ident("as") { Some(self.parse_as_input_type()) } else { None };
                 if let Some(input_type) = input_type {
                     var_type.input_type = input_type;
@@ -763,6 +776,65 @@ impl<'ctx> Parser<'ctx> {
         }
         self.expect_punct(Punctuation::RParen, "`)` after parameters");
         parameters
+    }
+
+    /// `src:key` and `mob/M.key` declare `key`, like `src/key` and `mob/M/key`.
+    fn parse_parameter_name(&mut self) -> (VarType, Ident2) {
+        let mut components = Vec::new();
+        self.parse_var_components(&mut components);
+        let mut member = false;
+        while !components.is_empty() && self.at_tight_member() {
+            self.advance();
+            self.parse_var_components(&mut components);
+            member = true;
+        }
+        let (var_type, name) = self.var_name_from_components(components);
+        if member {
+            self.member_parameters.push((name.clone(), var_type.type_path.clone()));
+        }
+        (var_type, name)
+    }
+
+    fn at_tight_member(&self) -> bool {
+        self.pos > 0
+            && matches!(self.token(), Token::Punct(Punctuation::Dot | Punctuation::Colon | Punctuation::CloseColon))
+            && matches!(self.tokens.get(self.pos - 1).map(|t| &t.token), Some(Token::Ident(_, false)))
+            && matches!(self.next_token(), Token::Ident(..))
+            && self.tokens.get(self.pos + 1).is_some_and(|next| next.location.line == self.location().line && next.location.column <= self.location().column + 1)
+    }
+
+    /// `M.act(src)` has the form of a call, but the arguments mean nothing.
+    fn skip_parameter_call(&mut self) {
+        self.advance();
+        while matches!(self.token(), Token::Int(_) | Token::Float(_) | Token::String(_)) || self.at_ident("src") || self.at_ident("usr") {
+            self.advance();
+            if !self.consume_punct(Punctuation::Comma) { break; }
+        }
+        self.expect_punct(Punctuation::RParen, "`)` after parameter name");
+        if self.at_punct(Punctuation::LBracket) || self.at_ident("as") {
+            self.error("expected `,` or `)` after parameter");
+        }
+    }
+
+    /// The size is only a note for the reader, the parameter stays null without an argument.
+    fn parse_parameter_size(&mut self) -> Option<ParameterSize> {
+        let mut size = None;
+        while self.consume_punct(Punctuation::LBracket) {
+            size.get_or_insert(ParameterSize::Single);
+            while !self.at_punct(Punctuation::RBracket) {
+                if self.consume_punct(Punctuation::Comma) {
+                    size = Some(ParameterSize::Several);
+                    continue;
+                }
+                let expression = self.parse_expression_inner();
+                if matches!(&expression, Expression::Base { term, .. } if matches!(term.elem, Term::Prefab(_))) {
+                    size = Some(ParameterSize::Several);
+                }
+                if !self.at_punct(Punctuation::Comma) { break; }
+            }
+            if !self.expect_punct(Punctuation::RBracket, "`]` after list size") { break; }
+        }
+        size
     }
 
     fn finish_operator_name(&mut self, path: &mut DeclPath) {
@@ -803,6 +875,12 @@ impl<'ctx> Parser<'ctx> {
             self.advance();
         }
     }
+}
+
+#[derive(PartialEq)]
+enum ParameterSize {
+    Single,
+    Several,
 }
 
 struct DeclPath {
