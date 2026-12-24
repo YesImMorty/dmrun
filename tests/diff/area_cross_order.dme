@@ -1,0 +1,105 @@
+// Between areas, Uncrossed() runs before the old area's Exited() and Crossed() before the new area's Entered(). The new area's Enter() is asked even if the turf refused, and a refusing area is bumped first, the turf last.
+/world
+	maxx = 5
+	maxy = 1
+	maxz = 1
+/var/log = ""
+/var/list/deny = list()
+/atom
+	Entered(A, old)
+		log += " [name].Entered"
+	Exited(A, n)
+		log += " [name].Exited"
+/area
+	name = "area1"
+	Enter(A, old)
+		log += " [name].Enter"
+		return ..() && !(name in deny)
+	Exit(A, n)
+		log += " [name].Exit"
+		return ..() && !("x[name]" in deny)
+/area/two
+	name = "area2"
+/turf
+	New()
+		name = "t[x]"
+	Enter(A, old)
+		log += " [name].Enter"
+		return ..() && !(name in deny)
+	Exit(A, n)
+		log += " [name].Exit"
+		return ..()
+/obj/floor
+	Cross(A)
+		log += " [name].Cross"
+		return ..()
+	Crossed(A)
+		log += " [name].Crossed"
+	Uncrossed(A)
+		log += " [name].Uncrossed"
+/obj/mover
+	Bump(A)
+		log += " Bump([A])"
+/obj/solid
+	density = 1
+	Bump(A)
+		log += " Bump([A])"
+/obj/big
+	bound_width = 64
+	Bump(A)
+		log += " Bump([A])"
+/proc/go(label, atom/movable/M, r)
+	world.log << "[label] = [r] at [M.loc]:[log]"
+	log = ""
+/world/New()
+	var/turf/A = locate(2,1,1)
+	var/turf/B = locate(3,1,1)
+	var/area/two/Two = new
+	Two.contents += block(B, locate(5,1,1))
+	for(var/x in 1 to 5)
+		var/obj/floor/F = new(locate(x,1,1))
+		F.name = "f[x]"
+	for(var/ty in list(/obj/mover, /obj/solid))
+		world.log << "== [ty]"
+		var/atom/movable/M = new ty(A)
+		log = ""
+		go("over", M, M.Move(B))
+		go("within", M, M.Move(locate(4,1,1)))
+		go("back", M, M.Move(A))
+		for(var/list/L in list(list("t3"), list("area2"), list("t3", "area2"), list("xarea1")))
+			deny = L
+			go("deny [jointext(L, "+")]", M, M.Move(B))
+		deny = list()
+		B.density = 1
+		go("dense turf", M, M.Move(B))
+		M.loc = A
+		log = ""
+		deny = list("area2")
+		go("dense turf, deny area2", M, M.Move(B))
+		deny = list()
+		B.density = 0
+		M.loc = A
+		var/obj/solid/S = new(B)
+		S.name = "S"
+		log = ""
+		go("dense obj", M, M.Move(B))
+		M.loc = A
+		log = ""
+		go("into S", M, M.Move(S))
+		go("out of S", M, M.Move(A))
+		if(M.density)
+			deny = list("area2")
+			go("dense obj, deny area2", M, M.Move(B))
+			deny = list()
+		M.loc = null
+		log = ""
+		go("from null", M, M.Move(locate(4,1,1)))
+		del(S)
+		del(M)
+	var/obj/big/G = new(locate(4,1,1))
+	log = ""
+	deny = list("area1")
+	go("big back, deny area1", G, G.Move(locate(1,1,1)))
+	deny = list()
+	go("big back", G, G.Move(locate(1,1,1)))
+	del world
