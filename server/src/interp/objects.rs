@@ -175,9 +175,7 @@ impl Vm {
                             .unwrap_or(Value::Null)
                     }
                 } else {
-                    self.resolve_type_path_uncached(&pf.path)
-                        .map(Value::Path)
-                        .unwrap_or(Value::Null)
+                    self.resolve_path_value(&pf.path).unwrap_or(Value::Null)
                 }
             }
             Some(HotVarKind::Const(
@@ -1340,7 +1338,9 @@ impl Vm {
                     let name: SharedName = pop.path.get(i + 1).unwrap_or(&pop.path[i]).as_str().into();
                     ty.map(|t| Value::proc_ref(Some(t), name, false)).unwrap_or(Value::Null)
                 }
-                _ => self.tree_path_type(&pop.path).map(Value::Path).unwrap_or(Value::Null),
+                _ => self.tree_path_type(&pop.path).map(Value::Path)
+                    .or_else(|| self.override_ref(pop.path.iter().map(String::as_str)))
+                    .unwrap_or(Value::Null),
             },
             Constant::List(args) => {
                 let l = Value::list(Vec::new());

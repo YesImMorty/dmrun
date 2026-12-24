@@ -2584,7 +2584,9 @@ impl<'a> CompProc<'a> {
                         self.resolve_prefab_path(&pf.path).map(ConstVal::Path)
                     }
                 } else {
-                    self.resolve_prefab_path(&pf.path).map(ConstVal::Path)
+                    self.resolve_prefab_path(&pf.path).map(ConstVal::Path).or_else(|e| {
+                        self.vm.override_ref(pf.path.iter().map(|(_, name)| name.as_str())).map(ConstVal::ProcRef).ok_or(e)
+                    })
                 };
                 match resolved {
                     Ok(val) => {

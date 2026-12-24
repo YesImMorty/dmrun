@@ -1513,7 +1513,7 @@ impl Vm {
                         Value::proc_ref(Some(self.resolve_type_path(&pf.path[..i])?), name, false)
                     }
                 }
-                _ => Value::Path(self.resolve_type_path(&pf.path)?),
+                _ => self.resolve_path_value(&pf.path)?,
             },
             Term::InterpString(lead, parts) => {
                 let tpl = self.template(lead, parts);

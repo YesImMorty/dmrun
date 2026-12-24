@@ -177,9 +177,14 @@ impl Vm {
                 Some(t) if pr.is_group() => format!("{}/{}", self.type_path(t), pr.name),
                 None if pr.is_group() => format!("/{}", pr.name),
                 Some(t) => {
-                    let verb = self.ty(t).procs.get(&pr.name).and_then(|p| p.declaration.as_deref())
-                        .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb);
-                    format!("{}/{}/{}", self.type_path(t), if verb { "verb" } else { "proc" }, pr.name)
+                    let declared = self.ty(t).procs.get(&pr.name).and_then(|p| p.declaration.as_deref())
+                        .filter(|d| !d.location.is_builtins());
+                    let keyword = match declared.map(|d| d.kind) {
+                        Some(dm::ast::ProcDeclKind::Verb) => "/verb",
+                        None if self.overrides_proc(t, &pr.name) => "",
+                        _ => "/proc",
+                    };
+                    format!("{}{keyword}/{}", self.type_path(t), pr.name)
                 }
                 None => format!("/proc/{}", pr.name),
             }),
@@ -216,6 +221,28 @@ mod tests {
         let mut vm = Vm::new(ctx, tree, dir, HashMap::default());
         vm.boot(&[]).expect("boot");
         vm
+    }
+
+    #[test]
+    fn proc_references_print_the_path_of_their_definition() {
+        let mut vm = run_dm(r#"
+var/global/list/OUT = list()
+/datum/a/proc/f()
+/datum/a/b/f()
+/mob/verb/v()
+/mob/kid/v()
+/obj/foo/Click()
+/datum/holder/var/p = /datum/a/b/f
+/world/New()
+    ..()
+    var/datum/holder/H = new
+    OUT += list(/datum/a/proc/f, /datum/a/b/f, /datum/a/b::f(), H.p, /mob/verb/v, /mob/kid/v, /obj/foo/Click)
+"#);
+        let out = vm.get_global("OUT").unwrap().unwrap();
+        let printed: Vec<_> = (1..=7)
+            .map(|i| { let v = vm.index_value(&out, &Value::Num(i as f32)).unwrap(); vm.flat(&v).to_string() })
+            .collect();
+        assert_eq!(printed, ["/datum/a/proc/f", "/datum/a/b/f", "/datum/a/b/f", "/datum/a/b/f", "/mob/verb/v", "/mob/kid/v", "/obj/foo/Click"]);
     }
 
     #[test]
