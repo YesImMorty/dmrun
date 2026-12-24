@@ -1,0 +1,77 @@
+// The operand of del() is cleared first, only a literal null is an error of its own
+/datum/holder
+	var/value
+	var/list/items
+
+/obj/noisy/Del()
+	world.log << "del [name]"
+	..()
+
+/proc/tries(which)
+	try
+		attempt(which)
+		world.log << "[which]: went on"
+	catch(var/exception/e)
+		world.log << "[which]: [e.name]"
+
+/proc/attempt(which, missing)
+	var/datum/holder/H = new
+	var/obj/box = new
+	var/list/L = list(null, 1)
+	switch(which)
+		if("null")
+			del(null)
+		if("null in parentheses")
+			del((null))
+		if("null variable")
+			var/nothing
+			del(nothing)
+		if("null argument")
+			del(missing)
+		if("null field")
+			del(H.value)
+		if("null item")
+			del(L[1])
+		if("safe navigation")
+			H = null
+			del(H?.value)
+		if("field of null")
+			H = null
+			del(H.value)
+		if("nothing found")
+			del(locate("nowhere"))
+		if("out of bounds")
+			del(L[9])
+		if("item")
+			L = list(null, new /obj/noisy, "key" = new /obj/noisy)
+			del(L[2])
+			del(L["key"])
+			world.log << "[length(L)] [isnull(L[2])] [isnull(L["key"])]"
+		if("args")
+			del(args)
+		if("contents item")
+			var/obj/noisy/inside = new(box)
+			inside.name = "inside"
+			try
+				del(box.contents[1])
+			catch(var/exception/e)
+				world.log << e.name
+			world.log << "[length(box.contents)] [isnull(inside)]"
+			inside.loc = null
+		if("list")
+			H.items = list(1, 2)
+			del(H.items)
+			world.log << "[isnull(H.items)]"
+			del(L)
+			world.log << "[isnull(L)]"
+			del(list(1, 2))
+		if("filters")
+			box.filters += filter(type = "blur", size = 1)
+			del(box.filters)
+			world.log << "[length(box.filters)]"
+
+/world/New()
+	for(var/which in list("null", "null in parentheses", "null variable", "null argument", "null field", "null item", \
+			"safe navigation", "field of null", "nothing found", "out of bounds", "item", "args", "contents item", "list", "filters"))
+		tries(which)
+	del(world)

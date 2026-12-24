@@ -2849,6 +2849,7 @@ impl Vm {
                     }
                     Op::Del => {
                         let v = stack.pop().unwrap();
+                        vtry!(self.check_del_operand(&v));
                         if let Value::Ref(id) = self.live(v) {
                             let usr = f.usr.clone();
                             vtry!(self.delete_with_usr(id, usr));

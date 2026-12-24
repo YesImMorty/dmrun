@@ -1509,6 +1509,9 @@ impl Vm {
         while let Some(Term::Expr(inner)) = target.as_term() {
             target = inner;
         }
+        if matches!(target.as_term(), Some(Term::Null)) {
+            return err("writing to read-only variable");
+        }
         let is_src = matches!(target.as_term(), Some(Term::Ident(name)) if name == "src");
         if !is_src && is_del_clearable(f, self, target) {
             let place = self.place_of(f, target)?;
@@ -1517,6 +1520,7 @@ impl Vm {
             }
             self.write(f, &place, Value::Null)?;
         }
+        self.check_del_operand(&val)?;
         if let Value::Ref(id) = self.live(val) {
             let placed_turf = self.is_placed_turf(id);
             let usr = f.usr.clone();
@@ -1524,6 +1528,29 @@ impl Vm {
             return Ok(is_src && placed_turf);
         }
         Ok(false)
+    }
+
+    /// `del()` takes objects and plain lists. BYOND clears the operand before it complains
+    pub(crate) fn check_del_operand(&self, v: &Value) -> RtResult<()> {
+        let bad = match v {
+            Value::Num(_) | Value::Text(_) | Value::Path(_) | Value::ProcRef(_) | Value::Resource(_) | Value::WorldLog => true,
+            Value::Ref(id) => self.obj(*id).is_some_and(|o| o.kind == Kind::Appearance),
+            Value::List(l) => {
+                let l = l.borrow();
+                l.contents_of().or(l.vis_contents_of()).or(l.vars_of()).or(l.appearances()).is_some()
+            }
+            _ => false,
+        };
+        if bad { err("bad del") } else { Ok(()) }
+    }
+
+    /// `datum.vars` cannot be written, so `del()` complains about it without clearing it
+    pub(crate) fn is_del_clearable_follow(follow: &Follow) -> bool {
+        match follow {
+            Follow::Field(_, name) => name.as_str() != "vars",
+            Follow::StaticField(_) | Follow::Index(..) | Follow::Unary(UnaryOp::Dereference) => true,
+            _ => false,
+        }
     }
 
     pub fn delete(&mut self, id: ObjId) -> RtResult<()> {
@@ -3368,10 +3395,7 @@ fn is_del_clearable(f: &Frame, vm: &Vm, e: &Expression) -> bool {
             Term::GlobalIdent(_) => true,
             _ => false,
         },
-        Some(last) => matches!(
-            last.elem,
-            Follow::Field(..) | Follow::StaticField(_) | Follow::Index(..) | Follow::Unary(UnaryOp::Dereference)
-        ),
+        Some(last) => Vm::is_del_clearable_follow(&last.elem),
     }
 }
 
@@ -3563,6 +3587,69 @@ mod tests {
                 let cp = vm.get_or_compile_proc(root, 0, "del_suite").expect("compiled del_suite");
                 assert!(cp.exprs.is_empty(), "del_suite must not retain AST expressions for del()");
             }
+        }
+    }
+
+    #[test]
+    fn del_of_anything_but_an_object_or_a_plain_list_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/obj/holder
+    var/value
+/proc/attempt(which)
+    var/obj/holder/H = new
+    var/obj/inside = new(H)
+    H.name = "holder"
+    H.value = list("number" = 5, "zero" = 0, "text" = "a", "path" = /obj, "proc" = /proc/attempt, "file" = file("a"), "log" = world.log, "list" = list(1), "datum" = new /datum)[which]
+    try
+        switch(which)
+            if("literal")
+                del(5)
+            if("null")
+                del(null)
+            if("contents")
+                del(H.contents)
+            if("vars")
+                del(H.vars)
+            if("overlays")
+                del(H.overlays)
+            if("underlays")
+                del(H.underlays)
+            if("vis_contents")
+                del(H.vis_contents)
+            if("appearance")
+                H.value = H.appearance
+                del(H.value)
+            else
+                del(H.value)
+        . = "fine"
+    catch(var/exception/e)
+        . = e.name
+    world.log << "[which]: [.], [isnull(H.value)] [H.name] [isnull(inside)]"
+/world/New()
+    for(var/which in list("number", "zero", "text", "path", "proc", "file", "log", "literal", "contents", "vars", "overlays", "underlays", "vis_contents", "appearance", "null", "list", "datum"))
+        attempt(which)
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let output = vm.log_sink.take().unwrap().into_inner();
+            for (line, which) in output.iter().zip([
+                "number", "zero", "text", "path", "proc", "file", "log", "literal", "contents", "vars", "overlays", "underlays", "vis_contents", "appearance",
+            ]) {
+                assert_eq!(line, &format!("{which}: bad del, 1 holder 0"), "compiled {compiled}");
+            }
+            assert_eq!(
+                output[14..],
+                ["null: writing to read-only variable, 1 holder 0", "list: fine, 1 holder 0", "datum: fine, 1 holder 0"],
+                "compiled {compiled}"
+            );
         }
     }
 
