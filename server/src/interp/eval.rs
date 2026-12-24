@@ -51,6 +51,10 @@ impl Vm {
     pub(crate) fn initial(&mut self, f: &mut Frame, e: &'static Expression) -> RtResult<Value> {
         let Expression::Base { term, follow } = e else { return self.eval(f, e) };
         match follow.last().map(|x| &x.elem) {
+            None if matches!(term.elem, Term::Expr(_)) => {
+                let Term::Expr(inner) = &term.elem else { unreachable!() };
+                self.initial(f, inner)
+            }
             Some(Follow::Field(_, name)) => {
                 let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
                 if matches!(base, Value::Path(_)) { return self.get_var(&base, name); }
@@ -64,29 +68,40 @@ impl Vm {
             Some(Follow::Index(_, idx_expr)) => {
                 let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
                 let idx = self.eval(f, idx_expr)?;
-                if let (Value::List(list), Value::Text(name)) = (&base, &idx) {
-                    if let Some(id) = list.borrow().vars_of() {
-                        if let Some(ty) = self.obj(id).map(|o| o.ty) {
-                            return self.initial_type_var(ty, &name.flat());
-                        }
-                    }
-                }
-                self.index_value(&base, &idx)
+                self.initial_index(&base, &idx)
             }
-            None => match (&term.elem, f.src.as_ref().and_then(|id| self.obj(id)).map(|o| o.ty)) {
-                (Term::Ident(name), Some(ty)) if !self.sym_opt(name.as_str()).is_some_and(|s| f.has_local(s) || f.statics.contains_key(&s)) => {
+            None => {
+                if let Term::Ident(name) = &term.elem {
                     let sym = self.intern(name.as_str());
-                    if !self.global_before_subtype_field(f, sym) {
-                        if let Some(val) = self.initial_type_var_opt(ty, sym)? {
-                            return Ok(val);
-                        }
+                    if let Some(value) = self.initial_src_var(f, sym)? {
+                        return Ok(value);
                     }
-                    self.eval(f, e)
                 }
-                _ => self.eval(f, e),
-            },
+                self.eval(f, e)
+            }
             _ => self.eval(f, e),
         }
+    }
+
+    /// `initial(name)` when the name means a var of src.
+    pub(crate) fn initial_src_var(&mut self, f: &Frame, sym: Sym) -> RtResult<Option<Value>> {
+        let Some(ty) = f.src.as_ref().and_then(|id| self.obj(id)).map(|o| o.ty) else { return Ok(None) };
+        if f.has_local(sym) || f.statics.contains_key(&sym) || self.global_before_subtype_field(f, sym) {
+            return Ok(None);
+        }
+        self.initial_type_var_opt(ty, sym)
+    }
+
+    /// `initial(base[idx])`: a text index names a var of the object, even when `base` is an ordinary list.
+    pub(crate) fn initial_index(&mut self, base: &Value, idx: &Value) -> RtResult<Value> {
+        let Value::Text(name) = idx else { return self.index_value(base, idx) };
+        let ty = match base {
+            Value::List(list) => list.borrow().vars_of().and_then(|id| self.obj(id)).map(|o| o.ty),
+            _ => self.type_of_value(base),
+        };
+        let Some(ty) = ty else { return Ok(Value::Null) };
+        let sym = self.intern(&name.flat());
+        Ok(self.initial_type_var_opt(ty, sym)?.unwrap_or(Value::Null))
     }
 
     /// `nameof(x)`: the name written in the source (var, proc or type).
@@ -1881,6 +1896,41 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_reads_declared_values_through_vars_in_vm_and_ast() {
+        let src = r#"
+var/OUT = ""
+/obj/big_box
+    var/v = 5
+    var/static/st = 4
+    proc/own(key)
+        v = 8
+        name = "own"
+        return "[initial(vars[key])] [initial(src.vars[key])] [initial(name)]"
+/world/New()
+    var/obj/big_box/T = new
+    T.v = 7
+    T.st = 11
+    var/list/L = list("v" = 3, 4)
+    OUT = "[initial(T.vars["v"])] [initial(T.vars["name"])] [isnull(initial(T.vars["nope"]))] [T.own("v")]"
+    OUT += " [initial(T.vars["st"])] [isnull(initial(L["v"]))] [initial(L[2])]"
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("initial_vars.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            if vm_enabled {
+                assert_eq!(vm.vm_stats.compiled_fallback, 0);
+            }
+            let val = vm.get_global("OUT").unwrap().unwrap();
+            assert_eq!(vm.flat(&val).to_string(), "5 big box 1 5 5 big box 11 1 4", "vm={vm_enabled}");
+        }
+    }
 
     #[test]
     fn dynamic_new_accepts_text_typepaths_in_vm_and_ast() {
