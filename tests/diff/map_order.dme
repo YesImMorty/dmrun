@@ -4,12 +4,18 @@ var/list/order = list()
 /proc/show(what)
 	world.log << "[what]: [order.Join(" ")]"
 	order.Cut()
+/proc/default_area()
+	for(var/area/A in world)
+		if(A.type == /area)
+			return A
+	return null
 /turf/New()
-	order += "[x],[y],[z]"
+	var/tag = args.len ? "([args.len]:[args[1] == src])" : "(0)"
+	order += "[x],[y],[z][tag]"
 /turf/t
 /turf/u
 /area/New()
-	order += "[type]"
+	order += "[type]([args.len])"
 /area/q
 /area/r
 /area/s
@@ -28,9 +34,11 @@ var/list/order = list()
 	for(var/turf/T in locate(/area/q))
 		order += "[T.x],[T.y],[T.z]"
 	show("[what] q")
-	for(var/turf/T in locate(/area))
-		order += "[T.x],[T.y],[T.z]"
-	show("[what] first area")
+	var/area/D = default_area()
+	if(D)
+		for(var/turf/T in D.contents)
+			order += "[T.x],[T.y],[T.z]"
+	show("[what] default area")
 /world/New()
 	show("New")
 	lists("mapped")
@@ -46,11 +54,18 @@ var/list/order = list()
 	var/turf/U = locate(/turf/u)
 	var/turf/T = locate(/turf/t) in world
 	world.log << "[U.x],[U.y],[U.z] [T.x],[T.y],[T.z]"
+	world.maxx = 3
+	world.log << "noop default=[isnull(default_area())]"
+	show("New noop")
+	world.maxx = 2
+	world.log << "shrink_custom default=[isnull(default_area())]"
+	show("New shrink_custom")
 	world.maxx = 4
 	show("New x")
 	lists("wider")
 	world.maxy = 3
 	show("New y")
+	lists("taller")
 	world.maxz = 3
 	show("New z")
 	lists("bigger")
@@ -59,6 +74,6 @@ var/list/order = list()
 	world.maxx = 2
 	lists("cut")
 	world.maxx = 3
-	show("New x")
+	show("New regrow")
 	lists("regrown")
 	del world

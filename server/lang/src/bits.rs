@@ -64,13 +64,24 @@ pub fn fold_shr(n: f32, count: f32) -> f32 {
     (int24(n) >> count24(count)) as f32
 }
 
-/// `a % b` on 32 bit integers, None when the divisor is 0.
+/// `a % b` on 32 bit integers, reporting BYOND's division-by-zero and `i32::MIN % -1` errors.
+#[inline(always)]
+pub fn rem_checked(a: f32, b: f32) -> Result<f32, &'static str> {
+    let ib = whole32(b);
+    if ib == 0 {
+        return Err("Division by zero");
+    }
+    let ia = whole32(a);
+    if ia == i32::MIN && ib == -1 {
+        return Err("illegal numerical operation");
+    }
+    Ok((ia % ib) as f32)
+}
+
+/// `a % b` on 32 bit integers, None when the operation raises a runtime error.
 #[inline(always)]
 pub fn rem(a: f32, b: f32) -> Option<f32> {
-    match whole32(b) {
-        0 => None,
-        b => Some(whole32(a).wrapping_rem(b) as f32),
-    }
+    rem_checked(a, b).ok()
 }
 
 /// The 32 bit integer BYOND prints and divides: like `int32`, but nan is the smallest one.
@@ -136,5 +147,21 @@ mod tests {
         assert_eq!((shl(-3.0, 1.0), assign_shl(-3.0, 1.0), fold_shl(-3.0, 1.0)), (16_777_210.0, 16_777_210.0, 0.0));
         assert_eq!((not(-3.0), fold_not(-3.0)), (2.0, 16_777_215.0));
         assert_eq!((not(2_147_483_904.0), fold_not(2_147_483_904.0)), (0.0, 16_776_959.0));
+    }
+
+    #[test]
+    fn rem_checked_reports_div_zero_and_i32_min_neg_one() {
+        assert_eq!(rem_checked(2_147_483_648.0, 7.0), Ok(-2.0));
+        assert_eq!(rem_checked(5_000_000_000.0, 7.0), Ok(1.0));
+        for divisor in [0.0, 0.5, -0.5] {
+            assert_eq!(rem_checked(7.0, divisor), Err("Division by zero"));
+            assert_eq!(rem(7.0, divisor), None);
+        }
+        for dividend in [2_147_483_648.0, -2_147_483_648.0, f32::NAN] {
+            assert_eq!(rem_checked(dividend, -1.0), Err("illegal numerical operation"));
+            assert_eq!(rem(dividend, -1.0), None);
+        }
+        assert_eq!(rem_checked(f32::INFINITY, -1.0), Ok(0.0));
+        assert_eq!(rem_checked(f32::NEG_INFINITY, -1.0), Ok(0.0));
     }
 }

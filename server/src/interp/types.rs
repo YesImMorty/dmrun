@@ -168,14 +168,11 @@ impl Vm {
         let mut decl_slot = None;
         let mut first_override = None;
         let mut visit = |idx: usize, pv: &dm::objtree::ProcValue| {
-            if pv.location.is_builtins() {
-                return;
-            }
             if pv.is_declaration {
                 if decl_slot.is_none() {
                     decl_slot = Some(idx);
                 }
-            } else if first_override.is_none() {
+            } else if !pv.location.is_builtins() && first_override.is_none() {
                 first_override = Some(idx);
             }
         };
@@ -386,7 +383,54 @@ impl Vm {
     }
 
     pub(super) fn type_verbs_list(&self, ty: NodeIndex) -> Value {
-        Value::list(self.verbs_of(ty).into_iter().map(|(n, owner)| self.declared_proc_ref(Some(owner), n.as_str())).collect())
+        let root = self.tree.root().index();
+        let mut out = Vec::new();
+        let mut cur = Some(ty);
+        while let Some(t) = cur {
+            if t == root {
+                break;
+            }
+            let mut entries: Vec<(bool, usize, &'static str, usize)> = Vec::new();
+            for (name, p) in &self.ty(t).procs {
+                let name = name.as_str();
+                if !self.is_verb(t, name) {
+                    continue;
+                }
+                if let Some(chain) = self.hot_proc_chain(t, name) {
+                    for (idx, pv) in chain.iter().enumerate() {
+                        if !pv.location.is_builtins() {
+                            entries.push((!pv.is_declaration, pv.declaration_order, name, idx));
+                        }
+                    }
+                } else {
+                    for (idx, pv) in p.value.iter().enumerate() {
+                        let active = self.active_proc(pv);
+                        if !active.location.is_builtins() {
+                            entries.push((!active.is_declaration, active.declaration_order, name, idx));
+                        }
+                    }
+                }
+            }
+            if !self.hot_proc_chains.is_empty() && self.hot_proc_types.contains(&t) {
+                for (&(ht, _), &(name, ref chain)) in &self.hot_proc_chains {
+                    if ht != t || self.ty(t).procs.contains_key(name) || !self.is_verb(t, name) {
+                        continue;
+                    }
+                    for (idx, pv) in chain.iter().enumerate() {
+                        if !pv.location.is_builtins() {
+                            entries.push((!pv.is_declaration, pv.declaration_order, name, idx));
+                        }
+                    }
+                }
+            }
+            // BYOND lists overrides before declarations on each type, newest declaration first.
+            entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.3.cmp(&a.3)));
+            for (_, _, name, idx) in entries {
+                out.push(Value::proc_ref_at(Some(t), name, false, Some(idx)));
+            }
+            cur = self.ty(t).parent_type_index();
+        }
+        Value::list(out)
     }
 
     /// `set name/category/desc/hidden/...` of a proc, read from the top of its body.
@@ -538,5 +582,49 @@ impl Vm {
             return Some((ty, idx - 1));
         }
         self.ty(ty).parent_type_index().and_then(|p| self.find_proc(p, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overridden_stdlib_proc_keeps_declared_path_and_builtin_dispatch() {
+        let src = r#"
+var/global/list/OUT = list()
+
+/regex/Replace()
+    return "OVERRIDDEN"
+
+/world/New()
+    var/regex/R = new("a", "g")
+    OUT["path_proc"] = "[/regex.proc/Replace]"
+    OUT["path_over"] = "[/regex.Replace]"
+    OUT["direct"] = R.Replace("banana", "o")
+    OUT["call_proc"] = call(R, /regex.proc/Replace)("banana", "o")
+    OUT["call_over"] = call(R, /regex.Replace)("banana", "o")
+    OUT["call_name"] = call(R, "Replace")("banana", "o")
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("stdlib_override.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            let out = vm.get_global("OUT").unwrap().unwrap();
+            let mut get = |key: &str| {
+                let v = vm.index_value(&out, &Value::str(key)).unwrap();
+                vm.flat(&v).to_string()
+            };
+            assert_eq!(get("path_proc"), "/regex/proc/Replace", "vm_enabled={vm_enabled}");
+            assert_eq!(get("path_over"), "/regex/Replace", "vm_enabled={vm_enabled}");
+            assert_eq!(get("direct"), "OVERRIDDEN", "vm_enabled={vm_enabled}");
+            assert_eq!(get("call_proc"), "bonono", "vm_enabled={vm_enabled}");
+            assert_eq!(get("call_over"), "OVERRIDDEN", "vm_enabled={vm_enabled}");
+            assert_eq!(get("call_name"), "OVERRIDDEN", "vm_enabled={vm_enabled}");
+        }
     }
 }

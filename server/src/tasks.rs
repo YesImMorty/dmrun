@@ -44,6 +44,7 @@ pub type Co = Coroutine<TaskTurn, TaskDelay, RtResult<Value>, DefaultStack>;
 pub enum TaskDelay {
     Deciseconds(f32),
     Ticks(u64),
+    SameTick,
 }
 
 impl TaskDelay {
@@ -51,6 +52,7 @@ impl TaskDelay {
         match self {
             Self::Deciseconds(delay) => TimerDeadline::Time(vm.time + delay.max(0.0)),
             Self::Ticks(ticks) => TimerDeadline::Tick(vm.clock_tick.saturating_add(ticks)),
+            Self::SameTick => TimerDeadline::Time(vm.time),
         }
     }
 }
@@ -252,6 +254,27 @@ const SPARE_STACK_LIMIT: usize = 64;
 /// BYOND has no limit here and hangs on an endless `sleep(0)` loop
 const MAX_EXTRA_PASSES: usize = 256;
 
+/// RAII guard marking `Vm::same_tick_active` for the duration of a tick pass.
+struct SameTickGuard {
+    vm: *mut Vm,
+    prev: bool,
+}
+
+impl SameTickGuard {
+    fn enter(vm: &mut Vm) -> Self {
+        let prev = std::mem::replace(&mut vm.same_tick_active, true);
+        Self { vm, prev }
+    }
+}
+
+impl Drop for SameTickGuard {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.vm).same_tick_active = self.prev;
+        }
+    }
+}
+
 #[inline(never)]
 fn park(vm: &mut Vm, y: *const Yielder<TaskTurn, TaskDelay>, delay: TaskDelay) -> TaskTurn {
     let _ = &vm; // the caller must assume `vm` changed across this call
@@ -415,11 +438,16 @@ impl Vm {
                 let heartbeat = matches!(delay, TaskDelay::Deciseconds(d) if d < 0.0);
                 let interrupted_tick = heartbeat.then_some(self.tick_start);
                 let service_input = turn.on_budget == OnBudget::ServiceInput && matches!(delay, TaskDelay::Deciseconds(0.0));
-                self.tasks.push(Task { id: task_id, due, seq: self.task_seq, co, interrupted_tick, service_input });
-                if heartbeat {
-                    let last = self.tasks.len() - 1;
-                    self.tasks.swap(0, last);
-                    self.caches.sleeping_tasks = SleepingPrefix::default();
+                let task = Task { id: task_id, due, seq: self.task_seq, co, interrupted_tick, service_input };
+                if matches!(delay, TaskDelay::SameTick) {
+                    self.same_tick_tasks.push_back(task);
+                } else {
+                    self.tasks.push(task);
+                    if heartbeat {
+                        let last = self.tasks.len() - 1;
+                        self.tasks.swap(0, last);
+                        self.caches.sleeping_tasks = SleepingPrefix::default();
+                    }
                 }
                 None
             }
@@ -452,15 +480,82 @@ impl Vm {
         completed
     }
 
+    /// True when DM `sleep(0)` / `spawn(0)` should enqueue into the dedicated
+    /// same-tick immediate FIFO queues (either inside an active tick pass or
+    /// between heartbeat continuation slices of the current tick).
+    #[inline]
+    pub(crate) fn should_queue_same_tick(&self) -> bool {
+        self.same_tick_active || self.continuing_pass()
+    }
+
+    /// Queue a compiled `spawn(0)` directly into `same_tick_spawns` without
+    /// touching `self.spawns` or pinning `SleepingPrefix`.
+    pub(crate) fn queue_same_tick_spawn_compiled(
+        &mut self,
+        f: &Frame,
+        cp: &Rc<crate::vm_code::CProc>,
+        block_idx: u16,
+        ast_block: &'static dm::ast::Block,
+    ) {
+        self.task_seq += 1;
+        let rebases = self.current_frame_rebases();
+        let frame = f.fork(false);
+        self.gc_retain_frame(&frame);
+        self.same_tick_spawns.push_back(crate::interp::Spawned {
+            due: TimerDeadline::Time(self.time),
+            seq: self.task_seq,
+            block: ast_block,
+            compiled: Some((cp.clone(), block_idx)),
+            frame,
+            rebases,
+        });
+    }
+
+    /// Clear cached call ICs on compiled procs queued in `same_tick_spawns`
+    /// during hot-reload invalidation.
+    pub(crate) fn clear_same_tick_spawn_ics(&self, names: &crate::fast::HashSet<&'static str>) {
+        for s in &self.same_tick_spawns {
+            if let Some((cp, _)) = &s.compiled {
+                cp.clear_call_ics_for(names);
+                if names.contains(cp.pname) {
+                    cp.parent_entry.clear();
+                }
+            }
+        }
+    }
+
+    /// Flush any remaining same-tick immediate work back into `spawns`/`tasks`
+    /// so future ticks, snapshots, and shutdown observe them.
+    pub(crate) fn flush_same_tick_queues(&mut self) {
+        if !self.same_tick_spawns.is_empty() {
+            self.spawns.extend(self.same_tick_spawns.drain(..));
+            self.caches.sleeping_spawns = SleepingPrefix::default();
+        }
+        if !self.same_tick_tasks.is_empty() {
+            self.tasks.extend(self.same_tick_tasks.drain(..));
+            self.caches.sleeping_tasks = SleepingPrefix::default();
+        }
+    }
+
     /// A backlogged DM timer can run at a regular sleep(0) boundary. When
     /// only the host heartbeat is late, stock keeps the current DM turn.
     pub(crate) fn negative_sleep_delay(&self) -> Option<f32> {
+        self.defer_same_tick_sleep.set(false);
         let turn = self.yielders.last()?.turn;
         if turn.backlog {
             return Some(0.0);
         }
-        (turn.start.elapsed().as_secs_f32() >= self.tick_lag() * 0.1)
-            .then_some(if turn.on_budget == OnBudget::Heartbeat { -1.0 } else { 0.0 })
+        let tick_budget = self.tick_lag() * 0.1 * self.fast_init_tick_budget_scale();
+        if turn.start.elapsed().as_secs_f32() >= tick_budget {
+            if turn.on_budget == OnBudget::Heartbeat {
+                Some(-1.0)
+            } else {
+                self.defer_same_tick_sleep.set(true);
+                Some(0.0)
+            }
+        } else {
+            None
+        }
     }
 
     /// Positive DM timers round down to a whole number of ticks, with a
@@ -469,8 +564,6 @@ impl Vm {
         if deciseconds > 0.0 {
             TaskDelay::Ticks(((deciseconds / self.tick_lag()).floor() as u64).max(1))
         } else {
-            // Host polling sleeps skip this and wait for the next tick.
-            self.due_again.set(true);
             TaskDelay::Deciseconds(deciseconds)
         }
     }
@@ -480,7 +573,17 @@ impl Vm {
     }
 
     pub(crate) fn sleep_dm_task(&mut self, deciseconds: f32) -> bool {
-        self.sleep_task_for(self.dm_timer_delay(deciseconds))
+        let deferred = self.defer_same_tick_sleep.replace(false);
+        let delay = if deciseconds > 0.0 {
+            TaskDelay::Ticks(((deciseconds / self.tick_lag()).floor() as u64).max(1))
+        } else if deciseconds < 0.0 {
+            TaskDelay::Deciseconds(deciseconds)
+        } else if !deferred && self.should_queue_same_tick() {
+            TaskDelay::SameTick
+        } else {
+            TaskDelay::Deciseconds(0.0)
+        };
+        self.sleep_task_for(delay)
     }
 
     pub fn sleep_task(&mut self, deciseconds: f32) -> bool {
@@ -491,6 +594,7 @@ impl Vm {
     /// task (then the caller just continues).
     fn sleep_task_for(&mut self, delay: TaskDelay) -> bool {
         let Some(ctx) = self.yielders.pop() else { return false };
+        self.sleep_seq = self.sleep_seq.wrapping_add(1);
         let my_depth = self.depth;
         let my_try = self.try_depth;
         let resumed_budget = if matches!(delay, TaskDelay::Deciseconds(d) if d < 0.0) { self.budget } else { 0 };
@@ -605,6 +709,7 @@ impl Vm {
         if self.active_proc_at(owner, idx, "Del").is_none_or(|pv| pv.location.is_builtins()) {
             return;
         }
+        self.flush_same_tick_queues();
         let prev_finishing = std::mem::replace(&mut self.finishing_world, true);
         let world = Value::Ref(self.world);
         let id = self.task_count + 1;
@@ -636,17 +741,131 @@ impl Vm {
 
     /// Return false if the last runnable turn still needs another host slice.
     pub fn run_scheduler(&mut self) -> bool {
-        self.due_again.set(false);
-        let mut finished = self.run_due_work();
-        for _ in 0..MAX_EXTRA_PASSES {
-            if !finished || !self.due_again.replace(false) || self.tick_start.elapsed() >= self.scheduler_slice_budget() {
+        let _active = SameTickGuard::enter(self);
+        let finished = self.run_due_work();
+        if !finished {
+            return false;
+        }
+        self.drain_same_tick_passes(MAX_EXTRA_PASSES)
+    }
+
+    /// Run `/world/Tick()` with same-tick immediate draining before `world.time`
+    /// advances. Returns `false` if a host heartbeat split was triggered.
+    pub(crate) fn run_world_tick_proc(&mut self, world: Value) -> bool {
+        let _active = SameTickGuard::enter(self);
+        self.top_level(move |vm| vm.call_proc(world, "Tick", Vec::new(), Value::Null));
+        if self.continuing_pass() {
+            return false;
+        }
+        self.drain_same_tick_passes(MAX_EXTRA_PASSES)
+    }
+
+    /// Drain queued same-tick DM `spawn(0)` / `sleep(0)` work in FIFO pass order,
+    /// without scanning `self.spawns`/`self.tasks` or waking host pollers.
+    /// Returns `false` if a task suspended on a host heartbeat (`continuing_pass()`).
+    pub(crate) fn drain_same_tick_passes(&mut self, max_passes: usize) -> bool {
+        let _active = SameTickGuard::enter(self);
+        let track_slow = crate::flight_recorder::enabled();
+        let mut extra_ready = 0usize;
+
+        for _ in 0..max_passes {
+            if self.same_tick_spawns.is_empty() && self.same_tick_tasks.is_empty() {
                 break;
             }
-            let sample = std::mem::take(&mut self.caches.timer_sample);
-            finished = self.run_due_work();
-            self.caches.timer_sample = sample;
+            if self.tick_start.elapsed() >= self.scheduler_slice_budget() {
+                break;
+            }
+            let pass_limit_seq = self.task_seq;
+            let pass_start = Instant::now();
+            let slice_budget = self.scheduler_slice_budget();
+
+            loop {
+                let next_spawn_seq = self
+                    .same_tick_spawns
+                    .front()
+                    .map(|s| s.seq)
+                    .filter(|&seq| seq <= pass_limit_seq);
+                let next_task_seq = self
+                    .same_tick_tasks
+                    .front()
+                    .map(|t| t.seq)
+                    .filter(|&seq| seq <= pass_limit_seq);
+                let pick_spawn = match (next_spawn_seq, next_task_seq) {
+                    (Some(ss), Some(ts)) => ss <= ts,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => break,
+                };
+                let has_more_in_pass = if pick_spawn {
+                    self.same_tick_spawns.get(1).is_some_and(|s| s.seq <= pass_limit_seq)
+                        || next_task_seq.is_some()
+                } else {
+                    self.same_tick_tasks.get(1).is_some_and(|t| t.seq <= pass_limit_seq)
+                        || next_spawn_seq.is_some()
+                };
+                let turn = TaskTurn {
+                    start: self.tick_start,
+                    backlog: false,
+                    on_budget: if has_more_in_pass { OnBudget::Yield } else { OnBudget::Heartbeat },
+                };
+                extra_ready += 1;
+                let entry_start = track_slow.then(Instant::now);
+                let (entry_completed, proc_info, fallback) = if pick_spawn {
+                    let s = self.same_tick_spawns.pop_front().expect("same-tick spawn present");
+                    self.gc_release_spawn(&s.frame);
+                    let (block, compiled, frame, rebases) = (s.block, s.compiled, s.frame, s.rebases);
+                    let spawn_proc = track_slow
+                        .then(|| {
+                            compiled
+                                .as_ref()
+                                .map(|(cp, _)| (cp.ty, cp.pname))
+                                .or_else(|| frame.proc.map(|(ty, _, name)| (ty, name)))
+                        })
+                        .flatten();
+                    let completed = self.top_level_in(turn, move |vm| {
+                        if let Some(ctx) = vm.yielders.last_mut() {
+                            ctx.rebases = rebases;
+                        }
+                        let mut f = frame;
+                        match compiled {
+                            Some((cp, spawn_idx)) => vm.exec_spawned_compiled(&mut f, &cp, spawn_idx),
+                            None => vm.exec_spawned(&mut f, block),
+                        }
+                    });
+                    (completed, spawn_proc, "task:spawn")
+                } else {
+                    let t = self.same_tick_tasks.pop_front().expect("same-tick task present");
+                    let task_proc = track_slow
+                        .then(|| self.parked.get(&t.id).and_then(|(_, frames)| frames.last().copied()))
+                        .flatten();
+                    let completed = self.resume_sleeper(t, turn);
+                    (completed, task_proc, "task:sleeper")
+                };
+                if let Some(entry_start) = entry_start {
+                    let elapsed = entry_start.elapsed();
+                    if elapsed >= crate::flight_recorder::SLOW_SPAN_THRESHOLD {
+                        let label = self.format_task_proc_label(proc_info, fallback);
+                        crate::flight_recorder::record_slow_span(label, elapsed);
+                    }
+                }
+                if self.continuing_pass() {
+                    self.caches.timer_sample.ready += extra_ready;
+                    return false;
+                }
+                let still_in_pass = self.same_tick_spawns.front().is_some_and(|s| s.seq <= pass_limit_seq)
+                    || self.same_tick_tasks.front().is_some_and(|t| t.seq <= pass_limit_seq);
+                if still_in_pass
+                    && self.tick_start.elapsed() >= slice_budget
+                    && (entry_completed || pass_start.elapsed() >= slice_budget)
+                {
+                    break;
+                }
+            }
         }
-        finished
+
+        self.caches.timer_sample.ready += extra_ready;
+        self.flush_same_tick_queues();
+        true
     }
 
     fn run_due_work(&mut self) -> bool {
@@ -902,7 +1121,7 @@ mod tests {
         vm.tick_start = Instant::now();
         vm.run_scheduler();
         assert_eq!(order.borrow().as_slice(), &[1, 2, 3]);
-        assert_eq!(vm.caches.timer_sample.ready, 2);
+        assert_eq!(vm.caches.timer_sample.ready, 3);
         assert_eq!(vm.caches.timer_sample.late_ds, 4.0);
         vm.tick_start = Instant::now();
         vm.run_scheduler();
@@ -944,7 +1163,7 @@ mod tests {
             vm.time += 1.0;
             vm.tick_start = Instant::now();
             assert!(vm.run_scheduler());
-            assert_eq!(counts.get()[..2], [tick * (MAX_EXTRA_PASSES + 1), tick]);
+            assert_eq!(counts.get(), [tick * (MAX_EXTRA_PASSES + 1), tick, 2 + tick]);
         }
         vm.tick_start = Instant::now() - std::time::Duration::from_secs(100);
         assert!(vm.run_scheduler());
@@ -1298,6 +1517,142 @@ mod tests {
             vm.gc_queue_candidate(probe);
             vm.collect_garbage().unwrap();
             assert!(vm.obj(probe).is_none(), "bytecode={bytecode}");
+        }
+    }
+
+    #[test]
+    fn same_tick_work_survives_heartbeat_continuation_slice() {
+        let mut vm = test_vm();
+        let log = Rc::new(std::cell::RefCell::new(Vec::new()));
+
+        let log1 = log.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(1.0);
+            // Queue a same-tick sleep(0) helper during Slice 1.
+            let log_helper = log1.clone();
+            assert!(vm.run_task(move |vm| {
+                vm.global_sleep("sleep", &[Value::Num(0.0)])?;
+                log_helper.borrow_mut().push(("slice1_sleep0", vm.time));
+                Ok(Value::Null)
+            }).is_none());
+            // Hit over-budget sleep(-1) with OnBudget::Heartbeat -> pauses for Slice 2.
+            vm.global_sleep("sleep", &[Value::Num(-1.0)])?;
+            log1.borrow_mut().push(("resumed_slice2", vm.time));
+            Ok(Value::Null)
+        });
+
+        vm.time = 1.0;
+        vm.tick_start = Instant::now() - std::time::Duration::from_secs(1);
+        assert!(!vm.run_scheduler(), "Slice 1 must suspend on heartbeat");
+        assert!(vm.continuing_pass());
+        assert_eq!(vm.same_tick_tasks.len(), 1);
+        assert!(log.borrow().is_empty());
+
+        // Inter-slice input admitted while continuing_pass() is true queues another sleep(0).
+        let log2 = log.clone();
+        vm.top_level(move |vm| {
+            vm.global_sleep("sleep", &[Value::Num(0.0)])?;
+            log2.borrow_mut().push(("interslice_sleep0", vm.time));
+            Ok(Value::Null)
+        });
+        assert_eq!(vm.same_tick_tasks.len(), 2);
+
+        // Slice 2 runs with fresh budget: finishes resumed task, then drains BOTH same-tick tasks
+        // at the exact same vm.time in FIFO order.
+        vm.tick_start = Instant::now();
+        assert!(vm.run_scheduler(), "Slice 2 must finish the tick");
+        assert!(!vm.continuing_pass());
+        assert!(vm.same_tick_tasks.is_empty());
+        assert_eq!(
+            log.borrow().as_slice(),
+            &[("resumed_slice2", 1.0), ("slice1_sleep0", 1.0), ("interslice_sleep0", 1.0)]
+        );
+    }
+
+    #[test]
+    fn over_budget_negative_sleep_under_fast_init_does_not_ping_pong() {
+        let mut vm = test_vm();
+        vm.set_fast_init_tick_budget_scale(4.0);
+
+        // 1. At 200ms elapsed (above unscaled 100ms tick_lag, below 4x 400ms scaled budget),
+        // negative_sleep_delay() must NOT spuriously yield.
+        let yielded_mid = Rc::new(Cell::new(true));
+        let ym = yielded_mid.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(1.0);
+            ym.set(vm.negative_sleep_delay().is_some());
+            Ok(Value::Null)
+        });
+        vm.time = 1.0;
+        vm.tick_start = Instant::now() - std::time::Duration::from_millis(200);
+        assert!(vm.run_scheduler());
+        assert!(!yielded_mid.get(), "200ms is within 4x fast_init budget (400ms)");
+
+        // 2. Over the scaled 4x tick budget (> 400ms) with a peer waiting:
+        // OnBudget::Yield sleep(-1) must defer to self.tasks (next tick) and
+        // NOT enter same_tick_tasks or ping-pong across extra passes.
+        let hits = Rc::new(Cell::new([0usize; 2]));
+        let h0 = hits.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(1.0);
+            loop {
+                let mut c = h0.get();
+                c[0] += 1;
+                h0.set(c);
+                vm.global_sleep("sleep", &[Value::Num(-1.0)])?;
+            }
+        });
+        let h1 = hits.clone();
+        vm.top_level(move |vm| {
+            vm.sleep_task(1.0);
+            let mut c = h1.get();
+            c[1] += 1;
+            h1.set(c);
+            Ok(Value::Null)
+        });
+        vm.time = 2.0;
+        vm.tick_start = Instant::now() - std::time::Duration::from_secs(1);
+        assert!(vm.run_scheduler());
+        assert_eq!(hits.get(), [1, 1]);
+        assert!(vm.same_tick_tasks.is_empty());
+        assert_eq!(vm.tasks.len(), 1);
+    }
+
+    #[test]
+    fn world_tick_drains_same_tick_work_before_advancing_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world_tick_same.dme");
+        std::fs::write(&dme, r#"
+/world/tick_lag = 2
+/world/Tick()
+    world.log << "tick start @[world.time]"
+    spawn(0)
+        world.log << "tick s1 @[world.time]"
+        spawn(0)
+            world.log << "tick s2 @[world.time]"
+    sleep(0)
+    world.log << "tick after sleep0 @[world.time]"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+
+            vm.tick_start = Instant::now();
+            vm.tick();
+            assert_eq!(vm.time, 2.0);
+            assert_eq!(
+                vm.log_sink.take().unwrap().into_inner(),
+                [
+                    "tick start @0",
+                    "tick s1 @0",
+                    "tick after sleep0 @0",
+                    "tick s2 @0",
+                ]
+            );
         }
     }
 }

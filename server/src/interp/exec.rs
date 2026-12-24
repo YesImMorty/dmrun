@@ -277,7 +277,15 @@ impl Vm {
                     self.ident_decl_type(f, fl.name.as_str())
                 };
                 let mut world_iteration = false;
-                let mut datums = self.datum_loop_type(filter, input).filter(|_| fl.in_list.is_none()).map(|ty| (ty, 0));
+                let datum_plan = if fl.in_list.is_none() {
+                    self.datum_loop_plan(filter, input)
+                } else {
+                    DatumLoop::World
+                };
+                let mut datums = match datum_plan {
+                    DatumLoop::Scan(ty) => Some((ty, 0usize)),
+                    DatumLoop::Empty | DatumLoop::World => None,
+                };
                 let mut items: Box<dyn Iterator<Item = Value>> = match &fl.in_list {
                     Some(e) => match self.eval(f, e)? {
                         Value::List(l) => {
@@ -318,7 +326,7 @@ impl Vm {
                         // text, as empty when used as a for-in source.
                         _ => Box::new(std::iter::empty()),
                     },
-                    None if datums.is_some() => Box::new(std::iter::empty()),
+                    None if datum_plan != DatumLoop::World => Box::new(std::iter::empty()),
                     None => {
                         world_iteration = true;
                         let items = self.implicit_loop_objects(filter, input);
@@ -379,13 +387,20 @@ impl Vm {
                 if !broke {
                     if let Some(place) = &place {
                         self.write(f, place, Value::Null)?;
-                    } else if datums.is_some() {
-                        // Only a loop over datums also clears its own variable
-                        if let Some(old) = f.insert_local(name_sym, Value::Null) {
+                    } else if datum_plan != DatumLoop::World {
+                        // Release the loop-local datum reference on normal exhaustion
+                        // without inserting a Null binding that shadows src/global vars.
+                        if let Some(old) = f.remove_local(name_sym) {
                             self.gc_release(&old);
                         }
+                        f.remove_local_type(name_sym);
                     }
                     for e in &fl.reset { self.eval(f, e)?; }
+                } else if place.is_none() && datum_plan != DatumLoop::World {
+                    if let Some(old) = f.remove_local(name_sym) {
+                        self.gc_release(&old);
+                    }
+                    f.remove_local_type(name_sym);
                 }
             }
             Statement::ForKeyValue(kv) => {
@@ -548,7 +563,25 @@ impl Vm {
                     let rebases = self.current_frame_rebases();
                     let frame = f.fork(false);
                     self.gc_retain_frame(&frame);
-                    self.spawns.push(Spawned { due: self.dm_spawn_deadline(d), seq: self.task_seq, block, compiled: None, frame, rebases });
+                    if !(d > 0.0) && self.should_queue_same_tick() {
+                        self.same_tick_spawns.push_back(Spawned {
+                            due: crate::tasks::TimerDeadline::Time(self.time),
+                            seq: self.task_seq,
+                            block,
+                            compiled: None,
+                            frame,
+                            rebases,
+                        });
+                    } else {
+                        self.spawns.push(Spawned {
+                            due: self.dm_spawn_deadline(d),
+                            seq: self.task_seq,
+                            block,
+                            compiled: None,
+                            frame,
+                            rebases,
+                        });
+                    }
                 }
             }
             Statement::Switch { input, cases, default } => {

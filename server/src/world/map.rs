@@ -30,9 +30,193 @@ impl StartupMaps {
     }
 }
 
-fn read_map(path: &Path, strict: bool) -> anyhow::Result<std::sync::Arc<Dmm>> {
+struct NormalizedRow {
+    z0: i32,
+    y: i32,
+    x0: i32,
+    keys: String,
+}
+
+struct CachedMap {
+    dict: HashMap<String, Vec<Prefab>>,
+    rows: Vec<NormalizedRow>,
+    keylen: usize,
+    max_z: i32,
+    #[cfg(test)]
+    block_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct RowSpan {
+    z0: i32,
+    y: i32,
+    x0: i32,
+    block: u32,
+    row: u32,
+}
+
+impl CachedMap {
+    /// Buckets and normalizes DMM block rows into bottom-up `(z0, y, x0)` order
+    /// once per parse (reused across `MAPS` standby cache hits). On TGM maps
+    /// (one block per X column), contiguous single-tile strips in the same
+    /// `(z0, y)` row coalesce into one contiguous row string, eliminating both
+    /// repeated reallocations and per-boot O(N log N) sorting.
+    fn from_dmm(dmm: Dmm) -> Self {
+        let Dmm { dict, mut blocks, keylen } = dmm;
+        #[cfg(test)]
+        let block_count = blocks.len();
+        let keylen_nz = keylen.max(1);
+        let total_rows: usize = blocks.iter().map(|(_, b)| b.len()).sum();
+        let mut max_z = 0i32;
+        let mut max_y = 0i32;
+        for &((_, y0, z0), ref block) in &blocks {
+            max_z = max_z.max(z0);
+            if !block.is_empty() {
+                max_y = max_y.max(y0 + block.len() as i32 - 1);
+            }
+        }
+
+        let mut rows = Vec::new();
+        let dense_buckets = if max_z >= 1 && max_y >= 1 {
+            (max_z as u64).checked_mul(max_y as u64).filter(|&n| n <= 1_048_576)
+        } else {
+            None
+        };
+
+        if let Some(num_buckets_u64) = dense_buckets {
+            let num_buckets = num_buckets_u64 as usize;
+            let stride = max_y as usize;
+            let mut counts = vec![0u32; num_buckets];
+            for &((_, y0, z0), ref block) in &blocks {
+                let base = (z0 - 1) as usize * stride + (y0 - 1) as usize;
+                for r in 0..block.len() {
+                    counts[base + r] += 1;
+                }
+            }
+            let mut offsets = Vec::with_capacity(num_buckets + 1);
+            let mut acc = 0usize;
+            for &c in &counts {
+                offsets.push(acc);
+                acc += c as usize;
+            }
+            offsets.push(acc);
+            let mut cursor = offsets[..num_buckets].to_vec();
+            let mut ordered = vec![
+                RowSpan { z0: 0, y: 0, x0: 0, block: 0, row: 0 };
+                total_rows
+            ];
+            for (bi, &((x0, y0, z0), ref block)) in blocks.iter().enumerate() {
+                let h = block.len();
+                let base = (z0 - 1) as usize * stride + (y0 - 1) as usize;
+                for r in 0..h {
+                    let b = base + r;
+                    let dst = cursor[b];
+                    cursor[b] = dst + 1;
+                    // DMM blocks list rows from top to bottom; BYOND builds from bottom up.
+                    ordered[dst] = RowSpan {
+                        z0,
+                        y: y0 + r as i32,
+                        x0,
+                        block: bi as u32,
+                        row: (h - 1 - r) as u32,
+                    };
+                }
+            }
+            rows.reserve(num_buckets.min(total_rows));
+            for b in 0..num_buckets {
+                let slice = &mut ordered[offsets[b]..offsets[b + 1]];
+                if slice.is_empty() {
+                    continue;
+                }
+                if slice.len() > 1 && !slice.is_sorted_by_key(|s| s.x0) {
+                    slice.sort_by_key(|s| s.x0);
+                }
+                Self::coalesce_bucket(slice, &mut blocks, keylen_nz, &mut rows);
+            }
+        } else {
+            let mut ordered = Vec::with_capacity(total_rows);
+            for (bi, &((x0, y0, z0), ref block)) in blocks.iter().enumerate() {
+                let h = block.len();
+                for r in 0..h {
+                    ordered.push(RowSpan {
+                        z0,
+                        y: y0 + r as i32,
+                        x0,
+                        block: bi as u32,
+                        row: (h - 1 - r) as u32,
+                    });
+                }
+            }
+            ordered.sort_by_key(|s| (s.z0, s.y, s.x0));
+            let mut start = 0usize;
+            while start < ordered.len() {
+                let (z0, y) = (ordered[start].z0, ordered[start].y);
+                let mut end = start + 1;
+                while end < ordered.len() && ordered[end].z0 == z0 && ordered[end].y == y {
+                    end += 1;
+                }
+                Self::coalesce_bucket(&ordered[start..end], &mut blocks, keylen_nz, &mut rows);
+                start = end;
+            }
+        }
+
+        Self {
+            dict,
+            rows,
+            keylen,
+            max_z,
+            #[cfg(test)]
+            block_count,
+        }
+    }
+
+    fn coalesce_bucket(
+        bucket: &[RowSpan],
+        blocks: &mut [((i32, i32, i32), Vec<String>)],
+        keylen: usize,
+        out: &mut Vec<NormalizedRow>,
+    ) {
+        let mut run_start = 0usize;
+        while run_start < bucket.len() {
+            let first = bucket[run_start];
+            let first_len = blocks[first.block as usize].1[first.row as usize].len();
+            let mut run_end_x = i64::from(first.x0) + (first_len / keylen) as i64;
+            let mut run_bytes = first_len;
+            let mut run_end = run_start + 1;
+            while run_end < bucket.len() {
+                let next = bucket[run_end];
+                if i64::from(next.x0) != run_end_x {
+                    break;
+                }
+                let next_len = blocks[next.block as usize].1[next.row as usize].len();
+                run_end_x += (next_len / keylen) as i64;
+                run_bytes += next_len;
+                run_end += 1;
+            }
+            let keys = if run_end - run_start == 1 {
+                std::mem::take(&mut blocks[first.block as usize].1[first.row as usize])
+            } else {
+                let mut merged = String::with_capacity(run_bytes);
+                for s in &bucket[run_start..run_end] {
+                    let piece = std::mem::take(&mut blocks[s.block as usize].1[s.row as usize]);
+                    merged.push_str(&piece);
+                }
+                merged
+            };
+            out.push(NormalizedRow {
+                z0: first.z0,
+                y: first.y,
+                x0: first.x0,
+                keys,
+            });
+            run_start = run_end;
+        }
+    }
+}
+
+fn read_map(path: &Path, strict: bool) -> anyhow::Result<std::sync::Arc<CachedMap>> {
     use std::sync::{Arc, LazyLock, Mutex};
-    type Maps = HashMap<(PathBuf, bool), (dm::dependencies::FileStamp, Arc<Dmm>)>;
+    type Maps = HashMap<(PathBuf, bool), (dm::dependencies::FileStamp, Arc<CachedMap>)>;
     static MAPS: LazyLock<Mutex<Maps>> = LazyLock::new(Default::default);
     let path = std::path::absolute(path)?;
     crate::standby::opened(&path);
@@ -46,7 +230,7 @@ fn read_map(path: &Path, strict: bool) -> anyhow::Result<std::sync::Arc<Dmm>> {
         Ok(s) => s,
         Err(e) => e.into_bytes().into_iter().map(char::from).collect(),
     };
-    let map = Arc::new(parse_dmm(&text, strict)?);
+    let map = Arc::new(CachedMap::from_dmm(parse_dmm(&text, strict)?));
     if let Some(s) = stamp.filter(|_| crate::standby::enabled()) {
         MAPS.lock().unwrap().insert(key, (s, map.clone()));
     }
@@ -60,8 +244,7 @@ pub(crate) fn check_startup_maps(maps: &[PathBuf]) -> anyhow::Result<()> {
     for path in maps {
         let map = read_map(path, true)
             .with_context(|| format!("invalid startup map {}", path.display()))?;
-        let depth = map.blocks.iter().map(|((_, _, z), _)| *z).max().unwrap_or(0);
-        levels = levels.checked_add(depth).context("combined DMM z overflow")?;
+        levels = levels.checked_add(map.max_z).context("combined DMM z overflow")?;
     }
     Ok(())
 }
@@ -103,6 +286,49 @@ impl MapConstant {
             Self::Scalar(value.key())
         }
     }
+}
+
+/// Merges or sorts `(key, id)` pairs into `out_ids` in O(N) when `entries`
+/// consists of 1 or 2 sorted runs (normal world growth / startup fill),
+/// falling back to stable `sort_by_key` only if there are 3+ runs.
+/// Returns `false` if `entries` is already sorted (leaving `out_ids` untouched).
+fn merge_sorted_turf_runs(entries: &mut [((i32, i32, i32), ObjId)], out_ids: &mut Vec<ObjId>) -> bool {
+    let n = entries.len();
+    if n <= 1 {
+        return false;
+    }
+    let mut split = 0usize;
+    for i in 1..n {
+        if entries[i].0 < entries[i - 1].0 {
+            split = i;
+            break;
+        }
+    }
+    if split == 0 {
+        return false;
+    }
+    let run2_sorted = entries[split..].windows(2).all(|w| w[0].0 <= w[1].0);
+    out_ids.clear();
+    out_ids.reserve(n);
+    if run2_sorted {
+        let (left, right) = entries.split_at(split);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < left.len() && j < right.len() {
+            if left[i].0 <= right[j].0 {
+                out_ids.push(left[i].1);
+                i += 1;
+            } else {
+                out_ids.push(right[j].1);
+                j += 1;
+            }
+        }
+        out_ids.extend(left[i..].iter().map(|&(_, id)| id));
+        out_ids.extend(right[j..].iter().map(|&(_, id)| id));
+    } else {
+        entries.sort_by_key(|&(k, _)| k);
+        out_ids.extend(entries.iter().map(|&(_, id)| id));
+    }
+    true
 }
 
 impl Vm {
@@ -204,6 +430,22 @@ impl Vm {
                     }
                 }
             }
+            if crate::standby::standby_cancelled() {
+                vm.map_preinit = false;
+                return Ok(Value::Null);
+            }
+            // A world bigger than its maps (or without one), or with sparse/mismatched
+            // map blocks, fills every missing tile with world.turf in world.area before
+            // statics/globals and New() so all startup turfs construct in reverse (z, y, x) order.
+            let size = |vm: &Vm, k: Sym| match vm.obj(vm.world).and_then(|w| w.vars.get_sym(k)) {
+                Some(Value::Num(n)) => (*n as i32).max(0),
+                _ => 0,
+            };
+            let (wx, wy, mut wz) = (size(vm, sym::MAXX), size(vm, sym::MAXY), size(vm, sym::MAXZ));
+            if wx > 0 && wy > 0 && wz == 0 {
+                wz = 1;
+            }
+            vm.fill_startup_tiles(wx, wy, wz, &mut pending);
             vm.map_preinit = false;
             if crate::standby::standby_cancelled() {
                 return Ok(Value::Null);
@@ -258,38 +500,6 @@ impl Vm {
             if crate::standby::standby_cancelled() {
                 return Ok(Value::Null);
             }
-            // A world bigger than its maps (or without one) is filled with
-            // world.turf, as BYOND does with the compiled maxx/maxy/maxz.
-            let size = |vm: &Vm, k: Sym| match vm.obj(vm.world).and_then(|w| w.vars.get_sym(k)) {
-                Some(Value::Num(n)) => *n as i32,
-                _ => 0,
-            };
-            let (wx, wy, mut wz) = (size(vm, sym::MAXX), size(vm, sym::MAXY), size(vm, sym::MAXZ));
-            if wx > 0 && wy > 0 && wz == 0 {
-                wz = 1;
-            }
-            let area_count = vm.areas.len();
-            let mut created = Vec::new();
-            for (axis, n) in [("maxx", wx), ("maxy", wy), ("maxz", wz)] {
-                let current = match axis {
-                    "maxx" => vm.maxx,
-                    "maxy" => vm.maxy,
-                    _ => vm.maxz,
-                };
-                if n <= current {
-                    continue;
-                }
-                if let Err(e) = vm.grow_world(axis, n, &mut created) {
-                    vm.report(&e);
-                }
-            }
-            let new_area = usize::from(vm.areas.len() != area_count);
-            if let Some(turfs) = created.get_mut(new_area..) {
-                turfs.reverse();
-            }
-            if let Err(e) = vm.new_tiles(created) {
-                vm.report(&e);
-            }
             let mapnew_dur = t_mapnew.elapsed();
             // Subsequent sleeps inside world/New follow normal DM behavior.
             // A game needing a later milestone can set DMRUN_READY_WHEN.
@@ -307,26 +517,26 @@ impl Vm {
         Ok(())
     }
 
-    fn load_map(&mut self, path: &Path, dmm: std::sync::Arc<Dmm>, pending: &mut PendingMap) -> anyhow::Result<()> {
+    fn load_map(&mut self, path: &Path, dmm: std::sync::Arc<CachedMap>, pending: &mut PendingMap) -> anyhow::Result<()> {
         let z_base = self.maxz;
+        dmm.max_z.checked_add(z_base).context("combined DMM z overflow")?;
         let mut modified_areas = HashMap::default();
         let mut unknown = std::collections::BTreeSet::new();
         // Resolve each used dictionary entry once, in first-use order. Only
         // share the literal source: DM lists and objects must stay per-cell.
         let mut templates = HashMap::default();
-        let mut rows = Vec::new();
-        for ((x0, y0, z0), block) in &dmm.blocks {
-            let z = z0.checked_add(z_base).context("combined DMM z overflow")?;
-            rows.extend(block.iter().rev().enumerate().map(|(r, row)| ((z, y0 + r as i32, *x0), row)));
-        }
-        // The file lists rows from the top, BYOND builds the map from the bottom one.
-        rows.sort_by_key(|(at, _)| *at);
-        for (step, ((z, y, x0), row)) in rows.into_iter().enumerate() {
+        let mut had_overlap = false;
+        let mut overlapped_areas = crate::fast::HashSet::default();
+        let keylen = dmm.keylen.max(1);
+        for (step, row) in dmm.rows.iter().enumerate() {
             if (step & 15) == 0 && crate::standby::standby_cancelled() {
                 return Ok(());
             }
-            for c in 0..row.len() / dmm.keylen.max(1) {
-                let key = &row[c * dmm.keylen..(c + 1) * dmm.keylen];
+            let z = row.z0 + z_base;
+            let y = row.y;
+            let x0 = row.x0;
+            for c in 0..row.keys.len() / keylen {
+                let key = &row.keys[c * dmm.keylen..(c + 1) * dmm.keylen];
                 let x = x0 + c as i32;
                 self.maxx = self.maxx.max(x);
                 self.maxy = self.maxy.max(y);
@@ -380,15 +590,44 @@ impl Vm {
                     }
                 };
                 let Some((tty, tp)) = cell.turf else { continue };
+                let prev = self.grid.get(&(x, y, z)).copied();
                 let t = self.instantiate(tty).map_err(|e| anyhow::anyhow!(e.msg))?;
                 self.apply_map_vars(t, &tp.vars);
                 self.obj_mut(t).unwrap().xyz = (x, y, z);
+                if let Some(old_t) = prev {
+                    had_overlap = true;
+                    // Cleanly remove the superseded turf so non-strict overlapping
+                    // DMM blocks never leak duplicate turfs into world or area.contents.
+                    self.destroy_without_del(old_t);
+                    if let Some(pos) = pending.turfs.iter().rposition(|&id| id == old_t) {
+                        pending.turfs[pos] = t;
+                    } else {
+                        pending.turfs.push(t);
+                    }
+                    for (_, _, mt) in pending.movables.iter_mut().rev() {
+                        if *mt == old_t {
+                            *mt = t;
+                        }
+                    }
+                    if let Some(aid) = area_id {
+                        overlapped_areas.insert(aid);
+                    }
+                } else {
+                    pending.turfs.push(t);
+                }
                 self.grid.insert((x, y, z), t);
                 self.relocate(t, area_id);
-                pending.turfs.push(t);
                 for (ty, vars) in &cell.movables {
                     pending.movables.push((*ty, vars.clone(), t));
                 }
+            }
+        }
+        if had_overlap {
+            let mut out_ids = Vec::new();
+            let mut out_ranks = Vec::new();
+            self.sort_world_turfs(&mut out_ids, &mut out_ranks);
+            for aid in overlapped_areas {
+                self.sort_area_turfs(aid, &mut out_ids, &mut out_ranks);
             }
         }
         if !unknown.is_empty() {
@@ -397,6 +636,90 @@ impl Vm {
         eprintln!("[map] {} loaded: {}x{}x{}", path.display(), self.maxx, self.maxy, self.maxz);
         self.opacity_rev = self.opacity_rev.wrapping_add(1);
         Ok(())
+    }
+
+    /// Populates any unmapped cells in `1..=target_x, 1..=target_y, 1..=target_z`
+    /// during startup (compiled `world.maxx/maxy/maxz`, sparse DMM holes, or
+    /// mismatched-size multi-DMM includes), merging them into `world_by_kind[Turf]`,
+    /// `default_area.contents`, and `pending.turfs` in unified `(z, y, x)` order.
+    fn fill_startup_tiles(&mut self, wx: i32, wy: i32, wz: i32, pending: &mut PendingMap) {
+        let target_x = self.maxx.max(wx);
+        let target_y = self.maxy.max(wy);
+        let target_z = self.maxz.max(wz);
+        self.maxx = target_x;
+        self.maxy = target_y;
+        self.maxz = target_z;
+        let expected = (target_x as u64)
+            .saturating_mul(target_y as u64)
+            .saturating_mul(target_z as u64);
+        // Complete maps with no larger compiled world dimensions take O(1).
+        if expected == 0 || pending.turfs.len() as u64 == expected {
+            return;
+        }
+        let turf_ty = self.world_turf_type();
+        let had_mapped = !pending.turfs.is_empty();
+        let mut area: Option<ObjId> = None;
+        let mut area_resolved = false;
+        let mut turfs_added = false;
+        let mut step = 0usize;
+        'tiles: for z in 1..=target_z {
+            for y in 1..=target_y {
+                for x in 1..=target_x {
+                    if self.grid.get(&(x, y, z)).is_some() {
+                        continue;
+                    }
+                    if (step & 255) == 0 && crate::standby::standby_cancelled() {
+                        return;
+                    }
+                    step += 1;
+                    if !area_resolved {
+                        area_resolved = true;
+                        let area_count = self.areas.len();
+                        area = self.default_area();
+                        if self.areas.len() != area_count {
+                            if let Some(a) = area {
+                                pending.areas.push(a);
+                            }
+                        }
+                    }
+                    let t = match self.instantiate(turf_ty) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.report(&e);
+                            break 'tiles;
+                        }
+                    };
+                    self.obj_mut(t).unwrap().xyz = (x, y, z);
+                    self.grid.insert((x, y, z), t);
+                    self.relocate(t, area);
+                    pending.turfs.push(t);
+                    turfs_added = true;
+                }
+            }
+        }
+        if turfs_added {
+            if had_mapped {
+                self.sort_tiles(area);
+                let mut entries: Vec<((i32, i32, i32), ObjId)> = Vec::with_capacity(pending.turfs.len());
+                for &id in &pending.turfs {
+                    let key = self.obj(id)
+                        .filter(|o| o.kind == Kind::Turf)
+                        .map_or((i32::MAX, i32::MAX, i32::MAX), |o| (o.xyz.2, o.xyz.1, o.xyz.0));
+                    entries.push((key, id));
+                }
+                let mut merged = Vec::new();
+                if merge_sorted_turf_runs(&mut entries, &mut merged) {
+                    pending.turfs = merged;
+                }
+            }
+            self.opacity_rev = self.opacity_rev.wrapping_add(1).max(1);
+            if !self.non_default_bounds.is_empty() {
+                let bound_candidates: Vec<ObjId> = self.non_default_bounds.iter().copied().collect();
+                for id in bound_candidates {
+                    self.sync_bounds_locs(id);
+                }
+            }
+        }
     }
 
     fn mapped_area_variant(&mut self, ty: NodeIndex, vars: &[(String, String)], pending: &mut PendingMap) -> anyhow::Result<ObjId> {
@@ -500,27 +823,40 @@ impl Vm {
 
     /// Adds the new tiles to `created`, a new default area first. They still need New(), also after an error.
     fn grow_world(&mut self, which: &str, n: i32, created: &mut Vec<ObjId>) -> RtResult<()> {
-        let area_count = self.areas.len();
         let (old_x, old_y, old_z) = (self.maxx, self.maxy, self.maxz);
         match which {
             "maxx" => self.maxx = n,
             "maxy" => self.maxy = n,
             _ => self.maxz = n,
         }
-        let turf_ty = self.world_turf_type();
-        let area = self.default_area();
-        if self.areas.len() != area_count {
-            created.extend(area);
+        if self.maxx <= 0 || self.maxy <= 0 || self.maxz <= 0
+            || (self.maxx <= old_x && self.maxy <= old_y && self.maxz <= old_z)
+        {
+            return Ok(());
         }
+        let (x_start, y_start, z_start) = match which {
+            "maxx" => (old_x.max(0) + 1, 1, 1),
+            "maxy" => (1, old_y.max(0) + 1, 1),
+            _ => (1, 1, old_z.max(0) + 1),
+        };
+        let turf_ty = self.world_turf_type();
+        let mut area: Option<ObjId> = None;
+        let mut area_resolved = false;
+        let mut turfs_added = false;
         let mut grown = Ok(());
-        'tiles: for z in 1..=self.maxz {
-            for y in 1..=self.maxy {
-                for x in 1..=self.maxx {
-                    if x <= old_x && y <= old_y && z <= old_z {
-                        continue;
-                    }
+        'tiles: for z in z_start..=self.maxz {
+            for y in y_start..=self.maxy {
+                for x in x_start..=self.maxx {
                     if self.grid.get(&(x, y, z)).is_some() {
                         continue;
+                    }
+                    if !area_resolved {
+                        area_resolved = true;
+                        let area_count = self.areas.len();
+                        area = self.default_area();
+                        if self.areas.len() != area_count {
+                            created.extend(area);
+                        }
                     }
                     let t = match self.instantiate(turf_ty) {
                         Ok(t) => t,
@@ -533,10 +869,11 @@ impl Vm {
                     self.grid.insert((x, y, z), t);
                     self.relocate(t, area);
                     created.push(t);
+                    turfs_added = true;
                 }
             }
         }
-        if !created.is_empty() {
+        if turfs_added {
             // Tiles of a new z level already come last.
             if which != "maxz" {
                 self.sort_tiles(area);
@@ -552,37 +889,113 @@ impl Vm {
         grown
     }
 
-    /// Turfs are always listed in tile order, also after new ones appear between them.
-    fn sort_tiles(&mut self, area: Option<ObjId>) {
-        let sorted = |vm: &Vm, listed: &ObjContents| {
-            let mut ids: Vec<_> = listed.iter().map(|id| {
-                let tile = vm.obj(id).filter(|o| o.kind == Kind::Turf).map(|o| (o.xyz.2, o.xyz.1, o.xyz.0));
-                ((tile.is_none(), tile), id)
-            }).collect();
-            if ids.is_sorted_by_key(|(at, _)| *at) {
-                return None;
-            }
-            ids.sort_by_key(|(at, _)| *at);
-            let mut out = ObjContents::default();
-            ids.into_iter().for_each(|(_, id)| out.push(id));
-            Some(out)
-        };
-        if let Some(turfs) = sorted(self, &self.world_by_kind[Kind::Turf as usize]) {
-            self.world_by_kind[Kind::Turf as usize] = turfs;
+    #[inline]
+    fn area_contents_rank(&self, holder: ObjId, id: ObjId) -> u8 {
+        let Some(o) = self.obj(id) else { return 3 };
+        if o.loc != Some(holder) {
+            return 3;
         }
-        if let Some((area, tiles)) = area.and_then(|id| Some((id, sorted(self, &self.obj(id)?.contents)?))) {
-            self.obj_mut(area).unwrap().contents = tiles;
+        match o.kind {
+            Kind::Turf => 0,
+            Kind::Obj | Kind::Movable => 1,
+            Kind::Mob => 2,
+            _ => 3,
+        }
+    }
+
+    fn sort_world_turfs(&mut self, out_ids: &mut Vec<ObjId>, out_ranks: &mut Vec<u8>) {
+        let listed = &self.world_by_kind[Kind::Turf as usize];
+        let n = listed.len();
+        if n <= 1 {
+            return;
+        }
+        let mut entries: Vec<((i32, i32, i32), ObjId)> = Vec::with_capacity(n);
+        for id in listed.iter() {
+            let key = self.obj(id)
+                .filter(|o| o.kind == Kind::Turf)
+                .map_or((i32::MAX, i32::MAX, i32::MAX), |o| (o.xyz.2, o.xyz.1, o.xyz.0));
+            entries.push((key, id));
+        }
+        if merge_sorted_turf_runs(&mut entries, out_ids) {
+            out_ranks.clear();
+            out_ranks.resize(out_ids.len(), 3);
+            self.world_by_kind[Kind::Turf as usize].rebuild_ranked(out_ids, out_ranks);
+        }
+    }
+
+    fn sort_area_turfs(&mut self, area: ObjId, out_ids: &mut Vec<ObjId>, out_ranks: &mut Vec<u8>) {
+        let Some(ao) = self.obj(area) else { return };
+        let total = ao.contents.len();
+        if total == 0 {
+            return;
+        }
+        let was_ranked = ao.contents.is_ranked();
+        let mut turfs: Vec<((i32, i32, i32), ObjId)> = Vec::with_capacity(total);
+        let mut non_turfs: Vec<(ObjId, u8)> = Vec::new();
+        let mut non_turfs_need_rank_sort = false;
+        let mut max_non_turf_rank = 0u8;
+        for id in ao.contents.iter() {
+            let rank = self.area_contents_rank(area, id);
+            if rank == 0 {
+                let key = self.obj(id)
+                    .map_or((i32::MAX, i32::MAX, i32::MAX), |o| (o.xyz.2, o.xyz.1, o.xyz.0));
+                turfs.push((key, id));
+            } else {
+                if rank < max_non_turf_rank {
+                    non_turfs_need_rank_sort = true;
+                } else {
+                    max_non_turf_rank = rank;
+                }
+                non_turfs.push((id, rank));
+            }
+        }
+        let turfs_changed = merge_sorted_turf_runs(&mut turfs, out_ids);
+        if !turfs_changed && was_ranked {
+            return;
+        }
+        if !turfs_changed {
+            out_ids.clear();
+            out_ids.reserve(total);
+            out_ids.extend(turfs.iter().map(|&(_, id)| id));
+        } else {
+            out_ids.reserve(non_turfs.len());
+        }
+        out_ranks.clear();
+        out_ranks.reserve(out_ids.len() + non_turfs.len());
+        out_ranks.resize(out_ids.len(), 0);
+        if non_turfs_need_rank_sort {
+            non_turfs.sort_by_key(|&(_, r)| r);
+        }
+        for (id, rank) in non_turfs {
+            out_ids.push(id);
+            out_ranks.push(rank);
+        }
+        if let Some(ao) = self.obj_mut(area) {
+            ao.contents.rebuild_ranked(out_ids, out_ranks);
+        }
+    }
+
+    /// Turfs are always listed in tile order, also after new ones appear between them.
+    /// Uses an O(N) 2-way merge and preserves 4-rank `ObjContents` on `area.contents`.
+    fn sort_tiles(&mut self, area: Option<ObjId>) {
+        let mut out_ids = Vec::new();
+        let mut out_ranks = Vec::new();
+        self.sort_world_turfs(&mut out_ids, &mut out_ranks);
+        if let Some(area) = area {
+            self.sort_area_turfs(area, &mut out_ids, &mut out_ranks);
         }
     }
 
     fn new_tiles(&mut self, created: Vec<ObjId>) -> RtResult<()> {
         let new_sym = self.intern("New");
         for t in created {
-            if self.obj(t).is_none() {
+            let Some(kind) = self.obj(t).map(|o| o.kind) else {
                 continue;
-            }
-            let loc = self.obj(t).and_then(|o| o.loc).map(Value::Ref);
-            self.call_proc_pos(Value::Ref(t), new_sym, "New", loc.as_slice(), Value::Null)?;
+            };
+            // BYOND passes no arguments to /area/New() and passes src to /turf/New()
+            // when creating tiles via runtime world.maxx/maxy/maxz growth.
+            let arg = (kind == Kind::Turf).then_some(Value::Ref(t));
+            self.call_proc_pos(Value::Ref(t), new_sym, "New", arg.as_slice(), Value::Null)?;
         }
         Ok(())
     }
@@ -1143,8 +1556,316 @@ a
         raw.extend_from_slice(b"\"},/area)\n\n(1,1,1) = {\"\na\n\"}\n");
         std::fs::write(&dmm, &raw).unwrap();
         let map = read_map(&dmm, true).expect("Latin-1 DMM should decode and parse cleanly");
-        assert_eq!(map.blocks.len(), 1);
+        assert_eq!(map.block_count, 1);
+        assert_eq!(map.rows.len(), 1);
         assert_eq!(map.dict["a"][0].vars[0].0, "desc");
         assert!(map.dict["a"][0].vars[0].1.contains('\u{00e9}'));
+    }
+
+    #[test]
+    fn sort_tiles_preserves_four_rank_obj_contents_on_large_default_area() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 10
+    maxy = 8
+    maxz = 1
+/turf/Enter(atom/movable/A)
+    return 0
+/obj/o
+/mob/m
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.boot(&[]).unwrap();
+
+        let area = vm.default_area().unwrap();
+        let obj_ty = vm.find_type("/obj/o").unwrap();
+        let mob_ty = vm.find_type("/mob/m").unwrap();
+        let o1 = vm.create(obj_ty, vec![(None, Value::Ref(area))], Value::Null).unwrap();
+        let m1 = vm.create(mob_ty, vec![(None, Value::Ref(area))], Value::Null).unwrap();
+        let o2 = vm.create(obj_ty, vec![(None, Value::Ref(area))], Value::Null).unwrap();
+
+        assert!(vm.obj(area).unwrap().contents.is_ranked());
+        // Grow maxx and maxy across > 64 turfs (LargeContents) so sort_tiles merges rank-0 turfs.
+        vm.resize_world("maxx", 12).unwrap();
+        vm.resize_world("maxy", 10).unwrap();
+        vm.resize_world("maxz", 2).unwrap();
+        assert!(vm.obj(area).unwrap().contents.is_ranked());
+
+        // Add another obj/mob after resize to ensure 4-rank insertion still works with zero downgrade.
+        let o3 = vm.create(obj_ty, vec![(None, Value::Ref(area))], Value::Null).unwrap();
+        let m2 = vm.create(mob_ty, vec![(None, Value::Ref(area))], Value::Null).unwrap();
+        assert!(vm.obj(area).unwrap().contents.is_ranked());
+
+        let items = vm.obj(area).unwrap().contents.to_vec();
+        let expected_turf_count = 12 * 10 * 2;
+        assert_eq!(items.len(), expected_turf_count + 5);
+        let mut prev_key = (0, 0, 0);
+        for &id in &items[..expected_turf_count] {
+            let o = vm.obj(id).unwrap();
+            assert_eq!(o.kind, Kind::Turf);
+            let k = (o.xyz.2, o.xyz.1, o.xyz.0);
+            assert!(k > prev_key, "turf out of order: {prev_key:?} -> {k:?}");
+            prev_key = k;
+        }
+        assert_eq!(&items[expected_turf_count..], &[o1, o2, o3, m1, m2]);
+    }
+
+    #[test]
+    fn grow_world_lazily_creates_default_area_only_when_turfs_are_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        let map = dir.path().join("custom.dmm");
+        std::fs::write(&dme, r#"
+/area/custom
+/area/New()
+    world.log << "ANew [type]([args.len])"
+/turf/New()
+    world.log << "TNew [x],[y],[z] argc=[args.len] is_src=[args.len ? (args[1] == src) : -1]"
+"#).unwrap();
+        std::fs::write(&map, r#"
+"a" = (/turf,/area/custom)
+(1,1,1) = {"
+aaa
+"}
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.log_sink = Some(Default::default());
+        vm.boot(&[map]).unwrap();
+        let area_ty = vm.find_type("/area").unwrap();
+        assert!(!vm.areas.contains_key(&area_ty));
+
+        // No-op resize must not instantiate /area, call /area/New(), or bump opacity_rev.
+        let rev_before = vm.opacity_rev;
+        vm.resize_world("maxx", 3).unwrap();
+        assert!(!vm.areas.contains_key(&area_ty));
+        assert_eq!(vm.opacity_rev, rev_before);
+
+        // Shrink on a custom-area-only map must not instantiate /area or call /area/New().
+        vm.resize_world("maxx", 2).unwrap();
+        assert!(!vm.areas.contains_key(&area_ty));
+
+        // Growing creates /area (0 args) and turf (1 arg == src).
+        vm.resize_world("maxx", 3).unwrap();
+        assert!(vm.areas.contains_key(&area_ty));
+        let log = vm.log_sink.take().unwrap().into_inner();
+        assert_eq!(log, [
+            "ANew /area/custom(0)",
+            "TNew 3,1,1 argc=0 is_src=-1",
+            "TNew 2,1,1 argc=0 is_src=-1",
+            "TNew 1,1,1 argc=0 is_src=-1",
+            "ANew /area(0)",
+            "TNew 3,1,1 argc=1 is_src=1",
+        ]);
+
+        // Zero-volume growth from 0x0x0 must not instantiate /area until all 3 axes > 0.
+        let dme2 = dir.path().join("empty.dme");
+        std::fs::write(&dme2, r#"
+/area/New()
+    world.log << "ANew [type] [world.maxx]x[world.maxy]x[world.maxz]([args.len])"
+/turf/New()
+    world.log << "TNew [x],[y],[z]([args.len]:[args.len ? (args[1] == src) : 0])"
+/world/New()
+    world.maxx = 2
+    world.log << "after x"
+    world.maxy = 1
+    world.log << "after y"
+    world.maxz = 1
+    world.log << "after z"
+"#).unwrap();
+        let (ctx2, tree2, _) = crate::load(&dme2, false, None).unwrap();
+        let mut vm2 = Vm::new(ctx2, tree2, dir.path().into(), Default::default());
+        vm2.headless = true;
+        vm2.log_sink = Some(Default::default());
+        vm2.boot(&[]).unwrap();
+        assert_eq!(vm2.log_sink.take().unwrap().into_inner(), [
+            "after x",
+            "after y",
+            "ANew /area 2x1x1(0)",
+            "TNew 1,1,1(1:1)",
+            "TNew 2,1,1(1:1)",
+            "after z",
+        ]);
+    }
+
+    #[test]
+    fn boot_fills_compiled_dims_sparse_holes_and_cleans_non_strict_overlaps() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Compiled world larger than DMM: extra tiles construct in unified reverse (z,y,x)
+        //    order with 0 args BEFORE mapped movables.
+        let dme1 = dir.path().join("bigger.dme");
+        let map1 = dir.path().join("small.dmm");
+        std::fs::write(&dme1, r#"
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 2
+/area/a
+/turf/t1
+/obj/o
+/var/list/ev = list()
+/area/New()
+    ev += "A:[type]([args.len])"
+/turf/New()
+    ev += "T:[x],[y],[z]([args.len])"
+/obj/New()
+    ev += "O:[x],[y],[z]"
+/world/New()
+    world.log << ev.Join(" ")
+"#).unwrap();
+        std::fs::write(&map1, r#"
+"a" = (/obj/o,/turf/t1,/area/a)
+(1,1,1) = {"
+a
+"}
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme1, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.gc_verify_override = Some((1, true));
+        vm.log_sink = Some(Default::default());
+        vm.boot(&[map1]).unwrap();
+        assert_eq!(vm.log_sink.take().unwrap().into_inner(), [
+            "A:/area/a(0) A:/area(0) T:2,2,2(0) T:1,2,2(0) T:2,1,2(0) T:1,1,2(0) T:2,2,1(0) T:1,2,1(0) T:2,1,1(0) T:1,1,1(0) O:1,1,1",
+        ]);
+
+        // 2. Sparse DMM hole + mismatched multi-DMM sizes fill every missing tile.
+        let dme2 = dir.path().join("sparse.dme");
+        let m1 = dir.path().join("m1.dmm");
+        let m2 = dir.path().join("m2.dmm");
+        std::fs::write(&dme2, r#"
+/area/a
+/area/b
+/turf/t1
+/turf/t2
+/var/list/ev = list()
+/turf/New()
+    ev += "[type]@[x],[y],[z]([args.len])"
+/world/New()
+    world.log << ev.Join(" ")
+    var/list/wt = list()
+    for(var/turf/T in world)
+        wt += "[T.type]@[T.x],[T.y],[T.z]"
+    world.log << wt.Join(" ")
+"#).unwrap();
+        std::fs::write(&m1, r#"
+"a" = (/turf/t1,/area/a)
+(1,1,1) = {"
+a
+"}
+(3,1,1) = {"
+a
+"}
+"#).unwrap();
+        std::fs::write(&m2, r#"
+"b" = (/turf/t2,/area/b)
+(1,1,1) = {"
+bb
+"}
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme2, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.gc_verify_override = Some((1, true));
+        vm.log_sink = Some(Default::default());
+        vm.boot(&[m1, m2]).unwrap();
+        assert_eq!(vm.log_sink.take().unwrap().into_inner(), [
+            "/turf@3,1,2(0) /turf/t2@2,1,2(0) /turf/t2@1,1,2(0) /turf/t1@3,1,1(0) /turf@2,1,1(0) /turf/t1@1,1,1(0)",
+            "/turf/t1@1,1,1 /turf@2,1,1 /turf/t1@3,1,1 /turf/t2@1,1,2 /turf/t2@2,1,2 /turf@3,1,2",
+        ]);
+
+        // 3. Non-strict overlapping DMM blocks cleanly replace the superseded turf without leaking duplicates.
+        let dme3 = dir.path().join("overlap.dme");
+        let ov = dir.path().join("overlap.dmm");
+        std::fs::write(&dme3, r#"
+/area/a
+/area/b
+/turf/t1
+/turf/t2
+/obj/o1
+/obj/o2
+/var/list/ev = list()
+/turf/New()
+    ev += "[type]@[x],[y],[z]"
+/world/New()
+    world.log << ev.Join(" ")
+    var/list/wt = list()
+    for(var/turf/T in world)
+        wt += "[T.type]@[T.x],[T.y],[T.z]([T.loc.type])"
+    world.log << wt.Join(" ")
+    var/list/wo = list()
+    for(var/obj/O in world)
+        wo += "[O.type]@[O.x],[O.y],[O.z]"
+    world.log << wo.Join(" ")
+"#).unwrap();
+        std::fs::write(&ov, r#"
+"a" = (/obj/o1,/turf/t1,/area/a)
+"b" = (/obj/o2,/turf/t2,/area/b)
+(1,1,1) = {"
+aaa
+"}
+(2,1,1) = {"
+b
+"}
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme3, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.gc_verify_override = Some((1, true));
+        vm.log_sink = Some(Default::default());
+        vm.boot(&[ov]).unwrap();
+        assert_eq!(vm.log_sink.take().unwrap().into_inner(), [
+            "/turf/t1@3,1,1 /turf/t2@2,1,1 /turf/t1@1,1,1",
+            "/turf/t1@1,1,1(/area/a) /turf/t2@2,1,1(/area/b) /turf/t1@3,1,1(/area/a)",
+            "/obj/o1@1,1,1 /obj/o1@2,1,1 /obj/o1@3,1,1 /obj/o2@2,1,1",
+        ]);
+        let area_a = *vm.areas.get(&vm.find_type("/area/a").unwrap()).unwrap();
+        let area_b = *vm.areas.get(&vm.find_type("/area/b").unwrap()).unwrap();
+        assert_eq!(vm.obj(area_a).unwrap().contents.len(), 2);
+        assert_eq!(vm.obj(area_b).unwrap().contents.len(), 1);
+    }
+
+    #[test]
+    fn cached_map_coalesces_tgm_columns_and_preserves_gaps_and_overlaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let tgm = dir.path().join("tgm.dmm");
+        std::fs::write(&tgm, r#"
+"a" = (/turf,/area)
+"b" = (/turf,/area)
+"c" = (/turf,/area)
+(3,1,1) = {"
+c
+a
+"}
+(1,1,1) = {"
+a
+b
+"}
+(2,1,1) = {"
+b
+c
+"}
+(5,1,1) = {"
+a
+b
+"}
+"#).unwrap();
+        let map = read_map(&tgm, true).unwrap();
+        assert_eq!(map.block_count, 4);
+        assert_eq!(map.max_z, 1);
+        // Columns 1..3 coalesce per row; column 5 stays separate due to gap at x=4.
+        let rows: Vec<_> = map.rows.iter().map(|r| (r.z0, r.y, r.x0, r.keys.as_str())).collect();
+        assert_eq!(rows, [
+            (1, 1, 1, "bca"),
+            (1, 1, 5, "b"),
+            (1, 2, 1, "abc"),
+            (1, 2, 5, "a"),
+        ]);
     }
 }

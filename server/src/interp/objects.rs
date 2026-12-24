@@ -1,6 +1,18 @@
 use super::*;
 use dm::bits;
 
+/// Plan for an implicit `for` loop without `in`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DatumLoop {
+    /// Not a datum loop (atoms, `/client`, untyped, or `as <input_type>`).
+    World,
+    /// Uniterable datum-side type (`/image`, `/mutable_appearance`, `/dm_filter`,
+    /// `/callee`, `/list`, `/alist`) that yields 0 items in O(1).
+    Empty,
+    /// Live scan over `ObjTable` iterable datums matching `ty`.
+    Scan(NodeIndex),
+}
+
 fn empty_list_initializer(
     value: &dm::objtree::VarValue,
     implied_list: bool,
@@ -550,7 +562,7 @@ impl Vm {
     /// run until another DM call returns or it resumes from a sleep.
     pub(crate) fn enter_frame_catch(&self, f: &mut Frame) {
         if self.frame_src_deleted(f) {
-            f.set_dead_catch(Some((NEXT_FRAME.get(), self.tick_count)));
+            f.set_dead_catch(Some((NEXT_FRAME.get(), self.sleep_seq)));
         }
     }
 
@@ -566,7 +578,7 @@ impl Vm {
     #[inline]
     pub(crate) fn returned_to_deleted_src(&self, f: &Frame, before: usize) -> bool {
         if let Some(stamp) = f.dead_catch() {
-            stamp != (NEXT_FRAME.get(), self.tick_count) && self.frame_src_deleted(f)
+            stamp != (NEXT_FRAME.get(), self.sleep_seq) && self.frame_src_deleted(f)
         } else {
             before != self.deleted_count && self.frame_src_deleted(f)
         }
@@ -821,7 +833,8 @@ impl Vm {
         if let Some(counts) = &mut self.flight_counts {
             counts.add(obj.ty.index());
         }
-        self.objs.push(Some(Box::new(obj)));
+        let iterable_datum = obj.kind == Kind::Datum && self.is_iterable_datum_type(obj.ty);
+        self.objs.push_with_datum(Some(Box::new(obj)), iterable_datum);
         ObjId(self.objs.len() as u32 - 1)
     }
 
@@ -1822,7 +1835,12 @@ impl Vm {
             }
         }
         if self.obj(id).is_some_and(|o| o.kind == Kind::Mob) {
-            self.unlink_mob(id);
+            self.clear_player_step(id);
+            if self.obj(id).and_then(|o| o.vars.get_sym(sym::KEY))
+                .is_some_and(|k| matches!(k, Value::Text(t) if !t.is_empty()))
+            {
+                self.gc_release_id(id);
+            }
         }
         self.ext.animations.remove(&id);
         self.remove_oversized_entry(id);
@@ -1910,7 +1928,7 @@ impl Vm {
             // A deleted mob takes its player along: client/Del() without Logout()
             let _roots = crate::gc::TemporaryRoots::new(self);
             detached.iter().for_each(|&id| self.gc_push_id_root(id));
-            self.disconnect(client);
+            self.disconnect_in_del(client);
         }
         detached
     }
@@ -2242,16 +2260,33 @@ impl Vm {
         self.filtered_world_objects(filter, input)
     }
 
-    /// The type whose datums a loop without `in` goes over, such a loop has no atoms
-    pub(crate) fn datum_loop_type(&self, filter: Option<NodeIndex>, input: Option<dm::ast::InputType>) -> Option<NodeIndex> {
-        filter.filter(|&ty| input.is_none() && self.kind_of_type(ty) == Kind::Datum)
+    /// True when instances of `ty` are live-iterable via `for(var/datum/.../X)`.
+    #[inline]
+    pub(crate) fn is_iterable_datum_type(&self, ty: NodeIndex) -> bool {
+        self.kind_of_type(ty) == Kind::Datum
+            && !self.has_type_flag(ty, tflags::IMAGE | tflags::MUTABLE_APPEARANCE | tflags::DM_FILTER | tflags::CALLEE)
     }
 
-    /// Live like on BYOND: a datum created during the loop is visited too
+    /// Classify an implicit `for` loop without `in`.
+    pub(crate) fn datum_loop_plan(&self, filter: Option<NodeIndex>, input: Option<dm::ast::InputType>) -> DatumLoop {
+        let Some(ty) = filter.filter(|&ty| input.is_none() && self.kind_of_type(ty) == Kind::Datum) else {
+            return DatumLoop::World;
+        };
+        if !self.is_iterable_datum_type(ty)
+            || matches!(self.type_path(ty), "/list" | "/alist")
+            || self.find_type("/list").is_some_and(|l| self.is_subtype(ty, l))
+            || self.find_type("/alist").is_some_and(|l| self.is_subtype(ty, l))
+        {
+            return DatumLoop::Empty;
+        }
+        DatumLoop::Scan(ty)
+    }
+
+    /// Live like on BYOND: a datum created during the loop is visited too.
     pub(crate) fn next_loop_datum(&self, ty: NodeIndex, next: &mut usize) -> Option<ObjId> {
         while let Some((index, obj)) = self.objs.next_datum(*next) {
             *next = index + 1;
-            if self.is_subtype(obj.ty, ty) && !self.has_type_flag(obj.ty, tflags::IMAGE | tflags::DM_FILTER) {
+            if self.is_subtype(obj.ty, ty) && self.is_iterable_datum_type(obj.ty) {
                 return Some(ObjId(index as u32));
             }
         }
@@ -2839,16 +2874,65 @@ impl Vm {
     pub(crate) fn new_value(&mut self, ty: NodeIndex, args: CallArgs<'_>, usr: Value, global: Option<Sym>) -> RtResult<Value> {
         if self.type_path(ty) == "/list" {
             // new /list(2, 3): two lists of three nulls each (any depth).
-            fn dims(vm: &Vm, d: &[f32]) -> Value {
+            const MAX_TOTAL_ELEMS: usize = 1 << 26;
+            fn log_oom(vm: &Vm) {
+                if !vm.out_of_memory_logged.replace(true) {
+                    vm.emit_world_log("BUG: Out of memory.");
+                }
+            }
+            fn dims(vm: &Vm, d: &[f32], remaining: &mut usize) -> Value {
                 let [len, rest @ ..] = d else { return Value::list(Vec::new()) };
                 let Some(len) = vm.list_room(*len) else { return Value::Null };
-                if rest.is_empty() {
-                    return Value::list(vec![Value::Null; len]);
+                if len > *remaining {
+                    log_oom(vm);
+                    return Value::Null;
                 }
-                Value::list((0..len).map(|_| dims(vm, rest)).collect())
+                *remaining -= len;
+                let mut items = Vec::new();
+                if items.try_reserve_exact(len).is_err() {
+                    log_oom(vm);
+                    return Value::Null;
+                }
+                if rest.is_empty() {
+                    items.resize(len, Value::Null);
+                    return Value::list(items);
+                }
+                for _ in 0..len {
+                    items.push(dims(vm, rest, remaining));
+                }
+                Value::list(items)
             }
             let d: Vec<f32> = args.into_values().iter().map(|v| v.as_num().unwrap_or(0.0)).collect();
-            return Ok(dims(self, &d));
+            // Reject multi-dimensional shapes whose cumulative element tree exceeds
+            // the budget upfront so e.g. `new /list(1000, 1000000)` returns null
+            // without allocating ~1 GiB first. Keep single-dimension OOM shapes like
+            // `new /list(2, 1.#INF)` flowing into `dims()` to match BYOND's `list(null, null)`.
+            if d.len() > 1 {
+                let mut nodes: usize = 1;
+                let mut total: usize = 0;
+                for &raw in &d {
+                    let dim = raw.max(0.0) as usize;
+                    if dim == 0 || dim > MAX_TOTAL_ELEMS {
+                        break;
+                    }
+                    let Some(level) = nodes.checked_mul(dim) else {
+                        log_oom(self);
+                        return Ok(Value::Null);
+                    };
+                    let Some(next_total) = total.checked_add(level) else {
+                        log_oom(self);
+                        return Ok(Value::Null);
+                    };
+                    if next_total > MAX_TOTAL_ELEMS {
+                        log_oom(self);
+                        return Ok(Value::Null);
+                    }
+                    total = next_total;
+                    nodes = level;
+                }
+            }
+            let mut remaining = MAX_TOTAL_ELEMS;
+            return Ok(dims(self, &d, &mut remaining));
         }
         if self.type_path(ty) == "/alist" {
             let l = Value::list(Vec::new());

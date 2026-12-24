@@ -247,9 +247,22 @@ impl Vm {
             return maps; // service host I/O before continuing the same DM tick
         }
         // world/Tick(): after sleeping procs and queued commands, before maps go out.
-        if self.world_tick_defined() {
+        if self.world_tick_ran_tick != self.tick_count && self.world_tick_defined() {
+            self.world_tick_ran_tick = self.tick_count;
             let world = Value::Ref(self.world);
-            self.top_level(move |vm| vm.call_proc(world, "Tick", Vec::new(), Value::Null));
+            if !self.run_world_tick_proc(world) {
+                let start = Instant::now();
+                self.send_views();
+                let maps = start.elapsed();
+                let work = self.tick_start.elapsed();
+                if let Some(vm_start) = vm_start {
+                    let vm_dur = start.saturating_duration_since(vm_start);
+                    crate::profiler::on_vm_tick_end(self, vm_dur, maps, work);
+                }
+                self.tick_usage_samples.partial_work += work;
+                self.tick_usage_samples.partial_maps += maps;
+                return maps; // service host I/O before continuing the same DM tick
+            }
         }
         // Drain any GC backlog deferred by earlier budgeted ticks even on idle ticks.
         if !self.gc_heap.is_empty() {

@@ -1140,11 +1140,11 @@ pub fn fmt_num_prec(n: f32, prec: usize) -> String {
             return whole.to_string();
         }
     }
-    fmt_g(n as f64, prec.clamp(1, EXACT_DIGITS))
+    fmt_g(n as f64, prec.clamp(1, MAX_DIGITS))
 }
 
-/// Enough significant digits for every f32 to print exactly.
-const EXACT_DIGITS: usize = 120;
+/// BYOND's significant-digit cap for `num2text(n, digits)`.
+const MAX_DIGITS: usize = 100;
 
 fn fmt_g(x: f64, prec: usize) -> String {
     if x == 0.0 {
@@ -1612,6 +1612,15 @@ mod plural_macro_tests {
         assert_eq!(render("\\Roman", f32::INFINITY), "inf");
         assert_eq!(render("\\Roman", f32::NEG_INFINITY), "-inf");
         assert_eq!(render("\\Roman", f32::NAN), "-");
+    }
+
+    #[test]
+    fn fmt_num_prec_caps_at_byond_100_significant_digits() {
+        let got = super::fmt_num_prec(1.4012985e-45, usize::MAX);
+        assert_eq!(
+            got,
+            "1.401298464324817070923729583289916131280261941876515771757068283889791082685860601486638188362121582e-45"
+        );
     }
 }
 

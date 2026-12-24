@@ -542,11 +542,14 @@ fn dice_total(count: i32, sides: u32) -> i64 {
     let spread = (rest * (sides * sides - 1.0) / 12.0).sqrt();
     // The sum of twelve rolls in 0 to 1 is close to a normal distribution.
     let noise = if rest > 0.0 { (0..12).map(|_| f64::from(rand_unit())).sum::<f64>() - 6.0 } else { 0.0 };
-    rolled + (rest * (sides - 1.0) / 2.0 + spread * noise).round().max(0.0) as i64
+    let approx = (rest * (sides - 1.0) / 2.0 + spread * noise)
+        .round()
+        .clamp(0.0, rest * (sides - 1.0)) as i64;
+    rolled + approx
 }
 
 /// Past this many dice the rest is drawn at once, so a huge count can't hang the server.
-const MAX_SINGLE_ROLLS: i32 = 1 << 20;
+const MAX_SINGLE_ROLLS: i32 = 4096;
 
 #[cfg(test)]
 mod tests {
@@ -608,6 +611,25 @@ mod tests {
         assert_eq!(dm_lerp(10.0, 20.0, 0.25), 12.5);
         assert_eq!(dm_trunc(-3.9), -3.0);
         assert_eq!(dm_log(10.0, Some(100.0)).unwrap(), 2.0);
+    }
+
+    #[test]
+    fn dice_total_stays_within_exact_bounds_past_threshold() {
+        for (count, sides) in [
+            (MAX_SINGLE_ROLLS + 1, 6),
+            (MAX_SINGLE_ROLLS + 5, 2),
+            (MAX_SINGLE_ROLLS + 100, 100),
+            (i32::MAX, 6),
+        ] {
+            let max_total = i64::from(count) * i64::from(sides - 1);
+            for _ in 0..64 {
+                let total = dice_total(count, sides);
+                assert!(
+                    (0..=max_total).contains(&total),
+                    "dice_total({count}, {sides}) = {total} outside 0..={max_total}"
+                );
+            }
+        }
     }
 
 }

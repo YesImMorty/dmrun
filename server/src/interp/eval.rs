@@ -404,9 +404,9 @@ impl Vm {
                     return err(format!("type mismatch: {} {:?} {}", l.type_name(), op, r.type_name()));
                 };
                 Value::Num(if op == Mod {
-                    match bits::rem(a, b) {
-                        Some(rem) => rem,
-                        None => return err("Division by zero"),
+                    match bits::rem_checked(a, b) {
+                        Ok(rem) => rem,
+                        Err(msg) => return err(msg),
                     }
                 } else {
                     // %%: the float remainder, with the dividend's sign (BYOND: -7.5 %% 2 = -1.5).
@@ -1034,7 +1034,11 @@ impl Vm {
             }
             self.bump_appearance_rev_for_list(l);
             // The list was a copy, the savefile keeps its own.
-            if matches!(place, Place::OverloadIdx(base, _) if self.savefile_id(base).is_some()) {
+            let mut target = place;
+            while let Place::Deref(ptr) = target {
+                target = &ptr.place;
+            }
+            if matches!(target, Place::OverloadIdx(base, _) if self.savefile_id(base).is_some()) {
                 return self.read(f, place);
             }
             return Ok(cur);
@@ -1273,8 +1277,9 @@ impl Vm {
         if let Some(Follow::Index(_, idx)) = follow.last().map(|x| &x.elem) {
             let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
             if let Some(sf) = self.savefile_id(&base) {
-                let Some(key) = savefile_key(&self.eval(f, idx)?) else { return err("bad input src") };
-                return Ok(Some((sf, Some(key))));
+                let idx_val = self.eval(f, idx)?;
+                let Some(key) = savefile_key(&idx_val) else { return err("bad input src") };
+                return Ok(Some((sf, Some(key.into_owned()))));
             }
             return Ok(None);
         }

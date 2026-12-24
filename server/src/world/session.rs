@@ -345,16 +345,41 @@ impl Vm {
         }
     }
 
+    /// Disconnect a client while destroying its mob inside `del()`. Uses
+    /// `run_task` directly instead of `top_level` so the caller's instruction
+    /// budget is preserved and GC does not run mid-statement.
+    pub(crate) fn disconnect_in_del(&mut self, client: ObjId) {
+        let saved_budget = self.budget;
+        let result = self.run_task(move |vm| {
+            vm.delete(client)?;
+            Ok(Value::Null)
+        });
+        self.budget = saved_budget;
+        if let Some(Err(e)) = result {
+            self.report(&e);
+        }
+        if self.clients.contains_key(&client) {
+            self.detach_client(client);
+        }
+    }
+
     /// Deleting a client again in its own Del(), or its mob, does not run Del() twice
     pub(crate) fn call_client_del(&mut self, client: ObjId) -> RtResult<Value> {
         if self.deleting_clients.contains(&client) {
             return Ok(Value::Null);
         }
+        struct ClientDelGuard(*mut Vm, ObjId);
+        impl Drop for ClientDelGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    (*self.0).deleting_clients.retain(|&c| c != self.1);
+                }
+            }
+        }
         self.deleting_clients.push(client);
+        let _guard = ClientDelGuard(self, client);
         let usr = self.client_mob(client).map(Value::Ref).unwrap_or(Value::Null);
-        let result = self.call_proc(Value::Ref(client), "Del", Vec::new(), usr);
-        self.deleting_clients.retain(|&c| c != client);
-        result
+        self.call_proc(Value::Ref(client), "Del", Vec::new(), usr)
     }
 
     pub(crate) fn close_client(&self, client: ObjId, reason: &'static str) {
@@ -447,19 +472,21 @@ impl Vm {
         };
         let Some(client) = client else { return Ok(()) };
         let old = self.client_mob(client);
+        let linked_old = old.filter(|&m| self.mob_client(m) == Some(client));
         let Some(new_mob) = new_mob else {
             // `client.mob = null` logs the player out, but client.mob still reads the old mob
-            let Some(old) = old.filter(|_| matches!(v, Value::Null)) else { return Ok(()) };
+            let Some(old) = linked_old.filter(|_| matches!(v, Value::Null)) else { return Ok(()) };
             self.unlink_mob(old);
+            self.gc_queue_candidate(old);
             return self.call_proc(Value::Ref(old), "Logout", Vec::new(), Value::Ref(old)).map(|_| ());
         };
         if crate::interp::trace_write_active() {
             eprintln!("[transfer] client#{} from {:?} to #{} via {name}", client.0, old.map(|o| o.0), new_mob.0);
         }
-        if old == Some(new_mob) && self.mob_client(new_mob) == Some(client) {
+        if old == Some(new_mob) && linked_old == Some(new_mob) {
             return Ok(());
         }
-        let old = old.filter(|&old| old != new_mob);
+        let old = linked_old.filter(|&old| old != new_mob);
         let key = self.obj(client).and_then(|c| c.vars.get_sym(sym::KEY)).cloned().unwrap_or(Value::Null);
         let ckey = self.obj(client).and_then(|c| c.vars.get_sym(sym::CKEY)).cloned().unwrap_or(Value::Null);
         if let Value::Text(ck) = &ckey {
@@ -503,7 +530,7 @@ impl Vm {
 
     pub(crate) fn unlink_mob(&mut self, mob: ObjId) {
         self.clear_player_step(mob);
-        let keyed = self.obj(mob).is_some_and(|o| o.kind == Kind::Mob && o.vars.get_sym(sym::KEY).is_some_and(|key| matches!(key, Value::Text(text) if !text.flat().is_empty())));
+        let keyed = self.obj(mob).is_some_and(|o| o.kind == Kind::Mob && o.vars.get_sym(sym::KEY).is_some_and(|key| matches!(key, Value::Text(text) if !text.is_empty())));
         self.gc_assign_own_sym(mob, sym::CLIENT, Value::Null);
         self.gc_assign_own_sym(mob, sym::KEY, Value::Null);
         self.gc_assign_own_sym(mob, sym::CKEY, Value::Null);
@@ -762,6 +789,179 @@ mod tests {
                 "Logout logged out, client null", "client.mob the logged out, client null", "Login logged out", "client stays",
             ]);
             assert_eq!(play("leaving"), ["client Del, mob leaving, usr leaving", "Del leaving, client set", "client gone"]);
+        }
+    }
+
+    #[test]
+    fn transfer_client_respects_mob_ownership_after_null_logout() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("ownership.dme");
+        std::fs::write(&dme, r#"
+/mob/Login()
+    world.log << "Login [name] by [client.key]"
+/mob/Logout()
+    world.log << "Logout [name]"
+/mob/Del()
+    world.log << "Del [name]"
+    ..()
+/mob/fresh/name = "M2"
+
+/world/proc/double_null(client/C)
+    C.mob.name = "M1"
+    C.mob = null
+    C.mob = null
+
+/world/proc/null_then_m2(client/C)
+    C.mob.name = "M1"
+    C.mob = null
+    C.mob = new /mob/fresh
+
+/world/proc/null_then_del_cmob(client/C)
+    C.mob.name = "M1"
+    C.mob = null
+    del(C.mob)
+    world.log << "client [isnull(C) ? "gone" : "stays"]"
+
+/world/proc/no_hijack_other_client(client/C1, client/C2)
+    var/mob/M1 = C1.mob
+    M1.name = "M1"
+    C2.mob.name = "M2_orig"
+    C1.mob = null
+    C2.mob = M1
+    var/mob/M3 = new /mob/fresh
+    M3.name = "M3"
+    C1.mob = M3
+    world.log << "C2.mob=[C2.mob.name] M1.client=[M1.client ? M1.client.key : "null"] C1.mob=[C1.mob.name]"
+"#).unwrap();
+        let alice = Login {
+            key: "Alice".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        let bob = Login {
+            key: "Bob".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+
+            // 1. C.mob = null; C.mob = null -> single Logout
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let c = vm.connect(&alice, WsOut::from_channel(tx));
+            vm.log_sink = Some(Default::default());
+            vm.top_level(move |vm| vm.call_proc(Value::Ref(vm.world), "double_null", vec![(None, Value::Ref(c))], Value::Null));
+            assert_eq!(vm.log_sink.take().unwrap().into_inner(), ["Logout M1"]);
+            vm.disconnect(c);
+
+            // 2. C.mob = null; C.mob = M2 -> single Logout, M2.Login
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let c = vm.connect(&alice, WsOut::from_channel(tx));
+            vm.log_sink = Some(Default::default());
+            vm.top_level(move |vm| vm.call_proc(Value::Ref(vm.world), "null_then_m2", vec![(None, Value::Ref(c))], Value::Null));
+            assert_eq!(vm.log_sink.take().unwrap().into_inner(), ["Logout M1", "Login M2 by Alice", "Del M1"]);
+            vm.disconnect(c);
+
+            // 3. C.mob = null; del(C.mob) -> single Logout, Del, client stays
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let c = vm.connect(&alice, WsOut::from_channel(tx));
+            vm.log_sink = Some(Default::default());
+            vm.top_level(move |vm| vm.call_proc(Value::Ref(vm.world), "null_then_del_cmob", vec![(None, Value::Ref(c))], Value::Null));
+            assert_eq!(vm.log_sink.take().unwrap().into_inner(), ["Logout M1", "Del M1", "client stays"]);
+            assert!(vm.clients.contains_key(&c));
+            vm.disconnect(c);
+
+            // 4. C1.mob = null; C2.mob = M1; C1.mob = M3 -> C2 keeps M1, M1.Logout NOT called twice
+            let (tx1, _rx1) = std::sync::mpsc::channel();
+            let (tx2, _rx2) = std::sync::mpsc::channel();
+            let c1 = vm.connect(&alice, WsOut::from_channel(tx1));
+            let c2 = vm.connect(&bob, WsOut::from_channel(tx2));
+            vm.log_sink = Some(Default::default());
+            vm.top_level(move |vm| {
+                vm.call_proc(Value::Ref(vm.world), "no_hijack_other_client", vec![(None, Value::Ref(c1)), (None, Value::Ref(c2))], Value::Null)
+            });
+            assert_eq!(
+                vm.log_sink.take().unwrap().into_inner(),
+                [
+                    "Logout M1",
+                    "Logout M2_orig",
+                    "Login M1 by Bob",
+                    "Del M2_orig",
+                    "Login M3 by Alice",
+                    "C2.mob=M1 M1.client=Bob C1.mob=M3",
+                ]
+            );
+            vm.disconnect(c1);
+            vm.disconnect(c2);
+        }
+    }
+
+    #[test]
+    fn a_deleted_container_disconnects_contained_mob_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("container_mob.dme");
+        std::fs::write(&dme, r#"
+/obj/box
+    name = "box"
+    Del()
+        world.log << "Del box"
+        ..()
+/mob/Del()
+    world.log << "Del mob [name], loc [isnull(loc) ? "null" : loc.name], client [isnull(client) ? "null" : "set"]"
+    ..()
+/client/Del()
+    world.log << "client Del, mob [isnull(mob) ? "null" : mob.name]"
+    ..()
+/world/proc/delete_box(client/C)
+    C.mob.name = "passenger"
+    var/obj/box/B = new
+    var/mob/M = C.mob
+    M.loc = B
+    del(B)
+    world.log << "after del box: client=[isnull(C) ? "gone" : "stays"] mob=[isnull(M) ? "gone" : "stays"]"
+"#).unwrap();
+        let login = Login {
+            key: "Alice".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let client = vm.connect(&login, WsOut::from_channel(tx));
+            vm.log_sink = Some(Default::default());
+            let budget_preserved = std::rc::Rc::new(std::cell::Cell::new(false));
+            let bp = budget_preserved.clone();
+            vm.top_level(move |vm| {
+                vm.budget = 777;
+                let res = vm.call_proc(Value::Ref(vm.world), "delete_box", vec![(None, Value::Ref(client))], Value::Null);
+                bp.set(vm.budget >= 777);
+                res
+            });
+            assert!(budget_preserved.get(), "disconnect_in_del must preserve caller budget (compiled={compiled})");
+            assert!(!vm.clients.contains_key(&client), "client should be disconnected (compiled={compiled})");
+            assert!(vm.obj(client).is_none(), "client obj should be deleted (compiled={compiled})");
+            let closed = rx.try_iter().filter(|m| m == crate::net::CLOSE).count();
+            assert_eq!(closed, 1, "transport must close once (compiled={compiled})");
+            assert_eq!(
+                vm.log_sink.take().unwrap().into_inner(),
+                [
+                    "Del box",
+                    "Del mob passenger, loc null, client set",
+                    "client Del, mob null",
+                    "after del box: client=gone mob=gone",
+                ]
+            );
         }
     }
 }

@@ -2378,7 +2378,8 @@ fn restore_heap_into_vm(
         if let Some(counts) = &mut vm.flight_counts {
             counts.add(obj.ty.index());
         }
-        vm.objs.set(snap_obj.id as usize, Box::new(obj));
+        let iterable_datum = kind == Kind::Datum && vm.is_iterable_datum_type(obj.ty);
+        vm.objs.set_with_datum(snap_obj.id as usize, Box::new(obj), iterable_datum);
     }
 
     // 5. Restore world_by_kind in exact allocation order.

@@ -7,8 +7,21 @@
 /proc/rem(a, b)
 	return a % b
 
+/proc/rem_min()
+	var/a = -2147483648
+	var/b = -1
+	return a % b
+
 /proc/radix(n, width, base)
 	return num2text(n, width, base)
+
+/proc/set_len(list/L, n)
+	L.len = n
+	return L.len
+
+/proc/pix_mod(x, y, m, is_fmod)
+	var/pixloc/P = new(x, y, 1)
+	return is_fmod ? (P %% m) : (P % m)
 
 /world/New()
 	..()
@@ -27,6 +40,8 @@
 	for(var/i in 1 to 3000)
 		hot += (i < 2990 ? i : 1e30) % 7
 	world.log << hot
+	// Uncaught i32::MIN % -1 (stock BYOND 516.1689 aborts inside try/catch or on a second SIGFPE).
+	rem_min()
 
 	// Text macros
 	for(var/n in extremes + 9999 + 10000 + -10000 + 0.5 + -0.5)
@@ -35,6 +50,7 @@
 	// Digits and padding
 	for(var/d in list(1e30, 1.#INF, 100000, 30, 0, -1))
 		world.log << "[d]: [num2text(1.1, d)] [num2text(1e30, d)] [num2text(1e-30, d)]"
+	world.log << "subnormal: [num2text(1.4012985e-45, 1.#INF)]"
 	for(var/n in extremes)
 		world.log << "[n]: [radix(n, 0, 16)] [radix(n, 1.#INF, 2)]"
 	for(var/base in list(2, 36.9, 1.9, 37, 0, -2, 1.#INF, null))
@@ -56,6 +72,10 @@
 				out += e.name
 			out += "[I.Width()]x[I.Height()]"
 		world.log << "[n]: [jointext(out, " ")]"
+	var/icon/SI = icon('icons/walls.dmi')
+	SI.Shift(NORTH, -1.#INF, 0)
+	SI.Shift(NORTH, -1.#INF, 1)
+	world.log << "shift -inf: [SI.Width()]x[SI.Height()]"
 
 	// List lengths
 	var/list/L = list(1, 2)
@@ -64,6 +84,9 @@
 		world.log << "[n]: [L.len]"
 	var/list/huge[1.#INF]
 	world.log << isnull(huge)
+	var/alist/AL = alist("a" = 1)
+	world.log << "alist inf: [name_of(/proc/set_len, list(AL, 1.#INF))] len=[AL.len]"
+	world.log << "alist half: [name_of(/proc/set_len, list(AL, 0.5))] len=[AL.len]"
 
 	// Steps
 	world.maxx = 3
@@ -75,4 +98,6 @@
 	O.step_x = 0
 	O.step_y = 0
 	world.log << "[O.x] [O.y] [O.locs.len]"
+	world.maxz = 1
+	world.log << "pixmod: [name_of(/proc/pix_mod, list(33, 33, 0, 0))] | [name_of(/proc/pix_mod, list(33, 33, 0.5, 0))] | [name_of(/proc/pix_mod, list(33, 33, 0, 1))]"
 	del world

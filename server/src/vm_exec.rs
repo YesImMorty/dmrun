@@ -4,7 +4,7 @@ use std::rc::Rc;
 use dm::ast::{AssignOp, BinaryOp, UnaryOp};
 use dm::bits;
 
-use crate::interp::{err, sym, CallArgs, Frame, Kind, Obj, Place, RtResult, Special, Sym, Vm, tflags};
+use crate::interp::{err, sym, CallArgs, DatumLoop, Frame, Kind, Obj, Place, RtResult, Special, Sym, Vm, tflags};
 use crate::savefile::savefile_key;
 use crate::text::Text;
 use crate::value::{DmList, ListCell, ObjId, Value};
@@ -25,15 +25,7 @@ fn increment_op(delta: i8) -> UnaryOp {
 
 #[inline]
 fn clear_slot_declared(f: &mut Frame, idx: usize) {
-    if idx < 128 {
-        f.declared_mask &= !(1u128 << idx);
-    } else {
-        let bit_idx = idx - 128;
-        let word = bit_idx >> 6;
-        if let Some(w) = f.cold.as_deref_mut().and_then(|c| c.extra_declared.get_mut(word)) {
-            *w &= !(1u64 << (bit_idx & 63));
-        }
-    }
+    f.clear_slot_declared(idx);
 }
 
 #[inline]
@@ -73,11 +65,12 @@ struct ActiveTry {
 
 #[derive(Clone, Debug)]
 enum IterState {
+    Empty,
     List { items: Vec<Value>, idx: usize },
     Shared { items: Rc<[Value]>, idx: usize },
     Kv(std::vec::IntoIter<(Value, Value)>),
     World(std::vec::IntoIter<ObjId>),
-    Datums { ty: dm::objtree::NodeIndex, next: usize },
+    Datums { ty: dm::objtree::NodeIndex, next: usize, clear_slot: Option<u16> },
     SmallIds { buf: [ObjId; 25], len: u8, idx: u8 },
     Ids { items: Vec<ObjId>, idx: usize },
 }
@@ -2407,7 +2400,23 @@ impl Vm {
                         let spec = &cp.iter_lists[spec_idx as usize];
                         let cont = stack.pop().unwrap();
                         let mark = self.gc_root_lens(task);
-                        let state = match self.live(cont) {
+                        let state = if !spec.has_in_list {
+                            match self.datum_loop_plan(spec.filter_ty, spec.input_type) {
+                                DatumLoop::Scan(ty) => {
+                                    let clear_slot = match cont {
+                                        Value::Num(n) => Some(n as u16),
+                                        _ => None,
+                                    };
+                                    IterState::Datums { ty, next: 0, clear_slot }
+                                }
+                                DatumLoop::Empty => IterState::Empty,
+                                DatumLoop::World => {
+                                    let ids = self.implicit_loop_objects(spec.filter_ty, spec.input_type);
+                                    IterState::World(ids.into_iter())
+                                }
+                            }
+                        } else {
+                            match self.live(cont) {
                             Value::List(l) => {
                                 let contents_id = if l.is_atom_view() {
                                     l.borrow().contents_of()
@@ -2477,19 +2486,15 @@ impl Vm {
                                 }
                             }
                             Value::Ref(id) => {
-                                if let Some(ty) = self.datum_loop_type(spec.filter_ty, spec.input_type).filter(|_| !spec.has_in_list) {
-                                    IterState::Datums { ty, next: 0 }
-                                } else if !spec.has_in_list {
-                                    let ids = self.implicit_loop_objects(spec.filter_ty, spec.input_type);
-                                    IterState::World(ids.into_iter())
-                                } else if id == self.world {
+                                if id == self.world {
                                     let ids = self.filtered_world_objects(spec.filter_ty, spec.input_type);
                                     IterState::World(ids.into_iter())
                                 } else {
                                     iter_atom_contents_state(self, id, spec.filter_ty, spec.input_type)
                                 }
                             }
-                            _ => IterState::List { items: Vec::new(), idx: 0 },
+                            _ => IterState::Empty,
+                            }
                         };
                         extra.scope_marks.push(mark);
                         stmt_base = self.gc_root_lens(task);
@@ -2662,9 +2667,25 @@ impl Vm {
                     Op::IterNext(exit_pc) | Op::IterNextSlot(_, exit_pc) => {
                         let extra = lease.get();
                         let value = match extra.iters.last_mut().unwrap() {
+                            IterState::Empty => None,
                             // The world snapshot preserves order without retaining atoms.
                             IterState::World(ids) => ids.find(|id| self.obj(*id).is_some()).map(Value::Ref),
-                            IterState::Datums { ty, next } => self.next_loop_datum(*ty, next).map(Value::Ref),
+                            IterState::Datums { ty, next, clear_slot } => {
+                                match self.next_loop_datum(*ty, next) {
+                                    Some(id) => Some(Value::Ref(id)),
+                                    None => {
+                                        if let Some(slot) = *clear_slot {
+                                            let s = slot as usize;
+                                            let old = std::mem::replace(&mut f.slot_locals[s], Value::Null);
+                                            if old.is_gc() {
+                                                self.gc_release(&old);
+                                            }
+                                            f.clear_slot_declared(s);
+                                        }
+                                        None
+                                    }
+                                }
+                            }
                             IterState::List { items, idx } if *idx < items.len() => {
                                 let v = std::mem::replace(&mut items[*idx], Value::Null);
                                 *idx += 1;
@@ -2698,8 +2719,12 @@ impl Vm {
                         let extra = lease.get();
                         let mut earliest = None;
                         for _ in 0..n {
-                            if let Some(IterState::List { items, .. }) = extra.iters.pop() {
-                                self.recycle_value_vec(items);
+                            match extra.iters.pop() {
+                                Some(IterState::List { items, .. }) => self.recycle_value_vec(items),
+                                Some(IterState::Datums { clear_slot: Some(slot), .. }) => {
+                                    f.clear_slot_declared(slot as usize);
+                                }
+                                _ => {}
                             }
                             earliest = extra.scope_marks.pop();
                         }
@@ -2823,8 +2848,12 @@ impl Vm {
                         } else {
                             0.0
                         };
-                        self.vm_spawn_compiled(f, cp, sp.block_idx, sp.ast_block, delay);
-                        if delay < 0.0 && self.frame_src_deleted(f) { break 'step Ok(true); }
+                        if !(delay < 0.0) && !(delay > 0.0) && self.should_queue_same_tick() {
+                            self.queue_same_tick_spawn_compiled(f, cp, sp.block_idx, sp.ast_block);
+                        } else {
+                            self.vm_spawn_compiled(f, cp, sp.block_idx, sp.ast_block, delay);
+                            if delay < 0.0 && self.frame_src_deleted(f) { break 'step Ok(true); }
+                        }
                     }
                     Op::Del => {
                         let v = stack.pop().unwrap();
@@ -3283,8 +3312,12 @@ impl Vm {
                                 earliest = Some(earliest.map_or(m, |cur| (cur.0.min(m.0), cur.1.min(m.1), cur.2.min(m.2))));
                             }
                             while extra.iters.len() > handler.iter_depth {
-                                if let Some(IterState::List { items, .. }) = extra.iters.pop() {
-                                    self.recycle_value_vec(items);
+                                match extra.iters.pop() {
+                                    Some(IterState::List { items, .. }) => self.recycle_value_vec(items),
+                                    Some(IterState::Datums { clear_slot: Some(slot), .. }) => {
+                                        f.clear_slot_declared(slot as usize);
+                                    }
+                                    _ => {}
                                 }
                                 if let Some(m) = extra.scope_marks.pop() {
                                     earliest = Some(earliest.map_or(m, |cur| (cur.0.min(m.0), cur.1.min(m.1), cur.2.min(m.2))));

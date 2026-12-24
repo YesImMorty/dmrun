@@ -196,13 +196,17 @@ impl Vm {
 
     /// call(object, "name")(args).
     pub(crate) fn call_text(&mut self, id: ObjId, obj: &Value, name: &str, args: Vec<(Option<String>, Value)>, usr: Value) -> RtResult<Value> {
-        let Some(ty) = self.obj(id).map(|o| o.ty) else { return self.call_proc(obj.clone(), name, args, usr) };
-        let sym = self.intern(name);
-        let direct = if self.proc_text_contested(id, sym) { None } else { self.resolve_proc_dispatch(ty, sym, name) };
+        let Some(ty) = self.obj(id).map(|o| o.ty) else {
+            return err(format!("Cannot call {name}() on deleted object"));
+        };
+        let direct = self
+            .sym_opt(name)
+            .filter(|_| !self.proc_text_contested(id, name))
+            .and_then(|sym| self.resolve_proc_dispatch(ty, sym, name));
         match direct.or_else(|| self.proc_by_text(id, ty, name)) {
             Some(entry) => self.invoke_proc_entry_args(entry, obj.clone(), usr, CallArgs::Named(args)),
             None if name.contains('_') => err(format!("undefined proc or verb {}/{name}().\n", self.type_path(ty))),
-            None => self.call_proc(obj.clone(), name, args, usr),
+            None => self.native_method_named_checked(obj, name, args, usr, false),
         }
     }
 
@@ -699,6 +703,7 @@ impl Vm {
                 }
             }
         }
+        self.clear_same_tick_spawn_ics(names);
         let stale_compiled: Vec<(NodeIndex, usize, &'static str)> = self
             .compiled_procs
             .iter()
@@ -730,7 +735,7 @@ impl Vm {
         self.caches.verb_settings.get_mut().clear();
         self.caches.type_verbs.get_mut().clear();
         self.caches.resolved_verbs.get_mut().clear();
-        self.caches.proc_names = None;
+        self.patch_proc_names(names);
         self.builtin_overridden.retain(|name,_| !names.contains(name));
         self.world_tick_cache = None;
         self.stat_defined = None;

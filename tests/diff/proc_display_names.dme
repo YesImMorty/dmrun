@@ -38,6 +38,8 @@
 	return "ext_w"
 /obj/other/proc/ext_p()
 	return "ext_p"
+/obj/other/proc/own_p()
+	return "other:own_p"
 /obj/third/verb/ext_v()
 	return "third ext_v"
 /turf/verb/turf_verb()
@@ -46,6 +48,61 @@
 	return "world_proc"
 /proc/global_one()
 	return "global_one"
+/verb/global_verb()
+	return "global_verb"
+/proc/glob_in_verbs(x)
+	set name = "Glob Verb"
+	return "glob:[src]:[x]:[callee.name]"
+/proc/own_p()
+	return "global:own_p"
+
+// Removed-verb priority over later-declared plain procs and child plain procs, plus verb shown > path after removal.
+/obj/prio
+	verb/v_first()
+		set name = "p_later"
+		return "v_first"
+	proc/p_later()
+		return "p_later"
+	verb/v_path()
+		set name = "OtherName"
+		return "v_path"
+	verb/v_shown()
+		set name = "v_path"
+		return "v_shown"
+/obj/prio/sub
+	proc/p_child()
+		set name = "p_later"
+		return "p_child"
+
+// Non-text hascall arguments must not match stringified set names.
+/obj/nontext
+	proc/has_five()
+		set name = "5"
+		return "five"
+	proc/has_empty()
+		set name = ""
+		return "empty"
+
+// Live .verbs ordering: re-added own verb, verbs.Insert(1, ...), and base-verb-only subtype entry.
+/obj/vb
+	verb/v_one()
+		set name = "Shared"
+		return "v_one"
+	verb/v_two()
+		set name = "Shared"
+		return "v_two"
+	verb/v_test()
+		set name = "BaseV"
+		return "vb:v_test"
+/obj/vb/sub/v_test()
+	return "sub:v_test"
+/obj/ext_ins1/verb/ev1()
+	set name = "InsOnly"
+	return "ext_ins1"
+/obj/ext_ins2/verb/ev2()
+	set name = "InsOnly"
+	return "ext_ins2"
+
 /world
 	maxx = 1
 	maxy = 1
@@ -88,9 +145,9 @@
 			call(A, n)()
 		catch(var/exception/e1)
 			world.log << "'[e1.name]'"
-	for(var/n in list("/proc/global_one", "/proc/global one", "/proc/no_such", "/proc/sin", "global one", "/obj/a/proc/do it"))
+	for(var/n in list("/proc/global_one", "/verb/global_one", "/proc/global_verb", "/verb/global_verb", "/proc/global one", "/proc/no_such", "/proc/sin", "global one", "/obj/a/proc/do_it", "/obj/a/verb/do_it", "/obj/a/verb/verb_one", "/obj/a/proc/verb_one", "/obj/a/b/verb/verb_one", "/obj/a/proc/do it"))
 		try
-			world.log << call(n)()
+			world.log << "[n]: [call(n)()]"
 		catch(var/exception/e2)
 			world.log << "[n]: [e2.name]"
 	var/datum/other = new
@@ -102,4 +159,65 @@
 		A.crash_it()
 	catch(var/exception/e4)
 		world.log << "[splittext(e4.desc, "\n")[1]]"
+
+	// Removed/materialized verb priority over plain procs (same type and child type) and shown > path.
+	var/obj/prio/P = new
+	var/obj/prio/sub/PS = new
+	world.log << "prio pre: [call(P, "p_later")()] [call(P, "v_path")()] [call(PS, "p_later")()]"
+	P.verbs -= P.verbs
+	PS.verbs -= PS.verbs
+	world.log << "prio post: [call(P, "p_later")()] [call(P, "v_path")()] [call(PS, "p_later")()]"
+
+	// Non-text hascall checks.
+	var/obj/nontext/NT = new
+	world.log << "nontext: 5=[hascall(NT, 5)] '5'=[hascall(NT, "5")] null=[hascall(NT, null)] ''=[hascall(NT, "")]"
+
+	// Plain proc and global /proc/... added to .verbs shadow own procs and pass src = obj.
+	var/obj/a/AP = new
+	AP.verbs += /obj/other/proc/own_p
+	world.log << "plain_in_verbs: [call(AP, "own_p")()] [call(AP, "own p")()]"
+	var/obj/a/AG = new
+	AG.name = "glob_target"
+	AG.verbs += /proc/own_p
+	AG.verbs += /proc/glob_in_verbs
+	world.log << "glob_in_verbs: own=[call(AG, "own_p")()] [call(AG, "own p")()] has=[hascall(AG, "Glob Verb")],[hascall(AG, "glob_in_verbs")] call=[call(AG, "Glob Verb")(99)] path=[call(AG, "glob_in_verbs")(7)]"
+
+	// Re-added own verb, verbs.Insert(1, ...), and base-verb-only subtype entry.
+	var/obj/vb/V = new
+	world.log << "vb init: [call(V, "Shared")()]"
+	V.verbs -= /obj/vb/verb/v_one
+	V.verbs += /obj/vb/verb/v_one
+	world.log << "vb readd: [call(V, "Shared")()]"
+	V.verbs.Insert(1, /obj/ext_ins1/verb/ev1)
+	V.verbs.Insert(1, /obj/ext_ins2/verb/ev2)
+	world.log << "vb insert: [call(V, "InsOnly")()]"
+	var/obj/vb/sub/S1 = new
+	S1.verbs -= /obj/vb/sub/v_test
+	world.log << "vb sub rem_override: [call(S1, "BaseV")()] [call(S1, "v_test")()]"
+	var/obj/vb/sub/S2 = new
+	S2.verbs -= S2.verbs
+	S2.verbs += /obj/vb/verb/v_test
+	world.log << "vb sub base_only: [call(S2, "BaseV")()] [call(S2, "v_test")()]"
+	var/obj/vb/sub/S3 = new
+	S3.verbs -= S3.verbs
+	world.log << "vb sub empty: [call(S3, "BaseV")()] [call(S3, "v_test")()]"
+
+	// call(list, text) and call(alist, text)
+	var/list/L = list(1, 2)
+	var/alist/AL = alist("x" = 10, "y" = 20)
+	world.log << "list call: [call(L, "Join")(",")] alist=[call(AL, "Join")(",")]"
+	for(var/m in list("nosuch", "no_such"))
+		try
+			call(L, m)()
+		catch(var/exception/e5)
+			world.log << "list err [m]: '[e5.name]'"
+	try
+		call(AL, "nosuch")()
+	catch(var/exception/e6)
+		world.log << "alist err: '[e6.name]'"
+	try
+		call(L, 5)()
+	catch(var/exception/e7)
+		world.log << "list num err: '[e7.name]'"
+
 	del world

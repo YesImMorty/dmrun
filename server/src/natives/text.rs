@@ -898,18 +898,29 @@ impl Vm {
 }
 
 fn radix_text(n: f32, width: f32, radix: u32) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buf = [0u8; 33];
+    let mut start = buf.len();
     let mut rest = bits::whole_u32(n);
-    let mut digits = Vec::new();
-    while rest > 0 || digits.is_empty() {
-        digits.push(std::char::from_digit(rest % radix, radix).unwrap());
+    loop {
+        start -= 1;
+        buf[start] = DIGITS[(rest % radix) as usize];
         rest /= radix;
+        if rest == 0 {
+            break;
+        }
     }
     let width = width.clamp(0.0, 32.0) as usize;
-    digits.resize(digits.len().max(width), '0');
-    if n < 0.0 {
-        digits.push('-');
+    let target = buf.len() - width;
+    while start > target {
+        start -= 1;
+        buf[start] = b'0';
     }
-    digits.into_iter().rev().collect()
+    if n < 0.0 {
+        start -= 1;
+        buf[start] = b'-';
+    }
+    std::str::from_utf8(&buf[start..]).unwrap().to_owned()
 }
 
 #[cfg(test)]
@@ -1201,6 +1212,24 @@ mod tests {
                 "vm_enabled={vm_enabled}"
             );
         }
+    }
+
+    #[test]
+    fn radix_text_formats_without_intermediate_vec() {
+        assert_eq!(radix_text(0.0, 0.0, 16), "0");
+        assert_eq!(radix_text(-0.0, 4.0, 2), "0000");
+        assert_eq!(radix_text(-35.0, 4.0, 36), "-000z");
+        assert_eq!(radix_text(f32::INFINITY, f32::INFINITY, 2), "11111111111111111111111111111111");
+        assert_eq!(radix_text(f32::NEG_INFINITY, f32::INFINITY, 2), "-11111111111111111111111111111111");
+        assert_eq!(radix_text(f32::NAN, f32::NAN, 16), "0");
+        assert_eq!(radix_text(4_294_967_040.0, 0.0, 16), "ffffff00");
+        assert_eq!(radix_text(4_294_967_296.0, 0.0, 16), "0");
+        assert_eq!(radix_text(4_294_967_808.0, 0.0, 16), "ffffffff");
+        assert_eq!(radix_text(-4_294_967_808.0, 0.0, 16), "-ffffffff");
+        // Single String allocation only (no intermediate Vec<char>).
+        let (out, allocs) = allocations(|| radix_text(-255.0, 16.0, 2));
+        assert_eq!(out, "-0000000011111111");
+        assert_eq!(allocs, 1);
     }
 
 }

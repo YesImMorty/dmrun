@@ -378,8 +378,9 @@ impl Sprite {
         if !matches!(dir, 1 | 2 | 4 | 5 | 6 | 8 | 9 | 10) {
             return;
         }
-        let (w, h) = (self.w as i32, self.h as i32);
-        let (mut dx, mut dy) = (0, 0);
+        let (w, h) = (i64::from(self.w), i64::from(self.h));
+        let offset = i64::from(offset);
+        let (mut dx, mut dy) = (0i64, 0i64);
         if dir & 1 != 0 {
             dy -= offset; // north: up = smaller row index
         }
@@ -392,8 +393,8 @@ impl Sprite {
         if dir & 8 != 0 {
             dx -= offset;
         }
-        self.remap(w as u32, h as u32, None, |img, x, y| {
-            let (mut sx, mut sy) = (x as i32 - dx, y as i32 - dy);
+        self.remap(self.w, self.h, None, |img, x, y| {
+            let (mut sx, mut sy) = (i64::from(x) - dx, i64::from(y) - dy);
             if wrap {
                 sx = sx.rem_euclid(w);
                 sy = sy.rem_euclid(h);
@@ -2315,7 +2316,13 @@ impl Vm {
             let id = self.instantiate(ty)?;
             self.icon_init(id, &[left.clone()])?;
             self.icon_arithmetic_in_place(id, right, op)?;
-            Ok(if matches!(left, Value::Ref(_)) { Value::Ref(id) } else { Value::Icon(id) })
+            if matches!(left, Value::Ref(_)) {
+                Ok(Value::Ref(id))
+            } else {
+                // Primitive Value::Icon values from resource arithmetic are not `/icon` datums.
+                self.objs.unmark_datum(id);
+                Ok(Value::Icon(id))
+            }
         })())
     }
 
@@ -2544,7 +2551,7 @@ impl Vm {
                 }
                 Value::Null
             }
-            other => return err(format!("undefined proc /icon.{other}()")),
+            other => return err(format!("undefined proc or verb /icon/{other}().\n")),
         })
     }
 
@@ -2553,7 +2560,12 @@ impl Vm {
         let Some(ty) = self.obj(id).map(|o| o.ty) else { return Ok(Value::Null) };
         let src = Value::Ref(id);
         let mut e = err::<Value>("bad icon operation").unwrap_err();
-        let callers = self.call_stack.iter().rev().take(39).map(|(t, n)| stack_frame(self.type_path(*t), n));
+        let callers = self
+            .call_stack
+            .iter()
+            .rev()
+            .take(39)
+            .map(|(t, n)| stack_frame(self.type_path(*t), &self.proc_shown_name(*t, n)));
         e.trace = std::iter::once(stack_frame(self.type_path(ty), name)).chain(callers).collect();
         e.origin = self.error_origin(ty, name, &src, &Value::Null);
         e.origin[0] = format!("proc name: {name} (/icon/proc/{name})");
@@ -3021,6 +3033,62 @@ mod pixel_tests {
         // Valid NORTH (1) shifts up.
         sp.shift(1, 1, false);
         assert_eq!(sp.images[0][5], CLEAR);
+        // i32::MIN offset (from -1.#INF) must not overflow in debug builds.
+        for dir in [1, 2, 4, 8] {
+            sp.shift(dir, i32::MIN, false);
+            sp.shift(dir, i32::MIN, true);
+        }
+        assert_eq!((sp.w, sp.h), (4, 4));
+    }
+
+    #[test]
+    fn icon_bad_operation_uses_shown_proc_name_and_unified_missing_proc_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("icon_err.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/proc/do_bad_scale()
+	var/icon/I = new
+	I.Scale(5000, 2)
+
+/world/New()
+	..()
+	do_bad_scale()
+	var/icon/I = new
+	try
+		call(I, "nosuch")()
+	catch(var/exception/e)
+		world.log << "MISSING:[e.name]"
+	del(world)
+"#,
+        )
+        .unwrap();
+        for vm_enabled in [true, false] {
+            let res = crate::run_headless_case(
+                &dme,
+                &crate::HeadlessConfig {
+                    vm_enabled,
+                    gc_verify: true,
+                    max_ticks: 10,
+                    trusted: true,
+                    lenient: false,
+                    ..crate::HeadlessConfig::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res.exit_code, 0);
+            assert!(
+                res.world_log.iter().any(|l| l == "do bad scale()"),
+                "expected shown proc name in bad_icon_operation trace (vm={vm_enabled}): {:?}",
+                res.world_log
+            );
+            assert!(
+                res.world_log.windows(2).any(|w| w == ["MISSING:undefined proc or verb /icon/nosuch().", ""]),
+                "expected unified /icon missing proc error (vm={vm_enabled}): {:?}",
+                res.world_log
+            );
+        }
     }
 
 }

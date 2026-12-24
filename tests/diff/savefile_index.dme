@@ -78,6 +78,9 @@
 	S["l"] |= 5
 	S["l"][1] = 7
 	world.log << json_encode(S["l"])
+	S["l"] = list(1, 2)
+	var/lp = &S["l"]
+	world.log << "[json_encode(*lp += 3)] [json_encode(S["l"])]"
 
 	// The current directory
 	S = new

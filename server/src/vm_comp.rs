@@ -982,7 +982,11 @@ impl<'a> CompProc<'a> {
                 } else {
                     None
                 };
-                let over_datums = fl.in_list.is_none() && self.vm.datum_loop_type(filter_ty, input_type).is_some();
+                let datum_plan = if fl.in_list.is_none() {
+                    self.vm.datum_loop_plan(filter_ty, input_type)
+                } else {
+                    crate::interp::DatumLoop::World
+                };
                 let range_fast = if let (Some(e), Some(fty)) = (&fl.in_list, filter_ty) {
                     let is_turf = self.vm.ty_turf.is_some_and(|tt| fty == tt || self.vm.is_subtype(fty, tt));
                     if is_turf {
@@ -1030,6 +1034,13 @@ impl<'a> CompProc<'a> {
                     let has_in_list = if let Some(e) = &fl.in_list {
                         self.emit_expr(bctx, e)?;
                         true
+                    } else if matches!(datum_plan, crate::interp::DatumLoop::Scan(_)) {
+                        if let Some(slot) = slot {
+                            bctx.emit(Op::LoadNum(slot as f32));
+                        } else {
+                            bctx.emit(Op::LoadWorld);
+                        }
+                        false
                     } else {
                         bctx.emit(Op::LoadWorld);
                         false
@@ -1090,13 +1101,15 @@ impl<'a> CompProc<'a> {
                 bctx.emit(Op::Jump(next_pc as u32));
                 let exhausted_pc = bctx.code.len();
                 bctx.patch_jump(j_done, exhausted_pc);
-                // BYOND clears pre-existing for-in loop variables to null on normal
+                // BYOND clears pre-existing loop variables to null on normal
                 // exhaustion (including empty/null/non-container/filtered sources),
                 // while preserving the active value on early break/goto.
+                // Loop-declared datum slots (`LoopVarTarget::InitSlot`) are cleared
+                // and undeclared directly by `IterNext` on normal exhaustion so they
+                // never shadow outer `src.X` or globals in `has_goto` procs.
                 match target {
-                    // Only a loop over datums also clears its own variable
-                    LoopVarTarget::InitSlot(_) if !over_datums => {}
-                    LoopVarTarget::InitSlot(existing) | LoopVarTarget::StoreSlot(existing) => {
+                    LoopVarTarget::InitSlot(_) => {}
+                    LoopVarTarget::StoreSlot(existing) => {
                         bctx.emit(Op::LoadNull);
                         bctx.emit(Op::StoreSlot(existing));
                         bctx.emit(Op::StmtEnd);

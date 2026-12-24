@@ -22,6 +22,7 @@ use crate::value::*;
 mod vm;
 mod types;
 mod objects;
+pub(crate) use objects::DatumLoop;
 mod display;
 mod vars;
 mod stored;
@@ -117,6 +118,7 @@ pub mod tflags {
     pub const EXCEPTION: u16 = 1 << 11;
     pub const MUTABLE_APPEARANCE: u16 = 1 << 12;
     pub const DATUM: u16 = 1 << 13;
+    pub const CALLEE: u16 = 1 << 14;
 }
 
 #[derive(Clone, Default)]
@@ -979,10 +981,50 @@ impl ObjContents {
     /// Rebuild an unranked container (e.g. restored from a snapshot) with exact per-item ranks.
     pub fn rebuild_ranked(&mut self, items: &[ObjId], ranks: &[u8]) {
         debug_assert_eq!(items.len(), ranks.len());
-        *self = ObjContents::default();
-        for (&id, &rank) in items.iter().zip(ranks.iter()) {
-            self.push_ranked(id, rank);
+        if items.len() < CONTENTS_LARGE_THRESHOLD {
+            *self = ObjContents::default();
+            for (&id, &rank) in items.iter().zip(ranks.iter()) {
+                self.push_ranked(id, rank);
+            }
+            return;
         }
+        let mut counts = [0usize; 4];
+        for &rank in ranks {
+            debug_assert!(rank < 4);
+            counts[rank as usize] += 1;
+        }
+        let mut buckets = [
+            Vec::with_capacity(counts[0]),
+            Vec::with_capacity(counts[1]),
+            Vec::with_capacity(counts[2]),
+            Vec::with_capacity(counts[3]),
+        ];
+        let mut positions = HashMap::with_capacity_and_hasher(items.len(), Default::default());
+        for (&id, &rank) in items.iter().zip(ranks.iter()) {
+            debug_assert_ne!(id, CONTENTS_TOMBSTONE);
+            let r = rank as usize;
+            positions.entry(id).or_insert_with(|| {
+                let idx = buckets[r].len() as u32;
+                buckets[r].push(id);
+                (rank, idx)
+            });
+        }
+        let mut heap = HeapContents {
+            items: Vec::new(),
+            counts: [0; 4],
+            ranked: true,
+            large: Some(Box::new(LargeContents {
+                buckets,
+                tombstones: [0; 4],
+                positions,
+            })),
+        };
+        if heap.large.as_ref().is_some_and(|l| l.positions.len() < CONTENTS_LARGE_THRESHOLD / 2) {
+            heap.demote_from_large();
+        }
+        *self = ObjContents {
+            raw: Box::into_raw(Box::new(heap)),
+        };
     }
 
     #[inline]
@@ -1822,6 +1864,11 @@ impl Frame {
         self.cold_mut().locals.insert(sym, val)
     }
 
+    #[inline]
+    pub(crate) fn remove_local(&mut self, sym: Sym) -> Option<Value> {
+        self.cold.as_deref_mut().and_then(|c| c.locals.remove(&sym))
+    }
+
     #[inline(always)]
     pub(crate) fn get_static(&self, sym: Sym) -> Option<usize> {
         self.cold.as_deref().and_then(|c| c.statics.get(&sym).copied())
@@ -1903,7 +1950,7 @@ impl Frame {
     }
 
     /// Spawn copies the values but has its own local-variable lifetime.
-    fn fork(&self, immediate: bool) -> Frame {
+    pub(crate) fn fork(&self, immediate: bool) -> Frame {
         let mut frame = self.clone();
         frame.id = Self::next_id();
         if immediate {
@@ -1956,6 +2003,19 @@ impl Frame {
                 extra.resize(word + 1, 0);
             }
             extra[word] |= 1u64 << (bit_idx & 63);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_slot_declared(&mut self, idx: usize) {
+        if idx < 128 {
+            self.declared_mask &= !(1u128 << idx);
+        } else {
+            let bit_idx = idx - 128;
+            let word = bit_idx >> 6;
+            if let Some(w) = self.cold.as_deref_mut().and_then(|c| c.extra_declared.get_mut(word)) {
+                *w &= !(1u64 << (bit_idx & 63));
+            }
         }
     }
 
@@ -2130,9 +2190,10 @@ const _: () = assert!(std::mem::size_of::<Option<Box<Obj>>>() == std::mem::size_
 
 pub(crate) struct ObjPage {
     pub(crate) slots: [Option<Box<Obj>>; OBJ_PAGE_SIZE],
-    /// One bit per slot with a datum, so a loop over datums skips the atoms
+    /// One bit per slot with an iterable datum, so a loop over datums skips atoms.
     datums: [u64; OBJ_PAGE_SIZE / 64],
     live: u16,
+    datum_live: u16,
 }
 
 const _: () = assert!(std::mem::offset_of!(ObjPage, slots) == 0);
@@ -2142,7 +2203,7 @@ impl ObjPage {
     fn new_boxed() -> Box<Self> {
         let layout = std::alloc::Layout::new::<Self>();
         // SAFETY: `Option<Box<Obj>>` uses null-pointer niche optimization so
-        // all-zero bytes are valid `None` slots, and `live: u16` is 0.
+        // all-zero bytes are valid `None` slots, and `live`/`datum_live` are 0.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut Self };
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
@@ -2151,12 +2212,17 @@ impl ObjPage {
     }
 
     #[inline]
+    fn is_datum_marked(&self, slot: usize) -> bool {
+        (self.datums[slot >> 6] & (1u64 << (slot & 63))) != 0
+    }
+
+    #[inline]
     fn mark_datum(&mut self, slot: usize, datum: bool) {
-        let bit = 1 << (slot % 64);
+        let bit = 1u64 << (slot & 63);
         if datum {
-            self.datums[slot / 64] |= bit;
+            self.datums[slot >> 6] |= bit;
         } else {
-            self.datums[slot / 64] &= !bit;
+            self.datums[slot >> 6] &= !bit;
         }
     }
 }
@@ -2169,6 +2235,7 @@ pub struct ObjTable {
     len: usize,
     live_pages: usize,
     live_count: usize,
+    datum_count: usize,
 }
 
 impl ObjTable {
@@ -2204,6 +2271,12 @@ impl ObjTable {
         self.live_count
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub fn datum_count(&self) -> usize {
+        self.datum_count
+    }
+
     #[inline]
     #[allow(dead_code)]
     pub fn live_pages(&self) -> usize {
@@ -2222,17 +2295,24 @@ impl ObjTable {
         page.slots[index & OBJ_PAGE_MASK].as_deref_mut()
     }
 
-    /// The first datum at `from` or later
+    /// The first marked datum at `from` or later.
     pub fn next_datum(&self, mut from: usize) -> Option<(usize, &Obj)> {
+        if self.datum_count == 0 {
+            return None;
+        }
         while let Some(page) = self.pages.get(from >> OBJ_PAGE_SHIFT) {
             let slot = from & OBJ_PAGE_MASK;
             let Some(page) = page.as_deref() else {
                 from += OBJ_PAGE_SIZE - slot;
                 continue;
             };
-            let bits = page.datums[slot / 64] >> (slot % 64);
+            if page.datum_live == 0 {
+                from += OBJ_PAGE_SIZE - slot;
+                continue;
+            }
+            let bits = page.datums[slot >> 6] >> (slot & 63);
             if bits == 0 {
-                from += 64 - slot % 64;
+                from += 64 - (slot & 63);
                 continue;
             }
             from += bits.trailing_zeros() as usize;
@@ -2246,6 +2326,12 @@ impl ObjTable {
 
     #[inline]
     pub fn push(&mut self, obj: Option<Box<Obj>>) {
+        let iterable_datum = obj.as_deref().is_some_and(|o| o.kind == Kind::Datum);
+        self.push_with_datum(obj, iterable_datum);
+    }
+
+    #[inline]
+    pub(crate) fn push_with_datum(&mut self, obj: Option<Box<Obj>>, iterable_datum: bool) {
         let index = self.len;
         self.len = index + 1;
         let Some(obj) = obj else { return };
@@ -2257,13 +2343,23 @@ impl ObjTable {
             self.live_pages += 1;
             ObjPage::new_boxed()
         });
-        page.mark_datum(index & OBJ_PAGE_MASK, obj.kind == Kind::Datum);
-        page.slots[index & OBJ_PAGE_MASK] = Some(obj);
+        let slot = index & OBJ_PAGE_MASK;
+        if iterable_datum {
+            page.mark_datum(slot, true);
+            page.datum_live += 1;
+            self.datum_count += 1;
+        }
+        page.slots[slot] = Some(obj);
         page.live += 1;
         self.live_count += 1;
     }
 
     pub fn set(&mut self, index: usize, obj: Box<Obj>) -> Option<Box<Obj>> {
+        let iterable_datum = obj.kind == Kind::Datum;
+        self.set_with_datum(index, obj, iterable_datum)
+    }
+
+    pub(crate) fn set_with_datum(&mut self, index: usize, obj: Box<Obj>, iterable_datum: bool) -> Option<Box<Obj>> {
         assert!(
             index < self.len,
             "ObjTable::set index {index} out of bounds (len={})",
@@ -2277,8 +2373,18 @@ impl ObjTable {
             self.live_pages += 1;
             ObjPage::new_boxed()
         });
-        page.mark_datum(index & OBJ_PAGE_MASK, obj.kind == Kind::Datum);
-        let prev = page.slots[index & OBJ_PAGE_MASK].replace(obj);
+        let slot = index & OBJ_PAGE_MASK;
+        let was_marked = page.datum_live > 0 && page.is_datum_marked(slot);
+        if iterable_datum && !was_marked {
+            page.mark_datum(slot, true);
+            page.datum_live += 1;
+            self.datum_count += 1;
+        } else if !iterable_datum && was_marked {
+            page.mark_datum(slot, false);
+            page.datum_live -= 1;
+            self.datum_count -= 1;
+        }
+        let prev = page.slots[slot].replace(obj);
         if prev.is_none() {
             page.live += 1;
             self.live_count += 1;
@@ -2286,16 +2392,37 @@ impl ObjTable {
         prev
     }
 
+    /// Exclude a live `Kind::Datum` backing object (e.g. a primitive `Value::Icon`)
+    /// from `for(var/datum/...)` iteration.
+    pub(crate) fn unmark_datum(&mut self, id: ObjId) {
+        let index = id.0 as usize;
+        let Some(page) = self.pages.get_mut(index >> OBJ_PAGE_SHIFT).and_then(|p| p.as_deref_mut()) else {
+            return;
+        };
+        let slot = index & OBJ_PAGE_MASK;
+        if page.datum_live > 0 && page.is_datum_marked(slot) {
+            page.mark_datum(slot, false);
+            page.datum_live -= 1;
+            self.datum_count -= 1;
+        }
+    }
+
     #[inline]
     pub fn take(&mut self, index: usize) -> Option<Box<Obj>> {
         let page_idx = index >> OBJ_PAGE_SHIFT;
         let slot_opt = self.pages.get_mut(page_idx)?;
         let page = slot_opt.as_deref_mut()?;
-        let removed = page.slots[index & OBJ_PAGE_MASK].take()?;
-        page.mark_datum(index & OBJ_PAGE_MASK, false);
+        let slot = index & OBJ_PAGE_MASK;
+        let removed = page.slots[slot].take()?;
+        if removed.kind == Kind::Datum && page.is_datum_marked(slot) {
+            page.mark_datum(slot, false);
+            page.datum_live -= 1;
+            self.datum_count -= 1;
+        }
         page.live -= 1;
         self.live_count -= 1;
         if page.live == 0 {
+            debug_assert_eq!(page.datum_live, 0);
             *slot_opt = None;
             self.live_pages -= 1;
         }
@@ -2307,6 +2434,7 @@ impl ObjTable {
         self.len = 0;
         self.live_pages = 0;
         self.live_count = 0;
+        self.datum_count = 0;
     }
 
     pub fn resize_none(&mut self, new_len: usize) {
@@ -2324,19 +2452,26 @@ impl ObjTable {
             if let Some(page) = page_opt {
                 self.live_pages -= 1;
                 self.live_count -= usize::from(page.live);
+                self.datum_count -= usize::from(page.datum_live);
             }
         }
         let rem = new_len & OBJ_PAGE_MASK;
         if rem != 0 {
             if let Some(slot_opt) = self.pages.get_mut(keep_pages - 1) {
                 if let Some(page) = slot_opt.as_deref_mut() {
-                    for entry in &mut page.slots[rem..] {
-                        if entry.take().is_some() {
+                    for slot in rem..OBJ_PAGE_SIZE {
+                        if let Some(removed) = page.slots[slot].take() {
+                            if removed.kind == Kind::Datum && page.is_datum_marked(slot) {
+                                page.mark_datum(slot, false);
+                                page.datum_live -= 1;
+                                self.datum_count -= 1;
+                            }
                             page.live -= 1;
                             self.live_count -= 1;
                         }
                     }
                     if page.live == 0 {
+                        debug_assert_eq!(page.datum_live, 0);
                         *slot_opt = None;
                         self.live_pages -= 1;
                     }
@@ -2589,8 +2724,18 @@ pub struct Vm {
     in_error_handler: bool,
     slow_mark: (std::time::Instant, u64),
     pub(crate) yielders: Vec<crate::tasks::YieldCtx>,
-    /// A DM timer without a delay was queued, it runs in the same tick.
-    pub(crate) due_again: std::cell::Cell<bool>,
+    /// Dedicated same-tick immediate FIFO queues for DM `spawn(0)` and `sleep(0)`.
+    pub(crate) same_tick_spawns: std::collections::VecDeque<Spawned>,
+    pub(crate) same_tick_tasks: std::collections::VecDeque<crate::tasks::Task>,
+    /// True while inside a tick's scheduler or `/world/Tick()` pass.
+    pub(crate) same_tick_active: bool,
+    /// Set by `negative_sleep_delay()` on over-budget yields so `sleep_dm_task`
+    /// queues them for the next tick instead of entering `same_tick_tasks`.
+    pub(crate) defer_same_tick_sleep: std::cell::Cell<bool>,
+    /// Monotonic suspension counter incremented by `sleep_task_for()` for `dead_catch`.
+    pub(crate) sleep_seq: u64,
+    /// Last `tick_count` on which `/world/Tick()` was invoked (guards heartbeat splits).
+    pub(crate) world_tick_ran_tick: u64,
     pub tasks: Vec<crate::tasks::Task>,
     pub(crate) spare_stacks: Vec<corosensei::stack::DefaultStack>,
     pub(crate) task_seq: u64,
@@ -2697,7 +2842,9 @@ impl Drop for Vm {
         // Coroutine forced unwinding runs TemporaryRoots destructors. Keep the
         // object and root fields alive until every suspended task is gone.
         let tasks = std::mem::take(&mut self.tasks);
+        let same_tick_tasks = std::mem::take(&mut self.same_tick_tasks);
         drop(tasks);
+        drop(same_tick_tasks);
         self.ext.sf.io_flush_all_on_drop();
         release_text_refs_on_vm_drop();
     }
@@ -2759,7 +2906,7 @@ pub(crate) struct Caches {
     pub(crate) type_verbs: std::cell::RefCell<HashMap<NodeIndex, Rc<Vec<crate::world::verbs::CachedVerb>>>>,
     /// Cached `(callee_type, proc_name) -> (defining_owner, verb_settings)` for dynamic `.verbs` lists.
     pub(crate) resolved_verbs: std::cell::RefCell<HashMap<NodeIndex, HashMap<&'static str, (NodeIndex, Rc<crate::world::verbs::VerbSettings>)>>>,
-    proc_names: Option<Rc<proc_names::ProcNames>>,
+    pub(crate) proc_names: std::cell::RefCell<Option<Rc<proc_names::ProcNames>>>,
 }
 
 impl Caches {
@@ -2812,6 +2959,7 @@ impl Caches {
             + map_b(&self.statics.borrow())
             + map_b(&self.decl_types.borrow())
             + set_b(&self.synthesized_name_types)
+            + self.proc_names.borrow().as_ref().map_or(0, |p| p.approx_heap_bytes())
     }
 }
 
@@ -3522,6 +3670,36 @@ mod var_store_tests {
         let pos_500 = unranked.to_vec().iter().position(|&x| x == ObjId(500)).unwrap();
         let first_rank2 = unranked.to_vec().iter().position(|&x| x.0 <= 70 && x.0 % 4 == 2).unwrap();
         assert!(pos_500 < first_rank2, "rank-1 insert must precede rank-2 items after rebuild_ranked");
+
+        // Large single-pass rebuild_ranked deduplicates, sets ranked=true with 0 tombstones,
+        // and preserves exact per-rank insertion order.
+        let mut with_dups = Vec::new();
+        let mut with_ranks = Vec::new();
+        for i in 1..=96u32 {
+            with_dups.push(ObjId(i));
+            with_ranks.push((i % 4) as u8);
+            if i % 10 == 0 {
+                with_dups.push(ObjId(i));
+                with_ranks.push(3);
+            }
+        }
+        let mut direct = ObjContents::default();
+        direct.rebuild_ranked(&with_dups, &with_ranks);
+        assert!(direct.is_ranked());
+        assert_eq!(direct.len(), 96);
+        match direct.view() {
+            ContentsView::Heap(h) => {
+                let large = h.large.as_ref().expect("expected LargeContents for >= 64 items");
+                assert_eq!(large.total_tombstones(), 0);
+                assert_eq!(large.positions.len(), 96);
+            }
+            _ => panic!("expected HeapContents"),
+        }
+        let ordered = direct.to_vec();
+        let expected_ordered: Vec<ObjId> = (0u32..4)
+            .flat_map(|r| (1..=96u32).filter(move |i| i % 4 == r).map(ObjId))
+            .collect();
+        assert_eq!(ordered, expected_ordered);
     }
 
     #[test]
@@ -3786,5 +3964,90 @@ mod ref_encoding_tests {
         assert_eq!(vm.objs.len(), saved_len);
         assert_eq!(vm.objs.live_count(), start_live);
         assert!(vm.objs.get(saved_len).is_none());
+    }
+
+    #[test]
+    fn obj_table_datum_bitmap_tracks_iterable_datums_unmark_and_truncate() {
+        assert_eq!(std::mem::size_of::<Obj>(), 80);
+        assert_eq!(std::mem::size_of::<Value>(), 16);
+        assert_eq!(std::mem::offset_of!(ObjPage, slots), 0);
+
+        let mut vm = test_vm();
+        let datum_ty = vm.find_type("/datum").unwrap();
+        let obj_ty = vm.find_type("/obj").unwrap();
+        let image_ty = vm.find_type("/image").unwrap();
+        let filter_ty = vm.find_type("/dm_filter").unwrap();
+        let callee_ty = vm.find_type("/callee").unwrap();
+
+        let base_datums = vm.objs.datum_count();
+        // Atoms and non-iterable datum types must not mark the datum bitmap.
+        let atom = vm.instantiate(obj_ty).unwrap();
+        let img = vm.instantiate(image_ty).unwrap();
+        let flt = vm.instantiate(filter_ty).unwrap();
+        let cal = vm.instantiate(callee_ty).unwrap();
+        assert_eq!(vm.objs.datum_count(), base_datums);
+
+        let d1 = vm.instantiate(datum_ty).unwrap();
+        let d2 = vm.instantiate(datum_ty).unwrap();
+        assert_eq!(vm.objs.datum_count(), base_datums + 2);
+        assert_eq!(vm.objs.next_datum(d1.0 as usize).map(|(i, _)| i), Some(d1.0 as usize));
+
+        // unmark_datum excludes a live datum cleanly and is idempotent.
+        vm.objs.unmark_datum(d1);
+        vm.objs.unmark_datum(d1);
+        assert_eq!(vm.objs.datum_count(), base_datums + 1);
+        assert_eq!(vm.objs.next_datum(d1.0 as usize).map(|(i, _)| i), Some(d2.0 as usize));
+
+        // Deleting an unmarked datum and non-iterable types must not underflow datum_count.
+        vm.delete(d1).unwrap();
+        vm.delete(atom).unwrap();
+        vm.delete(img).unwrap();
+        vm.delete(flt).unwrap();
+        vm.delete(cal).unwrap();
+        assert_eq!(vm.objs.datum_count(), base_datums + 1);
+
+        // Truncating across both partial and full pages clears bitmap marks and datum_count.
+        let mark_len = vm.objs.len();
+        for _ in 0..(OBJ_PAGE_SIZE + 16) {
+            vm.instantiate(datum_ty).unwrap();
+        }
+        assert_eq!(vm.objs.datum_count(), base_datums + 1 + OBJ_PAGE_SIZE + 16);
+        vm.objs.truncate(mark_len);
+        assert_eq!(vm.objs.datum_count(), base_datums + 1);
+        assert!(vm.objs.next_datum(mark_len).is_none());
+        vm.delete(d2).unwrap();
+        assert_eq!(vm.objs.datum_count(), base_datums);
+    }
+
+    #[test]
+    fn new_list_multidim_oom_budget_and_byond_parity() {
+        let mut vm = test_vm();
+        vm.log_sink = Some(Default::default());
+        let list_ty = vm.find_type("/list").unwrap();
+
+        // Normal 2D list works.
+        let ok = vm.new_value(list_ty, CallArgs::Pos(&[Value::Num(2.0), Value::Num(3.0)]), Value::Null, None).unwrap();
+        let Value::List(outer) = ok else { panic!("expected list") };
+        assert_eq!(outer.borrow().items.len(), 2);
+        assert!(vm.log_sink.as_ref().unwrap().borrow().is_empty());
+
+        // Zero outer dim skips inner OOM completely.
+        let zero = vm.new_value(list_ty, CallArgs::Pos(&[Value::Num(0.0), Value::Num(f32::INFINITY)]), Value::Null, None).unwrap();
+        let Value::List(zl) = zero else { panic!("expected empty list") };
+        assert!(zl.borrow().items.is_empty());
+        assert!(vm.log_sink.as_ref().unwrap().borrow().is_empty());
+
+        // Multi-dim explosion (1000 x 1,000,000 = 1e9 elements) hits OOM cleanly and returns Null.
+        let oom = vm.new_value(list_ty, CallArgs::Pos(&[Value::Num(1000.0), Value::Num(1_000_000.0)]), Value::Null, None).unwrap();
+        assert!(matches!(oom, Value::Null));
+        assert_eq!(vm.log_sink.as_ref().unwrap().borrow().as_slice(), &["BUG: Out of memory."]);
+
+        // Single-dimension OOM inside outer list matches BYOND's list(null, null).
+        let partial = vm.new_value(list_ty, CallArgs::Pos(&[Value::Num(2.0), Value::Num(f32::INFINITY)]), Value::Null, None).unwrap();
+        let Value::List(pl) = partial else { panic!("expected list(null, null)") };
+        assert_eq!(pl.borrow().items.len(), 2);
+        assert!(pl.borrow().items.iter().all(|v| matches!(v, Value::Null)));
+        // OOM message is still logged only once.
+        assert_eq!(vm.log_sink.as_ref().unwrap().borrow().len(), 1);
     }
 }

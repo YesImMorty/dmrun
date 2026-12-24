@@ -86,35 +86,49 @@ impl Vm {
             .and_then(|parent| self.find_proc(parent, name))
             .map(|(parent, _)| (*self.verb_settings(parent, name)).clone())
             .unwrap_or_default();
-        let Some(proc) = self.ty(owner).procs.get(name) else { return settings };
-        let statements = proc.value.iter().filter_map(|v| self.active_proc(v).code.as_ref()).flat_map(|code| code.iter());
-        for st in statements {
-            if let dm::ast::Statement::Setting { name: n, value, mode } = &st.elem {
-                let term = match value {
-                    dm::ast::Expression::Base { term, follow } if follow.is_empty() => Some(&term.elem),
-                    _ => None,
-                };
-                let bool_val = match term {
-                    Some(dm::ast::Term::Int(i)) => Some(*i != 0),
-                    Some(dm::ast::Term::Ident(i)) if i.as_str() == "TRUE" => Some(true),
-                    Some(dm::ast::Term::Ident(i)) if i.as_str() == "FALSE" => Some(false),
-                    _ => None,
-                };
-                match (n.as_str(), term) {
-                    ("src", _) => settings.source = Some(super::context_menu::Scope::parse(value, *mode)),
-                    ("name", Some(dm::ast::Term::String(t))) => {
-                        settings.display = Some(t.to_string());
-                        settings.display_norm = Some(norm_verb_name(t).into_boxed_str());
+        let mut apply_code = |code: &[dm::ast::Spanned<dm::ast::Statement>]| {
+            for st in code {
+                if let dm::ast::Statement::Setting { name: n, value, mode } = &st.elem {
+                    let term = match value {
+                        dm::ast::Expression::Base { term, follow } if follow.is_empty() => Some(&term.elem),
+                        _ => None,
+                    };
+                    let bool_val = match term {
+                        Some(dm::ast::Term::Int(i)) => Some(*i != 0),
+                        Some(dm::ast::Term::Ident(i)) if i.as_str() == "TRUE" => Some(true),
+                        Some(dm::ast::Term::Ident(i)) if i.as_str() == "FALSE" => Some(false),
+                        _ => None,
+                    };
+                    match (n.as_str(), term) {
+                        ("src", _) => settings.source = Some(super::context_menu::Scope::parse(value, *mode)),
+                        ("name", Some(dm::ast::Term::String(t))) => {
+                            settings.display = Some(t.to_string());
+                            settings.display_norm = Some(norm_verb_name(t).into_boxed_str());
+                        }
+                        ("desc", Some(dm::ast::Term::String(t))) => settings.desc = Some(t.to_string()),
+                        ("category", Some(dm::ast::Term::String(t))) => settings.category = Some(t.to_string()),
+                        ("category", Some(dm::ast::Term::Null)) => settings.category = Some(String::new()),
+                        ("invisibility" | "visibility", Some(dm::ast::Term::Int(i))) => settings.invisibility = (*i).clamp(0, 101) as i16,
+                        ("hidden", _) => if let Some(b) = bool_val { settings.hidden = b; },
+                        ("instant", _) => if let Some(b) = bool_val { settings.instant = b; },
+                        ("popup_menu", _) => if let Some(b) = bool_val { settings.popup_menu = b; },
+                        _ => {}
                     }
-                    ("desc", Some(dm::ast::Term::String(t))) => settings.desc = Some(t.to_string()),
-                    ("category", Some(dm::ast::Term::String(t))) => settings.category = Some(t.to_string()),
-                    ("category", Some(dm::ast::Term::Null)) => settings.category = Some(String::new()),
-                    ("invisibility" | "visibility", Some(dm::ast::Term::Int(i))) => settings.invisibility = (*i).clamp(0, 101) as i16,
-                    ("hidden", _) => if let Some(b) = bool_val { settings.hidden = b; },
-                    ("instant", _) => if let Some(b) = bool_val { settings.instant = b; },
-                    ("popup_menu", _) => if let Some(b) = bool_val { settings.popup_menu = b; },
-                    _ => {}
                 }
+            }
+        };
+        if let Some(chain) = self.hot_proc_chain(owner, name) {
+            for pv in chain {
+                if let Some(code) = pv.code.as_ref() {
+                    apply_code(code);
+                }
+            }
+            return settings;
+        }
+        let Some(proc) = self.ty(owner).procs.get(name) else { return settings };
+        for v in &proc.value {
+            if let Some(code) = self.active_proc(v).code.as_ref() {
+                apply_code(code);
             }
         }
         settings
@@ -126,13 +140,13 @@ impl Vm {
             return cached;
         }
         let parsed = Rc::new(self.parse_verb_settings(owner, name));
-        if let Some((static_name, _)) = self.ty(owner).procs.get_key_value(name) {
+        if let Some(static_name) = self.proc_static_name(owner, name) {
             self.caches
                 .verb_settings
                 .borrow_mut()
                 .entry(owner)
                 .or_default()
-                .insert(static_name.as_str(), parsed.clone());
+                .insert(static_name, parsed.clone());
         }
         parsed
     }
@@ -144,13 +158,13 @@ impl Vm {
         }
         let owner = self.find_proc(ty, name).map(|p| p.0).unwrap_or(ty);
         let settings = self.verb_settings(owner, name);
-        if let Some((static_name, _)) = self.ty(owner).procs.get_key_value(name) {
+        if let Some(static_name) = self.proc_static_name(owner, name) {
             self.caches
                 .resolved_verbs
                 .borrow_mut()
                 .entry(ty)
                 .or_default()
-                .insert(static_name.as_str(), (owner, settings.clone()));
+                .insert(static_name, (owner, settings.clone()));
         }
         (owner, settings)
     }
@@ -200,7 +214,8 @@ impl Vm {
                     if let Some(t) = pr.ty {
                         if !pr.is_group() {
                             let (owner, _) = self.resolve_verb_entry(t, &pr.name);
-                            if seen.insert((pr.name.as_ref(), owner)) {
+                            let dedup_owner = if self.is_subtype(obj.ty, owner) { obj.ty } else { owner };
+                            if seen.insert((pr.name.as_ref(), dedup_owner)) {
                                 out.push((pr.name.to_string(), owner));
                             }
                         }
@@ -274,7 +289,8 @@ impl Vm {
         if let (Value::ProcRef(pa), Value::ProcRef(pb)) = (a, b) {
             if let (Some(ta), Some(tb)) = (pa.ty, pb.ty) {
                 if pa.global == pb.global && !pa.is_group() && pa.name == pb.name {
-                    return self.resolve_verb_entry(ta, &pa.name).0 == self.resolve_verb_entry(tb, &pb.name).0;
+                    return self.resolve_procref_target(ta, &pa.name, pa.idx)
+                        == self.resolve_procref_target(tb, &pb.name, pb.idx);
                 }
             }
         }
@@ -308,14 +324,14 @@ impl Vm {
         }
     }
 
-    /// Append items from `value` to a `.verbs` list without introducing duplicates.
+    /// Prepend items from `value` to a `.verbs` list without introducing duplicates (BYOND LIFO order).
     pub(crate) fn verb_list_add_unique(&mut self, target: &ListRef, value: &Value) {
         if matches!(value, Value::List(o) if Rc::ptr_eq(target, o)) {
             return;
         }
         let mode = self.gc_list_mode(target);
         let incoming = self.verb_flatten_arg(value);
-        let to_add: Vec<Value> = {
+        let mut to_add: Vec<Value> = {
             let existing = target.borrow();
             let mut acc: Vec<Value> = Vec::new();
             for item in incoming {
@@ -337,18 +353,19 @@ impl Vm {
         for item in &to_add {
             self.gc_retain_in_mode(target, mode, item);
         }
-        target.borrow_mut().items.extend(to_add);
+        to_add.reverse();
+        target.borrow_mut().items.insert_many(0, to_add);
     }
 
-    /// Insert items into a `.verbs` list at `at` without introducing duplicates.
-    /// Returns the insertion index after the last inserted item (0-based).
-    pub(crate) fn verb_list_insert_unique(&mut self, target: &ListRef, at: usize, args: &[Value]) -> usize {
+    /// Prepend items into a `.verbs` list without introducing duplicates (BYOND ignores insertion index).
+    /// Returns the 0-based index corresponding to the resulting length for `verbs.Insert()`.
+    pub(crate) fn verb_list_insert_unique(&mut self, target: &ListRef, _at: usize, args: &[Value]) -> usize {
         let mode = self.gc_list_mode(target);
         let mut flattened = Vec::new();
         for a in args {
             flattened.extend(self.verb_flatten_arg(a));
         }
-        let to_insert: Vec<Value> = {
+        let mut to_insert: Vec<Value> = {
             let existing = target.borrow();
             let mut acc: Vec<Value> = Vec::new();
             for item in flattened {
@@ -364,16 +381,16 @@ impl Vm {
             }
             acc
         };
-        let pos = at.min(target.borrow().items.len());
         if to_insert.is_empty() {
-            return pos;
+            return target.borrow().items.len().saturating_sub(1);
         }
         for item in &to_insert {
             self.gc_retain_in_mode(target, mode, item);
         }
-        let count = to_insert.len();
-        target.borrow_mut().items.insert_many(pos, to_insert);
-        pos + count
+        to_insert.reverse();
+        let mut list = target.borrow_mut();
+        list.items.insert_many(0, to_insert);
+        list.items.len().saturating_sub(1)
     }
 
     /// Remove all matching verb entries from a `.verbs` list. Returns whether any entry was removed.
@@ -565,5 +582,84 @@ mod tests {
         assert_eq!(items2[0].as_num(), Some(2.0));
         assert_eq!(items2[1].as_num(), Some(1.0));
         assert_eq!(items2[2].as_num(), Some(0.0));
+    }
+
+    #[test]
+    fn verb_settings_reads_hot_proc_chains_and_verbs_list_prepends() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("verbs_hot.dme");
+        std::fs::write(&dme, r#"
+/obj/v
+    verb/first_v()
+        set name = "Initial"
+        return "first"
+    verb/second_v()
+        set name = "Initial"
+        return "second"
+/obj/e1/verb/ev1()
+    return "e1"
+/obj/e2/verb/ev2()
+    return "e2"
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+
+        let v_ty = vm.find_type("/obj/v").unwrap();
+        let obj = vm.instantiate(v_ty).unwrap();
+        let Value::List(list) = vm.get_var(&Value::Ref(obj), "verbs").unwrap() else {
+            panic!("expected verbs list");
+        };
+        // Initial order is newest declaration first (second_v before first_v).
+        let names = |vm: &Vm, l: &ListRef| -> Vec<String> {
+            l.borrow().items.iter().map(|v| vm.flat(v).to_string()).collect()
+        };
+        assert_eq!(names(&vm, &list), vec!["/obj/v/verb/second_v", "/obj/v/verb/first_v"]);
+
+        // Re-adding a removed own verb prepends it to the front.
+        let first_ref = vm.declared_proc_ref(Some(v_ty), "first_v");
+        vm.verb_list_remove_all(&list, &first_ref);
+        vm.verb_list_add_unique(&list, &first_ref);
+        assert_eq!(names(&vm, &list), vec!["/obj/v/verb/first_v", "/obj/v/verb/second_v"]);
+
+        // Insert(1, e1) then Insert(1, e2) leaves e2 at index 0, e1 at index 1.
+        let e1 = vm.declared_proc_ref(Some(vm.find_type("/obj/e1").unwrap()), "ev1");
+        let e2 = vm.declared_proc_ref(Some(vm.find_type("/obj/e2").unwrap()), "ev2");
+        vm.verb_list_insert_unique(&list, 0, &[e1]);
+        vm.verb_list_insert_unique(&list, 0, &[e2]);
+        assert_eq!(
+            names(&vm, &list),
+            vec!["/obj/e2/verb/ev2", "/obj/e1/verb/ev1", "/obj/v/verb/first_v", "/obj/v/verb/second_v"]
+        );
+
+        // Hot-reloaded proc chain settings are picked up by verb_settings().
+        let hot_dme = dir.path().join("verbs_hot2.dme");
+        std::fs::write(&hot_dme, r#"
+/obj/v
+    proc/hot_added()
+        set name = "Hot Verb Label"
+        set desc = "Fresh Desc"
+        set category = "HotCat"
+        return "hot"
+"#).unwrap();
+        let (_ctx2, tree2, _) = crate::load(&hot_dme, false, None).unwrap();
+        let hot_vals = tree2.find("/obj/v").unwrap().procs.get("hot_added").unwrap().value.clone();
+        let mut affected_types = HashSet::default();
+        let mut affected_names = HashSet::default();
+        affected_types.insert(v_ty);
+        affected_names.insert(
+            vm.install_proc_chain(HotProcChainPatch {
+                ty: v_ty,
+                name: "hot_added".into(),
+                values: hot_vals,
+            })
+            .unwrap(),
+        );
+        vm.invalidate_structural_procs(&affected_types, &affected_names);
+
+        let settings = vm.verb_settings(v_ty, "hot_added");
+        assert_eq!(settings.display.as_deref(), Some("Hot Verb Label"));
+        assert_eq!(settings.desc.as_deref(), Some("Fresh Desc"));
+        assert_eq!(settings.category.as_deref(), Some("HotCat"));
     }
 }

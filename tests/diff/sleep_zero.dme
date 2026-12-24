@@ -1,5 +1,31 @@
 // sleep(0), sleep(-1) and spawn(0) of a woken task finish in the same tick, in the order they were queued
 /world/tick_lag = 2
+/var/tick_probe = 0
+
+/world/Tick()
+	if(tick_probe == 1)
+		tick_probe = 2
+		p("tick start")
+		spawn(0)
+			p("tick s1")
+			spawn(0)
+				p("tick s2")
+		sleep(0)
+		p("tick after sleep0")
+
+/proc/kill_and_throw(D)
+	del(D)
+	throw EXCEPTION("boom")
+
+/datum/dead_catch_probe
+	proc/go()
+		try
+			kill_and_throw(src)
+		catch(var/exception/e)
+			p("dead catch before sleep0 [e.name]")
+			sleep(0)
+			p("dead catch after sleep0")
+		p("dead catch after try")
 
 /proc/p(x)
 	world.log << "[x] @[world.time]"
@@ -76,4 +102,10 @@
 	spawn(2) many(2)
 	sleep(4)
 	many(3)
+	var/datum/dead_catch_probe/DC = new
+	DC.go()
+	p("after dead catch")
+	tick_probe = 1
+	sleep(2)
+	p("after tick probe")
 	del(world)

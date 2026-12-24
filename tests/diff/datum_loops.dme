@@ -33,6 +33,50 @@
 
 /var/list/held = list()
 /var/datum/d/early = new("early")
+/var/G = "global_G"
+
+/datum/scope_check
+	var/X = "member_X"
+	var/Y = "member_Y"
+
+	proc/normal()
+		for(var/datum/d/unused/X)
+			world.log << "unreachable"
+		for(var/datum/d/Y)
+			if(!Y)
+				break
+		for(var/datum/d/G)
+			if(!G)
+				break
+		var/after_normal = "[X] [Y] [G]"
+		for(var/datum/d/Y)
+			break
+		return "[after_normal] | break=[Y]"
+
+	proc/with_goto()
+		if(0)
+			goto done
+		for(var/datum/d/unused/X)
+			world.log << "unreachable"
+		for(var/datum/d/Y)
+			if(!Y)
+				break
+		for(var/datum/d/G)
+			if(!G)
+				break
+		var/after_normal = "[X] [Y] [G]"
+		for(var/datum/d/Y)
+			break
+		done:
+		return "[after_normal] | break=[Y]"
+
+/proc/check_callee()
+	var/callee/C = callee
+	var/n = 0
+	for(var/callee/X)
+		n++
+	return "[isnull(C)] [n]"
+
 
 /proc/keep(datum/D)
 	held += D
@@ -113,14 +157,28 @@
 	world.log << "== kinds"
 	var/list/kinds = list(new /icon, generator("num", 1, 2), new /particles, regex("a"), matrix(), sound())
 	kinds += list(new /mutable_appearance, new /image, new /savefile, filter(type="blur", size=1))
+	var/prim_icon = 'icons/walls.dmi' + rgb(10, 10, 10)
+	kinds += prim_icon
 	count_types()
 	n = 0
 	for(var/image/X)
 		n++
+	for(var/mutable_appearance/X)
+		n += 100
+	for(var/dm_filter/X)
+		n += 1000
 	for(var/savefile/X)
 		n += 10
 	world.log << "[n] of [length(kinds)]"
+	world.log << "callee [check_callee()]"
+	prim_icon = null
 	kinds = null
+
+	world.log << "== scope"
+	var/datum/scope_check/SC = new
+	world.log << "normal: [SC.normal()]"
+	world.log << "goto: [SC.with_goto()]"
+	SC = null
 
 	world.log << "== deleted"
 	release()

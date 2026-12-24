@@ -147,7 +147,12 @@ impl Vm {
             in_error_handler: false,
             slow_mark: (std::time::Instant::now(), 0),
             yielders: Vec::new(),
-            due_again: Default::default(),
+            same_tick_spawns: std::collections::VecDeque::new(),
+            same_tick_tasks: std::collections::VecDeque::new(),
+            same_tick_active: false,
+            defer_same_tick_sleep: std::cell::Cell::new(false),
+            sleep_seq: 0,
+            world_tick_ran_tick: 0,
             tasks: Vec::new(),
             spare_stacks: Vec::new(),
             task_seq: 0,
@@ -296,6 +301,7 @@ impl Vm {
         vm.ty_sound = vm.find_type("/sound");
         let ty_exception = vm.find_type("/exception");
         let ty_datum = vm.find_type("/datum");
+        let ty_callee = vm.find_type("/callee");
         let mut mark_subtree = |root: Option<NodeIndex>, flag: u16| {
             let Some(root) = root else { return };
             let mut stack = vec![root];
@@ -318,6 +324,7 @@ impl Vm {
         mark_subtree(vm.ty_generator, tflags::GENERATOR);
         mark_subtree(ty_exception, tflags::EXCEPTION);
         mark_subtree(ty_datum, tflags::DATUM);
+        mark_subtree(ty_callee, tflags::CALLEE);
         vm.objs.push(None); // ObjId(0) is never valid
         vm
     }

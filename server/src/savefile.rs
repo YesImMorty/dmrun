@@ -1297,9 +1297,9 @@ pub fn base64_decode(s: &str) -> Vec<u8> {
 }
 
 /// Only text names an entry, a number is its position.
-pub(crate) fn savefile_key(key: &Value) -> Option<String> {
+pub(crate) fn savefile_key<'a>(key: &'a Value) -> Option<std::borrow::Cow<'a, str>> {
     let Value::Text(path) = key else { return None };
-    Some(path.flat().to_string())
+    Some(std::borrow::Cow::Borrowed(path.as_str()))
 }
 
 /// "a/b", "/a", "..", "." relative to `cd`.
@@ -3030,9 +3030,22 @@ impl Vm {
             return self.savefile_read(id, Some(&path));
         }
         let Value::Num(n) = key else { return err("bad index") };
-        let Some(Value::List(names)) = self.savefile_var(id, "dir") else { return Ok(Value::Null) };
-        let names = names.borrow();
-        Ok((*n as usize).checked_sub(1).and_then(|i| names.items.get(i)).cloned().unwrap_or(Value::Null))
+        let Some(h) = self.ext.sf.handles.get(&id) else { return Ok(Value::Null) };
+        h.touch();
+        let Some(idx) = (*n as usize).checked_sub(1) else { return Ok(Value::Null) };
+        let cursor = h.stream(self.graph_id(id).0);
+        let data = h.data.borrow();
+        let Some(node) = data.root.at(&cursor.cd) else { return Ok(Value::Null) };
+        if idx >= node.kids.len() {
+            return Ok(Value::Null);
+        }
+        Ok(node
+            .kids
+            .iter()
+            .filter(|(k, _)| !k.starts_with('.'))
+            .nth(idx)
+            .map(|(k, _)| Value::str(k))
+            .unwrap_or(Value::Null))
     }
 
     pub(crate) fn set_savefile_entry(&mut self, id: ObjId, key: &Value, v: &Value) -> RtResult<()> {
@@ -4416,5 +4429,32 @@ mod tests {
         // Closing the final handle drops the volatile tree so it is no longer live.
         vm.savefile_closed(h2);
         assert!(!vm.has_live_volatile_binary_savefiles());
+    }
+
+    #[test]
+    fn savefile_entry_numeric_lookup_and_borrowed_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let id = ObjId(501);
+        vm.savefile_open(id, &[]).unwrap();
+        vm.savefile_write(id, Some(".hidden"), &Value::Num(1.0)).unwrap();
+        vm.savefile_write(id, Some("first"), &Value::Num(2.0)).unwrap();
+        vm.savefile_write(id, Some("second"), &Value::Num(3.0)).unwrap();
+
+        assert!(matches!(savefile_key(&Value::str("first")), Some(std::borrow::Cow::Borrowed("first"))));
+        assert!(savefile_key(&Value::Num(1.0)).is_none());
+
+        assert!(matches!(vm.savefile_entry(id, &Value::Num(1.0)).unwrap(), Value::Text(t) if t.as_str() == "first"));
+        assert!(matches!(vm.savefile_entry(id, &Value::Num(2.5)).unwrap(), Value::Text(t) if t.as_str() == "second"));
+        for oob in [0.0, 0.5, -1.0, 3.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(matches!(vm.savefile_entry(id, &Value::Num(oob)).unwrap(), Value::Null), "oob={oob}");
+        }
+        assert!(vm.savefile_entry(id, &Value::Null).is_err());
+        vm.savefile_closed(id);
     }
 }

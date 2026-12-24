@@ -360,6 +360,21 @@ impl Vm {
             (Some(obj @ Value::Ref(id)), Some(Value::Text(name))) => {
                 self.call_text(*id, obj, name.as_str(), args, f.usr.clone())
             }
+            (Some(Value::List(l)), Some(Value::Text(name))) => {
+                let name = name.as_str();
+                if matches!(
+                    name,
+                    "Add" | "Find" | "Copy" | "Cut" | "Remove" | "RemoveAll" | "Insert" | "Join" | "Swap" | "Splice"
+                ) {
+                    let pos: Vec<Value> = args.into_iter().map(|(_, v)| v).collect();
+                    self.call_value_method(Value::List(l.clone()), name, pos)
+                } else {
+                    err(format!("undefined proc or verb {}/{name}().\n", l.borrow().type_path()))
+                }
+            }
+            (Some(Value::List(l)), Some(_)) => {
+                err(format!("undefined proc or verb {}/().\n", l.borrow().type_path()))
+            }
             (Some(obj @ Value::Ref(_)), Some(Value::ProcRef(pr))) if pr.global => {
                 self.call_global_procref(f, obj.clone(), pr, args)
             }
@@ -407,19 +422,40 @@ impl Vm {
             // call("/proc/name")(...): a proc path as text; plain names are a "bad proc".
             (Some(Value::Text(name)), None) => {
                 let name = name.as_str();
-                let global = name.strip_prefix("/proc/").or_else(|| name.strip_prefix("/verb/"));
-                match global {
-                    Some(g) if !self.sym_opt(g).is_some_and(|s| self.root_user_procs.contains_key(&s)) => err("bad proc"),
-                    Some(g) => self.call_global(f, g, args),
-                    None => match name.rsplit_once("/proc/").or_else(|| name.rsplit_once("/verb/")) {
-                        Some((owner, pname)) if self.find_type(owner).is_some() => {
-                            let owner = self.find_type(owner).unwrap();
-                            let Some((ty, idx)) = self.find_proc(owner, pname) else { return err("bad proc") };
-                            self.invoke(ty, idx, pname, Value::Null, f.usr.clone(), args)
-                        }
-                        _ => return err("bad proc"),
-                    },
+                let parsed = if let Some(g) = name.strip_prefix("/proc/") {
+                    Some((self.tree.root().index(), dm::ast::ProcDeclKind::Proc, g))
+                } else if let Some(g) = name.strip_prefix("/verb/") {
+                    Some((self.tree.root().index(), dm::ast::ProcDeclKind::Verb, g))
+                } else if let Some((owner, pname)) = name.rsplit_once("/proc/") {
+                    self.find_type(owner).map(|ty| (ty, dm::ast::ProcDeclKind::Proc, pname))
+                } else if let Some((owner, pname)) = name.rsplit_once("/verb/") {
+                    self.find_type(owner).map(|ty| (ty, dm::ast::ProcDeclKind::Verb, pname))
+                } else {
+                    None
+                };
+                let Some((owner, expected_kind, pname)) = parsed else {
+                    return err("bad proc");
+                };
+                let decl_kind = self
+                    .ty(owner)
+                    .procs
+                    .get(pname)
+                    .and_then(|p| p.declaration.as_deref())
+                    .map(|d| d.kind)
+                    .or_else(|| {
+                        let chain = self.hot_proc_chain(owner, pname)?;
+                        chain
+                            .iter()
+                            .any(|pv| pv.is_declaration && !pv.location.is_builtins())
+                            .then_some(dm::ast::ProcDeclKind::Proc)
+                    });
+                if decl_kind != Some(expected_kind) {
+                    return err("bad proc");
                 }
+                let Some(idx) = self.declared_proc_slot(owner, pname) else {
+                    return err("bad proc");
+                };
+                self.invoke(owner, idx, pname, Value::Null, f.usr.clone(), args)
             }
             (Some(Value::Ref(id)), Some(_)) if self.obj(*id).is_some() => {
                 err(format!("undefined proc or verb {}/().\n", self.type_path(self.obj(*id).unwrap().ty)))

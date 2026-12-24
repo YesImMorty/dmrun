@@ -1950,7 +1950,7 @@ impl Vm {
             return Ok(());
         }
         if k == Kind::World && matches!(sym, sym::MAXX | sym::MAXY | sym::MAXZ) {
-            let n = v.as_num().unwrap_or(0.0).max(0.0) as i32;
+            let n = v.as_num().unwrap_or(0.0).clamp(0.0, 32767.0) as i32;
             let name = self.sym_str(sym).to_string();
             return self.resize_world(&name, n);
         }
@@ -2737,16 +2737,21 @@ impl Vm {
             }
             return Ok(());
         }
-        let n = self.list_room(v.as_num().unwrap_or(0.0)).unwrap_or(0);
+        let raw = v.as_num().unwrap_or(0.0);
+        let raw_len = raw.max(0.0) as usize;
+        {
+            let list = l.borrow();
+            if list.alist && raw_len > 0 {
+                return err("length of strict associative list can only be set to 0");
+            }
+            if list.client_list().is_some() && raw_len > list.items.len() {
+                return err("list index out of bounds");
+            }
+        }
+        let n = self.list_room(raw).unwrap_or(0);
         let mut released = Vec::new();
         {
             let mut list = l.borrow_mut();
-            if list.client_list().is_some() && n > list.items.len() {
-                return err("list index out of bounds");
-            }
-            if list.alist && n > 0 {
-                return err("length of strict associative list can only be set to 0");
-            }
             if n < list.items.len() {
                 let removed: Vec<_> = list.items.drain(n..).collect();
                 for item in removed {
@@ -2755,8 +2760,20 @@ impl Vm {
                     }
                     released.push(item);
                 }
-            } else {
-                list.items.resize(n, Value::Null);
+            } else if n > list.items.len() {
+                let extra = n - list.items.len();
+                if list.items.try_reserve_exact(extra).is_err() {
+                    self.out_of_memory();
+                    let removed: Vec<_> = list.items.drain(..).collect();
+                    for item in removed {
+                        if let Some(association) = list.assoc.remove_value(&item) {
+                            released.push(association);
+                        }
+                        released.push(item);
+                    }
+                } else {
+                    list.items.resize(n, Value::Null);
+                }
             }
         }
         for old in released {
@@ -2766,14 +2783,18 @@ impl Vm {
         Ok(())
     }
 
+    pub(crate) fn out_of_memory(&self) {
+        if !self.out_of_memory_logged.replace(true) {
+            self.emit_world_log("BUG: Out of memory.");
+        }
+    }
+
     /// The length a list gets, None with one line in the log when BYOND has no memory for it.
     pub(crate) fn list_room(&self, len: f32) -> Option<usize> {
-        const MAX_LEN: usize = 1 << 28;
+        const MAX_LEN: usize = 1 << 26;
         let len = len.max(0.0) as usize;
         if len > MAX_LEN {
-            if !self.out_of_memory_logged.replace(true) {
-                self.emit_world_log("BUG: Out of memory.");
-            }
+            self.out_of_memory();
             return None;
         }
         Some(len)
@@ -3438,5 +3459,68 @@ var/const/G_CONST = 7
         .unwrap();
         assert_eq!(res.exit_code, 0);
         assert_eq!(res.world_log, vec!["42|hello".to_string()]);
+    }
+
+    #[test]
+    fn extreme_list_len_world_maxx_and_i32_min_mod_parity() {
+        let src = r#"
+/proc/try_rem(a, b)
+	try
+		return "[a % b]"
+	catch(var/exception/e)
+		return "err:[e.name]"
+
+/world/New()
+	..()
+	// world.maxx clamps to i16::MAX on a 0x0x0 world without allocating turfs.
+	world.maxx = 1.#INF
+	world.maxy = 40000
+	world.log << "dims:[world.maxx],[world.maxy],[world.maxz]"
+
+	// Strict alist rejects 1.#INF before OOM without logging OOM or draining.
+	var/alist/AL = alist("k" = 1)
+	var/al_err = ""
+	try
+		AL.len = 1.#INF
+	catch(var/exception/e)
+		al_err = e.name
+	world.log << "alist:[al_err]|len=[AL.len]"
+
+	// Client list rejects 1.#INF before OOM without logging OOM or clearing.
+	var/list/CL = list(1, 2)
+	// Verified directly via set_list_len below; check i32::MIN % -1 across all three inputs.
+	world.log << "mod:[try_rem(2147483648, -1)]|[try_rem(-2147483648, -1)]|[try_rem(1.#IND, -1)]"
+	world.log << "cl:[CL.len]"
+	del(world)
+"#;
+        assert_dm_vm_and_ast_gc(
+            src,
+            &[
+                "dims:32767,32767,0",
+                "alist:length of strict associative list can only be set to 0|len=1",
+                "mod:err:illegal numerical operation|err:illegal numerical operation|err:illegal numerical operation",
+                "cl:2",
+            ],
+        );
+
+        // Also test client_list().is_some() rejects 1.#INF before OOM and preserves contents.
+        use crate::interp::Vm;
+        use crate::value::{ClientList, DmList, ListCell, ObjId, Value};
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            std::path::PathBuf::from("."),
+            Default::default(),
+        );
+        let lr = ListCell::new_rc({
+            let mut l = DmList::default();
+            l.items.push(Value::Num(1.0));
+            l.set_client_list(ObjId(1), ClientList::Screen);
+            l
+        });
+        let err = vm.set_list_len(&lr, Value::Num(f32::INFINITY)).unwrap_err();
+        assert_eq!(err.msg, "list index out of bounds");
+        assert!(!vm.out_of_memory_logged.get());
+        assert_eq!(lr.borrow().items.len(), 1);
     }
 }

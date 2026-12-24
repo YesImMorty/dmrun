@@ -261,14 +261,26 @@ impl Vm {
             }
             (Sub, Some((ax, ay, _)), Some((bx, by, _)), _) => self.new_vector([ax - bx, ay - by, 0.0], 2),
             (Mod | FloatMod, Some((x, y, _)), None, None) => match r.as_num() {
-                Some(m) if m != 0.0 => {
-                    if op == Mod && bits::rem(0.0, m).is_none() {
-                        return Some(err("division by zero"));
+                Some(m) => {
+                    if op == Mod {
+                        let rx = match bits::rem_checked(x, m) {
+                            Ok(v) => v,
+                            Err("Division by zero") => return Some(err("division by zero")),
+                            Err(msg) => return Some(err(msg)),
+                        };
+                        let ry = match bits::rem_checked(y, m) {
+                            Ok(v) => v,
+                            Err("Division by zero") => return Some(err("division by zero")),
+                            Err(msg) => return Some(err(msg)),
+                        };
+                        self.new_vector([rx, ry, 0.0], 2)
+                    } else if m == 0.0 {
+                        err("Division by zero")
+                    } else {
+                        self.new_vector([x % m, y % m, 0.0], 2)
                     }
-                    let f = |a: f32| if op == Mod { bits::rem(a, m).unwrap_or(0.0) } else { a % m };
-                    self.new_vector([f(x), f(y), 0.0], 2)
                 }
-                _ => undefined(self),
+                None => undefined(self),
             },
             _ => undefined(self),
         })

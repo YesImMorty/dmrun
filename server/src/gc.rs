@@ -756,7 +756,7 @@ impl Census {
         if let Some(id) = vm.last_obstacle {
             census.add(id);
         }
-        for spawned in &vm.spawns {
+        for spawned in vm.spawns.iter().chain(&vm.same_tick_spawns) {
             census.frame(vm, &spawned.frame);
         }
         for live in &vm.frame_stack {
