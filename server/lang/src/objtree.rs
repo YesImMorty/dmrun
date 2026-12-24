@@ -731,6 +731,7 @@ impl ObjectTreeBuilder {
 
     pub(crate) fn resolve_relative_prefabs(
         &mut self,
+        context: &Context,
         names: &mut crate::body_store::Names,
         include_vars: bool,
         procs: std::collections::BTreeSet<(NodeIndex, usize)>,
@@ -739,7 +740,7 @@ impl ObjectTreeBuilder {
             for owner in self.inner.node_indices() {
                 for slot in 0..self.inner[owner].vars.len() {
                     let Some(mut expr) = self.inner[owner].vars.entries[slot].1.value.expression.take() else { continue };
-                    resolve_prefabs_in_expr(&self.inner, owner, &mut expr);
+                    resolve_prefabs_in_expr(PathScope { context, tree: &self.inner, owner }, &mut expr);
                     self.inner[owner].vars.entries[slot].1.value.expression = Some(expr);
                 }
             }
@@ -747,18 +748,19 @@ impl ObjectTreeBuilder {
         let mut visited = FastSet::default();
         for (owner, slot) in procs {
             let mut definitions = std::mem::take(&mut self.inner[owner].procs.entries[slot].1.value);
+            let scope = PathScope { context, tree: &self.inner, owner };
             for proc in &mut definitions {
                 for param in &mut proc.parameters {
                     if let Some(expr) = &mut param.default {
-                        resolve_prefabs_in_expr(&self.inner, owner, expr);
+                        resolve_prefabs_in_expr(scope, expr);
                     }
                     if let Some(expr) = &mut param.in_list {
-                        resolve_prefabs_in_expr(&self.inner, owner, expr);
+                        resolve_prefabs_in_expr(scope, expr);
                     }
                 }
                 if let Some(block) = &mut proc.code {
                     visited.clear();
-                    resolve_prefabs_in_block(&self.inner, owner, block, names, &mut visited);
+                    resolve_prefabs_in_block(scope, block, names, &mut visited);
                 }
             }
             self.inner[owner].procs.entries[slot].1.value = definitions;
@@ -1543,51 +1545,114 @@ impl ObjectTree {
     }
 }
 
-fn resolve_prefab_path(tree: &ObjectTree, owner: NodeIndex, prefab: &mut crate::ast::Prefab) {
-    let has_rel = prefab.path.iter().any(|(op, name)| {
-        *op == PathOp::Colon || (*op == PathOp::Dot && !matches!(name.as_str(), "proc" | "verb"))
-    });
-    if has_rel && !prefab.path.iter().any(|(_, name)| matches!(name.as_str(), "proc" | "verb")) {
-        if let Some(NavigatePathResult::Type(resolved)) = TypeRef::new(tree, owner).navigate_path(&prefab.path) {
-            if !resolved.is_root() {
-                prefab.path = resolved
-                    .path
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (PathOp::Slash, s.to_owned()))
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice();
-            }
+/// The type whose code is being resolved.
+#[derive(Copy, Clone)]
+struct PathScope<'a> {
+    context: &'a Context,
+    tree: &'a ObjectTree,
+    owner: NodeIndex,
+}
+
+fn resolve_prefab_path(scope: PathScope<'_>, prefab: &mut crate::ast::Prefab, location: Location) {
+    if prefab.path.iter().any(|(op, _)| *op != PathOp::Slash) {
+        match absolute_path(TypeRef::new(scope.tree, scope.owner), &prefab.path) {
+            Some(path) => prefab.path = path,
+            None if prefab.path[0].0 == PathOp::Dot => DMError::new(location, "undefined type path").register(scope.context),
+            None => {}
         }
     }
     for (_, val) in prefab.vars.iter_mut() {
-        resolve_prefabs_in_expr(tree, owner, val);
+        resolve_prefabs_in_expr(scope, val);
     }
 }
 
-fn resolve_prefabs_in_expr(tree: &ObjectTree, owner: NodeIndex, expr: &mut Expression) {
+fn absolute_path(owner: TypeRef<'_>, path: &[(PathOp, Ident)]) -> Option<Box<[(PathOp, Ident)]>> {
+    let mut ty = if path.first()?.0 == PathOp::Slash { owner.tree().root() } else { owner };
+    for (i, (op, name)) in path.iter().enumerate() {
+        if let Some(kind) = proc_kind(name) {
+            return match &path[i + 1..] {
+                [] => Some(slash_path(ty, &[name])),
+                [(_, proc)] if *op == PathOp::Dot => {
+                    let declaring = path_parents(ty).find(|ty| declared_kind(*ty, proc) == Some(kind))?;
+                    Some(slash_path(declaring, &[name, proc]))
+                }
+                [(_, proc)] if declared_kind(ty, proc) == Some(kind) => Some(slash_path(ty, &[name, proc])),
+                _ => None,
+            };
+        }
+        let last = i + 1 == path.len();
+        match find_type_or_proc(ty, *op, name, i == 0) {
+            Some((found, false)) => ty = found,
+            Some((found, true)) if last => return Some(slash_path(found, &["proc", name])),
+            _ => return None,
+        }
+    }
+    (!ty.is_root()).then(|| slash_path(ty, &[]))
+}
+
+/// The child type `name`, or with `true` the type whose own proc has that name.
+fn find_type_or_proc<'a>(from: TypeRef<'a>, op: PathOp, name: &str, first: bool) -> Option<(TypeRef<'a>, bool)> {
+    let here = |ty: TypeRef<'a>, declared: bool| {
+        // Global procs are only visible from global code.
+        let proc = has_own_proc(ty, name, declared) && (!ty.is_root() || from.is_root());
+        let child = ty.child(name).map(|child| (child, false));
+        let proc = proc.then_some((ty, true));
+        if op == PathOp::Dot && declared && declared_kind(ty, name).is_some() { proc.or(child) } else { child.or(proc) }
+    };
+    match op {
+        PathOp::Slash => here(from, false),
+        PathOp::Dot => path_parents(from).find_map(|ty| here(ty, first && ty == from)),
+        PathOp::Colon => here(from, true).or_else(|| from.children().find_map(|child| find_type_or_proc(child, op, name, first))),
+    }
+}
+
+fn path_parents(ty: TypeRef<'_>) -> impl Iterator<Item = TypeRef<'_>> {
+    std::iter::successors(Some(ty), |ty| ty.parent_path())
+}
+
+/// Whether the code of `ty` overrides the proc, or if `declared` also whether it declares it.
+fn has_own_proc(ty: TypeRef<'_>, name: &str, declared: bool) -> bool {
+    let Some(proc) = ty.procs.get(name) else { return false };
+    match declared_kind(ty, name) {
+        Some(kind) => proc.value.len() > 1 || declared && kind == ProcDeclKind::Proc,
+        // The definitions of the proc that is being resolved are taken out of the tree.
+        None => proc.value.is_empty() || proc.value.iter().any(|v| !v.location.is_builtins()),
+    }
+}
+
+fn declared_kind(ty: TypeRef<'_>, name: &str) -> Option<ProcDeclKind> {
+    let declaration = ty.procs.get(name)?.declaration.as_deref()?;
+    (!declaration.location.is_builtins()).then_some(declaration.kind)
+}
+
+fn slash_path(ty: TypeRef<'_>, tail: &[&str]) -> Box<[(PathOp, Ident)]> {
+    let types = ty.path.split('/').filter(|part| !part.is_empty());
+    types.chain(tail.iter().copied()).map(|part| (PathOp::Slash, part.to_owned())).collect()
+}
+
+fn resolve_prefabs_in_expr(scope: PathScope<'_>, expr: &mut Expression) {
     match expr {
         Expression::Base { term, follow } => {
             match &mut term.elem {
-                Term::Prefab(prefab) => resolve_prefab_path(tree, owner, prefab),
+                Term::Prefab(prefab) => resolve_prefab_path(scope, prefab, term.location),
                 Term::NewPrefab { prefab, args } => {
-                    resolve_prefab_path(tree, owner, prefab);
+                    resolve_prefab_path(scope, prefab, term.location);
                     if let Some(args) = args {
                         for arg in args.iter_mut() {
-                            resolve_prefabs_in_expr(tree, owner, arg);
+                            resolve_prefabs_in_expr(scope, arg);
                         }
                     }
                 }
                 Term::NewImplicit { args: Some(args) } | Term::NewMiniExpr { args: Some(args), .. } => {
                     for arg in args.iter_mut() {
-                        resolve_prefabs_in_expr(tree, owner, arg);
+                        resolve_prefabs_in_expr(scope, arg);
                     }
                 }
-                Term::Expr(inner) => resolve_prefabs_in_expr(tree, owner, inner),
+                Term::Expr(inner) => resolve_prefabs_in_expr(scope, inner),
                 Term::InterpString(_, parts) => {
                     for (part, _) in parts.iter_mut() {
                         if let Some(e) = part {
-                            resolve_prefabs_in_expr(tree, owner, e);
+                            resolve_prefabs_in_expr(scope, e);
                         }
                     }
                 }
@@ -1597,50 +1662,50 @@ fn resolve_prefabs_in_expr(tree: &ObjectTree, owner: NodeIndex, expr: &mut Expre
                 | Term::ParentCall(args)
                 | Term::List(args) => {
                     for arg in args.iter_mut() {
-                        resolve_prefabs_in_expr(tree, owner, arg);
+                        resolve_prefabs_in_expr(scope, arg);
                     }
                 }
                 Term::Pick(choices) => {
                     for (w, v) in choices.iter_mut() {
                         if let Some(w) = w {
-                            resolve_prefabs_in_expr(tree, owner, w);
+                            resolve_prefabs_in_expr(scope, w);
                         }
-                        resolve_prefabs_in_expr(tree, owner, v);
+                        resolve_prefabs_in_expr(scope, v);
                     }
                 }
                 Term::Input { args, in_list, .. } | Term::Locate { args, in_list } => {
                     for arg in args.iter_mut() {
-                        resolve_prefabs_in_expr(tree, owner, arg);
+                        resolve_prefabs_in_expr(scope, arg);
                     }
                     if let Some(e) = in_list {
-                        resolve_prefabs_in_expr(tree, owner, e);
+                        resolve_prefabs_in_expr(scope, e);
                     }
                 }
                 Term::DynamicCall(callee, args) => {
                     for a in callee.iter_mut() {
-                        resolve_prefabs_in_expr(tree, owner, a);
+                        resolve_prefabs_in_expr(scope, a);
                     }
                     for a in args.iter_mut() {
-                        resolve_prefabs_in_expr(tree, owner, a);
+                        resolve_prefabs_in_expr(scope, a);
                     }
                 }
                 Term::ExternalCall { library, function, args } => {
                     if let Some(lib) = library {
-                        resolve_prefabs_in_expr(tree, owner, lib);
+                        resolve_prefabs_in_expr(scope, lib);
                     }
-                    resolve_prefabs_in_expr(tree, owner, function);
+                    resolve_prefabs_in_expr(scope, function);
                     for a in args.iter_mut() {
-                        resolve_prefabs_in_expr(tree, owner, a);
+                        resolve_prefabs_in_expr(scope, a);
                     }
                 }
                 _ => {}
             }
             for f in follow.iter_mut() {
                 match &mut f.elem {
-                    Follow::Index(_, idx) => resolve_prefabs_in_expr(tree, owner, idx),
+                    Follow::Index(_, idx) => resolve_prefabs_in_expr(scope, idx),
                     Follow::Call(_, _, args) => {
                         for arg in args.iter_mut() {
-                            resolve_prefabs_in_expr(tree, owner, arg);
+                            resolve_prefabs_in_expr(scope, arg);
                         }
                     }
                     _ => {}
@@ -1648,145 +1713,142 @@ fn resolve_prefabs_in_expr(tree: &ObjectTree, owner: NodeIndex, expr: &mut Expre
             }
         }
         Expression::BinaryOp { lhs, rhs, .. } | Expression::AssignOp { lhs, rhs, .. } => {
-            resolve_prefabs_in_expr(tree, owner, lhs);
-            resolve_prefabs_in_expr(tree, owner, rhs);
+            resolve_prefabs_in_expr(scope, lhs);
+            resolve_prefabs_in_expr(scope, rhs);
         }
         Expression::TernaryOp { cond, if_, else_ } => {
-            resolve_prefabs_in_expr(tree, owner, cond);
-            resolve_prefabs_in_expr(tree, owner, if_);
-            resolve_prefabs_in_expr(tree, owner, else_);
+            resolve_prefabs_in_expr(scope, cond);
+            resolve_prefabs_in_expr(scope, if_);
+            resolve_prefabs_in_expr(scope, else_);
         }
     }
 }
 
 fn resolve_prefabs_in_block(
-    tree: &ObjectTree,
-    owner: NodeIndex,
+    scope: PathScope<'_>,
     block: &mut Block,
     names: &mut crate::body_store::Names,
     visited: &mut FastSet<usize>,
 ) {
     for stmt in block.iter_mut() {
-        resolve_prefabs_in_stmt(tree, owner, &mut stmt.elem, names, visited);
+        resolve_prefabs_in_stmt(scope, &mut stmt.elem, names, visited);
     }
 }
 
 fn resolve_prefabs_in_stmt(
-    tree: &ObjectTree,
-    owner: NodeIndex,
+    scope: PathScope<'_>,
     stmt: &mut crate::ast::Statement,
     names: &mut crate::body_store::Names,
     visited: &mut FastSet<usize>,
 ) {
     use crate::ast::{Case, Statement};
     fn rewrite_body(
-        tree: &ObjectTree,
-        owner: NodeIndex,
+        scope: PathScope<'_>,
         b: &crate::body_store::BodyExpr,
         names: &mut crate::body_store::Names,
         visited: &mut FastSet<usize>,
     ) {
-        b.rewrite_arena(names, visited, &mut |e| resolve_prefabs_in_expr(tree, owner, e));
+        b.rewrite_arena(names, visited, &mut |e| resolve_prefabs_in_expr(scope, e));
     }
     match stmt {
         Statement::Expr(b) | Statement::Throw(b) | Statement::Del(b) => {
-            rewrite_body(tree, owner, b, names, visited);
+            rewrite_body(scope, b, names, visited);
         }
         Statement::Return(Some(b)) | Statement::Crash(Some(b)) => {
-            rewrite_body(tree, owner, b, names, visited);
+            rewrite_body(scope, b, names, visited);
         }
         Statement::While { condition, block } => {
-            rewrite_body(tree, owner, condition, names, visited);
-            resolve_prefabs_in_block(tree, owner, block, names, visited);
+            rewrite_body(scope, condition, names, visited);
+            resolve_prefabs_in_block(scope, block, names, visited);
         }
         Statement::DoWhile { block, condition } => {
-            resolve_prefabs_in_block(tree, owner, block, names, visited);
-            rewrite_body(tree, owner, &condition.elem, names, visited);
+            resolve_prefabs_in_block(scope, block, names, visited);
+            rewrite_body(scope, &condition.elem, names, visited);
         }
         Statement::If { arms, else_arm } => {
             for (cond, block) in arms.iter_mut() {
-                rewrite_body(tree, owner, &cond.elem, names, visited);
-                resolve_prefabs_in_block(tree, owner, block, names, visited);
+                rewrite_body(scope, &cond.elem, names, visited);
+                resolve_prefabs_in_block(scope, block, names, visited);
             }
             if let Some(block) = else_arm {
-                resolve_prefabs_in_block(tree, owner, block, names, visited);
+                resolve_prefabs_in_block(scope, block, names, visited);
             }
         }
         Statement::ForInfinite { block } | Statement::Label { block, .. } => {
-            resolve_prefabs_in_block(tree, owner, block, names, visited);
+            resolve_prefabs_in_block(scope, block, names, visited);
         }
         Statement::ForLoop { init, test, inc, block } => {
             if let Some(init) = init {
-                resolve_prefabs_in_stmt(tree, owner, init, names, visited);
+                resolve_prefabs_in_stmt(scope, init, names, visited);
             }
             if let Some(test) = test {
-                resolve_prefabs_in_expr(tree, owner, test);
+                resolve_prefabs_in_expr(scope, test);
             }
             if let Some(inc) = inc {
-                resolve_prefabs_in_stmt(tree, owner, inc, names, visited);
+                resolve_prefabs_in_stmt(scope, inc, names, visited);
             }
-            resolve_prefabs_in_block(tree, owner, block, names, visited);
+            resolve_prefabs_in_block(scope, block, names, visited);
         }
         Statement::ForList(fl) => {
             if let Some(expr) = &mut fl.in_list {
-                resolve_prefabs_in_expr(tree, owner, expr);
+                resolve_prefabs_in_expr(scope, expr);
             }
-            resolve_prefabs_in_block(tree, owner, &mut fl.block, names, visited);
+            resolve_prefabs_in_block(scope, &mut fl.block, names, visited);
         }
         Statement::ForKeyValue(fkv) => {
             if let Some(expr) = &mut fkv.in_list {
-                resolve_prefabs_in_expr(tree, owner, expr);
+                resolve_prefabs_in_expr(scope, expr);
             }
-            resolve_prefabs_in_block(tree, owner, &mut fkv.block, names, visited);
+            resolve_prefabs_in_block(scope, &mut fkv.block, names, visited);
         }
         Statement::ForRange(fr) => {
-            rewrite_body(tree, owner, &fr.start, names, visited);
-            rewrite_body(tree, owner, &fr.end, names, visited);
+            rewrite_body(scope, &fr.start, names, visited);
+            rewrite_body(scope, &fr.end, names, visited);
             if let Some(step) = &fr.step {
-                rewrite_body(tree, owner, step, names, visited);
+                rewrite_body(scope, step, names, visited);
             }
-            resolve_prefabs_in_block(tree, owner, &mut fr.block, names, visited);
+            resolve_prefabs_in_block(scope, &mut fr.block, names, visited);
         }
         Statement::Var(v) => {
             if let Some(expr) = &mut v.value {
-                resolve_prefabs_in_expr(tree, owner, expr);
+                resolve_prefabs_in_expr(scope, expr);
             }
         }
         Statement::Vars(vs) => {
             for v in vs.iter_mut() {
                 if let Some(expr) = &mut v.value {
-                    resolve_prefabs_in_expr(tree, owner, expr);
+                    resolve_prefabs_in_expr(scope, expr);
                 }
             }
         }
-        Statement::Setting { value, .. } => resolve_prefabs_in_expr(tree, owner, value),
+        Statement::Setting { value, .. } => resolve_prefabs_in_expr(scope, value),
         Statement::Spawn { delay, block } => {
             if let Some(d) = delay {
-                rewrite_body(tree, owner, d, names, visited);
+                rewrite_body(scope, d, names, visited);
             }
-            resolve_prefabs_in_block(tree, owner, block, names, visited);
+            resolve_prefabs_in_block(scope, block, names, visited);
         }
         Statement::Switch { input, cases, default } => {
-            resolve_prefabs_in_expr(tree, owner, input);
+            resolve_prefabs_in_expr(scope, input);
             for (case_vals, block) in cases.iter_mut() {
                 for c in case_vals.elem.iter() {
                     match c {
-                        Case::Exact(b) => rewrite_body(tree, owner, b, names, visited),
+                        Case::Exact(b) => rewrite_body(scope, b, names, visited),
                         Case::Range(a, b) => {
-                            rewrite_body(tree, owner, a, names, visited);
-                            rewrite_body(tree, owner, b, names, visited);
+                            rewrite_body(scope, a, names, visited);
+                            rewrite_body(scope, b, names, visited);
                         }
                     }
                 }
-                resolve_prefabs_in_block(tree, owner, block, names, visited);
+                resolve_prefabs_in_block(scope, block, names, visited);
             }
             if let Some(block) = default {
-                resolve_prefabs_in_block(tree, owner, block, names, visited);
+                resolve_prefabs_in_block(scope, block, names, visited);
             }
         }
         Statement::TryCatch { try_block, catch_block, .. } => {
-            resolve_prefabs_in_block(tree, owner, try_block, names, visited);
-            resolve_prefabs_in_block(tree, owner, catch_block, names, visited);
+            resolve_prefabs_in_block(scope, try_block, names, visited);
+            resolve_prefabs_in_block(scope, catch_block, names, visited);
         }
         Statement::Return(None)
         | Statement::Crash(None)
