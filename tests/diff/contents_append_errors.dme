@@ -1,0 +1,79 @@
+// contents takes only what can be in there and stops at the first item that can not.
+/world
+	maxx = 2
+	maxy = 1
+	maxz = 1
+
+/obj/box
+/obj/item
+/datum/d
+
+/area/other
+
+/turf/Enter(atom/movable/O)
+	var/list/keep = list()
+	for(var/i in 1 to 200)
+		keep += list(new /datum/d)
+	return 1
+
+/proc/make(n)
+	. = list()
+	for(var/i in 1 to n)
+		. += new /obj/item
+
+/proc/names(list/L)
+	. = list()
+	for(var/atom/A in L)
+		. += A.name
+	return "\[[jointext(., " ")]\]"
+
+/proc/edit(op, atom/A, V)
+	switch(op)
+		if("+=") A.contents += V
+		if("|=") A.contents |= V
+		if("^=") A.contents ^= V
+		if("-=") A.contents -= V
+		if("&=") A.contents &= V
+		if("Add") A.contents.Add(V)
+		if("=") A.contents = V
+
+/proc/value(k, obj/I, obj/J)
+	switch(k)
+		if("number") return 5
+		if("null") return null
+		if("text") return "a"
+		if("path") return /obj/item
+		if("datum") return new /datum/d
+		if("turf") return locate(2, 1, 1)
+		if("image") return image(null)
+		if("empty") return list()
+		if("item") return I
+		if("inside") return J
+		if("inside, item") return list(J, I)
+		if("item, number") return list(I, 5)
+		if("number, item") return list(5, I)
+		if("nested") return list(list(I))
+
+/world/New()
+	for(var/op in list("+=", "|=", "^=", "Add", "=", "-=", "&="))
+		for(var/k in list("number", "null", "text", "path", "datum", "turf", "image", "empty", "item", "inside", "inside, item", "item, number", "number, item", "nested"))
+			if(op == "=" && k == "turf")
+				continue
+			var/obj/box/B = new
+			var/obj/item/I = new
+			I.name = "I"
+			var/obj/item/J = new(B)
+			J.name = "J"
+			var/result = "ok"
+			try
+				edit(op, B, value(k, I, J))
+			catch(var/exception/e)
+				result = e.name
+			world.log << "[op] [k]: [result] [names(B.contents)] [I.loc == B] [J.loc == B]"
+	var/area/other/R = new
+	R.contents += locate(1, 1, 1)
+	R.contents += make(5)
+	R.contents ^= make(5)
+	R.contents.Add(make(5))
+	world.log << "area [R.contents.len]"
+	del world

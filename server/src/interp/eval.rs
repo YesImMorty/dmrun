@@ -737,14 +737,21 @@ impl Vm {
                 };
                 match op {
                     AssignOp::AddAssign | AssignOp::BitOrAssign => {
-                        for it in &items {
-                            self.contents_add(owner, it)?;
-                        }
+                        self.contents_add_all(owner, &items)?;
                     }
                     AssignOp::SubAssign => {
                         for it in &items {
                             self.contents_remove(owner, it);
                         }
+                    }
+                    AssignOp::BitXorAssign => {
+                        let current = self.atom_contents(owner);
+                        let (inside, missing): (Vec<Value>, Vec<Value>) =
+                            items.into_iter().partition(|v| v.as_ref().is_some_and(|id| current.contains(&id)));
+                        for it in &inside {
+                            self.contents_remove(owner, it);
+                        }
+                        self.contents_add_all(owner, &missing)?;
                     }
                     AssignOp::BitAndAssign => {
                         let keep: crate::fast::HashSet<ObjId> = items.iter().filter_map(|v| v.as_ref()).collect();

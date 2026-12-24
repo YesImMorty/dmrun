@@ -227,9 +227,7 @@ impl Vm {
                             Value::List(o) => self.list_items_vec(o),
                             v => vec![v.clone()],
                         };
-                        for it in &items {
-                            self.contents_add(owner, it)?;
-                        }
+                        self.contents_add_all(owner, &items)?;
                     }
                     Value::Null
                 }
