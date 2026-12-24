@@ -1,0 +1,147 @@
+// An error in a spawned block is reported like one in a proc: world/Error() when it is defined, else world.log
+/var/handled = 0
+
+/world/Error(exception/e)
+	if(handled)
+		world.log << "handler [istype(e) ? e.name : e]"
+		if(handled == 2)
+			CRASH("in the handler")
+	else
+		..()
+
+// BYOND leaves out usr, src and the call stack after 19 errors
+/proc/fail()
+	CRASH("in a proc")
+
+/proc/zero()
+	var/datum/d
+	spawn(0)
+		world.log << "zero"
+		world.log << d.tag
+		world.log << "not here"
+	spawn
+		CRASH("bare spawn")
+	world.log << "zero went on"
+
+/proc/negative()
+	. = 1
+	var/datum/d
+	spawn(-1)
+		. = 2
+		world.log << "negative"
+		world.log << d.tag
+		world.log << "not here"
+	world.log << "negative went on [.]"
+
+/proc/nested()
+	spawn(0)
+		spawn(0)
+			CRASH("inner zero")
+		spawn(-1)
+			CRASH("inner negative")
+		world.log << "outer block went on"
+		CRASH("outer block")
+
+/proc/slept()
+	spawn(0)
+		sleep(1)
+		CRASH("zero after a sleep")
+	spawn(-1)
+		sleep(1)
+		CRASH("negative after a sleep")
+	spawn(1)
+		CRASH("late")
+
+/proc/thrown()
+	spawn(0)
+		throw new /exception("an exception")
+	spawn(0)
+		throw 5
+	spawn(-1)
+		throw "text"
+	world.log << "thrown went on"
+
+/proc/callee()
+	spawn(0)
+		fail()
+		world.log << "block went on"
+	spawn(-1)
+		fail()
+		world.log << "block went on"
+
+/proc/loop()
+	for(var/i in 1 to 2)
+		spawn(-1)
+			CRASH("negative [i]")
+		spawn(i)
+			CRASH("later [i]")
+
+/proc/tried()
+	spawn(0)
+		try
+			CRASH("tried")
+		catch(var/exception/e)
+			world.log << "caught [e.name]"
+		CRASH("after try")
+
+// While a caller has an open `try`, only world/Error() hears of an error in a spawn(-1) block
+/proc/quiet()
+	spawn(-1)
+		fail()
+		world.log << "block went on"
+		spawn(-1)
+			throw 5
+		new /obj/broken
+		CRASH("quiet")
+	world.log << "proc went on"
+
+/obj/broken/New()
+	CRASH("in New")
+
+/proc/detached()
+	set waitfor = 0
+	quiet()
+
+/proc/wakes()
+	spawn(-1)
+		sleep(1)
+		CRASH("negative after a sleep")
+	spawn(0)
+		CRASH("zero")
+
+/proc/try_around()
+	try
+		quiet()
+		detached()
+		if(handled == 1)
+			wakes()
+		world.log << "end of try"
+	catch
+		world.log << "not here"
+
+/datum/owner/proc/method()
+	spawn(0)
+		CRASH("method")
+	spawn(1)
+		del(src)
+		world.log << "not here"
+
+/proc/method()
+	var/datum/owner/O = new
+	O.method()
+	sleep(2)
+	world.log << "owner [isnull(O)]"
+
+/world/New()
+	for(handled in list(0, 1))
+		for(var/p in list(/proc/zero, /proc/negative, /proc/nested, /proc/slept, /proc/thrown, /proc/callee, /proc/loop, /proc/tried, /proc/method))
+			if(!handled && p == /proc/method)
+				continue
+			world.log << "[p] [handled]"
+			call(p)()
+			sleep(5)
+	for(handled in list(1, 2))
+		world.log << "try around [handled]"
+		try_around()
+		sleep(5)
+	del(world)

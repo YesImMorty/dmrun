@@ -100,23 +100,15 @@ impl Vm {
         }
         let frame_guard = LiveFrameGuard::register(self, frame);
         self.depth += 1;
+        let caller = frame.proc.map_or((self.tree.root().index(), ""), |(ty, _, name)| (ty, name));
+        self.call_stack.push(caller);
         let result = self.exec_block(frame, block);
+        self.call_stack.pop();
         self.depth -= 1;
         frame_guard.unregister();
         match result {
             Ok(_) => Ok(Value::Null),
-            Err(mut e) if e.abort_fiber && self.try_depth == 0 => {
-                if !e.reported {
-                    e.reported = true;
-                    let (ty, pname) = frame
-                        .proc
-                        .map(|(t, _, n)| (t, n))
-                        .unwrap_or((self.tree.root().index(), ""));
-                    self.runtime_error(&e, ty, pname, &frame.src, &frame.usr);
-                }
-                Ok(Value::Null)
-            }
-            Err(e) => Err(e),
+            Err(e) => self.end_failed_spawn(frame, e),
         }
     }
 
@@ -550,10 +542,10 @@ impl Vm {
                     // A negative-delay spawn starts immediately and runs until it sleeps.
                     let mut frame = f.fork(true);
                     let source_frame = f.id;
-                    if let Some(Err(e)) = self.run_task(move |vm| {
+                    if let Some(Err(e)) = self.outside_try(|vm| vm.run_task(move |vm| {
                         vm.rebase_spawn_frame(source_frame, frame.id);
                         vm.exec_spawned(&mut frame, block)
-                    }) {
+                    })) {
                         self.report(&e);
                     }
                     if self.frame_src_deleted(f) { return Ok(Flow::Return); }
@@ -609,7 +601,9 @@ impl Vm {
             }
             Statement::TryCatch { try_block, catch_params, catch_block } => {
                 self.try_depth += 1;
+                let outer_try = std::mem::replace(&mut f.in_try, true);
                 let r = self.exec_block(f, try_block);
+                f.in_try = outer_try;
                 self.try_depth -= 1;
                 match r {
                     Ok(fl) => return Ok(fl),

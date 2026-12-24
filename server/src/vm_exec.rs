@@ -61,6 +61,7 @@ struct ActiveTry {
     range_depth: usize,
     switch_depth: usize,
     interp_depth: usize,
+    in_try: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -646,27 +647,16 @@ impl Vm {
         let blk = &cp.spawns[spawn_idx as usize];
         let frame_guard = crate::interp::LiveFrameGuard::register(self, f);
         self.depth += 1;
+        let caller = f.proc.map_or((self.tree.root().index(), ""), |(ty, _, name)| (ty, name));
+        self.call_stack.push(caller);
         let res = self.exec_cblock(f, cp, blk);
+        self.call_stack.pop();
         self.depth -= 1;
         frame_guard.unregister();
-        if let Err(mut e) = res {
-            if e.deleted_src_return {
-                return Ok(Value::Null);
-            }
-            if e.abort_fiber && self.try_depth == 0 {
-                if !e.reported {
-                    e.reported = true;
-                    let (ty, pname) = f
-                        .proc
-                        .map(|(t, _, n)| (t, n))
-                        .unwrap_or((self.tree.root().index(), ""));
-                    self.runtime_error(&e, ty, pname, &f.src, &f.usr);
-                }
-                return Ok(Value::Null);
-            }
-            return Err(e);
+        match res {
+            Ok(()) => Ok(Value::Null),
+            Err(e) => self.end_failed_spawn(f, e),
         }
-        Ok(Value::Null)
     }
 
     fn exec_cblock(&mut self, f: &mut Frame, cp: &Rc<CProc>, blk: &CBlock) -> RtResult<()> {
@@ -2376,12 +2366,14 @@ impl Vm {
                             range_depth: extra.ranges.len(),
                             switch_depth: extra.switch_vals.len(),
                             interp_depth: extra.interp_marks.len(),
+                            in_try: std::mem::replace(&mut f.in_try, true),
                         });
                         self.try_depth += 1;
                     }
                     Op::LeaveTry => {
                         let extra = lease.get();
-                        if extra.try_stack.pop().is_some() {
+                        if let Some(left) = extra.try_stack.pop() {
+                            f.in_try = left.in_try;
                             self.try_depth = entry_try_depth + extra.try_stack.len();
                         }
                     }
@@ -3300,6 +3292,7 @@ impl Vm {
                         extra.places.truncate(handler.place_depth);
                         extra.implied_types.truncate(handler.implied_depth);
                         f.implied = handler.implied;
+                        f.in_try = handler.in_try;
                         extra.ranges.truncate(handler.range_depth);
                         if extra.iters.len() > handler.iter_depth
                             || extra.switch_vals.len() > handler.switch_depth
