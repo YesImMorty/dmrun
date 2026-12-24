@@ -57,7 +57,8 @@ impl<'a> RegexSubject<'a> {
 
 impl Vm {
     pub fn make_regex(&mut self, pattern: &str, flags: &str) -> RtResult<Value> {
-        let r = self.new_builtin("/regex", &[("name", Value::str(pattern)), ("flags", Value::str(flags))])?;
+        let flags_val = if flags.is_empty() { Value::Null } else { Value::str(flags) };
+        let r = self.new_builtin("/regex", &[("name", Value::str(pattern)), ("flags", flags_val)])?;
         self.compile_regex(r.as_ref().unwrap(), pattern, flags)?;
         Ok(r)
     }
@@ -178,19 +179,39 @@ impl Vm {
             let replacement_start = out.len();
             match rep {
                 Value::ProcRef(pr) => {
-                    let args = (0..c.len()).map(|i| (None, group(i)
+                    let args: Vec<(Option<String>, Value)> = (0..c.len()).map(|i| (None, group(i)
                         .map(|g| Value::Text(Text::from_dm_bytes(g))).unwrap_or(Value::Null))).collect();
                     let pr = pr.clone();
-                    let mut f = Frame::new(Value::Null, usr.clone());
-                    let r = if pr.global {
-                        self.call_global_procref(&mut f, Value::Null, &pr, args)?
-                    } else if let Some(owner) = pr.ty {
-                        let Some((ty, idx)) = self.resolve_procref_target(owner, &pr.name, pr.idx) else {
+                    if let Some(owner) = pr.ty.filter(|_| !pr.global) {
+                        if self.resolve_procref_target(owner, &pr.name, pr.idx).is_none() {
                             return err(format!("undefined proc {}.{}()", self.type_path(owner), pr.name));
-                        };
-                        self.invoke(ty, idx, &pr.name, Value::Null, usr.clone(), args)?
-                    } else {
-                        self.call_global_pub(&mut f, &pr.name, args)?
+                        }
+                    }
+                    let silent = self.try_depth > 0;
+                    let cb_usr = usr.clone();
+                    let result = self.run_task(move |vm| {
+                        vm.try_depth = usize::from(silent);
+                        vm.export_dot_next = true;
+                        let mut f = Frame::new(Value::Null, cb_usr.clone());
+                        if pr.global {
+                            vm.call_global_procref(&mut f, Value::Null, &pr, args)
+                        } else if let Some(owner) = pr.ty {
+                            let Some((ty, idx)) = vm.resolve_procref_target(owner, &pr.name, pr.idx) else {
+                                return err(format!("undefined proc {}.{}()", vm.type_path(owner), pr.name));
+                            };
+                            vm.invoke(ty, idx, &pr.name, Value::Null, cb_usr, args)
+                        } else {
+                            vm.call_global_pub(&mut f, &pr.name, args)
+                        }
+                    });
+                    self.export_dot_next = false;
+                    let r = match result {
+                        Some(res) => res?,
+                        None => {
+                            let dot = self.suspend_dot.take().unwrap_or(Value::Null);
+                            self.gc_release(&dot);
+                            dot
+                        }
                     };
                     out.extend_from_slice(self.flat(&r).as_bytes());
                 }
@@ -273,7 +294,7 @@ impl Vm {
         let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
         Ok(Some(match name {
             "regex" => {
-                if let Some(id) = self.regex_id(&arg(a, 0)) {
+                if let Some(id) = a.first().and_then(|v| self.regex_id(v)) {
                     // regex(existing) copies it
                     let (pat, flags) = {
                         let o = self.obj(id).unwrap();
@@ -282,6 +303,12 @@ impl Vm {
                     let (p, fl) = (self.flat(&pat).to_string(), self.flat(&flags).to_string());
                     self.make_regex(&p, &fl)?
                 } else {
+                    if a.is_empty() {
+                        return Ok(Some(Value::Null));
+                    }
+                    if matches!(a.first(), Some(Value::Null)) {
+                        return err("Invalid regex");
+                    }
                     let (p, fl) = (s(self, 0).to_string(), s(self, 1).to_string());
                     self.make_regex(&p, &fl)?
                 }
@@ -296,10 +323,21 @@ impl Vm {
     pub(crate) fn regex_method(&mut self, ty_path: &str, id: ObjId, name: &str, args: &[Value], usr: Value) -> RtResult<Option<Value>> {
         Ok(Some(match (ty_path, name) {
             ("/regex", "New") => {
-                let (p, fl) = (self.flat(&arg(args, 0)).to_string(), self.flat(&arg(args, 1)).to_string());
+                if matches!(args.first(), None | Some(Value::Null)) {
+                    return err("Invalid regex");
+                }
+                let (p, fl) = if let Some(other_id) = args.first().and_then(|v| self.regex_id(v)) {
+                    let (pat, flags) = {
+                        let o = self.obj(other_id).unwrap();
+                        (o.vars.get_sym(sym::NAME).cloned().unwrap_or(Value::Null), o.vars.get_sym(sym::FLAGS).cloned().unwrap_or(Value::Null))
+                    };
+                    (self.flat(&pat).to_string(), self.flat(&flags).to_string())
+                } else {
+                    (self.flat(&arg(args, 0)).to_string(), self.flat(&arg(args, 1)).to_string())
+                };
                 let o = self.obj_mut(id).unwrap();
                 o.vars.insert_sym(sym::NAME, Value::str(&p));
-                o.vars.insert_sym(sym::FLAGS, Value::str(&fl));
+                o.vars.insert_sym(sym::FLAGS, if fl.is_empty() { Value::Null } else { Value::str(&fl) });
                 self.compile_regex(id, &p, &fl)?;
                 Value::Null
             }
@@ -546,4 +584,64 @@ mod tests {
         assert_eq!(first("[^a]+", true, "ab\ncd").as_deref(), Some("b"));
         assert_eq!(first(r"b[\n]c", true, "ab\ncd").as_deref(), Some("b\nc"));
     }
+
+    #[test]
+    fn regex_empty_ctor_errors_and_sleeping_callback_detaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("regex_parity.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/proc/sleepy_cb(m)
+	. = "NOW"
+	sleep(1)
+	return "LATER"
+
+/world
+	sleep_offline = 0
+
+/world/New()
+	try
+		var/regex/r0 = new()
+		world.log << "NEW0:[r0]"
+	catch(var/exception/e1)
+		world.log << "NEW0:ERR:[e1.name]"
+	try
+		var/regex/r1 = regex(null)
+		world.log << "RXNULL:[r1]"
+	catch(var/exception/e2)
+		world.log << "RXNULL:ERR:[e2.name]"
+	var/regex/r2 = regex()
+	var/regex/r3 = regex("a", "g")
+	var/regex/r4 = regex("a")
+	world.log << "EMPTY:[isnull(r2)]|[isnull(r4.flags)]|[r3.Replace("aba", /proc/sleepy_cb)]"
+	del(world)
+"#,
+        )
+        .unwrap();
+        for vm_enabled in [true, false] {
+            let res = crate::run_headless_case(
+                &dme,
+                &crate::HeadlessConfig {
+                    vm_enabled,
+                    gc_verify: true,
+                    max_ticks: 10,
+                    trusted: true,
+                    lenient: false,
+                    ..crate::HeadlessConfig::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                res.world_log,
+                vec![
+                    "NEW0:ERR:Invalid regex",
+                    "RXNULL:ERR:Invalid regex",
+                    "EMPTY:1|1|NOWbNOW",
+                ],
+                "vm_enabled={vm_enabled}"
+            );
+        }
+    }
+
 }

@@ -377,18 +377,57 @@ impl Vm {
         Ok(self.load_resource_marker(&entries))
     }
 
-    pub(crate) fn ext_types(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
-        let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
-        Ok(Some(match name {
-            "hascall" => {
-                let name = s(self, 1);
-                let ty = match arg(a, 0) {
-                    Value::Ref(id) => self.reflected_type(id),
-                    Value::List(l) => Some(self.list_type(&l)),
-                    _ => None,
-                };
-                Value::bool(ty.is_some_and(|ty| self.find_proc(ty, &name).is_some()))
+    #[inline]
+    pub(crate) fn native_hascall(&self, a: &[Value]) -> Value {
+        let ty = match a.first() {
+            Some(Value::Ref(id)) => self.reflected_type(*id),
+            Some(Value::List(l)) => Some(self.list_type(l)),
+            _ => None,
+        };
+        let Some(ty) = ty else { return Value::bool(false) };
+        let proc_name = match a.get(1) {
+            Some(Value::Text(t)) => std::borrow::Cow::Borrowed(t.as_str()),
+            Some(v) => std::borrow::Cow::Owned(self.flat(v).to_string()),
+            None => std::borrow::Cow::Borrowed(""),
+        };
+        Value::bool(self.find_proc(ty, &proc_name).is_some())
+    }
+
+    #[inline]
+    pub(crate) fn native_refcount(&mut self, a: &[Value]) -> Value {
+        match a.first() {
+            Some(Value::Ref(id)) if self.gc_eligible(*id) => {
+                let count = self.reference_count(*id);
+                if count == 0 {
+                    self.gc_queue_candidate(*id);
+                }
+                Value::Num(count as f32)
             }
+            Some(Value::List(l)) => {
+                let target = self.resolve_args_list(l);
+                let list = target.as_ref().unwrap_or(l);
+                let count_stack = |stack: &crate::gc::RootStack| -> usize {
+                    stack
+                        .values
+                        .iter()
+                        .chain(stack.expression.iter())
+                        .filter(|v| matches!(v, Value::List(r) if std::rc::Rc::ptr_eq(r, list)))
+                        .count()
+                };
+                let rooted = count_stack(&self.gc_roots)
+                    + count_stack(&self.active_roots)
+                    + self.gc_task_roots.values().map(count_stack).sum::<usize>();
+                let extra = 1 + usize::from(target.is_some()) + rooted;
+                let count = std::rc::Rc::strong_count(list).saturating_sub(extra);
+                Value::Num(count as f32)
+            }
+            _ => Value::Num(0.0),
+        }
+    }
+
+    pub(crate) fn ext_types(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
+        Ok(Some(match name {
+            "hascall" => self.native_hascall(a),
             _ => return Ok(None),
         }))
     }
@@ -398,8 +437,8 @@ impl Vm {
             "astype" => {
                 // astype(x, type), or astype(x) with the type of the var it is assigned to.
                 let v = arg(a, 0);
-                let ty = match arg(a, 1) {
-                    Value::Path(t) => Some(t),
+                let ty = match a.get(1) {
+                    Some(Value::Path(t)) => Some(*t),
                     _ if a.len() < 2 => f.implied,
                     _ => None,
                 };
@@ -412,16 +451,7 @@ impl Vm {
                 seed(num(a, 0, 1.0) as u64);
                 Value::Null
             }
-            "refcount" => match arg(a, 0) {
-                Value::Ref(id) if self.gc_eligible(id) => {
-                    let count = self.reference_count(id);
-                    if count == 0 {
-                        self.gc_queue_candidate(id);
-                    }
-                    Value::Num(count as f32)
-                }
-                _ => Value::Num(0.0),
-            },
+            "refcount" => self.native_refcount(a),
             _ => return Ok(None),
         }))
     }
@@ -508,4 +538,45 @@ impl Vm {
         crate::exit_world(0, None)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{run_headless_case, HeadlessConfig};
+
+    #[test]
+    fn refcount_tracks_lists_and_alists() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("refcount_parity.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world/New()
+	var/datum/D = new()
+	var/_rc_d = refcount(D)
+	var/list/L = list(1, 2)
+	var/alist/AL = alist("k" = 1)
+	world.log << "[refcount(L) >= 1] [refcount(AL) >= 1]"
+	var/list/L2 = L
+	world.log << "[refcount(L) > 1] [refcount(L2) == refcount(L)]"
+	del(world)
+"#,
+        )
+        .unwrap();
+        for vm_enabled in [true, false] {
+            let res = run_headless_case(
+                &dme,
+                &HeadlessConfig {
+                    vm_enabled,
+                    gc_verify: true,
+                    max_ticks: 10,
+                    trusted: true,
+                    lenient: false,
+                    ..HeadlessConfig::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res.world_log, vec!["1 1", "1 1"], "vm_enabled={vm_enabled}");
+        }
+    }
 }

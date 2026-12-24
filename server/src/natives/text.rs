@@ -22,6 +22,43 @@ fn text_only(value: &Value) -> &str {
     }
 }
 
+#[inline]
+fn indexed_text_only(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::Text(text) => text.indexed_text(),
+        _ => Cow::Borrowed(""),
+    }
+}
+
+#[inline]
+fn restore_markers_if(s: &str, restore: bool) -> Value {
+    if !restore || !s.as_bytes().contains(&0) {
+        return Value::str(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            if let Some(&next) = bytes.get(i + 1) {
+                if next == 0x15 {
+                    out.push(text::PROPER);
+                    i += 2;
+                    continue;
+                } else if next == 0x16 {
+                    out.push(text::IMPROPER);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        let c = s[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    Value::str(&out)
+}
+
 // Valid 0xff formatting pairs still use the one-byte-per-position
 // path. A lone escape or a multibyte character selects the UTF-8 path.
 fn needs_char_offsets(input: &str) -> bool {
@@ -100,7 +137,7 @@ fn span_text(hay: &str, needles: &str, start: f32, chars: bool, matching: bool) 
     if chars { hay[..hay.ceil_char_boundary(bytes)].chars().count() } else { bytes }
 }
 
-fn splice_text(hay: &str, start: f32, end: f32, insert: &str, chars: bool) -> RtResult<Value> {
+fn splice_text(hay: &str, start: f32, end: f32, insert: &str, chars: bool, restore_markers: bool) -> RtResult<Value> {
     let chars = chars && !hay.is_ascii();
     let len = if chars { hay.chars().count() } else { hay.len() };
     let range = text_bounds(len, start, end);
@@ -116,7 +153,7 @@ fn splice_text(hay: &str, start: f32, end: f32, insert: &str, chars: bool) -> Rt
         }
     }
     if from == to && insert.is_empty() {
-        return Ok(Value::str(hay));
+        return Ok(restore_markers_if(hay, restore_markers));
     }
     let (from, to) = if chars {
         (char_offset(hay, from), char_offset(hay, to))
@@ -135,7 +172,7 @@ fn splice_text(hay: &str, start: f32, end: f32, insert: &str, chars: bool) -> Rt
         result.push('\u{fffd}');
     }
     result.push_str(&hay[right..]);
-    Ok(Value::str(&result))
+    Ok(restore_markers_if(&result, restore_markers))
 }
 
 fn number_exponent(text: &str) -> Option<(i32, usize)> {
@@ -220,12 +257,67 @@ fn copy_slice(s: &str, start: f32, end: f32, chars: bool) -> Cow<'_, str> {
     }
 }
 
+struct AsciiCaseMatches<'a> {
+    hay: &'a [u8],
+    tail: &'a [u8],
+    first_lo: u8,
+    first_hi: u8,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for AsciiCaseMatches<'a> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        let hay = self.hay;
+        let tail = self.tail;
+        let lo = self.first_lo;
+        let hi = self.first_hi;
+        let mut i = self.front;
+        let end = self.back;
+        while i < end {
+            let b = hay[i];
+            if (b == lo || b == hi) && hay[i + 1..i + 1 + tail.len()].eq_ignore_ascii_case(tail) {
+                self.front = i + 1;
+                return Some(i);
+            }
+            i += 1;
+        }
+        self.front = end;
+        None
+    }
+}
+
+impl<'a> DoubleEndedIterator for AsciiCaseMatches<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<usize> {
+        let hay = self.hay;
+        let tail = self.tail;
+        let lo = self.first_lo;
+        let hi = self.first_hi;
+        let start = self.front;
+        let mut i = self.back;
+        while i > start {
+            i -= 1;
+            let b = hay[i];
+            if (b == lo || b == hi) && hay[i + 1..i + 1 + tail.len()].eq_ignore_ascii_case(tail) {
+                self.back = i;
+                return Some(i);
+            }
+        }
+        self.back = start;
+        None
+    }
+}
+
+#[inline]
 fn ascii_case_matches<'a>(hay: &'a [u8], needle: &'a [u8]) -> impl DoubleEndedIterator<Item = usize> + 'a {
-    let first = needle[0].to_ascii_lowercase();
-    hay.windows(needle.len()).enumerate().filter_map(move |(index, candidate)| {
-        (candidate[0].to_ascii_lowercase() == first && candidate[1..].eq_ignore_ascii_case(&needle[1..]))
-            .then_some(index)
-    })
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let back = hay.len().saturating_sub(needle.len() - 1);
+    AsciiCaseMatches { hay, tail: &needle[1..], first_lo, first_hi, front: 0, back }
 }
 
 /// Match Unicode characters at their original UTF-8 offsets. Forward search
@@ -398,9 +490,152 @@ fn replace_text<'a>(
 }
 
 impl Vm {
+    pub(crate) fn native_findtext(&mut self, a: &[Value], chars: bool, case_sensitive: bool) -> RtResult<Value> {
+        if let Some(id) = a.get(1).and_then(|v| self.regex_id(v)) {
+            let hay = self.flat(a.first().unwrap_or(&Value::Null));
+            let start = match a.get(2) { Some(Value::Num(n)) => Some(*n), _ => None };
+            return self.regex_find_rc(id, &hay, start.or(Some(1.0)), num(a, 3, 0.0), chars);
+        }
+        let (Some(Value::Text(hay)), Some(Value::Text(needle))) = (a.first(), a.get(1)) else {
+            return Ok(Value::Num(0.0));
+        };
+        let hay = hay.indexed_text();
+        let needle = needle.indexed_text();
+        Ok(Value::Num(find_text(
+            &hay, &needle, num(a, 2, 1.0), num(a, 3, 0.0), chars, case_sensitive,
+        ) as f32))
+    }
+
+    pub(crate) fn native_copytext(&self, a: &[Value], chars: bool) -> Value {
+        let input = text_arg(self, a.first());
+        let indexed = input.indexed_text();
+        let had_markers = matches!(indexed, Cow::Owned(_));
+        let slice = copy_slice(&indexed, num(a, 1, 1.0), num(a, 2, 0.0), chars);
+        if !had_markers && !input.is_rich() && slice.len() == indexed.len() && matches!(slice, Cow::Borrowed(_)) {
+            Value::Text(input.into_owned())
+        } else {
+            restore_markers_if(&slice, had_markers)
+        }
+    }
+
+    pub(crate) fn native_replacetext(&mut self, f: &mut Frame, a: &[Value], chars: bool, case_sensitive: bool) -> RtResult<Value> {
+        if let Some(id) = a.get(1).and_then(|v| self.regex_id(v)) {
+            let start = match a.get(3) { Some(Value::Num(n)) => *n, _ => 1.0 };
+            let hay = a.first().cloned().unwrap_or(Value::Null);
+            let rep = a.get(2).cloned().unwrap_or(Value::Null);
+            return self.regex_replace(id, &hay, &rep, f.usr.clone(), start, num(a, 4, 0.0), chars);
+        }
+        let Some(Value::Text(input)) = a.first() else { return Ok(Value::Null) };
+        let hay = input.as_str();
+        let needle = a.get(1).map(text_only).unwrap_or_default();
+        let (start, end) = (num(a, 3, 1.0), num(a, 4, 0.0));
+        let result = if let Some(Value::ProcRef(callback)) = a.get(2) {
+            replace_text(hay, needle, |out, found, _| {
+                let value = self.text_callback(f, callback, found);
+                out.push_str(text_arg(self, Some(&value)).as_str());
+            }, start, end, chars, case_sensitive)
+        } else {
+            let replacement = text_arg(self, a.get(2));
+            replace_text(hay, needle, |out, found, adjust_case| {
+                push_replacement(out, found, replacement.as_str(), adjust_case);
+            }, start, end, chars, case_sensitive)
+        };
+        Ok(if !input.is_rich() && matches!(result, Cow::Borrowed(_)) { Value::Text(input.clone()) } else { Value::str(&result) })
+    }
+
+    pub(crate) fn native_jointext(&mut self, a: &[Value]) -> RtResult<Value> {
+        let l = match a.first() {
+            Some(Value::List(l)) => l.clone(),
+            Some(Value::Text(t)) => return Ok(Value::Text(t.clone())),
+            _ => return err("bad text or out of bounds"),
+        };
+        let glue = text_arg(self, a.get(1));
+        let start = if num(a, 2, 1.0) as i64 == 0 { 1.0 } else { num(a, 2, 1.0) };
+        let end = num(a, 3, 0.0);
+        // Attached contents lists use a snapshot; other lists can be borrowed.
+        let fast_or_owned: Result<Value, Vec<Value>> = {
+            let contents;
+            let backing;
+            let list;
+            let items = if l.borrow().contents_of().is_some() {
+                contents = self.list_items_vec(&l);
+                &contents[..]
+            } else {
+                backing = self.resolve_args_list(&l);
+                list = backing.as_ref().unwrap_or(&l).borrow();
+                &list.items
+            };
+            let range = text_bounds(items.len(), start, end);
+            let items = items.get(range).unwrap_or_default();
+            if items.iter().any(|v| self.overload(v, "operator\"\"")) {
+                Err(items.to_vec())
+            } else {
+                Ok(Value::Text(Text::join(items.iter().map(|v| self.to_text(v)), &glue)))
+            }
+        };
+        match fast_or_owned {
+            Ok(v) => Ok(v),
+            Err(owned) => {
+                let roots = crate::gc::TemporaryRoots::new(self);
+                for value in a.iter().filter(|v| v.is_gc()).cloned() {
+                    self.gc_push_root(value);
+                }
+                let mut rendered = Vec::with_capacity(owned.len());
+                for v in &owned {
+                    if let Value::Ref(id) = *v {
+                        if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                            if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
+                                let t = self.invoke(pt, idx, "operator\"\"", v.clone(), Value::Null, Vec::new())?;
+                                if let Value::Text(txt) = t {
+                                    rendered.push(txt);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    rendered.push(self.to_text(v));
+                }
+                drop(roots);
+                Ok(Value::Text(Text::join(rendered.into_iter(), &glue)))
+            }
+        }
+    }
+
+    pub(crate) fn native_splittext(&self, a: &[Value], chars: bool) -> Value {
+        if let Some(id) = a.get(1).and_then(|v| self.regex_id(v)) {
+            return Value::list(self.regex_split(id, a, chars));
+        }
+        let t = a.first().map(text_only).unwrap_or_default();
+        let d = a.get(1).map(text_only).unwrap_or_default();
+        if t.is_empty() {
+            return Value::list(Vec::new());
+        }
+        let Some((from, to, _)) = super::regex::split_bounds(t, a, chars && !t.is_ascii()) else {
+            return Value::list(Vec::new());
+        };
+        let bounds = from..to;
+        let delimiter = (num(a, 4, 0.0) >= 1.0).then(|| Value::str(d));
+        let mut parts = Vec::new();
+        let mut last = 0;
+        if d.is_empty() {
+            for (i, _) in t.char_indices().skip(1).filter(|(i, _)| *i > bounds.start).take_while(|(i, _)| *i <= bounds.end) {
+                parts.push(Value::str(&t[last..i]));
+                parts.extend(delimiter.clone());
+                last = i;
+            }
+        } else if let Some(tail) = t.get(bounds.start..) {
+            for (i, _) in tail.match_indices(d).take_while(|(i, _)| bounds.start + i <= bounds.end) {
+                let cut = bounds.start + i;
+                parts.push(Value::str(&t[last..cut]));
+                parts.extend(delimiter.clone());
+                last = cut + d.len();
+            }
+        }
+        parts.push(Value::str(&t[last..]));
+        Value::list(parts)
+    }
 
     pub(crate) fn global_text(&mut self, f: &mut Frame, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
-        let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
         Ok(Some(match name {
             "length" | "lentext" | "length_char" | "lentext_char" => match a.first().unwrap_or(&Value::Null) {
                 Value::Text(t) => {
@@ -417,63 +652,17 @@ impl Vm {
                 v if self.is_vector(v) => self.get_var(v, "len")?,
                 _ => Value::Num(0.0),
             },
-            "findtext" | "findtextEx" | "findtext_char" | "findtextEx_char" if self.regex_id(&arg(&a, 1)).is_some() => {
-                let id = self.regex_id(&arg(&a, 1)).unwrap();
-                let hay = s(self, 0);
-                let start = match a.get(2) { Some(Value::Num(n)) => Some(*n), _ => None };
-                self.regex_find_rc(id, &hay, start.or(Some(1.0)), num(&a, 3, 0.0), name.ends_with("_char"))?
-            }
-            "replacetext" | "replacetextEx" | "replacetext_char" | "replacetextEx_char" if self.regex_id(&arg(&a, 1)).is_some() => {
-                let id = self.regex_id(&arg(&a, 1)).unwrap();
-                // Same as regex.Replace(): only a "g" regex replaces every match.
-                let start = match a.get(3) { Some(Value::Num(n)) => *n, _ => 1.0 };
-                self.regex_replace(id, &arg(&a, 0), &arg(&a, 2), f.usr.clone(), start, num(&a, 4, 0.0), name.ends_with("_char"))?
-            }
-            "splittext" | "splittext_char" if self.regex_id(&arg(&a, 1)).is_some() => {
-                let id = self.regex_id(&arg(&a, 1)).unwrap();
-                Value::list(self.regex_split(id, a, name == "splittext_char"))
-            }
             "findtext" | "findtextEx" | "findtext_char" | "findtextEx_char" => {
-                let (Some(Value::Text(hay)), Some(Value::Text(needle))) = (a.first(), a.get(1)) else {
-                    return Ok(Some(Value::Num(0.0)));
-                };
-                Value::Num(find_text(
-                    hay.as_str(), needle.as_str(), num(a, 2, 1.0), num(a, 3, 0.0),
-                    name.ends_with("_char"), name.contains("Ex"),
-                ) as f32)
+                self.native_findtext(a, name.ends_with("_char"), name.contains("Ex"))?
             }
-            "copytext" | "copytext_char" => {
-                let input = text_arg(self, a.first());
-                let s = input.as_str();
-                let slice = copy_slice(s, num(a, 1, 1.0), num(a, 2, 0.0), name == "copytext_char");
-                if !input.is_rich() && slice.len() == s.len() && matches!(slice, Cow::Borrowed(_)) {
-                    Value::Text(input.into_owned())
-                } else {
-                    Value::str(&slice)
-                }
-            }
+            "copytext" | "copytext_char" => self.native_copytext(a, name == "copytext_char"),
             "uppertext" | "lowertext" => {
                 Value::Text(change_case(&text_arg(self, a.first()), name == "uppertext"))
             }
             "replacetext" | "replacetextEx" | "replacetext_char" | "replacetextEx_char" => {
-                let Some(Value::Text(input)) = a.first() else { return Ok(Some(Value::Null)) };
-                let hay = input.as_str();
-                let needle = a.get(1).map(text_only).unwrap_or_default();
-                let (start, end) = (num(a, 3, 1.0), num(a, 4, 0.0));
-                let (chars, case_sensitive) = (name.ends_with("_char"), name.contains("Ex"));
-                let result = if let Some(Value::ProcRef(callback)) = a.get(2) {
-                    replace_text(hay, needle, |out, found, _| {
-                        let value = self.text_callback(f, callback, found);
-                        out.push_str(text_arg(self, Some(&value)).as_str());
-                    }, start, end, chars, case_sensitive)
-                } else {
-                    let replacement = text_arg(self, a.get(2));
-                    replace_text(hay, needle, |out, found, adjust_case| {
-                        push_replacement(out, found, replacement.as_str(), adjust_case);
-                    }, start, end, chars, case_sensitive)
-                };
-                if !input.is_rich() && matches!(result, Cow::Borrowed(_)) { Value::Text(input.clone()) } else { Value::str(&result) }
+                self.native_replacetext(f, a, name.ends_with("_char"), name.contains("Ex"))?
             }
+            "splittext" | "splittext_char" => self.native_splittext(a, name == "splittext_char"),
             // num2text(n, digits = 6 significant, radix): with a radix, the integer
             // part in that base, zero-padded to `digits`.
             "num2text" => Value::str(&match (a.get(1), a.get(2)) {
@@ -509,13 +698,6 @@ impl Vm {
                     parse_text_number(text_only(v), radix).map_or(Value::Null, Value::Num)
                 }
             },
-            _ => return Ok(None),
-        }))
-    }
-
-    pub(crate) fn global_identity(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
-        Ok(Some(match name {
-            "text" => arg(&a, 0),
             _ => return Ok(None),
         }))
     }
@@ -561,87 +743,8 @@ impl Vm {
                 Value::str(&char::from_u32(code).filter(|&c| c != '\0').map(String::from).unwrap_or_default())
             }
             "text2ascii" => Value::Num(text_code(a.first(), num(a, 1, 1.0) as i64, false) as f32),
-            "jointext" => {
-                let Value::List(l) = arg(&a, 0) else { return err("jointext() needs a list") };
-                let glue = text_arg(self, a.get(1));
-                let start = if num(a, 2, 1.0) as i64 == 0 { 1.0 } else { num(a, 2, 1.0) };
-                let end = num(a, 3, 0.0);
-                // Attached contents lists use a snapshot; other lists can be borrowed.
-                let fast_or_owned: Result<Value, Vec<Value>> = {
-                    let contents;
-                    let backing;
-                    let list;
-                    let items = if l.borrow().contents_of().is_some() {
-                        contents = self.list_items_vec(&l);
-                        &contents[..]
-                    } else {
-                        backing = self.resolve_args_list(&l);
-                        list = backing.as_ref().unwrap_or(&l).borrow();
-                        &list.items
-                    };
-                    let range = text_bounds(items.len(), start, end);
-                    let items = items.get(range).unwrap_or_default();
-                    if items.iter().any(|v| self.overload(v, "operator\"\"")) {
-                        Err(items.to_vec())
-                    } else {
-                        Ok(Value::Text(Text::join(items.iter().map(|v| self.to_text(v)), &glue)))
-                    }
-                };
-                match fast_or_owned {
-                    Ok(v) => v,
-                    Err(owned) => {
-                        let mut rendered = Vec::with_capacity(owned.len());
-                        for v in &owned {
-                            if let Value::Ref(id) = *v {
-                                if let Some(ty) = self.obj(id).map(|o| o.ty) {
-                                    if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
-                                        let t = self.invoke(pt, idx, "operator\"\"", v.clone(), Value::Null, Vec::new())?;
-                                        if let Value::Text(txt) = t {
-                                            rendered.push(txt);
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-                            rendered.push(self.to_text(v));
-                        }
-                        Value::Text(Text::join(rendered.into_iter(), &glue))
-                    }
-                }
-            }
-            // Split at delimiters beginning at or before End, even if they
-            // extend past it. Empty delimiters split between characters.
-            "splittext" | "splittext_char" => {
-                let chars = name == "splittext_char";
-                let t = a.first().map(text_only).unwrap_or_default();
-                let d = a.get(1).map(text_only).unwrap_or_default();
-                if t.is_empty() {
-                    return Ok(Some(Value::list(Vec::new())));
-                }
-                let Some((from, to, _)) = super::regex::split_bounds(t, a, chars && !t.is_ascii()) else {
-                    return Ok(Some(Value::list(Vec::new())));
-                };
-                let bounds = from..to;
-                let delimiter = (num(a, 4, 0.0) >= 1.0).then(|| Value::str(d));
-                let mut parts = Vec::new();
-                let mut last = 0;
-                if d.is_empty() {
-                    for (i, _) in t.char_indices().skip(1).filter(|(i, _)| *i > bounds.start).take_while(|(i, _)| *i <= bounds.end) {
-                        parts.push(Value::str(&t[last..i]));
-                        parts.extend(delimiter.clone());
-                        last = i;
-                    }
-                } else if let Some(tail) = t.get(bounds.start..) {
-                    for (i, _) in tail.match_indices(d).take_while(|(i, _)| bounds.start + i <= bounds.end) {
-                        let cut = bounds.start + i;
-                        parts.push(Value::str(&t[last..cut]));
-                        parts.extend(delimiter.clone());
-                        last = cut + d.len();
-                    }
-                }
-                parts.push(Value::str(&t[last..]));
-                Value::list(parts)
-            }
+            "jointext" => self.native_jointext(a)?,
+            "splittext" | "splittext_char" => self.native_splittext(a, name == "splittext_char"),
             _ => return Ok(None),
         }))
     }
@@ -702,11 +805,11 @@ impl Vm {
     }
 
     pub(crate) fn ext_text(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
-        let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
         Ok(Some(match name {
             "findlasttext" | "findlasttextEx" | "findlasttext_char" | "findlasttextEx_char" => {
-                let hay = a.first().map(text_only).unwrap_or_default();
-                let needle = a.get(1).map(text_only).unwrap_or_default();
+                let hay_cow = a.first().map(indexed_text_only).unwrap_or(Cow::Borrowed(""));
+                let needle_cow = a.get(1).map(indexed_text_only).unwrap_or(Cow::Borrowed(""));
+                let (hay, needle): (&str, &str) = (&hay_cow, &needle_cow);
                 let (h, n) = (hay.as_bytes(), needle.as_bytes());
                 let chars = name.ends_with("_char") && !h.is_ascii();
                 let len = if chars { hay.chars().count() } else { h.len() } as i64;
@@ -761,19 +864,34 @@ impl Vm {
                 c <= ' ' || c.is_whitespace() || matches!(c, '\u{180e}' | '\u{200b}' | '\u{feff}')
             })),
             "spantext" | "nonspantext" | "spantext_char" | "nonspantext_char" => {
-                let (t, set) = (s(self, 0), s(self, 1));
+                let t_arg = text_arg(self, a.first());
+                let set_arg = text_arg(self, a.get(1));
+                let t = t_arg.indexed_text();
+                let set = set_arg.indexed_text();
                 Value::Num(span_text(&t, &set, num(a, 2, 1.0), name.ends_with("_char"), name.starts_with("span")) as f32)
             }
-            "splicetext" | "splicetext_char" => splice_text(
-                text_only(&arg(a, 0)), num(a, 1, 1.0), num(a, 2, 0.0),
-                text_only(&arg(a, 3)), name == "splicetext_char",
-            )?,
+            "splicetext" | "splicetext_char" => {
+                if matches!(a.first(), None | Some(Value::Null)) {
+                    match a.get(3) {
+                        Some(Value::Text(ins)) if !ins.as_str().is_empty() => Value::Text(ins.clone()),
+                        _ => Value::Null,
+                    }
+                } else {
+                    let hay = a.first().map(indexed_text_only).unwrap_or(Cow::Borrowed(""));
+                    let ins = a.get(3).map(indexed_text_only).unwrap_or(Cow::Borrowed(""));
+                    let restore = matches!(hay, Cow::Owned(_)) || matches!(ins, Cow::Owned(_));
+                    splice_text(&hay, num(a, 1, 1.0), num(a, 2, 0.0), &ins, name == "splicetext_char", restore)?
+                }
+            }
             // Character-position versions.
             "text2ascii_char" => Value::Num(text_code(a.first(), num(a, 1, 1.0) as i64, true) as f32),
             "addtext" => {
-                let mut out = String::new();
+                let cap: usize = a.iter().filter_map(|v| match v { Value::Text(t) => Some(t.as_str().len()), _ => None }).sum();
+                let mut out = String::with_capacity(cap);
                 for value in a {
-                    out.push_str(text_arg(self, Some(value)).as_str());
+                    if let Value::Text(t) = value {
+                        out.push_str(t.as_str());
+                    }
                 }
                 Value::str(&out)
             }
@@ -1035,4 +1153,50 @@ mod tests {
         measure("compare lowercase copies", || black_box("Airlock").to_lowercase() == black_box(needle).to_lowercase());
         measure("compare ASCII", || caseless_eq(black_box("Airlock"), black_box(needle)));
     }
+
+    #[test]
+    fn improper_offsets_addtext_splicetext_and_jointext_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("text_parity.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world/New()
+	var/s = "\improper apple"
+	world.log << "[length(s)] [findtext(s, "a")] [findtextEx(s, "a")] [findlasttext(s, "a")] [copytext(s, 3)] [copytext_char(s, 3)]"
+	world.log << "[spantext(s, "\improper")] [nonspantext(s, "a")] [splicetext(s, 1, 4, "X")]"
+	world.log << "[addtext("a", 1, null, "b")]|[addtext(1, 2)]"
+	world.log << "[isnull(splicetext(null, 1, 1, ""))] [isnull(splicetext(null, 1, 1, null))] [splicetext(null, 1, 1, "abc")]"
+	world.log << "[jointext("hi", ",")]"
+	del(world)
+"#,
+        )
+        .unwrap();
+        for vm_enabled in [true, false] {
+            let res = crate::run_headless_case(
+                &dme,
+                &crate::HeadlessConfig {
+                    vm_enabled,
+                    gc_verify: true,
+                    max_ticks: 10,
+                    trusted: true,
+                    lenient: false,
+                    ..crate::HeadlessConfig::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                res.world_log,
+                vec![
+                    "7 3 3 3 apple apple",
+                    "2 2 Xpple",
+                    "ab|",
+                    "1 1 abc",
+                    "hi",
+                ],
+                "vm_enabled={vm_enabled}"
+            );
+        }
+    }
+
 }

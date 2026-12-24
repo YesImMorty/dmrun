@@ -12,6 +12,15 @@ pub fn clean_key(key: &str) -> String {
 /// BYOND also drops non-ASCII letters; dmrun keeps them so that Chinese
 /// player names have a ckey.
 pub fn ckey(key: &str) -> String {
+    if key.is_ascii() {
+        let mut out = String::with_capacity(key.len());
+        for b in key.bytes() {
+            if b.is_ascii_alphanumeric() || b == b'@' {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        return out;
+    }
     key.chars()
         .filter(|c| c.is_alphanumeric() || *c == '@')
         .collect::<String>()

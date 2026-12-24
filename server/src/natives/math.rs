@@ -98,8 +98,89 @@ pub(crate) fn clamp_number(value: f32, first: f32, second: f32) -> f32 {
     if value < lower { lower } else if value > upper { upper } else { value }
 }
 
-fn mix(a: f32, b: f32, factor: f32) -> f32 {
+#[inline]
+pub(crate) fn dm_sqrt(x: f32) -> RtResult<f32> {
+    if x < 0.0 {
+        return if x.is_infinite() {
+            err("illegal: sqrt(-inf)")
+        } else {
+            err(format!("illegal: sqrt({:.6})", x))
+        };
+    }
+    Ok(x.sqrt())
+}
+
+#[inline]
+pub(crate) fn dm_sign(x: f32) -> f32 {
+    if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+pub(crate) fn dm_lerp(a: f32, b: f32, factor: f32) -> f32 {
     if factor == 0.0 { a } else if factor == 1.0 { b } else { a + (b - a) * factor }
+}
+
+#[inline]
+pub(crate) fn dm_trunc(x: f32) -> f32 {
+    x.trunc()
+}
+
+#[inline]
+pub(crate) fn dm_fract(x: f32) -> f32 {
+    if x.is_infinite() { 0.0 } else { x.fract() }
+}
+
+#[inline]
+pub(crate) fn dm_tan(deg: f32) -> f32 {
+    let d = (deg as f64).rem_euclid(360.0);
+    if d == 0.0 || d == 180.0 {
+        0.0
+    } else if d == 90.0 {
+        f32::NEG_INFINITY
+    } else if d == 270.0 {
+        f32::INFINITY
+    } else {
+        let (s, c) = (deg as f64).to_radians().sin_cos();
+        (s / c) as f32
+    }
+}
+
+#[inline]
+pub(crate) fn dm_arctan(x: f32) -> f32 {
+    f64::from(x).atan().to_degrees() as f32
+}
+
+#[inline]
+pub(crate) fn dm_arctan2(x: f32, y: f32) -> f32 {
+    deg_atan2(x, y)
+}
+
+#[inline]
+pub(crate) fn dm_log(first: f32, second: Option<f32>) -> RtResult<f32> {
+    match second {
+        Some(second) => {
+            if first <= 0.0 || first == 1.0 || second <= 0.0 {
+                return err(format!("log({},{}) is not computable", crate::text::fmt_num(first), crate::text::fmt_num(second)));
+            }
+            Ok(second.ln() / first.ln())
+        }
+        None => {
+            if first <= 0.0 {
+                return err(format!("log({}) is not computable", crate::text::fmt_num(first)));
+            }
+            Ok(first.ln())
+        }
+    }
+}
+
+fn mix(a: f32, b: f32, factor: f32) -> f32 {
+    dm_lerp(a, b, factor)
 }
 
 enum ClampBounds<'a> {
@@ -252,42 +333,93 @@ impl Vm {
         Ok(value)
     }
 
-    fn lerp(&mut self, args: &[Value]) -> RtResult<Value> {
-        let (a, b, factor) = (arg(args, 0), arg(args, 1), arg(args, 2));
+    pub(crate) fn native_lerp(&mut self, args: &[Value]) -> RtResult<Value> {
+        let a = args.first().unwrap_or(&Value::Null);
+        let b = args.get(1).unwrap_or(&Value::Null);
+        let factor = args.get(2).unwrap_or(&Value::Null);
         let Some(t) = factor.as_num() else {
-            return err(format!("lerp factor {} not a num", self.math_operand(&factor)));
+            return err(format!("lerp factor {} not a num", self.math_operand(factor)));
         };
-        let describe_pair = |vm: &Self| format!("{} and {}", vm.math_operand(&a), vm.math_operand(&b));
-        if let Some(a) = a.as_num() {
-            if let Some(b) = b.as_num() {
-                return Ok(Value::Num(mix(a, b, t)));
+        if let (Some(an), Some(bn)) = (a.as_num(), b.as_num()) {
+            return Ok(Value::Num(dm_lerp(an, bn, t)));
+        }
+        let describe_pair = |vm: &Self| format!("{} and {}", vm.math_operand(a), vm.math_operand(b));
+        if a.as_num().is_some() {
+            // a was numeric, b was not
+        } else if self.is_vector(a) {
+            if self.is_vector(b) {
+                let (av, alen) = self.vector_parts(a.as_ref().unwrap());
+                let (bv, blen) = self.vector_parts(b.as_ref().unwrap());
+                return self.new_vector(std::array::from_fn(|i| mix(av[i], bv[i], t)), alen.max(blen));
             }
-        } else if self.is_vector(&a) {
-            if self.is_vector(&b) {
-                let (a, alen) = self.vector_parts(a.as_ref().unwrap());
-                let (b, blen) = self.vector_parts(b.as_ref().unwrap());
-                return self.new_vector(std::array::from_fn(|i| mix(a[i], b[i], t)), alen.max(blen));
-            }
-        } else if self.kind(&a) == Some(Kind::Turf) || self.is_pixloc(&a) {
+        } else if self.kind(a) == Some(Kind::Turf) || self.is_pixloc(a) {
             let parts = |vm: &Self, value: &Value| {
                 let id = value.as_ref()?;
                 if vm.is_pixloc(value) { Some(vm.pixloc_parts(id)) }
                 else if vm.kind(value) == Some(Kind::Turf) { vm.atom_pixloc(id) }
                 else { None }
             };
-            if let (Some((ax, ay, az)), Some((bx, by, bz))) = (parts(self, &a), parts(self, &b)) {
+            if let (Some((ax, ay, az)), Some((bx, by, bz))) = (parts(self, a), parts(self, b)) {
                 if az != bz {
                     return err(format!("can't lerp (z mismatch)  {}", describe_pair(self)));
                 }
                 return self.new_pixloc(mix(ax, bx, t), mix(ay, by, t), az);
             }
-        } else if self.is_matrix(&a) && self.is_matrix(&b) {
-            let (a, b) = (self.mat_of(a.as_ref().unwrap()), self.mat_of(b.as_ref().unwrap()));
-            return self.new_matrix(super::matrix::mat_interpolate(a, b, t));
+        } else if self.is_matrix(a) && self.is_matrix(b) {
+            let (am, bm) = (self.mat_of(a.as_ref().unwrap()), self.mat_of(b.as_ref().unwrap()));
+            return self.new_matrix(super::matrix::mat_interpolate(am, bm, t));
         } else {
             return err(format!("can't lerp {}", describe_pair(self)));
         }
         err(format!("type mismatch in lerp {}", describe_pair(self)))
+    }
+
+    #[inline]
+    pub(crate) fn native_sign(&mut self, a: &[Value]) -> RtResult<Value> {
+        if let Some(v) = a.first() {
+            if let Some(n) = v.as_num() {
+                return Ok(Value::Num(dm_sign(n)));
+            }
+            if self.is_vector(v) {
+                let (vals, len) = self.vector_parts(v.as_ref().unwrap());
+                return self.new_vector(vals.map(dm_sign), len);
+            }
+        }
+        Ok(Value::Num(dm_sign(num(a, 0, 0.0))))
+    }
+
+    #[inline]
+    pub(crate) fn native_trunc(&mut self, a: &[Value]) -> RtResult<Value> {
+        if let Some(v) = a.first() {
+            if let Some(n) = v.as_num() {
+                return Ok(Value::Num(dm_trunc(n)));
+            }
+            if self.is_vector(v) {
+                let (values, len) = self.vector_parts(v.as_ref().unwrap());
+                return self.new_vector(values.map(dm_trunc), len);
+            }
+        }
+        Ok(Value::Num(dm_trunc(num(a, 0, 0.0))))
+    }
+
+    #[inline]
+    pub(crate) fn native_arctan(&self, a: &[Value]) -> Value {
+        let angle = if a.len() >= 2 {
+            dm_arctan2(num(a, 0, 0.0), num(a, 1, 0.0))
+        } else if let Some(first) = a.first().filter(|v| self.is_vector(v)) {
+            let ([x, y, _], _) = self.vector_parts(first.as_ref().unwrap());
+            dm_arctan2(x, y)
+        } else {
+            dm_arctan(num(a, 0, 0.0))
+        };
+        Value::Num(angle)
+    }
+
+    #[inline]
+    pub(crate) fn native_log(&self, a: &[Value]) -> RtResult<Value> {
+        let first = num(a, 0, 0.0);
+        let second = (a.len() >= 2).then(|| num(a, 1, 0.0));
+        dm_log(first, second).map(Value::Num)
     }
 
     pub(crate) fn global_math(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
@@ -333,14 +465,8 @@ impl Vm {
             }
             "floor" => Value::Num(num(&a, 0, 0.0).floor()),
             "ceil" => Value::Num(num(&a, 0, 0.0).ceil()),
-            "trunc" => match arg(&a, 0) {
-                v if self.is_vector(&v) => {
-                    let (values, len) = self.vector_parts(v.as_ref().unwrap());
-                    self.new_vector(values.map(f32::trunc), len)?
-                }
-                _ => Value::Num(num(&a, 0, 0.0).trunc()),
-            },
-            "sqrt" => Value::Num(num(&a, 0, 0.0).sqrt()),
+            "trunc" => self.native_trunc(a)?,
+            "sqrt" => Value::Num(dm_sqrt(num(a, 0, 0.0))?),
             "sin" => Value::Num(deg_sin_cos(num(&a, 0, 0.0)).0),
             "cos" => Value::Num(deg_sin_cos(num(&a, 0, 0.0)).1),
             "clamp" => self.clamp(a)?,
@@ -350,45 +476,14 @@ impl Vm {
 
     pub(crate) fn ext_math(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         Ok(Some(match name {
-            "sign" => match arg(a, 0) {
-                v if self.is_vector(&v) => {
-                    let (vals, len) = self.vector_parts(v.as_ref().unwrap());
-                    self.new_vector(vals.map(|x| if x == 0.0 { 0.0 } else { x.signum() }), len)?
-                }
-                _ => Value::Num(num(a, 0, 0.0).signum() * if num(a, 0, 0.0) == 0.0 { 0.0 } else { 1.0 }),
-            },
-            "fract" => Value::Num(num(a, 0, 0.0).fract()),
-            "lerp" => self.lerp(a)?,
-            "tan" => Value::Num(num(a, 0, 0.0).to_radians().tan()),
+            "sign" => self.native_sign(a)?,
+            "fract" => Value::Num(dm_fract(num(a, 0, 0.0))),
+            "lerp" => self.native_lerp(a)?,
+            "tan" => Value::Num(dm_tan(num(a, 0, 0.0))),
             "arcsin" => Value::Num(num(a, 0, 0.0).asin().to_degrees()),
             "arccos" => Value::Num(num(a, 0, 0.0).acos().to_degrees()),
-            "arctan" => {
-                let first = arg(a, 0);
-                let angle = if a.len() >= 2 {
-                    deg_atan2(num(a, 0, 0.0), num(a, 1, 0.0))
-                } else if self.is_vector(&first) {
-                    let ([x, y, _], _) = self.vector_parts(first.as_ref().unwrap());
-                    deg_atan2(x, y)
-                } else {
-                    num(a, 0, 0.0).atan().to_degrees()
-                };
-                Value::Num(angle)
-            }
-            "log" => {
-                let first = num(a, 0, 0.0);
-                let second = num(a, 1, 0.0);
-                if a.len() >= 2 {
-                    if first <= 0.0 || first == 1.0 || second <= 0.0 {
-                        return err(format!("log({},{}) is not computable", crate::text::fmt_num(first), crate::text::fmt_num(second)));
-                    }
-                    Value::Num(second.ln() / first.ln())
-                } else {
-                    if first <= 0.0 {
-                        return err(format!("log({}) is not computable", crate::text::fmt_num(first)));
-                    }
-                    Value::Num(first.ln())
-                }
-            }
+            "arctan" => self.native_arctan(a),
+            "log" => self.native_log(a)?,
             "isinf" => Value::bool(num(a, 0, 0.0).is_infinite()),
             "roll" => {
                 let (count, sides, offset) = match a {
@@ -468,4 +563,36 @@ mod tests {
         assert!(numeric_extremum(true, &[Value::str("a"), num(1.0)]).is_none());
         assert!(numeric_extremum(true, &[num(1.0), Value::str("a")]).is_none());
     }
+
+    #[test]
+    fn leaf_math_helpers_match_byond_edge_cases() {
+        assert!(dm_sqrt(-1.0).is_err());
+        assert!(dm_sqrt(f32::NEG_INFINITY).is_err());
+        assert_eq!(dm_sqrt(-0.0).unwrap(), 0.0);
+        assert_eq!(dm_sqrt(9.0).unwrap(), 3.0);
+        assert!(dm_sqrt(f32::NAN).unwrap().is_nan());
+
+        assert_eq!(dm_sign(f32::NAN), 0.0);
+        assert_eq!(dm_sign(0.0), 0.0);
+        assert_eq!(dm_sign(f32::INFINITY), 1.0);
+        assert_eq!(dm_sign(f32::NEG_INFINITY), -1.0);
+
+        assert_eq!(dm_fract(f32::INFINITY), 0.0);
+        assert_eq!(dm_fract(f32::NEG_INFINITY), 0.0);
+        assert!(dm_fract(f32::NAN).is_nan());
+        assert_eq!(dm_fract(-1.5), -0.5);
+
+        assert_eq!(dm_tan(0.0), 0.0);
+        assert_eq!(dm_tan(180.0), 0.0);
+        assert_eq!(dm_tan(90.0), f32::NEG_INFINITY);
+        assert_eq!(dm_tan(270.0), f32::INFINITY);
+        assert_eq!(dm_tan(-90.0), f32::INFINITY);
+        assert!((dm_tan(45.0) - 1.0).abs() < 1e-6);
+
+        assert_eq!(dm_arctan(3.0_f32.sqrt()), 60.0);
+        assert_eq!(dm_lerp(10.0, 20.0, 0.25), 12.5);
+        assert_eq!(dm_trunc(-3.9), -3.0);
+        assert_eq!(dm_log(10.0, Some(100.0)).unwrap(), 2.0);
+    }
+
 }

@@ -69,10 +69,36 @@ pub(super) fn color_bytes(color: &str) -> Option<([u8; 3], Option<u8>)> {
     Some((channels, None))
 }
 
-/// rgb2num(): the color's components in space, plus alpha when it has one.
-fn rgb2num(color: &str, space: i32) -> Option<Value> {
-    let (channels, alpha) = color_bytes(color)?;
+const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn format_hex_color(r: u8, g: u8, b: u8, alpha: Option<u8>) -> Value {
+    let mut buf = [0u8; 9];
+    buf[0] = b'#';
+    buf[1] = HEX_LUT[(r >> 4) as usize];
+    buf[2] = HEX_LUT[(r & 0x0f) as usize];
+    buf[3] = HEX_LUT[(g >> 4) as usize];
+    buf[4] = HEX_LUT[(g & 0x0f) as usize];
+    buf[5] = HEX_LUT[(b >> 4) as usize];
+    buf[6] = HEX_LUT[(b & 0x0f) as usize];
+    let len = if let Some(a) = alpha {
+        buf[7] = HEX_LUT[(a >> 4) as usize];
+        buf[8] = HEX_LUT[(a & 0x0f) as usize];
+        9
+    } else {
+        7
+    };
+    // SAFETY: buf[..len] contains only ASCII hex digits and '#'.
+    Value::str(unsafe { std::str::from_utf8_unchecked(&buf[..len]) })
+}
+
+/// Convert byte RGB channels into the requested color space on the stack (zero allocs).
+#[inline]
+fn rgb_channels_in_space(channels: [u8; 3], space: i32) -> [f32; 3] {
     let bytes = channels.map(f32::from);
+    if space == 0 {
+        return bytes;
+    }
     let [red, green, blue] = bytes;
     let max = red.max(green).max(blue);
     let min = red.min(green).min(blue);
@@ -90,12 +116,12 @@ fn rgb2num(color: &str, space: i32) -> Option<Value> {
         };
         (sector.rem_euclid(6.0) * 60.0) as f32
     };
-    let mut out: Vec<f32> = match space {
-        1 => vec![hue, if max > 0.0 { chroma / max * 100.0 } else { 0.0 }, max / 255.0 * 100.0],
+    match space {
+        1 => [hue, if max > 0.0 { chroma / max * 100.0 } else { 0.0 }, max / 255.0 * 100.0],
         2 => {
             let sum = max + min;
             let saturation = if chroma > 0.0 { chroma / (255.0 - (sum - 255.0).abs()) * 100.0 } else { 0.0 };
-            vec![hue, saturation, sum / 510.0 * 100.0]
+            [hue, saturation, sum / 510.0 * 100.0]
         }
         3 => {
             // The inverse conversion uses the original Rec. 601 weights.
@@ -109,193 +135,311 @@ fn rgb2num(color: &str, space: i32) -> Option<Value> {
                 let scale = if y < z { z / y } else { (1.0 - z) / (1.0 - y) };
                 (f64::from(chroma) / 255.0 * scale) as f32
             };
-            vec![hue, c * 100.0, y as f32 * 100.0]
+            [hue, c * 100.0, y as f32 * 100.0]
         }
-        _ => bytes.to_vec(),
+        _ => bytes,
+    }
+}
+
+/// rgb2num(): the color's components in space, plus alpha when it has one.
+fn rgb2num(color: &str, space: i32) -> Option<Value> {
+    let (channels, alpha) = color_bytes(color)?;
+    let [c0, c1, c2] = rgb_channels_in_space(channels, space);
+    let mut out = Vec::with_capacity(if alpha.is_some() { 4 } else { 3 });
+    out.push(Value::Num(c0));
+    out.push(Value::Num(c1));
+    out.push(Value::Num(c2));
+    if let Some(a) = alpha {
+        out.push(Value::Num(f32::from(a)));
+    }
+    Some(Value::list(out))
+}
+
+#[inline]
+fn eval_rgb(x: f32, y: f32, z: f32, alpha: Option<f32>, space: i32) -> Value {
+    let byte = |v: f32| (v * 255.0).clamp(0.0, 255.0).round() as u8;
+    let [r, g, b] = match space {
+        1 | 2 => space_to_rgb(space, x, y, z).map(byte),
+        3 => {
+            let hue = hue_rgb(x);
+            // BYOND's forward HCY conversion uses a different green weight
+            // from rgb2num, and clips after applying the raw chroma.
+            let hue_luma = hue[0] * 0.299 + hue[1] * 0.557 + hue[2] * 0.114;
+            hcy_to_rgb(hue, y / 100.0, (z / 100.0).clamp(0.0, 1.0), hue_luma).map(byte)
+        }
+        _ => [x, y, z].map(|v| v as u8),
     };
-    out.extend(alpha.map(f32::from));
-    Some(Value::list(out.into_iter().map(Value::Num).collect()))
+    format_hex_color(r, g, b, alpha.map(|a| a as u8))
+}
+
+fn eval_gradient_stops(
+    mut stops: smallvec::SmallVec<[(Option<f32>, [f32; 4]); 8]>,
+    looped: bool,
+    alpha: bool,
+    space: i32,
+    index: f32,
+) -> RtResult<Value> {
+    if stops.is_empty() {
+        return err("bad gradient");
+    }
+    // Missing positions: the first is 0, the last max(1, prior max), others evenly between known ones.
+    let n = stops.len();
+    if stops[0].0.is_none() {
+        stops[0].0 = Some(0.0);
+    }
+    if n > 1 && stops[n - 1].0.is_none() {
+        let hi_known = stops[..n - 1].iter().filter_map(|s| s.0).fold(1.0f32, f32::max);
+        stops[n - 1].0 = Some(hi_known);
+    }
+    let mut i = 0;
+    while i < n {
+        if stops[i].0.is_some() {
+            i += 1;
+            continue;
+        }
+        let (a, pa) = (i - 1, stops[i - 1].0.unwrap());
+        let b = (i..n).find(|j| stops[*j].0.is_some()).unwrap_or(n - 1);
+        let pb = stops[b].0.unwrap_or(pa);
+        let denom = (b - a) as f32;
+        for (k, slot) in stops.iter_mut().enumerate().take(b).skip(i) {
+            slot.0 = Some(pa + (pb - pa) * (k - a) as f32 / denom);
+        }
+        i = b;
+    }
+    let lo = stops[0].0.unwrap_or(0.0);
+    let hi = stops[n - 1].0.unwrap_or(0.0);
+    let mut x = index;
+    if looped && hi > lo {
+        x = lo + (x - lo).rem_euclid(hi - lo);
+    }
+    let color = if x <= lo || n == 1 {
+        stops[0].1
+    } else if x >= hi {
+        stops[n - 1].1
+    } else {
+        let j = (1..n).find(|j| x <= stops[*j].0.unwrap_or(0.0)).unwrap_or(n - 1);
+        let p0 = stops[j - 1].0.unwrap_or(0.0);
+        let p1 = stops[j].0.unwrap_or(0.0);
+        let t = if p1 > p0 { (x - p0) / (p1 - p0) } else { 1.0 };
+        let (c0, c1) = (stops[j - 1].1, stops[j].1);
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let a = mix(c0[3], c1[3]);
+        if space == 0 {
+            [mix(c0[0], c1[0]), mix(c0[1], c1[1]), mix(c0[2], c1[2]), a]
+        } else {
+            let h0 = rgb_channels_in_space([c0[0] as u8, c0[1] as u8, c0[2] as u8], space);
+            let h1 = rgb_channels_in_space([c1[0] as u8, c1[1] as u8, c1[2] as u8], space);
+            // Hue takes the shorter way around.
+            let mut dh = h1[0] - h0[0];
+            if dh > 180.0 {
+                dh -= 360.0;
+            } else if dh < -180.0 {
+                dh += 360.0;
+            }
+            let rgb = space_to_rgb(space, h0[0] + dh * t, mix(h0[1], h1[1]), mix(h0[2], h1[2]));
+            [rgb[0] * 255.0, rgb[1] * 255.0, rgb[2] * 255.0, a]
+        }
+    };
+    let b = |v: f32| if space == 3 { v.round().clamp(0.0, 255.0) as u8 } else { (v + 1e-3).floor().clamp(0.0, 255.0) as u8 };
+    let a_byte = b(color[3]);
+    Ok(format_hex_color(b(color[0]), b(color[1]), b(color[2]), (alpha || a_byte < 255).then_some(a_byte)))
 }
 
 impl Vm {
+    fn parse_gradient_items(
+        &self,
+        items: &[Value],
+        space: &mut i32,
+        from_list: Option<&DmList>,
+    ) -> (smallvec::SmallVec<[(Option<f32>, [f32; 4]); 8]>, bool, bool) {
+        let mut looped = false;
+        let mut alpha = false;
+        let mut next_pos: Option<f32> = None;
+        let mut stops = smallvec::SmallVec::<[(Option<f32>, [f32; 4]); 8]>::new();
+        for it in items {
+            if let Some(list) = from_list {
+                if let Value::Text(t) = it {
+                    if t.as_str() == "space" {
+                        if let Some(sp) = list.assoc.get(&it.key()) {
+                            *space = sp.as_num().unwrap_or(0.0) as i32;
+                            continue;
+                        }
+                    }
+                }
+            }
+            match it {
+                Value::Num(n) => next_pos = Some(*n),
+                Value::Text(t) => {
+                    let s = t.as_str();
+                    if s == "loop" {
+                        looped = true;
+                    } else if let Some(([r, g, b], a)) = color_bytes(s) {
+                        alpha |= a.is_some();
+                        stops.push((
+                            next_pos.take(),
+                            [f32::from(r), f32::from(g), f32::from(b), f32::from(a.unwrap_or(255))],
+                        ));
+                    } else if next_pos.is_some() {
+                        stops.push((next_pos.take(), [0.0, 0.0, 0.0, 0.0]));
+                    }
+                }
+                _ => {
+                    if next_pos.is_some() {
+                        stops.push((next_pos.take(), [0.0, 0.0, 0.0, 0.0]));
+                    }
+                }
+            }
+        }
+        if let Some(pos) = next_pos {
+            stops.push((Some(pos), [0.0, 0.0, 0.0, 0.0]));
+        }
+        (stops, looped, alpha)
+    }
+
+    fn eval_gradient_slice(&self, items: &[Value], mut space: i32, index: f32) -> RtResult<Value> {
+        let (stops, looped, alpha) = if let [Value::List(l)] = items {
+            let l = l.borrow();
+            self.parse_gradient_items(&l.items, &mut space, Some(&l))
+        } else {
+            self.parse_gradient_items(items, &mut space, None)
+        };
+        eval_gradient_stops(stops, looped, alpha, space, index)
+    }
+
+    /// Zero-alloc positional fast path for `gradient(stop, ..., index)` / `gradient(list, index)`.
+    pub(crate) fn native_gradient_pos(&self, args: &[Value]) -> RtResult<Value> {
+        let Some((last, rest)) = args.split_last() else {
+            return err("missing index");
+        };
+        let Value::Num(index) = *last else {
+            return err("missing index");
+        };
+        self.eval_gradient_slice(rest, 0, index)
+    }
+
     /// gradient(stop, stop, ..., index) or gradient(list(...), index): colors
     /// with optional numeric positions before them, "loop", and a color space
     /// (named `space`, or a "space" key in the list).
-    pub(crate) fn native_gradient(&self, args: Vec<(Option<String>, Value)>) -> Value {
+    pub(crate) fn native_gradient(&self, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
         let mut space = 0;
-        let mut items: Vec<Value> = Vec::new();
-        let mut positional: Vec<Value> = Vec::new();
+        let mut named_index: Option<Value> = None;
+        let mut positional: smallvec::SmallVec<[Value; 8]> = smallvec::SmallVec::new();
         for (name, v) in args {
             match name.as_deref() {
                 Some("space") => space = v.as_num().unwrap_or(0.0) as i32,
-                Some("index") => positional.push(v),
+                Some("index") => named_index = Some(v),
                 Some(_) => {}
                 None => positional.push(v),
             }
         }
-        let Some(index) = positional.pop().and_then(|v| v.as_num()) else { return Value::Null };
-        if let [Value::List(l)] = positional.as_slice() {
-            let l = l.borrow();
-            for it in &l.items {
-                match (self.flat(it).as_ref(), l.assoc.get(&it.key())) {
-                    ("space", Some(sp)) => space = sp.as_num().unwrap_or(0.0) as i32,
-                    _ => items.push(it.clone()),
-                }
-            }
+        let is_single_list = positional.len() == 1 && matches!(positional[0], Value::List(_));
+        let index = if let Some(v) = named_index.filter(|_| !is_single_list) {
+            v.as_num().unwrap_or(0.0)
         } else {
-            items = positional;
-        }
-        // Stops: (position if given, rgba).
-        let mut looped = false;
-        let mut stops: Vec<(Option<f32>, [f32; 4])> = Vec::new();
-        let mut alpha = false;
-        let mut next_pos = None;
-        for it in items {
-            match it {
-                Value::Num(n) => next_pos = Some(n),
-                v => {
-                    let t = self.flat(&v).to_string();
-                    if t == "loop" {
-                        looped = true;
-                        continue;
-                    }
-                    let Some(Value::List(c)) = rgb2num(&t, 0) else { continue };
-                    let c: Vec<f32> = c.borrow().items.iter().filter_map(|x| x.as_num()).collect();
-                    if c.len() < 3 {
-                        continue;
-                    }
-                    alpha |= c.len() > 3;
-                    stops.push((next_pos.take(), [c[0], c[1], c[2], c.get(3).copied().unwrap_or(255.0)]));
-                }
-            }
-        }
-        if stops.is_empty() {
-            return Value::Null;
-        }
-        // Missing positions: the first is 0, the last 1, others evenly between known ones.
-        let n = stops.len();
-        let mut pos: Vec<Option<f32>> = stops.iter().map(|s| s.0).collect();
-        if pos[0].is_none() {
-            pos[0] = Some(0.0);
-        }
-        if n > 1 && pos[n - 1].is_none() {
-            pos[n - 1] = Some(pos[..n - 1].iter().flatten().fold(1.0f32, |a, b| a.max(*b)));
-        }
-        let mut i = 0;
-        while i < n {
-            if pos[i].is_some() {
-                i += 1;
-                continue;
-            }
-            let (a, pa) = (i - 1, pos[i - 1].unwrap());
-            let b = (i..n).find(|j| pos[*j].is_some()).unwrap_or(n - 1);
-            let pb = pos[b].unwrap_or(pa);
-            for (k, slot) in pos.iter_mut().enumerate().take(b).skip(i) {
-                *slot = Some(pa + (pb - pa) * (k - a) as f32 / (b - a) as f32);
-            }
-            i = b;
-        }
-        let pos: Vec<f32> = pos.into_iter().map(|p| p.unwrap_or(0.0)).collect();
-        let (lo, hi) = (pos[0], pos[n - 1]);
-        let mut x = index;
-        if looped && hi > lo {
-            x = lo + (x - lo).rem_euclid(hi - lo);
-        }
-        let color = if x <= lo || n == 1 {
-            stops[0].1
-        } else if x >= hi {
-            stops[n - 1].1
-        } else {
-            let j = (1..n).find(|j| x <= pos[*j]).unwrap_or(n - 1);
-            let (p0, p1) = (pos[j - 1], pos[j]);
-            let t = if p1 > p0 { (x - p0) / (p1 - p0) } else { 1.0 };
-            let (c0, c1) = (stops[j - 1].1, stops[j].1);
-            let mix = |a: f32, b: f32| a + (b - a) * t;
-            let a = mix(c0[3], c1[3]);
-            if space == 0 {
-                [mix(c0[0], c1[0]), mix(c0[1], c1[1]), mix(c0[2], c1[2]), a]
-            } else {
-                let conv = |c: [f32; 4]| -> Vec<f32> {
-                    match rgb2num(&format!("#{:02x}{:02x}{:02x}", c[0] as u8, c[1] as u8, c[2] as u8), space) {
-                        Some(Value::List(l)) => l.borrow().items.iter().filter_map(|v| v.as_num()).collect(),
-                        _ => vec![0.0; 3],
-                    }
-                };
-                let (h0, h1) = (conv(c0), conv(c1));
-                // Hue takes the shorter way around.
-                let mut dh = h1[0] - h0[0];
-                if dh > 180.0 {
-                    dh -= 360.0;
-                } else if dh < -180.0 {
-                    dh += 360.0;
-                }
-                let rgb = space_to_rgb(space, h0[0] + dh * t, mix(h0[1], h1[1]), mix(h0[2], h1[2]));
-                [rgb[0] * 255.0, rgb[1] * 255.0, rgb[2] * 255.0, a]
+            match positional.pop() {
+                Some(Value::Num(n)) => n,
+                _ => return err("missing index"),
             }
         };
-        let b = |v: f32| if space == 3 { v.round().clamp(0.0, 255.0) as u8 } else { (v + 1e-3).floor().clamp(0.0, 255.0) as u8 };
-        if alpha {
-            Value::str(&format!("#{:02x}{:02x}{:02x}{:02x}", b(color[0]), b(color[1]), b(color[2]), b(color[3])))
-        } else {
-            Value::str(&format!("#{:02x}{:02x}{:02x}", b(color[0]), b(color[1]), b(color[2])))
-        }
+        self.eval_gradient_slice(&positional, space, index)
+    }
+
+    /// Zero-alloc positional fast path for `rgb(R, G, B [, A [, space]])`.
+    #[inline]
+    pub(crate) fn native_rgb_pos(&self, args: &[Value]) -> Value {
+        let x = args.first().and_then(Value::as_num).unwrap_or(0.0);
+        let y = args.get(1).and_then(Value::as_num).unwrap_or(0.0);
+        let z = args.get(2).and_then(Value::as_num).unwrap_or(0.0);
+        let alpha = args.get(3).map(|v| v.as_num().unwrap_or(0.0));
+        let space = args.get(4).and_then(Value::as_num).unwrap_or(0.0) as i32;
+        eval_rgb(x, y, z, alpha, space)
     }
 
     /// rgb(R, G, B, A, space), or named components: r/g/b, h/s/v, h/s/l, h/c/y.
     pub(crate) fn native_rgb(&self, args: Vec<(Option<String>, Value)>) -> Value {
         let mut comp: [Option<f32>; 3] = [None; 3];
         let (mut alpha, mut space, mut named_space) = (None, None, None);
-        let mut pos = 0;
+        let mut filled: u8 = 0;
         for (name, value) in args {
             let n = value.as_num();
             match name.as_deref() {
                 None => {
-                    match pos {
-                        0..=2 => comp[pos] = n,
-                        3 => alpha = Some(n.unwrap_or(0.0)),
-                        4 => space = n,
-                        _ => {}
+                    if let Some(slot) = (0..5u8).find(|&s| (filled & (1 << s)) == 0) {
+                        filled |= 1 << slot;
+                        match slot {
+                            0..=2 => comp[slot as usize] = n,
+                            3 => alpha = Some(n.unwrap_or(0.0)),
+                            4 => space = n,
+                            _ => {}
+                        }
                     }
-                    pos += 1;
                 }
-                Some("r" | "red" | "h" | "hue") => comp[0] = n,
-                Some("g" | "green" | "s" | "saturation" | "c" | "chroma") => {
-                    if matches!(name.as_deref(), Some("c" | "chroma")) {
-                        named_space = Some(3.0);
-                    }
-                    comp[1] = n;
+                Some("space") => {
+                    filled |= 1 << 4;
+                    space = n;
                 }
-                Some(k @ ("b" | "blue" | "v" | "value" | "l" | "luminance" | "y" | "luma")) => {
-                    named_space = named_space.or(match k {
-                        "v" | "value" => Some(1.0),
-                        "l" | "luminance" => Some(2.0),
-                        "y" | "luma" => Some(3.0),
-                        _ => None,
-                    });
+                Some("luma") => {
+                    filled |= 1 << 2;
+                    named_space = named_space.or(Some(3.0));
                     comp[2] = n;
                 }
-                Some("a" | "alpha") => alpha = n,
-                Some("space") => space = n,
-                Some(_) => {}
+                Some(key) => match key.as_bytes().first().map(u8::to_ascii_lowercase) {
+                    Some(b'r' | b'h') => {
+                        filled |= 1 << 0;
+                        comp[0] = n;
+                    }
+                    Some(b'g' | b's') => {
+                        filled |= 1 << 1;
+                        comp[1] = n;
+                    }
+                    Some(b'c') => {
+                        filled |= 1 << 1;
+                        named_space = Some(3.0);
+                        comp[1] = n;
+                    }
+                    Some(b'b') => {
+                        filled |= 1 << 2;
+                        comp[2] = n;
+                    }
+                    Some(b'v') => {
+                        filled |= 1 << 2;
+                        named_space = named_space.or(Some(1.0));
+                        comp[2] = n;
+                    }
+                    Some(b'l') => {
+                        filled |= 1 << 2;
+                        named_space = named_space.or(Some(2.0));
+                        comp[2] = n;
+                    }
+                    Some(b'y') => {
+                        filled |= 1 << 2;
+                        named_space = named_space.or(Some(3.0));
+                        comp[2] = n;
+                    }
+                    Some(b'a') => {
+                        filled |= 1 << 3;
+                        alpha = n;
+                    }
+                    _ => {}
+                },
             }
         }
         let space = space.or(named_space).unwrap_or(0.0) as i32;
         let [x, y, z] = comp.map(|c| c.unwrap_or(0.0));
-        let byte = |v: f32| (v * 255.0).clamp(0.0, 255.0).round() as u8;
-        let [r, g, b] = match space {
-            1 | 2 => space_to_rgb(space, x, y, z).map(byte),
-            3 => {
-                let hue = hue_rgb(x);
-                // BYOND's forward HCY conversion uses a different green weight
-                // from rgb2num, and clips after applying the raw chroma.
-                let hue_luma = hue[0] * 0.299 + hue[1] * 0.557 + hue[2] * 0.114;
-                hcy_to_rgb(hue, y / 100.0, (z / 100.0).clamp(0.0, 1.0), hue_luma).map(byte)
-            }
-            _ => [x, y, z].map(|v| v as u8),
+        eval_rgb(x, y, z, alpha, space)
+    }
+
+    #[inline]
+    pub(crate) fn native_rgb2num_pos(&self, args: &[Value]) -> RtResult<Value> {
+        let color = match args.first() {
+            None | Some(Value::Null) => "white",
+            Some(Value::Text(color)) => color.as_str(),
+            _ => return err("bad color"),
         };
-        match alpha {
-            Some(a) => Value::str(&format!("#{r:02x}{g:02x}{b:02x}{:02x}", a as u8)),
-            None => Value::str(&format!("#{r:02x}{g:02x}{b:02x}")),
+        let space = args.get(1).and_then(Value::as_num).unwrap_or(0.0) as i32;
+        match rgb2num(color, space) {
+            Some(value) => Ok(value),
+            None => err("bad color"),
         }
     }
 
@@ -310,6 +454,65 @@ impl Vm {
         match rgb2num(color, space) {
             Some(value) => Ok(value),
             None => err("bad color"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{run_headless_case, HeadlessConfig};
+
+    #[test]
+    fn rgb_and_gradient_byond_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("color_parity.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/proc/try_grad(list/args)
+	try
+		return "[gradient(arglist(args))]"
+	catch(var/exception/e)
+		return "ERR:[e.name]"
+
+/world/New()
+	world.log << "[rgb(h=0, s=0, v=100, 50)] [rgb(r=1, g=2, b=3)] [rgb(red=1, green=2, blue=3)] [rgb(1, 2, 3)]"
+	world.log << "[try_grad(list(0, "white", 0.5, new /datum(), 1, "white", 0.75))]"
+	world.log << "[try_grad(list("red", "blue", "index"=0.5))]"
+	world.log << "[try_grad(list("red", "blue", 0.5, "index"=0.25))]"
+	world.log << "[try_grad(list("red", "blue", 0.5, "index"=1))]"
+	world.log << "[try_grad(list("red", "blue"))]"
+	world.log << "[try_grad(list(list(), 0.5))]"
+	del(world)
+"#,
+        )
+        .unwrap();
+        for vm_enabled in [true, false] {
+            let res = run_headless_case(
+                &dme,
+                &HeadlessConfig {
+                    vm_enabled,
+                    gc_verify: true,
+                    max_ticks: 10,
+                    trusted: true,
+                    lenient: false,
+                    ..HeadlessConfig::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                res.world_log,
+                vec![
+                    "#ffffff32 #010203 #010203 #010203",
+                    "#7f7f7f7f",
+                    "#7f007f",
+                    "#0000ff",
+                    "#00000000",
+                    "ERR:missing index",
+                    "ERR:bad gradient",
+                ],
+                "vm_enabled={vm_enabled}"
+            );
         }
     }
 }

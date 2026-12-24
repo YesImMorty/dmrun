@@ -90,6 +90,11 @@ impl Vm {
         }
         if name == "New" {
             if let Some(id) = src.as_ref() {
+                let is_vector = self.obj(id).is_some_and(|o| self.ty_vector == Some(o.ty));
+                if is_vector && args.iter().any(|(k, _)| k.is_some()) {
+                    drop(roots);
+                    return err("arglist not allowed in new /vector()");
+                }
                 let image_only = self.obj(id).is_some_and(|o| {
                     self.has_type_flag(o.ty, tflags::IMAGE) && !self.is_subtype_path(id, "/mutable_appearance")
                 });
@@ -141,9 +146,22 @@ impl Vm {
 
     fn native_method_inner(&mut self, src: &Value, name: &str, args: &[Value], usr: Value, is_builtin: bool) -> RtResult<Value> {
         if name == "Del" {
+            // world.Del() triggers world shutdown (matching stock BYOND 516.1689).
             // client/Del disconnects the mob when the override calls ..().
             // Movables deleted by map shrink drain their contents and destroy themselves in ..().
             if let Value::Ref(id) = src {
+                if *id == self.world {
+                    if self.standby_mode {
+                        crate::standby::abort_standby("world.Del()");
+                    }
+                    if self.defer_savefile_exit(false) {
+                        return Ok(Value::Null);
+                    }
+                    self.flush_extension_audit();
+                    self.flush_savefiles_at_exit()?;
+                    self.finalize_recordings()?;
+                    crate::exit_world(0, None);
+                }
                 if self.kind(src) == Some(Kind::Client) {
                     self.detach_client(*id);
                 } else if self.shrink_deleting.remove(id) {
@@ -158,6 +176,47 @@ impl Vm {
         let kind = self.kind(src);
         Ok(match name {
             "New" if kind == Some(Kind::Client) => return self.client_default_new(src.as_ref().unwrap()),
+            "Command" if kind == Some(Kind::Client) => {
+                // Default client.Command(text): dispatch a matching verb on the mob
+                // or client if present (without re-entering client.Command), else no-op.
+                let client_id = src.as_ref().unwrap();
+                let line = self.flat(&arg(args, 0)).to_string();
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let (verb_word, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+                    let mob = self.obj(client_id).and_then(|o| o.vars.get_sym(sym::MOB)).and_then(Value::as_ref);
+                    let find_verb = |vm: &Vm, holder: ObjId| -> Option<String> {
+                        let mut cur = Some(vm.obj(holder)?.ty);
+                        let root = vm.tree.root().index();
+                        while let Some(ty) = cur {
+                            if ty == root {
+                                break;
+                            }
+                            for (pname, p) in &vm.ty(ty).procs {
+                                let is_verb = p.declaration.as_deref()
+                                    .is_some_and(|d| d.kind == dm::ast::ProcDeclKind::Verb);
+                                if is_verb
+                                    && (pname.eq_ignore_ascii_case(verb_word)
+                                        || pname.replace('_', "-").eq_ignore_ascii_case(verb_word))
+                                {
+                                    return Some(pname.clone());
+                                }
+                            }
+                            cur = vm.ty(ty).parent_type_index();
+                        }
+                        None
+                    };
+                    let found = mob
+                        .and_then(|m| find_verb(self, m).map(|n| (Value::Ref(m), n)))
+                        .or_else(|| find_verb(self, client_id).map(|n| (Value::Ref(client_id), n)));
+                    if let Some((target, verb_name)) = found {
+                        let rest = rest.trim();
+                        let fwd = if rest.is_empty() { Vec::new() } else { vec![(None, Value::str(rest))] };
+                        return self.call_proc(target, &verb_name, fwd, mob.map(Value::Ref).unwrap_or_else(|| src.clone()));
+                    }
+                }
+                Value::Null
+            }
             "Topic" if kind == Some(Kind::Client) => {
                 // Default client/Topic(): hand the link to its src datum, but never
                 // recurse back into the client itself (e.g. `?src=[REF(client)];reload_statbrowser=1`).
@@ -494,12 +553,18 @@ mod tests {
                 "vm_enabled={vm_enabled}"
             );
 
-            // With lenient = false, the unimplemented builtin also errors and aborts.
+            // client.Command() is now implemented, so it succeeds even with lenient = false.
             vm.lenient = false;
             let sym_after = vm.syms.get("after_builtin_cmd").unwrap();
             vm.globals.insert(sym_after, Value::Num(0.0));
             vm.call_global_pub(&mut frame, "call_unimplemented_builtin", vec![(None, Value::Ref(client))]).unwrap();
-            assert_eq!(read_num(&mut vm, "after_builtin_cmd"), 0.0, "vm_enabled={vm_enabled}: lenient=false must abort on unimplemented builtin");
+            assert_eq!(read_num(&mut vm, "after_builtin_cmd"), 1.0, "vm_enabled={vm_enabled}: client.Command() must succeed in non-lenient mode");
+
+            // Unimplemented builtins still respect lenient=true and abort when lenient=false.
+            vm.lenient = true;
+            assert!(vm.native_method_pos_checked(&Value::Ref(client), "__unimplemented_builtin__", &[], Value::Null, true).is_ok());
+            vm.lenient = false;
+            assert!(vm.native_method_pos_checked(&Value::Ref(client), "__unimplemented_builtin__", &[], Value::Null, true).is_err());
         }
     }
 }

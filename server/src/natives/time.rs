@@ -58,6 +58,26 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+#[inline]
+fn push_2d(out: &mut String, v: u32) {
+    out.push((b'0' + ((v / 10) % 10) as u8) as char);
+    out.push((b'0' + (v % 10) as u8) as char);
+}
+
+#[inline]
+fn push_4d(out: &mut String, y: i64) {
+    if (0..10_000).contains(&y) {
+        let y = y as u32;
+        out.push((b'0' + (y / 1000) as u8) as char);
+        out.push((b'0' + ((y / 100) % 10) as u8) as char);
+        out.push((b'0' + ((y / 10) % 10) as u8) as char);
+        out.push((b'0' + (y % 10) as u8) as char);
+    } else {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{y:04}");
+    }
+}
+
 pub fn time2text(ts: f64, fmt: &str) -> String {
     // Under a day = a time of day today.
     let ts = if ts < 864_000.0 { (realtime_ds() / 864_000.0).floor() * 864_000.0 + ts } else { ts };
@@ -66,62 +86,91 @@ pub fn time2text(ts: f64, fmt: &str) -> String {
     let sod = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
     let wd = ((days + 3).rem_euclid(7)) as usize; // 1970-01-01 was a Thursday
-    let (hh, mm, ss) = (sod / 3600, (sod / 60) % 60, sod % 60);
-    let mut out = String::new();
+    let (hh, mm, ss) = ((sod / 3600) as u32, ((sod / 60) % 60) as u32, (sod % 60) as u32);
+    let mut out = String::with_capacity(fmt.len() + 16);
     let b = fmt.as_bytes();
     let mut i = 0;
-    let tok = |s: &str, i: usize| fmt[i..].starts_with(s);
     while i < b.len() {
-        let (rep, n): (String, usize) = if tok("YYYY", i) {
-            (format!("{y:04}"), 4)
-        } else if tok("YY", i) {
-            (format!("{:02}", y % 100), 2)
-        } else if tok("Month", i) {
-            (MONTHS[m as usize - 1].to_string(), 5)
-        } else if tok("MMMM", i) {
-            (MONTHS[m as usize - 1].to_string(), 4)
-        } else if tok("MMM", i) {
-            (MONTHS[m as usize - 1][..3].to_string(), 3)
-        } else if tok("MM", i) {
-            (format!("{m:02}"), 2)
-        } else if tok("Day", i) {
-            (DAYS[wd].to_string(), 3)
-        } else if tok("DDDD", i) {
-            (DAYS[wd].to_string(), 4)
-        } else if tok("DDD", i) {
-            (DAYS[wd][..3].to_string(), 3)
-        } else if tok("DD", i) {
-            (format!("{d:02}"), 2)
-        } else if tok("hh", i) {
-            (format!("{hh:02}"), 2)
-        } else if tok("mm", i) {
-            (format!("{mm:02}"), 2)
-        } else if tok("ss", i) {
-            (format!("{ss:02}"), 2)
-        } else {
-            let c = fmt[i..].chars().next().unwrap();
-            (c.to_string(), c.len_utf8())
-        };
-        out.push_str(&rep);
-        i += n;
+        let rest = &b[i..];
+        match rest[0] {
+            b'Y' if rest.starts_with(b"YYYY") => {
+                push_4d(&mut out, y);
+                i += 4;
+            }
+            b'Y' if rest.starts_with(b"YY") => {
+                push_2d(&mut out, y.rem_euclid(100) as u32);
+                i += 2;
+            }
+            b'M' if rest.starts_with(b"Month") => {
+                out.push_str(MONTHS[m as usize - 1]);
+                i += 5;
+            }
+            b'M' if rest.starts_with(b"MMM") => {
+                out.push_str(&MONTHS[m as usize - 1][..3]);
+                i += 3;
+            }
+            b'M' if rest.starts_with(b"MM") => {
+                push_2d(&mut out, m);
+                i += 2;
+            }
+            b'D' if rest.starts_with(b"Day") => {
+                out.push_str(DAYS[wd]);
+                i += 3;
+            }
+            b'D' if rest.starts_with(b"DDD") => {
+                out.push_str(&DAYS[wd][..3]);
+                i += 3;
+            }
+            b'D' if rest.starts_with(b"DD") => {
+                push_2d(&mut out, d);
+                i += 2;
+            }
+            b'h' if rest.starts_with(b"hh") => {
+                push_2d(&mut out, hh);
+                i += 2;
+            }
+            b'm' if rest.starts_with(b"mm") => {
+                push_2d(&mut out, mm);
+                i += 2;
+            }
+            b's' if rest.starts_with(b"ss") => {
+                push_2d(&mut out, ss);
+                i += 2;
+            }
+            c if c < 0x80 => {
+                out.push(c as char);
+                i += 1;
+            }
+            _ => {
+                let c = fmt[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
     }
     out
 }
 
 impl Vm {
-
-    pub(crate) fn ext_time(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
-        Ok(Some(match name {
-            "time2text" => {
-                let fmt = match a.get(1) {
-                    Some(Value::Text(t)) => t.flat().to_string(),
-                    _ => "DDD MMM DD hh:mm:ss YYYY".to_string(),
-                };
-                let tz = a.get(2).and_then(Value::as_num).map(|n| n as f64).unwrap_or_else(timezone_hours);
-                Value::str(&time2text_tz(num(a, 0, 0.0) as f64, &fmt, tz))
-            }
-            _ => return Ok(None),
-        }))
+    #[inline]
+    pub(crate) fn native_time2text(&self, a: &[Value]) -> Value {
+        let fmt = match a.get(1) {
+            Some(Value::Text(t)) => t.as_str(),
+            _ => "DDD MMM DD hh:mm:ss YYYY",
+        };
+        let tz = a.get(2).and_then(Value::as_num).map(|n| n as f64).unwrap_or_else(timezone_hours);
+        Value::str(&time2text_tz(num(a, 0, 0.0) as f64, fmt, tz))
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::time2text_tz;
+
+    #[test]
+    fn time2text_omits_invented_quad_tokens() {
+        let out = time2text_tz(7.0 * 864_000.0 + 10.0, "YYYY YY Month MMMM MMM MM Day DDDD DDD DD hh mm ss", 0.0);
+        assert_eq!(out, "2000 00 January JanM Jan 01 Saturday SatD Sat 08 00 00 01");
+    }
 }

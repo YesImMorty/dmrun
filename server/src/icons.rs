@@ -375,6 +375,9 @@ impl Sprite {
 
     /// Shift(dir, offset, wrap).
     pub fn shift(&mut self, dir: i32, offset: i32, wrap: bool) {
+        if !matches!(dir, 1 | 2 | 4 | 5 | 6 | 8 | 9 | 10) {
+            return;
+        }
         let (w, h) = (self.w as i32, self.h as i32);
         let (mut dx, mut dy) = (0, 0);
         if dir & 1 != 0 {
@@ -755,33 +758,42 @@ pub fn blend_color(pixel: RGBA, color: RGBA, mode: Blend) -> RGBA {
     }
 }
 
-/// "#rgb", "#rgba", "#rrggbb" or "#rrggbbaa" (and a few names).
+/// "#rgb", "#rgba", "#rrggbb" or "#rrggbbaa", or BYOND named colors.
 pub fn parse_color(s: &str) -> Option<RGBA> {
     let s = s.trim();
-    let named = match s.to_ascii_lowercase().as_str() {
-        "white" => Some(RGBA::new(255, 255, 255, 255)),
+    if let Some(h) = s.strip_prefix('#') {
+        if !h.is_ascii() {
+            return None;
+        }
+        let n = |i: usize, len: usize| u8::from_str_radix(&h[i..i + len], 16).ok();
+        return Some(match h.len() {
+            3 => RGBA::new(n(0, 1)? * 17, n(1, 1)? * 17, n(2, 1)? * 17, 255),
+            4 => RGBA::new(n(0, 1)? * 17, n(1, 1)? * 17, n(2, 1)? * 17, n(3, 1)? * 17),
+            6 => RGBA::new(n(0, 2)?, n(2, 2)?, n(4, 2)?, 255),
+            8 => RGBA::new(n(0, 2)?, n(2, 2)?, n(4, 2)?, n(6, 2)?),
+            _ => return None,
+        });
+    }
+    match s.to_ascii_lowercase().as_str() {
         "black" => Some(RGBA::new(0, 0, 0, 255)),
-        "red" => Some(RGBA::new(255, 0, 0, 255)),
-        "green" => Some(RGBA::new(0, 255, 0, 255)),
-        "blue" => Some(RGBA::new(0, 0, 255, 255)),
+        "silver" => Some(RGBA::new(192, 192, 192, 255)),
         "gray" | "grey" => Some(RGBA::new(128, 128, 128, 255)),
+        "white" => Some(RGBA::new(255, 255, 255, 255)),
+        "maroon" => Some(RGBA::new(128, 0, 0, 255)),
+        "red" => Some(RGBA::new(255, 0, 0, 255)),
+        "purple" => Some(RGBA::new(128, 0, 128, 255)),
+        "fuchsia" | "magenta" => Some(RGBA::new(255, 0, 255, 255)),
+        "green" => Some(RGBA::new(0, 192, 0, 255)),
+        "lime" => Some(RGBA::new(0, 255, 0, 255)),
+        "olive" | "gold" => Some(RGBA::new(128, 128, 0, 255)),
+        "yellow" => Some(RGBA::new(255, 255, 0, 255)),
+        "navy" => Some(RGBA::new(0, 0, 128, 255)),
+        "blue" => Some(RGBA::new(0, 0, 255, 255)),
+        "teal" => Some(RGBA::new(0, 128, 128, 255)),
+        "aqua" | "cyan" => Some(RGBA::new(0, 255, 255, 255)),
+        "none" | "transparent" => Some(CLEAR),
         _ => None,
-    };
-    if named.is_some() {
-        return named;
     }
-    let h = s.strip_prefix('#')?;
-    if !h.is_ascii() {
-        return None;
-    }
-    let n = |i: usize, len: usize| u8::from_str_radix(&h[i..i + len], 16).ok();
-    Some(match h.len() {
-        3 => RGBA::new(n(0, 1)? * 17, n(1, 1)? * 17, n(2, 1)? * 17, 255),
-        4 => RGBA::new(n(0, 1)? * 17, n(1, 1)? * 17, n(2, 1)? * 17, n(3, 1)? * 17),
-        6 => RGBA::new(n(0, 2)?, n(2, 2)?, n(4, 2)?, 255),
-        8 => RGBA::new(n(0, 2)?, n(2, 2)?, n(4, 2)?, n(6, 2)?),
-        _ => return None,
-    })
 }
 
 pub fn color_text(p: RGBA) -> String {
@@ -801,7 +813,7 @@ pub(crate) fn swap_color(p: RGBA, from: RGBA, to: RGBA, match_alpha: bool) -> RG
     {
         if to.a == 0 {
             CLEAR
-        } else if match_alpha {
+        } else if match_alpha || p.a == 0 {
             to
         } else {
             RGBA::new(to.r, to.g, to.b, p.a)
@@ -2430,7 +2442,7 @@ impl Vm {
                 Value::Null
             }
             "SetIntensity" => {
-                let r = n(args, 0, 1.0);
+                let r = n(args, 0, 0.0);
                 let (g, b) = (n(args, 1, r), n(args, 2, r));
                 self.icon_mut(id).for_each(|s| s.set_intensity([r, g, b]));
                 Value::Null
@@ -2958,6 +2970,35 @@ mod pixel_tests {
         assert!(RENDERS.with_borrow(|r| r.iter().all(Option::is_none)));
         assert!(FRAME_DIGESTS.with_borrow(|d| d.iter().all(Option::is_none)));
     }
+
+    #[test]
+    fn icon_color_setintensity_shift_and_swapcolor_parity() {
+        assert_eq!(parse_color("green"), Some(RGBA::new(0, 192, 0, 255)));
+        assert_eq!(parse_color("lime"), Some(RGBA::new(0, 255, 0, 255)));
+        assert_eq!(parse_color("transparent"), Some(CLEAR));
+        assert_eq!(swap_color(RGBA::new(10, 20, 30, 255), RGBA::new(10, 20, 30, 255), RGBA::new(99, 88, 77, 0), false), CLEAR);
+        assert_eq!(swap_color(CLEAR, CLEAR, RGBA::new(255, 0, 0, 255), false), RGBA::new(255, 0, 0, 255));
+
+        let mut sp = Sprite {
+            w: 4,
+            h: 4,
+            dirs: 1,
+            frames: 1,
+            delays: vec![],
+            loop_count: 0,
+            rewind: false,
+            movement: false,
+            images: vec![Rc::new(vec![CLEAR; 16])],
+        };
+        Rc::make_mut(&mut sp.images[0])[5] = RGBA::new(255, 0, 0, 255);
+        // Invalid composite dir UP|NORTH (17) must be a no-op.
+        sp.shift(17, 1, false);
+        assert_eq!(sp.images[0][5], RGBA::new(255, 0, 0, 255));
+        // Valid NORTH (1) shifts up.
+        sp.shift(1, 1, false);
+        assert_eq!(sp.images[0][5], CLEAR);
+    }
+
 }
 
 pub(crate) fn reset_round() {

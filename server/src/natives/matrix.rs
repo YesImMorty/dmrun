@@ -6,6 +6,7 @@ use dm::ast::{AssignOp, BinaryOp};
 /// Affine 2D transform as BYOND stores it: x' = a*x + b*y + c, y' = d*x + e*y + f.
 pub type Mat = [f32; 6];
 pub(crate) const IDENTITY: Mat = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+const MAT_SYMS: [Sym; 6] = [sym::A, sym::B, sym::C, sym::D, sym::E, sym::F];
 
 /// `m` applied, then `n`.
 pub fn mat_mul(m: Mat, n: Mat) -> Mat {
@@ -100,23 +101,37 @@ impl Vm {
         self.obj_has_type_flag(v, tflags::MATRIX)
     }
 
+    #[inline]
     pub fn mat_of(&self, id: ObjId) -> Mat {
-        let o = self.obj(id).unwrap();
-        let g = |k: &str, d: f32| o.vars.get(&self.syms, k).map_or(d, |v| v.as_num().unwrap_or(0.0));
-        [g("a", 1.0), g("b", 0.0), g("c", 0.0), g("d", 0.0), g("e", 1.0), g("f", 0.0)]
+        let vars = &self.obj(id).unwrap().vars;
+        let g = |k: Sym, d: f32| vars.get_sym(k).map_or(d, |v| v.as_num().unwrap_or(0.0));
+        [
+            g(sym::A, 1.0),
+            g(sym::B, 0.0),
+            g(sym::C, 0.0),
+            g(sym::D, 0.0),
+            g(sym::E, 1.0),
+            g(sym::F, 0.0),
+        ]
     }
 
+    #[inline]
     pub fn set_mat(&mut self, id: ObjId, m: Mat) {
-        for (k, v) in ["a", "b", "c", "d", "e", "f"].iter().zip(m) {
-            let sym = self.intern(k);
+        for (sym, v) in MAT_SYMS.into_iter().zip(m) {
             self.gc_assign_own_sym(id, sym, Value::Num(v));
         }
     }
 
+    #[inline]
     pub fn new_matrix(&mut self, m: Mat) -> RtResult<Value> {
-        let r = self.new_builtin("/matrix", &[])?;
-        self.set_mat(r.as_ref().unwrap(), m);
-        Ok(r)
+        let Some(ty) = self.ty_matrix else { return err("no builtin type /matrix") };
+        let id = self.instantiate(ty)?;
+        let vars = &mut self.obj_mut(id).unwrap().vars;
+        for (sym, v) in MAT_SYMS.into_iter().zip(m) {
+            vars.insert_sym(sym, Value::Num(v));
+        }
+        self.gc_queue_candidate(id);
+        Ok(Value::Ref(id))
     }
 
     pub(crate) fn scale_matrix_by_vector(&self, mut m: Mat, v: [f32; 3], op: BinaryOp) -> RtResult<Mat> {
@@ -243,11 +258,15 @@ impl Vm {
         if name != "matrix" {
             return Ok(None);
         }
+        self.native_matrix_pos(a).map(Some)
+    }
+
+    pub(crate) fn native_matrix_pos(&mut self, a: &[Value]) -> RtResult<Value> {
         match a {
-            [] | [Value::Null] => return self.new_matrix(IDENTITY).map(Some),
-            [value] if !matches!(value, Value::Num(_)) => return self.new_matrix(self.matrix_operand(value)?).map(Some),
+            [] | [Value::Null] => return self.new_matrix(IDENTITY),
+            [value] if !matches!(value, Value::Num(_)) => return self.new_matrix(self.matrix_operand(value)?),
             [Value::Num(m0), Value::Num(m1), Value::Num(m2), Value::Num(m3), Value::Num(m4), Value::Num(m5)] => {
-                return self.new_matrix([*m0, *m1, *m2, *m3, *m4, *m5]).map(Some);
+                return self.new_matrix([*m0, *m1, *m2, *m3, *m4, *m5]);
             }
             _ => {}
         }
@@ -312,9 +331,9 @@ impl Vm {
         };
         if let Some(target) = target {
             self.set_mat(target.as_ref().unwrap(), matrix);
-            Ok(Some(target))
+            Ok(target)
         } else {
-            self.new_matrix(matrix).map(Some)
+            self.new_matrix(matrix)
         }
     }
 
@@ -332,14 +351,12 @@ impl Vm {
                 if m == "New" {
                     match args {
                         [_, _, _, _, _, _] => {
-                            for (k, v) in ["a", "b", "c", "d", "e", "f"].iter().zip(args) {
-                                let sym = self.intern(k);
+                            for (sym, v) in MAT_SYMS.into_iter().zip(args) {
                                 self.gc_assign_own_sym(id, sym, v.clone());
                             }
                         }
                         [] | [Value::Null, ..] => {
-                            for (k, default) in [("a", 1.0), ("b", 0.0), ("c", 0.0), ("d", 0.0), ("e", 1.0), ("f", 0.0)] {
-                                let sym = self.intern(k);
+                            for (sym, default) in MAT_SYMS.into_iter().zip(IDENTITY) {
                                 let missing = self.obj(id).is_some_and(|o| {
                                     o.vars.get_own_sym(sym).is_none()
                                         && matches!(o.vars.get_sym(sym), None | Some(Value::Null))

@@ -73,28 +73,172 @@ const _: () = {
 
 /// Atom and image color strings are canonical RGB; an explicit alpha channel
 /// sets the separate alpha var. Color matrices are handled separately.
+fn parse_matrix_color_str(s: &str) -> Option<([u8; 3], Option<u8>)> {
+    let s = s.trim();
+    let rgba = crate::icons::parse_color(s)?;
+    let explicit_alpha = if let Some(h) = s.strip_prefix('#') {
+        matches!(h.len(), 4 | 8)
+    } else {
+        matches!(s.to_ascii_lowercase().as_str(), "none" | "transparent")
+    };
+    Some(([rgba.r, rgba.g, rgba.b], explicit_alpha.then_some(rgba.a)))
+}
+
 pub fn normalize_color(value: &Value) -> (Value, Option<f32>) {
+    let rgb_or_null = |r: u8, g: u8, b: u8| -> Value {
+        if [r, g, b] == [255; 3] {
+            Value::Null
+        } else {
+            Value::str(&format!("#{r:02x}{g:02x}{b:02x}"))
+        }
+    };
     if let Value::List(list) = value {
         let list = list.borrow();
-        // BYOND collapses an in-range diagonal RGBA matrix to byte channels.
-        // A cross-channel coefficient or offset preserves the matrix itself.
-        if matches!(list.items.len(), 16 | 20) {
-            let mut rgba = [0u8; 4];
-            for (i, cell) in list.items.iter().enumerate() {
-                let Some(n) = cell.as_num() else { return (value.clone(), None) };
-                if i < 16 && i % 5 == 0 && (0.0..=1.0).contains(&n) {
-                    rgba[i / 5] = (n * 255.0).round() as u8;
-                } else if n != 0.0 {
-                    return (value.clone(), None);
+        match list.items.len() {
+            3 => {
+                if let [Value::Num(r), Value::Num(g), Value::Num(b)] = list.items.as_slice() {
+                    let [r, g, b] = [*r, *g, *b].map(|v| v.clamp(0.0, 255.0).round() as u8);
+                    return (rgb_or_null(r, g, b), None);
+                }
+                if list.items.iter().all(|v| matches!(v, Value::Text(_))) {
+                    let mut rows = [[0u8; 3]; 3];
+                    let mut ok = true;
+                    for (i, cell) in list.items.iter().enumerate() {
+                        let Value::Text(t) = cell else { ok = false; break };
+                        let Some((rgb, None)) = parse_matrix_color_str(t.as_str()) else {
+                            ok = false;
+                            break;
+                        };
+                        rows[i] = rgb;
+                    }
+                    if ok
+                        && rows[0][1] == 0 && rows[0][2] == 0
+                        && rows[1][0] == 0 && rows[1][2] == 0
+                        && rows[2][0] == 0 && rows[2][1] == 0
+                    {
+                        return (rgb_or_null(rows[0][0], rows[1][1], rows[2][2]), None);
+                    }
                 }
             }
-            let [r, g, b, a] = rgba;
-            let color = if [r, g, b] == [255; 3] {
-                Value::Null
-            } else {
-                Value::str(&format!("#{r:02x}{g:02x}{b:02x}"))
-            };
-            return (color, Some(f32::from(a)));
+            4 => {
+                if let [Value::Num(r), Value::Num(g), Value::Num(b), Value::Num(a)] = list.items.as_slice() {
+                    let [r, g, b, a] = [*r, *g, *b, *a].map(|v| v.clamp(0.0, 255.0).round() as u8);
+                    return (rgb_or_null(r, g, b), Some(f32::from(a)));
+                }
+                if list.items.iter().all(|v| matches!(v, Value::Text(_))) {
+                    let mut rows = [[0u8; 4]; 4];
+                    let mut any_alpha = false;
+                    let mut ok = true;
+                    for (i, cell) in list.items.iter().enumerate() {
+                        let Value::Text(t) = cell else { ok = false; break };
+                        let Some(([r, g, b], a)) = parse_matrix_color_str(t.as_str()) else {
+                            ok = false;
+                            break;
+                        };
+                        any_alpha |= a.is_some();
+                        rows[i] = [r, g, b, a.unwrap_or(0)];
+                    }
+                    if ok {
+                        if !any_alpha {
+                            // 4 RGB strings: 3x3 matrix + constant RGB offset row.
+                            if rows[3][0] == 0 && rows[3][1] == 0 && rows[3][2] == 0
+                                && rows[0][1] == 0 && rows[0][2] == 0
+                                && rows[1][0] == 0 && rows[1][2] == 0
+                                && rows[2][0] == 0 && rows[2][1] == 0
+                            {
+                                return (rgb_or_null(rows[0][0], rows[1][1], rows[2][2]), None);
+                            }
+                        } else {
+                            // 4 RGBA hex strings: 16-element RGBA matrix.
+                            let diagonal = rows[0][1] == 0 && rows[0][2] == 0 && rows[0][3] == 0
+                                && rows[1][0] == 0 && rows[1][2] == 0 && rows[1][3] == 0
+                                && rows[2][0] == 0 && rows[2][1] == 0 && rows[2][3] == 0
+                                && rows[3][0] == 0 && rows[3][1] == 0 && rows[3][2] == 0;
+                            if diagonal {
+                                return (rgb_or_null(rows[0][0], rows[1][1], rows[2][2]), Some(f32::from(rows[3][3])));
+                            }
+                            let mut expanded = Vec::with_capacity(20);
+                            for row in rows {
+                                for c in row {
+                                    expanded.push(Value::Num(f32::from(c) / 255.0));
+                                }
+                            }
+                            for _ in 0..4 {
+                                expanded.push(Value::Num(0.0));
+                            }
+                            let alpha = (rows[3][0] == 0 && rows[3][1] == 0 && rows[3][2] == 0)
+                                .then(|| f32::from(rows[3][3]));
+                            return (Value::list(expanded), alpha);
+                        }
+                    }
+                }
+            }
+            5 => {
+                if list.items.iter().all(|v| matches!(v, Value::Text(_))) {
+                    let mut rows = [[0u8; 4]; 5];
+                    let mut ok = true;
+                    for (i, cell) in list.items.iter().enumerate() {
+                        let Value::Text(t) = cell else { ok = false; break };
+                        let Some(([r, g, b], a)) = parse_matrix_color_str(t.as_str()) else {
+                            ok = false;
+                            break;
+                        };
+                        rows[i] = [r, g, b, a.unwrap_or(0)];
+                    }
+                    if ok {
+                        let diagonal = rows[0][1] == 0 && rows[0][2] == 0 && rows[0][3] == 0
+                            && rows[1][0] == 0 && rows[1][2] == 0 && rows[1][3] == 0
+                            && rows[2][0] == 0 && rows[2][1] == 0 && rows[2][3] == 0
+                            && rows[3][0] == 0 && rows[3][1] == 0 && rows[3][2] == 0
+                            && rows[4] == [0; 4];
+                        if diagonal {
+                            return (rgb_or_null(rows[0][0], rows[1][1], rows[2][2]), Some(f32::from(rows[3][3])));
+                        }
+                        let mut expanded = Vec::with_capacity(20);
+                        for row in rows {
+                            for c in row {
+                                expanded.push(Value::Num(f32::from(c) / 255.0));
+                            }
+                        }
+                        let alpha = (rows[3][0] == 0 && rows[3][1] == 0 && rows[3][2] == 0 && rows[4][3] == 0)
+                            .then(|| f32::from(rows[3][3]));
+                        return (Value::list(expanded), alpha);
+                    }
+                }
+            }
+            9 | 12 => {
+                // BYOND collapses an in-range diagonal RGB matrix (including identity) to RGB / null.
+                let mut rgb = [0u8; 3];
+                let mut collapsible = true;
+                for (i, cell) in list.items.iter().enumerate() {
+                    let Some(n) = cell.as_num() else { collapsible = false; break };
+                    if i < 9 && i % 4 == 0 && (0.0..=1.0).contains(&n) {
+                        rgb[i / 4] = (n * 255.0).round() as u8;
+                    } else if n != 0.0 {
+                        collapsible = false;
+                        break;
+                    }
+                }
+                if collapsible {
+                    return (rgb_or_null(rgb[0], rgb[1], rgb[2]), None);
+                }
+            }
+            16 | 20 => {
+                // BYOND collapses an in-range diagonal RGBA matrix to byte channels.
+                // A cross-channel coefficient or offset preserves the matrix itself.
+                let mut rgba = [0u8; 4];
+                for (i, cell) in list.items.iter().enumerate() {
+                    let Some(n) = cell.as_num() else { return (value.clone(), None) };
+                    if i < 16 && i % 5 == 0 && (0.0..=1.0).contains(&n) {
+                        rgba[i / 5] = (n * 255.0).round() as u8;
+                    } else if n != 0.0 {
+                        return (value.clone(), None);
+                    }
+                }
+                let [r, g, b, a] = rgba;
+                return (rgb_or_null(r, g, b), Some(f32::from(a)));
+            }
+            _ => {}
         }
     }
     let Value::Text(text) = value else {
@@ -391,7 +535,7 @@ impl Vm {
                 }
                 if Some(ty) == self.ty_icon {
                     let mut f = self.float_fields();
-                    f[IDX_ICON] = v.clone();
+                    f[IDX_ICON] = self.icon_var_value(v.clone());
                     f
                 } else if kind != Kind::Appearance {
                     if self.snapshot_stack.contains(&id) {
@@ -2355,4 +2499,36 @@ mod tests {
         assert_eq!(back["o"][0]["rt"], "*HoloScanline 0");
         assert_eq!(back["o"][1]["rs"], "HOLOGRAM 0");
     }
+
+    #[test]
+    fn normalize_color_list_and_hex_matrices() {
+        let as_str = |v: &Value| match v {
+            Value::Null => None,
+            Value::Text(t) => Some(t.as_str().to_owned()),
+            other => panic!("unexpected color value: {other:?}"),
+        };
+        let (c, a) = normalize_color(&Value::list(vec![Value::Num(1.0), Value::Num(2.0), Value::Num(3.0)]));
+        assert_eq!((as_str(&c).as_deref(), a), (Some("#010203"), None));
+        let (c, a) = normalize_color(&Value::list(vec![Value::Num(255.0), Value::Num(255.0), Value::Num(255.0)]));
+        assert_eq!((as_str(&c), a), (None, None));
+        let (c, a) = normalize_color(&Value::list(vec![Value::Num(10.0), Value::Num(20.0), Value::Num(30.0), Value::Num(40.0)]));
+        assert_eq!((as_str(&c).as_deref(), a), (Some("#0a141e"), Some(40.0)));
+        let id9 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0].map(Value::Num).to_vec();
+        let (c, a) = normalize_color(&Value::list(id9));
+        assert_eq!((as_str(&c), a), (None, None));
+        let hex4 = ["#de000000", "#00ad0000", "#0000be00", "#000000ef"].map(Value::str).to_vec();
+        let (c, a) = normalize_color(&Value::list(hex4));
+        assert_eq!((as_str(&c).as_deref(), a), (Some("#deadbe"), Some(239.0)));
+        let hex5_zero = ["#de000000", "#00ad0000", "#0000be00", "#000000ef", "#00000000"].map(Value::str).to_vec();
+        let (c, a) = normalize_color(&Value::list(hex5_zero));
+        assert_eq!((as_str(&c).as_deref(), a), (Some("#deadbe"), Some(239.0)));
+        let hex5_off = ["#de000000", "#00ad0000", "#0000be00", "#000000ef", "#01000000"].map(Value::str).to_vec();
+        let (expanded, alpha) = normalize_color(&Value::list(hex5_off));
+        assert_eq!(alpha, Some(239.0));
+        match expanded {
+            Value::List(l) => assert_eq!(l.borrow().items.len(), 20),
+            other => panic!("expected 20-element matrix, got {other:?}"),
+        }
+    }
+
 }

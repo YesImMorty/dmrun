@@ -5,6 +5,234 @@ use super::state::{anim_key, filter_anim_key, AnimStep, AnimTrack};
 
 pub(crate) const FILTER_FIELDS: &[&str] = &["type", "size", "color", "x", "y", "offset", "flags", "border", "render_source", "icon", "space", "transform", "blend_mode", "density", "threshold", "factor", "repeat", "radius", "falloff", "alpha", "name"];
 
+const FILTER_HANDLE_SYM_NAME: &str = "__dm_filter_handle";
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FilterKind {
+    Alpha = 0,
+    AngularBlur,
+    Bloom,
+    Blur,
+    Color,
+    Displace,
+    DropShadow,
+    Layer,
+    MotionBlur,
+    Outline,
+    RadialBlur,
+    Rays,
+    Ripple,
+    Wave,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FilterField {
+    Type = 0,
+    Size,
+    Color,
+    X,
+    Y,
+    Offset,
+    Flags,
+    Border,
+    RenderSource,
+    Icon,
+    Space,
+    Transform,
+    BlendMode,
+    Density,
+    Threshold,
+    Factor,
+    Repeat,
+    Radius,
+    Falloff,
+    Alpha,
+    Name,
+}
+
+impl FilterField {
+    #[inline]
+    const fn bit(self) -> u32 {
+        1u32 << (self as u8)
+    }
+
+    #[inline]
+    fn from_sym_and_str(sym: Sym, s: &str) -> Option<Self> {
+        Some(match sym {
+            sym::TYPE => Self::Type,
+            sym::SIZE => Self::Size,
+            sym::COLOR => Self::Color,
+            sym::X => Self::X,
+            sym::Y => Self::Y,
+            sym::FLAGS => Self::Flags,
+            sym::RENDER_SOURCE => Self::RenderSource,
+            sym::ICON => Self::Icon,
+            sym::TRANSFORM => Self::Transform,
+            sym::BLEND_MODE => Self::BlendMode,
+            sym::DENSITY => Self::Density,
+            sym::ALPHA => Self::Alpha,
+            sym::NAME => Self::Name,
+            _ => match s {
+                "offset" => Self::Offset,
+                "border" => Self::Border,
+                "space" => Self::Space,
+                "threshold" => Self::Threshold,
+                "factor" => Self::Factor,
+                "repeat" => Self::Repeat,
+                "radius" => Self::Radius,
+                "falloff" => Self::Falloff,
+                _ => return None,
+            },
+        })
+    }
+
+    #[inline]
+    fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "type" => Self::Type,
+            "size" => Self::Size,
+            "color" => Self::Color,
+            "x" => Self::X,
+            "y" => Self::Y,
+            "offset" => Self::Offset,
+            "flags" => Self::Flags,
+            "border" => Self::Border,
+            "render_source" => Self::RenderSource,
+            "icon" => Self::Icon,
+            "space" => Self::Space,
+            "transform" => Self::Transform,
+            "blend_mode" => Self::BlendMode,
+            "density" => Self::Density,
+            "threshold" => Self::Threshold,
+            "factor" => Self::Factor,
+            "repeat" => Self::Repeat,
+            "radius" => Self::Radius,
+            "falloff" => Self::Falloff,
+            "alpha" => Self::Alpha,
+            "name" => Self::Name,
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    const fn as_str(self) -> &'static str {
+        FILTER_FIELDS[self as usize]
+    }
+}
+
+impl FilterKind {
+    #[inline]
+    pub(crate) fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "alpha" => Self::Alpha,
+            "angular_blur" => Self::AngularBlur,
+            "bloom" => Self::Bloom,
+            "blur" => Self::Blur,
+            "color" => Self::Color,
+            "displace" => Self::Displace,
+            "drop_shadow" => Self::DropShadow,
+            "layer" => Self::Layer,
+            "motion_blur" => Self::MotionBlur,
+            "outline" => Self::Outline,
+            "radial_blur" => Self::RadialBlur,
+            "rays" => Self::Rays,
+            "ripple" => Self::Ripple,
+            "wave" => Self::Wave,
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Alpha => "alpha",
+            Self::AngularBlur => "angular_blur",
+            Self::Bloom => "bloom",
+            Self::Blur => "blur",
+            Self::Color => "color",
+            Self::Displace => "displace",
+            Self::DropShadow => "drop_shadow",
+            Self::Layer => "layer",
+            Self::MotionBlur => "motion_blur",
+            Self::Outline => "outline",
+            Self::RadialBlur => "radial_blur",
+            Self::Rays => "rays",
+            Self::Ripple => "ripple",
+            Self::Wave => "wave",
+        }
+    }
+
+    #[inline]
+    const fn allowed_mask(self) -> u32 {
+        use FilterField::*;
+        const BASE: u32 = Type.bit() | Name.bit();
+        match self {
+            Self::Alpha => BASE | X.bit() | Y.bit() | Flags.bit() | RenderSource.bit() | Icon.bit(),
+            Self::AngularBlur => BASE | X.bit() | Y.bit() | Size.bit() | Offset.bit(),
+            Self::Bloom => BASE | Size.bit() | Offset.bit() | Threshold.bit() | Alpha.bit(),
+            Self::Blur => BASE | Size.bit(),
+            Self::Color => BASE | Color.bit() | Alpha.bit() | Space.bit(),
+            Self::Displace => BASE | X.bit() | Y.bit() | Size.bit() | Flags.bit() | RenderSource.bit() | Icon.bit(),
+            Self::DropShadow => BASE | X.bit() | Y.bit() | Size.bit() | Offset.bit() | Color.bit() | Alpha.bit(),
+            Self::Layer => BASE | X.bit() | Y.bit() | Flags.bit() | Color.bit() | Alpha.bit() | BlendMode.bit() | RenderSource.bit() | Icon.bit() | Transform.bit(),
+            Self::MotionBlur => BASE | X.bit() | Y.bit(),
+            Self::Outline => BASE | Size.bit() | Flags.bit() | Color.bit() | Alpha.bit(),
+            Self::RadialBlur => BASE | X.bit() | Y.bit() | Size.bit() | Offset.bit(),
+            Self::Rays => BASE | X.bit() | Y.bit() | Size.bit() | Offset.bit() | Flags.bit() | Color.bit() | Alpha.bit() | Density.bit() | Threshold.bit() | Factor.bit(),
+            Self::Ripple => BASE | X.bit() | Y.bit() | Size.bit() | Flags.bit() | Repeat.bit() | Radius.bit() | Falloff.bit(),
+            Self::Wave => BASE | X.bit() | Y.bit() | Size.bit() | Offset.bit() | Flags.bit(),
+        }
+    }
+
+    #[inline]
+    const fn allowed_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Alpha => &["type", "name", "x", "y", "flags", "render_source", "icon"],
+            Self::AngularBlur => &["type", "name", "x", "y", "size", "offset"],
+            Self::Bloom => &["type", "name", "size", "offset", "threshold", "alpha"],
+            Self::Blur => &["type", "name", "size"],
+            Self::Color => &["type", "name", "color", "alpha", "space"],
+            Self::Displace => &["type", "name", "x", "y", "size", "flags", "render_source", "icon"],
+            Self::DropShadow => &["type", "name", "x", "y", "size", "offset", "color", "alpha"],
+            Self::Layer => &["type", "name", "x", "y", "flags", "color", "alpha", "blend_mode", "render_source", "icon", "transform"],
+            Self::MotionBlur => &["type", "name", "x", "y"],
+            Self::Outline => &["type", "name", "size", "flags", "color", "alpha"],
+            Self::RadialBlur => &["type", "name", "x", "y", "size", "offset"],
+            Self::Rays => &["type", "name", "x", "y", "size", "offset", "flags", "color", "alpha", "density", "threshold", "factor"],
+            Self::Ripple => &["type", "name", "x", "y", "size", "flags", "repeat", "radius", "falloff"],
+            Self::Wave => &["type", "name", "x", "y", "size", "offset", "flags"],
+        }
+    }
+}
+
+struct FilterAttachment {
+    list: std::rc::Weak<ListCell>,
+    peers: smallvec::SmallVec<[ObjId; 2]>,
+}
+
+thread_local! {
+    static FILTER_HANDLES: std::cell::RefCell<crate::fast::HashMap<u32, FilterAttachment>> = Default::default();
+}
+
+static NEXT_FILTER_HANDLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn register_filter_handle(list: &ListRef, peers: smallvec::SmallVec<[ObjId; 2]>) -> u32 {
+    let mut tag = NEXT_FILTER_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if tag == 0 || tag > 16_000_000 {
+        NEXT_FILTER_HANDLE.store(1, std::sync::atomic::Ordering::Relaxed);
+        tag = NEXT_FILTER_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    FILTER_HANDLES.with_borrow_mut(|map| {
+        if map.len() >= 4096 {
+            map.retain(|_, v| v.list.strong_count() > 0);
+        }
+        map.insert(tag, FilterAttachment { list: std::rc::Rc::downgrade(list), peers });
+    });
+    tag
+}
+
 const IDENTITY_COLOR_MATRIX: [f32; 20] = [
     1.0, 0.0, 0.0, 0.0,
     0.0, 1.0, 0.0, 0.0,
@@ -15,23 +243,7 @@ const IDENTITY_COLOR_MATRIX: [f32; 20] = [
 
 /// Exact BYOND 516 valid field names per filter type (matching DreamDaemon 516.1689).
 pub(crate) fn filter_allowed_fields(kind: &str) -> Option<&'static [&'static str]> {
-    Some(match kind {
-        "alpha" => &["type", "name", "x", "y", "flags", "render_source", "icon"],
-        "angular_blur" => &["type", "name", "x", "y", "size", "offset"],
-        "bloom" => &["type", "name", "size", "offset", "threshold", "alpha"],
-        "blur" => &["type", "name", "size"],
-        "color" => &["type", "name", "color", "alpha", "space"],
-        "displace" => &["type", "name", "x", "y", "size", "flags", "render_source", "icon"],
-        "drop_shadow" => &["type", "name", "x", "y", "size", "offset", "color", "alpha"],
-        "layer" => &["type", "name", "x", "y", "flags", "color", "alpha", "blend_mode", "render_source", "icon", "transform"],
-        "motion_blur" => &["type", "name", "x", "y"],
-        "outline" => &["type", "name", "size", "flags", "color", "alpha"],
-        "radial_blur" => &["type", "name", "x", "y", "size", "offset"],
-        "rays" => &["type", "name", "x", "y", "size", "offset", "flags", "color", "alpha", "density", "threshold", "factor"],
-        "ripple" => &["type", "name", "x", "y", "size", "flags", "repeat", "radius", "falloff"],
-        "wave" => &["type", "name", "x", "y", "size", "offset", "flags"],
-        _ => return None,
-    })
+    FilterKind::from_str(kind).map(FilterKind::allowed_fields)
 }
 
 fn format_filter_rgba8([r, g, b, a]: [u8; 4]) -> String {
@@ -231,6 +443,91 @@ impl Vm {
         removed_count
     }
 
+    #[inline]
+    fn filter_kind_of(&self, id: ObjId) -> Option<FilterKind> {
+        match self.obj(id)?.vars.get_sym(sym::TYPE)? {
+            Value::Text(t) => FilterKind::from_str(t.as_str()),
+            _ => None,
+        }
+    }
+
+    fn attach_filter_handle(&mut self, id: ObjId, list: &ListRef, peers: smallvec::SmallVec<[ObjId; 2]>) {
+        let tag = register_filter_handle(list, peers);
+        let hsym = self.intern(FILTER_HANDLE_SYM_NAME);
+        if let Some(o) = self.obj_mut(id) {
+            o.vars.insert_sym(hsym, Value::Num(tag as f32));
+        }
+    }
+
+    /// Returns `Ok(peers)` if `id` is either a standalone filter or a live attached filter;
+    /// returns `err("bad filter")` if `id` was removed or replaced from its owner's filter list.
+    fn check_filter_handle_live(&self, id: ObjId) -> RtResult<smallvec::SmallVec<[ObjId; 2]>> {
+        let Some(hsym) = self.syms.get(FILTER_HANDLE_SYM_NAME) else {
+            return Ok(smallvec::SmallVec::new());
+        };
+        let Some(Value::Num(tag_f)) = self.obj(id).and_then(|o| o.vars.get_sym(hsym)) else {
+            return Ok(smallvec::SmallVec::new());
+        };
+        let tag = *tag_f as u32;
+        let Some((list_weak, peers)) = FILTER_HANDLES.with_borrow(|map| {
+            map.get(&tag).map(|a| (a.list.clone(), a.peers.clone()))
+        }) else {
+            return err("bad filter");
+        };
+        let Some(list) = list_weak.upgrade() else {
+            return err("bad filter");
+        };
+        let lb = list.borrow();
+        if let Some(owner) = lb.filters_of() {
+            let current = self.obj(owner)
+                .and_then(|o| o.vars.get_sym(sym::FILTERS))
+                .and_then(|v| match v { Value::List(cur) => Some(cur), _ => None });
+            if !current.is_some_and(|cur| std::rc::Rc::ptr_eq(cur, &list)) {
+                return err("bad filter");
+            }
+        }
+        if !lb.items.iter().any(|v| v.as_ref() == Some(id)) {
+            return err("bad filter");
+        }
+        Ok(peers)
+    }
+
+    fn filters_structurally_equal(&self, a: ObjId, b: ObjId) -> bool {
+        let (Some(ka), Some(kb)) = (self.filter_kind_of(a), self.filter_kind_of(b)) else {
+            return false;
+        };
+        if ka != kb {
+            return false;
+        }
+        let (Some(ao), Some(bo)) = (self.obj(a), self.obj(b)) else { return false };
+        ka.allowed_fields().iter().all(|&key| {
+            let av = ao.vars.get(&self.syms, key).cloned().unwrap_or(Value::Null);
+            let bv = bo.vars.get(&self.syms, key).cloned().unwrap_or(Value::Null);
+            self.filter_value_eq(&av, &bv)
+        })
+    }
+
+    fn copy_filter_fields_into(&mut self, src: ObjId, dst: ObjId) -> RtResult<()> {
+        let mut fields = smallvec::SmallVec::<[(Sym, Value); 12]>::new();
+        for &key in FILTER_FIELDS {
+            let sym = self.intern(key);
+            let val = self.obj(src).and_then(|o| o.vars.get_sym(sym).cloned()).unwrap_or(Value::Null);
+            fields.push((sym, val));
+        }
+        for (sym, val) in fields {
+            let val = match val {
+                Value::List(l) => Value::list(l.borrow().items.to_vec()),
+                m if sym == sym::TRANSFORM && self.is_matrix(&m) => {
+                    let mat = self.mat_of(m.as_ref().unwrap());
+                    self.new_matrix(mat)?
+                }
+                other => other,
+            };
+            self.gc_assign_own_sym(dst, sym, val);
+        }
+        Ok(())
+    }
+
     /// Indexed assignment on `atom.filters[key] = value`: replaces an existing
     /// filter by name or numeric index, or removes it when assigned `null`.
     pub(crate) fn set_filter_at(&mut self, target: &ListRef, index: &Value, value: Value) -> RtResult<()> {
@@ -256,14 +553,42 @@ impl Vm {
             return Ok(());
         }
         let copied = self.copy_filter(&value)?;
-        if copied.as_ref().and_then(|id| self.obj(id)).is_none_or(|o| self.ty_dm_filter != Some(o.ty)) {
+        let Some(copied_id) = copied.as_ref().filter(|id| self.obj(*id).is_some_and(|o| self.ty_dm_filter == Some(o.ty))) else {
             return Ok(());
+        };
+        let old_val = target.borrow().items[pos].clone();
+        let old_name = self.filter_name(&old_val);
+        let new_name = self.filter_name(&copied);
+        // Replacing a named filter with another filter of the exact same name
+        // preserves existing handles to that named filter (BYOND 516.1689).
+        if let (Some(old_id), Some(on), Some(nn)) = (old_val.as_ref(), old_name.as_deref(), new_name.as_deref()) {
+            if on == nn {
+                self.copy_filter_fields_into(copied_id, old_id)?;
+                let mut released = Vec::new();
+                let mut idx = 0;
+                loop {
+                    let len = target.borrow().items.len();
+                    if idx >= len { break; }
+                    let dup = idx != pos && self.filter_name(&target.borrow().items[idx]).as_deref() == Some(nn);
+                    if dup {
+                        let removed = target.borrow_mut().items.remove(idx);
+                        released.push(removed);
+                    } else {
+                        idx += 1;
+                    }
+                }
+                for old in released {
+                    self.gc_list_release_item(target, &old);
+                }
+                return Ok(());
+            }
         }
+        self.attach_filter_handle(copied_id, target, smallvec::SmallVec::new());
         let mut released = Vec::new();
         self.gc_list_retain_item(target, &copied);
         let old = std::mem::replace(&mut target.borrow_mut().items[pos], copied.clone());
         released.push(old);
-        if let Some(new_name) = self.filter_name(&copied) {
+        if let Some(new_name) = new_name {
             let mut idx = 0;
             loop {
                 let len = target.borrow().items.len();
@@ -299,6 +624,11 @@ impl Vm {
                     self.gc_list_release_item(target, &old);
                 }
             }
+            if let Some(fid) = item.as_ref() {
+                if self.obj(fid).is_some_and(|o| self.ty_dm_filter == Some(o.ty)) {
+                    self.attach_filter_handle(fid, target, smallvec::SmallVec::new());
+                }
+            }
             self.gc_list_retain_item(target, &item);
             target.borrow_mut().items.push(item);
         }
@@ -319,20 +649,43 @@ impl Vm {
                     result.push(item);
                 }
             }
+            let ids: smallvec::SmallVec<[Option<ObjId>; 8]> = result
+                .iter()
+                .map(|v| v.as_ref().filter(|id| self.obj(*id).is_some_and(|o| self.ty_dm_filter == Some(o.ty))))
+                .collect();
+            let mut peer_groups: smallvec::SmallVec<[smallvec::SmallVec<[ObjId; 2]>; 8]> =
+                (0..ids.len()).map(|_| smallvec::SmallVec::new()).collect();
+            for i in 0..ids.len() {
+                let Some(ai) = ids[i] else { continue };
+                if self.filter_name(&result[i]).is_some() {
+                    continue;
+                }
+                for j in (i + 1)..ids.len() {
+                    let Some(aj) = ids[j] else { continue };
+                    if self.filter_name(&result[j]).is_none() && self.filters_structurally_equal(ai, aj) {
+                        peer_groups[i].push(aj);
+                        peer_groups[j].push(ai);
+                    }
+                }
+            }
             list.borrow_mut().items = result.into();
+            for (opt_id, peers) in ids.into_iter().zip(peer_groups) {
+                if let Some(fid) = opt_id {
+                    self.attach_filter_handle(fid, list, peers);
+                }
+            }
         }
         Ok(copy)
     }
 
     /// Read a field on a `/dm_filter` datum with BYOND 516 per-type validation.
     pub(crate) fn get_filter_field(&mut self, id: ObjId, sym: Sym) -> RtResult<Value> {
+        let _ = self.check_filter_handle_live(id)?;
         let key = self.sym_str(sym);
-        let kind = self.obj(id)
-            .and_then(|o| o.vars.get_sym(sym::TYPE))
-            .map(|v| self.flat(v).to_string())
-            .unwrap_or_default();
-        if let Some(allowed) = filter_allowed_fields(&kind) {
-            if !allowed.contains(&key) {
+        if let Some(kind) = self.filter_kind_of(id) {
+            let allowed = FilterField::from_sym_and_str(sym, key)
+                .is_some_and(|f| (kind.allowed_mask() & f.bit()) != 0);
+            if !allowed {
                 return err(format!("filter argument {key} not found"));
             }
         }
@@ -350,34 +703,36 @@ impl Vm {
         Ok(self.live(val))
     }
 
-    fn apply_filter_field(&mut self, id: ObjId, kind: &str, key: &str, value: Value) -> RtResult<()> {
-        match (kind, key) {
-            ("outline" | "drop_shadow", "color") | ("bloom", "threshold") => {
+    fn apply_filter_field(&mut self, id: ObjId, kind: FilterKind, field: FilterField, sym: Sym, value: Value) -> RtResult<()> {
+        use FilterField::*;
+        use FilterKind as K;
+        match (kind, field) {
+            (K::Outline | K::DropShadow, Color) | (K::Bloom, Threshold) => {
                 let rgba = parse_filter_rgba8(&value)?;
                 let formatted = Value::str(&format_filter_rgba8(rgba));
-                self.gc_assign_own(id, key, formatted);
+                self.gc_assign_own_sym(id, sym, formatted);
                 self.gc_assign_own_sym(id, sym::ALPHA, Value::Num(f32::from(rgba[3])));
                 Ok(())
             }
-            ("outline" | "drop_shadow" | "bloom", "alpha") => {
-                let color_key = if kind == "bloom" { "threshold" } else { "color" };
+            (K::Outline | K::DropShadow | K::Bloom, Alpha) => {
+                let color_sym = if kind == K::Bloom { self.intern("threshold") } else { sym::COLOR };
                 let existing = self.obj(id)
-                    .and_then(|o| o.vars.get(&self.syms, color_key).cloned())
+                    .and_then(|o| o.vars.get_sym(color_sym).cloned())
                     .and_then(|v| parse_filter_rgba8(&v).ok())
                     .unwrap_or([0, 0, 0, 0]);
                 let a = value.as_num().unwrap_or(0.0).clamp(0.0, 255.0).round() as u8;
                 let updated = [existing[0], existing[1], existing[2], a];
-                self.gc_assign_own(id, color_key, Value::str(&format_filter_rgba8(updated)));
+                self.gc_assign_own_sym(id, color_sym, Value::str(&format_filter_rgba8(updated)));
                 self.gc_assign_own_sym(id, sym::ALPHA, Value::Num(f32::from(a)));
                 Ok(())
             }
-            ("color" | "layer" | "rays", "color") => {
+            (K::Color | K::Layer | K::Rays, Color) => {
                 let m = expand_filter_color_matrix(&value)?;
                 self.gc_assign_own_sym(id, sym::COLOR, color_matrix_list(m));
                 self.gc_assign_own_sym(id, sym::ALPHA, Value::Num(m[15]));
                 Ok(())
             }
-            ("color" | "layer" | "rays", "alpha") => {
+            (K::Color | K::Layer | K::Rays, Alpha) => {
                 let a = value.as_num().unwrap_or(0.0);
                 let mut m = self.obj(id)
                     .and_then(|o| o.vars.get_sym(sym::COLOR).cloned())
@@ -388,7 +743,7 @@ impl Vm {
                 self.gc_assign_own_sym(id, sym::ALPHA, Value::Num(a));
                 Ok(())
             }
-            ("layer", "transform") => {
+            (K::Layer, Transform) => {
                 let m = if self.is_matrix(&value) {
                     self.mat_of(value.as_ref().unwrap())
                 } else {
@@ -398,7 +753,7 @@ impl Vm {
                 self.gc_assign_own_sym(id, sym::TRANSFORM, copy);
                 Ok(())
             }
-            (_, "name") => {
+            (_, Name) => {
                 let v = match value {
                     Value::Null => Value::Null,
                     Value::Text(_) => value,
@@ -407,7 +762,7 @@ impl Vm {
                 self.gc_assign_own_sym(id, sym::NAME, v);
                 Ok(())
             }
-            (_, "render_source") => {
+            (_, RenderSource) => {
                 let v = match value {
                     Value::Null => Value::str(""),
                     Value::Text(_) => value,
@@ -416,7 +771,7 @@ impl Vm {
                 self.gc_assign_own_sym(id, sym::RENDER_SOURCE, v);
                 Ok(())
             }
-            (_, "icon") => {
+            (_, Icon) => {
                 let v = match value {
                     Value::Null => Value::Null,
                     other => self.icon_var_value(other),
@@ -424,13 +779,13 @@ impl Vm {
                 self.gc_assign_own_sym(id, sym::ICON, v);
                 Ok(())
             }
-            (_, "x" | "y" | "size" | "offset" | "flags" | "space" | "blend_mode" | "density" | "threshold" | "factor" | "repeat" | "radius" | "falloff") => {
+            (_, X | Y | Size | Offset | Flags | Space | BlendMode | Density | Threshold | Factor | Repeat | Radius | Falloff) => {
                 let n = value.as_num().unwrap_or(0.0);
-                self.gc_assign_own(id, key, Value::Num(n));
+                self.gc_assign_own_sym(id, sym, Value::Num(n));
                 Ok(())
             }
             _ => {
-                self.gc_assign_own(id, key, value);
+                self.gc_assign_own_sym(id, sym, value);
                 Ok(())
             }
         }
@@ -438,20 +793,30 @@ impl Vm {
 
     /// Write a field on a `/dm_filter` datum with BYOND 516 validation and color/alpha sync.
     pub(crate) fn set_filter_field_sym(&mut self, id: ObjId, sym: Sym, value: Value) -> RtResult<()> {
-        let key = self.sym_str(sym).to_owned();
-        let kind = self.obj(id)
-            .and_then(|o| o.vars.get_sym(sym::TYPE))
-            .map(|v| self.flat(v).to_string())
-            .unwrap_or_default();
-        if let Some(allowed) = filter_allowed_fields(&kind) {
-            if !allowed.contains(&key.as_str()) {
-                return err(format!("filter argument {key} not found"));
-            }
-        }
+        let peers = self.check_filter_handle_live(id)?;
         if sym == sym::TYPE {
             return err("Cannot modify read-only var type");
         }
-        self.apply_filter_field(id, &kind, &key, value)
+        if sym == sym::NAME {
+            return err("filter argument name not found");
+        }
+        let Some(kind) = self.filter_kind_of(id) else {
+            self.gc_assign_own_sym(id, sym, value);
+            return Ok(());
+        };
+        let key = self.sym_str(sym);
+        let Some(field) = FilterField::from_sym_and_str(sym, key)
+            .filter(|f| (kind.allowed_mask() & f.bit()) != 0)
+        else {
+            return err(format!("filter argument {key} not found"));
+        };
+        self.apply_filter_field(id, kind, field, sym, value.clone())?;
+        for peer in peers {
+            if self.obj(peer).is_some() {
+                let _ = self.apply_filter_field(peer, kind, field, sym, value.clone());
+            }
+        }
+        Ok(())
     }
 
     /// An animatable var's value as the client draws it (see appearance_json).
@@ -484,12 +849,64 @@ impl Vm {
     /// animate(var = value..., time, ...) adding a step to the last one. The
     /// vars take their final values at once (as BYOND reports them); the
     /// timeline is recorded for the client, which plays it.
+    #[inline]
+    fn is_animatable_ref(&self, id: ObjId) -> bool {
+        match self.obj(id) {
+            Some(o) => {
+                o.kind.is_atom()
+                    || o.kind == Kind::Client
+                    || self.has_type_flag(o.ty, tflags::IMAGE)
+                    || self.ty_dm_filter == Some(o.ty)
+            }
+            None => true,
+        }
+    }
+
+    pub(crate) fn native_animate_pos(&mut self, f: &mut Frame, args: &[Value]) -> RtResult<Value> {
+        let mut target = None;
+        let (mut time, mut loops, mut easing, mut flags, mut delay) = (0.0f32, 1i32, 0i32, 0i32, 0.0f32);
+        let mut pos = 0usize;
+        for (i, value) in args.iter().enumerate() {
+            if i == 0 && target.is_none() {
+                match value {
+                    Value::Ref(id) => {
+                        if !self.is_animatable_ref(*id) {
+                            return err("invalid object type");
+                        }
+                        target = Some(value.clone());
+                        continue;
+                    }
+                    Value::Null => {
+                        pos += 1;
+                        continue;
+                    }
+                    Value::Num(_) => {}
+                    _ => return err("invalid object type"),
+                }
+            }
+            let n = value.as_num().unwrap_or(0.0);
+            match pos {
+                0 => time = n,
+                1 => loops = n as i32,
+                2 => easing = n as i32,
+                3 => flags = n as i32,
+                4 => delay = n,
+                _ => {}
+            }
+            pos += 1;
+        }
+        self.apply_animate(f, target, Vec::new(), time, loops, easing, flags, delay)
+    }
+
     pub(crate) fn native_animate(&mut self, f: &mut Frame, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
         let mut target = None;
         let mut changes = Vec::new();
         let (mut time, mut loops, mut easing, mut flags, mut delay) = (0.0f32, 1i32, 0i32, 0i32, 0.0f32);
         let mut pos = 0;
+        let mut first_arg = true;
         for (name, value) in args {
+            let is_first = first_arg;
+            first_arg = false;
             match name.as_deref() {
                 Some("time") => {
                     time = value.as_num().unwrap_or(0.0);
@@ -513,7 +930,26 @@ impl Vm {
                 }
                 Some("tag" | "command" | "space") => {}
                 Some(name) => changes.push((name.to_owned(), value)),
-                None if pos == 0 && target.is_none() && value.as_ref().is_some() => target = Some(value),
+                None if pos == 0 && target.is_none() => match &value {
+                    Value::Ref(id) => {
+                        if !self.is_animatable_ref(*id) {
+                            return err("invalid object type");
+                        }
+                        target = Some(value);
+                    }
+                    Value::Null => {
+                        pos += 1;
+                    }
+                    Value::Num(n) => {
+                        time = *n;
+                        pos += 1;
+                    }
+                    _ if is_first => return err("invalid object type"),
+                    _ => {
+                        time = 0.0;
+                        pos += 1;
+                    }
+                },
                 None => {
                     // Positional: time, loop, easing, flags, delay.
                     let n = value.as_num().unwrap_or(0.0);
@@ -529,6 +965,21 @@ impl Vm {
                 }
             }
         }
+        self.apply_animate(f, target, changes, time, loops, easing, flags, delay)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_animate(
+        &mut self,
+        f: &mut Frame,
+        target: Option<Value>,
+        changes: Vec<(String, Value)>,
+        time: f32,
+        loops: i32,
+        easing: i32,
+        flags: i32,
+        delay: f32,
+    ) -> RtResult<Value> {
         // ANIMATION_PARALLEL can start a new track on the previous target.
         let new_sequence = target.is_some() || flags & 4 != 0;
         let target = match target {
@@ -627,139 +1078,187 @@ impl Vm {
     }
 
 
-    pub(crate) fn native_filter(&mut self, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
-        // Resolve positional arguments and extract the filter `type` first.
-        let mut named: Vec<(String, Value)> = Vec::with_capacity(args.len());
-        let mut pos = 0usize;
-        let mut filter_type: Option<String> = None;
-        for (name, value) in args {
-            let key = match name {
-                Some(name) => name,
-                None => {
-                    let Some(field) = FILTER_FIELDS.get(pos) else { continue };
-                    pos += 1;
-                    (*field).to_owned()
-                }
+    pub(crate) fn native_filter_pos(&mut self, args: &[Value]) -> RtResult<Value> {
+        let Some(Value::Text(t)) = args.first() else { return Ok(Value::Null) };
+        let Some(kind) = FilterKind::from_str(t.as_str()) else { return Ok(Value::Null) };
+        let mut fields = smallvec::SmallVec::<[(FilterField, Value); 8]>::new();
+        for (i, val) in args.iter().enumerate().skip(1) {
+            let Some(&key) = FILTER_FIELDS.get(i) else { break };
+            let Some(field) = FilterField::from_str(key) else {
+                return err(format!("filter argument {key} not found"));
             };
-            if key == "type" {
-                filter_type = match &value {
-                    Value::Text(t) => Some(t.flat().to_string()),
-                    _ => None,
-                };
-            } else {
-                named.push((key, value));
-            }
-        }
-        let Some(kind) = filter_type else { return Ok(Value::Null) };
-        let Some(allowed) = filter_allowed_fields(&kind) else { return Ok(Value::Null) };
-        for (key, _) in &named {
-            if !allowed.contains(&key.as_str()) {
+            if (kind.allowed_mask() & field.bit()) == 0 {
                 return err(format!("filter argument {key} not found"));
             }
+            fields.push((field, val.clone()));
         }
-        let Some(ty) = self.find_type("/dm_filter") else { return err("no builtin type /dm_filter") };
+        self.create_filter_with_fields(kind, &fields)
+    }
+
+    pub(crate) fn native_filter(&mut self, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
+        // Resolve positional arguments and extract the filter `type` first.
+        let mut named: smallvec::SmallVec<[(Option<FilterField>, Option<String>, Value); 8]> =
+            smallvec::SmallVec::with_capacity(args.len());
+        let mut pos = 0usize;
+        let mut filter_kind: Option<FilterKind> = None;
+        for (name, value) in args {
+            match name {
+                Some(name) => {
+                    if name == "type" {
+                        filter_kind = match &value {
+                            Value::Text(t) => FilterKind::from_str(t.as_str()),
+                            _ => None,
+                        };
+                    } else {
+                        let f = FilterField::from_str(&name);
+                        let raw = if f.is_none() { Some(name) } else { None };
+                        named.push((f, raw, value));
+                    }
+                }
+                None => {
+                    let Some(&field_name) = FILTER_FIELDS.get(pos) else { continue };
+                    pos += 1;
+                    if field_name == "type" {
+                        filter_kind = match &value {
+                            Value::Text(t) => FilterKind::from_str(t.as_str()),
+                            _ => None,
+                        };
+                    } else {
+                        named.push((FilterField::from_str(field_name), None, value));
+                    }
+                }
+            }
+        }
+        let Some(kind) = filter_kind else { return Ok(Value::Null) };
+        let mask = kind.allowed_mask();
+        let mut fields = smallvec::SmallVec::<[(FilterField, Value); 8]>::with_capacity(named.len());
+        for (field, raw_name, value) in named {
+            let Some(field) = field else {
+                return err(format!("filter argument {} not found", raw_name.as_deref().unwrap_or("")));
+            };
+            if (mask & field.bit()) == 0 {
+                return err(format!("filter argument {} not found", field.as_str()));
+            }
+            fields.push((field, value));
+        }
+        self.create_filter_with_fields(kind, &fields)
+    }
+
+    fn create_filter_with_fields(&mut self, kind: FilterKind, fields: &[(FilterField, Value)]) -> RtResult<Value> {
+        let Some(ty) = self.ty_dm_filter else { return err("no builtin type /dm_filter") };
         let id = self.instantiate(ty)?;
         self.gc_queue_candidate(id);
-        self.gc_assign_own_sym(id, sym::TYPE, Value::str(&kind));
+        self.gc_assign_own_sym(id, sym::TYPE, Value::str(kind.as_str()));
         self.gc_assign_own_sym(id, sym::NAME, Value::Null);
         // Populate exact BYOND 516.1689 defaults per filter type.
-        match kind.as_str() {
-            "alpha" => {
-                for (k, v) in [("x", Value::Num(0.0)), ("y", Value::Num(0.0)), ("flags", Value::Num(0.0)),
-                               ("render_source", Value::str("")), ("icon", Value::Null)] {
-                    self.gc_assign_own(id, k, v);
+        match kind {
+            FilterKind::Alpha => {
+                for (k, v) in [(sym::X, Value::Num(0.0)), (sym::Y, Value::Num(0.0)), (sym::FLAGS, Value::Num(0.0)),
+                               (sym::RENDER_SOURCE, Value::str("")), (sym::ICON, Value::Null)] {
+                    self.gc_assign_own_sym(id, k, v);
                 }
             }
-            "angular_blur" => {
-                for (k, v) in [("x", Value::Num(0.0)), ("y", Value::Num(0.0)), ("size", Value::Num(0.01)), ("offset", Value::Num(0.0))] {
-                    self.gc_assign_own(id, k, v);
-                }
+            FilterKind::AngularBlur => {
+                self.gc_assign_own_sym(id, sym::X, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::Y, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::SIZE, Value::Num(0.01));
+                self.gc_assign_own(id, "offset", Value::Num(0.0));
             }
-            "bloom" => {
-                for (k, v) in [("size", Value::Num(0.0)), ("offset", Value::Num(0.0)),
-                               ("threshold", Value::str("#00000000")), ("alpha", Value::Num(0.0))] {
-                    self.gc_assign_own(id, k, v);
-                }
+            FilterKind::Bloom => {
+                self.gc_assign_own_sym(id, sym::SIZE, Value::Num(0.0));
+                self.gc_assign_own(id, "offset", Value::Num(0.0));
+                self.gc_assign_own(id, "threshold", Value::str("#00000000"));
+                self.gc_assign_own_sym(id, sym::ALPHA, Value::Num(0.0));
             }
-            "blur" => {
+            FilterKind::Blur => {
                 self.gc_assign_own_sym(id, sym::SIZE, Value::Num(1.0));
             }
-            "color" => {
+            FilterKind::Color => {
                 self.gc_assign_own_sym(id, sym::COLOR, color_matrix_list(IDENTITY_COLOR_MATRIX));
                 self.gc_assign_own_sym(id, sym::ALPHA, Value::Num(1.0));
                 self.gc_assign_own(id, "space", Value::Num(0.0));
             }
-            "displace" => {
-                for (k, v) in [("x", Value::Num(0.0)), ("y", Value::Num(0.0)), ("size", Value::Num(0.0)),
-                               ("flags", Value::Num(0.0)), ("render_source", Value::str("")), ("icon", Value::str(""))] {
-                    self.gc_assign_own(id, k, v);
+            FilterKind::Displace => {
+                for (k, v) in [(sym::X, Value::Num(0.0)), (sym::Y, Value::Num(0.0)), (sym::SIZE, Value::Num(0.0)),
+                               (sym::FLAGS, Value::Num(0.0)), (sym::RENDER_SOURCE, Value::str("")), (sym::ICON, Value::str(""))] {
+                    self.gc_assign_own_sym(id, k, v);
                 }
             }
-            "drop_shadow" => {
-                for (k, v) in [("x", Value::Num(1.0)), ("y", Value::Num(-1.0)), ("size", Value::Num(0.0)),
-                               ("offset", Value::Num(0.0)), ("color", Value::str("#00000080")), ("alpha", Value::Num(128.0))] {
-                    self.gc_assign_own(id, k, v);
-                }
+            FilterKind::DropShadow => {
+                self.gc_assign_own_sym(id, sym::X, Value::Num(1.0));
+                self.gc_assign_own_sym(id, sym::Y, Value::Num(-1.0));
+                self.gc_assign_own_sym(id, sym::SIZE, Value::Num(0.0));
+                self.gc_assign_own(id, "offset", Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::COLOR, Value::str("#00000080"));
+                self.gc_assign_own_sym(id, sym::ALPHA, Value::Num(128.0));
             }
-            "layer" => {
+            FilterKind::Layer => {
                 let mat = self.new_matrix([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?;
-                for (k, v) in [("x", Value::Num(0.0)), ("y", Value::Num(0.0)), ("flags", Value::Num(0.0)),
-                               ("color", color_matrix_list(IDENTITY_COLOR_MATRIX)), ("alpha", Value::Num(1.0)),
-                               ("blend_mode", Value::Num(0.0)), ("render_source", Value::str("")),
-                               ("icon", Value::Null), ("transform", mat)] {
-                    self.gc_assign_own(id, k, v);
+                for (k, v) in [(sym::X, Value::Num(0.0)), (sym::Y, Value::Num(0.0)), (sym::FLAGS, Value::Num(0.0)),
+                               (sym::COLOR, color_matrix_list(IDENTITY_COLOR_MATRIX)), (sym::ALPHA, Value::Num(1.0)),
+                               (sym::BLEND_MODE, Value::Num(0.0)), (sym::RENDER_SOURCE, Value::str("")),
+                               (sym::ICON, Value::Null), (sym::TRANSFORM, mat)] {
+                    self.gc_assign_own_sym(id, k, v);
                 }
             }
-            "motion_blur" => {
+            FilterKind::MotionBlur => {
                 self.gc_assign_own_sym(id, sym::X, Value::Num(0.0));
                 self.gc_assign_own_sym(id, sym::Y, Value::Num(0.0));
             }
-            "outline" => {
-                for (k, v) in [("size", Value::Num(1.0)), ("flags", Value::Num(0.0)),
-                               ("color", Value::str("#000000")), ("alpha", Value::Num(255.0))] {
-                    self.gc_assign_own(id, k, v);
-                }
+            FilterKind::Outline => {
+                self.gc_assign_own_sym(id, sym::SIZE, Value::Num(1.0));
+                self.gc_assign_own_sym(id, sym::FLAGS, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::COLOR, Value::str("#000000"));
+                self.gc_assign_own_sym(id, sym::ALPHA, Value::Num(255.0));
             }
-            "radial_blur" => {
-                for (k, v) in [("x", Value::Num(0.0)), ("y", Value::Num(0.0)), ("size", Value::Num(1.0)), ("offset", Value::Num(0.0))] {
-                    self.gc_assign_own(id, k, v);
-                }
+            FilterKind::RadialBlur => {
+                self.gc_assign_own_sym(id, sym::X, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::Y, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::SIZE, Value::Num(1.0));
+                self.gc_assign_own(id, "offset", Value::Num(0.0));
             }
-            "rays" => {
+            FilterKind::Rays => {
                 let rays_size = self.world_icon_size().0 as f32 * 0.5;
-                for (k, v) in [("x", Value::Num(0.0)), ("y", Value::Num(0.0)), ("size", Value::Num(rays_size)),
-                               ("offset", Value::Num(0.0)), ("flags", Value::Num(3.0)),
-                               ("color", color_matrix_list(IDENTITY_COLOR_MATRIX)), ("alpha", Value::Num(1.0)),
-                               ("density", Value::Num(20.0)), ("threshold", Value::Num(0.5)), ("factor", Value::Num(0.5))] {
-                    self.gc_assign_own(id, k, v);
-                }
+                self.gc_assign_own_sym(id, sym::X, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::Y, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::SIZE, Value::Num(rays_size));
+                self.gc_assign_own(id, "offset", Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::FLAGS, Value::Num(3.0));
+                self.gc_assign_own_sym(id, sym::COLOR, color_matrix_list(IDENTITY_COLOR_MATRIX));
+                self.gc_assign_own_sym(id, sym::ALPHA, Value::Num(1.0));
+                self.gc_assign_own_sym(id, sym::DENSITY, Value::Num(20.0));
+                self.gc_assign_own(id, "threshold", Value::Num(0.5));
+                self.gc_assign_own(id, "factor", Value::Num(0.5));
             }
-            "ripple" => {
-                for (k, v) in [("x", Value::Num(0.0)), ("y", Value::Num(0.0)), ("size", Value::Num(1.0)),
-                               ("flags", Value::Num(0.0)), ("repeat", Value::Num(2.0)),
-                               ("radius", Value::Num(0.0)), ("falloff", Value::Num(1.0))] {
-                    self.gc_assign_own(id, k, v);
-                }
+            FilterKind::Ripple => {
+                self.gc_assign_own_sym(id, sym::X, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::Y, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::SIZE, Value::Num(1.0));
+                self.gc_assign_own_sym(id, sym::FLAGS, Value::Num(0.0));
+                self.gc_assign_own(id, "repeat", Value::Num(2.0));
+                self.gc_assign_own(id, "radius", Value::Num(0.0));
+                self.gc_assign_own(id, "falloff", Value::Num(1.0));
             }
-            "wave" => {
-                for (k, v) in [("x", Value::Num(0.0)), ("y", Value::Num(0.0)), ("size", Value::Num(1.0)),
-                               ("offset", Value::Num(0.0)), ("flags", Value::Num(0.0))] {
-                    self.gc_assign_own(id, k, v);
-                }
+            FilterKind::Wave => {
+                self.gc_assign_own_sym(id, sym::X, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::Y, Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::SIZE, Value::Num(1.0));
+                self.gc_assign_own(id, "offset", Value::Num(0.0));
+                self.gc_assign_own_sym(id, sym::FLAGS, Value::Num(0.0));
             }
-            _ => unreachable!(),
         }
         // Apply explicit arguments; defer `alpha` so explicit alpha overrides color/threshold alpha.
-        let mut deferred_alpha = Vec::new();
-        for (key, value) in named {
-            if key == "alpha" {
-                deferred_alpha.push(value);
+        let mut deferred_alpha = smallvec::SmallVec::<[Value; 2]>::new();
+        for (field, value) in fields {
+            if *field == FilterField::Alpha {
+                deferred_alpha.push(value.clone());
                 continue;
             }
-            self.apply_filter_field(id, &kind, &key, value)?;
+            let sym = self.intern(field.as_str());
+            self.apply_filter_field(id, kind, *field, sym, value.clone())?;
         }
         for value in deferred_alpha {
-            self.apply_filter_field(id, &kind, "alpha", value)?;
+            self.apply_filter_field(id, kind, FilterField::Alpha, sym::ALPHA, value)?;
         }
         self.gc_queue_candidate(id);
         Ok(Value::Ref(id))
@@ -789,17 +1288,13 @@ impl Vm {
                 set.push((k, v));
             }
         }
-        // An /icon object is drawn from the file it renders to.
-        for (k, v) in set.iter_mut() {
-            if *k == "icon" && (self.is_icon_obj(v).is_some() || matches!(v, Value::Icon(_))) {
-                *v = self.icon_var_value(v.clone());
-            }
-        }
         // Object prototypes are appearance sources just like instances, but
         // must not run the object's constructor.
         const PROTOTYPE_SKIP: &[Sym] = &[sym::OVERLAYS, sym::UNDERLAYS];
         // `override` belongs to /image (not immutable appearances), so preserve
         // it when cloning an /image instance or /image subtype prototype.
+        // Passing an /icon object (`icon()`) also copies default float appearance
+        // vars (resetting subclass plane/layer/icon_state/dir, matching BYOND 516).
         let mut override_val = None;
         let source = match set.iter().find(|(key, _)| *key == "icon").map(|(_, value)| value) {
             Some(Value::Path(ty)) => {
@@ -815,7 +1310,7 @@ impl Vm {
                 set.retain(|(key, _)| *key != "icon");
                 (source, PROTOTYPE_SKIP)
             }
-            Some(Value::Ref(src)) if self.obj(*src).is_some_and(|obj| Some(obj.ty) != self.ty_icon) => {
+            Some(Value::Ref(src)) => {
                 let src = *src;
                 if let Some(obj) = self.obj(src) {
                     if obj.kind != Kind::Appearance && self.has_type_flag(obj.ty, crate::interp::tflags::IMAGE) {
@@ -823,6 +1318,10 @@ impl Vm {
                     }
                 }
                 let source = self.to_appearance(&Value::Ref(src))?.as_ref();
+                (source, &[][..])
+            }
+            Some(v @ Value::Icon(_)) => {
+                let source = self.to_appearance(v)?.as_ref();
                 (source, &[][..])
             }
             _ => (None, &[][..]),
@@ -833,6 +1332,12 @@ impl Vm {
                 self.gc_assign_own_sym(id, sym::OVERRIDE, override_val);
             }
             set.retain(|(key, _)| *key != "icon");
+        }
+        // Any remaining /icon value is rendered to its cache resource.
+        for (k, v) in set.iter_mut() {
+            if *k == "icon" && (self.is_icon_obj(v).is_some() || matches!(v, Value::Icon(_))) {
+                *v = self.icon_var_value(v.clone());
+            }
         }
         for (k, v) in set {
             // Null placeholders before a positional dir leave the layer alone.
@@ -900,8 +1405,90 @@ impl Vm {
         Ok(())
     }
 
+    pub(crate) fn init_image_pos(&mut self, id: ObjId, args: &[Value]) -> RtResult<()> {
+        const NAMES: [&str; 9] = ["icon", "loc", "icon_state", "layer", "dir", "pixel_x", "pixel_y", "pixel_w", "pixel_z"];
+        let mut set: smallvec::SmallVec<[(&str, Value); 9]> = smallvec::SmallVec::new();
+        let skip_loc = args.len() >= 2 && matches!(args[1], Value::Text(_));
+        for (i, v) in args.iter().enumerate() {
+            let slot = if skip_loc && i >= 1 { i + 1 } else { i };
+            if slot < NAMES.len() {
+                set.push((NAMES[slot], v.clone()));
+            }
+        }
+        const PROTOTYPE_SKIP: &[Sym] = &[sym::OVERLAYS, sym::UNDERLAYS];
+        let mut override_val = None;
+        let source = match set.first().filter(|(k, _)| *k == "icon").map(|(_, value)| value) {
+            Some(Value::Path(ty)) => {
+                let is_img = self.has_type_flag(*ty, crate::interp::tflags::IMAGE);
+                let source = if self.kind_of_type(*ty).is_atom() || is_img {
+                    if is_img {
+                        override_val = self.type_var_default(*ty, "override").ok();
+                    }
+                    self.to_appearance(&Value::Path(*ty))?.as_ref()
+                } else {
+                    None
+                };
+                set.retain(|(key, _)| *key != "icon");
+                (source, PROTOTYPE_SKIP)
+            }
+            Some(Value::Ref(src)) => {
+                let src = *src;
+                if let Some(obj) = self.obj(src) {
+                    if obj.kind != Kind::Appearance && self.has_type_flag(obj.ty, crate::interp::tflags::IMAGE) {
+                        override_val = obj.vars.get_sym(sym::OVERRIDE).cloned();
+                    }
+                }
+                let source = self.to_appearance(&Value::Ref(src))?.as_ref();
+                (source, &[][..])
+            }
+            Some(v @ Value::Icon(_)) => {
+                let source = self.to_appearance(v)?.as_ref();
+                (source, &[][..])
+            }
+            _ => (None, &[][..]),
+        };
+        if let (Some(source), skip) = source {
+            self.copy_appearance_vars(source, id, skip)?;
+            if let Some(override_val) = override_val {
+                self.gc_assign_own_sym(id, sym::OVERRIDE, override_val);
+            }
+            set.retain(|(key, _)| *key != "icon");
+        }
+        for (k, mut v) in set {
+            if k == "icon" && (self.is_icon_obj(&v).is_some() || matches!(v, Value::Icon(_))) {
+                v = self.icon_var_value(v);
+            }
+            if k == "layer" && matches!(v, Value::Null) { continue; }
+            if k == "dir" {
+                if matches!(v, Value::Null) { continue; }
+                let dir = v.as_num().unwrap_or_default() as u8;
+                self.obj_mut(id).unwrap().dir_mode = crate::appearance::AppearanceDir::new(
+                    dir != 0,
+                    dir != 0,
+                );
+                self.gc_assign_own_sym(id, sym::DIR, Value::Num(f32::from(dir)));
+                continue;
+            }
+            if k == "loc" && !v.as_ref().and_then(|r| self.obj(r)).is_some_and(|o| o.kind.is_atom()) {
+                continue;
+            }
+            let sym = self.intern(k);
+            let v = self.stored_var(id, sym, v);
+            self.gc_assign_own_sym(id, sym, v);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn native_image_pos(&mut self, args: &[Value]) -> RtResult<Value> {
+        let Some(ty) = self.ty_image else { return err("no /image type") };
+        let id = self.instantiate(ty)?;
+        self.init_image_pos(id, args)?;
+        self.gc_queue_candidate(id);
+        Ok(Value::Ref(id))
+    }
+
     pub(crate) fn native_image(&mut self, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {
-        let Some(ty) = self.find_type("/image") else { return err("no /image type") };
+        let Some(ty) = self.ty_image else { return err("no /image type") };
         let id = self.instantiate(ty)?;
         self.init_image_args(id, args)?;
         self.gc_queue_candidate(id);
@@ -1192,4 +1779,76 @@ mod tests {
         assert_eq!(tracks[0].start, spin_t + 100.0);
         assert_eq!(tracks[0].steps.len(), 1);
     }
+
+    #[test]
+    fn filter_readonly_name_dead_handle_animate_bad_obj_and_image_sub_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("appearance_parity.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/image/sub
+	plane = 123
+	icon_state = "s"
+	layer = 5
+	dir = 4
+
+/world/New()
+	var/dm_filter/f = filter(type="blur", size=1)
+	try
+		f:name = "x"
+		world.log << "NAME:OK"
+	catch(var/exception/e1)
+		world.log << "NAME:ERR:[e1.name]"
+	var/obj/o = new
+	o.filters = list(filter(type="blur", size=1), filter(type="blur", size=1))
+	var/h1 = o.filters[1]
+	var/h2 = o.filters[2]
+	h1:size = 7
+	world.log << "DUP:[h1:size],[h2:size]"
+	o.filters = null
+	try
+		var/x = h1:size
+		world.log << "DEAD:[x]"
+	catch(var/exception/e2)
+		world.log << "DEAD:ERR:[e2.name]"
+	try
+		animate("bad", time=1)
+		world.log << "ANIM:OK"
+	catch(var/exception/e3)
+		world.log << "ANIM:ERR:[e3.name]"
+	var/image/sub/i1 = new(icon())
+	var/image/sub/i2 = new(icon_state="x")
+	world.log << "IMG:[i1.plane]/[isnull(i1.icon_state)] [i2.plane]/[i2.icon_state]"
+	del(world)
+"#,
+        )
+        .unwrap();
+        for vm_enabled in [true, false] {
+            let res = crate::run_headless_case(
+                &dme,
+                &crate::HeadlessConfig {
+                    vm_enabled,
+                    gc_verify: true,
+                    max_ticks: 10,
+                    trusted: true,
+                    lenient: false,
+                    ..crate::HeadlessConfig::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                res.world_log,
+                vec![
+                    "NAME:ERR:filter argument name not found",
+                    "DUP:7,7",
+                    "DEAD:ERR:bad filter",
+                    "ANIM:ERR:invalid object type",
+                    "IMG:-32767/1 123/x",
+                ],
+                "vm_enabled={vm_enabled}"
+            );
+        }
+    }
+
 }

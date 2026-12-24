@@ -3,8 +3,24 @@ use crate::text;
 use crate::value::*;
 use super::util::arg;
 
+const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_LUT[(b >> 4) as usize]);
+        out.push(HEX_LUT[(b & 0x0f) as usize]);
+    }
+    // SAFETY: HEX_LUT contains only ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+#[inline]
+fn push_pct_hex(out: &mut String, byte: u8) {
+    out.push('%');
+    out.push(HEX_LUT[(byte >> 4) as usize] as char);
+    out.push(HEX_LUT[(byte & 0x0f) as usize] as char);
 }
 
 pub fn hash(alg: &str, data: &[u8]) -> Option<String> {
@@ -76,14 +92,14 @@ pub fn xxh64(data: &[u8], seed: u64) -> u64 {
 }
 
 pub fn url_encode(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
             out.push(b as char);
         } else if b == b' ' {
             out.push('+');
         } else {
-            out.push_str(&format!("%{b:02x}"));
+            push_pct_hex(&mut out, b);
         }
     }
     out
@@ -117,7 +133,7 @@ pub(super) fn byond_url_encode(input: &str, full_url: bool) -> String {
             if !full_url && byte == b'\n' {
                 out.push_str("%0d");
             }
-            out.push_str(&format!("%{byte:02x}"));
+            push_pct_hex(&mut out, byte);
         }
     }
     out
@@ -341,6 +357,23 @@ impl Vm {
         }
     }
 
+    #[inline]
+    pub(crate) fn native_hash(&self, alg: &str, a: &[Value]) -> Value {
+        let digest = match a.first() {
+            None | Some(Value::Null) => return Value::Null,
+            Some(Value::Text(t)) => hash(alg, t.as_str().as_bytes()),
+            Some(Value::Resource(p)) => match self.read_resource(p) {
+                Ok(b) => hash(alg, &b),
+                Err(_) => return Value::Null,
+            },
+            Some(other) => {
+                let flat = self.flat(other);
+                hash(alg, flat.as_bytes())
+            }
+        };
+        Value::str(&digest.unwrap())
+    }
+
     pub(crate) fn ext_json(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         Ok(Some(match name {
             "json_encode" => {
@@ -354,17 +387,7 @@ impl Vm {
                 };
                 super::json::decode(input, super::util::num(a, 1, 2.0) as i32)?
             }
-            "md5" | "sha1" => {
-                let data = match arg(a, 0) {
-                    Value::Resource(p) => match self.read_resource(&p) {
-                        Ok(b) => b,
-                        Err(_) => return Ok(Some(Value::Null)),
-                    },
-                    Value::Null => return Ok(Some(Value::Null)),
-                    other => self.flat(&other).as_bytes().to_vec(),
-                };
-                Value::str(&hash(name, &data).unwrap())
-            }
+            "md5" | "sha1" => self.native_hash(name, a),
             _ => return Ok(None),
         }))
     }
@@ -476,4 +499,20 @@ pub fn decode_base32(input: &str, padded: bool) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use md5::Digest;
+
+    #[test]
+    fn hex_lut_and_url_encode() {
+        assert_eq!(hex(&[0x00, 0x0a, 0x5f, 0xde, 0xad, 0xff]), "000a5fdeadff");
+        assert_eq!(hex(&md5::Md5::digest(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(&sha1::Sha1::digest(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(url_encode("a b+c%"), "a+b%2bc%25");
+        assert_eq!(byond_url_encode("a b+c%", false), "a+b%2bc%25");
+        assert_eq!(byond_url_encode("a b+c%", true), "a%20b+c%25");
+    }
 }
