@@ -24,6 +24,8 @@ mod types;
 mod objects;
 mod display;
 mod vars;
+mod stored;
+pub(crate) use stored::{converts_on_write, kept_as_written};
 mod eval;
 mod exec;
 mod call;

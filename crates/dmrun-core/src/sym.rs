@@ -171,6 +171,11 @@ define_syms! {
     LIGHT_SYSTEM => "light_system",
     LIGHT_ANGLE => "light_angle",
     LIGHT_COLOR => "light_color",
+    LUMINOSITY => "luminosity",
+    INFRA_LUMINOSITY => "infra_luminosity",
+    SEE_IN_DARK => "see_in_dark",
+    SEE_INFRARED => "see_infrared",
+    MOUSE_DROP_ZONE => "mouse_drop_zone",
 }
 
 // Names used through string lookups that do not need a compile-time symbol.

@@ -1,0 +1,166 @@
+/world
+	icon_size = "48x40"
+	maxx = 2
+	maxy = 1
+	maxz = 1
+	turf = /turf/thing
+	area = /area/thing
+	mob = /mob/thing
+
+/datum/other
+/turf/thing
+/area/thing
+/mob/thing
+/obj/thing
+/obj/fractions
+	alpha = 0.5 * 255
+	invisibility = 50.5
+	luminosity = 2.7
+	infra_luminosity = 300
+	transform = list(1, 2, 3, 4, 5, 6)
+
+/obj/custom
+	var/sight = "a"
+	var/see_invisible = -5
+	var/see_in_dark = 1.5
+/turf/custom
+	var/bound_x = "a"
+	var/glide_size = "b"
+	var/sight = 1.5
+/datum/plain
+	var/alpha = 300
+	var/density = "x"
+	var/name = 5
+	var/icon_state = 5
+
+/proc/d(v)
+	if(isnull(v)) return "null"
+	if(isnum(v)) return num2text(v, 9)
+	if(istext(v)) return "'[v]'"
+	if(istype(v, /matrix))
+		var/matrix/M = v
+		return "\[[M.a] [M.b] [M.c] [M.d] [M.e] [M.f]\]"
+	if(isfile(v)) return "file"
+	return "other"
+
+/proc/table(label, datum/D, list/names, list/values)
+	for(var/name in names)
+		var/out = "[label] [name]"
+		for(var/value in values)
+			D.vars[name] = value
+			out += " [d(D.vars[name])]"
+		world.log << out
+
+/proc/direct()
+	var/obj/thing/O = new
+	for(var/value in list(300, -5, 100.7, 0, null, "a", "", /obj, list(1)))
+		O.alpha = value
+		O.density = value
+		O.opacity = value
+		O.invisibility = value
+		O.layer = value
+		O.plane = value
+		O.mouse_opacity = value
+		O.bound_width = value
+		O.maptext_height = value
+		O.appearance_flags = value
+		world.log << "direct [O.alpha] [O.density] [O.opacity] [O.invisibility] [O.layer] [O.plane] [O.mouse_opacity] [O.bound_width] [O.maptext_height] [O.appearance_flags]"
+		O.name = value
+		O.desc = value
+		O.icon_state = value
+		O.maptext = value
+		O.screen_loc = value
+		O.icon = value
+		world.log << "direct [d(O.name)] [d(O.desc)] [d(O.icon_state)] [d(O.maptext)] [d(O.screen_loc)] [d(O.icon)]"
+		O.tag = "kept"
+		O.tag = value
+		world.log << "direct [d(O.tag)] [isnull(locate("kept"))]"
+	O.tag = null
+
+/proc/results()
+	var/obj/thing/O = new
+	world.log << "= [O.alpha = 300] [O.alpha]"
+	world.log << "-= [O.alpha -= 0.5] [O.alpha]"
+	world.log << "-= [O.alpha -= 300] [O.alpha]"
+	world.log << "+= [O.vars["alpha"] += 1000] [O.alpha]"
+	world.log << "++ [O.alpha++] [++O.alpha] [O.alpha]"
+	var/z = (O.density ||= 5)
+	world.log << "||= [z] [O.density]"
+	O.density ^= 1
+	world.log << "^= [O.density]"
+	var/pointer = &O.alpha
+	*pointer = -9
+	world.log << "pointer [O.alpha]"
+	for(var/i in 1 to 6)
+		O.alpha += 50.5
+	world.log << "steps [O.alpha]"
+	O.desc = null
+	O.desc += 5
+	world.log << "desc [d(O.desc)]"
+	O = new /obj/thing{alpha = 300; density = 5; layer = "a"; maptext = 7; invisibility = 50.5}
+	world.log << "modified [O.alpha] [O.density] [O.layer] [d(O.maptext)] [O.invisibility]"
+	animate(O, alpha = 300, layer = "a", maptext = 5, time = 5)
+	world.log << "animate [O.alpha] [O.layer] [d(O.maptext)]"
+	animate(O, alpha = 100.7, transform = list(1, 2, 3, 4, 5, 6), time = 5)
+	world.log << "animate [O.alpha] [d(O.transform)]"
+
+/proc/transforms()
+	var/obj/thing/O = new
+	for(var/value in list(list(1, 2, 3, 4, 5, 6), list(1.5, null, 3, "a", 5, null), list("a" = 1, "b" = 2, "c" = 3, "d" = 4, "e" = 5, "f" = 6), list(1, 2, 3), list(1, 2, 3, 4, 5, 6, 7), 5, "a", null))
+		O.transform = matrix(9, 9, 9, 9, 9, 9)
+		O.transform = value
+		world.log << "transform [d(O.transform)]"
+
+/proc/ordinary()
+	var/obj/custom/C = new
+	world.log << "custom [d(C.sight)] [d(C.see_invisible)] [d(C.see_in_dark)]"
+	C.sight = -7
+	C.see_invisible = 999
+	world.log << "custom [d(C.sight)] [d(C.see_invisible)]"
+	var/turf/custom/U = new(locate(2, 1, 1))
+	U.sight = -1.5
+	world.log << "custom [d(U.bound_x)] [d(U.glide_size)] [d(U.sight)]"
+	var/datum/plain/P = new
+	P.density = "q"
+	P.icon_state = 6
+	P.tag = 5
+	world.log << "plain [d(P.alpha)] [d(P.density)] [d(P.name)] [d(P.icon_state)] [d(P.tag)]"
+
+/world/New()
+	var/list/numbers = list(-70000, -300, -128, -0.5, 0, 0.9, 1, 3, 4, 6, 100.7, 127, 200, 256, 4096, 5000, 32768, 65536, 70001, 5e9, null, "a", "", /obj, new /datum/other)
+	var/list/shared = list("alpha", "appearance_flags", "blend_mode", "invisibility", "layer", "maptext_width", "maptext_height", "maptext_x", "maptext_y", "mouse_opacity", "opacity", "plane")
+	var/list/atoms = list("density", "infra_luminosity", "luminosity", "mouse_drop_zone")
+	var/list/movables = list("animate_movement", "bound_height", "bound_width", "bound_x", "bound_y", "vis_flags")
+	table("obj", new /obj/thing, shared + atoms + movables, numbers)
+	table("mob", new /mob/thing, list("alpha", "density", "see_in_dark", "see_infrared", "see_invisible", "sight"), numbers)
+	table("turf", locate(1, 1, 1), shared + atoms + "vis_flags", numbers)
+	table("area", locate(/area/thing), shared + atoms, numbers)
+	table("image", new /image, shared + "override", numbers)
+	table("ma", new /mutable_appearance, shared + "vis_flags", numbers)
+	var/list/texts = list(5, null, "a", "", /obj, new /datum/other, list("a"))
+	var/list/words = list("desc", "icon_state", "maptext", "name", "render_source", "render_target", "suffix")
+	table("obj", new /obj/thing, words + list("icon", "screen_loc", "tag", "text"), texts)
+	table("turf", locate(1, 1, 1), words + "icon", texts)
+	table("image", new /image, words + list("icon", "screen_loc", "tag"), texts)
+	table("ma", new /mutable_appearance, words + list("icon", "screen_loc"), texts)
+	table("obj", new /obj/thing, list("glide_size"), list(8, -8, 1.5, 0, null))
+	direct()
+	results()
+	transforms()
+	ordinary()
+	var/obj/fractions/F = new
+	world.log << "compiled [F.alpha] [initial(F.alpha)] [F.invisibility] [F.luminosity] [F.infra_luminosity] [d(F.transform)]"
+	var/obj/thing/O = new
+	O.overlays = list(/obj/fractions, F)
+	var/image/I = image(/obj/fractions)
+	var/mob/thing/M = new
+	world.log << "type [O.overlays[1]:alpha] [O.overlays[2]:alpha] [I.alpha] [I.invisibility] [/obj/fractions::alpha]"
+	world.log << "defaults [d(initial(O.vis_flags))] [d(initial(M.sight))] [d(initial(M.see_invisible))] [d(initial(I.opacity))] [d(initial(I.maptext_x))]"
+	var/savefile/S = new
+	S["f"] << F
+	world.log << "saved [S["f/.0/alpha"]] [S["f/.0/invisibility"]]"
+	I = image(null, null, 5, "a", 4)
+	world.log << "image [d(I.icon_state)] [I.layer] [I.dir]"
+	I = image(5, icon_state = 5, layer = 2.5)
+	world.log << "image [d(I.icon)] [d(I.icon_state)] [I.layer]"
+	del world

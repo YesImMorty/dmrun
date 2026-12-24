@@ -3312,7 +3312,9 @@ impl Vm {
         if name == "name" {
             return Value::Text(o.initial_name.clone());
         }
-        self.type_var_default(o.ty, name).unwrap_or(Value::Null)
+        let ty = o.ty;
+        let sym = self.intern(name);
+        self.type_var_default_opt(ty, sym).ok().flatten().unwrap_or(Value::Null)
     }
 
     // Topic and client resources are reopened through Data::load, not

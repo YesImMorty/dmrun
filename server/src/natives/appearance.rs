@@ -850,7 +850,9 @@ impl Vm {
             if k == "loc" && !v.as_ref().and_then(|r| self.obj(r)).is_some_and(|o| o.kind.is_atom()) {
                 continue;
             }
-            self.gc_assign_own(id, k, v);
+            let sym = self.intern(k);
+            let v = self.stored_var(id, sym, v);
+            self.gc_assign_own_sym(id, sym, v);
         }
         Ok(())
     }

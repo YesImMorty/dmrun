@@ -3415,6 +3415,12 @@ impl Vm {
                             slot != u16::MAX
                         };
                         if exists {
+                            let val = if (flags & FIELD_IC_CONVERTS) != 0 && !crate::interp::kept_as_written(name, &val) {
+                                let type_flags = self.type_flags.get(ty.index()).copied().unwrap_or(0);
+                                self.stored_value(kind, type_flags, name, val)
+                            } else {
+                                val
+                            };
                             if val.is_gc() {
                                 self.gc_retain(&val);
                             }

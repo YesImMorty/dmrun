@@ -73,6 +73,7 @@ impl ConstVal {
 pub const FIELD_IC_PLAIN_READ: u8 = 1 << 0;
 pub const FIELD_IC_PLAIN_WRITE: u8 = 1 << 1;
 pub const FIELD_IC_LOW_SYM: u8 = 1 << 2;
+pub const FIELD_IC_CONVERTS: u8 = 1 << 3;
 
 #[derive(Debug)]
 pub struct FieldIC {

@@ -981,6 +981,13 @@ impl Vm {
             }
             cur = tyv.parent_type_index();
         }
+        let flags = self.type_flags.get(ty.index()).copied().unwrap_or(0);
+        if is_atom || flags & tflags::IMAGE != 0 {
+            let kind = self.kind_of_type(ty);
+            for (sym, v) in defaults.iter_mut().filter(|(sym, _)| converts_on_write(**sym)) {
+                *v = self.stored_value(kind, flags, *sym, std::mem::replace(v, Value::Null));
+            }
+        }
         // Color assignments can set alpha even if a descendant later replaces
         // the color with an RGB-only value or null. Walk the type overrides
         // backwards until the most recent assignment that affects alpha.
@@ -1162,7 +1169,12 @@ impl Vm {
                     continue;
                 }
                 frame.implied = vi.decl_ty;
-                let v = self.eval_var_value(&mut frame, vi.value)?;
+                let mut v = self.eval_var_value(&mut frame, vi.value)?;
+                if converts_on_write(vi.name) {
+                    v = self.stored_var(id, vi.name, v);
+                } else if vi.name == sym::TRANSFORM && matches!(v, Value::List(_)) && (kind.is_atom() || self.has_type_flag(ty, tflags::IMAGE)) {
+                    v = self.stored_transform(v)?;
+                }
                 if kind == Kind::World && self.sym_str(vi.name) == "hub_password" {
                     self.hub_password_written = true;
                 }
@@ -1213,12 +1225,16 @@ impl Vm {
     fn type_var_default_named(&mut self, ty: NodeIndex, name: &str, initial: bool) -> RtResult<Value> {
         let sym = self.intern(name);
         match self.read_type_var_default(ty, sym, initial)? {
+            Some(value) if !initial && converts_on_write(sym) => {
+                let flags = self.type_flags.get(ty.index()).copied().unwrap_or(0);
+                Ok(self.stored_value(self.kind_of_type(ty), flags, sym, value))
+            }
             Some(value) => Ok(value),
             None => err(format!("undefined var {}::{name}", self.type_path(ty))),
         }
     }
 
-    pub(super) fn type_var_default_opt(&mut self, ty: NodeIndex, sym: Sym) -> RtResult<Option<Value>> {
+    pub(crate) fn type_var_default_opt(&mut self, ty: NodeIndex, sym: Sym) -> RtResult<Option<Value>> {
         self.read_type_var_default(ty, sym, false)
     }
 
