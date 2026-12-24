@@ -155,10 +155,7 @@ impl ListCell {
 
     #[inline]
     pub fn new(list: DmList) -> Self {
-        let flags = if list.contents_of().is_some()
-            || list.vis_contents_of().is_some()
-            || list.vis_locs_of().is_some()
-        {
+        let flags = if list.is_atom_view() {
             LIST_FLAG_ATOM_VIEW
         } else {
             0
@@ -295,12 +292,13 @@ impl PartialEq for TextKey {
 impl Eq for TextKey {}
 
 impl std::hash::Hash for TextKey {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.flat_hashed().hash(state);
+        state.write_u64(self.0.hash_u64());
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Key {
     Null,
     Num(u32),
@@ -322,6 +320,447 @@ pub enum Key {
 
 const _: () = assert!(std::mem::size_of::<Key>() == 16);
 
+/// Borrowed view of a DM associative key so `Associations` reads, overwrites,
+/// and removals avoid cloning `Text`/`Rc` keys.
+#[derive(Clone, Copy)]
+pub(crate) enum KeyRef<'a> {
+    Null,
+    Num(u32),
+    Text(&'a Text),
+    Ref(ObjId),
+    DeletedSrc(ObjId),
+    List(usize),
+    Path(usize),
+    Res(&'a ResourceFile),
+    Icon(ObjId),
+    Proc(&'a ProcRef),
+    External(usize),
+    Log,
+    Global,
+    LazyEmptyList,
+    EmptyListInitializer(EmptyListInitializer),
+}
+
+impl<'a> KeyRef<'a> {
+    #[inline]
+    pub(crate) fn from_value(v: &'a Value) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::LazyEmptyList => Self::LazyEmptyList,
+            Value::EmptyListInitializer(init) => Self::EmptyListInitializer(*init),
+            Value::Num(n) => Self::Num(num_key_bits(*n)),
+            Value::Text(t) => Self::Text(t),
+            Value::Ref(r) => Self::Ref(*r),
+            Value::DeletedSrc(r) => Self::DeletedSrc(*r),
+            Value::List(l) => Self::List(Rc::as_ptr(l) as usize),
+            Value::Path(p) => Self::Path(p.index()),
+            Value::Resource(r) => Self::Res(r),
+            Value::Icon(id) => Self::Icon(*id),
+            Value::WorldLog => Self::Log,
+            Value::Global => Self::Global,
+            Value::ProcRef(p) => Self::Proc(p),
+            Value::External(r) => Self::External(Rc::as_ptr(r) as usize),
+            Value::Pointer(p) => Self::List(Rc::as_ptr(p) as *const u8 as usize | 1),
+        }
+    }
+}
+
+impl Key {
+    #[inline]
+    pub(crate) fn as_key_ref(&self) -> KeyRef<'_> {
+        match self {
+            Key::Null => KeyRef::Null,
+            Key::Num(n) => KeyRef::Num(*n),
+            Key::Text(t) => KeyRef::Text(t.as_text()),
+            Key::Ref(r) => KeyRef::Ref(*r),
+            Key::DeletedSrc(r) => KeyRef::DeletedSrc(*r),
+            Key::List(l) => KeyRef::List(*l),
+            Key::Path(p) => KeyRef::Path(*p),
+            Key::Res(r) => KeyRef::Res(r),
+            Key::Icon(id) => KeyRef::Icon(*id),
+            Key::Proc(p) => KeyRef::Proc(p),
+            Key::External(r) => KeyRef::External(*r),
+            Key::Log => KeyRef::Log,
+            Key::Global => KeyRef::Global,
+            Key::LazyEmptyList => KeyRef::LazyEmptyList,
+            Key::EmptyListInitializer(init) => KeyRef::EmptyListInitializer(*init),
+        }
+    }
+}
+
+impl PartialEq for KeyRef<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Null, Self::Null)
+            | (Self::Log, Self::Log)
+            | (Self::Global, Self::Global)
+            | (Self::LazyEmptyList, Self::LazyEmptyList) => true,
+            (Self::Num(a), Self::Num(b)) => a == b,
+            (Self::Text(a), Self::Text(b)) => a.dm_eq(b),
+            (Self::Ref(a), Self::Ref(b))
+            | (Self::DeletedSrc(a), Self::DeletedSrc(b))
+            | (Self::Icon(a), Self::Icon(b)) => a == b,
+            (Self::List(a), Self::List(b))
+            | (Self::Path(a), Self::Path(b))
+            | (Self::External(a), Self::External(b)) => a == b,
+            (Self::Res(a), Self::Res(b)) => a == b,
+            (Self::Proc(a), Self::Proc(b)) => std::ptr::eq(a, b) || a == b,
+            (Self::EmptyListInitializer(a), Self::EmptyListInitializer(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for KeyRef<'_> {}
+
+impl std::hash::Hash for KeyRef<'_> {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Null => state.write_u8(0),
+            Self::Num(n) => {
+                state.write_u8(1);
+                state.write_u32(*n);
+            }
+            Self::Text(t) => {
+                state.write_u8(2);
+                state.write_u64(t.hash_u64());
+            }
+            Self::Ref(id) => {
+                state.write_u8(3);
+                state.write_u32(id.0);
+            }
+            Self::DeletedSrc(id) => {
+                state.write_u8(4);
+                state.write_u32(id.0);
+            }
+            Self::List(p) => {
+                state.write_u8(5);
+                state.write_usize(*p);
+            }
+            Self::Path(p) => {
+                state.write_u8(6);
+                state.write_usize(*p);
+            }
+            Self::Res(r) => {
+                state.write_u8(7);
+                r.hash(state);
+            }
+            Self::Icon(id) => {
+                state.write_u8(8);
+                state.write_u32(id.0);
+            }
+            Self::Proc(p) => {
+                state.write_u8(9);
+                p.hash(state);
+            }
+            Self::External(p) => {
+                state.write_u8(10);
+                state.write_usize(*p);
+            }
+            Self::Log => state.write_u8(11),
+            Self::Global => state.write_u8(12),
+            Self::LazyEmptyList => state.write_u8(13),
+            Self::EmptyListInitializer(init) => {
+                state.write_u8(14);
+                init.hash(state);
+            }
+        }
+    }
+}
+
+impl std::hash::Hash for Key {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_key_ref().hash(state);
+    }
+}
+
+impl Key {
+    #[inline(always)]
+    fn eq_key_ref(&self, kr: KeyRef<'_>) -> bool {
+        match (self, kr) {
+            (Key::Text(a), KeyRef::Text(b)) => a.as_text().dm_eq(b),
+            (Key::Ref(a), KeyRef::Ref(b)) => *a == b,
+            (Key::Num(a), KeyRef::Num(b)) => *a == b,
+            (Key::Path(a), KeyRef::Path(b)) => *a == b,
+            _ => self.as_key_ref() == kr,
+        }
+    }
+}
+
+const ASSOC_HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[inline(always)]
+fn finalize_assoc_hash(h: u64) -> u64 {
+    let h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let h = h ^ (h >> 27);
+    if h == 0 { 1 } else { h }
+}
+
+#[inline]
+fn hash_key_ref(kr: KeyRef<'_>) -> u64 {
+    match kr {
+        KeyRef::Text(t) => t.hash_u64(),
+        KeyRef::Ref(id) => finalize_assoc_hash((u64::from(id.0) << 4) | 3),
+        KeyRef::Num(n) => finalize_assoc_hash((u64::from(n) << 4) | 1),
+        KeyRef::Path(p) => finalize_assoc_hash(((p as u64) << 4) | 6),
+        KeyRef::Null => finalize_assoc_hash(0x10),
+        KeyRef::DeletedSrc(id) => finalize_assoc_hash((u64::from(id.0) << 4) | 4),
+        KeyRef::List(p) => finalize_assoc_hash((p as u64).rotate_right(3) ^ 5u64.wrapping_mul(ASSOC_HASH_MIX)),
+        KeyRef::Icon(id) => finalize_assoc_hash((u64::from(id.0) << 4) | 8),
+        KeyRef::External(p) => finalize_assoc_hash((p as u64).rotate_right(3) ^ 10u64.wrapping_mul(ASSOC_HASH_MIX)),
+        KeyRef::Log => finalize_assoc_hash(0x1b),
+        KeyRef::Global => finalize_assoc_hash(0x1c),
+        KeyRef::LazyEmptyList => finalize_assoc_hash(0x1d),
+        KeyRef::EmptyListInitializer(init) => finalize_assoc_hash(0x20 + init as u64),
+        KeyRef::Res(_) | KeyRef::Proc(_) => hash_key_ref_cold(kr),
+    }
+}
+
+#[cold]
+fn hash_key_ref_cold(kr: KeyRef<'_>) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    const STATE: foldhash::fast::FixedState = foldhash::fast::FixedState::with_seed(ASSOC_HASH_MIX);
+    let mut h = STATE.build_hasher();
+    kr.hash(&mut h);
+    let v = h.finish();
+    if v == 0 { 1 } else { v }
+}
+
+/// Flat hash-tagged open-addressed association table with zero-vtable borrowed
+/// lookups (`KeyRef`), cached `Text::hash_u64()`, and tombstone-free backward-shift deletion.
+#[derive(Clone, Debug)]
+struct AssocTable {
+    hashes: Box<[u64]>,
+    entries: Box<[(Key, Value)]>,
+    len: usize,
+}
+
+impl AssocTable {
+    fn with_capacity(min_entries: usize) -> Self {
+        let cap = ((min_entries * 10) / 7 + 1).next_power_of_two().max(16);
+        Self {
+            hashes: vec![0u64; cap].into_boxed_slice(),
+            entries: vec![(Key::Null, Value::Null); cap].into_boxed_slice(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.hashes.len()
+    }
+
+    #[inline]
+    fn get_key_ref(&self, kr: KeyRef<'_>) -> Option<&Value> {
+        let h = hash_key_ref(kr);
+        let mask = self.hashes.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            // SAFETY: `self.hashes.len()` is a power of two and equals `self.entries.len()`.
+            let sh = unsafe { *self.hashes.get_unchecked(idx) };
+            if sh == 0 {
+                return None;
+            }
+            if sh == h {
+                let (ek, ev) = unsafe { self.entries.get_unchecked(idx) };
+                if ek.eq_key_ref(kr) {
+                    return Some(ev);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn replace_existing(&mut self, kr: KeyRef<'_>, v: Value) -> Result<Value, Value> {
+        let h = hash_key_ref(kr);
+        let mask = self.hashes.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            // SAFETY: `self.hashes.len()` is a power of two and equals `self.entries.len()`.
+            let sh = unsafe { *self.hashes.get_unchecked(idx) };
+            if sh == 0 {
+                return Err(v);
+            }
+            if sh == h {
+                let (ek, ev) = unsafe { self.entries.get_unchecked_mut(idx) };
+                if ek.eq_key_ref(kr) {
+                    return Ok(std::mem::replace(ev, v));
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: Key, value: Value) -> Option<Value> {
+        if (self.len + 1) * 10 >= self.hashes.len() * 7 {
+            self.grow();
+        }
+        let h = hash_key_ref(key.as_key_ref());
+        let mask = self.hashes.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let sh = self.hashes[idx];
+            if sh == 0 {
+                self.hashes[idx] = h;
+                self.entries[idx] = (key, value);
+                self.len += 1;
+                return None;
+            }
+            if sh == h && self.entries[idx].0 == key {
+                return Some(std::mem::replace(&mut self.entries[idx].1, value));
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn insert_prehashed(&mut self, h: u64, key: Key, value: Value) {
+        let mask = self.hashes.len() - 1;
+        let mut idx = (h as usize) & mask;
+        while self.hashes[idx] != 0 {
+            idx = (idx + 1) & mask;
+        }
+        self.hashes[idx] = h;
+        self.entries[idx] = (key, value);
+        self.len += 1;
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = (self.hashes.len() * 2).max(16);
+        let mut next = Self {
+            hashes: vec![0u64; new_cap].into_boxed_slice(),
+            entries: vec![(Key::Null, Value::Null); new_cap].into_boxed_slice(),
+            len: 0,
+        };
+        for (i, &h) in self.hashes.iter().enumerate() {
+            if h != 0 {
+                let (k, v) = std::mem::replace(&mut self.entries[i], (Key::Null, Value::Null));
+                next.insert_prehashed(h, k, v);
+            }
+        }
+        *self = next;
+    }
+
+    fn remove_key_ref(&mut self, kr: KeyRef<'_>) -> Option<Value> {
+        let h = hash_key_ref(kr);
+        let mask = self.hashes.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let sh = self.hashes[idx];
+            if sh == 0 {
+                return None;
+            }
+            if sh == h && self.entries[idx].0.eq_key_ref(kr) {
+                let removed = std::mem::replace(&mut self.entries[idx], (Key::Null, Value::Null)).1;
+                self.len -= 1;
+                let mut hole = idx;
+                let mut next = (hole + 1) & mask;
+                loop {
+                    let nh = self.hashes[next];
+                    if nh == 0 {
+                        self.hashes[hole] = 0;
+                        break;
+                    }
+                    let ideal = (nh as usize) & mask;
+                    let dist_next = next.wrapping_sub(ideal) & mask;
+                    let dist_hole = hole.wrapping_sub(ideal) & mask;
+                    if dist_hole < dist_next {
+                        self.hashes[hole] = nh;
+                        self.entries[hole] = std::mem::replace(&mut self.entries[next], (Key::Null, Value::Null));
+                        hole = next;
+                    }
+                    next = (next + 1) & mask;
+                }
+                return Some(removed);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Key, &Value)> {
+        self.hashes
+            .iter()
+            .zip(self.entries.iter())
+            .filter_map(|(&h, (k, v))| (h != 0).then_some((k, v)))
+    }
+}
+
+/// Pre-indexed key set for `datum.vars`, `list.vars`, and `global.vars`
+/// proxies so `"k" in O.vars` is O(1) without cloning names or scanning.
+#[derive(Debug)]
+pub struct VarsKeyIndex {
+    items: Rc<[Value]>,
+    /// Open-addressed hash table: `(text_hash_u64, item_index)`. `0` hash = empty.
+    slots: Box<[(u64, u32)]>,
+}
+
+impl VarsKeyIndex {
+    pub fn new(items: Vec<Value>) -> Self {
+        let cap = (items.len() * 2).next_power_of_two().max(8);
+        let mask = cap - 1;
+        let mut slots = vec![(0u64, 0u32); cap].into_boxed_slice();
+        for (idx, item) in items.iter().enumerate() {
+            if let Value::Text(t) = item {
+                let h = t.hash_u64();
+                let mut pos = (h as usize) & mask;
+                while slots[pos].0 != 0 {
+                    pos = (pos + 1) & mask;
+                }
+                slots[pos] = (h, idx as u32);
+            }
+        }
+        Self {
+            items: Rc::from(items),
+            slots,
+        }
+    }
+
+    #[inline]
+    pub fn items(&self) -> &[Value] {
+        &self.items
+    }
+
+    #[inline]
+    pub fn items_rc(&self) -> Rc<[Value]> {
+        self.items.clone()
+    }
+
+    #[inline]
+    pub fn contains_text(&self, needle: &Text) -> bool {
+        let h = needle.hash_u64();
+        let mask = self.slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let (sh, idx) = self.slots[pos];
+            if sh == 0 {
+                return false;
+            }
+            if sh == h {
+                if let Value::Text(t) = &self.items[idx as usize] {
+                    if t.same_node(needle) || t.dm_eq(needle) {
+                        return true;
+                    }
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct DmList {
     storage: ListStorage,
@@ -340,14 +779,16 @@ pub struct ListStorage {
 pub struct ListProperties {
     /// `alist()`: numbers index by key, not position.
     pub alist: bool,
-    view_watchers: Option<Box<ListWatchers>>,
-    numeric_sum: Option<f32>,
-    iter_snap: Option<(Rc<[Value]>, bool)>,
-    owner_kind: ListOwner,
-    owner_id: u32,
-    extra: Option<Box<ListSpecial>>,
     /// A live view of global variables.
     pub global_vars: bool,
+    owner_kind: ListOwner,
+    has_args_of: bool,
+    other_owners_mask: u16,
+    owner_id: u32,
+    numeric_sum: Option<f32>,
+    view_watchers: Option<Box<ListWatchers>>,
+    iter_snap: Option<(Rc<[Value]>, bool)>,
+    extra: Option<Box<ListSpecial>>,
 }
 
 /// A proof can depend on several aliased lists. Any mutable access invalidates
@@ -386,8 +827,8 @@ impl DmList {
         const _: () = assert!(Associations::SMALL_LIMIT <= u8::BITS as usize);
         let mut seen = 0u8;
         self.items.iter().filter_map(|item| {
-            let key = item.key();
-            let i = entries.iter().position(|(k, _)| *k == key)?;
+            let kr = KeyRef::from_value(item);
+            let i = entries.iter().position(|(k, _)| k.as_key_ref() == kr)?;
             let bit = 1u8 << i;
             if seen & bit != 0 { return None; }
             seen |= bit;
@@ -462,7 +903,7 @@ impl std::ops::Deref for ListStorage {
 
     fn deref(&self) -> &Self::Target {
         const PLAIN: &ListProperties = &ListProperties {
-            alist: false, view_watchers: None, numeric_sum: None, iter_snap: None, owner_kind: ListOwner::None, owner_id: 0, extra: None, global_vars: false,
+            alist: false, global_vars: false, owner_kind: ListOwner::None, has_args_of: false, other_owners_mask: 0, owner_id: 0, numeric_sum: None, view_watchers: None, iter_snap: None, extra: None,
         };
         self.properties.as_deref().unwrap_or(PLAIN)
     }
@@ -482,7 +923,7 @@ pub struct Associations(Option<Rc<AssocStorage>>);
 enum AssocStorage {
     One((Key, Value)),
     Small(Vec<(Key, Value)>),
-    Table(Box<HashMap<Key, Value>>),
+    Table(Box<AssocTable>),
     Membership(Box<Membership>),
 }
 
@@ -497,9 +938,14 @@ struct Membership {
 
 impl Membership {
     fn index(objects: bool, key: &Key) -> Option<u32> {
+        Self::index_ref(objects, key.as_key_ref())
+    }
+
+    #[inline]
+    fn index_ref(objects: bool, key: KeyRef<'_>) -> Option<u32> {
         match (objects, key) {
-            (true, Key::Ref(id)) => Some(id.0),
-            (false, Key::Path(i)) => u32::try_from(*i).ok(),
+            (true, KeyRef::Ref(id)) => Some(id.0),
+            (false, KeyRef::Path(i)) => u32::try_from(i).ok(),
             _ => None,
         }
     }
@@ -520,11 +966,13 @@ impl Membership {
         Some(Self { objects, keys, value: value.clone() })
     }
 
-    fn expand(&self) -> HashMap<Key, Value> {
-        self.keys.iter().map(|&i| {
+    fn expand(&self) -> AssocTable {
+        let mut table = AssocTable::with_capacity(self.keys.len() + 1);
+        for &i in &self.keys {
             let key = if self.objects { Key::Ref(ObjId(i)) } else { Key::Path(i as usize) };
-            (key, self.value.clone())
-        }).collect()
+            table.insert(key, self.value.clone());
+        }
+        table
     }
 }
 
@@ -532,15 +980,105 @@ impl Associations {
     const SMALL_LIMIT: usize = 8;
 
     pub fn get(&self, key: &Key) -> Option<&Value> {
+        self.get_key_ref(key.as_key_ref())
+    }
+
+    #[inline]
+    pub fn get_value(&self, k: &Value) -> Option<&Value> {
+        self.get_key_ref(KeyRef::from_value(k))
+    }
+
+    #[inline]
+    fn get_key_ref(&self, key: KeyRef<'_>) -> Option<&Value> {
         match self.0.as_deref()? {
-            AssocStorage::One((k, v)) => (k == key).then_some(v),
-            AssocStorage::Small(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            AssocStorage::Table(map) => map.get(key),
-            AssocStorage::Membership(set) => set.keys.contains(&Membership::index(set.objects, key)?).then_some(&set.value),
+            AssocStorage::One((k, v)) => (k.as_key_ref() == key).then_some(v),
+            AssocStorage::Small(entries) => entries.iter().find(|(k, _)| k.as_key_ref() == key).map(|(_, v)| v),
+            AssocStorage::Table(map) => map.get_key_ref(key),
+            AssocStorage::Membership(set) => set.keys.contains(&Membership::index_ref(set.objects, key)?).then_some(&set.value),
         }
     }
 
     pub fn contains_key(&self, key: &Key) -> bool { self.get(key).is_some() }
+
+    #[inline]
+    pub fn contains_value(&self, k: &Value) -> bool { self.get_value(k).is_some() }
+
+    /// Overwrite an existing association value without cloning `Key` / `Rc` nodes.
+    /// Returns `Ok(old)` if `k` already existed, or `Err(v)` untouched if `k` is absent.
+    #[inline]
+    pub fn replace_existing(&mut self, k: &Value, v: Value) -> Result<Value, Value> {
+        let Some(shared) = &self.0 else {
+            return Err(v);
+        };
+        let kr = KeyRef::from_value(k);
+        // Avoid cloning a shared table when the key is absent.
+        if Rc::strong_count(shared) > 1 && self.get_key_ref(kr).is_none() {
+            return Err(v);
+        }
+        let storage = Rc::make_mut(self.0.as_mut().unwrap());
+        match storage {
+            AssocStorage::One((ek, ev)) => {
+                if ek.as_key_ref() == kr {
+                    Ok(std::mem::replace(ev, v))
+                } else {
+                    Err(v)
+                }
+            }
+            AssocStorage::Small(entries) => {
+                if let Some((_, ev)) = entries.iter_mut().find(|(ek, _)| ek.as_key_ref() == kr) {
+                    Ok(std::mem::replace(ev, v))
+                } else {
+                    Err(v)
+                }
+            }
+            AssocStorage::Table(map) => map.replace_existing(kr, v),
+            AssocStorage::Membership(set) => {
+                let Some(i) = Membership::index_ref(set.objects, kr) else {
+                    return Err(v);
+                };
+                if !set.keys.contains(&i) {
+                    return Err(v);
+                }
+                if Membership::same_number(&set.value, &v) {
+                    return Ok(set.value.clone());
+                }
+                let mut map = set.expand();
+                let old = map.insert(k.key(), v).unwrap();
+                *storage = AssocStorage::Table(Box::new(map));
+                Ok(old)
+            }
+        }
+    }
+
+    pub fn remove_value(&mut self, k: &Value) -> Option<Value> {
+        self.remove_key_ref(KeyRef::from_value(k))
+    }
+
+    fn remove_key_ref(&mut self, key: KeyRef<'_>) -> Option<Value> {
+        let shared = self.0.as_mut()?;
+        if let AssocStorage::One((k, _)) = shared.as_ref() {
+            if k.as_key_ref() != key { return None; }
+            let AssocStorage::One((_, v)) = Rc::unwrap_or_clone(self.0.take().unwrap()) else { unreachable!() };
+            return Some(v);
+        }
+        // A missing key in a shared copy is a read; avoid copying the entire table.
+        if Rc::strong_count(shared) > 1 && self.get_key_ref(key).is_none() { return None; }
+        let (removed, empty) = match Rc::make_mut(self.0.as_mut().unwrap()) {
+            AssocStorage::Small(v) => {
+                let pos = v.iter().position(|(k, _)| k.as_key_ref() == key)?;
+                (v.swap_remove(pos).1, v.is_empty())
+            }
+            AssocStorage::Table(map) => (map.remove_key_ref(key)?, map.is_empty()),
+            AssocStorage::Membership(set) => {
+                let removed = Membership::index_ref(set.objects, key)
+                    .filter(|i| set.keys.remove(i)).map(|_| set.value.clone());
+                (removed?, set.keys.is_empty())
+            }
+            AssocStorage::One(_) => unreachable!(),
+        };
+        if empty { self.0 = None; }
+        Some(removed)
+    }
 
     pub fn is_empty(&self) -> bool { self.0.is_none() }
 
@@ -579,8 +1117,10 @@ impl Associations {
                 } else if let Some(set) = Membership::from_pairs(entries, &key, &value) {
                     *storage = AssocStorage::Membership(Box::new(set));
                 } else {
-                    let mut map = HashMap::with_capacity_and_hasher(entries.len() + 1, Default::default());
-                    map.extend(entries.drain(..));
+                    let mut map = AssocTable::with_capacity(entries.len() + 1);
+                    for (ek, ev) in entries.drain(..) {
+                        map.insert(ek, ev);
+                    }
                     map.insert(key, value);
                     *storage = AssocStorage::Table(Box::new(map));
                 }
@@ -602,29 +1142,7 @@ impl Associations {
     }
 
     pub fn remove(&mut self, key: &Key) -> Option<Value> {
-        let shared = self.0.as_mut()?;
-        if let AssocStorage::One((k, _)) = shared.as_ref() {
-            if k != key { return None; }
-            let AssocStorage::One((_, v)) = Rc::unwrap_or_clone(self.0.take().unwrap()) else { unreachable!() };
-            return Some(v);
-        }
-        // A missing key in a shared copy is a read; avoid copying the entire table.
-        if Rc::strong_count(shared) > 1 && !self.contains_key(key) { return None; }
-        let (removed, empty) = match Rc::make_mut(self.0.as_mut().unwrap()) {
-            AssocStorage::Small(v) => {
-                let pos = v.iter().position(|(k, _)| k == key)?;
-                (v.swap_remove(pos).1, v.is_empty())
-            }
-            AssocStorage::Table(map) => (map.remove(key)?, map.is_empty()),
-            AssocStorage::Membership(set) => {
-                let removed = Membership::index(set.objects, key)
-                    .filter(|i| set.keys.remove(i)).map(|_| set.value.clone());
-                (removed?, set.keys.is_empty())
-            }
-            AssocStorage::One(_) => unreachable!(),
-        };
-        if empty { self.0 = None; }
-        Some(removed)
+        self.remove_key_ref(key.as_key_ref())
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Value> {
@@ -643,7 +1161,7 @@ impl Associations {
             Some(AssocStorage::Table(map)) => (&[], Some(map.as_ref())),
             Some(AssocStorage::Membership(_)) => (&[], None),
         };
-        entries.iter().map(|(k, v)| (k, v)).chain(table.into_iter().flatten())
+        entries.iter().map(|(k, v)| (k, v)).chain(table.into_iter().flat_map(AssocTable::iter))
     }
 
     pub fn clear(&mut self) { self.0 = None; }
@@ -659,7 +1177,7 @@ impl Associations {
             2 * std::mem::size_of::<usize>() + std::mem::size_of::<AssocStorage>() + match storage.as_ref() {
                 AssocStorage::One(_) => 0,
                 AssocStorage::Small(entries) => entries.capacity() * pair,
-                AssocStorage::Table(map) => std::mem::size_of_val(&**map) + map.capacity() * (pair + 1),
+                AssocStorage::Table(map) => std::mem::size_of_val(&**map) + map.capacity() * (pair + 8),
                 AssocStorage::Membership(set) => std::mem::size_of_val(&**set) + set.keys.capacity() * 5,
             }
         })
@@ -684,8 +1202,20 @@ enum ListOwner {
 
 #[derive(Default, Debug)]
 struct ListSpecial {
-    other_owners: [Option<ObjId>; ListOwner::None as usize],
+    vars_keys: Option<Rc<VarsKeyIndex>>,
     args_of: Option<u64>,
+    list_vars_of: Option<ListRef>,
+    tag: Option<Text>,
+    other_owners: [Option<ObjId>; ListOwner::None as usize],
+}
+
+impl ListSpecial {
+    #[inline]
+    fn has_hooks(&self) -> bool {
+        self.args_of.is_some()
+            || self.list_vars_of.is_some()
+            || self.other_owners.iter().any(Option::is_some)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -883,18 +1413,65 @@ impl DmList {
             + self.extra.as_deref().map_or(0, std::mem::size_of_val)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn is_plain(&self) -> bool {
-        !self.alist && !self.has_index_hooks()
+        let Some(p) = self.storage.properties.as_deref() else {
+            return true;
+        };
+        !p.alist && !self.has_index_hooks()
     }
 
+    #[inline(always)]
     pub fn has_index_hooks(&self) -> bool {
-        self.owner_kind != ListOwner::None || self.global_vars || self.extra.is_some()
+        let Some(p) = self.storage.properties.as_deref() else {
+            return false;
+        };
+        p.owner_kind != ListOwner::None
+            || p.global_vars
+            || p.has_args_of
+            || p.other_owners_mask != 0
+            || p.extra.as_deref().is_some_and(ListSpecial::has_hooks)
     }
 
+    #[inline(always)]
+    pub fn view_owner(&self) -> Option<ObjId> {
+        let p = self.storage.properties.as_deref()?;
+        if matches!(
+            p.owner_kind,
+            ListOwner::Contents
+                | ListOwner::VisContents
+                | ListOwner::VisLocs
+                | ListOwner::Vars
+                | ListOwner::Appearances
+                | ListOwner::Verbs
+        ) {
+            return Some(ObjId(p.owner_id));
+        }
+        if p.other_owners_mask == 0 {
+            return None;
+        }
+        self.contents_of()
+            .or_else(|| self.vis_contents_of())
+            .or_else(|| self.vis_locs_of())
+            .or_else(|| self.vars_of())
+            .or_else(|| self.appearances())
+            .or_else(|| self.verbs_of())
+    }
+
+    #[inline(always)]
+    pub fn is_atom_view(&self) -> bool {
+        self.view_owner().is_some()
+    }
+
+    #[inline(always)]
     fn owner(&self, kind: ListOwner) -> Option<ObjId> {
-        if self.owner_kind == kind { Some(ObjId(self.owner_id)) } else {
-            self.extra.as_ref().and_then(|e| e.other_owners[kind as usize])
+        let p = self.storage.properties.as_deref()?;
+        if p.owner_kind == kind {
+            Some(ObjId(p.owner_id))
+        } else if (p.other_owners_mask & (1u16 << (kind as usize))) != 0 {
+            p.extra.as_ref().and_then(|e| e.other_owners[kind as usize])
+        } else {
+            None
         }
     }
 
@@ -903,6 +1480,7 @@ impl DmList {
             self.owner_kind = kind;
             self.owner_id = id.0;
         } else {
+            self.other_owners_mask |= 1u16 << (kind as usize);
             self.extra.get_or_insert_with(Default::default).other_owners[kind as usize] = Some(id);
         }
     }
@@ -938,9 +1516,123 @@ impl DmList {
     pub fn set_savedir_of(&mut self, id: ObjId) { self.set_owner(ListOwner::Savedir, id); }
     pub fn verbs_of(&self) -> Option<ObjId> { self.owner(ListOwner::Verbs) }
     pub fn set_verbs_of(&mut self, id: ObjId) { self.set_owner(ListOwner::Verbs, id); }
-    pub fn args_of(&self) -> Option<u64> { self.extra.as_ref().and_then(|e| e.args_of) }
+    #[inline(always)]
+    pub fn args_of(&self) -> Option<u64> {
+        let p = self.storage.properties.as_deref()?;
+        if !p.has_args_of {
+            return None;
+        }
+        p.extra.as_ref().and_then(|e| e.args_of)
+    }
     pub fn set_args_of(&mut self, frame: u64) {
+        self.has_args_of = true;
         self.extra.get_or_insert_with(Default::default).args_of = Some(frame);
+    }
+    pub fn tag(&self) -> Option<&Text> { self.extra.as_ref().and_then(|e| e.tag.as_ref()) }
+    pub fn set_tag(&mut self, tag: Option<Text>) {
+        if tag.is_none() && self.storage.properties.as_deref().and_then(|p| p.extra.as_deref()).is_none() {
+            return;
+        }
+        self.storage
+            .properties
+            .get_or_insert_with(Default::default)
+            .extra
+            .get_or_insert_with(Default::default)
+            .tag = tag;
+    }
+    pub fn list_vars_of(&self) -> Option<&ListRef> {
+        self.extra.as_ref().and_then(|e| e.list_vars_of.as_ref())
+    }
+    pub fn set_list_vars_of(&mut self, target: ListRef) {
+        self.extra.get_or_insert_with(Default::default).list_vars_of = Some(target);
+    }
+    #[inline]
+    pub fn is_vars_proxy(&self) -> bool {
+        self.vars_of().is_some() || self.global_vars || self.list_vars_of().is_some()
+    }
+    #[inline]
+    pub(crate) fn vars_keys(&self) -> Option<&Rc<VarsKeyIndex>> {
+        self.extra.as_ref().and_then(|e| e.vars_keys.as_ref())
+    }
+    pub(crate) fn init_vars_keys(&mut self, keys: Rc<VarsKeyIndex>) {
+        self.storage.items.clear();
+        self.storage.items.extend(keys.items().iter().cloned());
+        let props = self.storage.properties.get_or_insert_with(Default::default);
+        props.iter_snap = Some((keys.items_rc(), false));
+        props.extra.get_or_insert_with(Default::default).vars_keys = Some(keys);
+    }
+
+    /// Returns true if this `/alist` holds any key referencing a dead object.
+    #[inline]
+    pub fn has_dead_refs(&self, is_alive: impl Fn(ObjId) -> bool) -> bool {
+        self.alist
+            && self
+                .storage
+                .items
+                .iter()
+                .any(|v| matches!(v, Value::Ref(id) if !is_alive(*id)))
+    }
+
+    /// Remove `/alist` entries whose key is a deleted `ObjId`, collecting any
+    /// removed GC items/associations so the caller can release them after dropping `RefMut`.
+    pub fn prune_dead_refs(
+        &mut self,
+        is_alive: impl Fn(ObjId) -> bool,
+        mut removed: Option<&mut Vec<Value>>,
+    ) -> usize {
+        if !self.has_dead_refs(&is_alive) {
+            return 0;
+        }
+        let before = self.storage.items.len();
+        let (items, assoc) = self.entries_mut();
+        let has_assoc = !assoc.is_empty();
+        items.retain(|item| {
+            if let Value::Ref(id) = item {
+                if !is_alive(*id) {
+                    let old = if has_assoc { assoc.remove_value(item) } else { None };
+                    if let Some(out) = removed.as_deref_mut() {
+                        out.push(item.clone());
+                        if let Some(val) = old {
+                            if val.is_gc() {
+                                out.push(val);
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+            true
+        });
+        before - items.len()
+    }
+
+    /// Live length of the list, excluding deleted object keys in an `/alist`.
+    #[inline]
+    pub fn live_len(&self, is_alive: impl Fn(ObjId) -> bool) -> usize {
+        if !self.alist {
+            return self.storage.items.len();
+        }
+        self.storage
+            .items
+            .iter()
+            .filter(|v| !matches!(v, Value::Ref(id) if !is_alive(*id)))
+            .count()
+    }
+
+    /// Live iteration order, excluding deleted object keys in an `/alist`.
+    pub fn live_iter_order(&self, is_alive: impl Fn(ObjId) -> bool) -> Vec<Value> {
+        if !self.alist {
+            return self.storage.items.to_vec();
+        }
+        let mut v: Vec<Value> = self
+            .storage
+            .items
+            .iter()
+            .filter(|v| !matches!(v, Value::Ref(id) if !is_alive(*id)))
+            .cloned()
+            .collect();
+        v.sort_by(alist_key_cmp);
+        v
     }
 
     /// Iteration order. BYOND enumerates an alist's keys sorted (null, then
@@ -955,32 +1647,47 @@ impl DmList {
         v
     }
 
+    /// Zero-allocation associative lookup for plain lists and alists.
+    #[inline]
+    pub fn get_plain_assoc(&self, key: &Value) -> Option<&Value> {
+        self.assoc.get_value(key)
+    }
+
     /// Plain indexed assignment. A stored null still counts as a replacement.
     #[inline]
     pub(crate) fn put_plain_assoc(&mut self, key: &Value, value: Value, retain_key: impl FnOnce()) -> Option<Value> {
         debug_assert!(self.is_plain() && matches!(key, Value::Text(_) | Value::Ref(_) | Value::Path(_)));
         let (items, assoc) = self.entries_mut();
-        let full_index = assoc.len() == items.len();
-        let old = assoc.insert(key.key(), value);
-        // For a new association only, check whether the key was positional.
-        // contains() would now always see the association just inserted.
-        if old.is_none() && (full_index || !items.iter().any(|item| item.dm_eq(key))) {
-            retain_key();
-            items.push(key.clone());
+        match assoc.replace_existing(key, value) {
+            Ok(old) => Some(old),
+            Err(value) => {
+                let full_index = assoc.len() == items.len();
+                assoc.insert(key.key(), value);
+                // For a new association only, check whether the key was positional.
+                // contains() would now always see the association just inserted.
+                if full_index || !items.iter().any(|item| item.dm_eq(key)) {
+                    retain_key();
+                    items.push(key.clone());
+                }
+                None
+            }
         }
-        old
     }
 
     pub fn contains(&self, v: &Value) -> bool {
-        if !self.assoc.is_empty() {
-            if let Some(key) = equality_key(v) {
-                if self.assoc.contains_key(&key) {
-                    return true;
-                }
-                // Every item has an association, so the assoc map is a full index.
-                if self.fully_indexed() {
-                    return false;
-                }
+        if let Some(vars_keys) = self.vars_keys() {
+            return match v {
+                Value::Text(t) => vars_keys.contains_text(t),
+                _ => false,
+            };
+        }
+        if !self.assoc.is_empty() && !matches!(v, Value::Pointer(_)) {
+            if self.assoc.contains_value(v) {
+                return true;
+            }
+            // Every item has an association, so the assoc map is a full index.
+            if self.fully_indexed() {
+                return false;
             }
         }
         match v {
@@ -1039,7 +1746,7 @@ impl DmList {
     /// Losing one copy of a repeated key drops its association.
     fn remove_at(&mut self, pos: usize, mut removed: Option<&mut Vec<Value>>) {
         let item = self.items.remove(pos);
-        let assoc = if self.assoc.is_empty() { None } else { self.assoc.remove(&item.key()) };
+        let assoc = if self.assoc.is_empty() { None } else { self.assoc.remove_value(&item) };
         if let Some(out) = removed.as_deref_mut() {
             if item.is_gc() { out.push(item); }
             out.extend(assoc.filter(Value::is_gc));
@@ -1055,15 +1762,14 @@ impl DmList {
         out.items.extend(entries().filter(|(_, &keep)| keep).map(|(item, _)| item.clone()));
         if !self.assoc.is_empty() {
             for (item, _) in entries().filter(|(_, &keep)| keep) {
-                let key = item.key();
-                if let Some(value) = self.assoc.get(&key) {
-                    out.assoc.insert(key, value.clone());
+                if let Some(value) = self.assoc.get_value(item) {
+                    out.assoc.insert(item.key(), value.clone());
                 }
             }
             if !self.fully_indexed() {
                 for (item, _) in entries().filter(|(_, &keep)| !keep) {
                     if out.assoc.is_empty() { break; }
-                    out.assoc.remove(&item.key());
+                    out.assoc.remove_value(item);
                 }
             }
         }
@@ -1147,12 +1853,11 @@ impl DmList {
                         if !GC_ONLY || item.is_gc() {
                             if let Some(ret) = &mut retained { ret.push(item.clone()); }
                         }
-                        let k = item.key();
-                        if let Some(a) = other.assoc.get(&k) {
+                        if let Some(a) = other.assoc.get_value(item) {
                             if !GC_ONLY || a.is_gc() {
                                 if let Some(ret) = &mut retained { ret.push(a.clone()); }
                             }
-                            if let Some(old) = self.assoc.insert(k, a.clone()) {
+                            if let Some(old) = self.assoc.insert(item.key(), a.clone()) {
                                 if !GC_ONLY || old.is_gc() {
                                     if let Some(rep) = &mut replaced { rep.push(old); }
                                 }
@@ -1173,12 +1878,11 @@ impl DmList {
                         if !GC_ONLY || item.is_gc() {
                             if let Some(ret) = &mut retained { ret.push(item.clone()); }
                         }
-                        let k = item.key();
-                        if let Some(a) = other.assoc.get(&k) {
+                        if let Some(a) = other.assoc.get_value(item) {
                             if !GC_ONLY || a.is_gc() {
                                 if let Some(ret) = &mut retained { ret.push(a.clone()); }
                             }
-                            if let Some(old) = self.assoc.insert(k, a.clone()) {
+                            if let Some(old) = self.assoc.insert(item.key(), a.clone()) {
                                 if !GC_ONLY || old.is_gc() {
                                     if let Some(rep) = &mut replaced { rep.push(old); }
                                 }
@@ -1240,7 +1944,7 @@ impl DmList {
         let mut flags = flags.iter();
         items.retain(|item| {
             if *flags.next().unwrap() == keep { return true; }
-            let old = if assoc.is_empty() { None } else { assoc.remove(&item.key()) };
+            let old = if assoc.is_empty() { None } else { assoc.remove_value(item) };
             if let Some(out) = removed.as_deref_mut() {
                 let item = std::mem::replace(item, Value::Null);
                 out.extend([Some(item), old].into_iter().flatten().filter(Value::is_gc));
@@ -1250,7 +1954,12 @@ impl DmList {
     }
 
     pub fn copy(&self) -> DmList {
-        let mut copy = DmList { storage: ListStorage { items: self.items.clone(), assoc: self.assoc.clone(), ..Default::default() } };
+        let items = if self.items.len() > 1 {
+            smallvec::SmallVec::from_vec(self.items.to_vec())
+        } else {
+            self.items.clone()
+        };
+        let mut copy = DmList { storage: ListStorage { items, assoc: self.assoc.clone(), ..Default::default() } };
         if self.alist { copy.alist = true; }
         copy
     }
@@ -1702,6 +2411,67 @@ mod compact_list_tests {
         assert_eq!(nums[5], 10.0);
         assert_eq!(nums[6], f32::INFINITY);
         assert!(nums[7].is_nan() && nums[7].is_sign_positive());
+    }
+
+    #[test]
+    fn borrowed_assoc_lookup_replace_and_alist_dead_pruning() {
+        // Test get_value, replace_existing, and remove_value across One -> Small -> Table and CoW copies.
+        let mut assoc = Associations::default();
+        let k0 = Value::str("k0");
+        assert!(assoc.replace_existing(&k0, Value::Num(1.0)).is_err());
+        assoc.insert(k0.key(), Value::Num(1.0));
+        assert_eq!(assoc.get_value(&k0).and_then(Value::as_num), Some(1.0));
+        assert_eq!(assoc.replace_existing(&k0, Value::Num(2.0)).unwrap().as_num(), Some(1.0));
+        let cow_one = assoc.clone();
+        assert!(assoc.replace_existing(&Value::str("missing"), Value::Num(9.0)).is_err());
+        assert_eq!(cow_one.get_value(&k0).and_then(Value::as_num), Some(2.0));
+
+        // Grow to Table (> SMALL_LIMIT) and verify rich-text borrowed lookup/overwrite/remove.
+        for i in 1..=12 {
+            assoc.insert(Value::str(&format!("k{i}")).key(), Value::Num(i as f32));
+        }
+        let rich = Value::Text(Text::concat(&Text::plain("k"), &Text::plain("10")));
+        assert_eq!(assoc.get_value(&rich).and_then(Value::as_num), Some(10.0));
+        assert_eq!(assoc.replace_existing(&rich, Value::Num(100.0)).unwrap().as_num(), Some(10.0));
+        assert_eq!(assoc.get_value(&Value::str("k10")).and_then(Value::as_num), Some(100.0));
+        assert_eq!(assoc.remove_value(&rich).and_then(|v| v.as_num()), Some(100.0));
+        assert!(assoc.get_value(&Value::str("k10")).is_none());
+
+        // VarsKeyIndex O(1) text membership.
+        let idx = VarsKeyIndex::new(vec![Value::str("name"), Value::str("loc"), Value::str("vars")]);
+        assert!(idx.contains_text(&Text::plain("name")));
+        assert!(idx.contains_text(&Text::concat(&Text::plain("na"), &Text::plain("me"))));
+        assert!(!idx.contains_text(&Text::plain("missing")));
+
+        // D-07: is_atom_view covers vars, overlays/underlays, verbs.
+        for setup in [
+            |l: &mut DmList| l.set_vars_of(ObjId(1)),
+            |l: &mut DmList| l.set_appearances(ObjId(2)),
+            |l: &mut DmList| l.set_verbs_of(ObjId(3)),
+        ] {
+            let mut l = DmList::default();
+            setup(&mut l);
+            assert!(l.is_atom_view());
+            let cell = ListCell::new(l);
+            assert!(cell.is_atom_view());
+        }
+
+        // D-08: alist dead-ObjId pruning.
+        let mut al = DmList::default();
+        al.alist = true;
+        al.items.extend([Value::Num(1.0), Value::Ref(ObjId(5)), Value::Ref(ObjId(6))]);
+        al.assoc.insert(Value::Num(1.0).key(), Value::str("one"));
+        al.assoc.insert(Key::Ref(ObjId(5)), Value::Ref(ObjId(99)));
+        al.assoc.insert(Key::Ref(ObjId(6)), Value::str("alive"));
+        let is_alive = |id: ObjId| id != ObjId(5);
+        assert!(al.has_dead_refs(is_alive));
+        assert_eq!(al.live_len(is_alive), 2);
+        assert_eq!(al.live_iter_order(is_alive).len(), 2);
+        let mut removed = Vec::new();
+        assert_eq!(al.prune_dead_refs(is_alive, Some(&mut removed)), 1);
+        assert_eq!(al.items.len(), 2);
+        assert!(al.assoc.get_value(&Value::Ref(ObjId(5))).is_none());
+        assert_eq!(removed.len(), 2);
     }
 }
 

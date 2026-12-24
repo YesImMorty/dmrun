@@ -73,8 +73,12 @@ impl Vm {
             (pos - 1).clamp(0, len) as usize
         };
         let range = offset(1, 1.0)..offset(2, 0.0);
-        let glue = self.to_text(args.first().unwrap_or(&Value::Null));
-        self.join_flat_list(items.get(range).unwrap_or_default(), glue.as_str())
+        // BYOND ignores non-text glue arguments in List.Join() (uses "").
+        let glue = match args.first() {
+            Some(Value::Text(t)) => t.as_str(),
+            _ => "",
+        };
+        self.join_flat_list(items.get(range).unwrap_or_default(), glue)
     }
 
     fn join_flat_list<'a>(&self, items: impl IntoIterator<Item = &'a Value>, glue: &str) -> Value {
@@ -91,6 +95,401 @@ impl Vm {
         Value::str(&out)
     }
 
+    fn plain_list_cut_range(&mut self, l: &ListRef, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let mode = self.gc_list_mode(l);
+        let tracked = mode != crate::gc::GcListMode::None;
+        let mut released = Vec::new();
+        {
+            let mut list = l.borrow_mut();
+            let (items, assoc) = list.entries_mut();
+            let has_assoc = !assoc.is_empty();
+            for item in items.drain(start..end) {
+                if has_assoc {
+                    if let Some(association) = assoc.remove_value(&item) {
+                        if tracked && association.is_gc() {
+                            released.push(association);
+                        }
+                    }
+                }
+                if tracked && item.is_gc() {
+                    released.push(item);
+                }
+            }
+        }
+        for old in released {
+            self.gc_release_in_mode(mode, &old);
+        }
+    }
+
+    fn plain_list_cut(&mut self, l: &ListRef, args: &[Value]) -> RtResult<Value> {
+        let len = l.borrow().items.len();
+        let (sf, ef) = (num(args, 0, 1.0), num(args, 1, 0.0));
+        let (s0, e0) = (sf as i64, ef as i64);
+        if !sf.is_finite() || !ef.is_finite() || s0 < 0 || e0 < 0 || s0 > len as i64 + 1 || e0 > len as i64 + 1 {
+            return err("list index out of bounds");
+        }
+        let start = (sf.max(1.0) as usize - 1).min(len);
+        let end = match e0 {
+            e if e <= 0 => len,
+            e => (e as usize - 1).min(len),
+        };
+        self.plain_list_cut_range(l, start, end.max(start));
+        Ok(Value::bool(true))
+    }
+
+    fn plain_list_insert_at(&mut self, l: &ListRef, at: usize, values: &[Value]) -> usize {
+        if values.is_empty() {
+            return at;
+        }
+        if values.iter().all(|v| !matches!(v, Value::List(_))) {
+            let mode = self.gc_list_mode(l);
+            if mode != crate::gc::GcListMode::None {
+                for v in values {
+                    if v.is_gc() {
+                        self.gc_retain_in_mode(l, mode, v);
+                    }
+                }
+            }
+            l.borrow_mut().items.insert_many(at, values.iter().cloned());
+            return at + values.len();
+        }
+        // BYOND reserves one slot per argument first. A self-insert sees
+        // those slots and any earlier arguments when it copies the list.
+        l.borrow_mut().items.insert_many(at, std::iter::repeat_n(Value::Null, values.len()));
+        let mut pos = at;
+        for value in values {
+            match value {
+                Value::List(other) => {
+                    let resolved = self.resolve_args_list(other);
+                    let src = resolved.as_ref().unwrap_or(other);
+                    self.prune_alist_dead_refs(src);
+                    let items = self.list_items_vec(src);
+                    for item in &items {
+                        self.gc_list_retain_item(l, item);
+                    }
+                    let count = items.len();
+                    let mut list = l.borrow_mut();
+                    list.items.remove(pos);
+                    list.items.insert_many(pos, items);
+                    pos += count;
+                }
+                _ => {
+                    self.gc_list_retain_item(l, value);
+                    l.borrow_mut().items[pos] = value.clone();
+                    pos += 1;
+                }
+            }
+        }
+        pos
+    }
+
+    fn remove_all_from_list(&mut self, l: &ListRef, args: &[Value]) -> usize {
+        let mode = self.gc_list_mode(l);
+        let tracked = mode != crate::gc::GcListMode::None;
+        let mut removed = 0usize;
+        let mut released = Vec::new();
+        for a in args {
+            match a {
+                Value::List(o) if Rc::ptr_eq(l, o) => {
+                    let mut lm = l.borrow_mut();
+                    let (items, assoc) = lm.entries_mut();
+                    removed += items.len();
+                    if tracked {
+                        for item in items.drain(..) {
+                            if item.is_gc() {
+                                released.push(item);
+                            }
+                        }
+                        for val in assoc.values() {
+                            if val.is_gc() {
+                                released.push(val.clone());
+                            }
+                        }
+                        assoc.clear();
+                    } else {
+                        items.clear();
+                        assoc.clear();
+                    }
+                }
+                Value::List(o) => {
+                    let resolved = self.resolve_args_list(o);
+                    let src = resolved.as_ref().unwrap_or(o);
+                    self.prune_alist_dead_refs(src);
+                    let snapshot;
+                    let targets: &[Value] = if src.borrow().contents_of().is_some() {
+                        snapshot = self.list_items_vec(src);
+                        &snapshot
+                    } else {
+                        snapshot = Vec::new();
+                        &snapshot
+                    };
+                    let ob = (src.borrow().contents_of().is_none()).then(|| src.borrow());
+                    let targets: &[Value] = match &ob {
+                        Some(b) => &b.items,
+                        None => targets,
+                    };
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    let mut lm = l.borrow_mut();
+                    let (items, assoc) = lm.entries_mut();
+                    let before = items.len();
+                    let has_assoc = !assoc.is_empty();
+                    if targets.len() > 8 && items.len() > 8 {
+                        let key_set: HashSet<Key> = targets.iter().map(Value::key).collect();
+                        items.retain(|item| {
+                            let keep = !key_set.contains(&item.key());
+                            if !keep {
+                                if has_assoc {
+                                    if let Some(association) = assoc.remove_value(item) {
+                                        if tracked && association.is_gc() {
+                                            released.push(association);
+                                        }
+                                    }
+                                }
+                                if tracked && item.is_gc() {
+                                    released.push(item.clone());
+                                }
+                            }
+                            keep
+                        });
+                    } else {
+                        items.retain(|item| {
+                            let keep = !targets.iter().any(|t| item.list_eq(t));
+                            if !keep {
+                                if has_assoc {
+                                    if let Some(association) = assoc.remove_value(item) {
+                                        if tracked && association.is_gc() {
+                                            released.push(association);
+                                        }
+                                    }
+                                }
+                                if tracked && item.is_gc() {
+                                    released.push(item.clone());
+                                }
+                            }
+                            keep
+                        });
+                    }
+                    removed += before - items.len();
+                }
+                target => {
+                    let mut lm = l.borrow_mut();
+                    let (items, assoc) = lm.entries_mut();
+                    let before = items.len();
+                    let has_assoc = !assoc.is_empty();
+                    items.retain(|item| {
+                        let keep = !item.list_eq(target);
+                        if !keep {
+                            if has_assoc {
+                                if let Some(association) = assoc.remove_value(item) {
+                                    if tracked && association.is_gc() {
+                                        released.push(association);
+                                    }
+                                }
+                            }
+                            if tracked && item.is_gc() {
+                                released.push(item.clone());
+                            }
+                        }
+                        keep
+                    });
+                    removed += before - items.len();
+                }
+            }
+        }
+        for old in released {
+            self.gc_release_in_mode(mode, &old);
+        }
+        removed
+    }
+
+    #[inline(never)]
+    fn plain_list_copy_slice(&self, lb: &DmList, args: &[Value]) -> RtResult<Value> {
+        let len = lb.items.len();
+        let (sf, ef) = (num(args, 0, 1.0), num(args, 1, 0.0));
+        let (s0, e0) = (sf as i64, ef as i64);
+        if !sf.is_finite() || !ef.is_finite() || s0 < 0 || e0 < 0 || s0 > len as i64 + 1 || e0 > len as i64 + 1 {
+            return err("list index out of bounds");
+        }
+        let start = (sf.max(1.0) as usize - 1).min(len);
+        let end = match e0 {
+            e if e <= 0 => len,
+            e => (e as usize - 1).min(len),
+        };
+        let end = end.max(start);
+        if start == 0 && end == len {
+            return Ok(Value::List(ListCell::new_rc(lb.copy())));
+        }
+        let mut c = DmList::default();
+        c.items.extend(lb.items[start..end].iter().cloned());
+        if !lb.assoc.is_empty() {
+            let (items, associations) = c.entries_mut();
+            for item in items.iter() {
+                if let Some(v) = lb.assoc.get_value(item) {
+                    associations.insert(item.key(), v.clone());
+                }
+            }
+        }
+        Ok(Value::List(ListCell::new_rc(c)))
+    }
+
+    /// Zero-allocation positional list method dispatch for VM IC and AST callers.
+    pub(crate) fn call_list_method_pos(&mut self, l: &ListRef, sym: Sym, args: &[Value]) -> RtResult<Value> {
+        if l.borrow().is_plain() {
+            return match sym {
+                sym::ADD => {
+                    if args.len() == 1 && !matches!(args[0], Value::List(_)) {
+                        let a = &args[0];
+                        if a.is_gc() {
+                            self.gc_list_retain_item(l, a);
+                        }
+                        l.borrow_mut().items.push(a.clone());
+                        return Ok(Value::Null);
+                    }
+                    let mode = self.gc_list_mode(l);
+                    for a in args {
+                        match a {
+                            Value::List(o) => {
+                                let resolved = self.resolve_args_list(o);
+                                if let Some(src) = resolved {
+                                    self.prune_alist_dead_refs(&src);
+                                    self.gc_list_add_all(l, &Value::List(src));
+                                } else {
+                                    self.prune_alist_dead_refs(o);
+                                    self.gc_list_add_all(l, a);
+                                }
+                            }
+                            _ => {
+                                if a.is_gc() {
+                                    self.gc_retain_in_mode(l, mode, a);
+                                }
+                                l.borrow_mut().items.push(a.clone());
+                            }
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+                sym::FIND => {
+                    let lb = l.borrow();
+                    let target = args.first().unwrap_or(&Value::Null);
+                    if args.len() <= 1 {
+                        return Ok(Value::Num(lb.find(target) as f32));
+                    }
+                    let len = lb.items.len();
+                    let Some((start, end)) = find_range(args, len)? else {
+                        return Ok(Value::Num(0.0));
+                    };
+                    if start == 0 && end == len {
+                        Ok(Value::Num(lb.find(target) as f32))
+                    } else {
+                        let at = lb.items[start..end].iter().position(|item| item.dm_eq(target));
+                        Ok(Value::Num(at.map_or(0, |i| start + i + 1) as f32))
+                    }
+                }
+                sym::COPY => {
+                    let lb = l.borrow();
+                    if args.is_empty() {
+                        return Ok(Value::List(ListCell::new_rc(lb.copy())));
+                    }
+                    self.plain_list_copy_slice(&lb, args)
+                }
+                sym::CUT => self.plain_list_cut(l, args),
+                sym::REMOVE => {
+                    let mode = self.gc_list_mode(l);
+                    let tracked = mode != crate::gc::GcListMode::None;
+                    if args.len() == 1 && !matches!(args[0], Value::List(_)) {
+                        if !tracked {
+                            return Ok(Value::bool(l.borrow_mut().remove_one(&args[0])));
+                        }
+                        let mut released = Vec::new();
+                        let any = l.borrow_mut().remove_one_collecting(&args[0], Some(&mut released));
+                        for old in released {
+                            self.gc_release_in_mode(mode, &old);
+                        }
+                        return Ok(Value::bool(any));
+                    }
+                    let mut any = false;
+                    let mut released = Vec::new();
+                    for a in args {
+                        let rel = tracked.then_some(&mut released);
+                        any |= match a {
+                            Value::List(o) if Rc::ptr_eq(l, o) => {
+                                let items = o.borrow().items.to_vec();
+                                l.borrow_mut().remove_all_slice(&items, rel)
+                            }
+                            Value::List(o) => {
+                                let resolved = self.resolve_args_list(o);
+                                let src = resolved.as_ref().unwrap_or(o);
+                                self.prune_alist_dead_refs(src);
+                                if src.borrow().contents_of().is_some() {
+                                    let items = self.list_items_vec(src);
+                                    l.borrow_mut().remove_all_slice(&items, rel)
+                                } else {
+                                    l.borrow_mut().remove_all_slice(&src.borrow().items, rel)
+                                }
+                            }
+                            v => l.borrow_mut().remove_one_collecting(v, rel),
+                        };
+                    }
+                    for old in released {
+                        self.gc_release_in_mode(mode, &old);
+                    }
+                    Ok(Value::bool(any))
+                }
+                sym::REMOVE_ALL => Ok(Value::Num(self.remove_all_from_list(l, args) as f32)),
+                sym::INSERT => {
+                    let len = l.borrow().items.len();
+                    let index = num(args, 0, 1.0) as i64;
+                    if index > len as i64 + 1 {
+                        return err("list index out of bounds");
+                    }
+                    let at = if index <= 0 { len } else { index as usize - 1 };
+                    let pos = self.plain_list_insert_at(l, at, args.get(1..).unwrap_or(&[]));
+                    Ok(Value::Num((pos + 1) as f32))
+                }
+                sym::JOIN => {
+                    let lb = l.borrow();
+                    Ok(self.join_list_range(&lb.items, args))
+                }
+                sym::SWAP => {
+                    let (i, j) = (num(args, 0, 1.0) as usize, num(args, 1, 1.0) as usize);
+                    let mut lm = l.borrow_mut();
+                    if i == 0 || j == 0 || i > lm.items.len() || j > lm.items.len() {
+                        return err("list index out of bounds");
+                    }
+                    lm.items.swap(i - 1, j - 1);
+                    Ok(Value::Null)
+                }
+                sym::SPLICE => {
+                    if args.len() <= 2 {
+                        self.plain_list_cut(l, args)?;
+                    } else {
+                        let after_last = l.borrow().items.len() as i64 + 1;
+                        let bound = |n: i64| {
+                            let n = if n <= 0 { after_last + n } else { n };
+                            n.clamp(1, after_last)
+                        };
+                        let start = match args[0] {
+                            Value::Num(n) => bound(n as i64),
+                            _ => 1,
+                        };
+                        let end = bound(num(args, 1, 0.0) as i64);
+                        let (start, end) = (start.min(end), start.max(end));
+                        self.plain_list_cut_range(l, (start - 1) as usize, (end - 1) as usize);
+                        self.plain_list_insert_at(l, (start - 1) as usize, &args[2..]);
+                    }
+                    Ok(Value::Null)
+                }
+                _ => err(format!("undefined list proc {}()", self.sym_str(sym))),
+            };
+        }
+        self.call_list_method_special(l, sym, args)
+    }
+
     pub fn call_value_method(&mut self, val: Value, name: &str, args: Vec<Value>) -> RtResult<Value> {
         // global.f(): the global proc f.
         if matches!(val, Value::Global) {
@@ -98,11 +497,42 @@ impl Vm {
             return self.call_global_pub(&mut f, name, args.into_iter().map(|v| (None, v)).collect());
         }
         let Value::List(l) = &val else { return err(format!("cannot call {}.{name}()", val.type_name())) };
+        let sym = match name {
+            "Add" => sym::ADD,
+            "Find" => sym::FIND,
+            "Copy" => sym::COPY,
+            "Cut" => sym::CUT,
+            "Remove" => sym::REMOVE,
+            "RemoveAll" => sym::REMOVE_ALL,
+            "Insert" => sym::INSERT,
+            "Join" => sym::JOIN,
+            "Swap" => sym::SWAP,
+            "Splice" => sym::SPLICE,
+            _ => return err(format!("undefined list proc {name}()")),
+        };
+        self.call_list_method_pos(l, sym, &args)
+    }
+
+    fn call_list_method_special(&mut self, l: &ListRef, sym: Sym, args: &[Value]) -> RtResult<Value> {
+        let name = match sym {
+            sym::ADD => "Add",
+            sym::FIND => "Find",
+            sym::COPY => "Copy",
+            sym::CUT => "Cut",
+            sym::REMOVE => "Remove",
+            sym::REMOVE_ALL => "RemoveAll",
+            sym::INSERT => "Insert",
+            sym::JOIN => "Join",
+            sym::SWAP => "Swap",
+            sym::SPLICE => "Splice",
+            _ => return err(format!("undefined list proc {}()", self.sym_str(sym))),
+        };
         let backing = self.resolve_args_list(l);
         let l = backing.as_ref().unwrap_or(l);
-        if l.borrow().args_of().is_some() {
-            // BYOND exposes args as a fixed-size special list. Copy/Find/Join
-            // read the live mirror; structural edits report these errors.
+        self.prune_alist_dead_refs(l);
+        if l.borrow().args_of().is_some() || l.borrow().is_vars_proxy() {
+            // BYOND exposes args and vars proxies as fixed-size special lists.
+            // Copy/Find/Join read the live view; structural edits report these errors.
             if let Some(message) = match name {
                 "Add" | "Insert" => Some("cannot append to list"),
                 "Remove" | "RemoveAll" => Some("cannot remove from list"),
@@ -117,7 +547,7 @@ impl Vm {
         }
         if l.borrow().alist {
             let some_items = || {
-                let (start, end) = (num(&args, 0, 1.0), num(&args, 1, 0.0));
+                let (start, end) = (num(args, 0, 1.0), num(args, 1, 0.0));
                 if !start.is_finite() || !end.is_finite() {
                     return true;
                 }
@@ -138,17 +568,17 @@ impl Vm {
         }
         if name == "Splice" {
             let list = l.borrow();
-            if list.filters_of().is_some() || list.vars_of().is_some() || list.global_vars {
+            if list.filters_of().is_some() || list.is_vars_proxy() {
                 return err(if args.len() <= 2 { "special list may not be cut" } else { "special list may not be spliced" });
             }
         }
-        let args = if matches!(name, "Add" | "Remove" | "Insert") {
-            args.into_iter().map(|value| match value {
-                Value::List(list) => Value::List(self.resolve_args_list(&list).unwrap_or(list)),
-                other => other,
+        let args: Vec<Value> = if matches!(name, "Add" | "Remove" | "Insert") {
+            args.iter().map(|value| match value {
+                Value::List(list) => Value::List(self.resolve_args_list(list).unwrap_or_else(|| list.clone())),
+                other => other.clone(),
             }).collect()
         } else {
-            args
+            args.to_vec()
         };
         if name == "Add" && l.borrow().client_list().is_some() {
             for arg in &args {
@@ -161,6 +591,7 @@ impl Vm {
         } else {
             args.iter().map(|a| DmList::detach(l, a)).collect()
         };
+        let val = Value::List(l.clone());
         let savedir = l.borrow().savedir_of();
         if let Some(sf) = savedir.filter(|_| matches!(name, "Add" | "Remove")) {
             let op = if name == "Add" { AssignOp::AddAssign } else { AssignOp::SubAssign };
@@ -193,8 +624,19 @@ impl Vm {
                 "RemoveAll" => {
                     let mut removed = 0;
                     for a in &args {
-                        if self.vis_remove_value(l, a) {
-                            removed += 1;
+                        match a {
+                            Value::List(o) => {
+                                for it in self.list_items_vec(o) {
+                                    if self.vis_remove_value(l, &it) {
+                                        removed += 1;
+                                    }
+                                }
+                            }
+                            v => {
+                                if self.vis_remove_value(l, v) {
+                                    removed += 1;
+                                }
+                            }
                         }
                     }
                     return Ok(Value::Num(removed as f32));
@@ -271,8 +713,19 @@ impl Vm {
                 "RemoveAll" => {
                     let mut removed = 0;
                     for a in &args {
-                        if self.contents_remove(owner, a) {
-                            removed += 1;
+                        match a {
+                            Value::List(o) => {
+                                for it in self.list_items_vec(o) {
+                                    if self.contents_remove(owner, &it) {
+                                        removed += 1;
+                                    }
+                                }
+                            }
+                            v => {
+                                if self.contents_remove(owner, v) {
+                                    removed += 1;
+                                }
+                            }
                         }
                     }
                     Value::Num(removed as f32)
@@ -453,35 +906,7 @@ impl Vm {
                     }
                 }
             }
-            "RemoveAll" => {
-                let mut removed = 0;
-                let mut released = Vec::new();
-                {
-                    let mut lm = l.borrow_mut();
-                    let (items, assoc) = lm.entries_mut();
-                    for a in &args {
-                        let before = items.len();
-                        let has_assoc = !assoc.is_empty();
-                        items.retain(|item| {
-                            let keep = !item.list_eq(a);
-                            if !keep {
-                                if has_assoc {
-                                    if let Some(association) = assoc.remove(&item.key()) {
-                                        released.push(association);
-                                    }
-                                }
-                                released.push(item.clone());
-                            }
-                            keep
-                        });
-                        removed += before - items.len();
-                    }
-                }
-                for old in released {
-                    self.gc_list_release_item(l, &old);
-                }
-                Value::Num(removed as f32)
-            }
+            "RemoveAll" => Value::Num(self.remove_all_from_list(l, &args) as f32),
             "Copy" | "Cut" => {
                 let len = l.borrow().items.len();
                 // Non-finite, negative, and > len + 1 bounds are errors in BYOND.
@@ -500,7 +925,7 @@ impl Vm {
                     let (items, live_vars, has_assoc, is_alist) = {
                         let lb = l.borrow();
                         let src_items = if lb.alist { lb.iter_order() } else { lb.items.to_vec() };
-                        (src_items[start..end].to_vec(), lb.vars_of().is_some() || lb.global_vars, !lb.assoc.is_empty(), lb.alist)
+                        (src_items[start..end].to_vec(), lb.is_vars_proxy(), !lb.assoc.is_empty(), lb.alist)
                     };
                     let mut c = DmList::default();
                     c.alist = is_alist;
@@ -512,9 +937,8 @@ impl Vm {
                                 let v = self.list_get(l, item)?;
                                 associations.insert(item.key(), v);
                             } else if has_assoc {
-                                let k = item.key();
-                                if let Some(v) = l.borrow().assoc.get(&k).cloned() {
-                                    associations.insert(k, v);
+                                if let Some(v) = l.borrow().assoc.get_value(item).cloned() {
+                                    associations.insert(item.key(), v);
                                 }
                             }
                         }
@@ -532,7 +956,7 @@ impl Vm {
                             // Cutting a key clears its association even when a
                             // duplicate key remains elsewhere in the list.
                             if has_assoc {
-                                if let Some(association) = assoc.remove(&item.key()) {
+                                if let Some(association) = assoc.remove_value(&item) {
                                     if tracked && association.is_gc() {
                                         released.push(association);
                                     }
@@ -672,6 +1096,10 @@ impl Vm {
                 let live = self.obj(id).is_some_and(|o| matches!(o.vars.get_sym(sym::TAG), Some(Value::Text(x)) if x.as_str() == tag));
                 return Ok(if live && self.locate_container_has(&container, &Value::Ref(id)) { Value::Ref(id) } else { Value::Null });
             }
+            if let Some(list) = self.locate_tagged_list(tag.as_ref()) {
+                let v = Value::List(list);
+                return Ok(if self.locate_container_has(&container, &v) { v } else { Value::Null });
+            }
             return Ok(Value::Null);
         }
         let world = container.is_none() || matches!(container, Some(Value::Ref(id)) if id == self.world);
@@ -740,6 +1168,7 @@ impl Vm {
                 let Value::List(l) = arg(a, 0) else { return Ok(Some(Value::str(""))) };
                 let backing = self.resolve_args_list(&l);
                 let l = backing.as_ref().unwrap_or(&l);
+                self.prune_alist_dead_refs(l);
                 let l = l.borrow();
                 let ordered;
                 let items: &[Value] = if l.alist {
@@ -756,7 +1185,7 @@ impl Vm {
                     v => push_param(out, self.to_text(v).as_str()),
                 };
                 for key in items {
-                    let assoc = if has_assoc { l.assoc.get(&key.key()) } else { None };
+                    let assoc = if has_assoc { l.assoc.get_value(key) } else { None };
                     match assoc {
                         Some(Value::List(sub)) => {
                             let sub_b = sub.borrow();
@@ -835,13 +1264,12 @@ impl Vm {
                         let (items, assoc) = list.entries_mut();
                         let mut removed = 0;
                         items.retain(|item| {
-                            let key = item.key();
-                            let cut = match assoc.get(&key) {
+                            let cut = match assoc.get_value(item) {
                                 Some(Value::Num(value)) => value.is_nan() || *value > max || (inclusive && *value == max),
                                 _ => true,
                             };
                             if cut {
-                                if let Some(association) = assoc.remove(&key) {
+                                if let Some(association) = assoc.remove_value(item) {
                                     released.push(association);
                                 }
                                 released.push(item.clone());
@@ -908,13 +1336,12 @@ impl Vm {
                         let (items, assoc) = list.entries_mut();
                         let mut removed = 0;
                         items.retain(|item| {
-                            let key = item.key();
-                            let cut = match assoc.get(&key) {
+                            let cut = match assoc.get_value(item) {
                                 Some(Value::Num(value)) => value.is_nan() || *value < min || (inclusive && *value == min),
                                 _ => true,
                             };
                             if cut {
-                                if let Some(association) = assoc.remove(&key) {
+                                if let Some(association) = assoc.remove_value(item) {
                                     released.push(association);
                                 }
                                 released.push(item.clone());

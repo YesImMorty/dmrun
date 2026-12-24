@@ -793,6 +793,31 @@ impl Text {
         }
     }
 
+    /// Return the lazily cached `u64` hash of this text without cloning `Rc<str>`.
+    #[inline]
+    pub fn hash_u64(&self) -> u64 {
+        let cell = match &*self.0 {
+            Node::Plain { hash, .. } => hash,
+            Node::Rich(rich, _) => match &**rich {
+                RichNode::Interp { hash, .. }
+                | RichNode::Concat { hash, .. }
+                | RichNode::List { hash, .. } => hash,
+            },
+        };
+        let h = cell.get();
+        if h != 0 {
+            return h;
+        }
+        self.compute_and_cache_hash(cell)
+    }
+
+    #[cold]
+    fn compute_and_cache_hash(&self, cell: &Cell<u64>) -> u64 {
+        let h = compute_hash(self.as_str());
+        cell.set(h);
+        h
+    }
+
     /// Return the flattened string together with its lazily cached hash.
     #[inline]
     pub fn flat_hashed(&self) -> HashedText {
@@ -1241,6 +1266,16 @@ fn render_template_en(tpl: &Template, args: &[Arg]) -> String {
                 if let Some(Macro::Roman { cap }) = active {
                     if let Arg::Num(x) = &args[*a] {
                         last_num = Some(*x);
+                        if !x.is_finite() {
+                            if x.is_nan() {
+                                out.push('-');
+                            } else if x.is_sign_negative() {
+                                out.push_str("-inf");
+                            } else {
+                                out.push_str("inf");
+                            }
+                            continue;
+                        }
                         let n = *x as i64;
                         if n != 0 {
                             if n.abs() >= 10_000 {
@@ -1558,6 +1593,25 @@ mod plural_macro_tests {
         assert_eq!(render("", &[". \\she ", ""], &[alice(), box_obj()]), "Alice. she The box");
         assert_eq!(render("", &[". \\He ", ""], &[alice(), box_obj()]), "Alice. She the box");
         assert_eq!(render("", &[". \\his ", ""], &[alice(), box_obj()]), "Alice. her the box");
+    }
+
+    #[test]
+    fn hash_u64_and_roman_non_finite() {
+        let plain = Text::plain("hello_world");
+        let rich = Text::concat(&Text::plain("hello_"), &Text::plain("world"));
+        assert_eq!(plain.hash_u64(), plain.flat_hashed().hash);
+        assert_eq!(rich.hash_u64(), plain.hash_u64());
+        assert_eq!(rich.hash_u64(), rich.flat_hashed().hash);
+
+        let render = |lead: &str, arg: f32| {
+            render_template_en(&Template::new(lead, [""].into_iter()), &[Arg::Num(arg)])
+        };
+        assert_eq!(render("\\roman", f32::INFINITY), "inf");
+        assert_eq!(render("\\roman", f32::NEG_INFINITY), "-inf");
+        assert_eq!(render("\\roman", f32::NAN), "-");
+        assert_eq!(render("\\Roman", f32::INFINITY), "inf");
+        assert_eq!(render("\\Roman", f32::NEG_INFINITY), "-inf");
+        assert_eq!(render("\\Roman", f32::NAN), "-");
     }
 }
 

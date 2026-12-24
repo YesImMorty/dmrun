@@ -29,8 +29,11 @@ pub(crate) fn converts_on_write(sym: Sym) -> bool {
             | sym::MAPTEXT_WIDTH
             | sym::MAPTEXT_X
             | sym::MAPTEXT_Y
+            | sym::MOUSE_DRAG_POINTER
+            | sym::MOUSE_DROP_POINTER
             | sym::MOUSE_DROP_ZONE
             | sym::MOUSE_OPACITY
+            | sym::MOUSE_OVER_POINTER
             | sym::NAME
             | sym::OPACITY
             | sym::OVERRIDE
@@ -93,6 +96,9 @@ pub(crate) fn kept_as_written(sym: Sym, v: &Value) -> bool {
                 sym::MAPTEXT_WIDTH | sym::MAPTEXT_HEIGHT => {
                     (1.0..=65535.0).contains(n) && n.trunc() == *n
                 }
+                sym::MOUSE_DRAG_POINTER | sym::MOUSE_DROP_POINTER | sym::MOUSE_OVER_POINTER => {
+                    n.is_sign_positive() && *n <= 7.0 && n.trunc() == *n
+                }
                 _ => {
                     let max = match sym {
                         sym::DENSITY | sym::OPACITY | sym::OVERRIDE | sym::MOUSE_DROP_ZONE | sym::SEE_INFRARED => 1.0,
@@ -106,9 +112,30 @@ pub(crate) fn kept_as_written(sym: Sym, v: &Value) -> bool {
                 }
             }
         }
-        Value::Text(t) => keeps_any_text(sym) || (matches!(sym, sym::SCREEN_LOC | sym::TAG) && !t.is_empty()),
-        Value::Null => keeps_any_text(sym) || matches!(sym, sym::ICON | sym::SCREEN_LOC | sym::TAG),
-        Value::Resource(_) | Value::Icon(_) => sym == sym::ICON,
+        Value::Text(t) => {
+            keeps_any_text(sym)
+                || matches!(sym, sym::MOUSE_DRAG_POINTER | sym::MOUSE_DROP_POINTER | sym::MOUSE_OVER_POINTER)
+                || (matches!(sym, sym::SCREEN_LOC | sym::TAG) && !t.is_empty())
+        }
+        Value::Null => {
+            keeps_any_text(sym)
+                || matches!(
+                    sym,
+                    sym::ICON
+                        | sym::SCREEN_LOC
+                        | sym::TAG
+                        | sym::MOUSE_DRAG_POINTER
+                        | sym::MOUSE_DROP_POINTER
+                        | sym::MOUSE_OVER_POINTER
+                )
+        }
+        Value::Resource(_) | Value::Icon(_) => {
+            matches!(
+                sym,
+                sym::ICON | sym::MOUSE_DRAG_POINTER | sym::MOUSE_DROP_POINTER | sym::MOUSE_OVER_POINTER
+            )
+        }
+        Value::Path(_) => matches!(sym, sym::MOUSE_DRAG_POINTER | sym::MOUSE_DROP_POINTER | sym::MOUSE_OVER_POINTER),
         _ => false,
     }
 }
@@ -168,6 +195,16 @@ impl Vm {
             // Store `0` internally (matching BYOND); reads on non-`/mutable_appearance`
             // atoms, images, and immutable appearances expand `0` to `world.icon_size`.
             sym::MAPTEXT_WIDTH | sym::MAPTEXT_HEIGHT => int(0, 0xFFFF) as f32,
+            sym::MOUSE_DRAG_POINTER | sym::MOUSE_DROP_POINTER | sym::MOUSE_OVER_POINTER => {
+                return match v {
+                    Value::Num(n) if (0.0..=7.0).contains(&n) && n.trunc() == n => {
+                        Value::Num(if n == 0.0 { 0.0 } else { n })
+                    }
+                    Value::Text(_) | Value::Resource(_) | Value::Icon(_) | Value::Path(_) => v,
+                    Value::Ref(_) if self.is_icon_obj(&v).is_some() => v,
+                    _ => Value::Null,
+                };
+            }
             sym::ICON => return match v {
                 Value::Resource(_) | Value::Icon(_) | Value::External(_) => v,
                 Value::Ref(_) if self.is_icon_obj(&v).is_some() => v,

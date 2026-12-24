@@ -2639,7 +2639,6 @@ impl Vm {
 
     /// Returns false when `name` is not a savefile var.
     pub fn savefile_set_var(&mut self, id: ObjId, name: &str, v: &Value) -> bool {
-        let text = self.flat(v).to_string();
         let owner = self.graph_id(id);
         let Some(h) = self.ext.sf.handles.get_mut(&id) else { return false };
         if matches!(name, "cd" | "eof") { h.touch(); }
@@ -2647,6 +2646,9 @@ impl Vm {
             "byond_version" => h.version.set((v.as_num().unwrap_or(0.0), h.version.get().1)),
             "byond_build" => h.version.set((h.version.get().0, v.as_num().unwrap_or(0.0))),
             "cd" => {
+                // BYOND ignores non-text writes to savefile.cd, keeping the current dir.
+                let Value::Text(t) = v else { return true };
+                let text = t.flat();
                 let cursor = h.stream_mut(owner.0);
                 cursor.cd = resolve(&cursor.cd, &text);
                 cursor.pos = 0;

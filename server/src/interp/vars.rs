@@ -2,6 +2,109 @@ use super::*;
 
 type ProcContext = (NodeIndex, usize, &'static str);
 type StaticVar = &'static VarStatement;
+type VmCacheKey = (usize, usize);
+
+/// Exact 67 built-in global constants exposed by stock BYOND 516.1689 in `global.vars`.
+const GLOBAL_VARS_BUILTINS: &[&str] = &[
+    "UNIX", "NORTH", "SOUTH", "EAST", "WEST", "NORTHEAST", "NORTHWEST", "SOUTHEAST", "SOUTHWEST",
+    "UP", "DOWN", "BLIND", "SEE_MOBS", "SEE_OBJS", "SEE_TURFS", "SEE_SELF", "SEE_INFRA",
+    "SEE_PIXELS", "SEE_THRU", "SEE_BLACKNESS", "MOB_PERSPECTIVE", "EYE_PERSPECTIVE",
+    "EDGE_PERSPECTIVE", "FLOAT_LAYER", "AREA_LAYER", "TURF_LAYER", "OBJ_LAYER", "MOB_LAYER",
+    "FLY_LAYER", "EFFECTS_LAYER", "TOPDOWN_LAYER", "BACKGROUND_LAYER", "FLOAT_PLANE",
+    "TOPDOWN_MAP", "ISOMETRIC_MAP", "SIDE_MAP", "TILED_ICON_MAP", "TRUE", "FALSE",
+    "MALE", "FEMALE", "NEUTER", "PLURAL", "MOUSE_INACTIVE_POINTER", "MOUSE_ACTIVE_POINTER",
+    "MOUSE_DRAG_POINTER", "MOUSE_DROP_POINTER", "MOUSE_ARROW_POINTER", "MOUSE_CROSSHAIRS_POINTER",
+    "MOUSE_HAND_POINTER", "MOUSE_LEFT_BUTTON", "MOUSE_RIGHT_BUTTON", "MOUSE_MIDDLE_BUTTON",
+    "MOUSE_CTRL_KEY", "MOUSE_SHIFT_KEY", "MOUSE_ALT_KEY", "MS_WINDOWS", "SOUND_MUTE",
+    "SOUND_PAUSED", "SOUND_STREAM", "SOUND_UPDATE", "BLEND_DEFAULT", "BLEND_OVERLAY",
+    "BLEND_ADD", "BLEND_SUBTRACT", "BLEND_MULTIPLY", "BLEND_INSET_OVERLAY",
+];
+
+#[derive(Default)]
+struct VarsProxyCache {
+    /// 1-slot inline head checked with a read-only borrow for O(1) `"k" in O.vars`.
+    last: Option<(VmCacheKey, u32, NodeIndex, ListRef)>,
+    /// Small MRU cache of strong `vars` proxies (never hold GC children).
+    mru: Vec<(VmCacheKey, u32, NodeIndex, ListRef)>,
+    mru_next: usize,
+    /// Weak map preserving `O.vars == O.vars` identity while any DM reference survives.
+    weak: HashMap<(VmCacheKey, u32), (NodeIndex, std::rc::Weak<ListCell>)>,
+    /// Canonical `L.vars` proxies keyed by target `ListCell` pointer.
+    list_vars: HashMap<usize, std::rc::Weak<ListCell>>,
+    /// Cached `global.vars` key index per `ObjectTree`.
+    global_index: HashMap<usize, Rc<VarsKeyIndex>>,
+    /// Cached `global.vars` proxy per `Vm`.
+    global_proxy: HashMap<VmCacheKey, ListRef>,
+    /// Per-type cached `VarsKeyIndex` keyed by `(tree_ptr, type_index)`.
+    type_index: HashMap<(usize, usize), Rc<VarsKeyIndex>>,
+    /// Per-VM set of user-declared member `var/const` symbols for O(1) write checks.
+    const_members: HashMap<VmCacheKey, Rc<HashSet<Sym>>>,
+    /// Tagged lists keyed by `(vm_key, tag)` for `L.tag` + `locate(tag)`.
+    list_tags: HashMap<(VmCacheKey, String), std::rc::Weak<ListCell>>,
+}
+
+const VARS_MRU_CAP: usize = 16;
+
+thread_local! {
+    static VARS_CACHE: std::cell::RefCell<VarsProxyCache> = std::cell::RefCell::new(VarsProxyCache::default());
+    /// Fast 1-entry Cell cache: `(l1_ptr, has_any_const_members)` so `set_var_sym` pays 1 compare when empty.
+    static CONST_EMPTY_FAST: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, true)) };
+    static LIST_VARS_INDEX: Rc<VarsKeyIndex> = Rc::new(VarsKeyIndex::new(vec![
+        Value::str("len"),
+        Value::str("tag"),
+        Value::str("type"),
+        Value::str("parent_type"),
+        Value::str("vars"),
+    ]));
+}
+
+fn find_ascii_to(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 2 {
+        if bytes[i].eq_ignore_ascii_case(&b't') && bytes[i + 1].eq_ignore_ascii_case(&b'o') {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn parse_pair_i32(s: &str) -> Option<(i32, i32)> {
+    let (a, b) = s.split_once(',')?;
+    Some((a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?))
+}
+
+fn parse_atom_bounds(v: &Value, tw: i32, th: i32) -> (i32, i32, i16, i16) {
+    let reset = (0, 0, tw.clamp(1, 0xFFFF) as i16, th.clamp(1, 0xFFFF) as i16);
+    match v {
+        Value::Num(n) => {
+            let s = (*n as i32).clamp(1, 0xFFFF) as i16;
+            (0, 0, s, s)
+        }
+        Value::Text(t) => {
+            let s = t.as_str().trim();
+            if let Some(pos) = find_ascii_to(s) {
+                let left = s[..pos].trim();
+                let right = s[pos + 2..].trim();
+                if let (Some((x1, y1)), Some((x2, y2))) = (parse_pair_i32(left), parse_pair_i32(right)) {
+                    let (min_x, max_x) = (x1.min(x2), x1.max(x2));
+                    let (min_y, max_y) = (y1.min(y2), y1.max(y2));
+                    let bx = min_x.saturating_sub(1).clamp(-32767, 32767);
+                    let by = min_y.saturating_sub(1).clamp(-32767, 32767);
+                    let bw = max_x.saturating_sub(min_x).saturating_add(1).clamp(1, 0xFFFF) as i16;
+                    let bh = max_y.saturating_sub(min_y).saturating_add(1).clamp(1, 0xFFFF) as i16;
+                    return (bx, by, bw, bh);
+                }
+            } else if let Some((w, h)) = parse_pair_i32(s) {
+                return (0, 0, w.clamp(1, 0xFFFF) as i16, h.clamp(1, 0xFFFF) as i16);
+            }
+            reset
+        }
+        _ => reset,
+    }
+}
 
 fn push_direct_block_vars<'a>(
     block: &'a Block,
@@ -381,6 +484,7 @@ impl Vm {
     /// declaration if a name in its initializer is still unresolved. A name
     /// read indirectly by a callee does not introduce such a dependency.
     pub fn init_globals(&mut self) {
+        self.clear_vm_vars_caches();
         let root = self.tree.root().index();
         let mut type_start: HashMap<NodeIndex, usize> = HashMap::default();
         let mut user_types: Vec<(usize, NodeIndex)> = Vec::new();
@@ -889,11 +993,40 @@ impl Vm {
         Ok(v)
     }
 
-    /// `datum.vars`: a live list of variable names and values.
-    pub(super) fn vars_list(&mut self, id: ObjId) -> RtResult<Value> {
-        let ty = self.obj(id).unwrap().ty;
-        let mut names: Vec<String> = Vec::new();
-        let mut seen = HashSet::default();
+    #[inline]
+    fn vm_cache_key(&self) -> VmCacheKey {
+        (self.proc_dispatch_l1.as_ptr() as usize, self.tree as *const ObjectTree as usize)
+    }
+
+    fn clear_vm_vars_caches(&self) {
+        let key = self.vm_cache_key();
+        CONST_EMPTY_FAST.set((0, true));
+        VARS_CACHE.with_borrow_mut(|cache| {
+            if cache.last.as_ref().is_some_and(|(k, ..)| *k == key) {
+                cache.last = None;
+            }
+            cache.mru.retain(|(k, ..)| *k != key);
+            if cache.mru.len() >= VARS_MRU_CAP {
+                cache.mru.clear();
+                cache.mru_next = 0;
+            }
+            cache.weak.retain(|(k, _), (_, w)| *k != key && w.strong_count() != 0);
+            cache.global_proxy.remove(&key);
+            cache.const_members.remove(&key);
+            cache.list_tags.retain(|(k, _), w| *k != key && w.strong_count() != 0);
+            cache.list_vars.retain(|_, w| w.strong_count() != 0);
+        });
+    }
+
+    fn type_vars_index(&self, ty: NodeIndex) -> Rc<VarsKeyIndex> {
+        let tree_ptr = self.tree as *const ObjectTree as usize;
+        if self.hot_var_types.is_empty() {
+            if let Some(hit) = VARS_CACHE.with_borrow(|c| c.type_index.get(&(tree_ptr, ty.index())).cloned()) {
+                return hit;
+            }
+        }
+        let mut items: Vec<Value> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::default();
         let mut cur = Some(ty);
         let root = self.tree.root().index();
         while let Some(t) = cur {
@@ -903,57 +1036,330 @@ impl Vm {
             if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&t) {
                 for &(ht, sym) in self.hot_var_decls.keys() {
                     if ht == t {
-                        let name = self.sym_str(sym).to_owned();
-                        if seen.insert(name.clone()) {
-                            names.push(name);
+                        let name = self.sym_str(sym);
+                        if seen.insert(name) {
+                            items.push(Value::str(name));
                         }
                     }
                 }
             }
             for name in self.ty(t).vars.keys() {
-                if seen.insert(name.clone()) {
-                    names.push(name.clone());
+                if seen.insert(name.as_str()) {
+                    items.push(Value::str(name.as_str()));
                 }
             }
             cur = self.ty(t).parent_type_index();
         }
-        let l = Value::list(Vec::new());
-        let Value::List(lr) = &l else { unreachable!() };
-        lr.borrow_mut().set_vars_of(id);
-        for n in names {
-            let v = if n == "vars" { Value::Null } else { self.get_var(&Value::Ref(id), &n).unwrap_or(Value::Null) };
-            let key = Value::str(&n);
-            let mut lm = lr.borrow_mut();
-            lm.items.push(key.clone());
-            lm.assoc.insert(key.key(), v);
+        let index = Rc::new(VarsKeyIndex::new(items));
+        if self.hot_var_types.is_empty() {
+            VARS_CACHE.with_borrow_mut(|c| {
+                c.type_index.insert((tree_ptr, ty.index()), index.clone());
+            });
         }
-        Ok(l)
+        index
+    }
+
+    /// `datum.vars`: a lazy live proxy list of variable names (values read on demand).
+    #[inline]
+    fn vars_list_for_type(&mut self, id: ObjId, ty: NodeIndex) -> RtResult<Value> {
+        let vm_key = self.vm_cache_key();
+        if self.hot_var_types.is_empty() {
+            let fast = VARS_CACHE.with_borrow(|cache| {
+                if let Some((k, oid, oty, lr)) = &cache.last {
+                    if *k == vm_key && *oid == id.0 && *oty == ty {
+                        return Some(lr.clone());
+                    }
+                }
+                None
+            });
+            if let Some(lr) = fast {
+                return Ok(Value::List(lr));
+            }
+        }
+        self.vars_list_slow(id, ty, vm_key)
+    }
+
+    #[cold]
+    fn vars_list_slow(&mut self, id: ObjId, ty: NodeIndex, vm_key: VmCacheKey) -> RtResult<Value> {
+        if self.hot_var_types.is_empty() {
+            let cached = VARS_CACHE.with_borrow_mut(|cache| {
+                for (k, oid, oty, lr) in &cache.mru {
+                    if *k == vm_key && *oid == id.0 && *oty == ty {
+                        let hit = lr.clone();
+                        cache.last = Some((vm_key, id.0, ty, hit.clone()));
+                        return Some(hit);
+                    }
+                }
+                if let Some((oty, weak)) = cache.weak.get(&(vm_key, id.0)) {
+                    if *oty == ty {
+                        if let Some(lr) = weak.upgrade() {
+                            cache.last = Some((vm_key, id.0, ty, lr.clone()));
+                            if cache.mru.len() < VARS_MRU_CAP {
+                                cache.mru.push((vm_key, id.0, ty, lr.clone()));
+                            } else {
+                                let slot = cache.mru_next % VARS_MRU_CAP;
+                                cache.mru_next = cache.mru_next.wrapping_add(1);
+                                cache.mru[slot] = (vm_key, id.0, ty, lr.clone());
+                            }
+                            return Some(lr);
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(lr) = cached {
+                return Ok(Value::List(lr));
+            }
+        }
+        let keys = self.type_vars_index(ty);
+        let mut list = DmList::default();
+        list.set_vars_of(id);
+        list.init_vars_keys(keys);
+        let lr = ListCell::new_rc(list);
+        if self.hot_var_types.is_empty() {
+            VARS_CACHE.with_borrow_mut(|cache| {
+                if cache.weak.len() == cache.weak.capacity() && cache.weak.len() >= 128 {
+                    cache.weak.retain(|_, (_, w)| w.strong_count() != 0);
+                }
+                cache.weak.insert((vm_key, id.0), (ty, Rc::downgrade(&lr)));
+                cache.last = Some((vm_key, id.0, ty, lr.clone()));
+                if cache.mru.len() < VARS_MRU_CAP {
+                    cache.mru.push((vm_key, id.0, ty, lr.clone()));
+                } else {
+                    let slot = cache.mru_next % VARS_MRU_CAP;
+                    cache.mru_next = cache.mru_next.wrapping_add(1);
+                    cache.mru[slot] = (vm_key, id.0, ty, lr.clone());
+                }
+            });
+        }
+        Ok(Value::List(lr))
+    }
+
+    /// `/list` and `/alist` `.vars`: canonical live proxy (`len`, `tag`, `type`, `parent_type`, `vars`).
+    pub(super) fn list_vars_proxy(&self, target: &ListRef) -> Value {
+        let ptr = Rc::as_ptr(target) as usize;
+        if let Some(hit) = VARS_CACHE.with_borrow(|cache| {
+            cache.list_vars.get(&ptr).and_then(|w| w.upgrade()).filter(|lr| {
+                lr.borrow().list_vars_of().is_some_and(|t| Rc::ptr_eq(t, target))
+            })
+        }) {
+            return Value::List(hit);
+        }
+        let keys = LIST_VARS_INDEX.with(Rc::clone);
+        let mut list = DmList::default();
+        list.set_list_vars_of(target.clone());
+        list.init_vars_keys(keys);
+        let lr = ListCell::new_rc(list);
+        VARS_CACHE.with_borrow_mut(|cache| {
+            if cache.list_vars.len() == cache.list_vars.capacity() && cache.list_vars.len() >= 64 {
+                cache.list_vars.retain(|_, w| w.strong_count() != 0);
+            }
+            cache.list_vars.insert(ptr, Rc::downgrade(&lr));
+        });
+        Value::List(lr)
+    }
+
+    pub(crate) fn set_list_tag(&self, l: &ListRef, v: Value) -> RtResult<()> {
+        let vm_key = self.vm_cache_key();
+        let old = l.borrow().tag().map(|t| t.as_str().to_owned());
+        if let Some(old_tag) = old {
+            VARS_CACHE.with_borrow_mut(|cache| {
+                if cache.list_tags.get(&(vm_key, old_tag.clone())).and_then(|w| w.upgrade()).is_some_and(|x| Rc::ptr_eq(&x, l)) {
+                    cache.list_tags.remove(&(vm_key, old_tag));
+                }
+            });
+        }
+        match v {
+            Value::Text(t) if !t.is_empty() => {
+                let key_str = t.as_str().to_owned();
+                l.borrow_mut().set_tag(Some(t));
+                VARS_CACHE.with_borrow_mut(|cache| {
+                    if cache.list_tags.len() == cache.list_tags.capacity() && cache.list_tags.len() >= 64 {
+                        cache.list_tags.retain(|_, w| w.strong_count() != 0);
+                    }
+                    cache.list_tags.insert((vm_key, key_str), Rc::downgrade(l));
+                });
+            }
+            _ => {
+                l.borrow_mut().set_tag(None);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn locate_tagged_list(&self, tag: &str) -> Option<ListRef> {
+        let vm_key = self.vm_cache_key();
+        VARS_CACHE.with_borrow(|cache| {
+            cache
+                .list_tags
+                .get(&(vm_key, tag.to_owned()))
+                .and_then(|w| w.upgrade())
+                .filter(|lr| lr.borrow().tag().is_some_and(|t| t.as_str() == tag))
+        })
+    }
+
+    /// Prune deleted `ObjId` keys from an `/alist` and release their GC counts cleanly.
+    #[inline]
+    pub(crate) fn prune_alist_dead_refs(&mut self, l: &ListRef) -> usize {
+        if !l.borrow().has_dead_refs(|id| self.obj(id).is_some()) {
+            return 0;
+        }
+        self.prune_alist_dead_refs_slow(l)
+    }
+
+    #[cold]
+    fn prune_alist_dead_refs_slow(&mut self, l: &ListRef) -> usize {
+        let mode = self.gc_list_mode(l);
+        let tracked = mode != crate::gc::GcListMode::None;
+        let mut released = Vec::new();
+        let pruned = l.borrow_mut().prune_dead_refs(
+            |id| self.obj(id).is_some(),
+            tracked.then_some(&mut released),
+        );
+        for old in released {
+            self.gc_release_in_mode(mode, &old);
+        }
+        pruned
+    }
+
+    #[inline]
+    fn is_global_const(&self, sym: Sym) -> bool {
+        self.tree
+            .root()
+            .get()
+            .vars
+            .get(self.sym_str(sym))
+            .and_then(|v| v.declaration.as_ref())
+            .is_some_and(|d| d.var_type.flags.is_const())
+    }
+
+    #[inline]
+    fn is_const_member_sym(&mut self, sym: Sym) -> bool {
+        let l1 = self.proc_dispatch_l1.as_ptr() as usize;
+        let (cached_l1, has_any) = CONST_EMPTY_FAST.get();
+        if cached_l1 == l1 && !has_any {
+            return false;
+        }
+        self.is_const_member_sym_slow(sym)
+    }
+
+    #[cold]
+    fn is_const_member_sym_slow(&mut self, sym: Sym) -> bool {
+        let vm_key = self.vm_cache_key();
+        if let Some((has_any, hit)) = VARS_CACHE.with_borrow(|c| {
+            c.const_members.get(&vm_key).map(|set| {
+                let has_any = !set.is_empty();
+                (has_any, has_any && set.contains(&sym))
+            })
+        }) {
+            CONST_EMPTY_FAST.set((vm_key.0, has_any));
+            return hit;
+        }
+        let root = self.tree.root().index();
+        let mut set = HashSet::default();
+        for ty in self.tree.iter_types() {
+            if ty.index() == root {
+                continue;
+            }
+            for (name, var) in &ty.get().vars {
+                if var.value.location.is_builtins() {
+                    continue;
+                }
+                if var.declaration.as_ref().is_some_and(|d| d.var_type.flags.is_const()) {
+                    set.insert(self.intern(name.as_str()));
+                }
+            }
+        }
+        let has_any = !set.is_empty();
+        let found = has_any && set.contains(&sym);
+        CONST_EMPTY_FAST.set((vm_key.0, has_any));
+        VARS_CACHE.with_borrow_mut(|c| {
+            c.const_members.insert(vm_key, Rc::new(set));
+        });
+        found
+    }
+
+    fn const_decl_owner(&self, ty: NodeIndex, name: &str) -> Option<NodeIndex> {
+        let root = self.tree.root().index();
+        let mut cur = Some(ty);
+        while let Some(t) = cur {
+            if t == root {
+                return None;
+            }
+            if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
+                return decl.var_type.flags.is_const().then_some(t);
+            }
+            cur = self.ty(t).parent_type_index();
+        }
+        None
     }
 
     /// Like datum.vars, global.vars is a live keyed view with snapshot copies.
     pub(super) fn global_vars_list(&mut self) -> RtResult<Value> {
-        let mut names: Vec<String> = self.tree.root().get().vars.iter()
-            .filter(|(_, var)| !var.value.location.is_builtins())
-            .map(|(name, _)| name.clone()).collect();
         let root = self.tree.root().index();
-        if !self.hot_var_types.is_empty() && self.hot_var_types.contains(&root) {
-            let mut seen: HashSet<&str> = names.iter().map(String::as_str).collect();
-            let mut extra = Vec::new();
+        let no_hot = self.hot_var_types.is_empty() || !self.hot_var_types.contains(&root);
+        let vm_key = self.vm_cache_key();
+        if no_hot {
+            if let Some(lr) = VARS_CACHE.with_borrow(|c| c.global_proxy.get(&vm_key).cloned()) {
+                return Ok(Value::List(lr));
+            }
+        }
+        let tree_ptr = self.tree as *const ObjectTree as usize;
+        let keys = if no_hot {
+            if let Some(idx) = VARS_CACHE.with_borrow(|c| c.global_index.get(&tree_ptr).cloned()) {
+                idx
+            } else {
+                let mut items = Vec::with_capacity(GLOBAL_VARS_BUILTINS.len() + self.tree.root().get().vars.len());
+                let mut seen: HashSet<&str> = HashSet::default();
+                for &name in GLOBAL_VARS_BUILTINS {
+                    if self.tree.root().get().vars.contains_key(name) && seen.insert(name) {
+                        items.push(Value::str(name));
+                    }
+                }
+                for (name, var) in &self.tree.root().get().vars {
+                    if !var.value.location.is_builtins() && seen.insert(name.as_str()) {
+                        items.push(Value::str(name.as_str()));
+                    }
+                }
+                let idx = Rc::new(VarsKeyIndex::new(items));
+                VARS_CACHE.with_borrow_mut(|c| {
+                    c.global_index.insert(tree_ptr, idx.clone());
+                });
+                idx
+            }
+        } else {
+            let mut items = Vec::with_capacity(GLOBAL_VARS_BUILTINS.len() + self.tree.root().get().vars.len());
+            let mut seen: HashSet<&str> = HashSet::default();
+            for &name in GLOBAL_VARS_BUILTINS {
+                if self.tree.root().get().vars.contains_key(name) && seen.insert(name) {
+                    items.push(Value::str(name));
+                }
+            }
+            for (name, var) in &self.tree.root().get().vars {
+                if !var.value.location.is_builtins() && seen.insert(name.as_str()) {
+                    items.push(Value::str(name.as_str()));
+                }
+            }
             for &(ht, sym) in self.hot_var_decls.keys() {
                 if ht == root {
                     let s = self.sym_str(sym);
                     if seen.insert(s) {
-                        extra.push(s.to_owned());
+                        items.push(Value::str(s));
                     }
                 }
             }
-            names.extend(extra);
+            Rc::new(VarsKeyIndex::new(items))
+        };
+        let mut list = DmList::default();
+        list.global_vars = true;
+        list.init_vars_keys(keys);
+        let lr = ListCell::new_rc(list);
+        if no_hot {
+            VARS_CACHE.with_borrow_mut(|c| {
+                c.global_proxy.insert(vm_key, lr.clone());
+            });
         }
-        let list = Value::list(Vec::new());
-        let Value::List(l) = &list else { unreachable!() };
-        l.borrow_mut().global_vars = true;
-        l.borrow_mut().items.extend(names.iter().map(|name| Value::str(name)));
-        Ok(list)
+        Ok(Value::List(lr))
     }
 
     pub fn has_var(&self, id: ObjId, name: &str) -> bool {
@@ -1046,13 +1452,20 @@ impl Vm {
                 return Ok(val);
             }
             Value::List(l) if sym == sym::LEN => {
+                self.prune_alist_dead_refs(l);
                 return Ok(Value::Num(self.list_len(l) as f32));
             }
             Value::List(l) if sym == sym::TYPE && l.borrow().filters_of().is_none() => {
                 return Ok(Value::Path(self.list_type(l)));
             }
-            Value::List(l) if matches!(sym, sym::PARENT_TYPE | sym::TAG) && l.borrow().filters_of().is_none() => {
+            Value::List(l) if sym == sym::PARENT_TYPE && l.borrow().filters_of().is_none() => {
                 return Ok(Value::Null);
+            }
+            Value::List(l) if sym == sym::TAG && l.borrow().filters_of().is_none() => {
+                return Ok(l.borrow().tag().cloned().map(Value::Text).unwrap_or(Value::Null));
+            }
+            Value::List(l) if sym == sym::VARS && l.borrow().filters_of().is_none() => {
+                return Ok(self.list_vars_proxy(l));
             }
             // A verb or proc used as a value (`for(var/procpath/P in verbs)`):
             // its `set` settings, as BYOND exposes them on /procpath.
@@ -1060,43 +1473,67 @@ impl Vm {
             Value::Null => return err(format!("Cannot read null.{}", self.sym_str(sym))),
             other => return err(format!("Cannot read {}.{}", other.type_name(), self.sym_str(sym))),
         };
-        if self.is_pixloc(target) {
-            if let Some(v) = self.pixloc_get(id, self.sym_str(sym)) { return Ok(v); }
+        let Some(o) = self.obj(id) else {
+            return err(format!("Cannot read deleted object.{}", self.sym_str(sym)));
+        };
+        let (ty, kind) = (o.ty, o.kind);
+        if kind == Kind::Datum {
+            let special_flags = self.type_flags.get(ty.index()).copied().unwrap_or(0);
+            if (special_flags & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER)) != 0 {
+                if (special_flags & tflags::DM_FILTER) != 0 {
+                    return self.get_filter_field(id, sym);
+                }
+                if (special_flags & tflags::PIXLOC) != 0 {
+                    if let Some(v) = self.pixloc_get(id, self.sym_str(sym)) {
+                        return Ok(v);
+                    }
+                }
+                if (special_flags & tflags::SAVEFILE) != 0 && !self.ext.sf.handles.is_empty() {
+                    if let Some(v) = self.savefile_var(id, self.sym_str(sym)) {
+                        return Ok(v);
+                    }
+                }
+                if sym == sym::SIZE && (special_flags & tflags::VECTOR) != 0 {
+                    let (v, _) = self.vector_parts(id);
+                    return Ok(Value::Num((v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt()));
+                }
+            }
         }
-        if let Some(v) = self.savefile_var(id, self.sym_str(sym)) {
-            return Ok(v);
-        }
-        if sym == sym::VIS_CONTENTS && self.is_vis_holder(id) {
-            return Ok(self.ensure_vis_contents_list(id).map(Value::List).unwrap_or(Value::Null));
-        }
-        if sym == sym::VIS_LOCS && self.has_vis_locs(id) {
-            return Ok(self.ensure_vis_locs_list(id).map(Value::List).unwrap_or(Value::Null));
-        }
-        if sym == sym::PIXLOC && self.obj(id).is_some_and(|o| o.kind.is_atom()) {
-            return match self.atom_pixloc(id) {
-                Some((x, y, z)) => self.new_pixloc(x, y, z),
-                None => Ok(Value::Null),
-            };
-        }
-        if sym == sym::SIZE && self.is_vector(target) {
-            let (v, _) = self.vector_parts(id);
-            return Ok(Value::Num((v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt()));
-        }
-        let Some(o) = self.obj(id) else { return err(format!("Cannot read deleted object.{}", self.sym_str(sym))) };
-        if self.ty_dm_filter == Some(o.ty) {
-            return self.get_filter_field(id, sym);
-        }
-        let kind = o.kind;
         match sym {
-            sym::TYPE => return Ok(Value::Path(o.ty)),
-            sym::PARENT_TYPE => return Ok(self.ty(o.ty).parent_type_index().map(Value::Path).unwrap_or(Value::Null)),
+            sym::TYPE => return Ok(Value::Path(ty)),
+            sym::PARENT_TYPE => return Ok(self.ty(ty).parent_type_index().map(Value::Path).unwrap_or(Value::Null)),
             // An image's loc is a plain var: images are never in contents.
             sym::LOC if !kind.is_atom() && o.vars.contains_sym(sym::LOC) => return Ok(self.live(o.vars.get_sym(sym::LOC).cloned().unwrap_or(Value::Null))),
             sym::LOC => return Ok(o.loc.map(Value::Ref).unwrap_or(Value::Null)),
             sym::CONTENTS if kind.is_atom() || kind == Kind::World => {
                 return Ok(self.contents_list(id));
             }
-            sym::VARS => return self.vars_list(id),
+            sym::VARS => return self.vars_list_for_type(id, ty),
+            sym::VIS_CONTENTS if self.is_vis_holder(id) => {
+                return Ok(self.ensure_vis_contents_list(id).map(Value::List).unwrap_or(Value::Null));
+            }
+            sym::VIS_LOCS if self.has_vis_locs(id) => {
+                return Ok(self.ensure_vis_locs_list(id).map(Value::List).unwrap_or(Value::Null));
+            }
+            sym::PIXLOC if kind.is_atom() => {
+                return match self.atom_pixloc(id) {
+                    Some((x, y, z)) => self.new_pixloc(x, y, z),
+                    None => Ok(Value::Null),
+                };
+            }
+            sym::BOUNDS if kind.is_movable() => {
+                let (tw, th) = self.world_icon_size();
+                let num = |s: Sym, def: i32| o.vars.get_sym(s).and_then(Value::as_num).map_or(def, |n| n as i32);
+                let bx = num(sym::BOUND_X, 0);
+                let by = num(sym::BOUND_Y, 0);
+                let bw = num(sym::BOUND_WIDTH, i32::from(tw));
+                let bh = num(sym::BOUND_HEIGHT, i32::from(th));
+                return Ok(if bx == 0 && by == 0 {
+                    Value::str(&format!("{bw},{bh}"))
+                } else {
+                    Value::str(&format!("{},{} to {},{}", bx + 1, by + 1, bx + bw, by + bh))
+                });
+            }
             sym::X | sym::Y | sym::Z if kind.is_atom() => {
                 let (x, y, z) = self.atom_var_coords(id);
                 if kind == Kind::Area && z == 0 { return Ok(Value::Null) }
@@ -1113,6 +1550,8 @@ impl Vm {
                 return Ok(Value::str(&self.hub_password().runtime()));
             }
             match sym {
+                sym::CACHE_LIFESPAN => return err("Cannot read from world.cache_lifespan."),
+                sym::EXECUTOR => return err("Cannot read from world.executor."),
                 sym::TIME => return Ok(Value::Num(self.time)),
                 sym::MAXX => return Ok(Value::Num(self.maxx as f32)),
                 sym::MAXY => return Ok(Value::Num(self.maxy as f32)),
@@ -1223,6 +1662,7 @@ impl Vm {
                 if live_overlay_owner && matches!(sym, sym::OVERLAYS | sym::UNDERLAYS) {
                     if let Value::List(r) = &l {
                         r.borrow_mut().set_appearances(id);
+                        r.mark_atom_view();
                     }
                 }
                 return Ok(l);
@@ -1233,13 +1673,17 @@ impl Vm {
                 if live_overlay_owner && matches!(sym, sym::OVERLAYS | sym::UNDERLAYS) {
                     if let Value::List(r) = &l {
                         r.borrow_mut().set_appearances(id);
+                        r.mark_atom_view();
                     }
                 }
                 if sym == sym::FILTERS {
                     if let Value::List(r) = &l { r.borrow_mut().set_filters_of(id); }
                 }
                 if sym == sym::VERBS {
-                    if let Value::List(r) = &l { r.borrow_mut().set_verbs_of(id); }
+                    if let Value::List(r) = &l {
+                        r.borrow_mut().set_verbs_of(id);
+                        r.mark_atom_view();
+                    }
                 }
                 self.gc_retain(&l);
                 let old = self.obj_mut(id).unwrap().vars.insert_sym(sym, l.clone());
@@ -1254,6 +1698,7 @@ impl Vm {
                     if l.borrow().appearances().is_none() {
                         let l = ListCell::new_rc(l.borrow().copy());
                         self.adopt_overlay_list(id, &l)?;
+                        l.mark_atom_view();
                         let value = Value::List(l.clone());
                         self.gc_retain(&value);
                         let old = self.obj_mut(id).unwrap().vars.insert_sym(sym, value.clone());
@@ -1283,7 +1728,10 @@ impl Vm {
                     if list.borrow().verbs_of().is_none() {
                         let items = self.verb_dedup_values(list.borrow().items.iter().cloned());
                         let copy = Value::list(items);
-                        if let Value::List(r) = &copy { r.borrow_mut().set_verbs_of(id); }
+                        if let Value::List(r) = &copy {
+                            r.borrow_mut().set_verbs_of(id);
+                            r.mark_atom_view();
+                        }
                         self.gc_retain(&copy);
                         let old = self.obj_mut(id).unwrap().vars.insert_sym(sym, copy.clone());
                         if let Some(old) = old {
@@ -1298,7 +1746,10 @@ impl Vm {
         if sym == sym::VERBS && (kind.is_atom() || kind == Kind::Client) {
             // BYOND's verbs list starts with the verbs the type defines.
             let l = self.type_verbs_list(o.ty);
-            if let Value::List(r) = &l { r.borrow_mut().set_verbs_of(id); }
+            if let Value::List(r) = &l {
+                r.borrow_mut().set_verbs_of(id);
+                r.mark_atom_view();
+            }
             self.gc_retain(&l);
             self.obj_mut(id).unwrap().vars.insert_sym(sym, l.clone());
             return Ok(l);
@@ -1320,6 +1771,9 @@ impl Vm {
         let id = match target {
             Value::Ref(id) => *id,
             Value::Global => {
+                if sym == sym::VARS || self.is_global_const(sym) {
+                    return err(format!("Cannot modify {}.", self.sym_str(sym)));
+                }
                 self.gc_retain(&v);
                 if let Some(old) = self.globals.insert(sym, v) {
                     self.gc_release(&old);
@@ -1329,26 +1783,59 @@ impl Vm {
             Value::List(l) if sym == sym::LEN => {
                 return self.set_list_len(l, v);
             }
+            Value::List(l) if sym == sym::TAG && l.borrow().filters_of().is_none() => {
+                return self.set_list_tag(l, v);
+            }
+            Value::List(l)
+                if matches!(sym, sym::TYPE | sym::PARENT_TYPE | sym::VARS)
+                    && l.borrow().filters_of().is_none() =>
+            {
+                return err(format!("Cannot write to list.{}.", self.sym_str(sym)));
+            }
             other => return err(format!("Cannot modify {}.{}.", other.type_name(), self.sym_str(sym))),
         };
         let Some((ty, kind)) = self.obj(id).map(|o| (o.ty, o.kind)) else {
             return err(format!("Cannot modify deleted object.{}", self.sym_str(sym)));
         };
+        if sym == sym::VARS {
+            return err("Cannot write to datum.vars.");
+        }
         let special_flags = self.type_flags.get(ty.index()).copied().unwrap_or(0);
         if (special_flags & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER)) != 0 {
             if (special_flags & tflags::DM_FILTER) != 0 {
                 return self.set_filter_field_sym(id, sym, v);
             }
             if (special_flags & tflags::PIXLOC) != 0 {
-                let name = self.sym_str(sym).to_string();
-                if self.pixloc_set(id, &name, &v)? {
-                    return Ok(());
+                let field = match sym {
+                    sym::X => Some("x"),
+                    sym::Y => Some("y"),
+                    sym::Z => Some("z"),
+                    sym::STEP_X => Some("step_x"),
+                    sym::STEP_Y => Some("step_y"),
+                    sym::LOC => Some("loc"),
+                    _ => None,
+                };
+                if let Some(name) = field {
+                    if self.pixloc_set(id, name, &v)? {
+                        return Ok(());
+                    }
                 }
             }
             if (special_flags & tflags::SAVEFILE) != 0 && self.ext.sf.handles.contains_key(&id) {
-                let name = self.sym_str(sym).to_string();
-                if self.savefile_set_var(id, &name, &v) {
-                    return Ok(());
+                if sym == sym::DIR {
+                    return err("Cannot write to file.dir.");
+                }
+                let field = match sym {
+                    sym::CD => Some("cd"),
+                    sym::EOF => Some("eof"),
+                    sym::BYOND_VERSION => Some("byond_version"),
+                    sym::BYOND_BUILD => Some("byond_build"),
+                    _ => None,
+                };
+                if let Some(name) = field {
+                    if self.savefile_set_var(id, name, &v) {
+                        return Ok(());
+                    }
                 }
             }
             if (special_flags & tflags::VECTOR) != 0 {
@@ -1432,28 +1919,88 @@ impl Vm {
             return Ok(());
         }
         // world.fps and world.tick_lag set each other.
-        if self.obj(id).unwrap().kind == Kind::World && matches!(sym, sym::FPS | sym::TICK_LAG) {
-            if let Some(n) = v.as_num().filter(|n| *n > 0.0) {
-                let (fps, lag) = if sym == sym::FPS { (n, 10.0 / n) } else { (10.0 / n, n) };
-                let o = self.obj_mut(id).unwrap();
-                o.vars.insert_sym(sym::FPS, Value::Num(fps));
-                o.vars.insert_sym(sym::TICK_LAG, Value::Num(lag));
-            }
+        if k == Kind::World && matches!(sym, sym::FPS | sym::TICK_LAG) {
+            let (fps, lag) = match v {
+                Value::Num(n) if n.is_finite() && n != 0.0 => {
+                    if n < 0.0 {
+                        (1000.0, 0.01)
+                    } else if sym == sym::FPS {
+                        let ms = ((1000.0 / n) as i64).max(1);
+                        let lag = ms as f32 / 100.0;
+                        let fps = (1000.0 / ms as f32).round().clamp(1.0, 1000.0);
+                        (fps, lag)
+                    } else {
+                        let lag = n.max(0.01);
+                        let fps = (10.0 / lag).round();
+                        (fps, lag)
+                    }
+                }
+                _ => (10.0, 1.0),
+            };
+            let o = self.obj_mut(id).unwrap();
+            o.vars.insert_sym(sym::FPS, Value::Num(fps));
+            o.vars.insert_sym(sym::TICK_LAG, Value::Num(lag));
             return Ok(());
         }
-        if self.obj(id).unwrap().kind == Kind::World && matches!(sym, sym::MAXX | sym::MAXY | sym::MAXZ) {
+        if k == Kind::World && matches!(sym, sym::MAXX | sym::MAXY | sym::MAXZ) {
             let n = v.as_num().unwrap_or(0.0).max(0.0) as i32;
             let name = self.sym_str(sym).to_string();
             return self.resize_world(&name, n);
         }
-        if k == Kind::World && matches!(sym, sym::TURF | sym::AREA) {
+        if k == Kind::World
+            && matches!(
+                sym,
+                sym::TURF
+                    | sym::AREA
+                    | sym::BYOND_VERSION
+                    | sym::BYOND_BUILD
+                    | sym::SYSTEM_TYPE
+                    | sym::REALTIME
+                    | sym::TIMEOFDAY
+                    | sym::CPU
+                    | sym::PORT
+                    | sym::INTERNET_ADDRESS
+                    | sym::REACHABLE
+                    | sym::ICON_SIZE
+                    | sym::MAP_FORMAT
+                    | sym::LOOP_CHECKS
+                    | sym::URL
+                    | sym::TICK_USAGE
+            )
+        {
             return err(format!("Cannot write to world.{}.", self.sym_str(sym)));
         }
         if k == Kind::World && self.sym_str(sym) == "hub_password" {
             self.hub_password_written = true;
         }
+        if sym == sym::BOUNDS && k.is_movable() {
+            let (tw, th) = self.world_icon_size();
+            let (bx, by, bw, bh) = parse_atom_bounds(&v, i32::from(tw), i32::from(th));
+            {
+                let o = self.obj_mut(id).unwrap();
+                o.vars.insert_sym(sym::BOUND_X, Value::Num(bx as f32));
+                o.vars.insert_sym(sym::BOUND_Y, Value::Num(by as f32));
+                o.vars.insert_sym(sym::BOUND_WIDTH, Value::Num(bw as f32));
+                o.vars.insert_sym(sym::BOUND_HEIGHT, Value::Num(bh as f32));
+            }
+            self.sync_oversized_transform(id);
+            self.sync_bounds_locs(id);
+            return Ok(());
+        }
+        if sym == sym::GENDER && (atom || special_flags & tflags::IMAGE != 0 || k == Kind::Client) {
+            let valid = matches!(
+                &v,
+                Value::Text(t) if matches!(t.as_str(), "male" | "female" | "neuter" | "plural")
+            );
+            if !valid {
+                return err("bad gender");
+            }
+        }
         match sym {
             sym::LOC if !atom => {}
+            sym::LOC if matches!(k, Kind::Turf | Kind::Area) => {
+                return err("Cannot write to atom.loc.");
+            }
             sym::LOC => {
                 let new = v.as_ref();
                 return self.place_at(id, new);
@@ -1481,6 +2028,11 @@ impl Vm {
             }
             _ => {}
         }
+        if self.is_const_member_sym(sym) {
+            if let Some(owner) = self.const_decl_owner(ty, self.sym_str(sym)) {
+                return err(format!("Cannot write to {}/var/const/{}", self.type_path(owner), self.sym_str(sym)));
+            }
+        }
         if let Some(owner) = self.static_owner_sym(ty, sym) {
             self.gc_retain(&v);
             if let Some(old) = self.statics.insert((owner, sym), v) {
@@ -1488,7 +2040,25 @@ impl Vm {
             }
             return Ok(());
         }
-        let v = if converts_on_write(sym) && !kept_as_written(sym, &v) { self.stored_value(k, special_flags, sym, v) } else { v };
+        let v = if k == Kind::World {
+            match sym {
+                sym::NAME | sym::STATUS => match v {
+                    Value::Text(_) => v,
+                    _ => Value::Null,
+                },
+                sym::MOB => match v {
+                    Value::Path(p) if self.kind_of_type(p) == Kind::Mob => v,
+                    _ => Value::Null,
+                },
+                sym::VISIBILITY => Value::Num(f32::from(v.truthy())),
+                sym::GAME_STATE => Value::Num(((v.as_num().unwrap_or(0.0) as i32) & 1) as f32),
+                _ => v,
+            }
+        } else if converts_on_write(sym) && !kept_as_written(sym, &v) {
+            self.stored_value(k, special_flags, sym, v)
+        } else {
+            v
+        };
         if sym == sym::TAG {
             let old_tagged = self.obj(id).and_then(|o| o.vars.get_sym(sym::TAG)).is_some_and(|old| matches!(old, Value::Text(text) if !text.flat().is_empty()));
             let new_tagged = matches!(&v, Value::Text(text) if !text.flat().is_empty());
@@ -1531,7 +2101,8 @@ impl Vm {
             if matches!(sym, sym::OVERLAYS | sym::UNDERLAYS) {
                 if self.is_mutable_appearance_obj(k, ty) {
                     match v {
-                        Value::Null => Value::list(Vec::new()),
+                        Value::Null | Value::Num(_) => Value::list(Vec::new()),
+                        Value::Text(ref t) if t.is_empty() => Value::list(Vec::new()),
                         Value::List(l) => Value::List(ListCell::new_rc(l.borrow().copy())),
                         other => {
                             let snap = self.appearance_snapshot(&other, true)?;
@@ -1544,12 +2115,14 @@ impl Vm {
                     }
                 } else {
                     let l = match v {
-                        Value::Null => Value::list(Vec::new()),
+                        Value::Null | Value::Num(_) => Value::list(Vec::new()),
+                        Value::Text(ref t) if t.is_empty() => Value::list(Vec::new()),
                         Value::List(l) => Value::List(ListCell::new_rc(l.borrow().copy())),
                         other => Value::list(vec![other]),
                     };
                     if let Value::List(r) = &l {
                         self.adopt_overlay_list(id, r)?;
+                        r.mark_atom_view();
                     }
                     l
                 }
@@ -1569,7 +2142,10 @@ impl Vm {
                         _ => Vec::new(),
                     };
                     let copy = Value::list(items);
-                    if let Value::List(r) = &copy { r.borrow_mut().set_verbs_of(id); }
+                    if let Value::List(r) = &copy {
+                        r.borrow_mut().set_verbs_of(id);
+                        r.mark_atom_view();
+                    }
                     copy
                 } else { l }
             }
@@ -1919,9 +2495,16 @@ impl Vm {
             Place::Var(t, n) => self.get_var_sym(t, *n),
             Place::Global(n) => Ok(self.get_global_sym(*n)?.unwrap_or(Value::Null)),
             Place::ListIdx(l, i) => self.list_get(l, i),
-            Place::ListLen(l) => Ok(Value::Num(self.list_len(l) as f32)),
+            Place::ListLen(l) => {
+                self.prune_alist_dead_refs(l);
+                Ok(Value::Num(self.list_len(l) as f32))
+            }
             Place::Deref(t) => self.pointer_read(f, t),
             Place::OverloadIdx(v, i) => {
+                if let Some(id) = self.savefile_id(v) {
+                    let key = self.flat(i).to_string();
+                    return self.savefile_read(id, Some(&key));
+                }
                 if !self.overload(v, "operator[]") {
                     return err("bad index");
                 }
@@ -2018,18 +2601,37 @@ impl Vm {
                 if let Some(frame) = args_frame {
                     return self.args_index_write(f, frame, i.clone(), v);
                 }
-                if let Value::Text(name) = i {
-                    if l.borrow().global_vars {
-                        let sym = self.intern(&name.flat());
+                if l.borrow().global_vars {
+                    if let Value::Text(name) = i {
+                        let sym = self.intern(name.as_str());
+                        if sym == sym::VARS || self.is_global_const(sym) {
+                            return err(format!("Cannot modify {}.", self.sym_str(sym)));
+                        }
                         self.gc_retain(&v);
                         if let Some(old) = self.globals.insert(sym, v) {
                             self.gc_release(&old);
                         }
                         return Ok(());
                     }
+                    return err("cannot write to indexed value in this type of list");
                 }
-                if let (Some(id), Value::Text(name)) = (l.borrow().vars_of(), i) {
-                    return self.set_var(&Value::Ref(id), &name.flat(), v);
+                if let Some(target) = l.borrow().list_vars_of().cloned() {
+                    if let Value::Text(name) = i {
+                        let sym = self.intern(name.as_str());
+                        return match sym {
+                            sym::LEN | sym::TAG | sym::TYPE | sym::PARENT_TYPE | sym::VARS => {
+                                self.set_var_sym(&Value::List(target), sym, v)
+                            }
+                            _ => err(format!("undefined variable list/var/{}", name.as_str())),
+                        };
+                    }
+                    return err("cannot write to indexed value in this type of list");
+                }
+                if let Some(id) = l.borrow().vars_of() {
+                    if let Value::Text(name) = i {
+                        return self.set_var(&Value::Ref(id), name.as_str(), v);
+                    }
+                    return err("cannot write to indexed value in this type of list");
                 }
                 if l.borrow().contents_of().is_some() || l.borrow().appearances().is_some() {
                     return err("cannot write to indexed value in this type of list");
@@ -2039,6 +2641,7 @@ impl Vm {
                     self.bump_appearance_rev_for_list(l);
                     return Ok(());
                 }
+                self.prune_alist_dead_refs(l);
                 self.gc_list_retain_item(l, &v);
                 let mut released = Vec::new();
                 {
@@ -2051,22 +2654,23 @@ impl Vm {
                                 return err("list index out of bounds");
                             }
                             let old = std::mem::replace(&mut lm.items[idx - 1], v);
-                            if let Some(association) = lm.assoc.remove(&old.key()) {
+                            if let Some(association) = lm.assoc.remove_value(&old) {
                                 released.push(association);
                             }
                             released.push(old);
                         }
                         key => {
-                            let k = key.key();
-                            // Every item is an assoc key and this key is new: no scan needed.
-                            let known = lm.assoc.contains_key(&k)
-                                || (lm.assoc.len() != lm.items.len() && lm.contains(key));
-                            if !known {
-                                self.gc_list_retain_item(l, key);
-                                lm.items.push(key.clone());
-                            }
-                            if let Some(old) = lm.assoc.insert(k, v) {
-                                released.push(old);
+                            match lm.assoc.replace_existing(key, v) {
+                                Ok(old) => released.push(old),
+                                Err(v) => {
+                                    // Every item is an assoc key and this key is new: no scan needed.
+                                    let known = lm.assoc.len() != lm.items.len() && lm.contains(key);
+                                    if !known {
+                                        self.gc_list_retain_item(l, key);
+                                        lm.items.push(key.clone());
+                                    }
+                                    lm.assoc.insert(key.key(), v);
+                                }
                             }
                         }
                     }
@@ -2078,6 +2682,10 @@ impl Vm {
             }
             Place::Deref(t) => return self.pointer_write(f, &t.clone(), v),
             Place::OverloadIdx(target, i) => {
+                if let Some(id) = self.savefile_id(target) {
+                    let key = self.flat(i).to_string();
+                    return self.savefile_write(id, Some(&key), &v);
+                }
                 if !self.overload(target, "operator[]=") {
                     return err("bad index");
                 }
@@ -2091,9 +2699,10 @@ impl Vm {
     }
 
     pub(crate) fn set_list_len(&mut self, l: &ListRef, v: Value) -> RtResult<()> {
-        if l.borrow().args_of().is_some() {
+        if l.borrow().args_of().is_some() || l.borrow().is_vars_proxy() {
             return err("special list may not be cut");
         }
+        self.prune_alist_dead_refs(l);
         if let Some(owner) = l.borrow().contents_of() {
             if owner == self.world {
                 return err("special list may not be cut");
@@ -2129,7 +2738,7 @@ impl Vm {
             if n < list.items.len() {
                 let removed: Vec<_> = list.items.drain(n..).collect();
                 for item in removed {
-                    if let Some(association) = list.assoc.remove(&item.key()) {
+                    if let Some(association) = list.assoc.remove_value(&item) {
                         released.push(association);
                     }
                     released.push(item);
@@ -2159,6 +2768,13 @@ impl Vm {
     pub fn list_get(&mut self, l: &ListRef, i: &Value) -> RtResult<Value> {
         {
             let list = l.borrow();
+            if !list.has_index_hooks() && !list.alist {
+                return self.list_get_plain(&list, i);
+            }
+        }
+        self.prune_alist_dead_refs(l);
+        {
+            let list = l.borrow();
             if !list.has_index_hooks() {
                 return self.list_get_plain(&list, i);
             }
@@ -2182,11 +2798,31 @@ impl Vm {
         let l = backing.as_ref().unwrap_or(l);
         if let Value::Text(name) = i {
             if l.borrow().global_vars {
-                return Ok(self.get_global(&name.flat())?.unwrap_or(Value::Null));
+                return Ok(self.get_global(name.as_str())?.unwrap_or(Value::Null));
+            }
+        }
+        if let Some(target) = l.borrow().list_vars_of().cloned() {
+            if let Value::Text(name) = i {
+                let sym = self.intern(name.as_str());
+                if sym == sym::VARS {
+                    return Ok(Value::List(l.clone()));
+                }
+                return match sym {
+                    sym::LEN | sym::TAG | sym::TYPE | sym::PARENT_TYPE => {
+                        self.get_var_sym(&Value::List(target), sym)
+                    }
+                    _ => err(format!("undefined variable list/var/{}", name.as_str())),
+                };
             }
         }
         if let (Some(id), Value::Text(name)) = (l.borrow().vars_of(), i) {
-            return self.get_var(&Value::Ref(id), &name.flat());
+            if name.as_str() == "vars" {
+                if self.obj(id).is_none() {
+                    return err("Cannot read deleted object.vars");
+                }
+                return Ok(Value::List(l.clone()));
+            }
+            return self.get_var(&Value::Ref(id), name.as_str());
         }
         let lb = l.borrow();
         if lb.client_list().is_some() && !matches!(i, Value::Num(_)) {
@@ -2212,7 +2848,7 @@ impl Vm {
     #[inline]
     pub(crate) fn list_get_plain(&self, lb: &DmList, i: &Value) -> RtResult<Value> {
         match i {
-            Value::Num(_) if lb.alist => Ok(self.live(lb.assoc.get(&i.key()).cloned().unwrap_or(Value::Null))),
+            Value::Num(_) if lb.alist => Ok(self.live(lb.assoc.get_value(i).cloned().unwrap_or(Value::Null))),
             Value::Num(n) => {
                 let idx = *n as usize;
                 if idx == 0 || idx > lb.items.len() {
@@ -2220,7 +2856,7 @@ impl Vm {
                 }
                 Ok(self.live(lb.items[idx - 1].clone()))
             }
-            key => Ok(self.live(lb.assoc.get(&key.key()).cloned().unwrap_or(Value::Null))),
+            key => Ok(self.live(lb.assoc.get_value(key).cloned().unwrap_or(Value::Null))),
         }
     }
 
@@ -2489,6 +3125,9 @@ impl Vm {
                 }
                 Value::Global => {
                     let sym = self.intern(name.as_str());
+                    if sym == sym::VARS || self.is_global_const(sym) {
+                        return err(format!("Cannot modify {}.", self.sym_str(sym)));
+                    }
                     self.gc_retain(&v);
                     if let Some(old) = self.globals.insert(sym, v) {
                         self.gc_release(&old);
@@ -2589,4 +3228,187 @@ impl Vm {
         false
     }
 
+}
+
+
+#[cfg(test)]
+mod wave1c_parity_and_perf_tests {
+    use crate::{run_headless_case, HeadlessConfig};
+
+    fn assert_dm_vm_and_ast_gc(src: &str, expected: &[&str]) {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("wave1c.dme");
+        std::fs::write(&dme, src).unwrap();
+        for vm_enabled in [true, false] {
+            let res = run_headless_case(
+                &dme,
+                &HeadlessConfig {
+                    vm_enabled,
+                    gc_verify: true,
+                    max_ticks: 10,
+                    trusted: true,
+                    lenient: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(res.exit_code, 0, "vm={vm_enabled} failed");
+            let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(res.world_log, expected_vec, "vm={vm_enabled} mismatch");
+        }
+    }
+
+    #[test]
+    fn lazy_vars_list_vars_coercions_and_readonly_enforced() {
+        let src = r#"
+/world
+	maxx = 3
+	maxy = 3
+	maxz = 1
+
+/datum/k
+/datum/with_const
+	var/const/C = 11
+	var/gender = "neuter"
+
+var/const/G_CONST = 7
+
+/world/New()
+	var/exception/E
+	var/obj/O = new(locate(1,1,1))
+	var/turf/T = locate(1,1,1)
+	var/area/A = T.loc
+
+	// Lazy datum.vars + self proxy + membership + immutable special list
+	var/list/OV = O.vars
+	world.log << "ovars:[OV["vars"] == OV],[O.vars == OV],["name" in O.vars],["missing" in O.vars]"
+
+	// /list & /alist .vars + writable .tag
+	var/list/L = list(10, 20)
+	var/list/LV = L.vars
+	LV["len"] = 4
+	L.tag = "tag_a"
+	world.log << "lvars:[LV["vars"] == LV],[L.vars == LV],[L.len],[L.tag],[LV["type"] == /list]"
+	L.tag = 123
+	world.log << "ltag_clear:[isnull(L.tag)]"
+
+	// global.vars exposes built-in constants read-only
+	var/list/GV = global.vars
+	var/g_err = 0
+	try { GV["NORTH"] = 99 } catch(E) { g_err = 1 }
+	var/gc_err = 0
+	try { GV["G_CONST"] = 99 } catch(E) { gc_err = 1 }
+	var/datum/with_const/DC = new
+	var/dc_err = 0
+	try { DC.vars["C"] = 99 } catch(E) { dc_err = 1 }
+	world.log << "consts:[("NORTH" in GV)],[GV["NORTH"]],[g_err],[gc_err],[dc_err]"
+
+	// overlays = 0 / "" clears list (live + MA)
+	O.overlays += /obj
+	O.overlays = 0
+	var/o0 = O.overlays.len
+	O.overlays += /obj
+	O.overlays = ""
+	var/oe = O.overlays.len
+	var/mutable_appearance/MA = new
+	MA.overlays += /obj
+	MA.overlays = 0
+	world.log << "ov:[o0],[oe],[MA.overlays.len]"
+
+	// atom.bounds live sync + gender validation + mouse_*_pointer clamping
+	O.bound_x = 3; O.bound_y = 4; O.bound_width = 20; O.bound_height = 24
+	var/b1 = O.vars["bounds"]
+	O.vars["bounds"] = "4,5 to 28,29"
+	var/b2 = "[O.bound_x],[O.bound_y],[O.bound_width],[O.bound_height]"
+	O.vars["bounds"] = 123
+	var/b3 = O.vars["bounds"]
+	O.vars["bounds"] = null
+	var/b4 = O.vars["bounds"]
+	var/ge = 0
+	try { O.vars["gender"] = "bad" } catch(E) { ge = 1 }
+	DC.gender = "anything"
+	O.mouse_drop_pointer = -1
+	var/mneg = isnull(O.mouse_drop_pointer)
+	O.mouse_drop_pointer = 8
+	var/mhi = isnull(O.mouse_drop_pointer)
+	O.mouse_drop_pointer = 5
+	world.log << "atom:[b1]|[b2]|[b3]|[b4]|ge=[ge]|dg=[DC.gender]|mp=[mneg],[mhi],[O.mouse_drop_pointer]"
+
+	// Read-only / write-only world + turf.loc + area.loc + datum.vars + savefile
+	var/e_tl = 0; try { T.vars["loc"] = null } catch(E) { e_tl = 1 }
+	var/e_al = 0; try { A.vars["loc"] = null } catch(E) { e_al = 1 }
+	var/e_ov = 0; try { O.vars["vars"] = null } catch(E) { e_ov = 1 }
+	var/e_cl = 0; try { var/x = world.cache_lifespan } catch(E) { e_cl = 1 }
+	var/e_ex = 0; try { var/x = world.executor } catch(E) { e_ex = 1 }
+	var/e_bv = 0; try { world.vars["byond_version"] = 1 } catch(E) { e_bv = 1 }
+	var/savefile/S = new
+	S.cd = 123
+	var/e_sd = 0; try { S:dir = 123 } catch(E) { e_sd = 1 }
+	world.log << "ro:[e_tl],[e_al],[e_ov],[e_cl],[e_ex],[e_bv],[e_sd],[S.cd]"
+
+	// world.fps / tick_lag / visibility / game_state / name / mob coercions
+	world.fps = 0
+	var/w0 = "[world.fps],[world.tick_lag]"
+	world.fps = -1
+	var/wn = "[world.fps],[world.tick_lag]"
+	world.fps = 0.5
+	var/wh = "[world.fps],[world.tick_lag]"
+	world.name = 10; world.mob = /obj; world.visibility = 5; world.game_state = 2
+	world.log << "world:[w0]|[wn]|[wh]|[isnull(world.name)],[isnull(world.mob)],[world.visibility],[world.game_state]"
+
+	// List.Join(num), List.RemoveAll(list), alist dead-key pruning
+	var/list/R = list(1, 2, 3, 2, 1)
+	var/rc = R.RemoveAll(list(1, 2))
+	var/alist/AL = alist(1 = "one")
+	var/datum/k/K = new
+	AL[K] = "two"
+	del(K)
+	world.log << "lists:rc=[rc],j=[list("a","b").Join(9)],al=[AL.Join(",")],alen=[AL.len]"
+	del(world)
+"#;
+        assert_dm_vm_and_ast_gc(
+            src,
+            &[
+                "ovars:1,1,1,0",
+                "lvars:1,1,4,tag_a,1",
+                "ltag_clear:1",
+                "consts:1,1,1,1,1",
+                "ov:0,0,0",
+                "atom:4,5 to 23,28|3,4,25,25|123,123|32,32|ge=1|dg=anything|mp=1,1,5",
+                "ro:1,1,1,1,1,1,1,/",
+                "world:10,1|1000,0.01|1,20|1,1,1,0",
+                "lists:rc=4,j=ab,al=1,alen=1",
+            ],
+        );
+    }
+
+    #[test]
+    fn savefile_bracket_index_write_and_read_in_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("sf_bracket.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world/New()
+	var/savefile/S = new
+	S["k"] = 42
+	S["sub/s"] = "hello"
+	world.log << "[S["k"]]|[S["sub/s"]]"
+	del(world)
+"#,
+        )
+        .unwrap();
+        let res = run_headless_case(
+            &dme,
+            &HeadlessConfig {
+                vm_enabled: true,
+                gc_verify: true,
+                max_ticks: 10,
+                trusted: true,
+                lenient: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.world_log, vec!["42|hello".to_string()]);
+    }
 }
