@@ -675,6 +675,61 @@ test('ReplayArchive & ReplayPlayer lazily hydrate only the active Z-level, yield
   assert.ok(legacyViews.at(-1).atoms.some(a => a[0] === 400), 'legacy archive without base_zs must still lazily backfill Z=4 on switch');
 });
 
+test('switching Z during playback or a step hydrates the level even when its segment loads slowly', async () => {
+  const header = {
+    round_id: 'z-switch', world_name: 'S', map_name: 'B', max_x: 64, max_y: 64, max_z: 3,
+    icon_size: 32, tick_lag: 0.5, record_hz: 2, started_unix_ms: 1700000000000,
+    z_levels: [1, 2, 3].map(z => ({ z, name: `L${z}`, is_station: z === 2, recorded: true })),
+  };
+  const floor = (z, id, x) => ({ z, cx: Math.floor((x - 1) / 16), cy: 1, base: true, rows: [[id, x, 20, 0, 'floor', { i: 'f.dmi', s: 'floor' }]] });
+  const mobs = [{ id: 10, name: 'Captain', player: true, x: 20, y: 20, z: 2 }];
+  const tick = (t, chunks = []) => ({ tick: t, wt: t * 5, chunks, mobs });
+  const bodies = [
+    { keyframe: true, world_time_start: 0, ticks: [tick(0, [floor(2, 200, 20)])] },
+    { keyframe: false, world_time_start: 5, ticks: [tick(1, [floor(3, 300, 50)])] },
+    { keyframe: true, from_base: true, world_time_start: 50, ticks: Array.from({ length: 60 }, (_, i) => tick(10 + i)) },
+  ];
+  const bytes = await encodeReplay(header, FLAG_FULL_WORLD, bodies, true);
+  const settle = () => new Promise(r => setTimeout(r, 20));
+
+  for (const interrupt of ['advance', 'step']) {
+    let gate = Promise.resolve();
+    let reads = 0;
+    const archive = await streamReplay('/z-switch.dmrec', async (_url, opts) => {
+      reads++;
+      await gate;
+      const [lo, hi] = new Headers(opts?.headers).get('Range').slice(6).split('-');
+      const a = lo ? +lo : bytes.length - 52;
+      const b = lo ? Math.min(+hi, bytes.length - 1) : bytes.length - 1;
+      return new Response(bytes.slice(a, b + 1), { status: 206, headers: { 'Content-Range': `bytes ${a}-${b}/${bytes.length}` } });
+    });
+    let view;
+    const player = new ReplayPlayer(archive, m => { if (m.t === 'view') view = m; });
+    await player.seek(10);
+    if (interrupt === 'advance') await player.control({ action: 'play' });
+
+    let open;
+    gate = new Promise(r => { open = r; });
+    reads = 0;
+    const pending = [player.control({ action: 'z', z: 3 })];
+    for (let i = 0; i < 5; i++) {
+      pending.push(interrupt === 'advance' ? player.advance(1000 / player.rate) : player.control({ action: 'step', delta: 1 }));
+      await settle();
+    }
+    assert.equal(reads, 1, `${interrupt}: ticks must not repeat a fetch in flight`);
+    open();
+    await Promise.all(pending);
+    assert.equal(player.state.z, 3);
+    assert.deepEqual(view.atoms.map(a => a[0]), [300], `${interrupt}: Z=3 must be seeded`);
+    if (interrupt === 'advance') {
+      assert.equal(player.x, 50, 'the camera must land on the loaded level');
+      const before = player.state.tick;
+      await player.advance(1000 / player.rate);
+      assert.ok(player.state.tick > before, 'playback must continue after the level loads');
+    }
+  }
+});
+
 test('ReplayPlayer caches backfill planes incrementally and never rescans backfill rows during seek or playback', async () => {
   const { ReplayPlayer, ReplayWorld } = await import('../dist/replay-player.js');
   const { encodeReplay, decodeReplay, FLAG_FULL_WORLD } = await import('../dist/replay-format.js');

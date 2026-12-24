@@ -1443,8 +1443,12 @@ export class ReplayPlayer {
       this.touchHydratedBaseZ(tz);
       return;
     }
-    const existing = this.keyframeHydratePromises.get(tz);
-    if (existing) return existing;
+    let existing: Promise<void> | undefined;
+    while ((existing = this.keyframeHydratePromises.get(tz))) {
+      await existing;
+      // A task started before the last seek stops without seeding.
+      if (this.generation !== gen || this.hydratedBaseZs.has(tz)) return;
+    }
     let task!: Promise<void>;
     task = (async () => {
       const base = await this.archive.baseChunks(this.keyframeSeg, {
@@ -1831,6 +1835,12 @@ export class ReplayPlayer {
           }
         }
       }
+      // The Z-level may have been switched while this seek was loading.
+      if (!s.pov && this.keyframeFromBase && !this.hydratedBaseZs.has(s.z)) {
+        await this.hydrateKeyframeBaseForZ(s.z, generation);
+        if (generation !== this.generation) return;
+        dirty = true;
+      }
       if (dirty) this.draw();
       else this.changed(s);
       // Only lazily hydrate future `has_base` backfill for the active Z-level when the
@@ -1846,7 +1856,8 @@ export class ReplayPlayer {
     const s=this.state;
     if (!s.playing) return;
     this.fraction += Math.max(0,ms)*s.speed*this.tickRate/1000;
-    if (this.busy || this.fraction<1) return;
+    // A seek would cancel a Z-level hydration in flight.
+    if (this.busy || this.keyframeHydratePromises.size || this.fraction<1) return;
     const n=Math.floor(this.fraction);
     this.fraction-=n;
     await this.seek(s.tick+n,true);
