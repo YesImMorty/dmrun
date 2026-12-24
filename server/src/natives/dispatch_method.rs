@@ -447,7 +447,7 @@ impl Vm {
                     self.warn_once(&format!("m:{ty}.{name}"), &format!("lenient: native {ty}.{name}() missing, returned null"));
                     return Ok(Value::Null);
                 }
-                return err(format!("undefined proc {ty}.{name}()"));
+                return err(format!("undefined proc or verb {ty}/{}().\n", name.replace('_', " ")));
             }
         })
     }
@@ -549,9 +549,9 @@ mod tests {
             assert_eq!(
                 errors,
                 vec![
-                    "undefined proc /obj/mecha.ghostize()",
-                    "undefined proc /obj/mecha.ghostize()",
-                    "undefined proc /obj/mecha.ghostize()",
+                    "undefined proc or verb /obj/mecha/ghostize().\n",
+                    "undefined proc or verb /obj/mecha/ghostize().\n",
+                    "undefined proc or verb /obj/mecha/ghostize().\n",
                 ],
                 "vm_enabled={vm_enabled}"
             );

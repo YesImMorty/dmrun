@@ -378,19 +378,20 @@ impl Vm {
     }
 
     #[inline]
-    pub(crate) fn native_hascall(&self, a: &[Value]) -> Value {
-        let ty = match a.first() {
-            Some(Value::Ref(id)) => self.reflected_type(*id),
-            Some(Value::List(l)) => Some(self.list_type(l)),
-            _ => None,
-        };
-        let Some(ty) = ty else { return Value::bool(false) };
+    pub(crate) fn native_hascall(&mut self, a: &[Value]) -> Value {
         let proc_name = match a.get(1) {
             Some(Value::Text(t)) => std::borrow::Cow::Borrowed(t.as_str()),
             Some(v) => std::borrow::Cow::Owned(self.flat(v).to_string()),
             None => std::borrow::Cow::Borrowed(""),
         };
-        Value::bool(self.find_proc(ty, &proc_name).is_some())
+        Value::bool(match a.first() {
+            Some(Value::Ref(id)) => self.reflected_type(*id).is_some_and(|ty| {
+                self.find_proc(ty, &proc_name).is_some()
+                    || self.proc_by_text(*id, ty, &proc_name).is_some()
+            }),
+            Some(Value::List(l)) => self.find_proc(self.list_type(l), &proc_name).is_some(),
+            _ => false,
+        })
     }
 
     #[inline]

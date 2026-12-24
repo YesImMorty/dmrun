@@ -35,6 +35,7 @@ mod profile;
 pub(crate) mod resources;
 pub(crate) use profile::Profile;
 mod bridge;
+mod proc_names;
 
 // Compiled opcodes pass many results through each coroutine frame. Keep the
 // exceptional payload off the success path, including its trace and DM value.
@@ -2716,6 +2717,7 @@ pub(crate) struct Caches {
     pub(crate) type_verbs: std::cell::RefCell<HashMap<NodeIndex, Rc<Vec<crate::world::verbs::CachedVerb>>>>,
     /// Cached `(callee_type, proc_name) -> (defining_owner, verb_settings)` for dynamic `.verbs` lists.
     pub(crate) resolved_verbs: std::cell::RefCell<HashMap<NodeIndex, HashMap<&'static str, (NodeIndex, Rc<crate::world::verbs::VerbSettings>)>>>,
+    proc_names: Option<Rc<proc_names::ProcNames>>,
 }
 
 impl Caches {

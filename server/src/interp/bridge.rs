@@ -357,9 +357,8 @@ impl Vm {
                 let args: Vec<_> = args.into_iter().map(|(_, value)| value).collect();
                 self.call_ext(&library.flat(), &symbol.flat(), &args, f.usr.clone())
             }
-            (Some(obj @ Value::Ref(_)), Some(Value::Text(name))) => {
-                let name = name.as_str();
-                self.call_proc(obj.clone(), name, args, f.usr.clone())
+            (Some(obj @ Value::Ref(id)), Some(Value::Text(name))) => {
+                self.call_text(*id, obj, name.as_str(), args, f.usr.clone())
             }
             (Some(obj @ Value::Ref(_)), Some(Value::ProcRef(pr))) if pr.global => {
                 self.call_global_procref(f, obj.clone(), pr, args)
@@ -410,6 +409,7 @@ impl Vm {
                 let name = name.as_str();
                 let global = name.strip_prefix("/proc/").or_else(|| name.strip_prefix("/verb/"));
                 match global {
+                    Some(g) if !self.sym_opt(g).is_some_and(|s| self.root_user_procs.contains_key(&s)) => err("bad proc"),
                     Some(g) => self.call_global(f, g, args),
                     None => match name.rsplit_once("/proc/").or_else(|| name.rsplit_once("/verb/")) {
                         Some((owner, pname)) if self.find_type(owner).is_some() => {
@@ -420,6 +420,9 @@ impl Vm {
                         _ => return err("bad proc"),
                     },
                 }
+            }
+            (Some(Value::Ref(id)), Some(_)) if self.obj(*id).is_some() => {
+                err(format!("undefined proc or verb {}/().\n", self.type_path(self.obj(*id).unwrap().ty)))
             }
             _ => return err("call() form not supported"),
         }
