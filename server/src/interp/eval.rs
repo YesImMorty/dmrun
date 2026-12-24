@@ -1,4 +1,6 @@
 use super::*;
+use crate::vm_comp::fold_const_bits;
+use dm::bits;
 
 // A successful DM/native call can resume after its caller's owner was
 // deleted. Unwind this expression to its statement boundary. A real throw
@@ -129,6 +131,9 @@ impl Vm {
     // -----------------------------------------------------------------------
     // Expressions
     pub fn eval(&mut self, f: &mut Frame, e: &'static Expression) -> RtResult<Value> {
+        if let Some(n) = fold_const_bits(e) {
+            return Ok(Value::Num(n));
+        }
         match e {
             Expression::Base { term, follow } => Ok(self.eval_base(f, &term.elem, follow)?.0),
             Expression::BinaryOp { op, lhs, rhs } => match op {
@@ -317,7 +322,6 @@ impl Vm {
             (l, r)
         };
         let nums = |l: &Value, r: &Value| -> Option<(f32, f32)> { Some((l.as_num()?, r.as_num()?)) };
-        let int = |x: f32| (x as i64 as i32) & 0xFF_FFFF;
         Ok(match op {
             Add => match (&l, &r) {
                 (Value::List(a), _) => {
@@ -436,16 +440,19 @@ impl Vm {
                     }
                     return err(format!("bad operands for {:?}", op));
                 };
-                let (a, b) = (int(a), int(b));
+                // A null right operand of `|` and `^` leaves the number as it is.
+                if matches!((op, &l, &r), (BitOr | BitXor, Value::Num(_), Value::Null)) {
+                    return Ok(l);
+                }
                 Value::Num(match op {
-                    BitAnd => a & b,
-                    BitOr => a | b,
-                    BitXor => a ^ b,
-                    _ => a.wrapping_shr(b as u32),
-                } as f32)
+                    BitAnd => bits::and(a, b),
+                    BitOr => bits::or(a, b),
+                    BitXor => bits::xor(a, b),
+                    _ => bits::shr(a, b),
+                })
             }
             LShift => match nums(&l, &r) {
-                Some((a, b)) => Value::Num((int(a).wrapping_shl(int(b) as u32) & 0xFF_FFFF) as f32),
+                Some((a, b)) => Value::Num(bits::shl(a, b)),
                 None => {
                     if let Some(sf) = self.savefile_id(&l) {
                         self.savefile_write(sf, None, &r)?;
@@ -918,14 +925,18 @@ impl Vm {
         // `type mismatch` error and leaves the LHS unchanged.
         let mut v = if matches!(bin, BinaryOp::BitOr | BinaryOp::BitXor) && matches!(cur, Value::Null) {
             match r.as_num() {
-                Some(b) => Value::Num(((b as i64 as i32) & 0xFF_FFFF) as f32),
+                Some(b) => Value::Num(bits::int24(b) as f32),
                 None => {
                     let sym = if bin == BinaryOp::BitOr { "|=" } else { "^=" };
                     return err(format!("type mismatch: 0 {} {}", sym, self.mismatch_operand(&r)));
                 }
             }
         } else {
-            self.binop(bin, cur, r)?
+            match (bin, cur.as_num(), r.as_num()) {
+                (BinaryOp::LShift, Some(n), Some(count)) => Value::Num(bits::assign_shl(n, count)),
+                (BinaryOp::RShift, Some(n), Some(count)) => Value::Num(bits::assign_shr(n, count)),
+                _ => self.binop(bin, cur, r)?,
+            }
         };
         if let (Some(id), Some(result)) = (vector_id, v.as_ref().filter(|_| self.is_vector(&v))) {
             let (values, len) = self.vector_parts(result);
@@ -1355,7 +1366,7 @@ impl Vm {
                 None => return err(format!("cannot negate {}", val.type_name())),
             },
             UnaryOp::Not => Value::bool(!val.truthy()),
-            UnaryOp::BitNot => Value::Num((!(val.as_num().unwrap_or(0.0) as i32) & 0xFF_FFFF) as f32),
+            UnaryOp::BitNot => Value::Num(bits::not(val.as_num().unwrap_or(0.0))),
             UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr => {
                 let Some(place) = place else { return err("++/-- needs a variable") };
                 let n = val.as_num().unwrap_or(0.0);
@@ -1513,7 +1524,7 @@ impl Vm {
                         Some(e) => {
                             let (v, receiver) = {
                                 let _roots = crate::gc::TemporaryRoots::new(self);
-                                if let Expression::Base { term, follow } = e {
+                                if let (Expression::Base { term, follow }, None) = (e, fold_const_bits(e)) {
                                     let (value, place) = self.eval_base(f, &term.elem, follow)?;
                                     let receiver = match place {
                                         Some(Place::Var(target, _)) => Some(target),
@@ -1997,6 +2008,38 @@ var/OUT = ""
             if vm_enabled {
                 assert_eq!(vm.vm_stats.compiled_fallback, 0);
             }
+            let val = vm.get_global("OUT").unwrap().unwrap();
+            assert_eq!(vm.flat(&val).to_string(), expected, "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn large_bitwise_operands_and_shift_counts_agree_in_vm_and_ast() {
+        let src = r#"
+var/OUT = ""
+/proc/ops(a, b, n)
+    return "[a & b],[a | b],[~a],[b << n],[b >> n],[b << -n]"
+/proc/compound(a, n)
+    var/b = a
+    a <<= n
+    b >>= n
+    return "[a],[b]"
+/world/New()
+    var/hot
+    for(var/i in 1 to 5000)
+        hot = ops(4294967296, 5, 33)
+        hot = ops(7, 5, 33)
+    OUT = "[ops(4294967296, 5, 33)]|[hot]|[compound(-1, 24)]|[compound(5, 33)]|[~(-3)],[-3 << 1],[1 << 32]|[4294967296 | null]"
+"#;
+        let expected = "5,16777215,0,10,2,5|5,7,16777208,10,2,5|0,255|10,2|16777215,0,1|4.29497e+09";
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("bitwise_operands.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
             let val = vm.get_global("OUT").unwrap().unwrap();
             assert_eq!(vm.flat(&val).to_string(), expected, "vm={vm_enabled}");
         }

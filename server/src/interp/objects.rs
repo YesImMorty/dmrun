@@ -1,4 +1,5 @@
 use super::*;
+use dm::bits;
 
 fn empty_list_initializer(
     value: &dm::objtree::VarValue,
@@ -76,7 +77,7 @@ fn classify_const_expr(expr: &Expression) -> Option<HotVarKind<'_>> {
                     Follow::Unary(UnaryOp::Neg) => val = -val,
                     Follow::Unary(UnaryOp::Not) => val = if val == 0.0 { 1.0 } else { 0.0 },
                     Follow::Unary(UnaryOp::BitNot) => {
-                        val = (!(val as u32 & 0x00FF_FFFF) & 0x00FF_FFFF) as f32;
+                        val = bits::fold_not(val);
                     }
                     _ => return None,
                 }
@@ -94,11 +95,11 @@ fn classify_const_expr(expr: &Expression) -> Option<HotVarKind<'_>> {
                 BinaryOp::Sub => a - b,
                 BinaryOp::Mul => a * b,
                 BinaryOp::Div if b != 0.0 => a / b,
-                BinaryOp::BitOr => ((a as u32) | (b as u32)) as f32,
-                BinaryOp::BitAnd => ((a as u32) & (b as u32)) as f32,
-                BinaryOp::BitXor => ((a as u32) ^ (b as u32)) as f32,
-                BinaryOp::LShift => (((a as u32) << ((b as u32) & 31)) & 0x00FF_FFFF) as f32,
-                BinaryOp::RShift => ((a as u32) >> ((b as u32) & 31)) as f32,
+                BinaryOp::BitOr => bits::or(a, b),
+                BinaryOp::BitAnd => bits::and(a, b),
+                BinaryOp::BitXor => bits::xor(a, b),
+                BinaryOp::LShift => bits::fold_shl(a, b),
+                BinaryOp::RShift => bits::fold_shr(a, b),
                 _ => return None,
             };
             Some(HotVarKind::Num(res))

@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use dm::ast::*;
+use dm::bits;
 use dm::objtree::{NodeIndex, ProcValue};
 use dm::Location;
 
@@ -3320,6 +3321,19 @@ impl FoldVal {
     }
 }
 
+/// A constant `~`, `<<` or `>>`, for the AST interpreter: the compiler folds these by other rules than at run time.
+pub(crate) fn fold_const_bits(expr: &Expression) -> Option<f32> {
+    let bits = match expr {
+        Expression::Base { follow, .. } => follow.iter().any(|f| matches!(f.elem, Follow::Unary(UnaryOp::BitNot))),
+        Expression::BinaryOp { op, .. } => matches!(op, BinaryOp::LShift | BinaryOp::RShift),
+        _ => false,
+    };
+    match bits.then(|| try_fold_const(expr))?? {
+        FoldVal::Num(n) => Some(n),
+        _ => None,
+    }
+}
+
 fn try_fold_const(expr: &Expression) -> Option<FoldVal> {
     match expr {
         Expression::Base { term, follow } => {
@@ -3346,11 +3360,9 @@ fn try_fold_const(expr: &Expression) -> Option<FoldVal> {
                     }
                     Follow::Unary(UnaryOp::BitNot) => {
                         val = match val {
-                            FoldVal::Num(n) if n.is_finite() && n >= (i32::MIN as f32) && n <= (i32::MAX as f32) => {
-                                FoldVal::Num((!(n as i32) & 0xFF_FFFF) as f32)
-                            }
-                            FoldVal::Null => FoldVal::Num((!0i32 & 0xFF_FFFF) as f32),
-                            _ => return None,
+                            FoldVal::Num(n) => FoldVal::Num(bits::fold_not(n)),
+                            FoldVal::Null => FoldVal::Num(bits::fold_not(0.0)),
+                            FoldVal::Str(_) => return None,
                         };
                     }
                     _ => return None,
@@ -3478,18 +3490,12 @@ fn try_fold_const(expr: &Expression) -> Option<FoldVal> {
                     },
                     BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::LShift | BinaryOp::RShift => {
                         let (FoldVal::Num(a), FoldVal::Num(b)) = (lv, rv) else { return None };
-                        if !a.is_finite() || !b.is_finite() {
-                            return None;
-                        }
-                        let ia = (a as i64 as i32) & 0xFF_FFFF;
-                        let ib = (b as i64 as i32) & 0xFF_FFFF;
                         let r = match op {
-                            BinaryOp::BitAnd => (ia & ib) as f32,
-                            BinaryOp::BitOr => (ia | ib) as f32,
-                            BinaryOp::BitXor => (ia ^ ib) as f32,
-                            BinaryOp::LShift if (0..32).contains(&ib) => ((ia << ib) & 0xFF_FFFF) as f32,
-                            BinaryOp::RShift if (0..32).contains(&ib) => (ia >> ib) as f32,
-                            _ => return None,
+                            BinaryOp::BitAnd => bits::and(a, b),
+                            BinaryOp::BitOr => bits::or(a, b),
+                            BinaryOp::BitXor => bits::xor(a, b),
+                            BinaryOp::LShift => bits::fold_shl(a, b),
+                            _ => bits::fold_shr(a, b),
                         };
                         Some(FoldVal::Num(r))
                     }
@@ -4497,6 +4503,42 @@ var/global/OUT = ""
             assert!(vm.vm_stats.jit_bailouts >= 10 && vm.vm_stats.jit_bailouts <= 12,
                 "bailout cap must stop thrashing after 8 consecutive bailouts (got {})", vm.vm_stats.jit_bailouts);
         });
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_bitwise_ops_match_the_interpreter_for_large_operands_and_shift_counts() {
+        let src = r#"
+var/global/OUT = ""
+
+/proc/jit_mask(a, b)
+    var/r = 0
+    for(var/i in 1 to 3)
+        r = (r ^ a) & b
+    return r
+
+/proc/jit_shift(a, n)
+    var/r = 0
+    for(var/i in 1 to 3)
+        r += (a << n) + (a + 0 >> n)
+    return r
+
+/world/New()
+    for(var/iter in 1 to 10)
+        jit_mask(5, 7)
+        jit_shift(5, 1)
+    OUT = "[jit_mask(-3, 255)]|[jit_mask(4294967296, 15)]|[jit_mask(5, -4294967296)]|[jit_shift(5, 33)]|[jit_shift(5, -1)]|[jit_shift(-4294967296, 1)]"
+"#;
+        for jit in [true, false] {
+            with_jit_override(jit, 4, || {
+                let mut vm = vm_for(src);
+                assert_eq!(get_global_str(&mut vm, "OUT"), "253|15|1|36|30|6", "jit={jit}");
+                for name in ["jit_mask", "jit_shift"] {
+                    let ready = compile_global(&mut vm, name).jit_state.get() == JIT_STATE_READY;
+                    assert_eq!(ready, jit, "{name}");
+                }
+            });
+        }
     }
 
     #[test]

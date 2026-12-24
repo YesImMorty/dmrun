@@ -1,6 +1,6 @@
 //! Stable, source-ordered DreamMaker object tree.
 
-use crate::{FastMap, FastSet};
+use crate::{bits, FastMap, FastSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Index, IndexMut, Range};
@@ -1450,7 +1450,7 @@ fn unary(op: UnaryOp, value: Constant) -> FoldResult {
     match op {
         UnaryOp::Neg => Ok(Constant::Float(-number(&value)?)),
         UnaryOp::Not => Ok(Constant::Float((!truthy(&value)) as i32 as f32)),
-        UnaryOp::BitNot => Ok(Constant::Float((!(number(&value)? as i32) & 0xFF_FFFF) as f32)),
+        UnaryOp::BitNot => Ok(Constant::Float(bits::fold_not(number(&value)?))),
         _ => Err(FoldFailure::Dynamic),
     }
 }
@@ -1506,11 +1506,11 @@ fn binary(op: BinaryOp, left: Constant, right: Constant) -> FoldResult {
     let value = match op {
         Add => a + b, Sub => a - b, Mul => a * b, Div => a / b, Pow => a.powf(b),
         Mod => ((a as i64) % (b as i64)) as f32, FloatMod => a % b,
-        BitAnd => (((a as i64 as i32) & (b as i64 as i32)) & 0xFF_FFFF) as f32,
-        BitXor => (((a as i64 as i32) ^ (b as i64 as i32)) & 0xFF_FFFF) as f32,
-        BitOr => (((a as i64 as i32) | (b as i64 as i32)) & 0xFF_FFFF) as f32,
-        LShift => (((a as i32) << (b as u32 & 31)) & 0xFF_FFFF) as f32,
-        RShift => (((a as i32) >> (b as u32 & 31)) & 0xFF_FFFF) as f32,
+        BitAnd => bits::and(a, b),
+        BitXor => bits::xor(a, b),
+        BitOr => bits::or(a, b),
+        LShift => bits::fold_shl(a, b),
+        RShift => bits::fold_shr(a, b),
         _ => return Err(FoldFailure::Dynamic),
     };
     Ok(Constant::Float(value))
