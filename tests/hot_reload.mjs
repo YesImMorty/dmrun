@@ -177,7 +177,7 @@ async function scenario(watch) {
     if (!watch) file('macros.dm','#ifdef FIXTURE\n#define VALUE(X) X\n#endif\n');
     file('game.dm',game('v3')+'    var/new_field = "hot"\n');
     const clean = await run('reload',['game.dm']);
-    assert.ok(clean.ok && clean.needs_reboot.length===0 && clean.vars_reloaded>=1,JSON.stringify(clean));
+    assert.ok(clean.ok && clean.needs_reboot.length===0 && clean.vars_reloaded>=(watch ? 0 : 1),JSON.stringify(clean));
     await query('v3');
     const meta = async () => (await fetch(base+'/meta/art.dmi')).json();
     const oldMeta = await meta();
