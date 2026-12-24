@@ -47,6 +47,44 @@ pub fn turn_dir(dir: i32, angle: f32) -> i32 {
     }
 }
 
+/// Stack-allocated small set for spatial query area deduplication (<= 4 areas
+/// covers almost every range/view query without heap or RandomState allocation).
+struct SmallObjSet {
+    inline: [ObjId; 4],
+    len: u8,
+    overflow: Option<crate::fast::HashSet<ObjId>>,
+}
+
+impl SmallObjSet {
+    #[inline]
+    fn new() -> Self {
+        Self { inline: [ObjId(0); 4], len: 0, overflow: None }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: ObjId) -> bool {
+        if let Some(set) = &mut self.overflow {
+            return set.insert(id);
+        }
+        let n = self.len as usize;
+        if self.inline[..n].contains(&id) {
+            return false;
+        }
+        if n < 4 {
+            self.inline[n] = id;
+            self.len = (n + 1) as u8;
+            return true;
+        }
+        let mut set = crate::fast::HashSet::with_capacity_and_hasher(8, Default::default());
+        for &x in &self.inline {
+            set.insert(x);
+        }
+        set.insert(id);
+        self.overflow = Some(set);
+        true
+    }
+}
+
 const SIGHT_BLIND: i32 = 1;
 const SIGHT_SEE_MOBS: i32 = 4;
 const SIGHT_SEE_OBJS: i32 = 8;
@@ -93,11 +131,16 @@ impl Vm {
     }
 
     #[inline]
-    fn mob_can_see_atom(&self, viewer: ObjId, target: ObjId, sight: i32, see_invis: f32) -> bool {
+    fn obj_invisibility(o: &Obj) -> f32 {
+        o.vars.get_sym(sym::INVISIBILITY).and_then(Value::as_num).unwrap_or(0.0)
+    }
+
+    #[inline]
+    fn mob_can_see_obj(viewer: ObjId, target: ObjId, obj: &Obj, sight: i32, see_invis: f32) -> bool {
         if sight & SIGHT_BLIND != 0 {
             return false;
         }
-        let inv = self.atom_invisibility(target);
+        let inv = Self::obj_invisibility(obj);
         if target == viewer {
             return inv <= see_invis || (sight & SIGHT_SEE_SELF != 0);
         }
@@ -107,82 +150,167 @@ impl Vm {
         if inv > 100.0 {
             return false;
         }
-        self.sight_matches_kind(sight, target)
+        match obj.kind {
+            Kind::Mob => sight & SIGHT_SEE_MOBS != 0,
+            Kind::Obj | Kind::Movable => sight & SIGHT_SEE_OBJS != 0,
+            Kind::Turf | Kind::Area => sight & SIGHT_SEE_TURFS != 0,
+            _ => false,
+        }
     }
 
-    /// Collect atoms within `area` of `center` using pure line-of-sight
-    /// (without the individual `SEE_MOBS`/`SEE_OBJS`/`SEE_TURFS` wall bypass),
-    /// returning the cached LOS grid so oversized checks never recompute LOS.
-    fn atoms_in_pure_los_with_los(
+    #[inline]
+    fn mob_can_see_atom(&self, viewer: ObjId, target: ObjId, sight: i32, see_invis: f32) -> bool {
+        let Some(obj) = self.obj(target) else { return false };
+        Self::mob_can_see_obj(viewer, target, obj, sight, see_invis)
+    }
+
+    /// Single-pass spatial collector: filters inline while each `&Obj` is loaded
+    /// and emits `Value::Ref` directly into one pre-sized `Vec<Value>`, avoiding
+    /// unconditional `HashSet` allocations (`SmallObjSet` + lazy `seen_multi`),
+    /// redundant `retain()` object lookups, and secondary `Vec<Value>` copies.
+    fn collect_spatial_values(
         &self,
         center: ObjId,
         area: QueryBox,
         by_column: bool,
         exclude_center: bool,
+        use_los: bool,
         include_contents: bool,
-    ) -> (Vec<ObjId>, Option<std::rc::Rc<[bool]>>) {
+        need_areas: bool,
+        mut pred: impl FnMut(ObjId, &Obj) -> bool,
+    ) -> (Vec<Value>, Option<std::rc::Rc<[bool]>>) {
         let Some(origin) = self.obj(center) else { return (Vec::new(), None) };
         if origin.kind == Kind::Area {
             if !include_contents {
                 return (Vec::new(), None);
             }
             let mut out = Vec::with_capacity(origin.contents.len() + 1);
-            out.push(center);
-            out.extend(self.atom_contents(center));
+            if pred(center, origin) {
+                out.push(Value::Ref(center));
+            }
+            for t in origin.contents.iter() {
+                if let Some(turf) = self.obj(t) {
+                    if pred(t, turf) {
+                        out.push(Value::Ref(t));
+                    }
+                    for c in turf.contents.iter() {
+                        if let Some(co) = self.obj(c) {
+                            if pred(c, co) {
+                                out.push(Value::Ref(c));
+                            }
+                        }
+                    }
+                }
+            }
             return (out, None);
         }
         let mut out = Vec::new();
         if include_contents && !exclude_center && origin.kind != Kind::Turf {
-            origin.contents.extend_into(&mut out);
+            out.reserve(origin.contents.len());
+            for id in origin.contents.iter() {
+                if let Some(o) = self.obj(id) {
+                    if pred(id, o) {
+                        out.push(Value::Ref(id));
+                    }
+                }
+            }
         }
         let loc = origin.loc;
         if origin.kind != Kind::Turf && loc.and_then(|id| self.obj(id)).is_some_and(|obj| obj.kind != Kind::Turf) {
             let parent = loc.unwrap();
-            out.push(parent);
             if let Some(obj) = self.obj(parent) {
-                out.extend(obj.contents.iter().filter(|id| !exclude_center || *id != center));
+                if pred(parent, obj) {
+                    out.push(Value::Ref(parent));
+                }
+                for id in obj.contents.iter() {
+                    if exclude_center && id == center {
+                        continue;
+                    }
+                    if let Some(co) = self.obj(id) {
+                        if pred(id, co) {
+                            out.push(Value::Ref(id));
+                        }
+                    }
+                }
             }
             return (out, None);
         }
         let Some((cx, cy, cz)) = self.coords(center) else {
-            if include_contents && !exclude_center { out.push(center); }
+            if include_contents && !exclude_center && pred(center, origin) {
+                out.push(Value::Ref(center));
+            }
             return (out, None);
         };
         let (rx, ry) = (area.west, area.south);
-        let seen = self.line_of_sight(cx, cy, cz, area);
-        let in_sight = |x: i32, y: i32| seen[((y - cy + ry) * (2 * rx + 1) + (x - cx + rx)) as usize];
+        let width = 2 * rx + 1;
+        let seen = use_los.then(|| self.line_of_sight(cx, cy, cz, area));
+        let tiles = area.clipped((cx, cy), self.maxx, self.maxy);
+        if need_areas {
+            let w = (tiles.west + tiles.east + 1).max(0) as usize;
+            let h = (tiles.south + tiles.north + 1).max(0) as usize;
+            out.reserve((w.saturating_mul(h) + 16).min(4096));
+        }
         let has_multi = !self.ext.bound_locs.is_empty();
-        let mut seen_multi = crate::fast::HashSet::default();
-        let mut areas = crate::fast::HashSet::default();
+        let mut seen_multi: Option<crate::fast::HashSet<ObjId>> = None;
+        let mut areas = SmallObjSet::new();
         let mut add_turf = |x: i32, y: i32| {
-            if !in_sight(x, y) {
+            if let Some(ref s) = seen {
+                if !s[((y - cy + ry) * width + (x - cx + rx)) as usize] {
+                    return;
+                }
+            }
+            let Some(&turf) = self.grid.get(&(x, y, cz)) else { return };
+            if exclude_center && turf == center {
                 return;
             }
-            if let Some(turf) = self.grid.get(&(x, y, cz)).copied() {
-                if exclude_center && turf == center { return; }
-                out.push(turf);
-                if let Some(obj) = self.obj(turf) {
-                    if let Some(area) = obj.loc.filter(|id| self.obj(*id).is_some_and(|o| o.kind == Kind::Area)) {
-                        if areas.insert(area) { out.push(area); }
+            let Some(obj) = self.obj(turf) else { return };
+            if need_areas {
+                if pred(turf, obj) {
+                    out.push(Value::Ref(turf));
+                }
+                if let Some(area_id) = obj.loc {
+                    if let Some(ao) = self.obj(area_id) {
+                        if ao.kind == Kind::Area && areas.insert(area_id) && pred(area_id, ao) {
+                            out.push(Value::Ref(area_id));
+                        }
                     }
-                    if !has_multi {
-                        out.extend(obj.contents.iter().filter(|id| !exclude_center || *id != center));
-                    } else {
-                        out.extend(obj.contents.iter().filter(|id| {
-                            (!exclude_center || *id != center)
-                                && (!self.ext.bound_locs.contains_key(id) || seen_multi.insert(*id))
-                        }));
+                }
+            }
+            if !has_multi {
+                for id in obj.contents.iter() {
+                    if exclude_center && id == center {
+                        continue;
+                    }
+                    if let Some(co) = self.obj(id) {
+                        if pred(id, co) {
+                            out.push(Value::Ref(id));
+                        }
+                    }
+                }
+            } else {
+                for id in obj.contents.iter() {
+                    if exclude_center && id == center {
+                        continue;
+                    }
+                    if self.ext.bound_locs.contains_key(&id)
+                        && !seen_multi.get_or_insert_with(Default::default).insert(id)
+                    {
+                        continue;
+                    }
+                    if let Some(co) = self.obj(id) {
+                        if pred(id, co) {
+                            out.push(Value::Ref(id));
+                        }
                     }
                 }
             }
         };
-        let tiles = area.clipped((cx, cy), self.maxx, self.maxy);
         if by_column {
             tiles.for_each_column(|x, y| add_turf(cx + x, cy + y));
         } else {
             tiles.for_each_ring(|x, y| add_turf(cx + x, cy + y));
         }
-        (out, Some(seen))
+        (out, seen)
     }
 
     #[inline]
@@ -427,7 +555,7 @@ impl Vm {
         area: QueryBox,
         exclude_center: bool,
         existing_los: Option<&[bool]>,
-        atoms: &mut Vec<ObjId>,
+        atoms: &mut Vec<Value>,
     ) {
         if self.ext.oversized_entries.is_empty()
             || area.is_empty()
@@ -591,13 +719,13 @@ impl Vm {
             }
 
             let already_present = if atoms.len() <= 32 && existing.is_none() {
-                atoms.contains(&id)
+                atoms.iter().any(|v| v.as_ref() == Some(id))
             } else {
-                let set = existing.get_or_insert_with(|| atoms.iter().copied().collect());
+                let set = existing.get_or_insert_with(|| atoms.iter().filter_map(Value::as_ref).collect());
                 !set.insert(id)
             };
             if !already_present {
-                atoms.push(id);
+                atoms.push(Value::Ref(id));
             }
         };
 
@@ -637,12 +765,14 @@ impl Vm {
         }
     }
 
-    fn spatial_query(&self, name: &str, center: ObjId, area: QueryBox) -> Vec<ObjId> {
+    fn spatial_query(&self, name: &str, center: ObjId, area: QueryBox) -> Vec<Value> {
         let exclude_center = name.starts_with('o');
         match name {
             "range" | "orange" => {
-                let mut atoms = self.atoms_in_view(center, area, false, exclude_center, false);
-                atoms.retain(|&x| self.atom_invisibility(x) <= 100.0);
+                let (mut atoms, _) = self.collect_spatial_values(
+                    center, area, false, exclude_center, false, true, true,
+                    |_, obj| Self::obj_invisibility(obj) <= 100.0,
+                );
                 self.append_oversized_spatial(name, center, area, exclude_center, None, &mut atoms);
                 atoms
             }
@@ -655,17 +785,17 @@ impl Vm {
                     let see_invis = self.mob_see_invisible(center);
                     let bypass_los = (sight & SIGHT_SEE_THRU != 0)
                         || (sight & SIGHT_SEE_ALL_MATTER == SIGHT_SEE_ALL_MATTER);
-                    let (mut atoms, los) = if bypass_los {
-                        (self.atoms_in_view(center, area, false, exclude_center, false), None)
-                    } else {
-                        self.atoms_in_pure_los_with_los(center, area, false, exclude_center, true)
-                    };
-                    atoms.retain(|&x| self.mob_can_see_atom(center, x, sight, see_invis));
+                    let (mut atoms, los) = self.collect_spatial_values(
+                        center, area, false, exclude_center, !bypass_los, true, true,
+                        |id, obj| Self::mob_can_see_obj(center, id, obj, sight, see_invis),
+                    );
                     self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), &mut atoms);
                     atoms
                 } else {
-                    let (mut atoms, los) = self.atoms_in_pure_los_with_los(center, area, false, exclude_center, true);
-                    atoms.retain(|&x| self.atom_invisibility(x) <= 100.0);
+                    let (mut atoms, los) = self.collect_spatial_values(
+                        center, area, false, exclude_center, true, true, true,
+                        |_, obj| Self::obj_invisibility(obj) <= 100.0,
+                    );
                     self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), &mut atoms);
                     atoms
                 }
@@ -674,8 +804,10 @@ impl Vm {
                 if area.is_empty() {
                     return Vec::new();
                 }
-                let (mut atoms, los) = self.atoms_in_pure_los_with_los(center, area, true, exclude_center, false);
-                atoms.retain(|&x| self.obj(x).is_some_and(|o| o.kind == Kind::Mob));
+                let (mut atoms, los) = self.collect_spatial_values(
+                    center, area, true, exclude_center, true, false, false,
+                    |_, obj| obj.kind == Kind::Mob,
+                );
                 self.append_oversized_spatial(name, center, area, exclude_center, los.as_deref(), &mut atoms);
                 atoms
             }
@@ -683,38 +815,44 @@ impl Vm {
                 if area.is_empty() {
                     return Vec::new();
                 }
-                let mut atoms = self.atoms_in_view_with_contents(center, area, true, exclude_center, false, false);
-                atoms.retain(|&x| self.obj(x).is_some_and(|o| o.kind == Kind::Mob));
+                let Some(center_obj) = self.obj(center) else { return Vec::new() };
                 let (rx, ry) = (area.west, area.south);
-                let origin_turf_los = self.obj(center).and_then(|origin| {
-                    let in_container = origin.kind != Kind::Turf
-                        && origin.loc.and_then(|id| self.obj(id)).is_some_and(|obj| obj.kind != Kind::Turf);
+                let width = 2 * rx + 1;
+                let height = 2 * ry + 1;
+                let origin_turf_los = {
+                    let in_container = center_obj.kind != Kind::Turf
+                        && center_obj.loc.and_then(|id| self.obj(id)).is_some_and(|obj| obj.kind != Kind::Turf);
                     if in_container {
-                        return None;
+                        None
+                    } else {
+                        self.coords(center).map(|(cx, cy, cz)| (cx, cy, self.line_of_sight(cx, cy, cz, area)))
                     }
-                    let (cx, cy, cz) = self.coords(center)?;
-                    Some((cx, cy, self.line_of_sight(cx, cy, cz, area)))
-                });
-                atoms.retain(|&mob| {
-                    let m_sight = self.mob_sight_flags(mob);
-                    let m_si = self.mob_see_invisible(mob);
-                    if !self.mob_can_see_atom(mob, center, m_sight, m_si) {
-                        return false;
-                    }
-                    if let Some((cx, cy, ref seen)) = origin_turf_los {
-                        if let Some((mx, my, _)) = self.coords(mob) {
-                            let dx = mx - cx + rx;
-                            let dy = my - cy + ry;
-                            let width = 2 * rx + 1;
-                            let visible_los = dx >= 0 && dy >= 0 && dx < width && dy < 2 * ry + 1
-                                && seen[(dy * width + dx) as usize];
-                            if !visible_los && !self.sight_matches_kind(m_sight, center) {
-                                return false;
+                };
+                let (atoms, _) = self.collect_spatial_values(
+                    center, area, true, exclude_center, false, false, false,
+                    |mob, mob_obj| {
+                        if mob_obj.kind != Kind::Mob {
+                            return false;
+                        }
+                        let m_sight = mob_obj.vars.get_sym(sym::SIGHT).and_then(Value::as_num).unwrap_or(0.0) as i32;
+                        let m_si = mob_obj.vars.get_sym(sym::SEE_INVISIBLE).and_then(Value::as_num).unwrap_or(0.0);
+                        if !Self::mob_can_see_obj(mob, center, center_obj, m_sight, m_si) {
+                            return false;
+                        }
+                        if let Some((cx, cy, ref seen)) = origin_turf_los {
+                            if let Some((mx, my, _)) = self.coords(mob) {
+                                let dx = mx - cx + rx;
+                                let dy = my - cy + ry;
+                                let visible_los = dx >= 0 && dy >= 0 && dx < width && dy < height
+                                    && seen[(dy * width + dx) as usize];
+                                if !visible_los && !self.sight_matches_kind(m_sight, center) {
+                                    return false;
+                                }
                             }
                         }
-                    }
-                    true
-                });
+                        true
+                    },
+                );
                 atoms
             }
             _ => Vec::new(),
@@ -1133,7 +1271,7 @@ impl Vm {
                 }
                 let area = dist.unwrap_or_else(|| self.default_query_box(None));
                 let atoms = self.spatial_query(name, center, area);
-                let list = Value::list(atoms.into_iter().map(Value::Ref).collect());
+                let list = Value::list(atoms);
                 if crate::replay_visual::recording() {
                     if let Some(pos) = self.coords(center) {
                         crate::replay_visual::spatial(&list, pos);
@@ -1357,7 +1495,7 @@ impl Vm {
                 let (ty0, ty1) = bounds_tiles(y0, y1, self.icon_size.1, self.maxy);
                 let skip = center.filter(|_| name == "obounds");
                 let has_multi = !self.ext.bound_locs.is_empty();
-                let mut seen_multi = crate::fast::HashSet::default();
+                let mut seen_multi: Option<crate::fast::HashSet<ObjId>> = None;
                 let cap = ((tx1 - tx0 + 1).max(0) as usize).saturating_mul((ty1 - ty0 + 1).max(0) as usize);
                 let mut out = Vec::with_capacity(cap);
                 for ty in ty0..=ty1.max(ty0) {
@@ -1372,7 +1510,11 @@ impl Vm {
                             }
                             let Some(b) = self.pixel_box_f64(c) else { continue };
                             let overlaps = b.0 < x1 && x0 < b.2 && b.1 < y1 && y0 < b.3;
-                            if overlaps && (!has_multi || !self.ext.bound_locs.contains_key(&c) || seen_multi.insert(c)) {
+                            if overlaps
+                                && (!has_multi
+                                    || !self.ext.bound_locs.contains_key(&c)
+                                    || seen_multi.get_or_insert_with(Default::default).insert(c))
+                            {
                                 out.push(Value::Ref(c));
                             }
                         }

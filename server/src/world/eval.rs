@@ -8,7 +8,13 @@ impl Vm {
     pub fn eval_debug_file(&mut self) {
         static EVAL_FILE: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
         let Some(path) = EVAL_FILE.get_or_init(|| crate::settings::env_var_os("DMRUN_EVAL_FILE")).as_ref() else { return };
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = match std::fs::read(&path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(e) => e.into_bytes().into_iter().map(char::from).collect(),
+            },
+            Err(_) => String::new(),
+        };
         if text.trim().is_empty() {
             return;
         }

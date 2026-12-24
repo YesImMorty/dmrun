@@ -218,9 +218,14 @@ impl Vm {
             Vec::new()
         };
 
+        let uncross_overridden = self.overridden("Uncross");
         if !custom_bounds {
             if let Some(old) = old {
-                if !self.call_proc_pos(Value::Ref(old), sym::EXIT_PROC, "Exit", &[me.clone(), Value::Ref(new)], usr.clone())?.truthy() {
+                if old_is_turf {
+                    if !self.turf_exit_and_uncross(old, &me, new, &usr, uncross_overridden)? {
+                        return Ok(Value::bool(false));
+                    }
+                } else if !self.call_proc_pos(Value::Ref(old), sym::EXIT_PROC, "Exit", &[me.clone(), Value::Ref(new)], usr.clone())?.truthy() {
                     return Ok(Value::bool(false));
                 }
             }
@@ -230,7 +235,7 @@ impl Vm {
             }
         } else {
             for &t in &left_turfs {
-                if !self.call_proc_pos(Value::Ref(t), sym::EXIT_PROC, "Exit", &[me.clone(), Value::Ref(new)], usr.clone())?.truthy() {
+                if !self.turf_exit_and_uncross(t, &me, new, &usr, uncross_overridden)? {
                     return Ok(Value::bool(false));
                 }
             }
@@ -238,6 +243,10 @@ impl Vm {
         if let (true, Some(a)) = (area_change, old_area) {
             if !self.call_proc_pos(Value::Ref(a), sym::EXIT_PROC, "Exit", &[me.clone(), Value::Ref(new)], usr.clone())?.truthy() {
                 return Ok(Value::bool(false));
+            }
+            if uncross_overridden && self.has_user_proc(a, sym::UNCROSS_PROC, "Uncross") {
+                // BYOND 516 invokes area/Uncross inside area/Exit without vetoing Move().
+                let _ = self.call_proc_pos(Value::Ref(a), sym::UNCROSS_PROC, "Uncross", std::slice::from_ref(&me), usr.clone())?;
             }
         }
         if let Some(old) = self.last_obstacle.take() {
@@ -266,22 +275,65 @@ impl Vm {
         } else {
             let has_multi = !self.ext.bound_locs.is_empty();
             let target_slice: &[ObjId] = if custom_bounds { &entered_turfs } else { std::slice::from_ref(&new) };
-            let custom_cross = if has_multi { self.overridden("Cross") } else { false };
+            let cross_overridden = self.overridden("Cross");
+            let custom_cross = if has_multi { cross_overridden } else { false };
             for &t in target_slice {
-                let t_ok = self.call_proc_pos(Value::Ref(t), sym::ENTER_PROC, "Enter", &[me.clone(), old_v.clone()], usr.clone())?.truthy();
-                let prev = self.last_obstacle.take();
-                if !t_ok {
-                    enter_ok = false;
-                    if let Some(b) = prev {
-                        self.push_bumped_unique(&mut obstacles, b);
-                        self.gc_release_id(b);
-                    } else if let Some(b) = self.blocker_loc_only(t, id) {
-                        self.push_bumped_unique(&mut fallback_obstacles, b);
+                let turf_custom_cross = cross_overridden && self.has_user_proc(t, sym::CROSS_PROC, "Cross");
+                if turf_custom_cross && !self.has_user_proc(t, sym::ENTER_PROC, "Enter") {
+                    // Default turf/Enter() runs turf.Cross(mover) first, then owned movables' Cross(mover).
+                    let tc_ok = self.call_proc_pos(Value::Ref(t), sym::CROSS_PROC, "Cross", std::slice::from_ref(&me), usr.clone())?.truthy();
+                    if !tc_ok {
+                        enter_ok = false;
+                        self.push_bumped_unique(&mut obstacles, t);
                     } else {
-                        self.push_bumped_unique(&mut fallback_obstacles, t);
+                        for o in self.movables_in(t, id) {
+                            if has_multi && self.obj(o).is_some_and(|obj| obj.loc != Some(t)) {
+                                continue;
+                            }
+                            let already = if custom_bounds {
+                                old_locs.iter().any(|&lt| self.obj(lt).is_some_and(|obj| obj.contents.contains(o)))
+                            } else if has_multi {
+                                old.filter(|&o_id| o_id != t && is_turf(self, o_id))
+                                    .is_some_and(|o_id| self.obj(o_id).is_some_and(|obj| obj.contents.contains(o)))
+                            } else {
+                                false
+                            };
+                            if already {
+                                continue;
+                            }
+                            let ok = self.call_proc_pos(Value::Ref(o), sym::CROSS_PROC, "Cross", std::slice::from_ref(&me), usr.clone())?.truthy();
+                            if !ok {
+                                enter_ok = false;
+                                self.push_bumped_unique(&mut obstacles, o);
+                                break;
+                            }
+                        }
                     }
-                } else if let Some(b) = prev {
-                    self.gc_release_id(b);
+                } else {
+                    let mut t_ok = self.call_proc_pos(Value::Ref(t), sym::ENTER_PROC, "Enter", &[me.clone(), old_v.clone()], usr.clone())?.truthy();
+                    let prev = self.last_obstacle.take();
+                    if t_ok && turf_custom_cross {
+                        if let Some(b) = prev {
+                            self.gc_release_id(b);
+                        }
+                        t_ok = self.call_proc_pos(Value::Ref(t), sym::CROSS_PROC, "Cross", std::slice::from_ref(&me), usr.clone())?.truthy();
+                        if !t_ok {
+                            enter_ok = false;
+                            self.push_bumped_unique(&mut obstacles, t);
+                        }
+                    } else if !t_ok {
+                        enter_ok = false;
+                        if let Some(b) = prev {
+                            self.push_bumped_unique(&mut obstacles, b);
+                            self.gc_release_id(b);
+                        } else if let Some(b) = self.blocker_loc_only(t, id) {
+                            self.push_bumped_unique(&mut fallback_obstacles, b);
+                        } else {
+                            self.push_bumped_unique(&mut fallback_obstacles, t);
+                        }
+                    } else if let Some(b) = prev {
+                        self.gc_release_id(b);
+                    }
                 }
                 if has_multi && (custom_bounds || old != Some(new)) {
                     let overlaps: Vec<ObjId> = self
@@ -321,9 +373,12 @@ impl Vm {
             }
             // The area is asked even when the turf refused.
             if let (true, Some(a)) = (area_change, new_area) {
-                let a_ok = self.call_proc_pos(Value::Ref(a), sym::ENTER_PROC, "Enter", &[me.clone(), old_v.clone()], usr.clone())?.truthy();
+                let mut a_ok = self.call_proc_pos(Value::Ref(a), sym::ENTER_PROC, "Enter", &[me.clone(), old_v.clone()], usr.clone())?.truthy();
                 if let Some(prev) = self.last_obstacle.take() {
                     self.gc_release_id(prev);
+                }
+                if a_ok && cross_overridden && self.has_user_proc(a, sym::CROSS_PROC, "Cross") {
+                    a_ok = self.call_proc_pos(Value::Ref(a), sym::CROSS_PROC, "Cross", std::slice::from_ref(&me), usr.clone())?.truthy();
                 }
                 if !a_ok {
                     enter_ok = false;
@@ -400,15 +455,23 @@ impl Vm {
             self.set_var_sym(&me, sym::STEP_X, Value::Num(sx as f32))?;
             self.set_var_sym(&me, sym::STEP_Y, Value::Num(sy as f32))?;
         }
+        let uncrossed_overridden = self.overridden("Uncrossed");
+        let crossed_overridden = self.overridden("Crossed");
         if !custom_bounds {
             if let Some(old) = old {
                 self.call_proc_pos(Value::Ref(old), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
+                if old_is_turf && uncrossed_overridden && self.has_user_proc(old, sym::UNCROSSED_PROC, "Uncrossed") {
+                    self.call_proc_pos(Value::Ref(old), sym::UNCROSSED_PROC, "Uncrossed", std::slice::from_ref(&me), usr.clone())?;
+                }
             }
         } else if let Some(old_id) = old.filter(|_| !old_is_turf) {
             self.call_proc_pos(Value::Ref(old_id), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
         } else {
             for &t in &left_turfs {
                 self.call_proc_pos(Value::Ref(t), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
+                if uncrossed_overridden && self.has_user_proc(t, sym::UNCROSSED_PROC, "Uncrossed") {
+                    self.call_proc_pos(Value::Ref(t), sym::UNCROSSED_PROC, "Uncrossed", std::slice::from_ref(&me), usr.clone())?;
+                }
             }
         }
         for o in left {
@@ -416,30 +479,77 @@ impl Vm {
         }
         if let (true, Some(a)) = (area_change && old_area != Some(new), old_area) {
             self.call_proc_pos(Value::Ref(a), sym::EXITED_PROC, "Exited", &[me.clone(), Value::Ref(new)], usr.clone())?;
+            if uncrossed_overridden && self.has_user_proc(a, sym::UNCROSSED_PROC, "Uncrossed") {
+                self.call_proc_pos(Value::Ref(a), sym::UNCROSSED_PROC, "Uncrossed", std::slice::from_ref(&me), usr.clone())?;
+            }
         }
         if !custom_bounds || !new_is_turf {
             self.call_proc_pos(Value::Ref(new), sym::ENTERED_PROC, "Entered", &[me.clone(), old_v.clone()], usr.clone())?;
+            if new_is_turf && crossed_overridden && self.has_user_proc(new, sym::CROSSED_PROC, "Crossed") {
+                self.call_proc_pos(Value::Ref(new), sym::CROSSED_PROC, "Crossed", std::slice::from_ref(&me), usr.clone())?;
+            }
         } else {
             for &t in &entered_turfs {
                 self.call_proc_pos(Value::Ref(t), sym::ENTERED_PROC, "Entered", &[me.clone(), old_v.clone()], usr.clone())?;
+                if crossed_overridden && self.has_user_proc(t, sym::CROSSED_PROC, "Crossed") {
+                    self.call_proc_pos(Value::Ref(t), sym::CROSSED_PROC, "Crossed", std::slice::from_ref(&me), usr.clone())?;
+                }
             }
         }
         if let Some(list) = crossed_list {
             for o in list {
                 self.call_proc_pos(Value::Ref(o), sym::CROSSED_PROC, "Crossed", std::slice::from_ref(&me), usr.clone())?;
             }
-        } else if self.overridden("Crossed") && new_is_turf {
+        } else if crossed_overridden && new_is_turf {
             for o in self.movables_in(new, id) {
                 self.call_proc_pos(Value::Ref(o), sym::CROSSED_PROC, "Crossed", std::slice::from_ref(&me), usr.clone())?;
             }
         }
         if let (true, Some(a)) = (area_change, new_area) {
             self.call_proc_pos(Value::Ref(a), sym::ENTERED_PROC, "Entered", &[me.clone(), old_v], usr.clone())?;
+            if crossed_overridden && self.has_user_proc(a, sym::CROSSED_PROC, "Crossed") {
+                self.call_proc_pos(Value::Ref(a), sym::CROSSED_PROC, "Crossed", std::slice::from_ref(&me), usr.clone())?;
+            }
         }
         Ok(Value::Num(pixel_move.map_or_else(
             || if slide { f32::from(self.icon_size.0) } else { 1.0 },
             |(_, distance)| distance,
         )))
+    }
+
+    /// True when `id`'s type defines a non-builtin user proc (or override) for `sym`/`name`.
+    #[inline]
+    fn has_user_proc(&mut self, id: ObjId, sym: Sym, name: &'static str) -> bool {
+        let Some(ty) = self.obj(id).map(|o| o.ty) else { return false };
+        let Some(proc_id) = self.resolve_proc_dispatch(ty, sym, name) else { return false };
+        self.refresh_entry(proc_id);
+        let e = &self.proc_entries[proc_id as usize];
+        e.has_code || e.has_override
+    }
+
+    fn turf_exit_and_uncross(
+        &mut self,
+        turf: ObjId,
+        me: &Value,
+        new: ObjId,
+        usr: &Value,
+        uncross_overridden: bool,
+    ) -> RtResult<bool> {
+        let custom_uncross = uncross_overridden && self.has_user_proc(turf, sym::UNCROSS_PROC, "Uncross");
+        if custom_uncross && !self.has_user_proc(turf, sym::EXIT_PROC, "Exit") {
+            // Default turf/Exit() calls turf.Uncross(mover) before movables' Uncross().
+            if !self.call_proc_pos(Value::Ref(turf), sym::UNCROSS_PROC, "Uncross", std::slice::from_ref(me), usr.clone())?.truthy() {
+                return Ok(false);
+            }
+            return Ok(self.call_proc_pos(Value::Ref(turf), sym::EXIT_PROC, "Exit", &[me.clone(), Value::Ref(new)], usr.clone())?.truthy());
+        }
+        if !self.call_proc_pos(Value::Ref(turf), sym::EXIT_PROC, "Exit", &[me.clone(), Value::Ref(new)], usr.clone())?.truthy() {
+            return Ok(false);
+        }
+        if custom_uncross {
+            return Ok(self.call_proc_pos(Value::Ref(turf), sym::UNCROSS_PROC, "Uncross", std::slice::from_ref(me), usr.clone())?.truthy());
+        }
+        Ok(true)
     }
 
     /// The movables in a turf other than `except`.
@@ -519,5 +629,110 @@ mod tests {
     return calls
 "#);
         assert_eq!(call(&mut vm, "go"), " asked bump1, asked uncrossed exited crossed entered");
+    }
+
+    #[test]
+    fn move_invokes_turf_and_area_cross_uncross_crossed_uncrossed_in_byond_order() {
+        let mut vm = vm_for(r#"
+/world
+    maxx = 4
+    maxy = 1
+    maxz = 1
+/var/list/ev = list()
+/var/deny = ""
+/area
+    name = "a1"
+    Uncross(atom/movable/O)
+        ev += "[name].Uncross"
+        return deny != "[name].Uncross"
+    Cross(atom/movable/O)
+        ev += "[name].Cross"
+        return deny != "[name].Cross"
+    Uncrossed(atom/movable/O)
+        ev += "[name].Uncrossed"
+    Crossed(atom/movable/O)
+        ev += "[name].Crossed"
+/area/two
+    name = "a2"
+/turf
+    New()
+        name = "t[x]"
+    Uncross(atom/movable/O)
+        ev += "[name].Uncross"
+        return deny != "[name].Uncross"
+    Cross(atom/movable/O)
+        ev += "[name].Cross"
+        if(deny == "[name].Cross") return 0
+        if(deny == "allow_dense") return 1
+        return ..()
+    Uncrossed(atom/movable/O)
+        ev += "[name].Uncrossed"
+    Crossed(atom/movable/O)
+        ev += "[name].Crossed"
+/obj/floor
+    Uncross(atom/movable/O)
+        ev += "[name].Uncross"
+        return ..()
+    Cross(atom/movable/O)
+        ev += "[name].Cross"
+        return ..()
+    Uncrossed(atom/movable/O)
+        ev += "[name].Uncrossed"
+    Crossed(atom/movable/O)
+        ev += "[name].Crossed"
+/obj/mover
+    density = 1
+    Bump(atom/A)
+        ev += "Bump([A.name])"
+/proc/run_cases()
+    var/area/two/A2 = new
+    A2.contents += locate(2, 1, 1)
+    A2.contents += locate(3, 1, 1)
+    var/obj/floor/F1 = new(locate(1, 1, 1)); F1.name = "f1"
+    var/obj/floor/F2 = new(locate(2, 1, 1)); F2.name = "f2"
+    var/obj/mover/M = new(locate(1, 1, 1))
+    var/list/out = list()
+
+    ev = list()
+    var/r1 = M.Move(locate(2, 1, 1))
+    out += "ok([r1]):" + jointext(ev, ",")
+
+    // Deny turf Uncross stops before f1.Uncross
+    M.loc = locate(1, 1, 1)
+    deny = "t1.Uncross"
+    ev = list()
+    var/r2 = M.Move(locate(2, 1, 1))
+    out += "t1u([r2]):" + jointext(ev, ",")
+
+    // Deny area Cross bumps area then turf
+    deny = "a2.Cross"
+    ev = list()
+    var/r3 = M.Move(locate(2, 1, 1))
+    out += "a2c([r3]):" + jointext(ev, ",")
+
+    // Dense turf still invokes turf.Cross and bumps turf when ..() refuses
+    deny = ""
+    var/turf/T2 = locate(2, 1, 1)
+    T2.density = 1
+    ev = list()
+    var/r4 = M.Move(T2)
+    out += "dense([r4]):" + jointext(ev, ",")
+
+    // Dense turf whose Cross() returns 1 lets mover enter!
+    deny = "allow_dense"
+    ev = list()
+    var/r5 = M.Move(T2)
+    out += "dense_ok([r5]):" + jointext(ev, ",")
+
+    return jointext(out, " | ")
+"#);
+        assert_eq!(
+            call(&mut vm, "run_cases"),
+            "ok(32):t1.Uncross,f1.Uncross,a1.Uncross,t2.Cross,f2.Cross,a2.Cross,t1.Uncrossed,f1.Uncrossed,a1.Uncrossed,t2.Crossed,f2.Crossed,a2.Crossed \
+| t1u(0):t1.Uncross \
+| a2c(0):t1.Uncross,f1.Uncross,a1.Uncross,t2.Cross,f2.Cross,a2.Cross,Bump(a2),Bump(t2) \
+| dense(0):t1.Uncross,f1.Uncross,a1.Uncross,t2.Cross,a2.Cross,Bump(t2) \
+| dense_ok(32):t1.Uncross,f1.Uncross,a1.Uncross,t2.Cross,f2.Cross,a2.Cross,t1.Uncrossed,f1.Uncrossed,a1.Uncrossed,t2.Crossed,f2.Crossed,a2.Crossed"
+        );
     }
 }

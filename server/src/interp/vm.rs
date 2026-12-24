@@ -17,7 +17,8 @@ impl Vm {
                 }
             }
         }
-    let mut vm = Vm {
+        register_vm_for_text_refs();
+        let mut vm = Vm {
             headless: false,
             ctx,
             tree,
@@ -37,6 +38,10 @@ impl Vm {
             ty_generator: None,
             ty_database: None,
             ty_regex: None,
+            ty_sound: None,
+            any_op_stringify: false,
+            del_in_progress: HashSet::default(),
+            alist_ref_keys: HashMap::default(),
             objs: ObjTable::new(),
             #[cfg(test)]
             test_high_objs: HashMap::default(),
@@ -226,6 +231,9 @@ impl Vm {
                     }
                 } else if pv.value.iter().any(|v| v.code.is_some() || !v.location.is_builtins()) {
                     vm.user_proc_names.insert(sym);
+                    if k.as_str() == "operator\"\"" {
+                        vm.any_op_stringify = true;
+                    }
                 }
             }
         }
@@ -281,6 +289,7 @@ impl Vm {
         vm.ty_generator = vm.find_type("/generator");
         vm.ty_database = vm.find_type("/database");
         vm.ty_regex = vm.find_type("/regex");
+        vm.ty_sound = vm.find_type("/sound");
         let ty_exception = vm.find_type("/exception");
         let ty_datum = vm.find_type("/datum");
         let mut mark_subtree = |root: Option<NodeIndex>, flag: u16| {

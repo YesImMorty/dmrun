@@ -16,7 +16,13 @@ pub const MAX_SKIN_BYTES: usize = 1 << 20;
 
 pub fn read(path: &Path) -> io::Result<String> {
     let bytes = dmrun_core::cached_file::CachedFile::from(path.to_owned()).read_vec(MAX_SKIN_BYTES)?;
-    String::from_utf8(bytes).map_err(io::Error::other)
+    if bytes.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "binary NUL byte in DMF"));
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => e.into_bytes().into_iter().map(char::from).collect(),
+    })
 }
 
 /// The first included interface has precedence when files name the same
@@ -1410,8 +1416,11 @@ window "map"
         assert!(parse(&"x".repeat((64 << 10) + 1)).is_err());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("skin.dmf");
-        std::fs::write(&path, b"window \"\xff\"").unwrap();
+        std::fs::write(&path, b"window \"\x00\x01\"").unwrap();
         assert!(read(&path).is_err());
+        let latin1 = dir.path().join("latin1.dmf");
+        std::fs::write(&latin1, b"window \"\xff\"").unwrap();
+        assert_eq!(read(&latin1).unwrap(), "window \"\u{00ff}\"");
     }
 
     #[test]
@@ -1635,5 +1644,23 @@ window "dialog"
         let reset_delta = live.apply_winset(&template, "", "reset=true", false);
         assert!(reset_delta.reset);
         assert_eq!(live.query(&["".into()], &["panes".into()], false).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn read_decodes_latin1_dmf_bytes_with_utf8_fast_path() {
+        let dir = std::env::temp_dir().join(format!("dmrun_skin_latin1_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.dmf");
+        let mut raw = b"window \"mainwindow\"\n\telem \"mainwindow\"\n\t\ttype = MAIN\n\t\ttitle = \"Caf".to_vec();
+        raw.push(0xe9); // Latin-1 'é'
+        raw.extend_from_slice(b" ");
+        raw.push(0x92); // Windows-1252 right single quote byte
+        raw.extend_from_slice(b"\"\n");
+        std::fs::write(&path, &raw).unwrap();
+        let text = read(&path).expect("Latin-1 DMF must decode without UTF-8 error");
+        let skin = parse(&text).expect("decoded Latin-1 DMF must parse cleanly");
+        let title = skin["windows"]["mainwindow"]["elems"][0]["title"].as_str().unwrap();
+        assert_eq!(title, "Caf\u{00e9} \u{0092}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

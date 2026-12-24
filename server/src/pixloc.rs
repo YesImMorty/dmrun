@@ -2,7 +2,7 @@
 //! `loc`, `step_x` and `step_y` are derived from x/y; the tile is clamped to
 //! the map, so far-off positions get large steps. tests/diff/pixloc.dme.
 
-use crate::interp::{err, Kind, RtResult, Vm};
+use crate::interp::{err, sym, Kind, RtResult, Sym, Vm};
 use crate::value::{ObjId, Value};
 
 /// The tile (1-based, clamped to 1..=max) and step of a world pixel coordinate.
@@ -34,7 +34,7 @@ impl Vm {
     }
 
     pub fn new_pixloc(&mut self, x: f32, y: f32, z: i32) -> RtResult<Value> {
-        let ty = self.find_type("/pixloc").ok_or_else(|| crate::interp::RtError { msg: "no builtin type /pixloc".into(), ..Default::default() })?;
+        let ty = self.ty_pixloc.ok_or_else(|| crate::interp::RtError { msg: "no builtin type /pixloc".into(), ..Default::default() })?;
         let id = self.instantiate(ty)?;
         self.set_pixloc(id, x, y, z);
         self.gc_queue_candidate(id);
@@ -53,61 +53,129 @@ impl Vm {
         let (tw, th) = (f32::from(self.icon_size.0), f32::from(self.icon_size.1));
         match o.kind {
             Kind::Turf => Some((join(o.xyz.0, 0.0, tw), join(o.xyz.1, 0.0, th), o.xyz.2)),
+            Kind::Area => {
+                let (x, y, z) = self.atom_var_coords(id);
+                (z > 0).then(|| (join(x, 0.0, tw), join(y, 0.0, th), z))
+            }
             k if k.is_movable() => {
                 let loc = self.obj(o.loc?)?;
                 if loc.kind != Kind::Turf {
                     return None;
                 }
                 let n = |k| o.vars.get_sym(k).and_then(Value::as_num).unwrap_or(0.0);
-                Some((join(loc.xyz.0, n(crate::interp::sym::STEP_X) + n(crate::interp::sym::BOUND_X), tw), join(loc.xyz.1, n(crate::interp::sym::STEP_Y) + n(crate::interp::sym::BOUND_Y), th), loc.xyz.2))
+                Some((join(loc.xyz.0, n(sym::STEP_X) + n(sym::BOUND_X), tw), join(loc.xyz.1, n(sym::STEP_Y) + n(sym::BOUND_Y), th), loc.xyz.2))
             }
             _ => None,
         }
     }
 
-    /// `pixloc` var reads and writes on a pixloc datum. None: not a pixloc var.
-    pub fn pixloc_get(&self, id: ObjId, name: &str) -> Option<Value> {
-        let (x, y, z) = self.pixloc_parts(id);
-        let (tw, th) = (f32::from(self.icon_size.0), f32::from(self.icon_size.1));
-        let (tx, sx) = split(x, self.maxx, tw);
-        let (ty, sy) = split(y, self.maxy, th);
-        Some(match name {
-            "x" => Value::Num(x),
-            "y" => Value::Num(y),
-            "z" => Value::Num(z as f32),
-            "step_x" => Value::Num(sx),
-            "step_y" => Value::Num(sy),
-            "loc" => self.grid.get(&(tx, ty, z)).map(|t| Value::Ref(*t)).unwrap_or(Value::Null),
-            _ => return None,
-        })
+    /// `pixloc` var reads on a pixloc datum by pre-interned `Sym`. None: not a pixloc var.
+    #[inline]
+    pub fn pixloc_get_sym(&self, id: ObjId, field: Sym) -> Option<Value> {
+        let vars = &self.obj(id)?.vars;
+        let get = |k| vars.get_sym(k).and_then(Value::as_num).unwrap_or(0.0);
+        match field {
+            sym::X => Some(Value::Num(get(sym::X))),
+            sym::Y => Some(Value::Num(get(sym::Y))),
+            sym::Z => Some(Value::Num(get(sym::Z) as i32 as f32)),
+            sym::STEP_X => {
+                let (_, sx) = split(get(sym::X), self.maxx, f32::from(self.icon_size.0));
+                Some(Value::Num(sx))
+            }
+            sym::STEP_Y => {
+                let (_, sy) = split(get(sym::Y), self.maxy, f32::from(self.icon_size.1));
+                Some(Value::Num(sy))
+            }
+            sym::LOC => {
+                let (tw, th) = (f32::from(self.icon_size.0), f32::from(self.icon_size.1));
+                let (tx, _) = split(get(sym::X), self.maxx, tw);
+                let (ty, _) = split(get(sym::Y), self.maxy, th);
+                let z = get(sym::Z) as i32;
+                Some(self.grid.get(&(tx, ty, z)).map(|t| Value::Ref(*t)).unwrap_or(Value::Null))
+            }
+            _ => None,
+        }
     }
 
-    pub fn pixloc_set(&mut self, id: ObjId, name: &str, v: &Value) -> RtResult<bool> {
-        let (mut x, mut y, mut z) = self.pixloc_parts(id);
-        let (tw, th) = (f32::from(self.icon_size.0), f32::from(self.icon_size.1));
-        let (tx, sx) = split(x, self.maxx, tw);
-        let (ty, sy) = split(y, self.maxy, th);
-        let n = v.as_num().unwrap_or(0.0);
-        match name {
-            "x" => x = n,
-            "y" => y = n,
-            "z" => {
+    /// `pixloc` var writes on a pixloc datum by pre-interned `Sym`. `Ok(false)`: not a pixloc var.
+    #[inline]
+    pub fn pixloc_set_sym(&mut self, id: ObjId, field: Sym, v: &Value) -> RtResult<bool> {
+        match field {
+            sym::X => {
+                let n = v.as_num().unwrap_or(0.0);
+                self.obj_mut(id).unwrap().vars.insert_sym(sym::X, Value::Num(n));
+                Ok(true)
+            }
+            sym::Y => {
+                let n = v.as_num().unwrap_or(0.0);
+                self.obj_mut(id).unwrap().vars.insert_sym(sym::Y, Value::Num(n));
+                Ok(true)
+            }
+            sym::Z => {
+                let n = v.as_num().unwrap_or(0.0);
                 if n < 1.0 || n as i32 > self.maxz {
                     return err("turf out of bounds");
                 }
-                z = n as i32;
+                self.obj_mut(id).unwrap().vars.insert_sym(sym::Z, Value::Num(n as i32 as f32));
+                Ok(true)
             }
-            "step_x" => x = join(tx, n, tw),
-            "step_y" => y = join(ty, n, th),
-            "loc" => {
-                let Some(t) = v.as_ref().and_then(|t| self.obj(t)).filter(|t| t.kind == Kind::Turf) else { return err("bad pixloc loc") };
+            sym::STEP_X => {
+                let n = v.as_num().unwrap_or(0.0);
+                let tw = f32::from(self.icon_size.0);
+                let x = self.obj(id).unwrap().vars.get_sym(sym::X).and_then(Value::as_num).unwrap_or(0.0);
+                let (tx, _) = split(x, self.maxx, tw);
+                self.obj_mut(id).unwrap().vars.insert_sym(sym::X, Value::Num(join(tx, n, tw)));
+                Ok(true)
+            }
+            sym::STEP_Y => {
+                let n = v.as_num().unwrap_or(0.0);
+                let th = f32::from(self.icon_size.1);
+                let y = self.obj(id).unwrap().vars.get_sym(sym::Y).and_then(Value::as_num).unwrap_or(0.0);
+                let (ty, _) = split(y, self.maxy, th);
+                self.obj_mut(id).unwrap().vars.insert_sym(sym::Y, Value::Num(join(ty, n, th)));
+                Ok(true)
+            }
+            sym::LOC => {
+                let Some(t) = v.as_ref().and_then(|t| self.obj(t)).filter(|t| t.kind == Kind::Turf) else {
+                    return err("bad pixloc loc");
+                };
                 let (lx, ly, lz) = t.xyz;
-                (x, y, z) = (join(lx, sx, tw), join(ly, sy, th), lz);
+                let (x, y, _) = self.pixloc_parts(id);
+                let (tw, th) = (f32::from(self.icon_size.0), f32::from(self.icon_size.1));
+                let (_, sx) = split(x, self.maxx, tw);
+                let (_, sy) = split(y, self.maxy, th);
+                self.set_pixloc(id, join(lx, sx, tw), join(ly, sy, th), lz);
+                Ok(true)
             }
-            _ => return Ok(false),
+            _ => Ok(false),
         }
-        self.set_pixloc(id, x, y, z);
-        Ok(true)
+    }
+
+    /// `pixloc` var reads and writes on a pixloc datum. None: not a pixloc var.
+    pub fn pixloc_get(&self, id: ObjId, name: &str) -> Option<Value> {
+        let field = match name {
+            "x" => sym::X,
+            "y" => sym::Y,
+            "z" => sym::Z,
+            "step_x" => sym::STEP_X,
+            "step_y" => sym::STEP_Y,
+            "loc" => sym::LOC,
+            _ => return None,
+        };
+        self.pixloc_get_sym(id, field)
+    }
+
+    pub fn pixloc_set(&mut self, id: ObjId, name: &str, v: &Value) -> RtResult<bool> {
+        let field = match name {
+            "x" => sym::X,
+            "y" => sym::Y,
+            "z" => sym::Z,
+            "step_x" => sym::STEP_X,
+            "step_y" => sym::STEP_Y,
+            "loc" => sym::LOC,
+            _ => return Ok(false),
+        };
+        self.pixloc_set_sym(id, field, v)
     }
 
     /// Moves a movable to a pixloc (its `pixloc` var).
@@ -120,10 +188,10 @@ impl Vm {
         let Some(turf) = self.grid.get(&(tx, ty, z)).copied() else { return err("turf out of bounds") };
         let id = atom.as_ref().unwrap();
         let n = |vm: &Vm, k| vm.obj(id).and_then(|o| o.vars.get_sym(k)).and_then(Value::as_num).unwrap_or(0.0);
-        let (bx, by) = (n(self, crate::interp::sym::BOUND_X), n(self, crate::interp::sym::BOUND_Y));
-        self.set_var(atom, "loc", Value::Ref(turf))?;
-        self.set_var(atom, "step_x", Value::Num(sx - bx))?;
-        self.set_var(atom, "step_y", Value::Num(sy - by))?;
+        let (bx, by) = (n(self, sym::BOUND_X), n(self, sym::BOUND_Y));
+        self.set_var_sym(atom, sym::LOC, Value::Ref(turf))?;
+        self.set_var_sym(atom, sym::STEP_X, Value::Num(sx - bx))?;
+        self.set_var_sym(atom, sym::STEP_Y, Value::Num(sy - by))?;
         Ok(())
     }
 

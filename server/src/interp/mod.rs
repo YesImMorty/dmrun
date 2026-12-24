@@ -588,6 +588,29 @@ impl VarStore {
         self.insert_sym_inner(k, v, true)
     }
 
+    /// Single-lookup in-place replacement when `k` is already stored in `self.own`.
+    /// Returns `Ok(old)` on hit or `Err(v)` (without mutating `rev` or `own`) on miss.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn try_replace_own_sym(&mut self, k: Sym, v: Value, bump_global_light: bool) -> Result<Value, Value> {
+        let bit = VarLayout::bit(k);
+        if self.own_mask & bit == 0 {
+            return Err(v);
+        }
+        let Some(i) = self.own.layout.lookup(k) else {
+            return Err(v);
+        };
+        if self.rev & 1 == 0 || Self::is_visual_sym(k) {
+            self.bump_rev();
+        }
+        if bump_global_light && Self::is_light_sym(k) {
+            bump_light_rev();
+        }
+        // SAFETY: `layout.lookup` only returns indices `< layout.keys.len()`,
+        // which are all initialized in `self.own.vals`.
+        Ok(std::mem::replace(unsafe { &mut *self.own.vals.add(i) }, v))
+    }
+
     #[inline]
     pub(crate) fn insert_sym_inner(&mut self, k: Sym, v: Value, bump_global_light: bool) -> Option<Value> {
         if self.rev & 1 == 0 || Self::is_visual_sym(k) {
@@ -697,21 +720,50 @@ const CONTENTS_LARGE_THRESHOLD: usize = 64;
 const CONTENTS_TAG_MASK: usize = 0b11;
 const CONTENTS_TAG_ONE: usize = 0b01;
 const CONTENTS_TAG_TWO: usize = 0b11;
-const CONTENTS_MAX_PACKED_ID: u32 = 0x7FFF_FFFF;
+/// 28-bit packed ID limit for 2-item inline storage (268M > 2x REF_OBJ_LIMIT),
+/// leaving 5 bits for 2x2-bit ranks + 1-bit ranked flag in the 64-bit word.
+const CONTENTS_MAX_PACKED_ID: u32 = 0x0FFF_FFFF;
 
 #[derive(Default, Clone)]
 struct LargeContents {
-    positions: HashMap<ObjId, u32>,
-    tombstones: usize,
+    /// 4-rank BYOND order: 0 = owned Turf, 1 = owned Obj/Movable, 2 = owned Mob,
+    /// 3 = non-owned overlapping wide movable (or unranked append tail).
+    buckets: [Vec<ObjId>; 4],
+    tombstones: [u32; 4],
+    positions: HashMap<ObjId, (u8, u32)>,
 }
 
-/// Container contents preserving insertion order with O(1) amortized membership
-/// and removal on large containers (e.g. `/area/space`).
+impl LargeContents {
+    #[cfg(test)]
+    #[inline]
+    fn total_tombstones(&self) -> usize {
+        self.tombstones.iter().map(|&t| t as usize).sum()
+    }
+
+    fn compact_bucket(&mut self, r: usize) {
+        let bucket = &mut self.buckets[r];
+        let mut write = 0usize;
+        for read in 0..bucket.len() {
+            let item = bucket[read];
+            if item != CONTENTS_TOMBSTONE {
+                bucket[write] = item;
+                self.positions.insert(item, (r as u8, write as u32));
+                write += 1;
+            }
+        }
+        bucket.truncate(write);
+        self.tombstones[r] = 0;
+    }
+}
+
+/// Container contents preserving BYOND's 4-rank insertion order with O(1)
+/// insertion into any rank, membership, and amortized removal on large
+/// containers (e.g. `/area/space`, crowded mob tiles).
 ///
 /// Tagged 64-bit word layout:
 /// - `0`: empty
-/// - tag `0b01`: 1 inline `ObjId`
-/// - tag `0b11`: 2 inline `ObjId`s (31 bits each)
+/// - tag `0b01`: 1 inline `ObjId` (32 bits) + 2-bit rank + 1-bit ranked flag
+/// - tag `0b11`: 2 inline `ObjId`s (28 bits each) + 2x2-bit ranks + 1-bit ranked flag
 /// - non-null tag `0b00`: `Box<HeapContents>`
 pub struct ObjContents {
     raw: *mut HeapContents,
@@ -747,7 +799,12 @@ impl Drop for ObjContents {
 
 #[derive(Default, Clone)]
 struct HeapContents {
+    /// Used when `large.is_none()` (< 64 items); empty when `large.is_some()`.
     items: Vec<ObjId>,
+    /// Live item counts per rank `0..4` while `ranked && large.is_none()`.
+    counts: [u8; 4],
+    /// True when items/buckets carry accurate 4-rank partitioning.
+    ranked: bool,
     large: Option<Box<LargeContents>>,
 }
 
@@ -759,14 +816,63 @@ enum ContentsView<'a> {
 impl ObjContents {
     #[inline]
     fn encode_one(id: ObjId) -> *mut HeapContents {
-        std::ptr::without_provenance_mut(((id.0 as usize) << 2) | CONTENTS_TAG_ONE)
+        Self::encode_one_inner(id, 3, false)
+    }
+
+    #[inline]
+    fn encode_one_ranked(id: ObjId, rank: u8) -> *mut HeapContents {
+        Self::encode_one_inner(id, rank, true)
+    }
+
+    #[inline]
+    fn encode_one_inner(id: ObjId, rank: u8, ranked: bool) -> *mut HeapContents {
+        std::ptr::without_provenance_mut(
+            (usize::from(ranked) << 36)
+                | (((rank & 3) as usize) << 34)
+                | ((id.0 as usize) << 2)
+                | CONTENTS_TAG_ONE,
+        )
     }
 
     #[inline]
     fn encode_two(first: ObjId, second: ObjId) -> *mut HeapContents {
+        Self::encode_two_inner(first, 3, second, 3, false)
+    }
+
+    #[inline]
+    fn encode_two_ranked(first: ObjId, r1: u8, second: ObjId, r2: u8) -> *mut HeapContents {
+        Self::encode_two_inner(first, r1, second, r2, true)
+    }
+
+    #[inline]
+    fn encode_two_inner(first: ObjId, r1: u8, second: ObjId, r2: u8, ranked: bool) -> *mut HeapContents {
+        debug_assert!(first.0 <= CONTENTS_MAX_PACKED_ID && second.0 <= CONTENTS_MAX_PACKED_ID);
         std::ptr::without_provenance_mut(
-            ((second.0 as usize) << 33) | ((first.0 as usize) << 2) | CONTENTS_TAG_TWO,
+            (usize::from(ranked) << 62)
+                | (((r2 & 3) as usize) << 60)
+                | (((r1 & 3) as usize) << 58)
+                | ((second.0 as usize) << 30)
+                | ((first.0 as usize) << 2)
+                | CONTENTS_TAG_TWO,
         )
+    }
+
+    #[inline]
+    fn decode_one(addr: usize) -> (ObjId, u8, bool) {
+        let id = ObjId((addr >> 2) as u32);
+        let rank = ((addr >> 34) & 3) as u8;
+        let ranked = ((addr >> 36) & 1) != 0;
+        (id, rank, ranked)
+    }
+
+    #[inline]
+    fn decode_two(addr: usize) -> (ObjId, u8, ObjId, u8, bool) {
+        let first = ObjId(((addr >> 2) & (CONTENTS_MAX_PACKED_ID as usize)) as u32);
+        let second = ObjId(((addr >> 30) & (CONTENTS_MAX_PACKED_ID as usize)) as u32);
+        let r1 = ((addr >> 58) & 3) as u8;
+        let r2 = ((addr >> 60) & 3) as u8;
+        let ranked = ((addr >> 62) & 1) != 0;
+        (first, r1, second, r2, ranked)
     }
 
     #[inline]
@@ -780,14 +886,34 @@ impl ObjContents {
                 items: [ObjId((addr >> 2) as u32), ObjId(0)],
                 len: 1,
             },
-            CONTENTS_TAG_TWO => ContentsView::Inline {
-                items: [
-                    ObjId(((addr >> 2) & (CONTENTS_MAX_PACKED_ID as usize)) as u32),
-                    ObjId((addr >> 33) as u32),
-                ],
-                len: 2,
-            },
+            CONTENTS_TAG_TWO => {
+                let (first, _, second, _, _) = Self::decode_two(addr);
+                ContentsView::Inline { items: [first, second], len: 2 }
+            }
             _ => ContentsView::Heap(unsafe { &*self.raw }),
+        }
+    }
+
+    /// True if this container tracks 4-rank metadata (empty containers are vacuously ranked).
+    #[inline]
+    pub fn is_ranked(&self) -> bool {
+        let addr = self.raw.addr();
+        if addr == 0 {
+            return true;
+        }
+        match addr & CONTENTS_TAG_MASK {
+            CONTENTS_TAG_ONE => ((addr >> 36) & 1) != 0,
+            CONTENTS_TAG_TWO => ((addr >> 62) & 1) != 0,
+            _ => unsafe { (*self.raw).ranked },
+        }
+    }
+
+    /// Rebuild an unranked container (e.g. restored from a snapshot) with exact per-item ranks.
+    pub fn rebuild_ranked(&mut self, items: &[ObjId], ranks: &[u8]) {
+        debug_assert_eq!(items.len(), ranks.len());
+        *self = ObjContents::default();
+        for (&id, &rank) in items.iter().zip(ranks.iter()) {
+            self.push_ranked(id, rank);
         }
     }
 
@@ -795,7 +921,10 @@ impl ObjContents {
     pub fn len(&self) -> usize {
         match self.view() {
             ContentsView::Inline { len, .. } => len as usize,
-            ContentsView::Heap(h) => h.items.len() - h.large.as_ref().map_or(0, |l| l.tombstones),
+            ContentsView::Heap(h) => match &h.large {
+                None => h.items.len(),
+                Some(l) => l.positions.len(),
+            },
         }
     }
 
@@ -808,7 +937,9 @@ impl ObjContents {
             ContentsView::Heap(h) => std::mem::size_of::<HeapContents>()
                 + h.items.capacity() * std::mem::size_of::<ObjId>()
                 + h.large.as_ref().map_or(0, |l| {
-                    std::mem::size_of::<LargeContents>() + l.positions.capacity() * 10
+                    std::mem::size_of::<LargeContents>()
+                        + l.buckets.iter().map(|b| b.capacity() * std::mem::size_of::<ObjId>()).sum::<usize>()
+                        + l.positions.capacity() * 12
                 }),
         }
     }
@@ -818,11 +949,20 @@ impl ObjContents {
         match self.view() {
             ContentsView::Inline { items, len } => ObjContentsIter {
                 inner: ObjContentsIterInner::Inline { items, idx: 0, len },
-                has_tombstones: false,
             },
-            ContentsView::Heap(h) => ObjContentsIter {
-                inner: ObjContentsIterInner::Slice(h.items.iter()),
-                has_tombstones: h.large.as_ref().is_some_and(|l| l.tombstones != 0),
+            ContentsView::Heap(h) => match &h.large {
+                None => ObjContentsIter {
+                    inner: ObjContentsIterInner::Slice(h.items.iter()),
+                },
+                Some(l) => ObjContentsIter {
+                    inner: ObjContentsIterInner::Buckets {
+                        buckets: &l.buckets,
+                        tombstones: l.tombstones,
+                        bucket_idx: 0,
+                        iter: l.buckets[0].iter(),
+                        remaining: l.positions.len(),
+                    },
+                },
             },
         }
     }
@@ -839,6 +979,7 @@ impl ObjContents {
     }
 
     pub fn push(&mut self, id: ObjId) {
+        debug_assert_ne!(id, CONTENTS_TOMBSTONE);
         let addr = self.raw.addr();
         if addr == 0 {
             self.raw = Self::encode_one(id);
@@ -846,30 +987,103 @@ impl ObjContents {
         }
         match addr & CONTENTS_TAG_MASK {
             CONTENTS_TAG_ONE => {
-                let first = ObjId((addr >> 2) as u32);
+                let (first, _, _) = Self::decode_one(addr);
                 if first.0 <= CONTENTS_MAX_PACKED_ID && id.0 <= CONTENTS_MAX_PACKED_ID {
                     self.raw = Self::encode_two(first, id);
                 } else {
                     let mut items = Vec::with_capacity(4);
                     items.push(first);
                     items.push(id);
-                    self.raw = Box::into_raw(Box::new(HeapContents { items, large: None }));
+                    self.raw = Box::into_raw(Box::new(HeapContents {
+                        items,
+                        counts: [0; 4],
+                        ranked: false,
+                        large: None,
+                    }));
                 }
             }
             CONTENTS_TAG_TWO => {
-                let first = ObjId(((addr >> 2) & (CONTENTS_MAX_PACKED_ID as usize)) as u32);
-                let second = ObjId((addr >> 33) as u32);
+                let (first, _, second, _, _) = Self::decode_two(addr);
                 let mut items = Vec::with_capacity(4);
                 items.push(first);
                 items.push(second);
                 items.push(id);
-                self.raw = Box::into_raw(Box::new(HeapContents { items, large: None }));
+                self.raw = Box::into_raw(Box::new(HeapContents {
+                    items,
+                    counts: [0; 4],
+                    ranked: false,
+                    large: None,
+                }));
             }
             _ => unsafe { (*self.raw).push(id) },
         }
     }
 
+    /// Inserts `id` at the tail of its BYOND rank bucket (`0 = owned Turf`,
+    /// `1 = owned Obj/Movable`, `2 = owned Mob`, `3 = overlapping wide movable`).
+    /// Strictly O(1) on `LargeContents` (>= 64 items) and zero-scan on small `HeapContents`.
+    pub fn push_ranked(&mut self, id: ObjId, rank: u8) {
+        debug_assert_ne!(id, CONTENTS_TOMBSTONE);
+        debug_assert!(rank < 4);
+        let rank = rank.min(3);
+        let addr = self.raw.addr();
+        if addr == 0 {
+            self.raw = Self::encode_one_ranked(id, rank);
+            return;
+        }
+        match addr & CONTENTS_TAG_MASK {
+            CONTENTS_TAG_ONE => {
+                let (first, r1, ranked) = Self::decode_one(addr);
+                if first == id {
+                    return;
+                }
+                let r1 = if ranked { r1 } else { 3 };
+                let (a, ra, b, rb) = if rank < r1 { (id, rank, first, r1) } else { (first, r1, id, rank) };
+                if a.0 <= CONTENTS_MAX_PACKED_ID && b.0 <= CONTENTS_MAX_PACKED_ID {
+                    self.raw = Self::encode_two_ranked(a, ra, b, rb);
+                } else {
+                    let mut items = Vec::with_capacity(4);
+                    items.push(a);
+                    items.push(b);
+                    let mut counts = [0u8; 4];
+                    counts[ra as usize] += 1;
+                    counts[rb as usize] += 1;
+                    self.raw = Box::into_raw(Box::new(HeapContents {
+                        items,
+                        counts,
+                        ranked: true,
+                        large: None,
+                    }));
+                }
+            }
+            CONTENTS_TAG_TWO => {
+                let (first, r1, second, r2, ranked) = Self::decode_two(addr);
+                if first == id || second == id {
+                    return;
+                }
+                let (r1, r2) = if ranked { (r1, r2) } else { (3, 3) };
+                let mut counts = [0u8; 4];
+                counts[r1 as usize] += 1;
+                counts[r2 as usize] += 1;
+                let mut items = Vec::with_capacity(4);
+                items.push(first);
+                items.push(second);
+                let ins: usize = counts[..=rank as usize].iter().map(|&c| c as usize).sum();
+                items.insert(ins, id);
+                counts[rank as usize] += 1;
+                self.raw = Box::into_raw(Box::new(HeapContents {
+                    items,
+                    counts,
+                    ranked: true,
+                    large: None,
+                }));
+            }
+            _ => unsafe { (*self.raw).push_ranked(id, rank) },
+        }
+    }
+
     /// Adds `id` in front of the last `n` live items in place.
+    #[allow(dead_code)]
     pub fn push_before(&mut self, id: ObjId, n: usize) {
         debug_assert_ne!(id, CONTENTS_TOMBSTONE);
         if n == 0 {
@@ -882,7 +1096,7 @@ impl ObjContents {
         }
         match addr & CONTENTS_TAG_MASK {
             CONTENTS_TAG_ONE => {
-                let first = ObjId((addr >> 2) as u32);
+                let (first, _, _) = Self::decode_one(addr);
                 if first == id {
                     return;
                 }
@@ -892,12 +1106,16 @@ impl ObjContents {
                     let mut items = Vec::with_capacity(4);
                     items.push(id);
                     items.push(first);
-                    self.raw = Box::into_raw(Box::new(HeapContents { items, large: None }));
+                    self.raw = Box::into_raw(Box::new(HeapContents {
+                        items,
+                        counts: [0; 4],
+                        ranked: false,
+                        large: None,
+                    }));
                 }
             }
             CONTENTS_TAG_TWO => {
-                let first = ObjId(((addr >> 2) & (CONTENTS_MAX_PACKED_ID as usize)) as u32);
-                let second = ObjId((addr >> 33) as u32);
+                let (first, _, second, _, _) = Self::decode_two(addr);
                 if first == id || second == id {
                     return;
                 }
@@ -911,19 +1129,41 @@ impl ObjContents {
                     items.push(first);
                     items.push(second);
                 }
-                self.raw = Box::into_raw(Box::new(HeapContents { items, large: None }));
+                self.raw = Box::into_raw(Box::new(HeapContents {
+                    items,
+                    counts: [0; 4],
+                    ranked: false,
+                    large: None,
+                }));
             }
             _ => unsafe { (*self.raw).push_before(id, n) },
         }
     }
 
     /// How many items at the end match.
+    #[allow(dead_code)]
     pub fn count_last(&self, matches: impl Fn(ObjId) -> bool) -> usize {
         match self.view() {
             ContentsView::Inline { items, len } => items[..len as usize].iter().rev().take_while(|&&id| matches(id)).count(),
-            ContentsView::Heap(h) => {
-                h.items.iter().rev().filter(|&&id| id != CONTENTS_TOMBSTONE).take_while(|&&id| matches(id)).count()
-            }
+            ContentsView::Heap(h) => match &h.large {
+                None => h.items.iter().rev().take_while(|&&id| matches(id)).count(),
+                Some(l) => {
+                    let mut count = 0usize;
+                    for r in (0..4).rev() {
+                        for &id in l.buckets[r].iter().rev() {
+                            if id == CONTENTS_TOMBSTONE {
+                                continue;
+                            }
+                            if matches(id) {
+                                count += 1;
+                            } else {
+                                return count;
+                            }
+                        }
+                    }
+                    count
+                }
+            },
         }
     }
 
@@ -942,13 +1182,12 @@ impl ObjContents {
                 }
             }
             CONTENTS_TAG_TWO => {
-                let first = ObjId(((addr >> 2) & (CONTENTS_MAX_PACKED_ID as usize)) as u32);
-                let second = ObjId((addr >> 33) as u32);
+                let (first, r1, second, r2, ranked) = Self::decode_two(addr);
                 if first == id {
-                    self.raw = Self::encode_one(second);
+                    self.raw = Self::encode_one_inner(second, r2, ranked);
                     true
                 } else if second == id {
-                    self.raw = Self::encode_one(first);
+                    self.raw = Self::encode_one_inner(first, r1, ranked);
                     true
                 } else {
                     false
@@ -972,13 +1211,19 @@ impl ObjContents {
     pub fn extend_into(&self, out: &mut Vec<ObjId>) {
         match self.view() {
             ContentsView::Inline { items, len } => out.extend_from_slice(&items[..len as usize]),
-            ContentsView::Heap(h) => {
-                if h.large.as_ref().is_some_and(|l| l.tombstones != 0) {
-                    out.extend(h.items.iter().copied().filter(|&c| c != CONTENTS_TOMBSTONE));
-                } else {
-                    out.extend_from_slice(&h.items);
+            ContentsView::Heap(h) => match &h.large {
+                None => out.extend_from_slice(&h.items),
+                Some(l) => {
+                    out.reserve(l.positions.len());
+                    for r in 0..4 {
+                        if l.tombstones[r] == 0 {
+                            out.extend_from_slice(&l.buckets[r]);
+                        } else {
+                            out.extend(l.buckets[r].iter().copied().filter(|&c| c != CONTENTS_TOMBSTONE));
+                        }
+                    }
                 }
-            }
+            },
         }
     }
 
@@ -989,60 +1234,136 @@ impl ObjContents {
     }
 
     #[inline]
-    pub fn nth(&self, idx: usize) -> Option<ObjId> {
+    pub fn nth(&self, mut idx: usize) -> Option<ObjId> {
         match self.view() {
             ContentsView::Inline { items, len } => items[..len as usize].get(idx).copied(),
-            ContentsView::Heap(h) => {
-                if h.large.as_ref().is_some_and(|l| l.tombstones != 0) {
-                    self.iter().nth(idx)
-                } else {
-                    h.items.get(idx).copied()
+            ContentsView::Heap(h) => match &h.large {
+                None => h.items.get(idx).copied(),
+                Some(l) => {
+                    for r in 0..4 {
+                        let live = l.buckets[r].len() - l.tombstones[r] as usize;
+                        if idx < live {
+                            return if l.tombstones[r] == 0 {
+                                l.buckets[r].get(idx).copied()
+                            } else {
+                                l.buckets[r].iter().copied().filter(|&id| id != CONTENTS_TOMBSTONE).nth(idx)
+                            };
+                        }
+                        idx -= live;
+                    }
+                    None
                 }
-            }
+            },
         }
     }
 }
 
 impl HeapContents {
+    fn promote_to_large(&mut self) {
+        let mut positions = HashMap::with_capacity_and_hasher(self.items.len(), Default::default());
+        let mut buckets: [Vec<ObjId>; 4] = Default::default();
+        if self.ranked {
+            let mut offset = 0usize;
+            for rk in 0..4 {
+                let n = self.counts[rk] as usize;
+                if n > 0 {
+                    let slice = &self.items[offset..offset + n];
+                    buckets[rk].extend_from_slice(slice);
+                    for (pos, &item) in slice.iter().enumerate() {
+                        positions.insert(item, (rk as u8, pos as u32));
+                    }
+                    offset += n;
+                }
+            }
+            self.items = Vec::new();
+            self.counts = [0; 4];
+        } else {
+            let items = std::mem::take(&mut self.items);
+            for (pos, &item) in items.iter().enumerate() {
+                positions.insert(item, (3, pos as u32));
+            }
+            buckets[3] = items;
+        }
+        self.large = Some(Box::new(LargeContents {
+            buckets,
+            tombstones: [0; 4],
+            positions,
+        }));
+    }
+
     pub fn push(&mut self, id: ObjId) {
         debug_assert_ne!(id, CONTENTS_TOMBSTONE);
         if let Some(l) = &mut self.large {
             if l.positions.contains_key(&id) {
                 return;
             }
-            let idx = self.items.len() as u32;
-            self.items.push(id);
-            l.positions.insert(id, idx);
+            let idx = l.buckets[3].len() as u32;
+            l.buckets[3].push(id);
+            l.positions.insert(id, (3, idx));
             return;
         }
         self.items.push(id);
+        if self.ranked {
+            self.counts[3] += 1;
+        }
         if self.items.len() >= CONTENTS_LARGE_THRESHOLD {
-            let mut positions = HashMap::with_capacity_and_hasher(self.items.len(), Default::default());
-            for (idx, &item) in self.items.iter().enumerate() {
-                positions.insert(item, idx as u32);
-            }
-            self.large = Some(Box::new(LargeContents { positions, tombstones: 0 }));
+            self.promote_to_large();
         }
     }
 
-    pub fn push_before(&mut self, id: ObjId, n: usize) {
+    pub fn push_ranked(&mut self, id: ObjId, rank: u8) {
         debug_assert_ne!(id, CONTENTS_TOMBSTONE);
+        let r = rank as usize;
         if let Some(l) = &mut self.large {
             if l.positions.contains_key(&id) {
                 return;
             }
-            let mut ins = self.items.len();
+            let idx = l.buckets[r].len() as u32;
+            l.buckets[r].push(id);
+            l.positions.insert(id, (rank, idx));
+            return;
+        }
+        if self.items.contains(&id) {
+            return;
+        }
+        let ins: usize = self.counts[..=r].iter().map(|&c| c as usize).sum();
+        self.items.insert(ins, id);
+        self.counts[r] += 1;
+        if self.items.len() >= CONTENTS_LARGE_THRESHOLD {
+            self.promote_to_large();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn push_before(&mut self, id: ObjId, n: usize) {
+        debug_assert_ne!(id, CONTENTS_TOMBSTONE);
+        self.ranked = false;
+        self.counts = [0; 4];
+        if let Some(l) = &mut self.large {
+            if l.positions.contains_key(&id) {
+                return;
+            }
             let mut rem = n;
-            while rem > 0 && ins > 0 {
-                ins -= 1;
-                if self.items[ins] != CONTENTS_TOMBSTONE {
-                    rem -= 1;
+            let mut target_r = 3usize;
+            let mut ins = l.buckets[3].len();
+            'find: for r in (0..4).rev() {
+                let bucket = &l.buckets[r];
+                target_r = r;
+                ins = bucket.len();
+                while rem > 0 && ins > 0 {
+                    ins -= 1;
+                    if bucket[ins] != CONTENTS_TOMBSTONE {
+                        rem -= 1;
+                    }
+                }
+                if rem == 0 {
+                    break 'find;
                 }
             }
-            self.items.insert(ins, id);
-            for (offset, &item) in self.items[ins..].iter().enumerate() {
+            l.buckets[target_r].insert(ins, id);
+            for (offset, &item) in l.buckets[target_r][ins..].iter().enumerate() {
                 if item != CONTENTS_TOMBSTONE {
-                    l.positions.insert(item, (ins + offset) as u32);
+                    l.positions.insert(item, (target_r as u8, (ins + offset) as u32));
                 }
             }
             return;
@@ -1053,11 +1374,7 @@ impl HeapContents {
         let ins = self.items.len().saturating_sub(n);
         self.items.insert(ins, id);
         if self.items.len() >= CONTENTS_LARGE_THRESHOLD {
-            let mut positions = HashMap::with_capacity_and_hasher(self.items.len(), Default::default());
-            for (idx, &item) in self.items.iter().enumerate() {
-                positions.insert(item, idx as u32);
-            }
-            self.large = Some(Box::new(LargeContents { positions, tombstones: 0 }));
+            self.promote_to_large();
         }
     }
 
@@ -1065,45 +1382,69 @@ impl HeapContents {
         let Some(l) = &mut self.large else {
             if let Some(pos) = self.items.iter().position(|&c| c == id) {
                 self.items.remove(pos);
+                if self.ranked {
+                    let mut acc = 0usize;
+                    for c in &mut self.counts {
+                        acc += *c as usize;
+                        if pos < acc {
+                            *c -= 1;
+                            break;
+                        }
+                    }
+                }
                 return true;
             }
             return false;
         };
-        let Some(pos) = l.positions.remove(&id) else {
+        let Some((rk, pos)) = l.positions.remove(&id) else {
             return false;
         };
-        self.items[pos as usize] = CONTENTS_TOMBSTONE;
-        l.tombstones += 1;
-        if l.tombstones * 2 > self.items.len() {
-            self.compact();
+        let r = rk as usize;
+        l.buckets[r][pos as usize] = CONTENTS_TOMBSTONE;
+        l.tombstones[r] += 1;
+        if l.positions.len() < CONTENTS_LARGE_THRESHOLD / 2 {
+            self.demote_from_large();
+        } else if (l.tombstones[r] as usize) * 2 > l.buckets[r].len() && l.buckets[r].len() >= 16 {
+            l.compact_bucket(r);
         }
         true
     }
 
-    fn compact(&mut self) {
-        self.items.retain(|&c| c != CONTENTS_TOMBSTONE);
-        if self.items.len() < CONTENTS_LARGE_THRESHOLD / 2 {
-            self.large = None;
-            return;
-        }
-        if let Some(l) = &mut self.large {
-            l.positions.clear();
-            for (idx, &item) in self.items.iter().enumerate() {
-                l.positions.insert(item, idx as u32);
+    fn demote_from_large(&mut self) {
+        let Some(l) = self.large.take() else { return };
+        let live = l.positions.len();
+        let mut items = Vec::with_capacity(live);
+        let mut counts = [0u8; 4];
+        for rk in 0..4 {
+            let before = items.len();
+            if l.tombstones[rk] == 0 {
+                items.extend_from_slice(&l.buckets[rk]);
+            } else {
+                items.extend(l.buckets[rk].iter().copied().filter(|&c| c != CONTENTS_TOMBSTONE));
             }
-            l.tombstones = 0;
+            if self.ranked {
+                counts[rk] = (items.len() - before) as u8;
+            }
         }
+        self.items = items;
+        self.counts = counts;
     }
 }
 
 enum ObjContentsIterInner<'a> {
     Inline { items: [ObjId; 2], idx: u8, len: u8 },
     Slice(std::slice::Iter<'a, ObjId>),
+    Buckets {
+        buckets: &'a [Vec<ObjId>; 4],
+        tombstones: [u32; 4],
+        bucket_idx: u8,
+        iter: std::slice::Iter<'a, ObjId>,
+        remaining: usize,
+    },
 }
 
 pub struct ObjContentsIter<'a> {
     inner: ObjContentsIterInner<'a>,
-    has_tombstones: bool,
 }
 
 impl Iterator for ObjContentsIter<'_> {
@@ -1121,16 +1462,32 @@ impl Iterator for ObjContentsIter<'_> {
                     None
                 }
             }
-            ObjContentsIterInner::Slice(inner) => {
-                if !self.has_tombstones {
-                    return inner.next().copied();
+            ObjContentsIterInner::Slice(inner) => inner.next().copied(),
+            ObjContentsIterInner::Buckets { buckets, tombstones, bucket_idx, iter, remaining } => {
+                if *remaining == 0 {
+                    return None;
                 }
-                for &id in inner.by_ref() {
-                    if id != CONTENTS_TOMBSTONE {
-                        return Some(id);
+                loop {
+                    if tombstones[*bucket_idx as usize] == 0 {
+                        if let Some(&id) = iter.next() {
+                            *remaining -= 1;
+                            return Some(id);
+                        }
+                    } else {
+                        for &id in iter.by_ref() {
+                            if id != CONTENTS_TOMBSTONE {
+                                *remaining -= 1;
+                                return Some(id);
+                            }
+                        }
                     }
+                    *bucket_idx += 1;
+                    if *bucket_idx >= 4 {
+                        *remaining = 0;
+                        return None;
+                    }
+                    *iter = buckets[*bucket_idx as usize].iter();
                 }
-                None
             }
         }
     }
@@ -1144,8 +1501,9 @@ impl Iterator for ObjContentsIter<'_> {
             }
             ObjContentsIterInner::Slice(inner) => {
                 let len = inner.len();
-                if self.has_tombstones { (0, Some(len)) } else { (len, Some(len)) }
+                (len, Some(len))
             }
+            ObjContentsIterInner::Buckets { remaining, .. } => (*remaining, Some(*remaining)),
         }
     }
 }
@@ -1787,6 +2145,15 @@ pub struct Vm {
     pub(crate) ty_generator: Option<NodeIndex>,
     pub(crate) ty_database: Option<NodeIndex>,
     pub(crate) ty_regex: Option<NodeIndex>,
+    #[allow(dead_code)]
+    pub(crate) ty_sound: Option<NodeIndex>,
+    /// True if any user type defines `operator""` (computed once at boot and updated on hot-reload).
+    #[allow(dead_code)]
+    pub(crate) any_op_stringify: bool,
+    /// Re-entrancy guard for recursive container `del()` of movable contents.
+    pub(crate) del_in_progress: HashSet<ObjId>,
+    /// Reverse membership from datum `ObjId` keys to live `/alist`s for `del()` key pruning.
+    pub(crate) alist_ref_keys: HashMap<ObjId, Vec<std::rc::Weak<ListCell>>>,
     /// Stable IDs index this paged table; deleting the last live object on a
     /// 4096-slot page immediately frees that page while keeping never-reused IDs.
     pub objs: ObjTable,
@@ -2056,6 +2423,7 @@ impl Drop for Vm {
         let tasks = std::mem::take(&mut self.tasks);
         drop(tasks);
         self.ext.sf.io_flush_all_on_drop();
+        release_text_refs_on_vm_drop();
     }
 }
 
@@ -2270,6 +2638,51 @@ const REF_PROC_END: u32 = 0x2700_0000;
 const REF_FILE_BASE: u32 = 0x2700_0000;
 const REF_ICON_BASE: u32 = 0x2800_0000;
 const REF_ICON_END: u32 = 0x3000_0000;
+const REF_TEXT_BASE: u32 = 0x6000_0000;
+const REF_TEXT_END: u32 = 0x6800_0000;
+
+thread_local! {
+    static LIVE_VM_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEXT_REFS: std::cell::RefCell<TextRefTable> = Default::default();
+}
+
+#[derive(Default)]
+struct TextRefTable {
+    to_id: HashMap<Rc<str>, u32>,
+    by_id: Vec<Rc<str>>,
+}
+
+impl TextRefTable {
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.to_id.get(s) {
+            return id;
+        }
+        let id = self.by_id.len() as u32;
+        let rc: Rc<str> = Rc::from(s);
+        self.to_id.insert(rc.clone(), id);
+        self.by_id.push(rc);
+        id
+    }
+
+    fn get(&self, id: u32) -> Option<&Rc<str>> {
+        self.by_id.get(id as usize)
+    }
+}
+
+pub(crate) fn register_vm_for_text_refs() {
+    LIVE_VM_COUNT.with(|n| n.set(n.get() + 1));
+}
+
+fn release_text_refs_on_vm_drop() {
+    let rem = LIVE_VM_COUNT.with(|n| {
+        let v = n.get().saturating_sub(1);
+        n.set(v);
+        v
+    });
+    if rem == 0 {
+        TEXT_REFS.with_borrow_mut(|t| *t = TextRefTable::default());
+    }
+}
 
 /// Interns unique DM values (resources, proc refs) to compact hex ref suffixes
 /// matching BYOND's disjoint `ref()` / `\ref[]` type ranges.
@@ -2330,14 +2743,11 @@ pub fn num_ref_string(n: f32) -> String {
     format!("[0x6a{:08x}]", n.to_bits())
 }
 
-/// `ref("text")`: BYOND gives every distinct string its own reference
-/// (`0x60..0x67` range so it never overlaps `0x6a` number refs).
+/// `ref("text")` / `"\ref[str]"`: BYOND gives every distinct string its own
+/// locateable reference (`0x60..0x67` range so it never overlaps `0x6a` number refs).
 pub fn text_ref_string(s: &str) -> String {
-    let mut h: u32 = 0x811c9dc5;
-    for b in s.bytes() {
-        h = (h ^ b as u32).wrapping_mul(0x01000193);
-    }
-    format!("[0x6{:07x}]", h & 0x07ff_ffff)
+    let id = TEXT_REFS.with_borrow_mut(|t| t.intern(s));
+    format!("[0x{:x}]", REF_TEXT_BASE + id)
 }
 
 /// Parses the 8-digit hex payload of an extended (`>= REF_OBJ_LIMIT`) object or
@@ -2458,6 +2868,9 @@ impl Vm {
         if (REF_ICON_BASE..REF_ICON_END).contains(&raw) {
             let id = ObjId(raw - REF_ICON_BASE);
             return self.obj(id).map(|_| Value::Icon(id));
+        }
+        if (REF_TEXT_BASE..REF_TEXT_END).contains(&raw) {
+            return TEXT_REFS.with_borrow(|t| t.get(raw - REF_TEXT_BASE).map(|s| Value::str(s)));
         }
         None
     }
@@ -2653,10 +3066,12 @@ mod var_store_tests {
         match h.view() {
             ContentsView::Heap(heap) => {
                 let large = heap.large.as_ref().expect("upgraded to LargeContents");
-                assert_eq!(large.tombstones, 0);
+                assert_eq!(large.total_tombstones(), 0);
                 assert_eq!(large.positions.len(), CONTENTS_LARGE_THRESHOLD);
-                for (idx, &item) in heap.items.iter().enumerate() {
-                    assert_eq!(large.positions.get(&item), Some(&(idx as u32)));
+                for (r, bucket) in large.buckets.iter().enumerate() {
+                    for (idx, &item) in bucket.iter().enumerate() {
+                        assert_eq!(large.positions.get(&item), Some(&(r as u8, idx as u32)));
+                    }
                 }
             }
             _ => panic!("expected HeapContents"),
@@ -2669,7 +3084,7 @@ mod var_store_tests {
             expected.retain(|&x| x != victim);
         }
         let tombstones_before = match h.view() {
-            ContentsView::Heap(heap) => heap.large.as_ref().unwrap().tombstones,
+            ContentsView::Heap(heap) => heap.large.as_ref().unwrap().total_tombstones(),
             _ => unreachable!(),
         };
         assert_eq!(tombstones_before, 4);
@@ -2687,11 +3102,13 @@ mod var_store_tests {
         match h.view() {
             ContentsView::Heap(heap) => {
                 let large = heap.large.as_ref().unwrap();
-                assert_eq!(large.tombstones, tombstones_before, "push_before must not leak tombstones");
+                assert_eq!(large.total_tombstones(), tombstones_before, "push_before must not leak tombstones");
                 assert_eq!(large.positions.len(), expected.len());
-                for (idx, &item) in heap.items.iter().enumerate() {
-                    if item != CONTENTS_TOMBSTONE {
-                        assert_eq!(large.positions.get(&item), Some(&(idx as u32)));
+                for (r, bucket) in large.buckets.iter().enumerate() {
+                    for (idx, &item) in bucket.iter().enumerate() {
+                        if item != CONTENTS_TOMBSTONE {
+                            assert_eq!(large.positions.get(&item), Some(&(r as u8, idx as u32)));
+                        }
                     }
                 }
             }
@@ -2702,6 +3119,150 @@ mod var_store_tests {
             assert!(h.remove(id));
         }
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn obj_contents_four_rank_segmented_order_compaction_and_demotion() {
+        // Inline 0 -> 1 -> 2 -> Small Heap -> Large 4-bucket -> tombstone compact -> demote -> empty.
+        let mut c = ObjContents::default();
+        assert!(c.is_ranked());
+        // Insert out of rank order across inline states.
+        c.push_ranked(ObjId(30), 3);
+        assert_eq!(c.approx_bytes(), 0);
+        assert!(c.is_ranked());
+        c.push_ranked(ObjId(10), 1);
+        assert_eq!(c.approx_bytes(), 0);
+        assert_eq!(c.to_vec(), [ObjId(10), ObjId(30)]);
+        // Dedup on inline TWO.
+        c.push_ranked(ObjId(10), 1);
+        assert_eq!(c.to_vec(), [ObjId(10), ObjId(30)]);
+        // Remove preserves rank on demotion TWO -> ONE.
+        assert!(c.remove(ObjId(10)));
+        assert_eq!(c.approx_bytes(), 0);
+        assert!(c.is_ranked());
+        c.push_ranked(ObjId(20), 2);
+        assert_eq!(c.to_vec(), [ObjId(20), ObjId(30)]);
+        // Transition to small HeapContents with all 4 ranks interleaved.
+        c.push_ranked(ObjId(1), 0);
+        c.push_ranked(ObjId(11), 1);
+        c.push_ranked(ObjId(2), 0);
+        c.push_ranked(ObjId(21), 2);
+        c.push_ranked(ObjId(31), 3);
+        c.push_ranked(ObjId(12), 1);
+        assert_eq!(
+            c.to_vec(),
+            [ObjId(1), ObjId(2), ObjId(11), ObjId(12), ObjId(20), ObjId(21), ObjId(30), ObjId(31)]
+        );
+        assert!(c.is_ranked());
+
+        // Grow past 64 items with 200 rank-2 mobs, then push rank-1 objs in O(1).
+        let mut model: [Vec<ObjId>; 4] = [
+            vec![ObjId(1), ObjId(2)],
+            vec![ObjId(11), ObjId(12)],
+            vec![ObjId(20), ObjId(21)],
+            vec![ObjId(30), ObjId(31)],
+        ];
+        for i in 0..200u32 {
+            let id = ObjId(1000 + i);
+            c.push_ranked(id, 2);
+            model[2].push(id);
+        }
+        assert!(matches!(c.view(), ContentsView::Heap(h) if h.large.is_some()));
+        for i in 0..40u32 {
+            let id = ObjId(2000 + i);
+            c.push_ranked(id, 1);
+            model[1].push(id);
+            let wide = ObjId(3000 + i);
+            c.push_ranked(wide, 3);
+            model[3].push(wide);
+            let turf = ObjId(4000 + i);
+            c.push_ranked(turf, 0);
+            model[0].push(turf);
+        }
+        let expected: Vec<ObjId> = model.iter().flat_map(|b| b.iter().copied()).collect();
+        assert_eq!(c.len(), expected.len());
+        assert_eq!(c.to_vec(), expected);
+        assert_eq!(c.iter().size_hint(), (expected.len(), Some(expected.len())));
+        for idx in [0, 1, 41, 42, 83, 84, 285, expected.len() - 1] {
+            assert_eq!(c.nth(idx), Some(expected[idx]), "nth({idx})");
+        }
+        assert_eq!(c.nth(expected.len()), None);
+
+        // Trigger per-bucket compaction on bucket 1 while staying LargeContents.
+        for i in 0..35u32 {
+            let id = ObjId(2000 + i);
+            assert!(c.remove(id));
+            model[1].retain(|&x| x != id);
+        }
+        let expected_after: Vec<ObjId> = model.iter().flat_map(|b| b.iter().copied()).collect();
+        assert_eq!(c.len(), expected_after.len());
+        assert_eq!(c.to_vec(), expected_after);
+        assert_eq!(c.iter().collect::<Vec<_>>(), expected_after);
+        match c.view() {
+            ContentsView::Heap(h) => {
+                let l = h.large.as_ref().unwrap();
+                assert!(
+                    l.buckets[1].len() < 16 && l.tombstones[1] as usize * 2 <= l.buckets[1].len(),
+                    "bucket 1 should have compacted in place (len={}, tombstones={})",
+                    l.buckets[1].len(),
+                    l.tombstones[1],
+                );
+                for (r, bucket) in l.buckets.iter().enumerate() {
+                    for (pos, &item) in bucket.iter().enumerate() {
+                        if item != CONTENTS_TOMBSTONE {
+                            assert_eq!(l.positions.get(&item), Some(&(r as u8, pos as u32)));
+                        }
+                    }
+                }
+            }
+            _ => panic!("expected LargeContents"),
+        }
+
+        // Remove down below demotion threshold (<32), verify rank counts stay accurate.
+        for &id in &expected_after[..expected_after.len() - 10] {
+            assert!(c.remove(id));
+        }
+        assert!(matches!(c.view(), ContentsView::Heap(h) if h.large.is_none() && h.ranked));
+        let tail = expected_after[expected_after.len() - 10..].to_vec();
+        assert_eq!(c.to_vec(), tail);
+        // Push a rank-0 item after demotion: must land before remaining rank-3 items!
+        c.push_ranked(ObjId(9999), 0);
+        let mut expected_tail = vec![ObjId(9999)];
+        expected_tail.extend_from_slice(&tail);
+        assert_eq!(c.to_vec(), expected_tail);
+
+        // Unranked snapshot-style container upgraded via rebuild_ranked.
+        let mut unranked = ObjContents::default();
+        for i in 1..=70u32 {
+            unranked.push(ObjId(i));
+        }
+        assert!(!unranked.is_ranked());
+        let snap_items = unranked.to_vec();
+        let snap_ranks: Vec<u8> = snap_items.iter().map(|id| (id.0 % 4) as u8).collect();
+        unranked.rebuild_ranked(&snap_items, &snap_ranks);
+        assert!(unranked.is_ranked());
+        unranked.push_ranked(ObjId(500), 1);
+        let pos_500 = unranked.to_vec().iter().position(|&x| x == ObjId(500)).unwrap();
+        let first_rank2 = unranked.to_vec().iter().position(|&x| x.0 <= 70 && x.0 % 4 == 2).unwrap();
+        assert!(pos_500 < first_rank2, "rank-1 insert must precede rank-2 items after rebuild_ranked");
+    }
+
+    #[test]
+    fn try_replace_own_sym_hits_existing_and_preserves_missing() {
+        let defaults = Rc::new(TypeDefaults::from_pairs(vec![(Sym(10), Value::Num(1.0))], &mut HashMap::default()));
+        let mut store = VarStore::empty(defaults);
+        // Miss when field is only in TypeDefaults (not own): must return Err(val) without bumping rev.
+        let rev0 = store.rev();
+        let err_v = store.try_replace_own_sym(Sym(10), Value::Num(2.0), false).unwrap_err();
+        assert_eq!(err_v.as_num(), Some(2.0));
+        assert_eq!(store.rev(), rev0);
+        // Materialize in own, then replace in a single lookup.
+        store.insert_sym(Sym(10), Value::Num(5.0));
+        let rev1 = store.rev();
+        let prev = store.try_replace_own_sym(Sym(10), Value::Num(9.0), false).unwrap();
+        assert_eq!(prev.as_num(), Some(5.0));
+        assert_eq!(store.get_sym(Sym(10)).unwrap().as_num(), Some(9.0));
+        assert!(store.rev() > rev1);
     }
 }
 
@@ -2872,7 +3433,16 @@ mod ref_encoding_tests {
         let txt_ref = text_ref_string("hello world");
         assert!(txt_ref.starts_with("[0x6"));
         assert_eq!(parse_ref(&txt_ref), None);
-        assert!(vm.locate_ref(&txt_ref).is_none());
+        assert!(matches!(
+            vm.locate_ref(&txt_ref),
+            Some(Value::Text(t)) if t.as_str() == "hello world"
+        ));
+        assert_eq!(vm.value_ref_string(&Value::str("hello world")), txt_ref);
+        let empty_ref = vm.value_ref_string(&Value::str(""));
+        assert!(matches!(
+            vm.locate_ref(&empty_ref),
+            Some(Value::Text(t)) if t.as_str().is_empty()
+        ));
 
         let list = Value::list(vec![Value::Num(42.0)]);
         let Value::List(list_rc) = &list else { unreachable!() };

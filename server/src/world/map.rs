@@ -41,7 +41,12 @@ fn read_map(path: &Path, strict: bool) -> anyhow::Result<std::sync::Arc<Dmm>> {
     if let Some((_, map)) = MAPS.lock().unwrap().get(&key).filter(|(s, _)| Some(*s) == stamp) {
         return Ok(map.clone());
     }
-    let map = Arc::new(parse_dmm(&std::fs::read_to_string(path)?, strict)?);
+    let bytes = std::fs::read(&path)?;
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => e.into_bytes().into_iter().map(char::from).collect(),
+    };
+    let map = Arc::new(parse_dmm(&text, strict)?);
     if let Some(s) = stamp.filter(|_| crate::standby::enabled()) {
         MAPS.lock().unwrap().insert(key, (s, map.clone()));
     }
@@ -977,5 +982,21 @@ abac
             assert!(vm.grid.first_matching(|id| vm.obj(id).is_some_and(|o| o.xyz.2 > 1)).is_none());
             assert!(vm.opacity_rev >= 1);
         }
+    }
+
+    #[test]
+    fn read_map_decodes_latin1_dmm_bytes_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let dmm = dir.path().join("legacy_latin1.dmm");
+        let mut raw = b"\"a\" = (/turf{desc = \"don".to_vec();
+        raw.push(0x92); // Windows-1252 apostrophe
+        raw.extend_from_slice(b"t caf");
+        raw.push(0xe9); // Latin-1 'e-acute'
+        raw.extend_from_slice(b"\"},/area)\n\n(1,1,1) = {\"\na\n\"}\n");
+        std::fs::write(&dmm, &raw).unwrap();
+        let map = read_map(&dmm, true).expect("Latin-1 DMM should decode and parse cleanly");
+        assert_eq!(map.blocks.len(), 1);
+        assert_eq!(map.dict["a"][0].vars[0].0, "desc");
+        assert!(map.dict["a"][0].vars[0].1.contains('\u{00e9}'));
     }
 }

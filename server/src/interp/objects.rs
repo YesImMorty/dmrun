@@ -465,6 +465,9 @@ impl Vm {
                     }
                 } else if chain.iter().any(|v| v.code.is_some() || !v.location.is_builtins()) {
                     self.user_proc_names.insert(sym);
+                    if pname == "operator\"\"" {
+                        self.any_op_stringify = true;
+                    }
                 }
                 self.hot_proc_chains.insert((ty, sym), (pname, chain));
                 self.hot_proc_types.insert(ty);
@@ -845,6 +848,10 @@ impl Vm {
                 b.contents_of().is_some_and(|id| self.obj(id).is_none())
                     || b.vis_contents_of().is_some_and(|id| self.obj(id).is_none())
                     || b.vis_locs_of().is_some_and(|id| self.obj(id).is_none())
+                    || b.vars_of().is_some_and(|id| self.obj(id).is_none())
+                    || b.appearances().is_some_and(|id| self.obj(id).is_none())
+                    || b.verbs_of().is_some_and(|id| self.obj(id).is_none())
+                    || b.savedir_of().is_some_and(|id| self.obj(id).is_none())
             }) {
                 return Value::Null;
             }
@@ -1425,11 +1432,14 @@ impl Vm {
         });
         let kind = self.kind_of_type(ty);
         let mut replace_target = None;
-        if kind == Kind::Turf {
+        if matches!(kind, Kind::Turf | Kind::Atom) {
             if let Some(Value::Ref(old)) = args.first_value() {
                 if self.obj(*old).is_some_and(|o| o.kind == Kind::Turf) {
                     replace_target = Some(*old);
                 }
+            }
+            if replace_target.is_none() {
+                return err("bad loc");
             }
         }
         if let Some(old) = replace_target {
@@ -1507,24 +1517,75 @@ impl Vm {
         self.delete_detaching(id).map(|_| ())
     }
 
+    /// True when calling `sym` (`"Del"` or `"New"`) on a placed `Kind::Turf` of type `ty`
+    /// is guaranteed to be a no-op with no user code, overrides, tracing, or profiling.
+    #[inline]
+    fn is_noop_turf_lifecycle(&mut self, ty: NodeIndex, sym: Sym, pname: &'static str) -> bool {
+        if self.has_type_flag(ty, tflags::IMAGE)
+            || !self.overrides.is_empty()
+            || trace_active()
+            || proc_stats_enabled()
+            || native_stats_enabled()
+            || self.profile.enabled
+            || self.profile.maps_enabled
+        {
+            return false;
+        }
+        match self.resolve_proc_dispatch(ty, sym, pname) {
+            None => true,
+            Some(proc_id) => {
+                self.refresh_entry(proc_id);
+                let e = &self.proc_entries[proc_id as usize];
+                !e.has_code && !e.has_override
+            }
+        }
+    }
+
     /// The map has no holes: a deleted placed turf runs its `Del()` in an isolated task,
     /// is replaced in place by a new `world.turf`, and runs `world.turf/New()` in an isolated task.
     fn delete_placed_turf(&mut self, id: ObjId, usr: Value) -> RtResult<()> {
+        let old_ty = self.obj(id).map(|o| o.ty);
+        let run_del = !self.map_preinit
+            && old_ty.is_some_and(|ty| !self.is_noop_turf_lifecycle(ty, sym::DEL_PROC, "Del"));
+        let new_ty = self.world_turf_type();
+        let run_new = !self.map_preinit
+            && !self.is_noop_turf_lifecycle(new_ty, sym::NEW, "New");
+
+        if !run_del && !run_new {
+            if !self.map_preinit {
+                self.task_count += 1;
+            }
+            if !self.is_placed_turf(id) {
+                return Ok(());
+            }
+            let _roots = crate::gc::TemporaryRoots::new(self);
+            self.gc_push_id_root(id);
+            let fresh = self.instantiate(new_ty)?;
+            self.replace_turf(id, fresh);
+            if !self.map_preinit {
+                self.task_count += 1;
+            }
+            return Ok(());
+        }
+
         let _roots = crate::gc::TemporaryRoots::new(self);
         self.gc_push_id_root(id);
         self.gc_push_expression_root(usr.clone());
         if !self.map_preinit {
-            let old_ty = self.obj(id).map(|o| o.ty);
-            let del_usr = self.live(usr.clone());
-            let del_usr_err = del_usr.clone();
-            let res = self.run_task(move |vm| {
-                vm.call_proc(Value::Ref(id), "Del", Vec::new(), del_usr)
-            });
-            if let Some(Err(e)) = res {
-                if let Some(ty) = self.obj(id).map(|o| o.ty).or(old_ty) {
-                    self.runtime_error(&e, ty, "Del", &Value::Ref(id), &del_usr_err);
-                } else {
-                    self.report(&e);
+            if !run_del {
+                self.task_count += 1;
+            } else {
+                let del_usr = self.live(usr.clone());
+                let del_usr_err = del_usr.clone();
+                let res = self.run_task(move |vm| {
+                    vm.call_proc(Value::Ref(id), "Del", Vec::new(), del_usr)
+                });
+                if let Some(Err(e)) = res {
+                    if let Some(ty) = self.obj(id).map(|o| o.ty).or(old_ty) {
+                        self.runtime_error(&e, ty, "Del", &Value::Ref(id), &del_usr_err);
+                    } else {
+                        self.report(&e);
+                    }
                 }
             }
         }
@@ -1535,24 +1596,33 @@ impl Vm {
         let fresh = self.instantiate(ty)?;
         self.replace_turf(id, fresh);
         if !self.map_preinit {
-            let new_usr = self.live(usr);
-            let new_usr_err = new_usr.clone();
-            let res = self.run_task(move |vm| {
-                vm.call_proc_pos(Value::Ref(id), sym::NEW, "New", &[Value::Ref(id)], new_usr)
-            });
-            if let Some(Err(e)) = res {
-                if let Some(ty) = self.obj(id).map(|o| o.ty) {
-                    self.runtime_error(&e, ty, "New", &Value::Ref(id), &new_usr_err);
-                } else {
-                    self.report(&e);
+            if self.is_noop_turf_lifecycle(ty, sym::NEW, "New") {
+                self.task_count += 1;
+            } else {
+                let new_usr = self.live(usr);
+                let new_usr_err = new_usr.clone();
+                let res = self.run_task(move |vm| {
+                    vm.call_proc_pos(Value::Ref(id), sym::NEW, "New", &[Value::Ref(id)], new_usr)
+                });
+                if let Some(Err(e)) = res {
+                    if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                        self.runtime_error(&e, ty, "New", &Value::Ref(id), &new_usr_err);
+                    } else {
+                        self.report(&e);
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    /// Deletes `id` and returns its contents, which are now nowhere.
+    /// Deletes `id` and returns its remaining detached contents (now nowhere).
+    /// For movable containers (`/obj`, `/mob`, `/atom/movable`), recursively
+    /// deletes owned `contents` in BYOND 516 depth-first order after `src.Del()`.
     pub(crate) fn delete_detaching(&mut self, id: ObjId) -> RtResult<Vec<ObjId>> {
+        if !self.del_in_progress.is_empty() && self.del_in_progress.contains(&id) {
+            return Ok(Vec::new());
+        }
         if let Some(o) = self.obj(id) { o.vars.invalidate_huds(); }
         if crate::replay_visual::recording(){if let Some(pos)=self.coords(id){self.grid.bump_chunk_rev(pos);}}
         if self.obj(id).is_none() {
@@ -1572,7 +1642,10 @@ impl Vm {
         // Del() edits and the relocation/value releases below update the
         // cached reference counts incrementally; deleting the object itself
         // does not require rescanning every other live object.
-        let is_client = self.obj(id).is_some_and(|o| o.kind == Kind::Client);
+        let (is_client, is_movable) = self
+            .obj(id)
+            .map(|o| (o.kind == Kind::Client, o.kind.is_movable()))
+            .unwrap_or((false, false));
         let del_result = self.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null).map(|_| Vec::new());
         if is_client {
             // Also release a closed connection if the override never reached ..().
@@ -1585,8 +1658,124 @@ impl Vm {
         if self.obj(id).is_none() {
             return del_result;
         }
+        let mut child_err: Option<Box<RtError>> = None;
+        if is_movable && self.obj(id).is_some_and(|o| !o.contents.is_empty()) {
+            struct DelGuard(*mut Vm, ObjId);
+            impl Drop for DelGuard {
+                fn drop(&mut self) {
+                    unsafe { (*self.0).del_in_progress.remove(&self.1); }
+                }
+            }
+            let _roots = crate::gc::TemporaryRoots::new(self);
+            self.gc_push_id_root(id);
+            self.del_in_progress.insert(id);
+            let _guard = DelGuard(self, id);
+            let mut attempted = HashSet::default();
+            loop {
+                let next = self.obj(id).and_then(|o| {
+                    o.contents
+                        .iter()
+                        .find(|&c| !attempted.contains(&c) && self.obj(c).and_then(|co| co.loc) == Some(id))
+                });
+                let Some(child) = next else { break };
+                attempted.insert(child);
+                let child_ty = self.obj(child).map(|o| o.ty);
+                let _child_roots = crate::gc::TemporaryRoots::new(self);
+                self.gc_push_id_root(child);
+                // Detach before child.Del() so child.loc reads null during Del(), matching BYOND 516.
+                self.relocate(child, None);
+                if let Err(e) = self.delete_detaching(child) {
+                    if self.try_depth == 0 {
+                        if let Some(ty) = self.obj(child).map(|o| o.ty).or(child_ty) {
+                            self.runtime_error(&e, ty, "Del", &Value::Ref(child), &Value::Null);
+                        } else {
+                            self.report(&e);
+                        }
+                    } else if child_err.is_none() {
+                        child_err = Some(e);
+                    }
+                }
+            }
+        }
+        if self.obj(id).is_none() {
+            return match child_err {
+                Some(e) => Err(e),
+                None => del_result,
+            };
+        }
         let detached = self.destroy_without_del(id);
-        del_result.map(|_| detached)
+        match child_err {
+            Some(e) => Err(e),
+            None => del_result.map(|_| detached),
+        }
+    }
+
+    /// Record that `list` (an `/alist`) holds `key` when `key` is a datum ref so
+    /// `destroy_without_del` can prune dead datum keys in O(1) amortized time.
+    pub(crate) fn register_alist_ref_key(&mut self, list: &ListRef, key: &Value) {
+        if let Value::Ref(id) = *key {
+            let entry = self.alist_ref_keys.entry(id).or_default();
+            let ptr = Rc::as_ptr(list);
+            if !entry.iter().any(|w| w.as_ptr() == ptr) {
+                entry.retain(|w| w.strong_count() > 0);
+                entry.push(Rc::downgrade(list));
+            }
+        }
+    }
+
+    /// Prune any dead datum `Value::Ref` keys from an `/alist` and release their GC counts.
+    #[allow(dead_code)]
+    pub(crate) fn prune_alist_dead_keys_in(&mut self, list: &ListRef) {
+        let dead: Vec<Value> = {
+            let Ok(b) = list.try_borrow() else { return };
+            if !b.alist {
+                return;
+            }
+            b.items
+                .iter()
+                .filter(|v| matches!(v, Value::Ref(id) if self.obj(*id).is_none()))
+                .cloned()
+                .collect()
+        };
+        if dead.is_empty() {
+            return;
+        }
+        let mut removed = Vec::new();
+        {
+            let Ok(mut bm) = list.try_borrow_mut() else { return };
+            for k in &dead {
+                bm.remove_first_collecting(k, Some(&mut removed));
+            }
+        }
+        for v in removed {
+            self.gc_list_release_item(list, &v);
+        }
+    }
+
+    fn prune_alist_dead_key(&mut self, id: ObjId) {
+        if self.alist_ref_keys.is_empty() {
+            return;
+        }
+        let Some(lists) = self.alist_ref_keys.remove(&id) else {
+            return;
+        };
+        let key = Value::Ref(id);
+        for weak in lists {
+            let Some(lr) = weak.upgrade() else { continue };
+            let mut removed = Vec::new();
+            let did_remove = {
+                let Ok(mut bm) = lr.try_borrow_mut() else { continue };
+                if !bm.alist {
+                    continue;
+                }
+                bm.remove_first_collecting(&key, Some(&mut removed))
+            };
+            if did_remove {
+                for v in removed {
+                    self.gc_list_release_item(&lr, &v);
+                }
+            }
+        }
     }
 
     /// Destroys `id` without invoking `Del()`, detaching any remaining owned contents to null.
@@ -1649,6 +1838,7 @@ impl Vm {
                 .map(|(_, value)| value.clone())
                 .collect()
         }).unwrap_or_default();
+        self.prune_alist_dead_key(id);
         self.vis_clear_holder(id);
         self.vis_clear_child(id);
         self.vis_contents_lists.remove(&id);
@@ -2304,9 +2494,10 @@ impl Vm {
         }
         for &t in &extra {
             if !old.contains(&t) {
+                self.ensure_contents_ranked(t);
                 if let Some(to) = self.obj_mut(t) {
                     if !to.contents.contains(id) {
-                        to.contents.push(id);
+                        to.contents.push_ranked(id, 3);
                         self.gc_retain_id(id);
                     }
                 }
@@ -2463,9 +2654,10 @@ impl Vm {
             o.loc = new;
         }
         if let Some(new) = new {
-            let after = self.contents_after(new, id);
+            let rank = self.contents_rank(new, id);
+            self.ensure_contents_ranked(new);
             if let Some(o) = self.obj_mut(new) {
-                o.contents.push_before(id, after);
+                o.contents.push_ranked(id, rank);
             }
         }
         if old.is_some() {
@@ -2486,7 +2678,7 @@ impl Vm {
                 }
                 if let Some(new_area) = new {
                     if let Some(cur) = cache.get_mut(&new_area) {
-                        if (xyz.2, xyz.1, xyz.0) < (cur.2, cur.1, cur.0) {
+                        if cur.2 == 0 || (xyz.2, xyz.1, xyz.0) < (cur.2, cur.1, cur.0) {
                             *cur = xyz;
                         }
                     }
@@ -2527,24 +2719,32 @@ impl Vm {
         }
     }
 
-    /// Contents list turfs, then objects, then mobs, then what only reaches in from another tile.
-    fn contents_after(&self, holder: ObjId, id: ObjId) -> usize {
-        let rank = |item: ObjId| -> Option<u8> {
-            let o = self.obj(item)?;
-            if o.loc != Some(holder) {
-                return Some(3);
+    /// BYOND contents rank: 0 = owned Turf, 1 = owned Obj/Movable, 2 = owned Mob,
+    /// 3 = non-owned overlapping wide movable (or fallback tail).
+    #[inline]
+    fn contents_rank(&self, holder: ObjId, id: ObjId) -> u8 {
+        let Some(o) = self.obj(id) else { return 3 };
+        if o.loc != Some(holder) {
+            return 3;
+        }
+        match o.kind {
+            Kind::Turf => 0,
+            Kind::Obj | Kind::Movable => 1,
+            Kind::Mob => 2,
+            _ => 3,
+        }
+    }
+
+    /// Lazily upgrades an unranked container (e.g. restored from a snapshot) once.
+    #[inline]
+    fn ensure_contents_ranked(&mut self, holder: ObjId) {
+        if self.obj(holder).is_some_and(|o| !o.contents.is_ranked()) {
+            let items = self.obj(holder).unwrap().contents.to_vec();
+            let ranks: Vec<u8> = items.iter().map(|&item| self.contents_rank(holder, item)).collect();
+            if let Some(o) = self.obj_mut(holder) {
+                o.contents.rebuild_ranked(&items, &ranks);
             }
-            match o.kind {
-                Kind::Turf => Some(0),
-                Kind::Obj | Kind::Movable => Some(1),
-                Kind::Mob => Some(2),
-                _ => None,
-            }
-        };
-        let Some(my_rank) = rank(id) else { return 0 };
-        self.obj(holder).map_or(0, |h| {
-            h.contents.count_last(|item| rank(item).is_some_and(|r| r > my_rank))
-        })
+        }
     }
 
     /// The turf an atom is ultimately on.
@@ -2650,6 +2850,7 @@ impl Vm {
                     let known = lr.borrow().contains(&val);
                     if !known {
                         self.gc_list_retain_item(lr, &val);
+                        self.register_alist_ref_key(lr, &val);
                         lr.borrow_mut().items.push(val);
                     }
                 }
@@ -3107,10 +3308,11 @@ mod tests {
     world.log << "[T.suicide()] [T.type]"
     T = new(T)
     world.log << T.through_variable()
-    T = new /turf/custom
-    L[1] = T
-    del(T)
-    world.log << "unplaced [isnull(L[1])]"
+    try
+        T = new /turf/custom
+        world.log << "bad_turf ok"
+    catch(var/exception/e)
+        world.log << "bad_turf [e.name]"
 "#).unwrap();
         for compiled in [false, true] {
             let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
@@ -3120,7 +3322,11 @@ mod tests {
             vm.log_sink = Some(Default::default());
             vm.boot(&[]).unwrap();
             let output = vm.log_sink.take().unwrap().into_inner();
-            assert_eq!(output, ["1 /turf 1 1", "dot /turf", "1 /turf", "unplaced 1"], "compiled {compiled}");
+            assert_eq!(output, ["1 /turf 1 1", "dot /turf", "1 /turf", "bad_turf bad loc"], "compiled {compiled}");
+            // Deleting an unplaced turf destroys it instead of replacing in place.
+            let unplaced = vm.instantiate(vm.find_type("/turf/custom").unwrap()).unwrap();
+            vm.delete(unplaced).unwrap();
+            assert!(vm.obj(unplaced).is_none(), "compiled {compiled}");
         }
     }
 
@@ -3234,5 +3440,243 @@ mod tests {
         let world_id = vm.world;
         vm.obj_mut(world_id).unwrap().vars.insert_sym(sym::TURF, Value::Path(obj_ty));
         assert_eq!(vm.world_turf_type(), turf_ty);
+    }
+
+    #[test]
+    fn recursive_del_of_movable_containers_matches_byond_depth_first_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+/var/list/ev = list()
+/obj/box
+    var/rescue = 0
+    var/spawn_child = 0
+    var/del_parent = 0
+    var/do_throw = 0
+    Del()
+        ev += "[name](loc=[isnull(loc)?"null":loc:name],len=[contents.len])"
+        if(rescue)
+            for(var/atom/movable/A in contents)
+                A.loc = locate(1, 1, 1)
+        if(spawn_child)
+            var/obj/box/N = new(src)
+            N.name = "spawned"
+        if(del_parent && loc)
+            del(loc)
+        if(do_throw)
+            CRASH("boom_child")
+        ..()
+/mob/m
+    Del()
+        ev += "[name](loc=[isnull(loc)?"null":loc:name],len=[contents.len])"
+        ..()
+/atom/movable/am
+    Del()
+        ev += "[name](loc=[isnull(loc)?"null":loc:name],len=[contents.len])"
+        ..()
+/area/myarea
+    name = "myarea"
+/world/New()
+    var/turf/T = locate(2, 2, 1)
+    T.name = "T"
+
+    // 1. Nested obj + mob depth-first order: C1 -> C2 -> I1 -> M1
+    var/obj/box/C1 = new(T); C1.name = "C1"
+    var/obj/box/C2 = new(C1); C2.name = "C2"
+    var/obj/box/I1 = new(C2); I1.name = "I1"
+    var/mob/m/M1 = new(C1); M1.name = "M1"
+    del(C1)
+    world.log << "nested:[jointext(ev, "->")]|[isnull(C1)],[isnull(C2)],[isnull(I1)],[isnull(M1)]"
+    ev = list()
+
+    // 2. Child rescued during parent Del() survives
+    var/obj/box/R = new(T); R.name = "R"; R.rescue = 1
+    var/obj/box/Rc = new(R); Rc.name = "Rc"
+    del(R)
+    world.log << "rescue:[jointext(ev, "->")]|[isnull(R)],[isnull(Rc)]"
+    ev = list()
+
+    // 3. Child spawned inside parent Del() is recursively deleted
+    var/obj/box/S = new(T); S.name = "S"; S.spawn_child = 1
+    del(S)
+    world.log << "spawn:[jointext(ev, "->")]"
+    ev = list()
+
+    // 4. Re-entrant child del(parent) does not loop
+    var/obj/box/E = new(T); E.name = "E"
+    var/obj/box/Ec = new(E); Ec.name = "Ec"; Ec.del_parent = 1
+    del(E)
+    world.log << "reent:[jointext(ev, "->")]|[isnull(E)],[isnull(Ec)]"
+    ev = list()
+
+    // 5. Throwing child still allows sibling and parent deletion
+    var/obj/box/F = new(T); F.name = "F"
+    var/obj/box/F1 = new(F); F1.name = "F1"; F1.do_throw = 1
+    var/obj/box/F2 = new(F); F2.name = "F2"
+    del(F)
+    world.log << "throw:[jointext(ev, "->")]|[isnull(F)],[isnull(F2)]"
+    ev = list()
+
+    // 6. Direct /atom/movable also deletes children, /area does not delete turf movables
+    var/atom/movable/am/AM = new(T); AM.name = "AM"
+    var/obj/box/AMc = new(AM); AMc.name = "AMc"
+    del(AM)
+    world.log << "am:[jointext(ev, "->")]|[isnull(AM)],[isnull(AMc)]"
+    ev = list()
+
+    var/area/myarea/A = new
+    A.contents += locate(3, 3, 1)
+    var/obj/box/AO = new(locate(3, 3, 1)); AO.name = "AO"
+    del(A)
+    world.log << "area:[isnull(A)],[isnull(AO)]"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert!(output.iter().any(|l| l == "runtime error: boom_child"), "compiled {compiled}: {output:?}");
+            let lines: Vec<String> = output
+                .into_iter()
+                .filter(|l| {
+                    ["nested:", "rescue:", "spawn:", "reent:", "throw:", "am:", "area:"]
+                        .iter()
+                        .any(|p| l.starts_with(p))
+                })
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    "nested:C1(loc=T,len=2)->C2(loc=null,len=1)->I1(loc=null,len=0)->M1(loc=null,len=0)|1,1,1,1",
+                    "rescue:R(loc=T,len=1)|1,0",
+                    "spawn:S(loc=T,len=0)->spawned(loc=null,len=0)",
+                    "reent:E(loc=T,len=1)->Ec(loc=null,len=0)|1,1",
+                    "throw:F(loc=T,len=2)->F1(loc=null,len=0)->F2(loc=null,len=0)|1,1",
+                    "am:AM(loc=T,len=1)->AMc(loc=null,len=0)|1,1",
+                    "area:1,0",
+                ],
+                "compiled {compiled}"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_loc_new_atom_turf_area_pixloc_string_ref_and_proxy_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 4
+    maxy = 4
+    maxz = 1
+/atom/sub
+/area/empty_a
+/area/placed_a
+/turf/custom
+/world/New()
+    // 1. /area.pixloc (A-03)
+    var/area/empty_a/EA = new
+    var/area/placed_a/PA = new
+    PA.contents += locate(3, 2, 1)
+    PA.contents += locate(2, 3, 1)
+    PA.contents += locate(4, 1, 1)
+    world.log << "area_pixloc:[isnull(EA.pixloc)]|[PA.pixloc]|[bound_pixloc(PA, 0)]"
+
+    // 2. new /atom() and new /turf() validation (A-04 / B-10)
+    var/list/errs = list()
+    for(var/p in list(/atom, /atom/sub, /atom/movable, /turf, /turf/custom))
+        var/msg = "OK"
+        try
+            var/x = new p()
+            if(isnull(x)) msg = "NULL"
+        catch(var/exception/E)
+            msg = E.name
+        errs += "[p]=[msg]"
+    var/turf/T = locate(2, 2, 1)
+    var/a = new /atom/sub(T)
+    world.log << "new:[jointext(errs, ",")]|atom_T=[a == T],[T.type]"
+
+    // 3. String ref locate("\ref[str]") == str (B-15)
+    var/s = "hello world"
+    var/e = ""
+    world.log << "strref:[locate("\ref[s]") == s],[locate(ref(s)) == s],[locate("\ref[e]") == e]"
+
+    // 4. Zero-coroutine del(turf) fast path preserves task_count and replaces cleanly (PERF-08)
+    var/turf/T3 = locate(3, 3, 1)
+    new /turf/custom(T3)
+    del(T3)
+    world.log << "del_turf_fast:[locate(3, 3, 1):type]"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(
+                output,
+                [
+                    "area_pixloc:1|pixloc(97,1,1)|pixloc(113,17,1)",
+                    "new:/atom=bad loc,/atom/sub=bad loc,/atom/movable=OK,/turf=bad loc,/turf/custom=bad loc|atom_T=1,/atom/sub",
+                    "strref:1,1,1",
+                    "del_turf_fast:/turf",
+                ],
+                "compiled {compiled}"
+            );
+            assert!(!vm.any_op_stringify);
+            assert!(vm.ty_sound.is_some());
+            assert!(vm.ty_matrix.is_some());
+            assert!(vm.ty_vector.is_some());
+            assert!(vm.ty_pixloc.is_some());
+
+            // Verify D-07 live_list_slow invalidation for vars/appearances/verbs/savedir (and not filters).
+            let obj_id = vm.instantiate(vm.find_type("/obj").unwrap()).unwrap();
+            let make_proxy = |setup: fn(&mut DmList, ObjId)| {
+                let mut dl = DmList::default();
+                setup(&mut dl, obj_id);
+                let lr = ListCell::new_rc(dl);
+                lr.mark_atom_view();
+                Value::List(lr)
+            };
+            let pv = make_proxy(DmList::set_vars_of);
+            let po = make_proxy(DmList::set_appearances);
+            let pvb = make_proxy(DmList::set_verbs_of);
+            let psd = make_proxy(DmList::set_savedir_of);
+            let pf = make_proxy(DmList::set_filters_of);
+            assert!(!matches!(vm.live(pv.clone()), Value::Null));
+            vm.delete(obj_id).unwrap();
+            assert!(matches!(vm.live(pv), Value::Null));
+            assert!(matches!(vm.live(po), Value::Null));
+            assert!(matches!(vm.live(pvb), Value::Null));
+            assert!(matches!(vm.live(psd), Value::Null));
+            assert!(!matches!(vm.live(pf), Value::Null), "filters proxy stays alive in BYOND 516");
+
+            // Verify D-08 alist datum key pruning on del(K) under GC verification.
+            let datum_ty = vm.find_type("/datum").unwrap();
+            let k1 = vm.instantiate(datum_ty).unwrap();
+            let k2 = vm.instantiate(datum_ty).unwrap();
+            let al = vm.new_value(
+                vm.find_type("/alist").unwrap(),
+                CallArgs::Pos(&[Value::Ref(k1), Value::Ref(k2)]),
+                Value::Null,
+                None,
+            ).unwrap();
+            let Value::List(ref lr) = al else { unreachable!() };
+            assert_eq!(lr.borrow().items.len(), 2);
+            vm.delete(k1).unwrap();
+            assert_eq!(lr.borrow().items.len(), 1);
+            assert_eq!(lr.borrow().items[0].as_ref(), Some(k2));
+        }
     }
 }
