@@ -85,10 +85,7 @@ impl Parser<'_> {
         } else if self.consume_ident("for") {
             self.parse_for()
         } else if self.consume_ident("switch") {
-            let nested = std::mem::replace(&mut self.inside_if_body, false);
-            let statement = self.parse_switch(location);
-            self.inside_if_body = nested;
-            statement
+            self.parse_switch(location)
         } else if self.consume_ident("try") {
             let try_block = self.parse_block();
             self.skip_separators();
@@ -513,7 +510,11 @@ impl Parser<'_> {
         }
         let input = Box::new(self.parse_parenthesized_expression());
         self.skip_block_mark();
-        self.expect_punct(Punctuation::LBrace, "`{` after switch input");
+        if !self.at_punct(Punctuation::LBrace) {
+            return self.parse_inline_switch(input, switch_location);
+        }
+        self.advance();
+        let nested = std::mem::replace(&mut self.inside_if_body, false);
         let mut cases = Vec::new();
         let mut default = None;
         loop {
@@ -521,20 +522,7 @@ impl Parser<'_> {
             if self.consume_punct(Punctuation::RBrace) { break; }
             if matches!(self.token(), Token::Eof) { self.error("unterminated switch"); break; }
             if self.consume_ident("if") {
-                let location = self.location();
-                self.expect_punct(Punctuation::LParen, "`(` after switch if");
-                let mut values = Vec::new();
-                while !self.at_punct(Punctuation::RParen) && !matches!(self.token(), Token::Eof) {
-                    let expression = self.parse_expression_inner();
-                    match expression {
-                        Expression::BinaryOp { op: BinaryOp::To, lhs, rhs } => values.push(Case::Range(self.body.store(&mut self.names, *lhs), self.body.store(&mut self.names, *rhs))),
-                        other => values.push(Case::Exact(self.body.store(&mut self.names, other))),
-                    }
-                    if !self.consume_punct(Punctuation::Comma) { break; }
-                }
-                self.expect_punct(Punctuation::RParen, "`)` after switch case");
-                let block = self.parse_if_body();
-                cases.push((Spanned { location, elem: values.into_boxed_slice() }, block));
+                cases.push(self.parse_switch_case());
             } else if self.at_ident("else") {
                 if default.is_some() { self.error("duplicate `else` in switch"); }
                 self.advance();
@@ -544,10 +532,47 @@ impl Parser<'_> {
                 self.advance();
             }
         }
+        self.inside_if_body = nested;
         Statement::Switch { input, cases: cases.into_boxed_slice(), default }
     }
 
+    /// Without a block the body is a single `if`, plus an `else` that binds as for any `if`.
+    fn parse_inline_switch(&mut self, input: Box<Expression>, switch_location: Location) -> Statement {
+        let mut cases = Vec::new();
+        if self.consume_ident("if") {
+            cases.push(self.parse_switch_case());
+            self.skip_separators();
+        } else if !self.at_ident("else") && !self.expression_boundary() {
+            self.error("expected `{`, `if` or `else` after switch input");
+        }
+        let default = if self.at_ident("else") && !(self.inside_if_body && self.location().line != switch_location.line) {
+            self.advance();
+            Some(self.parse_block())
+        } else {
+            None
+        };
+        Statement::Switch { input, cases: cases.into_boxed_slice(), default }
+    }
+
+    fn parse_switch_case(&mut self) -> (Spanned<Box<[Case]>>, Block) {
+        let location = self.location();
+        self.expect_punct(Punctuation::LParen, "`(` after switch if");
+        let mut values = Vec::new();
+        while !self.at_punct(Punctuation::RParen) && !matches!(self.token(), Token::Eof) {
+            let expression = self.parse_expression_inner();
+            match expression {
+                Expression::BinaryOp { op: BinaryOp::To, lhs, rhs } => values.push(Case::Range(self.body.store(&mut self.names, *lhs), self.body.store(&mut self.names, *rhs))),
+                other => values.push(Case::Exact(self.body.store(&mut self.names, other))),
+            }
+            if !self.consume_punct(Punctuation::Comma) { break; }
+        }
+        self.expect_punct(Punctuation::RParen, "`)` after switch case");
+        let block = self.parse_if_body();
+        (Spanned { location, elem: values.into_boxed_slice() }, block)
+    }
+
     fn parse_c_switch(&mut self, switch_location: Location) -> Statement {
+        let nested = std::mem::replace(&mut self.inside_if_body, false);
         let input = Box::new(self.parse_parenthesized_expression());
         self.expect_punct(Punctuation::LBrace, "`{` after switch input");
         let mut arms: Vec<(Location, Option<Box<[Case]>>, Vec<Spanned<Statement>>)> = Vec::new();
@@ -611,6 +636,7 @@ impl Parser<'_> {
             }
             arms.push((arm_location, arm_cases, stmts));
         }
+        self.inside_if_body = nested;
 
         // Desugar into a labeled block containing a DM dispatch `Statement::Switch`
         // that jumps via `goto` into sequential labeled arms (preserving fallthrough,

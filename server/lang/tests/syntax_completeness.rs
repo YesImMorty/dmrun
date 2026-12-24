@@ -680,6 +680,38 @@ fn pragma_syntax_c_switch_and_for_desugaring() {
 }
 
 #[test]
+fn switch_without_braces_takes_one_case() {
+    let (ctx, tree, _, _) = compile_files("inline_switch", &[("main.dme", r#"
+/proc/x()
+/proc/bound(n)
+	switch(n) if(1, 3 to 5) x()
+	else x()
+/proc/outer(n)
+	if(n) switch(n) if(1) x()
+	else x()
+/proc/bare(n)
+	switch(n)
+	x()
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let body = |name: &str| tree.root().get_proc(name).unwrap().code.clone().unwrap();
+    let shape = |statement: &Statement| match statement {
+        Statement::Switch { cases, default, .. } => (cases.iter().map(|(values, _)| values.elem.len()).collect(), default.is_some()),
+        other => panic!("expected a switch, got {other:?}"),
+    };
+    assert_eq!(shape(&body("bound")[0].elem), (vec![2], true));
+    assert_eq!(shape(&body("bare")[0].elem), (vec![], false));
+    assert_eq!(body("bare").len(), 2);
+    let outer = body("outer");
+    let Statement::If { arms, else_arm } = &outer[0].elem else { panic!("expected an if") };
+    assert!(else_arm.is_some());
+    assert_eq!(shape(&arms[0].1[0].elem), (vec![1], false));
+
+    let (ctx, _, _, _) = compile_files("inline_switch_junk", &[("main.dme", "/proc/a(n)\n\tswitch(n) return 1\n")]);
+    assert_eq!(error_count(&ctx), 1, "errors: {:?}", &*ctx.errors());
+}
+
+#[test]
 fn later_line_else_binds_to_the_outermost_if_of_a_line() {
     let (ctx, tree, _, _) = compile_files("dangling_else", &[("main.dme", r#"
 /proc/later(a, b)
