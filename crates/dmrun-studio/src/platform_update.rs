@@ -2531,15 +2531,29 @@ pub(crate) fn verify_dmrun_binary(bin: &Path) -> anyhow::Result<()> {
     if !bin.is_file() {
         bail!("staged dmrun binary not found: {}", bin.display());
     }
-    let mut child = Command::new(bin)
-        .arg("--help")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to execute staged binary {}", bin.display()))?;
-
     let deadline = Instant::now() + BINARY_SANITY_TIMEOUT;
+    let mut child = loop {
+        let spawned = Command::new(bin)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        match spawned {
+            // A process forked while the file was being written holds it open until its own exec
+            Err(e)
+                if e.kind() == io::ErrorKind::ExecutableFileBusy && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            other => {
+                break other.with_context(|| {
+                    format!("failed to execute staged binary {}", bin.display())
+                })?
+            }
+        }
+    };
+
     let status = loop {
         if let Some(st) = child.try_wait()? {
             break st;
@@ -3162,6 +3176,23 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv_thread.join();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn engine_check_waits_while_the_new_binary_is_still_open_for_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("dmrun");
+        fs::write(&bin, "#!/bin/sh\necho 'usage: dmrun run'\n").unwrap();
+        ensure_executable_mode(&bin).unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(&bin).unwrap();
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(writer);
+        });
+        let checked = verify_dmrun_binary(&bin);
+        holder.join().unwrap();
+        checked.unwrap();
     }
 
     #[cfg(unix)]
