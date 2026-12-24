@@ -9,7 +9,8 @@ use crate::{Context, DMError, Location};
 ///
 /// A tab and a space each count as one indentation column. Explicit braces
 /// update the same block depth as indentation, and newlines in parentheses
-/// are continuation layout rather than statement boundaries.
+/// are continuation layout rather than statement boundaries. Only between a
+/// weight and its value in `pick()` a newline remains, as it separates them.
 pub struct IndentProcessor<'ctx, I> {
     context: &'ctx Context,
     inner: I,
@@ -21,6 +22,9 @@ pub struct IndentProcessor<'ctx, I> {
     columns_per_level: Option<usize>,
     depth: usize,
     parentheses: usize,
+    /// Parenthesis depths of the open `pick()` calls, and `IN_BRACES` for braces in them.
+    picks: Vec<usize>,
+    previous: Previous,
     finished: bool,
 }
 
@@ -43,6 +47,8 @@ where
             columns_per_level: None,
             depth: 0,
             parentheses: 0,
+            picks: Vec::new(),
+            previous: Previous::Other,
             finished: false,
         }
     }
@@ -145,6 +151,12 @@ where
         if let Some(columns) = self.line_columns.take() {
             self.begin_source_line(columns);
         }
+        if self.newline_location.is_some() && self.picks.last() == Some(&self.parentheses)
+            && self.previous != Previous::Separator && !is_pick_separator(&token)
+            && token != Token::Punct(Punctuation::RParen)
+        {
+            self.emit_punctuation(Punctuation::Newline);
+        }
 
         match token {
             Token::Punct(Punctuation::LBrace) => {
@@ -152,8 +164,10 @@ where
                     self.columns_per_level = Some(1);
                 }
                 self.depth += 1;
+                if !self.picks.is_empty() { self.picks.push(IN_BRACES); }
             }
             Token::Punct(Punctuation::RBrace) => {
+                self.picks.pop_if(|depth| *depth == IN_BRACES);
                 if self.depth == 0 {
                     DMError::new(self.last_location, "unmatched right brace").register(self.context);
                 } else {
@@ -161,13 +175,24 @@ where
                     self.set_depth(depth);
                 }
             }
-            Token::Punct(Punctuation::LParen) => self.parentheses += 1,
+            Token::Punct(Punctuation::LParen) => {
+                self.parentheses += 1;
+                if self.previous == Previous::Pick { self.picks.push(self.parentheses); }
+            }
             Token::Punct(Punctuation::RParen) => {
+                self.picks.pop_if(|depth| *depth == self.parentheses);
                 self.parentheses = self.parentheses.saturating_sub(1);
             }
             _ => {}
         }
 
+        self.previous = match &token {
+            Token::Ident(name, _) if name == "pick" => Previous::Pick,
+            token if is_pick_separator(token) => Previous::Separator,
+            // A line may also end after the `:` of a conditional
+            Token::Punct(Punctuation::LParen | Punctuation::Colon) => Previous::Separator,
+            _ => Previous::Other,
+        };
         self.newline_location = None;
         let token = LocatedToken::new(self.last_location, token);
         if self.output.is_empty() {
@@ -186,6 +211,19 @@ where
         self.set_depth(0);
         self.finished = true;
     }
+}
+
+const IN_BRACES: usize = usize::MAX;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Previous {
+    Pick,
+    Separator,
+    Other,
+}
+
+fn is_pick_separator(token: &Token) -> bool {
+    matches!(token, Token::Punct(Punctuation::Comma | Punctuation::Semicolon))
 }
 
 impl<I> Iterator for IndentProcessor<'_, I>

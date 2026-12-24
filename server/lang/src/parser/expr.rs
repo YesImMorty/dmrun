@@ -622,15 +622,21 @@ impl Parser<'_> {
     fn parse_pick(&mut self) -> Term {
         self.expect_punct(Punctuation::LParen, "`(` after pick");
         let mut choices = Vec::new();
+        let mut line_weight = false;
         while !self.at_punct(Punctuation::RParen) && !matches!(self.token(), Token::Eof) {
             let first = self.parse_expression_inner();
-            let (weight, value) = if self.consume_punct(Punctuation::Semicolon) {
+            let ends_line = self.consume_punct(Punctuation::Newline);
+            line_weight |= ends_line;
+            let (weight, value) = if ends_line || self.consume_punct(Punctuation::Semicolon) {
                 (Some(first), self.parse_expression_inner())
             } else {
                 (None, first)
             };
             choices.push((weight, value));
             if !self.consume_punct(Punctuation::Comma) { break; }
+        }
+        if line_weight && choices.len() == 1 {
+            self.error("expected more than one value in pick");
         }
         self.expect_punct(Punctuation::RParen, "`)` after pick");
         Term::Pick(choices.into_boxed_slice())
