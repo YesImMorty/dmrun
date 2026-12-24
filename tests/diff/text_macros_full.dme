@@ -43,6 +43,12 @@
 	// 4. \s pluralization on numbers, atoms, text, null, datum
 	world.log << "s_num: [0] dog\s | [1] dog\s | [2] dog\s | [-1] dog\s | [1.5] dog\s | [0.5] dog\s"
 	world.log << "s_other: [N] run\s | [M] run\s | [P] run\s | ["hi"]\s | [""]\s | [null]\s | [D]\s"
+	var/one = 1
+	var/two = 2
+	for(var/v in list(one, two, 0, null, "1", N))
+		world.log << "s_last: [v] ["cat"]\s | [one] [v] [P]\s | [two] [v] ["cat"]\s | [v]\th ["cat"]\s | \roman[v] ["cat"]\s | [one] \the [v] ["cat"]\s"
+	world.log << "s_skip: [one] [two]\th ["cat"]\s | [two] [one]\th ["cat"]\s | [one] \a [two] ["cat"]\s | [one]\th\s"
+	world.log << text("s_text: [] []\s, [] []\s", one, "cat", two, "cat")
 
 	// 5. \th ordinals (0..121, negatives, floats, non-numbers)
 	world.log << "th: [0]\th [1]\th [2]\th [3]\th [4]\th [10]\th [11]\th [12]\th [13]\th [14]\th [21]\th [22]\th [23]\th [111]\th [112]\th [113]\th [121]\th"
