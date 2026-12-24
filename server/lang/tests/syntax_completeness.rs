@@ -833,6 +833,39 @@ var/const/constant = WRAP(CONSTANT)
 }
 
 #[test]
+fn a_dot_after_a_name_without_a_member_is_ignored() {
+    let (ctx, tree, _, _) = compile_files("trailing_dot", &[("main.dme", r#"
+/proc/test(x)
+	return x.
+	return max(x., 1.)
+	return x. + 1
+	return x.len
+	return x ? x. : 1
+	x.
+	test()
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let code = tree.root().get_proc("test").unwrap().code.clone().unwrap();
+    assert_eq!(code.len(), 7);
+    let returned = |index: usize| match &code[index].elem {
+        Statement::Return(Some(value)) => value.clone(),
+        other => panic!("expected a return, got {other:?}"),
+    };
+    let follows = |index: usize| match &*returned(index) {
+        Expression::Base { follow, .. } => follow.len(),
+        other => panic!("unexpected expression {other:?}"),
+    };
+    assert_eq!((follows(0), follows(3)), (0, 1));
+    assert!(matches!(&*returned(2), Expression::BinaryOp { op: BinaryOp::Add, .. }));
+    assert!(matches!(&*returned(4), Expression::TernaryOp { .. }));
+
+    for bad in ["x .", "x[1].", "test().", "\"a\".", "(x).", "x.(1)", "x. .", "x?.", "x. 5", "1.5.", "x.?5:6"] {
+        let (ctx, _, _, _) = compile_files("trailing_dot_bad", &[("main.dme", &format!("/proc/test(x)\n\treturn {bad}\n"))]);
+        assert_ne!(error_count(&ctx), 0, "accepted {bad:?}");
+    }
+}
+
+#[test]
 fn indexed_members_relative_procs_and_inheritance_survive_image_reload() {
     use std::fmt::Write;
     let mut source = String::from("/datum/Base\n/datum/Base/Sub\n/datum/Base/Sub/Leaf\n");
