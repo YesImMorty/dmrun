@@ -552,6 +552,19 @@ impl Vm {
             .then_some(initializer)
     }
 
+    /// The caller's `try` does not catch errors in `body`, it only keeps them out of the log
+    pub(crate) fn outside_try<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let (try_depth, outer_try, silent) = (self.try_depth, self.outer_try, self.silent_errors);
+        self.silent_errors |= try_depth > 0 || outer_try;
+        self.try_depth = 0;
+        self.outer_try = false;
+        let result = body(self);
+        self.try_depth = try_depth;
+        self.outer_try = outer_try;
+        self.silent_errors = silent;
+        result
+    }
+
     /// A deleted src ends its own DM frame. An explicitly detached (null)
     /// src and other frames waiting in the same coroutine remain runnable.
     pub(crate) fn frame_src_deleted(&self, f: &Frame) -> bool {

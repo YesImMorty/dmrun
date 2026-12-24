@@ -1580,6 +1580,23 @@ impl Vm {
         }
     }
 
+    /// An error in a spawned block is reported in the name of its proc
+    pub(crate) fn end_failed_spawn(&mut self, f: &mut Frame, e: Box<RtError>) -> RtResult<Value> {
+        let Some((ty, _, pname)) = f.proc else { return Err(e) };
+        // BYOND runs the catch and the rest of the proc here, that is not supported
+        if f.in_try && !e.abort_fiber && !e.deleted_src_return {
+            return Err(e);
+        }
+        let failed = std::mem::replace(f, Frame::new(Value::Null, Value::Null));
+        // A block that world/Error() itself spawned must not call it again
+        let nested = pname == "Error" && self.find_type("/world") == Some(ty);
+        let outer = self.in_error_handler;
+        self.in_error_handler |= nested;
+        let result = self.end_failed_proc(failed, ty, pname, e);
+        self.in_error_handler = outer;
+        result
+    }
+
     /// A runtime error ends only the failing proc, and the caller receives its `.`.
     /// An `abort_fiber` error (stack overflow) unwinds all intermediate frames up to
     /// the fiber/task boundary before reporting once so recursion loops never hang.

@@ -85,6 +85,19 @@ impl Vm {
                 return;
             }
         }
+        if self.silent_errors {
+            return;
+        }
+        if let Some(thrown) = &e.thrown {
+            self.report(e);
+            // BYOND names no proc here, and no value that is not an /exception
+            if thrown.as_ref().is_none_or(|id| !self.is_subtype_path(id, "/exception")) {
+                self.emit_world_log("runtime error: ");
+            } else if let Err(e) = self.report_exception(thrown) {
+                self.report(&e);
+            }
+            return;
+        }
         let origin = if e.origin.is_empty() { self.error_origin(ty, name, src, usr) } else { e.origin.clone() };
         let mut lines = vec![format!("runtime error: {}", e.msg)];
         lines.extend(origin);
@@ -181,6 +194,68 @@ mod tests {
             vm.log_sink = Some(Default::default());
             vm.boot(&[]).unwrap();
             let log = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(log, expected, "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn errors_in_spawned_blocks_are_reported_in_vm_and_ast() {
+        let src = r#"
+/world/Error(exception/e)
+    world.log << "handler [istype(e) ? e.name : e]"
+    spawn(-1)
+        CRASH("in the handler")
+    spawn(0)
+        CRASH("later in the handler")
+/proc/f()
+    . = 1
+    spawn(-1)
+        . = 2
+        CRASH("negative")
+    spawn(0)
+        throw 5
+    world.log << "went on [.]"
+/proc/g()
+    spawn(-1)
+        sleep(1)
+        CRASH("slept")
+    spawn(-1)
+        CRASH("block")
+    world.log << "g went on"
+/world/New()
+    f()
+    try
+        g()
+        world.log << "end of try"
+    catch
+        world.log << "not here"
+"#;
+        let own = |text: &str| {
+            let mut lines = vec![format!("runtime error: {text}")];
+            lines.extend(["proc name: Error (/world/Error)", "  usr: null", "  src: world", "  call stack:"].map(String::from));
+            lines
+        };
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("spawn_errors.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            for _ in 0..3 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+            }
+            let log = vm.log_sink.take().unwrap().into_inner();
+            let log: Vec<_> = log.into_iter().filter(|l| !l.ends_with("()")).collect();
+            let expected = [
+                vec!["handler negative".to_string()], own("in the handler"), vec!["went on 1".into()],
+                vec!["handler block".into(), "g went on".into(), "end of try".into()],
+                own("later in the handler"), vec!["handler 5".into()], own("in the handler"), own("later in the handler"),
+                own("later in the handler"), vec!["handler slept".into()], own("in the handler"), own("later in the handler"),
+            ].concat();
             assert_eq!(log, expected, "vm={vm_enabled}");
         }
     }

@@ -357,6 +357,7 @@ impl Vm {
             let vm = unsafe { &mut *vm_ptr };
             let base_depth = vm.depth;
             let base_try = vm.try_depth;
+            vm.outer_try |= base_try > 0;
             vm.try_depth = 0; // a new task starts outside any try
             vm.yielders.push(YieldCtx { id: task_id, y, turn, rebases, base_depth, base_try, dot: None });
             let r = body(vm);
@@ -371,6 +372,7 @@ impl Vm {
     fn resume_task(&mut self, mut co: Co, task_id: u64, mut turn: TaskTurn) -> Option<RtResult<Value>> {
         // A bug in the runtime (Rust panic) kills this task, not the server.
         let (ylen, depth, try_depth, frames) = (self.yielders.len(), self.depth, self.try_depth, self.call_stack.len());
+        let (silent_errors, outer_try) = (self.silent_errors, self.outer_try);
         let r = loop {
             // A waitfor=FALSE call runs synchronously until its first yield.
             // Bill just this slice to the resumer's children. The nested
@@ -381,6 +383,8 @@ impl Vm {
             let parent_timing = (std::mem::take(&mut self.child_ns), std::mem::take(&mut self.profile.paused_ns));
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| co.resume(turn)));
             (self.child_ns, self.profile.paused_ns) = parent_timing;
+            self.silent_errors = silent_errors;
+            self.outer_try = outer_try;
             if let Some(start) = child_start {
                 self.child_ns = self.child_ns.saturating_add(start.elapsed().as_nanos() as u64);
             }
@@ -597,7 +601,9 @@ impl Vm {
         self.sleep_seq = self.sleep_seq.wrapping_add(1);
         let my_depth = self.depth;
         let my_try = self.try_depth;
-        let resumed_budget = if matches!(delay, TaskDelay::Deciseconds(d) if d < 0.0) { self.budget } else { 0 };
+        let heartbeat = matches!(delay, TaskDelay::Deciseconds(d) if d < 0.0);
+        let resumed_budget = if heartbeat { self.budget } else { 0 };
+        let (silent_errors, outer_try) = (heartbeat && self.silent_errors, heartbeat && self.outer_try);
         let due = delay.deadline(self).time_on_current_clock(self);
         let my_frames = self.call_stack.split_off(ctx.base_depth.min(self.call_stack.len()));
         static TRACE_SLEEP_DS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -636,6 +642,8 @@ impl Vm {
         let base_try = self.try_depth;
         self.depth = base + (my_depth - ctx.base_depth);
         self.try_depth = my_try;
+        self.silent_errors = silent_errors;
+        self.outer_try = outer_try;
         self.call_stack.extend(my_frames);
         self.yielders.push(YieldCtx { id: ctx.id, y: ctx.y, turn, rebases: ctx.rebases, base_depth: base, base_try, dot: ctx.dot });
         self.budget = resumed_budget;

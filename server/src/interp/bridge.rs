@@ -105,10 +105,10 @@ impl Vm {
             let mut frame = f.fork(true);
             let source_frame = f.id;
             let cp_clone = cp.clone();
-            if let Some(Err(e)) = self.run_task(move |vm| {
+            if let Some(Err(e)) = self.outside_try(|vm| vm.run_task(move |vm| {
                 vm.rebase_spawn_frame(source_frame, frame.id);
                 vm.exec_spawned_compiled(&mut frame, &cp_clone, block_idx)
-            }) {
+            })) {
                 self.report(&e);
             }
         } else {

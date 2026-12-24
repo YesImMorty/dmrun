@@ -1768,6 +1768,8 @@ pub struct Frame {
     pub(crate) args_list: std::cell::RefCell<Option<ListRef>>,
     /// Cheap gate so ordinary parameter writes never borrow `args_list`.
     pub(crate) args_used: std::cell::Cell<bool>,
+    /// A `try` of this proc is open, a spawned copy of the frame keeps it
+    pub(crate) in_try: bool,
     pub slot_locals: Vec<Value>,
     pub(crate) cproc: Option<Rc<crate::vm_code::CProc>>,
     pub(crate) declared_mask: u128,
@@ -1812,6 +1814,7 @@ impl Frame {
             arg_params: 0,
             args_list: std::cell::RefCell::new(None),
             args_used: std::cell::Cell::new(false),
+            in_try: false,
             slot_locals: Vec::new(),
             cproc: None,
             declared_mask: 0,
@@ -2711,6 +2714,8 @@ pub struct Vm {
     pub avg_map_ms: f32,
     /// Active `try` blocks in the running task; errors only propagate to them.
     pub(crate) try_depth: usize,
+    /// Inside a `spawn(-1)` block that a `try` block started: errors reach only world/Error()
+    pub(crate) silent_errors: bool,
     pub(crate) out_of_memory_logged: std::cell::Cell<bool>,
     /// Open alert()/input() prompts, indexed by the reply id.
     pub(crate) prompts: HashMap<u64, PromptState>,
@@ -2722,6 +2727,8 @@ pub struct Vm {
     /// Suspended tasks: wake time and their DM call stack (diagnostics).
     pub(crate) parked: HashMap<u64, (f32, Vec<(NodeIndex, &'static str)>)>,
     in_error_handler: bool,
+    /// A `try` of whoever resumed this task is active
+    pub(crate) outer_try: bool,
     slow_mark: (std::time::Instant, u64),
     pub(crate) yielders: Vec<crate::tasks::YieldCtx>,
     /// Dedicated same-tick immediate FIFO queues for DM `spawn(0)` and `sleep(0)`.
