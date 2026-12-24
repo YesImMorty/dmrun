@@ -380,7 +380,6 @@ impl Vm {
     pub(crate) fn ext_types(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
         Ok(Some(match name {
-            "ismovable" => Value::bool(self.kind(&arg(a, 0)).is_some_and(|k| k.is_movable())),
             "hascall" => {
                 let name = s(self, 1);
                 let ty = match arg(a, 0) {
