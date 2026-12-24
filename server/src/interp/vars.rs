@@ -2071,6 +2071,21 @@ impl Vm {
         Ok(())
     }
 
+    /// A `var/const` of the type, read by a static initializer that has no `src`.
+    pub(crate) fn context_const(&mut self, f: &Frame, name: &str) -> RtResult<Option<Value>> {
+        let (Value::Null, Some(ty)) = (&f.src, f.ctx_ty) else { return Ok(None) };
+        let sym = self.intern(name);
+        if f.has_local(sym) || f.statics.contains_key(&sym) { return Ok(None); }
+        let mut cur = Some(ty);
+        while let Some(t) = cur {
+            if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
+                return if decl.var_type.flags.is_const() { self.initial_type_var_opt(ty, sym) } else { Ok(None) };
+            }
+            cur = self.ty(t).parent_type_index();
+        }
+        Ok(None)
+    }
+
     pub(crate) fn ident_place_read(&mut self, f: &Frame, name: &'static str) -> RtResult<Place> {
         let sym = self.intern(name);
         self.ident_place_read_sym(f, sym, name)

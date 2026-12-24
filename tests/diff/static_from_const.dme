@@ -1,0 +1,40 @@
+// A static initializer has no src, but it can use the constants of its type.
+#define CAP lim
+/var/order = "global"
+/datum/foo
+	var/const/lim = 80
+	var/const/label = "cap"
+	var/static/plain = lim
+	var/static/sum = CAP + 1
+	var/static/list/L = list(lim, label, "k" = lim * 2)
+	var/static/text = "[label] [lim]"
+	var/static/later = after
+	var/static/after = lim / 4
+	var/instance = lim * 2
+	proc/go(add)
+		var/static/x = lim
+		var/static/list/y = list(lim + x, label)
+		return "[x + add] [y[1]] [y[2]]"
+/datum/foo/child
+	var/static/inherited = lim
+	var/static/list/nested = list(list(lim))
+	child_proc()
+		var/static/z = lim - 1
+		return z
+/datum/foo/proc/child_proc()
+/datum/shadow
+	var/const/order = "own"
+	var/static/s = order
+	var/static/t = global.order
+/world/New()
+	..()
+	var/datum/foo/F = new
+	world.log << "[F.plain] [F.sum] [F.text]"
+	world.log << "[F.L.len] [F.L[1]] [F.L[2]] [F.L["k"]]"
+	world.log << "[F.later] [F.after] [F.instance]"
+	world.log << "[F.go(1)] | [F.go(2)]"
+	var/datum/foo/child/C = new
+	world.log << "[C.inherited] [C.nested[1][1]] [C.child_proc()] [C.go(0)]"
+	var/datum/shadow/S = new
+	world.log << "[S.s] [S.t]"
+	del world
