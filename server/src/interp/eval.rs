@@ -1556,6 +1556,9 @@ impl Vm {
                         }
                     }
                 }
+                if let Some(value) = self.context_const(f, name)? {
+                    return Ok((value, None));
+                }
                 let p = self.ident_place_read(f, name)?;
                 let v = self.read(f, &p)?;
                 return Ok((v, Some(p)));
@@ -2085,6 +2088,35 @@ var/OUT = ""
             }
             let val = vm.get_global("OUT").unwrap().unwrap();
             assert_eq!(vm.flat(&val).to_string(), "5 big box 1 5 5 big box 11 1 4", "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn static_initializers_read_type_constants_in_vm_and_ast() {
+        let src = r#"
+var/OUT = ""
+/datum/foo
+    var/const/lim = 80
+    var/static/list/L = list(lim, lim + 1)
+    proc/go()
+        var/static/x = lim
+        return x
+/datum/foo/child
+    var/static/text = "[lim]"
+/world/New()
+    var/datum/foo/child/F = new
+    OUT = "[F.L[1]] [F.L[2]] [F.text] [F.go()]"
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("static_const.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            let val = vm.get_global("OUT").unwrap().unwrap();
+            assert_eq!(vm.flat(&val).to_string(), "80 81 80 80", "vm={vm_enabled}");
         }
     }
 
