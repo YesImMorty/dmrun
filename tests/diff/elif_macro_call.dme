@@ -1,0 +1,34 @@
+// An #elif is evaluated while the branch before it is inactive, macro calls included.
+#define AT_LEAST(major) (DM_VERSION >= major)
+#define SAME(x) x
+#define ADD(a, b) (a + b)
+/world/New()
+#if AT_LEAST(9999)
+	world.log << "future"
+#elif AT_LEAST(516)
+	world.log << "current"
+#else
+	world.log << "old"
+#endif
+#ifdef NOSUCH
+	world.log << "nosuch"
+#elif defined(SAME) && SAME(SAME(0))
+	world.log << "zero"
+#elif ADD(1, \
+	2) == 3
+	world.log << "three"
+#endif
+#if 0
+#if 1
+	world.log << "nested"
+#elif SAME(1)
+	world.log << "nested elif"
+#endif
+#elif SAME(0) || SAME((1))
+#if SAME(0)
+	world.log << "inner"
+#elif !SAME(0)
+	world.log << "inner elif"
+#endif
+#endif
+	del world
