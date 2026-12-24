@@ -646,6 +646,10 @@ pub struct VarStatement {
     pub value: Option<Expression>,
 }
 
+/// Hidden loop variable behind a target like `H.idx`, `reset` then holds `H.idx = null` for the end of the list.
+pub const LOOP_VALUE: &str = "for value";
+pub const LOOP_KEY: &str = "for key";
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ForListStatement {
     pub var_type: Option<VarType>,
@@ -653,6 +657,7 @@ pub struct ForListStatement {
     pub input_type: Option<InputType>,
     pub in_list: Option<Expression>,
     pub block: Block,
+    pub reset: Box<[Expression]>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -662,6 +667,7 @@ pub struct ForKeyValueStatement {
     pub value: Ident2,
     pub in_list: Option<Expression>,
     pub block: Block,
+    pub reset: Box<[Expression]>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

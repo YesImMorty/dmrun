@@ -137,7 +137,7 @@ impl Parser<'_> {
         Some((precedence, right, operator))
     }
 
-    fn parse_prefix_expression(&mut self) -> Expression {
+    pub(super) fn parse_prefix_expression(&mut self) -> Expression {
         let unary = match self.token() {
             Token::Punct(Punctuation::Sub) => Some(UnaryOp::Neg),
             Token::Punct(Punctuation::Not) => Some(UnaryOp::Not),

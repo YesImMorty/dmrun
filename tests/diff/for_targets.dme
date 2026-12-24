@@ -1,0 +1,103 @@
+// The loop variable can be anything that can be assigned to.
+/datum/h
+	var/idx = 7
+	var/datum/h/n
+	var/static/shared
+	proc/me()
+		world.log << "me"
+		return src
+	proc/own_field()
+		for(src.idx in 1 to 3)
+			if(idx == 2) continue
+			world.log << "own [idx]"
+/var/gg
+/proc/returned()
+	for(. in list(3, 4, 5))
+		if(. == 4) return
+/world/New()
+	..()
+	var/datum/h/H = new
+	var/list/L = list(0, 0)
+	var/i = 0
+
+	for(. in list(1, 2))
+		world.log << "dot [.]"
+	world.log << "after [isnull(.)]"
+	for(. = 1 to 3)
+		world.log << "dot [.]"
+	world.log << "after [.] [returned()]"
+
+	for(H.idx in list("a", "b"))
+		world.log << H.idx
+	world.log << "after [isnull(H.idx)]"
+	for(H.idx = 5 to 1 step -2)
+		world.log << H.idx
+	for(H.idx in 3 to 1)
+		world.log << "never"
+	world.log << "after [H.idx]"
+	for(H.idx in 1 to 4)
+		H.idx++
+	world.log << "body wrote [H.idx]"
+	for(H.idx in list(1, 2, 3))
+		if(H.idx == 2) break
+	world.log << "break kept [H.idx]"
+	for(H.idx in null)
+		world.log << "never"
+	world.log << "no list [isnull(H.idx)]"
+	H.own_field()
+	for(H.me().idx in list(1))
+		world.log << H.idx
+	for(H.n in list(1, H, "x"))
+		world.log << "typed [H.n.type]"
+	for(H.shared in list(1, 2))
+		world.log << "static [H.shared]"
+	for(global.gg in list("a"))
+		world.log << gg
+
+	for(L[1] in list("a", "b"))
+		for(L[2] in list(1, 2))
+			world.log << "[L[1]][L[2]]"
+	L = list(0, 0, 0, 0)
+	for(L[++i] in list("a", "b"))
+		world.log << "[i] [L.Join(",")]"
+	world.log << "evaluated [i] times"
+	var/list/none
+	i = 0
+	for(none?[1] in list(1, 2))
+		i++
+	world.log << "null list [i]"
+
+	L = list(null, null)
+	for(L[1], L[2] in list("a" = 1, "b" = 2))
+		world.log << "[L[1]]=[L[2]]"
+	for(var/k, H.idx in list("a" = 1, "b" = 2))
+		world.log << "[k]=[H.idx]"
+	for((i) in list(8, 9))
+		world.log << i
+
+	outer:
+		for(H.idx in list(1, 2, 3))
+			for(var/j in 1 to 3)
+				if(j == 2) continue outer
+				if(H.idx == 3) break outer
+				world.log << "[H.idx] [j]"
+	world.log << "after [H.idx]"
+	i = 0
+	again
+	i++
+	for(H.idx in list(1, 2))
+		if(i < 3 && H.idx == 2) goto again
+		world.log << "[i] [H.idx]"
+	var/datum/h/kept
+	for(kept in list(1, H, "x"))
+		world.log << "typed after goto [kept.type]"
+
+	for(H.idx = 0, H.idx < 2, H.idx++)
+		world.log << "plain [H.idx]"
+	i = 0
+	for(var/x in 1 to 5;)
+		i += x
+	for(var/x in list(1, 2),)
+		i += x
+	world.log << i
+	del world

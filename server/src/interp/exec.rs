@@ -241,6 +241,8 @@ impl Vm {
                 let anything = fl.input_type.is_some_and(|t| t.contains(InputType::ANYTHING));
                 let filter = if anything || input.is_some() {
                     None
+                } else if fl.name == LOOP_VALUE {
+                    self.reset_decl_type(f, &fl.reset)
                 } else if let Some(vt) = &fl.var_type {
                     self.tree_path_type(&vt.type_path)
                 } else {
@@ -341,12 +343,15 @@ impl Vm {
                     if let Some(place) = &place {
                         self.write(f, place, Value::Null)?;
                     }
+                    for e in &fl.reset { self.eval(f, e)?; }
                 }
             }
             Statement::ForKeyValue(kv) => {
                 let key_sym = self.intern(kv.key.as_str());
                 let val_sym = self.intern(kv.value.as_str());
-                let filter = if let Some(vt) = &kv.var_type {
+                let filter = if kv.key == LOOP_KEY {
+                    self.reset_decl_type(f, &kv.reset)
+                } else if let Some(vt) = &kv.var_type {
                     let t = self.tree_path_type(&vt.type_path);
                     if let Some(t) = t {
                         f.local_types.insert(key_sym, t);
@@ -422,6 +427,7 @@ impl Vm {
                         self.write(f, kp, Value::Null)?;
                         self.write(f, vp, Value::Null)?;
                     }
+                    for e in &kv.reset { self.eval(f, e)?; }
                 }
             }
             Statement::ForRange(r) => {

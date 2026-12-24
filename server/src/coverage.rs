@@ -192,12 +192,14 @@ fn walk_stmt(cx: &Ctx, st: &mut Stats, s: &Statement) {
             if let Some(e) = &f.in_list {
                 walk_expr(cx, st, e);
             }
+            for e in &f.reset { walk_expr(cx, st, e); }
             walk_block(cx, st, &f.block);
         }
         Statement::ForKeyValue(f) => {
             if let Some(e) = &f.in_list {
                 walk_expr(cx, st, e);
             }
+            for e in &f.reset { walk_expr(cx, st, e); }
             walk_block(cx, st, &f.block);
         }
         Statement::ForRange(f) => {

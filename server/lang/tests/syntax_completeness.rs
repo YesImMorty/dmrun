@@ -1078,6 +1078,21 @@ var/const/sprite = 'Icons\Ship.dmi'
 }
 
 #[test]
+fn for_loops_take_any_assignable_target() {
+    for (header, list) in [
+        (". in L", true), ("H.idx in L", true), ("L[2] in L", true), ("H?.idx as num in L", true), ("H.idx", true),
+        (". = 1 to 3", false), ("L[1] in 3 to 1 step -1", false), ("var/x in 1 to 5;", false),
+    ] {
+        let source = format!("/proc/f(H, list/L)\n    for({header})\n        world.log << 1\n");
+        let (ctx, tree, _, _) = compile_files("for_targets", &[("main.dme", &source)]);
+        assert_eq!(error_count(&ctx), 0, "{header}: {:?}", &*ctx.errors());
+        let block = tree.root().get().procs["f"].main_value().code.clone().unwrap();
+        assert_eq!(matches!(block[0].elem, Statement::ForList(_)), list, "{header}");
+        assert_eq!(matches!(block[0].elem, Statement::ForRange(_)), !list, "{header}");
+    }
+}
+
+#[test]
 fn for_slot_blocks_accept_non_block_statements_and_braced_conditions() {
     let source = |init: &str, cond: &str, step: &str| format!(
         "/proc/g(a, b)\n\treturn a + b\n/proc/f()\n\tvar/i\n\tvar/j\n\touter:\n\t\tfor({init},{cond},{step})\n\t\t\ti += 0\n\tdone:\n"

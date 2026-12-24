@@ -828,6 +828,8 @@ impl<'a> CompProc<'a> {
                 let anything = fl.input_type.is_some_and(|t| t.contains(InputType::ANYTHING));
                 let filter_ty = if anything || input_type.is_some() {
                     None
+                } else if fl.name == LOOP_VALUE {
+                    self.reset_decl_ty(bctx, &fl.reset)
                 } else if fl.var_type.is_some() {
                     decl_ty
                 } else {
@@ -958,6 +960,7 @@ impl<'a> CompProc<'a> {
                         bctx.emit(Op::StmtEnd);
                     }
                 }
+                self.emit_loop_reset(bctx, &fl.reset)?;
                 let exit_pc = bctx.code.len();
                 self.patch_loop(bctx, loop_idx, exit_pc, next_pc);
                 bctx.loops.pop();
@@ -974,7 +977,9 @@ impl<'a> CompProc<'a> {
                     return Ok(());
                 };
                 self.emit_expr(bctx, e)?;
-                let decl_ty = if let Some(vt) = &kv.var_type {
+                let decl_ty = if kv.key == LOOP_KEY {
+                    self.reset_decl_ty(bctx, &kv.reset)
+                } else if let Some(vt) = &kv.var_type {
                     self.resolve_tree_path(&vt.type_path)
                 } else {
                     self.try_ident_decl_ty(bctx, kv.key.as_str())
@@ -1068,6 +1073,7 @@ impl<'a> CompProc<'a> {
                     }
                     bctx.emit(Op::StmtEnd);
                 }
+                self.emit_loop_reset(bctx, &kv.reset)?;
                 let exit_pc = bctx.code.len();
                 self.patch_loop(bctx, loop_idx, exit_pc, next_pc);
                 bctx.loops.pop();
@@ -2432,6 +2438,34 @@ impl<'a> CompProc<'a> {
         Some((term, prefix, *kind, name.as_str()))
     }
 
+    fn emit_loop_reset(&mut self, bctx: &mut BlockCtx, reset: &'static [Expression]) -> CResult<()> {
+        for e in reset {
+            self.emit_expr_discard(bctx, e)?;
+            bctx.emit(Op::StmtEnd);
+        }
+        Ok(())
+    }
+
+    fn reset_decl_ty(&mut self, bctx: &BlockCtx, reset: &[Expression]) -> Option<NodeIndex> {
+        let Some(Expression::AssignOp { lhs, .. }) = reset.last() else { return None };
+        self.expr_decl_ty(bctx, lhs)
+    }
+
+    fn expr_decl_ty(&mut self, bctx: &BlockCtx, expr: &Expression) -> Option<NodeIndex> {
+        let Expression::Base { term, follow } = expr else { return None };
+        let ty = match &term.elem {
+            Term::Ident(name) if name == "src" => Some(self.owner_ty),
+            Term::Ident(name) => self.try_ident_decl_ty(bctx, name),
+            Term::GlobalIdent(name) => self.vm.declared_type(self.vm.tree.root().index(), name),
+            Term::Expr(inner) => self.expr_decl_ty(bctx, inner),
+            _ => None,
+        };
+        follow.iter().try_fold(ty?, |ty, part| match &part.elem {
+            Follow::Field(_, name) | Follow::StaticField(name) => self.vm.declared_type(ty, name),
+            _ => None,
+        })
+    }
+
     fn try_ident_decl_ty(&mut self, bctx: &BlockCtx, id: &str) -> Option<NodeIndex> {
         if id == "global" {
             return Some(self.vm.tree.root().index());
@@ -2441,7 +2475,10 @@ impl<'a> CompProc<'a> {
         }
         let sym = self.vm.intern(id);
         if bctx.ambiguous.contains(&sym) {
-            return None;
+            // After a goto the slot is unknown, but declarations usually agree on the type.
+            let mut types = self.slot_syms.iter().zip(&self.slot_types).filter(|(s, _)| **s == sym).map(|(_, ty)| *ty);
+            let ty = types.next()?;
+            return if types.all(|other| other == ty) { ty } else { None };
         }
         if let Some(&slot) = bctx.bound_locals.get(&sym) {
             return self.slot_types[slot as usize];

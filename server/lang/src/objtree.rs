@@ -2111,12 +2111,14 @@ fn resolve_prefabs_in_stmt(
             if let Some(expr) = &mut fl.in_list {
                 resolve_prefabs_in_expr(scope, expr);
             }
+            for expr in fl.reset.iter_mut() { resolve_prefabs_in_expr(scope, expr); }
             resolve_prefabs_in_block(scope, &mut fl.block, names, visited);
         }
         Statement::ForKeyValue(fkv) => {
             if let Some(expr) = &mut fkv.in_list {
                 resolve_prefabs_in_expr(scope, expr);
             }
+            for expr in fkv.reset.iter_mut() { resolve_prefabs_in_expr(scope, expr); }
             resolve_prefabs_in_block(scope, &mut fkv.block, names, visited);
         }
         Statement::ForRange(fr) => {
