@@ -4207,3 +4207,36 @@ test('native play button shows instant launching feedback and resets on completi
   assert.equal(heroBtn.textContent, '进入空间站');
   assert.equal(heroBtn.dataset.launching, 'false');
 });
+
+test('dmrun.org web launcher and changelog markdown allow text selection and nested links', () => {
+  const css = readFileSync(new URL('../src/launcher-app.css', import.meta.url), 'utf8');
+  assert.match(
+    css,
+    /\.dm-launcher-root\[data-launcher-host="web"\][\s\S]*?user-select:\s*text/,
+    'web launcher root (dmrun.org) must allow standard browser text selection',
+  );
+  assert.match(
+    css,
+    /\.dm-launcher-root\s+\.dm-md-body[\s\S]*?user-select:\s*text/,
+    'release note / changelog markdown body must remain selectable in both web and native modes',
+  );
+
+  const dom = new JSDOM('<!doctype html><div id="out"></div>');
+  const out = dom.window.document.getElementById('out');
+  const bilingual = [
+    '## 更新亮点（v0.1.69）',
+    '- **透明叠加物体可直接点击（[FB-287](https://spacestation14cn.com/feedback/post/287)）**：感谢 [@YesImMorty](https://github.com/YesImMorty)。',
+    '---',
+    '## Highlights (v0.1.69)',
+    '- **Direct Clicking ([FB-287](https://spacestation14cn.com/feedback/post/287))**: Thanks [@YesImMorty](https://github.com/YesImMorty).',
+  ].join('\n');
+
+  const zhSection = selectLocalizedReleaseNotes(bilingual, 'zh-Hans');
+  assert.ok(zhSection.includes('更新亮点') && !zhSection.includes('Highlights'));
+  renderMarkdownInto(dom.window.document, out, zhSection);
+  const links = [...out.querySelectorAll('a')].map((a) => ({ text: a.textContent, href: a.getAttribute('href') }));
+  assert.deepEqual(links, [
+    { text: 'FB-287', href: 'https://spacestation14cn.com/feedback/post/287' },
+    { text: '@YesImMorty', href: 'https://github.com/YesImMorty' },
+  ]);
+});

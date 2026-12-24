@@ -161,6 +161,27 @@ body:is([data-launcher-mode="web"], [data-native-mode]) {
   -webkit-user-select: none;
 }
 
+/* Web site (dmrun.org): preserve standard browser text selection across readable
+   copy while keeping navigation chrome and buttons non-selectable. */
+.dm-launcher-root[data-launcher-host="web"],
+body[data-launcher-mode="web"] .dm-launcher-root {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.dm-launcher-root[data-launcher-host="web"] :is(
+  .dm-lbar,
+  button,
+  [role="button"],
+  [role="tab"],
+  .dm-btn,
+  .icon-btn,
+  .dm-nav-tab,
+  .dm-seg
+) {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 .dm-launcher-root input[type="checkbox"],
 .dm-launcher-root input[type="range"] {
   accent-color: var(--accent);
@@ -169,7 +190,11 @@ body:is([data-launcher-mode="web"], [data-native-mode]) {
 .dm-launcher-root input,
 .dm-launcher-root textarea,
 .dm-launcher-root code,
-.dm-launcher-root .selectable {
+.dm-launcher-root pre,
+.dm-launcher-root .selectable,
+.dm-launcher-root .dm-changelog-body,
+.dm-launcher-root .dm-md-body,
+.dm-launcher-root .dm-confirm-modal-desc {
   user-select: text;
   -webkit-user-select: text;
 }
