@@ -172,6 +172,13 @@ impl Vm {
                 self.flush_savefiles_at_exit()?;
                 crate::standby::request_reboot()
             }
+            ("/world", "Error") => {
+                let exception = arg(args, 0);
+                if exception.as_ref().and_then(|id| self.obj(id)).is_some_and(|o| self.has_type_flag(o.ty, tflags::EXCEPTION)) {
+                    self.report_exception(&exception)?;
+                }
+                Value::Null
+            }
             ("/world", "IsBanned") => self.check_world_ban(args)?,
             ("/world", "IsSubscribed") => Value::bool(false),
             (p, "New") if p == "/mutable_appearance" || self.is_subtype_path(id, "/mutable_appearance") => {
