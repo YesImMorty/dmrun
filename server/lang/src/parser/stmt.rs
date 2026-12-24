@@ -25,7 +25,7 @@ impl Parser<'_> {
                 break;
             }
             let before = self.pos;
-            statements.push(self.parse_statement());
+            self.parse_statement_into(&mut statements);
             if self.pos == before {
                 self.error("could not parse statement");
                 self.advance();
@@ -56,14 +56,73 @@ impl Parser<'_> {
         if self.expression_boundary() || matches!(self.token(), Token::Eof) {
             return Box::new([]);
         }
-        Box::new([self.parse_statement()])
+        let mut statements = Vec::with_capacity(1);
+        self.parse_statement_into(&mut statements);
+        statements.into_boxed_slice()
+    }
+
+    /// One `set` can hold several settings, and only the statements directly in a proc's body are read as settings.
+    fn parse_statement_into(&mut self, statements: &mut Vec<Spanned<Statement>>) {
+        if self.consume_ident("set") {
+            self.parse_settings(statements);
+        } else {
+            statements.push(self.parse_statement());
+        }
+    }
+
+    fn parse_settings(&mut self, statements: &mut Vec<Spanned<Statement>>) {
+        if self.consume_punct(Punctuation::LBrace) {
+            loop {
+                self.skip_separators();
+                if self.consume_punct(Punctuation::RBrace) { break; }
+                if matches!(self.token(), Token::Eof) { self.error("unterminated `set` block"); break; }
+                if !self.parse_setting(statements) { self.synchronize_declaration(); }
+            }
+            return;
+        }
+        self.skip_bare_keyword_line();
+        while self.parse_setting(statements) && self.consume_punct(Punctuation::Comma) {}
+    }
+
+    fn parse_setting(&mut self, statements: &mut Vec<Spanned<Statement>>) -> bool {
+        let location = self.location();
+        let Some((name, _)) = self.take_ident() else { self.error("expected a setting name"); return false };
+        let mode = if self.consume_punct(Punctuation::Assign) {
+            SettingMode::Assign
+        } else if self.consume_punct(Punctuation::In) {
+            SettingMode::In
+        } else {
+            self.error("expected `=` or `in` after setting name");
+            SettingMode::Assign
+        };
+        let value = self.parse_expression_inner();
+        statements.push(Spanned { location, elem: Statement::Setting { name: self.names.intern(&name), mode, value } });
+        true
+    }
+
+    /// `var` or `set` alone on its line takes the next statement of the block, and only that one.
+    fn skip_bare_keyword_line(&mut self) {
+        if !self.at_punct(Punctuation::Semicolon) { return; }
+        let mut pos = self.pos;
+        while self.tokens.get(pos).is_some_and(|t| t.token == Token::Punct(Punctuation::Semicolon)) {
+            pos += 1;
+            self.tokens.ensure(pos + 1);
+        }
+        let name = matches!(self.tokens.get(pos).map(|t| &t.token), Some(Token::Ident(name, _)) if name == "var" || !is_statement_keyword(name));
+        let declares = self.tokens.get(pos + 1).is_some_and(|t| match &t.token {
+            Token::Ident(name, _) => name == "as",
+            token => matches!(token, Token::Punct(Punctuation::Assign | Punctuation::In | Punctuation::Slash | Punctuation::LBracket
+                | Punctuation::LBrace | Punctuation::Comma | Punctuation::Semicolon | Punctuation::RBrace)),
+        });
+        if name && declares { self.pos = pos; }
     }
 
     fn parse_statement(&mut self) -> Spanned<Statement> {
         let location = self.location();
         let statement = if self.at_ident("var") {
             self.advance();
-            let mut vars = self.parse_local_vars(&[]);
+            self.skip_bare_keyword_line();
+            let mut vars = self.parse_local_vars(&[], true);
             if vars.len() == 1 {
                 Statement::Var(Box::new(vars.pop().unwrap()))
             } else {
@@ -125,18 +184,6 @@ impl Parser<'_> {
                 None
             };
             Statement::Spawn { delay: delay.map(|expr| self.body.store(&mut self.names, expr)), block: self.parse_block() }
-        } else if self.consume_ident("set") {
-            let Some((name, _)) = self.take_ident() else { self.error("expected a setting name"); return Spanned { location, elem: Statement::Expr(self.body.store(&mut self.names, null_expression())) } };
-            let mode = if self.consume_punct(Punctuation::Assign) {
-                SettingMode::Assign
-            } else if self.consume_punct(Punctuation::In) {
-                SettingMode::In
-            } else {
-                self.error("expected `=` or `in` after setting name");
-                SettingMode::Assign
-            };
-            let value = self.parse_expression_inner();
-            Statement::Setting { name: self.names.intern(&name), mode, value }
         } else if self.consume_ident("return") {
             let value = if self.expression_boundary() { None } else { Some(self.parse_expression_inner()) };
             Statement::Return(value.map(|expr| self.body.store(&mut self.names, expr)))
@@ -399,9 +446,10 @@ impl Parser<'_> {
         expr
     }
 
-    fn parse_local_vars(&mut self, prefix: &[Ident2]) -> Vec<VarStatement> {
+    fn parse_local_vars(&mut self, prefix: &[Ident2], allow_multiple: bool) -> Vec<VarStatement> {
         let mut components = prefix.to_vec();
         self.parse_var_components(&mut components);
+        let after_slash = self.pos > 0 && self.tokens.get(self.pos - 1).is_some_and(|t| t.token == Token::Punct(Punctuation::Slash));
         if !self.consume_punct(Punctuation::LBrace) {
             if components.len() == prefix.len() {
                 self.error("expected a variable name");
@@ -409,7 +457,7 @@ impl Parser<'_> {
             }
             let name = components.pop().unwrap();
             let var_type = self.var_type_from_components(&components);
-            return self.parse_var_list_tail(var_type, name, true);
+            return self.parse_var_list_tail(var_type, name, allow_multiple);
         }
         let mut vars = Vec::new();
         loop {
@@ -422,7 +470,7 @@ impl Parser<'_> {
                 break;
             }
             let before = self.pos;
-            vars.extend(self.parse_local_vars(&components));
+            vars.extend(self.parse_local_vars(&components, allow_multiple && !after_slash));
             if self.pos == before {
                 self.advance();
             }
@@ -602,7 +650,7 @@ impl Parser<'_> {
                     stmts.extend(self.parse_block().into_vec());
                 } else {
                     let before = self.pos;
-                    stmts.push(self.parse_statement());
+                    self.parse_statement_into(&mut stmts);
                     if self.pos == before {
                         self.error("could not parse statement in switch case");
                         self.advance();
@@ -673,7 +721,7 @@ impl Parser<'_> {
 }
 
 fn is_statement_keyword(name: &str) -> bool {
-    matches!(name, "var" | "if" | "for" | "while" | "do" | "switch" | "try" | "throw" | "spawn" | "set"
+    matches!(name, "var" | "if" | "else" | "for" | "while" | "do" | "switch" | "try" | "catch" | "throw" | "spawn" | "set"
         | "return" | "del" | "goto" | "break" | "continue")
 }
 

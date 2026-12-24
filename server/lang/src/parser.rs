@@ -382,6 +382,11 @@ impl<'ctx> Parser<'ctx> {
             // A bare var declaration belongs at this point in its block. It
             // does not reopen the shared explicit /var path.
             self.tree.enter_declaration(None);
+            if self.at_punct(Punctuation::Semicolon) {
+                // Alone on its line it takes the next declaration of the block
+                self.skip_separators();
+                while self.consume_ident("var") { self.skip_separators(); }
+            }
             self.parse_member_vars(current_type, &[], location);
             return;
         }
@@ -708,7 +713,7 @@ impl<'ctx> Parser<'ctx> {
         while self.consume_punct(Punctuation::Slash) {
             match self.take_shared_ident() {
                 Some(name) => components.push(name),
-                None if !components.is_empty() && self.at_punct(Punctuation::Assign) => break,
+                None if !components.is_empty() || self.at_punct(Punctuation::LBrace) => break,
                 None => { self.error("expected a name in variable type"); break; }
             }
         }
