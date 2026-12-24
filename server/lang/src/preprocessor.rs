@@ -588,6 +588,7 @@ impl<'ctx> Preprocessor<'ctx> {
         loop {
             match self.inputs.last_mut()? {
                 Input::File { lexer, .. } => {
+                    lexer.skipping = self.conditionals.last().is_some_and(|c| !c.active);
                     if let Some(token) = lexer.next_token(ws, drop_docs) {
                         let raw = if capture { own_spelling(&token.token, &lexer.last_token_raw()) } else { None };
                         if let Token::DocComment(comment) = &token.token {

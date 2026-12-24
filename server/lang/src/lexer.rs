@@ -798,6 +798,8 @@ pub struct Lexer<'ctx> {
     at_line_head: bool,
     close_allowed: bool,
     directive: Directive,
+    /// Set while the source belongs to an inactive conditional branch.
+    pub(crate) skipping: bool,
     interpolations: Vec<Interpolation>,
 }
 
@@ -835,6 +837,7 @@ impl<'ctx> Lexer<'ctx> {
             at_line_head: true,
             close_allowed: true,
             directive: Directive::None,
+            skipping: false,
             interpolations: Vec::new(),
         }
     }
@@ -1455,6 +1458,73 @@ impl<'ctx> Lexer<'ctx> {
         })
     }
 
+    /// Advance over inactive source to the next line end or leading `#`.
+    /// The text need not be valid DM, but quotes still hide comment openers.
+    fn skip_inactive(&mut self) {
+        let mut line_start = true;
+        while let Some(byte) = self.peek() {
+            if byte == b'\n' || (byte == b'#' && line_start) {
+                return;
+            }
+            self.next_byte();
+            let start = self.location();
+            match (byte, self.peek()) {
+                (b' ' | b'\t' | b'\r', _) => continue,
+                (b'/', Some(b'/')) => {
+                    self.next_byte();
+                    self.skip_line_comment(true);
+                }
+                (b'/', Some(b'*')) => {
+                    self.next_byte();
+                    self.skip_block_comment(start, true);
+                    line_start |= self.location().line > start.line;
+                    continue;
+                }
+                (b'"' | b'\'', _) => self.skip_inactive_quote(byte, true),
+                (b'{', Some(b'"')) => {
+                    self.next_byte();
+                    self.skip_inactive_block(start, true);
+                }
+                (b'@', Some(b'{')) if self.remaining().starts_with(b"{\"") => {
+                    self.next_byte();
+                    self.next_byte();
+                    self.skip_inactive_block(start, false);
+                }
+                (b'@', Some(quote @ (b'"' | b'\''))) => {
+                    self.next_byte();
+                    self.skip_inactive_quote(quote, false);
+                }
+                _ => {}
+            }
+            line_start = self.location().line > start.line;
+        }
+    }
+
+    fn skip_inactive_quote(&mut self, quote: u8, escapes: bool) {
+        while let Some(byte) = self.peek().filter(|&byte| byte != b'\n') {
+            self.next_byte();
+            if byte == quote {
+                return;
+            }
+            if escapes && byte == b'\\' && self.peek().is_some_and(|byte| byte != b'\n') {
+                self.next_byte();
+            }
+        }
+    }
+
+    fn skip_inactive_block(&mut self, start: Location, escapes: bool) {
+        while let Some(byte) = self.next_byte() {
+            if byte == b'"' && self.peek() == Some(b'}') {
+                self.next_byte();
+                return;
+            }
+            if escapes && byte == b'\\' {
+                self.next_byte();
+            }
+        }
+        self.error(start, "unterminated string literal");
+    }
+
     pub(crate) fn next_token(&mut self, keep_midline_ws: bool, drop_doc_comments: bool) -> Option<LocatedToken> {
         use Punctuation as P;
         use Token as T;
@@ -1462,6 +1532,9 @@ impl<'ctx> Lexer<'ctx> {
         let mut continuation = false;
         let mut preserved_start: Option<usize> = None;
         let mut illegal_reported = false;
+        if self.skipping && (self.directive == Directive::None || self.input.at_line_end) {
+            self.skip_inactive();
+        }
         loop {
             // Horizontal whitespace is significant to the indenter at line start
             // (and inside macro stringify / directives when keep_midline_ws is true).

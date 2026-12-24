@@ -224,6 +224,36 @@ var/const/ops_ok = 0
 }
 
 #[test]
+fn inactive_branches_skip_unterminated_quotes_and_invalid_tokens() {
+    let (ctx, tree, _, _) = compile_files("inactive_quotes", &[("main.dme", r#"
+#if 0
+don't "stop [here
+@
+cost $5 0xZZ
+'a /* b
+#else
+var/const/first = 1
+#endif
+#ifdef NOPE
+{"block [x
+#endif
+"}
+"a \
+#else
+var/const/second = 2
+#endif
+var/const/text = "still [1 + 1] checked"
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    for name in ["first", "second", "text"] {
+        assert!(tree.root().get_value(name).is_some(), "{name}");
+    }
+
+    let (ctx, _, _, _) = compile_files("active_quotes", &[("main.dme", "var/a = \"open\n")]);
+    assert_ne!(error_count(&ctx), 0);
+}
+
+#[test]
 fn pow_is_left_associative_and_operators_parse_cleanly() {
     let (ctx, tree, _, _) = compile_files("pow_and_ops", &[
         ("main.dme", r#"
