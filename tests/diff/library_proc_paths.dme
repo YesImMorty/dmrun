@@ -1,0 +1,19 @@
+// The procs of /database, /generator, /icon, /matrix and /regex are found by path like user code, those of the engine are not.
+/regex/Find_char()
+	return "[nameof(.proc/Replace)] [nameof(/regex.Find_char)]"
+/world/New()
+	world.log << "[nameof(/regex.proc/Replace)] [nameof(/regex:Replace)] [nameof(/regex:proc/Replace)]"
+	world.log << "[nameof(/icon.proc/Blend)] [nameof(/icon:Blend)]"
+	world.log << "[nameof(/matrix.proc/Turn)] [nameof(/generator.proc/Rand)] [nameof(/database.proc/Open)] [nameof(/database/query.proc/Execute)]"
+	for(var/p in list(/regex.proc/Replace, /icon.proc/Blend, /matrix.proc/Turn, /generator.proc/Rand, /database.proc/Close, /database/query.proc/Execute, /database/query.proc/Open))
+		world.log << "[p]"
+	var/regex/R = regex("a", "g")
+	world.log << call(R, /regex.proc/Replace)("banana", "o")
+	world.log << call(R, nameof(/regex.proc/Replace))("banana", "i")
+	world.log << R.Find_char("a")
+	var/icon/I = icon('icons/pets.dmi')
+	world.log << "[call(I, /icon.proc/Width)()] [hascall(I, nameof(/icon.proc/Height))]"
+	var/matrix/M = matrix()
+	call(M, /matrix.proc/Scale)(2)
+	world.log << "[M.a] [M.e]"
+	del world

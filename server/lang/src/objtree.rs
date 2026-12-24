@@ -1990,7 +1990,12 @@ fn has_override_proc(scope: PathScope<'_>, ty: TypeRef<'_>, name: &str) -> bool 
 
 fn declared_kind(ty: TypeRef<'_>, name: &str) -> Option<ProcDeclKind> {
     let declaration = ty.procs.get(name)?.declaration.as_deref()?;
-    (!declaration.location.is_builtins()).then_some(declaration.kind)
+    (!declaration.location.is_builtins() || defined_in_dm(&ty.path) && name != "New").then_some(declaration.kind)
+}
+
+/// BYOND's own library declares the procs of these types in DM, so paths find them like user code. New() is an override there.
+fn defined_in_dm(path: &str) -> bool {
+    matches!(path, "/database" | "/database/query" | "/generator" | "/icon" | "/matrix" | "/regex")
 }
 
 fn slash_path(ty: TypeRef<'_>, tail: &[&str]) -> Box<[(PathOp, Ident)]> {

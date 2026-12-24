@@ -908,6 +908,19 @@ fn a_relative_path_must_name_something() {
 }
 
 #[test]
+fn a_relative_path_finds_library_procs_but_no_engine_procs() {
+    for (path, found) in [
+        ("/regex.proc/Replace", true), ("/regex:Replace", true), ("/icon.proc/Blend", true), ("/matrix.proc/Turn", true),
+        ("/generator.proc/Rand", true), ("/database/query.proc/Error", true), ("/matrix.proc/New", false), ("/image.New", false),
+        ("/vector.proc/Dot", false), ("/mob.proc/Move", false), ("/list.proc/Add", false), ("/world.proc/Reboot", false),
+    ] {
+        let source = format!("/regex/Replace()\n\treturn /regex.Replace\n/proc/test()\n\treturn {path}\n");
+        let (ctx, _, _, _) = compile_files("library_procs", &[("main.dme", &source)]);
+        assert_eq!(error_count(&ctx) == 0, found, "{path}: {:?}", &*ctx.errors());
+    }
+}
+
+#[test]
 fn scope_call_on_a_constant_type_is_a_proc_reference() {
     let (ctx, tree, _, _) = compile_files("scope_proc_reference", &[("main.dme", r#"
 /datum/a/proc/f()
