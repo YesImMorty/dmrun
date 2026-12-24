@@ -115,6 +115,20 @@ impl Vm {
                 return err(message);
             }
         }
+        if l.borrow().alist {
+            let some_items = || num(&args, 0, 1.0) as i64 > 1 || num(&args, 1, 0.0) as i64 != 0;
+            if let Some(message) = match name {
+                "Insert" if args.len() < 2 => Some("not enough arguments"),
+                "Insert" => Some("insert not allowed for this list"),
+                "Swap" => Some("swap not allowed for this list"),
+                "Splice" if args.len() > 2 => Some("special list may not be spliced"),
+                // An alist is only copied or cut as a whole.
+                "Copy" | "Cut" | "Splice" if some_items() => Some("list index out of bounds"),
+                _ => None,
+            } {
+                return err(message);
+            }
+        }
         if name == "Splice" {
             let list = l.borrow();
             if list.filters_of().is_some() || list.vars_of().is_some() || list.global_vars {
@@ -659,7 +673,7 @@ impl Vm {
                 Some(obj) => obj.ty,
                 None => return Ok(Value::Null),
             },
-            Some(Value::List(_)) => self.find_type("/list").unwrap(),
+            Some(Value::List(l)) => self.list_type(l),
             Some(value @ Value::Num(_)) => {
                 let found = matches!(&container, Some(Value::List(list)) if list.borrow().items.iter().any(|item| item.dm_eq(value)));
                 return Ok(if found { value.clone() } else { Value::Null });

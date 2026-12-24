@@ -4853,14 +4853,14 @@ var/OUT = ""
         var/datum/job_design/d = queue_item["design"]
         seen += d.name
 
-    // `for(var/list/item in queue)` must match both /list and /alist.
+    // An alist is not a /list.
     var/list_count = 0
     for(var/list/item in queue)
         list_count++
 
     OUT = "[t1]|[t2]|[t3]|[jointext(seen, ",")]|[list_count]"
 "#;
-        let expected = "1,1,1,1|1,1,0,1|1,1,1,1|helmet,boots|3";
+        let expected = "1,0,1,1|1,1,0,1|1,0,1,1|helmet,boots|1";
         for vm_enabled in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let dme = dir.path().join("alist_istype.dme");

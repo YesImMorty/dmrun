@@ -60,6 +60,7 @@ impl Vm {
             Some(Follow::Field(_, name)) => {
                 let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
                 if matches!(base, Value::Path(_)) { return self.get_var(&base, name); }
+                if let Value::List(l) = &base { return Ok(self.initial_list_var(l, name)); }
                 // BYOND: initial() through a null reference is null.
                 match self.type_of_value(&base) {
                     Some(t) => self.initial_type_var(t, name),

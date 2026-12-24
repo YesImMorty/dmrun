@@ -2994,6 +2994,7 @@ impl Vm {
                         let value = match base {
                             Value::Path(_) => vtry!(self.get_var_sym(&base, sym)),
                             Value::Null => Value::Null,
+                            Value::List(ref l) => self.initial_list_var(l, name),
                             _ => match self.type_of_value(&base) {
                                 Some(t) => vtry!(self.initial_type_var(t, name)),
                                 None => break 'step err(format!("initial() of {}.{name}", base.type_name())),
