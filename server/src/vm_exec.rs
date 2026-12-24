@@ -608,9 +608,9 @@ impl Vm {
     ) -> RtResult<Value> {
         if self.frame_src_deleted(f) { return Ok(Value::Null); }
         let blk = &cp.spawns[spawn_idx as usize];
-        self.register_live_frame(f);
+        let frame_guard = crate::interp::LiveFrameGuard::register(self, f);
         let res = self.exec_cblock(f, cp, blk);
-        self.unregister_live_frame(f.id);
+        frame_guard.unregister();
         res?;
         Ok(Value::Null)
     }

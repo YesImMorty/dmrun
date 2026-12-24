@@ -188,6 +188,58 @@ pub(crate) struct SchedulerScratch {
     due: Vec<(f32, u64, Entry)>,
     slots: crate::fast::HashMap<u64, usize>,
 }
+
+/// Keeps `due` tasks owned by `Vm::tasks` if an entry unwinds (e.g. `WorldReboot`),
+/// preventing `Vec::drain` from dropping and unmapping peer coroutines mid-unwind
+/// while `Vm::finish_world()` still runs GC census over `vm.frame_stack`.
+struct SchedulerScratchGuard {
+    vm: *mut Vm,
+    scratch: Option<SchedulerScratch>,
+}
+
+impl SchedulerScratchGuard {
+    fn new(vm: &mut Vm, scratch: SchedulerScratch) -> Self {
+        Self { vm, scratch: Some(scratch) }
+    }
+
+    #[inline]
+    fn scratch_mut(&mut self) -> &mut SchedulerScratch {
+        self.scratch.as_mut().expect("scheduler scratch active")
+    }
+
+    fn finish(mut self) {
+        if let Some(scratch) = self.scratch.take() {
+            debug_assert!(scratch.due.is_empty());
+            debug_assert!(scratch.slots.is_empty());
+            unsafe { &mut *self.vm }.caches.scheduler = scratch;
+        }
+    }
+}
+
+impl Drop for SchedulerScratchGuard {
+    fn drop(&mut self) {
+        let Some(mut scratch) = self.scratch.take() else { return };
+        let vm = unsafe { &mut *self.vm };
+        let mut restored_tasks = false;
+        for (_, _, rem) in scratch.due.drain(..) {
+            match rem {
+                Entry::Spawn(seq) => {
+                    scratch.slots.remove(&seq);
+                }
+                Entry::Task(t) => {
+                    vm.tasks.push(t);
+                    restored_tasks = true;
+                }
+            }
+        }
+        scratch.slots.clear();
+        if restored_tasks {
+            vm.caches.sleeping_tasks = SleepingPrefix::default();
+            vm.caches.sleeping_spawns = SleepingPrefix::default();
+        }
+        vm.caches.scheduler = scratch;
+    }
+}
 // Nested asynchronous DM calls commonly finish in the same input turn. Keep
 // a small number of unwound mappings so their committed pages can be reused.
 const SPARE_STACK_LIMIT: usize = 64;
@@ -624,31 +676,38 @@ impl Vm {
             }
         }
         self.caches.sleeping_tasks = sleepers;
-        due.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+        // Sort descending so `pop()` yields entries in ascending `(deadline, seq)` order
+        // while keeping unpopped `Entry::Task` coroutines owned by `SchedulerScratchGuard`.
+        due.sort_unstable_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.1.cmp(&a.1))
+        });
         self.caches.timer_sample = TimerSample {
             ready: due.len(),
             skipped: start,
-            late_ds: due.first().map_or(0.0, |(deadline, ..)| (now - deadline).max(0.0)),
+            late_ds: due.last().map_or(0.0, |(deadline, ..)| (now - deadline).max(0.0)),
         };
         let scheduler_start = Instant::now();
         let slice_budget = self.scheduler_slice_budget();
-        let mut entries = due.drain(..).peekable();
-        while let Some((_, _, entry)) = entries.next() {
+        let mut guard = SchedulerScratchGuard::new(self, scratch);
+        while let Some((_, _, entry)) = guard.scratch_mut().due.pop() {
+            let next_deadline = guard.scratch_mut().due.last().map(|(d, ..)| *d);
             let turn = TaskTurn {
                 start: self.tick_start,
                 // A host-side absolute timer can fall between DM ticks.
                 // Being within one tick is not a missed turn.
-                backlog: entries.peek().is_some_and(|next| next.0 + self.tick_lag() < now),
-                on_budget: if entries.peek().is_none() { OnBudget::Heartbeat } else { OnBudget::Yield },
+                backlog: next_deadline.is_some_and(|next| next + self.tick_lag() < now),
+                on_budget: if next_deadline.is_none() { OnBudget::Heartbeat } else { OnBudget::Yield },
             };
             let entry_start = track_slow.then(Instant::now);
             let (entry_completed, proc_info, fallback) = match entry {
                 Entry::Spawn(seq) => {
-                    let index = slots.remove(&seq).expect("due spawn remains queued");
+                    let index = guard.scratch_mut().slots.remove(&seq).expect("due spawn remains queued");
                     let s = self.spawns.swap_remove(index);
                     // Only a moved member of this snapshot needs a new slot.
                     // Reentrant appends stay rooted and enter the next pass.
-                    if let Some(slot) = self.spawns.get(index).and_then(|moved| slots.get_mut(&moved.seq)) {
+                    if let Some(slot) = self.spawns.get(index).and_then(|moved| guard.scratch_mut().slots.get_mut(&moved.seq)) {
                         *slot = index;
                     }
                     self.gc_release_spawn(&s.frame);
@@ -689,14 +748,15 @@ impl Vm {
             // Inter-task time slicing: once forward progress is made and the
             // tick's slice budget is exhausted, defer remaining due entries to
             // the next tick in their original deadline/sequence order.
-            if entries.peek().is_some()
+            if !guard.scratch_mut().due.is_empty()
                 && self.tick_start.elapsed() >= slice_budget
                 && (entry_completed || scheduler_start.elapsed() >= slice_budget)
             {
-                for (_, _, rem) in entries.by_ref() {
+                let scratch = guard.scratch_mut();
+                for (_, _, rem) in scratch.due.drain(..) {
                     match rem {
                         Entry::Spawn(seq) => {
-                            slots.remove(&seq);
+                            scratch.slots.remove(&seq);
                         }
                         Entry::Task(t) => {
                             self.tasks.push(t);
@@ -708,9 +768,7 @@ impl Vm {
                 break;
             }
         }
-        drop(entries);
-        debug_assert!(slots.is_empty());
-        self.caches.scheduler = scratch;
+        guard.finish();
         !self.continuing_pass()
     }
 }
@@ -1014,5 +1072,162 @@ mod tests {
             Ok(Value::Null)
         });
         assert!(during_tick.get());
+    }
+
+    #[test]
+    fn world_reboot_in_scheduler_with_peer_due_tasks_keeps_census_safe() {
+        for bytecode in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("reboot_census.dme");
+            std::fs::write(
+                &dme,
+                r#"
+/datum/box
+    var/list/items
+    New()
+        items = list("a", "b", "c")
+
+/world/Del()
+    var/datum/box/tmp = new()
+    tmp = null
+
+/world/proc/rebooter()
+    var/datum/box/b = new()
+    sleep(1)
+    world.Reboot()
+
+/world/proc/peer()
+    var/datum/box/b = new()
+    var/list/l = list(b)
+    sleep(1)
+    l.len = 0
+"#,
+            )
+            .unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = bytecode;
+            vm.boot(&[]).unwrap();
+
+            let world = Value::Ref(vm.world);
+            // Schedule rebooter first, then peer tasks all due on the exact same tick.
+            let w1 = world.clone();
+            vm.top_level(move |vm| vm.call_proc(w1, "rebooter", vec![], Value::Null));
+            for _ in 0..4 {
+                let wp = world.clone();
+                vm.top_level(move |vm| vm.call_proc(wp, "peer", vec![], Value::Null));
+            }
+            assert_eq!(vm.tasks.len(), 5, "bytecode={bytecode}");
+            assert!(!vm.frame_stack.is_empty(), "bytecode={bytecode}");
+
+            // Advance clocks so all 5 tasks become due simultaneously on this tick.
+            vm.clock_tick += 2;
+            vm.time += 2.0;
+            vm.tick_start = Instant::now();
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                vm.run_scheduler();
+            }));
+            match unwound {
+                Err(p) if p.is::<crate::standby::WorldReboot>() => {}
+                Err(p) => std::panic::resume_unwind(p),
+                Ok(_) => panic!("expected WorldReboot unwind (bytecode={bytecode})"),
+            }
+            // Peer tasks that were sitting in `due` must remain alive in `vm.tasks`,
+            // so `finish_world()` -> `world/Del()` -> `Census::new` never dereferences
+            // an unmapped coroutine stack.
+            assert_eq!(vm.tasks.len(), 4, "bytecode={bytecode}");
+            vm.finish_world();
+            // Force a fresh full GC census across `vm.frame_stack`.
+            let datum_ty = vm.find_type("/datum").unwrap();
+            let probe = vm.instantiate(datum_ty).unwrap();
+            vm.gc_invalidate();
+            vm.gc_queue_candidate(probe);
+            vm.collect_garbage().unwrap();
+            assert!(vm.obj(probe).is_none(), "bytecode={bytecode}");
+        }
+    }
+
+    #[test]
+    fn world_reboot_outside_task_unregisters_live_frame() {
+        for bytecode in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("sync_reboot.dme");
+            std::fs::write(
+                &dme,
+                r#"
+/datum/holder
+/world/proc/trigger()
+    var/datum/holder/h = new()
+    var/list/l = list(h)
+    world.Reboot()
+"#,
+            )
+            .unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = bytecode;
+            vm.boot(&[]).unwrap();
+
+            let world = Value::Ref(vm.world);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = vm.call_proc(world, "trigger", vec![], Value::Null);
+            }));
+            assert!(
+                matches!(unwound, Err(p) if p.is::<crate::standby::WorldReboot>()),
+                "expected WorldReboot unwind (bytecode={bytecode})"
+            );
+            assert!(
+                vm.frame_stack.is_empty(),
+                "non-task LiveFrame must be unregistered on WorldReboot unwind (bytecode={bytecode})"
+            );
+            let datum_ty = vm.find_type("/datum").unwrap();
+            let probe = vm.instantiate(datum_ty).unwrap();
+            vm.gc_invalidate();
+            vm.gc_queue_candidate(probe);
+            vm.collect_garbage().unwrap();
+            assert!(vm.obj(probe).is_none(), "bytecode={bytecode}");
+        }
+    }
+
+    #[test]
+    fn dropping_suspended_dm_task_unregisters_its_live_frames() {
+        for bytecode in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("drop_task.dme");
+            std::fs::write(
+                &dme,
+                r#"
+/datum/holder
+/world/proc/sleeper()
+    var/datum/holder/h = new()
+    var/list/l = list(h)
+    sleep(10)
+"#,
+            )
+            .unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = bytecode;
+            vm.boot(&[]).unwrap();
+
+            let world = Value::Ref(vm.world);
+            vm.top_level(move |vm| vm.call_proc(world, "sleeper", vec![], Value::Null));
+            assert_eq!(vm.tasks.len(), 1, "bytecode={bytecode}");
+            assert!(!vm.frame_stack.is_empty(), "bytecode={bytecode}");
+
+            // Drop the suspended coroutine directly (triggers corosensei ForcedUnwind).
+            let task = vm.tasks.pop().unwrap();
+            drop(task);
+            assert!(
+                vm.frame_stack.is_empty(),
+                "ForcedUnwind must remove suspended task's LiveFrames (bytecode={bytecode})"
+            );
+            let datum_ty = vm.find_type("/datum").unwrap();
+            let probe = vm.instantiate(datum_ty).unwrap();
+            vm.gc_invalidate();
+            vm.gc_queue_candidate(probe);
+            vm.collect_garbage().unwrap();
+            assert!(vm.obj(probe).is_none(), "bytecode={bytecode}");
+        }
     }
 }

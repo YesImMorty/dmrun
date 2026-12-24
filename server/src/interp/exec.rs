@@ -98,9 +98,9 @@ impl Vm {
         if self.frame_src_deleted(frame) {
             return Ok(Value::Null);
         }
-        self.register_live_frame(frame);
+        let frame_guard = LiveFrameGuard::register(self, frame);
         let result = self.exec_block(frame, block);
-        self.unregister_live_frame(frame.id);
+        frame_guard.unregister();
         result?;
         Ok(Value::Null)
     }

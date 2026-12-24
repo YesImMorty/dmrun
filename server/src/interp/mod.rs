@@ -27,7 +27,7 @@ mod vars;
 mod eval;
 mod exec;
 mod call;
-pub(crate) use call::CallArgs;
+pub(crate) use call::{CallArgs, LiveFrameGuard};
 mod error;
 mod profile;
 pub(crate) mod resources;

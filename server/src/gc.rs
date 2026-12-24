@@ -1546,10 +1546,15 @@ impl Vm {
         // not run Del(), so the raw frame remains valid throughout.
         let frame_ref: &Frame = unsafe { &*frame };
         if frame_ref.args_used.get() {
-            if let Some(list) = frame_ref.args_backing.clone().or_else(|| frame_ref.args_list.borrow().clone()) {
-                let mut list = list.borrow_mut();
-                list.items.clear();
-                list.assoc.clear();
+            let list = frame_ref
+                .args_backing
+                .clone()
+                .or_else(|| frame_ref.args_list.try_borrow().ok().and_then(|g| g.clone()));
+            if let Some(list) = list {
+                if let Ok(mut list) = list.try_borrow_mut() {
+                    list.items.clear();
+                    list.assoc.clear();
+                }
             }
         }
         self.gc_release_frame_values(frame_ref);

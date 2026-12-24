@@ -33,6 +33,42 @@ impl CallArgs<'_> {
 const VALUE_VEC_POOL_CAP: usize = 64;
 const VALUE_VEC_MAX_RETAIN: usize = 256;
 
+/// RAII guard guaranteeing a registered stack `Frame` is removed from
+/// `Vm::frame_stack` before its memory is dropped or its coroutine stack is
+/// unmapped (including on `WorldReboot`, panics, and forced coroutine drops).
+pub(crate) struct LiveFrameGuard {
+    vm: *mut Vm,
+    id: u64,
+}
+
+impl LiveFrameGuard {
+    #[inline]
+    pub(crate) fn register(vm: &mut Vm, frame: &mut Frame) -> Self {
+        let id = frame.id;
+        vm.register_live_frame(frame);
+        Self { vm, id }
+    }
+
+    #[inline]
+    pub(crate) fn unregister(mut self) {
+        let id = std::mem::replace(&mut self.id, 0);
+        if id != 0 {
+            // SAFETY: caller still owns `&mut Vm` and `frame` is still intact.
+            unsafe { &mut *self.vm }.unregister_live_frame(id);
+        }
+    }
+}
+
+impl Drop for LiveFrameGuard {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            // Unwinding path: drop the frame entry without reading `live.ptr`
+            // and invalidate GC census counts so the next census rebuilds cleanly.
+            unsafe { &mut *self.vm }.discard_live_frame_on_unwind(self.id);
+        }
+    }
+}
+
 /// Operators whose implicit return variable `.` defaults to `src` in BYOND.
 #[inline]
 fn operator_defaults_dot_to_src(name: &str) -> bool {
@@ -103,6 +139,22 @@ impl Vm {
         };
         if let Some(live) = removed {
             self.gc_release_live_frame(live.ptr);
+        }
+    }
+
+    /// Remove an unwound frame entry without dereferencing `live.ptr`, invalidating
+    /// the incremental GC census so the next collection rebuilds from live roots.
+    pub(crate) fn discard_live_frame_on_unwind(&mut self, id: u64) {
+        let removed = if self.frame_stack.last().is_some_and(|f| f.id == id) {
+            self.frame_stack.pop()
+        } else {
+            self.frame_stack
+                .iter()
+                .rposition(|f| f.id == id)
+                .map(|i| self.frame_stack.remove(i))
+        };
+        if removed.is_some() {
+            self.gc_invalidate();
         }
     }
 
@@ -1213,8 +1265,8 @@ impl Vm {
             }
         }
         let fixed_count = cp.fixed_params;
-        if f.arg_params == fixed_count {
-            self.register_live_frame(&mut f);
+        let frame_guard = if f.arg_params == fixed_count {
+            LiveFrameGuard::register(self, &mut f)
         } else if !cp.param_has_code {
             // Literals cannot observe a partially initialized frame or suspend.
             // Move arguments directly into their owning slots before rooting them.
@@ -1227,9 +1279,9 @@ impl Vm {
                 f.set_slot_declared(i);
             }
             f.arg_params = fixed_count;
-            self.register_live_frame(&mut f);
+            LiveFrameGuard::register(self, &mut f)
         } else {
-            self.register_live_frame(&mut f);
+            let guard = LiveFrameGuard::register(self, &mut f);
             for i in 0..fixed_count {
                 let given = f.args[i].clone();
                 f.set_slot_declared(i);
@@ -1246,7 +1298,7 @@ impl Vm {
                                 f.slot_locals[i] = v;
                             }
                             Err(error) => {
-                                self.unregister_live_frame(f.id);
+                                guard.unregister();
                                 self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
                                 self.recycle_value_vec(std::mem::take(&mut f.args));
                                 return self.end_failed_proc(f, ty, pname, error);
@@ -1260,7 +1312,8 @@ impl Vm {
                 }
                 f.arg_params = i + 1;
             }
-        }
+            guard
+        };
         self.depth += 1;
         self.call_stack.push((ty, pname));
         let r = if self.profile.enabled || proc_stats_enabled() {
@@ -1268,7 +1321,7 @@ impl Vm {
         } else {
             self.exec_cproc(&mut f, &cp)
         };
-        self.unregister_live_frame(f.id);
+        frame_guard.unregister();
         self.call_stack.pop();
         self.depth -= 1;
         self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
@@ -1398,7 +1451,7 @@ impl Vm {
         // Default expressions execute in the new frame and may call or sleep.
         // Register it before evaluating them so pointers to earlier arguments
         // and suspended-frame scans can find it.
-        self.register_live_frame(&mut f);
+        let frame_guard = LiveFrameGuard::register(self, &mut f);
         for (i, p) in parameters.enumerate() {
             let sym = self.intern(p.name.as_str());
             let given = f.args[i].clone();
@@ -1414,7 +1467,7 @@ impl Vm {
                     match result {
                         Ok(value) => value,
                         Err(error) => {
-                            self.unregister_live_frame(f.id);
+                            frame_guard.unregister();
                             return self.end_failed_proc(f, ty, pname, error);
                         }
                     }
@@ -1438,7 +1491,7 @@ impl Vm {
         } else {
             self.exec_block(&mut f, code)
         };
-        self.unregister_live_frame(f.id);
+        frame_guard.unregister();
         self.call_stack.pop();
         self.depth -= 1;
         match r {
