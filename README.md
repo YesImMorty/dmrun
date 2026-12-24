@@ -80,7 +80,7 @@ Browse community servers, launch desktop or browser sessions in one click, and o
 Every enhancement below is opt-in — unmodified BYOND worlds keep classic tile behavior by default:
 
 - **Real-Time Lighting & Soft Shadows** — Dynamic wall/pillar/airlock shadows, smooth lighting, and subtle bloom; every effect can be toggled per player in Settings.
-- **Free Non-Grid Movement** — Smooth pixel-level movement (`step_x`/`step_y`/`step_size`) with fluid interpolation; hosts can disable globally (`DMRUN_PIXEL_MOVEMENT=0`) and players can toggle smoothing anytime.
+- **Free Non-Grid Movement** — Smooth pixel-level movement (`step_x`/`step_y`/`step_size`) with fluid interpolation and built-in sprite-geometry natives; hosts can disable globally (`DMRUN_PIXEL_MOVEMENT=0`) and players can toggle smoothing anytime. See the MIT starter kit in [`examples/pixel-movement/`](examples/pixel-movement/README.md) and the [Pixel Movement Integration Guide](docs/pixel-movement.md).
 - **True Pixel Collision** — Accurate bounding boxes (`bound_*`, `bounds()`, `obounds()`) for worlds that opt in, with zero overhead on standard tile objects.
 
 ## Communities on DMRun
@@ -132,7 +132,7 @@ CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release --features jemallo
 
 - **Key folders**: `server/` (64-bit DM server & compiler), `client/` (Web client & shared UI shell), `native-client/` (Windows/Linux desktop app), `studio/` & `crates/dmrun-studio/` (DMRun Studio & World Builder), `tools/` (VS Code extension, LSP/DAP, packager, installers), `ops/` (Docker, systemd, Nginx, Prometheus).
 - **Guides**:
-  - [Architecture](docs/architecture.md) · [BYOND 516 Interop](docs/byond-compat.md)
+  - [Architecture](docs/architecture.md) · [BYOND 516 Interop](docs/byond-compat.md) · [Opt-In Pixel Movement](docs/pixel-movement.md)
   - [Production Deployment](docs/deployment.md) · [Packaging & Installers](docs/packaging.md)
   - [Studio & Toolchain](docs/studio-and-toolchain.md) · [DMM Editing API](docs/dmm-edit.md)
   - [Studio Recovery & Prewarming](docs/studio-recovery.md) · [Role Staging](docs/role-release.md) · [Release Gates](docs/release-gates.md)

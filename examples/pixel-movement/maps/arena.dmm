@@ -1,0 +1,49 @@
+//MAP CONVERTED BY dmm2tgm.py THIS HEADER COMMENT PREVENTS RECONVERSION, DO NOT REMOVE
+"a" = (
+/turf/wall,
+/area/arena)
+"b" = (
+/turf/floor,
+/area/arena)
+"c" = (
+/obj/structure/crate,
+/turf/floor,
+/area/arena)
+"d" = (
+/obj/machinery/door/airlock,
+/turf/floor,
+/area/arena)
+"e" = (
+/obj/machinery/emitter,
+/turf/floor,
+/area/arena)
+"h" = (
+/obj/effect/hazard_pad,
+/turf/floor,
+/area/arena)
+"l" = (
+/obj/structure/closet,
+/turf/floor,
+/area/arena)
+"p" = (
+/obj/structure/pillar,
+/turf/floor,
+/area/arena)
+"r" = (
+/obj/structure/reflector,
+/turf/floor,
+/area/arena)
+
+(1,1,1) = {"
+aaaaaaaaaaaaaaa
+abbbbbabbbbbbba
+abbbbbdbbbbbbba
+abbbbbdbbbbbbba
+abbbbbabbbbbbba
+abbbbbabbpbhbba
+abcbbbabbbbbbba
+albbbbabbbbbbba
+abbbbbabebbrbba
+abbbbbbbbbbbbba
+aaaaaaaaaaaaaaa
+"}

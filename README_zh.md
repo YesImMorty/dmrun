@@ -80,7 +80,7 @@ DMRun 可以直接运行**未经修改的 DreamMaker（`.dme`）项目**（如 `
 老项目不改一行代码即可保持 100% 经典手感；需要时可随时单独开启：
 
 - **真实光影与柔和阴影** — 墙体、立柱与气闸门实时投射柔和阴影，搭配平滑光照与辉光；玩家可在客户端设置里逐项开关。
-- **不走格子自由移动** — 支持像素级自由移动（`step_x` / `step_y` / `step_size`）与平滑过渡；服主可通过 `DMRUN_PIXEL_MOVEMENT=0` 全局关闭，玩家也可随时关闭。
+- **不走格子自由移动** — 支持像素级自由移动（`step_x` / `step_y` / `step_size`）、平滑过渡与内置精灵几何原生原语；服主可通过 `DMRUN_PIXEL_MOVEMENT=0` 全局关闭，玩家也可随时关闭。可选集成示例与 MIT 核心库见 [`examples/pixel-movement/`](examples/pixel-movement/README.md) 与 [像素移动集成指南](docs/pixel-movement.md)。
 - **真实物体碰撞** — 为显式配置了像素碰撞盒的物体启用精确碰撞（`bound_*`、`bounds()`、`obounds()`），普通整格物体零额外开销。
 
 ## 已入驻社区
@@ -132,7 +132,7 @@ CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release --features jemallo
 
 - **主要目录**：`server/`（64 位服务端与 DM 编译器）、`client/`（网页客户端与共享外壳）、`native-client/`（Windows/Linux 原生客户端）、`studio/` 与 `crates/dmrun-studio/`（Studio 控制台与世界建造器）、`tools/`（VS Code 插件、LSP/DAP、打包与安装包）、`ops/`（Docker、systemd、Nginx、Prometheus）。
 - **详细文档**（英文为主）：
-  - [系统架构](docs/architecture.md) · [BYOND 516 互通](docs/byond-compat.md)
+  - [系统架构](docs/architecture.md) · [BYOND 516 互通](docs/byond-compat.md) · [可选像素移动集成指南](docs/pixel-movement.md)
   - [生产部署指南](docs/deployment.md) · [客户端与服务端打包](docs/packaging.md)
   - [Studio 与工具链](docs/studio-and-toolchain.md) · [DMM 编辑接口](docs/dmm-edit.md)
   - [Studio 恢复与预热](docs/studio-recovery.md) · [按角色独立发布](docs/role-release.md) · [发行门禁检查](docs/release-gates.md)

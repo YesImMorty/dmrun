@@ -1,0 +1,7 @@
+// DMRun Pixel Movement Example — MIT-licensed optional integration kit
+// Run directly:   dmrun run examples/pixel-movement/pixel_movement.dme --http 8380
+// Run self-test:  dmrun run examples/pixel-movement/pixel_movement.dme -D DMRUN_PIXEL_SELFTEST
+
+#include "lib/dmrun_pixel_core.dm"
+#include "code/demo.dm"
+#include "maps/arena.dmm"
