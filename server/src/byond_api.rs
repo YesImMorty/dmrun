@@ -1264,9 +1264,11 @@ mod tests {
     #[cfg(unix)]
     fn worker(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let path = dir.join("host");
-        std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (draft, path) = (dir.join("host.draft"), dir.join("host"));
+        std::fs::write(&draft, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Linux refuses to start a file while a process forked by another test still has it open for writing.
+        assert!(Command::new("cp").arg(&draft).arg(&path).status().unwrap().success());
         path
     }
 
