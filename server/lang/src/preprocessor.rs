@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::{FastMap, FastSet};
 
 use crate::paths::{self, CaseCache};
-use crate::lexer::{CommentKind, Lexer, LocatedToken, Punctuation, StrLit, Token};
+use crate::lexer::{Lexer, LocatedToken, Punctuation, StrLit, Token};
 use crate::{Context, DMError, FileId, Location, MathMode, PragmaState, Severity, SyntaxMode, WarningLevel};
 
 const MAX_RECURSION_DEPTH: usize = 32;
@@ -593,19 +593,6 @@ impl<'ctx> Preprocessor<'ctx> {
                     lexer.skipping = !self.evaluating_condition && self.conditionals.last().is_some_and(|c| !c.active);
                     if let Some(token) = lexer.next_token(ws, drop_docs) {
                         let raw = if capture { own_spelling(&token.token, &lexer.last_token_raw()) } else { None };
-                        if let Token::DocComment(comment) = &token.token {
-                            if !self.evaluating_condition && !lexer.in_directive()
-                                && comment.kind == CommentKind::Block
-                                && comment.text.contains('\n')
-                            {
-                                let location = Location {
-                                    file: token.location.file,
-                                    line: token.location.line + comment.text.matches('\n').count() as u32,
-                                    column: 1,
-                                };
-                                self.pushback.push_back(LocatedToken::new(location, Token::Punct(Punctuation::Newline)));
-                            }
-                        }
                         return Some((token, raw));
                     }
                 }
