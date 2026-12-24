@@ -77,6 +77,7 @@ enum IterState {
     Shared { items: Rc<[Value]>, idx: usize },
     Kv(std::vec::IntoIter<(Value, Value)>),
     World(std::vec::IntoIter<ObjId>),
+    Datums { ty: dm::objtree::NodeIndex, next: usize },
     SmallIds { buf: [ObjId; 25], len: u8, idx: u8 },
     Ids { items: Vec<ObjId>, idx: usize },
 }
@@ -2476,7 +2477,9 @@ impl Vm {
                                 }
                             }
                             Value::Ref(id) => {
-                                if !spec.has_in_list {
+                                if let Some(ty) = self.datum_loop_type(spec.filter_ty, spec.input_type).filter(|_| !spec.has_in_list) {
+                                    IterState::Datums { ty, next: 0 }
+                                } else if !spec.has_in_list {
                                     let ids = self.implicit_loop_objects(spec.filter_ty, spec.input_type);
                                     IterState::World(ids.into_iter())
                                 } else if id == self.world {
@@ -2661,6 +2664,7 @@ impl Vm {
                         let value = match extra.iters.last_mut().unwrap() {
                             // The world snapshot preserves order without retaining atoms.
                             IterState::World(ids) => ids.find(|id| self.obj(*id).is_some()).map(Value::Ref),
+                            IterState::Datums { ty, next } => self.next_loop_datum(*ty, next).map(Value::Ref),
                             IterState::List { items, idx } if *idx < items.len() => {
                                 let v = std::mem::replace(&mut items[*idx], Value::Null);
                                 *idx += 1;

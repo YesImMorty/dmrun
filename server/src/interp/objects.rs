@@ -2242,6 +2242,22 @@ impl Vm {
         self.filtered_world_objects(filter, input)
     }
 
+    /// The type whose datums a loop without `in` goes over, such a loop has no atoms
+    pub(crate) fn datum_loop_type(&self, filter: Option<NodeIndex>, input: Option<dm::ast::InputType>) -> Option<NodeIndex> {
+        filter.filter(|&ty| input.is_none() && self.kind_of_type(ty) == Kind::Datum)
+    }
+
+    /// Live like on BYOND: a datum created during the loop is visited too
+    pub(crate) fn next_loop_datum(&self, ty: NodeIndex, next: &mut usize) -> Option<ObjId> {
+        while let Some((index, obj)) = self.objs.next_datum(*next) {
+            *next = index + 1;
+            if self.is_subtype(obj.ty, ty) && !self.has_type_flag(obj.ty, tflags::IMAGE | tflags::DM_FILTER) {
+                return Some(ObjId(index as u32));
+            }
+        }
+        None
+    }
+
     pub(crate) fn filtered_world_objects(
         &self,
         filter_ty: Option<NodeIndex>,
@@ -3265,6 +3281,44 @@ fn is_del_clearable(f: &Frame, vm: &Vm, e: &Expression) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loop_without_in_goes_over_live_datums() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/datum/d
+    var/name
+    New(name)
+        src.name = name
+/world/New()
+    var/list/held = list(new /datum/d("first"))
+    world.maxx = 70
+    world.maxy = 70
+    held += new /datum/d("second")
+    for(var/datum/d/X)
+        world.log << X.name
+        if(X.name == "second")
+            held += new /datum/d("third")
+        if(X.name == "first")
+            del(X)
+    var/n = 0
+    for(var/datum/X)
+        n++
+    world.log << n
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(output, ["first", "second", "third", "2"], "compiled {compiled}");
+        }
+    }
 
     #[test]
     fn an_atom_is_never_placed_inside_itself() {

@@ -2130,6 +2130,8 @@ const _: () = assert!(std::mem::size_of::<Option<Box<Obj>>>() == std::mem::size_
 
 pub(crate) struct ObjPage {
     pub(crate) slots: [Option<Box<Obj>>; OBJ_PAGE_SIZE],
+    /// One bit per slot with a datum, so a loop over datums skips the atoms
+    datums: [u64; OBJ_PAGE_SIZE / 64],
     live: u16,
 }
 
@@ -2146,6 +2148,16 @@ impl ObjPage {
             std::alloc::handle_alloc_error(layout);
         }
         unsafe { Box::from_raw(ptr) }
+    }
+
+    #[inline]
+    fn mark_datum(&mut self, slot: usize, datum: bool) {
+        let bit = 1 << (slot % 64);
+        if datum {
+            self.datums[slot / 64] |= bit;
+        } else {
+            self.datums[slot / 64] &= !bit;
+        }
     }
 }
 
@@ -2210,6 +2222,28 @@ impl ObjTable {
         page.slots[index & OBJ_PAGE_MASK].as_deref_mut()
     }
 
+    /// The first datum at `from` or later
+    pub fn next_datum(&self, mut from: usize) -> Option<(usize, &Obj)> {
+        while let Some(page) = self.pages.get(from >> OBJ_PAGE_SHIFT) {
+            let slot = from & OBJ_PAGE_MASK;
+            let Some(page) = page.as_deref() else {
+                from += OBJ_PAGE_SIZE - slot;
+                continue;
+            };
+            let bits = page.datums[slot / 64] >> (slot % 64);
+            if bits == 0 {
+                from += 64 - slot % 64;
+                continue;
+            }
+            from += bits.trailing_zeros() as usize;
+            if let Some(obj) = page.slots[from & OBJ_PAGE_MASK].as_deref().filter(|obj| obj.kind == Kind::Datum) {
+                return Some((from, obj));
+            }
+            from += 1;
+        }
+        None
+    }
+
     #[inline]
     pub fn push(&mut self, obj: Option<Box<Obj>>) {
         let index = self.len;
@@ -2223,6 +2257,7 @@ impl ObjTable {
             self.live_pages += 1;
             ObjPage::new_boxed()
         });
+        page.mark_datum(index & OBJ_PAGE_MASK, obj.kind == Kind::Datum);
         page.slots[index & OBJ_PAGE_MASK] = Some(obj);
         page.live += 1;
         self.live_count += 1;
@@ -2242,6 +2277,7 @@ impl ObjTable {
             self.live_pages += 1;
             ObjPage::new_boxed()
         });
+        page.mark_datum(index & OBJ_PAGE_MASK, obj.kind == Kind::Datum);
         let prev = page.slots[index & OBJ_PAGE_MASK].replace(obj);
         if prev.is_none() {
             page.live += 1;
@@ -2256,6 +2292,7 @@ impl ObjTable {
         let slot_opt = self.pages.get_mut(page_idx)?;
         let page = slot_opt.as_deref_mut()?;
         let removed = page.slots[index & OBJ_PAGE_MASK].take()?;
+        page.mark_datum(index & OBJ_PAGE_MASK, false);
         page.live -= 1;
         self.live_count -= 1;
         if page.live == 0 {
