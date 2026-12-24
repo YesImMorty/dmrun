@@ -554,7 +554,7 @@ var/const/bad_else = 1
 #endif
 
 #if 0
-#elif \  
+#elif \
   (1 && \
   1)
 var/const/good_cont = 2
@@ -1108,16 +1108,96 @@ var/const/sprite = 'Icons\Ship.dmi'
 #[test]
 fn for_loops_take_any_assignable_target() {
     for (header, list) in [
-        (". in L", true), ("H.idx in L", true), ("L[2] in L", true), ("H?.idx as num in L", true), ("H.idx", true),
-        (". = 1 to 3", false), ("L[1] in 3 to 1 step -1", false), ("var/x in 1 to 5;", false),
+        (". in L", true), (".", true), (".[1] in L", true), (".in L", true),
+        ("H.idx in L", true), ("L[2] in L", true), ("H?.idx as num in L", true), ("H.idx", true),
+        ("H.idx as obj", true), (". as obj", true), ("H.idx;", true), ("H.idx,", true),
+        ("H.idx as obj;", true), ("H.idx as obj,", true),
+        ("::gg in L", true), ("*ptr in L", true), ("..().idx in L", true),
+        (". = 1 to 3", false), (".=1 to 2", false), ("::gg = 1 to 2", false), ("*ptr = 1 to 2", false),
+        ("L[1] in 3 to 1 step -1", false), ("var/x in 1 to 5;", false),
     ] {
-        let source = format!("/proc/f(H, list/L)\n    for({header})\n        world.log << 1\n");
+        let source = format!("/var/gg\n/proc/f(H, list/L, ptr)\n    for({header})\n        world.log << 1\n");
         let (ctx, tree, _, _) = compile_files("for_targets", &[("main.dme", &source)]);
         assert_eq!(error_count(&ctx), 0, "{header}: {:?}", &*ctx.errors());
         let block = tree.root().get().procs["f"].main_value().code.clone().unwrap();
         assert_eq!(matches!(block[0].elem, Statement::ForList(_)), list, "{header}");
         assert_eq!(matches!(block[0].elem, Statement::ForRange(_)), !list, "{header}");
     }
+
+    // Relative-path static field target via TightDot.
+    let (ctx, tree, _, _) = compile_files("for_target_rel_static", &[("main.dme", r#"
+/datum/h/sub
+    var/static/sub_shared
+/datum/h/proc/f(list/L)
+    for(.sub::sub_shared in L)
+        world.log << .sub::sub_shared
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "{:?}", &*ctx.errors());
+    assert!(matches!(tree.expect("/datum/h").get_proc("f").unwrap().code.as_ref().unwrap()[0].elem, Statement::ForList(_)));
+
+    // Key/value targets (including TightDot `,`, trailing separators, and C syntax).
+    for (prefix, header) in [
+        ("", "., H.idx in L"),
+        ("", "H.idx, . in L"),
+        ("", "L[1], L[2] in L;"),
+        ("", "L[1], L[2] in L,"),
+        ("", "var/k, H.idx in L"),
+        ("#pragma syntax C for\n", "var/k, H.idx in L"),
+        ("#pragma syntax C for\n", "var/k, H.idx in L;"),
+    ] {
+        let source = format!("{prefix}/proc/f(H, list/L)\n    for({header})\n        world.log << 1\n");
+        let (ctx, tree, _, _) = compile_files("for_kv_targets", &[("main.dme", &source)]);
+        assert_eq!(error_count(&ctx), 0, "{header}: {:?}", &*ctx.errors());
+        let block = tree.root().get().procs["f"].main_value().code.clone().unwrap();
+        assert!(matches!(block[0].elem, Statement::ForKeyValue(_)), "{header}: {:?}", block[0]);
+    }
+
+    // Valid 3-slot loops using `in` in slot 1 or slot 2 must rewind to ForLoop.
+    for (prefix, header) in [
+        ("", "H.idx in S, i < 3, i++"),
+        ("", "H.idx, i in S, i++"),
+        ("", "var/k, i in S, i++"),
+        ("", "i, i in S, i++"),
+        ("", "var/k, H.idx in S, k++"),
+        ("#pragma syntax C for\n", "H.idx in S; i < 3; i++"),
+        ("#pragma syntax C for\n", "H.idx; i in S; i++"),
+    ] {
+        let source = format!("{prefix}/proc/f(H, list/S, i)\n    for({header})\n        world.log << i\n");
+        let (ctx, tree, _, _) = compile_files("for_3slot_in", &[("main.dme", &source)]);
+        assert_eq!(error_count(&ctx), 0, "{header}: {:?}", &*ctx.errors());
+        let block = tree.root().get().procs["f"].main_value().code.clone().unwrap();
+        assert!(matches!(block[0].elem, Statement::ForLoop { .. }), "{header}: {:?}", block[0]);
+    }
+
+    // Non-assignable 1-slot `in` targets and malformed headers must error.
+    for (prefix, header) in [
+        ("", "1 in L"),
+        ("", "\"a\" in L"),
+        ("", "g() in L"),
+        ("", "H.idx + 1 in L"),
+        ("", "(1 + 2) in L"),
+        ("", "H.idx++ in L"),
+        ("", "initial(H.idx) in L"),
+        ("", "1 in L;"),
+        ("", "1 in L,"),
+        ("", "H.idx as /obj in L"),
+        ("", "H.idx as /obj"),
+        ("", "H.idx in"),
+        ("#pragma syntax C for\n", "H.idx,"),
+        ("#pragma syntax C for\n", "var/k, H.idx in L,"),
+    ] {
+        let source = format!("{prefix}/proc/g()\n    return 1\n/proc/f(H, list/L)\n    for({header})\n        world.log << 1\n");
+        let (ctx, _, _, _) = compile_files("for_target_bad", &[("main.dme", &source)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {prefix}{header}");
+    }
+
+    // Speculative rewind must not duplicate `member_parameter_uses` errors on 3-slot loops.
+    let (ctx, _, _, _) = compile_files("for_rewind_member_uses", &[("main.dme", r#"
+/proc/f(nosuch.H)
+    for(H.idx = 0, H.idx < 2, H.idx++)
+        world.log << 1
+"#)]);
+    assert_eq!(error_count(&ctx), 3, "expected exactly 3 errors (one per H), got: {:?}", &*ctx.errors());
 }
 
 #[test]
@@ -1582,23 +1662,216 @@ var/const/second = SHIFT(4)
 
 #[test]
 fn sleep_takes_its_delay_without_parentheses() {
-    let (ctx, tree, _, _) = compile_files("bare_sleep", &[("main.dme", r#"/proc/f(sleep)
+    let is_sleep_call = |stmt: &Statement, arity: usize| match stmt {
+        Statement::Expr(e) => matches!(
+            &**e,
+            Expression::Base { term, follow }
+                if follow.is_empty()
+                    && matches!(&term.elem, Term::Call(name, args) if name == "sleep" && args.len() == arity)
+        ),
+        _ => false,
+    };
+
+    let (ctx, tree, _, _) = compile_files("bare_sleep", &[("main.dme", r#"
+#define NEG -1
+/datum/sleep
+/datum/rel_host/b
+    var/static/C = 1
+/datum/rel_host/proc/rel_sleep()
+    sleep .b::C
+/datum/base/proc/p()
+    return 1
+/datum/base/child/p()
+    sleep ..()
+/proc/neg2()
+    return -2
+/proc/f(sleep, x)
     sleep 2 * 3
     sleep -1
     if(1) sleep world.tick_lag
     else sleep 1
+    sleep
+    sleep x = 2
+    sleep .;
+    if(1) {sleep .}
+    sleep .+1
+    sleep .(1)
+    sleep -1.5
+    sleep -0x1
+    sleep -1e1
+    sleep NEG
+    for({sleep 1; var/i = 0}, i < 2, {sleep; :sleep 1; .sleep 1; i++})
+        :sleep 1
+    .sleep 1
+    if(1):sleep 1
+    if(1).sleep 1
+    :sleep
+    .sleep
+    : sleep(1)
+    . sleep(1)
+    lbl: sleep(1)
+    lbl2:
+        sleep 1
+    lbl3:; sleep 1
 /proc/g(sleep)
     sleep = 3
     sleep.x = 4
+    sleep/*hi*/.x = 7
     sleep++
+    sleep - neg2()
+    sleep -neg2()
+    sleep - 1
+    sleep -x
+    sleep -(1)
+    sleep as num
+    sleep to 5
+/proc/decls() as /datum/sleep
+    var
+        sleep = 7
+    return sleep
 "#)]);
     assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
-    let calls = |name: &str| {
-        let code = tree.root().get().procs[name].main_value().code.clone().unwrap();
-        code.iter().filter(|s| matches!(&s.elem, Statement::Expr(e)
-            if matches!(&**e, Expression::Base { term, .. } if matches!(term.elem, Term::Call(..))))).count()
-    };
-    assert_eq!((calls("f"), calls("g")), (2, 0));
+
+    let f_code = tree.root().get_proc("f").unwrap().code.clone().unwrap();
+    assert!(is_sleep_call(&f_code[0].elem, 1), "{:?}", f_code[0]);
+    assert!(is_sleep_call(&f_code[1].elem, 1), "{:?}", f_code[1]);
+    // Assert both `if` and `else` arms parsed as bare sleep calls.
+    match &f_code[2].elem {
+        Statement::If { arms, else_arm: Some(else_block) } => {
+            assert!(is_sleep_call(&arms[0].1[0].elem, 1), "{:?}", arms[0].1[0]);
+            assert!(is_sleep_call(&else_block[0].elem, 1), "{:?}", else_block[0]);
+        }
+        other => panic!("expected if/else, got {other:?}"),
+    }
+    // Argumentless bare `sleep` is `sleep()`, not a label.
+    assert!(is_sleep_call(&f_code[3].elem, 0), "{:?}", f_code[3]);
+    // `sleep x = 2` wraps the assignment in `Term::Expr` so it is not a named call argument.
+    match &f_code[4].elem {
+        Statement::Expr(e) => match &**e {
+            Expression::Base { term, .. } => match &term.elem {
+                Term::Call(name, args) if name == "sleep" && args.len() == 1 => {
+                    assert!(matches!(args[0].as_term(), Some(Term::Expr(inner)) if matches!(**inner, Expression::AssignOp { op: dm::ast::AssignOp::Assign, .. })), "{:?}", args[0]);
+                }
+                other => panic!("expected sleep call, got {other:?}"),
+            },
+            other => panic!("expected Base, got {other:?}"),
+        },
+        other => panic!("expected Expr, got {other:?}"),
+    }
+    // Dot/tight-dot/negative/macro bare sleeps.
+    for idx in [5, 7, 8, 9, 10, 11, 12] {
+        assert!(is_sleep_call(&f_code[idx].elem, 1), "idx={idx}: {:?}", f_code[idx]);
+    }
+    // `{sleep .}` inside `if(1)`.
+    match &f_code[6].elem {
+        Statement::If { arms, .. } => assert!(is_sleep_call(&arms[0].1[0].elem, 1), "{:?}", arms[0].1[0]),
+        other => panic!("expected if, got {other:?}"),
+    }
+    // Braced for-loop slots contain bare sleep calls.
+    match &f_code[13].elem {
+        Statement::ForLoop { init: Some(init), inc: Some(inc), block, .. } => {
+            let Statement::Block(init_stmts) = init.as_ref() else { panic!("expected init block") };
+            assert!(is_sleep_call(&init_stmts[0].elem, 1), "{:?}", init_stmts[0]);
+            let Statement::Block(inc_stmts) = inc.as_ref() else { panic!("expected inc block") };
+            assert!(is_sleep_call(&inc_stmts[0].elem, 0), "{:?}", inc_stmts[0]);
+            assert!(is_sleep_call(&inc_stmts[1].elem, 1), "{:?}", inc_stmts[1]);
+            assert!(is_sleep_call(&inc_stmts[2].elem, 1), "{:?}", inc_stmts[2]);
+            assert!(is_sleep_call(&block[0].elem, 1), "{:?}", block[0]);
+        }
+        other => panic!("expected ForLoop, got {other:?}"),
+    }
+    // Tight `.sleep 1`, `if(1):sleep 1`, `if(1).sleep 1`, `:sleep`, `.sleep`.
+    assert!(is_sleep_call(&f_code[14].elem, 1), "{:?}", f_code[14]);
+    for idx in [15, 16] {
+        match &f_code[idx].elem {
+            Statement::If { arms, .. } => assert!(is_sleep_call(&arms[0].1[0].elem, 1), "{:?}", arms[0].1[0]),
+            other => panic!("expected if at {idx}, got {other:?}"),
+        }
+    }
+    assert!(is_sleep_call(&f_code[17].elem, 0), "{:?}", f_code[17]);
+    assert!(is_sleep_call(&f_code[18].elem, 0), "{:?}", f_code[18]);
+    // Relative-path `sleep .b::C` and parent-call `sleep ..()`.
+    let rel_code = tree.expect("/datum/rel_host").get_proc("rel_sleep").unwrap().code.clone().unwrap();
+    assert!(is_sleep_call(&rel_code[0].elem, 1), "{:?}", rel_code[0]);
+    let child_code = tree.expect("/datum/base/child").get_proc("p").unwrap().code.clone().unwrap();
+    assert!(is_sleep_call(&child_code[0].elem, 1), "{:?}", child_code[0]);
+
+    // None of the variable-named-`sleep` statements in `/proc/g` should parse as a `sleep()` call.
+    let g_code = tree.root().get_proc("g").unwrap().code.clone().unwrap();
+    assert_eq!(
+        g_code.iter().filter(|s| is_sleep_call(&s.elem, 0) || is_sleep_call(&s.elem, 1)).count(),
+        0,
+        "unexpected sleep call in g: {g_code:?}"
+    );
+
+    // Rejected bare-sleep forms: label jump, arglist(), tight `:sleep(...)`/`.sleep(...)`,
+    // spaced `: sleep`/`. sleep`, inline `lbl: sleep`, and unbraced for-slot bare sleep.
+    for bad in [
+        "/proc/f()
+	sleep
+	goto sleep
+",
+        "/proc/f(list/L)
+	sleep arglist(L)
+",
+        "/proc/f()
+	:sleep(1)
+",
+        "/proc/f()
+	.sleep(1)
+",
+        "/proc/f()
+	:sleep (1)
+",
+        "/proc/f()
+	.sleep (1)
+",
+        "/proc/f()
+	:sleep = 5
+",
+        "/proc/f()
+	.sleep = 5
+",
+        "/proc/f()
+	: sleep 1
+",
+        "/proc/f()
+	. sleep 1
+",
+        "/proc/f()
+	if(1): sleep 1
+",
+        "/proc/f()
+	if(1). sleep 1
+",
+        "/proc/f()
+	: sleep
+",
+        "/proc/f()
+	. sleep
+",
+        "/proc/f()
+	lbl: sleep 1
+",
+        "/proc/f()
+	lbl: sleep
+",
+        "/proc/f()
+	for(var/i = 0, i < 1, {: sleep 1; i++})
+		continue
+",
+        "/proc/f()
+	for(var/i = 0, i < 1, {. sleep 1; i++})
+		continue
+",
+        "/proc/f()
+	for(var/i = 0, i < 1, {lbl: sleep 1; i++})
+		continue
+",
+    ] {
+        let (ctx, _, _, _) = compile_files("bare_sleep_bad", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad}");
+    }
 }
 
 #[test]
@@ -1806,27 +2079,123 @@ fn var_and_set_take_a_block_a_list_or_only_the_next_line() {
 }
 
 #[test]
-fn definitions_of_a_proc_keep_their_source_order() {
-    let (ctx, tree, _, _) = compile_files("definition_order", &[("main.dme", r#"/datum/a/f()
+fn definitions_of_a_proc_keep_their_declaration_tree_order() {
+    let (ctx, tree, _, _) = compile_files("definition_order", &[("main.dme", r#"/g_before()
+    return 1
+/proc/g_before()
+    return 2
+/g_before()
+    return 3
+/datum/a/f()
     return 1
 /datum/a/proc/f()
     return 2
 /datum/a/f()
     return 3
-/g()
+/datum/hyp1/proc/other()
+/datum/hyp1/f()
     return 1
-/proc/g()
+/datum/hyp1/proc/f()
     return 2
-/g()
+/datum/hyp2/f()
+    return 1
+/datum/hyp2/proc/other()
+/datum/hyp2/f()
+    return 2
+/datum/hyp2/proc/f()
     return 3
+/datum/ord/f()
+    return 1
+/datum/ord/f()
+    return 2
+/datum/ord/proc/other()
+/datum/ord/f()
+    return 3
+/datum/ord/proc/f()
+    return 4
+/datum/ord/f()
+    return 5
+/datum/hyp6/proc
+/datum/hyp6/f()
+    return 1
+/datum/hyp6/proc/f()
+    return 2
+/datum/hyp7/verb/other()
+/datum/hyp7/v()
+    return 1
+/datum/hyp7/verb/v()
+    return 2
+/datum/hyp8/proc/other()
+/datum/hyp8/v()
+    return 1
+/datum/hyp8/verb/v()
+    return 2
+/datum/r/f()
+    return "o1"
+/datum/r/proc/f()
+    return .helper
+/datum/r/proc/helper()
 "#)]);
     assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
-    let lines = |ty: &str, name: &str| -> Vec<u32> {
-        tree.find(ty).unwrap().get().procs[name].value.iter().map(|v| v.location.line).collect()
+    let slots = |ty: &str, name: &str| -> Vec<(u32, bool)> {
+        let t = if ty.is_empty() { tree.root() } else { tree.find(ty).unwrap() };
+        t.get().procs[name].value.iter().map(|v| (v.location.line, v.is_declaration)).collect()
     };
-    assert_eq!(lines("/datum/a", "f"), [1, 3, 5]);
-    let g = &tree.root().get().procs["g"].value;
-    assert_eq!(g.iter().map(|v| v.location.line).collect::<Vec<_>>(), [9]);
+    // Global overrides are retained alongside the declared /proc/g_before.
+    assert_eq!(slots("", "g_before"), [(1, false), (3, true), (5, false)]);
+    // Same-type override before declaration without prior proc group.
+    assert_eq!(slots("/datum/a", "f"), [(7, false), (9, true), (11, false)]);
+    // Prior proc/other opens /proc first so proc/f precedes the override.
+    assert_eq!(slots("/datum/hyp1", "f"), [(16, true), (14, false)]);
+    // Interleaved overrides straddle the proc group.
+    assert_eq!(slots("/datum/hyp2", "f"), [(18, false), (23, true), (21, false)]);
+    assert_eq!(slots("/datum/ord", "f"), [(25, false), (27, false), (32, true), (30, false), (34, false)]);
+    // Empty /proc opens the proc group; verb/other opens /verb separately from /proc.
+    assert_eq!(slots("/datum/hyp6", "f"), [(39, true), (37, false)]);
+    assert_eq!(slots("/datum/hyp7", "v"), [(44, true), (42, false)]);
+    assert_eq!(slots("/datum/hyp8", "v"), [(47, false), (49, true)]);
+
+    // Hints are emitted only when an override actually precedes the declaration's tree position.
+    let hints: Vec<String> = ctx
+        .errors()
+        .iter()
+        .filter(|e| e.severity() == Severity::Hint && e.description().contains("precedes definition"))
+        .map(|e| e.description().to_owned())
+        .collect();
+    assert!(hints.contains(&"override of /g_before precedes definition".to_owned()), "{hints:?}");
+    assert!(hints.contains(&"override of /datum/a/f precedes definition".to_owned()), "{hints:?}");
+    assert!(hints.contains(&"override of /datum/hyp2/f precedes definition".to_owned()), "{hints:?}");
+    assert!(hints.contains(&"override of /datum/ord/f precedes definition".to_owned()), "{hints:?}");
+    assert!(hints.contains(&"override of /datum/hyp8/v precedes definition".to_owned()), "{hints:?}");
+    assert!(!hints.iter().any(|h| h.contains("/datum/hyp1/")), "{hints:?}");
+    assert!(!hints.iter().any(|h| h.contains("/datum/hyp6/")), "{hints:?}");
+    assert!(!hints.iter().any(|h| h.contains("/datum/hyp7/")), "{hints:?}");
+
+    // Compiled image round-trips ProcValue::is_declaration faithfully (serialize before hydrating bodies).
+    let image = tree.compiled_image().unwrap();
+    let loaded = ObjectTree::from_compiled_image(&image).unwrap();
+    let loaded_g: Vec<bool> = loaded.root().get().procs["g_before"].value.iter().map(|v| v.is_declaration).collect();
+    assert_eq!(loaded_g, [false, true, false]);
+
+    // Relative .helper resolves inside /datum/r/proc/f() even when preceded by /datum/r/f().
+    let r_decl = tree.find("/datum/r").unwrap().get().procs["f"]
+        .value
+        .iter()
+        .find(|v| v.is_declaration)
+        .expect("declared proc");
+    let Statement::Return(Some(expr)) = &r_decl.code.as_ref().unwrap()[0].elem else { panic!("expected return") };
+    let Some(Term::Prefab(prefab)) = expr.as_term() else { panic!("expected prefab") };
+    let resolved: String = prefab.path.iter().map(|(_, n)| format!("/{n}")).collect();
+    assert_eq!(resolved, "/datum/r/proc/helper");
+
+    // Relative .helper inside the override /datum/r/f() must fail to compile.
+    let (bad_ctx, _, _, _) = compile_files("rel_ov_before_decl", &[("main.dme", r#"/datum/r/f()
+    return .helper
+/datum/r/proc/f()
+    return "decl"
+/datum/r/proc/helper()
+"#)]);
+    assert_ne!(error_count(&bad_ctx), 0, "expected error for .helper inside override");
 }
 
 #[test]
@@ -2388,4 +2757,298 @@ fn pr72_lexical_scope_backtracking_colon_and_fragment_resolution() {
     let _ = Parser::parse_fragment_against(&frag_ctx2, IndentProcessor::new(&frag_ctx2, pp2.by_ref()), Some(&baseline));
     assert!(frag_ctx2.errors().iter().any(|e| e.description() == dm::parser::RELATIVE_PATH_NEEDS_TREE));
     let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn pr76_escaped_names_operators_paste_params_stringify_and_latin1() {
+    // Leading escaped whitespace, lone escaped non-operators, EOL escaped space/tab,
+    // multi-char escaped operators, `\.\.` as ident, `\#define` / `a\#endif` / `a\\`,
+    // `PASTE`, `#x` backslash preservation, and Latin-1 escaped byte.
+    let (ctx, tree, _, _) = compile_files("pr76_ok", &[("main.dme", r#"
+#define PASTE(a, b) a##b
+#define STR(x) #x
+#define S(x) #x
+#define RAW\+NAME 1
+#if 1 #define COND_RAW\+NAME 1
+#endif
+#ifdef COND_RAW\+NAME
+/datum/cond_raw_ok
+#endif
+/datum/a
+	var/\ x = 1
+	var/\  = 2
+/proc/f()
+	var/datum/a/o = new
+	var/\ a = 5
+	var/\	a = 6
+	var/\( = 7
+	var/\" = 8
+	var/\  = 9
+	var/\	 = 10
+	var/a\  = 11
+	var/\.\. = 12
+	var/\#define = 13
+	var/a\#endif = 14
+	var/a\\ = 15
+	var/op = 1
+	op \+\= 2
+	var/c1 = (1 \=\= 1) && (1 \&\& 2) && (1 \in list(1, 2))
+	var/c2 = (1 \<\=\> 2) + (1 \~\= 1) + (1 \~\! 2)
+	var/e1 = a\ 
+	var/e2 = a\  
+	var/e3 = o.\ 
+	var/e4 = o:\ 
+	var/e5 = o.\ x + o:\ x
+	var/\12 = 99
+	var/\1a = 77
+	var/a\+ = 78
+	var/\+a = 66
+	var/a\# = 67
+	var/a\\p = 68
+	var/p = PASTE(1, 2) + PASTE(\1, 2) + PASTE(\1, a) + PASTE(a, \+) + PASTE(\+, a) + PASTE(a, \#) + PASTE(\., \.) + (1 PASTE(i, n) list(1, 2)) + (1 PASTE(\=, \=) 1)
+	return list(\ a, \	a, \(, \", \ , \	, \.\., \#define, a\#endif, a\\, op, c1, c2, e1, e2, e3, e4, e5, p, a\\p)
+var/const/s1 = STR(a\\b)
+var/const/s2 = STR(1 \\+ 2)
+var/const/s3 = STR(1 \\ + 2)
+var/const/s4 = S(\\+)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert!(tree.find("/datum/cond_raw_ok").is_some());
+    assert_eq!(tree.root().get_value("s1").unwrap().constant, Some(Constant::String(r"a\\b".into())));
+    assert_eq!(tree.root().get_value("s2").unwrap().constant, Some(Constant::String(r"1 \\+ 2".into())));
+    assert_eq!(tree.root().get_value("s3").unwrap().constant, Some(Constant::String(r"1 \\ + 2".into())));
+    assert_eq!(tree.root().get_value("s4").unwrap().constant, Some(Constant::String(r"\\+".into())));
+
+    // Exhaustive ASCII 0x20..=0x7E + tab sweep for lone `var/\X = 5`:
+    // only the 17 operator/path/directive bytes fail in BYOND 516.1689.
+    let forbidden = b"!#%&*+-./:<=>\\^|~";
+    for ch in std::iter::once(b'\t').chain(0x20u8..=0x7Eu8) {
+        let mut src = Vec::from(&b"/proc/f()\n\tvar/\\"[..]);
+        src.push(ch);
+        src.extend_from_slice(b" = 5\n\treturn \\");
+        src.push(ch);
+        src.push(b'\n');
+        let dir = temp_dir(&format!("pr76_lone_{ch:02x}"));
+        let dme = dir.join("main.dme");
+        fs::write(&dme, &src).unwrap();
+        let ctx = Context::default();
+        let mut pp = Preprocessor::new(&ctx, dme).unwrap();
+        let _ = Parser::new(&ctx, IndentProcessor::new(&ctx, pp.by_ref())).parse_object_tree();
+        let _ = fs::remove_dir_all(&dir);
+        let should_fail = forbidden.contains(&ch);
+        assert_eq!(
+            error_count(&ctx) != 0,
+            should_fail,
+            "byte 0x{ch:02x} ({:?}) errors={:?}",
+            ch as char,
+            &*ctx.errors()
+        );
+    }
+
+    // Latin-1 escaped high byte `var/a\xE9 = 7` succeeds and decodes as U+00E9.
+    let dir = temp_dir("pr76_latin1");
+    let dme = dir.join("main.dme");
+    fs::write(&dme, b"/datum/lat\n\tvar/a\\\xe9 = 7\n").unwrap();
+    let ctx = Context::default();
+    let mut pp = Preprocessor::new(&ctx, dme).unwrap();
+    let tree = Parser::new(&ctx, IndentProcessor::new(&ctx, pp.by_ref())).parse_object_tree();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert_eq!(
+        tree.expect("/datum/lat").get_value("a\u{00e9}").and_then(|v| v.constant.clone()),
+        Some(Constant::Float(7.0))
+    );
+
+    // Invalid escaped forms that BYOND 516.1689 rejects (including lone `\#` not triggering directives,
+    // trailing `\ \n` not continuing lines, invalid pastes, and escapes in macro parameter names).
+    for bad in [
+        "/proc/f()\n\treturn 1 \\== 1\n",
+        "/proc/f()\n\treturn \\( 1 + 2 )\n",
+        "/proc/f()\n\treturn \\\" hi\"\n",
+        "/proc/f(x)\n\t\\++x\n",
+        "/proc/f()\n\treturn 1 \\/* hi */ + 2\n",
+        "#if 1\n/proc/f()\n\tvar/x = 1 \\# endif\n#endif\n",
+        "\\# define X 1\n/var/y = X\n",
+        "/proc/f()\n\tvar/\\+\\+ = 5\n",
+        "/proc/f()\n\tvar/x = 1 + \\ \n\t\t2\n",
+        "/proc/f()\n\tvar/x = 1 + \\\t\n\t\t2\n",
+        "#if 0\n#elif \\  \n\t1\n#endif\n",
+        "#define PASTE(a, b) a##b\n/proc/f()\n\treturn (PASTE(1, \\2))\n",
+        "#define PASTE(a, b) a##b\n/proc/f()\n\tvar/a\\+ = 1\n\treturn PASTE(a, +)\n",
+        "#define M(a\\+b) (a\\+b + 1)\n/var/x = M(1)\n",
+        "#define M(a\\b) (a\\b + 1)\n/var/x = M(1)\n",
+        "#define M(\\a) (\\a + 1)\n/var/x = M(1)\n",
+    ] {
+        let (ctx, _, _, _) = compile_files("pr76_bad", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for: {bad:?}");
+    }
+
+    // `\# define X 1` must NOT define `X` even when parsed with errors.
+    let (ctx, tree, _, _) = compile_files("pr76_no_dir", &[("main.dme", "\\# define X 1\n#ifdef X\n/datum/should_not_exist\n#endif\n")]);
+    assert_ne!(error_count(&ctx), 0);
+    assert!(tree.find("/datum/should_not_exist").is_none());
+}
+
+#[test]
+fn pr83_mid_line_include_macro_pick_raw_skip_and_condition_directives() {
+    use dm::lexer::Token;
+    // Mid-line `#include` joins same-indent expressions without inserting a semicolon,
+    // and omits the statement separator when no `;` precedes `#include`.
+    let (ctx, tree, _, _) = compile_files("pr83_mid_inc_ok", &[
+        ("main.dme", "var/const/sum = 1 + #include \"two_top.dm\"\n/proc/f()\n\tvar/x = 1 + #include \"two.dm\"\n\tvar/y = 1; #include \"stmt.dm\"\n\treturn x + y + z\n"),
+        ("two_top.dm", "2\n"),
+        ("two.dm", "\t2\n"),
+        ("stmt.dm", "\tvar/z = 3\n"),
+    ]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert_eq!(tree.root().get_value("sum").unwrap().constant, Some(Constant::Float(3.0)));
+    assert!(tree.root().get_proc("f").is_some());
+
+    {
+        let dir = temp_dir("pr83_mid_inc_join_tokens");
+        let dme = dir.join("main.dme");
+        fs::write(&dme, "/proc/f()\n\tvar/x = 1 #include \"stmt.dm\"\n").unwrap();
+        fs::write(dir.join("stmt.dm"), "\tvar/y = 2\n").unwrap();
+        let ctx = Context::default();
+        let mut pp = Preprocessor::new(&ctx, dme).unwrap();
+        let tokens: Vec<_> = IndentProcessor::new(&ctx, pp.by_ref()).map(|t| t.token).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(error_count(&ctx), 0);
+        // `1` is followed directly by `var` with no `Semicolon` because mid-line `#include` emits a single `LineJoin`.
+        let one_pos = tokens.iter().position(|t| *t == Token::Int(1)).unwrap();
+        assert_eq!(tokens[one_pos + 1], Token::Ident("var".into(), false), "tokens={tokens:?}");
+    }
+
+    // Macro-expanded mid-line directives emit `LineJoin`, while line-start ones end the line.
+    let (ctx, tree, _, _) = compile_files("pr83_macro_end", &[("main.dme", r#"
+#define END #endif
+#if 1
+var/const/top_joined = 1 + END
+2
+/proc/f()
+#if 1
+	var/x = 1 + END
+	2
+#if 1
+	var/y = 3
+	END
+	return x + y
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert_eq!(tree.root().get_value("top_joined").unwrap().constant, Some(Constant::Float(3.0)));
+
+    {
+        let dir = temp_dir("pr83_macro_def_join_tokens");
+        let dme = dir.join("main.dme");
+        fs::write(&dme, "#define A 1 #define B 2\n/proc/f()\n\tvar/x = A\n\treturn B\n").unwrap();
+        let ctx = Context::default();
+        let mut pp = Preprocessor::new(&ctx, dme).unwrap();
+        let tokens: Vec<_> = IndentProcessor::new(&ctx, pp.by_ref()).map(|t| t.token).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(error_count(&ctx), 0);
+        let one_pos = tokens.iter().position(|t| *t == Token::Int(1)).unwrap();
+        assert_eq!(tokens[one_pos + 1], Token::Ident("return".into(), true), "tokens={tokens:?}");
+    }
+
+    // `pick #if 1\n\t(...)` preserves `Previous::Pick`; blank line after mid-line directive
+    // inside `pick()` suppresses the weight newline separator.
+    let (ctx, _, _, _) = compile_files("pr83_pick_ok", &[("main.dme", r#"
+/proc/f()
+	var/a = pick #if 1
+	(100
+	"a",
+	0
+	"b")
+	#endif
+	var/b = pick(
+		100
+
+		"a",
+		0
+		"b")
+	return "[a][b]"
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+
+    let (ctx, _, _, _) = compile_files("pr83_pick_blank_after_mid_bad", &[("main.dme", r#"
+/proc/f()
+	return pick(
+		100 #if 1
+
+		"a",
+		#endif
+		0
+		"b")
+"#)]);
+    assert_ne!(error_count(&ctx), 0, "blank line after mid-line directive inside pick() must fail");
+
+    // `skip_inactive()` hides `#endif` inside `@!...!`, `@#...#`, `@|...|`, `@{"..."}`, and `@(DELIM)...DELIM`.
+    let (ctx, tree, _, _) = compile_files("pr83_skip_raw", &[("main.dme", r#"
+#if 0
+var/a = @! #endif !
+var/b = @# #endif #
+var/c = @| #endif |
+var/d = @{" #endif "}
+var/e = @(END)
+#endif
+END
+@(unclosed_on_line
+#endif
+/datum/after_raw_skip
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert!(tree.find("/datum/after_raw_skip").is_some());
+
+    // Mid-line directives on `#if` / `#elif` condition lines execute cleanly, and `#elif`
+    // never panics if a condition triggers `#endif`.
+    let (ctx, tree, _, _) = compile_files("pr83_cond_mid_dir", &[("main.dme", r#"
+#if 1 #warn from_if1
+/datum/a
+#endif
+#if 1 #define IF1_A 2
+#endif
+#if 0 #define IF0_A 3
+#else
+/datum/b
+#endif
+#if 0
+#elif 1 #warn from_elif1
+/datum/c
+#endif
+#if 0
+#elif 1 #define ELIF1_A 4
+#endif
+var/const/sum = IF1_A + IF0_A + ELIF1_A
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert!(tree.find("/datum/a").is_some() && tree.find("/datum/b").is_some() && tree.find("/datum/c").is_some());
+    assert_eq!(tree.root().get_value("sum").unwrap().constant, Some(Constant::Float(9.0)));
+    assert!(ctx.errors().iter().any(|e| e.description().contains("#warn from_if1")));
+    assert!(ctx.errors().iter().any(|e| e.description().contains("#warn from_elif1")));
+
+    // `#elif 1 #endif` reports an error without panicking.
+    let (ctx, _, _, _) = compile_files("pr83_elif_mid_endif", &[("main.dme", "#if 0\n#elif 1 #endif\n")]);
+    assert_ne!(error_count(&ctx), 0);
+
+    // Mid-line directives inside `macro_arguments` execute symmetrically without requiring a newline.
+    let (ctx, tree, _, _) = compile_files("pr83_macro_args_mid", &[("main.dme", r#"
+#define F(x) x
+var/const/v1 = F(1 #define Z 9
+)
+var/const/vz = Z
+var/const/v2 = F(
+	1 #if 0
+	+ 2
+	#endif
+)
+var/const/v3 = F(1 #if 1
+	+ 2 #endif
+)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert_eq!(tree.root().get_value("v1").unwrap().constant, Some(Constant::Float(1.0)));
+    assert_eq!(tree.root().get_value("vz").unwrap().constant, Some(Constant::Float(9.0)));
+    assert_eq!(tree.root().get_value("v2").unwrap().constant, Some(Constant::Float(1.0)));
+    assert_eq!(tree.root().get_value("v3").unwrap().constant, Some(Constant::Float(3.0)));
 }

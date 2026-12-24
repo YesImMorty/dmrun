@@ -72,8 +72,10 @@ pub enum Punctuation {
     NotEq,
     DoubleQuote,
     Hash,
+    EscapedHash,
     TokenPaste,
     TokenRepeat,
+    Backslash,
     Mod,
     FloatMod,
     FloatModAssign,
@@ -151,9 +153,10 @@ impl Punctuation {
             Self::Not => "!",
             Self::NotEq => "!=",
             Self::DoubleQuote => "\"",
-            Self::Hash => "#",
+            Self::Hash | Self::EscapedHash => "#",
             Self::TokenPaste => "##",
             Self::TokenRepeat => "###",
+            Self::Backslash => "\\",
             Self::Mod => "%",
             Self::FloatMod => "%%",
             Self::FloatModAssign => "%%=",
@@ -228,9 +231,10 @@ impl Punctuation {
             Self::Not => "'!'",
             Self::NotEq => "'!='",
             Self::DoubleQuote => "'\"'",
-            Self::Hash => "'#'",
+            Self::Hash | Self::EscapedHash => "'#'",
             Self::TokenPaste => "'##'",
             Self::TokenRepeat => "'###'",
+            Self::Backslash => "'\\'",
             Self::Mod => "'%'",
             Self::FloatMod => "'%%'",
             Self::FloatModAssign => "'%%='",
@@ -788,8 +792,16 @@ struct Interpolation {
 enum Directive {
     None,
     Hash,
-    /// Before the name of a `#define`, `#undef`, `#ifdef` or `#ifndef`.
+    /// Before the name of a `#define`.
+    DefineName,
+    /// Immediately after a `#define` name where `(` opens a parameter list.
+    DefineParamsStart,
+    /// Inside the parameter list of a function-like `#define`.
+    DefineParams,
+    /// Before the name of an `#undef`, `#ifdef` or `#ifndef`.
     MacroName,
+    /// On an `#if` or `#elif` condition line where another `#` starts a directive.
+    Condition,
     Ordinary,
     Include,
     Stringy,
@@ -969,9 +981,6 @@ impl<'ctx> Lexer<'ctx> {
                 Some(b'/') if bytes.get(i + 1) == Some(&b'/') => return false,
                 Some(b'\\') => {
                     let mut j = i + 1;
-                    while matches!(bytes.get(j), Some(b' ' | b'\t')) {
-                        j += 1;
-                    }
                     if bytes.get(j) == Some(&b'\r') {
                         j += 1;
                     }
@@ -1045,31 +1054,58 @@ impl<'ctx> Lexer<'ctx> {
             len += 2;
         }
         self.input.advance_on_line(len - 1);
-        let raw = std::str::from_utf8(&self.input.inner[start..start + len]).expect("ASCII identifier");
-        let mut text = Cow::Borrowed(raw);
-        match self.directive {
-            Directive::Hash => {
-                self.directive = match raw {
-                    "warn" | "error" => Directive::Stringy,
-                    "include" => Directive::Include,
-                    "define" | "undef" | "ifdef" | "ifndef" => Directive::MacroName,
-                    _ => Directive::Ordinary,
-                };
-            }
-            // An escaped macro name keeps its backslashes, so no use of it ever matches
-            Directive::MacroName => self.directive = Directive::Ordinary,
-            _ if escaped => text = Cow::Owned(unescape_name(raw)),
-            _ => {}
-        }
-        let text = &*text;
-        if text == "in" {
-            return Token::Punct(Punctuation::In);
-        }
         let whitespace = match self.peek() {
             Some(b' ' | b'\t' | b'\r' | b'\n') => true,
             Some(b'/') => self.peek_has_trailing_hspace(),
             _ => false,
         };
+        let raw = from_utf8_or_latin1_borrowed(&self.input.inner[start..start + len]);
+        let prev_directive = self.directive;
+        let mut text = Cow::Borrowed(raw.as_ref());
+        match prev_directive {
+            Directive::Hash => {
+                self.directive = match raw.as_ref() {
+                    "warn" | "error" => Directive::Stringy,
+                    "include" => Directive::Include,
+                    "define" => Directive::DefineName,
+                    "undef" | "ifdef" | "ifndef" => Directive::MacroName,
+                    "if" | "elif" => Directive::Condition,
+                    _ => Directive::Ordinary,
+                };
+            }
+            // Escaped macro names keep their raw backslashes, and macro parameter
+            // names keep them so `#define M(a\+b)` / `M(a\b)` / `M(\a)` are rejected.
+            Directive::DefineName => {
+                self.directive = if whitespace { Directive::Ordinary } else { Directive::DefineParamsStart };
+            }
+            Directive::MacroName => self.directive = Directive::Ordinary,
+            Directive::DefineParams => {}
+            Directive::DefineParamsStart => {
+                self.directive = Directive::Ordinary;
+                if escaped {
+                    text = Cow::Owned(unescape_name(&raw));
+                }
+            }
+            _ if escaped => text = Cow::Owned(unescape_name(&raw)),
+            _ => {}
+        }
+        let text = &*text;
+        let raw_directive_word = matches!(
+            prev_directive,
+            Directive::Hash | Directive::DefineName | Directive::MacroName | Directive::DefineParams
+        );
+        if !raw_directive_word {
+            if text == "in" {
+                self.close_allowed = false;
+                return Token::Punct(Punctuation::In);
+            }
+            if escaped {
+                if let Some(op) = escaped_operator(text) {
+                    self.close_allowed = false;
+                    return Token::Punct(op);
+                }
+            }
+        }
         let mut names = self.names.borrow_mut();
         let name = if let Some(shared) = names.get(text) {
             shared.clone()
@@ -1119,14 +1155,6 @@ impl<'ctx> Lexer<'ctx> {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\r')) {
             self.next_byte();
         }
-    }
-
-    /// After a backslash. A lone escaped operator is still that operator.
-    fn at_escaped_name(&self) -> bool {
-        let rem = &self.input.inner[self.input.offset - 1..];
-        let Some(&first) = rem.get(1) else { return false };
-        IDENT_CONT[first as usize] || first.is_ascii_graphic()
-            && (rem.get(2).is_some_and(|&b| IDENT_CONT[b as usize]) || starts_escape(&rem[2..]))
     }
 
     /// Read the raw message payload of `#warn` / `#error` to end of line
@@ -1667,11 +1695,34 @@ impl<'ctx> Lexer<'ctx> {
                     self.next_byte();
                     self.skip_inactive_block(start, false);
                 }
-                (b'@', Some(quote @ (b'"' | b'\''))) => {
+                (b'@', Some(b'(')) => {
                     self.next_byte();
-                    self.skip_inactive_quote(quote, false);
+                    self.skip_inactive_delim_raw();
+                }
+                (b'@', Some(delim)) if !matches!(delim, b'\r' | b'\n') => {
+                    self.next_byte();
+                    self.skip_inactive_quote(delim, false);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn skip_inactive_delim_raw(&mut self) {
+        let rem = self.remaining();
+        let mut end = 0usize;
+        while end < rem.len() && !matches!(rem[end], b')' | b'\r' | b'\n') {
+            end += 1;
+        }
+        if end == 0 || rem.get(end) != Some(&b')') {
+            return;
+        }
+        let delim = rem[..end].to_vec();
+        self.input.advance_on_line(end + 1);
+        let body_start = self.input.offset;
+        while self.next_byte().is_some() {
+            if self.input.inner[body_start..self.input.offset].ends_with(&delim) {
+                return;
             }
         }
     }
@@ -1706,7 +1757,6 @@ impl<'ctx> Lexer<'ctx> {
         use Token as T;
 
         let mut continuation = false;
-        let mut preserved_start: Option<usize> = None;
         let mut illegal_reported = false;
         if self.skipping && (self.directive == Directive::None || self.input.at_line_end) {
             self.skip_inactive();
@@ -1717,7 +1767,7 @@ impl<'ctx> Lexer<'ctx> {
             if !continuation && (keep_midline_ws || self.at_line_head || self.input.at_line_end) {
                 if let Some(byte @ (b' ' | b'\t')) = self.peek() {
                     let location = self.location();
-                    self.last_token_start = preserved_start.take().unwrap_or(self.input.offset);
+                    self.last_token_start = self.input.offset;
                     self.next_byte();
                     self.close_allowed = false;
                     return Some(LocatedToken::new(location, T::Punct(if byte == b'\t' { P::Tab } else { P::Space })));
@@ -1727,7 +1777,7 @@ impl<'ctx> Lexer<'ctx> {
             let saved_directive = self.directive;
             self.skip_layout(continuation);
             continuation = false;
-            self.last_token_start = preserved_start.take().unwrap_or(self.input.offset);
+            self.last_token_start = self.input.offset;
             let Some(first) = self.next_byte() else {
                 if self.final_newline {
                     return None;
@@ -1757,6 +1807,9 @@ impl<'ctx> Lexer<'ctx> {
             }
 
             if first.is_ascii_digit() || (first == b'.' && self.peek().is_some_and(|byte| byte.is_ascii_digit())) {
+                if self.directive == Directive::DefineParamsStart {
+                    self.directive = Directive::Ordinary;
+                }
                 self.close_allowed = false;
                 return Some(locate(self.read_number(location, first)));
             }
@@ -1769,8 +1822,15 @@ impl<'ctx> Lexer<'ctx> {
                 other => other,
             });
 
+            if self.directive == Directive::DefineParamsStart
+                && !matches!(punctuation, Some(P::BlockComment | P::LineComment | P::LParen))
+                && !(punctuation.is_none() && first == b'\\' && matches!(self.peek(), Some(b'\r' | b'\n')))
+            {
+                self.directive = Directive::Ordinary;
+            }
+
             return match punctuation {
-                Some(P::Hash) if self.directive == Directive::None => {
+                Some(P::Hash) if matches!(self.directive, Directive::None | Directive::Condition) => {
                     self.directive = Directive::Hash;
                     Some(locate(T::Punct(P::Hash)))
                 }
@@ -1809,12 +1869,18 @@ impl<'ctx> Lexer<'ctx> {
                     Some(locate(T::Punct(P::RBracket)))
                 }
                 Some(P::LParen) => {
+                    if self.directive == Directive::DefineParamsStart {
+                        self.directive = Directive::DefineParams;
+                    }
                     if let Some(interpolation) = self.interpolations.last_mut() {
                         interpolation.parentheses += 1;
                     }
                     Some(locate(T::Punct(P::LParen)))
                 }
                 Some(P::RParen) => {
+                    if self.directive == Directive::DefineParams {
+                        self.directive = Directive::Ordinary;
+                    }
                     if let Some(interpolation) = self.interpolations.last_mut() {
                         interpolation.parentheses = interpolation.parentheses.saturating_sub(1);
                     }
@@ -1826,20 +1892,12 @@ impl<'ctx> Lexer<'ctx> {
                     Some(locate(T::Punct(punctuation)))
                 }
                 None => match first {
-                    b'\\' if self.at_escaped_name() => Some(locate(self.read_identifier_token())),
+                    b'\\' if self.peek().is_some_and(|b| !matches!(b, b'\r' | b'\n')) => {
+                        Some(locate(self.read_identifier_token()))
+                    }
                     b'\\' => {
-                        let is_eol_continuation = self
-                            .input
-                            .remaining()
-                            .iter()
-                            .skip_while(|&&b| b == b' ' || b == b'\t')
-                            .next()
-                            .is_some_and(|&b| b == b'\r' || b == b'\n');
-                        if !is_eol_continuation && preserved_start.is_none() {
-                            preserved_start = Some(self.input.offset.saturating_sub(1));
-                        }
                         self.at_line_head = false;
-                        continuation = is_eol_continuation;
+                        continuation = matches!(self.peek(), Some(b'\r' | b'\n'));
                         continue;
                     }
                     b'@' => Some(locate(self.read_raw_string(location))),
@@ -1873,11 +1931,65 @@ fn long_hex(digits: &str) -> Token {
     }
 }
 
-/// Whether a backslash belongs to a name. One at the end of its line continues the line instead.
+/// Whether a backslash belongs to a name. Only `\` immediately before `\r`/`\n` continues the line.
 fn starts_escape(rem: &[u8]) -> bool {
-    rem.first() == Some(&b'\\')
-        && rem.get(1).is_some_and(|&b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t')
-            && !matches!(rem[1..].iter().find(|b| !matches!(b, b' ' | b'\t')), None | Some(b'\r' | b'\n')))
+    rem.first() == Some(&b'\\') && rem.get(1).is_some_and(|&b| !matches!(b, b'\r' | b'\n'))
+}
+
+/// Map an unescaped word that contained backslashes to its BYOND operator/reserved token, if any.
+pub(crate) fn escaped_operator(text: &str) -> Option<Punctuation> {
+    use Punctuation as P;
+    Some(match text {
+        "!" => P::Not,
+        "!=" => P::NotEq,
+        "#" => P::EscapedHash,
+        "%" => P::Mod,
+        "%%" => P::FloatMod,
+        "%%=" => P::FloatModAssign,
+        "%=" => P::ModAssign,
+        "&" => P::BitAnd,
+        "&&" => P::And,
+        "&&=" => P::AndAssign,
+        "&=" => P::BitAndAssign,
+        "*" => P::Mul,
+        "**" => P::Pow,
+        "*=" => P::MulAssign,
+        "+" => P::Add,
+        "++" => P::PlusPlus,
+        "+=" => P::AddAssign,
+        "-" => P::Sub,
+        "--" => P::MinusMinus,
+        "-=" => P::SubAssign,
+        "." => P::Dot,
+        "/" => P::Slash,
+        "/=" => P::DivAssign,
+        ":" => P::Colon,
+        ":=" => P::AssignInto,
+        "<" => P::Less,
+        "<<" => P::LShift,
+        "<<=" => P::LShiftAssign,
+        "<=" => P::LessEq,
+        "<=>" => P::LessOrGreater,
+        "=" => P::Assign,
+        "==" => P::Eq,
+        ">" => P::Greater,
+        ">=" => P::GreaterEq,
+        ">>" => P::RShift,
+        ">>=" => P::RShiftAssign,
+        "?." => P::SafeDot,
+        "?:" => P::SafeColon,
+        "\\" => P::Backslash,
+        "^" => P::BitXor,
+        "^=" => P::BitXorAssign,
+        "|" => P::BitOr,
+        "|=" => P::BitOrAssign,
+        "||" => P::Or,
+        "||=" => P::OrAssign,
+        "~" => P::BitNot,
+        "~!" => P::NotEquiv,
+        "~=" => P::Equiv,
+        _ => return None,
+    })
 }
 
 fn unescape_name(raw: &str) -> String {

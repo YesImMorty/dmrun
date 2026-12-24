@@ -8,6 +8,11 @@
 /var/quiet = TRUE
 /var/count = 0
 /var/turf/global_turf
+/var/throw_new = FALSE
+/var/sleep_new = FALSE
+
+/world/Error(exception/e)
+	world.log << "world/Error [e.name] usr [kind(usr)]"
 
 /proc/kind(x)
 	return isnull(x) ? "null" : istype(x, /atom) ? "[x:type] [x:x],[x:y]" : "[x]"
@@ -25,6 +30,16 @@
 /turf/base/New(where)
 	if(!quiet)
 		world.log << "new base [x],[y], where [kind(where)], loc [loc], usr [kind(usr)], [length(contents)] inside"
+		if(throw_new)
+			throw EXCEPTION("boom_new")
+		if(sleep_new)
+			sleep(1)
+			world.log << "new base woke [x],[y]"
+	..()
+
+/turf/base/Del()
+	if(!quiet)
+		world.log << "del base [x],[y], usr [kind(usr)]"
 	..()
 
 /turf/custom
@@ -39,7 +54,7 @@
 
 	Del()
 		if(!quiet)
-			world.log << "del custom, global [kind(global_turf)], [length(contents)] inside"
+			world.log << "del custom, global [kind(global_turf)], usr [kind(usr)], [length(contents)] inside"
 		..()
 		if(!quiet)
 			world.log << "after the parent [kind(src)] [value]"
@@ -66,6 +81,19 @@
 		del(usr)
 		world.log << "usr [kind(usr)], src [kind(src)]"
 
+	proc/paren_suicide()
+		. = "pdot"
+		del((src))
+		world.log << "not reached"
+		return "pend"
+
+	proc/through_dot()
+		. = src
+		del(.)
+		var/d = .
+		world.log << "dot [kind(d)], src [kind(src)]"
+		return "done"
+
 /turf/no_parent/Del()
 	world.log << "del no_parent"
 
@@ -86,11 +114,53 @@
 		world.log << "not reached"
 	..()
 
+/turf/throws_del
+	Del()
+		world.log << "throws_del/Del usr [kind(usr)]"
+		throw EXCEPTION("boom_del")
+
+	proc/suicide_try()
+		. = "tdot"
+		try
+			del(src)
+			world.log << "not reached"
+		catch(var/exception/e)
+			world.log << "caught [e.name]"
+		return "tend"
+
+/turf/sleeps_del
+	Del()
+		world.log << "sleeps_del/Del start"
+		sleep(1)
+		world.log << "sleeps_del/Del woke [kind(src)]"
+
+	proc/suicide_sleep()
+		. = "sdot"
+		del(src)
+		world.log << "not reached"
+		return "send"
+
+/turf/shrink_self/Del()
+	world.log << "shrink_self/Del [x],[y] name=[name]"
+	if(name != "again")
+		name = "again"
+		del(src)
+		world.log << "not reached"
+	..()
+
+/turf/shrink_other/Del()
+	world.log << "shrink_other/Del [x],[y]"
+	var/turf/other = locate(4, 3, 1)
+	del(other)
+	world.log << "shrink_other after: [kind(other)], tile [kind(locate(4, 3, 1))]"
+	..()
+
 /area/b
 	name = "area b"
 
 /obj/holder
 	var/turf/field
+	var/obj/ofield
 	var/list/items
 
 	proc/own_loc()
@@ -99,9 +169,26 @@
 		world.log << "own loc [kind(loc)]"
 		return 2
 
+/obj/tracked
+	var/tag_id
+	Del()
+		if(!quiet)
+			world.log << "tracked/Del [tag_id]"
+		..()
+
 /proc/get_holder(obj/holder/H)
 	world.log << "get_holder"
 	return H
+
+/proc/get_holder_null(obj/holder/H)
+	count++
+	world.log << "get_holder_null [count]"
+	return count == 1 ? H : null
+
+/proc/get_list_null(list/L)
+	count++
+	world.log << "get_list_null [count]"
+	return count == 1 ? L : null
 
 /proc/argument(turf/T, turf/U)
 	del(T)
@@ -187,10 +274,164 @@
 	T = fresh()
 	T.through_usr()
 	T = fresh()
+	world.log << "paren returned [T.paren_suicide()], [kind(T)]"
+	T = fresh()
+	world.log << "dot returned [T.through_dot()]"
+	T = fresh()
 	quiet = TRUE
 	spawn(0)
 		T.waits()
 	sleep(0)
 	del(T)
 	sleep(2)
+
+	world.log << "== usr propagation"
+	var/mob/M = new(locate(1, 1, 1))
+	usr = M
+	T = fresh()
+	del(T)
+	var/turf/T_new = new /turf/custom(locate(2, 2, 1))
+	quiet = TRUE
+	usr = null
+	world.log << "after new custom: [kind(T_new)]"
+
+	world.log << "== isolated Del and New"
+	usr = M
+	quiet = FALSE
+	var/turf/throws_del/TD = fresh(/turf/throws_del)
+	try
+		del(TD)
+		world.log << "del throws_del ok: [kind(TD)], tile [kind(locate(2, 2, 1))]"
+	catch(var/exception/e1)
+		world.log << "caught [e1.name]"
+	TD = fresh(/turf/throws_del)
+	world.log << "throws_del suicide_try: [TD.suicide_try()], tile [kind(locate(2, 2, 1))]"
+
+	var/turf/sleeps_del/SL = fresh(/turf/sleeps_del)
+	del(SL)
+	world.log << "after del sleeps_del: [kind(SL)], tile [kind(locate(2, 2, 1))]"
+	sleep(2)
+	SL = fresh(/turf/sleeps_del)
+	world.log << "sleeps_del suicide: [SL.suicide_sleep()], tile [kind(locate(2, 2, 1))]"
+	sleep(2)
+
+	throw_new = TRUE
+	T = fresh()
+	try
+		del(T)
+		world.log << "del throw_new ok: [kind(T)], tile [kind(locate(2, 2, 1))]"
+	catch(var/exception/e2)
+		world.log << "caught [e2.name]"
+	T = fresh()
+	world.log << "throw_new suicide: [T.suicide()], tile [kind(locate(2, 2, 1))]"
+	throw_new = FALSE
+
+	sleep_new = TRUE
+	T = fresh()
+	del(T)
+	world.log << "after del sleep_new: [kind(T)], tile [kind(locate(2, 2, 1))]"
+	sleep(2)
+	sleep_new = FALSE
+	usr = null
+	quiet = TRUE
+
+	world.log << "== vis_contents preservation"
+	T = fresh()
+	var/obj/vh = new(locate(1, 1, 1))
+	var/obj/vc = new
+	vh.vis_contents += T
+	T.vis_contents += vc
+	world.log << "before: in_vh=[T in vh.vis_contents] vc_in_T=[vc in T.vis_contents] vh_in_vl=[vh in T.vis_locs]"
+	del(T)
+	var/turf/NV = locate(2, 2, 1)
+	world.log << "after del: type=[NV.type] in_vh=[NV in vh.vis_contents] vc_in_T=[vc in NV.vis_contents] vh_in_vl=[vh in NV.vis_locs]"
+	new /turf/custom(NV)
+	world.log << "after new: type=[NV.type] in_vh=[NV in vh.vis_contents] vc_in_T=[vc in NV.vis_contents] vh_in_vl=[vh in NV.vis_locs]"
+
+	world.log << "== world.turf and world.area read-only"
+	try
+		world.vars["turf"] = /turf/base
+		world.log << "world.turf ok"
+	catch(var/exception/e3)
+		world.log << "world.turf err: [e3.name]"
+	try
+		world.vars["area"] = /area
+		world.log << "world.area ok"
+	catch(var/exception/e4)
+		world.log << "world.area err: [e4.name]"
+
+	world.log << "== shadowed and safe-nav and non-turf operands"
+	if(1)
+		var/obj/SH = new
+		world.log << "shadow obj [SH.type]"
+	if(1)
+		var/turf/SH = fresh()
+		quiet = TRUE
+		del(SH)
+		world.log << "shadow turf [kind(SH)] tile [kind(locate(2, 2, 1))]"
+	if(1)
+		var/static/obj/SHS = new
+		world.log << "shadow static obj [SHS.type]"
+	if(1)
+		var/turf/SHS = fresh()
+		quiet = TRUE
+		del(SHS)
+		world.log << "shadow static->local [kind(SHS)] tile [kind(locate(2, 2, 1))]"
+	if(1)
+		var/obj/SHS2 = new
+		world.log << "shadow local obj [SHS2.type]"
+	if(1)
+		var/static/turf/SHS2
+		SHS2 = fresh()
+		quiet = TRUE
+		del(SHS2)
+		world.log << "shadow local->static [kind(SHS2)] tile [kind(locate(2, 2, 1))]"
+
+	T = fresh()
+	quiet = TRUE
+	H.field = T
+	count = 0
+	del(get_holder_null(H)?.field)
+	world.log << "safe_void turf: H.field=[kind(H.field)] tile=[kind(locate(2, 2, 1))] cnt=[count]"
+
+	var/obj/tracked/O1 = new
+	O1.tag_id = "O1"
+	var/obj/tracked/O2 = new
+	O2.tag_id = "O2"
+	H.ofield = O1
+	count = 0
+	del(get_holder_null(H)?.ofield)
+	world.log << "safe_void obj: H.ofield=[isnull(H.ofield)] O1=[isnull(O1)] cnt=[count]"
+
+	var/list/LS = list(T)
+	count = 0
+	del(get_list_null(LS)?[1])
+	world.log << "safe_void list: LS1=[kind(LS[1])] tile=[kind(locate(2, 2, 1))] cnt=[count]"
+
+	quiet = FALSE
+	count = 0
+	var/list/LO = list(O1, O2)
+	del(LO[next()])
+	world.log << "non-turf LO: O1=[isnull(O1)] O2=[isnull(O2)] LO1=[isnull(LO[1])] LO2=[isnull(LO[2])] cnt=[count]"
+	count = 0
+	var/list/LNull = list(null, null)
+	del(LNull[next()])
+	world.log << "non-turf LNull: cnt=[count]"
+	O2.loc = locate(2, 2, 1)
+	try
+		del(locate(2, 2, 1):contents[1])
+		world.log << "contents[1] ok"
+	catch(var/exception/e5)
+		world.log << "contents\[1\] err: [e5.name] O2=[isnull(O2)]"
+	quiet = TRUE
+	del(O2)
+
+	world.log << "== world shrink del(cut_turf)"
+	var/turf/S1 = new /turf/shrink_self(locate(4, 1, 1))
+	var/turf/S2 = new /turf/shrink_other(locate(4, 2, 1))
+	var/turf/S3 = new /turf/custom(locate(4, 3, 1))
+	quiet = FALSE
+	world.maxx = 3
+	quiet = TRUE
+	world.log << "after shrink: S1=[isnull(S1)] S2=[isnull(S2)] S3=[isnull(S3)]"
 	del(world)

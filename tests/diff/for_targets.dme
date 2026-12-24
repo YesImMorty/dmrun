@@ -2,7 +2,10 @@
 /datum/h
 	var/idx = 7
 	var/datum/h/n
+	var/datum/h/m
 	var/static/shared
+	var/static/datum/h/typed_shared
+	var/list/datum/h/typed_list = list(null)
 	proc/me()
 		world.log << "me"
 		return src
@@ -10,10 +13,118 @@
 		for(src.idx in 1 to 3)
 			if(idx == 2) continue
 			world.log << "own [idx]"
+	proc/own_typed(list/mix)
+		var/list/seen = list()
+		for(src.n in mix)
+			seen += "[src.n.type]"
+		world.log << "src_n=[seen.Join(",")]"
+	proc/rel_static()
+		var/list/seen = list()
+		for(.sub::sub_shared in list(10, 20))
+			seen += "[.sub::sub_shared]"
+		world.log << "rel_static=[seen.Join(",")] null=[isnull(.sub::sub_shared)]"
+/datum/h/sub
+	var/static/sub_shared
+/datum/h/proc/parent_target()
+	return src
+/datum/h/child/parent_target()
+	var/list/seen = list()
+	for(..().idx in list("pc1", "pc2"))
+		seen += "[idx]"
+	world.log << "parent_call=[seen.Join(",")] null=[isnull(idx)]"
+/datum/box
+	var/glob_idx
+/datum/goto_host
+	var/obj/x
+	proc/dead_shadow(list/mix)
+		if(0)
+			var/datum/h/x
+			world.log << x
+		if(0) goto done
+		done:
+		var/list/seen = list()
+		for(x in mix)
+			seen += "[x]"
+		world.log << "goto_dead=[seen.Join(",")]"
+	proc/sibling_shadow(list/mix)
+		if(0)
+			var/x
+			world.log << x
+		if(1)
+			var/datum/h/x
+			if(0) goto skip
+			skip:
+			var/list/seen = list()
+			for(x in mix)
+				seen += "[x.type]"
+			world.log << "goto_sib=[seen.Join(",")]"
+	proc/static_goto(list/mix)
+		var/static/datum/h/sx
+		if(0) goto done
+		done:
+		var/list/seen = list()
+		for(sx in mix)
+			seen += "[sx.type]"
+		world.log << "goto_static=[seen.Join(",")]"
+/obj/item
+	name = "item"
 /var/gg
+/var/datum/h/typed_g
+/var/datum/h/glob_idx
+/proc/glob_src_test(list/mix)
+	var/list/seen = list()
+	for(src:glob_idx in mix)
+		seen += "[src:glob_idx]"
+	world.log << "glob_src=[seen.Join(",")]"
 /proc/returned()
 	for(. in list(3, 4, 5))
 		if(. == 4) return
+/proc/dot_tight_tests()
+	var/list/seen = list()
+	for(.=1 to 2)
+		seen += "[.]"
+	world.log << "tight_dot_eq=[seen.Join(",")]"
+	. = list(0)
+	seen = list()
+	for(.[1] in list("d1", "d2"))
+		seen += "[.[1]]"
+	world.log << "tight_dot_idx=[seen.Join(",")] null=[isnull(.[1])]"
+	seen = list()
+	for(.in list("ti1", "ti2"))
+		seen += "[.]"
+	world.log << "tight_dot_in=[seen.Join(",")] null=[isnull(.)]"
+	var/datum/h/H = new
+	seen = list()
+	for(., H.idx in list("k1" = "v1", "k2" = "v2"))
+		seen += "[.]=[H.idx]"
+	world.log << "tight_dot_kv=[seen.Join(",")] knull=[isnull(.)] vnull=[isnull(H.idx)]"
+/proc/dot_world_tests()
+	var/n = 0
+	for(.)
+		n++
+	var/n_obj = 0
+	for(. as obj)
+		n_obj++
+	world.log << "dot_world=[n] dot_as_obj=[n_obj] null=[isnull(.)]"
+/proc/c_syntax_for_tests(datum/h/H)
+#pragma push
+#pragma syntax C for
+	var/list/seen = list()
+	for(var/k, H.idx in list("ca" = 1, "cb" = 2))
+		seen += "[k]=[H.idx]"
+	world.log << "c_kv=[seen.Join(",")] null=[isnull(H.idx)]"
+	var/list/S = list(1, 2)
+	var/i = 1
+	seen = list()
+	for(H.idx in S; i < 3; i++)
+		seen += "[i]"
+	world.log << "c_3slot1=[seen.Join(",")]"
+	i = 1
+	seen = list()
+	for(H.idx; i in S; i++)
+		seen += "[i]"
+	world.log << "c_3slot2=[seen.Join(",")]"
+#pragma pop
 /world/New()
 	..()
 	var/datum/h/H = new
@@ -100,4 +211,178 @@
 	for(var/x in list(1, 2),)
 		i += x
 	world.log << i
+
+	// Special assignable targets: tight dot, ::global, *ptr, ..().field, .sub::static.
+	dot_tight_tests()
+	H.rel_static()
+	var/datum/h/child/HC = new
+	HC.parent_target()
+	var/list/seen = list()
+	for(::gg in list("g1", "g2"))
+		seen += "[::gg]"
+	world.log << "scope_gg=[seen.Join(",")] null=[isnull(::gg)]"
+	seen = list()
+	for(::gg = 1 to 2)
+		seen += "[::gg]"
+	world.log << "scope_gg_r=[seen.Join(",")]"
+	var/pv
+	var/ptr = &pv
+	seen = list()
+	for(*ptr in list("p1", "p2"))
+		seen += "[pv]"
+	world.log << "deref=[seen.Join(",")] null=[isnull(pv)]"
+	seen = list()
+	for(*ptr = 1 to 2)
+		seen += "[pv]"
+	world.log << "deref_r=[seen.Join(",")]"
+
+	// Implicit world loops with `as` and trailing separators.
+	var/obj/item/OI = new
+	dot_world_tests()
+	var/c1 = 0
+	for(H.idx as obj)
+		c1++
+	var/c2 = 0
+	H.idx = 9
+	for(H.idx;)
+		c2++
+	var/n2 = isnull(H.idx)
+	var/c3 = 0
+	H.idx = 9
+	for(H.idx,)
+		c3++
+	var/n3 = isnull(H.idx)
+	var/c4 = 0
+	H.idx = 9
+	for(H.idx as obj;)
+		c4++
+	var/n4 = isnull(H.idx)
+	world.log << "world_target=[c1],[c2]/[n2],[c3]/[n3],[c4]/[n4]"
+
+	// Type-filtering parity: dot/colon/global/:: filter; safe-nav, ::static, index, global-proc src do NOT.
+	var/datum/h/H2 = new
+	H.n = H2
+	var/list/mix = list(1, H2, OI, "a")
+	H.own_typed(mix)
+	seen = list()
+	for(H:n in mix)
+		seen += "[H:n.type]"
+	world.log << "colon_n=[seen.Join(",")]"
+	H.n = H2
+	seen = list()
+	for(H:n.m in mix)
+		seen += "[H:n.m.type]"
+	world.log << "colon_dot=[seen.Join(",")]"
+	seen = list()
+	for(H.n:m in mix)
+		seen += "[H.n:m.type]"
+	world.log << "dot_colon=[seen.Join(",")]"
+	seen = list()
+	for(((H.n)) in mix)
+		seen += "[H.n.type]"
+	world.log << "parens_n=[seen.Join(",")]"
+	seen = list()
+	for(::typed_g in mix)
+		seen += "[::typed_g.type]"
+	world.log << "scope_typed=[seen.Join(",")]"
+	seen = list()
+	for(global.typed_g in mix)
+		seen += "[global.typed_g.type]"
+	world.log << "global_typed=[seen.Join(",")]"
+	seen = list()
+	for(H.typed_shared in mix)
+		seen += "[H.typed_shared.type]"
+	world.log << "dot_static_typed=[seen.Join(",")]"
+	seen = list()
+	for(H?.n in mix)
+		seen += "[H.n]"
+	world.log << "safedot=[seen.Join(",")]"
+	H.n = H2
+	seen = list()
+	for(H?:n in mix)
+		seen += "[H.n]"
+	world.log << "safecolon=[seen.Join(",")]"
+	H.n = H2
+	seen = list()
+	for(H?.n.m in mix)
+		seen += "[H.n.m]"
+	world.log << "safedot_chain=[seen.Join(",")]"
+	seen = list()
+	for(H.n?.m in mix)
+		seen += "[H.n.m]"
+	world.log << "dot_safedot=[seen.Join(",")]"
+	seen = list()
+	for(H::typed_shared in mix)
+		seen += "[H::typed_shared]"
+	world.log << "scope_static=[seen.Join(",")]"
+	seen = list()
+	for(/datum/h::typed_shared in mix)
+		seen += "[/datum/h::typed_shared]"
+	world.log << "path_static=[seen.Join(",")]"
+	seen = list()
+	for(H.typed_list[1] in mix)
+		seen += "[H.typed_list[1]]"
+	world.log << "typed_idx=[seen.Join(",")]"
+	seen = list()
+	for(H.n as anything in mix)
+		seen += "[H.n]"
+	world.log << "as_any=[seen.Join(",")]"
+	seen = list()
+	for(H.n as num in mix)
+		seen += "[H.n]"
+	world.log << "as_num=[seen.Join(",")]"
+	var/datum/box/B = new
+	call(B, /proc/glob_src_test)(list(1, H2, "x"))
+
+	// 3-slot loops with `in` in slot 1 or slot 2.
+	var/list/S = list(1, 2)
+	i = 1
+	seen = list()
+	for(H.idx in S, i < 3, i++)
+		seen += "[i]"
+	world.log << "3slot_1=[seen.Join(",")]"
+	i = 1
+	seen = list()
+	for(H.idx, i in S, i++)
+		seen += "[i]"
+	world.log << "3slot_2=[seen.Join(",")]"
+	i = 1
+	seen = list()
+	for(var/k, i in S, i++)
+		seen += "[i]"
+	world.log << "3slot_3=[seen.Join(",")]"
+	i = 1
+	seen = list()
+	for(i, i in S, i++)
+		seen += "[i]"
+	world.log << "3slot_4=[seen.Join(",")]"
+	c_syntax_for_tests(H)
+
+	// Lexical scoping after goto.
+	var/datum/goto_host/GH = new
+	GH.dead_shadow(mix)
+	GH.sibling_shadow(mix)
+	GH.static_goto(mix)
+
+	// for(var/k, <target> in L): value target runs before k update and before k reset.
+	var/list/KV = list()
+	for(var/k, KV[k] in list("a" = 1, "b" = 2))
+		world.log << "kv_ord k=[k] null=[KV[null]] a=[KV["a"]] b=[KV["b"]]"
+	world.log << "kv_after null=[KV[null]] a=[KV["a"]] b=[KV["b"]]"
+	KV = list("stale" = 9, null = 5)
+	if(1)
+		var/k = "stale"
+		world.log << "kv_setup [k]"
+	for(var/k, KV[k] in list())
+		world.log << "never"
+	world.log << "kv_empty stale=[KV["stale"]] null=[KV[null]]"
+	KV = list()
+	for(var/pass in 1 to 2)
+		for(var/k, KV[k] in (pass == 1 ? list("a" = 1) : list()))
+			world.log << "kv_nest pass=[pass] k=[k]"
+		world.log << "kv_nest_after pass=[pass] a=[KV["a"]] null=[KV[null]]"
+	KV = list()
+	for(var/k, KV[k] in list("a" = 1, "b" = 2))
+		break
+	world.log << "kv_break null=[KV[null]] a=[KV["a"]]"
 	del world

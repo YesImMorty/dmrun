@@ -26,6 +26,7 @@ impl Vm {
             return Ok(Value::Null);
         };
         let root = self.tree.root().index();
+        let _roots = crate::gc::TemporaryRoots::new(self);
         let mut init_f = Frame::new(Value::Null, Value::Null);
         init_f.ctx_ty = f
             .proc
@@ -35,6 +36,13 @@ impl Vm {
         init_f.proc = f.proc;
         init_f.implied = declared;
         init_f.statics = f.statics.clone();
+        let proc_value = f.proc_version.or_else(|| {
+            f.proc.and_then(|(ty, idx, pname)| self.active_proc_at(ty, idx, pname))
+        });
+        if let Some(pv) = proc_value {
+            let local_consts = super::vars::proc_static_local_consts(pv, v);
+            self.populate_proc_local_consts(&mut init_f, &local_consts);
+        }
         self.vm_stats
             .count("ast-context", "compiled static initializer");
         let val = self.eval(&mut init_f, e)?;

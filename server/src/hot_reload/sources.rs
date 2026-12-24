@@ -343,7 +343,14 @@ impl Sources {
                         .filter(|d| d.location.file == id)
                         .map(|d| (d.kind, d.flags))
                 };
-                if declared_kind(base_proc) != declared_kind(proc) {
+                if declared_kind(base_proc) != declared_kind(proc)
+                    || !indices.iter().zip(&values).all(|(&idx, value)| {
+                        base_proc
+                            .value
+                            .get(idx)
+                            .is_some_and(|base| base.is_declaration == value.is_declaration)
+                    })
+                {
                     return Ok(ParseOutcome::NeedsFullTreeDiff);
                 }
 
@@ -816,7 +823,8 @@ fn fragment_var_value_matches(frag: &VarValue, base: &VarValue) -> bool {
 }
 
 pub(super) fn proc_value_eq_no_loc(a: &ProcValue, b: &ProcValue) -> bool {
-    a.parameters.len() == b.parameters.len()
+    a.is_declaration == b.is_declaration
+        && a.parameters.len() == b.parameters.len()
         && a.parameters
             .iter()
             .zip(b.parameters.iter())
@@ -1164,6 +1172,8 @@ fn stmt_eq_no_loc(a: &Statement, b: &Statement) -> bool {
                 && fa.name == fb.name
                 && fa.input_type == fb.input_type
                 && opt_expr_eq_no_loc(fa.in_list.as_ref(), fb.in_list.as_ref())
+                && fa.reset.len() == fb.reset.len()
+                && fa.reset.iter().zip(fb.reset.iter()).all(|(a, b)| expr_eq_no_loc(a, b))
                 && block_eq_no_loc(&fa.block, &fb.block)
         }
         (Statement::ForKeyValue(fa), Statement::ForKeyValue(fb)) => {
@@ -1171,6 +1181,8 @@ fn stmt_eq_no_loc(a: &Statement, b: &Statement) -> bool {
                 && fa.key == fb.key
                 && fa.value == fb.value
                 && opt_expr_eq_no_loc(fa.in_list.as_ref(), fb.in_list.as_ref())
+                && fa.reset.len() == fb.reset.len()
+                && fa.reset.iter().zip(fb.reset.iter()).all(|(a, b)| expr_eq_no_loc(a, b))
                 && block_eq_no_loc(&fa.block, &fb.block)
         }
         (Statement::ForRange(fa), Statement::ForRange(fb)) => {

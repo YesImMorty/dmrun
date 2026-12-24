@@ -608,10 +608,11 @@ impl Vm {
             chain.push(leaked);
         }
         if ty == self.tree.root().index() {
-            if let Some(decl_idx) = chain
+            let decl_idx = chain
                 .iter()
-                .position(|v| v.code.is_some() || !v.location.is_builtins())
-            {
+                .position(|v| v.is_declaration && !v.location.is_builtins())
+                .or_else(|| chain.iter().position(|v| v.code.is_some() || !v.location.is_builtins()));
+            if let Some(decl_idx) = decl_idx {
                 self.user_proc_names.insert(sym);
                 self.root_user_procs.insert(sym, (decl_idx, pname, u32::MAX));
             }

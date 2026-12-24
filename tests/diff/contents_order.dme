@@ -19,6 +19,11 @@
 /atom/movable/plain/New(loc, name)
 	src.name = name
 
+/turf/block_all/Enter(atom/movable/O)
+	return 0
+
+/area/empty_area
+
 /proc/fill(atom/where, code)
 	. = list()
 	for(var/i in 1 to length(code))
@@ -54,6 +59,16 @@
 		holder.contents -= L["o3"]
 		holder.contents += L["o3"]
 		world.log << "removed and added: [names(holder.contents.Copy())]"
+		holder.contents |= L["o2"]
+		holder.contents |= L["m4"]
+		world.log << "bitor kept: [names(holder.contents)]"
+		holder.contents += L["o2"]
+		world.log << "addassign reordered: [names(holder.contents)]"
+		holder.contents.Add(L["m4"])
+		world.log << "Add reordered: [names(holder.contents)]"
+		A = L["o6"]
+		A.Move(holder)
+		world.log << "Move reordered: [names(holder.contents)]"
 		var/out = ""
 		for(var/obj/O in holder)
 			out += " [O.name]"
@@ -113,4 +128,52 @@
 	big.bound_width = 96
 	big.bound_height = 64
 	world.log << "[names(T.contents)] / [names(locate(4, 2, 1):contents)] / [names(locate(5, 3, 1):contents)]"
+
+	world.log << "== wide bitor"
+	var/turf/T2 = locate(2, 1, 1)
+	var/turf/T3 = locate(3, 1, 1)
+	var/obj/wo1 = new(T3, "wo1")
+	new /obj(T3, "wo2")
+	var/mob/wm1 = new(T3, "wm1")
+	new /mob(T3, "wm2")
+	var/obj/w1 = new(T2, "w1")
+	w1.bound_width = 64
+	world.log << "start: [names(T3.contents)] (w1 at [w1.loc.x],[w1.loc.y])"
+	T3.contents |= w1
+	world.log << "bitor wide: [names(T3.contents)] (w1 at [w1.loc.x],[w1.loc.y])"
+	T3.contents |= wo1
+	T3.contents |= wm1
+	world.log << "bitor owned: [names(T3.contents)]"
+	wo1.Move(T3)
+	wm1.Move(T3)
+	world.log << "same turf Move: [names(T3.contents)]"
+
+	world.log << "== area direct and turfs"
+	var/area/empty_area/EA = new
+	var/obj/ao1 = new(EA, "ao1")
+	new /atom/movable/plain(EA, "ap1")
+	var/mob/am1 = new(EA, "am1")
+	new /mob(EA, "am2")
+	new /obj(EA, "ao2")
+	world.log << "direct: [names(EA.contents)]"
+	var/turf/WT1 = new /turf/block_all(locate(1, 1, 1))
+	EA.contents += WT1
+	world.log << "add turf1: [names(EA.contents)]"
+	new /mob(EA, "am3")
+	new /obj(EA, "ao3")
+	world.log << "more direct: [names(EA.contents)]"
+	var/turf/WT2 = new /turf/block_all(locate(5, 1, 1))
+	new /obj(WT2, "wt2o")
+	new /mob(WT2, "wt2m")
+	EA.contents += WT2
+	world.log << "add turf2: [names(EA.contents)]"
+	EA.contents |= ao1
+	world.log << "area bitor direct: [names(EA.contents)]"
+	EA.contents += ao1
+	world.log << "area add direct: [names(EA.contents)]"
+	EA.contents.Add(am1)
+	world.log << "area Add direct mob: [names(EA.contents)]"
+	EA.contents |= WT1
+	EA.contents += WT1
+	world.log << "area readd turf1: [names(EA.contents)]"
 	del(world)

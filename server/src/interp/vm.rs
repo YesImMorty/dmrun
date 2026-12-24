@@ -85,7 +85,6 @@ impl Vm {
             maxy: 0,
             maxz: 0,
             resizing_world: false,
-            shrink_turfs: HashSet::default(),
             shrink_deleting: HashSet::default(),
             shrink_survived: HashSet::default(),
             icon_size: (32, 32),
@@ -219,7 +218,9 @@ impl Vm {
                     vm.builtin_method_names.insert(sym);
                 }
                 if ti == root_idx {
-                    if let Some(idx) = pv.value.iter().position(|v| v.code.is_some() || !v.location.is_builtins()) {
+                    let idx = pv.value.iter().position(|v| v.is_declaration && !v.location.is_builtins())
+                        .or_else(|| pv.value.iter().position(|v| v.code.is_some() || !v.location.is_builtins()));
+                    if let Some(idx) = idx {
                         vm.user_proc_names.insert(sym);
                         vm.root_user_procs.insert(sym, (idx, k.as_str(), u32::MAX));
                     }

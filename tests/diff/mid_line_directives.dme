@@ -10,7 +10,11 @@
 	nested #ifdef NOSUCH
 	#endif
 	/* #endif
-	*/ x = 1; #else
+	*/ @! #endif !
+	@# #endif #
+	@(RAWEND)
+#endif
+RAWEND x = 1; #else
 /proc/third()
 	return "third"
 #endif this name is ignored; "so is this"
@@ -53,6 +57,45 @@
 	world.log << "second else"
 #elif 1
 	world.log << "late elif"
+#endif
+#define END #endif
+#if 1
+	var/me = 1 + END
+	2
+	world.log << me
+#if 1
+	var/ls = 9
+	END
+	world.log << ls
+	var/p1 = pick #if 1
+	(100
+	"a",
+	0
+	"b")
+	#endif
+	var/p2 = pick(
+		100
+
+		"a",
+		0
+		"b")
+	world.log << "[p1] [p2]"
+#if 1 #define COND_A 2
+	world.log << COND_A
+#endif
+#if 0 #define COND_B 3
+	world.log << "dead"
+#else
+	world.log << COND_B
+#endif
+#if 0
+#elif 1 #define COND_C 4
+	world.log << COND_C
+#endif
+#if 0
+#elif 0 #define COND_D 5
+#else
+	world.log << COND_D
 #endif
 #if 1
 	world.log << "open"

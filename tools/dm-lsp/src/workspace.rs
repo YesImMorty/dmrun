@@ -1719,44 +1719,52 @@ fn inspect_block(
             }
             Statement::ForList(fl) => {
                 if let Some(vt) = &fl.var_type {
-                    locals.push(LocalVarInfo {
-                        name: fl.name.as_str().to_owned(),
-                        type_path: vt.type_path.to_vec(),
-                        location: stmt.location,
-                        is_param: false,
-                        input_type: fl.input_type,
-                    });
+                    if !matches!(fl.name.as_str(), dm::ast::LOOP_VALUE | dm::ast::LOOP_KEY) {
+                        locals.push(LocalVarInfo {
+                            name: fl.name.as_str().to_owned(),
+                            type_path: vt.type_path.to_vec(),
+                            location: stmt.location,
+                            is_param: false,
+                            input_type: fl.input_type,
+                        });
+                    }
                 }
                 inspect_block(&fl.block, file, max_line, locals);
             }
             Statement::ForKeyValue(fkv) => {
                 if let Some(vt) = &fkv.var_type {
-                    locals.push(LocalVarInfo {
-                        name: fkv.key.as_str().to_owned(),
-                        type_path: vt.type_path.to_vec(),
-                        location: stmt.location,
-                        is_param: false,
-                        input_type: None,
-                    });
-                    locals.push(LocalVarInfo {
-                        name: fkv.value.as_str().to_owned(),
-                        type_path: Vec::new(),
-                        location: stmt.location,
-                        is_param: false,
-                        input_type: None,
-                    });
+                    if !matches!(fkv.key.as_str(), dm::ast::LOOP_KEY | dm::ast::LOOP_VALUE) {
+                        locals.push(LocalVarInfo {
+                            name: fkv.key.as_str().to_owned(),
+                            type_path: vt.type_path.to_vec(),
+                            location: stmt.location,
+                            is_param: false,
+                            input_type: None,
+                        });
+                    }
+                    if !matches!(fkv.value.as_str(), dm::ast::LOOP_VALUE | dm::ast::LOOP_KEY) {
+                        locals.push(LocalVarInfo {
+                            name: fkv.value.as_str().to_owned(),
+                            type_path: Vec::new(),
+                            location: stmt.location,
+                            is_param: false,
+                            input_type: None,
+                        });
+                    }
                 }
                 inspect_block(&fkv.block, file, max_line, locals);
             }
             Statement::ForRange(fr) => {
                 if let Some(vt) = &fr.var_type {
-                    locals.push(LocalVarInfo {
-                        name: fr.name.as_str().to_owned(),
-                        type_path: vt.type_path.to_vec(),
-                        location: stmt.location,
-                        is_param: false,
-                        input_type: None,
-                    });
+                    if !matches!(fr.name.as_str(), dm::ast::LOOP_VALUE | dm::ast::LOOP_KEY) {
+                        locals.push(LocalVarInfo {
+                            name: fr.name.as_str().to_owned(),
+                            type_path: vt.type_path.to_vec(),
+                            location: stmt.location,
+                            is_param: false,
+                            input_type: None,
+                        });
+                    }
                 }
                 inspect_block(&fr.block, file, max_line, locals);
             }
@@ -2229,5 +2237,38 @@ fn format_f32(f: f32) -> String {
         format!("{}", f as i64)
     } else {
         format!("{f}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_block_filters_synthetic_for_target_locals() {
+        let ctx = dm::Context::default();
+        let src = r#"/proc/f(H, list/L)
+    for(H.idx in L)
+        var/inside = 1
+    for(L[1], L[2] in L)
+        world.log << L[1]
+    for(var/k, H.idx in L)
+        world.log << k
+    for(H.idx = 1 to 3)
+        world.log << H.idx
+"#;
+        let file = ctx.register_file(Path::new("test.dm"));
+        let lexer = dm::lexer::Lexer::new(&ctx, file, src.as_bytes());
+        let tree = dm::parser::parse(&ctx, dm::indents::IndentProcessor::new(&ctx, lexer));
+        let proc_val = tree.root().get_proc("f").unwrap();
+        let code = proc_val.code.as_ref().unwrap();
+        let mut locals = Vec::new();
+        let mut max_line = 0;
+        inspect_block(code, file, &mut max_line, &mut locals);
+        let names: Vec<&str> = locals.iter().map(|l| l.name.as_str()).collect();
+        assert!(names.contains(&"inside"), "locals: {names:?}");
+        assert!(names.contains(&"k"), "locals: {names:?}");
+        assert!(!names.contains(&dm::ast::LOOP_VALUE), "leaked LOOP_VALUE: {names:?}");
+        assert!(!names.contains(&dm::ast::LOOP_KEY), "leaked LOOP_KEY: {names:?}");
     }
 }

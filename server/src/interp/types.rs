@@ -165,15 +165,16 @@ impl Vm {
 
     /// Returns `(declared_slot, first_override_slot)` for `name` on `ty`, respecting `hot_proc_chains`.
     fn proc_slot_info(&self, ty: NodeIndex, name: &str) -> Option<(Option<usize>, Option<usize>)> {
-        let has_user_decl = self.user_proc_decl(ty, name).is_some();
         let mut decl_slot = None;
         let mut first_override = None;
-        let mut visit = |idx: usize, is_builtin: bool| {
-            if is_builtin {
+        let mut visit = |idx: usize, pv: &dm::objtree::ProcValue| {
+            if pv.location.is_builtins() {
                 return;
             }
-            if has_user_decl && decl_slot.is_none() {
-                decl_slot = Some(idx);
+            if pv.is_declaration {
+                if decl_slot.is_none() {
+                    decl_slot = Some(idx);
+                }
             } else if first_override.is_none() {
                 first_override = Some(idx);
             }
@@ -182,7 +183,7 @@ impl Vm {
             if let Some(sym) = self.sym_opt(name) {
                 if let Some((_, chain)) = self.hot_proc_chains.get(&(ty, sym)) {
                     for (idx, pv) in chain.iter().enumerate() {
-                        visit(idx, pv.location.is_builtins());
+                        visit(idx, pv);
                     }
                     return Some((decl_slot, first_override));
                 }
@@ -190,7 +191,7 @@ impl Vm {
         }
         let p = self.ty(ty).procs.get(name)?;
         for (idx, pv) in p.value.iter().enumerate() {
-            visit(idx, self.active_proc(pv).location.is_builtins());
+            visit(idx, self.active_proc(pv));
         }
         Some((decl_slot, first_override))
     }
@@ -267,9 +268,38 @@ impl Vm {
     /// Declared type of the last `target` in the `target = null` of a for loop.
     pub(super) fn reset_decl_type(&self, f: &Frame, reset: &[Expression]) -> Option<NodeIndex> {
         match reset.last() {
-            Some(Expression::AssignOp { lhs, .. }) => self.expr_decl_type(f, lhs),
+            Some(Expression::AssignOp { lhs, .. }) => self.loop_target_decl_type(f, lhs),
             _ => None,
         }
+    }
+
+    /// Compile-time filter type for an assignable `for` loop target.
+    /// BYOND filters `.` and `:` chains, never `?.`, `?:`, or `::` static fields,
+    /// and `src` has no static type in a global proc.
+    fn loop_target_decl_type(&self, f: &Frame, expr: &Expression) -> Option<NodeIndex> {
+        let Expression::Base { term, follow } = expr else { return None };
+        let root = self.tree.root().index();
+        let mut ty = match &term.elem {
+            Term::Ident(name) if name == "src" => f
+                .proc
+                .map(|(owner, _, _)| owner)
+                .filter(|&owner| owner != root)
+                .or_else(|| f.ctx_ty.filter(|&ty| ty != root)),
+            Term::Ident(name) if name == "global" => Some(root),
+            Term::Ident(name) => self.ident_decl_type(f, name),
+            Term::GlobalIdent(name) => self.declared_type(root, name),
+            Term::Expr(inner) => self.loop_target_decl_type(f, inner),
+            _ => None,
+        }?;
+        for part in follow {
+            ty = match &part.elem {
+                Follow::Field(PropertyAccessKind::Dot | PropertyAccessKind::Colon, name) => {
+                    self.declared_type(ty, name)?
+                }
+                _ => return None,
+            };
+        }
+        Some(ty)
     }
 
     /// Compile-time type of a variable or a chain of typed fields. This is
@@ -388,22 +418,38 @@ impl Vm {
                 }
             }
         };
+        let decl_slot = self.declared_proc_slot(owner, name);
+        fn visit_slots(
+            len: usize,
+            max_idx: Option<usize>,
+            decl_slot: Option<usize>,
+            mut visit: impl FnMut(usize),
+        ) {
+            match (max_idx, decl_slot) {
+                (Some(i), Some(d)) if i < len => {
+                    visit(i);
+                    if i != d && d < len {
+                        visit(d);
+                    }
+                }
+                _ => {
+                    let end = max_idx.map_or(len, |i| (i + 1).min(len));
+                    for idx in (0..end).rev() {
+                        visit(idx);
+                    }
+                }
+            }
+        }
         if !self.hot_proc_chains.is_empty() {
             if let Some(sym) = self.sym_opt(name) {
                 if let Some((_, chain)) = self.hot_proc_chains.get(&(owner, sym)) {
-                    let end = max_idx.map_or(chain.len(), |i| (i + 1).min(chain.len()));
-                    for &pv in chain[..end].iter().rev() {
-                        collect_from(pv);
-                    }
+                    visit_slots(chain.len(), max_idx, decl_slot, |idx| collect_from(chain[idx]));
                     return out;
                 }
             }
         }
         if let Some(p) = self.ty(owner).procs.get(name) {
-            let end = max_idx.map_or(p.value.len(), |i| (i + 1).min(p.value.len()));
-            for pv in p.value[..end].iter().rev() {
-                collect_from(self.active_proc(pv));
-            }
+            visit_slots(p.value.len(), max_idx, decl_slot, |idx| collect_from(self.active_proc(&p.value[idx])));
         }
         out
     }

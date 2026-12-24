@@ -78,9 +78,6 @@ where
     }
 
     fn begin_source_line(&mut self, columns: usize, joined: bool) {
-        if !joined {
-            self.previous = Previous::Other;
-        }
         let previous = self.depth;
         let next = if columns == 0 {
             0
@@ -97,6 +94,9 @@ where
             self.columns_per_level = Some(columns);
             1
         };
+        if next != previous || !joined {
+            self.previous = Previous::Other;
+        }
         self.set_depth(next);
 
         if next > previous {
@@ -135,8 +135,12 @@ where
                 return None;
             }
             Token::LineJoin => {
-                if self.parentheses == 0 && self.line_columns.is_none() {
-                    self.line_columns = Some(0);
+                if self.parentheses == 0 {
+                    if self.line_columns.is_none() {
+                        self.line_columns = Some(0);
+                        self.joined = true;
+                    }
+                } else if self.newline_location.is_none() {
                     self.joined = true;
                 }
                 return None;
@@ -168,7 +172,7 @@ where
         if let Some(columns) = self.line_columns.take() {
             self.begin_source_line(columns, joined);
         }
-        if self.newline_location.is_some() && self.picks.last() == Some(&self.parentheses)
+        if !joined && self.newline_location.is_some() && self.picks.last() == Some(&self.parentheses)
             && self.previous != Previous::Separator && !is_pick_separator(&token)
             && token != Token::Punct(Punctuation::RParen)
         {

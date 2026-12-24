@@ -869,19 +869,51 @@ impl ObjContents {
         }
     }
 
-    /// Adds `id` in front of the last `n` items.
+    /// Adds `id` in front of the last `n` live items in place.
     pub fn push_before(&mut self, id: ObjId, n: usize) {
+        debug_assert_ne!(id, CONTENTS_TOMBSTONE);
         if n == 0 {
             return self.push(id);
         }
-        let items = self.to_vec();
-        let tail = &items[items.len() - n..];
-        for &item in tail {
-            self.remove(item);
+        let addr = self.raw.addr();
+        if addr == 0 {
+            self.raw = Self::encode_one(id);
+            return;
         }
-        self.push(id);
-        for &item in tail {
-            self.push(item);
+        match addr & CONTENTS_TAG_MASK {
+            CONTENTS_TAG_ONE => {
+                let first = ObjId((addr >> 2) as u32);
+                if first == id {
+                    return;
+                }
+                if id.0 <= CONTENTS_MAX_PACKED_ID && first.0 <= CONTENTS_MAX_PACKED_ID {
+                    self.raw = Self::encode_two(id, first);
+                } else {
+                    let mut items = Vec::with_capacity(4);
+                    items.push(id);
+                    items.push(first);
+                    self.raw = Box::into_raw(Box::new(HeapContents { items, large: None }));
+                }
+            }
+            CONTENTS_TAG_TWO => {
+                let first = ObjId(((addr >> 2) & (CONTENTS_MAX_PACKED_ID as usize)) as u32);
+                let second = ObjId((addr >> 33) as u32);
+                if first == id || second == id {
+                    return;
+                }
+                let mut items = Vec::with_capacity(4);
+                if n == 1 {
+                    items.push(first);
+                    items.push(id);
+                    items.push(second);
+                } else {
+                    items.push(id);
+                    items.push(first);
+                    items.push(second);
+                }
+                self.raw = Box::into_raw(Box::new(HeapContents { items, large: None }));
+            }
+            _ => unsafe { (*self.raw).push_before(id, n) },
         }
     }
 
@@ -984,6 +1016,42 @@ impl HeapContents {
             return;
         }
         self.items.push(id);
+        if self.items.len() >= CONTENTS_LARGE_THRESHOLD {
+            let mut positions = HashMap::with_capacity_and_hasher(self.items.len(), Default::default());
+            for (idx, &item) in self.items.iter().enumerate() {
+                positions.insert(item, idx as u32);
+            }
+            self.large = Some(Box::new(LargeContents { positions, tombstones: 0 }));
+        }
+    }
+
+    pub fn push_before(&mut self, id: ObjId, n: usize) {
+        debug_assert_ne!(id, CONTENTS_TOMBSTONE);
+        if let Some(l) = &mut self.large {
+            if l.positions.contains_key(&id) {
+                return;
+            }
+            let mut ins = self.items.len();
+            let mut rem = n;
+            while rem > 0 && ins > 0 {
+                ins -= 1;
+                if self.items[ins] != CONTENTS_TOMBSTONE {
+                    rem -= 1;
+                }
+            }
+            self.items.insert(ins, id);
+            for (offset, &item) in self.items[ins..].iter().enumerate() {
+                if item != CONTENTS_TOMBSTONE {
+                    l.positions.insert(item, (ins + offset) as u32);
+                }
+            }
+            return;
+        }
+        if self.items.contains(&id) {
+            return;
+        }
+        let ins = self.items.len().saturating_sub(n);
+        self.items.insert(ins, id);
         if self.items.len() >= CONTENTS_LARGE_THRESHOLD {
             let mut positions = HashMap::with_capacity_and_hasher(self.items.len(), Default::default());
             for (idx, &item) in self.items.iter().enumerate() {
@@ -1804,8 +1872,6 @@ pub struct Vm {
     pub maxz: i32,
     /// True while `cut_tiles` is actively shrinking the map (blocks re-entrant world resize).
     pub(crate) resizing_world: bool,
-    /// Cut turfs kept live during Phase 1 of `cut_tiles` so `del(src)` inside `Del()` cannot prematurely tear them down.
-    pub(crate) shrink_turfs: HashSet<ObjId>,
     /// Movables undergoing map-shrink `Del()` whose base `..()` triggers content drain and destruction.
     pub(crate) shrink_deleting: HashSet<ObjId>,
     /// Movables whose map-shrink `Del()` bypassed `..()` and survived in nullspace (excluded from auto-GC).
@@ -2542,6 +2608,100 @@ mod var_store_tests {
             }
             assert!(vm.obj(holder).unwrap().contents.is_empty());
         }
+    }
+
+    #[test]
+    fn obj_contents_push_before_in_place_across_representations() {
+        // Inline ONE -> inline TWO with zero heap allocation.
+        let mut c = ObjContents::default();
+        c.push(ObjId(10));
+        c.push_before(ObjId(20), 1);
+        assert_eq!(c.to_vec(), [ObjId(20), ObjId(10)]);
+        assert_eq!(c.approx_bytes(), 0);
+        // Duplicate insert on TWO is a no-op.
+        c.push_before(ObjId(20), 1);
+        assert_eq!(c.to_vec(), [ObjId(20), ObjId(10)]);
+
+        // Inline ONE with high ID falls back to 2-item HeapContents.
+        let mut high = ObjContents::default();
+        let big = ObjId(CONTENTS_MAX_PACKED_ID + 5);
+        high.push(ObjId(1));
+        high.push_before(big, 1);
+        assert_eq!(high.to_vec(), [big, ObjId(1)]);
+        assert!(high.approx_bytes() > 0);
+
+        // Inline TWO with n = 1 and n = 2.
+        let mut two1 = ObjContents::default();
+        two1.push(ObjId(1));
+        two1.push(ObjId(2));
+        two1.push_before(ObjId(3), 1);
+        assert_eq!(two1.to_vec(), [ObjId(1), ObjId(3), ObjId(2)]);
+
+        let mut two2 = ObjContents::default();
+        two2.push(ObjId(1));
+        two2.push(ObjId(2));
+        two2.push_before(ObjId(3), 2);
+        assert_eq!(two2.to_vec(), [ObjId(3), ObjId(1), ObjId(2)]);
+
+        // Small HeapContents upgrading to LargeContents at threshold via push_before.
+        let mut h = ObjContents::default();
+        for i in 1..=(CONTENTS_LARGE_THRESHOLD as u32 - 1) {
+            h.push(ObjId(i));
+        }
+        assert!(matches!(h.view(), ContentsView::Heap(heap) if heap.large.is_none()));
+        h.push_before(ObjId(999), 3);
+        match h.view() {
+            ContentsView::Heap(heap) => {
+                let large = heap.large.as_ref().expect("upgraded to LargeContents");
+                assert_eq!(large.tombstones, 0);
+                assert_eq!(large.positions.len(), CONTENTS_LARGE_THRESHOLD);
+                for (idx, &item) in heap.items.iter().enumerate() {
+                    assert_eq!(large.positions.get(&item), Some(&(idx as u32)));
+                }
+            }
+            _ => panic!("expected HeapContents"),
+        }
+
+        // LargeContents with tombstones: repeated push_before adds zero tombstones and keeps exact positions.
+        let mut expected = h.to_vec();
+        for victim in [ObjId(2), ObjId(20), ObjId(50), ObjId(62)] {
+            assert!(h.remove(victim));
+            expected.retain(|&x| x != victim);
+        }
+        let tombstones_before = match h.view() {
+            ContentsView::Heap(heap) => heap.large.as_ref().unwrap().tombstones,
+            _ => unreachable!(),
+        };
+        assert_eq!(tombstones_before, 4);
+
+        for k in 0..20u32 {
+            let id = ObjId(1000 + k);
+            let n = (k as usize % 6) + 1;
+            h.push_before(id, n);
+            expected.insert(expected.len() - n, id);
+            // Duplicate insert on LargeContents is a no-op.
+            h.push_before(id, n);
+        }
+        assert_eq!(h.to_vec(), expected);
+        assert_eq!(h.len(), expected.len());
+        match h.view() {
+            ContentsView::Heap(heap) => {
+                let large = heap.large.as_ref().unwrap();
+                assert_eq!(large.tombstones, tombstones_before, "push_before must not leak tombstones");
+                assert_eq!(large.positions.len(), expected.len());
+                for (idx, &item) in heap.items.iter().enumerate() {
+                    if item != CONTENTS_TOMBSTONE {
+                        assert_eq!(large.positions.get(&item), Some(&(idx as u32)));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        for id in expected {
+            assert!(h.contains(id));
+            assert!(h.remove(id));
+        }
+        assert!(h.is_empty());
     }
 }
 

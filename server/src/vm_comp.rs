@@ -115,6 +115,7 @@ struct BlockCtx {
     locs: Vec<Location>,
     bound_locals: HashMap<Sym, u16>,
     bound_statics: HashMap<Sym, usize>,
+    lexical_types: HashMap<Sym, Option<NodeIndex>>,
     ambiguous: HashSet<Sym>,
     loops: Vec<LoopScope>,
     labels: Vec<LabelTarget>,
@@ -133,12 +134,13 @@ enum PatchKind {
 }
 
 impl BlockCtx {
-    fn new(bound_locals: HashMap<Sym, u16>) -> Self {
+    fn new(bound_locals: HashMap<Sym, u16>, lexical_types: HashMap<Sym, Option<NodeIndex>>) -> Self {
         Self {
             code: Vec::new(),
             locs: Vec::new(),
             bound_locals,
             bound_statics: HashMap::default(),
+            lexical_types,
             ambiguous: HashSet::default(),
             loops: Vec::new(),
             labels: Vec::new(),
@@ -309,6 +311,9 @@ impl<'a> CompProc<'a> {
                 let vs = self.vm.intern(kv.value.as_str());
                 self.any_local_syms.insert(ks);
                 self.any_local_syms.insert(vs);
+                if kv.var_type.is_some() && kv.value == LOOP_VALUE && kv.key != LOOP_KEY {
+                    self.any_local_syms.insert(self.vm.intern(LOOP_KEY));
+                }
                 self.collect_local_names_block(&kv.block);
             }
             Statement::ForRange(fr) => {
@@ -592,9 +597,96 @@ impl<'a> CompProc<'a> {
                 bctx.emit(Op::Throw);
             }
             Statement::Del(e) => {
-                self.emit_expr(bctx, e)?;
-                let operand = self.add_expr(e);
-                bctx.emit(Op::Del(operand));
+                let mut target: &'static Expression = e;
+                while let Some(Term::Expr(inner)) = target.as_term() {
+                    target = inner;
+                }
+                if matches!(target.as_term(), Some(Term::Ident(name)) if name == "src") {
+                    self.emit_expr(bctx, target)?;
+                    bctx.emit(Op::DelSrc);
+                } else if let Expression::Base { term, follow } = target {
+                    if follow.is_empty() {
+                        match &term.elem {
+                            Term::Ident(name)
+                                if !matches!(name.as_str(), "world" | "global")
+                                    && (!matches!(name.as_str(), "callee" | "caller")
+                                        || bctx.bound_locals.contains_key(&self.vm.intern(name.as_str()))
+                                        || bctx.bound_statics.contains_key(&self.vm.intern(name.as_str()))
+                                        || bctx.ambiguous.contains(&self.vm.intern(name.as_str()))) =>
+                            {
+                                let sym = self.vm.intern(name.as_str());
+                                self.emit_expr(bctx, target)?;
+                                bctx.emit(Op::KeepExprRoot);
+                                bctx.emit(Op::LoadNull);
+                                if !bctx.ambiguous.contains(&sym) {
+                                    if let Some(&key) = bctx.bound_statics.get(&sym) {
+                                        let kidx = key_idx_or_push(&mut self.static_vars, sym, key);
+                                        bctx.emit(Op::StoreProcStatic(kidx));
+                                    } else if let Some(&slot) = bctx.bound_locals.get(&sym) {
+                                        bctx.emit(Op::StoreSlot(slot));
+                                    } else {
+                                        match sym {
+                                            sym::DOT => { bctx.emit(Op::StoreDotPop); }
+                                            sym::USR => { bctx.emit(Op::StoreUsrPop); }
+                                            sym if self.global_before_subtype_field(sym) => {
+                                                let si = self.intern_sym(name.as_str());
+                                                bctx.emit(Op::StoreGlobal(si));
+                                            }
+                                            _ => {
+                                                let si = self.intern_sym(name.as_str());
+                                                bctx.emit(Op::StoreIdent(si));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let si = self.intern_sym(name.as_str());
+                                    bctx.emit(Op::StoreIdent(si));
+                                }
+                                bctx.emit(Op::Del);
+                            }
+                            Term::GlobalIdent(name) => {
+                                let si = self.intern_sym(name.as_str());
+                                self.emit_expr(bctx, target)?;
+                                bctx.emit(Op::KeepExprRoot);
+                                bctx.emit(Op::LoadNull);
+                                bctx.emit(Op::StoreGlobal(si));
+                                bctx.emit(Op::Del);
+                            }
+                            _ => {
+                                self.emit_expr(bctx, target)?;
+                                bctx.emit(Op::Del);
+                            }
+                        }
+                    } else if matches!(
+                        follow.last().unwrap().elem,
+                        Follow::Field(..) | Follow::StaticField(_) | Follow::Index(..) | Follow::Unary(UnaryOp::Dereference)
+                    ) {
+                        self.emit_expr(bctx, target)?;
+                        bctx.emit(Op::KeepExprRoot);
+                        bctx.emit(Op::LoadNull);
+                        let null_jumps = self.emit_place(bctx, &term.elem, follow, None)?;
+                        bctx.emit(Op::WritePlace);
+                        bctx.emit(Op::Pop);
+                        bctx.emit(Op::Del);
+                        if !null_jumps.is_empty() {
+                            let j_done = bctx.emit(Op::Jump(0));
+                            let nulled_pc = bctx.code.len();
+                            for j in null_jumps {
+                                bctx.patch_jump(j, nulled_pc);
+                            }
+                            bctx.emit(Op::Pop);
+                            bctx.emit(Op::Pop);
+                            bctx.emit(Op::Pop);
+                            bctx.patch_jump(j_done, bctx.code.len());
+                        }
+                    } else {
+                        self.emit_expr(bctx, target)?;
+                        bctx.emit(Op::Del);
+                    }
+                } else {
+                    self.emit_expr(bctx, target)?;
+                    bctx.emit(Op::Del);
+                }
                 bctx.emit(Op::StmtEnd);
             }
             Statement::Crash(None) => {
@@ -618,10 +710,12 @@ impl<'a> CompProc<'a> {
                 let mut exit_jumps = Vec::with_capacity(arms.len());
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
+                let saved_types = bctx.lexical_types.clone();
                 let mut always_taken = false;
                 for (arm_i, (cond, block)) in arms.iter().enumerate() {
                     bctx.bound_locals = saved.clone();
                     bctx.bound_statics = saved_statics.clone();
+                    bctx.lexical_types = saved_types.clone();
                     if let Some(cv) = try_fold_const(&cond.elem) {
                         if !cv.truthy() {
                             if !block.iter().any(|s| contains_goto_or_label(&s.elem)) {
@@ -657,6 +751,7 @@ impl<'a> CompProc<'a> {
                 }
                 bctx.bound_locals = saved.clone();
                 bctx.bound_statics = saved_statics.clone();
+                bctx.lexical_types = saved_types.clone();
                 if !always_taken {
                     if let Some(block) = else_arm {
                         self.compile_block_body(bctx, block)?;
@@ -668,6 +763,7 @@ impl<'a> CompProc<'a> {
                 }
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
+                bctx.lexical_types = saved_types;
             }
             Statement::While { condition, block } => {
                 if let Some(cv) = try_fold_const(condition) {
@@ -689,9 +785,11 @@ impl<'a> CompProc<'a> {
                         });
                         let saved = bctx.bound_locals.clone();
                         let saved_statics = bctx.bound_statics.clone();
+                        let saved_types = bctx.lexical_types.clone();
                         self.compile_block_body(bctx, block)?;
                         bctx.bound_locals = saved;
                         bctx.bound_statics = saved_statics;
+                        bctx.lexical_types = saved_types;
                         bctx.emit(Op::Jump(top_pc as u32));
                         let break_pc = bctx.code.len();
                         self.patch_loop(bctx, loop_idx, break_pc, top_pc);
@@ -715,9 +813,11 @@ impl<'a> CompProc<'a> {
                 });
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
+                let saved_types = bctx.lexical_types.clone();
                 self.compile_block_body(bctx, block)?;
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
+                bctx.lexical_types = saved_types;
                 bctx.emit(Op::Jump(top_pc as u32));
                 let break_pc = bctx.code.len();
                 bctx.patch_jump(jf, break_pc);
@@ -738,9 +838,11 @@ impl<'a> CompProc<'a> {
                 });
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
+                let saved_types = bctx.lexical_types.clone();
                 self.compile_block_body(bctx, block)?;
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
+                bctx.lexical_types = saved_types;
                 let cont_pc = bctx.code.len();
                 self.emit_expr(bctx, &condition.elem)?;
                 let jf = bctx.emit(Op::JumpIfFalse(0));
@@ -765,9 +867,11 @@ impl<'a> CompProc<'a> {
                 });
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
+                let saved_types = bctx.lexical_types.clone();
                 self.compile_block_body(bctx, block)?;
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
+                bctx.lexical_types = saved_types;
                 bctx.emit(Op::Jump(top_pc as u32));
                 let break_pc = bctx.code.len();
                 self.patch_loop(bctx, loop_idx, break_pc, top_pc);
@@ -776,6 +880,7 @@ impl<'a> CompProc<'a> {
             Statement::ForLoop { init, test, inc, block } => {
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
+                let saved_types = bctx.lexical_types.clone();
                 let loop_idx = bctx.loops.len();
                 bctx.loops.push(LoopScope {
                     labels: loop_labels,
@@ -818,10 +923,12 @@ impl<'a> CompProc<'a> {
                 bctx.loops.pop();
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
+                bctx.lexical_types = saved_types;
             }
             Statement::ForList(fl) => {
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
+                let saved_types = bctx.lexical_types.clone();
                 let sym = self.vm.intern(fl.name.as_str());
                 let decl_ty = fl.var_type.as_ref().and_then(|vt| self.resolve_tree_path(&vt.type_path));
                 let input_type = fl.input_type.filter(|t| !t.is_empty() && !t.contains(InputType::ANYTHING));
@@ -923,6 +1030,9 @@ impl<'a> CompProc<'a> {
                         } else {
                             bctx.bound_locals.insert(sym, slot);
                         }
+                        if fl.name != LOOP_VALUE {
+                            bctx.lexical_types.insert(sym, decl_ty);
+                        }
                     }
                     LoopVarTarget::StoreSlot(existing) => {
                         bctx.emit(Op::StoreSlot(existing));
@@ -968,15 +1078,18 @@ impl<'a> CompProc<'a> {
                 bctx.emit(Op::IterPop(1));
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
+                bctx.lexical_types = saved_types;
             }
             Statement::ForKeyValue(kv) => {
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
+                let saved_types = bctx.lexical_types.clone();
                 let Some(e) = &kv.in_list else {
                     self.emit_runtime_error(bctx, "for(k, v) needs a list".to_owned());
                     return Ok(());
                 };
                 self.emit_expr(bctx, e)?;
+                let deferred_key = kv.var_type.is_some() && kv.value == LOOP_VALUE && kv.key != LOOP_KEY;
                 let decl_ty = if kv.key == LOOP_KEY {
                     self.reset_decl_ty(bctx, &kv.reset)
                 } else if let Some(vt) = &kv.var_type {
@@ -989,7 +1102,15 @@ impl<'a> CompProc<'a> {
                     StoreSlot(u16),
                     StoreIdent(u32),
                 }
-                let key_target = if kv.var_type.is_some() {
+                let deferred_key_slot = if deferred_key {
+                    Some(self.alloc_lexical_slot(bctx, kv.key.as_str(), decl_ty)?)
+                } else {
+                    None
+                };
+                let key_target = if deferred_key {
+                    let (slot, sym) = self.alloc_lexical_slot(bctx, LOOP_KEY, None)?;
+                    KvVarTarget::InitSlot(slot, sym)
+                } else if kv.var_type.is_some() {
                     let (slot, sym) = self.alloc_lexical_slot(bctx, kv.key.as_str(), decl_ty)?;
                     KvVarTarget::InitSlot(slot, sym)
                 } else {
@@ -1001,7 +1122,7 @@ impl<'a> CompProc<'a> {
                     }
                 };
                 let val_target = if kv.var_type.is_some() {
-                    if kv.value == kv.key {
+                    if !deferred_key && kv.value == kv.key {
                         match key_target {
                             KvVarTarget::InitSlot(slot, sym) => KvVarTarget::InitSlot(slot, sym),
                             _ => unreachable!(),
@@ -1022,6 +1143,16 @@ impl<'a> CompProc<'a> {
                 self.iter_kvs.push(IterKvSpec { decl_ty });
                 bctx.emit(Op::IterStartKv(spec_idx));
                 bctx.iter_depth += 1;
+                if let Some((key_slot, key_sym)) = deferred_key_slot {
+                    bctx.emit(Op::LoadNull);
+                    bctx.emit(Op::InitSlot(key_slot));
+                    if has_goto {
+                        bctx.ambiguous.insert(key_sym);
+                    } else {
+                        bctx.bound_locals.insert(key_sym, key_slot);
+                    }
+                    bctx.lexical_types.insert(key_sym, decl_ty);
+                }
                 let loop_idx = bctx.loops.len();
                 let next_pc = bctx.code.len();
                 let j_done = bctx.emit(Op::IterNext(0));
@@ -1041,12 +1172,18 @@ impl<'a> CompProc<'a> {
                     } else {
                         bctx.bound_locals.insert(key_sym, key_slot);
                     }
+                    if !deferred_key && kv.key != LOOP_KEY {
+                        bctx.lexical_types.insert(key_sym, decl_ty);
+                    }
                 }
                 if let KvVarTarget::InitSlot(val_slot, val_sym) = val_target {
                     if has_goto {
                         bctx.ambiguous.insert(val_sym);
                     } else {
                         bctx.bound_locals.insert(val_sym, val_slot);
+                    }
+                    if !deferred_key && kv.value != kv.key && kv.value != LOOP_VALUE {
+                        bctx.lexical_types.insert(val_sym, None);
                     }
                 }
                 bctx.emit(Op::StmtEnd);
@@ -1081,10 +1218,12 @@ impl<'a> CompProc<'a> {
                 bctx.emit(Op::IterPop(1));
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
+                bctx.lexical_types = saved_types;
             }
             Statement::ForRange(fr) => {
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
+                let saved_types = bctx.lexical_types.clone();
                 self.emit_expr(bctx, &fr.start)?;
                 self.emit_expr(bctx, &fr.end)?;
                 match &fr.step {
@@ -1105,6 +1244,9 @@ impl<'a> CompProc<'a> {
                         bctx.ambiguous.insert(sym);
                     } else {
                         bctx.bound_locals.insert(sym, slot);
+                    }
+                    if fr.name != LOOP_VALUE {
+                        bctx.lexical_types.insert(sym, decl_ty);
                     }
                     Some(slot)
                 } else {
@@ -1140,6 +1282,7 @@ impl<'a> CompProc<'a> {
                 bctx.emit(Op::RangePop(1));
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
+                bctx.lexical_types = saved_types;
             }
             Statement::Switch { input, cases, default } => {
                 self.emit_switch(bctx, input, cases, default.as_ref())?;
@@ -1152,6 +1295,7 @@ impl<'a> CompProc<'a> {
                 bctx.try_depth += 1;
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
+                let saved_types = bctx.lexical_types.clone();
                 self.compile_block_body(bctx, try_block)?;
                 bctx.try_depth -= 1;
                 bctx.emit(Op::LeaveTry);
@@ -1161,6 +1305,7 @@ impl<'a> CompProc<'a> {
                 self.try_handlers[handler_idx as usize].catch_pc = catch_pc as u32;
                 bctx.bound_locals = saved.clone();
                 bctx.bound_statics = saved_statics.clone();
+                bctx.lexical_types = saved_types.clone();
                 if let Some(p) = catch_params.first() {
                     if let Some(name) = p.last() {
                         let start = usize::from(p.first().is_some_and(|s| s == "var"));
@@ -1175,6 +1320,7 @@ impl<'a> CompProc<'a> {
                         } else {
                             bctx.bound_locals.insert(sym, slot);
                         }
+                        bctx.lexical_types.insert(sym, decl_ty);
                     }
                 }
                 self.compile_block_body(bctx, catch_block)?;
@@ -1182,6 +1328,7 @@ impl<'a> CompProc<'a> {
                 bctx.patch_jump(j_after, after_pc);
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
+                bctx.lexical_types = saved_types;
             }
             Statement::Break(label) => {
                 let target_idx = if let Some(lbl) = label {
@@ -1265,9 +1412,11 @@ impl<'a> CompProc<'a> {
                     });
                     let saved = bctx.bound_locals.clone();
                     let saved_statics = bctx.bound_statics.clone();
+                    let saved_types = bctx.lexical_types.clone();
                     self.compile_block_body(bctx, block)?;
                     bctx.bound_locals = saved;
                     bctx.bound_statics = saved_statics;
+                    bctx.lexical_types = saved_types;
                     let end_pc = bctx.code.len();
                     self.patch_loop(bctx, loop_idx, end_pc, end_pc);
                     bctx.loops.pop();
@@ -1300,7 +1449,7 @@ impl<'a> CompProc<'a> {
                 let block_idx = self.spawns.len() as u16;
                 // Reserve this slot before compiling the spawn body so nested spawns get later indices.
                 self.spawns.push((Vec::new(), Vec::new()));
-                let mut sub = BlockCtx::new(bctx.bound_locals.clone());
+                let mut sub = BlockCtx::new(bctx.bound_locals.clone(), bctx.lexical_types.clone());
                 sub.bound_statics = bctx.bound_statics.clone();
                 sub.ambiguous = bctx.ambiguous.clone();
                 self.compile_block_body(&mut sub, block)?;
@@ -1333,6 +1482,7 @@ impl<'a> CompProc<'a> {
 
     fn emit_var(&mut self, bctx: &mut BlockCtx, v: &'static VarStatement, has_goto: bool) -> CResult<()> {
         let sym = self.vm.intern(v.name.as_str());
+        let decl_ty = self.resolve_tree_path(&v.var_type.type_path);
         if v.var_type.flags.is_static() {
             let site = v as *const VarStatement as usize;
             let key = self.vm.hot_statics.get(&site).copied().unwrap_or(site);
@@ -1344,9 +1494,9 @@ impl<'a> CompProc<'a> {
             } else {
                 bctx.bound_statics.insert(sym, key);
             }
+            bctx.lexical_types.insert(sym, decl_ty);
             return Ok(());
         }
-        let decl_ty = self.resolve_tree_path(&v.var_type.type_path);
         let (slot, _) = self.alloc_lexical_slot(bctx, v.name.as_str(), decl_ty)?;
         if let Some(e) = &v.value {
             if expr_uses_implied(e) {
@@ -1367,6 +1517,7 @@ impl<'a> CompProc<'a> {
         } else {
             bctx.bound_locals.insert(sym, slot);
         }
+        bctx.lexical_types.insert(sym, decl_ty);
         Ok(())
     }
 
@@ -1438,6 +1589,7 @@ impl<'a> CompProc<'a> {
         bctx.switch_depth += 1;
         let saved = bctx.bound_locals.clone();
         let saved_statics = bctx.bound_statics.clone();
+        let saved_types = bctx.lexical_types.clone();
 
         // Pure numeric/text/null switch with >= 3 cases uses an O(1) lookup table.
         if let Some(table_entries) = try_const_switch(cases) {
@@ -1455,12 +1607,14 @@ impl<'a> CompProc<'a> {
             for (_, block) in cases.iter() {
                 bctx.bound_locals = saved.clone();
                 bctx.bound_statics = saved_statics.clone();
+                bctx.lexical_types = saved_types.clone();
                 arm_pcs.push(bctx.code.len() as u32);
                 self.compile_block_body(bctx, block)?;
                 exit_jumps.push(bctx.emit(Op::Jump(0)));
             }
             bctx.bound_locals = saved.clone();
             bctx.bound_statics = saved_statics.clone();
+            bctx.lexical_types = saved_types.clone();
             let default_pc = bctx.code.len() as u32;
             if let Some(def) = default {
                 self.compile_block_body(bctx, def)?;
@@ -1483,6 +1637,7 @@ impl<'a> CompProc<'a> {
             self.switch_tables[table_idx as usize] = SwitchTable { nums, strs, null_target, default_target: default_pc };
             bctx.bound_locals = saved;
             bctx.bound_statics = saved_statics;
+            bctx.lexical_types = saved_types;
             return Ok(());
         }
 
@@ -1508,6 +1663,7 @@ impl<'a> CompProc<'a> {
         bctx.switch_depth -= 1;
         bctx.bound_locals = saved.clone();
         bctx.bound_statics = saved_statics.clone();
+        bctx.lexical_types = saved_types.clone();
         if let Some(def) = default {
             self.compile_block_body(bctx, def)?;
         }
@@ -1517,6 +1673,7 @@ impl<'a> CompProc<'a> {
         for (_, block) in cases.iter() {
             bctx.bound_locals = saved.clone();
             bctx.bound_statics = saved_statics.clone();
+            bctx.lexical_types = saved_types.clone();
             arm_pcs.push(bctx.code.len());
             self.compile_block_body(bctx, block)?;
             exit_jumps.push(bctx.emit(Op::Jump(0)));
@@ -1530,6 +1687,7 @@ impl<'a> CompProc<'a> {
         }
         bctx.bound_locals = saved;
         bctx.bound_statics = saved_statics;
+        bctx.lexical_types = saved_types;
         Ok(())
     }
 
@@ -2453,15 +2611,18 @@ impl<'a> CompProc<'a> {
 
     fn expr_decl_ty(&mut self, bctx: &BlockCtx, expr: &Expression) -> Option<NodeIndex> {
         let Expression::Base { term, follow } = expr else { return None };
+        let root = self.vm.tree.root().index();
         let ty = match &term.elem {
-            Term::Ident(name) if name == "src" => Some(self.owner_ty),
+            Term::Ident(name) if name == "src" => (self.owner_ty != root).then_some(self.owner_ty),
             Term::Ident(name) => self.try_ident_decl_ty(bctx, name),
-            Term::GlobalIdent(name) => self.vm.declared_type(self.vm.tree.root().index(), name),
+            Term::GlobalIdent(name) => self.vm.declared_type(root, name),
             Term::Expr(inner) => self.expr_decl_ty(bctx, inner),
             _ => None,
         };
         follow.iter().try_fold(ty?, |ty, part| match &part.elem {
-            Follow::Field(_, name) | Follow::StaticField(name) => self.vm.declared_type(ty, name),
+            Follow::Field(PropertyAccessKind::Dot | PropertyAccessKind::Colon, name) => {
+                self.vm.declared_type(ty, name)
+            }
             _ => None,
         })
     }
@@ -2474,14 +2635,8 @@ impl<'a> CompProc<'a> {
             return None;
         }
         let sym = self.vm.intern(id);
-        if bctx.ambiguous.contains(&sym) {
-            // After a goto the slot is unknown, but declarations usually agree on the type.
-            let mut types = self.slot_syms.iter().zip(&self.slot_types).filter(|(s, _)| **s == sym).map(|(_, ty)| *ty);
-            let ty = types.next()?;
-            return if types.all(|other| other == ty) { ty } else { None };
-        }
-        if let Some(&slot) = bctx.bound_locals.get(&sym) {
-            return self.slot_types[slot as usize];
+        if let Some(&ty) = bctx.lexical_types.get(&sym) {
+            return ty;
         }
         if let Some(t) = self.vm.declared_type(self.owner_ty, id) {
             return Some(t);
@@ -3943,14 +4098,16 @@ fn compile_proc(
     let mut param_defaults = Vec::new();
     let mut param_has_code = false;
     let mut initial_bound = HashMap::default();
+    let mut initial_types = HashMap::default();
     for p in pv.parameters.iter().take_while(|p| p.name != "...") {
         let decl_ty = comp.resolve_tree_path(&p.var_type.type_path);
         let (slot, sym) = comp.alloc_param_slot(p.name.as_str(), decl_ty)?;
         initial_bound.insert(sym, slot);
+        initial_types.insert(sym, decl_ty);
         // Only earlier parameters and this parameter have acquired local slots
         // while a default runs. Mutable defaults must be evaluated on every call.
         let default = if let Some(expr) = &p.default {
-            let mut ctx = BlockCtx::new(initial_bound.clone());
+            let mut ctx = BlockCtx::new(initial_bound.clone(), initial_types.clone());
             comp.emit_expr(&mut ctx, expr)?;
             match ctx.code.as_slice() {
                 [Op::LoadNull] => None,
@@ -3974,7 +4131,7 @@ fn compile_proc(
     let fixed_params = param_defaults.len();
     comp.collect_local_names_block(code);
 
-    let mut bctx = BlockCtx::new(initial_bound);
+    let mut bctx = BlockCtx::new(initial_bound, initial_types);
     comp.compile_block_body(&mut bctx, code)?;
     bctx.emit(Op::RetVoid);
 

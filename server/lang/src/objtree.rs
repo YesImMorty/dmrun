@@ -281,6 +281,7 @@ pub struct ProcDeclaration {
 pub struct ProcValue {
     pub declaration_order: usize,
     pub location: Location,
+    pub is_declaration: bool,
     pub parameters: Box<[Parameter]>,
     pub docs: DocCollection,
     pub code: Option<Block>,
@@ -726,8 +727,8 @@ impl Default for ObjectTreeBuilder {
     }
 }
 impl ObjectTreeBuilder {
-    // Member slots are append-only. Mark the entire overload set so a
-    // global declaration that drops earlier overrides cannot shift a mark.
+    // Member slots are append-only. Mark the entire overload set so reordering
+    // definitions by lexical declaration-tree position cannot shift a mark.
     pub(crate) fn proc_slot(&self, owner: NodeIndex, name: &str) -> usize {
         self.inner[owner].procs.position(name).expect("registered procedure")
     }
@@ -767,10 +768,10 @@ impl ObjectTreeBuilder {
                 .filter(|d| !d.location.is_builtins())
                 .map(|d| d.kind);
             let mut definitions = std::mem::take(&mut self.inner[owner].procs.entries[slot].1.value);
-            let non_builtin_count = definitions.iter().filter(|v| !v.location.is_builtins()).count();
-            let active_proc = Some((owner, slot, non_builtin_count));
-            for (def_idx, proc) in definitions.iter_mut().enumerate() {
-                let scope_kind = if def_idx == 0 && !proc.location.is_builtins() {
+            let has_override = definitions.iter().any(|v| !v.location.is_builtins() && !v.is_declaration);
+            let active_proc = Some((owner, slot, has_override));
+            for proc in &mut definitions {
+                let scope_kind = if proc.is_declaration && !proc.location.is_builtins() {
                     match decl_kind {
                         Some(ProcDeclKind::Proc) => ScopeKind::Proc,
                         Some(ProcDeclKind::Verb) => ScopeKind::Verb,
@@ -855,8 +856,8 @@ impl ObjectTreeBuilder {
                 .filter(|d| !d.location.is_builtins())
                 .map(|d| d.kind);
             let mut definitions = std::mem::take(&mut self.inner[owner].procs.entries[slot].1.value);
-            for (def_idx, proc) in definitions.iter_mut().enumerate() {
-                let scope_kind = if def_idx == 0 && !proc.location.is_builtins() {
+            for proc in &mut definitions {
+                let scope_kind = if proc.is_declaration && !proc.location.is_builtins() {
                     match decl_kind {
                         Some(ProcDeclKind::Proc) => ScopeKind::Proc,
                         Some(ProcDeclKind::Verb) => ScopeKind::Verb,
@@ -963,7 +964,24 @@ impl ObjectTreeBuilder {
         self.declaration_node = node;
     }
 
-    fn number_declarations(&mut self) {
+    fn declaration_node_of_type(&self, ty: NodeIndex) -> Option<usize> {
+        let mut node = 0u32;
+        for part in self.inner[ty].path.split('/').filter(|part| !part.is_empty()) {
+            let &part_id = self.declaration_parts.get(part)?;
+            node = *self.declaration_names.get(&(node, part_id))?;
+        }
+        Some(node as usize)
+    }
+
+    fn add_unnamed_declaration_child(&mut self, parent: usize) -> usize {
+        let next = self.declaration_children.len();
+        let child = u32::try_from(next).expect("too many declarations");
+        let previous = std::mem::replace(&mut self.declaration_children[parent].last_child, child);
+        self.declaration_children.push(DeclarationLinks { last_child: 0, previous });
+        next
+    }
+
+    fn number_declarations(&mut self, context: Option<&Context>) {
         let mut ranks = vec![0; self.declaration_children.len()];
         let mut stack = vec![0];
         let mut rank = 0;
@@ -998,9 +1016,24 @@ impl ObjectTreeBuilder {
             for (_, var) in &mut ty.vars {
                 var.value.declaration_order = ranks[var.value.declaration_order];
             }
-            for (_, proc) in &mut ty.procs {
+            let ty_path = ty.path.as_str();
+            for (name, proc) in &mut ty.procs {
                 for def in &mut proc.value {
                     def.declaration_order = ranks[def.declaration_order];
+                }
+                if proc.value.len() > 1 {
+                    proc.value.sort_by_key(|def| (!def.location.is_builtins(), def.declaration_order));
+                }
+                if let Some(ctx) = context {
+                    if let Some(decl) = proc.value.iter().find(|v| v.is_declaration && !v.location.is_builtins()) {
+                        if let Some(ov) = proc.value.iter().find(|v| {
+                            !v.location.is_builtins() && !v.is_declaration && v.declaration_order < decl.declaration_order
+                        }) {
+                            DMError::new(ov.location, format!("override of {ty_path}/{name} precedes definition"))
+                                .set_severity(Severity::Hint)
+                                .register(ctx);
+                        }
+                    }
                 }
             }
         }
@@ -1046,7 +1079,7 @@ impl ObjectTreeBuilder {
 
     pub fn finish(mut self, context: &Context, parser_fatal_errored: bool) -> ObjectTree {
         self.inner.pragmas = context.pragmas().clone();
-        self.number_declarations();
+        self.number_declarations(Some(context));
         drop(std::mem::take(&mut self.declaration_parts));
         drop(std::mem::take(&mut self.declaration_names));
         drop(std::mem::take(&mut self.declaration_children));
@@ -1057,7 +1090,10 @@ impl ObjectTreeBuilder {
         }
         self.inner
     }
-    pub fn skip_finish(self) -> ObjectTree { self.inner }
+    pub fn skip_finish(mut self) -> ObjectTree {
+        self.number_declarations(None);
+        self.inner
+    }
 
     fn assign_parent_types(&mut self, context: &Context) {
         for idx in self.inner.node_indices().skip(1) {
@@ -1186,10 +1222,21 @@ impl ObjectTreeBuilder {
     pub fn register_proc(&mut self, context: &Context, location: Location, parent: NodeIndex, name: &str,
         declaration: Option<ProcDeclBuilder>, parameters: Vec<Parameter>, return_type: ProcReturnType,
         code: Option<Block>, body_range: Option<Range<Location>>) -> Result<(usize, &mut ProcValue), DMError> {
+        let declaration_order = if !location.is_builtins() && declaration.is_none() {
+            // Give each override its own child under the owner's lexical node
+            // so repeated overrides (or same-named vars/subtypes) keep their
+            // true declaration-tree position relative to `/proc` and `/verb`.
+            self.declaration_node_of_type(parent)
+                .map(|owner_node| self.add_unnamed_declaration_child(owner_node))
+                .unwrap_or(self.declaration_node)
+        } else {
+            self.declaration_node
+        };
         let owner = &mut self.inner[parent];
         let proc = owner.procs.get_or_insert_with(name.to_owned(), || TypeProc {
             value: Vec::with_capacity(1), declaration: None,
         });
+        let is_declaration = declaration.is_some() && proc.declaration.is_none();
         if let Some(builder) = declaration {
             if let Some(previous) = &proc.declaration {
                 DMError::new(location, format!("duplicate definition of {}", name))
@@ -1200,15 +1247,16 @@ impl ObjectTreeBuilder {
                 }));
             }
         }
-        let value = ProcValue { declaration_order: self.declaration_node, location, parameters: parameters.into_boxed_slice(), docs: DocCollection::default(), code, body_range: body_range.map(Box::new) };
-        let global = parent == NodeIndex::new(0) && proc.declaration.as_ref().is_some_and(|d| !d.location.is_builtins());
-        if declaration.is_some() && !proc.value.is_empty() {
-            DMError::new(proc.value[0].location, format!("override of {}/{} precedes definition", owner.path, name))
-                .set_severity(Severity::Hint).register(context);
-            // Global procs have no parent, overrides of a declared one never run.
-            if global { proc.value.clear(); }
-        }
-        if !global || proc.value.is_empty() { proc.value.push(value); }
+        let value = ProcValue {
+            declaration_order,
+            location,
+            is_declaration,
+            parameters: parameters.into_boxed_slice(),
+            docs: DocCollection::default(),
+            code,
+            body_range: body_range.map(Box::new),
+        };
+        proc.value.push(value);
         let slot = proc.value.len() - 1;
         Ok((slot, &mut proc.value[slot]))
     }
@@ -1729,8 +1777,8 @@ struct PathScope<'a> {
     tree: &'a ObjectTree,
     owner: NodeIndex,
     scope_kind: ScopeKind,
-    /// Moved-out proc slot `(owner, slot, non_builtin_def_count)` while resolving its own bodies.
-    active_proc: Option<(NodeIndex, usize, usize)>,
+    /// Moved-out proc slot `(owner, slot, has_override)` while resolving its own bodies.
+    active_proc: Option<(NodeIndex, usize, bool)>,
     /// Source declaration order for `:` descendant traversal (`None` during fragment resolution).
     decl_order: Option<&'a DeclOrder>,
 }
@@ -1928,14 +1976,16 @@ fn path_parents(ty: TypeRef<'_>) -> impl Iterator<Item = TypeRef<'_>> {
 /// Whether user code on `ty` itself overrides `name` (a definition without `proc/` or `verb/`).
 fn has_override_proc(scope: PathScope<'_>, ty: TypeRef<'_>, name: &str) -> bool {
     let Some(slot) = ty.procs.position(name) else { return false };
-    let count = match scope.active_proc {
-        Some((active_owner, active_slot, count)) if ty.index() == active_owner && slot == active_slot => count,
-        _ => ty.procs.entries[slot].1.value.iter().filter(|v| !v.location.is_builtins()).count(),
-    };
-    match declared_kind(ty, name) {
-        Some(_) => count > 1,
-        None => count > 0,
+    if let Some((active_owner, active_slot, has_override)) = scope.active_proc {
+        if ty.index() == active_owner && slot == active_slot {
+            return has_override;
+        }
     }
+    ty.procs.entries[slot]
+        .1
+        .value
+        .iter()
+        .any(|v| !v.location.is_builtins() && !v.is_declaration)
 }
 
 fn declared_kind(ty: TypeRef<'_>, name: &str) -> Option<ProcDeclKind> {

@@ -452,7 +452,7 @@ impl Vm {
     /// The `world.area` instance that holds turfs with no area of their own.
     pub fn default_area(&mut self) -> Option<ObjId> {
         let ty = match self.obj(self.world).and_then(|w| w.vars.get_sym(sym::AREA)) {
-            Some(Value::Path(p)) => *p,
+            Some(Value::Path(p)) if self.kind_of_type(*p) == Kind::Area => *p,
             _ => self.find_type("/area")?,
         };
         if let Some(a) = self.areas.get(&ty) {
@@ -558,14 +558,9 @@ impl Vm {
             fn drop(&mut self) {
                 let vm = unsafe { &mut *self.0 };
                 vm.resizing_world = false;
-                vm.shrink_turfs.clear();
             }
         }
         self.resizing_world = true;
-        self.shrink_turfs.clear();
-        for &(_, turf) in &cut {
-            self.shrink_turfs.insert(turf);
-        }
         let _guard = ShrinkGuard(self);
 
         // Phase 1: keep all cut turfs live in `grid`, `objs`, and `area.contents`
@@ -580,7 +575,6 @@ impl Vm {
 
         // Phase 2: remove every cut turf from `grid`, detach any remaining contents
         // (such as objects moved onto already-cut turfs) to null, and destroy the turfs.
-        self.shrink_turfs.clear();
         for &(pos, turf) in &cut {
             self.grid.remove(pos);
             if self.obj(turf).is_some() {
@@ -671,7 +665,7 @@ impl Vm {
 
     pub(crate) fn world_turf_type(&self) -> NodeIndex {
         match self.obj(self.world).and_then(|w| w.vars.get_sym(sym::TURF)) {
-            Some(Value::Path(p)) => *p,
+            Some(Value::Path(p)) if self.kind_of_type(*p) == Kind::Turf => *p,
             _ => self.find_type("/turf").unwrap(),
         }
     }
@@ -682,10 +676,8 @@ impl Vm {
     }
 
     /// `new /turf/x(old)`: the freshly built turf moves into the old turf's
-    /// slot, keeping its id, location, area and contents.
+    /// slot, keeping its id, location, area, contents, vis_contents and vis_locs.
     pub fn replace_turf(&mut self, old: ObjId, fresh: ObjId) {
-        self.vis_clear_holder(old);
-        self.vis_clear_child(old);
         self.ext.animations.remove(&old);
         self.ext.icons.remove(&old);
         self.ext.regexes.remove(&old);
@@ -719,13 +711,11 @@ impl Vm {
         self.opacity_rev = self.opacity_rev.wrapping_add(1);
         self.grid.invalidate_opacity(old_obj.xyz, self.opacity_rev);
         self.grid.bump_chunk_light_rev(old_obj.xyz);
-        if crate::replay_visual::recording() {
-            self.grid.bump_chunk_rev(old_obj.xyz);
-        }
         new_obj.xyz = old_obj.xyz;
         new_obj.loc = old_obj.loc;
         new_obj.contents = old_obj.contents;
-        new_obj.has_vis_locs = self.vis_locs_lists.contains_key(&old);
+        new_obj.has_vis_locs = self.vis_locs_lists.contains_key(&old)
+            || self.vis_image_holders.contains_key(&old);
         let new_has_tag = new_obj.vars.get_sym(sym::TAG).is_some_and(|v| !matches!(v, Value::Null));
         if !new_has_tag {
             if let Some(old_tag) = old_obj.vars.get_sym(sym::TAG).cloned() {
@@ -752,6 +742,7 @@ impl Vm {
             }
         }
         self.objs.set(old.0 as usize, new_obj);
+        self.mark_replay_dirty(old);
         for (_, value) in old_obj.vars.own {
             self.gc_release(&value);
         }

@@ -12,12 +12,15 @@
 #define UNESCAPED_DEFINED 0
 #endif
 #define TEXT(name) #name
+#define PASTE(a, b) a##b
 #define DECLARE(name) /proc/get_##name() { return #name }
 
 DECLARE(x\+y)
 
 /obj/a\-b\.c
 	var/v\+w = 3
+	var/\ x = 42
+	var/\  = 43
 	var/list/\1st = list(1)
 
 	verb/Ki\-\Blast(power as num)
@@ -61,6 +64,36 @@ DECLARE(x\+y)
 	x\+y++
 	world.log << "[x\+y+x\+y] [named(c = 1, a\+b = 5)] [json_encode(list(a\-b = 1))]"
 	world.log << "[RAW_DEFINED] [UNESCAPED_DEFINED] [TEXT(x\+y\\z)] [get_x\+y()]"
+
+	// Leading escaped whitespace, lone escaped non-operators, and escaped space at EOL
+	var/\ a = 5
+	var/\	a = 6
+	var/\( = 7
+	var/\" = 8
+	var/\  = 9
+	var/\	 = 10
+	var/a\  = 11
+	var/\.\. = 12
+	var/\#define = 13
+	var/a\#endif = 14
+	var/a\\ = 15
+	world.log << "[\ a] [codes(nameof(\ a))] [\	a] [codes(nameof(\	a))] [a.\ x] [a:\ x]"
+	world.log << "[\(] [\"] [\ ] [\	] [\.\.] [\#define] [a\#endif] [a\\]"
+	world.log << a\ 
+	world.log << a\  
+	world.log << a.\ 
+	world.log << a:\ 
+
+	// Multi-char escaped operators, \in, token pasting, and #x backslash preservation
+	var/opv = 1
+	opv \+\= 2
+	world.log << "[1 \=\= 1] [1 \&\& 2] [opv] [1 \<\=\> 2] [1 \~\= 1] [1 \~\! 2] [1 \in list(1, 2)]"
+	var/\12 = 99
+	var/\1a = 77
+	var/a\+ = 78
+	var/\+a = 66
+	world.log << "[PASTE(1, 2)] [PASTE(\1, 2)] [PASTE(\1, a)] [PASTE(a, \+)] [PASTE(\+, a)] [1 PASTE(i, n) list(1, 2)] [1 PASTE(\=, \=) 1] [PASTE(\., \.)]"
+	world.log << "[TEXT(a\\b)] | [TEXT(1 \\+ 2)] | [TEXT(1 \\ + 2)] | [TEXT(\\+)]"
 
 	// A lone escaped operator is the operator, and one at the end of a line continues it
 	world.log << FIVE \+ 3 \

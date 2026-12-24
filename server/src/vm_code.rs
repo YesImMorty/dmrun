@@ -521,7 +521,8 @@ pub enum Op {
     SwitchTable(u32),
     SwitchPop,
     Spawn(u16),
-    Del(u32),
+    Del,
+    DelSrc,
     Crash(bool),
 
     // Calls

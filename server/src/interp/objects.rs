@@ -455,10 +455,11 @@ impl Vm {
             for ((ty, _old_sym), (pname, chain)) in prev_proc_chains {
                 let sym = self.intern(pname);
                 if ty == root {
-                    if let Some(decl_idx) = chain
+                    let decl_idx = chain
                         .iter()
-                        .position(|v| v.code.is_some() || !v.location.is_builtins())
-                    {
+                        .position(|v| v.is_declaration && !v.location.is_builtins())
+                        .or_else(|| chain.iter().position(|v| v.code.is_some() || !v.location.is_builtins()));
+                    if let Some(decl_idx) = decl_idx {
                         self.user_proc_names.insert(sym);
                         self.root_user_procs.insert(sym, (decl_idx, pname, u32::MAX));
                     }
@@ -1433,7 +1434,7 @@ impl Vm {
         }
         if let Some(old) = replace_target {
             if !self.map_preinit {
-                self.call_proc(Value::Ref(old), "Del", Vec::new(), Value::Null)?;
+                self.call_proc(Value::Ref(old), "Del", Vec::new(), usr.clone())?;
             }
         }
         let fresh = self.instantiate(ty)?;
@@ -1470,32 +1471,84 @@ impl Vm {
         Ok(id)
     }
 
-    /// `del(operand)`. True when the calling proc ends with it.
-    pub(crate) fn delete_operand(&mut self, f: &mut Frame, operand: &'static Expression, id: ObjId) -> RtResult<bool> {
-        if !self.is_placed_turf(id) {
-            return self.delete(id).map(|()| false);
-        }
-        // The reference stays valid, so only the variable itself becomes null.
+    /// `del(operand)` in the AST interpreter. True when the calling proc ends with it.
+    pub(crate) fn delete_operand(&mut self, f: &mut Frame, operand: &'static Expression, val: Value) -> RtResult<bool> {
+        let _roots = crate::gc::TemporaryRoots::new(self);
+        self.gc_push_expression_root(val.clone());
         let mut target = operand;
         while let Some(Term::Expr(inner)) = target.as_term() {
             target = inner;
         }
         let is_src = matches!(target.as_term(), Some(Term::Ident(name)) if name == "src");
-        if !is_src && is_variable(target) {
+        if !is_src && is_del_clearable(f, self, target) {
             let place = self.place_of(f, target)?;
+            if matches!(place, Place::Void) {
+                return Ok(false);
+            }
             self.write(f, &place, Value::Null)?;
         }
-        self.delete(id)?;
-        Ok(is_src)
+        if let Value::Ref(id) = self.live(val) {
+            let placed_turf = self.is_placed_turf(id);
+            let usr = f.usr.clone();
+            self.delete_with_usr(id, usr)?;
+            return Ok(is_src && placed_turf);
+        }
+        Ok(false)
     }
 
     pub fn delete(&mut self, id: ObjId) -> RtResult<()> {
+        self.delete_with_usr(id, Value::Null)
+    }
+
+    pub(crate) fn delete_with_usr(&mut self, id: ObjId, usr: Value) -> RtResult<()> {
         if self.is_placed_turf(id) {
-            // The map has no holes: a new turf takes over the place and its contents.
-            let ty = self.world_turf_type();
-            return self.create(ty, vec![(None, Value::Ref(id))], Value::Null).map(|_| ());
+            return self.delete_placed_turf(id, usr);
         }
         self.delete_detaching(id).map(|_| ())
+    }
+
+    /// The map has no holes: a deleted placed turf runs its `Del()` in an isolated task,
+    /// is replaced in place by a new `world.turf`, and runs `world.turf/New()` in an isolated task.
+    fn delete_placed_turf(&mut self, id: ObjId, usr: Value) -> RtResult<()> {
+        let _roots = crate::gc::TemporaryRoots::new(self);
+        self.gc_push_id_root(id);
+        self.gc_push_expression_root(usr.clone());
+        if !self.map_preinit {
+            let old_ty = self.obj(id).map(|o| o.ty);
+            let del_usr = self.live(usr.clone());
+            let del_usr_err = del_usr.clone();
+            let res = self.run_task(move |vm| {
+                vm.call_proc(Value::Ref(id), "Del", Vec::new(), del_usr)
+            });
+            if let Some(Err(e)) = res {
+                if let Some(ty) = self.obj(id).map(|o| o.ty).or(old_ty) {
+                    self.runtime_error(&e, ty, "Del", &Value::Ref(id), &del_usr_err);
+                } else {
+                    self.report(&e);
+                }
+            }
+        }
+        if !self.is_placed_turf(id) {
+            return Ok(());
+        }
+        let ty = self.world_turf_type();
+        let fresh = self.instantiate(ty)?;
+        self.replace_turf(id, fresh);
+        if !self.map_preinit {
+            let new_usr = self.live(usr);
+            let new_usr_err = new_usr.clone();
+            let res = self.run_task(move |vm| {
+                vm.call_proc_pos(Value::Ref(id), sym::NEW, "New", &[Value::Ref(id)], new_usr)
+            });
+            if let Some(Err(e)) = res {
+                if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                    self.runtime_error(&e, ty, "New", &Value::Ref(id), &new_usr_err);
+                } else {
+                    self.report(&e);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Deletes `id` and returns its contents, which are now nowhere.
@@ -1515,12 +1568,6 @@ impl Vm {
             self.flush_savefiles_at_exit()?;
             self.finalize_recordings()?;
             crate::exit_world(0, None);
-        }
-        if self.shrink_turfs.contains(&id) {
-            // A cut turf stays live in grid/objs/area.contents throughout Phase 1 of map shrink;
-            // `del(src)` inside `turf/Del()` still invokes `Del()` without premature teardown.
-            self.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null)?;
-            return Ok(Vec::new());
         }
         // Del() edits and the relocation/value releases below update the
         // cached reference counts incrementally; deleting the object itself
@@ -1696,7 +1743,7 @@ impl Vm {
         }
         if is_image {
             self.gc_assign_own_sym(id, sym::LOC, Value::Ref(owner));
-        } else if (ok == Kind::Area && ik.is_movable()) || self.obj(id).and_then(|o| o.loc) != Some(owner) {
+        } else if ik.is_movable() || self.obj(id).and_then(|o| o.loc) != Some(owner) {
             self.place_at(id, Some(owner))?;
         }
         Ok(())
@@ -2480,13 +2527,23 @@ impl Vm {
         }
     }
 
-    /// Contents list objects, then mobs, then what only reaches in from another tile.
+    /// Contents list turfs, then objects, then mobs, then what only reaches in from another tile.
     fn contents_after(&self, holder: ObjId, id: ObjId) -> usize {
-        let Some(is_mob) = self.obj(id).filter(|o| o.kind.is_movable()).map(|o| o.kind == Kind::Mob) else { return 0 };
+        let rank = |item: ObjId| -> Option<u8> {
+            let o = self.obj(item)?;
+            if o.loc != Some(holder) {
+                return Some(3);
+            }
+            match o.kind {
+                Kind::Turf => Some(0),
+                Kind::Obj | Kind::Movable => Some(1),
+                Kind::Mob => Some(2),
+                _ => None,
+            }
+        };
+        let Some(my_rank) = rank(id) else { return 0 };
         self.obj(holder).map_or(0, |h| {
-            h.contents.count_last(|item| {
-                self.obj(item).is_some_and(|o| o.loc != Some(holder) || (!is_mob && o.kind == Kind::Mob))
-            })
+            h.contents.count_last(|item| rank(item).is_some_and(|r| r > my_rank))
         })
     }
 
@@ -2973,11 +3030,24 @@ impl Vm {
 
 }
 
-fn is_variable(e: &Expression) -> bool {
+fn is_del_clearable(f: &Frame, vm: &Vm, e: &Expression) -> bool {
     let Expression::Base { term, follow } = e else { return false };
     match follow.last() {
-        None => matches!(term.elem, Term::Ident(_) | Term::GlobalIdent(_)),
-        Some(last) => matches!(last.elem, Follow::Field(..) | Follow::StaticField(_) | Follow::Index(..) | Follow::Unary(UnaryOp::Dereference)),
+        None => match &term.elem {
+            Term::Ident(name) => match name.as_str() {
+                "src" | "world" | "global" => false,
+                "callee" | "caller" => {
+                    vm.sym_opt(name.as_str()).is_some_and(|s| f.has_local(s) || f.statics.contains_key(&s))
+                }
+                _ => true,
+            },
+            Term::GlobalIdent(_) => true,
+            _ => false,
+        },
+        Some(last) => matches!(
+            last.elem,
+            Follow::Field(..) | Follow::StaticField(_) | Follow::Index(..) | Follow::Unary(UnaryOp::Dereference)
+        ),
     }
 }
 
@@ -3052,5 +3122,117 @@ mod tests {
             let output = vm.log_sink.take().unwrap().into_inner();
             assert_eq!(output, ["1 /turf 1 1", "dot /turf", "1 /turf", "unplaced 1"], "compiled {compiled}");
         }
+    }
+
+    #[test]
+    fn del_compiles_without_ast_expr_fallback_and_handles_shadowed_and_safe_nav() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 3
+    maxy = 1
+    maxz = 1
+    turf = /turf/base
+/turf/base
+/turf/custom
+/obj/holder
+    var/turf/field
+/var/cnt = 0
+/proc/get_h_null(obj/holder/H)
+    cnt++
+    return cnt == 1 ? H : null
+/proc/del_suite()
+    if(1)
+        var/obj/T = new
+        world.log << "obj1 [T.type]"
+    if(1)
+        var/turf/T = new /turf/custom(locate(2, 1, 1))
+        del(T)
+        world.log << "sib [isnull(T)] [locate(2, 1, 1):type]"
+    if(1)
+        var/static/obj/S = new
+        world.log << "stat1 [S.type]"
+    if(1)
+        var/turf/S = new /turf/custom(locate(2, 1, 1))
+        del(S)
+        world.log << "stat_sib [isnull(S)] [locate(2, 1, 1):type]"
+    var/obj/holder/H = new
+    var/turf/T2 = new /turf/custom(locate(3, 1, 1))
+    H.field = T2
+    cnt = 0
+    del(get_h_null(H)?.field)
+    world.log << "safe_void [H.field == T2] [T2.type] [cnt]"
+    var/list/L = list(T2)
+    var/ptr = &T2
+    del(*ptr)
+    world.log << "deref [isnull(T2)] [locate(3, 1, 1):type] [L[1]:type]"
+    del(locate(3, 1, 1))
+/world/New()
+    del_suite()
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(
+                output,
+                [
+                    "obj1 /obj",
+                    "sib 1 /turf/base",
+                    "stat1 /obj",
+                    "stat_sib 1 /turf/base",
+                    "safe_void 1 /turf/custom 2",
+                    "deref 1 /turf/base /turf/base",
+                ],
+                "compiled {compiled}"
+            );
+            if compiled {
+                let root = vm.tree.root().index();
+                let cp = vm.get_or_compile_proc(root, 0, "del_suite").expect("compiled del_suite");
+                assert!(cp.exprs.is_empty(), "del_suite must not retain AST expressions for del()");
+            }
+        }
+    }
+
+    #[test]
+    fn world_turf_type_ignores_non_turf_paths_and_world_turf_area_are_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 2
+    maxy = 1
+    maxz = 1
+/world/New()
+    var/exception/e
+    try
+        world.vars["turf"] = /obj
+        world.log << "turf ok"
+    catch(e)
+        world.log << e.name
+    try
+        world.vars["area"] = /obj
+        world.log << "area ok"
+    catch(e)
+        world.log << e.name
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.log_sink = Some(Default::default());
+        vm.boot(&[]).unwrap();
+        let output = vm.log_sink.take().unwrap().into_inner();
+        assert_eq!(output, ["Cannot write to world.turf.", "Cannot write to world.area."]);
+
+        let obj_ty = vm.find_type("/obj").unwrap();
+        let turf_ty = vm.find_type("/turf").unwrap();
+        let world_id = vm.world;
+        vm.obj_mut(world_id).unwrap().vars.insert_sym(sym::TURF, Value::Path(obj_ty));
+        assert_eq!(vm.world_turf_type(), turf_ty);
     }
 }

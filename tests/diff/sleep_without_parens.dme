@@ -1,11 +1,94 @@
+#define NEG_WAIT -1
 /datum/named
 	var/sleep = 4
 	proc/go()
 		sleep = 3
 		sleep += 3
 		world.log << sleep
+/datum/box
+	var/x = 0
+/datum/flag
+	var/ran = 0
+/datum/rel_base
+/datum/rel_base/b
+	var/static/C = 1
+/datum/rel_base/proc/sleep_rel()
+	var/s = world.time
+	sleep .b::C
+	world.log << "rel_static [world.time - s]"
+/datum/sup_base/proc/delay()
+	return 1
+/datum/sup_base/child/delay()
+	var/s = world.time
+	sleep ..()
+	world.log << "parent_call [world.time - s]"
 /proc/two()
 	return 2
+/proc/neg2()
+	world.log << "neg2_called"
+	return -2
+/proc/self_sleep(n)
+	if(n) return n
+	var/s = world.time
+	sleep .(1)
+	world.log << "self_call [world.time - s]"
+/proc/dot_forms()
+	var/s = world.time
+	. = 1
+	sleep .;
+	world.log << "dot_semi [world.time - s]"
+	if(1) {sleep .}
+	world.log << "dot_brace [world.time - s]"
+	sleep .+1
+	world.log << "dot_plus [world.time - s]"
+/proc/t_colon_sleep()
+	var/s = world.time
+	:sleep 1
+	world.log << "t_colon [world.time - s]"
+/proc/t_dot_sleep()
+	var/s = world.time
+	.sleep 1
+	world.log << "t_dot [world.time - s]"
+/proc/t_if_colon_sleep()
+	var/s = world.time
+	if(1):sleep 1
+	world.log << "t_if_colon [world.time - s]"
+/proc/t_if_dot_sleep()
+	var/s = world.time
+	if(1).sleep 1
+	world.log << "t_if_dot [world.time - s]"
+/proc/t_colon_bare(datum/flag/F)
+	F.ran = 0
+	spawn(0)
+		F.ran = 1
+	:sleep
+	world.log << "t_colon_bare [F.ran]"
+/proc/t_dot_bare(datum/flag/F)
+	F.ran = 0
+	spawn(0)
+		F.ran = 1
+	.sleep
+	world.log << "t_dot_bare [F.ran]"
+/proc/var_sleep_sub()
+	var/s = world.time
+	var/sleep = 5
+	sleep - neg2()
+	sleep -neg2()
+	world.log << "sub dt=[world.time - s]"
+	var/x = 0
+	sleep = 0
+	s = world.time
+	sleep x = 2
+	world.log << "assign_with_var x=[x] sleep=[sleep] dt=[world.time - s]"
+	var/datum/flag/F = new
+	spawn(0)
+		F.ran = 1
+	sleep
+	world.log << "var_sleep_bare [F.ran] [sleep]"
+/proc/var_sleep_comment_dot()
+	var/datum/box/sleep = new
+	sleep/*hi*/.x = 7
+	world.log << "comment_dot [sleep.x]"
 /world/New()
 	..()
 	var/start = world.time
@@ -33,9 +116,54 @@
 	. = 2
 	sleep .
 	world.log << "dot [world.time - start]"
+	var/datum/flag/F = new
+	spawn(0)
+		F.ran = 1
 	sleep
+	world.log << "bare_yield [F.ran]"
+	var/s = world.time
 	sleep(1)
-	world.log << "old forms [world.time - start]"
+	world.log << "old forms [world.time - s]"
 	var/datum/named/D = new
 	D.go()
+
+	var/x = 0
+	s = world.time
+	sleep x = 2
+	world.log << "assign x=[x] dt=[world.time - s]"
+	dot_forms()
+	self_sleep(0)
+	var/datum/sup_base/child/SC = new
+	SC.delay()
+	var/datum/rel_base/RB = new
+	RB.sleep_rel()
+	s = world.time
+	sleep -1.5
+	sleep -0x1
+	sleep -1e1
+	sleep NEG_WAIT
+	world.log << "neg_forms [world.time - s]"
+
+	s = world.time
+	for({sleep 1; var/i = 0}, i < 1, i++)
+		continue
+	for(var/i = 0, i < 2, {sleep 1; i++})
+		continue
+	for(var/i = 0, i < 1, {:sleep 1; i++})
+		continue
+	var/dt_slots = world.time - s
+	F.ran = 0
+	for(var/i = 0, i < 1, {sleep; i++})
+		spawn(0)
+			F.ran = 1
+	world.log << "for_slots dt=[dt_slots] ran=[F.ran]"
+
+	t_colon_sleep()
+	t_dot_sleep()
+	t_if_colon_sleep()
+	t_if_dot_sleep()
+	t_colon_bare(F)
+	t_dot_bare(F)
+	var_sleep_sub()
+	var_sleep_comment_dot()
 	del world

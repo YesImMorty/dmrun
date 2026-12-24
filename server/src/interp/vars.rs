@@ -3,13 +3,27 @@ use super::*;
 type ProcContext = (NodeIndex, usize, &'static str);
 type StaticVar = &'static VarStatement;
 
-fn push_direct_block_statics<'a>(block: &'a Block, visible: &mut Vec<&'a VarStatement>) {
+fn push_direct_block_vars<'a>(
+    block: &'a Block,
+    statics: &mut Vec<&'a VarStatement>,
+    consts: &mut Vec<&'a VarStatement>,
+) {
     for statement in block.iter() {
         match &statement.elem {
-            Statement::Var(v) if v.var_type.flags.is_static() => visible.push(v),
+            Statement::Var(v) => {
+                if v.var_type.flags.is_static() {
+                    statics.push(v);
+                } else if v.var_type.flags.is_const() {
+                    consts.push(v);
+                }
+            }
             Statement::Vars(vs) => {
-                for v in vs.iter().filter(|v| v.var_type.flags.is_static()) {
-                    visible.push(v);
+                for v in vs.iter() {
+                    if v.var_type.flags.is_static() {
+                        statics.push(v);
+                    } else if v.var_type.flags.is_const() {
+                        consts.push(v);
+                    }
                 }
             }
             _ => {}
@@ -17,82 +31,129 @@ fn push_direct_block_statics<'a>(block: &'a Block, visible: &mut Vec<&'a VarStat
     }
 }
 
-fn visit_static_block<'a>(block: &'a Block, visible: &mut Vec<&'a VarStatement>, visit: &mut impl FnMut(&'a VarStatement, &[&'a VarStatement])) {
-    let outer = visible.len();
-    push_direct_block_statics(block, visible);
+fn visit_static_block<'a>(
+    block: &'a Block,
+    statics: &mut Vec<&'a VarStatement>,
+    consts: &mut Vec<&'a VarStatement>,
+    visit: &mut impl FnMut(&'a VarStatement, &[&'a VarStatement], &[&'a VarStatement]),
+) {
+    let outer_statics = statics.len();
+    let outer_consts = consts.len();
+    push_direct_block_vars(block, statics, consts);
     for statement in block.iter() {
-        visit_static_statement(&statement.elem, visible, visit);
+        visit_static_statement(&statement.elem, statics, consts, visit);
     }
-    visible.truncate(outer);
+    statics.truncate(outer_statics);
+    consts.truncate(outer_consts);
 }
 
-fn visit_static_statement<'a>(statement: &'a Statement, visible: &mut Vec<&'a VarStatement>, visit: &mut impl FnMut(&'a VarStatement, &[&'a VarStatement])) {
+fn visit_static_statement<'a>(
+    statement: &'a Statement,
+    statics: &mut Vec<&'a VarStatement>,
+    consts: &mut Vec<&'a VarStatement>,
+    visit: &mut impl FnMut(&'a VarStatement, &[&'a VarStatement], &[&'a VarStatement]),
+) {
     match statement {
         Statement::Var(v) if v.var_type.flags.is_static() => {
-            visit(v, visible);
+            visit(v, statics, consts);
         }
         Statement::Vars(vs) => {
             for v in vs.iter().filter(|v| v.var_type.flags.is_static()) {
-                visit(v, visible);
+                visit(v, statics, consts);
             }
         }
         Statement::If { arms, else_arm } => {
-            for (_, block) in arms { visit_static_block(block, visible, visit); }
-            if let Some(block) = else_arm { visit_static_block(block, visible, visit); }
+            for (_, block) in arms { visit_static_block(block, statics, consts, visit); }
+            if let Some(block) = else_arm { visit_static_block(block, statics, consts, visit); }
         }
         Statement::ForLoop { init, inc, block, .. } => {
-            let outer = visible.len();
+            let outer_statics = statics.len();
+            let outer_consts = consts.len();
             if let Some(init) = init {
                 match init.as_ref() {
-                    Statement::Var(v) if v.var_type.flags.is_static() => visible.push(v),
-                    Statement::Vars(vs) => {
-                        for v in vs.iter().filter(|v| v.var_type.flags.is_static()) {
-                            visible.push(v);
+                    Statement::Var(v) => {
+                        if v.var_type.flags.is_static() {
+                            statics.push(v);
+                        } else if v.var_type.flags.is_const() {
+                            consts.push(v);
                         }
                     }
-                    Statement::Block(init_block) => push_direct_block_statics(init_block, visible),
+                    Statement::Vars(vs) => {
+                        for v in vs.iter() {
+                            if v.var_type.flags.is_static() {
+                                statics.push(v);
+                            } else if v.var_type.flags.is_const() {
+                                consts.push(v);
+                            }
+                        }
+                    }
+                    Statement::Block(init_block) => push_direct_block_vars(init_block, statics, consts),
                     _ => {}
                 }
-                visit_static_statement(init, visible, visit);
+                visit_static_statement(init, statics, consts, visit);
             }
-            visit_static_block(block, visible, visit);
+            visit_static_block(block, statics, consts, visit);
             if let Some(inc) = inc {
-                visit_static_statement(inc, visible, visit);
+                visit_static_statement(inc, statics, consts, visit);
             }
-            visible.truncate(outer);
+            statics.truncate(outer_statics);
+            consts.truncate(outer_consts);
         }
         Statement::While { block, .. } | Statement::DoWhile { block, .. }
         | Statement::ForInfinite { block } | Statement::Spawn { block, .. }
-        | Statement::Label { block, .. } | Statement::Block(block) => visit_static_block(block, visible, visit),
+        | Statement::Label { block, .. } | Statement::Block(block) => {
+            visit_static_block(block, statics, consts, visit);
+        }
         Statement::Switch { cases, default, .. } => {
-            for (_, block) in cases.iter() { visit_static_block(block, visible, visit); }
-            if let Some(block) = default { visit_static_block(block, visible, visit); }
+            for (_, block) in cases.iter() { visit_static_block(block, statics, consts, visit); }
+            if let Some(block) = default { visit_static_block(block, statics, consts, visit); }
         }
         Statement::TryCatch { try_block, catch_block, .. } => {
-            visit_static_block(try_block, visible, visit);
-            visit_static_block(catch_block, visible, visit);
+            visit_static_block(try_block, statics, consts, visit);
+            visit_static_block(catch_block, statics, consts, visit);
         }
-        Statement::ForList(f) => visit_static_block(&f.block, visible, visit),
-        Statement::ForRange(f) => visit_static_block(&f.block, visible, visit),
-        Statement::ForKeyValue(f) => visit_static_block(&f.block, visible, visit),
+        Statement::ForList(f) => visit_static_block(&f.block, statics, consts, visit),
+        Statement::ForRange(f) => visit_static_block(&f.block, statics, consts, visit),
+        Statement::ForKeyValue(f) => visit_static_block(&f.block, statics, consts, visit),
         _ => {}
     }
 }
 
 pub(super) fn static_sites(value: &dm::objtree::ProcValue) -> Vec<&VarStatement> {
     let mut sites = Vec::new();
-    if let Some(block) = &value.code { visit_static_block(block, &mut Vec::new(), &mut |v,_| sites.push(v)); }
+    if let Some(block) = &value.code {
+        visit_static_block(block, &mut Vec::new(), &mut Vec::new(), &mut |v, _, _| sites.push(v));
+    }
     sites
 }
 
-fn proc_static_sites(tree: &'static ObjectTree, mut visit: impl FnMut(ProcContext, usize, StaticVar, &[StaticVar])) {
-    let mut visible = Vec::new();
+pub(super) fn proc_static_local_consts(
+    value: &'static dm::objtree::ProcValue,
+    target: &'static VarStatement,
+) -> Vec<&'static VarStatement> {
+    let mut found = Vec::new();
+    if let Some(block) = &value.code {
+        visit_static_block(block, &mut Vec::new(), &mut Vec::new(), &mut |v, _, consts| {
+            if std::ptr::eq(v, target) {
+                found = consts.to_vec();
+            }
+        });
+    }
+    found
+}
+
+fn proc_static_sites(
+    tree: &'static ObjectTree,
+    mut visit: impl FnMut(ProcContext, usize, StaticVar, &[StaticVar], &[StaticVar]),
+) {
+    let mut visible_statics = Vec::new();
+    let mut visible_consts = Vec::new();
     for ty in tree.iter_types() {
         for (name, p) in &ty.get().procs {
             for (idx, def) in p.value.iter().enumerate() {
                 if let Some(code) = &def.code {
-                    visit_static_block(code, &mut visible, &mut |v, scope| {
-                        visit((ty.index(), idx, name), def.declaration_order, v, scope);
+                    visit_static_block(code, &mut visible_statics, &mut visible_consts, &mut |v, scope, consts| {
+                        visit((ty.index(), idx, name), def.declaration_order, v, scope, consts);
                     });
                 }
             }
@@ -115,9 +176,11 @@ struct Initializer {
     implied: Option<NodeIndex>,
     proc: Option<ProcContext>,
     locals: Vec<(Sym, usize)>,
+    local_consts: Vec<(Sym, &'static VarStatement)>,
     expr: Option<&'static Expression>,
     dependencies: Vec<StaticSlot>,
     forward: bool,
+    is_const: bool,
 }
 
 impl Initializer {
@@ -146,31 +209,170 @@ impl Initializer {
     }
 }
 
-// Constant scalar values are visible even to an earlier initializer that
-// reads through a proc. Mutable values such as lists are created in order.
-fn startup_literal(expr: &Expression) -> bool {
-    match expr {
-        Expression::Base { term, follow } => {
-            let pure = match &term.elem {
-                Term::Null | Term::Int(_) | Term::Float(_) | Term::String(_) | Term::Resource(_)
-                    | Term::__TYPE__ | Term::__PROC__ | Term::__IMPLIED_TYPE__ => true,
-                Term::Expr(e) => startup_literal(e),
-                Term::Prefab(p) => p.vars.is_empty(),
-                Term::Call(n, args) if matches!(&**n, "sin" | "cos" | "sqrt" | "abs" | "round" | "rgb") => args.iter().all(startup_literal),
-                _ => false,
-            };
-            pure && follow.iter().all(|f| matches!(f.elem, Follow::Unary(UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot)))
-        }
-        Expression::BinaryOp { lhs, rhs, .. } => startup_literal(lhs) && startup_literal(rhs),
-        Expression::TernaryOp { cond, if_, else_ } => startup_literal(cond) && startup_literal(if_) && startup_literal(else_),
+fn is_scalar_constant(c: &dm::constants::Constant) -> bool {
+    match c {
+        dm::constants::Constant::Null(_)
+        | dm::constants::Constant::Float(_)
+        | dm::constants::Constant::String(_)
+        | dm::constants::Constant::Resource(_) => true,
+        dm::constants::Constant::Prefab(pop) => pop.vars.is_empty(),
         _ => false,
     }
 }
 
+thread_local! {
+    static ACTIVE_CONTEXT_CONSTS: std::cell::RefCell<Vec<(usize, NodeIndex, Sym)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ContextConstGuard;
+
+impl Drop for ContextConstGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONTEXT_CONSTS.with(|active| {
+            active.borrow_mut().pop();
+        });
+    }
+}
+
 impl Vm {
+    fn is_type_const(&self, ty: NodeIndex, name: &str) -> bool {
+        let root = self.tree.root().index();
+        let mut cur = Some(ty);
+        while let Some(t) = cur {
+            if t == root {
+                return false;
+            }
+            if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
+                return decl.var_type.flags.is_const();
+            }
+            cur = self.ty(t).parent_type_index();
+        }
+        false
+    }
+
+    fn folded_const_is_scalar(&self, ty: NodeIndex, name: &str) -> bool {
+        let root = self.tree.root().index();
+        let mut cur = Some(ty);
+        while let Some(t) = cur {
+            if t == root && ty != root {
+                return false;
+            }
+            if let Some(var) = self.ty(t).vars.get(name) {
+                return var.value.constant.as_ref().is_some_and(is_scalar_constant);
+            }
+            if t == root {
+                return false;
+            }
+            cur = self.ty(t).parent_type_index();
+        }
+        false
+    }
+
+    // Constant scalar values are visible even to an earlier initializer that
+    // reads through a proc. Mutable values such as lists are created in order.
+    fn startup_literal(&self, job: &Initializer, expr: &Expression) -> bool {
+        self.startup_literal_depth(job, expr, 0)
+    }
+
+    fn startup_literal_depth(&self, job: &Initializer, expr: &Expression, depth: u8) -> bool {
+        if depth >= 16 {
+            return false;
+        }
+        match expr {
+            Expression::Base { term, follow } => {
+                let pure = match &term.elem {
+                    Term::Null | Term::Int(_) | Term::Float(_) | Term::String(_) | Term::Resource(_)
+                        | Term::__TYPE__ | Term::__PROC__ | Term::__IMPLIED_TYPE__ => true,
+                    Term::Expr(e) => self.startup_literal_depth(job, e, depth + 1),
+                    Term::Prefab(p) => p.vars.is_empty(),
+                    Term::Ident(name) => self.startup_const_ident(job, name, false, depth + 1),
+                    Term::GlobalIdent(name) => self.startup_const_ident(job, name, true, depth + 1),
+                    Term::Call(n, args) if matches!(&**n, "sin" | "cos" | "sqrt" | "abs" | "round" | "rgb") => {
+                        args.iter().all(|a| self.startup_literal_depth(job, a, depth + 1))
+                    }
+                    _ => false,
+                };
+                pure && follow.iter().all(|f| matches!(f.elem, Follow::Unary(UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot)))
+            }
+            Expression::BinaryOp { lhs, rhs, .. } => {
+                self.startup_literal_depth(job, lhs, depth + 1) && self.startup_literal_depth(job, rhs, depth + 1)
+            }
+            Expression::TernaryOp { cond, if_, else_ } => {
+                self.startup_literal_depth(job, cond, depth + 1)
+                    && self.startup_literal_depth(job, if_, depth + 1)
+                    && self.startup_literal_depth(job, else_, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn startup_const_ident(&self, job: &Initializer, name: &str, global: bool, depth: u8) -> bool {
+        let root = self.tree.root().index();
+        if !global {
+            if let Some(sym) = self.sym_opt(name) {
+                if job.locals.iter().any(|(s, _)| *s == sym) {
+                    return false;
+                }
+                if let Some((_, c)) = job.local_consts.iter().rev().find(|(s, _)| *s == sym) {
+                    return c.value.as_ref().is_none_or(|e| self.startup_literal_depth(job, e, depth));
+                }
+            }
+            if job.owner != root {
+                let mut cur = Some(job.owner);
+                while let Some(t) = cur {
+                    if t == root {
+                        break;
+                    }
+                    if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
+                        if !decl.var_type.flags.is_const() {
+                            return false;
+                        }
+                        return self.folded_const_is_scalar(job.owner, name);
+                    }
+                    cur = self.ty(t).parent_type_index();
+                }
+            }
+        }
+        self.ty(root)
+            .vars
+            .get(name)
+            .and_then(|v| v.declaration.as_ref())
+            .is_some_and(|d| d.var_type.flags.is_const())
+            && self.folded_const_is_scalar(root, name)
+    }
+
+    pub(super) fn populate_proc_local_consts(
+        &mut self,
+        f: &mut Frame,
+        local_consts: &[&'static VarStatement],
+    ) {
+        for &c in local_consts {
+            let sym = self.intern(&c.name);
+            if f.statics.contains_key(&sym) {
+                continue;
+            }
+            let val = match &c.value {
+                Some(expr) => {
+                    let prev_implied = f.implied;
+                    f.implied = self.tree_path_type(&c.var_type.type_path);
+                    let res = self.eval(f, expr);
+                    f.implied = prev_implied;
+                    match res {
+                        Ok(v) => v,
+                        Err(_) => Value::Null,
+                    }
+                }
+                None => Value::Null,
+            };
+            self.gc_push_expression_root(val.clone());
+            f.locals.insert(sym, val);
+        }
+    }
+
     /// Reserve proc storage before initializers can call into another proc.
     pub fn init_proc_statics(&mut self) {
-        proc_static_sites(self.tree, |_, _, site, _| {
+        proc_static_sites(self.tree, |_, _, site, _, _| {
             self.proc_statics.entry(site as *const _ as usize).or_insert(Value::Null);
         });
     }
@@ -249,9 +451,11 @@ impl Vm {
                 implied: None,
                 proc: None,
                 locals: Vec::new(),
+                local_consts: Vec::new(),
                 expr: None,
                 dependencies,
                 forward,
+                is_const: false,
             });
         }
 
@@ -279,12 +483,14 @@ impl Vm {
                     slot: StaticSlot::Member(owner, sym), order: var.value.declaration_order,
                     tie_break: (1, 0),
                     owner, implied: self.tree_path_type(&decl.var_type.type_path),
-                    proc: None, locals: Vec::new(), expr: var.value.expression.as_ref(),
+                    proc: None, locals: Vec::new(), local_consts: Vec::new(),
+                    expr: var.value.expression.as_ref(),
                     dependencies, forward: false,
+                    is_const: decl.var_type.flags.is_const(),
                 });
             }
         }
-        proc_static_sites(self.tree, |proc, order, site, scope| {
+        proc_static_sites(self.tree, |proc, order, site, scope, consts| {
             let mut dependencies = Vec::new();
             if proc.0 != root && type_start.contains_key(&proc.0) {
                 dependencies.push(StaticSlot::Type(proc.0));
@@ -294,19 +500,58 @@ impl Vm {
                 owner: proc.0, proc: Some(proc),
                 implied: self.tree_path_type(&site.var_type.type_path),
                 locals: scope.iter().map(|&v| (self.intern(&v.name), v as *const _ as usize)).collect(),
+                local_consts: consts.iter().map(|&v| (self.intern(&v.name), v)).collect(),
                 expr: site.value.as_ref(), dependencies, forward: false,
+                is_const: site.var_type.flags.is_const(),
             });
         });
         jobs.sort_by_key(|job| (job.order, job.tie_break));
         for job in &mut jobs {
             if let Some(expr) = job.expr {
                 self.initializer_dependencies(job, expr, &type_start);
-                if startup_literal(expr) {
+            }
+        }
+        // Pre-populate constant scalar slots first (in dependency order for
+        // chained global/static constants), then remaining startup_literal
+        // slots that may reference those constants.
+        let mut pending_const: HashSet<StaticSlot> = jobs
+            .iter()
+            .filter(|j| j.is_const && j.expr.is_some())
+            .map(|j| j.slot)
+            .collect();
+        loop {
+            let mut progressed = false;
+            for job in &mut jobs {
+                if !job.is_const { continue; }
+                let Some(expr) = job.expr else { continue };
+                if job.dependencies.iter().any(|d| pending_const.contains(d)) {
+                    continue;
+                }
+                if self.startup_literal(job, expr) {
+                    let _roots = crate::gc::TemporaryRoots::new(self);
                     let mut f = job.frame(root);
+                    let local_consts: Vec<_> = job.local_consts.iter().map(|&(_, v)| v).collect();
+                    self.populate_proc_local_consts(&mut f, &local_consts);
                     if let Ok(value) = self.eval(&mut f, expr) {
                         let _ = self.write(&mut f, &job.place(root), value);
                         job.expr = None;
+                        pending_const.remove(&job.slot);
+                        progressed = true;
                     }
+                }
+            }
+            if !progressed { break; }
+        }
+        for job in &mut jobs {
+            let Some(expr) = job.expr else { continue };
+            if self.startup_literal(job, expr) {
+                let _roots = crate::gc::TemporaryRoots::new(self);
+                let mut f = job.frame(root);
+                let local_consts: Vec<_> = job.local_consts.iter().map(|&(_, v)| v).collect();
+                self.populate_proc_local_consts(&mut f, &local_consts);
+                if let Ok(value) = self.eval(&mut f, expr) {
+                    let _ = self.write(&mut f, &job.place(root), value);
+                    job.expr = None;
                 }
             }
         }
@@ -335,7 +580,10 @@ impl Vm {
 
     fn run_initializer(&mut self, job: &Initializer, root: NodeIndex) {
         let Some(expr) = job.expr else { return };
+        let _roots = crate::gc::TemporaryRoots::new(self);
         let mut f = job.frame(root);
+        let local_consts: Vec<_> = job.local_consts.iter().map(|&(_, v)| v).collect();
+        self.populate_proc_local_consts(&mut f, &local_consts);
         if let Err(e) = self.eval(&mut f, expr).and_then(|v| self.write(&mut f, &job.place(root), v)) {
             self.report(&e);
         }
@@ -351,11 +599,17 @@ impl Vm {
                 }
                 return;
             }
+            if job.local_consts.iter().rev().any(|(s, _)| *s == sym) {
+                return;
+            }
             if let Some(t) = self.static_owner_sym(job.owner, sym) {
                 let dep = StaticSlot::Member(t, sym);
                 if dep != job.slot {
                     job.dependencies.push(dep);
                 }
+                return;
+            }
+            if job.owner != self.tree.root().index() && self.is_type_const(job.owner, name) {
                 return;
             }
         }
@@ -392,10 +646,14 @@ impl Vm {
             }
             Term::Ident(n) => {
                 self.initializer_name(job, n, false);
+                let root = self.tree.root().index();
+                let shadowed_by_const = self.sym_opt(n).is_some_and(|s| job.local_consts.iter().any(|(cs, _)| *cs == s))
+                    || (job.owner != root && self.is_type_const(job.owner, n));
                 ty = match n.as_str() {
                     "world" => self.find_type("/world"),
                     "src" => Some(job.owner),
-                    _ => self.declared_type(job.owner, n).or_else(|| self.declared_type(self.tree.root().index(), n)),
+                    _ => self.declared_type(job.owner, n)
+                        .or_else(|| (!shadowed_by_const).then(|| self.declared_type(root, n)).flatten()),
                 };
                 &[]
             }
@@ -1187,6 +1445,9 @@ impl Vm {
             let n = v.as_num().unwrap_or(0.0).max(0.0) as i32;
             let name = self.sym_str(sym).to_string();
             return self.resize_world(&name, n);
+        }
+        if k == Kind::World && matches!(sym, sym::TURF | sym::AREA) {
+            return err(format!("Cannot write to world.{}.", self.sym_str(sym)));
         }
         if k == Kind::World && self.sym_str(sym) == "hub_password" {
             self.hub_password_written = true;
@@ -2076,14 +2337,24 @@ impl Vm {
         let (Value::Null, Some(ty)) = (&f.src, f.ctx_ty) else { return Ok(None) };
         let sym = self.intern(name);
         if f.has_local(sym) || f.statics.contains_key(&sym) { return Ok(None); }
-        let mut cur = Some(ty);
-        while let Some(t) = cur {
-            if let Some(decl) = self.ty(t).vars.get(name).and_then(|v| v.declaration.as_ref()) {
-                return if decl.var_type.flags.is_const() { self.initial_type_var_opt(ty, sym) } else { Ok(None) };
-            }
-            cur = self.ty(t).parent_type_index();
+        if !self.is_type_const(ty, name) {
+            return Ok(None);
         }
-        Ok(None)
+        let entry = (self as *const Vm as usize, ty, sym);
+        let cyclic = ACTIVE_CONTEXT_CONSTS.with(|active| {
+            let mut stack = active.borrow_mut();
+            if stack.len() >= 64 || stack.contains(&entry) {
+                true
+            } else {
+                stack.push(entry);
+                false
+            }
+        });
+        if cyclic {
+            return err(format!("recursive constant reference: {name}"));
+        }
+        let _guard = ContextConstGuard;
+        self.type_var_default_opt(ty, sym)
     }
 
     pub(crate) fn ident_place_read(&mut self, f: &Frame, name: &'static str) -> RtResult<Place> {

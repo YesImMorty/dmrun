@@ -748,17 +748,30 @@ impl Vm {
                         self.contents_add_all(owner, &items)?;
                     }
                     AssignOp::BitOrAssign => {
-                        if self.obj(owner).is_some_and(|o| o.kind == Kind::Area) {
-                            let current: crate::fast::HashSet<ObjId> =
-                                self.atom_contents(owner).into_iter().collect();
-                            let to_add: Vec<Value> = items
+                        let to_add: Vec<Value> = if self.obj(owner).is_some_and(|o| o.kind == Kind::Area) {
+                            let current: crate::fast::HashSet<ObjId> = self.obj(owner).map_or_default(|area| {
+                                let mut set = crate::fast::HashSet::default();
+                                for t in area.contents.iter() {
+                                    if let Some(turf) = self.obj(t).filter(|o| o.kind == Kind::Turf) {
+                                        set.insert(t);
+                                        set.extend(turf.contents.iter());
+                                    }
+                                }
+                                set
+                            });
+                            items
                                 .into_iter()
                                 .filter(|v| !v.as_ref().is_some_and(|id| current.contains(&id)))
-                                .collect();
-                            self.contents_add_all(owner, &to_add)?;
+                                .collect()
                         } else {
-                            self.contents_add_all(owner, &items)?;
-                        }
+                            items
+                                .into_iter()
+                                .filter(|v| !v.as_ref().is_some_and(|id| {
+                                    self.obj(id).and_then(|o| o.loc) == Some(owner)
+                                }))
+                                .collect()
+                        };
+                        self.contents_add_all(owner, &to_add)?;
                     }
                     AssignOp::SubAssign => {
                         for it in &items {
@@ -1556,8 +1569,10 @@ impl Vm {
                         }
                     }
                 }
-                if let Some(value) = self.context_const(f, name)? {
-                    return Ok((value, None));
+                if matches!(f.src, Value::Null) && f.ctx_ty.is_some() {
+                    if let Some(value) = self.context_const(f, name)? {
+                        return Ok((value, None));
+                    }
                 }
                 let p = self.ident_place_read(f, name)?;
                 let v = self.read(f, &p)?;
@@ -1713,7 +1728,14 @@ impl Vm {
             }
             Term::NewMiniExpr { expr, args } => {
                 let global = f.init_global.take();
-                let mut v = self.ident_place_read(f, &expr.ident).and_then(|p| self.read(f, &p))?;
+                let mut v = if matches!(f.src, Value::Null) && f.ctx_ty.is_some() {
+                    match self.context_const(f, &expr.ident)? {
+                        Some(v) => v,
+                        None => self.ident_place_read(f, &expr.ident).and_then(|p| self.read(f, &p))?,
+                    }
+                } else {
+                    self.ident_place_read(f, &expr.ident).and_then(|p| self.read(f, &p))?
+                };
                 for field in expr.fields.iter() {
                     v = self.get_var(&v, &field.ident)?;
                 }
@@ -2117,6 +2139,58 @@ var/OUT = ""
             vm.boot(&[]).unwrap();
             let val = vm.get_global("OUT").unwrap().unwrap();
             assert_eq!(vm.flat(&val).to_string(), "80 81 80 80", "vm={vm_enabled}");
+        }
+
+        // Lenient trees: context_const must materialize lists (not leak EmptyListInitializer)
+        // and reject cyclic var/const declarations without overflowing the stack.
+        let lenient_src = r#"
+var/OUT = ""
+/datum/lenient_list
+    var/const/list/L = list()
+    var/static/S = L
+/datum/lenient_cycle
+    var/const/A = list(A)
+    var/static/S = A
+/world/New()
+    var/datum/lenient_list/LL = new
+    OUT = "[islist(LL.S)]|[LL.S:len]|[isnull(/datum/lenient_cycle::S)]"
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("lenient_const.dme");
+        std::fs::write(&dme, lenient_src).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, true, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.lenient = true;
+        vm.boot(&[]).unwrap();
+        let val = vm.get_global("OUT").unwrap().unwrap();
+        assert_eq!(vm.flat(&val).to_string(), "1|0|1");
+
+        // Lazy proc-static init (hot-reload path) must also respect proc-local
+        // var/const shadowing an enclosing type's var/const.
+        let lazy_src = r#"
+/datum/lazy_pc
+    var/const/lim = 80
+    proc/go()
+        var/const/lim = 5
+        var/static/x = lim
+        return x
+/world/New()
+    return
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("lazy_const.dme");
+            std::fs::write(&dme, lazy_src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            // Drop pre-booted proc statics so `go()` exercises `init_lazy_proc_static`.
+            vm.proc_statics.clear();
+            let ty = vm.find_type("/datum/lazy_pc").unwrap();
+            let obj = Value::Ref(vm.instantiate(ty).unwrap());
+            let res = vm.call_proc(obj, "go", vec![], Value::Null).unwrap();
+            assert_eq!(vm.flat(&res).to_string(), "5", "lazy proc static vm={vm_enabled}");
         }
     }
 

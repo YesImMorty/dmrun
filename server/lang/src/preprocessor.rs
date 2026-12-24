@@ -775,17 +775,12 @@ impl<'ctx> Preprocessor<'ctx> {
         let mut parens = 0usize;
         let mut brackets = 0usize;
         let mut braces = 0usize;
-        let mut last_location = location;
         loop {
             let Some((token, raw)) = self.next_input_with_raw() else {
                 self.report(location, "unexpected EOF in macro argument list");
                 return None;
             };
-            let new_line = token.location.line > last_location.line;
-            if !is_horizontal_space(&token.token) && token.token != Token::Punct(Punctuation::Newline) {
-                last_location = token.location;
-            }
-            if !self.evaluating_condition && new_line && token.token == Token::Punct(Punctuation::Hash) {
+            if !self.evaluating_condition && token.token == Token::Punct(Punctuation::Hash) {
                 // Only a directive can redefine the macro during argument
                 // collection. Preserve its call-site definition in that case.
                 saved.get_or_insert_with(|| self.defines.get(name).unwrap().1.clone());
@@ -982,8 +977,8 @@ impl<'ctx> Preprocessor<'ctx> {
                     };
                     match (left, right.front()) {
                         (Some(mut left), Some(first)) => {
-                            if let Some(pasted) = paste_tokens(&left.0, &first.0) {
-                                result.push_back((pasted, None));
+                            if let Some(pasted) = paste_tokens(&left, first) {
+                                result.push_back(pasted);
                                 right.pop_front();
                             } else {
                                 // `##` removes whitespace between adjacent tokens even when they do
@@ -1043,18 +1038,24 @@ impl<'ctx> Preprocessor<'ctx> {
                 _ => name,
             },
             Some(LocatedToken { token: Token::Punct(Punctuation::Newline), .. }) => {
-                self.report(hash_location, "expected a directive name after #");
+                if self.active() {
+                    self.report(hash_location, "expected a directive name after #");
+                }
                 self.push_token(hash_location, Token::Punct(Punctuation::Newline));
                 return;
             }
             Some(other) => {
-                self.report(other.location, "expected a directive name after #");
+                if self.active() {
+                    self.report(other.location, "expected a directive name after #");
+                }
                 self.line_tokens().for_each(drop);
                 self.push_token(hash_location, Token::Punct(Punctuation::Newline));
                 return;
             }
             None => {
-                self.report(hash_location, "unexpected EOF after #");
+                if self.active() {
+                    self.report(hash_location, "unexpected EOF after #");
+                }
                 self.push_token(hash_location, Token::Punct(Punctuation::Newline));
                 return;
             }
@@ -1108,15 +1109,19 @@ impl<'ctx> Preprocessor<'ctx> {
                     }
                     let parent = self.parent_active();
                     let already_taken = self.conditionals.last().is_some_and(|conditional| conditional.taken);
-                    let active = if parent && !already_taken {
-                        self.evaluate_condition(hash_location)
+                    if parent && !already_taken {
+                        if let Some(mut conditional) = self.conditionals.pop() {
+                            let active = self.evaluate_condition(hash_location);
+                            conditional.active = active;
+                            conditional.taken |= active;
+                            self.conditionals.push(conditional);
+                        }
                     } else {
                         self.line_tokens().for_each(drop);
-                        false
-                    };
-                    let conditional = self.conditionals.last_mut().unwrap();
-                    conditional.active = active;
-                    conditional.taken |= active;
+                        if let Some(conditional) = self.conditionals.last_mut() {
+                            conditional.active = false;
+                        }
+                    }
                 }
             }
             "else" => {
@@ -1222,8 +1227,6 @@ impl<'ctx> Preprocessor<'ctx> {
                     Ok(input) => {
                         self.inputs.push(input);
                         self.file_depth += 1;
-                        // Isolate the included file's indentation from the directive line.
-                        self.push_token(location, Token::Punct(Punctuation::Newline));
                     }
                     Err(error) => error.register(self.context),
                 }
@@ -1305,7 +1308,7 @@ impl<'ctx> Preprocessor<'ctx> {
                         variadic = true;
                         cursor += 1;
                     }
-                    Some(Token::Ident(param, _)) => {
+                    Some(Token::Ident(param, _)) if !param.contains('\\') => {
                         params.push(param.to_string());
                         cursor += 1;
                         while line.get(cursor).is_some_and(|token| is_horizontal_space(&token.token)) {
@@ -1560,8 +1563,20 @@ impl<'ctx> Preprocessor<'ctx> {
     fn evaluate_condition(&mut self, location: Location) -> bool {
         let prev = self.evaluating_condition;
         self.evaluating_condition = true;
+        let mut trailing = Vec::new();
         while let Some(token) = self.next_input() {
             if token.token == Token::Punct(Punctuation::Newline) {
+                break;
+            }
+            if token.token == Token::Punct(Punctuation::Hash) {
+                let outer = std::mem::take(&mut self.output);
+                self.directive(token.location);
+                for tok in self.output.drain(..) {
+                    if matches!(tok.token, Token::Pragma(_)) {
+                        trailing.push(tok);
+                    }
+                }
+                self.output = outer;
                 break;
             }
             self.last_input_loc = token.location;
@@ -1575,6 +1590,7 @@ impl<'ctx> Preprocessor<'ctx> {
         let result = ConditionParser::new(self, self.output.as_slices().0, location).parse()
             .map(|value| value.truthy());
         self.output.clear();
+        self.output.extend(trailing);
         match result {
             Ok(value) => value,
             Err(error) => {
@@ -1658,18 +1674,9 @@ impl Iterator for Preprocessor<'_> {
                 self.finished = true;
                 return None;
             };
-            // Object-like macros can themselves expand to a directive.
-            let expanded_hash = matches!(self.inputs.last(), Some(Input::Expansion { .. } | Input::ConstExpansion { .. }))
-                && matches!(token.token, Token::Punct(Punctuation::Hash));
-            let line_start = self.line_start || expanded_hash;
+            let line_start = self.line_start;
             self.last_input_loc = token.location;
             let directive = matches!(token.token, Token::Punct(Punctuation::Hash));
-            self.line_start = match token.token {
-                Token::DocComment(_) if line_start => true,
-                Token::Punct(Punctuation::Newline) => true,
-                Token::Punct(Punctuation::Space | Punctuation::Tab) if line_start => true,
-                _ => false,
-            };
             let emitted = self.process(token.token, token.location, false);
             if directive {
                 self.line_start = true;
@@ -1678,6 +1685,12 @@ impl Iterator for Preprocessor<'_> {
                         end.token = Token::LineJoin;
                     }
                 }
+            } else if let Some(ref tok) = emitted {
+                self.line_start = match tok.token {
+                    Token::DocComment(_) | Token::Punct(Punctuation::Space | Punctuation::Tab) => line_start,
+                    Token::Punct(Punctuation::Newline) => true,
+                    _ => false,
+                };
             }
             if let Some(tok) = emitted {
                 return Some(tok);
@@ -1762,21 +1775,50 @@ fn tokens_text(tokens: &[LocatedToken]) -> String {
     text
 }
 
-fn paste_tokens(left: &Token, right: &Token) -> Option<Token> {
-    fn text(token: &Token) -> Option<String> {
-        match token {
-            Token::Ident(name, _) => Some(name.to_string()),
-            Token::Int(number) => Some(number.to_string()),
+fn paste_tokens(left: &MacroToken, right: &MacroToken) -> Option<MacroToken> {
+    fn word_text(token: &MacroToken) -> Option<&str> {
+        match &token.0 {
+            Token::Ident(name, _) => Some(name.as_str()),
+            Token::Punct(Punctuation::In) => Some("in"),
+            Token::Punct(p)
+                if matches!(p, Punctuation::EscapedHash | Punctuation::Backslash)
+                    || token.1.as_deref().is_some_and(|raw| raw.contains('\\')) =>
+            {
+                Some(p.as_str())
+            }
             _ => None,
         }
     }
-    let joined = format!("{}{}", text(left)?, text(right)?);
-    let whitespace = matches!(right, Token::Ident(_, true));
-    if matches!(left, Token::Ident(..)) {
-        Some(Token::Ident(joined.into(), whitespace))
-    } else {
-        joined.parse::<i32>().ok().map(Token::Int)
+    if let (Token::Int(a), Token::Int(b)) = (&left.0, &right.0) {
+        return format!("{a}{b}").parse::<i32>().ok().map(|n| (Token::Int(n), None));
     }
+    let left_text = word_text(left)?;
+    let right_int;
+    let right_text = match word_text(right) {
+        Some(text) => text,
+        None => match &right.0 {
+            Token::Int(n) => {
+                right_int = n.to_string();
+                &right_int
+            }
+            _ => return None,
+        },
+    };
+    let joined = format!("{left_text}{right_text}");
+    let whitespace = matches!(right.0, Token::Ident(_, true));
+    let token = if joined == "in" {
+        Token::Punct(Punctuation::In)
+    } else if let Some(op) = crate::lexer::escaped_operator(&joined) {
+        Token::Punct(op)
+    } else {
+        Token::Ident(joined.into(), whitespace)
+    };
+    let raw = if matches!(token, Token::Punct(_)) && left.1.is_some() && right.1.is_some() {
+        Some(format!("{}{}", left.1.as_deref().unwrap(), right.1.as_deref().unwrap()))
+    } else {
+        None
+    };
+    Some((token, raw))
 }
 
 fn command_line_tokens(value: &str) -> Vec<Token> {

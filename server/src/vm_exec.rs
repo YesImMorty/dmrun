@@ -2694,10 +2694,21 @@ impl Vm {
                         self.vm_spawn_compiled(f, cp, sp.block_idx, sp.ast_block, delay);
                         if delay < 0.0 && self.frame_src_deleted(f) { break 'step Ok(true); }
                     }
-                    Op::Del(operand) => {
+                    Op::Del => {
                         let v = stack.pop().unwrap();
                         if let Value::Ref(id) = self.live(v) {
-                            if vtry!(self.delete_operand(f, cp.exprs[operand as usize], id)) { break 'step Ok(true); }
+                            let usr = f.usr.clone();
+                            vtry!(self.delete_with_usr(id, usr));
+                            if self.frame_src_deleted(f) { break 'step Ok(true); }
+                        }
+                    }
+                    Op::DelSrc => {
+                        let v = stack.pop().unwrap();
+                        if let Value::Ref(id) = self.live(v) {
+                            let placed_turf = self.is_placed_turf(id);
+                            let usr = f.usr.clone();
+                            vtry!(self.delete_with_usr(id, usr));
+                            if placed_turf || self.frame_src_deleted(f) { break 'step Ok(true); }
                         }
                     }
                     Op::Crash(has_msg) => {

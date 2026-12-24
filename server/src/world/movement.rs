@@ -194,6 +194,7 @@ impl Vm {
         let custom_bounds = pixel_move.is_some() || !self.has_default_bounds_id(id);
         // Moving to its own turf succeeds without callbacks, unlike to its own container.
         if !custom_bounds && new_is_turf && old == Some(new) {
+            self.relocate(id, Some(new));
             return Ok(Value::Num(1.0));
         }
         let old_locs = if custom_bounds && old_is_turf {

@@ -53,6 +53,7 @@ impl Parser<'_> {
                                 "to" | "as" | "var" | "if" | "for" | "while" | "do"
                                 | "switch" | "try" | "spawn" | "throw" | "else" | "catch" | "set")
                                 && !self.is_label_start_at(self.pos + 1)
+                                && !self.at_bare_sleep_at(self.pos + 1)
                         }
                         _ => false,
                     }
@@ -61,6 +62,7 @@ impl Parser<'_> {
             // or `if(1) .g()`), except before non-block statement keywords that BYOND allows.
             Token::Punct(Punctuation::TightDot) => {
                 ends || matches!(next, Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Super))
+                    || self.at_bare_sleep_at(self.pos + 1)
                     || match &next {
                         Token::Ident(name, _) if matches!(name.as_str(), "return" | "break" | "continue" | "goto") => true,
                         Token::Ident(name, _) if matches!(name.as_str(), "var" | "set") => {
@@ -77,13 +79,15 @@ impl Parser<'_> {
                                 "var" | "if" | "for" | "while" | "do" | "switch" | "try"
                                 | "spawn" | "throw" | "else" | "catch" | "set")
                                 && !self.is_label_start_at(self.pos + 1)
+                                && !self.at_bare_sleep_at(self.pos + 1)
                         }
                         _ => false,
                     }
             }
             // A colon touching a name makes a path or a label, except before non-block statement keywords.
             Token::Punct(Punctuation::LeadingColon | Punctuation::CloseColon) => {
-                ends || matches!(&next, Token::Ident(name, _) if is_leading_colon_statement_keyword(name) && name != "else")
+                ends || self.at_bare_sleep_at(self.pos + 1)
+                    || matches!(&next, Token::Ident(name, _) if is_leading_colon_statement_keyword(name) && name != "else")
             }
             _ => false,
         };
@@ -129,7 +133,7 @@ impl Parser<'_> {
                     self.parse_statement_into(statements);
                     return;
                 }
-                Token::Ident(name, _) if tight && is_leading_colon_statement_keyword(name) => {
+                Token::Ident(name, _) if tight && (is_leading_colon_statement_keyword(name) || self.at_bare_sleep_at(self.pos + 1)) => {
                     self.advance();
                     self.parse_statement_into(statements);
                     return;
@@ -155,6 +159,12 @@ impl Parser<'_> {
                             statements.push(Spanned { location, elem: Statement::Block(Box::new([])) });
                             return;
                         }
+                        self.parse_statement_into(statements);
+                        return;
+                    }
+                    if self.at_bare_sleep_at(self.pos + 1) {
+                        self.error("unexpected `:` before `sleep`");
+                        self.advance();
                         self.parse_statement_into(statements);
                         return;
                     }
@@ -219,6 +229,11 @@ impl Parser<'_> {
                         }
                         self.parse_statement_into(statements);
                         return;
+                    } else if self.at_bare_sleep_at(self.pos + 1) {
+                        self.error("unexpected `.` before `sleep`");
+                        self.advance();
+                        self.parse_statement_into(statements);
+                        return;
                     } else if self.is_label_start_at(self.pos + 1) {
                         self.error(format!("unexpected `.` before label `{name}`"));
                         self.advance();
@@ -238,7 +253,7 @@ impl Parser<'_> {
                     }
                 }
                 Token::Ident(name, _) if tight => {
-                    if matches!(name.as_str(), "return" | "break" | "continue" | "goto") {
+                    if matches!(name.as_str(), "return" | "break" | "continue" | "goto") || self.at_bare_sleep_at(self.pos + 1) {
                         self.advance();
                         self.parse_statement_into(statements);
                         return;
@@ -548,10 +563,8 @@ impl Parser<'_> {
                 self.parse_label_target(location, "break")
             };
             Statement::Break(target)
-        } else if self.at_bare_sleep() {
-            let sleep = self.take_shared_ident().unwrap();
-            let delay = self.parse_expression_inner();
-            Statement::Expr(self.body.store(&mut self.names, base_expression(location, Term::Call(sleep, Box::new([delay])))))
+        } else if self.at_bare_sleep_at(self.pos) {
+            self.parse_bare_sleep_stmt(location)
         } else if self.at_label() {
             if is_tight_colon(self.token()) { self.advance(); }
             let name = self.take_shared_ident().unwrap();
@@ -565,7 +578,16 @@ impl Parser<'_> {
             }
             self.labels.push(name.clone());
             let name = name.into();
-            let block = if self.at_punct(Punctuation::LBrace) { self.parse_block() } else if self.expression_boundary() { Box::new([]) } else { self.parse_inline_block() };
+            let block = if self.at_punct(Punctuation::LBrace) {
+                self.parse_block()
+            } else if self.expression_boundary() {
+                Box::new([])
+            } else {
+                if self.at_bare_sleep_at(self.pos) {
+                    self.error("bare `sleep` cannot follow a label on the same line");
+                }
+                self.parse_inline_block()
+            };
             Statement::Label { name, block }
         } else if self.at_ident("else") {
             self.error("`else` without a preceding `if`");
@@ -614,6 +636,54 @@ impl Parser<'_> {
         block
     }
 
+    fn checkpoint_for(&self) -> ForCheckpoint {
+        ForCheckpoint {
+            pos: self.pos,
+            member_parameter_uses: self.member_parameter_uses.len(),
+            errors: self.ctx.errors().len(),
+            had_error: self.had_error,
+            has_relative_prefabs: self.has_relative_prefabs,
+            paren_depth: self.paren_depth,
+            ternary_depth: self.ternary_depth,
+            ternary_bases: self.ternary_bases.len(),
+        }
+    }
+
+    fn restore_for(&mut self, cp: ForCheckpoint) {
+        self.pos = cp.pos;
+        self.member_parameter_uses.truncate(cp.member_parameter_uses);
+        self.had_error = cp.had_error;
+        self.has_relative_prefabs = cp.has_relative_prefabs;
+        self.paren_depth = cp.paren_depth;
+        self.ternary_depth = cp.ternary_depth;
+        self.ternary_bases.truncate(cp.ternary_bases);
+        if self.ctx.errors().len() > cp.errors {
+            let mut errs = self.ctx.take_errors();
+            errs.truncate(cp.errors);
+            for err in errs {
+                self.ctx.register_error(err);
+            }
+        }
+    }
+
+    fn at_for_3slot_continuation(&self, c_syntax: bool) -> bool {
+        self.for_slot_end(c_syntax)
+            && !self.at_punct(Punctuation::RParen)
+            && !matches!(self.next_token(), Token::Punct(Punctuation::RParen))
+    }
+
+    fn consume_for_header_end(&mut self, c_syntax: bool) -> bool {
+        if self.consume_punct(Punctuation::RParen) {
+            return true;
+        }
+        if self.for_slot_end(c_syntax) && self.next_at_punct(Punctuation::RParen) {
+            self.advance();
+            self.advance();
+            return true;
+        }
+        false
+    }
+
     fn parse_for(&mut self) -> Statement {
         let c_syntax = self.for_syntax() == SyntaxMode::C;
         self.expect_punct(Punctuation::LParen, "`(` after for");
@@ -621,12 +691,12 @@ impl Parser<'_> {
             return Statement::ForInfinite { block: self.parse_block() };
         }
 
-        let saved = self.pos;
+        let saved = self.checkpoint_for();
         let indexed = matches!(self.next_token(), Token::Punct(Punctuation::LBracket)) && !self.at_ident("var");
         if !self.for_slot_end(c_syntax) && !indexed && matches!(self.token(), Token::Ident(_, _)) {
             let var_loc = self.location();
             let (var_type, name) = self.parse_loop_variable();
-            if self.consume_punct(Punctuation::RParen) {
+            if self.consume_for_header_end(c_syntax) {
                 if var_type.is_none() {
                     self.record_member_parameter_use(&name, var_loc);
                 }
@@ -642,20 +712,20 @@ impl Parser<'_> {
             if self.consume_punct(Punctuation::Assign) {
                 let assigned = self.parse_expression_inner();
                 if let Expression::BinaryOp { op: BinaryOp::To, lhs: start, rhs: end } = assigned {
+                    let step = if self.consume_ident("step") { Some(self.parse_expression_inner()) } else { None };
+                    if !self.at_for_3slot_continuation(c_syntax) {
+                        if var_type.is_none() {
+                            self.record_member_parameter_use(&name, var_loc);
+                        }
+                        return self.parse_for_range(c_syntax, var_type, &name, *start, *end, step, None);
+                    }
+                }
+            } else if self.at_punct(Punctuation::In) || self.at_ident("as") {
+                let input_type = if self.at_ident("as") { Some(self.parse_as_input_type()) } else { None };
+                if self.consume_for_header_end(c_syntax) {
                     if var_type.is_none() {
                         self.record_member_parameter_use(&name, var_loc);
                     }
-                    return self.parse_for_range(var_type, &name, *start, *end, None);
-                }
-            } else if self.at_punct(Punctuation::In) || self.at_ident("as") {
-                if var_type.is_none() {
-                    self.record_member_parameter_use(&name, var_loc);
-                }
-                let input_type = if self.at_ident("as") { Some(self.parse_as_input_type()) } else { None };
-                if !self.at_punct(Punctuation::RParen) {
-                    self.expect_punct(Punctuation::In, "`in` in for loop");
-                }
-                if self.consume_punct(Punctuation::RParen) {
                     return Statement::ForList(Box::new(ForListStatement {
                         var_type,
                         name: self.names.intern(&name),
@@ -665,52 +735,67 @@ impl Parser<'_> {
                         reset: Box::new([]),
                     }));
                 }
-                let value = self.parse_expression_inner();
-                if let Expression::BinaryOp { op: BinaryOp::To, lhs: start, rhs: end } = value {
-                    return self.parse_for_range(var_type, &name, *start, *end, None);
-                }
-                self.end_for_header(c_syntax, "`)` after for loop");
-                return Statement::ForList(Box::new(ForListStatement {
-                    var_type,
-                    name: self.names.intern(&name),
-                    input_type,
-                    in_list: Some(value),
-                    block: self.parse_block(),
-                    reset: Box::new([]),
-                }));
-            } else if self.consume_punct(Punctuation::Comma) {
-                let start = self.pos;
-                if let Some((value, val_loc)) = self.take_ident() {
-                    if self.consume_punct(Punctuation::In) {
+                if self.consume_punct(Punctuation::In) && !self.at_punct(Punctuation::RParen) {
+                    let value = self.parse_expression_inner();
+                    if let Expression::BinaryOp { op: BinaryOp::To, lhs: start, rhs: end } = value {
+                        let step = if self.consume_ident("step") { Some(self.parse_expression_inner()) } else { None };
+                        if !self.at_for_3slot_continuation(c_syntax) {
+                            if var_type.is_none() {
+                                self.record_member_parameter_use(&name, var_loc);
+                            }
+                            return self.parse_for_range(c_syntax, var_type, &name, *start, *end, step, None);
+                        }
+                    } else if !self.at_for_3slot_continuation(c_syntax) {
                         if var_type.is_none() {
                             self.record_member_parameter_use(&name, var_loc);
                         }
-                        self.record_member_parameter_use(&value, val_loc);
-                        let in_list = if self.at_punct(Punctuation::RParen) { None } else { Some(self.parse_expression_inner()) };
-                        self.end_for_header(c_syntax, "`)` after key/value loop");
-                        return Statement::ForKeyValue(Box::new(ForKeyValueStatement {
+                        self.end_for_header(c_syntax, "`)` after for loop");
+                        return Statement::ForList(Box::new(ForListStatement {
                             var_type,
-                            key: self.names.intern(&name),
-                            value: value.into(),
-                            in_list,
+                            name: self.names.intern(&name),
+                            input_type,
+                            in_list: Some(value),
                             block: self.parse_block(),
                             reset: Box::new([]),
                         }));
                     }
                 }
-                if var_type.is_some() && !c_syntax {
-                    self.pos = start;
-                    if let Some(statement) = self.parse_for_value_target(var_type, &name, None) { return statement; }
+            } else if self.consume_punct(Punctuation::Comma) {
+                let start = self.checkpoint_for();
+                if let Some((value, val_loc)) = self.take_ident() {
+                    if self.consume_punct(Punctuation::In) && !self.at_punct(Punctuation::RParen) {
+                        let in_list = Some(self.parse_expression_inner());
+                        if !self.at_for_3slot_continuation(c_syntax) {
+                            if var_type.is_none() {
+                                self.record_member_parameter_use(&name, var_loc);
+                            }
+                            self.record_member_parameter_use(&value, val_loc);
+                            self.end_for_header(c_syntax, "`)` after key/value loop");
+                            return Statement::ForKeyValue(Box::new(ForKeyValueStatement {
+                                var_type,
+                                key: self.names.intern(&name),
+                                value: value.into(),
+                                in_list,
+                                block: self.parse_block(),
+                                reset: Box::new([]),
+                            }));
+                        }
+                    }
+                }
+                if var_type.is_some() {
+                    self.restore_for(start);
+                    if let Some(statement) = self.parse_for_value_target(c_syntax, var_type, &name, None) { return statement; }
                 }
             }
         }
 
-        self.pos = saved;
+        self.restore_for(saved.clone());
         if let Some(statement) = self.parse_for_target(c_syntax) { return statement; }
 
         // Not a range/list loop: rewind and parse the three-slot form.
-        self.pos = saved;
+        self.restore_for(saved);
         let init_braced = self.at_punct(Punctuation::LBrace);
+        let mut init_is_in = false;
         let init = if self.for_slot_end(c_syntax) {
             None
         } else if self.consume_ident("var") {
@@ -727,9 +812,12 @@ impl Parser<'_> {
             self.parse_for_slot_block()
         } else if c_syntax {
             let expr = self.parse_comma_expression();
+            init_is_in = matches!(expr, Expression::BinaryOp { op: BinaryOp::In, .. });
             Some(Box::new(Statement::Expr(self.body.store(&mut self.names, expr))))
         } else {
-            Some(Box::new(Statement::Expr(self.stored_expression())))
+            let expr = self.parse_expression_inner();
+            init_is_in = matches!(expr, Expression::BinaryOp { op: BinaryOp::In, .. });
+            Some(Box::new(Statement::Expr(self.body.store(&mut self.names, expr))))
         };
         if init_braced || !self.at_punct(Punctuation::RParen) {
             self.consume_for_separator(c_syntax);
@@ -743,7 +831,9 @@ impl Parser<'_> {
         } else {
             Some(Box::new(self.parse_expression_inner()))
         };
+        let mut had_second_separator = false;
         if !self.at_punct(Punctuation::RParen) {
+            had_second_separator = true;
             self.consume_for_separator(c_syntax);
         }
         let inc = if self.at_punct(Punctuation::RParen) {
@@ -756,6 +846,9 @@ impl Parser<'_> {
         } else {
             Some(Box::new(Statement::Expr(self.stored_expression())))
         };
+        if init_is_in && !had_second_separator && test.is_none() && inc.is_none() {
+            self.error("invalid for-loop target");
+        }
         self.expect_punct(Punctuation::RParen, "`)` after for loop");
         let block = self.parse_block();
         if init.is_none() && test.is_none() && inc.is_none() {
@@ -768,21 +861,33 @@ impl Parser<'_> {
     /// The loop variable can be anything that can be assigned to: `.`, `H.idx`, `L[i]`.
     fn parse_for_target(&mut self, c_syntax: bool) -> Option<Statement> {
         let target = self.parse_assignable()?;
-        if self.consume_punct(Punctuation::Comma) {
-            return self.parse_for_value_target(Some(VarType::default()), LOOP_KEY, Some(target));
+        if self.at_punct(Punctuation::Comma) && !self.next_at_punct(Punctuation::RParen) {
+            self.advance();
+            return self.parse_for_value_target(c_syntax, Some(VarType::default()), LOOP_KEY, Some(target));
         }
-        if self.consume_punct(Punctuation::RParen) {
-            return Some(self.for_target_list(target, None, None));
-        }
+        let errors_before_as = self.ctx.errors().len();
         let input_type = if self.at_ident("as") { Some(self.parse_as_input_type()) } else { None };
+        if input_type.is_some() && self.ctx.errors().len() > errors_before_as {
+            while !self.at_punct(Punctuation::RParen) && !matches!(self.token(), Token::Eof) {
+                self.advance();
+            }
+            self.consume_punct(Punctuation::RParen);
+            return Some(self.for_target_list(target, input_type, None));
+        }
+        if self.consume_for_header_end(c_syntax) {
+            return Some(self.for_target_list(target, input_type, None));
+        }
         let assigned = input_type.is_none() && self.consume_punct(Punctuation::Assign);
         if !assigned && !self.consume_punct(Punctuation::In) || self.at_punct(Punctuation::RParen) { return None; }
         match self.parse_expression_inner() {
             Expression::BinaryOp { op: BinaryOp::To, lhs: start, rhs: end } => {
-                Some(self.parse_for_range(Some(VarType::default()), LOOP_VALUE, *start, *end, Some(target)))
+                let step = if self.consume_ident("step") { Some(self.parse_expression_inner()) } else { None };
+                if self.at_for_3slot_continuation(c_syntax) { return None; }
+                Some(self.parse_for_range(c_syntax, Some(VarType::default()), LOOP_VALUE, *start, *end, step, Some(target)))
             }
             _ if assigned => None,
             list => {
+                if self.at_for_3slot_continuation(c_syntax) { return None; }
                 self.end_for_header(c_syntax, "`)` after for loop");
                 Some(self.for_target_list(target, input_type, Some(list)))
             }
@@ -800,13 +905,19 @@ impl Parser<'_> {
         }))
     }
 
-    fn parse_for_value_target(&mut self, var_type: Option<VarType>, key: &str, key_target: Option<Expression>) -> Option<Statement> {
+    fn parse_for_value_target(&mut self, c_syntax: bool, var_type: Option<VarType>, key: &str, key_target: Option<Expression>) -> Option<Statement> {
         let value = self.parse_assignable()?;
         if !self.consume_punct(Punctuation::In) || self.at_punct(Punctuation::RParen) { return None; }
         let in_list = Some(self.parse_expression_inner());
-        self.end_for_header(false, "`)` after key/value loop");
+        if self.at_for_3slot_continuation(c_syntax) { return None; }
+        self.end_for_header(c_syntax, "`)` after key/value loop");
         let mut targets = vec![(value, LOOP_VALUE)];
-        targets.extend(key_target.map(|target| (target, LOOP_KEY)));
+        if let Some(target) = key_target {
+            targets.push((target, LOOP_KEY));
+        } else {
+            let key_expr = base_expression(self.location(), Term::Ident(self.names.intern(key)));
+            targets.push((key_expr, LOOP_KEY));
+        }
         let reset = targets.iter().map(|(target, _)| assign_expression(target.clone(), Term::Null)).collect();
         Some(Statement::ForKeyValue(Box::new(ForKeyValueStatement {
             var_type,
@@ -819,16 +930,29 @@ impl Parser<'_> {
     }
 
     fn parse_assignable(&mut self) -> Option<Expression> {
-        if self.at_ident("var") || !matches!(self.token(), Token::Ident(_, _) | Token::Punct(Punctuation::Dot | Punctuation::LParen | Punctuation::Slash)) {
+        if self.at_ident("var")
+            || !matches!(
+                self.token(),
+                Token::Ident(_, _)
+                    | Token::Punct(
+                        Punctuation::Dot
+                            | Punctuation::TightDot
+                            | Punctuation::LParen
+                            | Punctuation::Slash
+                            | Punctuation::Scope
+                            | Punctuation::Mul
+                            | Punctuation::Super
+                    )
+            )
+        {
             return None;
         }
         let expr = self.parse_prefix_expression();
         is_assignable(&expr).then_some(expr)
     }
 
-    fn parse_for_range(&mut self, var_type: Option<VarType>, name: &str, start: Expression, end: Expression, target: Option<Expression>) -> Statement {
-        let step = if self.consume_ident("step") { Some(self.parse_expression_inner()) } else { None };
-        self.end_for_header(false, "`)` after for range");
+    fn parse_for_range(&mut self, c_syntax: bool, var_type: Option<VarType>, name: &str, start: Expression, end: Expression, step: Option<Expression>, target: Option<Expression>) -> Statement {
+        self.end_for_header(c_syntax, "`)` after for range");
         Statement::ForRange(Box::new(ForRangeStatement {
             var_type,
             name: self.names.intern(name),
@@ -907,7 +1031,12 @@ impl Parser<'_> {
                     self.advance();
                     return Spanned { location, elem: Statement::Block(Box::new([])) };
                 }
-                Token::Ident(name, _) if tight && is_leading_colon_statement_keyword(name) && name != "else" => {
+                Token::Ident(name, _) if tight && (is_leading_colon_statement_keyword(name) && name != "else" || self.at_bare_sleep_at(self.pos + 1)) => {
+                    self.advance();
+                    return self.parse_for_slot_statement();
+                }
+                Token::Ident(_, _) if !tight && self.at_bare_sleep_at(self.pos + 1) => {
+                    self.error("unexpected `:` before `sleep` in a for-loop slot");
                     self.advance();
                     return self.parse_for_slot_statement();
                 }
@@ -917,6 +1046,17 @@ impl Parser<'_> {
                     return Spanned { location, elem: Statement::Block(Box::new([])) };
                 }
                 _ => {}
+            }
+        } else if is_dot(self.token()) {
+            self.tokens.ensure(self.pos + 3);
+            let tight = is_tight_dot(self.token());
+            if tight && self.at_bare_sleep_at(self.pos + 1) {
+                self.advance();
+                return self.parse_for_slot_statement();
+            } else if !tight && self.at_bare_sleep_at(self.pos + 1) {
+                self.error("unexpected `.` before `sleep` in a for-loop slot");
+                self.advance();
+                return self.parse_for_slot_statement();
             }
         }
         let statement = if self.at_ident("var") {
@@ -986,6 +1126,8 @@ impl Parser<'_> {
                 self.parse_label_target(location, "break")
             };
             Statement::Break(target)
+        } else if self.at_bare_sleep_at(self.pos) {
+            self.parse_bare_sleep_stmt(location)
         } else if self.at_label() {
             if is_tight_colon(self.token()) { self.advance(); }
             let name = self.take_shared_ident().unwrap();
@@ -998,6 +1140,9 @@ impl Parser<'_> {
                 self.error("block statement is not allowed in a for-loop slot");
                 Box::new([])
             } else {
+                if self.at_bare_sleep_at(self.pos) {
+                    self.error("bare `sleep` cannot follow a label on the same line");
+                }
                 Box::new([self.parse_for_slot_statement()])
             };
             Statement::Label { name, block }
@@ -1182,14 +1327,64 @@ impl Parser<'_> {
         }
     }
 
-    /// `sleep 5`. A variable may also be named `sleep`, so `sleep = 5` and `sleep.x` are not that.
-    fn at_bare_sleep(&mut self) -> bool {
-        self.tokens.ensure(self.pos + 2);
-        self.at_ident("sleep") && match self.next_token() {
-            Token::Int(_) | Token::Float(_) | Token::Ident(..) | Token::String(_) | Token::InterpStringBegin(_) | Token::Punct(Punctuation::Sub) => true,
-            Token::Punct(Punctuation::Dot) => !matches!(self.tokens.get(self.pos + 2).map(|t| &t.token), Some(Token::Ident(..))),
+    /// `sleep 5` or bare `sleep`. A variable may also be named `sleep`, so
+    /// `sleep = 5`, `sleep.x`, `sleep/*hi*/.x`, `sleep - x`, `sleep as num`,
+    /// and `sleep to 5` are expressions on that variable instead.
+    fn at_bare_sleep_at(&mut self, pos: usize) -> bool {
+        self.tokens.ensure(pos + 3);
+        let Some(Token::Ident(name, had_ws)) = self.tokens.get(pos).map(|t| &t.token) else {
+            return false;
+        };
+        if name != "sleep" {
+            return false;
+        }
+        let had_ws = *had_ws;
+        let Some(next) = self.tokens.get(pos + 1) else {
+            return true;
+        };
+        match &next.token {
+            Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace) => true,
+            Token::Int(_) | Token::Float(_) | Token::String(_) | Token::InterpStringBegin(_) => true,
+            Token::Ident(next_name, _) => {
+                if matches!(next_name.as_str(), "to" | "as") {
+                    matches!(
+                        self.tokens.get(pos + 2).map(|t| &t.token),
+                        Some(Token::Punct(Punctuation::LParen))
+                    )
+                } else {
+                    true
+                }
+            }
+            Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Super) => had_ws,
+            Token::Punct(Punctuation::Sub) => {
+                let sub_loc = next.location;
+                self.tokens.get(pos + 2).is_some_and(|tok2| {
+                    matches!(tok2.token, Token::Int(_) | Token::Float(_))
+                        && (tok2.location == sub_loc
+                            || (tok2.location.file == sub_loc.file
+                                && tok2.location.line == sub_loc.line
+                                && tok2.location.column == sub_loc.column.saturating_add(1)))
+                })
+            }
             _ => false,
         }
+    }
+
+    fn parse_bare_sleep_stmt(&mut self, location: Location) -> Statement {
+        let sleep = self.take_shared_ident().unwrap();
+        if matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
+            return Statement::Expr(
+                self.body.store(&mut self.names, base_expression(location, Term::Call(sleep, Box::new([])))),
+            );
+        }
+        let delay = self.parse_expression_inner();
+        if matches!(delay.as_term(), Some(Term::Call(name, _)) if name == "arglist") {
+            self.error("arglist() or named arguments cannot be used here");
+        }
+        let wrapped = base_expression(location, Term::Expr(Box::new(delay)));
+        Statement::Expr(
+            self.body.store(&mut self.names, base_expression(location, Term::Call(sleep, Box::new([wrapped])))),
+        )
     }
 
     fn parse_label_target(&mut self, location: Location, keyword: &str) -> Option<Ident> {
@@ -1251,7 +1446,7 @@ impl Parser<'_> {
         let Some(Token::Ident(name, had_ws)) = self.tokens.get(pos).map(|t| &t.token) else {
             return false;
         };
-        if matches!(name.as_str(), "else" | "catch") || is_statement_keyword(name) {
+        if matches!(name.as_str(), "else" | "catch" | "sleep") || is_statement_keyword(name) {
             return false;
         }
         match self.tokens.get(pos + 1).map(|t| &t.token) {
@@ -1559,10 +1754,25 @@ fn rewrite_c_switch_breaks(stmts: &mut [Spanned<Statement>], switch_label: &str)
     }
 }
 
+#[derive(Clone)]
+struct ForCheckpoint {
+    pos: usize,
+    member_parameter_uses: usize,
+    errors: usize,
+    had_error: bool,
+    has_relative_prefabs: bool,
+    paren_depth: usize,
+    ternary_depth: usize,
+    ternary_bases: usize,
+}
+
 fn is_assignable(expr: &Expression) -> bool {
     let Expression::Base { term, follow } = expr else { return false };
     match (follow.last(), &term.elem) {
-        (Some(last), _) => matches!(last.elem, Follow::Field(..) | Follow::StaticField(_) | Follow::Index(..)),
+        (Some(last), _) => matches!(
+            last.elem,
+            Follow::Field(..) | Follow::StaticField(_) | Follow::Index(..) | Follow::Unary(UnaryOp::Dereference)
+        ),
         (None, Term::Expr(inner)) => is_assignable(inner),
         (None, term) => matches!(term, Term::Ident(_) | Term::GlobalIdent(_)),
     }

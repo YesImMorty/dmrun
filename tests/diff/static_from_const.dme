@@ -1,6 +1,43 @@
 // A static initializer has no src, but it can use the constants of its type.
 #define CAP lim
-/var/order = "global"
+var/INIT_LOG = ""
+/proc/rec(tag, val)
+	INIT_LOG += "[tag]=[val];"
+	return val
+
+// Global shadow cycle: /var/X reads /datum/cyc::S, which reads /datum/cyc's own var/const/X.
+/var/X = rec("global_X", /datum/cyc::S)
+/datum/cyc
+	var/const/X = "own"
+	var/static/S = rec("cyc_S", X)
+
+// Global shadow init order: /datum/shadow_ord::s must not defer after later global /var/order.
+/datum/shadow_ord
+	var/const/order = "own"
+	var/static/s = rec("shadow_s", order)
+	var/static/t = rec("shadow_t", global.order)
+/var/order = rec("global_order", "global")
+
+// Early proc reader seeing later statics initialized from type/global/proc-local consts.
+/proc/early_reader()
+	var/datum/late_cs/L = new
+	return "[/datum/late_cs::S1]|[/datum/late_cs::S2]|[/datum/late_cs::S3]|[/datum/late_cs::S4]|[L.get_p1()]|[L.get_p2()]"
+/var/EARLY = rec("EARLY", early_reader())
+/datum/late_cs
+	var/const/C = 80
+	var/static/S1 = C
+	var/static/S2 = C + 5
+	var/static/S3 = LATE_GCONST + C
+	var/static/S4 = -C
+	proc/get_p1()
+		var/static/p1 = C
+		return p1
+	proc/get_p2()
+		var/const/LC = 77
+		var/static/p2 = LC
+		return p2
+/var/const/LATE_GCONST = 100
+
 /datum/foo
 	var/const/lim = 80
 	var/const/label = "cap"
@@ -22,12 +59,80 @@
 		var/static/z = lim - 1
 		return z
 /datum/foo/proc/child_proc()
+
 /datum/shadow
 	var/const/order = "own"
 	var/static/s = order
 	var/static/t = global.order
+
+// new CONST() (Term::NewMiniExpr), proc-local var/const shadowing, and bracket-sized static arrays.
+/datum/bar
+	var/val = 123
+
+/datum/maker
+	var/const/P = /datum/bar
+	var/const/datum/bar/T = /datum/bar
+	var/static/datum/bar/B1 = new P()
+	var/static/datum/bar/B2 = new T()
+	var/const/N = 4
+	var/static/arr[N]
+	var/static/grid[N][2]
+
+/datum/procconst
+	var/const/lim = 80
+	var/const/BASE = 100
+	proc/go()
+		var/const/lim = 5
+		var/static/x = lim
+		return x
+	proc/go_chain()
+		var/const/a = BASE + 5
+		var/const/b = a * 2
+		var/static/s = b
+		return s
+	proc/go_block()
+		var/out = ""
+		if(1)
+			var/const/lim = 33
+			var/static/b = lim
+			out += "[b]"
+		if(1)
+			var/static/c = lim
+			out += "/[c]"
+		return out
+	proc/go_nested()
+		var/const/lim = 44
+		if(1)
+			var/static/x = lim
+			return x
+	proc/go_new()
+		var/const/Q = /datum/bar
+		var/static/datum/bar/LB = new Q()
+		return LB.val
+	proc/go_bracket()
+		var/const/N = 3
+		var/static/a[N]
+		return a.len
+	proc/go_after()
+		var/static/x = lim
+		var/const/lim = 9
+		return "[x]/[lim]"
+
+/proc/global_procconst()
+	var/const/lim = 777
+	var/static/x = lim + 1
+	return x
+
+/datum/sc
+	var/static/const/a = 41
+	var/const/static/b = 42
+	var/static/c = a + b
+
 /world/New()
 	..()
+	world.log << "INIT=[INIT_LOG]"
+	world.log << "cyc: [X] [/datum/cyc::S]"
+	world.log << "early: [EARLY]"
 	var/datum/foo/F = new
 	world.log << "[F.plain] [F.sum] [F.text]"
 	world.log << "[F.L.len] [F.L[1]] [F.L[2]] [F.L["k"]]"
@@ -37,4 +142,10 @@
 	world.log << "[C.inherited] [C.nested[1][1]] [C.child_proc()] [C.go(0)]"
 	var/datum/shadow/S = new
 	world.log << "[S.s] [S.t]"
+	var/datum/maker/M = new
+	world.log << "maker: [M.B1.val] [M.B2.val] [M.arr.len] [M.grid.len]x[M.grid[1].len]"
+	var/datum/procconst/PC = new
+	world.log << "procconst: [PC.go()] [PC.go_chain()] [PC.go_block()] [PC.go_nested()] [PC.go_new()] [PC.go_bracket()] [PC.go_after()] [global_procconst()]"
+	var/datum/sc/SC = new
+	world.log << "sc: [SC.a] [SC.b] [SC.c]"
 	del world

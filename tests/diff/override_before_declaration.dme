@@ -1,8 +1,23 @@
+// Global override before any /proc/ header in the file.
+/g_very_first()
+	world.log << "gvf_ov: [__PROC__] [callee.proc] [__PROC__ == /proc/g_very_first] [__PROC__ == /g_very_first]"
+	return "ov([..()])"
+/proc/g_very_first()
+	set name = "GVFName"
+	set desc = "GVFDesc"
+	world.log << "gvf_decl: [__PROC__] [callee.proc] [__PROC__ == /proc/g_very_first] [__PROC__ == /g_very_first]"
+	return "decl([..()])"
+
 /datum/a/f()
+	world.log << "a_o1: [__PROC__] [callee.proc] [__PROC__ == /datum/a/f] [__PROC__ == /datum/a/proc/f] [__PROC__ == /datum/a::f()]"
 	return "o1([..()])"
 /datum/a/proc/f()
+	set name = "ADecl"
+	world.log << "a_decl: [__PROC__] [callee.proc] [__PROC__ == /datum/a/f] [__PROC__ == /datum/a/proc/f] [__PROC__ == /datum/a::f()]"
 	return "decl([..()])"
 /datum/a/f()
+	set desc = "AO2Desc"
+	world.log << "a_o2: [__PROC__] [callee.proc] [__PROC__ == /datum/a/f] [__PROC__ == /datum/a/proc/f] [__PROC__ == /datum/a::f()]"
 	return "o2([..()])"
 /datum/a/b/f()
 	return "b([..()])"
@@ -22,10 +37,92 @@
 	proc/f(x, y = 4)
 		return "declared [x] [y]"
 
+/datum/block2
+	proc/other()
+	f(x)
+		return "override [x]"
+	proc/f(x, y = 4)
+		return "declared [x] [y]"
+
 /datum/empty/f()
 	return "override"
 /datum/empty/proc/f()
 
+// Declaration-group ordering: /proc and /verb groups sit where first opened.
+/datum/hyp1/proc/other()
+/datum/hyp1/f()
+	world.log << "hyp1_o1: [__PROC__] [__PROC__ == /datum/hyp1/f] [__PROC__ == /datum/hyp1/proc/f] [__PROC__ == /datum/hyp1::f()]"
+	return "o1([..()])"
+/datum/hyp1/proc/f()
+	world.log << "hyp1_d: [__PROC__] [__PROC__ == /datum/hyp1/f] [__PROC__ == /datum/hyp1/proc/f] [__PROC__ == /datum/hyp1::f()]"
+	return "decl([..()])"
+
+/datum/hyp2/f()
+	return "o1([..()])"
+/datum/hyp2/proc/other()
+/datum/hyp2/f()
+	return "o2([..()])"
+/datum/hyp2/proc/f()
+	return "decl([..()])"
+
+/datum/ord/f()
+	return "o1([..()])"
+/datum/ord/f()
+	return "o2([..()])"
+/datum/ord/proc/other()
+/datum/ord/f()
+	return "o3([..()])"
+/datum/ord/proc/f()
+	return "decl([..()])"
+/datum/ord/f()
+	return "o4([..()])"
+
+/datum/hyp6/proc
+/datum/hyp6/f()
+	return "o1([..()])"
+/datum/hyp6/proc/f()
+	return "decl([..()])"
+
+/datum/hyp7/verb/other()
+/datum/hyp7/v()
+	return "o1([..()])"
+/datum/hyp7/verb/v()
+	return "decl([..()])"
+
+/datum/hyp8/proc/other()
+/datum/hyp8/v()
+	return "o1([..()])"
+/datum/hyp8/verb/v()
+	return "decl([..()])"
+
+// Relative .helper resolves inside /datum/r/proc/f() even when /datum/r/f() comes first.
+/datum/r/f()
+	return "o1([..()])"
+/datum/r/proc/f()
+	return "decl:[.helper]:[..()]"
+/datum/r/proc/helper()
+
+// Static initialization order follows the same lexical declaration-tree order.
+var/ST_LOG = ""
+/proc/st_rec(tag)
+	ST_LOG += "[tag];"
+	return tag
+
+/datum/st
+	f()
+		var/static/a = st_rec("o1")
+		return a
+	proc/other()
+		var/static/b = st_rec("other")
+		return b
+	f()
+		var/static/c = st_rec("o2")
+		return c
+	proc/f()
+		var/static/d = st_rec("decl")
+		return d
+
+// Global procs and verbs: direct call always runs decl; call(/name) runs first override.
 /proc/declared_first()
 	return "declared"
 /declared_first()
@@ -43,21 +140,58 @@
 /declared_between()
 	return "o2"
 
+/gv_before()
+	return "gv_ov"
+/verb/gv_before()
+	return "gv_decl"
+
 /world/New()
 	..()
 	var/datum/a/A = new
 	world.log << A.f()
+	world.log << "a_calls: d=[call(A, /datum/a/proc/f)()] o=[call(A, /datum/a/f)()] sc=[call(A, /datum/a::f())()]"
+	world.log << "a_eq: [/datum/a/f == /datum/a/proc/f] [/datum/a/f == /datum/a::f()] [/datum/a/proc/f == /datum/a::f()]"
+	var/ad = /datum/a/proc/f
+	var/ao = /datum/a/f
+	var/as_ = /datum/a::f()
+	world.log << "a_meta: d=[ad:name]|[ad:desc] o=[ao:name]|[ao:desc] s=[as_:name]|[as_:desc]"
 	A = new /datum/a/b
 	world.log << A.f()
 	var/datum/last/L = new
 	world.log << L.f()
+	world.log << "last_paths: [/datum/last/proc/f] [/datum/last/f] [/datum/last::f()] [/datum/last/proc/f == /datum/last::f()] [/datum/last/proc/f == /datum/last/f]"
+	world.log << "last_calls: d=[call(L, /datum/last/proc/f)()] o=[call(L, /datum/last/f)()]"
+	var/list/lprocs = typesof(/datum/last/proc)
+	world.log << "last_typesof: [lprocs.len] [lprocs[1]] [lprocs[1] == /datum/last/proc/f] [call(L, lprocs[1])()]"
 	L = new /datum/last/child
 	world.log << L.f()
 	var/datum/block/B = new
 	world.log << B.f(1)
+	var/datum/block2/B2 = new
+	world.log << B2.f(1)
 	var/datum/empty/E = new
 	world.log << "empty: [isnull(E.f())]"
-	world.log << declared_first()
-	world.log << declared_last()
-	world.log << declared_between()
+	var/datum/hyp1/H1 = new
+	world.log << "hyp1: [H1.f()] d=[call(H1, /datum/hyp1/proc/f)()] o=[call(H1, /datum/hyp1/f)()] eq=[/datum/hyp1/f == /datum/hyp1::f()]"
+	var/datum/hyp2/H2 = new
+	world.log << "hyp2: [H2.f()]"
+	var/datum/ord/O = new
+	world.log << "ord: [O.f()]"
+	var/datum/hyp6/H6 = new
+	world.log << "hyp6: [H6.f()]"
+	var/datum/hyp7/H7 = new
+	world.log << "hyp7: [H7.v()]"
+	var/datum/hyp8/H8 = new
+	world.log << "hyp8: [H8.v()]"
+	var/datum/r/R = new
+	world.log << "rel: [R.f()]"
+	world.log << "st_log: [ST_LOG]"
+	world.log << "gvf: dir=[g_very_first()] d=[call(/proc/g_very_first)()] o=[call(/g_very_first)()] paths=[/proc/g_very_first]|[/g_very_first] eq=[/proc/g_very_first == /g_very_first]"
+	var/g1 = /proc/g_very_first
+	var/g2 = /g_very_first
+	world.log << "gvf_meta: [g1:name]|[g1:desc] / [g2:name]|[g2:desc]"
+	world.log << "df: [declared_first()] [call(/proc/declared_first)()] [call(/declared_first)()]"
+	world.log << "dl: [declared_last()] [call(/proc/declared_last)()] [call(/declared_last)()]"
+	world.log << "db: [declared_between()] [call(/proc/declared_between)()] [call(/declared_between)()]"
+	world.log << "gv: [/verb/gv_before]|[/gv_before] eq=[/verb/gv_before == /gv_before] d=[call(/verb/gv_before)()] o=[call(/gv_before)()]"
 	del world

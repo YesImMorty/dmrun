@@ -349,14 +349,12 @@ impl Vm {
             Statement::ForKeyValue(kv) => {
                 let key_sym = self.intern(kv.key.as_str());
                 let val_sym = self.intern(kv.value.as_str());
+                let deferred_key = kv.var_type.is_some() && kv.value == LOOP_VALUE && kv.key != LOOP_KEY;
+                let loop_key_sym = deferred_key.then(|| self.intern(LOOP_KEY));
                 let filter = if kv.key == LOOP_KEY {
                     self.reset_decl_type(f, &kv.reset)
                 } else if let Some(vt) = &kv.var_type {
-                    let t = self.tree_path_type(&vt.type_path);
-                    if let Some(t) = t {
-                        f.local_types.insert(key_sym, t);
-                    }
-                    t
+                    self.tree_path_type(&vt.type_path)
                 } else {
                     self.ident_decl_type(f, kv.key.as_str())
                 };
@@ -379,6 +377,16 @@ impl Vm {
                     }
                     _ => Vec::new(),
                 };
+                if kv.var_type.is_some() && kv.key != LOOP_KEY {
+                    if let Some(t) = filter {
+                        f.local_types.insert(key_sym, t);
+                    }
+                }
+                if deferred_key {
+                    if let Some(old) = f.locals.insert(key_sym, Value::Null) {
+                        self.gc_release(&old);
+                    }
+                }
                 let roots = crate::gc::TemporaryRoots::new(self);
                 for (key, value) in &pairs {
                     self.gc_push_root(key.clone());
@@ -396,8 +404,9 @@ impl Vm {
                             self.write(f, kp, k)?;
                             self.write(f, vp, v)?;
                         } else {
+                            let key_dst = loop_key_sym.unwrap_or(key_sym);
                             self.gc_retain(&k);
-                            if let Some(old) = f.locals.insert(key_sym, k) {
+                            if let Some(old) = f.locals.insert(key_dst, k) {
                                 self.gc_release(&old);
                             }
                             self.gc_retain(&v);
@@ -582,9 +591,8 @@ impl Vm {
             Statement::Block(block) => return self.exec_block(f, block),
             Statement::Goto(label) => return Ok(Flow::Goto(label.as_str())),
             Statement::Del(e) => {
-                if let Value::Ref(id) = self.eval(f, e)? {
-                    if self.delete_operand(f, e, id)? || self.frame_src_deleted(f) { return Ok(Flow::Return); }
-                }
+                let v = self.eval(f, e)?;
+                if self.delete_operand(f, e, v)? || self.frame_src_deleted(f) { return Ok(Flow::Return); }
             }
             Statement::Crash(e) => {
                 let msg = match e {
@@ -624,6 +632,7 @@ impl Vm {
             }
             None => Value::Null,
         };
+        f.statics.remove(&name_sym);
         self.gc_retain(&val);
         if let Some(old) = f.locals.insert(name_sym, val) {
             self.gc_release(&old);
