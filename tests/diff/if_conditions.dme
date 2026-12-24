@@ -1,0 +1,42 @@
+// The built-in constants are macros, and conditions take long hex numbers and stray semicolons.
+#define SHOW(x) #x
+/world/New()
+#if NORTH == 1 && SOUTHEAST == 6 && FLOAT_LAYER == -1
+	world.log << "constants"
+#endif
+#if FLOAT_PLANE < -32766 && SOUND_UPDATE == 16 && !BLEND_DEFAULT
+	world.log << "more constants"
+#endif
+#if defined(NORTH) && defined(MALE) && defined(BLEND_ADD) && defined(TRUE) && !defined(NONE)
+	world.log << "defined"
+#endif
+#ifndef MOB_LAYER
+	world.log << "no layer"
+#endif
+#ifdef DM_VERSION
+	world.log << "version is defined"
+#elif DM_VERSION >= 516;
+	world.log << "version has a value but is not defined"
+#endif
+#undef EAST
+#ifdef EAST
+	world.log << "east"
+#else
+	var/EAST = 40
+	world.log << "own east [EAST]"
+#endif
+#define WEST 80
+	world.log << "[WEST] [SHOW(NORTH)] [MALE] [NORTH|SOUTH] [2-FLOAT_LAYER] [NORTH]"
+#undef WEST
+	world.log << "[WEST] [UNIX] [MOB_LAYER + 0.1] [SEE_TURFS|SEE_MOBS]"
+#if 0;
+	world.log << "zero"
+#elif 1; && 1
+	world.log << "semicolons"
+#endif
+#if 0xFFFFFFFF == 4294967295 && 0xFF000000 > 0 && 0x1FFFFFFFF > 0xFFFFFFFF
+	world.log << "hex"
+#endif
+	world.log << "[num2text(0xFFFFFFFF, 30)] [num2text(0x1FFFFFFFF, 30)] [num2text(0x123456789, 30)]"
+	world.log << "[num2text(0x0000000012, 30)] [num2text(0x000000011FFFFFFFFF, 30)] [num2text(0xFFFFFFFFFFFFFFFFFF, 30)]"
+	del world
