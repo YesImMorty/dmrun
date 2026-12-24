@@ -1640,7 +1640,12 @@ impl Vm {
             .obj(id)
             .map(|o| (o.kind == Kind::Client, o.kind.is_movable()))
             .unwrap_or((false, false));
-        let del_result = self.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null).map(|_| Vec::new());
+        let del_result = if is_client {
+            self.call_client_del(id)
+        } else {
+            self.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null)
+        };
+        let del_result = del_result.map(|_| Vec::new());
         if is_client {
             // Also release a closed connection if the override never reached ..().
             // detach_client removes the connection before dispatching Logout.
@@ -1783,6 +1788,7 @@ impl Vm {
         }
         self.shrink_deleting.remove(&id);
         self.shrink_survived.remove(&id);
+        let player = self.mob_client(id).filter(|client| !self.deleting_clients.contains(client));
         self.relocate(id, None);
         let contents = self.obj(id).map(|o| o.contents.to_vec()).unwrap_or_default();
         let mut detached = Vec::new();
@@ -1814,6 +1820,9 @@ impl Vm {
             if !tag.is_empty() {
                 self.gc_release_id(id);
             }
+        }
+        if self.obj(id).is_some_and(|o| o.kind == Kind::Mob) {
+            self.unlink_mob(id);
         }
         self.ext.animations.remove(&id);
         self.remove_oversized_entry(id);
@@ -1897,6 +1906,12 @@ impl Vm {
             self.gc_release(&value);
         }
         // References elsewhere become dangling ids; reads treat them as null.
+        if let Some(client) = player {
+            // A deleted mob takes its player along: client/Del() without Logout()
+            let _roots = crate::gc::TemporaryRoots::new(self);
+            detached.iter().for_each(|&id| self.gc_push_id_root(id));
+            self.disconnect(client);
+        }
         detached
     }
 

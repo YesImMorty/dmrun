@@ -345,6 +345,18 @@ impl Vm {
         }
     }
 
+    /// Deleting a client again in its own Del(), or its mob, does not run Del() twice
+    pub(crate) fn call_client_del(&mut self, client: ObjId) -> RtResult<Value> {
+        if self.deleting_clients.contains(&client) {
+            return Ok(Value::Null);
+        }
+        self.deleting_clients.push(client);
+        let usr = self.client_mob(client).map(Value::Ref).unwrap_or(Value::Null);
+        let result = self.call_proc(Value::Ref(client), "Del", Vec::new(), usr);
+        self.deleting_clients.retain(|&c| c != client);
+        result
+    }
+
     pub(crate) fn close_client(&self, client: ObjId, reason: &'static str) {
         if let Some(c) = self.clients.get(&client) {
             c.out.close_with_reason(reason);
@@ -352,11 +364,11 @@ impl Vm {
     }
 
     pub(crate) fn detach_client(&mut self, client: ObjId) {
+        let mob = self.client_mob(client).filter(|&m| self.mob_client(m) == Some(client));
         let Some(connection) = self.clients.remove(&client) else { return };
         self.ext.rsc_cache.lock().unwrap().remove(&connection.cache_scope);
         connection.out.close_with_reason("dm_delete_client");
-        let mob = self.obj(client).and_then(|c| c.vars.get_sym(sym::MOB)).cloned();
-        if let Some(Value::Ref(m)) = mob {
+        if let Some(m) = mob {
             self.clear_player_step(m);
             self.gc_assign_own_sym(m, sym::CLIENT, Value::Null);
             self.gc_queue_candidate(m);
@@ -433,14 +445,21 @@ impl Vm {
             self.gc_sync_mob_key(id, old_keyed, new_keyed);
             (c.filter(|_| !want.is_empty()), Some(id))
         };
-        let (Some(client), Some(new_mob)) = (client, new_mob) else { return Ok(()) };
+        let Some(client) = client else { return Ok(()) };
         let old = self.client_mob(client);
+        let Some(new_mob) = new_mob else {
+            // `client.mob = null` logs the player out, but client.mob still reads the old mob
+            let Some(old) = old.filter(|_| matches!(v, Value::Null)) else { return Ok(()) };
+            self.unlink_mob(old);
+            return self.call_proc(Value::Ref(old), "Logout", Vec::new(), Value::Ref(old)).map(|_| ());
+        };
         if crate::interp::trace_write_active() {
             eprintln!("[transfer] client#{} from {:?} to #{} via {name}", client.0, old.map(|o| o.0), new_mob.0);
         }
-        if old == Some(new_mob) {
+        if old == Some(new_mob) && self.mob_client(new_mob) == Some(client) {
             return Ok(());
         }
+        let old = old.filter(|&old| old != new_mob);
         let key = self.obj(client).and_then(|c| c.vars.get_sym(sym::KEY)).cloned().unwrap_or(Value::Null);
         let ckey = self.obj(client).and_then(|c| c.vars.get_sym(sym::CKEY)).cloned().unwrap_or(Value::Null);
         if let Value::Text(ck) = &ckey {
@@ -450,12 +469,7 @@ impl Vm {
             }
         }
         if let Some(old) = old {
-            self.clear_player_step(old);
-            let old_keyed = self.obj(old).is_some_and(|o| o.kind == Kind::Mob && o.vars.get_sym(sym::KEY).is_some_and(|key| matches!(key, Value::Text(text) if !text.flat().is_empty())));
-            self.gc_assign_own_sym(old, sym::CLIENT, Value::Null);
-            self.gc_assign_own_sym(old, sym::KEY, Value::Null);
-            self.gc_assign_own_sym(old, sym::CKEY, Value::Null);
-            self.gc_sync_mob_key(old, old_keyed, false);
+            self.unlink_mob(old);
         }
         self.clear_player_step(new_mob);
         // Another mob that held this key loses it.
@@ -487,6 +501,15 @@ impl Vm {
         Ok(())
     }
 
+    pub(crate) fn unlink_mob(&mut self, mob: ObjId) {
+        self.clear_player_step(mob);
+        let keyed = self.obj(mob).is_some_and(|o| o.kind == Kind::Mob && o.vars.get_sym(sym::KEY).is_some_and(|key| matches!(key, Value::Text(text) if !text.flat().is_empty())));
+        self.gc_assign_own_sym(mob, sym::CLIENT, Value::Null);
+        self.gc_assign_own_sym(mob, sym::KEY, Value::Null);
+        self.gc_assign_own_sym(mob, sym::CKEY, Value::Null);
+        self.gc_sync_mob_key(mob, keyed, false);
+    }
+
     /// Objects in client.screen (HUD).
     pub(super) fn client_screen(&self, client: ObjId) -> Vec<ObjId> {
         match self.obj(client).and_then(|c| c.vars.get_sym(sym::SCREEN)) {
@@ -497,6 +520,12 @@ impl Vm {
 
     pub(crate) fn client_mob(&self, client: ObjId) -> Option<ObjId> {
         self.obj(client).and_then(|c| c.vars.get_sym(sym::MOB)).and_then(|v| v.as_ref()).filter(|m| self.obj(*m).is_some())
+    }
+
+    /// The connected client playing this mob
+    pub(crate) fn mob_client(&self, mob: ObjId) -> Option<ObjId> {
+        let mob = self.obj(mob).filter(|o| o.kind == Kind::Mob)?;
+        mob.vars.get_sym(sym::CLIENT).and_then(|v| v.as_ref()).filter(|c| self.clients.contains_key(c))
     }
 }
 
@@ -651,5 +680,88 @@ mod tests {
             "runtime change to SIDE_MAP must emit map_format=2, got: {msgs_side:?}"
         );
         vm.disconnect(c2);
+    }
+
+    #[test]
+    fn a_deleted_mob_disconnects_its_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/client/Del()
+    world.log << "client Del, mob [isnull(mob) ? "null" : mob.name], usr [isnull(usr) ? "null" : usr.name]"
+    if(mob && mob.name == "leaving")
+        var/mob/M = mob
+        del(M)
+        del(src)
+    ..()
+/mob/Login()
+    world.log << "Login [name]"
+/mob/Logout()
+    world.log << "Logout [name], client [isnull(client) ? "null" : "set"]"
+/mob/Del()
+    world.log << "Del [name], client [isnull(client) ? "null" : "set"]"
+    if(name == "swapped")
+        client.mob = new /mob/fresh
+    ..()
+/mob/fresh/name = "fresh"
+/world/proc/play(client/C, scene)
+    C.mob.name = scene
+    var/mob/M = C.mob
+    switch(scene)
+        if("deleted", "swapped")
+            del(M)
+        if("through client")
+            del(C.mob)
+            world.log << "client [isnull(C) ? "gone" : "stays"], mob [isnull(M) ? "null" : M.name]"
+            C.mob = new /mob/fresh
+        if("logged out")
+            C.mob = null
+            world.log << "client.mob [C.mob], client [isnull(M.client) ? "null" : "set"]"
+            C.mob = M
+        if("leaving")
+            del(C)
+    world.log << "client [isnull(C) ? "gone" : "stays"]"
+"#).unwrap();
+        let login = Login {
+            key: "Alice".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false,
+        };
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let mut play = |scene: &'static str| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let client = vm.connect(&login, WsOut::from_channel(tx));
+                vm.log_sink = Some(Default::default());
+                vm.top_level(move |vm| {
+                    let args = vec![(None, Value::Ref(client)), (None, Value::str(scene))];
+                    vm.call_proc(Value::Ref(vm.world), "play", args, Value::Null)
+                });
+                let connected = vm.clients.contains_key(&client);
+                assert_eq!(connected, vm.obj(client).is_some(), "{scene}");
+                let log = vm.log_sink.take().unwrap().into_inner();
+                let closed = rx.try_iter().filter(|message| message == crate::net::CLOSE).count();
+                assert_eq!(closed, usize::from(!connected), "{scene}");
+                if connected {
+                    vm.disconnect(client);
+                }
+                log
+            };
+            assert_eq!(play("deleted"), ["Del deleted, client set", "client Del, mob null, usr null", "client gone"]);
+            assert_eq!(play("swapped"), ["Del swapped, client set", "Logout swapped, client null", "Login fresh", "client stays"]);
+            assert_eq!(play("through client"), [
+                "Logout through client, client null", "Del through client, client null",
+                "client stays, mob null", "Login fresh", "client stays",
+            ]);
+            assert_eq!(play("logged out"), [
+                "Logout logged out, client null", "client.mob the logged out, client null", "Login logged out", "client stays",
+            ]);
+            assert_eq!(play("leaving"), ["client Del, mob leaving, usr leaving", "Del leaving, client set", "client gone"]);
+        }
     }
 }
