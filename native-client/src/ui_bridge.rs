@@ -718,7 +718,8 @@ struct BridgeShared {
     pending_disk_writes: RwLock<PendingDiskCache>,
     disk_write_sem: Arc<Semaphore>,
     disk_write_gen: AtomicU64,
-    disk_invalidation_epoch: AtomicU64,
+    /// Shared while a finished write replaces the cached file, exclusive while assets are invalidated.
+    disk_publish: RwLock<()>,
     created_cache_dirs: Mutex<HashSet<PathBuf>>,
     disk_index: RwLock<HashMap<String, PathBuf>>,
     storage: RwLock<StorageState>,
@@ -922,7 +923,6 @@ impl BridgeShared {
         body: Arc<[u8]>,
     ) {
         let generation = self.disk_write_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let epoch_at_start = self.disk_invalidation_epoch.load(Ordering::Acquire);
         let tracked = self.pending_disk_writes.write().insert(
             disk_cache_key.clone(),
             PendingDiskEntry {
@@ -969,8 +969,9 @@ impl BridgeShared {
                         std::thread::sleep(Duration::from_millis(delay));
                     }
                 }
-                let wrote = bridge_blk.write_disk_cache_with_etag(
+                bridge_blk.write_disk_cache_with_etag(
                     &disk_cache_key,
+                    generation,
                     &content_type,
                     etag.as_deref(),
                     &body,
@@ -981,22 +982,10 @@ impl BridgeShared {
                         .test_active_disk_writes
                         .fetch_sub(1, Ordering::SeqCst);
                 }
-                let still_current = bridge_blk
+                bridge_blk
                     .pending_disk_writes
                     .write()
                     .finish_if_current(&disk_cache_key, generation);
-                if wrote
-                    && !still_current
-                    && bridge_blk.disk_invalidation_epoch.load(Ordering::Acquire) != epoch_at_start
-                    && bridge_blk.pending_disk_writes.read().get(&disk_cache_key).is_none()
-                {
-                    let path = bridge_blk.disk_cache_path(&disk_cache_key);
-                    let _ = std::fs::remove_file(&path);
-                    bridge_blk
-                        .disk_index
-                        .write()
-                        .remove(&disk_cache_key.trim_start_matches('/').to_ascii_lowercase());
-                }
             })
             .await;
         });
@@ -1014,6 +1003,7 @@ impl BridgeShared {
     fn write_disk_cache_with_etag(
         &self,
         req_path: &str,
+        generation: u64,
         content_type: &str,
         etag: Option<&str>,
         body: &[u8],
@@ -1040,6 +1030,11 @@ impl BridgeShared {
             Err(_) => false,
         };
         if !write_ok {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        let _publishing = self.disk_publish.read();
+        if !self.pending_disk_writes.read().is_current(req_path, generation) {
             let _ = std::fs::remove_file(&tmp);
             return false;
         }
@@ -1100,7 +1095,7 @@ impl BridgeShared {
         if needles.is_empty() {
             return;
         }
-        self.disk_invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        let _invalidating = self.disk_publish.write();
         self.pending_disk_writes.write().invalidate_matching(&needles);
         let mut idx = self.disk_index.write();
         let mut to_remove = Vec::new();
@@ -1254,7 +1249,7 @@ impl UiBridgeServer {
             pending_disk_writes: RwLock::new(PendingDiskCache::default()),
             disk_write_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DISK_CACHE_WRITES)),
             disk_write_gen: AtomicU64::new(0),
-            disk_invalidation_epoch: AtomicU64::new(0),
+            disk_publish: RwLock::new(()),
             created_cache_dirs: Mutex::new(HashSet::new()),
             disk_index: RwLock::new(HashMap::new()),
             storage: RwLock::new(storage),
@@ -1764,9 +1759,6 @@ impl UiBridgeHandle {
     pub fn set_remote_server(&self, url: Option<String>) {
         let norm = url.as_deref().and_then(normalize_remote_base_url);
         self.shared.memory_assets.write().clear();
-        self.shared
-            .disk_invalidation_epoch
-            .fetch_add(1, Ordering::AcqRel);
         self.shared.pending_disk_writes.write().clear();
         *self.shared.cache_scope.write() = None;
         *self.shared.remote_server_url.write() = norm.clone();
@@ -4356,6 +4348,44 @@ mod tests {
             .call()
             .unwrap();
         assert_eq!(miss.status(), 204);
+
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalidated_asset_never_reaches_disk_from_a_write_in_progress() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let root = temp_test_dir("invalidate-in-flight");
+        let bridge = UiBridgeServer::start(
+            rt.handle(),
+            UiBridgeConfig {
+                shell_bundle_dir: None,
+                cache_dir: Some(root.join("cache")),
+                storage_dir: Some(root.join("storage")),
+                remote_server_url: None,
+            },
+        )
+        .unwrap();
+        let shared = &bridge.shared;
+        shared.test_disk_write_delay_ms.store(50, Ordering::Relaxed);
+        let key = "http://127.0.0.1:1|/rsc/icons/test.png";
+        shared.schedule_async_disk_cache_write(
+            key.to_string(),
+            "image/png".to_string(),
+            None,
+            Arc::from(&b"old"[..]),
+        );
+        while shared.test_active_disk_writes.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+
+        bridge.invalidate_cached_assets(&["icons/test.png".to_string()]);
+        while shared.test_active_disk_writes.load(Ordering::SeqCst) > 0 {
+            assert!(shared.read_disk_cache_with_etag(key).is_none());
+        }
+        assert!(shared.read_disk_cache_with_etag(key).is_none());
 
         bridge.shutdown();
         let _ = std::fs::remove_dir_all(&root);
