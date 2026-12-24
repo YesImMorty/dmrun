@@ -771,6 +771,8 @@ impl Vm {
             Value::List(l) if sym == sym::LEN => {
                 return Ok(Value::Num(self.list_len(l) as f32));
             }
+            Value::List(l) if sym == sym::TYPE => return Ok(Value::Path(self.list_type(l))),
+            Value::List(_) if matches!(sym, sym::PARENT_TYPE | sym::TAG) => return Ok(Value::Null),
             // A verb or proc used as a value (`for(var/procpath/P in verbs)`):
             // its `set` settings, as BYOND exposes them on /procpath.
             Value::ProcRef(pr) => return Ok(self.proc_var(pr.ty, &pr.name, self.sym_str(sym))),
@@ -1794,6 +1796,9 @@ impl Vm {
             let mut list = l.borrow_mut();
             if list.client_list().is_some() && n > list.items.len() {
                 return err("list index out of bounds");
+            }
+            if list.alist && n > 0 {
+                return err("length of strict associative list can only be set to 0");
             }
             if n < list.items.len() {
                 let removed: Vec<_> = list.items.drain(n..).collect();

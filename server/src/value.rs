@@ -362,6 +362,10 @@ impl Drop for ListWatchers {
 }
 
 impl DmList {
+    pub fn type_path(&self) -> &'static str {
+        if self.alist { "/alist" } else { "/list" }
+    }
+
     fn uncached_values_sum(&self) -> f32 {
         let entries = match self.assoc.0.as_deref() {
             None => return std::iter::empty::<f32>().sum(),
