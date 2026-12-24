@@ -257,6 +257,23 @@ impl Parser<'_> {
         }
     }
 
+    /// `x.` without a name is `x`. Only a name may stand before the dot, without a space.
+    fn dot_trails_name(&self, term: &Term, follows: &[Spanned<Follow>], dot: Location) -> bool {
+        let names = match follows.last() {
+            None => matches!(term, Term::Ident(name) if name != ".") || matches!(term, Term::Null),
+            Some(last) => matches!(last.elem, Follow::Field(..)),
+        };
+        if !names || !matches!(self.tokens.get(self.pos - 2).map(|t| &t.token), Some(Token::Ident(_, false))) { return false; }
+        match self.token() {
+            Token::Punct(Punctuation::LBracket | Punctuation::PlusPlus | Punctuation::MinusMinus) => true,
+            Token::Punct(Punctuation::QuestionMark | Punctuation::Colon) => {
+                self.location().line != dot.line || self.location().column > dot.column + 1
+            }
+            Token::Punct(_) => self.expression_boundary() || self.infix_operator().is_some(),
+            _ => self.expression_boundary(),
+        }
+    }
+
     fn later_top_level_colon(&mut self) -> bool {
         let mut parens = 0usize;
         let mut brackets = 0usize;
@@ -328,7 +345,9 @@ impl Parser<'_> {
                         Token::Punct(Punctuation::SafeColon) => PropertyAccessKind::SafeColon,
                         _ => unreachable!(),
                     };
+                    let separator = self.location();
                     self.advance();
+                    if kind == PropertyAccessKind::Dot && self.dot_trails_name(term, follows, separator) { continue; }
                     let Some(mut name) = self.take_shared_ident() else { self.error("expected a field or proc name"); break };
                     if name == "operator" {
                         if let Some(sym) = self.try_consume_operator_suffix(true) {
