@@ -413,7 +413,8 @@ impl Vm {
                         match &r {
                             Value::List(o) => {
                                 let o = o.borrow();
-                                let missing = a.missing_from(&o.items);
+                                let distinct = a.fully_indexed() && o.fully_indexed();
+                                let missing = a.missing_from(&o.items, distinct);
                                 if op == BitXor {
                                     let shared: Vec<Value> = o.items.iter().zip(&missing)
                                         .filter(|(_, &missing)| !missing).map(|(item, _)| item.clone()).collect();
@@ -423,7 +424,7 @@ impl Vm {
                                     if c.alist && c.contains(item) {
                                         continue;
                                     }
-                                    if !o.assoc.is_empty() && !a.contains(item) {
+                                    if !o.assoc.is_empty() && (distinct || !a.contains(item)) {
                                         let key = item.key();
                                         if let Some(value) = o.assoc.get(&key) {
                                             c.assoc.insert(key, value.clone());
@@ -856,9 +857,12 @@ impl Vm {
                             {
                                 let (original, o) = (l.borrow(), o.borrow());
                                 let items = contents.as_deref().unwrap_or(&o.items);
-                                for (item, missing) in items.iter().zip(original.missing_from(items)) {
+                                let distinct = contents.is_none() && original.fully_indexed() && o.fully_indexed();
+                                let missing = original.missing_from(items, distinct);
+                                add.reserve_exact(missing.iter().filter(|&&missing| missing).count());
+                                for (item, missing) in items.iter().zip(missing) {
                                     if missing {
-                                        let value = (!o.assoc.is_empty() && !original.contains(item))
+                                        let value = (!o.assoc.is_empty() && (distinct || !original.contains(item)))
                                             .then(|| o.assoc.get(&item.key()).cloned()).flatten();
                                         add.push((item.clone(), value));
                                     } else if xor {

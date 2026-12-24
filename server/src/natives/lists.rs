@@ -392,34 +392,19 @@ impl Vm {
                 let mut any = false;
                 let mut released = Vec::new();
                 for a in &args {
-                    let mut remove_one = |item: &Value| {
-                        let rel = tracked.then_some(&mut released);
-                        if l.borrow_mut().remove_one_collecting(item, rel) {
-                            any = true;
-                        }
-                    };
-                    match a {
+                    let rel = tracked.then_some(&mut released);
+                    any |= match a {
                         Value::List(o) if Rc::ptr_eq(l, o) => {
                             let items = o.borrow().items.to_vec();
-                            for item in &items {
-                                remove_one(item);
-                            }
+                            l.borrow_mut().remove_all_slice(&items, rel)
                         }
-                        Value::List(o) => {
-                            if o.borrow().contents_of().is_some() {
-                                let items = self.list_items_vec(o);
-                                for item in &items {
-                                    remove_one(item);
-                                }
-                            } else {
-                                let ob = o.borrow();
-                                for item in &ob.items {
-                                    remove_one(item);
-                                }
-                            }
+                        Value::List(o) if o.borrow().contents_of().is_some() => {
+                            let items = self.list_items_vec(o);
+                            l.borrow_mut().remove_all_slice(&items, rel)
                         }
-                        v => remove_one(v),
-                    }
+                        Value::List(o) => l.borrow_mut().remove_all_slice(&o.borrow().items, rel),
+                        v => l.borrow_mut().remove_one_collecting(v, rel),
+                    };
                 }
                 for old in released {
                     self.gc_release_in_mode(mode, &old);

@@ -962,7 +962,7 @@ impl DmList {
                 return true;
             }
             // Every item has an association, so the assoc map is a full index.
-            if self.assoc.len() == self.items.len() {
+            if self.fully_indexed() {
                 return false;
             }
         }
@@ -1012,7 +1012,8 @@ impl DmList {
         let item = self.items.remove(pos);
         let assoc = if self.assoc.is_empty() { None } else { self.assoc.remove(&item.key()) };
         if let Some(out) = removed.as_deref_mut() {
-            out.extend([Some(item), assoc].into_iter().flatten().filter(Value::is_gc));
+            if item.is_gc() { out.push(item); }
+            out.extend(assoc.filter(Value::is_gc));
         }
     }
 
@@ -1030,46 +1031,42 @@ impl DmList {
                     out.assoc.insert(key, value.clone());
                 }
             }
-            for (item, _) in entries().filter(|(_, &keep)| !keep) {
-                if out.assoc.is_empty() { break; }
-                out.assoc.remove(&item.key());
+            if !self.fully_indexed() {
+                for (item, _) in entries().filter(|(_, &keep)| !keep) {
+                    if out.assoc.is_empty() { break; }
+                    out.assoc.remove(&item.key());
+                }
             }
         }
         out
     }
 
     /// In-place `intersection`.
-    pub(crate) fn retain_common(&mut self, other: &[Value], mut removed: Option<&mut Vec<Value>>) {
+    pub(crate) fn retain_common(&mut self, other: &[Value], removed: Option<&mut Vec<Value>>) {
         let paired = pair_off(&self.items, other, false);
-        if paired.iter().all(|&keep| keep) { return; }
-        let (items, assoc) = self.entries_mut();
-        let mut keep = paired.iter();
-        items.retain(|item| {
-            if *keep.next().unwrap() { return true; }
-            let old = if assoc.is_empty() { None } else { assoc.remove(&item.key()) };
-            if let Some(out) = removed.as_deref_mut() {
-                let item = std::mem::replace(item, Value::Null);
-                out.extend([Some(item), old].into_iter().flatten().filter(Value::is_gc));
-            }
-            false
-        });
+        self.retain_flagged(&paired, true, removed);
     }
+
+    /// Every item has its own association, so none of them repeats.
+    pub(crate) fn fully_indexed(&self) -> bool { self.assoc.len() == self.items.len() }
 
     /// Marks the values `|` and `^` append: the copies this list does not
     /// already have, where its own copies pair with the last ones in `values`.
-    pub(crate) fn missing_from(&self, values: &[Value]) -> PairFlags {
-        if values.len() <= PAIR_SCAN_LIMIT {
-            return values.iter().enumerate().map(|(i, v)| {
-                match values[i + 1..].iter().filter(|later| later.dm_eq(v)).count() {
-                    0 => !self.contains(v),
-                    later => self.items.iter().filter(|item| item.dm_eq(v)).nth(later).is_none(),
-                }
-            }).collect();
+    /// `distinct`: both sides are `fully_indexed`.
+    pub(crate) fn missing_from(&self, values: &[Value], distinct: bool) -> PairFlags {
+        if distinct {
+            return values.iter().map(|v| !self.contains(v)).collect();
         }
-        if self.assoc.len() == self.items.len() {
-            let mut seen = HashSet::default();
-            let mut missing: PairFlags = values.iter().rev()
-                .map(|v| !(self.contains(v) && seen.insert(v.key()))).collect();
+        if self.fully_indexed() {
+            if values.len() <= PAIR_SCAN_LIMIT {
+                return values.iter().enumerate()
+                    .map(|(i, v)| !self.contains(v) || values[i + 1..].iter().any(|later| later.dm_eq(v))).collect();
+            }
+            let mut seen = HashSet::with_capacity_and_hasher(values.len().min(self.items.len()), Default::default());
+            let mut missing: PairFlags = values.iter().rev().map(|v| {
+                let key = v.key();
+                !(self.assoc.contains_key(&key) && seen.insert(key))
+            }).collect();
             missing.reverse();
             return missing;
         }
@@ -1193,75 +1190,34 @@ impl DmList {
         }
     }
 
-    pub fn remove_all_slice(&mut self, items: &[Value], mut removed: Option<&mut Vec<Value>>) {
-        if items.len() >= 4 && self.items.len() >= 8 && items.iter().all(|v| matches!(v, Value::Ref(_))) {
-            let mut counts: HashMap<ObjId, usize> =
-                HashMap::with_capacity_and_hasher(items.len(), Default::default());
-            for v in items {
-                if let Value::Ref(id) = v {
-                    *counts.entry(*id).or_default() += 1;
-                }
+    /// Removes the last copy of each of `items`, returns whether there was any.
+    pub fn remove_all_slice(&mut self, items: &[Value], mut removed: Option<&mut Vec<Value>>) -> bool {
+        let len = self.items.len();
+        if items.len() < 4 || items.len() * len <= 1600 {
+            for item in items {
+                self.remove_one_collecting(item, removed.as_deref_mut());
             }
-            let len = self.items.len();
-            let mut remove_flags = vec![false; len];
-            let mut any_removed = false;
-            let track_assoc = !self.assoc.is_empty();
-            let mut removed_ids = if track_assoc {
-                HashSet::with_capacity_and_hasher(counts.len(), Default::default())
-            } else {
-                HashSet::default()
-            };
-            for i in (0..len).rev() {
-                if let Value::Ref(id) = self.items[i] {
-                    if let Some(c) = counts.get_mut(&id) {
-                        if *c > 0 {
-                            *c -= 1;
-                            remove_flags[i] = true;
-                            any_removed = true;
-                            if track_assoc {
-                                removed_ids.insert(id);
-                            }
-                        }
-                    }
-                }
-            }
-            if !any_removed {
-                return;
-            }
-            let first_rem = remove_flags.iter().position(|&b| b).unwrap();
-            let mut write = first_rem;
-            for read in first_rem..len {
-                if remove_flags[read] {
-                    let item = std::mem::replace(&mut self.items[read], Value::Null);
-                    if let Some(out) = removed.as_deref_mut() {
-                        if item.is_gc() {
-                            out.push(item);
-                        }
-                    }
-                } else {
-                    if write != read {
-                        self.items.swap(write, read);
-                    }
-                    write += 1;
-                }
-            }
-            self.items.truncate(write);
-            if track_assoc {
-                for id in removed_ids {
-                    if let Some(assoc) = self.assoc.remove(&Key::Ref(id)) {
-                        if let Some(out) = removed.as_deref_mut() {
-                            if assoc.is_gc() {
-                                out.push(assoc);
-                            }
-                        }
-                    }
-                }
-            }
-            return;
+        } else {
+            let paired = pair_off(&self.items, items, true);
+            self.retain_flagged(&paired, false, removed);
         }
-        for item in items {
-            self.remove_one_collecting(item, removed.as_deref_mut());
-        }
+        self.items.len() < len
+    }
+
+    /// Keeps the items whose flag equals `keep`. Losing one copy of a repeated key drops its association.
+    fn retain_flagged(&mut self, flags: &[bool], keep: bool, mut removed: Option<&mut Vec<Value>>) {
+        if flags.iter().all(|&flag| flag == keep) { return; }
+        let (items, assoc) = self.entries_mut();
+        let mut flags = flags.iter();
+        items.retain(|item| {
+            if *flags.next().unwrap() == keep { return true; }
+            let old = if assoc.is_empty() { None } else { assoc.remove(&item.key()) };
+            if let Some(out) = removed.as_deref_mut() {
+                let item = std::mem::replace(item, Value::Null);
+                out.extend([Some(item), old].into_iter().flatten().filter(Value::is_gc));
+            }
+            false
+        });
     }
 
     pub fn copy(&self) -> DmList {
@@ -1278,28 +1234,54 @@ type PairFlags = smallvec::SmallVec<[bool; 32]>;
 fn pair_off(items: &[Value], other: &[Value], from_end: bool) -> PairFlags {
     let mut paired: PairFlags = smallvec::smallvec![false; items.len()];
     let order = (0..items.len()).map(|n| if from_end { items.len() - 1 - n } else { n });
-    if other.len() <= PAIR_SCAN_LIMIT {
-        let mut left: smallvec::SmallVec<[&Value; PAIR_SCAN_LIMIT]> = other.iter().collect();
+    let scan_pairs = if items.iter().any(|v| matches!(v, Value::Text(_))) { 400 } else { 1024 };
+    if items.len().min(other.len()) <= PAIR_SCAN_LIMIT || items.len() * other.len() <= scan_pairs {
+        let mut used: PairFlags = smallvec::smallvec![false; other.len()];
+        let mut left = other.len();
         for i in order {
-            if left.is_empty() { break; }
-            if let Some(pos) = left.iter().position(|o| o.dm_eq(&items[i])) {
-                left.swap_remove(pos);
+            if left == 0 { break; }
+            if let Some(pos) = find_unused(&items[i], other, &used) {
+                used[pos] = true;
                 paired[i] = true;
+                left -= 1;
             }
         }
         return paired;
     }
-    let mut left: HashMap<Key, usize> = HashMap::with_capacity_and_hasher(other.len(), Default::default());
-    for key in other.iter().filter_map(equality_key) {
+    if other.iter().all(|v| matches!(v, Value::Ref(_))) {
+        pair_by_key(items, other, order, &mut paired, |v| if let Value::Ref(id) = v { Some(*id) } else { None });
+    } else {
+        pair_by_key(items, other, order, &mut paired, equality_key);
+    }
+    paired
+}
+
+fn pair_by_key<K: std::hash::Hash + Eq>(
+    items: &[Value], other: &[Value], order: impl Iterator<Item = usize>, paired: &mut [bool], key: impl Fn(&Value) -> Option<K>,
+) {
+    let mut left: HashMap<K, usize> = HashMap::with_capacity_and_hasher(other.len(), Default::default());
+    for key in other.iter().filter_map(&key) {
         *left.entry(key).or_default() += 1;
     }
     for i in order {
-        if let Some(count) = equality_key(&items[i]).and_then(|key| left.get_mut(&key)).filter(|count| **count > 0) {
+        if let Some(count) = key(&items[i]).and_then(|key| left.get_mut(&key)).filter(|count| **count > 0) {
             *count -= 1;
             paired[i] = true;
         }
     }
-    paired
+}
+
+fn find_unused(v: &Value, other: &[Value], used: &[bool]) -> Option<usize> {
+    #[inline(always)]
+    fn first(other: &[Value], used: &[bool], same: impl Fn(&Value) -> bool) -> Option<usize> {
+        other.iter().zip(used).position(|(o, &used)| same(o) && !used)
+    }
+    match v {
+        Value::Ref(id) => first(other, used, |o| matches!(o, Value::Ref(x) if x == id)),
+        Value::Num(n) => first(other, used, |o| matches!(o, Value::Num(x) if x == n)),
+        Value::Path(p) => first(other, used, |o| matches!(o, Value::Path(x) if x == p)),
+        _ => first(other, used, |o| o.dm_eq(v)),
+    }
 }
 
 /// Agrees with `dm_eq`: zeroes share a key, values unequal to themselves have none.
@@ -1372,13 +1354,55 @@ mod compact_list_tests {
             let mut kept = list.copy();
             kept.retain_common(&with(&[1.0, 2.0]), None);
             assert_eq!(read(&kept), [2.0, 1.0]);
-            let missing = list.missing_from(&with(&[5.0, 2.0, 2.0, 1.0, 2.0, 2.0]));
+            let missing = list.missing_from(&with(&[5.0, 2.0, 2.0, 1.0, 2.0, 2.0]), false);
             assert!(missing[..pad.len()].iter().all(|&m| m));
             assert_eq!(missing[pad.len()..], [true, true, false, false, false, false]);
+        }
+        let indexed = |range: std::ops::Range<i32>| {
+            let mut list = DmList::default();
+            for n in range {
+                let key = Value::str(&n.to_string());
+                list.assoc.insert(key.key(), Value::Num(n as f32));
+                list.items.push(key);
+            }
+            list
+        };
+        for size in [4, 40] {
+            let (left, right) = (indexed(0..size), indexed(size / 2..size * 2));
+            let missing = left.missing_from(&right.items, true);
+            assert_eq!(missing, left.missing_from(&right.items, false));
+            assert_eq!(missing.iter().filter(|&&m| !m).count() as i32, size / 2);
+            assert_eq!(left.intersection(&right.items).assoc.len() as i32, size / 2);
         }
         let mut signed = DmList::default();
         signed.items.push(Value::Num(-0.0));
         assert_eq!(signed.intersection(&nums(&[0.0; 9])).items.len(), 1);
+    }
+
+    #[test]
+    fn bulk_removal_equals_removal_one_by_one() {
+        let value = |n: usize| match n % 6 {
+            0 => Value::Null,
+            1 => Value::Num((n % 9) as f32),
+            2 => Value::str(&format!("{}", n % 11)),
+            3 => Value::Ref(ObjId((n % 13) as u32)),
+            4 => Value::Num(if n % 4 == 0 { 0.0 } else { -0.0 }),
+            _ => Value::Num(f32::NAN),
+        };
+        let read = |list: &DmList| -> Vec<String> { list.items.iter().map(|item| format!("{:?}", item.key())).collect() };
+        for (len, count) in [(3, 40), (40, 3), (9, 5), (60, 90), (200, 70)] {
+            let mut list = DmList::default();
+            list.items.extend((0..len).map(|n| value(n * 7)));
+            for n in (0..len).step_by(2) { list.assoc.insert(value(n * 7).key(), Value::Ref(ObjId(99))); }
+            let batch: Vec<Value> = (0..count).map(|n| value(n * 5 + 1)).collect();
+            let (mut bulk, mut single) = (list.copy(), list.copy());
+            let (mut from_bulk, mut from_single) = (Vec::new(), Vec::new());
+            let any = bulk.remove_all_slice(&batch, Some(&mut from_bulk));
+            for item in &batch { single.remove_one_collecting(item, Some(&mut from_single)); }
+            assert_eq!(read(&bulk), read(&single));
+            assert_eq!(any, bulk.items.len() < len);
+            assert_eq!((bulk.assoc.len(), from_bulk.len()), (single.assoc.len(), from_single.len()));
+        }
     }
 
     #[test]
