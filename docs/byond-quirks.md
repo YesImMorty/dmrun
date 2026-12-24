@@ -106,6 +106,8 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
   - *Source*: [`server/src/natives/math.rs`](../server/src/natives/math.rs) · *Diff test*: [`tests/diff/clamp_values.dme`](../tests/diff/clamp_values.dme).
 - **Text 1-based byte offsets, mid-codepoint `U+FFFD`, reversed multibyte ranges, and caseless sort**: String indexing uses 1-based byte positions with `0` at end; slicing or `text2ascii` inside a multi-byte UTF-8 sequence yields `U+FFFD`; `text2ascii` treats `0` as `1` and counts negatives from the end; `sorttext` compares punctuation relative to uppercase letters.
   - *Source*: [`server/src/natives/text.rs`](../server/src/natives/text.rs), [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) · *Diff tests*: [`tests/diff/utf8_indices.dme`](../tests/diff/utf8_indices.dme), [`tests/diff/sorttext.dme`](../tests/diff/sorttext.dme), [`tests/diff/text_span_offsets.dme`](../tests/diff/text_span_offsets.dme).
+- **Regex escapes, `\Z` and `regex.group`**: An escape BYOND does not define is the character itself (`\z` matches `z`, `\h` matches `h`), in and out of brackets. `\Z` matches only at the very end, not before a final newline. The `m` flag also stops negated classes such as `[^a]` at line breaks. `regex.group` is `null` when the pattern has no captures.
+  - *Source*: [`server/src/natives/regex.rs`](../server/src/natives/regex.rs) (`translate_dm_regex`) · *Diff test*: [`tests/diff/regex_escapes.dme`](../tests/diff/regex_escapes.dme).
 
 ---
 

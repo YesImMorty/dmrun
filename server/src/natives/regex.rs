@@ -117,7 +117,7 @@ impl Vm {
                         .map(|g| Value::Text(Text::from_dm_bytes(&hay.as_bytes()[g.range()]))).unwrap_or(Value::Null)
                 }).collect();
                 o.vars.insert_sym(sym::MATCH, Value::Text(Text::from_dm_bytes(&hay.as_bytes()[m.range()])));
-                let group = Value::list(groups);
+                let group = if groups.is_empty() { Value::Null } else { Value::list(groups) };
                 let old = o.vars.insert_sym(sym::GROUP, group.clone());
                 self.gc_retain(&group);
                 if let Some(old) = old {
@@ -356,9 +356,13 @@ fn push_interval(out: &mut String, first: char, last: char, insensitive: bool) {
     }
 }
 
-fn translate_class(it: &mut PatternChars, out: &mut String, insensitive: bool) {
+fn translate_class(it: &mut PatternChars, out: &mut String, insensitive: bool, multiline: bool) {
     out.push_str("(?-i:[");
-    if it.next_if_eq(&'^').is_some() { out.push('^'); }
+    if it.next_if_eq(&'^').is_some() {
+        out.push('^');
+        // The m flag also keeps negated classes on one line.
+        if multiline { out.push_str(r"\r\n"); }
+    }
     let mut items = Vec::new();
     if it.next_if_eq(&']').is_some() { items.push(ClassItem::Literal(']')); }
     while let Some(c) = it.next() {
@@ -388,8 +392,15 @@ fn translate_class(it: &mut PatternChars, out: &mut String, insensitive: bool) {
                 else if matches!(n, 'x' | 'u' | 'U') {
                     let Some(c) = hex_escape(it, n) else { break };
                     ClassItem::Literal(c)
-                } else if matches!(n, 'b' | 'B') || !n.is_ascii_alphabetic() { ClassItem::Literal(n) }
-                else { ClassItem::Set(format!("\\{n}")) }
+                } else {
+                    ClassItem::Literal(match n {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        _ if insensitive => lower(n),
+                        _ => n,
+                    })
+                }
             }
             _ => ClassItem::Literal(if insensitive { lower(c) } else { c }),
         };
@@ -418,11 +429,16 @@ fn translate_dm_regex(p: &str, insensitive: bool, multiline: bool) -> String {
                     if let Some(c) = hex_escape(&mut it, n) { push_literal(&mut out, c, insensitive); }
                     else { out.push_str(r"\x{}"); }
                 } else {
-                    out.push('\\');
-                    out.push(n);
+                    match n {
+                        'Z' => out.push_str(r"\z"),
+                        // Malformed code points stay as they are for the compiler to reject.
+                        'A' | 'n' | 'r' | 't' | 'x' | 'u' | 'U' | '1'..='9' => { out.push('\\'); out.push(n); }
+                        // Any other escaped character stands for itself.
+                        _ => push_literal(&mut out, n, insensitive),
+                    }
                 }
             }
-            '[' => translate_class(&mut it, &mut out, insensitive),
+            '[' => translate_class(&mut it, &mut out, insensitive, multiline),
             '.' => out.push_str(r"[^\r\n]"),
             '^' if multiline => out.push_str(r"(?:\A|(?<=\n)|(?<=\r)(?!\n))"),
             '$' if multiline => out.push_str(r"(?=[\r\n]|\z)"),
@@ -461,4 +477,40 @@ pub fn split_regex(vm: &Vm, id: ObjId, hay: &str) -> Vec<Value> {
     }
     out.push(Value::str(&hay[last.min(hay.len())..]));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::translate_dm_regex;
+
+    fn first(pattern: &str, multiline: bool, hay: &str) -> Option<String> {
+        let source = translate_dm_regex(pattern, false, multiline);
+        let re = fancy_regex::Regex::new(&source).unwrap();
+        re.find(hay).unwrap().map(|m| m.as_str().to_owned())
+    }
+
+    #[test]
+    fn unknown_escapes_are_literals() {
+        for c in ('!'..='~').filter(|c| !"123456789AZbBdDlLnrsStuUwWx".contains(*c)) {
+            for pattern in [format!("\\{c}"), format!("[\\{c}]")] {
+                assert_eq!(first(&pattern, false, &format!("\u{1}{c}")), Some(c.to_string()), "{pattern}");
+            }
+        }
+        assert_eq!(first(r"[\Z\A]+", false, "xAZ").as_deref(), Some("AZ"));
+        assert!(fancy_regex::Regex::new(&translate_dm_regex(r"\xg", false, false)).is_err());
+    }
+
+    #[test]
+    fn end_anchor_ignores_a_final_newline() {
+        assert_eq!(first(r"[.,?!]\Z", false, "Hello.").as_deref(), Some("."));
+        assert_eq!(first(r"[.,?!]\Z", false, "Hello.\n"), None);
+        assert_eq!(first(r"[.,?!]\Z", true, "Hello.\nWorld"), None);
+    }
+
+    #[test]
+    fn negated_classes_stay_on_one_line_with_the_m_flag() {
+        assert_eq!(first("[^a]+", false, "ab\ncd").as_deref(), Some("b\ncd"));
+        assert_eq!(first("[^a]+", true, "ab\ncd").as_deref(), Some("b"));
+        assert_eq!(first(r"b[\n]c", true, "ab\ncd").as_deref(), Some("b\nc"));
+    }
 }

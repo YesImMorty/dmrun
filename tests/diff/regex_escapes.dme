@@ -1,0 +1,39 @@
+// Escapes BYOND does not know stand for themselves, inside and outside classes.
+/proc/matches(pattern, flags)
+	var/list/found = list()
+	try
+		var/regex/R = regex(pattern, flags)
+		for(var/i in 1 to 127)
+			var/s = ascii2text(i)
+			if(findtext(s, R))
+				found += length(R.match) ? i : "[i]e"
+	catch
+		return "error"
+	return found.len > 40 ? "[found.len] [md5(jointext(found, ","))]" : jointext(found, ",")
+
+/proc/show(pattern, text, flags = "")
+	var/regex/R = regex(pattern, flags)
+	world.log << "[pattern] /[flags] [json_encode(text)] [R.Find(text)] [json_encode(R.match)] [json_encode(R.group)]"
+
+/world/New()
+	for(var/i in 33 to 126)
+		var/c = ascii2text(i)
+		if(c == "x" || c == "u" || c == "U" || (i >= 49 && i <= 57))
+			continue
+		for(var/flags in list("", "i"))
+			var/escape = "\\[c]"
+			var/class = "\[[escape]\]"
+			world.log << "[escape] /[flags] [matches(escape, flags)] class [matches(class, flags)]"
+	for(var/pattern in list(@"\x41", @"\x4", @"\xg", @"\u0041", @"\u41", @"\U000041", @"[\x41]", @"[\xg]", @"[^\n]", @"[^\Z]", @"[\t-\r]"))
+		world.log << "[pattern] [matches(pattern, "")] i [matches(pattern, "i")] m [matches(pattern, "m")]"
+	for(var/flags in list("", "i", "m"))
+		show(@"[.,?!]\Z", "Hello.", flags)
+		show(@"[.,?!]\Z", "Hello.\n", flags)
+		show(@"[.,?!]\Z", "Hello.\nWorld", flags)
+		show(@"o\z", "Hello", flags)
+		show(@"[^a]+", "ab\ncd", flags)
+		show(@"[^\s]+", "ab\ncd", flags)
+		show(@"b[^\w]c", "ab\ncd", flags)
+		show(@"b[\n]c", "ab\ncd", flags)
+		show(@"(b)?.", "ab", flags)
+	del world
