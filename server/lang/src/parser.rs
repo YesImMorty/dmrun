@@ -541,10 +541,8 @@ impl<'ctx> Parser<'ctx> {
                 self.error("expected a return type path");
             }
             while self.consume_punct(Punctuation::Slash) {
-                match self.take_ident() {
-                    Some((name, _)) => path.push(name),
-                    None => { self.error("expected a return type path component"); break; }
-                }
+                let Some((name, _)) = self.take_ident() else { break };
+                path.push(name);
             }
             ProcReturnType::TypePath(path)
         } else {
@@ -706,9 +704,11 @@ impl<'ctx> Parser<'ctx> {
             components.push(name);
         }
         while self.consume_punct(Punctuation::Slash) {
+            // `var/obj/x/ as obj`: the slash ends the name.
+            if !components.is_empty() && self.at_ident("as") { break; }
             match self.take_shared_ident() {
                 Some(name) => components.push(name),
-                None if !components.is_empty() && self.at_punct(Punctuation::Assign) => break,
+                None if !components.is_empty() || self.at_punct(Punctuation::LBrace) => break,
                 None => { self.error("expected a name in variable type"); break; }
             }
         }

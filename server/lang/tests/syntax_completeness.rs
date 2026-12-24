@@ -919,3 +919,20 @@ fn declaration_groups_preserve_depth_first_order_and_parent_cycles_terminate() {
     assert!(ctx.errors().iter().any(|e| e.description().contains("parent_type cycle")));
     assert!(tree.expect("/datum/B").get_proc("absent").is_none());
 }
+
+#[test]
+fn a_slash_may_follow_a_variable_name() {
+    let (ctx, tree, _, _) = compile_files("name_slash", &[("main.dme", r#"
+/proc/test(var/obj/instance/, mob/living/ as mob, plain/)
+	var/obj/x/
+	var/
+		y/
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let test = tree.root().get_proc("test").unwrap();
+    let parameters: Vec<_> = test.parameters.iter().map(|p| (p.name.as_str(), p.var_type.type_path.join("/"))).collect();
+    assert_eq!(parameters, [("instance", "obj".into()), ("living", "mob".into()), ("plain", "".into())]);
+
+    let (ctx, _, _, _) = compile_files("name_missing", &[("main.dme", "/proc/test()\n\tvar/\n\treturn\n")]);
+    assert_ne!(error_count(&ctx), 0);
+}

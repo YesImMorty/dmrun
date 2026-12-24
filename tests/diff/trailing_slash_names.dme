@@ -1,0 +1,39 @@
+// A slash after the name of a var, a parameter or a proc changes nothing.
+/mob/living/carbon
+/obj/instance
+var/obj/global_a/
+var/obj/global_b/ = 5
+/obj/holder
+	var/obj/aa/
+	var/bb/ = 3
+	var/
+		cc/ = 4
+		obj/dd/
+/obj/holder/var/obj/ee/ = 6
+/obj/holder/New(mob/owner/, extra/)
+	world.log << "new [isnull(owner)] [extra]"
+/obj/holder/proc/member/(x/)
+	return "member [x]"
+/proc/one(var/obj/instance/)
+	return "[instance]"
+/proc/two(mob/living/carbon/, x/)
+	return "[carbon] [x]"
+/proc/three(obj/a/ = 3, list/b/[], obj/c/ as obj, mob/d/ as mob in world) as /obj/
+	return "[a] [isnull(b)] [c] [isnull(d)]"
+/world/New()
+	world.log << "[one(3)] [one(instance = 4)] [two(1, 2)] [two(x = 2, carbon = 1)]"
+	world.log << "[three()] [three(1, 2, 3, 4)] [three(c = 5)]"
+	world.log << "[isnull(global_a)] [global_b]"
+	var/obj/holder/H = new(null, 7)
+	world.log << "[isnull(H.aa)] [H.bb] [H.cc] [isnull(H.dd)] [H.ee] [H.member(8)]"
+	var/obj/x/
+	var/y/ = 2
+	var/list/z/[] = list(1)
+	var/
+		v = 5
+		obj/w/ = 6
+	var/obj/
+		u = 7
+		t/
+	world.log << "[isnull(x)] [y] [z.len] [v] [w] [u] [isnull(t)]"
+	del world
