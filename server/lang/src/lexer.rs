@@ -1272,6 +1272,9 @@ impl<'ctx> Lexer<'ctx> {
         }
         if integer {
             let digits = if prefixed { &text[2..] } else { text };
+            if radix == 16 && digits.len() > 8 {
+                return long_hex(digits);
+            }
             match i32::from_str_radix(digits, radix) {
                 Ok(value) => Token::Int(value),
                 Err(error) if radix == 10 => match text.parse::<f32>() {
@@ -1678,6 +1681,16 @@ impl<'ctx> Lexer<'ctx> {
     }
 }
 
+/// DreamMaker puts everything after the eighth digit into a separate low word.
+fn long_hex(digits: &str) -> Token {
+    let (high, low) = digits.split_at(8);
+    let word = |digits| u32::from_str_radix(digits, 16).unwrap_or(u32::MAX);
+    match (word(high), word(low)) {
+        (0, low @ 0..=0x7FFF_FFFF) => Token::Int(low as i32),
+        (high, low) => Token::Float(high as f32 * 4294967296.0 + low as f32),
+    }
+}
+
 impl Iterator for Lexer<'_> {
     type Item = LocatedToken;
 
@@ -1748,7 +1761,10 @@ mod tests {
             Token::Int(255),
         ]);
         assert!(ctx.errors().is_empty());
-        Lexer::new(&ctx, file, &b"0x1FFFFFFFF 020000000000"[..]).for_each(drop);
-        assert_eq!(ctx.errors().len(), 2);
+        let long = Lexer::new(&ctx, file, &b"0x123456789"[..]).next().unwrap();
+        assert_eq!(long.token, Token::Float(1311768499227459584.0));
+        assert!(ctx.errors().is_empty());
+        Lexer::new(&ctx, file, &b"020000000000"[..]).for_each(drop);
+        assert_eq!(ctx.errors().len(), 1);
     }
 }
