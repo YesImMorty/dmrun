@@ -303,6 +303,9 @@ impl Vm {
                 return res;
             }
         }
+        if op == Pow && (matches!(l, Value::Ref(_)) || matches!(r, Value::Ref(_))) {
+            if let Some(res) = self.matrix_binop(op, &l, &r) { return res; }
+        }
         // List algebra reads contents, unlike identity comparison; use the
         // current immediate-spawn view while leaving stored identities intact.
         let (l, r) = if matches!(op, Add | Sub | BitAnd | BitOr | BitXor) {
@@ -918,7 +921,7 @@ impl Vm {
             _ => return err(format!("unsupported assignment {op:?}")),
         };
         if matches!(cur, Value::Ref(_)) || matches!(r, Value::Ref(_)) {
-            if let Some(result) = self.vector_compound(op, &cur, &r) {
+            if let Some(result) = self.vector_compound(op, &cur, &r).or_else(|| self.matrix_compound(op, &cur, &r)) {
                 let result = result?;
                 self.write(f, place, result.clone())?;
                 return Ok(result);
