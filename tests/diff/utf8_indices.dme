@@ -16,7 +16,7 @@
         for (var/p in list(-42,-12,-8,-7,-6,-5,-4,-3,-2.9,-1,-0.5,null,0,0.5,1,1.5,2,3,4,5,6,7,8,9,10,12,14,15,18,19,99,9999999,"-1","2"))
             bytes += text2ascii(input, p)
             chars += text2ascii_char(input, p)
-        world.log << "[json_encode(input)] [length(input)] [length_char(input)] [lentext(input)]"
+        world.log << "[json_encode(input)] [length(input)] [length_char(input)] [lentext(input)] [lentext_char(input)]"
         world.log << "B=[jointext(bytes, ",")]"
         world.log << "C=[jointext(chars, ",")]"
     shutdown()
