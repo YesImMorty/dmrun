@@ -41,7 +41,7 @@ impl Parser<'_> {
                 if !self.consume_punct(Punctuation::Colon) && !self.consume_punct(Punctuation::CloseColon) {
                     self.error("expected `:` in conditional expression");
                 }
-                let else_ = self.parse_expression_precedence(PREC_TERNARY);
+                let else_ = if self.at_omitted_else() { null_expression() } else { self.parse_expression_precedence(PREC_TERNARY) };
                 lhs = Expression::TernaryOp { cond: Box::new(lhs), if_: Box::new(if_), else_: Box::new(else_) };
                 continue;
             }
@@ -58,6 +58,12 @@ impl Parser<'_> {
             };
         }
         lhs
+    }
+
+    /// `x ? y :` may stop at a closing bracket, a comma or the end of its block, but not before another statement.
+    fn at_omitted_else(&self) -> bool {
+        self.expression_boundary()
+            && (!self.at_punct(Punctuation::Semicolon) || matches!(self.next_token(), Token::Eof | Token::Punct(Punctuation::RBrace)))
     }
 
     fn infix_operator(&self) -> Option<(u8, bool, Infix)> {

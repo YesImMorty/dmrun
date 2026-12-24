@@ -1,0 +1,39 @@
+// `x ? y :` without a last operand gives null before a closing bracket, a comma or the end of a block.
+#define FIVE(x) (x ? 5 :)
+/mob/var/age = 4
+/obj/last
+	name = 1 ? "last" :
+/proc/show(x)
+	return isnull(x) ? "null" : "[x]"
+/proc/args_of(a, b)
+	return "[show(a)] [show(b)] [length(args)]"
+/proc/default(x, y = (x ? 1 :), z = x ? 2 :)
+	return "[show(y)] [show(z)]"
+/proc/nested(x, y)
+	return "<[x ? "a" : y ? "b" :]> <[x ? (y ? "a" :) : "c"]>"
+/proc/braced(x)
+	if(1) {. = x ? "yes" :}
+/proc/tail(x)
+	if(x < 5)
+		. = x ? "yes" :
+	else
+		return x > 5 ? "more" :
+/proc/test(x, mob/M)
+	var/a = (x ? "yes" :), b = x ? 1 :, c = 2
+	world.log << "[show(a)] [show(b)] [c] <[x ? "yes" :]> <[x ? M.age :]> <[x ? /obj :]>"
+	var/list/l = list(x ? "k" :, (x ? "k" :) = 3)
+	world.log << "[l.len] [show(l[1])] [show(l[x ? "k" :])]"
+	world.log << "[args_of(x ? 1 :, 2)] [args_of(1, x ? 2 :)] [default(x)]"
+	world.log << "[nested(x, 0)] [nested(x, 1)]"
+	world.log << "[show(FIVE(x))] [1 + (x ? 1 :)] [show(braced(x))] [show(tail(x))] [show(tail(x + 5))]"
+	if(x ? 1 :)
+		world.log << "true"
+	for(var/i in (x ? list(1, 2) :))
+		world.log << "item [i]"
+	world.log << text("<[]>", x ? "a" :)
+/world/New()
+	test(1, new /mob)
+	test(0, null)
+	var/obj/last/o = new
+	world.log << o.name
+	del world

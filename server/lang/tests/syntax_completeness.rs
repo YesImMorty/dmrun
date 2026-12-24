@@ -357,6 +357,20 @@ var/const/neg_pow = -2 ** 2
 }
 
 #[test]
+fn a_ternary_may_omit_its_else_before_a_boundary() {
+    for body in ["return (x ? 1 :)", "x = \"[x ? 1 :]\"", "x = list(x ? 1 :, x ? 2 :)", "x = x ? 1 :", "if(x) {x = x ? 1 :}", "x = x[x ? 1 :]"] {
+        let source = format!("/proc/test(x)\n\t{body}\n");
+        let (ctx, _, _, _) = compile_files("empty_else", &[("main.dme", &source)]);
+        assert_eq!(error_count(&ctx), 0, "{body}: {:?}", &*ctx.errors());
+    }
+    for body in ["x = x ? 1 :\n\treturn x", "x = x ? 1 :; return x", "x = (x ? : 1)"] {
+        let source = format!("/proc/test(x)\n\t{body}\n");
+        let (ctx, _, _, _) = compile_files("missing_else", &[("main.dme", &source)]);
+        assert_ne!(error_count(&ctx), 0, "{body}");
+    }
+}
+
+#[test]
 fn proc_var_blocks_declare_each_line_with_the_shared_prefix() {
     let (ctx, tree, _, _) = compile_files("proc_var_blocks", &[("main.dme", r#"
 /proc/declare()
