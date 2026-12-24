@@ -76,6 +76,28 @@ impl Vm {
         }
     }
 
+    /// `/type/name` is a type, or else the override of the proc `name` on that type.
+    pub(crate) fn resolve_path_value(&self, path: &'static [(PathOp, dm::ast::Ident)]) -> RtResult<Value> {
+        self.resolve_type_path(path).map(Value::Path).or_else(|e| {
+            self.override_ref(path.iter().map(|(_, name)| name.as_str())).ok_or(e)
+        })
+    }
+
+    pub(crate) fn override_ref<'p>(&self, path: impl Iterator<Item = &'p str>) -> Option<Value> {
+        let path: Vec<_> = path.collect();
+        let (name, owner) = path.split_last().filter(|(_, owner)| !owner.is_empty())?;
+        let ty = self.find_type(&format!("/{}", owner.join("/")))?;
+        self.overrides_proc(ty, name).then(|| Value::proc_ref(Some(ty), *name, false))
+    }
+
+    /// Whether the code of `ty` itself has a definition of the proc without `proc` or `verb`.
+    pub(crate) fn overrides_proc(&self, ty: NodeIndex, name: &str) -> bool {
+        self.ty(ty).procs.get(name).is_some_and(|p| {
+            let written = p.value.iter().filter(|v| !v.location.is_builtins()).count();
+            written > usize::from(p.declaration.as_ref().is_some_and(|d| !d.location.is_builtins()))
+        })
+    }
+
     pub(crate) fn tree_path_type(&self, path: &[String]) -> Option<NodeIndex> {
         if path.is_empty() {
             return None;
