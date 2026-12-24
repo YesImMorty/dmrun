@@ -153,6 +153,8 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
   - *Source*: [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) (`RefInterner`, `list_ref_string`) · *Diff tests*: [`tests/diff/ref_all_types.dme`](../tests/diff/ref_all_types.dme), [`tests/diff/ref_width.dme`](../tests/diff/ref_width.dme), [`tests/diff/list_ref.dme`](../tests/diff/list_ref.dme).
 - **Map pre-init datums & bracket-sized list scheduling**: Initial values on map turfs/areas are constructed before statics, and BYOND does **not** invoke `New()` on datums constructed by those map pre-init values. Bracket-sized declarations (`var/list/a[N]`) schedule using only their dimensions' dependencies, so they can execute before deferred initializers.
   - *Source*: [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) (`map_preinit`), [`server/src/interp/vars.rs`](../server/src/interp/vars.rs) · *Diff tests*: [`tests/diff/init_order_compat.dme`](../tests/diff/init_order_compat.dme), [`tests/diff/init_goon_premap_list.dme`](../tests/diff/init_goon_premap_list.dme).
+- **Pronoun macros skip plain values and print nothing without a referent**: `\he`, `\his`, `\him`, `\himself` and `\hers` follow the last embedded atom, so `"[mob] hits [5] \he"` still uses the mob. Text, numbers and non-atom datums are skipped unless they follow an article: after `\the [value]` the value decides, a datum by its own `gender` var and anything else as neuter, while `\the [null]` leaves no referent. `\ref[mob]`, `\roman[n]` and `[n]\th` never count. With no referent the macro prints nothing.
+  - *Source*: [`server/src/text.rs`](../server/src/text.rs) (`pronoun_referent`) · *Diff test*: [`tests/diff/text_pronouns.dme`](../tests/diff/text_pronouns.dme).
 
 ---
 

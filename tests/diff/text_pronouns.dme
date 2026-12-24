@@ -1,0 +1,58 @@
+// Pronouns take the last embedded atom, or the last value that had an article.
+/mob/male
+	name = "Bob"
+	gender = MALE
+/mob/female
+	name = "Alice"
+	gender = FEMALE
+/obj/gloves
+	name = "gloves"
+	gender = PLURAL
+/obj/box
+/mob/female/worded
+	proc/operator""()
+		return "shown"
+/datum/bare
+/datum/named
+	var/name = "Eve"
+	var/gender = "female"
+/datum/unnamed
+	var/gender = "plural"
+/datum/worded
+	var/gender = "female"
+	proc/operator""()
+		return "shown"
+
+/proc/inner(mob/M)
+	return "([M] \he)"
+
+/world/New()
+	var/mob/A = new /mob/male
+	var/mob/B = new /mob/female
+	var/obj/G = new /obj/gloves
+	var/obj/N = new /obj/box
+	var/datum/named/D = new
+	for(var/v in list(null, 0, 1, 5, "text", "", "Proper", new /datum/bare, D, new /datum/unnamed, list(1), /mob/female, new /icon, A, B, G, N))
+		world.log << "plain [v] \he|[A] [v] \he \his|[v] [G] \he [v] \he"
+		world.log << "article [A] \the [v] \he|\The [v] \His|\a [v] \him|\A [v] \himself|\an [v] \hers|[v] \he [A] \he"
+		world.log << "macro [A] \roman[v] \he \Roman[v] \he [v]\th \he [v]\s \he [!!findtext("[A] \ref[v] \he", "he")]"
+		if(!istext(v))
+			world.log << "icon [A] \icon[v] \he"
+	for(var/atom/T in list(A, B, G, N))
+		world.log << "forms [T] [2] \he|\He|\she|\She|\his|\His|\him|\himself|\herself|\hers|\Hers"
+	world.log << "none [5] \he|\He|\she|\She|\his|\His|\him|\himself|\herself|\hers|\Hers|"
+	world.log << "number \the [5] \he|\He|\his|\His|\him|\himself|\hers|\Hers"
+	for(var/g in list("male", "neuter", "Male", "", 5, null, list("male"), A))
+		D.gender = g
+		world.log << "datum [A] \the [D] \he|[B] [D] \he"
+	world.log << "nested [A] [inner(B)] \he ["\the [G]"] \he"
+	world.log << "worded [B] \the [new /datum/worded] \he [A] [new /datum/worded] \he"
+	world.log << "worded [!!findtext("[A] [new /mob/female/worded] \he", "she")]"
+	world.log << "capital [5]. \He [A]. \He \the [5]. \He"
+	world.log << text("text [] [] \he \the [] \he [] \he", A, 5, 6, B)
+	world.log << text("text [] \the [] \he", A, null)
+	A.gender = PLURAL
+	world.log << "changed [A] [3] \he run\s"
+	del(D)
+	world.log << "deleted [A] [D] \he \the [D] \he"
+	del world
