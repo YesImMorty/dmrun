@@ -611,3 +611,111 @@ test('a suspended voice pulses once on context activation using live wall diffus
   assert.equal(pulses[0].category,'footstep');
   assert.ok(pulses[0].diffusion>=.5);
 });
+
+test('visible onstatechange transition to suspended or interrupted resumes automatically', async t => {
+  let attempts = 0;
+  let now = 10_000;
+  mockGlobal(t, 'performance', { now: () => now });
+  class AutoResume extends Context {
+    resume() {
+      attempts++;
+      this.state = 'running';
+      return Promise.resolve();
+    }
+  }
+  const { player, fire, visibility } = lifecycle(t, AutoResume);
+  fire('pointerdown');
+  const ctx = Context.last;
+  assert.equal(ctx.state, 'running');
+  assert.equal(attempts, 0);
+
+  // When visible, unexpected OS transition to 'suspended' triggers auto-resume.
+  ctx.state = 'suspended';
+  ctx.onstatechange();
+  assert.equal(attempts, 1);
+  assert.equal(ctx.state, 'running');
+
+  // Same for 'interrupted' (macOS/iOS/Safari device changes).
+  now += 2000;
+  ctx.state = 'interrupted';
+  ctx.onstatechange();
+  assert.equal(attempts, 2);
+  assert.equal(ctx.state, 'running');
+
+  // When hidden, do not attempt to resume until visible again.
+  now += 2000;
+  visibility('hidden');
+  ctx.state = 'suspended';
+  ctx.onstatechange();
+  assert.equal(attempts, 2);
+  player.play({ file: '', channel: 0 });
+});
+
+test('stalled currentTime watchdog recreates AudioContext and restores active voices', async t => {
+  let now = 10_000;
+  mockGlobal(t, 'performance', { now: () => now });
+  const intervals = new Map();
+  let nextTimerId = 1;
+  mockGlobal(t, 'setInterval', (fn) => {
+    const id = nextTimerId++;
+    intervals.set(id, fn);
+    return id;
+  });
+  mockGlobal(t, 'clearInterval', (id) => {
+    intervals.delete(id);
+  });
+  const warn = t.mock.method(console, 'warn', () => {});
+  const created = [];
+  class WatchdogContext extends Context {
+    closed = false;
+    constructor() {
+      super();
+      created.push(this);
+    }
+    close() {
+      this.closed = true;
+      this.state = 'closed';
+      return Promise.resolve();
+    }
+  }
+  fakeAudio(t, WatchdogContext);
+  const player = new SoundPlayer(f => f);
+  player.play({ file: 'hum.wav', channel: 5, repeat: 1 });
+  await until(() => player.query().length === 1);
+  assert.equal(created.length, 1);
+  assert.equal(intervals.size, 1);
+
+  const tickWatchdog = () => {
+    for (const fn of [...intervals.values()]) fn();
+  };
+
+  // Normal advancing currentTime does not trigger recovery.
+  const first = created[0];
+  first.currentTime = 1;
+  tickWatchdog();
+  now += 1500;
+  first.currentTime = 2.5;
+  tickWatchdog();
+  now += 1500;
+  first.currentTime = 4.0;
+  tickWatchdog();
+  assert.equal(created.length, 1);
+  assert.equal(first.closed, false);
+
+  // Frozen currentTime for >2s triggers context recreate + voice restoration.
+  now += 1000;
+  tickWatchdog();
+  assert.equal(created.length, 1);
+  now += 1500;
+  tickWatchdog();
+  assert.equal(created.length, 2);
+  assert.equal(first.closed, true);
+  assert.equal(warn.mock.callCount(), 1);
+  await until(() => created[1].sources.length === 1);
+  assert.equal(player.query().length, 1);
+  assert.equal(player.query()[0].file, 'hum.wav');
+
+  // Stopping all voices clears the watchdog timer.
+  player.play({ file: '', channel: 0 });
+  assert.equal(intervals.size, 0);
+});

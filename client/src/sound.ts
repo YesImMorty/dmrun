@@ -53,6 +53,9 @@ export type SoundBus = 'music' | 'sfx' | 'ambience';
 type MixerStorage = Pick<Storage, 'getItem' | 'setItem'>;
 const MIXER_KEY = 'dmrun-settings.audio';
 const GAIN_FADE = .015;
+const STALL_POLL_MS = 1000;
+const STALL_THRESHOLD_MS = 2000;
+const STALL_RECOVER_COOLDOWN_MS = 5000;
 
 function unit(value: number | undefined): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
@@ -246,6 +249,10 @@ export class SoundPlayer {
   private ctx: AudioContext | null = null;
   private ran = false;
   private resuming?: { gesture: boolean; at: number };
+  private stallTimer?: ReturnType<typeof setInterval>;
+  private stallObservedTime = -1;
+  private stallLastAdvanceAt = 0;
+  private stallLastRecoverAt = 0;
   private buffers = new Map<string, Promise<AudioBuffer | null>>();
   private retryAt = new Map<string, number>();
   private trackerFiles = new Map<string, Promise<ArrayBuffer>>();
@@ -290,6 +297,7 @@ export class SoundPlayer {
   private visibilityChanged = () => {
     this.applyMixer();
     this.resumeAudio(false);
+    this.syncWatchdog();
   };
 
   /** Return from interruption is not permission to start a new audio session. */
@@ -325,6 +333,7 @@ export class SoundPlayer {
     if (absorption !== this.mixer.airAbsorption) {
       for (const playing of this.channels.values()) this.routeVoice(playing);
     }
+    this.syncWatchdog();
   }
 
   getMixer(): MixerSettings {
@@ -424,11 +433,111 @@ export class SoundPlayer {
       if (ctx.state === 'running') {
         this.ran = true;
         this.resuming = undefined;
+        this.stallObservedTime = -1;
         for (const p of this.channels.values()) this.notifyStarted(p);
+        this.syncWatchdog();
+      } else if ((ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') && this.ran) {
+        this.stallObservedTime = -1;
+        this.resumeAudio(false);
+      } else if (ctx.state === 'closed') {
+        this.stopWatchdog();
       }
     };
     if (old) this.restoreVoices(old);
     return ctx;
+  }
+
+  private hasActiveVoices(): boolean {
+    for (const p of this.channels.values()) {
+      if (!p.paused && (p.source || p.tracker)) return true;
+    }
+    return false;
+  }
+
+  private stopWatchdog() {
+    if (this.stallTimer !== undefined) {
+      clearInterval(this.stallTimer);
+      this.stallTimer = undefined;
+    }
+    this.stallObservedTime = -1;
+  }
+
+  private syncWatchdog() {
+    if (
+      this.ctx &&
+      this.ctx.state !== 'closed' &&
+      !this.mixer.muted &&
+      this.mixer.master > 0 &&
+      (typeof document === 'undefined' || document.visibilityState !== 'hidden') &&
+      this.hasActiveVoices()
+    ) {
+      if (this.stallTimer === undefined) {
+        this.stallObservedTime = -1;
+        this.stallTimer = setInterval(() => this.checkStall(), STALL_POLL_MS);
+        (this.stallTimer as unknown as { unref?: () => void }).unref?.();
+      }
+    } else {
+      this.stopWatchdog();
+    }
+  }
+
+  private checkStall(now = performance.now()) {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state === 'closed' || !this.hasActiveVoices()) {
+      this.stopWatchdog();
+      return;
+    }
+    if (
+      this.mixer.muted ||
+      !this.mixer.master ||
+      (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+    ) {
+      this.stallObservedTime = -1;
+      return;
+    }
+    if (ctx.state !== 'running') {
+      this.stallObservedTime = -1;
+      if (this.ran) this.resumeAudio(false);
+      return;
+    }
+    const t = ctx.currentTime;
+    if (this.stallObservedTime < 0 || t !== this.stallObservedTime) {
+      this.stallObservedTime = t;
+      this.stallLastAdvanceAt = now;
+      return;
+    }
+    if (
+      now - this.stallLastAdvanceAt >= STALL_THRESHOLD_MS &&
+      now - this.stallLastRecoverAt >= STALL_RECOVER_COOLDOWN_MS
+    ) {
+      this.stallLastRecoverAt = now;
+      this.recoverStalledContext();
+    }
+  }
+
+  private recoverStalledContext() {
+    const old = this.ctx;
+    if (!old) return;
+    console.warn('sound: AudioContext currentTime stalled while running; recreating context');
+    old.onstatechange = null;
+    this.stopWatchdog();
+    this.ctx = null;
+    const fresh = this.context();
+    if (!fresh) {
+      this.ctx = old;
+      return;
+    }
+    this.restoreVoices(old);
+    try {
+      void old.close?.();
+    } catch {
+      /* ignore close errors on a stalled context */
+    }
+    if (fresh.state !== 'running') {
+      this.ran = true;
+      this.resumeAudio(false);
+    }
+    this.syncWatchdog();
   }
 
   /** A closed context cannot be resumed or share nodes with its replacement. */
@@ -727,6 +836,7 @@ export class SoundPlayer {
     source.onended = () => this.finished(p.channel, p);
     source.start(0, offset);
     this.notifyStarted(p);
+    this.syncWatchdog();
   }
 
   /** A suspended context can accept start() long before audible playback. */
@@ -767,6 +877,7 @@ export class SoundPlayer {
     this.channels.delete(channel);
     p.queue.length = 0;
     this.fadeVoice(p);
+    this.syncWatchdog();
   }
 
   private async start(channel: number, cue: SoundCue, queued: SoundCue[], id: number) {
@@ -862,6 +973,7 @@ export class SoundPlayer {
     voice.setLoop(!!cue.repeat);
     this.apply(entry, cue.status ?? 0, true);
     voice.start();
+    this.syncWatchdog();
   }
 
   private report(diagnostic: SoundDiagnostic) {
@@ -883,6 +995,7 @@ export class SoundPlayer {
     if (!next) {
       this.pending.delete(channel);
       this.starts.delete(channel);
+      this.syncWatchdog();
       return;
     }
     this.pending.set(channel, { id: entry.id, cue: next, queue: entry.queue });
@@ -961,6 +1074,7 @@ export class SoundPlayer {
         p.source.loop = !!cue.repeat;
       }
     }
+    if (wasPaused !== paused) this.syncWatchdog();
     if (p.panner instanceof StereoPannerNode) {
       p.panner.pan.value = Math.max(-1, Math.min(1, (cue.pan ?? 0) / 100));
     } else {

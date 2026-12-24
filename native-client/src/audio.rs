@@ -757,6 +757,11 @@ impl BiquadLowPass {
     }
 
     pub fn set_cutoff(&mut self, sample_rate: f32, cutoff_hz: f32) {
+        if !sample_rate.is_finite() || !cutoff_hz.is_finite() {
+            self.bypass = true;
+            self.reset();
+            return;
+        }
         let sr = sample_rate.max(8_000.0);
         if cutoff_hz >= sr * 0.45 {
             self.bypass = true;
@@ -778,13 +783,26 @@ impl BiquadLowPass {
     }
 
     #[inline]
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
         if self.bypass {
             return x;
         }
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        let z1 = self.b1 * x - self.a1 * y + self.z2;
+        let z2 = self.b2 * x - self.a2 * y;
+        if !y.is_finite() || !z1.is_finite() || !z2.is_finite() {
+            self.reset();
+            return 0.0;
+        }
+        self.z1 = z1;
+        self.z2 = z2;
         y
     }
 }
@@ -814,21 +832,38 @@ impl HallwayReverb {
         }
     }
 
+    fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.idx_l = 0;
+        self.idx_r = 0;
+    }
+
     #[inline]
     fn process_stereo(&mut self, l: f32, r: f32, mix: f32) -> (f32, f32) {
-        if mix <= 0.001 {
+        let l = if l.is_finite() { l } else { 0.0 };
+        let r = if r.is_finite() { r } else { 0.0 };
+        if !mix.is_finite() || mix <= 0.001 {
             return (l, r);
         }
+        let mix = mix.clamp(0.0, 1.0);
         let delayed_l = self.buf_l[self.idx_l];
         let delayed_r = self.buf_r[self.idx_r];
         // Cross-feed slightly for natural corridor stereo width.
-        self.buf_l[self.idx_l] = l + (delayed_l * 0.7 + delayed_r * 0.3) * self.feedback;
-        self.buf_r[self.idx_r] = r + (delayed_r * 0.7 + delayed_l * 0.3) * self.feedback;
+        let next_l = l + (delayed_l * 0.7 + delayed_r * 0.3) * self.feedback;
+        let next_r = r + (delayed_r * 0.7 + delayed_l * 0.3) * self.feedback;
+        let dry = 1.0 - mix * 0.4;
+        let out_l = l * dry + delayed_l * mix;
+        let out_r = r * dry + delayed_r * mix;
+        if !next_l.is_finite() || !next_r.is_finite() || !out_l.is_finite() || !out_r.is_finite() {
+            self.reset();
+            return (0.0, 0.0);
+        }
+        self.buf_l[self.idx_l] = next_l;
+        self.buf_r[self.idx_r] = next_r;
         self.idx_l = (self.idx_l + 1) % self.buf_l.len();
         self.idx_r = (self.idx_r + 1) % self.buf_r.len();
-
-        let dry = 1.0 - mix * 0.4;
-        (l * dry + delayed_l * mix, r * dry + delayed_r * mix)
+        (out_l, out_r)
     }
 }
 
@@ -869,7 +904,12 @@ impl SpatialDspProcessor {
     }
 
     fn pan_gains(pan: f32) -> [f32; 2] {
-        let (r, l) = ((pan.clamp(-1., 1.) + 1.) * 0.25 * PI).sin_cos();
+        let pan = if pan.is_finite() {
+            pan.clamp(-1., 1.)
+        } else {
+            0.0
+        };
+        let (r, l) = ((pan + 1.) * 0.25 * PI).sin_cos();
         [l * std::f32::consts::SQRT_2, r * std::f32::consts::SQRT_2]
     }
 
@@ -879,8 +919,12 @@ impl SpatialDspProcessor {
 
     /// Process one stereo sample pair `(left, right)` through low-pass occlusion,
     /// hallway reverb, constant-power stereo panning, and gain attenuation.
+    /// Non-finite samples are sanitized so one corrupt frame can never poison
+    /// `DynamicMixer` into permanent silence.
     #[inline]
     pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let left = if left.is_finite() { left } else { 0.0 };
+        let right = if right.is_finite() { right } else { 0.0 };
         let (fl, fr) = if self.params.lowpass_cutoff_hz >= CLEAR_LOWPASS_HZ {
             (left, right)
         } else {
@@ -893,10 +937,24 @@ impl SpatialDspProcessor {
             _ => (fl, fr),
         };
         let [pan_l, pan_r] = self.pan;
-        let g = self.params.gain;
+        let g = if self.params.gain.is_finite() {
+            self.params.gain.max(0.0)
+        } else {
+            0.0
+        };
+        let out_l = rl * pan_l * g;
+        let out_r = rr * pan_r * g;
         (
-            (rl * pan_l * g).clamp(-1.0, 1.0),
-            (rr * pan_r * g).clamp(-1.0, 1.0),
+            if out_l.is_finite() {
+                out_l.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+            if out_r.is_finite() {
+                out_r.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
         )
     }
 
@@ -4157,6 +4215,53 @@ mod tests {
             assert_eq!(params.lowpass_cutoff_hz, expected.lowpass_cutoff_hz);
             assert_eq!(params.in_vacuum, x < 0);
         }
+    }
+
+    #[test]
+    fn dsp_filters_sanitize_non_finite_samples_without_poisoning_state() {
+        let mut lpf = BiquadLowPass::new(44_100.0, 900.0);
+        assert!(lpf.process(f32::NAN).is_finite());
+        assert!(lpf.process(f32::INFINITY).is_finite());
+        assert!(lpf.process(f32::NEG_INFINITY).is_finite());
+        // Corrupt internal state directly and verify reset recovers cleanly.
+        lpf.z1 = f32::NAN;
+        assert_eq!(lpf.process(0.5), 0.0);
+        let recovered = lpf.process(0.5);
+        assert!(recovered.is_finite() && recovered > 0.0);
+
+        let mut reverb = HallwayReverb::new(44_100);
+        let (l, r) = reverb.process_stereo(f32::NAN, f32::INFINITY, 0.35);
+        assert!(l.is_finite() && r.is_finite());
+        let idx = reverb.idx_l;
+        reverb.buf_l[idx] = f32::NAN;
+        let (l, r) = reverb.process_stereo(0.25, 0.25, 0.35);
+        assert_eq!((l, r), (0.0, 0.0));
+        let (l2, r2) = reverb.process_stereo(0.5, 0.5, 0.35);
+        assert!(l2.is_finite() && r2.is_finite() && l2 > 0.0 && r2 > 0.0);
+
+        let params = SpatialAcousticParams {
+            lowpass_cutoff_hz: 900.0,
+            reverb_mix: 0.35,
+            gain: 0.8,
+            pan: 0.0,
+            ..Default::default()
+        };
+        let mut dsp = SpatialDspProcessor::new(44_100, params);
+        for (l, r) in [
+            (f32::NAN, 0.5),
+            (f32::INFINITY, f32::NEG_INFINITY),
+            (0.5, f32::NAN),
+        ] {
+            let (ol, or) = dsp.process_stereo(l, r);
+            assert!(ol.is_finite() && or.is_finite());
+        }
+        let mut max_out = 0.0f32;
+        for _ in 0..64 {
+            let (ol, or) = dsp.process_stereo(0.5, 0.5);
+            assert!(ol.is_finite() && or.is_finite());
+            max_out = max_out.max(ol.abs()).max(or.abs());
+        }
+        assert!(max_out > 0.1, "DSP must recover after NaN/Inf inputs");
     }
 
     #[test]
