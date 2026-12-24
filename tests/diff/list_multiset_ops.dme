@@ -112,8 +112,53 @@
 	show("big index xor", K ^ B)
 	show("signed zero", (list(-0.0, 1, 2) & list(0, 3, 4, 5, 6, 7, 8, 9, 10)) + (list(0) & list(-0.0)))
 
+/proc/medium()
+	var/list/A = list()
+	var/list/B = list(null, 3)
+	for(var/i in 1 to 20)
+		A += i % 7
+		B += i % 9
+	show("medium and", A & B)
+	show("medium or", A | B)
+	show("medium xor", A ^ B)
+	show("medium or null", (A + null) | B)
+	var/list/C
+	C = A.Copy(); C &= B; show("medium &=", C)
+	C = A.Copy(); C |= B; show("medium |=", C)
+	C = A.Copy(); C ^= B; show("medium ^=", C)
+	show("medium minus", A - B)
+	C = A.Copy(); C -= B; show("medium -=", C)
+	C = A.Copy(); show("medium Remove [C.Remove(B)] [C.Remove(list(100, 101, 102, 103))]", C)
+
+/proc/indexed(size, shift)
+	var/list/A = list()
+	var/list/B = list()
+	for(var/i in 1 to size)
+		A["[i]"] = i
+		B["[i + shift]"] = -i
+	show("indexed [size] and", A & B)
+	show("indexed [size] or", A | B)
+	show("indexed [size] xor", A ^ B)
+	show("indexed [size] or empty", list() | B)
+	var/list/C
+	C = A.Copy(); C &= B; show("indexed [size] &=", C)
+	C = A.Copy(); C |= B; show("indexed [size] |=", C)
+	C = A.Copy(); C ^= B; show("indexed [size] ^=", C)
+	show("indexed [size] minus", A - B)
+	C = A.Copy(); C -= B; show("indexed [size] -=", C)
+	C = A.Copy(); show("indexed [size] Remove [C.Remove(B)]", C)
+	B += B.Copy(1, 4)
+	show("indexed [size] or repeated", A | B)
+	show("indexed [size] xor repeated", A ^ B)
+	show("repeated [size] or indexed", B | A)
+	show("repeated [size] and indexed", B & A)
+
 /world/New()
 	plain()
+	medium()
+	indexed(5, 2)
+	indexed(12, 7)
+	indexed(60, 25)
 	assoc()
 	objects()
 	big()
