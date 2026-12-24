@@ -1,0 +1,21 @@
+"a" = (/obj/o{n = "a1"},/obj/o{n = "a2"},/turf/t,/area/q)
+"b" = (/obj/o{n = "b"},/mob/m,/turf/u,/area/r)
+"c" = (/turf/u,/obj/o{n = "c"},/area/s)
+
+(1,1,1) = {"
+abc
+bca
+"}
+
+(3,1,2) = {"
+a
+b
+"}
+(1,1,2) = {"
+c
+a
+"}
+(2,1,2) = {"
+b
+b
+"}
