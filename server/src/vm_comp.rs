@@ -982,6 +982,7 @@ impl<'a> CompProc<'a> {
                 } else {
                     None
                 };
+                let over_datums = fl.in_list.is_none() && self.vm.datum_loop_type(filter_ty, input_type).is_some();
                 let range_fast = if let (Some(e), Some(fty)) = (&fl.in_list, filter_ty) {
                     let is_turf = self.vm.ty_turf.is_some_and(|tt| fty == tt || self.vm.is_subtype(fty, tt));
                     if is_turf {
@@ -1093,8 +1094,9 @@ impl<'a> CompProc<'a> {
                 // exhaustion (including empty/null/non-container/filtered sources),
                 // while preserving the active value on early break/goto.
                 match target {
-                    LoopVarTarget::InitSlot(_) => {}
-                    LoopVarTarget::StoreSlot(existing) => {
+                    // Only a loop over datums also clears its own variable
+                    LoopVarTarget::InitSlot(_) if !over_datums => {}
+                    LoopVarTarget::InitSlot(existing) | LoopVarTarget::StoreSlot(existing) => {
                         bctx.emit(Op::LoadNull);
                         bctx.emit(Op::StoreSlot(existing));
                         bctx.emit(Op::StmtEnd);

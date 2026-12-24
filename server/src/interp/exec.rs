@@ -277,7 +277,8 @@ impl Vm {
                     self.ident_decl_type(f, fl.name.as_str())
                 };
                 let mut world_iteration = false;
-                let items: Box<dyn Iterator<Item = Value>> = match &fl.in_list {
+                let mut datums = self.datum_loop_type(filter, input).filter(|_| fl.in_list.is_none()).map(|ty| (ty, 0));
+                let mut items: Box<dyn Iterator<Item = Value>> = match &fl.in_list {
                     Some(e) => match self.eval(f, e)? {
                         Value::List(l) => {
                             if let Some(id) = l.borrow().contents_of() {
@@ -317,6 +318,7 @@ impl Vm {
                         // text, as empty when used as a for-in source.
                         _ => Box::new(std::iter::empty()),
                     },
+                    None if datums.is_some() => Box::new(std::iter::empty()),
                     None => {
                         world_iteration = true;
                         let items = self.implicit_loop_objects(filter, input);
@@ -330,7 +332,12 @@ impl Vm {
                 };
                 let mut broke = false;
                 let iterated = (|| -> RtResult<Flow> {
-                    for item in items {
+                    loop {
+                        let item = match &mut datums {
+                            Some((ty, next)) => self.next_loop_datum(*ty, next).map(Value::Ref),
+                            None => items.next(),
+                        };
+                        let Some(item) = item else { break };
                         if world_iteration && item.as_ref().is_some_and(|id| self.obj(id).is_none()) {
                             continue;
                         }
@@ -372,6 +379,11 @@ impl Vm {
                 if !broke {
                     if let Some(place) = &place {
                         self.write(f, place, Value::Null)?;
+                    } else if datums.is_some() {
+                        // Only a loop over datums also clears its own variable
+                        if let Some(old) = f.insert_local(name_sym, Value::Null) {
+                            self.gc_release(&old);
+                        }
                     }
                     for e in &fl.reset { self.eval(f, e)?; }
                 }

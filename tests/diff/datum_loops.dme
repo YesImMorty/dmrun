@@ -1,0 +1,136 @@
+// for(var/datum/d/X) without `in` goes over every datum of the type, live, and over no atoms
+/world
+	maxx = 2
+	maxy = 1
+
+/datum/d
+	var/name
+
+	New(name)
+		src.name = name
+
+	Del()
+		world.log << "del [name]"
+		..()
+
+/datum/d/sub
+
+/datum/d/unused
+
+/datum/owner
+	var/datum/d/member
+
+	proc/loop()
+		for(member)
+			world.log << "member [member.name]"
+			if(member.name == "second")
+				break
+		. = member ? member.name : "null"
+
+	proc/exhaust()
+		for(member)
+		return isnull(member)
+
+/var/list/held = list()
+/var/datum/d/early = new("early")
+
+/proc/keep(datum/D)
+	held += D
+	return D
+
+/proc/names()
+	. = list()
+	for(var/datum/d/X)
+		. += X.name
+	return jointext(., " ")
+
+/proc/first()
+	for(var/datum/d/sub/X)
+		return X.name
+
+/proc/count_types()
+	var/list/types = list()
+	for(var/datum/X)
+		types["[X.type]"]++
+	for(var/type in types)
+		world.log << "[type] [types[type]]"
+
+/proc/release()
+	var/datum/d/last = new /datum/d("last")
+	for(var/datum/d/X)
+		if(X.name == "last")
+			world.log << "found [X.name]"
+	last = null
+	world.log << "released"
+
+/world/New()
+	world.log << "== types"
+	keep(new /datum/d("first"))
+	keep(new /datum/d/sub("second"))
+	new /obj(locate(1, 1, 1))
+	new /datum/d("unreferenced")
+	world.log << names()
+	world.log << first()
+	for(var/datum/d/unused/X)
+		world.log << "not reached"
+	for(var/datum/d/X in world)
+		world.log << "not reached"
+	var/n = 0
+	for(var/datum/d/X as anything)
+		n++
+	world.log << "as anything [n]"
+
+	world.log << "== live"
+	n = 0
+	for(var/datum/d/X)
+		world.log << X.name
+		if(n < 3)
+			keep(new /datum/d("new [++n]"))
+	for(var/datum/d/X)
+		if(X.name == "early")
+			spawn(0)
+				keep(new /datum/d("late"))
+			sleep(1)
+		world.log << X.name
+
+	world.log << "== variable"
+	var/datum/owner/O = new
+	world.log << O.loop()
+	world.log << O.exhaust()
+	var/datum/d/sub/S
+	for(S)
+		world.log << S.name
+	world.log << isnull(S)
+	O = null
+
+	world.log << "== nested"
+	for(var/datum/d/sub/X)
+		for(var/datum/d/Y)
+			if(Y.name == "late")
+				continue
+			world.log << "[X.name] [Y.name]"
+
+	world.log << "== kinds"
+	var/list/kinds = list(new /icon, generator("num", 1, 2), new /particles, regex("a"), matrix(), sound())
+	kinds += list(new /mutable_appearance, new /image, new /savefile, filter(type="blur", size=1))
+	count_types()
+	n = 0
+	for(var/image/X)
+		n++
+	for(var/savefile/X)
+		n += 10
+	world.log << "[n] of [length(kinds)]"
+	kinds = null
+
+	world.log << "== deleted"
+	release()
+	for(var/datum/d/X)
+		world.log << X.name
+		if(X.name == "first")
+			for(var/datum/d/Y)
+				if(Y.name == "new 1" || Y.name == "new 3")
+					del(Y)
+		if(X.name == "new 2")
+			del(X)
+	world.log << names()
+	del(world)
