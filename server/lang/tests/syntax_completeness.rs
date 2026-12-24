@@ -701,6 +701,22 @@ var/const/sprite = 'Icons\Ship.dmi'
 }
 
 #[test]
+fn for_slot_blocks_take_only_expressions() {
+    let source = |init: &str, step: &str| format!("/proc/f()\n\tvar/i\n\tvar/j\n\tfor({init},i<4,{step})\n\t\ti += 0\n");
+    for (init, step) in [("i=0", "{i++;j+=3}"), ("i=0", "{i++;}"), ("{i=1;j=2}", "i++"), ("i=0", "{\n\ti++\n\tj++}")] {
+        let (ctx, tree, _, _) = compile_files("for_block", &[("main.dme", &source(init, step))]);
+        assert_eq!(error_count(&ctx), 0, "{init} {step}: {:?}", &*ctx.errors());
+        let proc = tree.root().get_proc("f").unwrap();
+        assert!(matches!(&proc.code.as_ref().unwrap()[2].elem,
+            Statement::ForLoop { init: Some(_), test: Some(_), inc: Some(_), block } if block.len() == 1), "{init} {step}");
+    }
+    for (init, step) in [("i=0", "{i++,j++}"), ("i=0", "{i++ j++}"), ("i=0", "{i++"), ("i=0", "{if(i) j++}"), ("i=0", "{i++;break}"), ("i=0", "i++;j++")] {
+        let (ctx, _, _, _) = compile_files("bad_for_block", &[("main.dme", &source(init, step))]);
+        assert_ne!(error_count(&ctx), 0, "{init} {step}");
+    }
+}
+
+#[test]
 fn macro_raw_spelling_paste_variadic_and_nested_inactive_conditions() {
     let (ctx, tree, _, _) = compile_files("macro_fast_paths", &[("main.dme", r#"
 #define JOIN(a,b) a ## b
