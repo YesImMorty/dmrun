@@ -1,0 +1,2 @@
+/proc/second()
+	return "second"

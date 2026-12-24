@@ -49,13 +49,13 @@ impl FileStamp {
 struct Stamp {
     target: Option<PathBuf>,
     file: FileStamp,
-    // Lexer bytes for DM/DME, streamed file bytes for direct DMM/DMF/DMS
+    // Lexer bytes for DM/DME, streamed file bytes for direct DMM/DMP/DMF/DMS
     // includes. Never infer equal content from timestamps or file identity.
     digest: Option<[u8; 32]>,
 }
 
 fn direct_resource(path: &Path) -> bool {
-    ["dmm", "dmf", "dms"].iter().any(|ext| extension_is(path, ext))
+    ["dmm", "dmp", "dmf", "dms"].iter().any(|ext| extension_is(path, ext))
 }
 
 fn file_digest(path: &Path, now: &Stamp) -> Option<[u8; 32]> {
@@ -303,7 +303,7 @@ mod tests {
     fn direct_includes_require_a_digest_even_if_metadata_matches() {
         let root = std::env::temp_dir().join(format!("dmrun-lang-direct-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        for ext in ["dmm", "dmf", "dms", "txt"] {
+        for ext in ["dmm", "dmp", "dmf", "dms", "txt"] {
             let path = root.join(format!("input.{ext}"));
             fs::write(&path, b"fixture").unwrap();
             let mut deps = Dependencies::default();
