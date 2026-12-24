@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dm::ast::{BinaryOp, Expression, Follow, PathOp, Statement, Term};
+use dm::ast::{BinaryOp, Expression, Follow, PathOp, Statement, Term, VarType};
 use dm::constants::Constant;
 use dm::indents::IndentProcessor;
 use dm::objtree::ObjectTree;
@@ -440,6 +440,33 @@ fn proc_var_blocks_declare_each_line_with_the_shared_prefix() {
     assert_eq!(declared(0), [var("a", "", true), var("b", "datum", false), var("c", "", true)]);
     assert_eq!(declared(1), [var("d", "list", true), var("e", "list", false)]);
     assert_eq!(declared(2), [var("f", "", true), var("g", "", false)]);
+}
+
+#[test]
+fn var_lists_reset_the_type_after_each_comma() {
+    let (ctx, tree, _, _) = compile_files("var_lists", &[("main.dme", r#"
+/datum/holder
+	var/static/list/a = list(), b = 2, var/tmp/obj/c
+/proc/test()
+	var/x = 1, list/y = list(), var/static/obj/z, w[2]
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let shape = |ty: &VarType| (ty.type_path.join("/"), ty.flags.is_static(), ty.flags.is_tmp());
+    let holder = tree.expect("/datum/holder");
+    let member = |name: &str| shape(&holder.get_var_declaration(name).unwrap().var_type);
+    assert_eq!(member("a"), ("list".into(), true, false));
+    assert_eq!(member("b"), ("".into(), false, false));
+    assert_eq!(member("c"), ("obj".into(), false, true));
+    let test = tree.root().get_proc("test").unwrap();
+    let Statement::Vars(vars) = &test.code.as_ref().unwrap()[0].elem else { panic!("expected a var list") };
+    let locals: Vec<_> = vars.iter().map(|var| shape(&var.var_type)).collect();
+    assert_eq!(locals, [
+        ("".into(), false, false), ("list".into(), false, false),
+        ("obj".into(), true, false), ("".into(), false, false),
+    ]);
+
+    let (ctx, _, _, _) = compile_files("var_list_slash", &[("main.dme", "/proc/a()\n\tvar/x, /list/y\n")]);
+    assert_ne!(error_count(&ctx), 0);
 }
 
 #[test]

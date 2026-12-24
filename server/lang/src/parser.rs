@@ -671,16 +671,17 @@ impl<'ctx> Parser<'ctx> {
                 var_type.input_type = self.parse_as_input_type();
             }
             let name_id = self.names.intern_shared(&name);
+            result.push(VarStatement { var_type, name: name_id, value });
             if !allow_multiple || !self.consume_punct(Punctuation::Comma) {
-                result.push(VarStatement { var_type, name: name_id, value });
                 break;
             }
-            result.push(VarStatement { var_type: var_type.clone(), name: name_id, value });
-            let Some(next_name) = self.take_shared_ident() else {
+            if !matches!(self.token(), Token::Ident(_, _)) {
                 self.error("expected a variable name after `,`");
                 break;
-            };
-            name = next_name;
+            }
+            // The type and modifiers of the previous name do not carry over.
+            self.consume_ident("var");
+            (var_type, name) = self.parse_var_name();
         }
         result
     }
