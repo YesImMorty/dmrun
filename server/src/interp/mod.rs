@@ -1693,6 +1693,7 @@ pub struct ClientConn {
     /// The last legacy stat panels sent (sent again only when they change),
     /// and the objects listed there (the only ones a panel click may name).
     pub last_stat: String,
+    pub(crate) sent_verbs: crate::world::verbs::SentVerbs,
     pub stat_ids: crate::fast::HashSet<ObjId>,
     pub locale: String,
     pub last_view: String,

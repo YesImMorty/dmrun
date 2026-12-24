@@ -907,8 +907,8 @@ impl Runtime {
                 .store(false, Ordering::Relaxed);
 
             let rolled_back_procs = vm.rollback_procs(guard.snapshots);
-            for id in vm.clients.keys() {
-                vm.send_verbs(*id);
+            for id in vm.clients.keys().copied().collect::<Vec<_>>() {
+                vm.send_verbs(id);
             }
             if let Some(commit) = guard.structural_commit {
                 commit.store(
@@ -1270,8 +1270,8 @@ impl Runtime {
             vm.invalidate_proc_settings(&slot_changed_names);
         }
         if !structural_names.is_empty() || !slot_changed_names.is_empty() {
-            for id in vm.clients.keys() {
-                vm.send_verbs(*id);
+            for id in vm.clients.keys().copied().collect::<Vec<_>>() {
+                vm.send_verbs(id);
             }
         }
 

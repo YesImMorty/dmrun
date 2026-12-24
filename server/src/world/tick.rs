@@ -300,6 +300,7 @@ impl Vm {
                 c.out.broadcast_event(&clock);
             }
         }
+        self.refresh_verbs();
         let map_start = Instant::now();
         let vm_dur = vm_start.map(|s| map_start.saturating_duration_since(s));
         // Render the tick just executed. At the next tick's time a one-tick

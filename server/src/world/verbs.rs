@@ -80,6 +80,22 @@ pub(crate) fn verb_matches_norm(raw: &str, want: &str) -> bool {
     norm_verb_name(raw) == want
 }
 
+/// The last verb list a client got and what it was built from.
+#[derive(Default)]
+pub struct SentVerbs {
+    mob: VerbSource,
+    client: VerbSource,
+    names: Vec<String>,
+}
+
+#[derive(Default)]
+enum VerbSource {
+    #[default]
+    Unsent,
+    Type(NodeIndex),
+    List(Vec<Rc<ProcRef>>),
+}
+
 impl Vm {
     fn parse_verb_settings(&self, owner: NodeIndex, name: &str) -> VerbSettings {
         let mut settings = self.ty(owner).parent_type_index()
@@ -252,33 +268,72 @@ impl Vm {
             .map(|v| (v.name.to_owned(), v.owner))
     }
 
-    pub(crate) fn send_verbs(&self, client: ObjId) {
-        let Some(mob) = self.client_mob(client) else { return };
-        let Some(obj) = self.obj(mob) else { return };
-        let mut names: Vec<String> = if let Some(Value::List(l)) = obj.vars.get_sym(crate::interp::sym::VERBS) {
-            let mut out: Vec<String> = Vec::new();
-            for item in &l.borrow().items {
-                let Value::ProcRef(pr) = item else { continue };
-                let Some(t) = pr.ty else { continue };
-                if pr.is_group() {
-                    continue;
-                }
-                let (owner, settings) = self.resolve_verb_entry(t, &pr.name);
-                if !settings.hidden && !out.iter().any(|n| n == &*pr.name) {
-                    let _ = owner;
-                    out.push(pr.name.to_string());
-                }
+    pub(crate) fn send_verbs(&mut self, client: ObjId) {
+        let Some(sent) = self.panel_verbs(client) else { return };
+        self.send(client, json!({ "t": "verbs", "list": &sent.names }));
+        if let Some(c) = self.clients.get_mut(&client) {
+            c.sent_verbs = sent;
+        }
+    }
+
+    /// Sends the verb lists that changed since they were last sent.
+    pub(super) fn refresh_verbs(&mut self) {
+        let changed: smallvec::SmallVec<[ObjId; 4]> = self
+            .clients
+            .iter()
+            .filter(|(id, c)| {
+                c.native.is_none()
+                    && self.client_mob(**id).is_some_and(|mob| {
+                        !self.verbs_from(mob, &c.sent_verbs.mob) || !self.verbs_from(**id, &c.sent_verbs.client)
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for client in changed {
+            let Some(now) = self.panel_verbs(client) else { continue };
+            if now.names != self.clients[&client].sent_verbs.names {
+                self.send(client, json!({ "t": "verbs", "list": &now.names }));
             }
-            out
-        } else {
-            self.type_verbs(obj.ty)
-                .iter()
-                .filter(|v| !v.settings.hidden)
-                .map(|v| v.name.to_owned())
-                .collect()
-        };
+            if let Some(c) = self.clients.get_mut(&client) {
+                c.sent_verbs = now;
+            }
+        }
+    }
+
+    /// The verbs a client can type: its mob's and its own, without hidden ones.
+    fn panel_verbs(&self, client: ObjId) -> Option<SentVerbs> {
+        let mob = self.client_mob(client)?;
+        let mut names: Vec<String> = [mob, client]
+            .into_iter()
+            .flat_map(|holder| self.object_verbs(holder))
+            .filter(|(name, owner)| !self.verb_settings(*owner, name).hidden)
+            .map(|(name, _)| name)
+            .collect();
         names.sort();
-        self.send(client, json!({ "t": "verbs", "list": names }));
+        names.dedup();
+        Some(SentVerbs { mob: self.verb_source(mob), client: self.verb_source(client), names })
+    }
+
+    fn verb_source(&self, holder: ObjId) -> VerbSource {
+        let Some(obj) = self.obj(holder) else { return VerbSource::Unsent };
+        match obj.vars.get_sym(sym::VERBS) {
+            Some(Value::List(l)) => VerbSource::List(l.borrow().items.iter().filter_map(proc_ref).cloned().collect()),
+            _ => VerbSource::Type(obj.ty),
+        }
+    }
+
+    /// Whether the holder's verbs are still the same entries, compared by pointer.
+    fn verbs_from(&self, holder: ObjId, source: &VerbSource) -> bool {
+        let Some(obj) = self.obj(holder) else { return false };
+        match (obj.vars.get_sym(sym::VERBS), source) {
+            (Some(Value::List(l)), VerbSource::List(sent)) => {
+                let list = l.borrow();
+                let mut now = list.items.iter().filter_map(proc_ref);
+                sent.iter().all(|verb| now.next().is_some_and(|v| Rc::ptr_eq(v, verb))) && now.next().is_none()
+            }
+            (Some(Value::List(_)), _) => false,
+            (_, source) => matches!(source, VerbSource::Type(ty) if *ty == obj.ty),
+        }
     }
 
     /// Compare two entries in an atom/client `.verbs` list under BYOND's set semantics.
@@ -472,6 +527,13 @@ impl Vm {
     }
 }
 
+fn proc_ref(entry: &Value) -> Option<&Rc<ProcRef>> {
+    match entry {
+        Value::ProcRef(verb) => Some(verb),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,5 +723,84 @@ mod tests {
         assert_eq!(settings.display.as_deref(), Some("Hot Verb Label"));
         assert_eq!(settings.desc.as_deref(), Some("Fresh Desc"));
         assert_eq!(settings.category.as_deref(), Some("HotCat"));
+    }
+
+    #[test]
+    fn a_connected_client_gets_its_verb_list_again_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("test.dme");
+        std::fs::write(&dme, r#"
+/mob/verb/walk()
+/mob/verb/secret()
+    set hidden = 1
+/client/verb/chat()
+/client/proc/admin()
+/mob/proc/fly()
+/mob/proc/change(step)
+    switch(step)
+        if("add")
+            verbs += /mob/proc/fly
+        if("remove")
+            verbs -= .verb/walk
+        if("client add")
+            client.verbs += /client/proc/admin
+        if("client remove")
+            client.verbs -= /client/verb/chat
+        if("read")
+            return length(verbs) + length(client.verbs)
+        if("add and remove")
+            verbs += /mob/verb/walk
+            verbs -= /mob/verb/walk
+        if("hidden")
+            verbs -= /mob/verb/secret
+        if("write entry")
+            verbs[1] = /mob/verb/walk
+        if("assign")
+            verbs = list(/mob/verb/walk, /mob/proc/fly)
+        if("cut")
+            verbs.Cut()
+        if("switch")
+            client.mob = new /mob
+"#).unwrap();
+        for compiled in [true, false] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = compiled;
+            vm.boot(&[]).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let login = crate::net::Login {
+                key: "Tester".into(), locale: "en".into(), address: "127.0.0.1".into(),
+                token: String::new(), cid: String::new(), view_delta: false,
+            };
+            let client = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+            let lists = || -> Vec<String> {
+                rx.try_iter()
+                    .filter_map(|msg: String| serde_json::from_str::<serde_json::Value>(&msg).ok())
+                    .filter(|msg| msg["t"] == "verbs")
+                    .map(|msg| msg["list"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))
+                    .collect()
+            };
+            vm.tick();
+            assert_eq!(lists(), ["chat walk"], "compiled {compiled}");
+            for (step, sent) in [
+                ("read", None),
+                ("add", Some("chat fly walk")),
+                ("remove", Some("chat fly")),
+                ("client add", Some("admin chat fly")),
+                ("client remove", Some("admin fly")),
+                ("add and remove", None),
+                ("hidden", None),
+                ("write entry", Some("admin walk")),
+                ("assign", Some("admin fly walk")),
+                ("cut", Some("admin")),
+                ("switch", Some("admin walk")),
+            ] {
+                let mob = vm.client_mob(client).unwrap();
+                vm.call_proc(Value::Ref(mob), "change", vec![(None, Value::str(step))], Value::Null).unwrap();
+                vm.tick();
+                vm.tick();
+                assert_eq!(lists(), Vec::from_iter(sent), "{step}, compiled {compiled}");
+            }
+        }
     }
 }
