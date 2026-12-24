@@ -624,7 +624,9 @@ impl<'a> CompProc<'a> {
                 while let Some(Term::Expr(inner)) = target.as_term() {
                     target = inner;
                 }
-                if matches!(target.as_term(), Some(Term::Ident(name)) if name == "src") {
+                if matches!(target.as_term(), Some(Term::Null)) {
+                    self.emit_runtime_error(bctx, "writing to read-only variable".to_owned());
+                } else if matches!(target.as_term(), Some(Term::Ident(name)) if name == "src") {
                     self.emit_expr(bctx, target)?;
                     bctx.emit(Op::DelSrc);
                 } else if let Expression::Base { term, follow } = target {
@@ -680,10 +682,7 @@ impl<'a> CompProc<'a> {
                                 bctx.emit(Op::Del);
                             }
                         }
-                    } else if matches!(
-                        follow.last().unwrap().elem,
-                        Follow::Field(..) | Follow::StaticField(_) | Follow::Index(..) | Follow::Unary(UnaryOp::Dereference)
-                    ) {
+                    } else if Vm::is_del_clearable_follow(&follow.last().unwrap().elem) {
                         self.emit_expr(bctx, target)?;
                         bctx.emit(Op::KeepExprRoot);
                         bctx.emit(Op::LoadNull);
