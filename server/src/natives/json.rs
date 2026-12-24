@@ -94,7 +94,7 @@ impl Encoder<'_> {
             borrow = list.borrow();
             contents = &borrow;
         }
-        let associative = contents
+        let associative = contents.alist || contents
             .items
             .iter()
             .any(|key| contents.assoc.contains_key(&key.key()));
@@ -440,5 +440,36 @@ fn special(token: &str) -> Option<f32> {
         "Infinity" => Some(f32::INFINITY),
         "-Infinity" => Some(f32::NEG_INFINITY),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::interp::*;
+
+    #[test]
+    fn alist_is_an_object_even_when_empty_or_without_values() {
+        let src = r#"
+var/OUT = ""
+/world/New()
+    var/alist/A = alist("a" = 1)
+    A -= "a"
+    var/list/L = list("a" = 1, "b")
+    L -= "a"
+    OUT = "[json_encode(alist())] [json_encode(A)] [json_encode(alist("x", "y"))] [json_encode(list("n" = alist(), "l" = list()))] [json_encode(L)]"
+"#;
+        let expected = r#"{} {} {"x":null,"y":null} {"n":{},"l":[]} ["b"]"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("json_alist.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            let sym = vm.intern("OUT");
+            let out = vm.get_global_sym(sym).unwrap().unwrap();
+            assert_eq!(&*vm.flat(&out), expected, "vm={vm_enabled}");
+        }
     }
 }

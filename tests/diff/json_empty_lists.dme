@@ -1,0 +1,50 @@
+/proc/case(i)
+	var/n
+	var/list/L = list("a" = 1, "b")
+	var/alist/A = alist("a" = 1)
+	switch(i)
+		if(1) return json_encode(alist())
+		if(2) return json_encode(list())
+		if(3) return json_encode(list(alist(), list(), alist("a" = alist())))
+		if(4) return json_encode(list("x" = alist(), "y" = list()))
+		if(5) return json_encode(alist("x" = alist(), "y" = list()), JSON_PRETTY_PRINT)
+		if(6) return json_encode(alist(), JSON_PRETTY_PRINT)
+		if(7)
+			L -= "a"
+			return json_encode(L)
+		if(8)
+			L["a"] = null
+			return json_encode(L)
+		if(9)
+			L.Cut()
+			return json_encode(L)
+		if(10)
+			L.len = 1
+			L -= "a"
+			return json_encode(L)
+		if(11)
+			A -= "a"
+			return json_encode(A)
+		if(12)
+			A.Cut()
+			return json_encode(A)
+		if(13)
+			A.Remove("a")
+			return json_encode(A)
+		if(14)
+			A["a"] = n
+			return json_encode(A)
+		if(15) return json_encode(alist("a", "b"))
+		if(16)
+			A = alist()
+			A += "k"
+			return json_encode(A)
+		if(17) return json_encode(alist(null, 2))
+		if(18) return json_encode(A & list("b"))
+		if(19) return json_encode(A.Copy())
+		if(20) return json_encode(json_decode("{}"))
+
+/world/New()
+	for(var/i in 1 to 20)
+		world.log << "[i]: [case(i)]"
+	del world
