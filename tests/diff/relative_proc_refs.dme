@@ -1,0 +1,50 @@
+// `.proc/name` is the declaration found from the enclosing type upwards by path, so call() with it skips overrides.
+#define CB(o, p) new /datum/cb(o, p)
+/datum/cb
+	var/target
+	var/delegate
+	New(a, b)
+		target = a
+		delegate = b
+	proc/invoke()
+		return call(target, delegate)(4)
+/proc/f(x)
+	return "global"
+/datum/a
+	var/ref = .proc/f
+	var/list/refs = list(.proc/f)
+/datum/a/proc/f(x)
+	return "a[x]"
+/datum/a/proc/go()
+	var/datum/cb/c = CB(src, .proc/f)
+	return "[.proc/f] [call(src, .proc/f)(1)] [c.invoke()] [call(src, nameof(.proc/f))(2)]"
+/datum/a/b
+	var/own = .proc/f
+	f(x)
+		return "b[x]"
+	proc/check()
+		return "[.proc/f == /datum/a/proc/f] [.proc/late]"
+/datum/a/proc/late()
+/datum/a/other
+	parent_type = /datum
+	proc/check()
+		return .proc/f
+/obj/proc/check()
+	return "[.proc/f] [call(.proc/f)()]"
+/mob/verb/say_it()
+/mob/kid/proc/check()
+	return .verb/say_it
+/world/New()
+	var/datum/a/A = new
+	var/datum/a/b/B = new
+	world.log << A.go()
+	world.log << B.go()
+	world.log << "[A.ref] [A.refs[1]] [B.ref] [B.own]"
+	world.log << B.check()
+	var/datum/a/other/O = new
+	world.log << O.check()
+	var/obj/thing = new
+	world.log << thing.check()
+	var/mob/kid/M = new
+	world.log << M.check()
+	del world

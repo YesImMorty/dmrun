@@ -1,0 +1,59 @@
+// `.name` looks for the type below the current one and then below each parent, with an optional trailing slash.
+#define SELF .mob/frozen
+#define JOIN(x) .x
+/mob/frozen
+	name = "ice"
+	var/static/shared = 4
+	New(loc, a)
+		if(a)
+			world.log << "new [a]"
+	proc/thaw()
+		return "thaw [name]"
+/mob/frozen/deep
+	proc/lookup()
+		return "[.frozen] [.deep/] [.obj] [.mob:deep]"
+	proc/deep_ref()
+		return .frozen/proc/thaw
+/obj/mob/frozen
+/obj/proc/shadowed()
+	return "[.mob/frozen] [.mob/]"
+/obj/holder
+	var/kind = .mob/frozen/
+	var/list/kinds = list(.datum/, /mob/frozen/)
+var/global_kind = .mob/frozen
+/proc/param(a, b = .mob/frozen/)
+	return "[a] [b]"
+/world/New()
+	var/mob/frozen/deep/D = new
+	var/obj/holder/H = new
+	world.log << "[D.lookup()] [D.deep_ref()]"
+	world.log << "[H.shadowed()] [H.kind] [H.kinds[1]] [H.kinds[2]] [global_kind]"
+	world.log << "[SELF] [JOIN(mob/frozen)] [.mob/frozen/]x"
+	world.log << param(.mob/frozen/, .mob)
+	world.log << param(.obj)
+	var/a = .mob/frozen/
+	var/mob/M = new .mob/frozen/(null, 3)
+	world.log << "[a == .mob/frozen] [istype(M, .mob/frozen/)] [ispath(a, .mob)] [length(typesof(.mob/frozen/))]"
+	var/list/L = list(.mob, .obj/, .mob/frozen/ = 5)
+	L += .mob/frozen
+	L -= .obj
+	world.log << "[L.len] [L[1]] [L[2]] [L[.mob/frozen/]]"
+	switch(a)
+		if(.obj, .mob/frozen/)
+			world.log << "case"
+	world.log << "[.mob/frozen::shared] [.mob/frozen::name]"
+	world.log << call(M, .mob/frozen/proc/thaw)()
+	world.log << pick(.mob/frozen/)
+	. = 2
+	for(var/i = . to 3)
+		world.log << i
+	for(var/i in 1 to . step .)
+		world.log << i
+	world.log << "[.+1] [. * 2] [. ? . : 0] [.]"
+	. = null
+	. = .mob/frozen
+	world.log << .
+	. = "x"
+	var/t = . as text
+	world.log << t
+	del world

@@ -119,6 +119,8 @@ impl Parser<'_> {
 
     fn parse_statement(&mut self) -> Spanned<Statement> {
         let location = self.location();
+        // `.name` alone is a label too.
+        if self.at_punct(Punctuation::Dot) && self.label_at(self.pos + 1) { self.advance(); }
         let statement = if self.at_ident("var") {
             self.advance();
             self.skip_bare_keyword_line();
@@ -215,7 +217,7 @@ impl Parser<'_> {
             Statement::Continue(self.take_label_target(location))
         } else if self.consume_ident("break") {
             Statement::Break(self.take_label_target(location))
-        } else if self.at_label() {
+        } else if self.label_at(self.pos) {
             if self.colon_at(self.pos) { self.advance(); }
             let name = self.take_shared_ident().unwrap();
             if self.colon_at(self.pos) { self.advance(); }
@@ -529,18 +531,17 @@ impl Parser<'_> {
 
     /// A lone name is a label even without its colon, and even if a variable has that name.
     /// The colon can also touch the front of the name.
-    fn at_label(&mut self) -> bool {
-        self.tokens.ensure(self.pos + 3);
-        let mut pos = self.pos;
+    fn label_at(&mut self, start: usize) -> bool {
+        self.tokens.ensure(start + 3);
+        let mut pos = start;
         if self.colon_at(pos) {
-            let colon = self.location();
-            if !self.tokens.get(pos + 1).is_some_and(|t| t.location.line == colon.line && t.location.column <= colon.column + 1) {
-                return false;
-            }
+            let touching = self.tokens.get(pos).zip(self.tokens.get(pos + 1))
+                .is_some_and(|(colon, name)| name.location.line == colon.location.line && name.location.column <= colon.location.column + 1);
+            if !touching { return false; }
             pos += 1;
         }
         let Some(Token::Ident(name, _)) = self.tokens.get(pos).map(|t| &t.token) else { return false };
-        if matches!(name.as_str(), "else" | "catch") || pos > self.pos && is_statement_keyword(name) {
+        if matches!(name.as_str(), "else" | "catch") || pos > start && is_statement_keyword(name) {
             return false;
         }
         let end = pos + 1 + usize::from(self.colon_at(pos + 1));

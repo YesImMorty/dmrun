@@ -1628,6 +1628,30 @@ mod tests {
     }
 
     #[test]
+    fn reloaded_procs_resolve_relative_paths() {
+        let make_src = |body: &str| {
+            format!(
+                "/world\n    maxx = 2\n    maxy = 2\n    maxz = 1\n/datum/a/proc/who()\n    return \"a\"\n/datum/a/b/who()\n    return \"b\"\n/datum/a/b/proc/pick_path()\n    return {body}\n/proc/val()\n    var/datum/a/b/D = new\n    return \"[D.pick_path()]\"\n"
+            )
+        };
+        let (dir, _dme, mut vm, mut runtime, _sockets) = setup_world(&make_src("1"));
+        for (body, expected) in [
+            (".b", "/datum/a/b"),
+            ("call(src, .who)()", "b"),
+            ("call(src, .a/proc/who)()", "a"),
+        ] {
+            std::fs::write(dir.path().join("game.dm"), make_src(body)).unwrap();
+            let report = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+            assert_eq!(report["ok"], true, "{body}: {report}");
+            assert_eq!(eval_val(&mut vm), expected, "{body}");
+        }
+        std::fs::write(dir.path().join("game.dm"), make_src(".nosuch")).unwrap();
+        let report = run_action(&mut runtime, &mut vm, Action::Scan(Some(vec!["game.dm".into()])));
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(eval_val(&mut vm), "a");
+    }
+
+    #[test]
     fn media_reload_bumps_revision_and_broadcasts_rsc_reload_and_reload_assets() {
         let src = "/world\n    maxx = 2\n    maxy = 2\n    maxz = 1\n/turf/icon = 'art.dmi'\n";
         let (dir, _dme, mut vm, mut runtime, sockets) = setup_world(src);
