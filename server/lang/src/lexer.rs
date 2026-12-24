@@ -786,6 +786,8 @@ struct Interpolation {
 enum Directive {
     None,
     Hash,
+    /// Before the name of a `#define`, `#undef`, `#ifdef` or `#ifndef`.
+    MacroName,
     Ordinary,
     Include,
     Stringy,
@@ -1029,20 +1031,35 @@ impl<'ctx> Lexer<'ctx> {
     fn read_identifier_token(&mut self) -> Token {
         let start = self.input.offset - 1;
         // The first byte already established line and directive state.
-        let rem = self.remaining();
-        let mut len = 0usize;
-        while len < rem.len() && IDENT_CONT[rem[len] as usize] {
-            len += 1;
+        let rem = &self.input.inner[start..];
+        let mut len = usize::from(rem[0] != b'\\');
+        let mut escaped = false;
+        loop {
+            while len < rem.len() && IDENT_CONT[rem[len] as usize] {
+                len += 1;
+            }
+            if !starts_escape(&rem[len..]) { break; }
+            escaped = true;
+            len += 2;
         }
-        self.input.advance_on_line(len);
-        let text = std::str::from_utf8(&self.input.inner[start..self.input.offset]).expect("ASCII identifier");
-        if self.directive == Directive::Hash {
-            self.directive = match text {
-                "warn" | "error" => Directive::Stringy,
-                "include" => Directive::Include,
-                _ => Directive::Ordinary,
-            };
+        self.input.advance_on_line(len - 1);
+        let raw = std::str::from_utf8(&self.input.inner[start..start + len]).expect("ASCII identifier");
+        let mut text = Cow::Borrowed(raw);
+        match self.directive {
+            Directive::Hash => {
+                self.directive = match raw {
+                    "warn" | "error" => Directive::Stringy,
+                    "include" => Directive::Include,
+                    "define" | "undef" | "ifdef" | "ifndef" => Directive::MacroName,
+                    _ => Directive::Ordinary,
+                };
+            }
+            // An escaped macro name keeps its backslashes, so no use of it ever matches
+            Directive::MacroName => self.directive = Directive::Ordinary,
+            _ if escaped => text = Cow::Owned(unescape_name(raw)),
+            _ => {}
         }
+        let text = &*text;
         if text == "in" {
             return Token::Punct(Punctuation::In);
         }
@@ -1100,6 +1117,14 @@ impl<'ctx> Lexer<'ctx> {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\r')) {
             self.next_byte();
         }
+    }
+
+    /// After a backslash. A lone escaped operator is still that operator.
+    fn at_escaped_name(&self) -> bool {
+        let rem = &self.input.inner[self.input.offset - 1..];
+        let Some(&first) = rem.get(1) else { return false };
+        IDENT_CONT[first as usize] || first.is_ascii_graphic()
+            && (rem.get(2).is_some_and(|&b| IDENT_CONT[b as usize]) || starts_escape(&rem[2..]))
     }
 
     /// Read the raw message payload of `#warn` / `#error` to end of line
@@ -1804,6 +1829,7 @@ impl<'ctx> Lexer<'ctx> {
                     Some(locate(T::Punct(punctuation)))
                 }
                 None => match first {
+                    b'\\' if self.at_escaped_name() => Some(locate(self.read_identifier_token())),
                     b'\\' => {
                         let is_eol_continuation = self
                             .input
@@ -1848,6 +1874,30 @@ fn long_hex(digits: &str) -> Token {
         (0, low @ 0..=0x7FFF_FFFF) => Token::Int(low as i32),
         (high, low) => Token::Float((f64::from(high) * 4294967296.0 + f64::from(low)) as f32),
     }
+}
+
+/// Whether a backslash belongs to a name. One at the end of its line continues the line instead.
+fn starts_escape(rem: &[u8]) -> bool {
+    rem.first() == Some(&b'\\')
+        && rem.get(1).is_some_and(|&b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t')
+            && !matches!(rem[1..].iter().find(|b| !matches!(b, b' ' | b'\t')), None | Some(b'\r' | b'\n')))
+}
+
+fn unescape_name(raw: &str) -> String {
+    let mut chars = raw.chars();
+    let mut name = String::with_capacity(raw.len());
+    while let Some(c) = chars.next() {
+        name.push(match c {
+            '\\' => match chars.next() {
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some(escaped) => escaped,
+                None => break,
+            },
+            c => c,
+        });
+    }
+    name
 }
 
 impl Iterator for Lexer<'_> {
