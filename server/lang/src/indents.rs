@@ -18,6 +18,7 @@ pub struct IndentProcessor<'ctx, I> {
     last_location: Location,
     newline_location: Option<Location>,
     line_columns: Option<usize>,
+    joined: bool,
     comment_layout: bool,
     columns_per_level: Option<usize>,
     depth: usize,
@@ -44,6 +45,7 @@ where
             last_location: Location::default(),
             newline_location: None,
             line_columns: None,
+            joined: false,
             comment_layout: false,
             columns_per_level: None,
             depth: 0,
@@ -75,8 +77,10 @@ where
         }
     }
 
-    fn begin_source_line(&mut self, columns: usize) {
-        self.previous = Previous::Other;
+    fn begin_source_line(&mut self, columns: usize, joined: bool) {
+        if !joined {
+            self.previous = Previous::Other;
+        }
         let previous = self.depth;
         let next = if columns == 0 {
             0
@@ -110,7 +114,7 @@ where
             for _ in next..previous {
                 self.emit_punctuation(Punctuation::RBrace);
             }
-        } else {
+        } else if !joined {
             self.emit_punctuation(Punctuation::Semicolon);
         }
     }
@@ -127,6 +131,13 @@ where
                 }
                 if self.newline_location.is_none() {
                     self.newline_location = Some(self.last_location);
+                }
+                return None;
+            }
+            Token::LineJoin => {
+                if self.parentheses == 0 && self.line_columns.is_none() {
+                    self.line_columns = Some(0);
+                    self.joined = true;
                 }
                 return None;
             }
@@ -153,8 +164,9 @@ where
         if matches!(token, Token::Punct(Punctuation::LBrace | Punctuation::RBrace)) {
             self.line_columns = None;
         }
+        let joined = std::mem::take(&mut self.joined);
         if let Some(columns) = self.line_columns.take() {
-            self.begin_source_line(columns);
+            self.begin_source_line(columns, joined);
         }
         if self.newline_location.is_some() && self.picks.last() == Some(&self.parentheses)
             && self.previous != Previous::Separator && !is_pick_separator(&token)

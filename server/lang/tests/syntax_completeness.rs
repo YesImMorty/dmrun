@@ -505,6 +505,34 @@ var/const/value = VALUE
 }
 
 #[test]
+fn directives_work_anywhere_on_a_line() {
+    let (ctx, tree, _, _) = compile_files("mid_line_directives", &[("main.dme", r#"
+#if 0
+/var/dead = 1 #endif
+/var/a = 1; #if 0
+/var/skipped = 1
+	isn't
+#else 1
+/var/b = 1
+#endif b
+/var/c = 1 + \
+#if 1
+2
+#elif NOSUCH(
+#endif
+#if 1
+/var/open = 1
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    for (name, exists) in [("dead", false), ("a", true), ("skipped", false), ("b", true), ("c", true), ("open", true)] {
+        assert_eq!(tree.root().get_value(name).is_some(), exists, "{name}");
+    }
+
+    let (ctx, _, _, _) = compile_files("open_dead_branch", &[("main.dme", "#if 1\n#else\n/var/x\n")]);
+    assert_eq!(error_count(&ctx), 1);
+}
+
+#[test]
 fn multiline_elif_conditions_evaluate_inside_inactive_branches() {
     let source = r#"
 #if 0
