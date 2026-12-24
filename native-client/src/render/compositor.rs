@@ -68,6 +68,7 @@ const INITIAL_INSTANCE_CAPACITY: usize = 4096;
 const INITIAL_CM_CAPACITY: usize = 256;
 const UNIFORM_SLOT_STRIDE: u64 = 256;
 const INITIAL_POST_SLOTS: usize = 2048;
+const MAX_DRAW_CALLS_PER_SUBMIT: usize = 256;
 const INITIAL_PLANE_COLOR_SLOTS: usize = 1024;
 const MAX_UNIFORM_RING_SLOTS: usize = 65_536;
 /// Direct-copy / alpha-scale mode in `fs_composite` (`i32(-2.0 + 0.5) == -1 < 0`).
@@ -1472,6 +1473,8 @@ pub struct WgpuCompositor {
     post_staging: Vec<u8>,
     plane_color_staging: Vec<u8>,
     frame_retired_buffers: Vec<wgpu::Buffer>,
+    submitted_draw_calls: usize,
+    draw_calls_per_submit: usize,
     nearest_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
 
@@ -2982,6 +2985,7 @@ impl WgpuCompositor {
         let total_particles_active = gpu_particles_active.saturating_add(sprite_particles_active);
 
         let mut draw_calls = 0usize;
+        self.submitted_draw_calls = 0;
         let mut sprite_draw_calls = 0usize;
         let mut post_slot_cursor = 0usize;
         let mut color_slot_cursor = 0usize;
@@ -3264,16 +3268,7 @@ impl WgpuCompositor {
         }
 
         // 13. Flush all staged post & plane-color uniform slots in ONE single write_buffer each!
-        if post_slot_cursor > 0 {
-            let bytes =
-                post_slot_cursor.min(self.post_capacity) * (UNIFORM_SLOT_STRIDE as usize);
-            queue.write_buffer(&self.post_buf, 0, &self.post_staging[..bytes]);
-        }
-        if color_slot_cursor > 0 {
-            let bytes = color_slot_cursor.min(self.plane_color_capacity)
-                * (UNIFORM_SLOT_STRIDE as usize);
-            queue.write_buffer(&self.plane_color_buf, 0, &self.plane_color_staging[..bytes]);
-        }
+        self.flush_uniform_slots(queue, post_slot_cursor, color_slot_cursor);
 
         // 14. Update static-frame skip cache signature & telemetry!
         // Re-evaluate `dynamic_anim_hash` if step 7 just uploaded a dynamic atom's icon sheet
@@ -6765,6 +6760,40 @@ impl WgpuCompositor {
             self.scratch_dynamic_keys = dyn_keys_vec;
         }
         self.dmi_timelines.end_frame_prune();
+    }
+
+    /// Submit what a long frame has recorded so far and go on in a new encoder. Metal takes 2048
+    /// unfinished command buffers, wgpu uses two per pass, and past that it blocks forever
+    fn submit_long_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        post_slots: usize,
+        color_slots: usize,
+        draw_calls: usize,
+    ) {
+        if draw_calls - self.submitted_draw_calls < self.draw_calls_per_submit {
+            return;
+        }
+        self.submitted_draw_calls = draw_calls;
+        self.flush_uniform_slots(queue, post_slots, color_slots);
+        let next = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("dmrun_long_frame"),
+        });
+        queue.submit(Some(std::mem::replace(encoder, next).finish()));
+    }
+
+    fn flush_uniform_slots(&self, queue: &wgpu::Queue, post_slots: usize, color_slots: usize) {
+        let stride = UNIFORM_SLOT_STRIDE as usize;
+        if post_slots > 0 {
+            let bytes = post_slots.min(self.post_capacity) * stride;
+            queue.write_buffer(&self.post_buf, 0, &self.post_staging[..bytes]);
+        }
+        if color_slots > 0 {
+            let bytes = color_slots.min(self.plane_color_capacity) * stride;
+            queue.write_buffer(&self.plane_color_buf, 0, &self.plane_color_staging[..bytes]);
+        }
     }
 
     #[inline]
@@ -14868,6 +14897,114 @@ mod tests {
             &[255, 0, 0, 255],
             "present_to_surface_view must render cleanly via dedicated present_post_buf without colliding with scene post slots"
         );
+    }
+
+    #[test]
+    fn long_frames_submitted_in_parts_render_like_a_single_submit() {
+        let Ok(gpu) = crate::render::GpuContext::initialize_headless() else {
+            return;
+        };
+        let filter = |kind: &str| AppearanceFilter {
+            filter_type: Some(kind.into()),
+            size: Some(2.0),
+            x: Some(1.0),
+            y: Some(-1.0),
+            color: Some(WireColor::Hex("#ff8800".into())),
+            ..Default::default()
+        };
+        let color = AppearanceFilter {
+            filter_type: Some("color".into()),
+            color: Some(WireColor::Matrix(
+                [0.2, 0.7, 0.1, 0.5, 0.2, 0.3, 0.1, 0.1, 0.8, 0.1, 0.0, 0.0]
+                    .into_iter()
+                    .map(crate::protocol::WireColorEntry::Num)
+                    .collect(),
+            )),
+            ..Default::default()
+        };
+        let chains = [
+            vec![filter("outline"), color.clone()],
+            vec![filter("blur")],
+            vec![color, filter("drop_shadow"), filter("outline")],
+        ];
+        let atoms = (0..36u64)
+            .map(|idx| {
+                let mut atom = make_tile_atom(
+                    100 + idx,
+                    (idx % 3) as i32,
+                    (idx / 3 % 3) as i32,
+                    "white.dmi",
+                    None,
+                );
+                atom.app = Arc::new(App {
+                    i: Some("white.dmi".into()),
+                    p: Some((idx % 2) as i32),
+                    l: Some(3.0),
+                    x: Some((idx % 7) as f32 - 3.0),
+                    c: Some(WireColor::Hex(
+                        format!("#{:02x}c0{:02x}", idx * 5 % 256, idx * 11 % 256).into(),
+                    )),
+                    a: Some(180.0),
+                    filters: Some(chains[idx as usize % 3].clone()),
+                    ..Default::default()
+                });
+                atom
+            })
+            .collect();
+        let mut view = make_3x3_view(atoms);
+        view.pipeline = true;
+        let mut camera = CameraFollow::new(false);
+        camera.on_view(&view, 0.0);
+        let render = |draw_calls_per_submit| {
+            let (device, queue) = (&gpu.device, &gpu.queue);
+            let mut comp = WgpuCompositor::new_for_gpu(&gpu, 96, 96);
+            comp.draw_calls_per_submit = draw_calls_per_submit;
+            let assets = AssetManager::new(16);
+            assets.insert_sheet(make_solid_sheet("white.dmi", 32, 32, [255, 255, 255, 255]));
+            let settings = RenderSettings::default();
+            let surface = create_offscreen_target(
+                device,
+                "test_long_frame",
+                96,
+                96,
+                gpu.supports_view_formats,
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            comp.render_scene_with_extras(
+                device,
+                queue,
+                &mut enc,
+                Some(&view),
+                &camera,
+                &assets,
+                &settings,
+                DpiScale::new(1.0),
+                0.0,
+                0.0,
+                None,
+            );
+            comp.present_to_surface_view(
+                device,
+                queue,
+                &mut enc,
+                &surface.view,
+                TARGET_FORMAT,
+                [96, 96],
+                wgpu::Color::BLACK,
+                &settings,
+            );
+            queue.submit(Some(enc.finish()));
+            (
+                comp.submitted_draw_calls,
+                readback_texture_rgba(device, queue, &surface.texture, 96, 96),
+            )
+        };
+        let (split_at, whole) = render(usize::MAX);
+        assert_eq!(split_at, 0);
+        let (split_at, parts) = render(1);
+        assert!(split_at > 0);
+        assert!(whole.iter().any(|&byte| byte != whole[0]));
+        assert!(whole == parts, "splitting a frame changed its pixels");
     }
 
     #[test]

@@ -2584,6 +2584,14 @@ impl WgpuCompositor {
         let mut i = 0usize;
 
         while i < item_count {
+            self.submit_long_frame(
+                device,
+                queue,
+                encoder,
+                *post_slot_cursor,
+                *color_slot_cursor,
+                *draw_calls,
+            );
             match &items[i] {
                 PlaneDrawItem::Sprites { .. }
                 | PlaneDrawItem::Relay {
@@ -3656,6 +3664,14 @@ impl WgpuCompositor {
 
         let mut straight = leading_cm.is_some();
         while let Some((kind, f, color)) = passes.next() {
+            self.submit_long_frame(
+                device,
+                queue,
+                encoder,
+                *post_slot_cursor,
+                *color_slot_cursor,
+                *draw_calls,
+            );
             let straight_in = straight;
             straight = false;
             let alt = next_alt(cur);
