@@ -408,6 +408,7 @@ impl Vm {
             match literal_value(self, raw) {
                 Some(v) => {
                     let sym = self.intern(k.as_str());
+                    let v = self.stored_var(id, sym, v);
                     self.gc_retain(&v);
                     let is_light = crate::interp::VarStore::is_light_sym(sym);
                     let (old, is_atom) = {

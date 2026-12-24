@@ -1193,6 +1193,7 @@ impl Vm {
             }
             return Ok(());
         }
+        let v = if converts_on_write(sym) && !kept_as_written(sym, &v) { self.stored_value(k, special_flags, sym, v) } else { v };
         if sym == sym::TAG {
             let old_tagged = self.obj(id).and_then(|o| o.vars.get_sym(sym::TAG)).is_some_and(|old| matches!(old, Value::Text(text) if !text.flat().is_empty()));
             let new_tagged = matches!(&v, Value::Text(text) if !text.flat().is_empty());
@@ -1215,12 +1216,7 @@ impl Vm {
         let v = if sym == sym::ICON && (matches!(v, Value::Ref(_) | Value::Icon(_)) || (atom || self.has_type_flag(ty, tflags::IMAGE)) && matches!(v, Value::Resource(_))) && self.ty_icon != Some(ty) { self.icon_var_value(v) } else { v };
         // `x.transform = M` keeps a copy of M.
         let v = if sym == sym::TRANSFORM && (atom || self.has_type_flag(ty, tflags::IMAGE)) {
-            if self.is_matrix(&v) {
-                let m = self.mat_of(v.as_ref().unwrap());
-                self.new_matrix(m)?
-            } else {
-                v
-            }
+            self.stored_transform(v)?
         } else {
             v
         };
@@ -1333,6 +1329,25 @@ impl Vm {
             self.sync_bounds_locs(id);
         }
         Ok(())
+    }
+
+    /// `v` as `id` keeps it, for writes that do not go through `set_var_sym`.
+    pub(crate) fn stored_var(&self, id: ObjId, sym: Sym, v: Value) -> Value {
+        let Some(o) = self.obj(id).filter(|_| converts_on_write(sym)) else { return v };
+        self.stored_value(o.kind, self.type_flags.get(o.ty.index()).copied().unwrap_or(0), sym, v)
+    }
+
+    /// A matrix is copied, a list of six numbers becomes one.
+    pub(super) fn stored_transform(&mut self, v: Value) -> RtResult<Value> {
+        let m = match &v {
+            Value::Ref(id) if self.is_matrix(&v) => self.mat_of(*id),
+            Value::List(list) if !list.borrow().alist && list.borrow().items.len() == 6 => {
+                let list = list.borrow();
+                std::array::from_fn(|i| list.items[i].as_num().unwrap_or(0.0))
+            }
+            _ => return Ok(v),
+        };
+        self.new_matrix(m)
     }
 
     fn client_display_list(&mut self, id: ObjId, sym: Sym) -> RtResult<ListRef> {

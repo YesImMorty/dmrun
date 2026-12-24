@@ -184,7 +184,7 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
     const ATOM_NULL: &[&str] = &[
         "appearance", "bounds", "color", "list/atom/contents", "desc", "icon/icon", "icon_state", "tmp/atom/loc", "maptext",
         "mouse_over_pointer", "mouse_drag_pointer", "name", "tmp/list/overlays", "pixloc/pixloc", "render_source", "render_target",
-        "suffix", "text", "matrix/transform", "tmp/list/underlays", "tmp/list/verbs", "list/filters", "vis_flags",
+        "suffix", "text", "matrix/transform", "tmp/list/underlays", "tmp/list/verbs", "list/filters",
     ];
     for name in ATOM_NULL { var(tree, &format!("atom/var/{name}"), None); }
     const ATOM_NUMBERS: &[(&str, f32)] = &[
@@ -193,7 +193,7 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
         ("luminosity", 0.0), ("maptext_width", 32.0), ("maptext_height", 32.0), ("maptext_x", 0.0),
         ("maptext_y", 0.0), ("mouse_drop_pointer", 1.0), ("mouse_drop_zone", 0.0), ("mouse_opacity", 1.0),
         ("opacity", 0.0), ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_w", 0.0), ("pixel_z", 0.0),
-        ("plane", 0.0), ("icon_w", 0.0), ("icon_z", 0.0), ("x", 0.0), ("y", 0.0), ("z", 0.0),
+        ("plane", 0.0), ("vis_flags", 0.0), ("icon_w", 0.0), ("icon_z", 0.0), ("x", 0.0), ("y", 0.0), ("z", 0.0),
     ];
     for &(name, value) in ATOM_NUMBERS { var(tree, &format!("atom/var/{name}"), number(value)); }
     var(tree, "atom/var/gender", string("neuter"));
@@ -219,11 +219,13 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
     var(tree, "obj/layer", number(3.0));
     var(tree, "mob/layer", number(4.0));
     var(tree, "mob/density", number(1.0));
-    for name in ["tmp/ckey", "tmp/client/client", "list/group", "key", "see_invisible", "sight"] {
+    for name in ["tmp/ckey", "tmp/client/client", "list/group", "key"] {
         var(tree, &format!("mob/var/{name}"), None);
     }
     var(tree, "mob/var/see_infrared", number(0.0));
     var(tree, "mob/var/see_in_dark", number(2.0));
+    var(tree, "mob/var/see_invisible", number(0.0));
+    var(tree, "mob/var/sight", number(0.0));
     for name in ["Login", "Logout", "New", "Del", "Topic"] {
         proc(tree, &format!("mob/proc/{name}"));
     }
@@ -283,21 +285,24 @@ fn register_datums(tree: &mut ObjectTreeBuilder) {
 
     const IMAGE_NULL: &[&str] = &[
         "icon/icon", "icon_state", "color", "name", "desc", "matrix/transform", "maptext",
-        "maptext_x", "maptext_y", "render_source", "render_target",
+        "render_source", "render_target",
         "screen_loc", "gender", "suffix", "list/overlays", "list/underlays", "appearance", "text", "atom/loc", "x", "y", "z",
-        "list/vis_contents", "list/filters", "animate_movement", "luminosity", "mouse_drag_pointer", "mouse_drop_pointer",
-        "mouse_drop_zone", "mouse_over_pointer", "opacity", "verbs", "vis_flags", "icon_w", "icon_z", "density",
+        "list/vis_contents", "list/filters", "mouse_drag_pointer", "mouse_drop_pointer",
+        "mouse_over_pointer", "verbs", "vis_flags", "icon_w", "icon_z",
     ];
     for name in IMAGE_NULL { var(tree, &format!("image/var/{name}"), None); }
     const IMAGE_NUMBERS: &[(&str, f32)] = &[
         ("layer", -1.0), ("plane", -32767.0), ("dir", 2.0), ("alpha", 255.0), ("pixel_x", 0.0), ("pixel_y", 0.0),
         ("pixel_w", 0.0), ("pixel_z", 0.0), ("appearance_flags", 0.0), ("blend_mode", 0.0), ("invisibility", 0.0),
         ("maptext_width", 32.0), ("maptext_height", 32.0), ("mouse_opacity", 1.0), ("override", 0.0),
+        ("maptext_x", 0.0), ("maptext_y", 0.0), ("animate_movement", 1.0), ("luminosity", 0.0), ("mouse_drop_zone", 0.0),
+        ("opacity", 0.0), ("density", 0.0),
     ];
     for &(name, value) in IMAGE_NUMBERS { var(tree, &format!("image/var/{name}"), number(value)); }
     proc_with(tree, "image/New", &["icon", "loc", "icon_state", "layer", "dir"]);
     var(tree, "mutable_appearance/var/const/parent_type", path("/image"));
     var(tree, "mutable_appearance/plane", number(0.0));
+    var(tree, "mutable_appearance/vis_flags", number(0.0));
     proc(tree, "mutable_appearance/New");
 
     for name in ["a", "b", "c", "d", "e", "f"] { var(tree, &format!("matrix/var/{name}"), None); }

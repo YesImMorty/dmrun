@@ -954,7 +954,10 @@ impl Vm {
             v = Value::Ref(id);
         }
         self.write(f, place, v.clone())?;
-        Ok(v)
+        match place {
+            Place::Var(target, sym) if converts_on_write(*sym) && !kept_as_written(*sym, &v) => self.get_var_sym(target, *sym),
+            _ => Ok(v),
+        }
     }
 
     pub(crate) fn place_of(&mut self, f: &mut Frame, e: &'static Expression) -> RtResult<Place> {
