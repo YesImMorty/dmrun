@@ -1,0 +1,16 @@
+// Hex literals from 0x80000000 to 0xFFFFFFFF are unsigned.
+#define FULL 0xFFFFFFFF
+/datum/masks
+	var/high = 0x80000000
+	var/list/all = list(0xFFFFFFFF, 0xDEADBEEF)
+/world/New()
+	var/datum/masks/m = new
+	world.log << FULL
+	world.log << 0x80000000
+	world.log << 0x7FFFFFFF
+	world.log << 0x00000000FF
+	world.log << -0xFFFFFFFF
+	world.log << "[num2text(FULL, 20)] [num2text(0x80000001, 20)] [num2text(0xFFFFFF7F, 20)] [num2text(0xDEADBEEF, 20)]"
+	world.log << "[FULL == 4294967295] [FULL == 4294967296] [0x80000000 == 2147483648]"
+	world.log << "[m.high] [m.all[1]] [m.all[2]]"
+	del world
