@@ -260,7 +260,7 @@ pub fn dmi_inject_metadata(path: &str, meta_json: &str) -> String {
             let dirs = st.get("dirs").and_then(|v| v.as_u64()).unwrap_or(1);
             let delays: Vec<f64> = st.get("delays").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
             let frames = st.get("frames").and_then(|v| v.as_u64()).unwrap_or_else(|| delays.len().max(1) as u64);
-            desc.push_str(&format!("state = \"{}\"\n\tdirs = {dirs}\n\tframes = {frames}\n", name.replace('"', "\\\"")));
+            desc.push_str(&format!("state = \"{}\"\n\tdirs = {dirs}\n\tframes = {frames}\n", dm::dmi::escape_name(name)));
             if !delays.is_empty() && frames > 1 {
                 let formatted: Vec<String> = delays.iter().map(|d| crate::text::fmt_num(*d as f32)).collect();
                 desc.push_str(&format!("\tdelay = {}\n", formatted.join(",")));
@@ -811,6 +811,10 @@ mod tests {
         assert_eq!(meta["states"][0]["name"], "s1");
         assert_eq!(meta["states"][0]["rewind"], true);
         assert_eq!(meta["states"][0]["delays"][1], 3.0);
+        assert_eq!(dmi_inject_metadata(&ps, r#"{"width":4,"height":4,"states":[{"name":"q\"b\\"}]}"#), "");
+        let meta: serde_json::Value = serde_json::from_str(&dmi_read_metadata_json(&ps)).unwrap();
+        assert_eq!(meta["states"][0]["name"], r#"q"b\"#);
+        assert_eq!(crate::icons::disk_state_names(&ps), [r#"q\"b\\"#]);
         let txt = dir.join("lines.txt");
         std::fs::write(&txt, "alpha\r\nbeta\ngamma\n").unwrap();
         assert_eq!(file_seek_line(&txt.to_string_lossy(), "1"), "beta");

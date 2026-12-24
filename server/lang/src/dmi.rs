@@ -1,5 +1,6 @@
 //! DMI sprite-sheet metadata and PNG bitmap loading.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Display};
 use std::io::{self, Read};
@@ -338,7 +339,7 @@ fn parse_metadata(data: &str) -> io::Result<Metadata> {
 
     let mut state: Option<State> = None;
     let mut frames_so_far = 0usize;
-    let mut duplicates: HashMap<&str, u32> = HashMap::new();
+    let mut duplicates: HashMap<Cow<str>, u32> = HashMap::new();
     let mut ended = false;
     while let Some(raw) = next_line(&mut lines) {
         let text = raw.trim();
@@ -370,10 +371,11 @@ fn parse_metadata(data: &str) -> io::Result<Metadata> {
                     }
                     part = next_line(&mut lines).ok_or_else(|| invalid_data("unterminated quoted state name"))?;
                 };
-                let duplicate = duplicates.entry(name).or_insert(0);
+                let name = unescape_name(name);
+                let duplicate = duplicates.entry(name.clone()).or_insert(0);
                 let new_state = State {
                     offset: frames_so_far,
-                    name: name.to_owned(),
+                    name: name.into_owned(),
                     loop_: 0,
                     duplicate_index: *duplicate,
                     rewind: false,
@@ -459,6 +461,22 @@ fn parse_metadata(data: &str) -> io::Result<Metadata> {
     Ok(metadata)
 }
 
+/// BYOND drops every escaping backslash, whatever follows it.
+fn unescape_name(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\\') { return raw.into(); }
+    let mut name = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        name.push(if ch == '\\' { chars.next().unwrap_or(ch) } else { ch });
+    }
+    name.into()
+}
+
+/// Spell a state name for the quoted `state = "..."` field.
+pub fn escape_name(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 fn sprite_end(state: &State) -> io::Result<usize> {
     let end = state.offset + state.num_sprites();
     if end > MAX_DMI_SPRITES {
@@ -486,6 +504,18 @@ mod tests {
             let text = format!("{header}{fields}\n# END DMI\n");
             assert!(Metadata::meta_from_str(&text).is_err(), "{fields}");
         }
+    }
+
+    #[test]
+    fn state_names_are_unescaped_once() {
+        for name in ["plain", r#"q"q"#, r"b\b", r"end\", r#"\"#, "two\nlines"] {
+            let text = format!("# BEGIN DMI\nversion = 4.0\nstate = \"{}\"\n# END DMI\n", escape_name(name));
+            let metadata = Metadata::meta_from_str(&text).unwrap();
+            assert_eq!(metadata.states[0].name, name);
+            assert!(metadata.get_icon_state(&name.into()).is_some());
+        }
+        let metadata = Metadata::meta_from_str("# BEGIN DMI\nversion = 4.0\nstate = \"c\\d\"\n# END DMI\n").unwrap();
+        assert_eq!(metadata.states[0].name, "cd");
     }
 
     #[test]
