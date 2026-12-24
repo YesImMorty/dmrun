@@ -577,8 +577,7 @@ impl Vm {
             Statement::Goto(label) => return Ok(Flow::Goto(label.as_str())),
             Statement::Del(e) => {
                 if let Value::Ref(id) = self.eval(f, e)? {
-                    self.delete(id)?;
-                    if self.frame_src_deleted(f) { return Ok(Flow::Return); }
+                    if self.delete_operand(f, e, id)? || self.frame_src_deleted(f) { return Ok(Flow::Return); }
                 }
             }
             Statement::Crash(e) => {

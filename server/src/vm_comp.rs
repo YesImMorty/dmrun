@@ -593,7 +593,8 @@ impl<'a> CompProc<'a> {
             }
             Statement::Del(e) => {
                 self.emit_expr(bctx, e)?;
-                bctx.emit(Op::Del);
+                let operand = self.add_expr(e);
+                bctx.emit(Op::Del(operand));
                 bctx.emit(Op::StmtEnd);
             }
             Statement::Crash(None) => {

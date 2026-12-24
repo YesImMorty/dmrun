@@ -483,10 +483,7 @@ impl Vm {
             "maxy" => self.maxy = n,
             _ => self.maxz = n,
         }
-        let turf_ty = match self.obj(self.world).and_then(|w| w.vars.get_sym(sym::TURF)) {
-            Some(Value::Path(p)) => *p,
-            _ => self.find_type("/turf").unwrap(),
-        };
+        let turf_ty = self.world_turf_type();
         let area = self.default_area();
         let mut created = Vec::new();
         for z in 1..=self.maxz {
@@ -670,6 +667,18 @@ impl Vm {
         if self.obj(id).is_some() {
             let _detached = self.destroy_without_del(id);
         }
+    }
+
+    pub(crate) fn world_turf_type(&self) -> NodeIndex {
+        match self.obj(self.world).and_then(|w| w.vars.get_sym(sym::TURF)) {
+            Some(Value::Path(p)) => *p,
+            _ => self.find_type("/turf").unwrap(),
+        }
+    }
+
+    /// False for a turf made without a location.
+    pub(crate) fn is_placed_turf(&self, id: ObjId) -> bool {
+        self.obj(id).is_some_and(|o| o.kind == Kind::Turf && self.grid.get(&o.xyz) == Some(&id))
     }
 
     /// `new /turf/x(old)`: the freshly built turf moves into the old turf's
