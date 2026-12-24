@@ -131,6 +131,8 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
 
 - **`icon.Turn()` tie-breaking on square power-of-two icons**: Stock 516.1689 exhibits angle-specific pixel tie-breaking when rotating square power-of-two icons; DMRun matches it via empirically measured `(x, y)` geometry tables.
   - *Source*: [`server/src/icons/turn.rs`](../server/src/icons/turn.rs), `server/assets/icon-turn-5161689.bin` · *Diff test*: [`tests/diff/turn_angles.dme`](../tests/diff/turn_angles.dme).
+- **`get_dist()` without two positions**: The same value twice gives `-1`, even `get_dist(null, null)`. If either side has no turf (`null`, nullspace, an area, a non-atom) the result is infinity, so `get_dist(A, null) <= 1` is false. Different `z` is ignored.
+  - *Source*: [`server/src/natives/movement.rs`](../server/src/natives/movement.rs) (`native_get_dist`) · *Diff test*: [`tests/diff/get_dist_same.dme`](../tests/diff/get_dist_same.dme).
 - **Icon rasterization (`Multiply`, `Scale`, `Blend`) & `.icon` resource coercion**:
   - 516.1689's Linux rasterizer multiplies complete 16-pixel batches in `f32` and processes the trailing `1..16` pixels separately.
   - `Scale(w, h)` uses nearest-neighbor when upscaling and box-averaging when downscaling, chosen independently per axis.

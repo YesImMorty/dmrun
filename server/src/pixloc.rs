@@ -341,8 +341,11 @@ impl Vm {
     /// points are north-east of each other); the distance is the larger gap
     /// in tiles.
     pub fn pixloc_dir_dist(&self, dir: bool, a: &Value, b: &Value) -> Value {
+        if !dir && a.dm_eq(b) {
+            return Value::Num(-1.0);
+        }
         let (Some(p), Some(q)) = (self.pixel_rect(a), self.pixel_rect(b)) else {
-            return Value::Num(if dir { 0.0 } else { -1.0 });
+            return Value::Num(if dir { 0.0 } else { f32::INFINITY });
         };
         let axis = |a0: f32, a1: f32, b0: f32, b1: f32| -> (i32, f32) {
             if b0 >= a1 { (1, b0 - a1) } else if b1 <= a0 { (-1, a0 - b1) } else { (0, 0.0) }

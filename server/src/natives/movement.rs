@@ -238,12 +238,15 @@ impl Vm {
 
     /// Explicit grid-only escape hatch: classic tile Chebyshev distance even for pixel-shifted movables.
     pub(crate) fn native_grid_dist(&self, a: &[Value]) -> Value {
+        let (a, b) = (arg(a, 0), arg(a, 1));
         match (
-            arg(a, 0).as_ref().and_then(|x| self.coords(x)),
-            arg(a, 1).as_ref().and_then(|x| self.coords(x)),
+            a.as_ref().and_then(|x| self.coords(x)),
+            b.as_ref().and_then(|x| self.coords(x)),
         ) {
-            (Some(p), Some(q)) => Value::Num(((p.0 - q.0).abs()).max((p.1 - q.1).abs()) as f32),
-            _ => Value::Num(-1.0),
+            (Some(p), Some(q)) if a.as_ref() != b.as_ref() => {
+                Value::Num(((p.0 - q.0).abs()).max((p.1 - q.1).abs()) as f32)
+            }
+            _ => no_dist(&a, &b),
         }
     }
 
@@ -260,12 +263,16 @@ impl Vm {
 
     /// Pixel- & oversized-aware `get_dist(A, B)` with strict turf-vs-turf and zero-offset fast paths.
     pub(crate) fn native_get_dist(&self, a: &[Value]) -> Value {
-        let (Some(id_a), Some(id_b)) = (arg(a, 0).as_ref(), arg(a, 1).as_ref()) else {
-            return Value::Num(-1.0);
+        let (va, vb) = (arg(a, 0), arg(a, 1));
+        let (Some(id_a), Some(id_b)) = (va.as_ref(), vb.as_ref()) else {
+            return no_dist(&va, &vb);
         };
         let (Some(oa), Some(ob)) = (self.obj(id_a), self.obj(id_b)) else {
-            return Value::Num(-1.0);
+            return no_dist(&va, &vb);
         };
+        if id_a == id_b {
+            return Value::Num(-1.0);
+        }
         if oa.kind == Kind::Turf && ob.kind == Kind::Turf {
             let (p, q) = (oa.xyz, ob.xyz);
             return Value::Num((p.0 - q.0).abs().max((p.1 - q.1).abs()) as f32);
@@ -277,9 +284,9 @@ impl Vm {
             self.atom_carrier_and_turf(id_a),
             self.atom_carrier_and_turf(id_b),
         ) else {
-            return Value::Num(-1.0);
+            return no_dist(&va, &vb);
         };
-        if id_a == id_b || ca == cb {
+        if ca == cb {
             return Value::Num(0.0);
         }
         let grid_dist = (p.0 - q.0).abs().max((p.1 - q.1).abs()) as f32;
@@ -1262,6 +1269,12 @@ impl Vm {
 
 }
 
+/// BYOND's distance without two separate positions on the map: -1 for the
+/// same value twice, otherwise infinity.
+fn no_dist(a: &Value, b: &Value) -> Value {
+    Value::Num(if a.dm_eq(b) { -1.0 } else { f32::INFINITY })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1396,8 +1409,8 @@ mod tests {
         let a = vm.instantiate(mob_ty).unwrap();
         let b = vm.instantiate(mob_ty).unwrap();
         let unplaced = vm.instantiate(item_ty).unwrap();
-        assert_eq!(dist(&mut vm, a, unplaced), -1.0);
-        assert_eq!(gdist(&mut vm, a, unplaced), -1.0);
+        assert_eq!(dist(&mut vm, a, unplaced), f32::INFINITY);
+        assert_eq!(gdist(&mut vm, a, unplaced), f32::INFINITY);
         assert_eq!(dist(&mut vm, unplaced, unplaced), -1.0);
 
         // 1. Turf-vs-turf strict grid parity even when movables on those turfs have large step_x/y.
@@ -1407,7 +1420,7 @@ mod tests {
         vm.set_var(&Value::Ref(a), "step_y", Value::Num(-15.0)).unwrap();
         vm.set_var(&Value::Ref(b), "step_x", Value::Num(15.0)).unwrap();
         vm.set_var(&Value::Ref(b), "step_y", Value::Num(15.0)).unwrap();
-        assert_eq!(dist(&mut vm, t33, t33), 0.0);
+        assert_eq!(dist(&mut vm, t33, t33), -1.0);
         assert_eq!(dist(&mut vm, t33, t43), 1.0);
         assert_eq!(dist(&mut vm, t33, t53), 2.0);
 
@@ -1464,6 +1477,18 @@ mod tests {
         let t43_z2 = *vm.grid.get(&(4, 3, 2)).unwrap();
         vm.relocate(b, Some(t43_z2));
         assert_eq!(dist(&mut vm, a, b), 1.0);
+
+        // The same atom twice is -1, anything off the map is infinitely far.
+        for same in [a, held, unplaced] {
+            assert_eq!([dist(&mut vm, same, same), gdist(&mut vm, same, same)], [-1.0; 2]);
+        }
+        for far in [Value::Ref(unplaced), Value::Null, Value::Num(1.0)] {
+            for args in [[Value::Ref(a), far.clone()], [far.clone(), Value::Ref(t33)]] {
+                for name in ["get_dist", "dmrun_grid_dist"] {
+                    assert_eq!(call_global(&mut vm, name, &args).as_num(), Some(f32::INFINITY));
+                }
+            }
+        }
 
         // 4. Oversized 4x transform AABB edge distance vs normal mob.
         let giant = vm.instantiate(prop_ty).unwrap();
