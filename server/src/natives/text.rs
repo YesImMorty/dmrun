@@ -402,9 +402,9 @@ impl Vm {
     pub(crate) fn global_text(&mut self, f: &mut Frame, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
         Ok(Some(match name {
-            "length" | "lentext" | "length_char" => match a.first().unwrap_or(&Value::Null) {
+            "length" | "lentext" | "length_char" | "lentext_char" => match a.first().unwrap_or(&Value::Null) {
                 Value::Text(t) => {
-                    let len = if name == "length_char" {
+                    let len = if name.ends_with("_char") {
                         t.indexed_text().chars().count()
                     } else {
                         t.dm_byte_len()
