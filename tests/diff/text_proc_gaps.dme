@@ -1,0 +1,77 @@
+var/calls = 0
+
+/proc/show(x)
+	return isnull(x) ? "null" : "'[x]'"
+
+/proc/up(match)
+	return "<[uppertext(match)]>"
+
+/proc/same_case(match)
+	return "zz"
+
+/proc/counter(match)
+	return ++calls
+
+/proc/nothing(match)
+
+/proc/who(match)
+	return "([show(usr)] [isnull(src)] [args.len])"
+
+/proc/napping(match)
+	. = "early"
+	sleep(1)
+	world.log << "woke [match]"
+	return "late"
+
+/proc/failing(match)
+	var/list/L = null
+	return L[1]
+
+/obj/thing
+	name = "thing"
+	proc/member(match)
+		return "m[match]"
+
+	proc/report()
+		usr = src
+		world.log << "own [replacetext("abab", "a", .proc/member)]"
+		world.log << "usr [replacetext("abab", "a", /proc/who)]"
+
+/proc/find_last()
+	var/text = "éaébéA"
+	for(var/needle in list("é", "É", "a", "A", "", "éb", "zz", text))
+		world.log << "last [needle]: [findlasttext_char(text, needle)] [findlasttextEx_char(text, needle)]"
+	for(var/start in -8 to 8)
+		world.log << "start [start]: [findlasttext_char(text, "É", start)] [findlasttextEx_char(text, "éb", start)] [findlasttextEx_char(text, "", start)] [findlasttextEx_char("abcab", "ab", start)]"
+	// BYOND returns the text itself for an end past its length.
+	for(var/end in -8 to 7)
+		world.log << "end [end]: [findlasttext_char(text, "É", 0, end)] [findlasttextEx_char(text, "a", 5, end)]"
+	for(var/start in 1 to 6)
+		var/list/row = list()
+		for(var/end in 1 to 7)
+			row += "[findlasttextEx_char(text, "é", start, end)]/[findlasttextEx_char(text, "", start, end)]"
+		world.log << "both [start]: [jointext(row, " ")]"
+	world.log << "other [findlasttext(text, 5)] [findlasttext_char(null, "a")] [findlasttext_char(null, null)] [findlasttext_char("", "")] [findlasttext_char(5, "a")] [findlasttext_char(text, null)]"
+
+/proc/callbacks()
+	var/text = "éaébéA"
+	world.log << "plain [replacetext("abab", "a", /proc/up)] [replacetextEx("abAb", "A", /proc/up)] [replacetext("xayaz", "a", /proc/up, 3)]"
+	world.log << "chars [replacetext_char(text, "É", /proc/up)] [replacetextEx_char(text, "a", /proc/up)] [replacetext_char(text, "é", /proc/up, 2, 4)]"
+	world.log << "empty [replacetext("abab", "", /proc/up)] [replacetext_char(text, "", /proc/up)] [replacetext("abab", "", "")]"
+	world.log << "case [replacetext("abAb", "a", /proc/same_case)] [replacetext("abAb", "a", "zz")] [replacetext("ABab", "ab", "xyz")] [replacetext("Ab-aB", "ab", "xyz")] [replacetext("1A", "1a", "xyz")] [replacetext("A1", "a1", "xyz")] [replacetext("ABc", "abc", "xyz")]"
+	world.log << "values [replacetext("aaaa", "aa", /proc/counter)] [replacetext("abab", "a", /proc/nothing)] [replacetext("abab", "q", /proc/up)]"
+	world.log << "member [replacetext("abab", "a", /obj/thing/proc/member)]"
+	world.log << "input [show(replacetext(null, "a", /proc/up))] [show(replacetext(5, "a", "b"))] [show(replacetext("", "", /proc/up))]"
+	world.log << "sleeping [replacetext("abab", "a", /proc/napping)]"
+	try
+		world.log << "failing [replacetext("abab", "a", /proc/failing)]"
+	catch
+		world.log << "caught"
+	var/obj/thing/T = new
+	T.report()
+
+/world/New()
+	find_last()
+	callbacks()
+	sleep(5)
+	del world

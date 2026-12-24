@@ -310,32 +310,25 @@ fn push_replacement(out: &mut String, found: &str, replacement: &str, adjust_cas
         out.push_str(replacement);
         return;
     }
-    if found.is_ascii() {
-        if found.as_bytes().iter().any(u8::is_ascii_uppercase) && !found.as_bytes().iter().any(u8::is_ascii_lowercase) {
-            out.extend(replacement.chars().map(|c| c.to_ascii_uppercase()));
-        } else if found.as_bytes()[0].is_ascii_uppercase() {
+    // Only the first two characters of the match decide.
+    let upper = if found.is_ascii() { |c: char| c.to_ascii_uppercase() } else { text::simple_uppercase };
+    let mut cased = found.chars().map(char::is_uppercase);
+    match (cased.next(), cased.next()) {
+        (Some(true), Some(true)) => out.extend(replacement.chars().map(upper)),
+        (Some(true), _) => {
             let mut chars = replacement.chars();
-            if let Some(first) = chars.next() {
-                out.push(first.to_ascii_uppercase());
-            }
+            out.extend(chars.next().map(upper));
             out.push_str(chars.as_str());
-        } else {
-            out.push_str(replacement);
         }
-    } else if found.chars().any(char::is_uppercase) && !found.chars().any(char::is_lowercase) {
-        out.extend(replacement.chars().map(text::simple_uppercase));
-    } else if found.starts_with(char::is_uppercase) {
-        let mut chars = replacement.chars();
-        if let Some(first) = chars.next() {
-            out.push(text::simple_uppercase(first));
-        }
-        out.push_str(chars.as_str());
-    } else {
-        out.push_str(replacement);
+        _ => out.push_str(replacement),
     }
 }
 
-fn replace_text<'a>(hay: &'a str, needle: &str, replacement: &str, start: f32, end: f32, chars: bool, case_sensitive: bool) -> Cow<'a, str> {
+/// `replace` appends the text for one match. Its last argument asks for the case of the match.
+fn replace_text<'a>(
+    hay: &'a str, needle: &str, mut replace: impl FnMut(&mut String, &str, bool),
+    start: f32, end: f32, chars: bool, case_sensitive: bool,
+) -> Cow<'a, str> {
     let bounds = if chars && !hay.is_ascii() {
         let indices = text_bounds(hay.chars().count(), start, end);
         char_offset(hay, indices.start)..char_offset(hay, indices.end)
@@ -349,7 +342,7 @@ fn replace_text<'a>(hay: &'a str, needle: &str, replacement: &str, start: f32, e
         // An empty needle inserts at interior boundaries, including End.
         let from = hay.ceil_char_boundary(bounds.start.max(1).min(hay.len()));
         let to = bounds.end.min(hay.len().saturating_sub(1));
-        if from > to || replacement.is_empty() {
+        if from > to {
             return Cow::Borrowed(hay);
         }
         let mut out = String::with_capacity(hay.len());
@@ -358,7 +351,7 @@ fn replace_text<'a>(hay: &'a str, needle: &str, replacement: &str, start: f32, e
         for (i, _) in hay[from..].char_indices().take_while(|(i, _)| from + i <= to) {
             let i = from + i;
             out.push_str(&hay[last..i]);
-            out.push_str(replacement);
+            replace(&mut out, "", false);
             last = i;
         }
         out.push_str(&hay[last..]);
@@ -371,27 +364,27 @@ fn replace_text<'a>(hay: &'a str, needle: &str, replacement: &str, start: f32, e
     let adjust_case = !case_sensitive && needle.chars().any(char::is_lowercase) && !needle.chars().any(char::is_uppercase);
     let mut result = None;
     let mut copied = 0;
-    let mut replace = |i: usize, len: usize| {
+    let mut splice = |i: usize, len: usize| {
         let i = from + i;
         if i >= copied {
             let out = result.get_or_insert_with(|| String::with_capacity(hay.len()));
             out.push_str(&hay[copied..i]);
-            push_replacement(out, &hay[i..i + len], replacement, adjust_case);
+            replace(out, &hay[i..i + len], adjust_case);
             copied = i + len;
         }
     };
     if case_sensitive {
         for (i, _) in span.match_indices(needle) {
-            replace(i, needle.len());
+            splice(i, needle.len());
         }
     } else if ascii {
         for i in ascii_case_matches(span.as_bytes(), needle.as_bytes()) {
-            replace(i, needle.len());
+            splice(i, needle.len());
         }
     } else {
         for (i, _) in span.char_indices() {
             if let Some(len) = unicode_match(&span[i..], needle).filter(|&len| len == needle.len()) {
-                replace(i, len);
+                splice(i, len);
             }
         }
     }
@@ -467,17 +460,23 @@ impl Vm {
                 Value::Text(change_case(&text_arg(self, a.first()), name == "uppertext"))
             }
             "replacetext" | "replacetextEx" | "replacetext_char" | "replacetextEx_char" => {
-                let hay = a.first().map(text_only).unwrap_or_default();
+                let Some(Value::Text(input)) = a.first() else { return Ok(Some(Value::Null)) };
+                let hay = input.as_str();
                 let needle = a.get(1).map(text_only).unwrap_or_default();
-                let replacement = text_arg(self, a.get(2));
-                let result = replace_text(
-                    hay, needle, replacement.as_str(), num(a, 3, 1.0), num(a, 4, 0.0),
-                    name.ends_with("_char"), name.contains("Ex"),
-                );
-                match a.first() {
-                    Some(Value::Text(t)) if !t.is_rich() && matches!(result, Cow::Borrowed(_)) => Value::Text(t.clone()),
-                    _ => Value::str(&result),
-                }
+                let (start, end) = (num(a, 3, 1.0), num(a, 4, 0.0));
+                let (chars, case_sensitive) = (name.ends_with("_char"), name.contains("Ex"));
+                let result = if let Some(Value::ProcRef(callback)) = a.get(2) {
+                    replace_text(hay, needle, |out, found, _| {
+                        let value = self.text_callback(f, callback, found);
+                        out.push_str(text_arg(self, Some(&value)).as_str());
+                    }, start, end, chars, case_sensitive)
+                } else {
+                    let replacement = text_arg(self, a.get(2));
+                    replace_text(hay, needle, |out, found, adjust_case| {
+                        push_replacement(out, found, replacement.as_str(), adjust_case);
+                    }, start, end, chars, case_sensitive)
+                };
+                if !input.is_rich() && matches!(result, Cow::Borrowed(_)) { Value::Text(input.clone()) } else { Value::str(&result) }
             }
             // num2text(n, digits = 6 significant, radix): with a radix, the integer
             // part in that base, zero-padded to `digits`.
@@ -659,6 +658,32 @@ impl Vm {
         }))
     }
 
+    /// A replacetext callback runs on its own: if it sleeps, `.` is used at once, and an error never reaches the caller.
+    fn text_callback(&mut self, f: &Frame, callback: &std::rc::Rc<ProcRef>, found: &str) -> Value {
+        let silent = self.try_depth > 0;
+        let mut target = vec![(None, Value::ProcRef(callback.clone()))];
+        // `.proc/name` still has to be looked up on src.
+        if !callback.global && callback.ty.is_none() {
+            target.insert(0, (None, f.src.clone()));
+        }
+        let (usr, found) = (f.usr.clone(), Value::str(found));
+        let result = self.run_task(move |vm| {
+            vm.try_depth = usize::from(silent);
+            vm.export_dot_next = true;
+            let mut f = Frame::new(Value::Null, usr);
+            vm.dynamic_call(&mut f, &target, vec![(None, found)])
+        });
+        self.export_dot_next = false;
+        match result {
+            Some(result) => result.unwrap_or(Value::Null),
+            None => {
+                let dot = self.suspend_dot.take().unwrap_or(Value::Null);
+                self.gc_release(&dot);
+                dot
+            }
+        }
+    }
+
     pub(crate) fn ext_path(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
         Ok(Some(match name {
@@ -691,27 +716,38 @@ impl Vm {
     pub(crate) fn ext_text(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         let s = |vm: &Vm, i: usize| vm.flat(&arg(a, i));
         Ok(Some(match name {
-            "findlasttext" | "findlasttextEx" => {
-                let hay = text_arg(self, a.first());
-                let needle = text_arg(self, a.get(1));
-                let h = hay.as_str().as_bytes();
-                let n = needle.as_str().as_bytes();
-                let len = h.len() as i64;
+            "findlasttext" | "findlasttextEx" | "findlasttext_char" | "findlasttextEx_char" => {
+                let hay = a.first().map(text_only).unwrap_or_default();
+                let needle = a.get(1).map(text_only).unwrap_or_default();
+                let (h, n) = (hay.as_bytes(), needle.as_bytes());
+                let chars = name.ends_with("_char") && !h.is_ascii();
+                let len = if chars { hay.chars().count() } else { h.len() } as i64;
+                let offset = |position: i64| {
+                    let index = (position - 1) as usize;
+                    if chars { char_offset(hay, index) } else { index }
+                };
                 // Both limits are inclusive positions of the start of a match.
                 let position = |value: f32| {
                     let value = value as i64;
                     if value <= 0 { len + 1 + value } else { value }
                 };
-                let start = position(num(a, 2, 0.0)).min(len + 1);
+                let mut start = position(num(a, 2, 0.0)).min(len + 1);
                 let end = position(num(a, 3, 1.0)).max(1);
-                let insensitive = name == "findlasttext";
+                if chars {
+                    start = start.max(1);
+                    // As in splicetext_char, a reversed pair of positive positions reaches the end.
+                    if num(a, 2, 0.0) as i64 > 1 && num(a, 3, 1.0) as i64 > start {
+                        start = len + 1;
+                    }
+                }
+                let insensitive = !name.contains("Ex");
                 let result = if start < end {
                     0
                 } else if n.is_empty() {
                     start
                 } else {
-                    let lo = (end - 1) as usize;
-                    let hi = ((start - 1) as usize).saturating_add(n.len()).min(h.len());
+                    let lo = offset(end);
+                    let hi = offset(start).saturating_add(n.len()).min(h.len());
                     h.get(lo..hi).and_then(|span| {
                         let index = if !insensitive {
                             span.windows(n.len()).rposition(|candidate| candidate == n)
@@ -725,10 +761,10 @@ impl Vm {
                                 if candidate.is_ascii() || n.is_ascii() {
                                     return false;
                                 }
-                                std::str::from_utf8(candidate).is_ok_and(|s| caseless_cmp(s, needle.as_str()) == Ordering::Equal)
+                                std::str::from_utf8(candidate).is_ok_and(|s| caseless_cmp(s, needle) == Ordering::Equal)
                             })
                         };
-                        index.map(|i| (lo + i + 1) as i64)
+                        index.map(|i| if chars { hay[..lo + i].chars().count() } else { lo + i } as i64 + 1)
                     }).unwrap_or(0)
                 };
                 Value::Num(result as f32)
@@ -875,7 +911,7 @@ mod tests {
                 caseless_eq("Airlock", needle),
                 caseless_cmp("OPEN", "open"),
                 change_case(&original, false),
-                replace_text(hay, "missing", "x", 1.0, 0.0, false, false),
+                replace_text(hay, "missing", |_, _, _| unreachable!(), 1.0, 0.0, false, false),
             )
         });
         assert_eq!(pos, 15);
@@ -885,6 +921,17 @@ mod tests {
         assert!(unchanged.same_node(&original));
         assert!(matches!(missing, Cow::Borrowed(_)));
         assert_eq!(allocs, 0);
+    }
+
+    #[test]
+    fn replacement_case_follows_the_first_two_characters_of_the_match() {
+        for (found, expected) in [
+            ("A", "Xyz"), ("AB", "XYZ"), ("Ab", "Xyz"), ("aB", "xyz"), ("A1", "Xyz"), ("1AB", "xyz"), ("ABc", "XYZ"), ("É", "Xyz"), ("ÉÀ", "XYZ"),
+        ] {
+            let mut out = String::new();
+            push_replacement(&mut out, found, "xyz", true);
+            assert_eq!(out, expected, "{found}");
+        }
     }
 
     #[test]

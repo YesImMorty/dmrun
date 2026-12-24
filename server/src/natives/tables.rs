@@ -27,7 +27,7 @@ pub const EXT_GLOBALS: &[&str] = &[
     "json_decode", "md5", "sha1", "regex", "REGEX_QUOTE", "REGEX_QUOTE_REPLACEMENT", "rgb", "rgb2num", "text2path",
     "params2list", "list2params", "url_encode", "url_decode", "html_decode", "block", "turn", "sign", "get_step_towards",
     "get_step_away", "step_towards", "step_away", "icon", "image", "matrix", "icon_states", "rand_seed", "isfile",
-    "ismovable", "hascall", "findlasttext", "findlasttextEx", "trimtext", "spantext", "nonspantext", "splicetext",
+    "ismovable", "hascall", "findlasttext", "findlasttextEx", "findlasttext_char", "findlasttextEx_char", "trimtext", "spantext", "nonspantext", "splicetext",
     "fract", "lerp", "tan", "arcsin", "arccos", "arctan", "log", "roll", "get_step_rand", "get_step_to", "step_to", "isinf",
     "sound", "flick", "animate", "filter", "generator", "SpacemanDMM_unlint", "astype", "text2ascii_char", "spantext_char", "nonspantext_char", "splicetext_char", "bounds", "obounds", "bounds_dist", "stat", "statpanel", "get_steps_to", "noise_hash", "missile", "load_resource", "values_cut_over", "values_product", "cmptextEx", "ispointer", "newlist", "values_sum", "values_dot", "values_cut_under",
     "ckeyEx", "addtext", "replacetext_char", "splittext_char", "copytext_char", "alert", "link", "winget", "winexists",
