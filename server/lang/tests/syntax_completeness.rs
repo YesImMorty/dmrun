@@ -159,6 +159,27 @@ fn pragma_warning_levels_filter_and_promote_diagnostics() {
 }
 
 #[test]
+fn elif_conditions_can_call_macros() {
+    let (ctx, tree, _, _) = compile_files("elif_macro", &[("main.dme", r#"
+#define SAME(x) x
+#if 0
+#elif SAME(0)
+/var/zero = 1
+#elif SAME(SAME(1)) && SAME(1)
+/var/one = 1
+#else
+/var/other = 1
+#endif
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert!(tree.root().get_value("one").is_some());
+    assert!(tree.root().get_value("zero").is_none() && tree.root().get_value("other").is_none());
+
+    let (ctx, _, _, _) = compile_files("elif_macro_open", &[("main.dme", "#define SAME(x) x\n#if 0\n#elif SAME(1\n#endif\n")]);
+    assert_ne!(error_count(&ctx), 0);
+}
+
+#[test]
 fn predefined_main_and_file_dir_undef_stack() {
     let (ctx, tree, _, _) = compile_files("main_and_file_dir", &[
         ("main.dme", r#"
