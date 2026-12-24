@@ -1,0 +1,76 @@
+// The colon of a label can stand before the name, touch the block's brace, or follow the name in goto, break and continue.
+#define MARK(x) :##x
+#define JUMP(x) goto x:
+/proc/leading(x)
+	. = 0
+	if(x) goto nop
+	. += 1
+	:nop
+	. += 10
+/proc/leading_deep(x)
+	. = 0
+	for(var/i in 1 to 3)
+		if(i == x) goto nop
+		. += 1
+		:nop
+		. += 10
+	:again
+	. += 100
+	if(. < 300) goto again
+/proc/leading_block(x)
+	. = 0
+	if(x) goto nop
+	. += 1
+	:nop
+		. += 10
+	. += 100
+	if(x) goto last:
+	. += 1000
+	:last:
+/proc/leading_loop()
+	. = 0
+	:outer
+		for(var/i in 1 to 3)
+			for(var/j in 1 to 3)
+				if(j == 2) continue outer:
+				if(i == 3) break outer:
+				.++
+/proc/one_line(x) {if(x) goto a; return 1; :a; return 2}
+/proc/trailing(x)
+	if(x) {goto ends:}
+	else goto (other)
+	return 1
+	ends:
+	return 2
+	other:
+	return 3
+/proc/macros(x)
+	if(x) JUMP(there)
+	return 1
+	MARK(there)
+	return 2
+/proc/braces()
+	. = 0
+	outer:{
+		for(var/i in 1 to 5)
+			for(var/j in 1 to 5)
+				.++
+				if(j == 2) break(outer)
+	}
+	. += 100
+	:tight{. += 1000; if(.) break tight; .++}
+	none:{}
+/proc/param(x)
+	:x
+	return "param [x]"
+/world/New()
+	world.log << "[leading(0)] [leading(1)]"
+	world.log << "[leading_deep(0)] [leading_deep(2)]"
+	world.log << "[leading_block(0)] [leading_block(1)]"
+	world.log << leading_loop()
+	world.log << "[one_line(0)] [one_line(1)]"
+	world.log << "[trailing(0)] [trailing(1)]"
+	world.log << "[macros(0)] [macros(1)]"
+	world.log << braces()
+	world.log << param(5)
+	del world

@@ -867,6 +867,35 @@ fn lone_names_are_labels_and_unknown_targets_are_errors() {
 }
 
 #[test]
+fn label_colon_can_lead_touch_a_brace_or_follow_a_jump_target() {
+    let (ctx, tree, _, _) = compile_files("label_forms", &[("main.dme", r#"
+/proc/jump()
+    :lead
+    :both:
+    :block
+        return
+    tight:{return}
+    if(1) goto lead:
+    while(1)
+        break(both)
+    goto tight:
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let jump = tree.root().get_proc("jump").unwrap();
+    let labels: Vec<_> = jump.code.as_ref().unwrap().iter().filter_map(|statement| match &statement.elem {
+        Statement::Label { name, block } => Some((name.as_str(), block.len())),
+        _ => None,
+    }).collect();
+    assert_eq!(labels, [("lead", 0), ("both", 0), ("block", 1), ("tight", 1)]);
+
+    for line in [": b\n\tgoto b", ":a()", "goto :a", "goto a()", "goto()"] {
+        let source = format!("/proc/f()\n\ta:\n\t{line}\n");
+        let (ctx, _, _, _) = compile_files("bad_label", &[("main.dme", &source)]);
+        assert_ne!(error_count(&ctx), 0, "{line}");
+    }
+}
+
+#[test]
 fn declaration_groups_preserve_depth_first_order_and_parent_cycles_terminate() {
     let (ctx, tree, _, _) = compile_files("groups_cycles", &[("main.dme", r#"
 /datum/Parent

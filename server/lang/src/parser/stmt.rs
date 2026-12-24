@@ -172,8 +172,9 @@ impl Parser<'_> {
         } else if self.consume_ident("break") {
             Statement::Break(self.take_label_target(location))
         } else if self.at_label() {
+            if self.colon_at(self.pos) { self.advance(); }
             let name = self.take_shared_ident().unwrap();
-            self.consume_punct(Punctuation::Colon);
+            if self.colon_at(self.pos) { self.advance(); }
             self.labels.push(name.clone());
             let name = name.into();
             let block = if self.at_punct(Punctuation::LBrace) { self.parse_block() } else if self.expression_boundary() { Box::new([]) } else { self.parse_inline_block() };
@@ -466,18 +467,44 @@ impl Parser<'_> {
     }
 
     fn take_label_target(&mut self, location: Location) -> Option<Ident> {
+        self.tokens.ensure(self.pos + 2);
+        let parenthesized = self.at_punct(Punctuation::LParen)
+            && matches!(self.next_token(), Token::Ident(_, _))
+            && self.tokens.get(self.pos + 2).is_some_and(|t| t.token == Token::Punct(Punctuation::RParen));
+        if parenthesized { self.advance(); }
         let name = self.take_shared_ident()?;
+        if parenthesized {
+            self.advance();
+        } else if self.colon_at(self.pos) && matches!(self.next_token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
+            self.advance();
+        }
         self.label_uses.push((name.clone(), location));
         Some(name.into())
     }
 
     /// A lone name is a label even without its colon, and even if a variable has that name.
-    fn at_label(&self) -> bool {
-        let Token::Ident(name, _) = self.token() else { return false };
-        let end = self.pos + 1 + usize::from(self.next_at_punct(Punctuation::Colon));
-        !matches!(name.as_str(), "else" | "catch")
-            && self.tokens.get(end).is_some_and(|t| matches!(t.token,
-                Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::LBrace | Punctuation::RBrace)))
+    /// The colon can also touch the front of the name.
+    fn at_label(&mut self) -> bool {
+        self.tokens.ensure(self.pos + 3);
+        let mut pos = self.pos;
+        if self.colon_at(pos) {
+            let colon = self.location();
+            if !self.tokens.get(pos + 1).is_some_and(|t| t.location.line == colon.line && t.location.column <= colon.column + 1) {
+                return false;
+            }
+            pos += 1;
+        }
+        let Some(Token::Ident(name, _)) = self.tokens.get(pos).map(|t| &t.token) else { return false };
+        if matches!(name.as_str(), "else" | "catch") || pos > self.pos && is_statement_keyword(name) {
+            return false;
+        }
+        let end = pos + 1 + usize::from(self.colon_at(pos + 1));
+        self.tokens.get(end).is_some_and(|t| matches!(t.token,
+            Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::LBrace | Punctuation::RBrace)))
+    }
+
+    fn colon_at(&self, pos: usize) -> bool {
+        self.tokens.get(pos).is_some_and(|t| matches!(t.token, Token::Punct(Punctuation::Colon | Punctuation::CloseColon)))
     }
 
     fn parse_switch(&mut self, switch_location: Location) -> Statement {
@@ -643,6 +670,11 @@ impl Parser<'_> {
         self.expect_punct(Punctuation::RParen, "`)` after condition");
         expression
     }
+}
+
+fn is_statement_keyword(name: &str) -> bool {
+    matches!(name, "var" | "if" | "for" | "while" | "do" | "switch" | "try" | "throw" | "spawn" | "set"
+        | "return" | "del" | "goto" | "break" | "continue")
 }
 
 fn rewrite_c_switch_breaks(stmts: &mut [Spanned<Statement>], switch_label: &str) {
