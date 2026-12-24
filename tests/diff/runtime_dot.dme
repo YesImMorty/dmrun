@@ -1,0 +1,163 @@
+// A proc ended by a runtime error hands its current . to the caller.
+/world/Error(exception/e)
+	return
+/proc/id(x)
+	return x
+/proc/S(x)
+	if(isnull(x)) return "null"
+	if(istype(x,/list)) return "list\[[jointext(x,",")]]"
+	return "[x]"
+/proc/boom()
+	var/list/L
+	L[1] = 5
+/proc/idx()
+	. = 7
+	var/list/L
+	L[1] = 5
+	return 8
+/proc/crash()
+	. = "dot"
+	CRASH("boo")
+/proc/thrower()
+	. = "td"
+	throw 5
+/proc/nodot()
+	var/list/L
+	L[1] = 5
+/proc/lst()
+	. = list(1,2)
+	. += 3
+	CRASH("l")
+/proc/slept()
+	. = "before"
+	sleep(1)
+	. = "after"
+	CRASH("s")
+/proc/slept2()
+	. = "before"
+	sleep(1)
+	CRASH("s")
+/proc/nowait()
+	set waitfor = 0
+	. = "first"
+	sleep(1)
+	. = "second"
+	CRASH("nw")
+/proc/nowait2()
+	set waitfor = 0
+	. = "early"
+	CRASH("nw2")
+/proc/defarg(x = CRASHER())
+	. = "set"
+	return x
+/proc/CRASHER()
+	. = "fromdefault"
+	CRASH("d")
+/proc/defarg2(x = id(null):foo)
+	. = "set"
+	return "ret [S(x)]"
+/proc/inner()
+	. = "innerdot"
+	boom()
+	. += "+"
+	CRASH("i")
+/proc/caught()
+	. = "c0"
+	try
+		. = "c1"
+		inner()
+		throw 3
+	catch
+		. += "c2"
+	CRASH("after catch")
+/proc/rethrow()
+	. = "r0"
+	try
+		throw 1
+	catch(var/e)
+		. = "r[e]"
+		throw e
+/proc/intry()
+	. = "outer"
+	try
+		. = crash()
+	catch
+	return
+/proc/spawned()
+	. = "sp"
+	spawn(0)
+		. = "sp2"
+		CRASH("sp")
+	sleep(1)
+/proc/ret_expr()
+	. = "keep"
+	return id(null):foo
+/proc/assign_dot()
+	. = "old"
+	. = id(null):foo
+/proc/setter_loop()
+	. = 0
+	for(var/i in 1 to 5)
+		. += i
+		if(i == 3) CRASH("loop")
+/datum/a
+	var/v = 1
+	var/foo
+	proc/z()
+		. = "dz"
+		CRASH("z")
+	proc/p()
+		return "base"
+	proc/operator+(x)
+		. = "plus"
+		CRASH("op")
+	proc/operator+=(x)
+		CRASH("ope")
+/datum/a/b/p()
+	. = ..()
+	. += "sub"
+	CRASH("p")
+/datum/a/b/z()
+	. = "sub"
+	. = ..()
+	. += "!"
+/datum/n/New()
+	. = 5
+	CRASH("new")
+/datum/a/verb/vv()
+	. = "verb"
+	CRASH("v")
+/world/New()
+	world.log << "idx [S(idx())]"
+	world.log << "crash [S(crash())]"
+	world.log << "throw [S(thrower())]"
+	world.log << "nodot [S(nodot())]"
+	world.log << "lst [S(lst())]"
+	world.log << "slept [S(slept())]"
+	world.log << "slept2 [S(slept2())]"
+	world.log << "nowait [S(nowait())]"
+	sleep(2)
+	world.log << "nowait2 [S(nowait2())]"
+	world.log << "defarg [S(defarg())]"
+	world.log << "defarg2 [S(defarg2())]"
+	world.log << "inner [S(inner())]"
+	world.log << "caught [S(caught())]"
+	world.log << "rethrow [S(rethrow())]"
+	world.log << "intry [S(intry())]"
+	world.log << "spawned [S(spawned())]"
+	world.log << "ret_expr [S(ret_expr())]"
+	world.log << "assign_dot [S(assign_dot())]"
+	world.log << "loop [S(setter_loop())]"
+	var/datum/a/A = new
+	var/datum/a/b/B = new
+	world.log << "z [S(A.z())] [S(B.z())] p [S(B.p())]"
+	world.log << "op [S(A + 1)]"
+	A += 1
+	world.log << "ope [istype(A) ? "obj" : S(A)]"
+	A = new
+	world.log << "cc [S(call(/proc/crash)())] [S(call(A, "z")())] [S(call(A, /datum/a/proc/z)())]"
+	world.log << "verb [S(A.vv())] [S(call(A, "vv")())]"
+	var/n = new /datum/n
+	world.log << "new [istype(n, /datum/n)]"
+	world.log << "arglist [S(crash(arglist(list())))]"
+	del world

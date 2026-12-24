@@ -1264,8 +1264,7 @@ impl Vm {
                                 self.unregister_live_frame(f.id);
                                 self.recycle_value_vec(std::mem::take(&mut f.slot_locals));
                                 self.recycle_value_vec(std::mem::take(&mut f.args));
-                                if error.deleted_src_return { return Ok(f.dot); }
-                                return Err(error);
+                                return self.end_failed_proc(f, ty, pname, error);
                             }
                         }
                     } else {
@@ -1291,19 +1290,7 @@ impl Vm {
         self.recycle_value_vec(std::mem::take(&mut f.args));
         match r {
             Ok(_) => Ok(f.dot),
-            Err(mut e) => {
-                if e.trace.is_empty() {
-                    let mut frames: Vec<(NodeIndex, &str)> = self.call_stack.clone();
-                    frames.push((ty, pname));
-                    e.trace = frames.iter().rev().take(40).map(|(t, n)| stack_frame(self.type_path(*t), n)).collect();
-                    e.origin = self.error_origin(ty, pname, &f.src, &f.usr);
-                }
-                if self.try_depth > 0 {
-                    return Err(e);
-                }
-                self.runtime_error(&e, ty, pname, &f.src, &f.usr);
-                Ok(Value::Null)
-            }
+            Err(e) => self.end_failed_proc(f, ty, pname, e),
         }
     }
 
@@ -1443,8 +1430,7 @@ impl Vm {
                         Ok(value) => value,
                         Err(error) => {
                             self.unregister_live_frame(f.id);
-                            if error.deleted_src_return { return Ok(f.dot); }
-                            return Err(error);
+                            return self.end_failed_proc(f, ty, pname, error);
                         }
                     }
                 }
@@ -1472,23 +1458,27 @@ impl Vm {
         self.depth -= 1;
         match r {
             Ok(_) => Ok(f.dot),
-            Err(mut e) => {
-                if e.trace.is_empty() {
-                    // Innermost frame: remember the DM call stack for the report.
-                    let mut frames: Vec<(NodeIndex, &str)> = self.call_stack.clone();
-                    frames.push((ty, name));
-                    e.trace = frames.iter().rev().take(40).map(|(t, n)| stack_frame(self.type_path(*t), n)).collect();
-                    e.origin = self.error_origin(ty, name, &f.src, &f.usr);
-                }
-                if self.try_depth > 0 {
-                    return Err(e);
-                }
-                // BYOND: a runtime error ends only this proc; the caller
-                // continues and receives null.
-                self.runtime_error(&e, ty, name, &f.src, &f.usr);
-                Ok(Value::Null)
-            }
+            Err(e) => self.end_failed_proc(f, ty, pname, e),
         }
+    }
+
+    /// A runtime error ends only the failing proc, and the caller receives its `.`.
+    fn end_failed_proc(&mut self, f: Frame, ty: NodeIndex, pname: &'static str, mut e: Box<RtError>) -> RtResult<Value> {
+        if e.deleted_src_return {
+            return Ok(f.dot);
+        }
+        if e.trace.is_empty() {
+            // Innermost frame: remember the DM call stack for the report.
+            let mut frames: Vec<(NodeIndex, &str)> = self.call_stack.clone();
+            frames.push((ty, pname));
+            e.trace = frames.iter().rev().take(40).map(|(t, n)| stack_frame(self.type_path(*t), n)).collect();
+            e.origin = self.error_origin(ty, pname, &f.src, &f.usr);
+        }
+        if self.try_depth > 0 {
+            return Err(e);
+        }
+        self.runtime_error(&e, ty, pname, &f.src, &f.usr);
+        Ok(f.dot)
     }
 
     pub fn call_global_pub(&mut self, f: &mut Frame, name: &str, args: Vec<(Option<String>, Value)>) -> RtResult<Value> {

@@ -2048,6 +2048,58 @@ var/OUT = ""
     }
 
     #[test]
+    fn failing_proc_returns_its_dot_in_vm_and_ast() {
+        let src = r#"
+var/OUT = ""
+/datum/a
+    var/foo
+
+/proc/index()
+    . = 7
+    var/list/L
+    L[1] = 5
+    return 8
+
+/proc/crash()
+    . = "dot"
+    CRASH("boom")
+
+/proc/nodot()
+    CRASH("boom")
+
+/proc/nowait()
+    set waitfor = 0
+    . = "early"
+    CRASH("boom")
+
+/proc/bad_default(datum/a/A, x = A.foo)
+    . = "body"
+    return x
+
+/proc/caught()
+    . = "outer"
+    try
+        . = crash()
+    catch
+        . += "+"
+
+/world/New()
+    OUT = "[index()]|[crash()]|[isnull(nodot())]|[nowait()]|[isnull(bad_default())]|[caught()]"
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("failing_proc_dot.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            let val = vm.get_global("OUT").unwrap().unwrap();
+            assert_eq!(vm.flat(&val).to_string(), "7|dot|1|early|1|outer+", "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
     fn null_list_and_bitwise_ops_match_byond_516_in_vm_and_ast() {
         let src = r#"
 var/OUT = ""
