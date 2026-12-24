@@ -1750,6 +1750,8 @@ heartbeat_secs = 45
 # wait_limit_secs = 75
 # watch_file = "data/next_map.json"
 # sql_allow_tables = ["round", "discord_links", "achievement_metadata", "legacy_population"]
+# Optional read-only HTTP GET/HEAD URL prefixes allowed during standby prewarm (e.g. local TTS voice discovery):
+# http_allow_get = ["http://127.0.0.1:5002"]
 # volatile_paths = [
 #   "data/spritesheets",
 #   "data/map_vote_cache.json",

@@ -63,6 +63,9 @@ pub struct TomlConfig {
     /// Optional SQL table names/suffixes permitted for single-statement `INSERT`/`UPDATE`
     /// during `round-end` prewarm (empty = strictly read-only SQL).
     pub sql_allow_tables: Vec<String>,
+    /// Optional URL prefixes permitted for read-only `GET`/`HEAD` `rust_g` HTTP requests
+    /// during `round-end` prewarm (e.g. `["http://127.0.0.1:5002"]` for a local TTS server).
+    pub http_allow_get: Vec<String>,
     /// Optional extra volatile runtime paths/prefixes excluded from boot-read invalidation.
     pub volatile_paths: Vec<String>,
     /// Optional non-zero exit code (`1..=125`) used on process reboot so an external supervisor
@@ -172,6 +175,7 @@ struct Policy {
     wait_limit: Duration,
     watch_file: Option<PathBuf>,
     sql_allow_tables: Vec<String>,
+    http_allow_get: Vec<String>,
     volatile_paths: Vec<String>,
     reboot_exit_code: Option<i32>,
 }
@@ -185,6 +189,7 @@ impl Default for Policy {
             wait_limit: Duration::from_secs(75),
             watch_file: None,
             sql_allow_tables: Vec::new(),
+            http_allow_get: Vec::new(),
             volatile_paths: Vec::new(),
             reboot_exit_code: None,
         }
@@ -414,6 +419,15 @@ pub fn configure(args: &[String], toml: &TomlConfig) -> Result<Mode> {
     .filter(|t| !t.is_empty())
     .collect::<Vec<_>>();
 
+    let http_allow_get = match crate::settings::env_var("DMRUN_WARM_HTTP_ALLOW_GET") {
+        Ok(v) => split_item_list(&v),
+        Err(_) => toml.http_allow_get.clone(),
+    }
+    .into_iter()
+    .map(|u| u.trim().trim_end_matches('/').to_string())
+    .filter(|u| !u.is_empty())
+    .collect::<Vec<_>>();
+
     let volatile_paths = match crate::settings::env_var("DMRUN_WARM_VOLATILE_PATHS") {
         Ok(v) => split_item_list(&v),
         Err(_) => toml.volatile_paths.clone(),
@@ -439,6 +453,7 @@ pub fn configure(args: &[String], toml: &TomlConfig) -> Result<Mode> {
         wait_limit: Duration::from_secs(wait_secs),
         watch_file,
         sql_allow_tables,
+        http_allow_get,
         volatile_paths,
         reboot_exit_code,
     });
@@ -454,6 +469,63 @@ pub fn configure(args: &[String], toml: &TomlConfig) -> Result<Mode> {
 
 pub fn enabled() -> bool {
     MODE.get().is_some_and(|m| *m != Mode::Off)
+}
+
+/// Optional `/world/proc/<name>()` hook invoked immediately after a warm-standby
+/// round promotes to live (`vm.standby_mode == false`, overlay promoted).
+pub(crate) const POST_PROMOTE_PROC: &str = "dmrun_on_warm_promote";
+
+fn http_get_allowed_with_prefixes(method: &str, url: &str, prefixes: &[String]) -> bool {
+    let m = method.trim();
+    if !(m.eq_ignore_ascii_case("get") || m.eq_ignore_ascii_case("head")) {
+        return false;
+    }
+    let u = url.trim();
+    if u.is_empty() || u.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return false;
+    }
+    prefixes.iter().any(|prefix| {
+        let p = prefix.trim().trim_end_matches('/');
+        if p.is_empty() {
+            return false;
+        }
+        match u.strip_prefix(p) {
+            Some("") => true,
+            Some(rest) => matches!(rest.as_bytes().first(), Some(b'/' | b'?' | b'#')),
+            None => false,
+        }
+    })
+}
+
+/// Whether a read-only `rust_g` HTTP `GET`/`HEAD` request is allowed during warm
+/// standby prewarm per `[warm_standby].http_allow_get` / `DMRUN_WARM_HTTP_ALLOW_GET`.
+pub(crate) fn http_get_allowed_in_standby(method: &str, url: &str) -> bool {
+    http_get_allowed_with_prefixes(method, url, &policy().http_allow_get)
+}
+
+pub(crate) fn invoke_post_promote_hook(vm: &mut Vm) -> Option<String> {
+    let world_ty = vm.obj(vm.world).map(|o| o.ty)?;
+    let has_hook = vm.find_proc(world_ty, POST_PROMOTE_PROC).is_some_and(|(owner, idx)| {
+        vm.active_proc_at(owner, idx, POST_PROMOTE_PROC)
+            .is_some_and(|pv| pv.code.is_some() || !pv.location.is_builtins())
+    });
+    if !has_hook {
+        return None;
+    }
+    let prev_budget = vm.budget;
+    vm.budget = 0;
+    let roots = crate::gc::TemporaryRoots::new(vm);
+    let run_res = vm.run_task(|vm| {
+        let world = Value::Ref(vm.world);
+        vm.call_proc(world, POST_PROMOTE_PROC, Vec::new(), Value::Null)
+    });
+    drop(roots);
+    vm.budget = prev_budget;
+    if let Some(Err(err)) = run_res {
+        eprintln!("[standby] post-promote hook {POST_PROMOTE_PROC} failed: {}", err.msg);
+        return Some(err.msg);
+    }
+    None
 }
 
 pub struct WorldReboot;
@@ -1651,7 +1723,7 @@ impl Planner {
 
 /// Open the listener gate only after resetting the resource cache, status
 /// document, replay checkpoints and per-round host state.
-pub(crate) fn admit_promoted(vm: &Vm, start: Instant) {
+pub(crate) fn admit_promoted(vm: &mut Vm, start: Instant) {
     let m = metrics::global();
     let boot = crate::BOOT_TIME.load(Acquire);
     vm.ext.sf.io_flush_all();
@@ -1673,6 +1745,7 @@ pub(crate) fn admit_promoted(vm: &Vm, start: Instant) {
         elapsed.as_micros(),
         m.round_number.load(Relaxed)
     );
+    let _ = invoke_post_promote_hook(vm);
 }
 
 impl WorldBaton {
@@ -2110,5 +2183,79 @@ mod tests {
         }
         drop(planner);
         assert_eq!(spawns.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn standby_http_allow_get_enforces_method_and_url_boundaries() {
+        let prefixes = vec![
+            "http://127.0.0.1:5002".to_string(),
+            "http://localhost:8791/api/".to_string(),
+        ];
+        // Allowed GET/HEAD within exact, path, query, or fragment boundary.
+        assert!(http_get_allowed_with_prefixes("get", "http://127.0.0.1:5002", &prefixes));
+        assert!(http_get_allowed_with_prefixes("GET", "http://127.0.0.1:5002/tts-voices", &prefixes));
+        assert!(http_get_allowed_with_prefixes("head", "http://127.0.0.1:5002?ping=1", &prefixes));
+        assert!(http_get_allowed_with_prefixes("get", "http://localhost:8791/api/health", &prefixes));
+
+        // Disallowed methods.
+        assert!(!http_get_allowed_with_prefixes("post", "http://127.0.0.1:5002/tts-voices", &prefixes));
+        assert!(!http_get_allowed_with_prefixes("put", "http://127.0.0.1:5002/tts-voices", &prefixes));
+        assert!(!http_get_allowed_with_prefixes("delete", "http://127.0.0.1:5002/tts-voices", &prefixes));
+        assert!(!http_get_allowed_with_prefixes("", "http://127.0.0.1:5002/tts-voices", &prefixes));
+
+        // Prefix boundary spoofing (port extension, userinfo host hijack, unrelated host).
+        assert!(!http_get_allowed_with_prefixes("get", "http://127.0.0.1:50020/tts-voices", &prefixes));
+        assert!(!http_get_allowed_with_prefixes("get", "http://127.0.0.1:5002@evil.example/x", &prefixes));
+        assert!(!http_get_allowed_with_prefixes("get", "http://localhost:8791/apiv2/health", &prefixes));
+        assert!(!http_get_allowed_with_prefixes("get", "https://example.com/tts-voices", &prefixes));
+        assert!(!http_get_allowed_with_prefixes("get", "http://127.0.0.1:5002/tts-voices", &[]));
+    }
+
+    #[test]
+    fn post_promote_hook_invokes_world_proc_and_noops_when_absent() {
+        let make_vm = |src: &str| -> (tempfile::TempDir, Vm) {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("test.dme");
+            fs::write(dir.path().join("game.dm"), src).unwrap();
+            fs::write(&dme, "#include \"game.dm\"\n").unwrap();
+            let ctx: &'static mut dm::Context = Box::leak(Box::default());
+            let mut pp = dm::preprocessor::Preprocessor::with_dependencies(ctx, dme, false).unwrap();
+            let tokens: Vec<_> = pp.by_ref().collect();
+            let indents = dm::indents::IndentProcessor::new(ctx, tokens);
+            let mut parser = dm::parser::Parser::new(ctx, indents);
+            parser.enable_procs();
+            let (fatal, mut tree) = parser.parse_object_tree_2();
+            assert!(!fatal);
+            tree.compact_runtime_initializers();
+            let tree: &'static dm::objtree::ObjectTree = Box::leak(Box::new(tree));
+            let mut vm = Vm::new(ctx, tree, dir.path().to_path_buf(), Default::default());
+            vm.boot(&[]).unwrap();
+            (dir, vm)
+        };
+
+        let (_dir1, mut vm1) = make_vm(
+            "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+var/promoted_calls = 0
+/world/proc/dmrun_on_warm_promote()
+    promoted_calls += 1
+",
+        );
+        assert_eq!(invoke_post_promote_hook(&mut vm1), None);
+        let val = read_global_chain_owned(&vm1, &["promoted_calls".to_string()]);
+        assert!(matches!(val, Some(Value::Num(n)) if (*n - 1.0).abs() < f32::EPSILON));
+
+        let (_dir2, mut vm2) = make_vm(
+            "\
+/world
+    maxx = 2
+    maxy = 2
+    maxz = 1
+",
+        );
+        assert_eq!(invoke_post_promote_hook(&mut vm2), None);
     }
 }

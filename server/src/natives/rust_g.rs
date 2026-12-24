@@ -214,18 +214,55 @@ impl Vm {
             "uuid_v7" => Value::str(&uuid::Uuid::now_v7().to_string()),
             "get_version" => Value::str("dmrun-rustg-subset"),
             "http_request_async" | "http_request_blocking" | "http_request_fire_and_forget" => {
-                if self.standby_mode && crate::standby::overlay_active() {
+                let method = s(self, 0);
+                let url = s(self, 1);
+                let standby_active = self.standby_mode && crate::standby::overlay_active();
+                if standby_active {
                     if func == "http_request_fire_and_forget" {
                         return Ok(Some(Value::str("ok")));
                     }
-                    let msg = "standby: outbound http deferred".to_string();
-                    return Ok(Some(if func == "http_request_async" {
-                        self.start_rustg_job(move || msg)
-                    } else {
-                        Value::str(&msg)
-                    }));
+                    if !crate::standby::http_get_allowed_in_standby(&method, &url) {
+                        let msg = "standby: outbound http deferred".to_string();
+                        return Ok(Some(if func == "http_request_async" {
+                            self.start_rustg_job(move || msg)
+                        } else {
+                            Value::str(&msg)
+                        }));
+                    }
                 }
-                let req = match super::http::RustgRequest::prepare(&s(self, 0), &s(self, 1), s(self, 2), &s(self, 3), &s(self, 4)) {
+                let mut options = s(self, 4);
+                if standby_active && !options.is_empty() {
+                    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&options) {
+                        if let Some(obj) = parsed.as_object_mut() {
+                            if let Some(out) = obj
+                                .get("output_filename")
+                                .and_then(|v| v.as_str())
+                                .filter(|p| !p.is_empty())
+                                .map(str::to_owned)
+                            {
+                                let staged = self.resolve_standby_write(func, &out, false);
+                                obj.insert("output_filename".to_owned(), serde_json::Value::String(staged));
+                            }
+                            if let Some(body_file) = obj
+                                .get("body_filename")
+                                .and_then(|v| v.as_str())
+                                .filter(|p| !p.is_empty())
+                                .map(str::to_owned)
+                            {
+                                if let Some(resolved) = self.resolve_standby_read(&body_file) {
+                                    obj.insert(
+                                        "body_filename".to_owned(),
+                                        serde_json::Value::String(resolved.to_string_lossy().into_owned()),
+                                    );
+                                }
+                            }
+                            if let Ok(rewritten) = serde_json::to_string(&parsed) {
+                                options = rewritten;
+                            }
+                        }
+                    }
+                }
+                let req = match super::http::RustgRequest::prepare(&method, &url, s(self, 2), &s(self, 3), &options) {
                     Ok(req) => req,
                     Err(e) => return Ok(Some(Value::str(&e.to_string()))),
                 };
