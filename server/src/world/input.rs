@@ -580,14 +580,12 @@ impl Vm {
                 if ![1, 2, 4, 8, 5, 6, 9, 10].contains(&dir) {
                     return;
                 }
-                if self.coords(mob).is_none() { return; }
-                if let Some(seq)=msg["seq"].as_u64().and_then(|n|u32::try_from(n).ok()) {
-                    if let Some(c)=self.clients.get_mut(&client){c.last_input_seq=Some(seq);}
+                if self.coords(mob).is_some() {
+                    if let Some(seq)=msg["seq"].as_u64().and_then(|n|u32::try_from(n).ok()) {
+                        if let Some(c)=self.clients.get_mut(&client){c.last_input_seq=Some(seq);}
+                    }
                 }
-                let target = self.player_step_target(mob, dir);
-                self.top_level(move |vm| {
-                    vm.call_proc_pos(Value::Ref(client), sym::MOVE, "Move", &[target, Value::Num(dir as f32)], usr)
-                });
+                self.direction_input(client, mob, dir);
                 return;
             }
             Some("native_verb") => {
@@ -691,6 +689,10 @@ impl Vm {
                     .or_else(|| self.find_object_verb(client, &verb).map(|(n, o)| (Value::Ref(client), n, o)));
                 let raw_verb_cmd = verb.clone();
                 if found.is_none() {
+                    if let Some(dir) = direction_command(&verb) {
+                        self.direction_input(client, mob, dir);
+                        return;
+                    }
                     // A command no verb understands goes to client.Command() when the game defines it.
                     let mut t = Some(client_ty);
                     while let Some(ty) = t {
@@ -1234,6 +1236,24 @@ impl Vm {
         });
     }
 
+    /// A direction key or skin command: the game's client.North() and the like
+    /// when it has one, else straight to client.Move().
+    fn direction_input(&mut self, client: ObjId, mob: ObjId, dir: i32) {
+        let usr = Value::Ref(mob);
+        let name = direction_proc(dir);
+        let sym = self.intern(name);
+        let client_ty = self.obj(client).unwrap().ty;
+        if self.resolve_proc_dispatch(client_ty, sym, name).is_some() {
+            self.top_level(move |vm| vm.call_proc_pos(Value::Ref(client), sym, name, &[], usr));
+            return;
+        }
+        if dir == 0 || self.coords(mob).is_none() { return; }
+        let target = self.player_step_target(mob, dir);
+        self.top_level(move |vm| {
+            vm.call_proc_pos(Value::Ref(client), sym::MOVE, "Move", &[target, Value::Num(dir as f32)], usr)
+        });
+    }
+
     pub fn server_stats_json(&self) -> serde_json::Value {
         let lag = self.tick_lag();
         json!({
@@ -1375,6 +1395,26 @@ impl Vm {
     }
 }
 
+/// The built-in skin commands behind the direction keys, 0 for `.center`.
+fn direction_command(command: &str) -> Option<i32> {
+    let name = command.strip_prefix('.')?;
+    [0, 1, 2, 4, 8, 5, 6, 9, 10].into_iter().find(|&dir| direction_proc(dir).eq_ignore_ascii_case(name))
+}
+
+fn direction_proc(dir: i32) -> &'static str {
+    match dir {
+        1 => "North",
+        2 => "South",
+        4 => "East",
+        8 => "West",
+        5 => "Northeast",
+        6 => "Southeast",
+        9 => "Northwest",
+        10 => "Southwest",
+        _ => "Center",
+    }
+}
+
 fn client_inspect_enabled() -> bool {
     crate::settings::env_var("DMRUN_ALLOW_INSPECT")
         .ok()
@@ -1473,6 +1513,69 @@ mod tests {
         assert_eq!(vm.coords(mob), Some((1, 1, 1)));
         let (sx, sy, ..) = vm.atom_bounds_i32(vm.obj(mob).unwrap());
         assert_eq!((sx, sy), (0, 0));
+    }
+
+    #[test]
+    fn direction_input_runs_the_client_direction_procs() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 6
+    maxy = 6
+    maxz = 1
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+/mob/verb/dotted()
+    set name = ".west"
+    client.calls += "verb"
+/client
+    var/list/calls = list()
+/client/Move(destination, direction)
+    calls += "Move[direction]"
+    return ..()
+/client/North()
+    calls += "North"
+    return ..()
+/client/Northeast()
+    calls += "Northeast"
+/client/Center()
+    calls += "Center"
+/client/Command(line)
+    calls += "Command [line]"
+/client/proc/take_calls()
+    . = jointext(calls, ",")
+    calls = list()
+"#);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(&Login { key: "Walker".into(), locale: "en".into(), token: String::new(),
+            cid: String::new(), address: "127.0.0.1".into(), view_delta: false }, crate::net::WsOut::from_channel(tx));
+        let mob = vm.client_mob(client).unwrap();
+        for (input, calls, pos) in [
+            (r#"{"t":"move","dir":1,"seq":1}"#, "North,Move1", (2, 3, 1)),
+            (r#"{"t":"move","dir":4,"seq":2}"#, "Move4", (3, 3, 1)),
+            (r#"{"t":"move","dir":5,"seq":3}"#, "Northeast", (3, 3, 1)),
+            (r#"{"t":"command","text":".north"}"#, "North,Move1", (3, 4, 1)),
+            (r#"{"t":"command","text":".SouthEast"}"#, "Move6", (4, 3, 1)),
+            (r#"{"t":"command","text":".northeast"}"#, "Northeast", (4, 3, 1)),
+            (r#"{"t":"command","text":".center"}"#, "Center", (4, 3, 1)),
+            (r#"{"t":"command","text":".west"}"#, "verb", (4, 3, 1)),
+            (r#"{"t":"command","text":"north"}"#, "Command north", (4, 3, 1)),
+            (r#"{"t":"move","dir":13,"seq":4}"#, "", (4, 3, 1)),
+        ] {
+            vm.handle_input(client, input);
+            let got = vm.call_proc(Value::Ref(client), "take_calls", vec![], Value::Null).unwrap();
+            assert_eq!(vm.flat(&got).as_ref(), calls, "{input}");
+            assert_eq!(vm.coords(mob), Some(pos), "{input}");
+        }
+        assert_eq!(vm.clients[&client].last_input_seq, Some(3));
+
+        // Off the map only an overridden proc runs, and nothing is acknowledged.
+        vm.relocate(mob, None);
+        vm.handle_input(client, r#"{"t":"move","dir":5,"seq":5}"#);
+        vm.handle_input(client, r#"{"t":"move","dir":4,"seq":6}"#);
+        let got = vm.call_proc(Value::Ref(client), "take_calls", vec![], Value::Null).unwrap();
+        assert_eq!(vm.flat(&got).as_ref(), "Northeast");
+        assert_eq!(vm.clients[&client].last_input_seq, Some(3));
     }
 
     #[test]
