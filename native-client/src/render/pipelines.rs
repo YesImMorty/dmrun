@@ -1161,6 +1161,8 @@ impl WgpuCompositor {
             post_staging: vec![0u8; post_buf_bytes],
             plane_color_staging: vec![0u8; plane_color_buf_bytes],
             frame_retired_buffers: Vec::new(),
+            submitted_draw_calls: 0,
+            draw_calls_per_submit: MAX_DRAW_CALLS_PER_SUBMIT,
             nearest_sampler,
             linear_sampler,
             cached_post_bgs: BoundedFrameCache::new(MAX_CACHED_POST_BGS),
