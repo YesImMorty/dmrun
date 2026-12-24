@@ -354,7 +354,7 @@ pub(crate) fn valid_snapshot_name(name: &str) -> bool {
 }
 
 fn live_obj_count(vm: &Vm) -> usize {
-    vm.objs.iter().filter(|slot| slot.is_some()).count()
+    vm.objs.live_count()
 }
 
 fn list_snapshot_names(mapping: &MappingState, dme_dir: &Path) -> Vec<String> {

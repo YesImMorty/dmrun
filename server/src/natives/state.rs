@@ -118,7 +118,7 @@ pub struct ExtState {
     pub(crate) cached_icon_files: std::cell::RefCell<HashMap<String, crate::icons::LoadedFile>>,
     pub icons: HashMap<ObjId, crate::icons::IconObj>,
     /// Lazy icon objects indexed by their backing file, for preserving snapshots on writes.
-    pub icon_file_refs: HashMap<String, Vec<ObjId>>,
+    pub icon_file_refs: HashMap<String, crate::fast::HashSet<ObjId>>,
     /// /savefile handles and their files.
     pub sf: crate::savefile::Savefiles,
     pub sql: crate::rustg_sql::Pools,

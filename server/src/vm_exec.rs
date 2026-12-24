@@ -3304,7 +3304,7 @@ impl Vm {
         let Value::Ref(id) = base else {
             return self.get_var_sym(base, name);
         };
-        let obj = self.objs.get(id.0 as usize).and_then(|o| o.as_deref());
+        let obj = self.objs.get(id.0 as usize);
         #[cfg(test)]
         let obj = obj.or_else(|| self.test_high_objs.get(id).map(|o| o.as_ref()));
         let Some(obj) = obj else {
@@ -3391,7 +3391,7 @@ impl Vm {
         let (name, flags) = cp.field_ics.read(ic_idx as usize, |ic| (ic.sym, ic.flags));
         if (flags & FIELD_IC_PLAIN_WRITE) != 0 && !crate::interp::trace_write_active() {
             if let Value::Ref(id) = base {
-                let obj = self.objs.get(id.0 as usize).and_then(|o| o.as_deref());
+                let obj = self.objs.get(id.0 as usize);
                 #[cfg(test)]
                 let obj = obj.or_else(|| self.test_high_objs.get(&id).map(|o| o.as_ref()));
                 if let Some(obj) = obj {

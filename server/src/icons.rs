@@ -1772,8 +1772,9 @@ impl Vm {
             o.vars.insert_sym(crate::interp::sym::ICON, file);
             o.vars.insert_sym(crate::interp::sym::ICON_STATE, st.map(|s| Value::str(&s)).unwrap_or(Value::Null));
         }
+        self.remove_icon_obj(id);
         if let IconSrc::Lazy { file: ResourceFile::Filesystem(file), .. } = &src {
-            self.ext.icon_file_refs.entry(file.to_string()).or_default().push(id);
+            self.ext.icon_file_refs.entry(file.to_string()).or_default().insert(id);
         }
         self.ext.icons.insert(
             id,
@@ -2144,6 +2145,25 @@ impl Vm {
         }
     }
 
+    /// Remove an icon object and prune its reverse file-ref entry so deleted
+    /// lazy icons cannot leak ObjIds into `vm.ext.icon_file_refs`.
+    pub(crate) fn remove_icon_obj(&mut self, id: ObjId) {
+        if let Some(icon_obj) = self.ext.icons.remove(&id) {
+            if let IconSrc::Lazy { file: ResourceFile::Filesystem(file), .. } = icon_obj.src {
+                self.prune_icon_file_ref(file.as_ref(), id);
+            }
+        }
+    }
+
+    fn prune_icon_file_ref(&mut self, file: &str, id: ObjId) {
+        if let Some(ids) = self.ext.icon_file_refs.get_mut(file) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.ext.icon_file_refs.remove(file);
+            }
+        }
+    }
+
     /// The icon's pixels, loaded if needed; marks it changed.
     fn icon_mut(&mut self, id: ObjId) -> &mut Icon {
         if !self.ext.icons.contains_key(&id) {
@@ -2161,8 +2181,15 @@ impl Vm {
             );
         }
         if let Some(IconObj { src: src @ IconSrc::Lazy { .. }, .. }) = self.ext.icons.get(&id) {
+            let lazy_file = match src {
+                IconSrc::Lazy { file: ResourceFile::Filesystem(file), .. } => Some(file.clone()),
+                _ => None,
+            };
             let icon = self.materialize(src);
             self.ext.icons.get_mut(&id).unwrap().src = IconSrc::Data(icon);
+            if let Some(file) = lazy_file {
+                self.prune_icon_file_ref(file.as_ref(), id);
+            }
         }
         let o = self.ext.icons.get_mut(&id).unwrap();
         o.rendered = None;
@@ -2889,9 +2916,64 @@ mod pixel_tests {
             assert_eq!(num("inserted_h"), 3.0, "bytecode={bytecode}");
         }
     }
+
+    #[test]
+    fn icon_delete_prunes_file_refs_and_reset_round_clears_caches() {
+        let root = tempfile::tempdir().unwrap();
+        let dmi = root.path().join("facings.dmi");
+        std::fs::write(&dmi, include_bytes!("../../tests/diff/icons/facings_square.dmi")).unwrap();
+        let dme = root.path().join("icon_refs.dme");
+        std::fs::write(
+            &dme,
+            format!(
+                "/var/global/icon/held\n/world/New()\n    held = new /icon(file(\"{}\"))\n    held.Width()\n",
+                dmi.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let sym = vm.syms.get("held").unwrap();
+        let id = match vm.get_global_sym(sym).unwrap().unwrap() {
+            Value::Icon(id) | Value::Ref(id) => id,
+            other => panic!("expected /icon ref, got {other:?}"),
+        };
+        assert!(
+            vm.ext.icon_file_refs.values().any(|ids| ids.contains(&id)),
+            "lazy /icon should be indexed in icon_file_refs"
+        );
+        // Exercise render/digest caches too.
+        let _ = vm.icon_resource(id);
+        let _ = frame_digest(&Rc::new(vec![RGBA::new(1, 2, 3, 255); 4]));
+        vm.delete(id).unwrap();
+        assert!(
+            vm.ext.icon_file_refs.values().all(|ids| !ids.contains(&id)),
+            "deleting lazy icon must prune its ObjId from icon_file_refs"
+        );
+        reset_round();
+        assert!(FILES.with_borrow(|f| f.is_empty()));
+        assert_eq!(DECODED.with_borrow(|d| d.entries.len()), 0);
+        assert_eq!(DECODED.with_borrow(|d| d.bytes), 0);
+        assert!(RENDERS.with_borrow(|r| r.iter().all(Option::is_none)));
+        assert!(FRAME_DIGESTS.with_borrow(|d| d.iter().all(Option::is_none)));
+    }
 }
 
-pub(crate) fn reset_round(){
-    PIXEL_CACHE.with_borrow_mut(|x|*x=Default::default());
+pub(crate) fn reset_round() {
+    // Clear FILES before DECODED because `LoadedFile::drop` borrows `DECODED`.
+    FILES.with_borrow_mut(|files| {
+        files.clear();
+        files.shrink_to_fit();
+    });
+    DECODED.with_borrow_mut(|cache| {
+        cache.entries.clear();
+        cache.bytes = 0;
+        cache.clock = 0;
+    });
+    RENDERS.with_borrow_mut(|slots| slots.fill(None));
+    FRAME_DIGESTS.with_borrow_mut(|slots| slots.fill(None));
+    MASKS.with_borrow_mut(|slots| slots.fill(None));
     FRAME_ALPHA_MASKS.with_borrow_mut(|slots| slots.fill(None));
+    PIXEL_CACHE.with_borrow_mut(|x| *x = Default::default());
 }

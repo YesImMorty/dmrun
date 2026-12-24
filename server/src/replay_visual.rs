@@ -2226,7 +2226,9 @@ fn start(vm: &mut Vm) -> Result<()> {
                 // Immutable first-seen chunk baseline + current per-atom row state.
                 // Keyframes diff against `baseline` (`from_base: true`), while delta ticks
                 // emit per-atom `put`/`del` patches and batch into ~15s segments.
-                type RowMap = BTreeMap<u64, String>;
+                // Share row payloads via `Arc<str>` so `baseline` and `latest` avoid
+                // deep-cloning unchanged row strings across the map.
+                type RowMap = BTreeMap<u64, Arc<str>>;
                 struct DeltaBatch {
                     ticks_json: Vec<u8>,
                     tick_count: usize,
@@ -2303,11 +2305,24 @@ fn start(vm: &mut Vm) -> Result<()> {
                     rest[..end].trim().parse::<u64>().ok()
                 }
 
-                fn rows_to_map(rows: Vec<String>) -> Option<RowMap> {
+                fn rows_to_map(
+                    rows: Vec<String>,
+                    prev: Option<&RowMap>,
+                    base: Option<&RowMap>,
+                ) -> Option<RowMap> {
                     let mut map = RowMap::new();
                     for r in rows {
                         let id = row_atom_id(&r)?;
-                        map.insert(id, r);
+                        let shared = prev
+                            .and_then(|m| m.get(&id))
+                            .filter(|existing| existing.as_ref() == r.as_str())
+                            .or_else(|| {
+                                base.and_then(|m| m.get(&id))
+                                    .filter(|existing| existing.as_ref() == r.as_str())
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| Arc::<str>::from(r));
+                        map.insert(id, shared);
                     }
                     Some(map)
                 }
@@ -2377,8 +2392,11 @@ fn start(vm: &mut Vm) -> Result<()> {
                     let mut put = Vec::new();
                     let mut del = Vec::new();
                     for (id, row) in next {
-                        if prev.get(id).map(String::as_str) != Some(row.as_str()) {
-                            put.push(row.as_str());
+                        let unchanged = prev
+                            .get(id)
+                            .is_some_and(|old| Arc::ptr_eq(old, row) || old.as_ref() == row.as_ref());
+                        if !unchanged {
+                            put.push(row.as_ref());
                         }
                     }
                     for id in prev.keys() {
@@ -2429,7 +2447,7 @@ fn start(vm: &mut Vm) -> Result<()> {
                     let mut newly_baselined: HashSet<(i32, i32, i32)> = HashSet::new();
 
                     for Chunk { i, rows } in sample.chunks {
-                        let next_map = rows_to_map(rows).unwrap_or_default();
+                        let next_map = rows_to_map(rows, latest.get(&i), baseline.get(&i)).unwrap_or_default();
                         if sample.prune_empty && next_map.is_empty() {
                             if let Some(prev) = latest.remove(&i) {
                                 delta_ops.push((i, false, Some(prev)));

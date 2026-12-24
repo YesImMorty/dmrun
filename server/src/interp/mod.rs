@@ -1449,6 +1449,224 @@ impl std::ops::Deref for VmContext {
     fn deref(&self)->&dm::Context{match self{Self::Boot(c)=>c,Self::Generation(c)=>c}}
 }
 
+pub(crate) const OBJ_PAGE_SHIFT: usize = 12;
+pub(crate) const OBJ_PAGE_SIZE: usize = 1 << OBJ_PAGE_SHIFT;
+pub(crate) const OBJ_PAGE_MASK: usize = OBJ_PAGE_SIZE - 1;
+
+const _: () = assert!(std::mem::size_of::<Option<Box<Obj>>>() == std::mem::size_of::<usize>());
+
+struct ObjPage {
+    slots: [Option<Box<Obj>>; OBJ_PAGE_SIZE],
+    live: u16,
+}
+
+impl ObjPage {
+    fn new_boxed() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `Option<Box<Obj>>` uses null-pointer niche optimization so
+        // all-zero bytes are valid `None` slots, and `live: u16` is 0.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut Self };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        unsafe { Box::from_raw(ptr) }
+    }
+}
+
+/// Paged object table preserving O(1) monotonic `ObjId` indexing while freeing
+/// 4096-slot pages back to `None` the instant every object in a page is deleted.
+#[derive(Default)]
+pub struct ObjTable {
+    pages: Vec<Option<Box<ObjPage>>>,
+    len: usize,
+    live_pages: usize,
+    live_count: usize,
+}
+
+impl ObjTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn live_count(&self) -> usize {
+        self.live_count
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn live_pages(&self) -> usize {
+        self.live_pages
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&Obj> {
+        let page = self.pages.get(index >> OBJ_PAGE_SHIFT)?.as_deref()?;
+        page.slots[index & OBJ_PAGE_MASK].as_deref()
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Obj> {
+        let page = self.pages.get_mut(index >> OBJ_PAGE_SHIFT)?.as_deref_mut()?;
+        page.slots[index & OBJ_PAGE_MASK].as_deref_mut()
+    }
+
+    #[inline]
+    pub fn push(&mut self, obj: Option<Box<Obj>>) {
+        let index = self.len;
+        self.len = index + 1;
+        let Some(obj) = obj else { return };
+        let page_idx = index >> OBJ_PAGE_SHIFT;
+        if page_idx >= self.pages.len() {
+            self.pages.resize_with(page_idx + 1, || None);
+        }
+        let page = self.pages[page_idx].get_or_insert_with(|| {
+            self.live_pages += 1;
+            ObjPage::new_boxed()
+        });
+        page.slots[index & OBJ_PAGE_MASK] = Some(obj);
+        page.live += 1;
+        self.live_count += 1;
+    }
+
+    pub fn set(&mut self, index: usize, obj: Box<Obj>) -> Option<Box<Obj>> {
+        assert!(
+            index < self.len,
+            "ObjTable::set index {index} out of bounds (len={})",
+            self.len
+        );
+        let page_idx = index >> OBJ_PAGE_SHIFT;
+        if page_idx >= self.pages.len() {
+            self.pages.resize_with(page_idx + 1, || None);
+        }
+        let page = self.pages[page_idx].get_or_insert_with(|| {
+            self.live_pages += 1;
+            ObjPage::new_boxed()
+        });
+        let prev = page.slots[index & OBJ_PAGE_MASK].replace(obj);
+        if prev.is_none() {
+            page.live += 1;
+            self.live_count += 1;
+        }
+        prev
+    }
+
+    #[inline]
+    pub fn take(&mut self, index: usize) -> Option<Box<Obj>> {
+        let page_idx = index >> OBJ_PAGE_SHIFT;
+        let slot_opt = self.pages.get_mut(page_idx)?;
+        let page = slot_opt.as_deref_mut()?;
+        let removed = page.slots[index & OBJ_PAGE_MASK].take()?;
+        page.live -= 1;
+        self.live_count -= 1;
+        if page.live == 0 {
+            *slot_opt = None;
+            self.live_pages -= 1;
+        }
+        Some(removed)
+    }
+
+    pub fn clear(&mut self) {
+        self.pages.clear();
+        self.len = 0;
+        self.live_pages = 0;
+        self.live_count = 0;
+    }
+
+    pub fn resize_none(&mut self, new_len: usize) {
+        self.clear();
+        self.len = new_len;
+        self.pages.reserve(new_len.div_ceil(OBJ_PAGE_SIZE));
+    }
+
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.len {
+            return;
+        }
+        let keep_pages = new_len.div_ceil(OBJ_PAGE_SIZE);
+        for page_opt in self.pages.drain(keep_pages.min(self.pages.len())..) {
+            if let Some(page) = page_opt {
+                self.live_pages -= 1;
+                self.live_count -= usize::from(page.live);
+            }
+        }
+        let rem = new_len & OBJ_PAGE_MASK;
+        if rem != 0 {
+            if let Some(slot_opt) = self.pages.get_mut(keep_pages - 1) {
+                if let Some(page) = slot_opt.as_deref_mut() {
+                    for entry in &mut page.slots[rem..] {
+                        if entry.take().is_some() {
+                            page.live -= 1;
+                            self.live_count -= 1;
+                        }
+                    }
+                    if page.live == 0 {
+                        *slot_opt = None;
+                        self.live_pages -= 1;
+                    }
+                }
+            }
+        }
+        self.len = new_len;
+    }
+
+    pub fn iter_live(&self) -> impl Iterator<Item = (usize, &Obj)> {
+        self.pages.iter().enumerate().flat_map(|(page_idx, page_opt)| {
+            let base = page_idx << OBJ_PAGE_SHIFT;
+            page_opt.as_deref().into_iter().flat_map(move |page| {
+                page.slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(slot, obj)| obj.as_deref().map(|o| (base | slot, o)))
+            })
+        })
+    }
+
+    pub fn iter_live_mut(&mut self) -> impl Iterator<Item = (usize, &mut Obj)> {
+        self.pages.iter_mut().enumerate().flat_map(|(page_idx, page_opt)| {
+            let base = page_idx << OBJ_PAGE_SHIFT;
+            page_opt.as_deref_mut().into_iter().flat_map(move |page| {
+                page.slots
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(move |(slot, obj)| obj.as_deref_mut().map(|o| (base | slot, o)))
+            })
+        })
+    }
+
+    pub fn iter_range_live(&self, start: usize) -> impl Iterator<Item = (usize, &Obj)> {
+        let start_page = start >> OBJ_PAGE_SHIFT;
+        let start_slot = start & OBJ_PAGE_MASK;
+        self.pages.iter().enumerate().skip(start_page).flat_map(move |(page_idx, page_opt)| {
+            let base = page_idx << OBJ_PAGE_SHIFT;
+            let skip_slots = if page_idx == start_page { start_slot } else { 0 };
+            page_opt.as_deref().into_iter().flat_map(move |page| {
+                page.slots
+                    .iter()
+                    .enumerate()
+                    .skip(skip_slots)
+                    .filter_map(move |(slot, obj)| obj.as_deref().map(|o| (base | slot, o)))
+            })
+        })
+    }
+
+    pub fn approx_slot_bytes(&self) -> usize {
+        self.pages.capacity() * std::mem::size_of::<Option<Box<ObjPage>>>()
+            + self.live_pages * std::mem::size_of::<ObjPage>()
+    }
+}
+
 pub(crate) const PROC_DISPATCH_L1_SIZE: usize = 8192;
 
 pub struct Vm {
@@ -1473,9 +1691,9 @@ pub struct Vm {
     pub(crate) ty_generator: Option<NodeIndex>,
     pub(crate) ty_database: Option<NodeIndex>,
     pub(crate) ty_regex: Option<NodeIndex>,
-    /// Stable IDs index this table; boxing releases the object allocation on
-    /// deletion while retaining a small tombstone for each never-reused ID.
-    pub objs: Vec<Option<Box<Obj>>>,
+    /// Stable IDs index this paged table; deleting the last live object on a
+    /// 4096-slot page immediately frees that page while keeping never-reused IDs.
+    pub objs: ObjTable,
     /// Sparse high-ID test objects so unit tests can exercise extended refs
     /// (`>= REF_OBJ_LIMIT`) and GC without allocating multi-gigabyte tables.
     #[cfg(test)]
@@ -2435,5 +2653,55 @@ mod ref_encoding_tests {
         assert!(init_ref.starts_with("[0x3e00000"));
         assert_eq!(parse_ref(&init_ref), None);
         assert!(vm.locate_ref(&init_ref).is_none());
+    }
+
+    #[test]
+    fn paged_obj_table_reclaims_empty_pages_and_preserves_monotonic_ids() {
+        let mut vm = test_vm();
+        let datum_ty = vm.find_type("/datum").unwrap();
+        let start_len = vm.objs.len();
+        let start_live = vm.objs.live_count();
+
+        // Allocate across 3 full pages (> 8192 objects) to exercise page creation & reclamation.
+        let mut ids = Vec::with_capacity(OBJ_PAGE_SIZE * 2 + 64);
+        for _ in 0..(OBJ_PAGE_SIZE * 2 + 64) {
+            ids.push(vm.instantiate(datum_ty).unwrap());
+        }
+        assert_eq!(vm.objs.len(), start_len + ids.len());
+        assert_eq!(vm.objs.live_count(), start_live + ids.len());
+        assert!(vm.objs.live_pages() >= 3);
+        let peak_bytes = vm.objs.approx_slot_bytes();
+
+        // Delete every object on the middle page (page 1) and verify that page is immediately freed.
+        let page1_start = OBJ_PAGE_SIZE;
+        let page1_end = OBJ_PAGE_SIZE * 2;
+        for &id in &ids {
+            if (page1_start..page1_end).contains(&(id.0 as usize)) {
+                vm.delete(id).unwrap();
+            }
+        }
+        assert!(
+            vm.objs.approx_slot_bytes() <= peak_bytes - std::mem::size_of::<ObjPage>(),
+            "emptied ObjPage should be immediately reclaimed"
+        );
+        // Deleting all allocated objects frees every newly created page while preserving monotonic len.
+        for &id in &ids {
+            if vm.obj(id).is_some() {
+                vm.delete(id).unwrap();
+            }
+        }
+        assert_eq!(vm.objs.live_count(), start_live);
+        assert_eq!(vm.objs.len(), start_len + ids.len());
+        assert_eq!(vm.objs.live_pages(), usize::from(start_live > 0));
+        // Next allocation still uses a strictly monotonic ID.
+        let next = vm.instantiate(datum_ty).unwrap();
+        assert_eq!(next.0 as usize, start_len + ids.len());
+        // Truncate removes tail allocations cleanly.
+        let saved_len = vm.objs.len() - 1;
+        assert_eq!(vm.objs.iter_range_live(saved_len).count(), 1);
+        vm.objs.truncate(saved_len);
+        assert_eq!(vm.objs.len(), saved_len);
+        assert_eq!(vm.objs.live_count(), start_live);
+        assert!(vm.objs.get(saved_len).is_none());
     }
 }

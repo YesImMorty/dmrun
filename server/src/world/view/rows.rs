@@ -1054,9 +1054,10 @@ impl<'a> Incoming<'a> {
 
 #[derive(Default)]
 pub(super) struct Builder {
-    // ObjIds are monotonic and include millions of never-visible datums. Keep
-    // just a four-byte index per slot and retain rows only while on screen.
-    indices: Vec<u32>,
+    // ObjIds are monotonic and include millions of never-visible datums. Index
+    // only rows currently cached in `world` so table memory tracks visible rows
+    // rather than max ObjId.
+    indices: crate::fast::HashMap<ObjId, u32>,
     world: Vec<WorldRow>,
     pass: u64,
     full_pass: u64,
@@ -1156,15 +1157,25 @@ impl Builder {
     pub fn finish_pass(&mut self) {
         self.world_examples = Default::default();
         let finished_full = self.full_pass;
-        let mut index = 0;
+        let mut index = 0u32;
         self.world.retain(|entry| {
             let keep = entry.full_pass == finished_full;
             if keep {
-                self.indices[entry.row.id.0 as usize] = index;
+                if let Some(slot) = self.indices.get_mut(&entry.row.id) {
+                    *slot = index;
+                } else {
+                    self.indices.insert(entry.row.id, index);
+                }
                 index += 1;
+            } else {
+                self.indices.remove(&entry.row.id);
             }
             keep
         });
+        let keep_len = self.world.len();
+        if self.indices.capacity() > keep_len.saturating_mul(4).max(1024) {
+            self.indices.shrink_to(keep_len.saturating_mul(2).max(512));
+        }
         self.pass = self.pass.checked_add(1).expect("view pass overflow");
         self.full_pass = self.full_pass.checked_add(1).expect("view full_pass overflow");
     }
@@ -1182,9 +1193,11 @@ impl Builder {
         hint: Option<&Handle>,
         budget: &Rc<Budget>,
     ) -> Option<Handle> {
-        let slot = id.0 as usize;
-        let existing =
-            self.indices.get(slot).map(|&i| i as usize).filter(|&i| self.world.get(i).is_some_and(|e| e.row.id == id));
+        let existing = self
+            .indices
+            .get(&id)
+            .map(|&i| i as usize)
+            .filter(|&i| self.world.get(i).is_some_and(|e| e.row.id == id));
         let previous = if let Some(i) = existing {
             let e = &mut self.world[i];
             if e.placement == placement && e.icon_size == icon_size && e.locale == locale {
@@ -1251,10 +1264,7 @@ impl Builder {
             if let Some(i) = existing {
                 self.world[i] = entry;
             } else {
-                if self.indices.len() <= slot {
-                    self.indices.resize(slot + 1, u32::MAX);
-                }
-                self.indices[slot] = self.world.len() as u32;
+                self.indices.insert(id, self.world.len() as u32);
                 self.world.push(entry);
             }
         }

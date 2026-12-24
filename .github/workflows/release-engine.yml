@@ -240,7 +240,7 @@ jobs:
           test -s studio/dist/index.html
           test -s studio/dist/app.js
 
-          cargo build --locked --release -p dmrun --bin dmrun
+          cargo build --locked --release -p dmrun --bin dmrun --features jemalloc
           BIN="target/release/dmrun"
           test -x "$BIN"
           HELP_OUT="$("$BIN" --help 2>&1 || true)"

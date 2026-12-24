@@ -5,6 +5,60 @@ pub use dmrun_protocol::{
     byond, byond_auth, byond_client, byond_media, byond_resources, byond_ui, skin,
 };
 
+/// Return freed arena/heap pages back to the OS immediately (e.g. right after
+/// dropping a finished round VM and clearing thread-local round caches).
+/// Returns `true` if the active allocator reported a successful purge/trim.
+pub(crate) fn purge_allocator() -> bool {
+    #[cfg(all(target_os = "linux", feature = "jemalloc"))]
+    {
+        // Keep `tikv-jemallocator` (and `tikv-jemalloc-sys`) linked in library
+        // and test targets where `main.rs` is not compiled.
+        let _ = tikv_jemallocator::Jemalloc;
+        // `tikv-jemalloc-sys` builds prefixed on Linux unless `unprefixed_malloc_on_supported_platforms`
+        // is enabled, exporting `_rjem_mallctl`. `MALLCTL_ARENAS_ALL == 4096`.
+        extern "C" {
+            fn _rjem_mallctl(
+                name: *const libc::c_char,
+                oldp: *mut libc::c_void,
+                oldlenp: *mut libc::size_t,
+                newp: *mut libc::c_void,
+                newlen: libc::size_t,
+            ) -> libc::c_int;
+        }
+        unsafe {
+            let flush_rc = _rjem_mallctl(
+                c"thread.tcache.flush".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+            let purge_rc = _rjem_mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+            flush_rc == 0 && purge_rc == 0
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "jemalloc")))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        unsafe { malloc_trim(0) != 0 }
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", feature = "jemalloc"),
+        all(target_os = "linux", target_env = "gnu", not(feature = "jemalloc"))
+    )))]
+    {
+        false
+    }
+}
+
 // Studio's log readers disappear if its process crashes. Losing a log line
 // must not unwind the world, skip a disconnect, or abort a savefile flush.
 macro_rules! eprintln {
@@ -3190,5 +3244,14 @@ secret = "sso-secret"
                 .is_err()
         );
         assert!(parse_cli_flag_list(&args(&["dmrun", "run", "--map"]), "--map").is_err());
+    }
+
+    #[test]
+    fn purge_allocator_succeeds_without_panicking() {
+        let ok = purge_allocator();
+        #[cfg(all(target_os = "linux", feature = "jemalloc"))]
+        assert!(ok, "jemalloc _rjem_mallctl tcache flush & arena purge should succeed");
+        #[cfg(not(all(target_os = "linux", feature = "jemalloc")))]
+        let _ = ok;
     }
 }

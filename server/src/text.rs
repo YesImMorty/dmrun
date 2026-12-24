@@ -162,6 +162,12 @@ thread_local! {
     static SHORT_PLAIN_INTERN: RefCell<ShortIntern> = Default::default();
 }
 
+/// Drop the current thread's short-string interning table on round swap so
+/// dead `Rc<str>` keys do not stay pinned on idle/reused world threads.
+pub(crate) fn reset_round() {
+    SHORT_PLAIN_INTERN.with_borrow_mut(|intern| *intern = ShortIntern::default());
+}
+
 /// Heap-backed text shared between value roots, associative keys and caches.
 /// Inspect cached strings without materializing any lazy English rendering.
 #[derive(Default)]

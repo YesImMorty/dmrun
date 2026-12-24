@@ -525,7 +525,7 @@ pub fn inspect_file_json(path: &Path) -> Result<String> {
 
 /// Count live non-tombstone objects in `vm.objs`.
 pub fn live_obj_count(vm: &Vm) -> u32 {
-    vm.objs.iter().filter(|slot| slot.is_some()).count() as u32
+    vm.objs.live_count() as u32
 }
 
 struct StateHasher<'a> {
@@ -782,8 +782,8 @@ impl<'a> StateHasher<'a> {
 
         // 2. All object slots in strict ObjId order.
         self.u32(vm.objs.len() as u32);
-        for (idx, slot) in vm.objs.iter().enumerate() {
-            let Some(obj) = slot.as_deref() else {
+        for idx in 0..vm.objs.len() {
+            let Some(obj) = vm.objs.get(idx) else {
                 self.u8(0);
                 continue;
             };
@@ -977,18 +977,18 @@ pub fn diff_world_states(a: &Vm, b: &Vm) -> String {
     }
     if a.objs.len() != b.objs.len() {
         let a_extra: Vec<_> = (0..a.objs.len().max(b.objs.len()))
-            .filter(|&i| a.objs.get(i).and_then(|s| s.as_ref()).is_some() != b.objs.get(i).and_then(|s| s.as_ref()).is_some())
+            .filter(|&i| a.objs.get(i).is_some() != b.objs.get(i).is_some())
             .take(5)
             .map(|i| {
-                let pa = a.objs.get(i).and_then(|s| s.as_deref()).map(|o| a.type_path(o.ty));
-                let pb = b.objs.get(i).and_then(|s| s.as_deref()).map(|o| b.type_path(o.ty));
+                let pa = a.objs.get(i).map(|o| a.type_path(o.ty));
+                let pb = b.objs.get(i).map(|o| b.type_path(o.ty));
                 format!("#{i}(a={pa:?}, b={pb:?})")
             })
             .collect();
         return format!("objs.len diff: a={} vs b={}, first diffs: {:?}", a.objs.len(), b.objs.len(), a_extra);
     }
     for i in 0..a.objs.len() {
-        match (a.objs[i].as_deref(), b.objs[i].as_deref()) {
+        match (a.objs.get(i), b.objs.get(i)) {
             (None, None) => {}
             (Some(oa), Some(ob)) => {
                 if oa.ty != ob.ty || oa.kind != ob.kind || oa.loc != ob.loc || oa.xyz != ob.xyz || oa.contents.to_vec() != ob.contents.to_vec() {
@@ -2086,8 +2086,8 @@ mod tests {
             let report = player
                 .run(&mut replay_vm, None)
                 .unwrap_or_else(|e| {
-                    let objs_dump: Vec<_> = replay_vm.objs.iter().enumerate().filter_map(|(i, s)| s.as_deref().map(|o| (i, replay_vm.type_path(o.ty)))).rev().take(10).collect();
-                    let rec_objs_dump: Vec<_> = vm.objs.iter().enumerate().filter_map(|(i, s)| s.as_deref().map(|o| (i, vm.type_path(o.ty)))).rev().take(10).collect();
+                    let objs_dump: Vec<_> = replay_vm.objs.iter_live().map(|(i, o)| (i, replay_vm.type_path(o.ty))).collect::<Vec<_>>().into_iter().rev().take(10).collect();
+                    let rec_objs_dump: Vec<_> = vm.objs.iter_live().map(|(i, o)| (i, vm.type_path(o.ty))).collect::<Vec<_>>().into_iter().rev().take(10).collect();
                     panic!("replay run #{run_idx} failed: {e:#}\n  rec_tail={rec_objs_dump:?}\n  rep_tail={objs_dump:?}\n  rec_log={:?}\n  rep_log={:?}",
                         recorded_log, replay_vm.log_sink.as_ref().unwrap().borrow().clone());
                 });

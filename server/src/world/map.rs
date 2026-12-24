@@ -175,12 +175,20 @@ impl Vm {
             // them on this task in include order; z offsets and IDs depend on it.
             let parse = |path: &PathBuf| read_map(path, held);
             for batch in maps.chunks(8) {
+                if crate::standby::standby_cancelled() {
+                    vm.map_preinit = false;
+                    return Ok(Value::Null);
+                }
                 let parsed: Vec<_> = if batch.len() == 1 {
                     vec![parse(&batch[0])]
                 } else {
                     batch.par_iter().map(parse).collect()
                 };
                 for (path, dmm) in batch.iter().zip(parsed) {
+                    if crate::standby::standby_cancelled() {
+                        vm.map_preinit = false;
+                        return Ok(Value::Null);
+                    }
                     if let Err(e) = dmm.and_then(|dmm| vm.load_map(path, dmm, &mut pending)) {
                         if held {
                             vm.startup_maps = StartupMaps::Failed(e.context(format!("invalid startup map {}", path.display())));
@@ -192,16 +200,28 @@ impl Vm {
                 }
             }
             vm.map_preinit = false;
+            if crate::standby::standby_cancelled() {
+                return Ok(Value::Null);
+            }
             let maps_dur = t_maps.elapsed();
             let t_statics = std::time::Instant::now();
             vm.init_proc_statics();
             let statics_dur = t_statics.elapsed();
+            if crate::standby::standby_cancelled() {
+                return Ok(Value::Null);
+            }
             let t_globals = std::time::Instant::now();
             vm.init_globals();
             let globals_dur = t_globals.elapsed();
+            if crate::standby::standby_cancelled() {
+                return Ok(Value::Null);
+            }
             let t_mapnew = std::time::Instant::now();
             let mut declarations = Vec::new();
-            for id in pending.areas.into_iter().chain(pending.turfs) {
+            for (step, id) in pending.areas.into_iter().chain(pending.turfs).enumerate() {
+                if (step & 255) == 0 && crate::standby::standby_cancelled() {
+                    return Ok(Value::Null);
+                }
                 if vm.empty_mapped_new(id, &mut declarations) {
                     // Preserve task identities (including later sleeping tasks
                     // and snapshots) without constructing an empty coroutine.
@@ -214,7 +234,10 @@ impl Vm {
                     vm.report(&e);
                 }
             }
-            for (ty, vars, turf) in pending.movables {
+            for (step, (ty, vars, turf)) in pending.movables.into_iter().enumerate() {
+                if (step & 255) == 0 && crate::standby::standby_cancelled() {
+                    return Ok(Value::Null);
+                }
                 match vm.instantiate(ty) {
                     Ok(id) => {
                         vm.apply_map_vars(id, &vars);
@@ -225,6 +248,9 @@ impl Vm {
                     }
                     Err(e) => vm.report(&e),
                 }
+            }
+            if crate::standby::standby_cancelled() {
+                return Ok(Value::Null);
             }
             // A world bigger than its maps (or without one) is filled with
             // world.turf, as BYOND does with the compiled maxx/maxy/maxz.
@@ -274,9 +300,15 @@ impl Vm {
         // share the literal source: DM lists and objects must stay per-cell.
         let mut templates = HashMap::default();
         for ((x0, y0, z0), rows) in &dmm.blocks {
+            if crate::standby::standby_cancelled() {
+                return Ok(());
+            }
             let z = z0.checked_add(z_base).context("combined DMM z overflow")?;
             let n = rows.len() as i32;
             for (r, row) in rows.iter().enumerate() {
+                if (r & 15) == 0 && crate::standby::standby_cancelled() {
+                    return Ok(());
+                }
                 for c in 0..row.len() / dmm.keylen.max(1) {
                     let key = &row[c * dmm.keylen..(c + 1) * dmm.keylen];
                     let (x, y) = (x0 + c as i32, y0 + (n - 1 - r as i32));
@@ -478,8 +510,8 @@ impl Vm {
             self.gc_release_id(mover);
             self.gc_release(&target);
         }
-        let Some(mut new_obj) = self.objs[fresh.0 as usize].take() else { return };
-        let Some(old_obj) = self.objs[old.0 as usize].take() else { return };
+        let Some(mut new_obj) = self.objs.take(fresh.0 as usize) else { return };
+        let Some(old_obj) = self.objs.take(old.0 as usize) else { return };
         if let Some(counts) = &mut self.flight_counts {
             counts.remove(old_obj.ty.index());
         }
@@ -528,7 +560,7 @@ impl Vm {
                 }
             }
         }
-        self.objs[old.0 as usize] = Some(new_obj);
+        self.objs.set(old.0 as usize, new_obj);
         for (_, value) in old_obj.vars.own {
             self.gc_release(&value);
         }

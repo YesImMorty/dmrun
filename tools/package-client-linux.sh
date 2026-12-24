@@ -390,6 +390,7 @@ if (( WITH_ENGINE )); then
             --manifest-path "$SERVER_MANIFEST"
             --profile "$PROFILE"
             --bin dmrun
+            --features jemalloc
             --message-format=json-render-diagnostics
         )
         engine_build_env=()

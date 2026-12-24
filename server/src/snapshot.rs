@@ -1076,8 +1076,7 @@ impl<'a> Serializer<'a> {
         let mut appearance_count = 0u32;
         let mut objs = Vec::with_capacity(vm.objs.len().saturating_sub(vm.deleted_count));
 
-        for (idx, slot) in vm.objs.iter().enumerate() {
-            let Some(obj) = slot.as_deref() else { continue };
+        for (idx, obj) in vm.objs.iter_live() {
             live_objs += 1;
             if obj.kind == Kind::Appearance {
                 appearance_count += 1;
@@ -2237,8 +2236,7 @@ fn restore_heap_into_vm(
     if let Some(counts) = &mut vm.flight_counts {
         *counts = Default::default();
     }
-    vm.objs.clear();
-    vm.objs.resize_with(total_slots, || None);
+    vm.objs.resize_none(total_slots);
     vm.grid = Default::default();
 
     let mut defaults_cache: HashMap<u32, Rc<TypeDefaults>> = HashMap::default();
@@ -2304,7 +2302,7 @@ fn restore_heap_into_vm(
         if let Some(counts) = &mut vm.flight_counts {
             counts.add(obj.ty.index());
         }
-        vm.objs[snap_obj.id as usize] = Some(Box::new(obj));
+        vm.objs.set(snap_obj.id as usize, Box::new(obj));
     }
 
     // 5. Restore world_by_kind in exact allocation order.
@@ -2364,7 +2362,7 @@ fn restore_heap_into_vm(
     vm.vis_locs_lists.clear();
     for &(owner, lid) in &heap.vis_locs_lists {
         vm.vis_locs_lists.insert(ObjId(owner), restorer.list(lid)?);
-        if let Some(o) = vm.objs.get_mut(owner as usize).and_then(|s| s.as_deref_mut()) {
+        if let Some(o) = vm.objs.get_mut(owner as usize) {
             o.has_vis_locs = true;
         }
     }
@@ -2406,8 +2404,7 @@ fn restore_heap_into_vm(
     vm.non_default_bounds.clear();
     vm.area_var_coords_cache.borrow_mut().clear();
     let mut oversized_to_index = Vec::new();
-    for (idx, slot) in vm.objs.iter().enumerate() {
-        let Some(obj) = slot.as_ref() else { continue };
+    for (idx, obj) in vm.objs.iter_live() {
         if !obj.kind.is_movable() { continue; }
         let id = ObjId(idx as u32);
         if obj.loc.is_some() && !vm.has_default_bounds(obj) {
@@ -2499,7 +2496,7 @@ fn restore_heap_into_vm(
                         .icon_file_refs
                         .entry(sn.to_string())
                         .or_default()
-                        .push(oid);
+                        .insert(oid);
                     ResourceFile::Filesystem(sn)
                 };
                 let st = match state {
@@ -2761,7 +2758,7 @@ fn rebuild_appearance_cache(vm: &mut Vm, appearance_ids: &[ObjId]) -> Result<()>
     for &id in appearance_ids {
         // Temporarily mark as `Kind::Datum` so `appearance_snapshot` computes the exact
         // `AppearanceKey` through `appearance.rs`'s canonical key builder.
-        if let Some(obj) = vm.objs[id.0 as usize].as_deref_mut() {
+        if let Some(obj) = vm.objs.get_mut(id.0 as usize) {
             obj.kind = Kind::Datum;
         } else {
             continue;
@@ -2769,7 +2766,7 @@ fn rebuild_appearance_cache(vm: &mut Vm, appearance_ids: &[ObjId]) -> Result<()>
         vm.appearance_cache.clear();
         let res = vm.appearance_snapshot(&Value::Ref(id), false);
         // Always restore `Kind::Appearance` and discard any temporary allocation >= saved_objs_len.
-        if let Some(obj) = vm.objs[id.0 as usize].as_deref_mut() {
+        if let Some(obj) = vm.objs.get_mut(id.0 as usize) {
             obj.kind = Kind::Appearance;
         }
         if let Ok(_) = res {
@@ -2778,7 +2775,7 @@ fn rebuild_appearance_cache(vm: &mut Vm, appearance_ids: &[ObjId]) -> Result<()>
             }
         }
         if let Some(counts) = &mut vm.flight_counts {
-            for obj in vm.objs[saved_objs_len..].iter().flatten() {
+            for (_, obj) in vm.objs.iter_range_live(saved_objs_len) {
                 counts.remove(obj.ty.index());
             }
         }
@@ -2799,8 +2796,7 @@ fn verify_restored_gc(vm: &mut Vm) -> Result<bool> {
 
     // Find any GC-eligible object to populate `gc_counts` / `gc_lists` / `gc_pointers`
     // in one single `Census::new(vm)` pass.
-    let eligible = vm.objs.iter().enumerate().find_map(|(i, slot)| {
-        let obj = slot.as_deref()?;
+    let eligible = vm.objs.iter_live().find_map(|(i, obj)| {
         (!matches!(obj.kind, Kind::Client | Kind::World | Kind::Area | Kind::Turf | Kind::Appearance))
             .then_some(ObjId(i as u32))
     });

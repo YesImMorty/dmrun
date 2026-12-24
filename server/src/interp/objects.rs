@@ -300,7 +300,7 @@ impl Vm {
             .retain(|&(t, _), _| !affected_types.contains(&t));
 
         let mut live_types: HashSet<NodeIndex> = HashSet::default();
-        for o in self.objs.iter().flatten() {
+        for (_, o) in self.objs.iter_live() {
             if affected_types.contains(&o.ty) {
                 live_types.insert(o.ty);
             }
@@ -312,19 +312,17 @@ impl Vm {
         }
         let type_flags = &self.type_flags;
         let mut swapped_visual = false;
-        for slot in &mut self.objs {
-            if let Some(o) = slot.as_deref_mut() {
-                if let Some(new_defaults) = fresh_defaults.get(&o.ty) {
-                    o.vars.defaults = new_defaults.clone();
-                    if o.kind != Kind::Appearance {
-                        o.vars.bump_rev();
-                    }
-                    if o.kind.is_atom()
-                        || o.kind == Kind::Appearance
-                        || type_flags.get(o.ty.index()).is_some_and(|f| (*f & tflags::IMAGE) != 0)
-                    {
-                        swapped_visual = true;
-                    }
+        for (_, o) in self.objs.iter_live_mut() {
+            if let Some(new_defaults) = fresh_defaults.get(&o.ty) {
+                o.vars.defaults = new_defaults.clone();
+                if o.kind != Kind::Appearance {
+                    o.vars.bump_rev();
+                }
+                if o.kind.is_atom()
+                    || o.kind == Kind::Appearance
+                    || type_flags.get(o.ty.index()).is_some_and(|f| (*f & tflags::IMAGE) != 0)
+                {
+                    swapped_visual = true;
                 }
             }
         }
@@ -574,7 +572,7 @@ impl Vm {
     // Objects
     #[inline]
     pub fn obj(&self, id: ObjId) -> Option<&Obj> {
-        if let Some(obj) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) {
+        if let Some(obj) = self.objs.get(id.0 as usize) {
             return Some(obj);
         }
         #[cfg(test)]
@@ -594,13 +592,13 @@ impl Vm {
         if !crate::replay_visual::recording() {
             return;
         }
-        let Some(o) = self.objs.get(id.0 as usize).and_then(|o| o.as_deref()) else {
+        let Some(o) = self.objs.get(id.0 as usize) else {
             return;
         };
         if o.kind == Kind::Area {
             let mut last: Option<(i32, i32, i32)> = None;
             for cid in o.contents.iter() {
-                if let Some(t) = self.objs.get(cid.0 as usize).and_then(|t| t.as_deref()) {
+                if let Some(t) = self.objs.get(cid.0 as usize) {
                     if t.kind == Kind::Turf {
                         let pos = t.xyz;
                         let ch = (pos.2, (pos.0 - 1) >> 4, (pos.1 - 1) >> 4);
@@ -641,9 +639,7 @@ impl Vm {
                 if let Ok(bm) = vl.try_borrow() {
                     if bm.items.len() == 1 {
                         if let Some(holder) = bm.items[0].as_ref() {
-                            if let Some(ho) =
-                                self.objs.get(holder.0 as usize).and_then(|o| o.as_deref())
-                            {
+                            if let Some(ho) = self.objs.get(holder.0 as usize) {
                                 if ho.kind == Kind::Turf && !ho.has_vis_locs {
                                     let pos = ho.xyz;
                                     drop(bm);
@@ -694,14 +690,11 @@ impl Vm {
         push_holders(self, root, 1, &mut visited, &mut stack);
 
         while let Some((holder, depth)) = stack.pop() {
-            let (h_kind, h_has_vis_locs) =
-                match self.objs.get(holder.0 as usize).and_then(|o| o.as_deref()) {
-                    Some(ho) => {
-                        if ho.kind == Kind::Area {
-                            for cid in ho.contents.iter() {
-                                if let Some(t) =
-                                    self.objs.get(cid.0 as usize).and_then(|t| t.as_deref())
-                                {
+            let (h_kind, h_has_vis_locs) = match self.objs.get(holder.0 as usize) {
+                Some(ho) => {
+                    if ho.kind == Kind::Area {
+                        for cid in ho.contents.iter() {
+                            if let Some(t) = self.objs.get(cid.0 as usize) {
                                     if t.kind == Kind::Turf {
                                         let pos = t.xyz;
                                         let ch = (pos.2, (pos.0 - 1) >> 4, (pos.1 - 1) >> 4);
@@ -738,7 +731,7 @@ impl Vm {
 
     #[inline]
     pub fn obj_mut(&mut self, id: ObjId) -> Option<&mut Obj> {
-        let obj = match self.objs.get_mut(id.0 as usize).and_then(|o| o.as_deref_mut()) {
+        let obj = match self.objs.get_mut(id.0 as usize) {
             Some(obj) => obj,
             None => {
                 #[cfg(test)]
@@ -761,8 +754,7 @@ impl Vm {
     pub(crate) fn test_relocate_obj(&mut self, from: ObjId, to: ObjId) {
         assert_ne!(to, CONTENTS_TOMBSTONE, "cannot relocate object to CONTENTS_TOMBSTONE");
         assert!(self.obj(to).is_none(), "target test ObjId {to:?} is already occupied");
-        let mut obj = self.objs[from.0 as usize]
-            .take()
+        let mut obj = self.objs.take(from.0 as usize)
             .expect("source ObjId must exist for test relocation");
         obj.birth = to;
         self.test_high_objs.insert(to, obj);
@@ -1536,24 +1528,22 @@ impl Vm {
                     counts.remove(obj.ty.index());
                 }
             }
-        } else {
-            if let (Some(counts), Some(obj)) = (&mut self.flight_counts, &self.objs[id.0 as usize]) {
+        } else if let Some(obj) = self.objs.take(id.0 as usize) {
+            if let Some(counts) = &mut self.flight_counts {
                 counts.remove(obj.ty.index());
             }
-            self.objs[id.0 as usize] = None;
         }
         #[cfg(not(test))]
-        {
-            if let (Some(counts), Some(obj)) = (&mut self.flight_counts, &self.objs[id.0 as usize]) {
+        if let Some(obj) = self.objs.take(id.0 as usize) {
+            if let Some(counts) = &mut self.flight_counts {
                 counts.remove(obj.ty.index());
             }
-            self.objs[id.0 as usize] = None;
         }
         // Outgoing variables and containment edges are released below. Keep
         // the cache live so a deletion storm does not rebuild it per object.
         // These side tables own native resources, which otherwise outlive the
         // deleted object and can retain substantial pixel or savefile data.
-        self.ext.icons.remove(&id);
+        self.remove_icon_obj(id);
         self.ext.regexes.remove(&id);
         if let Some(generator) = self.ext.generators.remove(&id) {
             self.gc_release_generator(&generator);
@@ -1641,8 +1631,8 @@ impl Vm {
         let o = self.obj(id)?;
         if o.kind == Kind::World {
             let mut rem = idx;
-            for (i, slot) in self.objs.iter().enumerate() {
-                if slot.as_ref().is_some_and(|obj| obj.kind.is_atom()) {
+            for (i, obj) in self.objs.iter_live() {
+                if obj.kind.is_atom() {
                     if rem == 0 {
                         return Some(ObjId(i as u32));
                     }
@@ -2560,7 +2550,7 @@ impl Vm {
         list.set_vis_locs_of(child);
         let lr = ListCell::new_rc(list);
         self.vis_locs_lists.insert(child, lr.clone());
-        if let Some(o) = self.objs.get_mut(child.0 as usize).and_then(|s| s.as_deref_mut()) {
+        if let Some(o) = self.objs.get_mut(child.0 as usize) {
             o.has_vis_locs = true;
         }
         Some(lr)

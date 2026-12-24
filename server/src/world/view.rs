@@ -1218,7 +1218,7 @@ fn extract_tile_chunk_lights(
 
 fn sync_grid_opacity_rect_raw(
     grid: &mut super::grid::TurfGrid,
-    objs: &[Option<Box<Obj>>],
+    objs: &crate::interp::ObjTable,
     ty_cache: &mut Vec<(usize, bool)>,
     z: i32,
     x0: i32,
@@ -1228,7 +1228,7 @@ fn sync_grid_opacity_rect_raw(
     rev: u64,
 ) {
     grid.sync_rect_opacity(z, x0, x1, y0, y1, rev, |tid| {
-        let Some(t) = objs.get(tid.0 as usize).and_then(Option::as_deref) else {
+        let Some(t) = objs.get(tid.0 as usize) else {
             return 0;
         };
         let mut bits = if eval_obj_bool_var(t, sym::OPACITY, ty_cache) {
@@ -1237,7 +1237,7 @@ fn sync_grid_opacity_rect_raw(
             0
         };
         for cid in t.contents.iter() {
-            if let Some(o) = objs.get(cid.0 as usize).and_then(Option::as_deref) {
+            if let Some(o) = objs.get(cid.0 as usize) {
                 if eval_obj_bool_var(o, sym::OPACITY, ty_cache) {
                     bits |= super::grid::OPACITY_MOVABLE_BIT;
                     break;
@@ -1250,7 +1250,7 @@ fn sync_grid_opacity_rect_raw(
 
 fn sync_grid_density_rect_raw(
     grid: &mut super::grid::TurfGrid,
-    objs: &[Option<Box<Obj>>],
+    objs: &crate::interp::ObjTable,
     ty_cache: &mut Vec<(usize, bool)>,
     z: i32,
     x0: i32,
@@ -1260,7 +1260,7 @@ fn sync_grid_density_rect_raw(
     rev: u64,
 ) {
     grid.sync_rect_density(z, x0, x1, y0, y1, rev, |tid| {
-        let Some(t) = objs.get(tid.0 as usize).and_then(Option::as_deref) else {
+        let Some(t) = objs.get(tid.0 as usize) else {
             return 0;
         };
         let mut bits = if eval_obj_bool_var(t, sym::DENSITY, ty_cache) {
@@ -1269,7 +1269,7 @@ fn sync_grid_density_rect_raw(
             0
         };
         for cid in t.contents.iter() {
-            if let Some(o) = objs.get(cid.0 as usize).and_then(Option::as_deref) {
+            if let Some(o) = objs.get(cid.0 as usize) {
                 if eval_obj_bool_var(o, sym::DENSITY, ty_cache) {
                     bits |= super::grid::DENSITY_MOVABLE_BIT;
                     break;
@@ -2985,7 +2985,7 @@ impl Vm {
                 pass.animated.retain(|id| self.ext.animations.contains_key(id));
                 for &id in self.ext.animations.keys() {
                     if pass.animated.insert(id) {
-                        if let Some(o) = self.objs[id.0 as usize].as_mut() {
+                        if let Some(o) = self.objs.get_mut(id.0 as usize) {
                             if o.kind == Kind::Appearance {
                                 self.interned_appearance_changes = self.interned_appearance_changes.saturating_add(1);
                             }

@@ -782,8 +782,7 @@ impl Census {
         // Include edges from every live object, including unreferenced ones.
         // Otherwise collecting a cycle would incorrectly use reachability
         // semantics rather than BYOND's reference-counting semantics.
-        for (index, object) in vm.objs.iter().enumerate() {
-            let Some(object) = object else { continue };
+        for (index, object) in vm.objs.iter_live() {
             census.scan_obj(vm, ObjId(index as u32), object);
         }
         #[cfg(test)]

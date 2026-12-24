@@ -748,10 +748,43 @@ impl Drop for OverlayGuard {
     }
 }
 
+struct CancelFlagGuard;
+impl CancelFlagGuard {
+    fn install(flag: Arc<AtomicBool>) -> Self {
+        CANCEL_FLAG.with(|cell| *cell.borrow_mut() = Some(flag));
+        Self
+    }
+}
+impl Drop for CancelFlagGuard {
+    fn drop(&mut self) {
+        CANCEL_FLAG.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+    }
+}
+
 thread_local! {
     static READS: RefCell<Option<BootReadTracker>> = const { RefCell::new(None) };
     static DEPS: RefCell<Option<Arc<Dependencies>>> = const { RefCell::new(None) };
     static STANDBY_OVERLAY: RefCell<Option<StandbyOverlay>> = const { RefCell::new(None) };
+    static CANCEL_FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// True when the current thread is warming a standby candidate that has been cancelled.
+#[inline]
+pub(crate) fn standby_cancelled() -> bool {
+    CANCEL_FLAG.with(|c| c.borrow().as_ref().is_some_and(|flag| flag.load(Acquire)))
+}
+
+/// Clear all per-thread round caches and ask the allocator to return freed pages
+/// back to the OS. Safe to call after the round VM on this thread is dropped.
+fn reset_thread_round_caches() {
+    crate::world::topic::reset_round();
+    crate::world::view::reset_round();
+    crate::icons::reset_round();
+    crate::text::reset_round();
+    crate::natives::rust_g::reset_round();
+    let _ = crate::purge_allocator();
 }
 
 pub fn overlay_active() -> bool {
@@ -1157,6 +1190,10 @@ pub struct Planner {
     reads: BootReadTracker,
     image: Option<snapshot::Golden>,
     live: Option<Candidate>,
+    /// Cancelled standby worker threads still unwinding and dropping their VMs.
+    /// No replacement candidate may spawn until every retiring worker has exited
+    /// and been joined, preventing 3 VMs from ever coexisting in RAM.
+    retiring: Vec<thread::JoinHandle<Result<Exit>>>,
     armed: bool,
     arm_reason: Option<String>,
     watcher: RoundEndWatcher,
@@ -1166,7 +1203,39 @@ pub struct Planner {
 impl Drop for Planner {
     fn drop(&mut self) {
         if let Some(c) = self.live.take() {
-            c.cancelled.store(true, Release);
+            self.retire_candidate(c);
+        }
+        self.join_retiring();
+    }
+}
+
+impl Planner {
+    fn retire_candidate(&mut self, mut old: Candidate) {
+        old.cancelled.store(true, Release);
+        let worker = old.worker.take();
+        // Drop `old.baton` and `old.ready` now so a parked standby thread wakes
+        // immediately, drops its VM, cleans thread-local caches, and exits.
+        drop(old);
+        if let Some(worker) = worker {
+            self.retiring.push(worker);
+        }
+    }
+
+    fn reap_retiring(&mut self) {
+        let mut idx = 0;
+        while idx < self.retiring.len() {
+            if self.retiring[idx].is_finished() {
+                let handle = self.retiring.swap_remove(idx);
+                let _ = handle.join();
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn join_retiring(&mut self) {
+        for handle in self.retiring.drain(..) {
+            let _ = handle.join();
         }
     }
 }
@@ -1205,6 +1274,7 @@ impl Planner {
     }
 
     fn poll_inner(&mut self, vm: Option<&Vm>) {
+        self.reap_retiring();
         let m = metrics::global();
         if self.mode == Mode::Off {
             return;
@@ -1213,7 +1283,7 @@ impl Planner {
             self.armed = false;
             self.arm_reason = None;
             if let Some(old) = self.live.take() {
-                old.cancelled.store(true, Release);
+                self.retire_candidate(old);
                 m.warm_standby_invalidations_total.fetch_add(1, Relaxed);
             }
             let fallback_code = if self.image.is_some() { 2 } else { 0 };
@@ -1262,8 +1332,9 @@ impl Planner {
                     new_map.as_deref().unwrap_or("default")
                 );
                 if let Some(old) = self.live.take() {
-                    old.cancelled.store(true, Release);
+                    self.retire_candidate(old);
                 }
+                self.reap_retiring();
                 self.watcher.failed_this_round = false;
                 self.armed = true;
                 self.arm_reason = Some("map_changed".to_string());
@@ -1308,13 +1379,14 @@ impl Planner {
             }
         }
 
-        let should_spawn = match self.mode {
-            Mode::RoundEnd => self.live.is_none() && self.armed,
-            Mode::Live => self.live.is_none(),
-            Mode::Auto => self.live.is_none() && (self.armed || self.image.is_none()),
-            Mode::Snapshot => self.live.is_none() && self.armed,
-            Mode::Off => false,
-        };
+        let should_spawn = self.retiring.is_empty()
+            && match self.mode {
+                Mode::RoundEnd => self.live.is_none() && self.armed,
+                Mode::Live => self.live.is_none(),
+                Mode::Auto => self.live.is_none() && (self.armed || self.image.is_none()),
+                Mode::Snapshot => self.live.is_none() && self.armed,
+                Mode::Off => false,
+            };
 
         if should_spawn {
             self.armed = false;
@@ -1379,8 +1451,9 @@ impl Planner {
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         if let Some(old) = self.live.take() {
-                    old.cancelled.store(true, Release);
-                }
+                            self.retire_candidate(old);
+                        }
+                        self.reap_retiring();
                         if self.mode == Mode::RoundEnd {
                             self.watcher.failed_this_round = true;
                         } else {
@@ -1434,6 +1507,7 @@ impl Planner {
                 } else {
                     None
                 };
+                let cancel_guard = CancelFlagGuard::install(Arc::clone(&worker_cancelled));
 
                 let start = Instant::now();
                 BootReadTracker::begin();
@@ -1441,11 +1515,19 @@ impl Planner {
                 if let Some(watch_file) = watched_selector_path() {
                     opened(watch_file);
                 }
+                if worker_cancelled.load(Acquire) {
+                    let _ = BootReadTracker::finish();
+                    reset_thread_round_caches();
+                    return Ok(Exit::Done);
+                }
                 let mut vm = make()?;
                 vm.standby_mode = true;
                 replay::seed_rng(replay::generate_seed());
                 let build = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     vm.boot(&maps)?;
+                    if worker_cancelled.load(Acquire) {
+                        return Ok(());
+                    }
                     let ready = crate::readiness::Signal::configured(&vm)?;
                     let mut burst = crate::FastInitBurst::new(true, false, start, init_timeout);
                     vm.set_fast_init_tick_budget_scale(crate::FAST_INIT_TICK_BUDGET_SCALE);
@@ -1490,13 +1572,17 @@ impl Planner {
                     Ok(())
                 }));
                 if worker_cancelled.load(Acquire) {
-                    crate::natives::rust_g::reset_round();
+                    let _ = BootReadTracker::finish();
+                    drop(vm);
+                    reset_thread_round_caches();
                     return Ok(Exit::Done);
                 }
                 match build {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        crate::natives::rust_g::reset_round();
+                        let _ = BootReadTracker::finish();
+                        drop(vm);
+                        reset_thread_round_caches();
                         update_status(|s| {
                             if s.last_error.is_none() {
                                 s.last_error = Some(e.to_string());
@@ -1505,7 +1591,9 @@ impl Planner {
                         return Err(e);
                     }
                     Err(p) => {
-                        crate::natives::rust_g::reset_round();
+                        let _ = BootReadTracker::finish();
+                        drop(vm);
+                        reset_thread_round_caches();
                         if !p.is::<WorldReboot>() {
                             let msg = p
                                 .downcast_ref::<&str>()
@@ -1521,9 +1609,16 @@ impl Planner {
                 // Close any cached overlay log file handles before parking / promotion.
                 crate::natives::rust_g::reset_round();
                 if tx.send((BootReadTracker::finish(), start.elapsed())).is_err() {
+                    drop(vm);
+                    reset_thread_round_caches();
                     return Ok(Exit::Done);
                 }
-                let Ok(mut b) = rx.recv() else { return Ok(Exit::Done) };
+                let Ok(mut b) = rx.recv() else {
+                    drop(vm);
+                    reset_thread_round_caches();
+                    return Ok(Exit::Done);
+                };
+                drop(cancel_guard);
                 // Restore interactive scheduling policy now that this thread owns the live round.
                 #[cfg(target_os = "linux")]
                 if use_overlay {
@@ -1639,10 +1734,7 @@ impl WorldBaton {
             let cache = vm.ext.rsc_cache.clone();
             let native = vm.ext.native_resources.clone();
             drop(vm);
-            crate::world::topic::reset_round();
-            crate::world::view::reset_round();
-            crate::icons::reset_round();
-            crate::natives::rust_g::reset_round();
+            reset_thread_round_caches();
             self.planner.poll();
             let p = &mut self.planner;
             let sources_ok = self.sources.valid();
@@ -1654,8 +1746,12 @@ impl WorldBaton {
                     match c.built.as_ref() {
                         Some(reads) if reads.current() => {
                             let worker = c.worker.take().expect("standby worker handle");
+                            drop((resources, cache, native));
                             match c.baton.send(self) {
-                                Ok(()) => return Ok(Exit::Next(worker)),
+                                Ok(()) => {
+                                    let _ = crate::purge_allocator();
+                                    return Ok(Exit::Next(worker));
+                                }
                                 Err(e) => self = e.0,
                             }
                             crate::begin_reboot();
@@ -1672,12 +1768,18 @@ impl WorldBaton {
                                 "[standby] ready candidate invalidated by modified boot files: {}",
                                 changed.join(", ")
                             );
+                            p.retire_candidate(c);
                         }
                         None => {
                             eprintln!("[standby] candidate was still warming during reboot; falling back");
+                            p.retire_candidate(c);
                         }
                     }
                 }
+                // Ensure any discarded/cancelled standby VM has finished dropping before
+                // restoring a snapshot VM on this thread.
+                p.join_retiring();
+                let _ = crate::purge_allocator();
                 // Static snapshot requires the original round's boot reads (`p.reads`) to remain unchanged.
                 if p.reads.current() {
                     if let Some(image) = &p.image {
@@ -1769,6 +1871,7 @@ pub(super) fn serve(
             reads,
             image,
             live: None,
+            retiring: Vec::new(),
             armed: false,
             arm_reason: None,
             watcher: RoundEndWatcher::default(),
@@ -1929,5 +2032,83 @@ mod tests {
             &extra
         ));
         assert!(!is_volatile_runtime_path_with(Path::new("data/next_map.json"), &extra));
+    }
+
+    #[test]
+    fn standby_cancel_flag_guard_scopes_thread_local() {
+        assert!(!standby_cancelled());
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = CancelFlagGuard::install(Arc::clone(&flag));
+            assert!(!standby_cancelled());
+            flag.store(true, Release);
+            assert!(standby_cancelled());
+        }
+        assert!(!standby_cancelled());
+    }
+
+    #[test]
+    fn retiring_cancelled_worker_blocks_respawn_until_exited() {
+        let spawns = Arc::new(AtomicU64::new(0));
+        let spawns_factory = Arc::clone(&spawns);
+        let make: Factory = Arc::new(move || {
+            spawns_factory.fetch_add(1, Relaxed);
+            anyhow::bail!("intentional test factory stop")
+        });
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let worker_cancelled = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&worker_cancelled);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (baton_tx, _baton_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = release_rx.recv();
+            assert!(worker_flag.load(Acquire));
+            drop(ready_tx);
+            Ok(Exit::Done)
+        });
+        let mut planner = Planner {
+            mode: Mode::RoundEnd,
+            make,
+            maps: Vec::new(),
+            reads: BootReadTracker::default(),
+            image: None,
+            live: Some(Candidate {
+                ready: ready_rx,
+                baton: baton_tx,
+                worker: Some(worker),
+                built: None,
+                map_name: None,
+                cancelled: worker_cancelled,
+            }),
+            retiring: Vec::new(),
+            armed: true,
+            arm_reason: Some("map_changed".into()),
+            watcher: RoundEndWatcher::default(),
+            boot_seed: None,
+        };
+        let old = planner.live.take().unwrap();
+        planner.retire_candidate(old);
+        assert_eq!(planner.retiring.len(), 1);
+        // While the cancelled worker is still alive, poll must NOT spawn a replacement.
+        planner.poll();
+        assert_eq!(spawns.load(Relaxed), 0);
+        assert!(planner.armed);
+        // Once the cancelled worker exits, poll joins it and only then allows respawn.
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !planner.retiring.is_empty() && Instant::now() < deadline {
+            planner.reap_retiring();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(planner.retiring.is_empty());
+        planner.poll();
+        assert!(planner.live.is_some());
+        // Wait for the spawned replacement worker to invoke `make` and finish cleanly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while spawns.load(Relaxed) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(planner);
+        assert_eq!(spawns.load(Relaxed), 1);
     }
 }

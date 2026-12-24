@@ -322,7 +322,7 @@ pub(crate) fn dump(vm: &Vm) {
     let mut lazy_empty_in_own = 0;
     let mut contents_hist = [0usize; 5];
     let mut contents_bytes = 0;
-    for obj in vm.objs.iter().flatten() {
+    for (_, obj) in vm.objs.iter_live() {
         live_objs += 1;
         *types.entry(obj.ty).or_default() += 1;
         own_vars += obj.vars.own.len();
@@ -362,7 +362,7 @@ pub(crate) fn dump(vm: &Vm) {
         vm.syms.len(), vm.appearance_cache.len(), vm.ext.icons.len(), vm.tasks.len(), top.join(","),
     );
 
-    let slot_bytes = vm.objs.capacity() * size_of::<Option<Box<Obj>>>();
+    let slot_bytes = vm.objs.approx_slot_bytes();
     let obj_bytes = live_objs * size_of::<Obj>();
     let list_bytes = census.list_bytes + census.assoc_bytes;
     let pointer_bytes = census.pointers.len() * (RC_HEADER + size_of::<PointerTarget>());

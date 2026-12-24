@@ -37,7 +37,7 @@ impl Vm {
             ty_generator: None,
             ty_database: None,
             ty_regex: None,
-            objs: Vec::new(),
+            objs: ObjTable::new(),
             #[cfg(test)]
             test_high_objs: HashMap::default(),
             flight_counts: crate::flight_recorder::enabled().then(Default::default),
