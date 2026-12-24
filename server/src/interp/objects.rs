@@ -2392,8 +2392,9 @@ impl Vm {
             o.loc = new;
         }
         if let Some(new) = new {
+            let after = self.contents_after(new, id);
             if let Some(o) = self.obj_mut(new) {
-                o.contents.push(id);
+                o.contents.push_before(id, after);
             }
         }
         if old.is_some() {
@@ -2453,6 +2454,16 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// Contents list objects, then mobs, then what only reaches in from another tile.
+    fn contents_after(&self, holder: ObjId, id: ObjId) -> usize {
+        let Some(is_mob) = self.obj(id).filter(|o| o.kind.is_movable()).map(|o| o.kind == Kind::Mob) else { return 0 };
+        self.obj(holder).map_or(0, |h| {
+            h.contents.count_last(|item| {
+                self.obj(item).is_some_and(|o| o.loc != Some(holder) || (!is_mob && o.kind == Kind::Mob))
+            })
+        })
     }
 
     /// The turf an atom is ultimately on.

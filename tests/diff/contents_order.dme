@@ -1,0 +1,116 @@
+// contents lists objects, then mobs, then what only reaches in from another tile, each in the order of arrival.
+/world
+	maxx = 5
+	maxy = 3
+	maxz = 1
+
+/proc/names(list/L)
+	var/list/out = list()
+	for(var/atom/A in L)
+		out += istype(A, /turf) ? "[A.x],[A.y]" : istype(A, /area) ? "area" : A.name
+	return out.Join(" ")
+
+/obj/New(loc, name)
+	src.name = name
+
+/mob/New(loc, name)
+	src.name = name
+
+/atom/movable/plain/New(loc, name)
+	src.name = name
+
+/proc/fill(atom/where, code)
+	. = list()
+	for(var/i in 1 to length(code))
+		var/letter = copytext(code, i, i + 1)
+		var/name = "[letter][i]"
+		var/type = letter == "o" ? /obj : letter == "m" ? /mob : /atom/movable/plain
+		.[name] = new type(where, name)
+
+/proc/wide(type, x, name)
+	var/atom/movable/A = new type(locate(x, 2, 1), name)
+	A.bound_width = 64
+	return A
+
+/world/New()
+	var/turf/T = locate(3, 2, 1)
+	var/obj/box = new(null, "box")
+	var/mob/man = new(null, "man")
+	for(var/atom/holder in list(T, box, man))
+		for(var/code in list("omom", "mpompo", "pmo", "mmoo"))
+			var/list/made = fill(holder, code)
+			world.log << "[holder.name] [code]: [names(holder.contents)]"
+			for(var/name in made)
+				var/atom/movable/A = made[name]
+				A.loc = null
+		var/list/L = fill(holder, "moommo")
+		var/atom/movable/A = L["m1"]
+		A.loc = holder
+		world.log << "mob set again: [names(holder.contents)]"
+		A = L["o2"]
+		A.loc = null
+		A.loc = holder
+		world.log << "object back: [names(holder.contents)], first [holder.contents[1]], place [holder.contents.Find(A)]"
+		holder.contents -= L["o3"]
+		holder.contents += L["o3"]
+		world.log << "removed and added: [names(holder.contents.Copy())]"
+		var/out = ""
+		for(var/obj/O in holder)
+			out += " [O.name]"
+		for(var/mob/M in holder)
+			out += " [M.name]"
+		world.log << "typed loops:[out], locate [locate(/atom/movable) in holder]"
+		holder.contents = list(L["m5"], L["o6"], L["m1"], L["o2"])
+		world.log << "assigned: [names(holder.contents)]"
+		for(var/name in L)
+			A = L[name]
+			A.loc = null
+
+	world.log << "== many"
+	for(var/i in 1 to 80)
+		if(i % 3)
+			new /obj(box, "o[i]")
+		else
+			new /mob(box, "m[i]")
+	for(var/obj/O in box)
+		if(O.name != "o40")
+			O.loc = null
+	new /obj(box, "last")
+	world.log << names(box.contents)
+
+	world.log << "== around"
+	fill(T, "mo")
+	fill(locate(4, 2, 1), "om")
+	world.log << names(range(1, T))
+	world.log << names(oview(1, T))
+	world.log << names(bounds(T))
+	var/list/movables = list()
+	for(var/atom/movable/A in T.loc)
+		movables += A
+	world.log << names(movables)
+
+	world.log << "== wide"
+	T = locate(3, 2, 1)
+	for(var/atom/movable/A in range(1, T))
+		A.loc = null
+	new /mob(T, "m0")
+	var/mob/M = wide(/mob, 2, "wide m1")
+	var/obj/O = wide(/obj, 2, "wide o1")
+	world.log << names(T.contents)
+	new /obj(T, "o1")
+	wide(/mob, 2, "wide m2")
+	var/obj/P = wide(/obj, 2, "wide o2")
+	new /mob(T, "m1")
+	new /obj(T, "o2")
+	world.log << "[names(T.contents)] / [names(locate(2, 2, 1):contents)]"
+	step(M, EAST)
+	step(O, EAST)
+	world.log << "[names(T.contents)] / [names(locate(4, 2, 1):contents)]"
+	step(M, WEST)
+	step(P, WEST)
+	world.log << "[names(T.contents)] / [names(locate(2, 2, 1):contents)] / [names(locate(1, 2, 1):contents)]"
+	var/obj/big = new(T, "big")
+	big.bound_width = 96
+	big.bound_height = 64
+	world.log << "[names(T.contents)] / [names(locate(4, 2, 1):contents)] / [names(locate(5, 3, 1):contents)]"
+	del(world)

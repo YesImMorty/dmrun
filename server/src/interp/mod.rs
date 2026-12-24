@@ -869,6 +869,32 @@ impl ObjContents {
         }
     }
 
+    /// Adds `id` in front of the last `n` items.
+    pub fn push_before(&mut self, id: ObjId, n: usize) {
+        if n == 0 {
+            return self.push(id);
+        }
+        let items = self.to_vec();
+        let tail = &items[items.len() - n..];
+        for &item in tail {
+            self.remove(item);
+        }
+        self.push(id);
+        for &item in tail {
+            self.push(item);
+        }
+    }
+
+    /// How many items at the end match.
+    pub fn count_last(&self, matches: impl Fn(ObjId) -> bool) -> usize {
+        match self.view() {
+            ContentsView::Inline { items, len } => items[..len as usize].iter().rev().take_while(|&&id| matches(id)).count(),
+            ContentsView::Heap(h) => {
+                h.items.iter().rev().filter(|&&id| id != CONTENTS_TOMBSTONE).take_while(|&&id| matches(id)).count()
+            }
+        }
+    }
+
     pub fn remove(&mut self, id: ObjId) -> bool {
         let addr = self.raw.addr();
         if addr == 0 {
@@ -2476,6 +2502,46 @@ mod var_store_tests {
         }
         assert!(c.is_empty());
         assert_eq!(c.approx_bytes(), 0);
+    }
+
+    #[test]
+    fn contents_list_objects_before_mobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            dir.path().into(),
+            Default::default(),
+        );
+        let [obj, mob] = ["/obj", "/mob"].map(|path| vm.find_type(path).unwrap());
+        let holder = vm.instantiate(obj).unwrap();
+        // Past 64 items the list switches to its indexed form.
+        for count in [2, 3, 9, 100] {
+            let items: Vec<ObjId> = (0..count).map(|i| vm.instantiate(if i % 3 == 0 { mob } else { obj }).unwrap()).collect();
+            for &item in &items {
+                vm.relocate(item, Some(holder));
+            }
+            let sorted = |items: &[ObjId]| -> Vec<ObjId> {
+                let (mobs, objs): (Vec<ObjId>, Vec<ObjId>) = items.iter().partition(|&&id| vm.obj(id).unwrap().kind == Kind::Mob);
+                [objs, mobs].concat()
+            };
+            assert_eq!(vm.atom_contents(holder), sorted(&items));
+            let (gone, kept) = items.split_at(count * 2 / 3);
+            let mut expected = sorted(kept);
+            for &item in gone {
+                vm.relocate(item, None);
+            }
+            let late = vm.instantiate(obj).unwrap();
+            vm.relocate(late, Some(holder));
+            let mobs = kept.iter().filter(|&&id| vm.obj(id).unwrap().kind == Kind::Mob).count();
+            expected.insert(kept.len() - mobs, late);
+            assert_eq!(vm.atom_contents(holder), expected);
+            for item in expected {
+                assert!(vm.obj(holder).unwrap().contents.contains(item));
+                vm.relocate(item, None);
+            }
+            assert!(vm.obj(holder).unwrap().contents.is_empty());
+        }
     }
 }
 

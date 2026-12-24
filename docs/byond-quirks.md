@@ -134,6 +134,7 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
   - `for(var/atom/A in world)` enumerates mobs, then objs, then areas, then turfs (`/tg/station` depends on objects initializing before their turfs).
   - `locate(type) in list` matches both instances (`istype`) and subtype paths; BYOND also supports the two-argument `locate(type, container)` form.
   - Removing a turf from an area's `contents` leaves the turf with no area.
+  - `contents` of a turf, object or mob lists objects first, then mobs, then movables that only reach in from another tile, each in the order of arrival. `range()`, `view()` and `bounds()` follow it ([`tests/diff/contents_order.dme`](../tests/diff/contents_order.dme)).
   - Setting a square `view = "15x15"` reads back as the numeric radius `7`.
   - *Source*: [`server/src/interp/objects.rs`](../server/src/interp/objects.rs), [`server/src/natives/lists.rs`](../server/src/natives/lists.rs), [`server/src/interp/vars.rs`](../server/src/interp/vars.rs) · *Diff tests*: [`tests/diff/worldorder.dme`](../tests/diff/worldorder.dme), [`tests/diff/locate_typepath.dme`](../tests/diff/locate_typepath.dme), [`tests/diff/locate_in_area.dme`](../tests/diff/locate_in_area.dme).
 - **Order and sizes of `range()`, `view()`, `viewers()` and `bounds()`**:
