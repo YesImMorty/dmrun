@@ -26,17 +26,20 @@ impl Vm {
             Some(Value::Text(t)) => t.flat(),
             _ => EMPTY_RC.with(Rc::clone),
         };
-        let gender = match o.vars.get_sym(sym::GENDER) {
-            Some(Value::Text(t)) => intern_gender_rc(t),
-            _ => GENDER_NEUTER.with(Rc::clone),
-        };
         Some(AtomSnap {
             type_path: self.type_path(o.ty),
             name,
             initial_name: o.initial_name.flat(),
-            gender,
+            gender: Self::gender_rc(o),
             id,
         })
+    }
+
+    fn gender_rc(o: &Obj) -> Rc<str> {
+        match o.vars.get_sym(sym::GENDER) {
+            Some(Value::Text(t)) => intern_gender_rc(t),
+            _ => GENDER_NEUTER.with(Rc::clone),
+        }
     }
 
     pub(crate) fn inline_icon(&mut self, value: &Value) -> Text {
@@ -76,6 +79,23 @@ impl Vm {
             Some(Value::Text(t)) => Some(t),
             _ => None,
         }
+    }
+
+    /// `v` as an argument of `tpl`; `shown` is the text its `operator""` gave.
+    pub(crate) fn interpolated_arg(&self, tpl: &Template, v: &Value, shown: Option<Text>) -> Arg {
+        let arg = match shown {
+            Some(text) => Arg::Text(text),
+            None => self.to_arg(v),
+        };
+        if !tpl.has_pronouns() || matches!(arg, Arg::Atom(_)) {
+            return arg;
+        }
+        let Some(o) = v.as_ref().and_then(|id| self.obj(id)) else { return arg };
+        let is_atom = o.kind.is_atom();
+        if !is_atom && self.has_type_flag(o.ty, tflags::IMAGE) {
+            return arg;
+        }
+        Arg::Gendered(Box::new(GenderedArg { arg, gender: Self::gender_rc(o), is_atom }))
     }
 
     pub fn to_arg(&self, v: &Value) -> Arg {

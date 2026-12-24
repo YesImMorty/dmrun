@@ -862,6 +862,7 @@ fn is_dm_text_macro(word: &str) -> bool {
             | "himself"
             | "herself"
             | "hers"
+            | "Hers"
             | "th"
             | "icon"
             | "ref"
