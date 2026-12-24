@@ -5,6 +5,7 @@ use dm::ast::{AssignOp, BinaryOp, UnaryOp};
 use dm::bits;
 
 use crate::interp::{err, sym, CallArgs, Frame, Kind, Obj, Place, RtResult, Special, Sym, Vm, tflags};
+use crate::savefile::savefile_key;
 use crate::text::Text;
 use crate::value::{DmList, ListCell, ObjId, Value};
 use crate::vm_code::*;
@@ -1391,13 +1392,7 @@ impl Vm {
                             if key.is_gc() { self.gc_push_expression_root(key.clone()); }
                             extra.places.push(match base {
                                 Value::List(list) => Place::ListIdx(list, key),
-                                base @ Value::Ref(_)
-                                    if self.savefile_id(&base).is_some()
-                                        || self.overload(&base, "operator[]")
-                                        || self.overload(&base, "operator[]=") =>
-                                {
-                                    Place::OverloadIdx(base, key)
-                                }
+                                base if self.takes_index(&base) => Place::OverloadIdx(base, key),
                                 _ => break 'step err("cannot write to indexed value in this type of list"),
                             });
                         }
@@ -1441,13 +1436,7 @@ impl Vm {
                         if key.is_gc() { self.gc_push_expression_root(key.clone()); }
                         extra.places.push(match base {
                             Value::List(list) => Place::ListIdx(list, key),
-                            base @ Value::Ref(_)
-                                if self.savefile_id(&base).is_some()
-                                    || self.overload(&base, "operator[]")
-                                    || self.overload(&base, "operator[]=") =>
-                            {
-                                Place::OverloadIdx(base, key)
-                            }
+                            base if self.takes_index(&base) => Place::OverloadIdx(base, key),
                             _ => break 'step err("cannot write to indexed value in this type of list"),
                         });
                     }
@@ -1477,11 +1466,7 @@ impl Vm {
                         let value = vtry!(self.index_value(&base, &key));
                         let place = match base {
                             Value::List(list) => Some(Place::ListIdx(list, key)),
-                            obj @ Value::Ref(_)
-                                if self.savefile_id(&obj).is_some() || self.overload(&obj, "operator[]") =>
-                            {
-                                Some(Place::OverloadIdx(obj, key))
-                            }
+                            obj if self.takes_index(&obj) => Some(Place::OverloadIdx(obj, key)),
                             _ => None,
                         };
                         stack.push(vtry!(self.unary(f, increment_op(delta), value, place)));
@@ -2043,8 +2028,9 @@ impl Vm {
                             let idx = stack.pop().unwrap();
                             let base = stack.pop().unwrap();
                             let sf = self.savefile_id(&base).unwrap();
-                            let key = self.flat(&idx).to_string();
-                            vtry!(self.savefile_write(sf, Some(&key), &r));
+                            if let Some(key) = savefile_key(&idx) {
+                                vtry!(self.savefile_write(sf, Some(&key), &r));
+                            }
                             stack.push(Value::Null);
                         } else {
                             let l = stack.pop().unwrap();
@@ -2086,7 +2072,7 @@ impl Vm {
                         let idx = stack.pop().unwrap();
                         let base = stack.pop().unwrap();
                         let sf = self.savefile_id(&base).unwrap();
-                        let key = self.flat(&idx).to_string();
+                        let Some(key) = savefile_key(&idx) else { break 'step err("bad input src") };
                         let v = vtry!(self.savefile_read(sf, Some(&key)));
                         if v.is_gc() { self.gc_push_expression_root(v.clone()); }
                         stack.push(v);

@@ -2509,8 +2509,7 @@ impl Vm {
             Place::Deref(t) => self.pointer_read(f, t),
             Place::OverloadIdx(v, i) => {
                 if let Some(id) = self.savefile_id(v) {
-                    let key = self.flat(i).to_string();
-                    return self.savefile_read(id, Some(&key));
+                    return self.savefile_entry(id, i);
                 }
                 if !self.overload(v, "operator[]") {
                     return err("bad index");
@@ -2697,8 +2696,7 @@ impl Vm {
             Place::Deref(t) => return self.pointer_write(f, &t.clone(), v),
             Place::OverloadIdx(target, i) => {
                 if let Some(id) = self.savefile_id(target) {
-                    let key = self.flat(i).to_string();
-                    return self.savefile_write(id, Some(&key), &v);
+                    return self.set_savefile_entry(id, i, &v);
                 }
                 if !self.overload(target, "operator[]=") {
                     return err("bad index");

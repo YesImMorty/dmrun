@@ -2036,7 +2036,7 @@ pub(crate) enum Place {
     ListLen(ListRef),
     /// `*p` as a target.
     Deref(Rc<PointerTarget>),
-    /// `datum[i]` with operator[] / operator[]= overloads.
+    /// `datum[i]` with operator[] / operator[]= overloads, or `savefile[i]`.
     OverloadIdx(Value, Value),
 }
 

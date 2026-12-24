@@ -1296,6 +1296,12 @@ pub fn base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
+/// Only text names an entry, a number is its position.
+pub(crate) fn savefile_key(key: &Value) -> Option<String> {
+    let Value::Text(path) = key else { return None };
+    Some(path.flat().to_string())
+}
+
 /// "a/b", "/a", "..", "." relative to `cd`.
 fn resolve(cd: &[String], path: &str) -> Vec<String> {
     let mut out: Vec<String> = if path.starts_with('/') { Vec::new() } else { cd.to_vec() };
@@ -3016,6 +3022,25 @@ impl Vm {
             h.callbacks.remove(&task);
         }
         result.map(|_| ())
+    }
+
+    /// `savefile[key]` as a value: a number gives the name of that entry in the current directory.
+    pub(crate) fn savefile_entry(&mut self, id: ObjId, key: &Value) -> RtResult<Value> {
+        if let Some(path) = savefile_key(key) {
+            return self.savefile_read(id, Some(&path));
+        }
+        let Value::Num(n) = key else { return err("bad index") };
+        let Some(Value::List(names)) = self.savefile_var(id, "dir") else { return Ok(Value::Null) };
+        let names = names.borrow();
+        Ok((*n as usize).checked_sub(1).and_then(|i| names.items.get(i)).cloned().unwrap_or(Value::Null))
+    }
+
+    pub(crate) fn set_savefile_entry(&mut self, id: ObjId, key: &Value, v: &Value) -> RtResult<()> {
+        match savefile_key(key) {
+            Some(path) => self.savefile_write(id, Some(&path), v),
+            None if matches!(key, Value::Num(_)) => err("index out of bounds"),
+            None => err("bad index"),
+        }
     }
 
     /// `F >> v` (path None: the next value in the current buffer) or `F["path"] >> v`.

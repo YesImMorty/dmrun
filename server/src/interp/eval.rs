@@ -1,4 +1,5 @@
 use super::*;
+use crate::savefile::savefile_key;
 use crate::vm_comp::fold_const_bits;
 use dm::bits;
 
@@ -153,8 +154,9 @@ impl Vm {
                     let i = self.eval(f, idx)?;
                     if let Some(sf) = self.savefile_id(&base) {
                         let v = self.eval(f, rhs)?;
-                        let key = self.flat(&i).to_string();
-                        self.savefile_write(sf, Some(&key), &v)?;
+                        if let Some(key) = savefile_key(&i) {
+                            self.savefile_write(sf, Some(&key), &v)?;
+                        }
                         return Ok(Value::Null);
                     }
                     let l = self.index_value(&base, &i)?;
@@ -162,13 +164,7 @@ impl Vm {
                     self.binop(BinaryOp::LShift, l, r)
                 }
                 // `F >> var` / `F["key"] >> var` read a savefile into a place.
-                BinaryOp::RShift if self.savefile_source(f, lhs)?.is_some() => {
-                    let (sf, key) = self.savefile_source(f, lhs)?.unwrap();
-                    let v = self.savefile_read(sf, key.as_deref())?;
-                    let place = self.place_of(f, rhs)?;
-                    self.write(f, &place, v)?;
-                    Ok(Value::Null)
-                }
+                BinaryOp::RShift => self.eval_rshift_or_savefile(f, lhs, rhs),
                 BinaryOp::And => {
                     let l = self.eval(f, lhs)?;
                     if !l.truthy() {
@@ -1037,6 +1033,10 @@ impl Vm {
                 self.gc_release_in_mode(mode, &old);
             }
             self.bump_appearance_rev_for_list(l);
+            // The list was a copy, the savefile keeps its own.
+            if matches!(place, Place::OverloadIdx(base, _) if self.savefile_id(base).is_some()) {
+                return self.read(f, place);
+            }
             return Ok(cur);
         }
         let bin = match op {
@@ -1230,7 +1230,7 @@ impl Vm {
                 let i = self.eval(f, idx)?;
                 match base {
                     Value::List(l) => Ok(Place::ListIdx(l, i)),
-                    v @ Value::Ref(_) if self.savefile_id(&v).is_some() || self.overload(&v, "operator[]") || self.overload(&v, "operator[]=") => Ok(Place::OverloadIdx(v, i)),
+                    v if self.takes_index(&v) => Ok(Place::OverloadIdx(v, i)),
                     _ => err("cannot write to indexed value in this type of list"),
                 }
             }
@@ -1248,13 +1248,18 @@ impl Vm {
             Value::Text(t) => Ok(Value::str(&text_index(&t.flat(), i)?)),
             v if self.is_vector(v) => self.vector_index(v.as_ref().unwrap(), i),
             v => match self.savefile_id(v) {
-                Some(id) => {
-                    let key = self.flat(i).to_string();
-                    self.savefile_read(id, Some(&key))
-                }
+                Some(id) => self.savefile_entry(id, i),
                 None => err(format!("cannot index {}", v.type_name())),
             },
         }
+    }
+
+    /// True when `base[i]` names a place, apart from lists.
+    pub(crate) fn takes_index(&self, base: &Value) -> bool {
+        matches!(base, Value::Ref(_))
+            && (self.savefile_id(base).is_some()
+                || self.overload(base, "operator[]")
+                || self.overload(base, "operator[]="))
     }
 
     /// The savefile (and key) a `>>` reads from: `F` or `F["key"]`. Only
@@ -1268,8 +1273,8 @@ impl Vm {
         if let Some(Follow::Index(_, idx)) = follow.last().map(|x| &x.elem) {
             let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
             if let Some(sf) = self.savefile_id(&base) {
-                let key = self.eval(f, idx)?;
-                return Ok(Some((sf, Some(self.flat(&key).to_string()))));
+                let Some(key) = savefile_key(&self.eval(f, idx)?) else { return err("bad input src") };
+                return Ok(Some((sf, Some(key))));
             }
             return Ok(None);
         }
@@ -2532,6 +2537,42 @@ var/ERR_COUNT = 0
             }
             let val = vm.get_global("OUT").unwrap().unwrap();
             assert_eq!(vm.flat(&val).to_string(), "42|0|7|9|3", "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn savefile_entries_are_assignable_by_index_in_vm_and_ast() {
+        let src = r#"
+var/OUT
+/proc/store(savefile/S, key)
+    try
+        S[key] = 1
+    catch(var/exception/e)
+        return e.name
+/world/New()
+    var/savefile/S = new
+    S["a"] = 5
+    S["a"] += 3
+    S["a"]++
+    S["b/c"] ||= "x"
+    S["l"] = list(1)
+    S["l"] += 2
+    var/pointer = &S["p"]
+    *pointer = 6
+    S.cd = "/b"
+    S["d"] = 7
+    OUT = "[S["/a"]] [S["c"]] [length(S["/l"])] [S["/p"]] [S["/b/d"]]|[S[2]] [isnull(S[3])]|[store(S, 9)]|[store(S, null)]"
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("savefile_index.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            let val = vm.get_global("OUT").unwrap().unwrap();
+            assert_eq!(vm.flat(&val).to_string(), "9 x 1 6 7|d 1|index out of bounds|bad index", "vm={vm_enabled}");
         }
     }
 
