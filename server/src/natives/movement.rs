@@ -1294,6 +1294,37 @@ mod tests {
     }
 
     #[test]
+    fn moving_to_the_current_turf_is_silent_and_to_the_current_container_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = setup_vm(
+            root.path(),
+            r#"
+/world
+    maxx = 2
+    maxy = 1
+    maxz = 1
+/var/calls = ""
+/atom/Enter()
+    calls += " enter"
+    return ..()
+/atom/Exit()
+    calls += " exit"
+    return ..()
+/obj/thing/density = 1
+/world/New()
+    var/obj/thing/T = new(locate(1, 1, 1))
+    var/obj/thing/held = new(T)
+    calls = ""
+    calls += "[T.Move(T.loc, 4)] [T.dir],"
+    calls += "[held.Move(T, 8)] [held.dir]"
+"#,
+        );
+        let sym = vm.syms.get("calls").unwrap();
+        let calls = vm.get_global_sym(sym).unwrap().unwrap();
+        assert_eq!(&*vm.flat(&calls), "1 4, exit enter1 8");
+    }
+
+    #[test]
     fn non_dense_mob_get_step_to_and_away_route_around_walls_and_dense_doors() {
         let root = tempfile::tempdir().unwrap();
         let mut vm = setup_vm(

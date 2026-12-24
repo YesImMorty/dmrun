@@ -190,6 +190,10 @@ impl Vm {
         let new_is_turf = is_turf(self, new);
         let old_is_turf = old.is_some_and(|o| is_turf(self, o));
         let custom_bounds = pixel_move.is_some() || !self.has_default_bounds_id(id);
+        // Moving to its own turf succeeds without callbacks, unlike to its own container.
+        if !custom_bounds && new_is_turf && old == Some(new) {
+            return Ok(Value::Num(1.0));
+        }
         let old_locs = if custom_bounds && old_is_turf {
             self.bounds_turfs_at(id, old.unwrap())
         } else {
