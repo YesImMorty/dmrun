@@ -1,0 +1,188 @@
+/world
+	maxx = 90
+	maxy = 86
+	maxz = 2
+	view = "4x3"
+
+/turf/wall/opacity = 1
+/mob/m
+/obj/big
+	bound_width = 64
+	bound_height = 64
+
+/proc/show(label, list/L)
+	var/list/out = list()
+	for(var/atom/T in L)
+		if(!isarea(T))
+			out += "[isturf(T) ? "" : copytext("[T.type]", 2, 5)][T.x],[T.y]"
+	world.log << "[label]: [out.Join(" ")]"
+
+// Too many tiles to print: the size and the corners
+/proc/extent(label, list/L)
+	var/turf/A
+	var/turf/B
+	var/n = 0
+	for(var/turf/T in L)
+		n++
+		if(!A || T.x < A.x || T.y < A.y) A = T
+		if(!B || T.x > B.x || T.y > B.y) B = T
+	world.log << "[label]: [n] [A?.x],[A?.y] [B?.x],[B?.y]"
+
+/proc/attempt(label, d, atom/center)
+	try
+		show(label, range(d, center))
+	catch(var/exception/e)
+		world.log << "[label]: [e.name]"
+
+/proc/shapes()
+	var/turf/C = locate(6, 6, 1)
+	var/mob/m/M = new(C)
+	new /obj/big(M)
+	new /mob/m(locate(5, 7, 1))
+	new /mob/m(locate(7, 5, 1))
+	new /turf/wall(locate(7, 6, 1))
+	new /turf/wall(locate(6, 4, 1))
+	new /mob/m(locate(8, 6, 1))
+	for(var/d in list(-1, 0, 1, 1.9, 3, "2x2", "4x3", "3x4", "1x5", "0x3"))
+		for(var/atom/A in list(C, M, locate(1, 1, 1), locate(90, 86, 1)))
+			show("range [d] [A.type]", range(d, A))
+			show("orange [d] [A.type]", orange(d, A))
+			show("view [d] [A.type]", view(d, A))
+			show("oview [d] [A.type]", oview(d, A))
+			show("viewers [d] [A.type]", viewers(d, A))
+			show("ohearers [d] [A.type]", ohearers(d, A))
+	show("default", range(C))
+	show("null", orange(null, C))
+
+/proc/sizes()
+	for(var/d in list(34, 35, 1000, 1e10, "70x72", "72x72", "200x30", "3x200", "1000x1"))
+		extent("range [d]", range(d, locate(45, 43, 1)))
+		extent("range [d] at the corner", range(d, locate(1, 1, 1)))
+
+/proc/texts()
+	for(var/d in list(" 2x2", "+2x 2", "2x2abc", "2x2.9", "2 x2", "2X2", "2", "", "x", "a", "2xx2"))
+		attempt("text '[d]'", d, locate(6, 6, 1))
+	attempt("path", /obj, locate(6, 6, 1))
+	attempt("no center", "x", null)
+
+/proc/loops()
+	var/list/out = list()
+	for(var/turf/T in range(2, locate(2, 3, 1)))
+		out += "[T.x],[T.y]"
+	for(var/turf/T in orange("4x2", locate(6, 6, 1)))
+		out += "[T.x],[T.y]"
+	for(var/turf/T in range(-1, locate(6, 6, 1)))
+		out += "never"
+	for(var/turf/T in range(locate(6, 6, 1)))
+		out += "[T.x],[T.y]"
+	world.log << out.Join(" ")
+	try
+		for(var/turf/T in range("2", locate(6, 6, 1)))
+			world.log << "never"
+	catch(var/exception/e)
+		world.log << e.name
+
+// The tiles left out in the north and east do not make walls visible
+/proc/sight()
+	var/turf/C = locate(30, 30, 1)
+	for(var/turf/T in range(6, C))
+		if((T.x * 7 + T.y * 5) % 11 < 3 && T != C)
+			new /turf/wall(T)
+	for(var/d in list("2x2", "6x6", "9x2", "2x9", "12x5", "12x12"))
+		show("sight [d]", view(d, C))
+
+/proc/boxes()
+	var/turf/C = locate(50, 50, 1)
+	var/obj/big/B = new(C)
+	var/mob/m/M = new(C)
+	new /mob/m(locate(51, 51, 1))
+	var/mob/m/last = new(locate(90, 86, 1))
+	for(var/atom/A in list(M, B, C, last))
+		for(var/d in list(0, 1, 0.5, 32, 33, -1, -16, -32, -100, 1.5))
+			show("bounds [A.type] [d]", bounds(A, d))
+			show("obounds [A.type] [d]", obounds(A, d))
+			show("bounds [A.type] offset [d]", bounds(A, 8, 0, d, 4))
+	for(var/x in list(-40, -31, 0, 1, 33, 1569, 1600, 1601, 2880, 2881, 4000))
+		for(var/w in list(-5, 0, 0.5, 32, 33))
+			show("box [x] [w]", bounds(x, 1569, w, 32))
+			show("box up [x] [w]", bounds(1569, x, 32, w, 1))
+
+/proc/bad_boxes()
+	var/mob/m/M = new(locate(50, 50, 1))
+	var/mob/m/held = new(M)
+	var/mob/m/nowhere = new
+	for(var/atom/A in list(held, nowhere, M.loc.loc))
+		try
+			show("bad", bounds(A, 1))
+		catch(var/exception/e)
+			world.log << "[A.type]: [e.name]"
+	for(var/d in list("32x32", "a", /obj))
+		try
+			show("bad", obounds(M, d))
+		catch(var/exception/e2)
+			world.log << "[d]: [e2.name]"
+	for(var/z in list(0, 1, 1.5, 2, 3))
+		try
+			show("z [z]", bounds(33, 33, 1, 1, z))
+		catch(var/exception/e3)
+			world.log << "z [z]: [e3.name]"
+	try
+		show("bad", bounds(M, null))
+	catch(var/exception/e4)
+		world.log << "null: [e4.name]"
+	try
+		show("bad", bounds(33, 33, 1))
+	catch(var/exception/e5)
+		world.log << "three numbers: [e5.name]"
+	try
+		show("bad", obounds(33, 33, 1, 1, 1))
+	catch(var/exception/e6)
+		world.log << "obounds of a box: [e6.name]"
+
+// Without a reference the box is around src, which needs a place on the map
+#define FORMS(other) \
+	switch(i) { \
+		if(1) return bounds(); \
+		if(2) return obounds(); \
+		if(3) return bounds(5); \
+		if(4) return obounds(5); \
+		if(5) return bounds(5, other); \
+		if(6) return obounds(5, other); \
+		if(7) return obounds(other, 5); \
+		if(8) return bounds(5, 6); \
+		if(9) return bounds(null); \
+		if(10) return obounds(null, 5); \
+		if(11) return bounds(null, other); \
+		if(12) return bounds(other, other); \
+		if(13) return bounds(5, 5, other); \
+		if(14) return bounds(8, 0, 4, 4); \
+	}
+
+/datum/proc/form(i, atom/other)
+	FORMS(other)
+
+/proc/global_form(i, atom/other)
+	FORMS(other)
+
+/proc/without_reference()
+	var/turf/T = locate(60, 60, 1)
+	var/mob/m/M = new(T)
+	var/mob/m/other = new(locate(62, 61, 1))
+	for(var/datum/D in list(M, T, T.loc, new /mob/m(M), new /mob/m, new /datum, null))
+		for(var/i in 1 to 14)
+			var/label = "form [i] [D ? D.type : "global"]"
+			try
+				show(label, D ? D.form(i, other) : global_form(i, other))
+			catch(var/exception/e)
+				world.log << "[label]: [e.name]"
+
+/world/New()
+	shapes()
+	sizes()
+	texts()
+	loops()
+	sight()
+	boxes()
+	bad_boxes()
+	without_reference()
+	del world

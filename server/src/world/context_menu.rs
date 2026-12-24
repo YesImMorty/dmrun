@@ -3,6 +3,7 @@
 use crate::fast::{HashMap, HashSet};
 use crate::interp::{sym, Frame, Kind, RtResult, Vm};
 use crate::value::{ObjId, Value};
+use crate::world::view::QueryBox;
 use dm::ast::{Expression, Follow, InputType, Parameter, SettingMode, Term};
 use dm::objtree::NodeIndex;
 use serde_json::{json, Value as Json};
@@ -91,7 +92,7 @@ impl<'a> Menu<'a> {
         let world = match vm.client_map(client) {
             Some(map) if map.eye == mob => {
                 let sight: HashSet<_> =
-                    vm.atoms_in_view(mob, map.extent.0, map.extent.1, false, true).into_iter().collect();
+                    vm.atoms_in_view(mob, QueryBox::around(map.extent.0, map.extent.1), false, false, true).into_iter().collect();
                 let published = vm.clients.get(&client);
                 // DM view() includes the viewer's inventory; only map rows or
                 // an explicitly displayed HUD child can supply a mouse target.
@@ -175,7 +176,7 @@ impl<'a> Menu<'a> {
                     let (rx, ry) = distance
                         .map(|d| (d.clamp(0, 30), d.clamp(0, 30)))
                         .unwrap_or_else(|| vm.world_view_extent());
-                    vm.atoms_in_view(self.mob, rx, ry, others, sight).into_iter().collect()
+                    vm.atoms_in_view(self.mob, QueryBox::around(rx, ry), false, others, sight).into_iter().collect()
                 })
                 .contains(&id),
             Scope::Unsupported => false,
