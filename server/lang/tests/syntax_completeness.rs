@@ -1199,6 +1199,30 @@ fn var_and_set_take_a_block_a_list_or_only_the_next_line() {
 }
 
 #[test]
+fn definitions_of_a_proc_keep_their_source_order() {
+    let (ctx, tree, _, _) = compile_files("definition_order", &[("main.dme", r#"/datum/a/f()
+    return 1
+/datum/a/proc/f()
+    return 2
+/datum/a/f()
+    return 3
+/g()
+    return 1
+/proc/g()
+    return 2
+/g()
+    return 3
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let lines = |ty: &str, name: &str| -> Vec<u32> {
+        tree.find(ty).unwrap().get().procs[name].value.iter().map(|v| v.location.line).collect()
+    };
+    assert_eq!(lines("/datum/a", "f"), [1, 3, 5]);
+    let g = &tree.root().get().procs["g"].value;
+    assert_eq!(g.iter().map(|v| v.location.line).collect::<Vec<_>>(), [9]);
+}
+
+#[test]
 fn declaration_groups_preserve_depth_first_order_and_parent_cycles_terminate() {
     let (ctx, tree, _, _) = compile_files("groups_cycles", &[("main.dme", r#"
 /datum/Parent
