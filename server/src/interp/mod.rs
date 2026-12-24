@@ -2555,7 +2555,7 @@ pub struct Vm {
     pub(crate) ty_sound: Option<NodeIndex>,
     /// True if any user type defines `operator""` (computed once at boot and updated on hot-reload).
     pub(crate) any_op_stringify: bool,
-    /// Re-entrancy guard for recursive container `del()` of movable contents.
+    /// Objects whose built-in Del() is running, a second one does nothing.
     pub(crate) del_in_progress: HashSet<ObjId>,
     /// Reverse membership from datum `ObjId` keys to live `/alist`s for `del()` key pruning.
     pub(crate) alist_ref_keys: HashMap<ObjId, Vec<std::rc::Weak<ListCell>>>,
@@ -2587,6 +2587,8 @@ pub struct Vm {
     /// Objects whose stored references may have been released this statement.
     pub(crate) gc_pending: Vec<ObjId>,
     pub(crate) gc_heap: std::collections::BinaryHeap<ObjId>,
+    /// Objects that outlived the `Del()` of a collection, excluded from auto-GC.
+    pub(crate) gc_survivors: HashSet<ObjId>,
     /// Tick index and cumulative time spent in budgeted tick GC so a single
     /// tick never exceeds `GC_TICK_BUDGET` across repeated task/statement calls.
     pub(crate) gc_budget_tick: u64,
@@ -2644,10 +2646,6 @@ pub struct Vm {
     pub maxz: i32,
     /// True while `cut_tiles` is actively shrinking the map (blocks re-entrant world resize).
     pub(crate) resizing_world: bool,
-    /// Movables undergoing map-shrink `Del()` whose base `..()` triggers content drain and destruction.
-    pub(crate) shrink_deleting: HashSet<ObjId>,
-    /// Movables whose map-shrink `Del()` bypassed `..()` and survived in nullspace (excluded from auto-GC).
-    pub(crate) shrink_survived: HashSet<ObjId>,
     pub icon_size: (u16, u16),
     pub areas: HashMap<NodeIndex, ObjId>,
     /// Initial values on map turfs and areas are constructed before statics;

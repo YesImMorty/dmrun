@@ -1070,73 +1070,26 @@ impl Vm {
         if self.obj(turf).is_none_or(|o| o.kind != Kind::Turf) {
             return;
         }
-        self.run_shrink_del_task(turf, false);
-        self.drain_shrink_contents(turf);
+        self.run_shrink_del_task(turf);
+        self.delete_contents(turf, true);
     }
 
     /// Runs a single shrink `Del()` inside an isolated task so `sleep()` detaches
     /// instead of suspending `resize_world` mid-cut, and any uncaught error (including
     /// `MAX_DEPTH`) is reported without aborting the remaining tiles.
-    fn run_shrink_del_task(&mut self, id: ObjId, track_movable: bool) {
-        if track_movable {
-            self.shrink_survived.remove(&id);
-            self.shrink_deleting.insert(id);
-        }
+    pub(crate) fn run_shrink_del_task(&mut self, id: ObjId) {
+        // An error inside the caller's `try` ends Del() silently
+        let try_depth = self.try_depth;
         let res = self.run_task(move |vm| {
-            let r = vm.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null);
-            if track_movable && vm.shrink_deleting.remove(&id) && vm.obj(id).is_some() {
-                // Movable's `Del()` returned or errored without reaching base `..()`:
-                // BYOND leaves it alive in nullspace without re-running `Del()` via GC.
-                vm.shrink_survived.insert(id);
-            }
-            r
+            vm.try_depth = try_depth;
+            vm.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null)
         });
-        if let Some(Err(e)) = res {
+        if let Some(Err(e)) = res.filter(|_| try_depth == 0) {
             if let Some(ty) = self.obj(id).map(|o| o.ty) {
                 self.runtime_error(&e, ty, "Del", &Value::Ref(id), &Value::Null);
             } else {
                 self.report(&e);
             }
-        }
-    }
-
-    /// Drains `parent`'s owned contents (`o.loc == Some(parent)`) one item at a time.
-    fn drain_shrink_contents(&mut self, parent: ObjId) {
-        let mut seen = crate::fast::HashSet::default();
-        loop {
-            let next = self.obj(parent).and_then(|o| {
-                o.contents
-                    .iter()
-                    .find(|&c| !seen.contains(&c) && self.obj(c).and_then(|co| co.loc) == Some(parent))
-            });
-            let Some(child) = next else { break };
-            seen.insert(child);
-            self.shrink_delete_movable(child);
-        }
-    }
-
-    /// Detaches a single movable from its container to null and runs its shrink `Del()`.
-    fn shrink_delete_movable(&mut self, id: ObjId) {
-        if self.obj(id).is_none() {
-            return;
-        }
-        let _roots = crate::gc::TemporaryRoots::new(self);
-        self.gc_push_id_root(id);
-        self.relocate(id, None);
-        self.run_shrink_del_task(id, true);
-    }
-
-    /// Called from base `Del()` (`..()`) for a movable undergoing map shrink:
-    /// drains its owned contents one by one while keeping `id` alive, then destroys `id`.
-    pub(crate) fn shrink_finish_movable(&mut self, id: ObjId) {
-        if self.obj(id).is_none() {
-            return;
-        }
-        let _roots = crate::gc::TemporaryRoots::new(self);
-        self.gc_push_id_root(id);
-        self.drain_shrink_contents(id);
-        if self.obj(id).is_some() {
-            let _detached = self.destroy_without_del(id);
         }
     }
 

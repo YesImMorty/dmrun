@@ -833,11 +833,13 @@ impl Census {
 
 impl Vm {
     pub(crate) fn gc_eligible(&self, id: ObjId) -> bool {
-        !self.shrink_deleting.contains(&id)
-            && !self.shrink_survived.contains(&id)
-            && self.obj(id).is_some_and(|object| {
-                !matches!(object.kind, Kind::Client | Kind::World | Kind::Area | Kind::Turf | Kind::Appearance)
-            })
+        self.obj(id).is_some_and(|object| {
+            !matches!(object.kind, Kind::Client | Kind::World | Kind::Area | Kind::Turf | Kind::Appearance)
+        })
+    }
+
+    fn gc_collectable(&self, id: ObjId) -> bool {
+        self.gc_eligible(id) && (self.gc_survivors.is_empty() || !self.gc_survivors.contains(&id))
     }
 
     #[inline]
@@ -856,7 +858,7 @@ impl Vm {
 
     #[inline]
     pub(crate) fn gc_queue_candidate(&mut self, id: ObjId) {
-        if !self.gc_eligible(id) {
+        if !self.gc_collectable(id) {
             return;
         }
         if let (Some(counts), Some(expr)) = (&self.gc_counts, &self.gc_expr_counts) {
@@ -1886,11 +1888,12 @@ impl Vm {
         let result = (|| {
             if self.gc_heap.is_empty() && self.gc_pending.len() == 1 {
                 let id = self.gc_pending.pop().unwrap();
-                if self.gc_eligible(id) && self.gc_count(id) == 0 && self.gc_expr_count(id) == 0 {
+                if self.gc_collectable(id) && self.gc_count(id) == 0 && self.gc_expr_count(id) == 0 {
                     if let Err(error) = self.delete(id) {
                         self.gc_pending.push(id);
                         return Err(error);
                     }
+                    self.gc_keep_survivor(id);
                     if self.has_gc_pending()
                         && matches!((budget, start), (Some(limit), Some(t0)) if t0.elapsed() >= limit)
                     {
@@ -1909,11 +1912,12 @@ impl Vm {
                         self.gc_heap.pop();
                     }
                     let mut deleted = false;
-                    if self.gc_eligible(id) && self.gc_count(id) == 0 && self.gc_expr_count(id) == 0 {
+                    if self.gc_collectable(id) && self.gc_count(id) == 0 && self.gc_expr_count(id) == 0 {
                         if let Err(error) = self.delete(id) {
                             self.gc_heap.push(id);
                             return Err(error);
                         }
+                        self.gc_keep_survivor(id);
                         deleted = true;
                         if !self.gc_pending.is_empty() {
                             self.gc_heap.extend(self.gc_pending.drain(..));
@@ -1937,6 +1941,17 @@ impl Vm {
         drop(deferred);
         self.gc_collecting.remove(&task);
         result
+    }
+
+    /// The collector runs Del() only once, an object that outlives it stays for good
+    pub(crate) fn gc_keep_survivor(&mut self, id: ObjId) {
+        if self.gc_eligible(id) {
+            self.gc_survivors.insert(id);
+        }
+    }
+
+    pub(crate) fn gc_unreferenced(&mut self, id: ObjId) -> bool {
+        self.gc_eligible(id) && self.gc_count(id) == 0
     }
 }
 
@@ -2145,12 +2160,13 @@ mod count_tests {
         assert!(vm.gc_counts.is_some());
 
         vm.gc_queue_candidate(id);
-        // Simulate collecting inside a DM `try { ... } catch` scope so `Del()`'s
-        // runtime error propagates as `Err(...)` out of `delete()` -> `collect_garbage_inner()`.
+        // Inside a DM `try` the error unwinds Del() without reaching the `catch`
         vm.try_depth = 1;
         let res = vm.collect_garbage();
         vm.try_depth = 0;
-        assert!(res.is_err(), "Del() should surface DM runtime error");
+        assert!(res.is_ok(), "a runtime error ends only Del()");
+        assert!(vm.obj(id).is_some(), "a Del() that failed before ..() keeps the object");
+        assert!(!vm.has_gc_pending(), "the collector runs Del() once");
         assert!(
             vm.gc_counts.is_some(),
             "DM runtime error inside Del() must NOT invalidate the GC census"

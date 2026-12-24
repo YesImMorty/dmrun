@@ -1505,10 +1505,9 @@ impl Vm {
             self.write(f, &place, Value::Null)?;
         }
         if let Value::Ref(id) = self.live(val) {
-            let placed_turf = self.is_placed_turf(id);
             let usr = f.usr.clone();
             self.delete_with_usr(id, usr)?;
-            return Ok(is_src && placed_turf);
+            return Ok(is_src);
         }
         Ok(false)
     }
@@ -1521,7 +1520,43 @@ impl Vm {
         if self.is_placed_turf(id) {
             return self.delete_placed_turf(id, usr);
         }
-        self.delete_detaching(id).map(|_| ())
+        let Some(object) = self.obj(id) else { return Ok(()) };
+        let kind = object.kind;
+        let plain = !matches!(kind, Kind::Area | Kind::Client | Kind::Turf | Kind::World) && object.contents.is_empty();
+        if plain && !self.has_own_del(id) && self.mob_client(id).is_none() && !self.del_in_progress.contains(&id) {
+            self.destroy_without_del(id);
+            return Ok(());
+        }
+        if id == self.world {
+            if self.standby_mode {
+                crate::standby::abort_standby("del(world)");
+            }
+            // del(world) shuts the server down
+            if self.defer_savefile_exit(false) { return Ok(()); }
+            self.flush_extension_audit();
+            self.flush_savefiles_at_exit()?;
+            self.finalize_recordings()?;
+            crate::exit_world(0, None);
+        }
+        // An object without other references is collected, and the collector has no usr
+        let collected = self.gc_unreferenced(id);
+        let usr = if collected { Value::Null } else { usr };
+        let roots = crate::gc::TemporaryRoots::new(self);
+        self.gc_push_id_root(id);
+        self.call_del(id, usr);
+        drop(roots);
+        if collected || self.gc_unreferenced(id) {
+            self.gc_keep_survivor(id);
+        }
+        if kind == Kind::Client {
+            // Also release a closed connection if the override never reached ..().
+            // detach_client removes the connection before dispatching Logout
+            self.detach_client(id);
+        }
+        if matches!(kind, Kind::Client | Kind::Turf) {
+            self.destroy_without_del(id);
+        }
+        Ok(())
     }
 
     /// True when calling `sym` (`"Del"` or `"New"`) on a placed `Kind::Turf` of type `ty`
@@ -1623,103 +1658,109 @@ impl Vm {
         Ok(())
     }
 
-    /// Deletes `id` and returns its remaining detached contents (now nowhere).
-    /// For movable containers (`/obj`, `/mob`, `/atom/movable`), recursively
-    /// deletes owned `contents` in BYOND 516 depth-first order after `src.Del()`.
-    pub(crate) fn delete_detaching(&mut self, id: ObjId) -> RtResult<Vec<ObjId>> {
-        if !self.del_in_progress.is_empty() && self.del_in_progress.contains(&id) {
-            return Ok(Vec::new());
-        }
-        if let Some(o) = self.obj(id) { o.vars.invalidate_huds(); }
-        if crate::replay_visual::recording(){if let Some(pos)=self.coords(id){self.grid.bump_chunk_rev(pos);}}
-        if self.obj(id).is_none() {
-            return Ok(Vec::new());
-        }
-        if id == self.world {
-            if self.standby_mode {
-                crate::standby::abort_standby("del(world)");
-            }
-            // del(world) shuts the server down.
-            if self.defer_savefile_exit(false) { return Ok(Vec::new()); }
-            self.flush_extension_audit();
-            self.flush_savefiles_at_exit()?;
-            self.finalize_recordings()?;
-            crate::exit_world(0, None);
-        }
-        // Del() edits and the relocation/value releases below update the
-        // cached reference counts incrementally; deleting the object itself
-        // does not require rescanning every other live object.
-        let (is_client, is_movable) = self
-            .obj(id)
-            .map(|o| (o.kind == Kind::Client, o.kind.is_movable()))
-            .unwrap_or((false, false));
-        let del_result = if is_client {
+    /// An error in Del() ends only Del(), also inside a `try`
+    fn call_del(&mut self, id: ObjId, usr: Value) {
+        let Some(object) = self.obj(id) else { return };
+        let (ty, is_client) = (object.ty, object.kind == Kind::Client);
+        let result = if is_client {
             self.call_client_del(id)
         } else {
-            self.call_proc(Value::Ref(id), "Del", Vec::new(), Value::Null)
+            self.call_proc(Value::Ref(id), "Del", Vec::new(), usr.clone())
         };
-        let del_result = del_result.map(|_| Vec::new());
-        if is_client {
-            // Also release a closed connection if the override never reached ..().
-            // detach_client removes the connection before dispatching Logout.
-            self.detach_client(id);
-            if self.obj(id).is_none() { return del_result; }
-        } else if del_result.is_err() {
-            return del_result;
-        }
-        if self.obj(id).is_none() {
-            return del_result;
-        }
-        let mut child_err: Option<Box<RtError>> = None;
-        if is_movable && self.obj(id).is_some_and(|o| !o.contents.is_empty()) {
-            struct DelGuard(*mut Vm, ObjId);
-            impl Drop for DelGuard {
-                fn drop(&mut self) {
-                    unsafe { (*self.0).del_in_progress.remove(&self.1); }
-                }
-            }
-            let _roots = crate::gc::TemporaryRoots::new(self);
-            self.gc_push_id_root(id);
-            self.del_in_progress.insert(id);
-            let _guard = DelGuard(self, id);
-            let mut attempted = HashSet::default();
-            loop {
-                let next = self.obj(id).and_then(|o| {
-                    o.contents
-                        .iter()
-                        .find(|&c| !attempted.contains(&c) && self.obj(c).and_then(|co| co.loc) == Some(id))
-                });
-                let Some(child) = next else { break };
-                attempted.insert(child);
-                let child_ty = self.obj(child).map(|o| o.ty);
-                let _child_roots = crate::gc::TemporaryRoots::new(self);
-                self.gc_push_id_root(child);
-                // Detach before child.Del() so child.loc reads null during Del(), matching BYOND 516.
-                self.relocate(child, None);
-                if let Err(e) = self.delete_detaching(child) {
-                    if self.try_depth == 0 {
-                        if let Some(ty) = self.obj(child).map(|o| o.ty).or(child_ty) {
-                            self.runtime_error(&e, ty, "Del", &Value::Ref(child), &Value::Null);
-                        } else {
-                            self.report(&e);
-                        }
-                    } else if child_err.is_none() {
-                        child_err = Some(e);
-                    }
-                }
+        if let Err(e) = result {
+            if self.try_depth == 0 && !e.reported {
+                self.runtime_error(&e, ty, "Del", &Value::Ref(id), &usr);
             }
         }
-        if self.obj(id).is_none() {
-            return match child_err {
-                Some(e) => Err(e),
-                None => del_result,
+    }
+
+    /// The built-in Del(): the contents go first, one by one, then the object
+    pub(crate) fn destroy_with_contents(&mut self, id: ObjId) {
+        if let Some(_guard) = DelGuard::enter(self, id) {
+            self.delete_contents(id, false);
+            self.destroy_without_del(id);
+        }
+    }
+
+    /// Runs Del() for everything inside `owner`. When `isolated`, a sleeping Del() does not hold up the rest
+    pub(crate) fn delete_contents(&mut self, owner: ObjId, isolated: bool) {
+        if self.obj(owner).is_none_or(|o| o.contents.is_empty()) {
+            return;
+        }
+        let mut survivors = Vec::new();
+        let roots = crate::gc::TemporaryRoots::new(self);
+        self.gc_push_id_root(owner);
+        // Containers without their own Del() are opened here, a deep nest must not recurse
+        let mut open: Vec<(ObjId, Option<DelGuard>, HashSet<ObjId>)> = vec![(owner, None, HashSet::default())];
+        while let Some((parent, _, attempted)) = open.last_mut() {
+            let parent = *parent;
+            let next = self.obj(parent).and_then(|o| {
+                o.contents
+                    .iter()
+                    .find(|&c| !attempted.contains(&c) && self.obj(c).and_then(|co| co.loc) == Some(parent))
+            });
+            let Some(child) = next else {
+                if parent != owner {
+                    self.destroy_without_del(parent);
+                }
+                open.pop();
+                continue;
             };
+            // Detach before child.Del() so child.loc reads null during Del(), matching BYOND 516.
+            self.relocate(child, None);
+            let collected = self.gc_unreferenced(child);
+            self.gc_push_id_root(child);
+            if !self.has_own_del(child) {
+                match DelGuard::enter(self, child) {
+                    Some(guard) => open.push((child, Some(guard), HashSet::default())),
+                    None => drop(attempted.insert(child)),
+                }
+                continue;
+            }
+            if isolated {
+                self.run_shrink_del_task(child);
+            } else {
+                self.call_del(child, Value::Null);
+            }
+            if self.obj(child).is_some() {
+                attempted.insert(child);
+                survivors.push((child, collected));
+            }
         }
-        let detached = self.destroy_without_del(id);
-        match child_err {
-            Some(e) => Err(e),
-            None => del_result.map(|_| detached),
+        drop(roots);
+        for (id, collected) in survivors {
+            if collected || self.gc_unreferenced(id) {
+                self.gc_keep_survivor(id);
+            }
         }
+    }
+
+    /// The turfs of a deleted area fall back to `world.area`
+    pub(crate) fn destroy_area(&mut self, id: ObjId) {
+        self.areas.retain(|_, area| *area != id);
+        let turfs = self.destroy_without_del(id);
+        if turfs.is_empty() {
+            return;
+        }
+        let known = self.areas.len();
+        let home = self.default_area();
+        if let Some(area) = home.filter(|_| self.areas.len() != known) {
+            let _ = self.call_proc(Value::Ref(area), "New", Vec::new(), Value::Null);
+        }
+        for turf in turfs {
+            if self.obj(turf).is_some_and(|o| o.loc.is_none()) {
+                self.relocate(turf, home);
+            }
+        }
+    }
+
+    fn has_own_del(&mut self, id: ObjId) -> bool {
+        let Some(ty) = self.obj(id).map(|o| o.ty) else { return false };
+        trace_active() || self.resolve_proc_dispatch(ty, sym::DEL_PROC, "Del").is_some_and(|proc_id| {
+            self.refresh_entry(proc_id);
+            let entry = &self.proc_entries[proc_id as usize];
+            entry.has_code || entry.is_user_empty || entry.has_override
+        })
     }
 
     /// Record that `list` (an `/alist`) holds `key` when `key` is a datum ref so
@@ -1799,8 +1840,6 @@ impl Vm {
         if self.obj(id).is_none() {
             return Vec::new();
         }
-        self.shrink_deleting.remove(&id);
-        self.shrink_survived.remove(&id);
         let player = self.mob_client(id).filter(|client| !self.deleting_clients.contains(client));
         self.relocate(id, None);
         let contents = self.obj(id).map(|o| o.contents.to_vec()).unwrap_or_default();
@@ -1918,6 +1957,7 @@ impl Vm {
         self.ext.db.errors.remove(&id);
         self.ext.db.queries.remove(&id);
         self.callee_depth.remove(&id);
+        self.gc_survivors.remove(&id);
         self.savefile_closed(id);
         self.deleted_count += 1;
         for value in released {
@@ -3341,6 +3381,21 @@ impl Vm {
 
 }
 
+/// Marks an object whose built-in Del() is running, a second one does nothing
+struct DelGuard(*mut Vm, ObjId);
+
+impl DelGuard {
+    fn enter(vm: &mut Vm, id: ObjId) -> Option<Self> {
+        vm.del_in_progress.insert(id).then(|| Self(vm, id))
+    }
+}
+
+impl Drop for DelGuard {
+    fn drop(&mut self) {
+        unsafe { (*self.0).del_in_progress.remove(&self.1); }
+    }
+}
+
 fn is_del_clearable(f: &Frame, vm: &Vm, e: &Expression) -> bool {
     let Expression::Base { term, follow } = e else { return false };
     match follow.last() {
@@ -3588,6 +3643,70 @@ mod tests {
         let world_id = vm.world;
         vm.obj_mut(world_id).unwrap().vars.insert_sym(sym::TURF, Value::Path(obj_ty));
         assert_eq!(vm.world_turf_type(), turf_ty);
+    }
+
+    #[test]
+    fn the_built_in_del_deletes_the_contents_and_then_the_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/obj/o/Del()
+    world.log << "[name] [length(contents)] [isnull(loc)]"
+    if(name == "stays")
+        return
+    if(name == "broken")
+        CRASH("bang")
+    ..()
+    world.log << "not reached"
+/datum/stays/Del()
+    world.log << "collected"
+/proc/put(where, name)
+    var/obj/o/O = new(where)
+    O.name = name
+    return O
+/world/New()
+    var/obj/bag = new
+    put(put(new /obj(bag), "outer"), "inner")
+    var/obj/stays = put(bag, "stays")
+    var/obj/coin = put(stays, "coin")
+    var/list/L = list(bag)
+    del(bag)
+    world.log << "[isnull(L[1])] [isnull(stays)] [stays.loc == null] [coin.loc == stays]"
+    try
+        var/obj/broken = put(null, "broken")
+        L[1] = broken
+        del(broken)
+        world.log << "[isnull(broken)] [isnull(L[1])]"
+        L[1]:name = "fixed"
+    catch
+        world.log << "caught"
+    L[1] = new /datum/stays
+    L.Cut()
+    bag = new
+    put(bag, "stays")
+    del(bag)
+    sleep(1)
+    world.log << "end"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.gc_verify_override = Some((1, true));
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            for _ in 0..4 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+            }
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(
+                output,
+                ["outer 1 1", "inner 0 1", "stays 1 1", "1 0 1 1", "broken 0 1", "1 0", "fixed 0 1", "collected", "stays 0 1", "end"],
+                "compiled {compiled}"
+            );
+        }
     }
 
     #[test]

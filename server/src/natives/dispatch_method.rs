@@ -148,7 +148,7 @@ impl Vm {
         if name == "Del" {
             // world.Del() triggers world shutdown (matching stock BYOND 516.1689).
             // client/Del disconnects the mob when the override calls ..().
-            // Movables deleted by map shrink drain their contents and destroy themselves in ..().
+            // Everything else goes away here, so an override without ..() keeps it.
             if let Value::Ref(id) = src {
                 if *id == self.world {
                     if self.finishing_world {
@@ -165,10 +165,11 @@ impl Vm {
                     self.finalize_recordings()?;
                     crate::exit_world(0, None);
                 }
-                if self.kind(src) == Some(Kind::Client) {
-                    self.detach_client(*id);
-                } else if self.shrink_deleting.remove(id) {
-                    self.shrink_finish_movable(*id);
+                match self.kind(src) {
+                    Some(Kind::Client) => self.detach_client(*id),
+                    Some(Kind::Area) => self.destroy_area(*id),
+                    None | Some(Kind::World | Kind::Turf) => {}
+                    Some(_) => self.destroy_with_contents(*id),
                 }
             }
             return Ok(Value::Null);
