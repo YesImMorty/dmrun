@@ -379,72 +379,45 @@ impl Vm {
             }
             BitAnd | BitOr | BitXor | RShift => {
                 let Some((a, b)) = nums(&l, &r) else {
-                    if let (Value::List(x), BitAnd | BitXor) = (&l, op) {
-                        // list & other: items of x also in other; list ^ other: symmetric difference.
-                        let other: Vec<(Value, Option<Value>)> = match &r {
+                    if let (Value::List(a), BitAnd | BitOr | BitXor) = (&l, op) {
+                        let a = a.borrow();
+                        if op == BitAnd {
+                            return Ok(Value::List(ListCell::new_rc(match &r {
+                                Value::List(o) => a.intersection(&o.borrow().items),
+                                v => a.intersection(std::slice::from_ref(v)),
+                            })));
+                        }
+                        let mut c = a.copy();
+                        match &r {
                             Value::List(o) => {
                                 let o = o.borrow();
-                                if o.assoc.is_empty() {
-                                    o.items.iter().map(|item| (item.clone(), None)).collect()
-                                } else {
-                                    o.items.iter().map(|item| (item.clone(), o.assoc.get(&item.key()).cloned())).collect()
+                                let missing = a.missing_from(&o.items);
+                                if op == BitXor {
+                                    let shared: Vec<Value> = o.items.iter().zip(&missing)
+                                        .filter(|(_, &missing)| !missing).map(|(item, _)| item.clone()).collect();
+                                    c.remove_all_slice(&shared, None);
+                                }
+                                for (item, _) in o.items.iter().zip(&missing).filter(|(_, &missing)| missing) {
+                                    if c.alist && c.contains(item) {
+                                        continue;
+                                    }
+                                    if !o.assoc.is_empty() && !a.contains(item) {
+                                        let key = item.key();
+                                        if let Some(value) = o.assoc.get(&key) {
+                                            c.assoc.insert(key, value.clone());
+                                        }
+                                    }
+                                    c.items.push(item.clone());
                                 }
                             }
-                            v => vec![(v.clone(), None)],
-                        };
-                        let xb = x.borrow();
-                        let xb_has_assoc = !xb.assoc.is_empty();
-                        let mut c = DmList::default();
-                        c.alist = xb.alist;
-                        for item in &xb.items {
-                            if other.iter().any(|(o, _)| o.dm_eq(item)) == (op == BitAnd) {
-                                c.items.push(item.clone());
-                                if xb_has_assoc {
-                                    let k = item.key();
-                                    if let Some(v) = xb.assoc.get(&k) {
-                                        c.assoc.insert(k, v.clone());
-                                    }
-                                }
-                            }
-                        }
-                        if op == BitXor {
-                            for (o, value) in &other {
-                                if !xb.contains(o) && !(c.alist && c.contains(o)) {
-                                    c.items.push(o.clone());
-                                    if let Some(value) = value {
-                                        c.assoc.insert(o.key(), value.clone());
-                                    }
+                            v => {
+                                let known = if op == BitXor { c.remove_first_collecting(v, None) } else { a.contains(v) };
+                                if !known {
+                                    c.items.push(v.clone());
                                 }
                             }
                         }
                         return Ok(Value::List(ListCell::new_rc(c)));
-                    }
-                    if op == BitOr {
-                        if let Value::List(a) = &l {
-                            // Union: items of the right side not already present.
-                            let mut c = a.borrow().copy();
-                            let add: Vec<(Value, Option<Value>)> = match &r {
-                                Value::List(o) => {
-                                    let o = o.borrow();
-                                    if o.assoc.is_empty() {
-                                        o.items.iter().map(|item| (item.clone(), None)).collect()
-                                    } else {
-                                        o.items.iter().map(|item| (item.clone(), o.assoc.get(&item.key()).cloned())).collect()
-                                    }
-                                }
-                                v => vec![(v.clone(), None)],
-                            };
-                            let original = a.borrow();
-                            for (item, value) in add {
-                                if !original.contains(&item) {
-                                    if let Some(value) = value {
-                                        c.assoc.insert(item.key(), value);
-                                    }
-                                    c.items.push(item);
-                                }
-                            }
-                            return Ok(Value::List(ListCell::new_rc(c)));
-                        }
                     }
                     return err(format!("bad operands for {:?}", op));
                 };
@@ -825,101 +798,54 @@ impl Vm {
                         }
                     }
                 }
-                AssignOp::BitOrAssign => {
-                    let items: Vec<(Value, Option<Value>)> = match &r {
-                        Value::List(o) => {
-                            if o.borrow().contents_of().is_some() {
-                                self.list_items_vec(o).into_iter().map(|item| (item, None)).collect()
-                            } else {
-                                let o = o.borrow();
-                                if o.assoc.is_empty() {
-                                    o.items.iter().map(|item| (item.clone(), None)).collect()
-                                } else {
-                                    o.items.iter().map(|item| (item.clone(), o.assoc.get(&item.key()).cloned())).collect()
-                                }
-                            }
+                AssignOp::BitAndAssign => {
+                    let rel = tracked.then_some(&mut released);
+                    match &r {
+                        Value::List(o) if o.borrow().contents_of().is_some() => {
+                            let items = self.list_items_vec(o);
+                            l.borrow_mut().retain_common(&items, rel);
                         }
-                        other => vec![(other.clone(), None)],
-                    };
-                    let items: Vec<_> = {
-                        let original = l.borrow();
-                        items.into_iter().filter(|(i, _)| !original.contains(i)).collect()
-                    };
-                    let mut lm = l.borrow_mut();
-                    for (i, value) in items {
-                        if lm.contains(&i) {
-                            continue;
-                        }
-                        if let Some(value) = value {
-                            self.gc_retain_in_mode(l, mode, &value);
-                            if let Some(old) = lm.assoc.insert(i.key(), value) {
-                                if tracked {
-                                    released.push(old);
-                                }
-                            }
-                        }
-                        self.gc_retain_in_mode(l, mode, &i);
-                        lm.items.push(i);
+                        Value::List(o) => l.borrow_mut().retain_common(&o.borrow().items, rel),
+                        other => l.borrow_mut().retain_common(std::slice::from_ref(other), rel),
                     }
                 }
-                AssignOp::BitAndAssign => {
-                    let other_slice: Option<Vec<Value>> = match &r {
-                        Value::List(o) if Rc::ptr_eq(l, o) => None,
-                        Value::List(o) => Some(self.list_items_vec(o)),
-                        other => Some(vec![other.clone()]),
-                    };
-                    if let Some(other) = other_slice {
-                        let mut lm = l.borrow_mut();
-                        let mut i = 0;
-                        while i < lm.items.len() {
-                            if other.iter().any(|o| o.dm_eq(&lm.items[i])) {
-                                i += 1;
-                            } else {
-                                let old = lm.items.remove(i);
-                                if let Some(assoc) = lm.assoc.remove(&old.key()) {
-                                    if tracked && assoc.is_gc() {
-                                        released.push(assoc);
+                AssignOp::BitOrAssign | AssignOp::BitXorAssign => {
+                    let xor = op == AssignOp::BitXorAssign;
+                    let mut add: Vec<(Value, Option<Value>)> = Vec::new();
+                    match &r {
+                        Value::List(o) => {
+                            let contents = o.borrow().contents_of().is_some().then(|| self.list_items_vec(o));
+                            let mut shared = Vec::new();
+                            {
+                                let (original, o) = (l.borrow(), o.borrow());
+                                let items = contents.as_deref().unwrap_or(&o.items);
+                                for (item, missing) in items.iter().zip(original.missing_from(items)) {
+                                    if missing {
+                                        let value = (!o.assoc.is_empty() && !original.contains(item))
+                                            .then(|| o.assoc.get(&item.key()).cloned()).flatten();
+                                        add.push((item.clone(), value));
+                                    } else if xor {
+                                        shared.push(item.clone());
                                     }
                                 }
-                                if tracked && old.is_gc() {
-                                    released.push(old);
-                                }
+                            }
+                            if !shared.is_empty() {
+                                l.borrow_mut().remove_all_slice(&shared, tracked.then_some(&mut released));
                             }
                         }
-                    }
-                }
-                AssignOp::BitXorAssign => {
-                    let rhs_items: Vec<(Value, Option<Value>)> = match &r {
-                        Value::List(o) => {
-                            if o.borrow().contents_of().is_some() {
-                                self.list_items_vec(o).into_iter().map(|item| (item, None)).collect()
+                        other => {
+                            let known = if xor {
+                                l.borrow_mut().remove_first_collecting(other, tracked.then_some(&mut released))
                             } else {
-                                let o = o.borrow();
-                                if o.assoc.is_empty() {
-                                    o.items.iter().map(|item| (item.clone(), None)).collect()
-                                } else {
-                                    o.items.iter().map(|item| (item.clone(), o.assoc.get(&item.key()).cloned())).collect()
-                                }
-                            }
-                        }
-                        other => vec![(other.clone(), None)],
-                    };
-                    let mut to_add = Vec::new();
-                    let mut to_remove = Vec::new();
-                    {
-                        let original = l.borrow();
-                        for (item, assoc) in rhs_items {
-                            if original.contains(&item) {
-                                to_remove.push(item);
-                            } else {
-                                to_add.push((item, assoc));
+                                l.borrow().contains(other)
+                            };
+                            if !known {
+                                add.push((other.clone(), None));
                             }
                         }
                     }
                     let mut lm = l.borrow_mut();
-                    let rel = tracked.then_some(&mut released);
-                    lm.remove_all_slice(&to_remove, rel);
-                    for (item, assoc) in to_add {
+                    for (item, assoc) in add {
                         if lm.alist && lm.contains(&item) {
                             continue;
                         }
