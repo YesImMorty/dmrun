@@ -1,0 +1,51 @@
+// `#x` keeps the caller's spelling when the macro is called through other macros.
+#define STR(x) #x
+#define WRAP(x) x
+#define TWICE(x) WRAP(x)
+#define PAIR(x, y) x + "|" + y
+#define REST(x...) #x
+#define FORWARD(x) STR(x)
+#define PADDED(x) STR( x )
+#define SUFFIX(x) STR(x + 1)
+#define JOINED(x, y) STR(x y)
+#define QUOTED(x) FORWARD(#x)
+#define BOTH(x) WRAP(STR(x)) + STR(x)
+#define CONSTANT STR(a == 2)
+#define NUMBER 0x10
+#define CHECK(x) if(!(x)) world.log << "failed: " + #x
+#define CHECK_BOTH(x, why) CHECK(x)
+#define VALUE(x) list(x, #x)
+/proc/show(x)
+	world.log << "<[x]>"
+/world/New()
+	var/a = 1
+	show(STR( a  ==  2 ))
+	show(WRAP(STR(a == 2)))
+	show(WRAP( STR(  a   ==   2  ) ))
+	show(TWICE(STR( a == 2 )))
+	show(PAIR(STR(a == 2), STR( b + 1 )))
+	show(REST(a == 2,b ,  c))
+	show(WRAP(REST(a == 2,b ,  c)))
+	show(FORWARD( a  ==  2 ))
+	show(PADDED(a == 2))
+	show(PADDED( a ))
+	show(SUFFIX(a == 2))
+	show(JOINED( a , b ))
+	show(QUOTED(a + b))
+	show(BOTH( a && b ))
+	show(WRAP(BOTH( a && b )))
+	show(WRAP(STR(WRAP(a == 2))))
+	show(FORWARD(WRAP(NUMBER + 1)))
+	show(CONSTANT)
+	show(WRAP(CONSTANT))
+	show(WRAP(STR(0x10 + 1.50)))
+	show(FORWARD(0x10 + 1.50 + 1e3))
+	show(FORWARD("a  b" + 'c d.dmi' + {"e f"} + @"g h"))
+	show(WRAP(STR("a [b + 1] c" + "[ q ]")))
+	show(FORWARD(a?.b + -1 - -2))
+	show(FORWARD(a/*c*/b /* d */ + 1))
+	show(FORWARD(new /obj ( ) in  view(1 , 2)))
+	WRAP(CHECK(a == 2))
+	CHECK_BOTH(a == 2 || a in list(3, 4), "why")
+	world.log << json_encode(WRAP(VALUE(a + 1)))
+	del world

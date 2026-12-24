@@ -95,9 +95,11 @@ impl Default for DefineMap {
 }
 
 fn clean_const_subst(subst: &[Token]) -> Arc<[Token]> {
+    // A call in the body may stringify its arguments, layout included.
+    let keep_layout = subst.contains(&Token::Punct(Punctuation::LParen));
     subst
         .iter()
-        .filter(|t| !is_horizontal_space(t))
+        .filter(|t| keep_layout || !is_horizontal_space(t))
         .map(|token| match token {
             Token::Punct(Punctuation::Newline) => Token::Punct(Punctuation::Semicolon),
             _ => token.clone(),
@@ -338,9 +340,12 @@ impl MacroHistory {
     }
 }
 
+/// A macro token with its source spelling when the token text differs from it.
+type MacroToken = (Token, Option<String>);
+
 enum Input<'ctx> {
     File { lexer: Lexer<'ctx>, path: PathBuf, key: PathBuf, id: FileId },
-    Expansion { tokens: VecDeque<Token>, location: Location },
+    Expansion { tokens: VecDeque<MacroToken>, location: Location },
     ConstExpansion { tokens: Arc<[Token]>, cursor: usize, location: Location },
 }
 
@@ -584,11 +589,7 @@ impl<'ctx> Preprocessor<'ctx> {
             match self.inputs.last_mut()? {
                 Input::File { lexer, .. } => {
                     if let Some(token) = lexer.next_token(ws, drop_docs) {
-                        let raw = if !capture || matches!(&token.token, Token::DocComment(_)) {
-                            None
-                        } else {
-                            Some(lexer.last_token_raw().into_owned())
-                        };
+                        let raw = if capture { own_spelling(&token.token, &lexer.last_token_raw()) } else { None };
                         if let Token::DocComment(comment) = &token.token {
                             if comment.kind == CommentKind::Block && comment.text.contains('\n') {
                                 let location = Location {
@@ -603,14 +604,19 @@ impl<'ctx> Preprocessor<'ctx> {
                     }
                 }
                 Input::Expansion { tokens, location } => {
-                    if let Some(token) = tokens.pop_front() {
-                        return Some((LocatedToken { location: *location, token }, None));
+                    while let Some((token, raw)) = tokens.pop_front() {
+                        if capture || !is_horizontal_space(&token) {
+                            return Some((LocatedToken { location: *location, token }, raw));
+                        }
                     }
                 }
                 Input::ConstExpansion { tokens, cursor, location } => {
-                    if *cursor < tokens.len() {
-                        let token = tokens[*cursor].clone();
+                    while let Some(token) = tokens.get(*cursor) {
                         *cursor += 1;
+                        if !capture && is_horizontal_space(token) {
+                            continue;
+                        }
+                        let token = token.clone();
                         return Some((LocatedToken { location: *location, token }, None));
                     }
                 }
@@ -632,8 +638,8 @@ impl<'ctx> Preprocessor<'ctx> {
         }
     }
 
-    fn next_input_with_raw(&mut self, capture: bool) -> Option<(LocatedToken, Option<String>)> {
-        self.next_input_inner(capture, capture)
+    fn next_input_with_raw(&mut self) -> Option<(LocatedToken, Option<String>)> {
+        self.next_input_inner(true, true)
     }
 
     fn next_input(&mut self) -> Option<LocatedToken> {
@@ -735,13 +741,12 @@ impl<'ctx> Preprocessor<'ctx> {
         matches!(tokens.next().map(|token| &token.token), Some(Token::Ident(name, _)) if name == "defined")
     }
 
-    fn expansion_tokens(mut tokens: VecDeque<Token>) -> VecDeque<Token> {
-        tokens.retain_mut(|token| {
+    fn expansion_tokens(mut tokens: VecDeque<MacroToken>) -> VecDeque<MacroToken> {
+        for (token, _) in &mut tokens {
             if *token == Token::Punct(Punctuation::Newline) {
                 *token = Token::Punct(Punctuation::Semicolon);
             }
-            !is_horizontal_space(token)
-        });
+        }
         tokens
     }
 
@@ -771,8 +776,7 @@ impl<'ctx> Preprocessor<'ctx> {
                 self.expansion_depth += 1;
                 None
             }
-            Define::Function { subst, .. } => {
-                let stringify = subst.contains(&Token::Punct(Punctuation::Hash));
+            Define::Function { .. } => {
                 // Whitespace separates a macro name from its parameters in
                 // a definition, but a call may have spaces before its '('.
                 let mut skipped = Vec::new();
@@ -789,7 +793,7 @@ impl<'ctx> Preprocessor<'ctx> {
                     return self.emit_or_push(location, Token::Ident(name, whitespace), inside_condition);
                 }
                 let mut saved = None;
-                let Some(arguments) = self.macro_arguments(location, stringify, &name, &mut saved) else { return None };
+                let Some(arguments) = self.macro_arguments(location, &name, &mut saved) else { return None };
                 let definition = saved.as_ref().unwrap_or_else(|| {
                     &self.defines.get(&name).expect("unchanged macro definition").1
                 });
@@ -805,10 +809,9 @@ impl<'ctx> Preprocessor<'ctx> {
     fn macro_arguments(
         &mut self,
         location: Location,
-        stringify: bool,
         name: &str,
         saved: &mut Option<Define>,
-    ) -> Option<Vec<Vec<(Token, Option<String>)>>> {
+    ) -> Option<Vec<Vec<MacroToken>>> {
         let mut arguments = Vec::new();
         let mut current = Vec::new();
         let mut parens = 0usize;
@@ -816,7 +819,7 @@ impl<'ctx> Preprocessor<'ctx> {
         let mut braces = 0usize;
         let mut last_location = location;
         loop {
-            let Some((token, raw)) = self.next_input_with_raw(stringify) else {
+            let Some((token, raw)) = self.next_input_with_raw() else {
                 self.report(location, "unexpected EOF in macro argument list");
                 return None;
             };
@@ -864,9 +867,9 @@ impl<'ctx> Preprocessor<'ctx> {
         params: &[String],
         subst: &[Token],
         variadic: bool,
-        mut arguments: Vec<Vec<(Token, Option<String>)>>,
+        mut arguments: Vec<Vec<MacroToken>>,
         location: Location,
-    ) -> Option<VecDeque<Token>> {
+    ) -> Option<VecDeque<MacroToken>> {
         if params.is_empty() && !variadic && arguments.len() == 1
             && arguments[0].iter().all(|(t, _)| is_horizontal_space(t))
         {
@@ -889,6 +892,11 @@ impl<'ctx> Preprocessor<'ctx> {
         if arguments.len() != params.len() {
             self.report(location, format!("wrong number of arguments to macro call: expected {}, got {}", params.len(), arguments.len()));
             return None;
+        }
+
+        for argument in &mut arguments {
+            let leading = argument.iter().take_while(|(t, _)| is_horizontal_space(t)).count();
+            argument.drain(..leading);
         }
 
         let parameter = |name: &str| {
@@ -916,16 +924,17 @@ impl<'ctx> Preprocessor<'ctx> {
                         return None;
                     };
                     let text = stringify_argument(&arguments[argument_index]);
-                    result.push_back(Token::String(StrLit::Raw(text.into_boxed_str())));
+                    let spelling = format!("\"{text}\"");
+                    result.push_back((Token::String(StrLit::Raw(text.into_boxed_str())), Some(spelling)));
                     last_was_empty_param = false;
                     index = next + 1;
                 }
                 Token::Punct(Punctuation::TokenRepeat) => {
-                    while result.back().is_some_and(is_horizontal_space) {
+                    while result.back().is_some_and(|(t, _)| is_horizontal_space(t)) {
                         result.pop_back();
                     }
                     let count = match result.pop_back() {
-                        Some(Token::Int(n)) => n.max(1).min(1024) as usize,
+                        Some((Token::Int(n), _)) => n.max(1).min(1024) as usize,
                         other => {
                             self.report(location, "macro repeat operator ### must be preceded by an integer");
                             if let Some(tok) = other {
@@ -944,14 +953,14 @@ impl<'ctx> Preprocessor<'ctx> {
                         self.report(location, "macro repeat operator ### has no right operand");
                         break;
                     }
-                    let repeated: Vec<Token> = match &subst[index] {
+                    let repeated: Vec<MacroToken> = match &subst[index] {
                         Token::Ident(name, _) if parameter(name).is_some() => {
                             let arg = &arguments[parameter(name).unwrap()];
                             let start = arg.iter().position(|(t, _)| !is_horizontal_space(t)).unwrap_or(arg.len());
                             let end = arg.iter().rposition(|(t, _)| !is_horizontal_space(t)).map_or(start, |i| i + 1);
-                            arg[start..end].iter().map(|(t, _)| t.clone()).collect()
+                            arg[start..end].to_vec()
                         }
-                        token => vec![token.clone()],
+                        token => vec![(token.clone(), None)],
                     };
                     for _ in 0..count {
                         result.extend(repeated.iter().cloned());
@@ -971,24 +980,24 @@ impl<'ctx> Preprocessor<'ctx> {
                         _ => None,
                     };
                     let is_variadic_rhs = variadic_param_index.is_some() && right_param == variadic_param_index;
-                    let mut right: VecDeque<Token> = match right_param {
-                        Some(idx) => arguments[idx].iter().map(|(t, _)| t.clone()).collect(),
-                        None => VecDeque::from([subst[index].clone()]),
+                    let mut right: VecDeque<MacroToken> = match right_param {
+                        Some(idx) => arguments[idx].iter().cloned().collect(),
+                        None => VecDeque::from([(subst[index].clone(), None)]),
                     };
-                    while right.front().is_some_and(is_horizontal_space) {
+                    while right.front().is_some_and(|(t, _)| is_horizontal_space(t)) {
                         right.pop_front();
                     }
-                    while right.back().is_some_and(is_horizontal_space) {
+                    while right.back().is_some_and(|(t, _)| is_horizontal_space(t)) {
                         right.pop_back();
                     }
                     if is_variadic_rhs && right.is_empty() {
                         // BYOND/GCC variadic ##: if the variadic argument is empty,
                         // elide an immediately preceding comma (and intervening spaces).
                         let mut trailing_spaces = Vec::new();
-                        while result.back().is_some_and(is_horizontal_space) {
+                        while result.back().is_some_and(|(t, _)| is_horizontal_space(t)) {
                             trailing_spaces.push(result.pop_back().unwrap());
                         }
-                        if result.back() == Some(&Token::Punct(Punctuation::Comma)) {
+                        if result.back().is_some_and(|(t, _)| *t == Token::Punct(Punctuation::Comma)) {
                             result.pop_back();
                         } else {
                             for sp in trailing_spaces.into_iter().rev() {
@@ -1002,15 +1011,15 @@ impl<'ctx> Preprocessor<'ctx> {
                     let left = if last_was_empty_param {
                         None
                     } else {
-                        while result.back().is_some_and(is_horizontal_space) {
+                        while result.back().is_some_and(|(t, _)| is_horizontal_space(t)) {
                             result.pop_back();
                         }
                         result.pop_back()
                     };
                     match (left, right.front()) {
                         (Some(left), Some(first)) => {
-                            if let Some(pasted) = paste_tokens(&left, first) {
-                                result.push_back(pasted);
+                            if let Some(pasted) = paste_tokens(&left.0, &first.0) {
+                                result.push_back((pasted, None));
                                 right.pop_front();
                             } else {
                                 result.push_back(left);
@@ -1034,7 +1043,7 @@ impl<'ctx> Preprocessor<'ctx> {
                 Token::Ident(name, _) if parameter(name).is_some() => {
                     let arg = &arguments[parameter(name).unwrap()];
                     let has_non_space = arg.iter().any(|(t, _)| !is_horizontal_space(t));
-                    result.extend(arg.iter().map(|(t, _)| t.clone()));
+                    result.extend(arg.iter().cloned());
                     last_was_empty_param = !has_non_space;
                     index += 1;
                 }
@@ -1042,7 +1051,7 @@ impl<'ctx> Preprocessor<'ctx> {
                     if !is_horizontal_space(token) {
                         last_was_empty_param = false;
                     }
-                    result.push_back(token.clone());
+                    result.push_back((token.clone(), None));
                     index += 1;
                 }
             }
@@ -1702,6 +1711,16 @@ fn identity_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_owned())
 }
 
+fn own_spelling(token: &Token, raw: &str) -> Option<String> {
+    let plain = match token {
+        Token::Ident(name, _) => name.as_str() == raw,
+        Token::Punct(punctuation) => punctuation.as_str() == raw,
+        Token::DocComment(_) => true,
+        _ => false,
+    };
+    (!plain).then(|| raw.to_owned())
+}
+
 fn is_horizontal_space(token: &Token) -> bool {
     matches!(token, Token::DocComment(_) | Token::Punct(Punctuation::Space | Punctuation::Tab))
 }
@@ -1722,21 +1741,11 @@ fn string_contents(token: &Token) -> Option<&str> {
     }
 }
 
-fn stringify_argument(tokens: &[(Token, Option<String>)]) -> String {
-    let is_trim = |token: &Token| {
-        matches!(
-            token,
-            Token::DocComment(_)
-                | Token::Punct(Punctuation::Space | Punctuation::Tab | Punctuation::Newline)
-        )
-    };
-    let start = tokens.iter().position(|(t, _)| !is_trim(t)).unwrap_or(tokens.len());
-    let end = tokens.iter().rposition(|(t, _)| !is_trim(t)).map_or(start, |i| i + 1);
+fn stringify_argument(tokens: &[MacroToken]) -> String {
     let mut text = String::new();
-    for (token, raw) in &tokens[start..end] {
+    for (token, raw) in tokens {
         match token {
             Token::DocComment(_) => {}
-            Token::Punct(Punctuation::Newline) => text.push(' '),
             _ => {
                 if let Some(raw) = raw {
                     text.push_str(raw);
