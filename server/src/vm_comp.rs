@@ -469,6 +469,9 @@ impl<'a> CompProc<'a> {
             }
             if crate::vm_exec::is_plain_writable_field_sym(sym) && sym != self.vm.sym_anchored {
                 flags |= FIELD_IC_PLAIN_WRITE;
+                if crate::interp::converts_on_write(sym) {
+                    flags |= FIELD_IC_CONVERTS;
+                }
             }
         }
         self.field_ics.push(FieldIC::new(sym, flags));
