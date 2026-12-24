@@ -309,6 +309,32 @@ var/const/good_cont = 2
 }
 
 #[test]
+fn a_parameter_name_may_be_a_member_a_call_or_a_list_of_types() {
+    let (ctx, tree, _, _) = compile_files("parameter_forms", &[("main.dme", r#"
+/proc/member(src:ckey, mob.target, mob/M.act(src, 2), c = 4)
+	return target
+/proc/types(a, deny[/turf, /area], size[3], w = "map")
+	return deny
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let parameters = |name: &str| -> Vec<_> {
+        let proc = tree.root().get_proc(name).unwrap();
+        proc.parameters.iter().map(|p| (p.name.to_string(), p.var_type.type_path.join("/"), p.default.is_some())).collect()
+    };
+    let expected = |list: [(&str, &str, bool); 4]| list.map(|(name, path, default)| (name.to_owned(), path.to_owned(), default)).to_vec();
+    assert_eq!(parameters("member"), expected([("ckey", "src", false), ("target", "mob", false), ("act", "mob/M", false), ("c", "", true)]));
+    assert_eq!(parameters("types"), expected([("a", "", false), ("deny", "list", false), ("size", "list", false), ("w", "", true)]));
+
+    for bad in [
+        "/proc/f(a.b)\n\treturn b", "/proc/f(a: b)\n\treturn 1", "/proc/f(a .b)\n\treturn 1", "/proc/f(a?.b)\n\treturn 1",
+        "/proc/f(M.act(other))\n\treturn 1", "/proc/f(M.act(src) as mob)\n\treturn 1", "/proc/f(L[/turf, /area] = 5)\n\treturn 1", "/proc/f(L[3]a)\n\treturn 1",
+    ] {
+        let (ctx, _, _, _) = compile_files("parameter_forms_bad", &[("main.dme", bad)]);
+        assert_ne!(error_count(&ctx), 0, "accepted {bad:?}");
+    }
+}
+
+#[test]
 fn pow_is_left_associative_and_operators_parse_cleanly() {
     let (ctx, tree, _, _) = compile_files("pow_and_ops", &[
         ("main.dme", r#"

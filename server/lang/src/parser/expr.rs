@@ -192,7 +192,12 @@ impl Parser<'_> {
                         }
                     }
                     _ if self.at_punct(Punctuation::LParen) => Term::Call(name, self.parse_arguments()),
-                    _ => Term::Ident(name),
+                    _ => {
+                        if let Some((_, path)) = self.member_parameters.iter().find(|(parameter, _)| *parameter == name) {
+                            self.member_parameter_uses.push((path.clone(), location));
+                        }
+                        Term::Ident(name)
+                    }
                 }
             }
             Token::Punct(Punctuation::LParen) => {
