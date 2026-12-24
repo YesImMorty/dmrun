@@ -145,6 +145,7 @@ impl Vm {
             in_error_handler: false,
             slow_mark: (std::time::Instant::now(), 0),
             yielders: Vec::new(),
+            due_again: Default::default(),
             tasks: Vec::new(),
             spare_stacks: Vec::new(),
             task_seq: 0,

@@ -2548,6 +2548,8 @@ pub struct Vm {
     in_error_handler: bool,
     slow_mark: (std::time::Instant, u64),
     pub(crate) yielders: Vec<crate::tasks::YieldCtx>,
+    /// A DM timer without a delay was queued, it runs in the same tick.
+    pub(crate) due_again: std::cell::Cell<bool>,
     pub tasks: Vec<crate::tasks::Task>,
     pub(crate) spare_stacks: Vec<corosensei::stack::DefaultStack>,
     pub(crate) task_seq: u64,

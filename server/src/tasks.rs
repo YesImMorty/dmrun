@@ -249,6 +249,8 @@ impl Drop for SchedulerScratchGuard {
 // Nested asynchronous DM calls commonly finish in the same input turn. Keep
 // a small number of unwound mappings so their committed pages can be reused.
 const SPARE_STACK_LIMIT: usize = 64;
+/// BYOND has no limit here and hangs on an endless `sleep(0)` loop
+const MAX_EXTRA_PASSES: usize = 256;
 
 #[inline(never)]
 fn park(vm: &mut Vm, y: *const Yielder<TaskTurn, TaskDelay>, delay: TaskDelay) -> TaskTurn {
@@ -467,6 +469,8 @@ impl Vm {
         if deciseconds > 0.0 {
             TaskDelay::Ticks(((deciseconds / self.tick_lag()).floor() as u64).max(1))
         } else {
+            // Host polling sleeps skip this and wait for the next tick.
+            self.due_again.set(true);
             TaskDelay::Deciseconds(deciseconds)
         }
     }
@@ -632,6 +636,20 @@ impl Vm {
 
     /// Return false if the last runnable turn still needs another host slice.
     pub fn run_scheduler(&mut self) -> bool {
+        self.due_again.set(false);
+        let mut finished = self.run_due_work();
+        for _ in 0..MAX_EXTRA_PASSES {
+            if !finished || !self.due_again.replace(false) || self.tick_start.elapsed() >= self.scheduler_slice_budget() {
+                break;
+            }
+            let sample = std::mem::take(&mut self.caches.timer_sample);
+            finished = self.run_due_work();
+            self.caches.timer_sample = sample;
+        }
+        finished
+    }
+
+    fn run_due_work(&mut self) -> bool {
         self.caches.timer_sample = TimerSample::default();
         let track_slow = crate::flight_recorder::enabled();
         if let Some(logical_start) = self.tasks.first().and_then(|t| t.interrupted_tick) {
@@ -883,13 +901,54 @@ mod tests {
         vm.time = 5.0;
         vm.tick_start = Instant::now();
         vm.run_scheduler();
-        assert_eq!(order.borrow().as_slice(), &[1, 2]);
+        assert_eq!(order.borrow().as_slice(), &[1, 2, 3]);
         assert_eq!(vm.caches.timer_sample.ready, 2);
         assert_eq!(vm.caches.timer_sample.late_ds, 4.0);
         vm.tick_start = Instant::now();
         vm.run_scheduler();
-        assert_eq!(order.borrow().as_slice(), &[1, 2, 3]);
         assert_eq!(vm.caches.timer_sample.late_ds, 0.0);
+    }
+
+    #[test]
+    fn endless_zero_sleeps_share_the_tick_and_host_polling_waits_for_the_next() {
+        let mut vm = test_vm();
+        vm.set_fast_init_tick_budget_scale(100.0);
+        let counts = Rc::new(Cell::new([0usize; 3]));
+        let bump = |i: usize| {
+            let counts = counts.clone();
+            move || {
+                let mut c = counts.get();
+                c[i] += 1;
+                counts.set(c);
+            }
+        };
+        let poll = bump(2);
+        vm.top_level(move |vm| loop {
+            vm.sleep_task(0.0);
+            poll();
+        });
+        vm.tick_start = Instant::now();
+        assert!(vm.run_scheduler() && vm.run_scheduler());
+        assert_eq!(counts.get(), [0, 0, 2]);
+
+        let (endless, timer) = (bump(0), bump(1));
+        vm.top_level(move |vm| loop {
+            vm.global_sleep("sleep", &[Value::Num(0.0)])?;
+            endless();
+        });
+        vm.top_level(move |vm| loop {
+            vm.sleep_task(1.0);
+            timer();
+        });
+        for tick in 1..=3 {
+            vm.time += 1.0;
+            vm.tick_start = Instant::now();
+            assert!(vm.run_scheduler());
+            assert_eq!(counts.get()[..2], [tick * (MAX_EXTRA_PASSES + 1), tick]);
+        }
+        vm.tick_start = Instant::now() - std::time::Duration::from_secs(100);
+        assert!(vm.run_scheduler());
+        assert_eq!(counts.get()[0], 3 * (MAX_EXTRA_PASSES + 1) + 1);
     }
 
     #[test]
