@@ -9,6 +9,7 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_block(&mut self) -> Block {
+        self.skip_block_mark();
         if !self.consume_punct(Punctuation::LBrace) {
             return self.parse_inline_block();
         }
@@ -32,6 +33,23 @@ impl Parser<'_> {
         }
         self.inside_if_body = inside_if_body;
         statements.into_boxed_slice()
+    }
+
+    /// A `.` or `:` between `if (x)` and its block means nothing.
+    fn skip_block_mark(&mut self) {
+        let mark = self.current();
+        let next = self.next_token();
+        let ends = matches!(next, Token::Eof | Token::Punct(Punctuation::LBrace | Punctuation::RBrace | Punctuation::Semicolon));
+        let starts_statement = matches!(next, Token::Punct(Punctuation::Dot))
+            || matches!(next, Token::Ident(name, _) if !matches!(name.as_str(), "var" | "if" | "for" | "while" | "do" | "switch" | "try"));
+        let skip = match mark.token {
+            Token::Punct(Punctuation::Dot) => ends || starts_statement,
+            // A colon touching a name makes a path or a label
+            Token::Punct(Punctuation::Colon | Punctuation::CloseColon) => ends || starts_statement
+                && self.tokens.get(self.pos + 1).is_some_and(|t| t.location.column > mark.location.column + 1),
+            _ => false,
+        };
+        if skip { self.advance(); }
     }
 
     pub(super) fn parse_inline_block(&mut self) -> Block {
@@ -477,6 +495,7 @@ impl Parser<'_> {
             return self.parse_c_switch(switch_location);
         }
         let input = Box::new(self.parse_parenthesized_expression());
+        self.skip_block_mark();
         self.expect_punct(Punctuation::LBrace, "`{` after switch input");
         let mut cases = Vec::new();
         let mut default = None;
