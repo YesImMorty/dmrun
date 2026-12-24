@@ -1315,7 +1315,7 @@ impl<'ctx> Lexer<'ctx> {
         let saved_directive = self.directive;
         let mut target = None;
         match self.peek() {
-            Some(b'*') => {
+            Some(b'*') if !self.input.remaining().starts_with(b"*/") => {
                 self.next_byte();
                 target = Some(DocTarget::FollowingItem);
             }
@@ -1730,6 +1730,20 @@ mod tests {
         assert!(matches!(tokens[6].token, Token::Float(n) if n.is_nan()));
         assert_eq!(tokens[7].token, Token::Int(171));
         assert_eq!((tokens[8].location.line, tokens[8].location.column), (3, 1));
+        assert!(ctx.errors().is_empty());
+    }
+
+    #[test]
+    fn empty_block_comment_ends_at_its_own_closer() {
+        let ctx = Context::default();
+        let file = ctx.register_file(Path::new("comments.dm"));
+        let texts: Vec<_> = Lexer::new(&ctx, file, &b"1/**/2/***/3/****/4/*!*/5/*a/**/b*/6"[..])
+            .map(|t| match t.token {
+                Token::DocComment(c) => c.text.to_string(),
+                token => token.to_string(),
+            })
+            .collect();
+        assert_eq!(texts, ["1", "", "2", "", "3", "*", "4", "", "5", "a/**/b", "6", "\n"]);
         assert!(ctx.errors().is_empty());
     }
 
