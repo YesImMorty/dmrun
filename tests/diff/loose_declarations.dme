@@ -1,0 +1,72 @@
+// A line break separates a pick() weight, a slash may precede a proc block, and a stray ..() between members does nothing.
+#define V 7
+/datum/parent/New()
+	world.log << "parent"
+/datum/parent/G
+	New()
+	..()
+	Del()
+		return ..()
+	proc/L(x)
+		. = 0
+		if(x)
+			. = 1
+		else ..()
+	else ..()
+	proc/
+		G()
+			return 2
+	verb/
+		H()
+			return 3
+proc/
+	Check(a)
+		return a + 1
+	Next()
+		return "next"
+..()
+/datum/holder
+	var/a = 1
+/proc/two(a,
+		b)
+	return "[a] [b]"
+/proc/lines(x)
+	. = list()
+	. += pick(
+		prob(100)
+			1,
+		prob(0)
+			2,
+		prob(0)
+			3)
+	. += pick(prob(100)
+		-x, 0;2)
+	. += pick(prob(100)
+			/obj, 0;2)
+	. += pick(100 // weight
+			"a[x]", 0
+		"b", 0
+"c")
+	. += pick(prob(
+			100)
+			two(1,
+				2), 0;2)
+	. += pick(prob(100)
+
+			pick(prob(100)
+				V, 0;4), 0;2)
+	. += pick(100;x + 1, 0;2,
+		0;3)
+	. += pick(x ? "yes" :
+		"no", 0;2)
+	. += pick(prob(100) \
+		+ 1; 5, 0;2)
+	. += pick("same",
+		"same", "same")
+/world/New()
+	var/datum/parent/G/G = new
+	world.log << "[G.L(1)] [G.L(0)] [G.G()] [G:H()]"
+	world.log << "[Check(1)] [Next()] [length(typesof(/datum/parent))]"
+	for(var/x in lines(3))
+		world.log << x
+	del world

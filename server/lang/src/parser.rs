@@ -125,10 +125,11 @@ impl TokenWindow<'_> {
     }
 
     fn retire(&mut self, pos: usize) {
-        let drop_count = pos - self.start;
+        // The token before `pos` stays, a check may look back at it.
+        let drop_count = pos.saturating_sub(self.start + 1);
         if drop_count >= 1024 {
             self.buffer.drain(..drop_count);
-            self.start = pos;
+            self.start += drop_count;
         }
     }
 }
@@ -414,6 +415,10 @@ impl<'ctx> Parser<'ctx> {
                 return;
             }
             let mut path = self.parse_decl_path();
+            if path.first == Some(PathOp::Slash) && path.segments.is_empty() && self.consume_punct(Punctuation::LBrace) {
+                self.parse_declarations(current_type, true, Some(kind));
+                return;
+            }
             self.finish_operator_name(&mut path);
             for part in &path.segments { self.tree.enter_declaration(Some(part)); }
             let flags = if path.segments.first().map(Ident2::as_str) == Some("final") && path.segments.len() > 1 {
@@ -437,6 +442,7 @@ impl<'ctx> Parser<'ctx> {
             if path.first.is_some() && matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
                 return;
             }
+            if self.skip_stray_parent_call() { return; }
             self.error("expected a type, var, or proc declaration");
             self.synchronize_declaration();
             return;
@@ -513,6 +519,20 @@ impl<'ctx> Parser<'ctx> {
         if self.consume_punct(Punctuation::LBrace) {
             self.parse_declarations(&full_path, true, None);
         }
+    }
+
+    /// A lone `..()` next to the members of a type does nothing.
+    fn skip_stray_parent_call(&mut self) -> bool {
+        self.tokens.ensure(self.pos + 3);
+        let at = |offset: usize| self.tokens.get(self.pos + offset).map(|t| &t.token);
+        let ends = |token: Option<&Token>| matches!(token, None | Some(Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)));
+        let before = self.pos.checked_sub(1).and_then(|pos| self.tokens.get(pos)).map(|t| &t.token);
+        let starts = ends(before) || matches!(before, Some(Token::Punct(Punctuation::LBrace)))
+            || matches!(before, Some(Token::Ident(name, _)) if name == "else");
+        let call = [Punctuation::Super, Punctuation::LParen, Punctuation::RParen];
+        let stray = starts && ends(at(3)) && (0..3).all(|i| matches!(at(i), Some(Token::Punct(punct)) if *punct == call[i]));
+        if stray { self.pos += 3; self.tokens.ensure(self.pos + 2); }
+        stray
     }
 
     fn parse_proc_tail(&mut self, owner: &str, name: &str, kind: Option<ProcDeclKind>, flags: Option<ProcFlags>, location: Location) {
