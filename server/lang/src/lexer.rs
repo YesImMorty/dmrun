@@ -465,6 +465,8 @@ pub enum Token {
     DocComment(DocComment),
     /// In-band syntax pragma transition emitted by `Preprocessor` for `Parser`.
     Pragma(crate::SyntaxState),
+    /// A directive took the end of this line, so only a new indentation ends the statement.
+    LineJoin,
 }
 
 // Lexer tokens in a directive journal are independent of the compiled
@@ -578,7 +580,7 @@ impl fmt::Display for Token {
             Self::Int(value) => FormatFloat(*value as f32).fmt(f),
             Self::Float(value) => FormatFloat(*value).fmt(f),
             Self::DocComment(comment) => comment.fmt(f),
-            Self::Pragma(_) => Ok(()),
+            Self::Pragma(_) | Self::LineJoin => Ok(()),
         }
     }
 }
@@ -1612,18 +1614,16 @@ impl<'ctx> Lexer<'ctx> {
         })
     }
 
-    /// Advance over inactive source to the next line end or leading `#`.
+    /// Advance over inactive source to the next line end or `#`.
     /// The text need not be valid DM, but quotes still hide comment openers.
     fn skip_inactive(&mut self) {
-        let mut line_start = true;
         while let Some(byte) = self.peek() {
-            if byte == b'\n' || (byte == b'#' && line_start) {
+            if matches!(byte, b'\n' | b'#') {
                 return;
             }
             self.next_byte();
             let start = self.location();
             match (byte, self.peek()) {
-                (b' ' | b'\t' | b'\r', _) => continue,
                 (b'/', Some(b'/')) => {
                     self.next_byte();
                     self.skip_line_comment(true);
@@ -1631,8 +1631,6 @@ impl<'ctx> Lexer<'ctx> {
                 (b'/', Some(b'*')) => {
                     self.next_byte();
                     self.skip_block_comment(start, true);
-                    line_start |= self.location().line > start.line;
-                    continue;
                 }
                 (b'"' | b'\'', _) => self.skip_inactive_quote(byte, true),
                 (b'{', Some(b'"')) => {
@@ -1650,7 +1648,6 @@ impl<'ctx> Lexer<'ctx> {
                 }
                 _ => {}
             }
-            line_start = self.location().line > start.line;
         }
     }
 

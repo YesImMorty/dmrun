@@ -629,6 +629,10 @@ impl<'ctx> Preprocessor<'ctx> {
         DMError::new(location, message).register(self.context);
     }
 
+    fn warn(&self, location: Location, message: &str) {
+        DMError::new(location, message).set_severity(Severity::Warning).register(self.context);
+    }
+
     fn active(&self) -> bool {
         self.conditionals.last().is_none_or(|c| c.active)
     }
@@ -650,8 +654,8 @@ impl<'ctx> Preprocessor<'ctx> {
         }
     }
 
-    fn process(&mut self, token: Token, location: Location, inside_condition: bool, line_start: bool) -> Option<LocatedToken> {
-        let directive = matches!(token, Token::Punct(Punctuation::Hash)) && !inside_condition && line_start;
+    fn process(&mut self, token: Token, location: Location, inside_condition: bool) -> Option<LocatedToken> {
+        let directive = matches!(token, Token::Punct(Punctuation::Hash)) && !inside_condition;
         if !self.active() && !inside_condition && !directive {
             return None;
         }
@@ -1032,7 +1036,12 @@ impl<'ctx> Preprocessor<'ctx> {
             next = self.next_input();
         }
         let directive = match next {
-            Some(LocatedToken { token: Token::Ident(name, _), .. }) => name,
+            Some(LocatedToken { token: Token::Ident(name, _), .. }) => match name.as_str() {
+                // `#elseif` ignores its condition.
+                other if other.starts_with("else") => "else".into(),
+                other if other.starts_with("endif") => "endif".into(),
+                _ => name,
+            },
             Some(LocatedToken { token: Token::Punct(Punctuation::Newline), .. }) => {
                 self.report(hash_location, "expected a directive name after #");
                 self.push_token(hash_location, Token::Punct(Punctuation::Newline));
@@ -1093,31 +1102,30 @@ impl<'ctx> Preprocessor<'ctx> {
                 if self.conditionals.is_empty() {
                     self.report(hash_location, "unmatched #elif");
                     self.line_tokens().for_each(drop);
-                } else if self.conditionals.last().is_some_and(|conditional| conditional.saw_else) {
-                    self.report(hash_location, "#elif after #else");
-                    self.line_tokens().for_each(drop);
                 } else {
-                    let parent = self.parent_active();
-                    let already_taken = self.conditionals.last().is_some_and(|conditional| conditional.taken);
-                    let condition = if parent && !already_taken {
+                    if self.conditionals.last().is_some_and(|conditional| conditional.saw_else) {
+                        self.warn(hash_location, "#elif after #else");
+                    }
+                    let taken = self.conditionals.last().is_some_and(|conditional| conditional.taken);
+                    let active = if self.parent_active() && !taken {
                         self.evaluate_condition(hash_location)
                     } else {
                         self.line_tokens().for_each(drop);
                         false
                     };
-                    if let Some(conditional) = self.conditionals.last_mut() {
-                        conditional.active = parent && !already_taken && condition;
-                        conditional.taken |= condition;
-                    }
+                    let conditional = self.conditionals.last_mut().unwrap();
+                    conditional.active = active;
+                    conditional.taken |= active;
                 }
             }
             "else" => {
-                self.expect_empty_line();
+                self.line_tokens().for_each(drop);
                 if self.conditionals.is_empty() {
                     self.report(hash_location, "unmatched #else");
-                } else if self.conditionals.last().is_some_and(|conditional| conditional.saw_else) {
-                    self.report(hash_location, "duplicate #else");
                 } else {
+                    if self.conditionals.last().is_some_and(|conditional| conditional.saw_else) {
+                        self.warn(hash_location, "duplicate #else");
+                    }
                     let parent = self.parent_active();
                     let conditional = self.conditionals.last_mut().unwrap();
                     conditional.saw_else = true;
@@ -1126,7 +1134,7 @@ impl<'ctx> Preprocessor<'ctx> {
                 }
             }
             "endif" => {
-                self.expect_empty_line();
+                self.line_tokens().for_each(drop);
                 if self.conditionals.pop().is_none() {
                     self.report(hash_location, "unmatched #endif");
                 }
@@ -1150,13 +1158,6 @@ impl<'ctx> Preprocessor<'ctx> {
             }
         }
         self.push_token(hash_location, Token::Punct(Punctuation::Newline));
-    }
-
-    fn expect_empty_line(&mut self) {
-        let line = self.read_line();
-        if line.iter().any(|token| !token.token.is_whitespace()) {
-            self.report(line.first().map_or(self.last_input_loc, |token| token.location), "unexpected tokens after directive");
-        }
     }
 
     fn include(&mut self, location: Location) {
@@ -1565,7 +1566,7 @@ impl<'ctx> Preprocessor<'ctx> {
             self.last_input_loc = token.location;
             // BYOND skips every semicolon in a condition.
             if token.token != Token::Punct(Punctuation::Semicolon) {
-                self.process(token.token, token.location, true, false);
+                self.process(token.token, token.location, true);
             }
         }
         self.evaluating_condition = prev;
@@ -1648,30 +1649,34 @@ impl Iterator for Preprocessor<'_> {
                 return None;
             }
             let Some(token) = self.next_input() else {
+                // BYOND only minds the code that is still being skipped.
+                let severity = if self.active() { Severity::Warning } else { Severity::Error };
                 while let Some(conditional) = self.conditionals.pop() {
-                    self.report(conditional.location, "unterminated #if/#ifdef");
+                    DMError::new(conditional.location, "unterminated #if/#ifdef").set_severity(severity).register(self.context);
                 }
                 self.finished = true;
                 return None;
             };
-            // A continuation suppresses the layout newline, but a directive
-            // on the following physical line still controls compilation.
             // Object-like macros can themselves expand to a directive.
             let expanded_hash = matches!(self.inputs.last(), Some(Input::Expansion { .. } | Input::ConstExpansion { .. }))
                 && matches!(token.token, Token::Punct(Punctuation::Hash));
-            let line_start = self.line_start || expanded_hash
-                || (token.location.file == self.last_input_loc.file && token.location.line > self.last_input_loc.line);
+            let line_start = self.line_start || expanded_hash;
             self.last_input_loc = token.location;
-            let directive = line_start && matches!(token.token, Token::Punct(Punctuation::Hash));
+            let directive = matches!(token.token, Token::Punct(Punctuation::Hash));
             self.line_start = match token.token {
                 Token::DocComment(_) if line_start => true,
                 Token::Punct(Punctuation::Newline) => true,
                 Token::Punct(Punctuation::Space | Punctuation::Tab) if line_start => true,
                 _ => false,
             };
-            let emitted = self.process(token.token, token.location, false, line_start);
+            let emitted = self.process(token.token, token.location, false);
             if directive {
                 self.line_start = true;
+                if !line_start {
+                    if let Some(end) = self.output.back_mut() {
+                        end.token = Token::LineJoin;
+                    }
+                }
             }
             if let Some(tok) = emitted {
                 return Some(tok);

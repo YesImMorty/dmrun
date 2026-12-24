@@ -1,0 +1,59 @@
+// A directive may follow code on its line, takes the rest of the line, and only a new indentation then ends the statement.
+#if 1
+/proc/first()
+	return "first" #endif
+/proc/second()
+	return "second" // don't #if 0
+#if 0
+/proc/second() return "dead #endif"
+	dead text isn't "code #endif
+	nested #ifdef NOSUCH
+	#endif
+	/* #endif
+	*/ x = 1; #else
+/proc/third()
+	return "third"
+#endif this name is ignored; "so is this"
+/world/New()
+	world.log << "[first()] [second()] [third()]"
+	var/x = 1 + #if 1
+	2
+#endif
+	world.log << x
+	var/y = 1 \
+#if 1
+	+ 10
+#else
+	+ 20
+#endif
+	world.log << y
+	if(x) #ifndef NOSUCH
+		world.log << "inside"
+	#endif
+	world.log << "after"; #define LATE 5
+	world.log << LATE; #undef LATE
+	var/list/L = list(1 #if 0
+		, 2 #else
+		, 3, 4 #endif
+		)
+	world.log << "[L.len] [L[2]]"
+#if 1
+	world.log << "taken"
+#elif NOSUCH(
+	world.log << "not evaluated"
+#endif
+#if 0
+#else if 0
+	world.log << "else ignores its condition"
+#endif
+#if 0
+#elseif 0
+	world.log << "so does elseif"
+#else
+	world.log << "second else"
+#elif 1
+	world.log << "late elif"
+#endif
+#if 1
+	world.log << "open"
+	del world
