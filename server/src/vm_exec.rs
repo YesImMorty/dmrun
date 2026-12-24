@@ -2859,10 +2859,9 @@ impl Vm {
                     Op::DelSrc => {
                         let v = stack.pop().unwrap();
                         if let Value::Ref(id) = self.live(v) {
-                            let placed_turf = self.is_placed_turf(id);
                             let usr = f.usr.clone();
                             vtry!(self.delete_with_usr(id, usr));
-                            if placed_turf || self.frame_src_deleted(f) { break 'step Ok(true); }
+                            break 'step Ok(true);
                         }
                     }
                     Op::Crash(has_msg) => {

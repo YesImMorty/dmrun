@@ -1828,16 +1828,13 @@ fn handle_vv_delete(vm: &mut Vm, id: u32) -> MappingReply {
     }
 
     let xyz = vm.coords(oid);
-    if let Some(Err(err)) = vm.run_task(move |vm| vm.delete(oid).map(|()| Value::Null)) {
-        if vm.obj(oid).is_some() {
-            return (
-                400,
-                json!({
-                    "ok": false,
-                    "error": format!("delete #{id} failed in Del(): {}", err.msg),
-                }),
-            );
-        }
+    let result = vm.run_task(move |vm| vm.delete(oid).map(|()| Value::Null));
+    if result.is_some() && vm.obj(oid).is_some() {
+        let reason = match result {
+            Some(Err(err)) => format!("delete #{id} failed in Del(): {}", err.msg),
+            _ => format!("#{id} is still there after its Del()"),
+        };
+        return (400, json!({ "ok": false, "error": reason }));
     }
     mark_tile_dirty(vm, xyz, true);
 
@@ -3441,6 +3438,9 @@ mod tests {
 /mob/dead/observer
     name = "ghost"
 
+/obj/kept/Del()
+    return
+
 /mob/Login()
     ..()
     loc = locate(2, 2, 1)
@@ -3628,6 +3628,12 @@ mod tests {
         assert_eq!(st, 200, "{del_resp}");
         assert_eq!(del_resp["deleted"], true);
         assert_eq!(fx.call(MappingCmd::VvObj { id: skip_id }).0, 404);
+
+        let kept_ty = fx.vm.find_type("/obj/kept").unwrap();
+        let kept = fx.vm.create(kept_ty, Vec::new(), Value::Null).unwrap();
+        let (st, del_resp) = fx.call(MappingCmd::VvDelete { id: kept.0 });
+        assert_eq!(st, 400, "{del_resp}");
+        assert!(fx.vm.obj(kept).is_some());
     }
 
     #[test]

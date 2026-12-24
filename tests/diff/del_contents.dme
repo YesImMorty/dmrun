@@ -1,0 +1,250 @@
+// The built-in Del() deletes the contents and then the object, so an override decides whether and when
+/world
+	maxx = 3
+	maxy = 2
+	maxz = 1
+
+/var/obj/o/other
+/var/obj/o/global_obj
+
+/proc/state(atom/A)
+	return isnull(A) ? "gone" : "[A.name] in [isnull(A.loc) ? "null" : A.loc.name]"
+
+/proc/states(list/L)
+	var/list/out = list()
+	for(var/A in L)
+		out += state(A)
+	return out.Join(", ")
+
+/turf/Exited(atom/A)
+	world.log << "turf exited [A]"
+
+/obj/bag
+
+/obj/empty/Del()
+
+/obj/o
+	New(loc, name)
+		src.name = name
+
+	Exited(atom/A)
+		world.log << "[src] exited [A]"
+
+	Del()
+		world.log << "del [state(src)], [length(contents)] inside, global [state(global_obj)]"
+		switch(name)
+			if("skip")
+				return
+			if("hides")
+				global_obj = src
+				return
+			if("crash")
+				CRASH("bang")
+			if("throw")
+				throw "bang"
+			if("mover")
+				other.loc = locate(1, 1, 1)
+			if("dropper")
+				for(var/obj/O in src)
+					O.loc = locate(1, 1, 1)
+			if("steps out")
+				loc = locate(3, 1, 1)
+			if("maker")
+				new /obj/o(src, "made")
+			if("killer")
+				del(other)
+			if("late")
+				..()
+				world.log << "not reached"
+			if("tries")
+				try
+					..()
+					world.log << "not reached"
+				catch
+					world.log << "not reached"
+				world.log << "not reached"
+			if("sleeps")
+				sleep(1)
+				world.log << "woke [state(src)]"
+		..()
+
+	proc/suicide()
+		. = "dot"
+		del(src)
+		world.log << "not reached"
+		return "end"
+
+	proc/through_variable()
+		. = "dot"
+		var/obj/O = src
+		del(O)
+		world.log << "goes on, variable [state(O)]"
+		return "end"
+
+	proc/leave_container()
+		del(loc)
+		world.log << "left [state(src)]"
+
+/obj/o/child/Del()
+	world.log << "child first"
+	..()
+	world.log << "not reached"
+
+/var/obj/box
+
+/obj/witness
+	var/obj/sibling
+
+	Del()
+		world.log << "[name] sees [state(box)] with [box ? length(box.contents) : 0], [state(sibling)]"
+		if(name == "comes back" && !loc)
+			name = "came back"
+			loc = box
+		if(name == "deletes box")
+			var/obj/O = box
+			del(O)
+			world.log << "box [state(box)]"
+		..()
+
+/obj/user/Del()
+	world.log << "[name], usr [isnull(usr) ? "null" : usr.name]"
+	..()
+
+/area/kept
+	name = "kept"
+	Del()
+		world.log << "del kept"
+
+/datum/direct/Del()
+	world.log << "del direct"
+	..()
+
+/proc/make(name)
+	var/obj/o/top = new(locate(2, 1, 1), name)
+	var/obj/o/first = new(top, "first")
+	var/obj/o/inner = new(first, "inner")
+	other = new /obj/o(top, "second")
+	return list(top, first, inner, other)
+
+/proc/drop(list/L)
+	for(var/obj/O in L)
+		O.loc = null
+
+/world/New()
+	for(var/name in list("plain", "mover", "dropper", "steps out", "maker", "killer", "late", "tries"))
+		world.log << "== [name]"
+		var/list/L = make(name)
+		del(L[1])
+		world.log << "[states(L)]"
+		drop(L)
+	world.log << "== kept"
+	var/list/L = make("skip")
+	var/obj/o/top = L[1]
+	del(top)
+	world.log << "variable [state(top)], [states(L)]"
+	top = L[1]
+	top.name = "plain"
+	del(top)
+	world.log << states(L)
+	try
+		for(var/name in list("crash", "throw"))
+			L = make(name)
+			top = L[1]
+			del(top)
+			world.log << states(L)
+			top = L[1]
+			top.name = "plain"
+			del(top)
+	catch(var/e)
+		world.log << "caught [e]"
+	L = make("top")
+	top = L[2]
+	top.name = "skip"
+	del(L[1])
+	world.log << "[states(L)], [length(top.contents)] inside"
+	top.name = "plain"
+	del(top)
+
+	world.log << "== no override"
+	var/obj/bag/B = new(locate(2, 1, 1))
+	var/obj/bag/C = new(B)
+	var/obj/o/deep = new(C, "deep")
+	var/obj/empty/E = new(B)
+	var/obj/o/last = new(B, "last")
+	L = list(B, C, deep, E, last)
+	del(B)
+	world.log << "[isnull(L[1])] [isnull(L[2])] [isnull(L[3])] [state(E)] [isnull(L[5])]"
+
+	world.log << "== witnesses"
+	for(var/name in list("watches", "comes back", "deletes box"))
+		box = new /obj/bag(locate(2, 1, 1))
+		var/obj/witness/W = new(box)
+		W.name = name
+		var/obj/witness/other_witness = new(box)
+		other_witness.name = "last"
+		other_witness.sibling = W
+		W.sibling = other_witness
+		B = box
+		del(B)
+		world.log << "[isnull(box)] [isnull(W)] [isnull(other_witness)]"
+
+	world.log << "== unreferenced"
+	B = new(locate(2, 1, 1))
+	new /obj/o(B, "skip")
+	new /obj/o(B, "plain")
+	del(B)
+	sleep(2)
+	for(var/obj/o/O)
+		world.log << "still there: [state(O)]"
+	sleep(2)
+
+	top = new(null, "hides")
+	del(top)
+	world.log << state(global_obj)
+	global_obj = null
+	sleep(1)
+
+	world.log << "== procs"
+	L = make("skip")
+	top = L[1]
+	world.log << "[top.suicide()], [state(top)]"
+	world.log << "[top.through_variable()], [state(top)]"
+	top.name = "plain"
+	world.log << "[top.suicide()], [states(L)]"
+	L = make("plain")
+	other.leave_container()
+	world.log << states(L)
+	del(other)
+	global_obj = new(null, "global")
+	del(global_obj)
+	var/obj/o/child/kid = new(null, "kid")
+	del(kid)
+	var/datum/direct/D = new
+	D.Del()
+	world.log << "direct [isnull(D)]"
+
+	world.log << "== usr"
+	usr = new /mob
+	usr.name = "someone"
+	var/obj/user/U = new /obj/user{name = "unreferenced"}
+	del(U)
+	U = new /obj/user{name = "referenced"}
+	L = list(U)
+	new /obj/user(U)
+	del(U)
+	usr = null
+
+	world.log << "== area"
+	var/area/K = new /area/kept
+	K.contents += locate(3, 1, 1)
+	del(K)
+	world.log << "variable [isnull(K)], turf in [locate(3, 1, 1):loc]"
+	world.log << "== map cut"
+	try
+		new /obj/o(locate(2, 2, 1), "crash")
+		new /obj/o(locate(3, 2, 1), "last")
+		world.maxy = 1
+		world.log << "cut to [world.maxy]"
+	catch(var/error)
+		world.log << "caught [error]"
+	del(world)
