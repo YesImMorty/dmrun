@@ -2694,10 +2694,10 @@ impl Vm {
                         self.vm_spawn_compiled(f, cp, sp.block_idx, sp.ast_block, delay);
                         if delay < 0.0 && self.frame_src_deleted(f) { break 'step Ok(true); }
                     }
-                    Op::Del => {
+                    Op::Del(operand) => {
                         let v = stack.pop().unwrap();
                         if let Value::Ref(id) = self.live(v) {
-                            vtry!(self.delete(id));
+                            if vtry!(self.delete_operand(f, cp.exprs[operand as usize], id)) { break 'step Ok(true); }
                         }
                     }
                     Op::Crash(has_msg) => {

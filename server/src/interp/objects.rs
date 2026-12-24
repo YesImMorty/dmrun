@@ -1470,7 +1470,31 @@ impl Vm {
         Ok(id)
     }
 
+    /// `del(operand)`. True when the calling proc ends with it.
+    pub(crate) fn delete_operand(&mut self, f: &mut Frame, operand: &'static Expression, id: ObjId) -> RtResult<bool> {
+        if !self.is_placed_turf(id) {
+            return self.delete(id).map(|()| false);
+        }
+        // The reference stays valid, so only the variable itself becomes null.
+        let mut target = operand;
+        while let Some(Term::Expr(inner)) = target.as_term() {
+            target = inner;
+        }
+        let is_src = matches!(target.as_term(), Some(Term::Ident(name)) if name == "src");
+        if !is_src && is_variable(target) {
+            let place = self.place_of(f, target)?;
+            self.write(f, &place, Value::Null)?;
+        }
+        self.delete(id)?;
+        Ok(is_src)
+    }
+
     pub fn delete(&mut self, id: ObjId) -> RtResult<()> {
+        if self.is_placed_turf(id) {
+            // The map has no holes: a new turf takes over the place and its contents.
+            let ty = self.world_turf_type();
+            return self.create(ty, vec![(None, Value::Ref(id))], Value::Null).map(|_| ());
+        }
         self.delete_detaching(id).map(|_| ())
     }
 
@@ -2938,6 +2962,14 @@ impl Vm {
 
 }
 
+fn is_variable(e: &Expression) -> bool {
+    let Expression::Base { term, follow } = e else { return false };
+    match follow.last() {
+        None => matches!(term.elem, Term::Ident(_) | Term::GlobalIdent(_)),
+        Some(last) => matches!(last.elem, Follow::Field(..) | Follow::StaticField(_) | Follow::Index(..) | Follow::Unary(UnaryOp::Dereference)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2965,5 +2997,49 @@ mod tests {
         assert_eq!(vm.atom_contents(item), []);
         vm.relocate(item, Some(outer));
         assert_eq!(vm.atom_contents(outer), [bag, item]);
+    }
+
+    #[test]
+    fn a_deleted_turf_is_replaced_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/world
+    maxx = 2
+    maxy = 1
+    maxz = 1
+/turf/custom/proc/suicide()
+    . = "dot"
+    del(src)
+    return "end"
+/turf/custom/proc/through_variable()
+    var/turf/T = src
+    del(T)
+    return "[isnull(T)] [src.type]"
+/world/New()
+    var/turf/custom/T = new(locate(2, 1, 1))
+    var/obj/O = new(T)
+    var/list/L = list(T)
+    del(L[1])
+    world.log << "[isnull(L[1])] [T.type] [O.loc == T] [locate(2, 1, 1) == T]"
+    T = new(T)
+    world.log << "[T.suicide()] [T.type]"
+    T = new(T)
+    world.log << T.through_variable()
+    T = new /turf/custom
+    L[1] = T
+    del(T)
+    world.log << "unplaced [isnull(L[1])]"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(output, ["1 /turf 1 1", "dot /turf", "1 /turf", "unplaced 1"], "compiled {compiled}");
+        }
     }
 }

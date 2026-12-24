@@ -1,0 +1,196 @@
+// A deleted turf is replaced by a new world.turf: same reference, area, tag and contents.
+/world
+	maxx = 4
+	maxy = 3
+	maxz = 1
+	turf = /turf/base
+
+/var/quiet = TRUE
+/var/count = 0
+/var/turf/global_turf
+
+/proc/kind(x)
+	return isnull(x) ? "null" : istype(x, /atom) ? "[x:type] [x:x],[x:y]" : "[x]"
+
+/proc/next()
+	count++
+	world.log << "next [count]"
+	return count
+
+/proc/fresh(type = /turf/custom)
+	quiet = TRUE
+	. = new type(locate(2, 2, 1))
+	quiet = FALSE
+
+/turf/base/New(where)
+	if(!quiet)
+		world.log << "new base [x],[y], where [kind(where)], loc [loc], usr [kind(usr)], [length(contents)] inside"
+	..()
+
+/turf/custom
+	name = "custom"
+	color = "#ff0000"
+	density = 1
+	var/value = 1
+
+	New()
+		if(!quiet)
+			world.log << "new custom"
+
+	Del()
+		if(!quiet)
+			world.log << "del custom, global [kind(global_turf)], [length(contents)] inside"
+		..()
+		if(!quiet)
+			world.log << "after the parent [kind(src)] [value]"
+
+	proc/suicide()
+		. = "dot"
+		del(src)
+		world.log << "not reached"
+		return "end"
+
+	proc/through_variable()
+		. = "dot"
+		var/turf/T = src
+		del(T)
+		world.log << "goes on as [kind(src)], T [kind(T)]"
+		return "end"
+
+	proc/waits()
+		sleep(1)
+		world.log << "woke as [kind(src)]"
+
+	proc/through_usr()
+		usr = src
+		del(usr)
+		world.log << "usr [kind(usr)], src [kind(src)]"
+
+/turf/no_parent/Del()
+	world.log << "del no_parent"
+
+/turf/moves/Del()
+	for(var/obj/O in src)
+		O.loc = locate(1, 1, 1)
+	..()
+
+/turf/replaces/Del()
+	if(name != "again")
+		name = "again"
+		new /turf/custom(src)
+	..()
+
+/turf/again/Del()
+	if(count++ < 2)
+		del(src)
+		world.log << "not reached"
+	..()
+
+/area/b
+	name = "area b"
+
+/obj/holder
+	var/turf/field
+	var/list/items
+
+	proc/own_loc()
+		. = 1
+		del(loc)
+		world.log << "own loc [kind(loc)]"
+		return 2
+
+/proc/get_holder(obj/holder/H)
+	world.log << "get_holder"
+	return H
+
+/proc/argument(turf/T, turf/U)
+	del(T)
+	world.log << "argument [kind(T)], other [kind(U)], args [kind(args[1])]"
+
+/world/New()
+	quiet = FALSE
+	var/area/b/B = new
+	B.contents += locate(2, 2, 1)
+	for(var/type in list(/turf/custom, /turf/base, /turf/no_parent, /turf/moves, /turf/replaces, /turf/again))
+		count = 0
+		world.log << "== [type]"
+		var/turf/T = fresh(type)
+		T.tag = "tagged"
+		T.overlays += "x"
+		var/obj/O = new(T)
+		var/ref = "\ref[T]"
+		var/list/L = list(T)
+		del(T)
+		var/turf/N = locate(2, 2, 1)
+		world.log << "T [kind(T)], list [kind(L[1])], there [kind(N)] in [N.loc], same ref ["\ref[N]" == ref], tag [locate("tagged") == N]"
+		world.log << "color [isnull(N.color)], density [N.density], overlays [length(N.overlays)], object on [kind(O.loc)], turfs [length(block(1, 1, 1, 4, 3, 1))]"
+		del(O)
+
+	world.log << "== operands"
+	var/turf/custom/T = fresh()
+	global_turf = T
+	del(global_turf)
+	world.log << "global [kind(global_turf)], T [kind(T)]"
+	T = fresh()
+	quiet = TRUE
+	var/list/L = list(T, "key" = T)
+	del(L["key"])
+	world.log << "[length(L)] [kind(L[1])], [kind(L["key"])]"
+	count = 0
+	L = list(T, T)
+	del(L[next()])
+	world.log << "[kind(L[1])], [kind(L[2])]"
+	var/obj/holder/H = new(T)
+	H.field = T
+	del(H.field)
+	world.log << "field [kind(H.field)]"
+	H.field = T
+	del(H?.field)
+	world.log << "safe field [kind(H.field)]"
+	H.field = T
+	del(get_holder(H).field)
+	world.log << "field of a call [kind(H.field)]"
+	H.vars["field"] = T
+	del(H.vars["field"])
+	world.log << "vars [kind(H.field)]"
+	H.items = list(T)
+	del(H.items[1])
+	world.log << "nested [length(H.items)] [kind(H.items[1])]"
+	world.log << "returned [H.own_loc()], [length(T.contents)] inside"
+	argument(T, T)
+	var/static/turf/S
+	S = T
+	del(S)
+	world.log << "static [kind(S)]"
+	var/turf/P = T
+	var/pointer = &P
+	del(*pointer)
+	world.log << "pointer [kind(P)]"
+	del(locate(2, 2, 1))
+	del((T))
+	world.log << "parentheses [kind(T)]"
+	for(var/turf/X in block(1, 1, 1, 2, 1, 1))
+		del(X)
+		world.log << "loop [kind(X)]"
+	T = locate(2, 2, 1)
+	try
+		del(T)
+		world.log << "in try [kind(T)]"
+	catch(var/exception/e)
+		world.log << e.name
+
+	world.log << "== running procs"
+	T = fresh()
+	world.log << "returned [T.suicide()], [kind(T)]"
+	T = fresh()
+	world.log << "returned [T.through_variable()]"
+	T = fresh()
+	T.through_usr()
+	T = fresh()
+	quiet = TRUE
+	spawn(0)
+		T.waits()
+	sleep(0)
+	del(T)
+	sleep(2)
+	del(world)
