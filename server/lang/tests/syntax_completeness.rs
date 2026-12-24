@@ -254,6 +254,47 @@ var/const/text = "still [1 + 1] checked"
 }
 
 #[test]
+fn newlines_inside_block_comments_do_not_start_a_line() {
+    let source = r#"
+/proc/check(a, b)
+	if(a) /* one
+		*/ return 1
+	if(b)
+		/*if(a)
+			return 2
+		else
+			*/if(a == b)
+			return 3
+		else
+			return 4 /* one
+two */ + 5
+/* one
+	*/ /proc/other()
+	return "[1 /* two
+	*/ + 1]"
+/* three
+*/#define VALUE 7
+var/const/value = VALUE
+"#;
+    for compact in [false, true] {
+        let dir = temp_dir(if compact { "comment_newlines_compact" } else { "comment_newlines_full" });
+        let dme = dir.join("main.dme");
+        fs::write(&dme, source).unwrap();
+        let ctx = Context::default();
+        let mut pp = Preprocessor::new(&ctx, dme).unwrap();
+        pp.set_compact_tokens(compact);
+        let tokens: Vec<_> = pp.by_ref().collect();
+        let tree = Parser::new(&ctx, IndentProcessor::new(&ctx, tokens)).parse_object_tree();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(error_count(&ctx), 0, "compact={compact}: {:?}", &*ctx.errors());
+        assert!(tree.root().get_proc("other").is_some());
+        assert_eq!(tree.root().get_value("value").unwrap().constant, Some(Constant::Float(7.0)));
+        let check = tree.root().get_proc("check").unwrap();
+        assert_eq!(check.code.as_ref().unwrap().len(), 2, "compact={compact}");
+    }
+}
+
+#[test]
 fn multiline_elif_conditions_evaluate_inside_inactive_branches() {
     let source = r#"
 #if 0
