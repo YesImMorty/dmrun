@@ -4704,7 +4704,7 @@ mod tests {
 
     #[test]
     fn list_and_delete_include_recovered_archives() {
-        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap();
+        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "dmrun_replay_list_rec_test_{}_{}",
             std::process::id(),
@@ -4777,7 +4777,7 @@ mod tests {
 
     #[test]
     fn worker_publishes_and_prunes_off_tick_before_drain() {
-        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap();
+        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let old_archive = dir.path().join("1700000001000-20261217T000001000Z.dmrec");
         fs::write(&old_archive, b"old-archive-placeholder").unwrap();
@@ -4856,7 +4856,7 @@ mod tests {
 
     #[test]
     fn mark_replay_dirty_bumps_turf_chunk_rev_for_nullspace_vis_contents_lighting() {
-        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap();
+        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let dme = dir.path().join("vis_lighting.dme");
         let src = r#"
@@ -4940,7 +4940,7 @@ mod tests {
 
     #[test]
     fn collect_replay_z_levels_and_archive_roundtrip() {
-        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap();
+        let _cfg_guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let dme = dir.path().join("zlevels_test.dme");
         let src = r#"
@@ -6409,11 +6409,12 @@ var/global/datum/controller/subsystem/mapping/SSmapping
                 let turf = *vm.grid.get(&(x, y, z)).unwrap();
                 vm.relocate(player_mobs[p], Some(turf));
             }
-            // Dirty the remaining 10 player chunks via fixture icon_state toggle
-            let light_state = if step % 2 == 0 { "tube1" } else { "tube0" };
+            // Dirty the remaining 10 player chunks via fixture icon_state
+            // A state that repeats would equal the last recorded one when captures skip samples
+            let light_state = format!("tube{step}");
             for p in 24..34usize {
                 if let Some(&l) = chunk_lights.get(&player_chunks_pos[p]) {
-                    vm.set_var(&Value::Ref(l), "icon_state", Value::str(light_state))
+                    vm.set_var(&Value::Ref(l), "icon_state", Value::str(&light_state))
                         .unwrap();
                 }
             }
@@ -6423,7 +6424,7 @@ var/global/datum/controller/subsystem/mapping/SSmapping
                 let cx = ((b + step) % 6) as i32;
                 let cy = 4 + (b as i32 % 2);
                 if let Some(&l) = chunk_lights.get(&(z, cx, cy)) {
-                    vm.set_var(&Value::Ref(l), "icon_state", Value::str(light_state))
+                    vm.set_var(&Value::Ref(l), "icon_state", Value::str(&light_state))
                         .unwrap();
                 }
             }
