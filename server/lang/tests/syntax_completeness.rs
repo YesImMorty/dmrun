@@ -1505,6 +1505,27 @@ var/const/second = SHIFT(4)
 }
 
 #[test]
+fn sleep_takes_its_delay_without_parentheses() {
+    let (ctx, tree, _, _) = compile_files("bare_sleep", &[("main.dme", r#"/proc/f(sleep)
+    sleep 2 * 3
+    sleep -1
+    if(1) sleep world.tick_lag
+    else sleep 1
+/proc/g(sleep)
+    sleep = 3
+    sleep.x = 4
+    sleep++
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let calls = |name: &str| {
+        let code = tree.root().get().procs[name].main_value().code.clone().unwrap();
+        code.iter().filter(|s| matches!(&s.elem, Statement::Expr(e)
+            if matches!(&**e, Expression::Base { term, .. } if matches!(term.elem, Term::Call(..))))).count()
+    };
+    assert_eq!((calls("f"), calls("g")), (2, 0));
+}
+
+#[test]
 fn lone_names_are_labels_and_unknown_targets_are_errors() {
     let (ctx, tree, _, _) = compile_files("bare_labels", &[("main.dme", r#"
 /proc/jump(x)
