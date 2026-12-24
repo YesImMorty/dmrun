@@ -673,6 +673,16 @@ impl<'ctx> Parser<'ctx> {
 
     fn parse_var_name(&mut self) -> (VarType, Ident2) {
         let mut components = Vec::new();
+        self.parse_var_components(&mut components);
+        if components.is_empty() {
+            self.error("expected a variable name");
+            return (VarType::default(), Ident2::from("<error>"));
+        }
+        let name = components.pop().unwrap();
+        (self.var_type_from_components(&components), name)
+    }
+
+    fn parse_var_components(&mut self, components: &mut Vec<Ident2>) {
         if let Some(name) = self.take_shared_ident() {
             components.push(name);
         }
@@ -683,12 +693,6 @@ impl<'ctx> Parser<'ctx> {
                 None => { self.error("expected a name in variable type"); break; }
             }
         }
-        if components.is_empty() {
-            self.error("expected a variable name");
-            return (VarType::default(), Ident2::from("<error>"));
-        }
-        let name = components.pop().unwrap();
-        (self.var_type_from_components(&components), name)
     }
 
     fn parse_var_suffix(&mut self) -> VarSuffix {
