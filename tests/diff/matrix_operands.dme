@@ -1,0 +1,102 @@
+/matrix/sub
+
+/proc/show(V)
+	if(!istype(V, /matrix)) return isnull(V) ? "null" : "[V]"
+	var/matrix/M = V
+	return "([M.a] [M.b] [M.c] [M.d] [M.e] [M.f])"
+
+/proc/binary(op, A, B)
+	switch(op)
+		if("*") return A * B
+		if("/") return A / B
+		if("+") return A + B
+		if("-") return A - B
+
+/proc/compound(op, A, B)
+	switch(op)
+		if("*") A *= B
+		if("/") A /= B
+		if("+") A += B
+		if("-") A -= B
+	return A
+
+/proc/case(i)
+	var/n
+	var/matrix/M = matrix(1, 2, 3, 4, 5, 6)
+	var/list/six = list(2, 1, 3, 0, 4, 5)
+	switch(i)
+		if(1) return show(matrix(six))
+		if(2) return show(new /matrix(six))
+		if(3) return show(matrix(list(n, 1, "x", 2, 3, 4)))
+		if(4) return show(matrix(list(1, 2, 3, 4, 5)))
+		if(5) return show(new /matrix(3, 4))
+		if(6) return show(new /matrix(n, 4))
+		if(7) return show(M.Multiply(null))
+		if(8) return show(M.Multiply("a"))
+		if(9) return show(M.Multiply(six))
+		if(10) return show(M.Multiply(vector(2, 3)))
+		if(11) return show(M.Add(six))
+		if(12) return show(M.Subtract(six))
+		if(13) return show(M.Interpolate(null))
+		if(14) return show(matrix(six, MATRIX_INVERT))
+		if(15) return show(matrix(six, null, MATRIX_MULTIPLY))
+		if(16) return show(matrix(null, vector(2, 3), MATRIX_MULTIPLY))
+		if(17) return show(matrix(six, 2, 3, MATRIX_SCALE))
+		if(18) return show(matrix(six, 2, MATRIX_TRANSLATE))
+		if(19) return show(M ** 2)
+		if(20) return show(M ** -1)
+		if(21) return show(matrix(1, 2, 3, 2, 4, 6) ** -1)
+		if(22) return show(M ** 3)
+		if(23) return show(2 ** M)
+		if(24)
+			var/list/L = list(M, "k" = M)
+			L[1] *= 2
+			L["k"] += M
+			return "[show(M)] [L[1] == M] [L["k"] == M]"
+		if(25)
+			var/matrix/sub/S = new(1, 2, 3, 4, 5, 6)
+			var/matrix/same = S
+			S *= 2
+			var/matrix/R = S * 2
+			return "[show(same)] [S == same] [S.type] [R.type]"
+		if(26)
+			var/obj/O = new
+			O.transform *= 2
+			O.transform += M
+			var/matrix/copy = O.transform
+			copy *= 3
+			return "[show(O.transform)] [show(copy)]"
+		if(27)
+			M += M
+			M *= M
+			return show(M)
+		if(28)
+			var/list/L = six + M
+			return "[L.len] [L[7] == M]"
+
+/world/New()
+	var/list/operands = list("null" = null, "0" = 0, "2" = 2, "text" = "a", "singular" = matrix(1, 2, 3, 2, 4, 6),
+		"matrix" = matrix(2, 1, 3, 0, 4, 5), "list6" = list(2, 1, 3, 0, 4, 5), "list5" = list(2, 1, 3, 0, 4),
+		"nulls" = list(null, null, null, null, null, null), "vector" = vector(2, 4), "path" = /obj)
+	for(var/op in list("*", "/", "+", "-"))
+		for(var/name in operands)
+			var/matrix/M = matrix(1, 2, 3, 4, 5, 6)
+			try
+				world.log << "M [op] [name]: [show(binary(op, M, operands[name]))] [show(M)]"
+			catch(var/exception/e)
+				world.log << "M [op] [name]: [e.name]"
+			try
+				world.log << "M [op]= [name]: [compound(op, M, operands[name]) == M] [show(M)]"
+			catch(var/exception/f)
+				world.log << "M [op]= [name]: [f.name] [show(M)]"
+		for(var/left in list(null, 0, 2))
+			try
+				world.log << "[show(left)] [op] M: [show(binary(op, left, matrix(1, 2, 3, 4, 5, 6)))]"
+			catch(var/exception/g)
+				world.log << "[show(left)] [op] M: [g.name]"
+	for(var/i in 1 to 28)
+		try
+			world.log << "[i]: [case(i)]"
+		catch(var/exception/h)
+			world.log << "[i]: [h.name]"
+	del world
