@@ -1766,14 +1766,10 @@ fn paste_tokens(left: &Token, right: &Token) -> Option<Token> {
     }
     let joined = format!("{}{}", text(left)?, text(right)?);
     let whitespace = matches!(right, Token::Ident(_, true));
-    if let Ok(number) = joined.parse::<i32>() {
-        Some(Token::Int(number))
-    } else if joined.chars().next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-        && joined.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
-    {
+    if matches!(left, Token::Ident(..)) {
         Some(Token::Ident(joined.into(), whitespace))
     } else {
-        None
+        joined.parse::<i32>().ok().map(Token::Int)
     }
 }
 

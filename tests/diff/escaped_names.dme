@@ -1,0 +1,74 @@
+// A backslash puts any character into a name: \n and \t are the control characters, the rest stand for themselves
+#define FIVE 5
+#define RAW\+NAME 1
+#ifdef RAW\+NAME
+#define RAW_DEFINED 1
+#else
+#define RAW_DEFINED 0
+#endif
+#ifdef F\IVE
+#define UNESCAPED_DEFINED 1
+#else
+#define UNESCAPED_DEFINED 0
+#endif
+#define TEXT(name) #name
+#define DECLARE(name) /proc/get_##name() { return #name }
+
+DECLARE(x\+y)
+
+/obj/a\-b\.c
+	var/v\+w = 3
+	var/list/\1st = list(1)
+
+	verb/Ki\-\Blast(power as num)
+		return "blast [power]"
+	verb/\+\1_Strength()
+		return "strength"
+	verb/Whisper_\(One_Person\)(msg as text)
+		return "whisper [msg]"
+	proc/Give\/Take()
+		return "give"
+
+/obj/a\-b\.c/child
+	v\+w = 6
+	Ki\-\Blast(power as num)
+		return "child " + ..()
+
+/proc/codes(t)
+	. = list()
+	for(var/i in 1 to length(t)) . += text2ascii(t, i)
+	return jointext(., " ")
+
+/proc/named(a\+b, c)
+	return "[a\+b] [c]"
+
+/proc/plain()
+	return "plain"
+
+/world/New()
+	var/obj/a\-b\.c/child/a = new
+	world.log << "[a.type] [a.name] [a.v\+w] [a:v\+w] [a?.v\+w] [a.vars["v+w"]] [length(a.\1st)]"
+	world.log << "[text2path("/obj/a-b.c") == /obj/a\-b\.c] [nameof(a.v\+w)] [initial(a.v\+w)]"
+	world.log << "[a.Ki\-\Blast(1)], [call(a, "Ki-Blast")(2)], [a.\+\1_Strength()], [a.Whisper_\(One_Person\)("x")], [a.Give\/Take()]"
+	world.log << "[hascall(a, "Whisper_(One_Person)")] [text2path("/obj/a-b.c/verb/Ki-Blast") == /obj/a\-b\.c/verb/Ki\-\Blast]"
+	for(var/v in list(/obj/a\-b\.c/verb/\+\1_Strength, /obj/a\-b\.c/proc/Give\/Take)) world.log << "[v]"
+
+	world.log << codes(nameof(/proc/t\a\t\n\ \\\"\_))
+	world.log << "[pl\ain()] [l\ength("abc")] [isnull(n\ull)] [F\IVE] [\FIVE]"
+	i\f(1) world.log << "if"
+
+	var/x\+y = 2
+	x\+y++
+	world.log << "[x\+y+x\+y] [named(c = 1, a\+b = 5)] [json_encode(list(a\-b = 1))]"
+	world.log << "[RAW_DEFINED] [UNESCAPED_DEFINED] [TEXT(x\+y\\z)] [get_x\+y()]"
+
+	// A lone escaped operator is the operator, and one at the end of a line continues it
+	world.log << FIVE \+ 3 \
+		+ 1
+	goto e\-nd
+	world.log << "skipped"
+	e\-nd:
+	del(world)
+
+/proc/t\a\t\n\ \\\"\_()
+	return

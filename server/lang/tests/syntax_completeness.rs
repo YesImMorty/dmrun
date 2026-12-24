@@ -1257,6 +1257,39 @@ proc/
 }
 
 #[test]
+fn a_backslash_puts_any_character_into_a_name() {
+    let (ctx, tree, _, _) = compile_files("escaped_names", &[("main.dme", r#"
+#define NAME\+X 1
+#ifdef NAME\+X
+/datum/raw
+#endif
+#define F 5
+#define JOIN(name) /proc/get_##name() { return #name }
+JOIN(x\+y)
+/datum/a\-b
+    var/v\tw = \F
+    verb/Ki\-\Blast(m\/n)
+        return m\/n \+ 1
+    proc/\+\1_Strength()
+        i\f(1) return n\ull
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert!(tree.find("/datum/raw").is_some());
+    assert!(tree.root().get_proc("get_x+y").is_some());
+    let ty = tree.expect("/datum/a-b");
+    assert!(ty.get_value("v\tw").is_some());
+    assert_eq!(ty.get_proc("Ki-Blast").unwrap().parameters[0].name.as_str(), "m/n");
+    let code = ty.get_proc("+1_Strength").unwrap().code.clone().unwrap();
+    assert!(matches!(code[0].elem, Statement::If { .. }));
+
+    for bad in [r"return (1 \+2)", r"return \(x)", "return \\\"x\""] {
+        let source = format!("/proc/f(x)\n\t{bad}\n");
+        let (ctx, _, _, _) = compile_files("escaped_names_bad", &[("main.dme", &source)]);
+        assert_ne!(error_count(&ctx), 0, "accepted {source:?}");
+    }
+}
+
+#[test]
 fn nested_stringify_keeps_argument_layout_with_compact_tokens() {
     let dir = temp_dir("nested_stringify");
     let main = dir.join("main.dme");
