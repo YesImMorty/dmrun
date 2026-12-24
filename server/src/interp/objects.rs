@@ -2461,12 +2461,24 @@ impl Vm {
             Value::List(l) => match self.type_path(t) {
                 // A filters collection supports islist() and list operations
                 // but does not pass istype(collection, /list) on 516.
-                "/list" => l.borrow().filters_of().is_none(),
+                "/list" => {
+                    let list = l.borrow();
+                    !list.alist && list.filters_of().is_none()
+                }
                 "/alist" => l.borrow().alist,
                 _ => false,
             },
             _ => false,
         }
+    }
+
+    pub(crate) fn list_type(&self, l: &ListRef) -> NodeIndex {
+        self.find_type(l.borrow().type_path()).unwrap()
+    }
+
+    /// `initial(L.name)`: only an alist knows its type.
+    pub(crate) fn initial_list_var(&self, l: &ListRef, name: &str) -> Value {
+        if name == "type" && l.borrow().alist { Value::Path(self.list_type(l)) } else { Value::Null }
     }
 
     /// `locate(type_or_proto) in list` matches both instances (`istype`) and

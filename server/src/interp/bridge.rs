@@ -258,7 +258,7 @@ impl Vm {
                 Some(obj) => obj.ty,
                 None => return Value::Null,
             },
-            Value::List(_) => self.find_type("/list").unwrap(),
+            Value::List(l) => self.list_type(l),
             value @ Value::Num(_) => {
                 let found = matches!(&container, Some(Value::List(list)) if list.borrow().items.iter().any(|item| item.dm_eq(value)));
                 return if found { value.clone() } else { Value::Null };

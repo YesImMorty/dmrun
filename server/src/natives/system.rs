@@ -384,7 +384,7 @@ impl Vm {
                 let name = s(self, 1);
                 let ty = match arg(a, 0) {
                     Value::Ref(id) => self.reflected_type(id),
-                    Value::List(l) => self.find_type(if l.borrow().alist { "/alist" } else { "/list" }),
+                    Value::List(l) => Some(self.list_type(&l)),
                     _ => None,
                 };
                 Value::bool(ty.is_some_and(|ty| self.find_proc(ty, &name).is_some()))
