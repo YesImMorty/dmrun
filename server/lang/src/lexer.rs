@@ -842,6 +842,10 @@ impl<'ctx> Lexer<'ctx> {
         }
     }
 
+    pub(crate) fn in_directive(&self) -> bool {
+        self.directive != Directive::None
+    }
+
     /// Verbatim source slice covered by the most recently emitted token.
     pub(crate) fn last_token_raw(&self) -> Cow<'_, str> {
         let start = self.last_token_start.min(self.input.offset);
@@ -1308,6 +1312,7 @@ impl<'ctx> Lexer<'ctx> {
     }
 
     fn skip_block_comment(&mut self, start: Location, drop_doc_comments: bool) -> Option<LocatedToken> {
+        let saved_directive = self.directive;
         let mut target = None;
         match self.peek() {
             Some(b'*') => {
@@ -1362,9 +1367,10 @@ impl<'ctx> Lexer<'ctx> {
             }
         };
 
+        self.directive = saved_directive;
         if drop_doc_comments {
             let end_line = self.input.location().line;
-            if end_line > start.line {
+            if self.directive == Directive::None && end_line > start.line {
                 self.at_line_head = true;
                 return Some(LocatedToken::new(
                     Location { file: start.file, line: end_line, column: 1 },
@@ -1538,7 +1544,7 @@ impl<'ctx> Lexer<'ctx> {
         loop {
             // Horizontal whitespace is significant to the indenter at line start
             // (and inside macro stringify / directives when keep_midline_ws is true).
-            if keep_midline_ws || self.at_line_head || self.input.at_line_end {
+            if !continuation && (keep_midline_ws || self.at_line_head || self.input.at_line_end) {
                 if let Some(byte @ (b' ' | b'\t')) = self.peek() {
                     let location = self.location();
                     self.last_token_start = preserved_start.take().unwrap_or(self.input.offset);
@@ -1547,6 +1553,8 @@ impl<'ctx> Lexer<'ctx> {
                     return Some(LocatedToken::new(location, T::Punct(if byte == b'\t' { P::Tab } else { P::Space })));
                 }
             }
+            let was_continuation = continuation;
+            let saved_directive = self.directive;
             self.skip_layout(continuation);
             continuation = false;
             self.last_token_start = preserved_start.take().unwrap_or(self.input.offset);
@@ -1563,6 +1571,9 @@ impl<'ctx> Lexer<'ctx> {
                 location.column = location.column.saturating_add(1);
                 return Some(LocatedToken::new(location, T::Punct(P::Newline)));
             };
+            if was_continuation && first != b'\n' {
+                self.directive = saved_directive;
+            }
             let location = self.location();
             let locate = |token| LocatedToken::new(location, token);
 

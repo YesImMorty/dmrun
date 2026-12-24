@@ -662,7 +662,7 @@ impl Vm {
     }
 
     #[inline]
-    fn refresh_entry(&mut self, id: u32) {
+    pub(crate) fn refresh_entry(&mut self, id: u32) {
         if !self.proc_entries[id as usize].stale { return; }
         self.refresh_entry_slow(id);
     }
@@ -1095,22 +1095,7 @@ impl Vm {
             self.gc_release(&f.dot);
             return match r {
                 Ok(_) => Ok(f.dot),
-                Err(error) if error.deleted_src_return => Ok(f.dot),
-                Err(mut error) => {
-                    if self.try_depth == 0 {
-                        if let Some(slot) = &mut self.post_reload_hook_error {
-                            if slot.is_none() {
-                                *slot = Some(error.msg.clone());
-                            }
-                        }
-                        if !error.hot_reload_recorded && !self.rollback_watched_procs.is_empty() {
-                            if self.record_hot_reload_error(ty, pname, &error.msg) {
-                                error.hot_reload_recorded = true;
-                            }
-                        }
-                    }
-                    Err(error)
-                }
+                Err(error) => self.end_failed_proc(f, ty, pname, error),
             };
         }
         if !cp.param_has_code && pos.len() <= fixed_count {
@@ -1477,7 +1462,12 @@ impl Vm {
         if self.try_depth > 0 {
             return Err(e);
         }
+        let _roots = crate::gc::TemporaryRoots::new(self);
+        self.gc_push_expression_root(f.dot.clone());
+        self.gc_push_expression_root(f.src.clone());
+        self.gc_push_expression_root(f.usr.clone());
         self.runtime_error(&e, ty, pname, &f.src, &f.usr);
+        drop(_roots);
         Ok(f.dot)
     }
 

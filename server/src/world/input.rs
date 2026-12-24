@@ -1243,9 +1243,13 @@ impl Vm {
         let name = direction_proc(dir);
         let sym = self.intern(name);
         let client_ty = self.obj(client).unwrap().ty;
-        if self.resolve_proc_dispatch(client_ty, sym, name).is_some() {
-            self.top_level(move |vm| vm.call_proc_pos(Value::Ref(client), sym, name, &[], usr));
-            return;
+        if let Some(proc_id) = self.resolve_proc_dispatch(client_ty, sym, name) {
+            self.refresh_entry(proc_id);
+            let e = &self.proc_entries[proc_id as usize];
+            if e.has_code || e.is_user_empty || e.has_override {
+                self.top_level(move |vm| vm.call_proc_pos(Value::Ref(client), sym, name, &[], usr));
+                return;
+            }
         }
         if dir == 0 || self.coords(mob).is_none() { return; }
         let target = self.player_step_target(mob, dir);
@@ -1536,6 +1540,7 @@ mod tests {
 /client/North()
     calls += "North"
     return ..()
+/client/South()
 /client/Northeast()
     calls += "Northeast"
 /client/Center()
@@ -1550,32 +1555,43 @@ mod tests {
         let client = vm.connect(&Login { key: "Walker".into(), locale: "en".into(), token: String::new(),
             cid: String::new(), address: "127.0.0.1".into(), view_delta: false }, crate::net::WsOut::from_channel(tx));
         let mob = vm.client_mob(client).unwrap();
+        // Verify unoverridden /client/East takes the direct Move fast path rather than
+        // dispatching through the built-in stub, while user-defined and user-empty overrides do.
+        let client_ty = vm.obj(client).unwrap().ty;
+        for (name, expected_override) in [("North", true), ("South", true), ("East", false)] {
+            let sym = vm.intern(name);
+            let id = vm.resolve_proc_dispatch(client_ty, sym, name).unwrap();
+            let e = &vm.proc_entries[id as usize];
+            assert_eq!(e.has_code || e.is_user_empty, expected_override, "{name}");
+        }
         for (input, calls, pos) in [
             (r#"{"t":"move","dir":1,"seq":1}"#, "North,Move1", (2, 3, 1)),
-            (r#"{"t":"move","dir":4,"seq":2}"#, "Move4", (3, 3, 1)),
-            (r#"{"t":"move","dir":5,"seq":3}"#, "Northeast", (3, 3, 1)),
+            (r#"{"t":"move","dir":2,"seq":2}"#, "", (2, 3, 1)),
+            (r#"{"t":"move","dir":4,"seq":3}"#, "Move4", (3, 3, 1)),
+            (r#"{"t":"move","dir":5,"seq":4}"#, "Northeast", (3, 3, 1)),
             (r#"{"t":"command","text":".north"}"#, "North,Move1", (3, 4, 1)),
+            (r#"{"t":"command","text":".south"}"#, "", (3, 4, 1)),
             (r#"{"t":"command","text":".SouthEast"}"#, "Move6", (4, 3, 1)),
             (r#"{"t":"command","text":".northeast"}"#, "Northeast", (4, 3, 1)),
             (r#"{"t":"command","text":".center"}"#, "Center", (4, 3, 1)),
             (r#"{"t":"command","text":".west"}"#, "verb", (4, 3, 1)),
             (r#"{"t":"command","text":"north"}"#, "Command north", (4, 3, 1)),
-            (r#"{"t":"move","dir":13,"seq":4}"#, "", (4, 3, 1)),
+            (r#"{"t":"move","dir":13,"seq":5}"#, "", (4, 3, 1)),
         ] {
             vm.handle_input(client, input);
             let got = vm.call_proc(Value::Ref(client), "take_calls", vec![], Value::Null).unwrap();
             assert_eq!(vm.flat(&got).as_ref(), calls, "{input}");
             assert_eq!(vm.coords(mob), Some(pos), "{input}");
         }
-        assert_eq!(vm.clients[&client].last_input_seq, Some(3));
+        assert_eq!(vm.clients[&client].last_input_seq, Some(4));
 
         // Off the map only an overridden proc runs, and nothing is acknowledged.
         vm.relocate(mob, None);
-        vm.handle_input(client, r#"{"t":"move","dir":5,"seq":5}"#);
-        vm.handle_input(client, r#"{"t":"move","dir":4,"seq":6}"#);
+        vm.handle_input(client, r#"{"t":"move","dir":5,"seq":6}"#);
+        vm.handle_input(client, r#"{"t":"move","dir":4,"seq":7}"#);
         let got = vm.call_proc(Value::Ref(client), "take_calls", vec![], Value::Null).unwrap();
         assert_eq!(vm.flat(&got).as_ref(), "Northeast");
-        assert_eq!(vm.clients[&client].last_input_seq, Some(3));
+        assert_eq!(vm.clients[&client].last_input_seq, Some(4));
     }
 
     #[test]

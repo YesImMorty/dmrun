@@ -892,3 +892,55 @@ test('+REP macros bound to a direction walk like the arrow keys', ({ mock }) => 
   assert.deepEqual(moves, []);
   input.dispose();
 });
+
+test('+REP direction and command macros work alongside Any/Any+UP and cancel opposite axes', ({ mock }) => {
+  const { doc, input, down, up, block, commands, moves } = inputFixture(mock, {
+    macros: skinMacros(
+      ['Any', '.keydown [[*]]'],
+      ['Any+UP', '.keyup [[*]]'],
+      ['W+REP', '.north'],
+      ['A+REP', '.west'],
+      ['D+REP', '.east'],
+      ['Space+REP', 'fire'],
+    ),
+  });
+  assert.equal(input.gameMode, 'macros');
+
+  down('KeyW');
+  assert.equal(input.movementDirection, 1);
+  mock.timers.tick(50);
+  assert.deepEqual(moves.splice(0), [1, 1]);
+
+  // Opposite axes cancel out in both HeldMovement and GameInput.movementDirection.
+  down('KeyA');
+  assert.equal(input.movementDirection, 0); // diagonal NW is not a single cardinal direction
+  down('KeyD');
+  assert.equal(input.movementDirection, 1); // W + A + D cancels A/D -> North
+  assert.deepEqual(moves.splice(0), [9, 1]);
+  up('KeyA');
+  up('KeyD');
+  up('KeyW');
+  assert.equal(input.movementDirection, 0);
+
+  // Unbound movement keys still go through Any/Any+UP instead of fallback HeldMovement.
+  down('ArrowDown');
+  up('ArrowDown');
+  assert.deepEqual(moves, []);
+  assert.deepEqual(commands.splice(0), [
+    ['.keyup [[*]]', 'A'],
+    ['.keyup [[*]]', 'D'],
+    ['.keyup [[*]]', 'W'],
+    ['.keydown [[*]]', 'South'],
+    ['.keyup [[*]]', 'South'],
+  ]);
+
+  // Non-direction +REP macros repeat in macros mode and stop if a blocking modal appears.
+  const modal = new Control(doc, ['.modal']);
+  down('Space');
+  mock.timers.tick(50);
+  assert.deepEqual(commands.splice(0), [['fire', 'Space'], ['fire', 'Space']]);
+  block(modal);
+  mock.timers.tick(150);
+  assert.deepEqual(commands, [['.keyup [[*]]', 'Space']]);
+  input.dispose();
+});

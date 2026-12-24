@@ -273,7 +273,7 @@ impl Vm {
         }
         if let (Value::ProcRef(pa), Value::ProcRef(pb)) = (a, b) {
             if let (Some(ta), Some(tb)) = (pa.ty, pb.ty) {
-                if pa.global == pb.global && !pa.name.is_empty() && pa.name == pb.name {
+                if pa.global == pb.global && !pa.is_group() && pa.name == pb.name {
                     return self.resolve_verb_entry(ta, &pa.name).0 == self.resolve_verb_entry(tb, &pb.name).0;
                 }
             }

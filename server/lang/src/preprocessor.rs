@@ -382,6 +382,7 @@ pub struct Preprocessor<'ctx> {
     output: VecDeque<LocatedToken>,
     last_input_loc: Location,
     line_start: bool,
+    evaluating_condition: bool,
     compact_tokens: bool,
     finished: bool,
 }
@@ -459,6 +460,7 @@ impl<'ctx> Preprocessor<'ctx> {
             output: VecDeque::new(),
             last_input_loc: location,
             line_start: true,
+            evaluating_condition: false,
             compact_tokens: false,
             finished: false,
         }
@@ -588,11 +590,14 @@ impl<'ctx> Preprocessor<'ctx> {
         loop {
             match self.inputs.last_mut()? {
                 Input::File { lexer, .. } => {
-                    lexer.skipping = self.conditionals.last().is_some_and(|c| !c.active);
+                    lexer.skipping = !self.evaluating_condition && self.conditionals.last().is_some_and(|c| !c.active);
                     if let Some(token) = lexer.next_token(ws, drop_docs) {
                         let raw = if capture { own_spelling(&token.token, &lexer.last_token_raw()) } else { None };
                         if let Token::DocComment(comment) = &token.token {
-                            if comment.kind == CommentKind::Block && comment.text.contains('\n') {
+                            if !self.evaluating_condition && !lexer.in_directive()
+                                && comment.kind == CommentKind::Block
+                                && comment.text.contains('\n')
+                            {
                                 let location = Location {
                                     file: token.location.file,
                                     line: token.location.line + comment.text.matches('\n').count() as u32,
@@ -1590,6 +1595,8 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 
     fn evaluate_condition(&mut self, location: Location) -> bool {
+        let prev = self.evaluating_condition;
+        self.evaluating_condition = true;
         while let Some(token) = self.next_input() {
             if token.token == Token::Punct(Punctuation::Newline) {
                 break;
@@ -1597,6 +1604,7 @@ impl<'ctx> Preprocessor<'ctx> {
             self.last_input_loc = token.location;
             self.process(token.token, token.location, true, false);
         }
+        self.evaluating_condition = prev;
         self.output.make_contiguous();
         let result = ConditionParser::new(self, self.output.as_slices().0, location).parse()
             .map(|value| value.truthy());

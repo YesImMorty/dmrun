@@ -2733,7 +2733,7 @@ impl Vm {
         }
         for path in &gone {
             changed |= d.root.remove(path);
-            if !cd.is_empty() && cd.starts_with(path) {
+            if !cd.is_empty() && cd.starts_with(path) && cd.len() <= MAX_NESTING {
                 d.root.at_mut(&cd).keep = true;
             }
         }

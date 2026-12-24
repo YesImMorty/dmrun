@@ -2100,6 +2100,65 @@ var/OUT = ""
     }
 
     #[test]
+    fn failing_proc_dot_survives_world_error_gc_and_pure_leaf_in_vm_and_ast() {
+        let src = r#"
+var/OUT = ""
+var/DELETED = 0
+var/ERR_COUNT = 0
+
+/datum/box
+    var/val = 42
+    Del()
+        DELETED++
+        ..()
+
+/world/Error(exception/e)
+    ERR_COUNT++
+    var/list/trash = list()
+    for(var/i in 1 to 16)
+        trash += new /datum()
+    trash = null
+
+/proc/make_and_crash()
+    . = new /datum/box()
+    CRASH("after alloc")
+
+/proc/pure_div(x)
+    . = 7
+    return 1 / x
+
+/proc/pure_idx(list/L)
+    . = 9
+    return L[1]
+
+/world/New()
+    var/datum/box/b = make_and_crash()
+    var/d1 = pure_div(0)
+    var/d2 = pure_idx(null)
+    OUT = "[istype(b, /datum/box) ? b.val : 0]|[DELETED]|[d1]|[d2]|[ERR_COUNT]"
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("failing_proc_dot_gc_pure_leaf.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            if vm_enabled {
+                for name in ["pure_div", "pure_idx"] {
+                    let sym = vm.intern(name);
+                    let &(_, _, id) = vm.root_user_procs.get(&sym).expect(name);
+                    let cp = vm.proc_entries[id as usize].compiled.as_ref().expect(name);
+                    assert!(cp.pure_leaf, "{name} should compile as pure_leaf");
+                }
+            }
+            let val = vm.get_global("OUT").unwrap().unwrap();
+            assert_eq!(vm.flat(&val).to_string(), "42|0|7|9|3", "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
     fn null_list_and_bitwise_ops_match_byond_516_in_vm_and_ast() {
         let src = r#"
 var/OUT = ""

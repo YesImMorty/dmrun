@@ -43,13 +43,14 @@ export class HeldMovement {
   has(code: string): boolean { return this.keys.has(code); }
   get active(): boolean { return this.keys.size > 0; }
 
-  get direction(): number {
+  get rawDirection(): number {
     let direction = 0;
     for (const held of this.keys.values()) direction |= held;
-    // Opposite keys cancel out, the server rejects a direction holding both.
-    if ((direction & 3) === 3) direction &= ~3;
-    if ((direction & 12) === 12) direction &= ~12;
     return direction;
+  }
+
+  get direction(): number {
+    return cancelOppositeDirections(this.rawDirection);
   }
 
   release(code: string): boolean {
@@ -85,6 +86,13 @@ export class HeldMovement {
     this.timer = setTimeout(() => this.repeat(), Math.ceil(delay));
     if (dir) this.send(dir);
   }
+}
+
+function cancelOppositeDirections(direction: number): number {
+  // Opposite keys cancel out, the server rejects a direction holding both.
+  if ((direction & 3) === 3) direction &= ~3;
+  if ((direction & 12) === 12) direction &= ~12;
+  return direction;
 }
 
 function tickPeriod(tickLag = 0): number {
@@ -273,8 +281,12 @@ export class GameInput {
   get walking(): boolean { return this.heldMovement.active; }
 
   get movementDirection(): number {
-    let direction = this.heldMovement.direction;
-    for (const code of this.heldMacros.keys()) direction |= this.options.bindings?.[code] ?? KEY_DIR[code] ?? 0;
+    let direction = this.heldMovement.rawDirection;
+    for (const code of this.heldMacros.keys()) {
+      if (this.heldMovement.has(code)) continue;
+      direction |= this.options.bindings?.[code] ?? KEY_DIR[code] ?? 0;
+    }
+    direction = cancelOppositeDirections(direction);
     return direction && (direction & (direction - 1)) === 0 ? direction : 0;
   }
 
@@ -295,7 +307,8 @@ export class GameInput {
     const capture = { capture: true, signal };
     this.heldMovement = new HeldMovement(dir => {
       // A delayed timer can run before the browser delivers a focus or dialog event.
-      if (this.refresh() === 'map' && !this.composing) options.move(dir);
+      const mode = this.refresh();
+      if ((mode === 'map' || mode === 'macros') && !this.composing) options.move(dir);
     }, () => {
       // A game with key macros controls speed itself. Only slow the fallback
       // direct-move timer, and never add extra move packets to game macros.
@@ -530,6 +543,11 @@ export class GameInput {
 
   private startRepeat(code: string, command: string, key: string) {
     this.macroRepeats.set(code, setTimeout(() => {
+      const mode = this.refresh();
+      if (!this.macroRepeats.has(code) || (mode !== 'map' && mode !== 'macros') || this.composing) {
+        this.stopRepeat(code);
+        return;
+      }
       this.startRepeat(code, command, key);
       this.options.runMacro(command, key);
     }, tickPeriod(this.options.tickLag())));

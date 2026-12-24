@@ -254,6 +254,61 @@ var/const/text = "still [1 + 1] checked"
 }
 
 #[test]
+fn multiline_elif_conditions_evaluate_inside_inactive_branches() {
+    let source = r#"
+#if 0
+don't "unterminated
+#elif \
+1 && 0
+var/const/bad_cont = 1
+#elif (1 && \
+0)
+var/const/bad_paren = 1
+#elif /* multi
+line */ 1 && 0
+var/const/bad_comment = 1
+#elif (1 && /* multi
+line */ 1)
+var/const/good_comment = 1
+#else
+var/const/bad_else = 1
+#endif
+
+#if 0
+#elif \  
+  (1 && \
+  1)
+var/const/good_cont = 2
+#endif
+"#;
+    for compact in [false, true] {
+        let dir = temp_dir(if compact { "multiline_elif_compact" } else { "multiline_elif_full" });
+        let dme = dir.join("main.dme");
+        fs::write(&dme, source).unwrap();
+        let ctx = Context::default();
+        let mut pp = Preprocessor::new(&ctx, dme).unwrap();
+        pp.set_compact_tokens(compact);
+        let tokens: Vec<_> = pp.by_ref().collect();
+        let tree = Parser::new(&ctx, IndentProcessor::new(&ctx, tokens)).parse_object_tree();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(error_count(&ctx), 0, "compact={compact} errors: {:?}", &*ctx.errors());
+        for absent in ["bad_cont", "bad_paren", "bad_comment", "bad_else"] {
+            assert!(tree.root().get_value(absent).is_none(), "compact={compact} unexpected {absent}");
+        }
+        assert_eq!(
+            tree.root().get_value("good_comment").and_then(|v| v.constant.clone()),
+            Some(Constant::Float(1.0)),
+            "compact={compact}"
+        );
+        assert_eq!(
+            tree.root().get_value("good_cont").and_then(|v| v.constant.clone()),
+            Some(Constant::Float(2.0)),
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
 fn pow_is_left_associative_and_operators_parse_cleanly() {
     let (ctx, tree, _, _) = compile_files("pow_and_ops", &[
         ("main.dme", r#"
