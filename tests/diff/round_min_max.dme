@@ -1,0 +1,125 @@
+/world
+	maxx = 5
+	maxy = 5
+	maxz = 2
+
+/proc/show(x)
+	if(isnull(x)) return "null"
+	if(isnum(x)) return num2text(x, 10)
+	if(istext(x)) return "'[x]'"
+	if(istype(x, /vector) || istype(x, /pixloc))
+		return "[x:type] [num2text(x:x, 10)],[num2text(x:y, 10)],[num2text(x:z, 10)]"
+	return "[x]"
+
+// Operands other than numbers, text and vectors are described in more detail by BYOND.
+/proc/complaint(exception/e, a, b)
+	for(var/x in args.Copy(2))
+		if(isobj(x) || ispath(x) || islist(x))
+			return copytext(e.name, 1, findtext(e.name, ":"))
+	return e.name
+
+/proc/try_round(label, x, step)
+	try
+		world.log << "round [label]: [show(round(x, step))]"
+	catch(var/exception/e)
+		world.log << "round [label]: [e.name]"
+
+/proc/pair(label, a, b)
+	try
+		world.log << "max([label]) [show(max(a, b))]"
+	catch(var/exception/e)
+		world.log << "max([label]) [complaint(e, a, b)]"
+	try
+		world.log << "min([label]) [show(min(a, b))]"
+	catch(var/exception/f)
+		world.log << "min([label]) [complaint(f, a, b)]"
+	try
+		world.log << "max(list([label])) [show(max(list(a, b)))]"
+	catch(var/exception/g)
+		world.log << "max(list([label])) [complaint(g, a, b)]"
+
+/proc/steps()
+	for(var/step in list(1, 5, 0.5, 0.1, 0.01, 3, 1e-10, -1, -5, -0.1))
+		var/list/out = list()
+		for(var/x in list(-0.5, -1.5, -2.5, 0.5, 1.5, -2.4, -2.6, 7, -7.5, -12.5, 0.1 * 3, 0.15, 0.25, 0.35, 1.005, 2.675, 1e7 + 0.5, 8388607.5, -8388609, 987654.3, 3e38, null))
+			out += num2text(round(x, step) + 0, 10)
+		world.log << "by [step]: [jointext(out, " ")]"
+	try_round("0", 5, 0)
+	try_round("0 0", 0, 0)
+	try_round("null", 5, null)
+	try_round("text", 5, "a")
+	try_round("nan", 1#IND, 1)
+
+/proc/numbers()
+	var/nan = 1#IND
+	pair("null, -1", null, -1)
+	pair("-1, null", -1, null)
+	pair("null, 1", null, 1)
+	pair("1, null", 1, null)
+	pair("null, 0", null, 0)
+	pair("0, null", 0, null)
+	pair("null, null", null, null)
+	pair("nan, 1", nan, 1)
+	pair("1, nan", 1, nan)
+	pair("nan, null", nan, null)
+	pair("null, nan", null, nan)
+	world.log << "three [show(max(-1, null, -2))] [show(max(null, 0, -1))] [show(min(1, null, 2))] [show(max(1, nan, 0))] [show(min(3, nan, 2))]"
+	world.log << "one [show(max(null))] [show(min(list()))] [show(max(list(3, null, 5)))] [show(min(list(3, null, 5)))]"
+
+/proc/others()
+	var/obj/o = new
+	o.name = "thing"
+	pair("a, b", "a", "b")
+	pair("a, null", "a", null)
+	pair("null, a", null, "a")
+	pair("a, 1", "a", 1)
+	pair("1, a", 1, "a")
+	pair("o, null", o, null)
+	pair("null, o", null, o)
+	pair("o, 1", o, 1)
+	pair("path, 1", /obj, 1)
+	pair("list, 1", list(1), 1)
+	world.log << "single [show(max(o))] [show(max(/obj))]"
+
+/proc/spatial()
+	try_round("vector halves", vector(-0.5, -1.5, -2.5), 1)
+	try_round("vector tenths", vector(0.25, 0.35, 0.45), 0.1)
+	try_round("vector 0", vector(1.5, 2.5), 0)
+	try_round("vector null", vector(1.5, 2.5), null)
+	try_round("vector vector", vector(-2.5, -2.5, 0.25), vector(1, 5, 0.1))
+	try_round("vector 3d step", vector(-2.5, -2.5), vector(1, 5, 0.1))
+	try_round("vector 2d step", vector(-2.5, -2.5, -2.5), vector(1, 5))
+	try_round("number vector", 5.5, vector(1, 2))
+	var/pixloc/p = pixloc(40, 50, 1)
+	var/pixloc/q = pixloc(45.5, 2.5, 2)
+	for(var/step in list(1, 5, -5, 0, vector(1, 5), vector(1, 0)))
+		try_round("pixloc [step]", q, step)
+	pair("vector, vector", vector(1, 5, 3), vector(2, 4, 1#IND))
+	pair("2d, 3d", vector(-1, -5), vector(-2, -4, -3))
+	pair("vector, 3", vector(-1, -5), 3)
+	pair("vector, null", vector(-1, -5), null)
+	pair("null, vector", null, vector(-1, -5))
+	pair("p, q", p, q)
+	pair("p, 46", p, 46)
+	pair("p, null", p, null)
+	pair("p, vector", p, vector(1, 60))
+	world.log << "three [show(max(vector(1, 5), vector(3, 2), vector(2, 9)))] [show(min(p, q, pixloc(90, 1, 1)))]"
+
+// Hot enough for the compiled number path.
+/proc/hot(a, b)
+	var/total = 0
+	for(var/i in 1 to 5000)
+		total += max(i, 4990) - min(i, 10)
+	var/nan = 1#IND
+	for(var/i in 1 to 3000)
+		a = max(nan, 1)
+		b = min(1, nan)
+	world.log << "hot [total] [show(a)] [show(b)]"
+
+/world/New()
+	steps()
+	numbers()
+	others()
+	spatial()
+	hot()
+	del world

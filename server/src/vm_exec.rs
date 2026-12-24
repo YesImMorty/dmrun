@@ -3575,17 +3575,10 @@ impl Vm {
                 }
                 _ => self.native_global_pos(f, "clamp", a),
             },
-            NativeOp::Min | NativeOp::Max if a.iter().all(|v| matches!(v, Value::Num(_) | Value::Null)) => {
-                let is_min = matches!(op, NativeOp::Min);
-                let mut best = v0.as_num().unwrap_or(0.0);
-                for v in &a[1..] {
-                    let n = v.as_num().unwrap_or(0.0);
-                    if (is_min && n < best) || (!is_min && n > best) {
-                        best = n;
-                    }
-                }
-                Ok(Value::Num(best))
-            }
+            NativeOp::Min | NativeOp::Max => match crate::natives::math::numeric_extremum(matches!(op, NativeOp::Max), a) {
+                Some(best) => Ok(best),
+                None => self.native_global_pos(f, native_op_name(op), a),
+            },
             _ => self.native_global_pos(f, native_op_name(op), a),
         }
     }

@@ -202,22 +202,58 @@ impl Vm {
         })
     }
 
-    /// Componentwise min/max/round/floor/ceil/trunc/fract over pixlocs
-    /// and vectors. None when no argument involves one.
-    pub fn spatial_math(&mut self, name: &str, a: &[Value]) -> Option<RtResult<Value>> {
-        let unpacked_list: Option<Vec<Value>>;
-        let items: &[Value] = match (name, a) {
-            ("min" | "max", [Value::List(l)]) => {
-                let backing = self.resolve_args_list(l);
-                let items = backing.as_ref().unwrap_or(l).borrow().items.to_vec();
-                if items.is_empty() {
-                    return None;
+    /// `min`/`max` in the given order. An item replaces the best one only by beating it strictly.
+    pub(crate) fn extremum<'a>(&mut self, max: bool, mut items: impl Iterator<Item = &'a Value>) -> RtResult<Value> {
+        let Some(mut best) = items.next() else { return Ok(Value::Null) };
+        let mut merged: Option<([f32; 3], usize)> = None;
+        for v in items {
+            let beats = match (v, best) {
+                (Value::Text(a), Value::Text(b)) => if max { *a.flat() > *b.flat() } else { *a.flat() < *b.flat() },
+                (Value::Null, Value::Text(_)) => !max,
+                _ if self.is_vector(v) && self.is_vector(best) || self.is_pixloc(v) && self.is_pixloc(best) => {
+                    let (mut out, len) = merged.unwrap_or_else(|| self.spatial_parts(best).unwrap());
+                    let (parts, other_len) = self.spatial_parts(v).unwrap();
+                    for (out, x) in out.iter_mut().zip(parts) {
+                        if if max { x > *out } else { x < *out } { *out = x; }
+                    }
+                    merged = Some((out, len.max(other_len)));
+                    false
                 }
-                unpacked_list = Some(items);
-                unpacked_list.as_deref().unwrap()
+                (Value::Null, _) if self.spatial_parts(best).is_some() => true,
+                _ => match crate::natives::math::number_beats(max, v, best) {
+                    Some(beats) => beats,
+                    None if matches!(best, Value::Null) => false,
+                    None => return err(format!("type mismatch: cannot compare {} to {}", self.mismatch_operand(best), self.mismatch_operand(v))),
+                },
+            };
+            if beats {
+                best = v;
+                merged = None;
             }
-            _ => a,
-        };
+        }
+        Ok(match merged {
+            Some((out, _)) if self.is_pixloc(best) => self.new_pixloc(out[0], out[1], out[2] as i32)?,
+            Some((out, len)) => self.new_vector(out, len)?,
+            None => best.clone(),
+        })
+    }
+
+    /// Components of a vector or pixloc and the vector's length.
+    fn spatial_parts(&self, v: &Value) -> Option<([f32; 3], usize)> {
+        let id = v.as_ref()?;
+        if self.is_pixloc(v) {
+            let (x, y, z) = self.pixloc_parts(id);
+            Some(([x, y, z as f32], 2))
+        } else if self.is_vector(v) {
+            Some(self.vector_parts(id))
+        } else {
+            None
+        }
+    }
+
+    /// Componentwise round/floor/ceil/trunc/fract over pixlocs
+    /// and vectors. None when no argument involves one.
+    pub fn spatial_math(&mut self, name: &str, items: &[Value]) -> Option<RtResult<Value>> {
         let first = items.first()?;
         let is_pix = self.is_pixloc(first);
         if !is_pix && items.iter().any(|v| self.is_vector(v)) {
@@ -226,35 +262,19 @@ impl Vm {
         if !is_pix {
             return None;
         }
-        let parts = |vm: &Vm, v: &Value| -> Option<([f32; 3], usize)> {
-            let id = v.as_ref()?;
-            if vm.is_pixloc(v) {
-                let (x, y, z) = vm.pixloc_parts(id);
-                Some(([x, y, z as f32], 2))
-            } else if vm.is_vector(v) {
-                Some(vm.vector_parts(id))
-            } else {
-                None
-            }
-        };
-        let (base, len) = parts(self, first)?;
-        let others: Vec<Option<([f32; 3], usize)>> = items[1..].iter().map(|v| parts(self, v)).collect();
-        let comp = |i: usize, k: usize, fallback: f32| -> f32 {
-            match &others.get(k) {
-                Some(Some((c, _))) => c[i],
-                _ => items.get(k + 1).and_then(Value::as_num).unwrap_or(fallback),
-            }
+        let (base, len) = self.spatial_parts(first)?;
+        let step = match items.get(1) {
+            Some(v) if name == "round" => match self.round_step(v, len) {
+                Some(step) if !step[..len].contains(&0.0) => Some(step),
+                _ => return Some(err("division by zero")),
+            },
+            _ => None,
         };
         let mut out = base;
         for i in 0..len {
             let x = base[i];
             out[i] = match name {
-                "min" => (0..others.len()).fold(x, |m, k| m.min(comp(i, k, x))),
-                "max" => (0..others.len()).fold(x, |m, k| m.max(comp(i, k, x))),
-                "round" if items.len() > 1 => {
-                    let to = comp(i, 0, 1.0);
-                    (x / to).round() * to
-                }
+                _ if step.is_some() => crate::natives::math::round_to(x, step.unwrap()[i]),
                 "round" | "floor" => x.floor(),
                 "ceil" => x.ceil(),
                 "trunc" => x.trunc(),
@@ -266,52 +286,36 @@ impl Vm {
         Some(self.new_pixloc(out[0], out[1], base[2] as i32))
     }
 
+    /// The second argument of `round` for a base of `len` components, None when BYOND calls it a zero division.
+    fn round_step(&self, v: &Value, len: usize) -> Option<[f32; 3]> {
+        if self.is_vector(v) {
+            return self.spatial_parts(v).filter(|(_, step_len)| *step_len >= len).map(|(step, _)| step);
+        }
+        v.as_num().filter(|n| *n != 0.0).map(|n| [n; 3])
+    }
+
     fn vector_spatial_math(&mut self, name: &str, items: &[Value]) -> RtResult<Value> {
-        let vec_parts = |vm: &Vm, v: &Value| -> Option<([f32; 3], usize)> {
-            v.as_ref().filter(|_| vm.is_vector(v)).map(|id| vm.vector_parts(id))
-        };
         match name {
-            "min" | "max" => {
-                let first_vec = items.iter().find(|v| self.is_vector(v)).unwrap();
-                let mut parsed = Vec::with_capacity(items.len());
-                let mut max_len = 2usize;
-                for v in items {
-                    let Some((vals, l)) = vec_parts(self, v) else {
-                        return err(format!("type mismatch: cannot compare {} and {}", self.flat(v), self.flat(first_vec)));
-                    };
-                    max_len = max_len.max(l);
-                    parsed.push(vals);
-                }
-                let mut out = parsed[0];
-                for other in &parsed[1..] {
-                    for i in 0..max_len {
-                        out[i] = if name == "min" { out[i].min(other[i]) } else { out[i].max(other[i]) };
-                    }
-                }
-                self.new_vector(out, max_len)
-            }
             "round" => {
-                let Some((base, base_len)) = vec_parts(self, &items[0]) else {
-                    return err(format!("type mismatch: round({}, ...)", self.flat(&items[0])));
-                };
-                if items.len() <= 1 {
-                    return self.new_vector(base.map(f32::floor), base_len);
+                if !self.is_vector(&items[0]) {
+                    return err("Division by zero");
                 }
-                let (step, len) = if let Some((s, sl)) = vec_parts(self, &items[1]) {
-                    (s, base_len.max(sl))
-                } else if let Some(to) = items[1].as_num() {
-                    ([to; 3], base_len)
-                } else {
-                    return err(format!("type mismatch: round({}, {})", self.flat(&items[0]), self.flat(&items[1])));
+                let (base, len) = self.spatial_parts(&items[0]).unwrap();
+                let Some(step) = items.get(1) else {
+                    return self.new_vector(base.map(f32::floor), len);
+                };
+                // A zero inside a long enough step vector gives nan instead.
+                let Some(step) = self.round_step(step, len) else {
+                    return err("division by zero");
                 };
                 let mut out = base;
                 for i in 0..len {
-                    out[i] = if step[i] == 0.0 { base[i] } else { (base[i] / step[i]).round() * step[i] };
+                    out[i] = crate::natives::math::round_to(base[i], step[i]);
                 }
                 self.new_vector(out, len)
             }
             "floor" | "ceil" | "trunc" | "fract" => {
-                let (base, len) = vec_parts(self, &items[0]).unwrap();
+                let (base, len) = self.spatial_parts(&items[0]).unwrap();
                 let out = match name {
                     "floor" => base.map(f32::floor),
                     "ceil" => base.map(f32::ceil),
