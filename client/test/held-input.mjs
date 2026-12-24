@@ -68,6 +68,30 @@ test('HeldMovement sends immediately when rolling or changing direction (#239)',
   held.clear();
 });
 
+test('opposite held directions cancel out instead of stopping movement', ({ mock }) => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  mock.method(performance, 'now', () => Date.now());
+  const moves = [];
+  const held = new HeldMovement(dir => moves.push(dir), () => .5);
+  held.press('KeyW');
+  held.press('KeyA');
+  held.press('KeyD');
+  assert.equal(held.direction, 1);
+  assert.deepEqual(moves, [1, 9, 1]);
+  held.press('KeyS'); // All four held: nothing to send, but the repeat stays alive.
+  assert.equal(held.direction, 0);
+  mock.timers.tick(100);
+  assert.deepEqual(moves, [1, 9, 1]);
+  held.release('KeyA');
+  mock.timers.tick(50);
+  assert.deepEqual(moves, [1, 9, 1, 4]);
+  held.release('KeyD');
+  held.release('KeyW');
+  mock.timers.tick(50);
+  assert.deepEqual(moves, [1, 9, 1, 4, 2]);
+  held.clear();
+});
+
 test('direct movement corrects small timer delays and skips missed commands', ({ mock }) => {
   mock.timers.enable({ apis: ['setTimeout'] });
   let now = 0;
