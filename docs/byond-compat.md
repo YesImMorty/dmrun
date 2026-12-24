@@ -52,7 +52,7 @@ Choose a persistence mode and verify an independent restart on an isolated copy 
 | Stock binary with `DMRUN_BINARY_SAVEFILE_SIDECARS=1` | The original plus changes in an adjacent `player.sav.dmrun-sidecar`. Use the same setting at every start to persist writes. |
 | Existing sidecar with writes disabled | This release verifies the pair and opens its latest committed contents read-only. A broken or mismatched pair fails to open. Older builds may ignore the sidecar. A missing sidecar cannot be detected from the original alone. |
 | DMRun snapshot from the batch migrator | One writable `.sav` containing the original and changes. No environment setting is required. |
-| Tagged DMRun ExportText | Continues to use the existing text reader and writer. |
+| Tagged DMRun ExportText | Continues to use the existing text reader and writer. Releases up to 0.1.67 refuse to open a file once it holds a matrix, vector or pixloc value. |
 
 ### Offline migration and recovery
 

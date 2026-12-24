@@ -4,7 +4,7 @@ use super::util::num;
 
 /// Affine 2D transform as BYOND stores it: x' = a*x + b*y + c, y' = d*x + e*y + f.
 pub type Mat = [f32; 6];
-const IDENTITY: Mat = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+pub(crate) const IDENTITY: Mat = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
 /// `m` applied, then `n`.
 pub fn mat_mul(m: Mat, n: Mat) -> Mat {

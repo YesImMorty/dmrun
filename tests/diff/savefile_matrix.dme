@@ -1,0 +1,111 @@
+// Matrices, vectors and pixlocs are stored as values (a /matrix subtype as a plain matrix, without Write()), and an identity matrix in a var is saved as null. ExportText rounds their numbers, the file does not.
+/world/maxx = 3
+/world/maxy = 3
+/world/maxz = 1
+/matrix/sub
+	var/q = 5
+	Write(savefile/F)
+		world.log << "sub write"
+		..()
+/datum/holder
+	var/matrix/m
+	var/vector/v
+	var/pixloc/p
+	var/ident
+	var/set_ident = 5
+/obj/thing
+/obj/pre
+	New()
+		..()
+		transform = matrix(3,0,0,0,3,0)
+/proc/show(v)
+	if(istype(v, /matrix))
+		var/matrix/M = v
+		return "[M.type] [M.a] [M.b] [M.c] [M.d] [M.e] [M.f]"
+	if(istype(v, /vector))
+		var/vector/V = v
+		return "[V.type] [V.x] [V.y] [V.z] [V.len]"
+	return "[isnull(v) ? "null" : v]"
+/proc/imp(t)
+	var/savefile/F = new
+	F.ImportText("/", "x = [t]\ny = 5\n")
+	world.log << "import [show(F["x"])] [F["y"]]"
+/world/New()
+	fdel("math.sav")
+	var/savefile/S = new("math.sav")
+	var/matrix/sub/B = new
+	B.a = 7
+	B.q = 9
+	S["sub"] << B
+	S["frac"] << matrix(1.5,0.1,-3,4,5,1e10)
+	S["round"] << matrix(1234567,0.00001234567,16777215,0,1/3,1e-20)
+	S["ident"] << matrix()
+	S["v2"] << vector(1.25,-2)
+	S["v3"] << vector(0,0,0)
+	S["pix"] << pixloc(33.5,65,1)
+	S["l"] << list("m" = matrix(1,2,3,4,5,6), "v" = vector(4,5))
+	S["key"] << list(matrix(1,2,3,4,5,6) = "val")
+	S["al"] << alist("m" = matrix(1,2,3,4,5,6), 3 = vector(1,1))
+	var/datum/holder/H = new
+	H.m = matrix(1,2,3,4,5,6)
+	H.v = vector(1,2,3)
+	H.p = pixloc(40,50,1)
+	H.ident = matrix()
+	H.set_ident = matrix()
+	S["h"] << H
+	S.cd = "/stream"
+	S << matrix(1,2,3,4,5,6)
+	S << vector(3,4)
+	S << 7
+	S.cd = "/"
+	var/obj/thing/T = new
+	S["plain"] << T
+	T.name = "N"
+	T.pixel_x = 3
+	T.maptext = "mt"
+	T.transform = matrix(1,2,3,4,5,6)
+	T.alpha = 100
+	S["t"] << T
+	T.transform = null
+	S["tnull"] << T
+	T.transform = turn(turn(matrix(), 90), -90)
+	S["tident"] << T
+	var/obj/pre/P = new
+	S["pre"] << P
+	P.transform = null
+	S["prenull"] << P
+	world.log << S.ExportText("/")
+	S.Flush()
+	del(S)
+	S = new("math.sav")
+	var/x
+	for(var/k in list("sub","frac","round","ident","v2","v3","pix"))
+		S[k] >> x
+		world.log << "[k] [show(x)]"
+	S["round"] >> x
+	world.log << "exact [x:e == 1/3]"
+	var/list/L = S["l"]
+	world.log << "list [show(L["m"])] [show(L["v"])]"
+	L = S["key"]
+	world.log << "key [show(L[1])] [L[L[1]]]"
+	L = S["al"]
+	world.log << "alist [show(L["m"])] [show(L[3])]"
+	S["h"] >> H
+	world.log << "holder [show(H.m)] [show(H.v)] [H.p] [show(H.ident)] [show(H.set_ident)]"
+	S.cd = "/stream"
+	for(var/i in 1 to 3)
+		S >> x
+		world.log << "stream [show(x)]"
+	S.cd = "/"
+	var/obj/R
+	for(var/k in list("plain","t","tnull","tident","pre","prenull"))
+		S[k] >> R
+		world.log << "[k] [show(R.transform)]"
+	del(S)
+	fdel("math.sav")
+	imp("matrix( -1.5 , 2e3,3,4,5, 0x10 )")
+	imp("vector(1,2)")
+	imp("vector(1,2,3)")
+	imp("pixloc(33.5,64,1)")
+	imp("list(matrix(1,2,3,4,5,6),\"v\" = vector(1,2))")
+	del world
