@@ -368,6 +368,30 @@ fn close_colon_paths_new_colon_and_top_level_var_arrays() {
 }
 
 #[test]
+fn scope_call_on_a_constant_type_is_a_proc_reference() {
+    let (ctx, tree, _, _) = compile_files("scope_proc_reference", &[("main.dme", r#"
+/datum/a/proc/f()
+/proc/refs(datum/a/typed)
+    /datum/a::f(1)
+    typed::f()
+    ::refs()
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let refs = tree.root().get_proc("refs").unwrap();
+    let code = refs.code.as_ref().unwrap();
+    let follow = |index: usize| match &code[index].elem {
+        Statement::Expr(expression) => match &**expression {
+            Expression::Base { follow, .. } => follow.first().map(|follow| follow.elem.clone()),
+            other => panic!("expected a base expression, got {other:?}"),
+        },
+        other => panic!("expected an expression, got {other:?}"),
+    };
+    assert!(matches!(follow(0), Some(Follow::ProcReference(name)) if name.as_str() == "f"));
+    assert!(matches!(follow(1), Some(Follow::Call(..))));
+    assert!(follow(2).is_none());
+}
+
+#[test]
 fn pragma_syntax_c_switch_and_for_desugaring() {
     let (ctx, tree, pragmas, _) = compile_files("pragma_c_syntax", &[
         ("main.dme", r#"

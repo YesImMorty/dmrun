@@ -133,7 +133,7 @@ impl Parser<'_> {
         let location = self.location();
         let term = self.parse_term();
         let mut follows = Vec::new();
-        self.parse_follows(&mut follows);
+        self.parse_follows(&term, &mut follows);
         Expression::Base { term: Box::new(Spanned { location, elem: term }), follow: follows.into_boxed_slice() }
     }
 
@@ -283,7 +283,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_follows(&mut self, follows: &mut Vec<Spanned<Follow>>) {
+    fn parse_follows(&mut self, term: &Term, follows: &mut Vec<Spanned<Follow>>) {
         loop {
             let location = self.location();
             let follow = match self.token() {
@@ -339,7 +339,12 @@ impl Parser<'_> {
                         }
                     }
                     if self.at_punct(Punctuation::LParen) {
-                        Follow::Call(PropertyAccessKind::Scope, name, self.parse_arguments().into())
+                        let arguments = self.parse_arguments();
+                        if follows.is_empty() && matches!(term, Term::Prefab(prefab) if prefab.vars.is_empty()) {
+                            Follow::ProcReference(name)
+                        } else {
+                            Follow::Call(PropertyAccessKind::Scope, name, arguments.into())
+                        }
                     } else {
                         Follow::StaticField(name)
                     }

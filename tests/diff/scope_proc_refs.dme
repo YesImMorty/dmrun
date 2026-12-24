@@ -1,0 +1,46 @@
+// `/type::name()` is a reference to the proc, resolved to the type that defines it. It never calls.
+/proc/show(x)
+	world.log << "<[x]> [ispath(x)] [istext(x)] [isnull(x)] [isnum(x)]"
+/proc/glob(x)
+	return "glob [x]"
+/datum/a
+	var/static/s = 9
+	proc/f(x)
+		return "a.f [x]"
+	proc/late(x)
+		return "late [x]"
+	proc/named()
+		return "[nameof(src::f())] [nameof(/datum/a/b::only())]"
+/datum/a/b
+	f(x)
+		return "b.f [x]"
+	proc/only()
+/datum/a/b/c
+/world/New()
+	var/datum/a/a = new
+	var/datum/a/b/b = new
+	show(/datum/a::f())
+	show(/datum/a::f(1, b))
+	show(/datum/a/b::late())
+	show(/datum/a/b/c::late())
+	show(/datum/a/b::only())
+	show("[/datum/a::f()]")
+	show(nameof(/datum/a::f()))
+	show(nameof(a::f()))
+	show(b.named())
+	show(call(a, /datum/a::f())(3))
+	show(call(b, /datum/a::f())(3))
+	show(call(b, /datum/a/b::f())(3))
+	show(call(b, /datum/a/b/c::late())(3))
+	show(hascall(b, nameof(/datum/a/b::only())))
+	show(/datum/a::f() == /datum/a/proc/f)
+	show(/datum/a/b/c::late() == /datum/a::late())
+	show(/datum/a/b::f() == /datum/a::f())
+	show(1 ? /datum/a::f() : 2)
+	show(list(/datum/a::f(), 2)[1])
+	switch(/datum/a::f())
+		if(/datum/a/proc/f)
+			show("matched")
+	show(/datum/a::s)
+	show(::glob(3))
+	del world
