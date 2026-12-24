@@ -586,7 +586,7 @@ impl Vm {
                     if let Value::Ref(id) = *v {
                         if let Some(ty) = self.obj(id).map(|o| o.ty) {
                             if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
-                                let t = self.invoke(pt, idx, "operator\"\"", v.clone(), Value::Null, Vec::new())?;
+                                let t = self.outside_try(|vm| vm.invoke(pt, idx, "operator\"\"", v.clone(), Value::Null, Vec::new()))?;
                                 if let Value::Text(txt) = t {
                                     rendered.push(txt);
                                     continue;

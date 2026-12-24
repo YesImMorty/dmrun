@@ -2736,7 +2736,7 @@ pub struct Vm {
     pub avg_map_ms: f32,
     /// Active `try` blocks in the running task; errors only propagate to them.
     pub(crate) try_depth: usize,
-    /// Inside a `spawn(-1)` block that a `try` block started: errors reach only world/Error()
+    /// Inside `outside_try`: errors reach only world/Error()
     pub(crate) silent_errors: bool,
     pub(crate) out_of_memory_logged: std::cell::Cell<bool>,
     /// Open alert()/input() prompts, indexed by the reply id.

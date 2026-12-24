@@ -1,0 +1,105 @@
+// An operator runs outside of the `try` around it: its errors go to world/Error() and not to the catch
+/world/Error(exception/e)
+	world.log << "handler [istype(e) ? e.name : e]"
+	CRASH("in the handler")
+
+/proc/fail(name)
+	CRASH(name)
+
+/datum/op/var/hits = 0
+
+/datum/op/proc/operator+(x)
+	. = 1
+	fail("plus callee")
+	world.log << "plus went on"
+	CRASH("plus")
+
+/datum/op/proc/operator-(x)
+	throw 5
+
+/datum/op/proc/operator-=(x)
+	CRASH("minus assign")
+
+/datum/op/proc/operator++()
+	. = src
+	hits++
+	CRASH("increment")
+
+/datum/op/proc/operator<=(x)
+	. = 1
+	CRASH("less or equal")
+
+/datum/op/proc/operator~=(x)
+	CRASH("equivalent")
+
+/datum/op/proc/operator~()
+	CRASH("not")
+
+/datum/op/proc/operator[](x)
+	. = "at [x]"
+	CRASH("index")
+
+/datum/op/proc/operator[]=(x, y)
+	CRASH("index assign")
+
+/datum/op/proc/operator_turn(x)
+	. = 3
+	CRASH("turn")
+
+/datum/op/proc/operator*(x)
+	try
+		CRASH("own")
+	catch(var/exception/e)
+		world.log << "own catch [e.name]"
+	return src - x
+
+/datum/op/proc/operator/(x)
+	return detached()
+
+/proc/detached()
+	set waitfor = 0
+	. = 4
+	CRASH("detached")
+
+/datum/label/proc/operator""()
+	. = "label"
+	throw 6
+
+/proc/use(which)
+	var/datum/op/D = new
+	. = "nothing"
+	switch(which)
+		if("+") . = D + 1
+		if("-") . = D - 1
+		if("-=")
+			D -= 1
+			. = isnull(D)
+		if("++")
+			D++
+			. = D.hits
+		if("<=") . = D <= 1
+		if(">") . = D > 1
+		if("~=") . = D ~= 1
+		if("~!") . = D ~! 1
+		if("~") . = ~D
+		if("index") . = D["a"] + D["b"]
+		if("index assign") D["a"] = 1
+		if("turn") . = turn(D, 90)
+		if("nested") . = D * 2
+		if("waitfor") . = D / 2
+		if("text") . = "a [new /datum/label]"
+		if("joined text") . = jointext(list(new /datum/label, "b"), " ")
+		if("proc call") . = D.operator+(1)
+		if("after")
+			. = D["a"]
+			fail("after an operator")
+
+/world/New()
+	for(var/which in list("+", "-", "-=", "++", "<=", ">", "~=", "~!", "~", "index", "index assign", "turn", "nested", "waitfor", "text", "joined text", "proc call", "after"))
+		world.log << "== [which]"
+		try
+			var/result = use(which)
+			world.log << "gave [isnull(result) ? "null" : result]"
+		catch(var/exception/e)
+			world.log << "caught [e.name]"
+	del(world)
