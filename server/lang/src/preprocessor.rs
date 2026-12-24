@@ -1238,7 +1238,7 @@ impl<'ctx> Preprocessor<'ctx> {
         };
         if let Some(d) = self.dependencies.get_mut() { d.include(&path); }
         match path.extension().and_then(|extension| extension.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("dmm") => {
+            Some(ext) if ext.eq_ignore_ascii_case("dmm") || ext.eq_ignore_ascii_case("dmp") => {
                 let map = path.canonicalize().unwrap_or(path);
                 if !self.outputs.maps.contains(&map) { self.outputs.maps.push(map); }
             }
