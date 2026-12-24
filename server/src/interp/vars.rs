@@ -2739,7 +2739,7 @@ impl Vm {
             }
             return Ok(());
         }
-        let n = v.as_num().unwrap_or(0.0).max(0.0) as usize;
+        let n = self.list_room(v.as_num().unwrap_or(0.0)).unwrap_or(0);
         let mut released = Vec::new();
         {
             let mut list = l.borrow_mut();
@@ -2766,6 +2766,19 @@ impl Vm {
         }
         self.bump_appearance_rev_for_list(l);
         Ok(())
+    }
+
+    /// The length a list gets, None with one line in the log when BYOND has no memory for it.
+    pub(crate) fn list_room(&self, len: f32) -> Option<usize> {
+        const MAX_LEN: usize = 1 << 28;
+        let len = len.max(0.0) as usize;
+        if len > MAX_LEN {
+            if !self.out_of_memory_logged.replace(true) {
+                self.emit_world_log("BUG: Out of memory.");
+            }
+            return None;
+        }
+        Some(len)
     }
 
     /// Resolve an args identity through the current immediate-spawn context

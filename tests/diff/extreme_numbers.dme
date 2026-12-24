@@ -1,0 +1,78 @@
+/proc/name_of(name, call_args)
+	try
+		return call(name)(arglist(call_args))
+	catch(var/exception/e)
+		return "error [e.name]"
+
+/proc/rem(a, b)
+	return a % b
+
+/proc/radix(n, width, base)
+	return num2text(n, width, base)
+
+/world/New()
+	..()
+	var/list/extremes = list(1.#INF, -1.#INF, 1.#IND, 1e30, -1e30, 2147483648, -2147483648, 5000000000)
+
+	// 32 bit remainders
+	for(var/n in extremes)
+		var/list/out = list()
+		for(var/m in list(2, 7, 65536, 1.#INF, 5000000000, 0.5))
+			out += "[name_of(/proc/rem, list(n, m))]"
+		if(abs(n) != 2147483648 && n == n)
+			out += "[n % -1]"
+		world.log << "[n]: [jointext(out, " ")]"
+	world.log << "[7 % 1.#INF] [7 % 1.#IND] [-7 % 5000000000] [5000000000 % 7]"
+	var/hot = 0
+	for(var/i in 1 to 3000)
+		hot += (i < 2990 ? i : 1e30) % 7
+	world.log << hot
+
+	// Text macros
+	for(var/n in extremes + 9999 + 10000 + -10000 + 0.5 + -0.5)
+		world.log << "[n]: \roman[n] \Roman[n] [n]\th"
+
+	// Digits and padding
+	for(var/d in list(1e30, 1.#INF, 100000, 30, 0, -1))
+		world.log << "[d]: [num2text(1.1, d)] [num2text(1e30, d)] [num2text(1e-30, d)]"
+	for(var/n in extremes)
+		world.log << "[n]: [radix(n, 0, 16)] [radix(n, 1.#INF, 2)]"
+	for(var/base in list(2, 36.9, 1.9, 37, 0, -2, 1.#INF, null))
+		world.log << "[base]: [name_of(/proc/radix, list(35, 40, base))]"
+
+	world.log << "[roll(1.#INF, 1)] [roll(1e9, 1)] [roll(-1.#INF, 6)]"
+
+	// Icon sides
+	for(var/n in list(4096, 4097, 1e30, 1.#INF, -1.#INF, 1.#IND, 0))
+		var/list/out = list()
+		for(var/proc_name in list("Crop", "Scale"))
+			var/icon/I = icon('icons/walls.dmi')
+			try
+				if(proc_name == "Crop")
+					I.Crop(1, 1, n, 2)
+				else
+					I.Scale(n, 2)
+			catch(var/exception/e)
+				out += e.name
+			out += "[I.Width()]x[I.Height()]"
+		world.log << "[n]: [jointext(out, " ")]"
+
+	// List lengths
+	var/list/L = list(1, 2)
+	for(var/n in list(3, 1.#INF, 2, 1e30, -1.#INF, 1.#IND))
+		L.len = n
+		world.log << "[n]: [L.len]"
+	var/list/huge[1.#INF]
+	world.log << isnull(huge)
+
+	// Steps
+	world.maxx = 3
+	world.maxy = 3
+	var/obj/O = new(locate(2, 2, 1))
+	for(var/n in extremes)
+		O.step_x = n
+		O.step_y = n
+	O.step_x = 0
+	O.step_y = 0
+	world.log << "[O.x] [O.y] [O.locs.len]"
+	del world

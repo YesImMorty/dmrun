@@ -2537,6 +2537,7 @@ pub struct Vm {
     pub avg_map_ms: f32,
     /// Active `try` blocks in the running task; errors only propagate to them.
     pub(crate) try_depth: usize,
+    pub(crate) out_of_memory_logged: std::cell::Cell<bool>,
     /// Open alert()/input() prompts, indexed by the reply id.
     pub(crate) prompts: HashMap<u64, PromptState>,
     /// winget() calls waiting for their client: id -> (client, answer).
@@ -2840,7 +2841,7 @@ fn traced(full: impl FnOnce() -> String) -> Option<String> {
     })
 }
 /// One line of BYOND's runtime-error call stack.
-fn stack_frame(type_path: &str, name: &str) -> String {
+pub(crate) fn stack_frame(type_path: &str, name: &str) -> String {
     match type_path {
         "/" | "" => format!("{name}()"),
         "/world" => format!("world: {name}()"),

@@ -1566,7 +1566,7 @@ pub fn dir_index(dir: i32) -> usize {
 // ---------------------------------------------------------------------------
 // `/icon` objects
 
-use crate::interp::{err, RtResult, Vm};
+use crate::interp::{err, stack_frame, RtResult, Vm};
 use crate::value::{ObjId, ResourceFile, Value};
 
 fn render_slot(key: &FrameDigest) -> usize {
@@ -2393,8 +2393,8 @@ impl Vm {
             "Scale" => {
                 let raw_w = n(args, 0, 0.0) as i32;
                 let raw_h = n(args, 1, 0.0) as i32;
-                if raw_w <= 0 || raw_h <= 0 {
-                    return err("bad icon operation");
+                if !(1..=MAX_SIDE).contains(&raw_w) || !(1..=MAX_SIDE).contains(&raw_h) {
+                    return self.bad_icon_operation(id, name);
                 }
                 let (w, h) = (raw_w as u32, raw_h as u32);
                 let me = self.icon_mut(id);
@@ -2404,17 +2404,13 @@ impl Vm {
                 Value::Null
             }
             "Crop" => {
-                let (x1, y1, x2, y2) = (
-                    n(args, 0, 0.0) as i32,
-                    n(args, 1, 0.0) as i32,
-                    n(args, 2, 0.0) as i32,
-                    n(args, 3, 0.0) as i32,
-                );
-                let (lx, hx) = (x1.min(x2), x1.max(x2));
-                let (ly, hy) = (y1.min(y2), y1.max(y2));
+                let ((x, w), (y, h)) = (crop_side(n(args, 0, 0.0), n(args, 2, 0.0)), crop_side(n(args, 1, 0.0), n(args, 3, 0.0)));
+                if w > MAX_SIDE || h > MAX_SIDE {
+                    return self.bad_icon_operation(id, name);
+                }
                 let me = self.icon_mut(id);
-                me.for_each(|s| s.crop(lx, ly, hx, hy));
-                (me.w, me.h) = ((hx - lx + 1).max(1) as u32, (hy - ly + 1).max(1) as u32);
+                me.for_each(|s| s.crop(x, y, x + w - 1, y + h - 1));
+                (me.w, me.h) = (w as u32, h as u32);
                 Value::Null
             }
             "Shift" => {
@@ -2552,6 +2548,22 @@ impl Vm {
         })
     }
 
+    /// BYOND reports this inside the icon proc, so its caller goes on.
+    fn bad_icon_operation(&mut self, id: ObjId, name: &str) -> RtResult<Value> {
+        let Some(ty) = self.obj(id).map(|o| o.ty) else { return Ok(Value::Null) };
+        let src = Value::Ref(id);
+        let mut e = err::<Value>("bad icon operation").unwrap_err();
+        let callers = self.call_stack.iter().rev().take(39).map(|(t, n)| stack_frame(self.type_path(*t), n));
+        e.trace = std::iter::once(stack_frame(self.type_path(ty), name)).chain(callers).collect();
+        e.origin = self.error_origin(ty, name, &src, &Value::Null);
+        e.origin[0] = format!("proc name: {name} (/icon/proc/{name})");
+        if self.try_depth > 0 {
+            return Err(e);
+        }
+        self.runtime_error(&e, ty, name, &src, &Value::Null);
+        Ok(Value::Null)
+    }
+
     /// MapColors() arguments as a 5x4 matrix (rows: r, g, b, a inputs, constant).
     fn color_matrix_args(&self, args: &[Value]) -> ColorMatrix {
         let mut m: ColorMatrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0; 4]];
@@ -2609,6 +2621,18 @@ impl Vm {
         }
         m
     }
+}
+
+/// The longest side `Scale` and `Crop` can make.
+const MAX_SIDE: i32 = 4096;
+
+/// Where a cropped side starts and how long it is. BYOND keeps 16 bits of a start that is out of range.
+fn crop_side(from: f32, to: f32) -> (i32, i32) {
+    let whole = |n: f32| if (-2147483648.0..2147483648.0).contains(&n) { n as i32 } else { i32::MIN };
+    let (from, to) = (whole(from), whole(to));
+    let (low, high) = (from.min(to), from.max(to));
+    let len = high.wrapping_sub(low).wrapping_add(1);
+    if len > 0 { (low, len) } else { (i32::from(low as i16), (len & 0xFFFF).max(1)) }
 }
 
 #[cfg(test)]

@@ -1885,13 +1885,16 @@ impl Vm {
                         let r = stack.pop().unwrap();
                         let l = stack.pop().unwrap();
                         let out = match (&l, &r) {
-                            (Value::Num(a), Value::Num(b))
-                                if a.abs() < 2147483648.0 && b.abs() < 2147483648.0 =>
-                            {
-                                let (ia, ib) = (*a as i64, *b as i64);
-                                if ib != 0 {
+                            (Value::Num(a), Value::Num(b)) => {
+                                let rem = if a.abs() < 2147483648.0 && b.abs() < 2147483648.0 {
+                                    let (ia, ib) = (*a as i32, *b as i32);
+                                    (ib != 0).then(|| (ia % ib) as f32)
+                                } else {
+                                    bits::rem(*a, *b)
+                                };
+                                if let Some(rem) = rem {
                                     try_quicken!(Op::ModNum);
-                                    Value::Num((ia % ib) as f32)
+                                    Value::Num(rem)
                                 } else {
                                     vtry!(self.binop(BinaryOp::Mod, l, r))
                                 }
@@ -1903,16 +1906,18 @@ impl Vm {
                     Op::ModNum => {
                         let n = stack.len();
                         if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
-                            if a.abs() < 2147483648.0 && b.abs() < 2147483648.0 {
-                                let (ia, ib) = (*a as i64, *b as i64);
-                                if ib != 0 {
-                                    let res = (ia % ib) as f32;
-                                    unsafe {
-                                        std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
-                                        stack.set_len(n - 1);
-                                    }
-                                    break 'step Ok(false);
+                            let res = if a.abs() < 2147483648.0 && b.abs() < 2147483648.0 {
+                                let (ia, ib) = (*a as i32, *b as i32);
+                                (ib != 0).then(|| (ia % ib) as f32)
+                            } else {
+                                bits::rem(*a, *b)
+                            };
+                            if let Some(res) = res {
+                                unsafe {
+                                    std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
+                                    stack.set_len(n - 1);
                                 }
+                                break 'step Ok(false);
                             }
                         }
                         deopt_op!(Op::Mod);

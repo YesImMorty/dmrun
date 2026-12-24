@@ -492,9 +492,7 @@ impl Vm {
                     _ => (num(a, 0, 0.0) as i32, num(a, 1, 0.0) as i32, 0),
                 };
                 let count = count.max(0);
-                let adjustment: i64 = (0..count).map(|_| {
-                    i64::from(rand_below(sides.unsigned_abs())) * i64::from(sides.signum())
-                }).sum();
+                let adjustment = dice_total(count, sides.unsigned_abs()) * i64::from(sides.signum());
                 Value::Num((i64::from(count) + adjustment + i64::from(offset)) as f32)
             }
             _ => return Ok(None),
@@ -532,6 +530,23 @@ impl Vm {
     }
 
 }
+
+/// The sum of `count` rolls that start at 0.
+fn dice_total(count: i32, sides: u32) -> i64 {
+    if sides < 2 {
+        return 0;
+    }
+    let single = count.min(MAX_SINGLE_ROLLS);
+    let rolled: i64 = (0..single).map(|_| i64::from(rand_below(sides))).sum();
+    let (rest, sides) = (f64::from(count - single), f64::from(sides));
+    let spread = (rest * (sides * sides - 1.0) / 12.0).sqrt();
+    // The sum of twelve rolls in 0 to 1 is close to a normal distribution.
+    let noise = if rest > 0.0 { (0..12).map(|_| f64::from(rand_unit())).sum::<f64>() - 6.0 } else { 0.0 };
+    rolled + (rest * (sides - 1.0) / 2.0 + spread * noise).round().max(0.0) as i64
+}
+
+/// Past this many dice the rest is drawn at once, so a huge count can't hang the server.
+const MAX_SINGLE_ROLLS: i32 = 1 << 20;
 
 #[cfg(test)]
 mod tests {

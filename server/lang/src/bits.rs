@@ -64,6 +64,27 @@ pub fn fold_shr(n: f32, count: f32) -> f32 {
     (int24(n) >> count24(count)) as f32
 }
 
+/// `a % b` on 32 bit integers, None when the divisor is 0.
+#[inline(always)]
+pub fn rem(a: f32, b: f32) -> Option<f32> {
+    match whole32(b) {
+        0 => None,
+        b => Some(whole32(a).wrapping_rem(b) as f32),
+    }
+}
+
+/// The 32 bit integer BYOND prints and divides: like `int32`, but nan is the smallest one.
+#[inline(always)]
+pub fn whole32(n: f32) -> i32 {
+    if n.is_nan() { i32::MIN } else { int32(n) }
+}
+
+/// The magnitude of a number as an unsigned 32 bit integer, with the same saturation.
+pub fn whole_u32(n: f32) -> u32 {
+    let whole = (n as i64).unsigned_abs();
+    if whole > 1 << 32 { u32::MAX } else { whole as u32 }
+}
+
 /// The low 24 bits of a number.
 #[inline(always)]
 pub fn int24(n: f32) -> i32 {

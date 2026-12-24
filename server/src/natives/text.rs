@@ -5,6 +5,7 @@ use std::ops::Range;
 use crate::interp::*;
 use crate::text::{self, Text};
 use crate::value::*;
+use dm::bits;
 use super::util::{arg, num};
 
 fn text_arg<'a>(vm: &Vm, value: Option<&'a Value>) -> Cow<'a, Text> {
@@ -666,24 +667,12 @@ impl Vm {
             // num2text(n, digits = 6 significant, radix): with a radix, the integer
             // part in that base, zero-padded to `digits`.
             "num2text" => Value::str(&match (a.get(1), a.get(2)) {
-                (_, Some(Value::Num(radix))) => {
-                    let radix = (*radix as u32).clamp(2, 36);
-                    let n = num(&a, 0, 0.0).trunc();
-                    let mut v = n.abs() as u64;
-                    let mut digits = Vec::new();
-                    loop {
-                        digits.push(std::char::from_digit((v % radix as u64) as u32, radix).unwrap());
-                        v /= radix as u64;
-                        if v == 0 {
-                            break;
-                        }
+                (_, Some(radix)) => {
+                    let radix = radix.as_num().unwrap_or(0.0) as i32;
+                    if !(2..=36).contains(&radix) {
+                        return err("bad radix");
                     }
-                    let width = num(&a, 1, 0.0).max(0.0) as usize;
-                    while digits.len() < width {
-                        digits.push('0');
-                    }
-                    let body: String = digits.into_iter().rev().collect();
-                    if n < 0.0 { format!("-{body}") } else { body }
+                    radix_text(num(&a, 0, 0.0), num(&a, 1, 0.0), radix as u32)
                 }
                 (Some(Value::Num(d)), _) => text::fmt_num_prec(num(&a, 0, 0.0), *d as usize),
                 _ => text::fmt_num_prec(num(&a, 0, 0.0), 6),
@@ -906,6 +895,21 @@ impl Vm {
         }))
     }
 
+}
+
+fn radix_text(n: f32, width: f32, radix: u32) -> String {
+    let mut rest = bits::whole_u32(n);
+    let mut digits = Vec::new();
+    while rest > 0 || digits.is_empty() {
+        digits.push(std::char::from_digit(rest % radix, radix).unwrap());
+        rest /= radix;
+    }
+    let width = width.clamp(0.0, 32.0) as usize;
+    digits.resize(digits.len().max(width), '0');
+    if n < 0.0 {
+        digits.push('-');
+    }
+    digits.into_iter().rev().collect()
 }
 
 #[cfg(test)]

@@ -4034,15 +4034,8 @@ fn try_fold_const(expr: &Expression) -> Option<FoldVal> {
                         _ => None,
                     },
                     BinaryOp::Mod => match (lv, rv) {
-                        (FoldVal::Num(a), FoldVal::Num(b))
-                            if a.abs() < 2147483648.0 && b.abs() < 2147483648.0 =>
-                        {
-                            let (ia, ib) = (a as i64, b as i64);
-                            if ib != 0 {
-                                Some(FoldVal::Num((ia % ib) as f32))
-                            } else {
-                                None
-                            }
+                        (FoldVal::Num(a), FoldVal::Num(b)) if a.is_finite() && b.is_finite() => {
+                            bits::rem(a, b).map(FoldVal::Num)
                         }
                         _ => None,
                     },
