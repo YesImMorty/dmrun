@@ -192,6 +192,23 @@ var/const/in_sub = 0
 }
 
 #[test]
+fn include_names_may_have_brackets_and_dmp_is_a_map() {
+    let (ctx, tree, _, _) = compile_files("include_brackets", &[
+        ("main.dme", "#include \"[0.01]Roll.dm\"\n#include \"d[1]/a[2][b.dm].dm\"\n#include \"map.dmp\"\n/proc/last()\n"),
+        ("[0.01]Roll.dm", "/proc/rolled()\n"),
+        ("d[1]/a[2][b.dm].dm", "/proc/nested()\n"),
+        ("map.dmp", ""),
+    ]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    for name in ["rolled", "nested", "last"] {
+        assert!(tree.root().get_proc(name).is_some(), "{name}");
+    }
+
+    let (ctx, _, _, _) = compile_files("include_open_bracket", &[("main.dme", "#include \"[Roll.dm\"\n"), ("[Roll.dm", "/proc/rolled()\n")]);
+    assert_ne!(error_count(&ctx), 0);
+}
+
+#[test]
 fn preprocessor_if_short_circuit_and_warn_brackets() {
     let (ctx, tree, _, _) = compile_files("pp_if_warn", &[
         ("main.dme", r#"

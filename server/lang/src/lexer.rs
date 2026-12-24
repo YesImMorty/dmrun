@@ -785,6 +785,7 @@ enum Directive {
     None,
     Hash,
     Ordinary,
+    Include,
     Stringy,
 }
 
@@ -951,10 +952,10 @@ impl<'ctx> Lexer<'ctx> {
         self.input.advance_on_line(len);
         let text = std::str::from_utf8(&self.input.inner[start..self.input.offset]).expect("ASCII identifier");
         if self.directive == Directive::Hash {
-            self.directive = if text == "warn" || text == "error" {
-                Directive::Stringy
-            } else {
-                Directive::Ordinary
+            self.directive = match text {
+                "warn" | "error" => Directive::Stringy,
+                "include" => Directive::Include,
+                _ => Directive::Ordinary,
             };
         }
         if text == "in" {
@@ -1045,6 +1046,19 @@ impl<'ctx> Lexer<'ctx> {
             }
         }
         Token::String(StrLit::Raw(from_utf8_or_latin1(bytes).into_boxed_str()))
+    }
+
+    /// Brackets in the file name of an `#include` are plain text, but have to be paired.
+    fn read_bracketed_file_name(&mut self) -> Option<Token> {
+        if self.directive != Directive::Include { return None; }
+        let rem = self.remaining();
+        let len = rem.iter().position(|byte| matches!(byte, b'"' | b'\n')).filter(|&len| rem[len] == b'"')?;
+        let name = &rem[..len];
+        let count = |bracket| name.iter().filter(|&&byte| byte == bracket).count();
+        if count(b'[') == 0 || count(b'[') != count(b']') { return None; }
+        let text = from_utf8_or_latin1_borrowed(name).into_owned();
+        self.input.advance_on_line(len + 1);
+        Some(Token::String(StrLit::Cooked(text.into_boxed_str())))
     }
 
     fn read_cooked_string(
@@ -1604,7 +1618,10 @@ impl<'ctx> Lexer<'ctx> {
                     None => continue,
                 },
                 Some(P::SingleQuote) => Some(locate(self.read_resource(location))),
-                Some(P::DoubleQuote) => Some(locate(self.read_cooked_string(location, StringEnd::Quote, false))),
+                Some(P::DoubleQuote) => Some(locate(match self.read_bracketed_file_name() {
+                    Some(name) => name,
+                    None => self.read_cooked_string(location, StringEnd::Quote, false),
+                })),
                 Some(P::BlockString) => Some(locate(self.read_cooked_string(location, StringEnd::Block, false))),
                 Some(open @ (P::LBracket | P::SafeLBracket)) => {
                     if let Some(interpolation) = self.interpolations.last_mut() {
