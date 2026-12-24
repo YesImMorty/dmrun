@@ -1,0 +1,60 @@
+// S.dir += -= |= &= ^= edit the savefile like Add() and Remove(): list operands, paths, other types ignored when adding. Removing null, a number or "" is left out, BYOND empties the current directory then.
+/proc/fill()
+	var/savefile/S = new
+	S["a"] << 1
+	S["c"] << 3
+	S["c/x"] << 4
+	S["c/y"] << 5
+	S["c/x/deep"] << 6
+	S.cd = "/c"
+	return S
+/proc/show(label, savefile/S)
+	world.log << "[label] cd [S.cd] [jointext(S.dir, ",")]"
+	S.cd = "/"
+	world.log << S.ExportText("/")
+/proc/edit(op, value)
+	var/savefile/S = fill()
+	switch(op)
+		if("+=") S.dir += value
+		if("-=") S.dir -= value
+		if("|=") S.dir |= value
+		if("&=") S.dir &= value
+		if("^=") S.dir ^= value
+		if("Add") S.dir.Add(value)
+		if("Remove") world.log << S.dir.Remove(value)
+	show("[op] [islist(value) ? "list([jointext(value, ",")])" : value]", S)
+/world/New()
+	for(var/value in list("n", "x", "x/deep", "p/q", "/r", "", "../a", 7, null))
+		edit("+=", value)
+		if(!istext(value) || value == "")
+			continue
+		edit("-=", value)
+		edit("Remove", value)
+	edit("^=", list("x", "y"))
+	for(var/op in list("+=", "-=", "|=", "&=", "^=", "Add", "Remove"))
+		if(op != "^=") edit(op, list("x", "n"))
+		edit(op, list())
+	edit("|=", "n")
+	edit("&=", "x")
+	edit("&=", null)
+	edit("^=", "x")
+	edit("^=", "n")
+	edit("-=", "/")
+	var/savefile/S = fill()
+	var/list/L = S.dir
+	L += "n"
+	L -= "x"
+	world.log << "alias [jointext(L, ",")] sum [jointext(S.dir + "m", ",")] minus [jointext(S.dir - "y", ",")]"
+	show("alias", S)
+	S = new("dirs.sav")
+	S["a"] << 1
+	S["b"] << 2
+	S.dir -= "a"
+	S.dir += "d"
+	S.Flush()
+	del(S)
+	S = new("dirs.sav")
+	world.log << "reopened a [("a" in S.dir)] b [("b" in S.dir)] d [("d" in S.dir)]"
+	del(S)
+	fdel("dirs.sav")
+	del world

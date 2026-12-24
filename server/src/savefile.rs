@@ -30,7 +30,8 @@ enum SaveGuard {
 }
 
 use crate::interp::{err, Kind, RtResult, Vm};
-use crate::value::{ObjId, Value};
+use dm::ast::AssignOp;
+use crate::value::{ListRef, ObjId, Value};
 
 const LEGACY_APPEARANCE_FIELDS: [&str; 8] = ["icon", "icon_state", "layer", "dir", "pixel_x", "pixel_y", "text", "pixel_z"];
 const MAX_SAVE_BYTES: usize = 64 << 20;
@@ -100,6 +101,20 @@ impl Node {
 
     fn at_mut(&mut self, path: &[String]) -> &mut Node {
         path.iter().fold(self, |n, k| n.child_mut(k))
+    }
+
+    /// Drops a directory with everything below it (the root is only emptied).
+    fn remove(&mut self, path: &[String]) -> bool {
+        let Some((name, parent)) = path.split_last() else {
+            let stored = self.has_data();
+            *self = Node::default();
+            return stored;
+        };
+        if self.at(parent).is_none() { return false; }
+        let kids = &mut self.at_mut(parent).kids;
+        let before = kids.len();
+        kids.retain(|(k, _)| k != name);
+        kids.len() != before
     }
 
     /// Whether anything is stored here or below (empty directories are not saved).
@@ -2673,46 +2688,66 @@ impl Vm {
         true
     }
 
-    /// `F.dir.Add(name)` / `F.dir.Remove(name)`.
-    pub fn savefile_dir_edit(&mut self, id: ObjId, add: bool, names: &[Value]) -> RtResult<()> {
-        let names: Vec<String> = names.iter().map(|n| self.flat(n).to_string()).collect();
-        let Some(h) = self.ext.sf.handles.get(&id) else { return Ok(()) };
+    /// `F.dir += names` and `F.dir.Add(names)`, likewise for `-=`, `|=`, `&=` and
+    /// `^=`. Returns whether a directory was made or removed.
+    pub fn savefile_dir_edit(&mut self, list: &ListRef, id: ObjId, op: AssignOp, operands: &[Value]) -> RtResult<bool> {
+        let names: Vec<Value> = operands.iter().flat_map(|v| match v {
+            Value::List(l) => self.list_items_vec(l),
+            v => vec![v.clone()],
+        }).collect();
+        let Some(h) = self.ext.sf.handles.get(&id) else { return Ok(false) };
         h.touch();
         let owner = self.graph_id(id);
-        let cursor = h.stream(owner.0);
-        if names.is_empty() { return Ok(()); }
-        if cursor.cd.len() >= MAX_NESTING {
-            return if add { h.reject(owner, "directory depth limit exceeded") } else { Ok(()) };
-        }
+        let cd = h.stream(owner.0).cd.clone();
+        // BYOND empties the current directory when asked to remove null, a number or "".
+        let texts: Vec<_> = names.iter().filter(|n| matches!(n, Value::Text(_)))
+            .map(|n| self.flat(n).to_string()).filter(|n| !n.is_empty()).collect();
+        let paths = texts.iter().map(|n| resolve(&cd, n));
         let mut d = h.data.borrow_mut();
-        if !d.writes.is_empty() && names.iter().any(|name| {
-            let mut path = cursor.cd.clone();
-            path.push(name.clone());
-            d.conflicts(owner, &path)
-                || (!add && self.ext.sf.graphs.get(&owner).is_some_and(|g| g.protects(&d.root, &path, true)))
-        }) {
+        let (made, gone): (Vec<_>, Vec<_>) = match op {
+            AssignOp::AddAssign | AssignOp::BitOrAssign => (paths.collect(), Vec::new()),
+            AssignOp::SubAssign => (Vec::new(), paths.collect()),
+            AssignOp::BitAndAssign => {
+                let listed = d.root.at(&cd).into_iter().flat_map(|n| &n.kids).filter(|(k, _)| !k.starts_with('.'));
+                let dropped = listed.filter(|(k, _)| !texts.contains(k));
+                (Vec::new(), dropped.map(|(k, _)| [cd.as_slice(), std::slice::from_ref(k)].concat()).collect())
+            }
+            AssignOp::BitXorAssign => paths.partition(|p| d.root.at(p).is_none()),
+            _ => return err("unsupported list assignment operator"),
+        };
+        if made.iter().any(|p| p.len() > MAX_NESTING) {
+            drop(d);
+            return h.reject(owner, "directory depth limit exceeded").map(|()| false);
+        }
+        if !d.writes.is_empty() && (made.iter().chain(&gone).any(|path| d.conflicts(owner, path))
+            || gone.iter().any(|path| self.ext.sf.graphs.get(&owner).is_some_and(|g| g.protects(&d.root, path, true))))
+        {
             d.fail(owner);
             return err("savefile directory in use by an active Write");
         }
-        let node = d.root.at_mut(&cursor.cd);
         let mut changed = false;
-        for n in names {
-            if add {
-                let child = node.child_mut(&n);
-                changed |= !child.keep;
-                child.keep = true;
-            } else {
-                let before = node.kids.len();
-                node.kids.retain(|(k, _)| *k != n);
-                changed |= node.kids.len() != before;
+        for path in made.iter().filter(|p| !p.is_empty()) {
+            let node = d.root.at_mut(path);
+            changed |= !node.keep;
+            node.keep = true;
+        }
+        for path in &gone {
+            changed |= d.root.remove(path);
+            if !cd.is_empty() && cd.starts_with(path) {
+                d.root.at_mut(&cd).keep = true;
             }
         }
         // The operator uses read-only binary mutation warnings to veto a
         // restart. Idempotent directory cleanup must not trigger that veto.
-        if changed || !d.read_only_binary {
-            h.queue_write(&d, &cursor.cd, &mut self.ext.sf.pending);
+        if !(made.is_empty() && gone.is_empty()) && (changed || !d.read_only_binary) {
+            h.queue_write(&d, &cd, &mut self.ext.sf.pending);
         }
-        Ok(())
+        drop(d);
+        if let Some(Value::List(now)) = self.savefile_var(id, "dir") {
+            self.set_list_len(list, Value::Num(0.0))?;
+            list.borrow_mut().items = std::mem::take(&mut now.borrow_mut().items);
+        }
+        Ok(changed)
     }
 
     fn graph_id(&self, sf: ObjId) -> GraphId {
@@ -3387,6 +3422,40 @@ mod tests {
     const STOCK: &[u8] = include_bytes!("../../tests/savefile/stock-516.1689.sav");
     const EXPECTED: &[u8] = include_bytes!("../../tests/savefile/stock-516.1689.export");
 
+
+    #[test]
+    fn dir_edits_resolve_paths_and_refresh_the_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vm = Vm::new(
+            Box::leak(Box::default()),
+            Box::leak(Box::new(dm::objtree::ObjectTree::with_builtins())),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let handle = ObjId(100);
+        vm.savefile_open(handle, &[]).unwrap();
+        vm.savefile_write(handle, Some("a/x"), &Value::Num(1.)).unwrap();
+        vm.savefile_write(handle, Some("b"), &Value::Num(2.)).unwrap();
+        let Some(Value::List(dir)) = vm.savefile_var(handle, "dir") else { panic!("no dir list") };
+        let mut edit = |op, value: Value| {
+            let changed = vm.savefile_dir_edit(&dir, handle, op, &[value]).unwrap();
+            let names: Vec<_> = dir.borrow().items.iter().map(|v| vm.flat(v).to_string()).collect();
+            (changed, names.join(","))
+        };
+        assert_eq!(edit(AssignOp::AddAssign, Value::str("p/q")), (true, "a,b,p".into()));
+        assert_eq!(edit(AssignOp::AddAssign, Value::Num(5.)), (false, "a,b,p".into()));
+        assert_eq!(edit(AssignOp::SubAssign, Value::str("a/x")), (true, "a,b,p".into()));
+        assert_eq!(edit(AssignOp::SubAssign, Value::list(vec![Value::str("zz")])), (false, "a,b,p".into()));
+        assert_eq!(edit(AssignOp::BitAndAssign, Value::list(vec![Value::str("a"), Value::str("b")])), (true, "a,b".into()));
+        assert_eq!(edit(AssignOp::BitXorAssign, Value::str("a")), (true, "b".into()));
+        for value in [Value::Null, Value::Num(7.), Value::str("")] {
+            assert_eq!(edit(AssignOp::SubAssign, value.clone()), (false, "b".into()));
+            assert_eq!(edit(AssignOp::BitXorAssign, value), (false, "b".into()));
+        }
+        let deep = Value::str(&"d/".repeat(MAX_NESTING + 1));
+        assert!(vm.savefile_dir_edit(&dir, handle, AssignOp::AddAssign, &[deep]).is_err());
+        vm.savefile_write(handle, Some("a"), &Value::Num(3.)).unwrap();
+    }
 
     #[test]
     fn panic_unwinds_only_dropped_tasks_savefile_graphs() {

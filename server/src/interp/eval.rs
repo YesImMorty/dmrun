@@ -656,12 +656,13 @@ impl Vm {
                 self.append_client_display_list(l, &r)?;
                 return Ok(cur);
             }
-            let (args_proxy, contents_owner, appearances_owner, is_filters, is_vis, is_verbs) = {
+            let (args_proxy, contents_owner, appearances_owner, savedir, is_filters, is_vis, is_verbs) = {
                 let lb = l.borrow();
                 (
                     lb.args_of().is_some(),
                     lb.contents_of(),
                     lb.appearances(),
+                    lb.savedir_of(),
                     lb.filters_of().is_some(),
                     lb.vis_contents_of().is_some() || lb.vis_locs_of().is_some(),
                     lb.verbs_of().is_some(),
@@ -736,6 +737,10 @@ impl Vm {
                     }
                     _ => {}
                 }
+                return Ok(cur);
+            }
+            if let Some(sf) = savedir {
+                self.savefile_dir_edit(l, sf, op, std::slice::from_ref(&r))?;
                 return Ok(cur);
             }
             // Overlay lists hold appearances: convert what goes in or out.
