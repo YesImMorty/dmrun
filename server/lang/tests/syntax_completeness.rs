@@ -1049,6 +1049,44 @@ fn label_colon_can_lead_touch_a_brace_or_follow_a_jump_target() {
 }
 
 #[test]
+fn var_and_set_take_a_block_a_list_or_only_the_next_line() {
+    let (ctx, tree, _, _) = compile_files("var_set_blocks", &[("main.dme", r#"
+/datum/a
+    var
+    first = 1
+    second = 2
+/proc/f()
+    set
+        name = "x"
+        hidden = 1
+    set desc = "y", src in view()
+    var/{a = 1; b}
+    var
+    c = 3
+    c = 4
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let datum = tree.expect("/datum/a");
+    assert!(datum.get_value("first").is_some());
+    assert!(datum.get_var_declaration("first").is_some());
+    assert!(datum.get_var_declaration("second").is_none());
+    let proc = tree.root().get_proc("f").unwrap();
+    let code = proc.code.as_ref().unwrap();
+    let settings = code.iter().filter(|s| matches!(s.elem, Statement::Setting { .. })).count();
+    assert_eq!(settings, 4);
+    assert!(matches!(&code[4].elem, Statement::Vars(vars) if vars.len() == 2));
+    assert!(matches!(code[5].elem, Statement::Var(_)));
+    assert!(matches!(code[6].elem, Statement::Expr(_)));
+
+    for line in ["var\n\treturn", "var\n\tif(1) return", "var\n\tworld.log << 1", "var", "var/{a, b}", "set", "set\n\treturn",
+        "set {name = \"a\", desc = \"b\"}", "set name = \"a\", 5", "set name = \"a\","] {
+        let source = format!("/proc/f()\n\t{line}\n");
+        let (ctx, _, _, _) = compile_files("bad_var_set", &[("main.dme", &source)]);
+        assert_ne!(error_count(&ctx), 0, "{line}");
+    }
+}
+
+#[test]
 fn declaration_groups_preserve_depth_first_order_and_parent_cycles_terminate() {
     let (ctx, tree, _, _) = compile_files("groups_cycles", &[("main.dme", r#"
 /datum/Parent

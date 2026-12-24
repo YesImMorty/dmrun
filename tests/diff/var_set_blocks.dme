@@ -1,0 +1,75 @@
+// Braces right after `var/`, a `var` or `set` alone on its line, and several settings in one `set`.
+mob/var/{q=1;w=2}
+var
+global_flat = 3
+mob
+	var
+	cooldown = 5
+	var
+	list/skills = list(1, 2)
+	name = "bob"
+	proc/flat()
+		return "[cooldown] [skills.len] [name] [q] [w] [global_flat]"
+mob/other
+	var
+	deep
+		er = 6
+/proc/braces()
+	var/{a=1;b=2;c;d="x"}
+	var/list/{e=list(1);f}
+	var/static/{g=4;h=5}
+	var/{
+		list/i = list(1,2)
+		j = 6
+	}
+	var/
+		k = 7
+	return "[a] [b] [isnull(c)] [d] [e.len] [isnull(f)] [g] [h] [i.len] [j] [k]"
+/proc/bare(x)
+	var
+	a = 1
+	var
+
+	// the next line is the declaration
+	list/b = list(1, 2), c = 3
+	if(x)
+		var
+		a2 = 5
+		a += a2
+	a++
+	return "[a] [b.len] [c]"
+/mob/verb/block_a()
+	set
+		name = "block a"
+		category = "one"
+	return 1
+/mob/verb/block_b()
+	set {name = "block b"; category = "two"}
+	set {}
+/mob/verb/comma()
+	set name = "comma", category = "three", src in view(), desc = "text"
+	return 3
+/mob/verb/next_line()
+	set
+	name = "next line"
+	set category = "four"
+/proc/waits()
+	set
+		background = 1
+		waitfor = 0
+	sleep(1)
+	return "late"
+/world/New()
+	var/mob/M = new
+	var/mob/other/O = new
+	world.log << M.flat()
+	world.log << O.vars["er"]
+	world.log << braces()
+	world.log << "[bare(0)] [bare(1)]"
+	world.log << "[M.block_a()] [M.comma()] [isnull(waits())]"
+	var/list/seen = list()
+	for(var/v in M.verbs)
+		seen["[v:name]"] = "[v:category]|[v:desc]"
+	for(var/n in list("block a", "block b", "comma", "next line"))
+		world.log << "[n]: [seen[n]]"
+	del world
