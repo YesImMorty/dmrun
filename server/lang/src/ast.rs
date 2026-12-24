@@ -125,26 +125,30 @@ impl fmt::Display for StringLiteral {
 }
 
 /// Immutable identifier shared by the parser, object tree and hydrated expressions.
-#[derive(Clone, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct Ident2(Arc<String>);
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Ident2(Arc<str>);
+
+impl Default for Ident2 {
+    fn default() -> Self {
+        static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+        Self(EMPTY.get_or_init(|| Arc::from("")).clone())
+    }
+}
 
 impl Ident2 {
     #[inline]
     pub(crate) fn ptr_id(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
+        Arc::as_ptr(&self.0) as *const u8 as usize
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
 impl std::borrow::Borrow<str> for Ident2 {
     fn borrow(&self) -> &str { self.as_str() }
-}
-
-impl Ident2 {
-    pub(crate) fn as_string(&self) -> &String { &self.0 }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl Deref for Ident2 {
@@ -163,25 +167,25 @@ impl AsRef<str> for Ident2 {
 
 impl From<String> for Ident2 {
     fn from(value: String) -> Self {
-        Self(Arc::new(value))
+        Self(Arc::from(value))
     }
 }
 
 impl From<&str> for Ident2 {
     fn from(value: &str) -> Self {
-        Self::from(value.to_owned())
+        Self(Arc::from(value))
     }
 }
 
 impl From<Box<str>> for Ident2 {
     fn from(value: Box<str>) -> Self {
-        Self::from(String::from(value))
+        Self(Arc::from(value))
     }
 }
 
 impl From<Ident2> for String {
     fn from(value: Ident2) -> Self {
-        Arc::unwrap_or_clone(value.0)
+        value.0.as_ref().to_owned()
     }
 }
 

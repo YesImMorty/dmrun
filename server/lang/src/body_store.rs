@@ -563,3 +563,4 @@ mod tests {
 }
 
 pub(crate) mod image;
+pub use image::CompiledImageParts;

@@ -1,14 +1,16 @@
 //! Persistent frontend images. Manifests describe the filesystem seen by the
 //! preprocessor. Validate the small manifest before reading the object tree.
-use std::io::{Read, Seek, Write};
+use std::io::{BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 use bincode::Options;
 use dm::{dependencies::Dependencies, objtree::ObjectTree, preprocessor::{MacroHistory, Outputs}};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8; 8] = b"DMRUNC\0\x05";
+const MAGIC: &[u8; 8] = b"DMRUNC\0\x06";
+const HASH_CHUNK: usize = 1024 * 1024;
 const MAX_MANIFEST: usize = 64 << 20;
 const MAX_TREE: usize = 512 << 20;
 
@@ -188,14 +190,14 @@ impl Cache {
         let t_manifest = t0.elapsed();
 
         let parallel = rayon::current_num_threads() > 1;
-        let encode_sections = || -> Result<((Vec<u8>, [u8; 32]), Option<(Vec<u8>, [u8; 32])>, std::time::Duration)> {
+        let encode_sections = || -> Result<((dm::body_store::CompiledImageParts, [u8; 32]), Option<(Vec<u8>, [u8; 32])>, std::time::Duration)> {
             let te0 = std::time::Instant::now();
-            let tree_bytes = tree.compiled_image()?;
-            ensure!(tree_bytes.len() <= MAX_TREE, "compiled tree too large");
+            let tree_parts = tree.compiled_image_parts()?;
+            ensure!(tree_parts.total_len() <= MAX_TREE, "compiled tree too large");
             let (tree_sum, hist) = if let Some(h) = history {
                 if parallel {
                     let (sum, hist) = rayon::join(
-                        || checksum(&world_key, &tree_bytes),
+                        || checksum_segments(&world_key, &tree_parts.segments()),
                         || -> Result<(Vec<u8>, [u8; 32])> {
                             let hbytes = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).serialize(h)?;
                             let hsum = checksum(&world_key, &hbytes);
@@ -204,15 +206,15 @@ impl Cache {
                     );
                     (sum, Some(hist?))
                 } else {
-                    let sum = checksum(&world_key, &tree_bytes);
+                    let sum = checksum_segments(&world_key, &tree_parts.segments());
                     let hbytes = bincode::DefaultOptions::new().with_limit(MAX_MANIFEST as u64).serialize(h)?;
                     let hsum = checksum(&world_key, &hbytes);
                     (sum, Some((hbytes, hsum)))
                 }
             } else {
-                (checksum(&world_key, &tree_bytes), None)
+                (checksum_segments(&world_key, &tree_parts.segments()), None)
             };
-            Ok(((tree_bytes, tree_sum), hist, te0.elapsed()))
+            Ok(((tree_parts, tree_sum), hist, te0.elapsed()))
         };
         let verify_deps = || {
             let tv0 = std::time::Instant::now();
@@ -227,18 +229,24 @@ impl Cache {
         if let Some(reason) = changed_reason {
             anyhow::bail!("inputs changed during compilation: {reason}");
         }
-        let ((tree_bytes, tree_sum), hist_section, encode_dur) = encoded?;
+        let ((tree_parts, tree_sum), hist_section, encode_dur) = encoded?;
         let tw0 = std::time::Instant::now();
-        tmp.write_all(MAGIC)?;
-        tmp.write_all(&self.key)?;
-        write_section_prehashed(&mut tmp, &manifest, &world_key)?;
-        drop(manifest);
-        write_section_prehashed(&mut tmp, &tree_bytes, &tree_sum)?;
-        drop(tree_bytes);
-        let offset = tmp.stream_position()?;
-        if let Some((hbytes, hsum)) = hist_section {
-            write_section_prehashed(&mut tmp, &hbytes, &hsum)?;
-        }
+        let offset = {
+            let mut out = BufWriter::with_capacity(256 * 1024, &mut tmp);
+            out.write_all(MAGIC)?;
+            out.write_all(&self.key)?;
+            write_section_prehashed(&mut out, &manifest, &world_key)?;
+            drop(manifest);
+            write_section_parts_prehashed(&mut out, &tree_parts, &tree_sum)?;
+            drop(tree_parts);
+            out.flush()?;
+            let offset = out.get_mut().stream_position()?;
+            if let Some((hbytes, hsum)) = hist_section {
+                write_section_prehashed(&mut out, &hbytes, &hsum)?;
+            }
+            out.flush()?;
+            offset
+        };
         let file = tmp.persist(&self.path)?;
         prune_stale_dmrunc(dir, &self.path, 2);
         if trace {
@@ -443,34 +451,87 @@ pub(crate) fn pruning_stats() -> (usize, usize) {
 }
 
 pub(crate) fn strip_unused_tree_metadata(tree: &mut ObjectTree) {
-    use dm::objtree::{DocCollection, NodeIndex, ProcReturnType};
-    for i in 0..tree.type_count() {
-        let ty = &mut tree[NodeIndex::new(i)];
-        ty.docs = DocCollection::default();
-        for var in ty.vars.values_mut() {
-            var.value.docs = DocCollection::default();
-        }
-        for proc in ty.procs.values_mut() {
-            if let Some(decl) = proc.declaration.as_mut() {
-                decl.return_type = ProcReturnType::default();
-            }
-            for pv in &mut proc.value {
-                pv.docs = DocCollection::default();
-                pv.body_range = None;
-            }
-        }
-    }
+    tree.strip_unused_metadata();
     register_prunable_tree(tree);
 }
 
+fn merkle_root(key: &[u8; 32], total_len: u64, leaves: &[[u8; 32]]) -> [u8; 32] {
+    let mut root = Sha256::new_with_prefix(key);
+    root.update(total_len.to_le_bytes());
+    for leaf in leaves {
+        root.update(leaf);
+    }
+    root.finalize().into()
+}
+
+/// Parallel 1 MiB chunked Merkle SHA-256 over a contiguous byte slice.
 fn checksum(key: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
-    Sha256::new_with_prefix(key).chain_update(bytes).finalize().into()
+    if bytes.is_empty() {
+        return merkle_root(key, 0, &[]);
+    }
+    let leaves: Vec<[u8; 32]> = if bytes.len() <= HASH_CHUNK || rayon::current_num_threads() <= 1 {
+        bytes.chunks(HASH_CHUNK).map(|c| Sha256::digest(c).into()).collect()
+    } else {
+        bytes.par_chunks(HASH_CHUNK).map(|c| Sha256::digest(c).into()).collect()
+    };
+    merkle_root(key, bytes.len() as u64, &leaves)
+}
+
+/// Parallel 1 MiB chunked Merkle SHA-256 over a segmented logical byte stream,
+/// producing the exact same digest as `checksum` on the concatenated bytes
+/// without allocating a second contiguous buffer.
+fn checksum_segments(key: &[u8; 32], segments: &[&[u8]]) -> [u8; 32] {
+    let mut ends = Vec::with_capacity(segments.len());
+    let mut total = 0usize;
+    for seg in segments {
+        total += seg.len();
+        ends.push(total);
+    }
+    if total == 0 {
+        return merkle_root(key, 0, &[]);
+    }
+    let num_blocks = total.div_ceil(HASH_CHUNK);
+    let hash_block = |block_idx: usize| -> [u8; 32] {
+        let block_start = block_idx * HASH_CHUNK;
+        let block_end = (block_start + HASH_CHUNK).min(total);
+        let mut h = Sha256::new();
+        let mut pos = block_start;
+        let mut seg_idx = ends.partition_point(|&e| e <= block_start);
+        while pos < block_end {
+            let seg_end = ends[seg_idx];
+            let seg = segments[seg_idx];
+            let seg_start = seg_end - seg.len();
+            let lo = pos - seg_start;
+            let hi = block_end.min(seg_end) - seg_start;
+            h.update(&seg[lo..hi]);
+            pos += hi - lo;
+            seg_idx += 1;
+        }
+        h.finalize().into()
+    };
+    let leaves: Vec<[u8; 32]> = if num_blocks <= 1 || rayon::current_num_threads() <= 1 {
+        (0..num_blocks).map(hash_block).collect()
+    } else {
+        (0..num_blocks).into_par_iter().map(hash_block).collect()
+    };
+    merkle_root(key, total as u64, &leaves)
 }
 
 fn write_section_prehashed(out: &mut impl Write, bytes: &[u8], sum: &[u8; 32]) -> Result<()> {
     out.write_all(&(bytes.len() as u64).to_le_bytes())?;
     out.write_all(sum)?;
     out.write_all(bytes)?;
+    Ok(())
+}
+
+fn write_section_parts_prehashed(
+    out: &mut impl Write,
+    parts: &dm::body_store::CompiledImageParts,
+    sum: &[u8; 32],
+) -> Result<()> {
+    out.write_all(&(parts.total_len() as u64).to_le_bytes())?;
+    out.write_all(sum)?;
+    parts.write_to(out)?;
     Ok(())
 }
 
@@ -495,16 +556,25 @@ fn read_section(input: &mut std::fs::File, file_len: u64, limit: usize, key: &[u
 }
 
 fn verify_section_streaming(input: &mut std::fs::File, file_len: u64, limit: usize, key: &[u8; 32]) -> Result<[u8; 32]> {
-    let (mut remaining, expected) = read_section_header(input, file_len, limit)?;
-    let mut hasher = Sha256::new_with_prefix(key);
-    let mut buf = [0u8; 64 * 1024];
+    let (total_len, expected) = read_section_header(input, file_len, limit)?;
+    let mut remaining = total_len;
+    let mut leaves = Vec::with_capacity(total_len.div_ceil(HASH_CHUNK));
+    let batch_chunks = rayon::current_num_threads().clamp(1, 16);
+    let mut batch = Vec::new();
     while remaining > 0 {
-        let want = remaining.min(buf.len());
-        input.read_exact(&mut buf[..want])?;
-        hasher.update(&buf[..want]);
+        let want = remaining.min(batch_chunks * HASH_CHUNK);
+        batch.resize(want, 0);
+        input.read_exact(&mut batch)?;
         remaining -= want;
+        if want <= HASH_CHUNK || batch_chunks == 1 {
+            for chunk in batch.chunks(HASH_CHUNK) {
+                leaves.push(Sha256::digest(chunk).into());
+            }
+        } else {
+            leaves.par_extend(batch.par_chunks(HASH_CHUNK).map(|c| -> [u8; 32] { Sha256::digest(c).into() }));
+        }
     }
-    let actual: [u8; 32] = hasher.finalize().into();
+    let actual = merkle_root(key, total_len as u64, &leaves);
     ensure!(actual == expected, "damaged image section");
     Ok(expected)
 }
@@ -621,5 +691,59 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("inputs changed:"), "unexpected miss error: {msg}");
         assert!(msg.contains("body.dm"), "miss error should name changed file: {msg}");
+    }
+
+    #[test]
+    fn merkle_checksum_matches_across_chunk_boundaries_and_segments() {
+        let key = [0xA5u8; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let sizes = [
+            0usize,
+            1,
+            17,
+            HASH_CHUNK - 1,
+            HASH_CHUNK,
+            HASH_CHUNK + 1,
+            2 * HASH_CHUNK + 12_345,
+        ];
+        for size in sizes {
+            let data: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            let direct = checksum(&key, &data);
+
+            // Split into arbitrary misaligned segments that cross 1 MiB boundaries.
+            let mut segs: Vec<&[u8]> = Vec::new();
+            let mut pos = 0;
+            let mut step = 13usize;
+            while pos < data.len() {
+                let end = (pos + step).min(data.len());
+                segs.push(&data[pos..end]);
+                pos = end;
+                step = (step * 7 + 97) % (HASH_CHUNK / 3 + 17) + 1;
+            }
+            let segmented = checksum_segments(&key, &segs);
+            assert_eq!(direct, segmented, "segment mismatch for size={size}");
+
+            // Round-trip through write_section_prehashed + verify_section_streaming.
+            let path = dir.path().join(format!("sec_{size}.bin"));
+            {
+                let mut f = std::fs::File::create(&path).unwrap();
+                write_section_prehashed(&mut f, &data, &direct).unwrap();
+            }
+            let mut f = std::fs::File::open(&path).unwrap();
+            let file_len = f.metadata().unwrap().len();
+            let verified = verify_section_streaming(&mut f, file_len, size + 64, &key).unwrap();
+            assert_eq!(verified, direct, "streaming mismatch for size={size}");
+
+            // Single-byte corruption must fail streaming verification.
+            if size > 0 {
+                let mut raw = std::fs::read(&path).unwrap();
+                let mid = 40 + size / 2;
+                raw[mid] ^= 0x01;
+                std::fs::write(&path, &raw).unwrap();
+                let mut f = std::fs::File::open(&path).unwrap();
+                let file_len = f.metadata().unwrap().len();
+                assert!(verify_section_streaming(&mut f, file_len, size + 64, &key).is_err());
+            }
+        }
     }
 }

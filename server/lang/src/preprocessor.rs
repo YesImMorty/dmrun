@@ -71,14 +71,56 @@ impl Define {
     }
 }
 
-const DEFINE_BLOOM_WORDS: usize = 4096;
+const DEFINE_BLOOM_WORDS: usize = 1024;
 const DEFINE_BLOOM_MASK: usize = DEFINE_BLOOM_WORDS * 64 - 1;
+
+#[derive(Debug, Clone)]
+enum SubstRhs {
+    Param(u16),
+    Raw(Token),
+    Missing,
+}
+
+#[derive(Debug, Clone)]
+enum SubstPart {
+    Raw(Token),
+    Param(u16),
+    Stringify(u16),
+    StringifyErr(String),
+    Repeat(SubstRhs),
+    Paste { rhs: SubstRhs, is_variadic_rhs: bool },
+}
+
+#[derive(Debug, Clone)]
+struct CompiledFnMacro {
+    param_count: u16,
+    variadic: bool,
+    has_stringify: bool,
+    has_paste: bool,
+    dynamic_call: bool,
+    call_idents: Box<[crate::ast::Ident2]>,
+    parts: Box<[SubstPart]>,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledDefine {
+    Constant(Arc<[Token]>),
+    /// Builtin `#ifdef`-visible names (`REGEX_QUOTE`, `REGEX_QUOTE_REPLACEMENT`)
+    /// that expand to themselves without recursing.
+    Passthrough,
+    Function(Arc<CompiledFnMacro>),
+}
+
+#[derive(Debug, Clone)]
+struct DefineStack {
+    defs: Vec<(Location, Define)>,
+    compiled: CompiledDefine,
+}
 
 /// Macro definitions, including previous definitions restored by `#undef`.
 #[derive(Debug, Clone)]
 pub struct DefineMap {
-    inner: FastMap<String, Vec<(Location, Define)>>,
-    const_subst: FastMap<String, Arc<[Token]>>,
+    inner: FastMap<String, DefineStack>,
     bloom: Box<[u64; DEFINE_BLOOM_WORDS]>,
     bloom_hasher: foldhash::fast::RandomState,
 }
@@ -87,7 +129,6 @@ impl Default for DefineMap {
     fn default() -> Self {
         Self {
             inner: FastMap::default(),
-            const_subst: FastMap::default(),
             bloom: Box::new([0u64; DEFINE_BLOOM_WORDS]),
             bloom_hasher: foldhash::fast::RandomState::default(),
         }
@@ -108,6 +149,151 @@ fn clean_const_subst(subst: &[Token]) -> Arc<[Token]> {
         .into()
 }
 
+fn compile_fn_macro(params: &[String], subst: &[Token], variadic: bool) -> Arc<CompiledFnMacro> {
+    let param_index = |name: &str| -> Option<u16> {
+        params
+            .iter()
+            .position(|param| param == name)
+            .or_else(|| (variadic && name == "__VA_ARGS__").then(|| params.len() - 1))
+            .map(|i| i as u16)
+    };
+    let variadic_idx = variadic.then(|| (params.len() - 1) as u16);
+
+    let mut has_stringify = false;
+    let mut has_paste = false;
+    let mut has_repeat = false;
+    let mut dynamic_call = false;
+    let mut call_idents: Vec<crate::ast::Ident2> = Vec::new();
+    let mut prev_non_space: Option<&Token> = None;
+    for tok in subst {
+        match tok {
+            Token::Punct(Punctuation::Hash) => has_stringify = true,
+            Token::Punct(Punctuation::TokenPaste) => has_paste = true,
+            Token::Punct(Punctuation::TokenRepeat) => has_repeat = true,
+            Token::Punct(Punctuation::LParen) => {
+                if let Some(Token::Ident(id, _)) = prev_non_space {
+                    if param_index(id).is_some() {
+                        dynamic_call = true;
+                    } else if !call_idents.iter().any(|c| c == id) {
+                        call_idents.push(id.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !is_horizontal_space(tok) {
+            prev_non_space = Some(tok);
+        }
+    }
+    let keep_spaces = has_stringify || has_paste || has_repeat || dynamic_call || !call_idents.is_empty();
+
+    let mut parts = Vec::with_capacity(subst.len());
+    let mut index = 0usize;
+    while index < subst.len() {
+        match &subst[index] {
+            Token::Punct(Punctuation::Hash) => {
+                let mut next = index + 1;
+                while subst.get(next).is_some_and(is_horizontal_space) {
+                    next += 1;
+                }
+                match subst.get(next) {
+                    Some(Token::Ident(argument, _)) => match param_index(argument) {
+                        Some(idx) => parts.push(SubstPart::Stringify(idx)),
+                        None => parts.push(SubstPart::StringifyErr(
+                            format!("can't stringify non-argument ident {argument:?}"),
+                        )),
+                    },
+                    _ => parts.push(SubstPart::StringifyErr(
+                        "macro stringify operator must be followed by a parameter name".to_owned(),
+                    )),
+                }
+                index = next + 1;
+            }
+            Token::Punct(Punctuation::TokenRepeat) => {
+                index += 1;
+                while subst.get(index).is_some_and(is_horizontal_space) {
+                    index += 1;
+                }
+                let rhs = match subst.get(index) {
+                    None => SubstRhs::Missing,
+                    Some(Token::Ident(name, _)) => match param_index(name) {
+                        Some(idx) => SubstRhs::Param(idx),
+                        None => SubstRhs::Raw(subst[index].clone()),
+                    },
+                    Some(tok) => SubstRhs::Raw(tok.clone()),
+                };
+                parts.push(SubstPart::Repeat(rhs));
+                if index < subst.len() {
+                    index += 1;
+                }
+            }
+            Token::Punct(Punctuation::TokenPaste) => {
+                index += 1;
+                while subst.get(index).is_some_and(is_horizontal_space) {
+                    index += 1;
+                }
+                let (rhs, is_variadic_rhs) = match subst.get(index) {
+                    None => (SubstRhs::Missing, false),
+                    Some(Token::Ident(name, _)) => match param_index(name) {
+                        Some(idx) => (SubstRhs::Param(idx), variadic_idx == Some(idx)),
+                        None => (SubstRhs::Raw(subst[index].clone()), false),
+                    },
+                    Some(tok) => (SubstRhs::Raw(tok.clone()), false),
+                };
+                parts.push(SubstPart::Paste { rhs, is_variadic_rhs });
+                if index < subst.len() {
+                    index += 1;
+                }
+            }
+            Token::Ident(name, _) => {
+                if let Some(idx) = param_index(name) {
+                    parts.push(SubstPart::Param(idx));
+                } else {
+                    parts.push(SubstPart::Raw(subst[index].clone()));
+                }
+                index += 1;
+            }
+            tok => {
+                if keep_spaces || !is_horizontal_space(tok) {
+                    let mapped = match tok {
+                        Token::Punct(Punctuation::Newline) => Token::Punct(Punctuation::Semicolon),
+                        other => other.clone(),
+                    };
+                    parts.push(SubstPart::Raw(mapped));
+                }
+                index += 1;
+            }
+        }
+    }
+
+    Arc::new(CompiledFnMacro {
+        param_count: params.len() as u16,
+        variadic,
+        has_stringify,
+        has_paste,
+        dynamic_call,
+        call_idents: call_idents.into_boxed_slice(),
+        parts: parts.into_boxed_slice(),
+    })
+}
+
+fn compile_define(name: &str, location: Location, def: &Define) -> CompiledDefine {
+    match def {
+        Define::Constant { subst } => {
+            if location.is_builtins()
+                && matches!(subst.as_slice(), [Token::Ident(tok, _)] if tok.as_str() == name)
+            {
+                CompiledDefine::Passthrough
+            } else {
+                CompiledDefine::Constant(clean_const_subst(subst))
+            }
+        }
+        Define::Function { params, subst, variadic } => {
+            CompiledDefine::Function(compile_fn_macro(params, subst, *variadic))
+        }
+    }
+}
+
 impl DefineMap {
     pub fn with_builtins() -> Self {
         let mut map = Self::default();
@@ -119,7 +305,7 @@ impl DefineMap {
     fn bloom_set(&mut self, name: &str) {
         let h = self.bloom_hasher.hash_one(name);
         let b1 = (h as usize) & DEFINE_BLOOM_MASK;
-        let b2 = ((h >> 18) as usize) & DEFINE_BLOOM_MASK;
+        let b2 = ((h >> 16) as usize) & DEFINE_BLOOM_MASK;
         self.bloom[b1 >> 6] |= 1u64 << (b1 & 63);
         self.bloom[b2 >> 6] |= 1u64 << (b2 & 63);
     }
@@ -128,7 +314,7 @@ impl DefineMap {
     fn bloom_may_contain(&self, name: &str) -> bool {
         let h = self.bloom_hasher.hash_one(name);
         let b1 = (h as usize) & DEFINE_BLOOM_MASK;
-        let b2 = ((h >> 18) as usize) & DEFINE_BLOOM_MASK;
+        let b2 = ((h >> 16) as usize) & DEFINE_BLOOM_MASK;
         (self.bloom[b1 >> 6] & (1u64 << (b1 & 63))) != 0
             && (self.bloom[b2 >> 6] & (1u64 << (b2 & 63))) != 0
     }
@@ -139,62 +325,65 @@ impl DefineMap {
         if !self.bloom_may_contain(name) {
             return false;
         }
-        self.inner.get(name).is_some_and(|definitions| !definitions.is_empty())
+        self.inner.get(name).is_some_and(|stack| !stack.defs.is_empty())
     }
     #[inline]
     pub fn get(&self, name: &str) -> Option<&(Location, Define)> {
         if !self.bloom_may_contain(name) {
             return None;
         }
-        self.inner.get(name).and_then(|definitions| definitions.last())
+        self.inner.get(name).and_then(|stack| stack.defs.last())
     }
 
-    fn get_const_subst(&self, name: &str) -> Option<&Arc<[Token]>> {
-        self.const_subst.get(name)
+    #[inline]
+    fn get_compiled(&self, name: &str) -> Option<&CompiledDefine> {
+        if !self.bloom_may_contain(name) {
+            return None;
+        }
+        self.inner.get(name).map(|stack| &stack.compiled)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &(Location, Define))> {
         self.inner
             .iter()
-            .filter_map(|(name, definitions)| definitions.last().map(|def| (name.as_str(), def)))
+            .filter_map(|(name, stack)| stack.defs.last().map(|def| (name.as_str(), def)))
     }
 
     pub fn iter_all(&self) -> impl Iterator<Item = (&str, &[(Location, Define)])> {
         self.inner
             .iter()
-            .map(|(name, definitions)| (name.as_str(), definitions.as_slice()))
+            .map(|(name, stack)| (name.as_str(), stack.defs.as_slice()))
     }
 
     /// Push a definition and return the previous definition's location.
     pub fn insert(&mut self, name: String, definition: (Location, Define)) -> Option<Location> {
         self.bloom_set(&name);
-        match &definition.1 {
-            Define::Constant { subst } => {
-                self.const_subst.insert(name.clone(), clean_const_subst(subst));
+        let compiled = compile_define(&name, definition.0, &definition.1);
+        match self.inner.get_mut(&name) {
+            Some(stack) => {
+                let previous = stack.defs.last().map(|(location, _)| *location);
+                stack.defs.push(definition);
+                stack.compiled = compiled;
+                previous
             }
-            Define::Function { .. } => {
-                self.const_subst.remove(&name);
+            None => {
+                let mut defs = Vec::with_capacity(1);
+                defs.push(definition);
+                self.inner.insert(name, DefineStack { defs, compiled });
+                None
             }
         }
-        let definitions = self.inner.entry(name).or_insert_with(|| Vec::with_capacity(1));
-        let previous = definitions.last().map(|(location, _)| *location);
-        definitions.push(definition);
-        previous
     }
 
     /// Pop the current definition, exposing any preceding definition.
     pub fn remove(&mut self, name: &str) -> Option<(Location, Define)> {
-        let definitions = self.inner.get_mut(name)?;
-        let removed = definitions.pop();
-        match definitions.last() {
-            Some((_, Define::Constant { subst })) => {
-                self.const_subst.insert(name.to_owned(), clean_const_subst(subst));
-            }
-            Some((_, Define::Function { .. })) => {
-                self.const_subst.remove(name);
+        let stack = self.inner.get_mut(name)?;
+        let removed = stack.defs.pop();
+        match stack.defs.last() {
+            Some((loc, def)) => {
+                stack.compiled = compile_define(name, *loc, def);
             }
             None => {
-                self.const_subst.remove(name);
                 self.inner.remove(name);
             }
         }
@@ -215,6 +404,9 @@ impl DefineMap {
         }
         for &(name, value) in crate::builtins::STRINGS {
             self.constant(name, Token::String(StrLit::Cooked(value.into())));
+        }
+        for name in ["REGEX_QUOTE", "REGEX_QUOTE_REPLACEMENT"] {
+            self.constant(name, Token::Ident(name.into(), false));
         }
 
         use Punctuation::{Comma, LBrace, LParen, Not, RParen, RBrace, Slash};
@@ -709,16 +901,20 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 
     fn expand_or_emit(&mut self, name: crate::ast::Ident2, whitespace: bool, location: Location, inside_condition: bool) -> Option<LocatedToken> {
-        let Some((_, definition)) = self.defines.get(&name) else {
+        let Some(compiled) = self.defines.get_compiled(&name) else {
             return self.emit_or_push(location, Token::Ident(name, whitespace), inside_condition);
         };
+        if matches!(compiled, CompiledDefine::Passthrough) {
+            return self.emit_or_push(location, Token::Ident(name, whitespace), inside_condition);
+        }
         if self.expansion_depth() >= MAX_RECURSION_DEPTH {
             self.report(location, format!("expanding {name:?} would exceed max recursion depth of {MAX_RECURSION_DEPTH} levels"));
             return self.emit_or_push(location, Token::Ident(name, whitespace), inside_condition);
         }
-        match definition {
-            Define::Constant { .. } => {
-                let tokens = Arc::clone(self.defines.get_const_subst(&name).expect("const macro cache"));
+        match compiled {
+            CompiledDefine::Passthrough => unreachable!(),
+            CompiledDefine::Constant(tokens) => {
+                let tokens = Arc::clone(tokens);
                 if tokens.is_empty() {
                     return None;
                 }
@@ -734,7 +930,10 @@ impl<'ctx> Preprocessor<'ctx> {
                 self.expansion_depth += 1;
                 None
             }
-            Define::Function { .. } => {
+            CompiledDefine::Function(compiled_fn) => {
+                // Hold the call-site compiled definition across argument collection
+                // (directives inside arguments may redefine `name`).
+                let compiled_fn = Arc::clone(compiled_fn);
                 // Whitespace separates a macro name from its parameters in
                 // a definition, but a call may have spaces before its '('.
                 let mut skipped = Vec::new();
@@ -750,13 +949,12 @@ impl<'ctx> Preprocessor<'ctx> {
                     }
                     return self.emit_or_push(location, Token::Ident(name, whitespace), inside_condition);
                 }
-                let mut saved = None;
-                let Some(arguments) = self.macro_arguments(location, &name, &mut saved) else { return None };
-                let definition = saved.as_ref().unwrap_or_else(|| {
-                    &self.defines.get(&name).expect("unchanged macro definition").1
-                });
-                let Define::Function { params, subst, variadic } = definition else { unreachable!() };
-                let Some(expansion) = self.substitute(params, subst, *variadic, arguments, location) else { return None };
+                let capture_raw = compiled_fn.has_stringify
+                    || compiled_fn.has_paste
+                    || compiled_fn.dynamic_call
+                    || compiled_fn.call_idents.iter().any(|id| self.defines.contains_key(id));
+                let Some(arguments) = self.macro_arguments(location, &name, capture_raw) else { return None };
+                let Some(expansion) = self.substitute(&compiled_fn, arguments, location) else { return None };
                 self.inputs.push(Input::Expansion { tokens: Self::expansion_tokens(expansion), location });
                 self.expansion_depth += 1;
                 None
@@ -768,22 +966,26 @@ impl<'ctx> Preprocessor<'ctx> {
         &mut self,
         location: Location,
         name: &str,
-        saved: &mut Option<Define>,
+        capture_raw: bool,
     ) -> Option<Vec<Vec<MacroToken>>> {
         let mut arguments = Vec::new();
         let mut current = Vec::new();
         let mut parens = 0usize;
         let mut brackets = 0usize;
         let mut braces = 0usize;
+        let mut saw_macro_ident = false;
+        let mut nested_capture_at: Option<usize> = None;
         loop {
-            let Some((token, raw)) = self.next_input_with_raw() else {
+            let need_raw = capture_raw || nested_capture_at.is_some();
+            let Some((token, raw)) = (if need_raw {
+                self.next_input_with_raw()
+            } else {
+                self.next_input_inner(false, false)
+            }) else {
                 self.report(location, "unexpected EOF in macro argument list");
                 return None;
             };
             if !self.evaluating_condition && token.token == Token::Punct(Punctuation::Hash) {
-                // Only a directive can redefine the macro during argument
-                // collection. Preserve its call-site definition in that case.
-                saved.get_or_insert_with(|| self.defines.get(name).unwrap().1.clone());
                 // Directive layout belongs to the argument list, not the
                 // declaration containing the macro invocation.
                 let outer = std::mem::take(&mut self.output);
@@ -802,20 +1004,60 @@ impl<'ctx> Preprocessor<'ctx> {
                     return None;
                 }
                 Token::Punct(Punctuation::Newline) => {}
-                Token::Punct(Punctuation::LParen) => { parens += 1; current.push((token.token, raw)); }
+                Token::Punct(Punctuation::LParen) => {
+                    parens += 1;
+                    if !capture_raw && saw_macro_ident && nested_capture_at.is_none() {
+                        nested_capture_at = Some(parens);
+                    }
+                    saw_macro_ident = false;
+                    current.push((token.token, raw));
+                }
                 Token::Punct(Punctuation::RParen) if parens == 0 && brackets == 0 && braces == 0 => {
                     arguments.push(current);
                     break;
                 }
-                Token::Punct(Punctuation::RParen) => { parens = parens.saturating_sub(1); current.push((token.token, raw)); }
-                Token::Punct(Punctuation::LBracket | Punctuation::SafeLBracket) => { brackets += 1; current.push((token.token, raw)); }
-                Token::Punct(Punctuation::RBracket) => { brackets = brackets.saturating_sub(1); current.push((token.token, raw)); }
-                Token::Punct(Punctuation::LBrace) => { braces += 1; current.push((token.token, raw)); }
-                Token::Punct(Punctuation::RBrace) => { braces = braces.saturating_sub(1); current.push((token.token, raw)); }
+                Token::Punct(Punctuation::RParen) => {
+                    if nested_capture_at == Some(parens) {
+                        nested_capture_at = None;
+                    }
+                    parens = parens.saturating_sub(1);
+                    saw_macro_ident = false;
+                    current.push((token.token, raw));
+                }
+                Token::Punct(Punctuation::LBracket | Punctuation::SafeLBracket) => {
+                    brackets += 1;
+                    saw_macro_ident = false;
+                    current.push((token.token, raw));
+                }
+                Token::Punct(Punctuation::RBracket) => {
+                    brackets = brackets.saturating_sub(1);
+                    saw_macro_ident = false;
+                    current.push((token.token, raw));
+                }
+                Token::Punct(Punctuation::LBrace) => {
+                    braces += 1;
+                    saw_macro_ident = false;
+                    current.push((token.token, raw));
+                }
+                Token::Punct(Punctuation::RBrace) => {
+                    braces = braces.saturating_sub(1);
+                    saw_macro_ident = false;
+                    current.push((token.token, raw));
+                }
                 Token::Punct(Punctuation::Comma) if parens == 0 && brackets == 0 && braces == 0 => {
+                    saw_macro_ident = false;
                     arguments.push(std::mem::take(&mut current));
                 }
-                tok => current.push((tok, raw)),
+                tok => {
+                    if !capture_raw && nested_capture_at.is_none() {
+                        if let Token::Ident(ref id, _) = tok {
+                            saw_macro_ident = self.defines.contains_key(id);
+                        } else if !is_horizontal_space(&tok) {
+                            saw_macro_ident = false;
+                        }
+                    }
+                    current.push((tok, raw));
+                }
             }
         }
         Some(arguments)
@@ -823,20 +1065,19 @@ impl<'ctx> Preprocessor<'ctx> {
 
     fn substitute(
         &self,
-        params: &[String],
-        subst: &[Token],
-        variadic: bool,
+        compiled: &CompiledFnMacro,
         mut arguments: Vec<Vec<MacroToken>>,
         location: Location,
     ) -> Option<VecDeque<MacroToken>> {
-        if params.is_empty() && !variadic && arguments.len() == 1
+        let param_count = usize::from(compiled.param_count);
+        if param_count == 0 && !compiled.variadic && arguments.len() == 1
             && arguments[0].iter().all(|(t, _)| is_horizontal_space(t))
         {
             arguments.clear();
         }
-        if variadic {
-            let variadic_index = params.len() - 1;
-            if arguments.len() > params.len() {
+        if compiled.variadic {
+            let variadic_index = param_count - 1;
+            if arguments.len() > param_count {
                 let mut trailing = arguments.drain(variadic_index..);
                 let mut joined = trailing.next().unwrap();
                 for argument in trailing {
@@ -844,51 +1085,37 @@ impl<'ctx> Preprocessor<'ctx> {
                     joined.extend(argument);
                 }
                 arguments.push(joined);
-            } else if arguments.len() + 1 == params.len() {
+            } else if arguments.len() + 1 == param_count {
                 arguments.push(Vec::new());
             }
         }
-        if arguments.len() != params.len() {
-            self.report(location, format!("wrong number of arguments to macro call: expected {}, got {}", params.len(), arguments.len()));
+        if arguments.len() != param_count {
+            self.report(location, format!("wrong number of arguments to macro call: expected {}, got {}", param_count, arguments.len()));
             return None;
         }
 
         for argument in &mut arguments {
             let leading = argument.iter().take_while(|(t, _)| is_horizontal_space(t)).count();
-            argument.drain(..leading);
+            if leading > 0 {
+                argument.drain(..leading);
+            }
         }
 
-        let parameter = |name: &str| {
-            params.iter().position(|param| param == name).or_else(|| {
-                (variadic && name == "__VA_ARGS__").then(|| params.len() - 1)
-            })
-        };
-        let variadic_param_index = variadic.then(|| params.len() - 1);
-        let mut result = VecDeque::with_capacity(subst.len());
-        let mut index = 0usize;
+        let mut result = VecDeque::with_capacity(compiled.parts.len());
         let mut last_was_empty_param = false;
-        while index < subst.len() {
-            match &subst[index] {
-                Token::Punct(Punctuation::Hash) => {
-                    let mut next = index + 1;
-                    while subst.get(next).is_some_and(|token| is_horizontal_space(token)) {
-                        next += 1;
-                    }
-                    let Some(Token::Ident(argument, _)) = subst.get(next) else {
-                        self.report(location, "macro stringify operator must be followed by a parameter name");
-                        return None;
-                    };
-                    let Some(&argument_index) = parameter(argument).as_ref() else {
-                        self.report(location, format!("can't stringify non-argument ident {argument:?}"));
-                        return None;
-                    };
-                    let text = stringify_argument(&arguments[argument_index]);
+        for part in compiled.parts.iter() {
+            match part {
+                SubstPart::Stringify(idx) => {
+                    let text = stringify_argument(&arguments[usize::from(*idx)]);
                     let spelling = format!("\"{text}\"");
                     result.push_back((Token::String(StrLit::Raw(text.into_boxed_str())), Some(spelling)));
                     last_was_empty_param = false;
-                    index = next + 1;
                 }
-                Token::Punct(Punctuation::TokenRepeat) => {
+                SubstPart::StringifyErr(msg) => {
+                    self.report(location, msg.as_str());
+                    return None;
+                }
+                SubstPart::Repeat(rhs) => {
                     while result.back().is_some_and(|(t, _)| is_horizontal_space(t)) {
                         result.pop_back();
                     }
@@ -899,49 +1126,36 @@ impl<'ctx> Preprocessor<'ctx> {
                             if let Some(tok) = other {
                                 result.push_back(tok);
                             }
-                            index += 1;
                             last_was_empty_param = false;
                             continue;
                         }
                     };
-                    index += 1;
-                    while subst.get(index).is_some_and(is_horizontal_space) {
-                        index += 1;
-                    }
-                    if index >= subst.len() {
-                        self.report(location, "macro repeat operator ### has no right operand");
-                        break;
-                    }
-                    let repeated: Vec<MacroToken> = match &subst[index] {
-                        Token::Ident(name, _) if parameter(name).is_some() => {
-                            let arg = &arguments[parameter(name).unwrap()];
+                    let repeated: Vec<MacroToken> = match rhs {
+                        SubstRhs::Missing => {
+                            self.report(location, "macro repeat operator ### has no right operand");
+                            break;
+                        }
+                        SubstRhs::Param(idx) => {
+                            let arg = &arguments[usize::from(*idx)];
                             let start = arg.iter().position(|(t, _)| !is_horizontal_space(t)).unwrap_or(arg.len());
                             let end = arg.iter().rposition(|(t, _)| !is_horizontal_space(t)).map_or(start, |i| i + 1);
                             arg[start..end].to_vec()
                         }
-                        token => vec![(token.clone(), None)],
+                        SubstRhs::Raw(token) => vec![(token.clone(), None)],
                     };
                     for _ in 0..count {
                         result.extend(repeated.iter().cloned());
                     }
                     last_was_empty_param = repeated.is_empty();
-                    index += 1;
                 }
-                Token::Punct(Punctuation::TokenPaste) => {
-                    index += 1;
-                    while subst.get(index).is_some_and(is_horizontal_space) { index += 1; }
-                    if index >= subst.len() {
-                        self.report(location, "token paste operator has no right operand");
-                        break;
-                    }
-                    let right_param = match &subst[index] {
-                        Token::Ident(name, _) => parameter(name),
-                        _ => None,
-                    };
-                    let is_variadic_rhs = variadic_param_index.is_some() && right_param == variadic_param_index;
-                    let mut right: VecDeque<MacroToken> = match right_param {
-                        Some(idx) => arguments[idx].iter().cloned().collect(),
-                        None => VecDeque::from([(subst[index].clone(), None)]),
+                SubstPart::Paste { rhs, is_variadic_rhs } => {
+                    let mut right: VecDeque<MacroToken> = match rhs {
+                        SubstRhs::Missing => {
+                            self.report(location, "token paste operator has no right operand");
+                            break;
+                        }
+                        SubstRhs::Param(idx) => arguments[usize::from(*idx)].iter().cloned().collect(),
+                        SubstRhs::Raw(tok) => VecDeque::from([(tok.clone(), None)]),
                     };
                     while right.front().is_some_and(|(t, _)| is_horizontal_space(t)) {
                         right.pop_front();
@@ -949,7 +1163,7 @@ impl<'ctx> Preprocessor<'ctx> {
                     while right.back().is_some_and(|(t, _)| is_horizontal_space(t)) {
                         right.pop_back();
                     }
-                    if is_variadic_rhs && right.is_empty() {
+                    if *is_variadic_rhs && right.is_empty() {
                         // BYOND/GCC variadic ##: if the variadic argument is empty,
                         // elide an immediately preceding comma (and intervening spaces).
                         let mut trailing_spaces = Vec::new();
@@ -964,7 +1178,6 @@ impl<'ctx> Preprocessor<'ctx> {
                             }
                         }
                         last_was_empty_param = true;
-                        index += 1;
                         continue;
                     }
                     let left = if last_was_empty_param {
@@ -1004,21 +1217,18 @@ impl<'ctx> Preprocessor<'ctx> {
                         }
                     }
                     result.extend(right);
-                    index += 1;
                 }
-                Token::Ident(name, _) if parameter(name).is_some() => {
-                    let arg = &arguments[parameter(name).unwrap()];
+                SubstPart::Param(idx) => {
+                    let arg = &arguments[usize::from(*idx)];
                     let has_non_space = arg.iter().any(|(t, _)| !is_horizontal_space(t));
                     result.extend(arg.iter().cloned());
                     last_was_empty_param = !has_non_space;
-                    index += 1;
                 }
-                token => {
+                SubstPart::Raw(token) => {
                     if !is_horizontal_space(token) {
                         last_was_empty_param = false;
                     }
                     result.push_back((token.clone(), None));
-                    index += 1;
                 }
             }
         }

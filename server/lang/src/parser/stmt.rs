@@ -38,14 +38,31 @@ impl Parser<'_> {
     /// A `.` or `:` between a header (`if (x)`, `else`, `for`, `while`, `do`, `switch`, `try`,
     /// `catch`, `spawn`) and its block means nothing, unless it begins a relative path,
     /// `. to`/`. as` expression, `:label`, or disallowed touching/keyword combination.
+    #[inline]
     fn skip_block_mark(&mut self) -> bool {
+        let Token::Punct(mark @ (
+            Punctuation::Dot
+            | Punctuation::TightDot
+            | Punctuation::Colon
+            | Punctuation::LeadingColon
+            | Punctuation::CloseColon
+        )) = *self.token() else {
+            return false;
+        };
+        self.skip_block_mark_slow(mark)
+    }
+
+    #[cold]
+    fn skip_block_mark_slow(&mut self, mark: Punctuation) -> bool {
         self.tokens.ensure(self.pos + 3);
-        let mark = self.token().clone();
         let next = self.next_token().clone();
-        let after_next = self.tokens.get(self.pos + 2).map(|t| t.token.clone());
+        let after_next_ends = matches!(
+            self.tokens.get(self.pos + 2).map(|t| &t.token),
+            None | Some(Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace))
+        );
         let ends = matches!(next, Token::Eof | Token::Punct(Punctuation::LBrace | Punctuation::RBrace | Punctuation::Semicolon));
         let skip = match mark {
-            Token::Punct(Punctuation::Dot) => {
+            Punctuation::Dot => {
                 ends || matches!(next, Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Super))
                     || match &next {
                         Token::Ident(name, _) => {
@@ -60,18 +77,16 @@ impl Parser<'_> {
             }
             // A dot touching a name starts a relative path (e.g. `if(1) .mob/frozen::shared = 5`
             // or `if(1) .g()`), except before non-block statement keywords that BYOND allows.
-            Token::Punct(Punctuation::TightDot) => {
+            Punctuation::TightDot => {
                 ends || matches!(next, Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Super))
                     || self.at_bare_sleep_at(self.pos + 1)
                     || match &next {
                         Token::Ident(name, _) if matches!(name.as_str(), "return" | "break" | "continue" | "goto") => true,
-                        Token::Ident(name, _) if matches!(name.as_str(), "var" | "set") => {
-                            !matches!(after_next, None | Some(Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)))
-                        }
+                        Token::Ident(name, _) if matches!(name.as_str(), "var" | "set") => !after_next_ends,
                         _ => false,
                     }
             }
-            Token::Punct(Punctuation::Colon) => {
+            Punctuation::Colon => {
                 ends || matches!(next, Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Super))
                     || match &next {
                         Token::Ident(name, _) => {
@@ -85,7 +100,7 @@ impl Parser<'_> {
                     }
             }
             // A colon touching a name makes a path or a label, except before non-block statement keywords.
-            Token::Punct(Punctuation::LeadingColon | Punctuation::CloseColon) => {
+            Punctuation::LeadingColon | Punctuation::CloseColon => {
                 ends || self.at_bare_sleep_at(self.pos + 1)
                     || matches!(&next, Token::Ident(name, _) if is_leading_colon_statement_keyword(name) && name != "else")
             }
@@ -692,11 +707,13 @@ impl Parser<'_> {
         }
 
         let saved = self.checkpoint_for();
+        self.speculating += 1;
         let indexed = matches!(self.next_token(), Token::Punct(Punctuation::LBracket)) && !self.at_ident("var");
         if !self.for_slot_end(c_syntax) && !indexed && matches!(self.token(), Token::Ident(_, _)) {
             let var_loc = self.location();
-            let (var_type, name) = self.parse_loop_variable();
+            let (mut var_type, name) = self.parse_loop_variable();
             if self.consume_for_header_end(c_syntax) {
+                self.speculating -= 1;
                 if var_type.is_none() {
                     self.record_member_parameter_use(&name, var_loc);
                 }
@@ -710,19 +727,50 @@ impl Parser<'_> {
                 }));
             }
             if self.consume_punct(Punctuation::Assign) {
-                let assigned = self.parse_expression_inner();
+                let assigned = self.parse_expression_precedence(expr::PREC_ASSIGN);
                 if let Expression::BinaryOp { op: BinaryOp::To, lhs: start, rhs: end } = assigned {
                     let step = if self.consume_ident("step") { Some(self.parse_expression_inner()) } else { None };
                     if !self.at_for_3slot_continuation(c_syntax) {
+                        self.speculating -= 1;
                         if var_type.is_none() {
                             self.record_member_parameter_use(&name, var_loc);
                         }
                         return self.parse_for_range(c_syntax, var_type, &name, *start, *end, step, None);
                     }
+                } else {
+                    let input_type = if self.at_ident("as") { Some(self.parse_as_input_type()) } else { None };
+                    if self.consume_punct(Punctuation::In) && !self.at_punct(Punctuation::RParen) {
+                        let value = self.parse_expression_inner();
+                        if let Expression::BinaryOp { op: BinaryOp::To, lhs: start, rhs: end } = value {
+                            let step = if self.consume_ident("step") { Some(self.parse_expression_inner()) } else { None };
+                            if !self.at_for_3slot_continuation(c_syntax) {
+                                self.speculating -= 1;
+                                if var_type.is_none() {
+                                    self.record_member_parameter_use(&name, var_loc);
+                                }
+                                return self.parse_for_range(c_syntax, var_type, &name, *start, *end, step, None);
+                            }
+                        } else if !self.at_for_3slot_continuation(c_syntax) {
+                            self.speculating -= 1;
+                            if var_type.is_none() {
+                                self.record_member_parameter_use(&name, var_loc);
+                            }
+                            self.end_for_header(c_syntax, "`)` after for loop");
+                            return Statement::ForList(Box::new(ForListStatement {
+                                var_type,
+                                name: self.names.intern(&name),
+                                input_type,
+                                in_list: Some(value),
+                                block: self.parse_block(),
+                                reset: Box::new([]),
+                            }));
+                        }
+                    }
                 }
             } else if self.at_punct(Punctuation::In) || self.at_ident("as") {
                 let input_type = if self.at_ident("as") { Some(self.parse_as_input_type()) } else { None };
                 if self.consume_for_header_end(c_syntax) {
+                    self.speculating -= 1;
                     if var_type.is_none() {
                         self.record_member_parameter_use(&name, var_loc);
                     }
@@ -735,17 +783,55 @@ impl Parser<'_> {
                         reset: Box::new([]),
                     }));
                 }
-                if self.consume_punct(Punctuation::In) && !self.at_punct(Punctuation::RParen) {
+                if self.consume_punct(Punctuation::Comma) {
+                    if let (Some(vt), Some(it)) = (&mut var_type, input_type) {
+                        vt.input_type = it;
+                    }
+                    let start = self.checkpoint_for();
+                    if let Some((value, val_loc)) = self.take_ident() {
+                        if self.consume_punct(Punctuation::In) && !self.at_punct(Punctuation::RParen) {
+                            let in_list = Some(self.parse_expression_inner());
+                            if !self.at_for_3slot_continuation(c_syntax) {
+                                self.speculating -= 1;
+                                if var_type.is_none() {
+                                    self.record_member_parameter_use(&name, var_loc);
+                                }
+                                self.record_member_parameter_use(&value, val_loc);
+                                self.end_for_header(c_syntax, "`)` after key/value loop");
+                                let key = self.names.intern(&name);
+                                let raw_block = self.parse_block();
+                                let block = self.prepend_for_input_type_guard(raw_block, key.clone(), input_type, var_loc);
+                                return Statement::ForKeyValue(Box::new(ForKeyValueStatement {
+                                    var_type,
+                                    key,
+                                    value: value.into(),
+                                    in_list,
+                                    block,
+                                    reset: Box::new([]),
+                                }));
+                            }
+                        }
+                    }
+                    if var_type.is_some() {
+                        self.restore_for(start);
+                        if let Some(statement) = self.parse_for_value_target(c_syntax, var_type, &name, None) {
+                            self.speculating -= 1;
+                            return statement;
+                        }
+                    }
+                } else if self.consume_punct(Punctuation::In) && !self.at_punct(Punctuation::RParen) {
                     let value = self.parse_expression_inner();
                     if let Expression::BinaryOp { op: BinaryOp::To, lhs: start, rhs: end } = value {
                         let step = if self.consume_ident("step") { Some(self.parse_expression_inner()) } else { None };
                         if !self.at_for_3slot_continuation(c_syntax) {
+                            self.speculating -= 1;
                             if var_type.is_none() {
                                 self.record_member_parameter_use(&name, var_loc);
                             }
                             return self.parse_for_range(c_syntax, var_type, &name, *start, *end, step, None);
                         }
                     } else if !self.at_for_3slot_continuation(c_syntax) {
+                        self.speculating -= 1;
                         if var_type.is_none() {
                             self.record_member_parameter_use(&name, var_loc);
                         }
@@ -766,6 +852,7 @@ impl Parser<'_> {
                     if self.consume_punct(Punctuation::In) && !self.at_punct(Punctuation::RParen) {
                         let in_list = Some(self.parse_expression_inner());
                         if !self.at_for_3slot_continuation(c_syntax) {
+                            self.speculating -= 1;
                             if var_type.is_none() {
                                 self.record_member_parameter_use(&name, var_loc);
                             }
@@ -784,16 +871,23 @@ impl Parser<'_> {
                 }
                 if var_type.is_some() {
                     self.restore_for(start);
-                    if let Some(statement) = self.parse_for_value_target(c_syntax, var_type, &name, None) { return statement; }
+                    if let Some(statement) = self.parse_for_value_target(c_syntax, var_type, &name, None) {
+                        self.speculating -= 1;
+                        return statement;
+                    }
                 }
             }
         }
 
         self.restore_for(saved.clone());
-        if let Some(statement) = self.parse_for_target(c_syntax) { return statement; }
+        if let Some(statement) = self.parse_for_target(c_syntax) {
+            self.speculating -= 1;
+            return statement;
+        }
 
         // Not a range/list loop: rewind and parse the three-slot form.
         self.restore_for(saved);
+        self.speculating -= 1;
         let init_braced = self.at_punct(Punctuation::LBrace);
         let mut init_is_in = false;
         let init = if self.for_slot_end(c_syntax) {
@@ -819,7 +913,9 @@ impl Parser<'_> {
             init_is_in = matches!(expr, Expression::BinaryOp { op: BinaryOp::In, .. });
             Some(Box::new(Statement::Expr(self.body.store(&mut self.names, expr))))
         };
+        let mut had_first_separator = false;
         if init_braced || !self.at_punct(Punctuation::RParen) {
+            had_first_separator = true;
             self.consume_for_separator(c_syntax);
         }
         let test = if self.for_slot_end(c_syntax) {
@@ -853,6 +949,26 @@ impl Parser<'_> {
         let block = self.parse_block();
         if init.is_none() && test.is_none() && inc.is_none() {
             Statement::ForInfinite { block }
+        } else if !had_first_separator && !had_second_separator && !init_braced {
+            // Bare single-slot `for(x += 1)` or `for(var/x = 1)` with no `in` and
+            // no separator: BYOND runs 0 iterations without evaluating the expr.
+            let decl_only = match init.map(|b| *b) {
+                Some(Statement::Var(mut v)) => {
+                    v.value = None;
+                    Some(Box::new(Statement::Var(v)))
+                }
+                Some(Statement::Vars(mut vs)) => {
+                    for v in vs.iter_mut() { v.value = None; }
+                    Some(Box::new(Statement::Vars(vs)))
+                }
+                _ => None,
+            };
+            Statement::ForLoop {
+                init: decl_only,
+                test: Some(Box::new(base_expression(Location::builtins(), Term::Int(0)))),
+                inc: None,
+                block,
+            }
         } else {
             Statement::ForLoop { init, test, inc, block }
         }
@@ -873,6 +989,14 @@ impl Parser<'_> {
             }
             self.consume_punct(Punctuation::RParen);
             return Some(self.for_target_list(target, input_type, None));
+        }
+        if self.at_punct(Punctuation::Comma) && !self.next_at_punct(Punctuation::RParen) {
+            self.advance();
+            let mut vt = VarType::default();
+            if let Some(it) = input_type {
+                vt.input_type = it;
+            }
+            return self.parse_for_value_target(c_syntax, Some(vt), LOOP_KEY, Some(target));
         }
         if self.consume_for_header_end(c_syntax) {
             return Some(self.for_target_list(target, input_type, None));
@@ -919,12 +1043,17 @@ impl Parser<'_> {
             targets.push((key_expr, LOOP_KEY));
         }
         let reset = targets.iter().map(|(target, _)| assign_expression(target.clone(), Term::Null)).collect();
+        let input_type = var_type.as_ref().map(|vt| vt.input_type).filter(|it| !it.is_empty());
+        let raw_key = self.names.intern(LOOP_KEY);
+        let guard_loc = self.location();
+        let raw_block = self.parse_for_target_block(targets);
+        let block = self.prepend_for_input_type_guard(raw_block, raw_key, input_type, guard_loc);
         Some(Statement::ForKeyValue(Box::new(ForKeyValueStatement {
             var_type,
             key: self.names.intern(key),
             value: self.names.intern(LOOP_VALUE),
             in_list,
-            block: self.parse_for_target_block(targets),
+            block,
             reset,
         })))
     }
@@ -961,6 +1090,95 @@ impl Parser<'_> {
             step: step.map(|expr| self.body.store(&mut self.names, expr)),
             block: self.parse_for_target_block(target.map(|target| (target, LOOP_VALUE)).into_iter().collect()),
         }))
+    }
+
+    fn prepend_for_input_type_guard(&mut self, block: Block, key: Ident2, input_type: Option<InputType>, location: Location) -> Block {
+        let Some(it) = input_type.filter(|t| !t.is_empty() && !t.contains(InputType::ANYTHING)) else {
+            return block;
+        };
+        let key_expr = || base_expression(location, Term::Ident(key.clone()));
+        let fn_istype = it.contains(InputType::OBJ).then(|| self.names.intern("istype"));
+        let mut call = |name: &str| {
+            let fn_name = self.names.intern(name);
+            base_expression(location, Term::GlobalCall(fn_name, Box::new([key_expr()])))
+        };
+        let mut checks: Vec<Expression> = Vec::new();
+        if it.intersects(
+            InputType::TEXT
+                | InputType::MESSAGE
+                | InputType::KEY
+                | InputType::PASSWORD
+                | InputType::COLOR
+                | InputType::COMMAND_TEXT,
+        ) {
+            checks.push(call("istext"));
+        }
+        if it.contains(InputType::NUM) {
+            checks.push(call("isnum"));
+        }
+        if it.contains(InputType::NULL) {
+            checks.push(call("isnull"));
+        }
+        if it.intersects(InputType::FILE | InputType::ICON | InputType::SOUND) {
+            checks.push(call("isfile"));
+            checks.push(call("isicon"));
+        }
+        if it.contains(InputType::MOB) {
+            checks.push(call("ismob"));
+        }
+        if it.contains(InputType::OBJ) {
+            let fn_istype = fn_istype.unwrap();
+            let movable = base_expression(
+                location,
+                Term::Prefab(Box::new(Prefab {
+                    path: Box::new([(PathOp::Slash, "atom".to_owned()), (PathOp::Slash, "movable".to_owned())]),
+                    vars: Box::new([]),
+                })),
+            );
+            let is_movable = base_expression(location, Term::GlobalCall(fn_istype, Box::new([key_expr(), movable])));
+            let not_mob = Expression::Base {
+                term: Box::new(Spanned { location, elem: Term::Expr(Box::new(call("ismob"))) }),
+                follow: Box::new([Spanned { location, elem: Follow::Unary(UnaryOp::Not) }]),
+            };
+            checks.push(Expression::BinaryOp {
+                op: BinaryOp::And,
+                lhs: Box::new(is_movable),
+                rhs: Box::new(not_mob),
+            });
+        }
+        if it.contains(InputType::TURF) {
+            checks.push(call("isturf"));
+        }
+        if it.contains(InputType::AREA) {
+            checks.push(call("isarea"));
+        }
+        let skip_cond = if let Some(mut pred) = checks.into_iter().reduce(|acc, next| Expression::BinaryOp {
+            op: BinaryOp::Or,
+            lhs: Box::new(acc),
+            rhs: Box::new(next),
+        }) {
+            pred = Expression::Base {
+                term: Box::new(Spanned { location, elem: Term::Expr(Box::new(pred)) }),
+                follow: Box::new([Spanned { location, elem: Follow::Unary(UnaryOp::Not) }]),
+            };
+            pred
+        } else {
+            base_expression(location, Term::Int(1))
+        };
+        let guard = Spanned {
+            location,
+            elem: Statement::If {
+                arms: Box::new([(
+                    Spanned { location, elem: self.body.store(&mut self.names, skip_cond) },
+                    Box::new([Spanned { location, elem: Statement::Continue(None) }]),
+                )]),
+                else_arm: None,
+            },
+        };
+        let mut out = Vec::with_capacity(block.len() + 1);
+        out.push(guard);
+        out.extend(Vec::from(block));
+        out.into_boxed_slice()
     }
 
     fn parse_for_target_block(&mut self, targets: Vec<(Expression, &str)>) -> Block {
@@ -1234,7 +1452,7 @@ impl Parser<'_> {
             }
             break;
         }
-        self.parse_var_components(&mut components, true);
+        self.parse_var_components(&mut components, true, true);
         if !self.consume_punct(Punctuation::LBrace) {
             if components.len() == prefix.len() {
                 self.error("expected a variable name");
@@ -1296,7 +1514,7 @@ impl Parser<'_> {
 
     fn parse_loop_variable(&mut self) -> (Option<VarType>, String) {
         let declared = self.consume_ident("var");
-        let (mut var_type, name) = self.parse_var_name(false);
+        let (mut var_type, name) = self.parse_var_name_opts(false, declared);
         let suffix = self.parse_var_suffix();
         if !suffix.list.is_empty() && var_type.type_path.is_empty() {
             var_type.type_path = self.list_type_path.clone();

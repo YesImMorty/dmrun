@@ -4,7 +4,7 @@
 use super::*;
 
 const PREC_IN: u8 = 1;
-const PREC_ASSIGN: u8 = 2;
+pub(super) const PREC_ASSIGN: u8 = 2;
 const PREC_TERNARY: u8 = 3;
 const PREC_OR: u8 = 4;
 const PREC_AND: u8 = 5;
@@ -54,7 +54,20 @@ impl Parser<'_> {
             let rhs = self.parse_expression_precedence(if right_associative { precedence } else { precedence + 1 });
             lhs = match operator {
                 Infix::Binary(op) => Expression::BinaryOp { op, lhs: Box::new(lhs), rhs: Box::new(rhs) },
-                Infix::Assign(op) => Expression::AssignOp { op, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+                Infix::Assign(op) => {
+                    if op == AssignOp::Assign {
+                        if let Expression::Base { term, follow } = &lhs {
+                            if follow.len() == 1 && matches!(term.elem, Term::Ident(_) | Term::GlobalIdent(_)) {
+                                if let Follow::Index(_, idx) = &follow[0].elem {
+                                    if expr_is_top_new_implicit(idx) || expr_is_top_new_implicit(&rhs) {
+                                        self.has_relative_prefabs = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Expression::AssignOp { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }
+                }
             };
         }
         lhs
@@ -163,29 +176,42 @@ impl Parser<'_> {
 
     fn parse_term(&mut self) -> Term {
         let location = self.location();
-        match self.token().clone() {
-            Token::Int(value) => { self.advance(); Term::Int(value) }
-            Token::Float(value) => { self.advance(); Term::Float(value) }
-            Token::Resource(path) => { self.advance(); Term::Resource(path) }
-            Token::String(StrLit::Cooked(text)) => { self.advance(); Term::String(StringLiteral::cooked(text)) }
-            Token::String(StrLit::Raw(text)) => { self.advance(); Term::String(StringLiteral::raw(text)) }
-            Token::InterpStringBegin(lead) => self.parse_interpolated_string(lead),
+        match self.token() {
+            Token::Int(value) => { let value = *value; self.advance(); Term::Int(value) }
+            Token::Float(value) => { let value = *value; self.advance(); Term::Float(value) }
+            Token::Resource(_) => {
+                let Token::Resource(path) = self.take_owned_token() else { unreachable!() };
+                Term::Resource(path)
+            }
+            Token::String(_) => {
+                match self.take_owned_token() {
+                    Token::String(StrLit::Cooked(text)) => Term::String(StringLiteral { text, raw: false }),
+                    Token::String(StrLit::Raw(text)) => Term::String(StringLiteral { text, raw: true }),
+                    _ => unreachable!(),
+                }
+            }
+            Token::InterpStringBegin(_) => {
+                let Token::InterpStringBegin(lead) = self.take_owned_token() else { unreachable!() };
+                self.parse_interpolated_string(lead)
+            }
             Token::Ident(name, _) => {
-                self.advance();
+                let next_is_lparen = self.next_at_punct(Punctuation::LParen);
                 match name.as_str() {
-                    "null" => Term::Null,
-                    "__PROC__" => Term::__PROC__,
-                    "__TYPE__" => Term::__TYPE__,
-                    "__IMPLIED_TYPE__" => Term::__IMPLIED_TYPE__,
-                    "new" => self.parse_new(),
-                    "list" if self.at_punct(Punctuation::LParen) => Term::List(self.parse_arguments()),
-                    "input" if self.at_punct(Punctuation::LParen) => {
+                    "null" => { self.advance(); Term::Null }
+                    "__PROC__" => { self.advance(); Term::__PROC__ }
+                    "__TYPE__" => { self.advance(); Term::__TYPE__ }
+                    "__IMPLIED_TYPE__" => { self.advance(); Term::__IMPLIED_TYPE__ }
+                    "new" => { self.advance(); self.parse_new() }
+                    "list" if next_is_lparen => { self.advance(); Term::List(self.parse_arguments()) }
+                    "input" if next_is_lparen => {
+                        self.advance();
                         let args = self.parse_arguments();
                         let input_type = if self.at_ident("as") { Some(self.parse_as_input_type()) } else { None };
                         let in_list = if self.consume_punct(Punctuation::In) { Some(Box::new(self.parse_expression_inner())) } else { None };
                         Term::Input { args: args.into(), input_type, in_list }
                     }
-                    "locate" if self.at_punct(Punctuation::LParen) => {
+                    "locate" if next_is_lparen => {
+                        self.advance();
                         self.advance();
                         let omitted_type = self.at_punct(Punctuation::Comma);
                         let mut args = self.parse_argument_list();
@@ -197,15 +223,18 @@ impl Parser<'_> {
                         let in_list = if self.consume_punct(Punctuation::In) { Some(Box::new(self.parse_expression_inner())) } else { None };
                         Term::Locate { args: args.into(), in_list }
                     }
-                    "pick" if self.at_punct(Punctuation::LParen) => self.parse_pick(),
-                    "call" if self.at_punct(Punctuation::LParen) => {
+                    "pick" if next_is_lparen => { self.advance(); self.parse_pick() }
+                    "call" if next_is_lparen => {
+                        self.advance();
                         let source = self.parse_arguments();
                         let args = if self.at_punct(Punctuation::LParen) { self.parse_arguments() } else { self.error("expected dynamic call arguments"); Box::new([]) };
                         Term::DynamicCall(source.into(), args)
                     }
-                    "call_ext" if self.at_punct(Punctuation::LParen) => self.parse_external_call(),
-                    "as" if self.at_punct(Punctuation::LParen) => Term::As(self.parse_as_input_type()),
+                    "call_ext" if next_is_lparen => { self.advance(); self.parse_external_call() }
+                    "as" if next_is_lparen => { self.advance(); Term::As(self.parse_as_input_type()) }
                     "operator" => {
+                        let name = name.clone();
+                        self.advance();
                         if let Some(sym) = self.try_consume_operator_suffix(true) {
                             let op_name = self.names.intern(&format!("operator{sym}"));
                             Term::Call(op_name, self.parse_arguments())
@@ -215,8 +244,21 @@ impl Parser<'_> {
                             Term::Ident(name)
                         }
                     }
-                    _ if self.at_punct(Punctuation::LParen) => Term::Call(name, self.parse_arguments()),
+                    _ if next_is_lparen => {
+                        let name = name.clone();
+                        self.advance();
+                        let mut args = self.parse_arguments();
+                        if name == "istype" && args.len() == 2 && expr_is_bare_implied_type(&args[1]) {
+                            let first = std::mem::replace(&mut args[0], null_expression());
+                            args = Box::new([first]);
+                        } else if name == "nameof" && args.len() == 1 && expr_is_bare_type_macro(&args[0]) {
+                            self.has_relative_prefabs = true;
+                        }
+                        Term::Call(name, args)
+                    }
                     _ => {
+                        let name = name.clone();
+                        self.advance();
                         self.record_member_parameter_use(&name, location);
                         Term::Ident(name)
                     }
@@ -235,7 +277,7 @@ impl Parser<'_> {
                 Term::ParentCall(if self.at_punct(Punctuation::LParen) { self.parse_arguments() } else { Box::new([]) })
             }
             Token::Punct(dot @ (Punctuation::Dot | Punctuation::TightDot)) => {
-                let tight = dot == Punctuation::TightDot;
+                let tight = *dot == Punctuation::TightDot;
                 self.advance();
                 if self.at_punct(Punctuation::LParen) {
                     Term::SelfCall(self.parse_arguments())
@@ -402,7 +444,9 @@ impl Parser<'_> {
                 Token::Punct(Punctuation::Dot | Punctuation::TightDot | Punctuation::Colon | Punctuation::LeadingColon | Punctuation::CloseColon | Punctuation::SafeDot | Punctuation::SafeColon) => {
                     if self.ternary_depth > 0 && self.paren_depth == *self.ternary_bases.last().unwrap_or(&0) {
                         if self.at_punct(Punctuation::Colon) || self.at_punct(Punctuation::LeadingColon)
-                            || (self.at_punct(Punctuation::CloseColon) && !self.later_top_level_colon())
+                            || (self.at_punct(Punctuation::CloseColon)
+                                && (matches!(self.tokens.get(self.pos - 1).map(|t| &t.token), Some(Token::Punct(Punctuation::RParen)))
+                                    || !self.later_top_level_colon()))
                         {
                             break;
                         }
@@ -463,6 +507,9 @@ impl Parser<'_> {
                             Follow::Call(PropertyAccessKind::Scope, name, arguments.into())
                         }
                     } else {
+                        if follows.is_empty() && matches!(term, Term::Ident(_) | Term::GlobalIdent(_)) {
+                            self.has_relative_prefabs = true;
+                        }
                         Follow::StaticField(name)
                     }
                 }
@@ -610,6 +657,11 @@ impl Parser<'_> {
     /// Parse a type/proc path after its initial slash/dot/colon has been
     /// consumed. Optional prefab initializers are retained in source order.
     fn parse_prefab(&mut self, first: PathOp) -> Prefab {
+        if first == PathOp::Slash {
+            while self.at_punct(Punctuation::Slash) && matches!(self.next_token(), Token::Ident(_, _) | Token::Punct(Punctuation::Slash)) {
+                self.advance();
+            }
+        }
         let mut path = Vec::new();
         if let Some((name, _)) = self.take_ident() {
             path.push((first, name));
@@ -617,8 +669,21 @@ impl Parser<'_> {
             self.error("expected a type path");
         }
         loop {
+            if self.at_punct(Punctuation::Slash) && self.next_at_punct(Punctuation::Slash) {
+                self.advance();
+                continue;
+            }
             if self.at_punct(Punctuation::Slash)
                 && self.next_at_punct(Punctuation::TightDot)
+                && self.tokens.get(self.pos + 2).is_some_and(|token| matches!(token.token, Token::Ident(_, _)))
+            {
+                self.advance();
+                continue;
+            }
+            if self.at_punct(Punctuation::TightDot)
+                && self.pos > 0
+                && matches!(self.tokens.get(self.pos - 1).map(|t| &t.token), Some(Token::Ident(_, false)))
+                && self.next_at_punct(Punctuation::Slash)
                 && self.tokens.get(self.pos + 2).is_some_and(|token| matches!(token.token, Token::Ident(_, _)))
             {
                 self.advance();
@@ -694,7 +759,6 @@ impl Parser<'_> {
     }
 
     fn parse_interpolated_string(&mut self, lead: String) -> Term {
-        self.advance();
         let mut parts = Vec::new();
         // Each [...] is its own expression even inside a ternary arm.
         self.paren_depth += 1;
@@ -704,13 +768,13 @@ impl Parser<'_> {
             } else {
                 Some(self.parse_expression_inner())
             };
-            match self.token().clone() {
-                Token::InterpStringPart(text) => {
-                    self.advance();
+            match self.token() {
+                Token::InterpStringPart(_) => {
+                    let Token::InterpStringPart(text) = self.take_owned_token() else { unreachable!() };
                     parts.push((expression, text.into_boxed_str()));
                 }
-                Token::InterpStringEnd(text) => {
-                    self.advance();
+                Token::InterpStringEnd(_) => {
+                    let Token::InterpStringEnd(text) = self.take_owned_token() else { unreachable!() };
                     parts.push((expression, text.into_boxed_str()));
                     break;
                 }
@@ -842,6 +906,36 @@ impl Parser<'_> {
             Token::Eof | Token::InterpStringPart(_) | Token::InterpStringEnd(_) |
             Token::Punct(Punctuation::RParen | Punctuation::RBracket | Punctuation::RBrace |
                 Punctuation::Comma | Punctuation::Semicolon | Punctuation::Newline))
+    }
+}
+
+fn expr_is_bare_implied_type(mut expr: &Expression) -> bool {
+    loop {
+        match expr.as_term() {
+            Some(Term::__IMPLIED_TYPE__) => return true,
+            Some(Term::Expr(inner)) => expr = inner,
+            _ => return false,
+        }
+    }
+}
+
+fn expr_is_bare_type_macro(mut expr: &Expression) -> bool {
+    loop {
+        match expr.as_term() {
+            Some(Term::__TYPE__) => return true,
+            Some(Term::Expr(inner)) => expr = inner,
+            _ => return false,
+        }
+    }
+}
+
+fn expr_is_top_new_implicit(mut expr: &Expression) -> bool {
+    loop {
+        match expr.as_term() {
+            Some(Term::NewImplicit { .. }) => return true,
+            Some(Term::Expr(inner)) => expr = inner,
+            _ => return false,
+        }
     }
 }
 

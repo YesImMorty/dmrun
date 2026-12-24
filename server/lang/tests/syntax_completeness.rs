@@ -3052,3 +3052,300 @@ var/const/v3 = F(1 #if 1
     assert_eq!(tree.root().get_value("v2").unwrap().constant, Some(Constant::Float(1.0)));
     assert_eq!(tree.root().get_value("v3").unwrap().constant, Some(Constant::Float(3.0)));
 }
+
+
+#[test]
+fn builtin_stdlib_proc_paths_regex_quote_and_defaults() {
+    let (ctx, tree, _, _) = compile_files("stdlib_proc_paths", &[("main.dme", r#"
+#if defined(REGEX_QUOTE) && defined(REGEX_QUOTE_REPLACEMENT)
+var/const/HAS_DEFINED = 1
+#else
+var/const/HAS_DEFINED = 0
+#endif
+#ifdef REGEX_QUOTE
+var/const/HAS_IFDEF = 1
+#else
+var/const/HAS_IFDEF = 0
+#endif
+/proc/check_refs()
+    var/list/refs = list(
+        /regex.proc/Replace,
+        /regex.proc/Find,
+        /regex.proc/Find_char,
+        /regex.proc/Replace_char,
+        /icon.proc/Blend,
+        /icon.proc/Crop,
+        /icon.proc/Turn,
+        /matrix.proc/Multiply,
+        /matrix.proc/Interpolate,
+        /generator.proc/Rand,
+        /generator.proc/Turn,
+        /database.proc/Open,
+        /database.proc/Close,
+        /database/query.proc/Add,
+        /database/query.proc/Clear,
+        /database/query.proc/Execute,
+        /database/query.proc/Close,
+    )
+    var/q1 = REGEX_QUOTE("a+b")
+    var/q2 = REGEX_QUOTE_REPLACEMENT("$1")
+    return list(refs, q1, q2)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    assert_eq!(tree.root().get_value("HAS_DEFINED").unwrap().constant, Some(Constant::Float(1.0)));
+    assert_eq!(tree.root().get_value("HAS_IFDEF").unwrap().constant, Some(Constant::Float(1.0)));
+    assert!(tree.expect("/database/query").get_proc("Clear").is_some());
+
+    // Intrinsic hooks and global builtins must still reject `.proc/` paths.
+    for bad in [
+        "/datum.proc/New",
+        "/atom.proc/Click",
+        "/list.proc/Add",
+        ".proc/abs",
+        "/icon.proc/New",
+        "/vector.proc/Dot",
+        "/world.proc/New",
+        "/client.proc/Click",
+    ] {
+        let src = format!("/proc/p()\n\treturn {bad}\n");
+        let (ctx, _, _, _) = compile_files("stdlib_reject_hook", &[("main.dme", &src)]);
+        assert_ne!(error_count(&ctx), 0, "expected error for {bad}");
+    }
+
+    // Re-declaring builtin hooks as user procs must still error.
+    for dup in ["/datum/proc/New()\n\treturn\n", "/proc/abs(x)\n\treturn x\n"] {
+        let (ctx, _, _, _) = compile_files("stdlib_dup_hook", &[("main.dme", dup)]);
+        assert_ne!(error_count(&ctx), 0, "expected duplicate error for {dup}");
+    }
+
+    // Verify safe BYOND 516.1689 builtin defaults.
+    assert_eq!(tree.expect("/atom").get_value("layer").unwrap().constant, Some(Constant::Float(2.0)));
+    assert_eq!(tree.expect("/atom/movable").get_value("layer").unwrap().constant, Some(Constant::Float(3.0)));
+    assert_eq!(tree.expect("/client").get_value("dir").unwrap().constant, Some(Constant::Float(2.0)));
+    assert_eq!(tree.expect("/sound").get_value("offset").unwrap().constant, Some(Constant::Null(None)));
+    assert_eq!(tree.expect("/matrix").get_value("a").unwrap().constant, Some(Constant::Float(1.0)));
+    assert_eq!(tree.expect("/matrix").get_value("b").unwrap().constant, Some(Constant::Float(0.0)));
+    assert_eq!(tree.expect("/matrix").get_value("e").unwrap().constant, Some(Constant::Float(1.0)));
+    assert_eq!(tree.expect("/particles").get_value("width").unwrap().constant, Some(Constant::Float(100.0)));
+    assert_eq!(tree.expect("/particles").get_value("height").unwrap().constant, Some(Constant::Float(100.0)));
+    assert_eq!(tree.expect("/particles").get_value("spawning").unwrap().constant, Some(Constant::Float(1.0)));
+    assert_eq!(tree.expect("/particles").get_value("count").unwrap().constant, Some(Constant::Float(100.0)));
+    assert_eq!(tree.expect("/particles").get_value("bound1").unwrap().constant, Some(Constant::Float(-1000.0)));
+    assert_eq!(tree.expect("/particles").get_value("bound2").unwrap().constant, Some(Constant::Float(1000.0)));
+}
+
+#[test]
+fn var_path_separators_params_upward_ternary_and_in_precedence() {
+    let (ctx, tree, _, _) = compile_files("grammar_parity", &[("main.dme", r#"
+#define D1 1;
+/obj/item/weapon/grab
+/datum/sub
+/datum/a
+    proc/f()
+        return new /datum/b()
+/datum/a/b
+/datum/b
+    proc/f()
+        return null
+/atom/proc/ap()
+    return 1
+/atom/movable/proc/mp()
+    return 2
+/proc/f()
+    return new /datum/b()
+/proc/p_semi(a = D1, b = 2)
+    return a + b
+/proc/p_varargs(a = 1, ..., b = 9)
+    return a + b
+/proc/check_all()
+    var/obj/item/weapon.grab/G = new()
+    var/obj/item:weapon.grab/H = new()
+    var/datum/sub.x = 7
+    var/u1 = /atom./proc/ap
+    var/u2 = /atom/movable./proc/mp
+    var/u3 = /datum/a./b
+    var/datum/a/D = new()
+    var/t1 = TRUE?D:f():f():f()
+    var/vi = 3 in 2 to 5
+    var/ei = 0
+    var/er = (ei = 3 in 2 to 5)
+    return list(G, H, x, u1, u2, u3, t1, vi, ei, er)
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+
+    // Parameters after `...` are placed before `...` so positional args bind them.
+    let pv = tree.root().get_proc("p_varargs").unwrap();
+    let pnames: Vec<&str> = pv.parameters.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(pnames, vec!["a", "b", "..."]);
+
+    // Verify AST shapes in check_all().
+    let check_all = tree.root().get_proc("check_all").unwrap();
+    let code = check_all.code.as_ref().unwrap();
+    let Statement::Var(vg) = &code[0].elem else { panic!("expected var G") };
+    assert_eq!(vg.name, "G");
+    assert_eq!(vg.var_type.type_path.as_ref(), &["obj", "item", "weapon", "grab"]);
+    let Statement::Var(vh) = &code[1].elem else { panic!("expected var H") };
+    assert_eq!(vh.name, "H");
+    assert_eq!(vh.var_type.type_path.as_ref(), &["obj", "item", "weapon", "grab"]);
+    let Statement::Var(vx) = &code[2].elem else { panic!("expected var x") };
+    assert_eq!(vx.name, "x");
+    assert_eq!(vx.var_type.type_path.as_ref(), &["datum", "sub"]);
+
+    // `TRUE?D:f():f():f()` => `TRUE ? (D:f()) : (f():f())`.
+    let Statement::Var(vt1) = &code[7].elem else { panic!("expected var t1") };
+    let Some(Expression::TernaryOp { if_, else_, .. }) = vt1.value.as_ref() else {
+        panic!("expected ternary for t1, got {:?}", vt1.value);
+    };
+    assert!(matches!(if_.as_ref(), Expression::Base { follow, .. } if follow.len() == 1));
+    assert!(matches!(else_.as_ref(), Expression::Base { follow, .. } if follow.len() == 1));
+
+    // `var/vi = 3 in 2 to 5` initializes `vi = 3`.
+    let Statement::Var(vvi) = &code[8].elem else { panic!("expected var vi") };
+    assert!(matches!(vvi.value.as_ref().and_then(Expression::as_term), Some(Term::Int(3))));
+
+    // `var/er = (ei = 3 in 2 to 5)` parses as `(ei = 3) in (2 to 5)`.
+    let Statement::Var(ver) = &code[10].elem else { panic!("expected var er") };
+    let Some(Term::Expr(inner)) = ver.value.as_ref().and_then(Expression::as_term) else {
+        panic!("expected parenthesized expr for er, got {:?}", ver.value);
+    };
+    assert!(matches!(
+        inner.as_ref(),
+        Expression::BinaryOp {
+            op: BinaryOp::In,
+            lhs,
+            rhs,
+        } if matches!(lhs.as_ref(), Expression::AssignOp { op: dm::ast::AssignOp::Assign, .. })
+          && matches!(rhs.as_ref(), Expression::BinaryOp { op: BinaryOp::To, .. })
+    ));
+
+    // `./` is a direct-child separator (unlike upward `.proc/`), so `/atom/movable./proc/ap`
+    // stays `/atom/movable/proc/ap` while `/atom/movable.proc/ap` resolves upward to `/atom/proc/ap`.
+    let (up_ctx, up_tree, _, _) = compile_files("dot_slash_vs_dot_proc", &[("main.dme", r#"
+/atom/proc/ap()
+    return 1
+/proc/check_dot_slash()
+    var/direct = /atom/movable./proc/ap
+    var/upward = /atom/movable.proc/ap
+    return list(direct, upward)
+"#)]);
+    assert_eq!(error_count(&up_ctx), 0, "{:?}", &*up_ctx.errors());
+    let up_proc = up_tree.root().get_proc("check_dot_slash").unwrap();
+    let up_code = up_proc.code.as_ref().unwrap();
+    let Statement::Var(vdirect) = &up_code[0].elem else { panic!("expected direct") };
+    let Some(Term::Prefab(pdirect)) = vdirect.value.as_ref().and_then(Expression::as_term) else { panic!("expected prefab") };
+    assert_eq!(
+        pdirect.path.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+        vec!["atom", "movable", "proc", "ap"]
+    );
+    let Statement::Var(vup) = &up_code[1].elem else { panic!("expected upward") };
+    let Some(Term::Prefab(pup)) = vup.value.as_ref().and_then(Expression::as_term) else { panic!("expected prefab") };
+    assert_eq!(
+        pup.path.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+        vec!["atom", "proc", "ap"]
+    );
+}
+
+#[test]
+fn for_loop_header_variants_and_bare_for() {
+    let (ctx, tree, _, _) = compile_files("for_variants", &[("main.dme", r#"
+/proc/check_loops(list/m)
+    for(var/k as num, v in m)
+        world.log << "[k]=[v]"
+    for(var/a = 1 in 2 to 8 step 3)
+        world.log << a
+    for(var/x = 2 in 1 to 10; x < 4; x++)
+        world.log << x
+    for(var/y in 1 to 5;;)
+        break
+    var/z = 0
+    for(z += 1)
+        z += 100
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let check_loops = tree.root().get_proc("check_loops").unwrap();
+    let code = check_loops.code.as_ref().unwrap();
+
+    // 1. `for(var/k as num, v in m)` -> ForKeyValue with input_type = NUM and prepended guard.
+    let Statement::ForKeyValue(fkv) = &code[0].elem else { panic!("expected ForKeyValue, got {:?}", code[0].elem) };
+    assert_eq!(fkv.key, "k");
+    assert_eq!(fkv.value, "v");
+    assert_eq!(fkv.var_type.as_ref().unwrap().input_type, dm::ast::InputType::NUM);
+    assert!(matches!(fkv.block[0].elem, Statement::If { .. }));
+
+    // 2. `for(var/a = 1 in 2 to 8 step 3)` -> ForRange(2..=8 step 3).
+    let Statement::ForRange(fr) = &code[1].elem else { panic!("expected ForRange, got {:?}", code[1].elem) };
+    assert_eq!(fr.name, "a");
+    assert!(matches!(fr.start.as_term(), Some(Term::Int(2))));
+    assert!(matches!(fr.end.as_term(), Some(Term::Int(8))));
+    assert!(matches!(fr.step.as_ref().and_then(|s| s.as_term()), Some(Term::Int(3))));
+
+    // 3. `for(var/x = 2 in 1 to 10; x < 4; x++)` -> ForLoop with var x = 2.
+    let Statement::ForLoop { init: init1, test: test1, inc: inc1, .. } = &code[2].elem else { panic!("expected ForLoop, got {:?}", code[2].elem) };
+    let Some(Statement::Var(vx)) = init1.as_deref() else { panic!("expected var init") };
+    assert_eq!(vx.name, "x");
+    assert!(matches!(vx.value.as_ref().and_then(Expression::as_term), Some(Term::Int(2))));
+    assert!(test1.is_some());
+    assert!(inc1.is_some());
+
+    // 4. `for(var/y in 1 to 5;;)` -> ForLoop with var y = null.
+    let Statement::ForLoop { init: init2, .. } = &code[3].elem else { panic!("expected ForLoop, got {:?}", code[3].elem) };
+    let Some(Statement::Var(vy)) = init2.as_deref() else { panic!("expected var init") };
+    assert_eq!(vy.name, "y");
+    assert!(vy.value.is_none());
+
+    // 5. Bare `for(z += 1)` -> zero-iteration ForLoop (`test = Int(0)`).
+    let Statement::ForLoop { init: init3, test: test3, .. } = &code[5].elem else { panic!("expected ForLoop, got {:?}", code[5].elem) };
+    assert!(init3.is_none());
+    assert!(matches!(test3.as_deref().and_then(Expression::as_term), Some(Term::Int(0))));
+}
+
+#[test]
+fn multiline_strings_collapsed_slashes_const_rgb_and_type_macros() {
+    let source = "#define SEG /datum/a\n#define SUB /b\n/datum/a\n\tvar/const/C = 111\n\tvar/K = 222\n\tvar/const/OWN = nameof(__TYPE__)\n\tproc/p_name()\n\t\treturn nameof(__TYPE__)\n/datum/a/b\nvar/datum/a/GA = null\nvar/const/RGB1 = rgb(h=0, s=0, v=100, 50)\nvar/const/RGB2 = rgb(red_x=1, green_x=2, blue_x=3)\nvar/const/RGB3 = rgb(r=10, 20, 30, 40)\nvar/const/RGB4 = rgb(h=120, s=100, l=50, space=COLORSPACE_HSL)\nvar/const/RGB5 = rgb(h=240, c=100, y=50, space=COLORSPACE_HCY)\nvar/const/ML = \"a\\\n   \n\t\n  b\"\n/proc/check_macros()\n\tvar/p1 = /SEG\n\tvar/p2 = /datum/a/SUB\n\tvar/datum/a/D = new()\n\tvar/ok = istype(D, __IMPLIED_TYPE__)\n\tvar/c1 = GA::C\n\tvar/k1 = GA::K\n\tvar/list/L = list()\n\tL[new()] = new()\n\tvar/alist/AL = alist()\n\tAL[new()] = new()\n\treturn list(p1, p2, ok, c1, k1, L, AL)\n";
+    let (ctx, tree, _, _) = compile_files("macros_rgb_and_types", &[("main.dme", source)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+
+    assert_eq!(tree.root().get_value("RGB1").unwrap().constant, Some(Constant::String("#ffffff32".into())));
+    assert_eq!(tree.root().get_value("RGB2").unwrap().constant, Some(Constant::String("#010203".into())));
+    assert_eq!(tree.root().get_value("RGB3").unwrap().constant, Some(Constant::String("#0a141e28".into())));
+    assert_eq!(tree.root().get_value("RGB4").unwrap().constant, Some(Constant::String("#00ff00".into())));
+    assert_eq!(tree.root().get_value("RGB5").unwrap().constant, Some(Constant::String("#6f6fff".into())));
+    assert_eq!(tree.root().get_value("ML").unwrap().constant, Some(Constant::String("ab".into())));
+    assert_eq!(tree.expect("/datum/a").get_value("OWN").unwrap().constant, Some(Constant::String("a".into())));
+
+    // Parallel compiled_image() roundtrip must remain bit-for-bit deterministic
+    // (must run before hydrating BodyExprs in proc bodies).
+    let img1 = tree.compiled_image().unwrap();
+    let restored = ObjectTree::from_compiled_image(&img1).unwrap();
+    let img2 = restored.compiled_image().unwrap();
+    assert_eq!(img1, img2);
+
+    let check_macros = restored.root().get_proc("check_macros").unwrap();
+    let code = check_macros.code.as_ref().unwrap();
+    // `istype(D, __IMPLIED_TYPE__)` lowers to 1-arg `istype(D)`.
+    let Statement::Var(vok) = &code[3].elem else { panic!("expected var ok") };
+    assert!(matches!(vok.value.as_ref().and_then(Expression::as_term), Some(Term::Call(name, args)) if name == "istype" && args.len() == 1));
+    // `GA::C` (const) resolves to `/datum/a::C`, while `GA::K` (non-const) stays `GA::K`.
+    let Statement::Var(vc1) = &code[4].elem else { panic!("expected var c1") };
+    assert!(matches!(
+        vc1.value.as_ref(),
+        Some(Expression::Base { term, follow })
+            if matches!(&term.elem, Term::Prefab(p) if p.path.len() == 2 && p.path[1].1 == "a")
+            && matches!(follow.first().map(|f| &f.elem), Some(Follow::StaticField(f)) if f == "C")
+    ));
+    let Statement::Var(vk1) = &code[5].elem else { panic!("expected var k1") };
+    assert!(matches!(
+        vk1.value.as_ref(),
+        Some(Expression::Base { term, follow })
+            if matches!(&term.elem, Term::Ident(id) if id == "GA")
+            && matches!(follow.first().map(|f| &f.elem), Some(Follow::StaticField(f)) if f == "K")
+    ));
+    // `L[new()] = new()` infers `/list`, `AL[new()] = new()` infers `/alist`.
+    let Statement::Expr(e_l) = &code[7].elem else { panic!("expected L[new()] = new()") };
+    let Expression::AssignOp { rhs, .. } = &**e_l else { panic!("expected assign") };
+    assert!(matches!(rhs.as_term(), Some(Term::NewPrefab { prefab, .. }) if prefab.path.as_ref() == [(PathOp::Slash, "list".to_owned())]));
+    let Statement::Expr(e_al) = &code[9].elem else { panic!("expected AL[new()] = new()") };
+    let Expression::AssignOp { rhs, .. } = &**e_al else { panic!("expected assign") };
+    assert!(matches!(rhs.as_term(), Some(Term::NewPrefab { prefab, .. }) if prefab.path.as_ref() == [(PathOp::Slash, "alist".to_owned())]));
+
+}

@@ -21,13 +21,24 @@ pub fn not(n: f32) -> f32 {
 }
 
 #[inline(always)]
+fn shift_count(count: f32) -> u32 {
+    if count <= 0.0 || count.is_nan() {
+        0
+    } else if count <= u32::MAX as f32 {
+        (count as i64 as u32) & 31
+    } else {
+        31
+    }
+}
+
+#[inline(always)]
 pub fn shl(n: f32, count: f32) -> f32 {
-    ((int24(n) << (count as u32 & 31)) & MASK) as f32
+    ((int24(n) << shift_count(count)) & MASK) as f32
 }
 
 #[inline(always)]
 pub fn shr(n: f32, count: f32) -> f32 {
-    (int24(n) >> (count as u32 & 31)) as f32
+    (int24(n) >> shift_count(count)) as f32
 }
 
 /// `n <<= count`, whose count saturates at 24 bits.
@@ -89,7 +100,8 @@ mod tests {
         }
         for (count, left, right) in [
             (1.0, 10.0, 2.0), (31.0, 0.0, 0.0), (32.0, 5.0, 5.0), (33.0, 10.0, 2.0), (-1.0, 5.0, 5.0),
-            (1.5, 10.0, 2.0), (2_147_483_904.0, 5.0, 5.0), (1e10, 0.0, 0.0), (-1e10, 5.0, 5.0), (f32::NAN, 5.0, 5.0),
+            (1.5, 10.0, 2.0), (2_147_483_904.0, 5.0, 5.0), (4_294_967_296.0, 5.0, 5.0),
+            (4_294_967_808.0, 0.0, 0.0), (1e10, 0.0, 0.0), (-1e10, 5.0, 5.0), (f32::NAN, 5.0, 5.0),
         ] {
             assert_eq!((shl(5.0, count), shr(5.0, count)), (left, right), "{count}");
         }

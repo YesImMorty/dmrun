@@ -13,7 +13,24 @@ use crate::ast::Ident2;
 use crate::FastSet;
 use std::{cell::RefCell, rc::Rc};
 
-pub(crate) type LexerNames = Rc<RefCell<FastSet<Ident2>>>;
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct IdentKey(Ident2);
+
+impl std::hash::Hash for IdentKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_bytes().hash(state);
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for IdentKey {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+pub(crate) type LexerNames = Rc<RefCell<FastSet<IdentKey>>>;
 
 const IDENT_CONT: [bool; 256] = {
     let mut table = [false; 256];
@@ -309,6 +326,7 @@ impl fmt::Display for Punctuation {
 }
 
 /// Group by first byte, with longest forms preceding their prefixes.
+#[cfg(test)]
 const PUNCTUATION_TABLE: &[(&[u8], Punctuation)] = &[
     (b" ", Punctuation::Space),
     (b"!=", Punctuation::NotEq),
@@ -383,20 +401,7 @@ const PUNCTUATION_TABLE: &[(&[u8], Punctuation)] = &[
     (b"~", Punctuation::BitNot),
 ];
 
-// Empty ranges reject identifier bytes without walking the operator table.
-const PUNCTUATION_RANGES: [(usize, usize); 256] = {
-    let mut ranges = [(0, 0); 256];
-    let mut i = 0;
-    while i < PUNCTUATION_TABLE.len() {
-        let first = PUNCTUATION_TABLE[i].0[0] as usize;
-        let range = &mut ranges[first];
-        if range.1 == 0 { range.0 = i; }
-        else { assert!(range.1 == i); }
-        range.1 = i + 1;
-        i += 1;
-    }
-    ranges
-};
+
 
 /// A documentation comment's target item.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -1026,17 +1031,117 @@ impl<'ctx> Lexer<'ctx> {
         }
     }
 
+    #[inline]
     fn read_punctuation(&mut self, first: u8) -> Option<Punctuation> {
-        let (start, end) = PUNCTUATION_RANGES[first as usize];
-        for &(literal, punctuation) in &PUNCTUATION_TABLE[start..end] {
-            if self.input.remaining().starts_with(&literal[1..]) {
-                for _ in 1..literal.len() {
-                    self.next_byte();
-                }
-                return Some(punctuation);
-            }
+        use Punctuation as P;
+        let rem = self.input.remaining();
+        let b1 = rem.first().copied();
+        let (punct, extra) = match first {
+            b'(' => (P::LParen, 0),
+            b')' => (P::RParen, 0),
+            b',' => (P::Comma, 0),
+            b';' => (P::Semicolon, 0),
+            b'[' => (P::LBracket, 0),
+            b']' => (P::RBracket, 0),
+            b'}' => (P::RBrace, 0),
+            b'"' => (P::DoubleQuote, 0),
+            b'\'' => (P::SingleQuote, 0),
+            b' ' => (P::Space, 0),
+            b'\t' => (P::Tab, 0),
+            b'\n' => (P::Newline, 0),
+            b'/' => match b1 {
+                Some(b'/') => (P::LineComment, 1),
+                Some(b'*') => (P::BlockComment, 1),
+                Some(b'=') => (P::DivAssign, 1),
+                _ => (P::Slash, 0),
+            },
+            b'.' => match b1 {
+                Some(b'.') => if rem.get(1) == Some(&b'.') { (P::Ellipsis, 2) } else { (P::Super, 1) },
+                _ => (P::Dot, 0),
+            },
+            b'=' => match b1 {
+                Some(b'=') => (P::Eq, 1),
+                _ => (P::Assign, 0),
+            },
+            b':' => match b1 {
+                Some(b':') => (P::Scope, 1),
+                Some(b'=') => (P::AssignInto, 1),
+                _ => (P::Colon, 0),
+            },
+            b'{' => match b1 {
+                Some(b'"') => (P::BlockString, 1),
+                _ => (P::LBrace, 0),
+            },
+            b'!' => match b1 {
+                Some(b'=') => (P::NotEq, 1),
+                _ => (P::Not, 0),
+            },
+            b'+' => match b1 {
+                Some(b'+') => (P::PlusPlus, 1),
+                Some(b'=') => (P::AddAssign, 1),
+                _ => (P::Add, 0),
+            },
+            b'-' => match b1 {
+                Some(b'-') => (P::MinusMinus, 1),
+                Some(b'=') => (P::SubAssign, 1),
+                _ => (P::Sub, 0),
+            },
+            b'*' => match b1 {
+                Some(b'*') => (P::Pow, 1),
+                Some(b'=') => (P::MulAssign, 1),
+                _ => (P::Mul, 0),
+            },
+            b'<' => match b1 {
+                Some(b'<') => if rem.get(1) == Some(&b'=') { (P::LShiftAssign, 2) } else { (P::LShift, 1) },
+                Some(b'=') => if rem.get(1) == Some(&b'>') { (P::LessOrGreater, 2) } else { (P::LessEq, 1) },
+                Some(b'>') => (P::LessGreater, 1),
+                _ => (P::Less, 0),
+            },
+            b'>' => match b1 {
+                Some(b'>') => if rem.get(1) == Some(&b'=') { (P::RShiftAssign, 2) } else { (P::RShift, 1) },
+                Some(b'=') => (P::GreaterEq, 1),
+                _ => (P::Greater, 0),
+            },
+            b'&' => match b1 {
+                Some(b'&') => if rem.get(1) == Some(&b'=') { (P::AndAssign, 2) } else { (P::And, 1) },
+                Some(b'=') => (P::BitAndAssign, 1),
+                _ => (P::BitAnd, 0),
+            },
+            b'|' => match b1 {
+                Some(b'|') => if rem.get(1) == Some(&b'=') { (P::OrAssign, 2) } else { (P::Or, 1) },
+                Some(b'=') => (P::BitOrAssign, 1),
+                _ => (P::BitOr, 0),
+            },
+            b'?' => match b1 {
+                Some(b'.') => (P::SafeDot, 1),
+                Some(b':') => (P::SafeColon, 1),
+                Some(b'[') => (P::SafeLBracket, 1),
+                _ => (P::QuestionMark, 0),
+            },
+            b'#' => match b1 {
+                Some(b'#') => if rem.get(1) == Some(&b'#') { (P::TokenRepeat, 2) } else { (P::TokenPaste, 1) },
+                _ => (P::Hash, 0),
+            },
+            b'%' => match b1 {
+                Some(b'%') => if rem.get(1) == Some(&b'=') { (P::FloatModAssign, 2) } else { (P::FloatMod, 1) },
+                Some(b'=') => (P::ModAssign, 1),
+                _ => (P::Mod, 0),
+            },
+            b'^' => match b1 {
+                Some(b'=') => (P::BitXorAssign, 1),
+                _ => (P::BitXor, 0),
+            },
+            b'~' => match b1 {
+                Some(b'!') => (P::NotEquiv, 1),
+                Some(b'=') => (P::Equiv, 1),
+                _ => (P::BitNot, 0),
+            },
+            _ => return None,
+        };
+        if extra > 0 {
+            self.input.advance_on_line(extra);
         }
-        None
+        Some(punct)
     }
 
     fn read_identifier_token(&mut self) -> Token {
@@ -1059,8 +1164,51 @@ impl<'ctx> Lexer<'ctx> {
             Some(b'/') => self.peek_has_trailing_hspace(),
             _ => false,
         };
-        let raw = from_utf8_or_latin1_borrowed(&self.input.inner[start..start + len]);
         let prev_directive = self.directive;
+        if !escaped {
+            // Fast path: every scanned byte is ASCII IDENT_CONT. Look up directly
+            // by `&[u8]` in `LexerNames` so cache hits skip UTF-8 validation completely.
+            let slice = &self.input.inner[start..start + len];
+            match prev_directive {
+                Directive::None | Directive::Ordinary | Directive::Include | Directive::Condition | Directive::Stringy => {}
+                Directive::Hash => {
+                    self.directive = match slice {
+                        b"warn" | b"error" => Directive::Stringy,
+                        b"include" => Directive::Include,
+                        b"define" => Directive::DefineName,
+                        b"undef" | b"ifdef" | b"ifndef" => Directive::MacroName,
+                        b"if" | b"elif" => Directive::Condition,
+                        _ => Directive::Ordinary,
+                    };
+                }
+                Directive::DefineName => {
+                    self.directive = if whitespace { Directive::Ordinary } else { Directive::DefineParamsStart };
+                }
+                Directive::MacroName | Directive::DefineParamsStart => self.directive = Directive::Ordinary,
+                Directive::DefineParams => {}
+            }
+            let raw_directive_word = matches!(
+                prev_directive,
+                Directive::Hash | Directive::DefineName | Directive::MacroName | Directive::DefineParams
+            );
+            if !raw_directive_word && slice == b"in" {
+                self.close_allowed = false;
+                return Token::Punct(Punctuation::In);
+            }
+            let mut names = self.names.borrow_mut();
+            let name = if let Some(shared) = names.get(slice) {
+                shared.0.clone()
+            } else {
+                let text = std::str::from_utf8(slice).expect("ASCII identifier");
+                let name = Ident2::from(text);
+                names.insert(IdentKey(name.clone()));
+                name
+            };
+            self.close_allowed = true;
+            return Token::Ident(name, whitespace);
+        }
+
+        let raw = from_utf8_or_latin1_borrowed(&self.input.inner[start..start + len]);
         let mut text = Cow::Borrowed(raw.as_ref());
         match prev_directive {
             Directive::Hash => {
@@ -1082,12 +1230,9 @@ impl<'ctx> Lexer<'ctx> {
             Directive::DefineParams => {}
             Directive::DefineParamsStart => {
                 self.directive = Directive::Ordinary;
-                if escaped {
-                    text = Cow::Owned(unescape_name(&raw));
-                }
+                text = Cow::Owned(unescape_name(&raw));
             }
-            _ if escaped => text = Cow::Owned(unescape_name(&raw)),
-            _ => {}
+            _ => text = Cow::Owned(unescape_name(&raw)),
         }
         let text = &*text;
         let raw_directive_word = matches!(
@@ -1099,19 +1244,17 @@ impl<'ctx> Lexer<'ctx> {
                 self.close_allowed = false;
                 return Token::Punct(Punctuation::In);
             }
-            if escaped {
-                if let Some(op) = escaped_operator(text) {
-                    self.close_allowed = false;
-                    return Token::Punct(op);
-                }
+            if let Some(op) = escaped_operator(text) {
+                self.close_allowed = false;
+                return Token::Punct(op);
             }
         }
         let mut names = self.names.borrow_mut();
-        let name = if let Some(shared) = names.get(text) {
-            shared.clone()
+        let name = if let Some(shared) = names.get(text.as_bytes()) {
+            shared.0.clone()
         } else {
             let name = Ident2::from(text);
-            names.insert(name.clone());
+            names.insert(IdentKey(name.clone()));
             name
         };
         self.close_allowed = true;
@@ -1152,8 +1295,15 @@ impl<'ctx> Lexer<'ctx> {
     }
 
     fn skip_line_continuation_layout(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r')) {
-            self.next_byte();
+        loop {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r')) {
+                self.next_byte();
+            }
+            if self.peek() == Some(b'\n') {
+                self.next_byte();
+            } else {
+                break;
+            }
         }
     }
 

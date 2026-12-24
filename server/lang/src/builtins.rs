@@ -142,7 +142,7 @@ fn register_global_procs(tree: &mut ObjectTreeBuilder) {
         "_dm_db_error_msg", "_dm_db_columns", "_dm_db_close", "_dm_db_new_con", "_dm_db_connect", "_dm_db_quote",
         "_dm_db_is_connected",
     ];
-    for &name in PROCS { proc(tree, &format!("proc/{name}")); }
+    for &name in PROCS { proc(tree, name); }
 }
 
 fn register_core_types(tree: &mut ObjectTreeBuilder) {
@@ -160,19 +160,19 @@ fn register_core_types(tree: &mut ObjectTreeBuilder) {
         var(tree, &format!("{owner}/var/tag"), None);
         var(tree, &format!("{owner}/var/const/list/vars"), None);
     }
-    for name in ["New", "Del", "Read", "Write", "Topic"] { proc(tree, &format!("datum/proc/{name}")); }
+    for name in ["New", "Del", "Read", "Write", "Topic"] { proc(tree, &format!("datum/{name}")); }
     for owner in ["list", "alist"] {
         var(tree, &format!("{owner}/var/len"), None);
         for name in ["Add", "Copy", "Cut", "Find", "Insert", "Join", "Remove", "RemoveAll", "Splice", "Swap"] {
-            proc(tree, &format!("{owner}/proc/{name}"));
+            proc(tree, &format!("{owner}/{name}"));
         }
     }
-    for name in ["New", "Del"] { proc(tree, &format!("savefile/proc/{name}")); }
+    for name in ["New", "Del"] { proc(tree, &format!("savefile/{name}")); }
     for name in ["cd", "dir", "eof", "name", "byond_build", "byond_version"] {
         var(tree, &format!("savefile/var/{name}"), None);
     }
     for name in ["ExportText", "Flush", "ImportText", "Lock", "Unlock"] {
-        proc(tree, &format!("savefile/proc/{name}"));
+        proc(tree, &format!("savefile/{name}"));
     }
 }
 
@@ -191,7 +191,7 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
     for name in ATOM_NULL { var(tree, &format!("atom/var/{name}"), None); }
     const ATOM_NUMBERS: &[(&str, f32)] = &[
         ("alpha", 255.0), ("appearance_flags", 0.0), ("blend_mode", 0.0), ("density", 0.0),
-        ("dir", 2.0), ("invisibility", 0.0), ("infra_luminosity", 0.0), ("layer", 1.0),
+        ("dir", 2.0), ("invisibility", 0.0), ("infra_luminosity", 0.0), ("layer", 2.0),
         ("luminosity", 0.0), ("maptext_width", 32.0), ("maptext_height", 32.0), ("maptext_x", 0.0),
         ("maptext_y", 0.0), ("mouse_drop_pointer", 1.0), ("mouse_drop_zone", 0.0), ("mouse_opacity", 1.0),
         ("opacity", 0.0), ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_w", 0.0), ("pixel_z", 0.0),
@@ -202,7 +202,7 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
     for name in ["Click", "Cross", "Crossed", "DblClick", "Enter", "Entered", "Exit", "Exited", "MouseDown",
         "MouseDrag", "MouseDrop", "MouseEntered", "MouseExited", "MouseMove", "MouseUp", "MouseWheel", "New", "Stat",
         "Uncross", "Uncrossed"] {
-        proc(tree, &format!("atom/proc/{name}"));
+        proc(tree, &format!("atom/{name}"));
     }
     const MOVABLE_NULL: &[&str] = &["tmp/list/locs", "screen_loc", "particles/particles", "list/vis_contents", "tmp/list/vis_locs"];
     for name in MOVABLE_NULL { var(tree, &format!("atom/movable/var/{name}"), None); }
@@ -211,7 +211,8 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
         ("bound_height", 32.0), ("glide_size", 0.0), ("step_size", 32.0), ("step_x", 0.0), ("step_y", 0.0),
     ];
     for &(name, value) in MOVABLE_NUMBERS { var(tree, &format!("atom/movable/var/{name}"), number(value)); }
-    for name in ["Move", "Cross", "Bump"] { proc(tree, &format!("atom/movable/proc/{name}")); }
+    var(tree, "atom/movable/layer", number(3.0));
+    for name in ["Move", "Cross", "Bump"] { proc(tree, &format!("atom/movable/{name}")); }
 
     var(tree, "area/layer", number(1.0));
     var(tree, "area/luminosity", number(1.0));
@@ -229,7 +230,7 @@ fn register_atoms(tree: &mut ObjectTreeBuilder) {
     var(tree, "mob/var/see_invisible", number(0.0));
     var(tree, "mob/var/sight", number(0.0));
     for name in ["Login", "Logout", "New", "Del", "Topic"] {
-        proc(tree, &format!("mob/proc/{name}"));
+        proc(tree, &format!("mob/{name}"));
     }
 }
 
@@ -254,7 +255,7 @@ fn register_world_and_client(tree: &mut ObjectTreeBuilder) {
     for name in ["New", "Del", "Topic", "Error", "AddCredits", "ClearMedal", "Export", "GetConfig", "GetCredits",
         "GetMedal", "GetScores", "Import", "IsBanned", "IsSubscribed", "OpenPort", "PayCredits", "Profile", "Reboot",
         "Repop", "SetConfig", "SetMedal", "SetScores", "Tick"] {
-        proc(tree, &format!("world/proc/{name}"));
+        proc(tree, &format!("world/{name}"));
     }
 
     const CLIENT_NULL: &[&str] = &[
@@ -265,7 +266,7 @@ fn register_world_and_client(tree: &mut ObjectTreeBuilder) {
     ];
     for name in CLIENT_NULL { var(tree, &format!("client/var/{name}"), None); }
     const CLIENT_NUMBERS: &[(&str, f32)] = &[
-        ("authenticate", 1.0), ("control_freak", 0.0), ("dir", 1.0), ("fps", 0.0), ("glide_size", 0.0), ("perspective", 0.0),
+        ("authenticate", 1.0), ("control_freak", 0.0), ("dir", 2.0), ("fps", 0.0), ("glide_size", 0.0), ("perspective", 0.0),
         ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_w", 0.0), ("pixel_z", 0.0), ("preload_rsc", 1.0),
         ("show_map", 1.0), ("show_popup_menus", 1.0), ("show_verb_panel", 1.0), ("tick_lag", 0.0),
     ];
@@ -275,7 +276,7 @@ fn register_world_and_client(tree: &mut ObjectTreeBuilder) {
         "Export", "GetAPI", "Import", "IsByondMember", "MouseDown", "MouseDrag", "MouseDrop", "MouseEntered", "MouseExited",
         "MouseMove", "MouseUp", "MouseWheel", "Move", "North", "Northeast", "Northwest", "SendPage", "SetAPI", "South",
         "Southeast", "Southwest", "Stat", "West", "MeasureText", "SoundQuery", "RenderIcon"] {
-        proc(tree, &format!("client/proc/{name}"));
+        proc(tree, &format!("client/{name}"));
     }
 }
 
@@ -307,33 +308,40 @@ fn register_datums(tree: &mut ObjectTreeBuilder) {
     var(tree, "mutable_appearance/vis_flags", number(0.0));
     proc(tree, "mutable_appearance/New");
 
-    for name in ["a", "b", "c", "d", "e", "f"] { var(tree, &format!("matrix/var/{name}"), None); }
-    for name in ["New", "Multiply", "Add", "Subtract", "Invert", "Turn", "Scale", "Translate", "Interpolate"] {
+    for &(name, value) in &[("a", 1.0), ("b", 0.0), ("c", 0.0), ("d", 0.0), ("e", 1.0), ("f", 0.0)] {
+        var(tree, &format!("matrix/var/{name}"), number(value));
+    }
+    proc(tree, "matrix/New");
+    for name in ["Multiply", "Add", "Subtract", "Invert", "Turn", "Scale", "Translate", "Interpolate"] {
         proc(tree, &format!("matrix/proc/{name}"));
     }
+    proc(tree, "icon/New");
     for name in ["Blend", "Crop", "DrawBox", "Flip", "GetPixel", "Width", "Height", "IconStates", "Insert", "MapColors",
-        "New", "Scale", "SetIntensity", "Shift", "SwapColor", "Turn"] {
+        "Scale", "SetIntensity", "Shift", "SwapColor", "Turn"] {
         proc(tree, &format!("icon/proc/{name}"));
     }
     for name in ["name", "desc", "file", "line"] { var(tree, &format!("exception/var/{name}"), None); }
     proc_with(tree, "exception/New", &["name", "file", "line"]);
 
-    for name in ["file", "repeat", "wait", "channel", "echo", "params", "pitch", "tmp/atom/atom", "transform"] {
+    for name in ["file", "repeat", "wait", "channel", "echo", "params", "pitch", "tmp/atom/atom", "transform", "offset"] {
         var(tree, &format!("sound/var/{name}"), None);
     }
     const SOUND_NUMBERS: &[(&str, f32)] = &[
         ("frequency", 0.0), ("pan", 0.0), ("volume", 100.0), ("priority", 0.0), ("status", 0.0),
-        ("environment", -1.0), ("x", 0.0), ("y", 0.0), ("z", 0.0), ("falloff", 1.0), ("offset", 0.0), ("len", 0.0),
+        ("environment", -1.0), ("x", 0.0), ("y", 0.0), ("z", 0.0), ("falloff", 1.0), ("len", 0.0),
     ];
     for &(name, value) in SOUND_NUMBERS { var(tree, &format!("sound/var/{name}"), number(value)); }
     proc_with(tree, "sound/New", &["file", "repeat", "wait", "channel", "volume"]);
 
     for name in ["name", "flags", "text", "match", "group", "index", "next"] { var(tree, &format!("regex/var/{name}"), None); }
-    for name in ["New", "Find", "Replace", "Find_char", "Replace_char"] { proc(tree, &format!("regex/proc/{name}")); }
+    proc(tree, "regex/New");
+    for name in ["Find", "Replace", "Find_char", "Replace_char"] { proc(tree, &format!("regex/proc/{name}")); }
     var(tree, "database/var/_binobj", None);
-    for name in ["Close", "Error", "ErrorMsg", "Open", "New"] { proc(tree, &format!("database/proc/{name}")); }
+    proc(tree, "database/New");
+    for name in ["Close", "Error", "ErrorMsg", "Open"] { proc(tree, &format!("database/proc/{name}")); }
     var(tree, "database/query/var/database/database", None);
-    for name in ["Add", "Close", "Columns", "Error", "ErrorMsg", "Execute", "GetColumn", "GetRowData", "New", "NextRow",
+    proc(tree, "database/query/New");
+    for name in ["Add", "Clear", "Columns", "Execute", "GetColumn", "GetRowData", "NextRow",
         "Reset", "RowsAffected"] {
         proc(tree, &format!("database/query/proc/{name}"));
     }
@@ -345,17 +353,22 @@ fn register_datums(tree: &mut ObjectTreeBuilder) {
     proc(tree, "generator/proc/Rand");
     proc_with(tree, "generator/proc/Turn", &["a"]);
 
-    const PARTICLE_VARS: &[&str] = &["width", "height", "spawning", "count", "bound1", "bound2", "gravity", "gradient",
+    const PARTICLE_NUMBERS: &[(&str, f32)] = &[
+        ("width", 100.0), ("height", 100.0), ("spawning", 1.0), ("count", 100.0),
+        ("bound1", -1000.0), ("bound2", 1000.0),
+    ];
+    for &(name, value) in PARTICLE_NUMBERS { var(tree, &format!("particles/var/{name}"), number(value)); }
+    const PARTICLE_NULL: &[&str] = &["gravity", "gradient",
         "transform", "lifespan", "fade", "fadein", "position", "velocity", "color", "color_change", "friction", "icon",
         "icon_state", "scale", "grow", "rotation", "spin", "drift"];
-    for name in PARTICLE_VARS { var(tree, &format!("particles/var/{name}"), None); }
+    for name in PARTICLE_NULL { var(tree, &format!("particles/var/{name}"), None); }
 
     for name in ["args", "caller", "category", "desc", "file", "name", "line", "proc", "src", "type", "usr"] {
         var(tree, &format!("callee/var/{name}"), None);
     }
     for name in ["atom/loc", "step_x", "step_y", "x", "y", "z"] { var(tree, &format!("pixloc/var/{name}"), None); }
     for name in ["len", "size", "x", "y", "z"] { var(tree, &format!("vector/var/{name}"), None); }
-    for name in ["Cross", "Dot", "Interpolate", "Normalize", "Turn"] { proc(tree, &format!("vector/proc/{name}")); }
+    for name in ["Cross", "Dot", "Interpolate", "Normalize", "Turn"] { proc(tree, &format!("vector/{name}")); }
     for owner in ["procpath", "verb"] {
         for name in ["name", "desc", "category", "hidden", "src", "type"] {
             var(tree, &format!("{owner}/var/{name}"), None);

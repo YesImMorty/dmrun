@@ -1,27 +1,80 @@
 //! Stable, source-ordered DreamMaker object tree.
 
 use crate::{bits, FastMap, FastSet};
+use rayon::prelude::*;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Index, IndexMut, Range};
+use std::sync::Arc;
 
 use crate::ast::{
-    AssignOp, BinaryOp, Block, Expression, Follow, Ident, Ident2, InputType, Parameter, PathOp,
+    AssignOp, BinaryOp, Block, Expression, Follow, Ident, InputType, Parameter, PathOp,
     ProcDeclKind, Term, UnaryOp, VarType, VarTypeFlags,
 };
 use crate::constants::{Arguments, Constant, Pop};
 use crate::{Context, DMError, Location, Severity};
 
+/// Thin-pointer interned key for `OrderedMap` so `OrderedMap` preserves its
+/// `&String` API across the workspace while `Ident2` uses `Arc<str>`.
+#[derive(Clone, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct MemberKey(Arc<String>);
+
+impl MemberKey {
+    #[inline]
+    pub(crate) fn ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    #[inline]
+    pub(crate) fn as_string(&self) -> &String {
+        &self.0
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::borrow::Borrow<str> for MemberKey {
+    fn borrow(&self) -> &str { self.as_str() }
+}
+
+impl Deref for MemberKey {
+    type Target = str;
+    fn deref(&self) -> &Self::Target { self.as_str() }
+}
+
+impl From<String> for MemberKey {
+    fn from(value: String) -> Self { Self(Arc::new(value)) }
+}
+
+impl From<&str> for MemberKey {
+    fn from(value: &str) -> Self { Self(Arc::new(value.to_owned())) }
+}
+
+impl PartialEq<str> for MemberKey {
+    fn eq(&self, other: &str) -> bool { self.as_str() == other }
+}
+
+impl PartialEq<&str> for MemberKey {
+    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+}
+
+impl fmt::Debug for MemberKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Debug::fmt(self.as_str(), f) }
+}
+
 // Most types have very few members. Keep those as a single Vec, and
 // promote larger sets to an indexed representation without growing Type.
 // Only the source-ordered entries are part of the compiled image.
 const INDEX_THRESHOLD: usize = 32;
-type Members<V> = Vec<(Ident2, V)>;
+type Members<V> = Vec<(MemberKey, V)>;
 
 #[derive(Clone, PartialEq)]
 enum Entries<V> {
     Small(Members<V>),
-    Indexed(Box<(Members<V>, FastMap<Ident2, usize>)>),
+    Indexed(Box<(Members<V>, FastMap<MemberKey, usize>)>),
 }
 
 impl<V> Default for Entries<V> {
@@ -29,7 +82,7 @@ impl<V> Default for Entries<V> {
 }
 
 impl<V> Deref for Entries<V> {
-    type Target = [(Ident2, V)];
+    type Target = [(MemberKey, V)];
     fn deref(&self) -> &Self::Target {
         match self { Self::Small(items) => items, Self::Indexed(pair) => &pair.0 }
     }
@@ -48,7 +101,7 @@ impl<V> Entries<V> {
         Self::Indexed(Box::new((items, index)))
     }
 
-    fn append(&mut self, key: Ident2, value: V) {
+    fn append(&mut self, key: MemberKey, value: V) {
         match self {
             Self::Small(items) => {
                 if items.is_empty() { items.reserve_exact(1); }
@@ -133,14 +186,22 @@ impl<V> OrderedMap<V> {
         };
         &mut self.entries[index].1
     }
-    fn compact(&mut self, names: &mut crate::body_store::Names) {
+    pub(crate) fn raw_entries(&self) -> &[(MemberKey, V)] {
+        &self.entries
+    }
+
+    fn compact(&mut self, members: &mut FastSet<MemberKey>) {
         let mut items = match std::mem::take(&mut self.entries) {
             Entries::Small(items) => items,
             Entries::Indexed(pair) => pair.0,
         };
         items.shrink_to_fit();
         for (key, _) in &mut items {
-            *key = names.intern_shared(key);
+            if let Some(shared) = members.get(key.as_str()) {
+                *key = shared.clone();
+            } else {
+                members.insert(key.clone());
+            }
         }
         self.entries = Entries::build(items);
     }
@@ -162,17 +223,17 @@ impl<V> IndexMut<&str> for OrderedMap<V> {
 }
 impl<'a, V> IntoIterator for &'a OrderedMap<V> {
     type Item = (&'a String, &'a V);
-    type IntoIter = std::iter::Map<std::slice::Iter<'a, (Ident2, V)>, fn(&(Ident2, V)) -> (&String, &V)>;
+    type IntoIter = std::iter::Map<std::slice::Iter<'a, (MemberKey, V)>, fn(&(MemberKey, V)) -> (&String, &V)>;
     fn into_iter(self) -> Self::IntoIter {
-        fn split<V>((key, value): &(Ident2, V)) -> (&String, &V) { (key.as_string(), value) }
+        fn split<V>((key, value): &(MemberKey, V)) -> (&String, &V) { (key.as_string(), value) }
         self.entries.iter().map(split::<V>)
     }
 }
 impl<'a, V> IntoIterator for &'a mut OrderedMap<V> {
     type Item = (&'a String, &'a mut V);
-    type IntoIter = std::iter::Map<std::slice::IterMut<'a, (Ident2, V)>, fn(&mut (Ident2, V)) -> (&String, &mut V)>;
+    type IntoIter = std::iter::Map<std::slice::IterMut<'a, (MemberKey, V)>, fn(&mut (MemberKey, V)) -> (&String, &mut V)>;
     fn into_iter(self) -> Self::IntoIter {
-        fn split<V>((key, value): &mut (Ident2, V)) -> (&String, &mut V) { (key.as_string(), value) }
+        fn split<V>((key, value): &mut (MemberKey, V)) -> (&String, &mut V) { (key.as_string(), value) }
         self.entries.iter_mut().map(split::<V>)
     }
 }
@@ -595,7 +656,7 @@ impl ObjectTree {
     /// Keep their executable expression and release the unused folded copy.
     /// Plain instance literals, conversely, can use their folded scalar alone.
     pub fn compact_runtime_initializers(&mut self) {
-        for (index, ty) in self.graph.iter_mut().enumerate() {
+        fn compact_type(index: usize, ty: &mut Type) {
             for var in ty.vars.values_mut() {
                 let value = &mut var.value;
                 let Some(expr) = value.expression.as_ref() else { continue };
@@ -614,6 +675,39 @@ impl ObjectTree {
                     _ => false,
                 };
                 if identical { value.expression = None; }
+            }
+        }
+        if self.graph.len() >= 1024 {
+            self.graph.par_iter_mut().enumerate().for_each(|(i, ty)| compact_type(i, ty));
+        } else {
+            for (i, ty) in self.graph.iter_mut().enumerate() {
+                compact_type(i, ty);
+            }
+        }
+    }
+
+    /// Drop doc comments, return-type annotations and body ranges unused at runtime.
+    pub fn strip_unused_metadata(&mut self) {
+        fn strip_type(ty: &mut Type) {
+            ty.docs = DocCollection::default();
+            for var in ty.vars.values_mut() {
+                var.value.docs = DocCollection::default();
+            }
+            for proc in ty.procs.values_mut() {
+                if let Some(decl) = proc.declaration.as_mut() {
+                    decl.return_type = ProcReturnType::default();
+                }
+                for pv in &mut proc.value {
+                    pv.docs = DocCollection::default();
+                    pv.body_range = None;
+                }
+            }
+        }
+        if self.graph.len() >= 1024 {
+            self.graph.par_iter_mut().for_each(strip_type);
+        } else {
+            for ty in &mut self.graph {
+                strip_type(ty);
             }
         }
     }
@@ -756,7 +850,8 @@ impl ObjectTreeBuilder {
                         active_proc: None,
                         decl_order: Some(&decl_order),
                     };
-                    resolve_prefabs_in_expr(scope, &mut expr);
+                    let empty_locals = LocalTypeEnv::default();
+                    resolve_prefabs_in_expr(scope, &empty_locals, &mut expr);
                     self.inner[owner].vars.entries[slot].1.value.expression = Some(expr);
                 }
             }
@@ -788,17 +883,19 @@ impl ObjectTreeBuilder {
                     active_proc,
                     decl_order: Some(&decl_order),
                 };
+                let mut locals = LocalTypeEnv::from_params(&proc.parameters);
                 for param in &mut proc.parameters {
                     if let Some(expr) = &mut param.default {
-                        resolve_prefabs_in_expr(scope, expr);
+                        resolve_prefabs_in_expr(scope, &locals, expr);
                     }
                     if let Some(expr) = &mut param.in_list {
-                        resolve_prefabs_in_expr(scope, expr);
+                        resolve_prefabs_in_expr(scope, &locals, expr);
                     }
                 }
                 if let Some(block) = &mut proc.code {
+                    locals.collect_block(block);
                     visited.clear();
-                    resolve_prefabs_in_block(scope, block, names, &mut visited);
+                    resolve_prefabs_in_block(scope, &locals, block, names, &mut visited);
                 }
             }
             self.inner[owner].procs.entries[slot].1.value = definitions;
@@ -838,7 +935,8 @@ impl ObjectTreeBuilder {
                         active_proc: None,
                         decl_order: None,
                     };
-                    resolve_prefabs_in_expr(scope, &mut expr);
+                    let empty_locals = LocalTypeEnv::default();
+                    resolve_prefabs_in_expr(scope, &empty_locals, &mut expr);
                     self.inner[owner].vars.entries[slot].1.value.expression = Some(expr);
                     if !tmp_ctx.errors().is_empty() {
                         return false;
@@ -874,17 +972,19 @@ impl ObjectTreeBuilder {
                     active_proc: None,
                     decl_order: None,
                 };
+                let mut locals = LocalTypeEnv::from_params(&proc.parameters);
                 for param in &mut proc.parameters {
                     if let Some(expr) = &mut param.default {
-                        resolve_prefabs_in_expr(scope, expr);
+                        resolve_prefabs_in_expr(scope, &locals, expr);
                     }
                     if let Some(expr) = &mut param.in_list {
-                        resolve_prefabs_in_expr(scope, expr);
+                        resolve_prefabs_in_expr(scope, &locals, expr);
                     }
                 }
                 if let Some(block) = &mut proc.code {
+                    locals.collect_block(block);
                     visited.clear();
-                    resolve_prefabs_in_block(scope, block, names, &mut visited);
+                    resolve_prefabs_in_block(scope, &locals, block, names, &mut visited);
                 }
             }
             self.inner[owner].procs.entries[slot].1.value = definitions;
@@ -928,12 +1028,13 @@ impl ObjectTreeBuilder {
         DeclOrder { types, proc_groups, verb_groups }
     }
 
-    pub(crate) fn compact(&mut self, names: &mut crate::body_store::Names) {
+    pub(crate) fn compact(&mut self, _names: &mut crate::body_store::Names) {
         self.inner.graph.shrink_to_fit();
+        let mut members: FastSet<MemberKey> = FastSet::default();
         for ty in &mut self.inner.graph {
             ty.children.shrink_to_fit();
-            ty.vars.compact(names);
-            ty.procs.compact(names);
+            ty.vars.compact(&mut members);
+            ty.procs.compact(&mut members);
             for proc in ty.procs.values_mut() {
                 proc.value.shrink_to_fit();
             }
@@ -1241,6 +1342,10 @@ impl ObjectTreeBuilder {
             if let Some(previous) = &proc.declaration {
                 DMError::new(location, format!("duplicate definition of {}", name))
                     .with_note(previous.location, "previous definition").register(context);
+            } else if !location.is_builtins() && proc.value.iter().any(|v| v.location.is_builtins()) {
+                let prev_loc = proc.value.iter().find(|v| v.location.is_builtins()).unwrap().location;
+                DMError::new(location, format!("duplicate definition of {}", name))
+                    .with_note(prev_loc, "previous definition").register(context);
             } else {
                 proc.declaration = Some(Box::new(ProcDeclaration {
                     location, kind: builder.kind, return_type, flags: builder.flags, id: self.symbols.allocate(),
@@ -1300,12 +1405,12 @@ impl ObjectTreeBuilder {
     pub fn add_builtin_proc(&mut self, elems: &[&str], params: &[&str]) -> &mut ProcValue {
         let location = Location::builtins();
         let kind_pos = elems.iter().position(|part| matches!(*part, "proc" | "verb"));
-        let (kind_pos, kind) = match kind_pos {
-            Some(pos) => (pos, proc_kind(elems[pos]).expect("proc kind")),
-            None => (elems.len() - 1, ProcDeclKind::Proc),
+        let (owner_end, declaration) = match kind_pos {
+            Some(pos) => (pos, Some(ProcDeclBuilder::new(proc_kind(elems[pos]).expect("proc kind"), None))),
+            None => (elems.len() - 1, None),
         };
-        let owner = if kind_pos == 0 { self.root_index() } else {
-            self.require_type(location, &format!("/{}", elems[..kind_pos].join("/")))
+        let owner = if owner_end == 0 { self.root_index() } else {
+            self.require_type(location, &format!("/{}", elems[..owner_end].join("/")))
         };
         let name = elems.last().expect("builtin proc name");
         let parameters = params.iter().map(|name| Parameter {
@@ -1313,7 +1418,7 @@ impl ObjectTreeBuilder {
             input_type: None, in_list: None, location,
         }).collect();
         self.register_proc(&Context::default(), location, owner, name,
-            Some(ProcDeclBuilder::new(kind, None)), parameters, ProcReturnType::default(), None, None)
+            declaration, parameters, ProcReturnType::default(), None, None)
             .expect("valid builtin proc").1
     }
 }
@@ -1493,11 +1598,52 @@ struct Folder<'a> {
     type_hint: &'a [Ident],
 }
 impl Folder<'_> {
+    fn declared_type_for_var(&self, name: &str, global_only: bool) -> Option<NodeIndex> {
+        let decl = if global_only {
+            self.tree.root().get_var_declaration(name)?
+        } else {
+            TypeRef::new(self.tree, self.ty)
+                .get_var_declaration(name)
+                .or_else(|| self.tree.root().get_var_declaration(name))?
+        };
+        if decl.var_type.type_path.is_empty() {
+            return None;
+        }
+        self.tree.type_by_path(decl.var_type.type_path.iter()).map(|t| t.index())
+    }
+
     fn expression(&mut self, expression: &Expression) -> FoldResult {
         match expression {
             Expression::Base { term, follow } => {
-                let mut value = self.term(&term.elem)?;
-                for part in follow.iter() {
+                let (mut value, start) = match follow.first().map(|f| &f.elem) {
+                    Some(Follow::StaticField(field)) => {
+                        match &term.elem {
+                            Term::Ident(var_name) => {
+                                match self.term(&term.elem) {
+                                    Ok(v) => (v, 0),
+                                    Err(FoldFailure::Dynamic) => {
+                                        let decl_ty = self.declared_type_for_var(var_name, false).ok_or(FoldFailure::Dynamic)?;
+                                        (fold_identifier(self.tree, decl_ty, field, true)?, 1)
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            Term::GlobalIdent(var_name) => {
+                                match self.term(&term.elem) {
+                                    Ok(v) => (v, 0),
+                                    Err(FoldFailure::Dynamic) => {
+                                        let decl_ty = self.declared_type_for_var(var_name, true).ok_or(FoldFailure::Dynamic)?;
+                                        (fold_identifier(self.tree, decl_ty, field, true)?, 1)
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            _ => (self.term(&term.elem)?, 0),
+                        }
+                    }
+                    _ => (self.term(&term.elem)?, 0),
+                };
+                for part in follow.iter().skip(start) {
                     value = match &part.elem {
                         Follow::Unary(op) => unary(*op, value)?,
                         Follow::StaticField(name) => self.static_field(&value, name)?,
@@ -1595,21 +1741,91 @@ impl Folder<'_> {
 
     fn call(&mut self, name: &str, args: &[Expression]) -> FoldResult {
         use crate::constants::ConstFn;
+        if name == "nameof" && args.len() == 1 {
+            let mut arg = &args[0];
+            while let Some(Term::Expr(inner)) = arg.as_term() {
+                arg = inner;
+            }
+            match arg.as_term() {
+                Some(Term::__TYPE__) if !self.tree[self.ty].is_root() => {
+                    return Ok(Constant::String(self.tree[self.ty].name().into()));
+                }
+                Some(Term::Prefab(prefab)) if prefab.vars.is_empty() => {
+                    if let Some((_, leaf)) = prefab.path.last() {
+                        return Ok(Constant::String(leaf.as_str().into()));
+                    }
+                }
+                _ => {}
+            }
+        }
         if name == "rgb" {
             let args = self.arguments(args)?;
-            if !(3..=5).contains(&args.len()) || args.iter().any(|(_, value)| value.is_some()) {
+            if !(3..=5).contains(&args.len()) {
                 return Err(FoldFailure::Dynamic);
             }
-            let mut components = [0.0; 5];
-            for (index, (value, _)) in args.iter().enumerate() {
-                components[index] = number(value)?;
+            let mut comp: [Option<f32>; 3] = [None; 3];
+            let (mut alpha, mut space, mut named_space) = (None, None, None);
+            let mut pos = 0usize;
+            for (first, second) in args.iter() {
+                match second {
+                    None => {
+                        let n = match first {
+                            Constant::Null(_) => None,
+                            other => Some(number(other)?),
+                        };
+                        match pos {
+                            0..=2 => comp[pos] = n,
+                            3 => alpha = Some(n.unwrap_or(0.0)),
+                            4 => space = n,
+                            _ => {}
+                        }
+                    }
+                    Some(val) => {
+                        let Constant::String(key) = first else {
+                            return Err(FoldFailure::Dynamic);
+                        };
+                        let n = match val {
+                            Constant::Null(_) => None,
+                            other => Some(number(other)?),
+                        };
+                        let k = key.as_str();
+                        if k.eq_ignore_ascii_case("space") {
+                            space = n;
+                        } else if let Some(b) = k.bytes().next().map(|b| b.to_ascii_lowercase()) {
+                            match b {
+                                b'r' | b'h' => comp[0] = n,
+                                b'g' | b's' => comp[1] = n,
+                                b'c' => {
+                                    named_space = Some(3.0);
+                                    comp[1] = n;
+                                }
+                                b'b' => comp[2] = n,
+                                b'v' => {
+                                    named_space = named_space.or(Some(1.0));
+                                    comp[2] = n;
+                                }
+                                b'l' => {
+                                    named_space = named_space.or(Some(2.0));
+                                    comp[2] = n;
+                                }
+                                b'y' => {
+                                    named_space = named_space.or(Some(3.0));
+                                    comp[2] = n;
+                                }
+                                b'a' => alpha = n,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                pos += 1;
             }
-            if args.len() == 5 && components[4] != 0.0 { return Err(FoldFailure::Dynamic); }
-            let byte = |value: f32| value as u8;
-            let text = if args.len() >= 4 {
-                format!("#{:02x}{:02x}{:02x}{:02x}", byte(components[0]), byte(components[1]), byte(components[2]), byte(components[3]))
-            } else {
-                format!("#{:02x}{:02x}{:02x}", byte(components[0]), byte(components[1]), byte(components[2]))
+            let space = space.or(named_space).unwrap_or(0.0) as i32;
+            let [x, y, z] = comp.map(|c| c.unwrap_or(0.0));
+            let [r, g, b] = const_space_to_rgb_bytes(space, x, y, z);
+            let text = match alpha {
+                Some(a) => format!("#{r:02x}{g:02x}{b:02x}{:02x}", a as u8),
+                None => format!("#{r:02x}{g:02x}{b:02x}"),
             };
             return Ok(Constant::String(text.into()));
         }
@@ -1623,13 +1839,50 @@ impl Folder<'_> {
 
     fn static_field(&mut self, value: &Constant, name: &str) -> FoldResult {
         match value {
-            Constant::Prefab(pop) => {
+            Constant::Prefab(pop) | Constant::New { type_: Some(pop), .. } => {
                 let path = format!("/{}", pop.path.join("/"));
+                let ty = self.tree.find(&path).ok_or(FoldFailure::Dynamic)?.index();
+                fold_identifier(self.tree, ty, name, true)
+            }
+            Constant::Null(Some(type_path)) => {
+                let path = format!("/{}", type_path.join("/"));
                 let ty = self.tree.find(&path).ok_or(FoldFailure::Dynamic)?.index();
                 fold_identifier(self.tree, ty, name, true)
             }
             _ => Err(FoldFailure::Dynamic),
         }
+    }
+}
+
+fn const_space_to_rgb_bytes(space: i32, x: f32, y: f32, z: f32) -> [u8; 3] {
+    if !matches!(space, 1..=3) {
+        return [x as u8, y as u8, z as u8];
+    }
+    let h6 = x.rem_euclid(360.0) / 60.0;
+    let hue = [
+        ((h6 - 3.0).abs() - 1.0).clamp(0.0, 1.0),
+        (2.0 - (h6 - 2.0).abs()).clamp(0.0, 1.0),
+        (2.0 - (h6 - 4.0).abs()).clamp(0.0, 1.0),
+    ];
+    let byte = |v: f32| (v * 255.0).clamp(0.0, 255.0).round() as u8;
+    match space {
+        1 => {
+            let (s, v) = ((y / 100.0).clamp(0.0, 1.0), (z / 100.0).clamp(0.0, 1.0));
+            hue.map(|h| byte(((h - 1.0) * s + 1.0) * v))
+        }
+        2 => {
+            let (s, v) = ((y / 100.0).clamp(0.0, 1.0), (z / 100.0).clamp(0.0, 1.0));
+            let c = (1.0 - (2.0 * v - 1.0).abs()) * s;
+            hue.map(|h| byte((h - 0.5) * c + v))
+        }
+        3 => {
+            let chroma = y / 100.0;
+            let luma = (z / 100.0).clamp(0.0, 1.0);
+            let hue_luma = hue[0] * 0.299 + hue[1] * 0.557 + hue[2] * 0.114;
+            let scale = if luma < hue_luma { luma / hue_luma } else { (1.0 - luma) / (1.0 - hue_luma) };
+            hue.map(|h| byte((h - hue_luma) * (chroma * scale) + luma))
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -1745,6 +1998,12 @@ impl ObjectTree {
         crate::body_store::image::encode(&self.graph, &self.pragmas)
     }
 
+    /// Encode into separate header and chunk buffers to stream directly to disk
+    /// without allocating a second contiguous multi-megabyte copy.
+    pub fn compiled_image_parts(&self) -> anyhow::Result<crate::body_store::CompiledImageParts> {
+        crate::body_store::image::encode_parts(&self.graph, &self.pragmas)
+    }
+
     pub fn from_compiled_image(bytes: &[u8]) -> anyhow::Result<Self> {
         let (graph, pragmas) = crate::body_store::image::decode(bytes)?;
         anyhow::ensure!(graph.first().is_some_and(Type::is_root), "missing global type");
@@ -1783,7 +2042,140 @@ struct PathScope<'a> {
     decl_order: Option<&'a DeclOrder>,
 }
 
-fn resolve_prefab_path(scope: PathScope<'_>, prefab: &mut crate::ast::Prefab, location: Location) {
+/// Local/parameter declared types within one procedure, used for safe static
+/// disambiguation of `global_var::const` and `L[new()] = new()`.
+#[derive(Default)]
+struct LocalTypeEnv {
+    /// `Some(Some(path))` = unambiguous declared type path; `Some(None)` = untyped or shadowed/ambiguous.
+    vars: FastMap<String, Option<Arc<[Ident]>>>,
+}
+
+impl LocalTypeEnv {
+    fn from_params(params: &[Parameter]) -> Self {
+        let mut env = Self::default();
+        for p in params {
+            if p.name != "..." {
+                env.record(&p.name, &p.var_type.type_path);
+            }
+        }
+        env
+    }
+
+    fn record(&mut self, name: &str, path: &Arc<[Ident]>) {
+        let val = (!path.is_empty()).then(|| path.clone());
+        match self.vars.get_mut(name) {
+            None => { self.vars.insert(name.to_owned(), val); }
+            Some(existing) if *existing != val => { *existing = None; }
+            Some(_) => {}
+        }
+    }
+
+    fn collect_block(&mut self, block: &[crate::ast::Spanned<crate::ast::Statement>]) {
+        for sp in block {
+            self.collect_stmt(&sp.elem);
+        }
+    }
+
+    fn collect_stmt(&mut self, stmt: &crate::ast::Statement) {
+        use crate::ast::Statement;
+        match stmt {
+            Statement::Var(v) => self.record(v.name.as_str(), &v.var_type.type_path),
+            Statement::Vars(vs) => {
+                for v in vs { self.record(v.name.as_str(), &v.var_type.type_path); }
+            }
+            Statement::While { block, .. }
+            | Statement::DoWhile { block, .. }
+            | Statement::ForInfinite { block }
+            | Statement::Spawn { block, .. }
+            | Statement::Label { block, .. }
+            | Statement::Block(block) => self.collect_block(block),
+            Statement::If { arms, else_arm } => {
+                for (_, b) in arms { self.collect_block(b); }
+                if let Some(b) = else_arm { self.collect_block(b); }
+            }
+            Statement::ForLoop { init, inc, block, .. } => {
+                if let Some(s) = init { self.collect_stmt(s); }
+                if let Some(s) = inc { self.collect_stmt(s); }
+                self.collect_block(block);
+            }
+            Statement::ForList(fl) => {
+                if let Some(vt) = &fl.var_type { self.record(fl.name.as_str(), &vt.type_path); }
+                self.collect_block(&fl.block);
+            }
+            Statement::ForKeyValue(fkv) => {
+                if let Some(vt) = &fkv.var_type { self.record(fkv.key.as_str(), &vt.type_path); }
+                self.collect_block(&fkv.block);
+            }
+            Statement::ForRange(fr) => {
+                if let Some(vt) = &fr.var_type { self.record(fr.name.as_str(), &vt.type_path); }
+                self.collect_block(&fr.block);
+            }
+            Statement::Switch { cases, default, .. } => {
+                for (_, b) in cases { self.collect_block(b); }
+                if let Some(b) = default { self.collect_block(b); }
+            }
+            Statement::TryCatch { try_block, catch_params, catch_block } => {
+                self.collect_block(try_block);
+                for p in catch_params {
+                    if let Some(last) = p.last() {
+                        let empty = Arc::<[Ident]>::from([]);
+                        self.record(last, &empty);
+                    }
+                }
+                self.collect_block(catch_block);
+            }
+            _ => {}
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.vars.contains_key(name)
+    }
+
+    fn list_kind(&self, scope: PathScope<'_>, term: &Term) -> Option<&'static str> {
+        let path: &[Ident] = match term {
+            Term::Ident(name) => {
+                if let Some(local) = self.vars.get(name.as_str()) {
+                    local.as_deref()?
+                } else if let Some(decl) = TypeRef::new(scope.tree, scope.owner).get_var_declaration(name) {
+                    &decl.var_type.type_path
+                } else {
+                    &scope.tree.root().get_var_declaration(name)?.var_type.type_path
+                }
+            }
+            Term::GlobalIdent(name) => &scope.tree.root().get_var_declaration(name)?.var_type.type_path,
+            _ => return None,
+        };
+        match path.first().map(String::as_str) {
+            Some("list") => Some("list"),
+            Some("alist") => Some("alist"),
+            _ => None,
+        }
+    }
+}
+
+fn rewrite_top_new_implicit(expr: &mut Expression, list_kind: &str) {
+    let Expression::Base { term, follow } = expr else { return };
+    if !follow.is_empty() {
+        return;
+    }
+    match &mut term.elem {
+        Term::Expr(inner) => rewrite_top_new_implicit(inner, list_kind),
+        Term::NewImplicit { args } => {
+            let args = args.take();
+            term.elem = Term::NewPrefab {
+                prefab: Box::new(crate::ast::Prefab {
+                    path: Box::new([(PathOp::Slash, list_kind.to_owned())]),
+                    vars: Box::new([]),
+                }),
+                args,
+            };
+        }
+        _ => {}
+    }
+}
+
+fn resolve_prefab_path(scope: PathScope<'_>, locals: &LocalTypeEnv, prefab: &mut crate::ast::Prefab, location: Location) {
     if prefab.path.iter().any(|(op, _)| *op != PathOp::Slash) {
         match absolute_path(scope, &prefab.path) {
             Some(path) => prefab.path = path,
@@ -1791,7 +2183,7 @@ fn resolve_prefab_path(scope: PathScope<'_>, prefab: &mut crate::ast::Prefab, lo
         }
     }
     for (_, val) in prefab.vars.iter_mut() {
-        resolve_prefabs_in_expr(scope, val);
+        resolve_prefabs_in_expr(scope, locals, val);
     }
 }
 
@@ -1990,7 +2382,7 @@ fn has_override_proc(scope: PathScope<'_>, ty: TypeRef<'_>, name: &str) -> bool 
 
 fn declared_kind(ty: TypeRef<'_>, name: &str) -> Option<ProcDeclKind> {
     let declaration = ty.procs.get(name)?.declaration.as_deref()?;
-    (!declaration.location.is_builtins()).then_some(declaration.kind)
+    Some(declaration.kind)
 }
 
 fn slash_path(ty: TypeRef<'_>, tail: &[&str]) -> Box<[(PathOp, Ident)]> {
@@ -1998,113 +2390,187 @@ fn slash_path(ty: TypeRef<'_>, tail: &[&str]) -> Box<[(PathOp, Ident)]> {
     types.chain(tail.iter().copied()).map(|part| (PathOp::Slash, part.to_owned())).collect()
 }
 
-fn resolve_prefabs_in_expr(scope: PathScope<'_>, expr: &mut Expression) {
+fn rewrite_nameof_type(expr: &mut Expression, owner: TypeRef<'_>) {
+    if owner.is_root() {
+        return;
+    }
+    let Expression::Base { term, follow } = expr else { return };
+    if !follow.is_empty() {
+        return;
+    }
+    match &mut term.elem {
+        Term::Expr(inner) => rewrite_nameof_type(inner, owner),
+        Term::__TYPE__ => {
+            term.elem = Term::Prefab(Box::new(crate::ast::Prefab {
+                path: slash_path(owner, &[]),
+                vars: Box::new([]),
+            }));
+        }
+        _ => {}
+    }
+}
+
+fn resolve_prefabs_in_expr(scope: PathScope<'_>, locals: &LocalTypeEnv, expr: &mut Expression) {
     match expr {
         Expression::Base { term, follow } => {
+            // `global_var::const` / `::global_var::const`: resolve via declared type of global_var
+            // when the referenced static field is declared `const`.
+            if let Some(Follow::StaticField(field)) = follow.first().map(|f| &f.elem) {
+                let global_name = match &term.elem {
+                    Term::GlobalIdent(name) => Some(name.as_str()),
+                    Term::Ident(name)
+                        if !locals.contains(name)
+                            && (TypeRef::new(scope.tree, scope.owner).is_root()
+                                || TypeRef::new(scope.tree, scope.owner).get_var_declaration(name).is_none()) =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(gname) = global_name {
+                    if let Some(decl) = scope.tree.root().get_var_declaration(gname) {
+                        if !decl.var_type.type_path.is_empty() {
+                            if let Some(decl_ty) = scope.tree.type_by_path(decl.var_type.type_path.iter()) {
+                                if decl_ty.get_var_declaration(field).is_some_and(|d| d.var_type.flags.is_const()) {
+                                    term.elem = Term::Prefab(Box::new(crate::ast::Prefab {
+                                        path: slash_path(decl_ty, &[]),
+                                        vars: Box::new([]),
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             match &mut term.elem {
-                Term::Prefab(prefab) => resolve_prefab_path(scope, prefab, term.location),
+                Term::Prefab(prefab) => resolve_prefab_path(scope, locals, prefab, term.location),
                 Term::NewPrefab { prefab, args } => {
-                    resolve_prefab_path(scope, prefab, term.location);
+                    resolve_prefab_path(scope, locals, prefab, term.location);
                     if let Some(args) = args {
                         for arg in args.iter_mut() {
-                            resolve_prefabs_in_expr(scope, arg);
+                            resolve_prefabs_in_expr(scope, locals, arg);
                         }
                     }
                 }
                 Term::NewImplicit { args: Some(args) } | Term::NewMiniExpr { args: Some(args), .. } => {
                     for arg in args.iter_mut() {
-                        resolve_prefabs_in_expr(scope, arg);
+                        resolve_prefabs_in_expr(scope, locals, arg);
                     }
                 }
-                Term::Expr(inner) => resolve_prefabs_in_expr(scope, inner),
+                Term::Expr(inner) => resolve_prefabs_in_expr(scope, locals, inner),
                 Term::InterpString(_, parts) => {
                     for (part, _) in parts.iter_mut() {
                         if let Some(e) = part {
-                            resolve_prefabs_in_expr(scope, e);
+                            resolve_prefabs_in_expr(scope, locals, e);
                         }
                     }
                 }
-                Term::Call(_, args)
-                | Term::GlobalCall(_, args)
+                Term::Call(name, args) => {
+                    if name == "nameof" && args.len() == 1 {
+                        rewrite_nameof_type(&mut args[0], TypeRef::new(scope.tree, scope.owner));
+                    }
+                    for arg in args.iter_mut() {
+                        resolve_prefabs_in_expr(scope, locals, arg);
+                    }
+                }
+                Term::GlobalCall(_, args)
                 | Term::SelfCall(args)
                 | Term::ParentCall(args)
                 | Term::List(args) => {
                     for arg in args.iter_mut() {
-                        resolve_prefabs_in_expr(scope, arg);
+                        resolve_prefabs_in_expr(scope, locals, arg);
                     }
                 }
                 Term::Pick(choices) => {
                     for (w, v) in choices.iter_mut() {
                         if let Some(w) = w {
-                            resolve_prefabs_in_expr(scope, w);
+                            resolve_prefabs_in_expr(scope, locals, w);
                         }
-                        resolve_prefabs_in_expr(scope, v);
+                        resolve_prefabs_in_expr(scope, locals, v);
                     }
                 }
                 Term::Input { args, in_list, .. } | Term::Locate { args, in_list } => {
                     for arg in args.iter_mut() {
-                        resolve_prefabs_in_expr(scope, arg);
+                        resolve_prefabs_in_expr(scope, locals, arg);
                     }
                     if let Some(e) = in_list {
-                        resolve_prefabs_in_expr(scope, e);
+                        resolve_prefabs_in_expr(scope, locals, e);
                     }
                 }
                 Term::DynamicCall(callee, args) => {
                     for a in callee.iter_mut() {
-                        resolve_prefabs_in_expr(scope, a);
+                        resolve_prefabs_in_expr(scope, locals, a);
                     }
                     for a in args.iter_mut() {
-                        resolve_prefabs_in_expr(scope, a);
+                        resolve_prefabs_in_expr(scope, locals, a);
                     }
                 }
                 Term::ExternalCall { library, function, args } => {
                     if let Some(lib) = library {
-                        resolve_prefabs_in_expr(scope, lib);
+                        resolve_prefabs_in_expr(scope, locals, lib);
                     }
-                    resolve_prefabs_in_expr(scope, function);
+                    resolve_prefabs_in_expr(scope, locals, function);
                     for a in args.iter_mut() {
-                        resolve_prefabs_in_expr(scope, a);
+                        resolve_prefabs_in_expr(scope, locals, a);
                     }
                 }
                 _ => {}
             }
             for f in follow.iter_mut() {
                 match &mut f.elem {
-                    Follow::Index(_, idx) => resolve_prefabs_in_expr(scope, idx),
+                    Follow::Index(_, idx) => resolve_prefabs_in_expr(scope, locals, idx),
                     Follow::Call(_, _, args) => {
                         for arg in args.iter_mut() {
-                            resolve_prefabs_in_expr(scope, arg);
+                            resolve_prefabs_in_expr(scope, locals, arg);
                         }
                     }
                     _ => {}
                 }
             }
         }
-        Expression::BinaryOp { lhs, rhs, .. } | Expression::AssignOp { lhs, rhs, .. } => {
-            resolve_prefabs_in_expr(scope, lhs);
-            resolve_prefabs_in_expr(scope, rhs);
+        Expression::AssignOp { op, lhs, rhs } => {
+            if *op == AssignOp::Assign {
+                if let Expression::Base { term, follow } = lhs.as_mut() {
+                    if follow.len() == 1 {
+                        if let Some(list_kind) = locals.list_kind(scope, &term.elem) {
+                            if let Follow::Index(_, idx) = &mut follow[0].elem {
+                                rewrite_top_new_implicit(idx, list_kind);
+                                rewrite_top_new_implicit(rhs, list_kind);
+                            }
+                        }
+                    }
+                }
+            }
+            resolve_prefabs_in_expr(scope, locals, lhs);
+            resolve_prefabs_in_expr(scope, locals, rhs);
+        }
+        Expression::BinaryOp { lhs, rhs, .. } => {
+            resolve_prefabs_in_expr(scope, locals, lhs);
+            resolve_prefabs_in_expr(scope, locals, rhs);
         }
         Expression::TernaryOp { cond, if_, else_ } => {
-            resolve_prefabs_in_expr(scope, cond);
-            resolve_prefabs_in_expr(scope, if_);
-            resolve_prefabs_in_expr(scope, else_);
+            resolve_prefabs_in_expr(scope, locals, cond);
+            resolve_prefabs_in_expr(scope, locals, if_);
+            resolve_prefabs_in_expr(scope, locals, else_);
         }
     }
 }
 
 fn resolve_prefabs_in_block(
     scope: PathScope<'_>,
+    locals: &LocalTypeEnv,
     block: &mut Block,
     names: &mut crate::body_store::Names,
     visited: &mut FastSet<usize>,
 ) {
     for stmt in block.iter_mut() {
-        resolve_prefabs_in_stmt(scope, &mut stmt.elem, names, visited);
+        resolve_prefabs_in_stmt(scope, locals, &mut stmt.elem, names, visited);
     }
 }
 
 fn resolve_prefabs_in_stmt(
     scope: PathScope<'_>,
+    locals: &LocalTypeEnv,
     stmt: &mut crate::ast::Statement,
     names: &mut crate::body_store::Names,
     visited: &mut FastSet<usize>,
@@ -2112,113 +2578,114 @@ fn resolve_prefabs_in_stmt(
     use crate::ast::{Case, Statement};
     fn rewrite_body(
         scope: PathScope<'_>,
+        locals: &LocalTypeEnv,
         b: &crate::body_store::BodyExpr,
         names: &mut crate::body_store::Names,
         visited: &mut FastSet<usize>,
     ) {
-        b.rewrite_arena(names, visited, &mut |e| resolve_prefabs_in_expr(scope, e));
+        b.rewrite_arena(names, visited, &mut |e| resolve_prefabs_in_expr(scope, locals, e));
     }
     match stmt {
         Statement::Expr(b) | Statement::Throw(b) | Statement::Del(b) => {
-            rewrite_body(scope, b, names, visited);
+            rewrite_body(scope, locals, b, names, visited);
         }
         Statement::Return(Some(b)) | Statement::Crash(Some(b)) => {
-            rewrite_body(scope, b, names, visited);
+            rewrite_body(scope, locals, b, names, visited);
         }
         Statement::While { condition, block } => {
-            rewrite_body(scope, condition, names, visited);
-            resolve_prefabs_in_block(scope, block, names, visited);
+            rewrite_body(scope, locals, condition, names, visited);
+            resolve_prefabs_in_block(scope, locals, block, names, visited);
         }
         Statement::DoWhile { block, condition } => {
-            resolve_prefabs_in_block(scope, block, names, visited);
-            rewrite_body(scope, &condition.elem, names, visited);
+            resolve_prefabs_in_block(scope, locals, block, names, visited);
+            rewrite_body(scope, locals, &condition.elem, names, visited);
         }
         Statement::If { arms, else_arm } => {
             for (cond, block) in arms.iter_mut() {
-                rewrite_body(scope, &cond.elem, names, visited);
-                resolve_prefabs_in_block(scope, block, names, visited);
+                rewrite_body(scope, locals, &cond.elem, names, visited);
+                resolve_prefabs_in_block(scope, locals, block, names, visited);
             }
             if let Some(block) = else_arm {
-                resolve_prefabs_in_block(scope, block, names, visited);
+                resolve_prefabs_in_block(scope, locals, block, names, visited);
             }
         }
         Statement::ForInfinite { block } | Statement::Label { block, .. } | Statement::Block(block) => {
-            resolve_prefabs_in_block(scope, block, names, visited);
+            resolve_prefabs_in_block(scope, locals, block, names, visited);
         }
         Statement::ForLoop { init, test, inc, block } => {
             if let Some(init) = init {
-                resolve_prefabs_in_stmt(scope, init, names, visited);
+                resolve_prefabs_in_stmt(scope, locals, init, names, visited);
             }
             if let Some(test) = test {
-                resolve_prefabs_in_expr(scope, test);
+                resolve_prefabs_in_expr(scope, locals, test);
             }
             if let Some(inc) = inc {
-                resolve_prefabs_in_stmt(scope, inc, names, visited);
+                resolve_prefabs_in_stmt(scope, locals, inc, names, visited);
             }
-            resolve_prefabs_in_block(scope, block, names, visited);
+            resolve_prefabs_in_block(scope, locals, block, names, visited);
         }
         Statement::ForList(fl) => {
             if let Some(expr) = &mut fl.in_list {
-                resolve_prefabs_in_expr(scope, expr);
+                resolve_prefabs_in_expr(scope, locals, expr);
             }
-            for expr in fl.reset.iter_mut() { resolve_prefabs_in_expr(scope, expr); }
-            resolve_prefabs_in_block(scope, &mut fl.block, names, visited);
+            for expr in fl.reset.iter_mut() { resolve_prefabs_in_expr(scope, locals, expr); }
+            resolve_prefabs_in_block(scope, locals, &mut fl.block, names, visited);
         }
         Statement::ForKeyValue(fkv) => {
             if let Some(expr) = &mut fkv.in_list {
-                resolve_prefabs_in_expr(scope, expr);
+                resolve_prefabs_in_expr(scope, locals, expr);
             }
-            for expr in fkv.reset.iter_mut() { resolve_prefabs_in_expr(scope, expr); }
-            resolve_prefabs_in_block(scope, &mut fkv.block, names, visited);
+            for expr in fkv.reset.iter_mut() { resolve_prefabs_in_expr(scope, locals, expr); }
+            resolve_prefabs_in_block(scope, locals, &mut fkv.block, names, visited);
         }
         Statement::ForRange(fr) => {
-            rewrite_body(scope, &fr.start, names, visited);
-            rewrite_body(scope, &fr.end, names, visited);
+            rewrite_body(scope, locals, &fr.start, names, visited);
+            rewrite_body(scope, locals, &fr.end, names, visited);
             if let Some(step) = &fr.step {
-                rewrite_body(scope, step, names, visited);
+                rewrite_body(scope, locals, step, names, visited);
             }
-            resolve_prefabs_in_block(scope, &mut fr.block, names, visited);
+            resolve_prefabs_in_block(scope, locals, &mut fr.block, names, visited);
         }
         Statement::Var(v) => {
             if let Some(expr) = &mut v.value {
-                resolve_prefabs_in_expr(scope, expr);
+                resolve_prefabs_in_expr(scope, locals, expr);
             }
         }
         Statement::Vars(vs) => {
             for v in vs.iter_mut() {
                 if let Some(expr) = &mut v.value {
-                    resolve_prefabs_in_expr(scope, expr);
+                    resolve_prefabs_in_expr(scope, locals, expr);
                 }
             }
         }
-        Statement::Setting { value, .. } => resolve_prefabs_in_expr(scope, value),
+        Statement::Setting { value, .. } => resolve_prefabs_in_expr(scope, locals, value),
         Statement::Spawn { delay, block } => {
             if let Some(d) = delay {
-                rewrite_body(scope, d, names, visited);
+                rewrite_body(scope, locals, d, names, visited);
             }
-            resolve_prefabs_in_block(scope, block, names, visited);
+            resolve_prefabs_in_block(scope, locals, block, names, visited);
         }
         Statement::Switch { input, cases, default } => {
-            resolve_prefabs_in_expr(scope, input);
+            resolve_prefabs_in_expr(scope, locals, input);
             for (case_vals, block) in cases.iter_mut() {
                 for c in case_vals.elem.iter() {
                     match c {
-                        Case::Exact(b) => rewrite_body(scope, b, names, visited),
+                        Case::Exact(b) => rewrite_body(scope, locals, b, names, visited),
                         Case::Range(a, b) => {
-                            rewrite_body(scope, a, names, visited);
-                            rewrite_body(scope, b, names, visited);
+                            rewrite_body(scope, locals, a, names, visited);
+                            rewrite_body(scope, locals, b, names, visited);
                         }
                     }
                 }
-                resolve_prefabs_in_block(scope, block, names, visited);
+                resolve_prefabs_in_block(scope, locals, block, names, visited);
             }
             if let Some(block) = default {
-                resolve_prefabs_in_block(scope, block, names, visited);
+                resolve_prefabs_in_block(scope, locals, block, names, visited);
             }
         }
         Statement::TryCatch { try_block, catch_block, .. } => {
-            resolve_prefabs_in_block(scope, try_block, names, visited);
-            resolve_prefabs_in_block(scope, catch_block, names, visited);
+            resolve_prefabs_in_block(scope, locals, try_block, names, visited);
+            resolve_prefabs_in_block(scope, locals, catch_block, names, visited);
         }
         Statement::Return(None)
         | Statement::Crash(None)
