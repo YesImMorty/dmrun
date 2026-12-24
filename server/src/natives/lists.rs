@@ -828,7 +828,7 @@ impl Vm {
             match name {
                 "Add" => {
                     for a in &args {
-                        self.verb_list_add_unique(l, a);
+                        self.verb_list_add_unique(l, a)?;
                     }
                     return Ok(Value::Null);
                 }
@@ -839,7 +839,7 @@ impl Vm {
                         return err("list index out of bounds");
                     }
                     let at = if index <= 0 { len } else { index as usize - 1 };
-                    let pos = self.verb_list_insert_unique(l, at, &args[1..]);
+                    let pos = self.verb_list_insert_unique(l, at, &args[1..])?;
                     return Ok(Value::Num((pos + 1) as f32));
                 }
                 "Remove" => {

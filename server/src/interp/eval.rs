@@ -913,7 +913,7 @@ impl Vm {
             if is_verbs {
                 match op {
                     AssignOp::AddAssign | AssignOp::BitOrAssign => {
-                        self.verb_list_add_unique(l, &r);
+                        self.verb_list_add_unique(l, &r)?;
                     }
                     AssignOp::SubAssign => {
                         self.verb_list_remove_all(l, &r);
@@ -922,7 +922,7 @@ impl Vm {
                         self.verb_list_retain_only(l, &r);
                     }
                     AssignOp::BitXorAssign => {
-                        self.verb_list_xor(l, &r);
+                        self.verb_list_xor(l, &r)?;
                     }
                     _ => return err("unsupported list assignment operator"),
                 }
