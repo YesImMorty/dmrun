@@ -223,7 +223,8 @@ impl Vm {
             }
             let t_mapnew = std::time::Instant::now();
             let mut declarations = Vec::new();
-            for (step, id) in pending.areas.into_iter().chain(pending.turfs).enumerate() {
+            // BYOND calls New() on turfs from the last tile back to 1,1,1, then on movables in tile order.
+            for (step, id) in pending.areas.into_iter().chain(pending.turfs.into_iter().rev()).enumerate() {
                 if (step & 255) == 0 && crate::standby::standby_cancelled() {
                     return Ok(Value::Null);
                 }
@@ -267,6 +268,8 @@ impl Vm {
             if wx > 0 && wy > 0 && wz == 0 {
                 wz = 1;
             }
+            let area_count = vm.areas.len();
+            let mut created = Vec::new();
             for (axis, n) in [("maxx", wx), ("maxy", wy), ("maxz", wz)] {
                 let current = match axis {
                     "maxx" => vm.maxx,
@@ -276,9 +279,16 @@ impl Vm {
                 if n <= current {
                     continue;
                 }
-                if let Err(e) = vm.resize_world(axis, n) {
+                if let Err(e) = vm.grow_world(axis, n, &mut created) {
                     vm.report(&e);
                 }
+            }
+            let new_area = usize::from(vm.areas.len() != area_count);
+            if let Some(turfs) = created.get_mut(new_area..) {
+                turfs.reverse();
+            }
+            if let Err(e) = vm.new_tiles(created) {
+                vm.report(&e);
             }
             let mapnew_dur = t_mapnew.elapsed();
             // Subsequent sleeps inside world/New follow normal DM behavior.
@@ -304,80 +314,80 @@ impl Vm {
         // Resolve each used dictionary entry once, in first-use order. Only
         // share the literal source: DM lists and objects must stay per-cell.
         let mut templates = HashMap::default();
-        for ((x0, y0, z0), rows) in &dmm.blocks {
-            if crate::standby::standby_cancelled() {
+        let mut rows = Vec::new();
+        for ((x0, y0, z0), block) in &dmm.blocks {
+            let z = z0.checked_add(z_base).context("combined DMM z overflow")?;
+            rows.extend(block.iter().rev().enumerate().map(|(r, row)| ((z, y0 + r as i32, *x0), row)));
+        }
+        // The file lists rows from the top, BYOND builds the map from the bottom one.
+        rows.sort_by_key(|(at, _)| *at);
+        for (step, ((z, y, x0), row)) in rows.into_iter().enumerate() {
+            if (step & 15) == 0 && crate::standby::standby_cancelled() {
                 return Ok(());
             }
-            let z = z0.checked_add(z_base).context("combined DMM z overflow")?;
-            let n = rows.len() as i32;
-            for (r, row) in rows.iter().enumerate() {
-                if (r & 15) == 0 && crate::standby::standby_cancelled() {
-                    return Ok(());
-                }
-                for c in 0..row.len() / dmm.keylen.max(1) {
-                    let key = &row[c * dmm.keylen..(c + 1) * dmm.keylen];
-                    let (x, y) = (x0 + c as i32, y0 + (n - 1 - r as i32));
-                    self.maxx = self.maxx.max(x);
-                    self.maxy = self.maxy.max(y);
-                    self.maxz = self.maxz.max(z);
-                    let cell = templates.entry(key).or_insert_with(|| {
-                        let mut cell = CellTemplate::default();
-                        for p in dmm.dict.get(key)? {
-                            let Some(ty) = self.find_type(&p.path) else {
-                                unknown.insert(p.path.clone());
-                                continue;
-                            };
-                            match self.kind_of_type(ty) {
-                                Kind::Area => cell.area = Some((ty, p)),
-                                Kind::Turf => cell.turf = Some((ty, p)),
-                                _ => cell.movables.push((ty, Rc::from(p.vars.as_slice()))),
-                            }
+            for c in 0..row.len() / dmm.keylen.max(1) {
+                let key = &row[c * dmm.keylen..(c + 1) * dmm.keylen];
+                let x = x0 + c as i32;
+                self.maxx = self.maxx.max(x);
+                self.maxy = self.maxy.max(y);
+                self.maxz = self.maxz.max(z);
+                let cell = templates.entry(key).or_insert_with(|| {
+                    let mut cell = CellTemplate::default();
+                    for p in dmm.dict.get(key)? {
+                        let Some(ty) = self.find_type(&p.path) else {
+                            unknown.insert(p.path.clone());
+                            continue;
+                        };
+                        match self.kind_of_type(ty) {
+                            Kind::Area => cell.area = Some((ty, p)),
+                            Kind::Turf => cell.turf = Some((ty, p)),
+                            _ => cell.movables.push((ty, Rc::from(p.vars.as_slice()))),
                         }
-                        Some(cell)
-                    });
-                    let Some(cell) = cell else { continue };
-                    let area_id = match cell.area {
-                        Some((ty, p)) if !p.vars.is_empty() => {
-                            let id = match modified_areas.get(key) {
-                                Some(&id) => id,
-                                None => {
-                                    let id = self.mapped_area_variant(ty, &p.vars, pending)?;
-                                    modified_areas.insert(key, id);
-                                    id
-                                }
-                            };
-                            Some(id)
-                        }
-                        Some((ty, _)) => Some(match self.areas.get(&ty) {
-                            Some(a) => *a,
-                            None => {
-                                let a = self.instantiate(ty).map_err(|e| anyhow::anyhow!(e.msg))?;
-                                self.areas.insert(ty, a);
-                                pending.areas.push(a);
-                                a
-                            }
-                        }),
-                        None => {
-                            let count = self.areas.len();
-                            let area = self.default_area();
-                            if self.areas.len() != count {
-                                if let Some(id) = area {
-                                    pending.areas.push(id);
-                                }
-                            }
-                            area
-                        }
-                    };
-                    let Some((tty, tp)) = cell.turf else { continue };
-                    let t = self.instantiate(tty).map_err(|e| anyhow::anyhow!(e.msg))?;
-                    self.apply_map_vars(t, &tp.vars);
-                    self.obj_mut(t).unwrap().xyz = (x, y, z);
-                    self.grid.insert((x, y, z), t);
-                    self.relocate(t, area_id);
-                    pending.turfs.push(t);
-                    for (ty, vars) in &cell.movables {
-                        pending.movables.push((*ty, vars.clone(), t));
                     }
+                    Some(cell)
+                });
+                let Some(cell) = cell else { continue };
+                let area_id = match cell.area {
+                    Some((ty, p)) if !p.vars.is_empty() => {
+                        let id = match modified_areas.get(key) {
+                            Some(&id) => id,
+                            None => {
+                                let id = self.mapped_area_variant(ty, &p.vars, pending)?;
+                                modified_areas.insert(key, id);
+                                id
+                            }
+                        };
+                        Some(id)
+                    }
+                    Some((ty, _)) => Some(match self.areas.get(&ty) {
+                        Some(a) => *a,
+                        None => {
+                            let a = self.instantiate(ty).map_err(|e| anyhow::anyhow!(e.msg))?;
+                            self.areas.insert(ty, a);
+                            pending.areas.push(a);
+                            a
+                        }
+                    }),
+                    None => {
+                        let count = self.areas.len();
+                        let area = self.default_area();
+                        if self.areas.len() != count {
+                            if let Some(id) = area {
+                                pending.areas.push(id);
+                            }
+                        }
+                        area
+                    }
+                };
+                let Some((tty, tp)) = cell.turf else { continue };
+                let t = self.instantiate(tty).map_err(|e| anyhow::anyhow!(e.msg))?;
+                self.apply_map_vars(t, &tp.vars);
+                self.obj_mut(t).unwrap().xyz = (x, y, z);
+                self.grid.insert((x, y, z), t);
+                self.relocate(t, area_id);
+                pending.turfs.push(t);
+                for (ty, vars) in &cell.movables {
+                    pending.movables.push((*ty, vars.clone(), t));
                 }
             }
         }
@@ -482,6 +492,15 @@ impl Vm {
             return err("cannot resize world while shrinking");
         }
         self.cut_tiles(which, n);
+        let mut created = Vec::new();
+        let grown = self.grow_world(which, n, &mut created);
+        self.new_tiles(created)?;
+        grown
+    }
+
+    /// Adds the new tiles to `created`, a new default area first. They still need New(), also after an error.
+    fn grow_world(&mut self, which: &str, n: i32, created: &mut Vec<ObjId>) -> RtResult<()> {
+        let area_count = self.areas.len();
         let (old_x, old_y, old_z) = (self.maxx, self.maxy, self.maxz);
         match which {
             "maxx" => self.maxx = n,
@@ -490,8 +509,11 @@ impl Vm {
         }
         let turf_ty = self.world_turf_type();
         let area = self.default_area();
-        let mut created = Vec::new();
-        for z in 1..=self.maxz {
+        if self.areas.len() != area_count {
+            created.extend(area);
+        }
+        let mut grown = Ok(());
+        'tiles: for z in 1..=self.maxz {
             for y in 1..=self.maxy {
                 for x in 1..=self.maxx {
                     if x <= old_x && y <= old_y && z <= old_z {
@@ -500,7 +522,13 @@ impl Vm {
                     if self.grid.get(&(x, y, z)).is_some() {
                         continue;
                     }
-                    let t = self.instantiate(turf_ty)?;
+                    let t = match self.instantiate(turf_ty) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            grown = Err(e);
+                            break 'tiles;
+                        }
+                    };
                     self.obj_mut(t).unwrap().xyz = (x, y, z);
                     self.grid.insert((x, y, z), t);
                     self.relocate(t, area);
@@ -509,6 +537,10 @@ impl Vm {
             }
         }
         if !created.is_empty() {
+            // Tiles of a new z level already come last.
+            if which != "maxz" {
+                self.sort_tiles(area);
+            }
             self.opacity_rev = self.opacity_rev.wrapping_add(1).max(1);
             if !self.non_default_bounds.is_empty() {
                 let bound_candidates: Vec<ObjId> = self.non_default_bounds.iter().copied().collect();
@@ -517,13 +549,40 @@ impl Vm {
                 }
             }
         }
+        grown
+    }
+
+    /// Turfs are always listed in tile order, also after new ones appear between them.
+    fn sort_tiles(&mut self, area: Option<ObjId>) {
+        let sorted = |vm: &Vm, listed: &ObjContents| {
+            let mut ids: Vec<_> = listed.iter().map(|id| {
+                let tile = vm.obj(id).filter(|o| o.kind == Kind::Turf).map(|o| (o.xyz.2, o.xyz.1, o.xyz.0));
+                ((tile.is_none(), tile), id)
+            }).collect();
+            if ids.is_sorted_by_key(|(at, _)| *at) {
+                return None;
+            }
+            ids.sort_by_key(|(at, _)| *at);
+            let mut out = ObjContents::default();
+            ids.into_iter().for_each(|(_, id)| out.push(id));
+            Some(out)
+        };
+        if let Some(turfs) = sorted(self, &self.world_by_kind[Kind::Turf as usize]) {
+            self.world_by_kind[Kind::Turf as usize] = turfs;
+        }
+        if let Some((area, tiles)) = area.and_then(|id| Some((id, sorted(self, &self.obj(id)?.contents)?))) {
+            self.obj_mut(area).unwrap().contents = tiles;
+        }
+    }
+
+    fn new_tiles(&mut self, created: Vec<ObjId>) -> RtResult<()> {
         let new_sym = self.intern("New");
         for t in created {
             if self.obj(t).is_none() {
                 continue;
             }
-            let loc = self.obj(t).and_then(|o| o.loc).map(Value::Ref).unwrap_or(Value::Null);
-            self.call_proc_pos(Value::Ref(t), new_sym, "New", &[loc], Value::Null)?;
+            let loc = self.obj(t).and_then(|o| o.loc).map(Value::Ref);
+            self.call_proc_pos(Value::Ref(t), new_sym, "New", loc.as_slice(), Value::Null)?;
         }
         Ok(())
     }
@@ -822,13 +881,102 @@ abac
             let output = vm.log_sink.take().unwrap().into_inner();
             assert_eq!(
                 output,
-                ["area", "start 2 /area/active", "start 4 /area/plain",
+                ["area", "start 4 /area/plain", "start 2 /area/active",
                  "marker 2 /turf/active/child", "world", "awake 2 /area/active"]
             );
             (tasks, output, plain, inherited)
         };
         for compiled in [true, false] {
             assert_eq!(run(compiled, false), run(compiled, true));
+        }
+    }
+
+    #[test]
+    fn tiles_are_listed_from_the_bottom_row_and_constructed_from_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        let map = dir.path().join("world.dmm");
+        std::fs::write(&dme, r#"
+/var/order = ""
+/proc/show()
+    world.log << order
+    order = ""
+/turf/New()
+    order += "[x],[y] "
+/obj/o/New()
+    order += "o[x],[y] "
+/area/New()
+    order += "[type] "
+/area/a
+/area/b
+/world/New()
+    show()
+    world.maxx = 3
+    show()
+    for(var/turf/T in world)
+        order += "[T.x],[T.y] "
+    show()
+"#).unwrap();
+        // The second level is split into one block per column, the right one first.
+        std::fs::write(&map, r#"
+"a" = (/obj/o,/turf,/area/a)
+"b" = (/obj/o,/turf,/area/b)
+(1,1,1) = {"
+ab
+ba
+"}
+(2,1,2) = {"
+a
+b
+"}
+(1,1,2) = {"
+b
+a
+"}
+"#).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.headless = true;
+        vm.log_sink = Some(Default::default());
+        vm.boot(&[map]).unwrap();
+        assert_eq!(vm.log_sink.take().unwrap().into_inner(), [
+            "/area/b /area/a 2,2 1,2 2,1 1,1 2,2 1,2 2,1 1,1 o1,1 o2,1 o1,2 o2,2 o1,1 o2,1 o1,2 o2,2 ",
+            "/area 3,1 3,2 3,1 3,2 ",
+            "1,1 2,1 3,1 1,2 2,2 3,2 1,1 2,1 3,1 1,2 2,2 3,2 ",
+        ]);
+    }
+
+    #[test]
+    fn tiles_made_before_a_failing_one_are_constructed() {
+        for (left, boot, grown) in [(0, "/area ", ""), (3, "/area 1,2 2,1 1,1 ", ""), (5, "/area 2,2 1,2 2,1 1,1 ", "3,1 ")] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("world.dme");
+            std::fs::write(&dme, format!(r#"
+/world
+    maxx = 2
+    maxy = 2
+/var/left = {left}
+/var/order = ""
+/turf/var/n = 1 / max(left--, 0)
+/turf/New()
+    order += "[x],[y] "
+/area/New()
+    order += "[type] "
+/world/New()
+    world.log << order
+    order = ""
+    try
+        world.maxx = 3
+    catch
+        order += ""
+    world.log << order
+"#)).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            assert_eq!(vm.log_sink.take().unwrap().into_inner(), [boot, grown], "left = {left}");
         }
     }
 

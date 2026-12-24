@@ -1,0 +1,64 @@
+// Turfs, areas and mapped atoms are listed from the bottom row up. New() runs on turfs from the last tile back, then on movables from the first one.
+#include "map_order.dmm"
+var/list/order = list()
+/proc/show(what)
+	world.log << "[what]: [order.Join(" ")]"
+	order.Cut()
+/turf/New()
+	order += "[x],[y],[z]"
+/turf/t
+/turf/u
+/area/New()
+	order += "[type]"
+/area/q
+/area/r
+/area/s
+/obj/o/var/n
+/obj/o/New()
+	order += "[n]@[x],[y],[z]"
+/mob/m/New()
+	order += "m@[x],[y],[z]"
+/proc/lists(what)
+	for(var/turf/T in world)
+		order += "[T.x],[T.y],[T.z]"
+	show("[what] turfs")
+	for(var/turf/T in world.contents)
+		order += "[T.x],[T.y],[T.z]"
+	show("[what] contents")
+	for(var/turf/T in locate(/area/q))
+		order += "[T.x],[T.y],[T.z]"
+	show("[what] q")
+	for(var/turf/T in locate(/area))
+		order += "[T.x],[T.y],[T.z]"
+	show("[what] first area")
+/world/New()
+	show("New")
+	lists("mapped")
+	for(var/obj/o/O in world)
+		order += "[O.n]@[O.x],[O.y],[O.z]"
+	show("objs")
+	for(var/mob/m/M in world)
+		order += "[M.x],[M.y],[M.z]"
+	show("mobs")
+	for(var/area/A in world)
+		order += "[A.type]"
+	show("areas")
+	var/turf/U = locate(/turf/u)
+	var/turf/T = locate(/turf/t) in world
+	world.log << "[U.x],[U.y],[U.z] [T.x],[T.y],[T.z]"
+	world.maxx = 4
+	show("New x")
+	lists("wider")
+	world.maxy = 3
+	show("New y")
+	world.maxz = 3
+	show("New z")
+	lists("bigger")
+	new /turf/t(locate(2, 2, 1))
+	show("New replaced")
+	world.maxx = 2
+	lists("cut")
+	world.maxx = 3
+	show("New x")
+	lists("regrown")
+	del world
