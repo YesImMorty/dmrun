@@ -2057,6 +2057,10 @@ pub fn cli_main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(feature = "view-quic")]
     if args.get(1).is_some_and(|arg| arg == "view-quic-proxy") { return net::view_rescue_quic::proxy(); }
+    if args.iter().skip(1).any(|arg| arg == "--help" || arg == "-h") {
+        println!("{}", usage(Some(&args[1])));
+        return Ok(());
+    }
     let flag = |name: &str, default: u16| -> u16 {
         args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
     };
@@ -2348,11 +2352,33 @@ pub fn cli_main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("DMRun\nusage: dmrun init [path] [--force]\n       dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]\n       dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]\n       dmrun --replay-inspect <file.dmreplay>\n       dmrun --snapshot-inspect <file.dmsnap>\n       dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]\n       dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]\n       dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)\n       dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--workspace-readonly] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth] [--reboot-exe <path>] [--auto-restart-idle <secs>] [--auto-restart-on-round-swap] [--reboot-exit-code <1..125>] [--update-channel off|main|stable] [--update-manifest-url <url[,url...]>] [--update-poll-secs <secs>] [--client-dir <dir>] [--client-verify-url <url>] [--releases-dir <dir>] [--game-active-link <path>] [--studio-active-link <path>]\n       dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]\n       dmrun coverage <file.dme>");
+            eprintln!("DMRun\n{}", usage(None));
             std::process::exit(2);
         }
     }
 }
+
+/// The usage lines of one command, or all of them when it has none of its own.
+fn usage(command: Option<&str>) -> String {
+    let own: Vec<&str> = USAGE.iter().filter(|line| line.split(' ').nth(1) == command).copied().collect();
+    let lines = if own.is_empty() { USAGE } else { &own };
+    format!("usage: {}", lines.join("\n       "))
+}
+
+const USAGE: &[&str] = &[
+    "dmrun init [path] [--force]",
+    "dmrun atelier-index file.dme [--config <dmrun.toml>] [--lenient] [-D <define>]",
+    "dmrun prewarm [file.dme] [--config <dmrun.toml>] [--lenient] [-D <define>]",
+    "dmrun run [file.dme] [--config <dmrun.toml>] [--http 8380] [--ws <legacy-port>] [--byond-topic <port>] [--byond-native <port>] [--byond-rsc <file>] [--allow-parse-errors] [--no-cache] [--fast-init|--no-fast-init] [--hot-reload|--watch] [--hot-reload-interval MS] [--hot-reload-reboot-types PATH[,PATH...]] [--hot-reload-reboot-on-new-vars] [--hot-reload-post-proc PROC] [--hot-reload-rollback-window-ms MS] [--hot-reload-rollback-threshold N] [--hot-reload-rollback-burst-ms MS] [--auto-reboot-idle SECS] [--behind-proxy] [--auth-mode legacy|email|email-verify|pubkey] [--asset-cdn-url <https-url>] [--hub [url|auto]]... [--hub-token <secret>] [--hub-token-file <path>] [--server-id <id>] [--server-name <name>] [--public-url <url>] [--web-url <url>] [--max-players N] [--max-conns-per-ip N] [--prune-icons-days DAYS] [--warm-next-round auto|snapshot|live|round-end|off] [--replay-dir <dir>] [--replay-checkpoint-interval N] [--record-replay <file.dmreplay>] [--replay <file.dmreplay> [--replay-verify]] [--save-snapshot <file.dmsnap>] [--load-snapshot <file.dmsnap> [--allow-snapshot-fallback]] [--map <file.dmm>]... [--start-paused]",
+    "dmrun --replay-inspect <file.dmreplay>",
+    "dmrun --snapshot-inspect <file.dmsnap>",
+    "dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]",
+    "dmrun bridge <byond://host:port> (--auth <file> | --auth-profiles <manifest> | --guest | --named) [--bind <ip>] [--http 8380] [--ws <port>] [--preload-rsc <url>]",
+    "dmrun sync [--http 8392]  (requires DMRUN_SYNC_TOKEN)",
+    "dmrun studio [--bind 127.0.0.1] [--port 8400] [--workspace .] [--workspace-readonly] [--data data/dmrun-studio] [--web studio/dist] [--token <secret>|--no-auth] [--reboot-exe <path>] [--auto-restart-idle <secs>] [--auto-restart-on-round-swap] [--reboot-exit-code <1..125>] [--update-channel off|main|stable] [--update-manifest-url <url[,url...]>] [--update-poll-secs <secs>] [--client-dir <dir>] [--client-verify-url <url>] [--releases-dir <dir>] [--game-active-link <path>] [--studio-active-link <path>]",
+    "dmrun hub [--bind 127.0.0.1] [--http 8385] [--data <dir>] [--web <dir>] [--servers <json>] [--byond-url <byond://host:port>]",
+    "dmrun coverage <file.dme>",
+];
 
 #[cfg(test)]
 mod main_tests {

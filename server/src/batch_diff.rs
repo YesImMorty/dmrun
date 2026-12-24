@@ -378,12 +378,6 @@ fn parse_args(args: &[String]) -> Result<BatchOptions> {
             }
             "--json" => json = true,
             "--quiet" | "-q" => quiet = true,
-            "--help" | "-h" => {
-                eprintln!(
-                    "usage: dmrun batch-diff [--dir tests/diff] [--manifest <file>] [--vm both|on|off] [--gc-verify] [--jobs N] [--ticks 5000] [--json] [--quiet] [names...]"
-                );
-                std::process::exit(0);
-            }
             other if other.starts_with('-') => bail!("unknown batch-diff flag: {other}"),
             name => names.push(name.to_owned()),
         }
