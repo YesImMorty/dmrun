@@ -431,7 +431,7 @@ impl Vm {
             }
             "splittext" | "splittext_char" if self.regex_id(&arg(&a, 1)).is_some() => {
                 let id = self.regex_id(&arg(&a, 1)).unwrap();
-                Value::list(super::regex::split_regex(self, id, &s(self, 0)))
+                Value::list(self.regex_split(id, a, name == "splittext_char"))
             }
             "findtext" | "findtextEx" | "findtext_char" | "findtextEx_char" => {
                 let (Some(Value::Text(hay)), Some(Value::Text(needle))) = (a.first(), a.get(1)) else {
@@ -613,37 +613,29 @@ impl Vm {
             // extend past it. Empty delimiters split between characters.
             "splittext" | "splittext_char" => {
                 let chars = name == "splittext_char";
-                let t = text_arg(self, a.first());
-                let d = text_arg(self, a.get(1));
-                let (t, d) = (t.as_str(), d.as_str());
+                let t = a.first().map(text_only).unwrap_or_default();
+                let d = a.get(1).map(text_only).unwrap_or_default();
                 if t.is_empty() {
                     return Ok(Some(Value::list(Vec::new())));
                 }
-                let start = num(a, 2, 1.0);
-                let start = if start as i64 == 0 { 1.0 } else { start };
-                let end = num(a, 3, 0.0);
-                let bounds = if chars && !t.is_ascii() {
-                    let indices = text_bounds(t.chars().count(), start, end);
-                    char_offset(t, indices.start)..char_offset(t, indices.end)
-                } else {
-                    text_bounds(t.len(), start, end)
+                let Some((from, to, _)) = super::regex::split_bounds(t, a, chars && !t.is_ascii()) else {
+                    return Ok(Some(Value::list(Vec::new())));
                 };
-                let keep = a.get(4).is_some_and(Value::truthy);
+                let bounds = from..to;
+                let delimiter = (num(a, 4, 0.0) >= 1.0).then(|| Value::str(d));
                 let mut parts = Vec::new();
                 let mut last = 0;
                 if d.is_empty() {
                     for (i, _) in t.char_indices().skip(1).filter(|(i, _)| *i > bounds.start).take_while(|(i, _)| *i <= bounds.end) {
                         parts.push(Value::str(&t[last..i]));
+                        parts.extend(delimiter.clone());
                         last = i;
                     }
                 } else if let Some(tail) = t.get(bounds.start..) {
-                    let delimiter = keep.then(|| Value::str(d));
                     for (i, _) in tail.match_indices(d).take_while(|(i, _)| bounds.start + i <= bounds.end) {
                         let cut = bounds.start + i;
                         parts.push(Value::str(&t[last..cut]));
-                        if let Some(delimiter) = &delimiter {
-                            parts.push(delimiter.clone());
-                        }
+                        parts.extend(delimiter.clone());
                         last = cut + d.len();
                     }
                 }
@@ -983,6 +975,45 @@ mod tests {
         vm.boot(&[]).unwrap();
         let res = vm.call_proc(Value::Ref(vm.world), "test_replace", vec![], Value::Null).unwrap();
         assert_eq!(vm.flat(&res).as_ref(), "b-a-a|b-b-b|HELLO there|HELLO THERE|a-b-a|a-b-a|ébéa");
+    }
+
+    #[test]
+    fn splittext_with_regex_matches_byond_516() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("splittext_regex.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/world/proc/test_split()
+    var/list/cases = list(
+        splittext("a1b2c", regex(@"(\d)")),
+        splittext("Ax1y2zB", regex(@"x(\d)y(\d)z"), 1, 0, 1),
+        splittext("a1bxc", regex(@"(\d)|(x)")),
+        splittext("a1b2c3d", regex(@"\d"), 3, 6, 1),
+        splittext("abc", regex("")),
+        splittext("abcd", regex("(?=d)"), 1, 3),
+        splittext("xabc", regex("a(?=b(c))")),
+        splittext("a1b2c", regex(@"\d"), 0),
+        splittext("a1b2c", regex(@"\d"), 7),
+        splittext("a,b,c", ",", 0),
+        splittext("a,b,c", ",", 1, 1),
+        splittext(12.5, "."),
+    )
+    var/list/out = list()
+    for(var/list/parts in cases)
+        out += json_encode(parts)
+    return jointext(out, " ")
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let res = vm.call_proc(Value::Ref(vm.world), "test_split", vec![], Value::Null).unwrap();
+        assert_eq!(
+            vm.flat(&res).as_ref(),
+            r#"["a","1","b","2","c"] ["A","x1y2z","1y2z","2z","B"] ["a","1",null,"b",null,"x","c"] ["a1b","2","c3d"] ["a","b","c",""] ["abc","d"] ["x","","bc"] ["a1b2c"] [] ["a,b,c"] [] []"#
+        );
     }
 
     #[test]

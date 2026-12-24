@@ -108,6 +108,8 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
   - *Source*: [`server/src/natives/text.rs`](../server/src/natives/text.rs), [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) · *Diff tests*: [`tests/diff/utf8_indices.dme`](../tests/diff/utf8_indices.dme), [`tests/diff/sorttext.dme`](../tests/diff/sorttext.dme), [`tests/diff/text_span_offsets.dme`](../tests/diff/text_span_offsets.dme).
 - **Regex escapes, `\Z` and `regex.group`**: An escape BYOND does not define is the character itself (`\z` matches `z`, `\h` matches `h`), in and out of brackets. `\Z` matches only at the very end, not before a final newline. The `m` flag also stops negated classes such as `[^a]` at line breaks. `regex.group` is `null` when the pattern has no captures.
   - *Source*: [`server/src/natives/regex.rs`](../server/src/natives/regex.rs) (`translate_dm_regex`) · *Diff test*: [`tests/diff/regex_escapes.dme`](../tests/diff/regex_escapes.dme).
+- **`splittext()` bounds, captures and empty matches**: An explicit `Start` of `0` or `null` means the end of the text, an empty range returns an empty list, and only an `include_delimiters` of 1 or more counts. A regex adds its captures to the list, and each capture runs to the end of the whole match (`x(\d)y(\d)z` on `x1y2z` gives `1y2z` and `2z`). DreamDaemon crashes when a lookahead capture starts after the match, DMRun returns empty text there.
+  - *Source*: [`server/src/natives/regex.rs`](../server/src/natives/regex.rs) (`Vm::regex_split`), [`server/src/natives/text.rs`](../server/src/natives/text.rs) · *Diff test*: [`tests/diff/splittext_bounds.dme`](../tests/diff/splittext_bounds.dme).
 
 ---
 
