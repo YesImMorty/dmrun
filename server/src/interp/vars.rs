@@ -289,14 +289,16 @@ struct Initializer {
 impl Initializer {
     fn frame(&self, root: NodeIndex) -> Frame {
         let mut f = Frame::new(Value::Null, Value::Null);
-        f.ctx_ty = (self.owner != root).then_some(self.owner);
+        f.set_ctx_ty((self.owner != root).then_some(self.owner));
         f.proc = self.proc;
         f.implied = self.implied;
-        f.statics.extend(self.locals.iter().copied());
+        if !self.locals.is_empty() {
+            f.cold_mut().statics.extend(self.locals.iter().copied());
+        }
         if let StaticSlot::Member(owner, sym) = self.slot {
             if owner == root && matches!(self.expr.and_then(Expression::as_term),
                 Some(Term::NewImplicit { .. } | Term::NewPrefab { .. } | Term::NewMiniExpr { .. })) {
-                f.init_global = Some(sym);
+                f.set_init_global(Some(sym));
             }
         }
         f
@@ -452,7 +454,7 @@ impl Vm {
     ) {
         for &c in local_consts {
             let sym = self.intern(&c.name);
-            if f.statics.contains_key(&sym) {
+            if f.has_static(sym) {
                 continue;
             }
             let val = match &c.value {
@@ -469,7 +471,7 @@ impl Vm {
                 None => Value::Null,
             };
             self.gc_push_expression_root(val.clone());
-            f.locals.insert(sym, val);
+            f.insert_local(sym, val);
         }
     }
 
@@ -904,7 +906,7 @@ impl Vm {
         let mut f = Frame::new(Value::Null, Value::Null);
         f.implied = var.declaration.as_ref().and_then(|d| self.tree_path_type(&d.var_type.type_path));
         if matches!(&var.value.expression, Some(Expression::Base { term, follow }) if follow.is_empty() && matches!(term.elem, Term::NewImplicit { .. } | Term::NewPrefab { .. } | Term::NewMiniExpr { .. })) {
-            f.init_global = Some(sym);
+            f.set_init_global(Some(sym));
         }
         let v = self.eval_var_value(&mut f, &var.value)?;
         let published = self.globals.get(&sym).is_some_and(|old| old.dm_eq(&v));
@@ -985,7 +987,7 @@ impl Vm {
         }
         let var = &self.ty(owner).vars[self.sym_str(sym)];
         let mut f = Frame::new(Value::Null, Value::Null);
-        f.ctx_ty = Some(owner);
+        f.set_ctx_ty(Some(owner));
         f.implied = var.declaration.as_ref().and_then(|d| self.tree_path_type(&d.var_type.type_path));
         let v = self.eval_var_value(&mut f, &var.value)?;
         self.gc_retain(&v);
@@ -1234,7 +1236,7 @@ impl Vm {
     }
 
     #[inline]
-    fn is_const_member_sym(&mut self, sym: Sym) -> bool {
+    pub(crate) fn is_const_member_sym(&mut self, sym: Sym) -> bool {
         let l1 = self.proc_dispatch_l1.as_ptr() as usize;
         let (cached_l1, has_any) = CONST_EMPTY_FAST.get();
         if cached_l1 == l1 && !has_any {
@@ -1495,7 +1497,8 @@ impl Vm {
                 }
                 if sym == sym::SIZE && (special_flags & tflags::VECTOR) != 0 {
                     let (v, _) = self.vector_parts(id);
-                    return Ok(Value::Num((v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt()));
+                    let (x, y, z) = (f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+                    return Ok(Value::Num((x * x + y * y + z * z).sqrt() as f32));
                 }
             }
         }
@@ -1850,8 +1853,12 @@ impl Vm {
                 if matches!(sym, sym::SIZE | sym::LEN) {
                     let (mut values, mut len) = self.vector_parts(id);
                     if sym == sym::SIZE {
-                        let size = (values[0]*values[0] + values[1]*values[1] + values[2]*values[2]).sqrt();
-                        if size != 0.0 { values = values.map(|x| x * v.as_num().unwrap_or(0.0) / size); }
+                        let (x, y, z) = (f64::from(values[0]), f64::from(values[1]), f64::from(values[2]));
+                        let size = (x * x + y * y + z * z).sqrt();
+                        if size != 0.0 {
+                            let scale = f64::from(v.as_num().unwrap_or(0.0)) / size;
+                            values = values.map(|c| (f64::from(c) * scale) as f32);
+                        }
                     } else {
                         let n = v.as_num().unwrap_or(0.0) as i32;
                         if n != 2 && n != 3 {
@@ -2319,10 +2326,10 @@ impl Vm {
     }
 
     pub(crate) fn ident_place_sym(&mut self, f: &Frame, sym: Sym) -> RtResult<Place> {
-        if let Some(k) = f.statics.get(&sym) {
-            return Ok(Place::ProcStatic(*k));
+        if let Some(k) = f.get_static(sym) {
+            return Ok(Place::ProcStatic(k));
         }
-        if let (Value::Null, Some(t)) = (&f.src, f.ctx_ty) {
+        if let (Value::Null, Some(t)) = (&f.src, f.ctx_ty()) {
             if !f.has_local(sym) {
                 if let Some(owner) = self.static_owner_sym(t, sym) {
                     return Ok(Place::Static(owner, sym));
@@ -2332,7 +2339,7 @@ impl Vm {
         if let Some(slot) = f.slot_of(sym) {
             return Ok(Place::LocalSlot(slot, sym));
         }
-        if f.locals.contains_key(&sym) {
+        if f.get_local(sym).is_some() {
             return Ok(Place::Local(sym));
         }
         match sym {
@@ -2414,7 +2421,7 @@ impl Vm {
                 eprintln!("[read] {what} = {:?}", v);
             }
         }
-        if matches!(p, Place::Special(Special::Src)) && f.dead_catch.is_some() {
+        if matches!(p, Place::Special(Special::Src)) && f.dead_catch().is_some() {
             return Ok(self.read_frame_src(f));
         }
         Ok(self.live(v))
@@ -2437,7 +2444,7 @@ impl Vm {
         }
         if let Some((ty, pi, pname)) = f.proc {
             let Some(pv) = f
-                .proc_version
+                .proc_version()
                 .or_else(|| f.cproc.as_ref().map(|cp| cp.version))
                 .or_else(|| self.active_proc_at(ty, pi, pname))
             else {
@@ -2448,7 +2455,7 @@ impl Vm {
                     break;
                 }
                 if let Some(sym) = self.sym_opt(p.name.as_str()) {
-                    if let Some(value) = f.locals.get(&sym) {
+                    if let Some(value) = f.get_local(sym) {
                         items[i] = value.clone();
                     }
                 }
@@ -2462,7 +2469,7 @@ impl Vm {
             Place::Void => Ok(Value::Null),
             Place::ProcStatic(k) => Ok(self.proc_statics.get(k).cloned().unwrap_or(Value::Null)),
             Place::Static(owner, n) => self.get_static_sym(*owner, *n),
-            Place::Local(n) => Ok(f.locals.get(n).cloned().unwrap_or(Value::Null)),
+            Place::Local(n) => Ok(f.get_local(*n).cloned().unwrap_or(Value::Null)),
             Place::LocalSlot(slot, _) => Ok(f.slot_locals.get(*slot as usize).cloned().unwrap_or(Value::Null)),
             Place::Special(s) => Ok(match s {
                 Special::Src => f.src.clone(),
@@ -2530,13 +2537,13 @@ impl Vm {
             }
             Place::Local(n) => {
                 self.gc_retain(&v);
-                if let Some(old) = f.locals.insert(*n, v) {
+                if let Some(old) = f.insert_local(*n, v) {
                     self.gc_release(&old);
                 }
                 // `args[i]` is the same variable while this frame's args view
                 // exists, so a parameter write updates both.
                 if f.args_used.get() {
-                    let current = f.locals.get(n).cloned();
+                    let current = f.get_local(*n).cloned();
                     if let Some(current) = current {
                         let name = self.sym_str(*n).to_string();
                         self.sync_arg_local(f, &name, &current);
@@ -2562,7 +2569,7 @@ impl Vm {
                 }
             }
             Place::Special(Special::Src) => {
-                f.dead_catch = None;
+                f.set_dead_catch(None);
                 self.gc_retain(&v);
                 let old = std::mem::replace(&mut f.src, v);
                 self.gc_release(&old);
@@ -2644,6 +2651,7 @@ impl Vm {
                 self.prune_alist_dead_refs(l);
                 self.gc_list_retain_item(l, &v);
                 let mut released = Vec::new();
+                let mut register_alist_key = false;
                 {
                     let mut lm = l.borrow_mut();
                     let alist = lm.alist;
@@ -2660,6 +2668,9 @@ impl Vm {
                             released.push(old);
                         }
                         key => {
+                            if alist && matches!(key, Value::Ref(_)) {
+                                register_alist_key = true;
+                            }
                             match lm.assoc.replace_existing(key, v) {
                                 Ok(old) => released.push(old),
                                 Err(v) => {
@@ -2674,6 +2685,9 @@ impl Vm {
                             }
                         }
                     }
+                }
+                if register_alist_key {
+                    self.register_alist_ref_key(l, i);
                 }
                 for old in released {
                     self.gc_list_release_item(l, &old);
@@ -2864,7 +2878,7 @@ impl Vm {
     fn parameter_name(&self, f: &Frame, index: usize) -> Option<&'static str> {
         let (ty, idx, pname) = f.proc?;
         let pv = f
-            .proc_version
+            .proc_version()
             .or_else(|| f.cproc.as_ref().map(|cp| cp.version))
             .or_else(|| self.active_proc_at(ty, idx, pname))?;
         pv.parameters.iter().take_while(|p| p.name != "...").nth(index).map(|p| p.name.as_str())
@@ -2873,7 +2887,7 @@ impl Vm {
     fn parameter_index(&self, f: &Frame, name: &str) -> Option<usize> {
         let (ty, idx, pname) = f.proc?;
         let pv = f
-            .proc_version
+            .proc_version()
             .or_else(|| f.cproc.as_ref().map(|cp| cp.version))
             .or_else(|| self.active_proc_at(ty, idx, pname))?;
         pv.parameters.iter().take_while(|p| p.name != "...").position(|p| p.name == name)
@@ -2884,7 +2898,7 @@ impl Vm {
         if !f.args_used.get() {
             return;
         }
-        let list = f.args_backing.clone().or_else(|| f.args_list.borrow().clone());
+        let list = f.args_backing().cloned().or_else(|| f.args_list.borrow().clone());
         let Some(list) = list else { return };
         let Some(index) = self.parameter_index(f, name) else { return };
         if let Some(argument) = f.args.get_mut(index) { *argument = value.clone(); }
@@ -2899,7 +2913,7 @@ impl Vm {
         if !f.args_used.get() {
             return;
         }
-        let list = f.args_backing.clone().or_else(|| f.args_list.borrow().clone());
+        let list = f.args_backing().cloned().or_else(|| f.args_list.borrow().clone());
         if let Some(list) = list {
             if let Some(item) = list.borrow_mut().items.get_mut(index) {
                 *item = value.clone();
@@ -2970,9 +2984,9 @@ impl Vm {
 
     /// A `var/const` of the type, read by a static initializer that has no `src`.
     pub(crate) fn context_const(&mut self, f: &Frame, name: &str) -> RtResult<Option<Value>> {
-        let (Value::Null, Some(ty)) = (&f.src, f.ctx_ty) else { return Ok(None) };
+        let (Value::Null, Some(ty)) = (&f.src, f.ctx_ty()) else { return Ok(None) };
         let sym = self.intern(name);
-        if f.has_local(sym) || f.statics.contains_key(&sym) { return Ok(None); }
+        if f.has_local(sym) || f.has_static(sym) { return Ok(None); }
         if !self.is_type_const(ty, name) {
             return Ok(None);
         }
@@ -2999,10 +3013,10 @@ impl Vm {
     }
 
     pub(crate) fn ident_place_read_sym(&mut self, f: &Frame, sym: Sym, name: &'static str) -> RtResult<Place> {
-        if let Some(k) = f.statics.get(&sym) {
-            return Ok(Place::ProcStatic(*k));
+        if let Some(k) = f.get_static(sym) {
+            return Ok(Place::ProcStatic(k));
         }
-        if let (Value::Null, Some(t)) = (&f.src, f.ctx_ty) {
+        if let (Value::Null, Some(t)) = (&f.src, f.ctx_ty()) {
             if !f.has_local(sym) {
                 if let Some(owner) = self.static_owner_sym(t, sym) {
                     return Ok(Place::Static(owner, sym));
@@ -3012,7 +3026,7 @@ impl Vm {
         if let Some(slot) = f.slot_of(sym) {
             return Ok(Place::LocalSlot(slot, sym));
         }
-        if f.locals.contains_key(&sym) {
+        if f.get_local(sym).is_some() {
             return Ok(Place::Local(sym));
         }
         match sym {
@@ -3043,10 +3057,10 @@ impl Vm {
     /// Direct read counterpart to [`ident_place_read_sym`] for `Op::LoadIdent`,
     /// avoiding a duplicate var-store lookup when reading a `src` instance var.
     pub(crate) fn ident_read_sym(&mut self, f: &Frame, sym: Sym, name: &'static str) -> RtResult<Value> {
-        if let Some(k) = f.statics.get(&sym) {
-            return self.read(f, &Place::ProcStatic(*k));
+        if let Some(k) = f.get_static(sym) {
+            return self.read(f, &Place::ProcStatic(k));
         }
-        if let (Value::Null, Some(t)) = (&f.src, f.ctx_ty) {
+        if let (Value::Null, Some(t)) = (&f.src, f.ctx_ty()) {
             if !f.has_local(sym) {
                 if let Some(owner) = self.static_owner_sym(t, sym) {
                     return self.get_static_sym(owner, sym);
@@ -3056,7 +3070,7 @@ impl Vm {
         if let Some(slot) = f.slot_of(sym) {
             return Ok(self.live(f.slot_locals[slot as usize].clone()));
         }
-        if let Some(v) = f.locals.get(&sym) {
+        if let Some(v) = f.get_local(sym) {
             return Ok(self.live(v.clone()));
         }
         match sym {
@@ -3147,7 +3161,7 @@ impl Vm {
 
     pub(crate) fn vars_src_index_get(&mut self, f: &Frame, idx: &Value) -> RtResult<Value> {
         if !f.has_local(sym::VARS)
-            && !f.statics.contains_key(&sym::VARS)
+            && !f.has_static(sym::VARS)
             && !self.global_before_subtype_field(f, sym::VARS)
         {
             if let Value::Ref(_) = f.src {
@@ -3161,7 +3175,7 @@ impl Vm {
 
     pub(crate) fn vars_src_index_set(&mut self, f: &mut Frame, idx: Value, v: Value) -> RtResult<()> {
         if !f.has_local(sym::VARS)
-            && !f.statics.contains_key(&sym::VARS)
+            && !f.has_static(sym::VARS)
             && !self.global_before_subtype_field(f, sym::VARS)
         {
             if let Value::Ref(_) = f.src {
@@ -3182,8 +3196,11 @@ impl Vm {
     pub(super) fn global_before_subtype_field(&self, f: &Frame, name: Sym) -> bool {
         let Some((owner, _, _)) = f.proc else { return false };
         let root = self.tree.root().index();
-        if owner == root || !self.global_decl_names.contains(&name) {
+        if !self.global_decl_names.contains(&name) {
             return false;
+        }
+        if owner == root {
+            return true;
         }
         let name_str = self.sym_str(name);
         let mut cur = Some(owner);

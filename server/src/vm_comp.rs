@@ -89,6 +89,8 @@ struct CompProc<'a> {
     syms: Vec<(Sym, &'static str)>,
     field_ics: Vec<FieldIC>,
     call_ics: Vec<CallIC>,
+    unscoped_call_ics: Vec<UnscopedCallIC>,
+    global_call_ics: Vec<GlobalCallIC>,
     static_vars: Vec<StaticVarSpec>,
     static_members: Vec<StaticMemberSpec>,
     member_safes: Vec<MemberSafeSpec>,
@@ -117,6 +119,7 @@ struct BlockCtx {
     bound_statics: HashMap<Sym, usize>,
     lexical_types: HashMap<Sym, Option<NodeIndex>>,
     ambiguous: HashSet<Sym>,
+    numeric_range_vars: HashSet<Sym>,
     loops: Vec<LoopScope>,
     labels: Vec<LabelTarget>,
     patches: Vec<(usize, PatchKind)>,
@@ -142,6 +145,7 @@ impl BlockCtx {
             bound_statics: HashMap::default(),
             lexical_types,
             ambiguous: HashSet::default(),
+            numeric_range_vars: HashSet::default(),
             loops: Vec::new(),
             labels: Vec::new(),
             patches: Vec::new(),
@@ -220,6 +224,8 @@ impl<'a> CompProc<'a> {
             syms: Vec::new(),
             field_ics: Vec::new(),
             call_ics: Vec::new(),
+            unscoped_call_ics: Vec::new(),
+            global_call_ics: Vec::new(),
             static_vars: Vec::new(),
             static_members: Vec::new(),
             member_safes: Vec::new(),
@@ -493,6 +499,20 @@ impl<'a> CompProc<'a> {
         idx
     }
 
+    fn add_unscoped_call_ic(&mut self, name: &str) -> u32 {
+        let sym = self.vm.intern(name);
+        let idx = self.unscoped_call_ics.len() as u32;
+        self.unscoped_call_ics.push(UnscopedCallIC::new(sym, intern_static_str(name)));
+        idx
+    }
+
+    fn add_global_call_ic(&mut self, name: &str) -> u32 {
+        let sym = self.vm.intern(name);
+        let idx = self.global_call_ics.len() as u32;
+        self.global_call_ics.push(GlobalCallIC::new(sym, intern_static_str(name)));
+        idx
+    }
+
     fn add_template(&mut self, lead: &Ident2, parts: &'static [(Option<Expression>, Box<str>)]) -> Rc<Template> {
         if crate::compiled_cache::ast_pruning_enabled() {
             return Rc::new(Template::new(lead, parts.iter().map(|(_, tail)| tail.as_ref())));
@@ -508,8 +528,11 @@ impl<'a> CompProc<'a> {
 
     fn global_before_subtype_field(&self, sym: Sym) -> bool {
         let root = self.vm.tree.root().index();
-        if self.owner_ty == root || !self.vm.global_decl_names.contains(&sym) {
+        if !self.vm.global_decl_names.contains(&sym) {
             return false;
+        }
+        if self.owner_ty == root {
+            return true;
         }
         let name_str = self.vm.sym_str(sym);
         let mut cur = Some(self.owner_ty);
@@ -891,7 +914,19 @@ impl<'a> CompProc<'a> {
                     try_depth: bctx.try_depth,
                 });
                 if let Some(init) = init {
-                    self.compile_sub_stmt(bctx, init, has_goto, loc)?;
+                    match &**init {
+                        Statement::Var(v) => {
+                            self.emit_var_inner(bctx, v, has_goto, true)?;
+                            bctx.emit(Op::StmtEnd);
+                        }
+                        Statement::Vars(vs) => {
+                            for v in vs {
+                                self.emit_var_inner(bctx, v, has_goto, true)?;
+                            }
+                            bctx.emit(Op::StmtEnd);
+                        }
+                        _ => self.compile_sub_stmt(bctx, init, has_goto, loc)?,
+                    }
                 }
                 let test_pc = bctx.code.len();
                 let jf = if let Some(t) = test {
@@ -1224,6 +1259,7 @@ impl<'a> CompProc<'a> {
                 let saved = bctx.bound_locals.clone();
                 let saved_statics = bctx.bound_statics.clone();
                 let saved_types = bctx.lexical_types.clone();
+                let saved_range_vars = bctx.numeric_range_vars.clone();
                 self.emit_expr(bctx, &fr.start)?;
                 self.emit_expr(bctx, &fr.end)?;
                 match &fr.step {
@@ -1252,6 +1288,11 @@ impl<'a> CompProc<'a> {
                 } else {
                     None
                 };
+                if !has_goto && !block_mutates_ident(&fr.block, fr.name.as_str()) {
+                    bctx.numeric_range_vars.insert(sym);
+                } else {
+                    bctx.numeric_range_vars.remove(&sym);
+                }
                 let loop_idx = bctx.loops.len();
                 let next_pc = bctx.code.len();
                 let j_done = bctx.emit(Op::RangeNext(0));
@@ -1283,6 +1324,7 @@ impl<'a> CompProc<'a> {
                 bctx.bound_locals = saved;
                 bctx.bound_statics = saved_statics;
                 bctx.lexical_types = saved_types;
+                bctx.numeric_range_vars = saved_range_vars;
             }
             Statement::Switch { input, cases, default } => {
                 self.emit_switch(bctx, input, cases, default.as_ref())?;
@@ -1481,6 +1523,10 @@ impl<'a> CompProc<'a> {
     }
 
     fn emit_var(&mut self, bctx: &mut BlockCtx, v: &'static VarStatement, has_goto: bool) -> CResult<()> {
+        self.emit_var_inner(bctx, v, has_goto, false)
+    }
+
+    fn emit_var_inner(&mut self, bctx: &mut BlockCtx, v: &'static VarStatement, has_goto: bool, predeclare: bool) -> CResult<()> {
         let sym = self.vm.intern(v.name.as_str());
         let decl_ty = self.resolve_tree_path(&v.var_type.type_path);
         if v.var_type.flags.is_static() {
@@ -1498,6 +1544,18 @@ impl<'a> CompProc<'a> {
             return Ok(());
         }
         let (slot, _) = self.alloc_lexical_slot(bctx, v.name.as_str(), decl_ty)?;
+        let predecl_now = predeclare
+            && v.value.as_ref().is_some_and(|e| expr_mentions_ident(e, v.name.as_str()));
+        if predecl_now {
+            bctx.emit(Op::LoadNull);
+            bctx.emit(Op::InitSlot(slot));
+            if has_goto {
+                bctx.ambiguous.insert(sym);
+            } else {
+                bctx.bound_locals.insert(sym, slot);
+            }
+            bctx.lexical_types.insert(sym, decl_ty);
+        }
         if let Some(e) = &v.value {
             if expr_uses_implied(e) {
                 if !self.try_emit_simple_implied(bctx, e, decl_ty)? {
@@ -1511,13 +1569,18 @@ impl<'a> CompProc<'a> {
         } else {
             bctx.emit(Op::LoadNull);
         }
-        bctx.emit(Op::InitSlot(slot));
-        if has_goto {
-            bctx.ambiguous.insert(sym);
+        if predecl_now {
+            bctx.emit(Op::StoreSlot(slot));
         } else {
-            bctx.bound_locals.insert(sym, slot);
+            bctx.emit(Op::InitSlot(slot));
+            if has_goto {
+                bctx.ambiguous.insert(sym);
+            } else {
+                bctx.bound_locals.insert(sym, slot);
+            }
+            bctx.lexical_types.insert(sym, decl_ty);
         }
-        bctx.lexical_types.insert(sym, decl_ty);
+        bctx.numeric_range_vars.remove(&sym);
         Ok(())
     }
 
@@ -1839,7 +1902,7 @@ impl<'a> CompProc<'a> {
                 bctx.emit(Op::LShift);
                 Ok(())
             }
-            BinaryOp::RShift if has_savefile_source_shape(lhs) => {
+            BinaryOp::RShift if has_savefile_source_shape(lhs) && !is_provably_numeric_range_ident(bctx, self.vm, lhs) => {
                 let Expression::Base { term, follow } = lhs else { unreachable!() };
                 if let Some((last, prefix)) = follow.split_last() {
                     if let Follow::Index(_, idx) = &last.elem {
@@ -3185,8 +3248,8 @@ impl<'a> CompProc<'a> {
                 bctx.emit(Op::CallBuiltinSlice(pack_u24_u8(si, args.len() as u8)));
                 return Ok(());
             }
-            let si = self.intern_sym(name);
-            bctx.emit(Op::CallGlobalPos(pack_u24_u8(si, args.len() as u8)));
+            let ic = self.add_global_call_ic(name);
+            bctx.emit(Op::CallGlobalPos(pack_u24_u8(ic, args.len() as u8)));
             return Ok(());
         }
         let idx = self.emit_named_args(bctx, name, args)?;
@@ -3217,8 +3280,17 @@ impl<'a> CompProc<'a> {
             }
             ("initial", 1) => {
                 let mut arg = &args[0];
-                while let Some(Term::Expr(inner)) = arg.as_term() {
-                    arg = inner;
+                loop {
+                    match arg.as_term() {
+                        Some(Term::Expr(inner)) => arg = inner,
+                        Some(Term::Call(n, inner)) if n == "arglist" && inner.len() == 1 => {
+                            arg = match inner[0].as_term() {
+                                Some(Term::List(items)) if items.len() == 1 => &items[0],
+                                _ => &inner[0],
+                            };
+                        }
+                        _ => break,
+                    }
                 }
                 if let Expression::Base { term, follow } = arg {
                     if let Some((last, prefix)) = follow.split_last() {
@@ -3360,8 +3432,8 @@ impl<'a> CompProc<'a> {
                 bctx.emit(Op::CallBuiltinSlice(pack_u24_u8(si, args.len() as u8)));
                 return Ok(());
             }
-            let si = self.intern_sym(name);
-            bctx.emit(Op::CallUnscopedPos(pack_u24_u8(si, args.len() as u8)));
+            let ic = self.add_unscoped_call_ic(name);
+            bctx.emit(Op::CallUnscopedPos(pack_u24_u8(ic, args.len() as u8)));
             return Ok(());
         }
         let idx = self.emit_named_args(bctx, name, args)?;
@@ -3447,6 +3519,219 @@ fn has_savefile_source_shape(e: &Expression) -> bool {
     let Expression::Base { term, follow } = e else { return false };
     matches!(term.elem, Term::Ident(_) | Term::GlobalIdent(_))
         && follow.iter().all(|f| matches!(f.elem, Follow::Field(..) | Follow::Index(..)))
+}
+
+fn is_provably_numeric_range_ident(bctx: &BlockCtx, vm: &Vm, e: &Expression) -> bool {
+    let Expression::Base { term, follow } = e else { return false };
+    if !follow.is_empty() {
+        return false;
+    }
+    let Term::Ident(name) = &term.elem else { return false };
+    let Some(sym) = vm.sym_opt(name.as_str()) else { return false };
+    bctx.numeric_range_vars.contains(&sym)
+        && !bctx.ambiguous.contains(&sym)
+        && !bctx.bound_statics.contains_key(&sym)
+}
+
+fn expr_mentions_ident(e: &Expression, target: &str) -> bool {
+    match e {
+        Expression::Base { term, follow } => {
+            term_mentions_ident(&term.elem, target)
+                || follow.iter().any(|f| match &f.elem {
+                    Follow::Index(_, idx) => expr_mentions_ident(idx, target),
+                    Follow::Call(_, _, args) => args.iter().any(|a| expr_mentions_ident(a, target)),
+                    _ => false,
+                })
+        }
+        Expression::BinaryOp { lhs, rhs, .. } | Expression::AssignOp { lhs, rhs, .. } => {
+            expr_mentions_ident(lhs, target) || expr_mentions_ident(rhs, target)
+        }
+        Expression::TernaryOp { cond, if_, else_ } => {
+            expr_mentions_ident(cond, target)
+                || expr_mentions_ident(if_, target)
+                || expr_mentions_ident(else_, target)
+        }
+    }
+}
+
+fn term_mentions_ident(t: &Term, target: &str) -> bool {
+    match t {
+        Term::Ident(name) => name.as_str() == target,
+        Term::Expr(inner) => expr_mentions_ident(inner, target),
+        Term::Call(_, args) | Term::GlobalCall(_, args) | Term::SelfCall(args)
+        | Term::ParentCall(args) | Term::List(args) => args.iter().any(|a| expr_mentions_ident(a, target)),
+        Term::InterpString(_, parts) => parts.iter().any(|(e, _)| e.as_ref().is_some_and(|x| expr_mentions_ident(x, target))),
+        Term::NewImplicit { args } | Term::NewMiniExpr { args, .. } => {
+            args.as_ref().is_some_and(|a| a.iter().any(|x| expr_mentions_ident(x, target)))
+        }
+        Term::NewPrefab { prefab, args } => {
+            args.as_ref().is_some_and(|a| a.iter().any(|x| expr_mentions_ident(x, target)))
+                || prefab.vars.iter().any(|(_, e)| expr_mentions_ident(e, target))
+        }
+        Term::Locate { args, in_list } | Term::Input { args, in_list, .. } => {
+            args.iter().any(|x| expr_mentions_ident(x, target))
+                || in_list.as_ref().is_some_and(|e| expr_mentions_ident(e, target))
+        }
+        Term::Pick(choices) => choices.iter().any(|(w, e)| {
+            w.as_ref().is_some_and(|x| expr_mentions_ident(x, target)) || expr_mentions_ident(e, target)
+        }),
+        Term::DynamicCall(a, b) => {
+            a.iter().any(|x| expr_mentions_ident(x, target)) || b.iter().any(|x| expr_mentions_ident(x, target))
+        }
+        Term::ExternalCall { library, function, args } => {
+            library.as_deref().is_some_and(|x| expr_mentions_ident(x, target))
+                || expr_mentions_ident(function, target)
+                || args.iter().any(|x| expr_mentions_ident(x, target))
+        }
+        _ => false,
+    }
+}
+
+fn block_mutates_ident(block: &[Spanned<Statement>], target: &str) -> bool {
+    block.iter().any(|s| stmt_mutates_ident(&s.elem, target))
+}
+
+fn stmt_mutates_ident(stmt: &Statement, target: &str) -> bool {
+    match stmt {
+        Statement::Expr(e) | Statement::Throw(e) | Statement::Del(e) => expr_mutates_ident(e, target),
+        Statement::Return(e) | Statement::Crash(e) => e.as_ref().is_some_and(|x| expr_mutates_ident(x, target)),
+        Statement::Var(v) => v.name.as_str() == target || v.value.as_ref().is_some_and(|x| expr_mutates_ident(x, target)),
+        Statement::Vars(vs) => vs.iter().any(|v| v.name.as_str() == target || v.value.as_ref().is_some_and(|x| expr_mutates_ident(x, target))),
+        Statement::If { arms, else_arm } => {
+            arms.iter().any(|(c, b)| expr_mutates_ident(&c.elem, target) || block_mutates_ident(b, target))
+                || else_arm.as_ref().is_some_and(|b| block_mutates_ident(b, target))
+        }
+        Statement::While { condition, block } => expr_mutates_ident(condition, target) || block_mutates_ident(block, target),
+        Statement::DoWhile { block, condition } => block_mutates_ident(block, target) || expr_mutates_ident(&condition.elem, target),
+        Statement::ForInfinite { block } | Statement::Block(block) | Statement::Label { block, .. } => block_mutates_ident(block, target),
+        Statement::ForLoop { init, test, inc, block } => {
+            init.as_deref().is_some_and(|s| stmt_mutates_ident(s, target))
+                || test.as_deref().is_some_and(|e| expr_mutates_ident(e, target))
+                || inc.as_deref().is_some_and(|s| stmt_mutates_ident(s, target))
+                || block_mutates_ident(block, target)
+        }
+        Statement::ForList(fl) => {
+            fl.name.as_str() == target
+                || fl.in_list.as_ref().is_some_and(|e| expr_mutates_ident(e, target))
+                || block_mutates_ident(&fl.block, target)
+        }
+        Statement::ForKeyValue(kv) => {
+            kv.key.as_str() == target
+                || kv.value.as_str() == target
+                || kv.in_list.as_ref().is_some_and(|e| expr_mutates_ident(e, target))
+                || block_mutates_ident(&kv.block, target)
+        }
+        Statement::ForRange(fr) => {
+            fr.name.as_str() == target
+                || expr_mutates_ident(&fr.start, target)
+                || expr_mutates_ident(&fr.end, target)
+                || fr.step.as_ref().is_some_and(|e| expr_mutates_ident(e, target))
+                || block_mutates_ident(&fr.block, target)
+        }
+        Statement::Switch { input, cases, default } => {
+            expr_mutates_ident(input, target)
+                || cases.iter().any(|(cl, b)| {
+                    cl.elem.iter().any(|c| match c {
+                        Case::Exact(e) => expr_mutates_ident(e, target),
+                        Case::Range(a, b) => expr_mutates_ident(a, target) || expr_mutates_ident(b, target),
+                    }) || block_mutates_ident(b, target)
+                })
+                || default.as_ref().is_some_and(|b| block_mutates_ident(b, target))
+        }
+        Statement::TryCatch { try_block, catch_params, catch_block } => {
+            block_mutates_ident(try_block, target)
+                || catch_params.iter().any(|p| p.last().is_some_and(|n| n.as_str() == target))
+                || block_mutates_ident(catch_block, target)
+        }
+        Statement::Spawn { delay, block } => {
+            delay.as_ref().is_some_and(|e| expr_mutates_ident(e, target)) || block_mutates_ident(block, target)
+        }
+        _ => false,
+    }
+}
+
+fn is_plain_ident_expr(e: &Expression, target: &str) -> bool {
+    match e {
+        Expression::Base { term, follow } if follow.is_empty() => match &term.elem {
+            Term::Ident(name) => name.as_str() == target,
+            Term::Expr(inner) => is_plain_ident_expr(inner, target),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn expr_mutates_ident(e: &Expression, target: &str) -> bool {
+    match e {
+        Expression::AssignOp { lhs, rhs, .. } => {
+            is_plain_ident_expr(lhs, target) || expr_mutates_ident(lhs, target) || expr_mutates_ident(rhs, target)
+        }
+        Expression::BinaryOp { op, lhs, rhs } => {
+            if matches!(op, BinaryOp::RShift) && is_plain_ident_expr(rhs, target) {
+                return true;
+            }
+            expr_mutates_ident(lhs, target) || expr_mutates_ident(rhs, target)
+        }
+        Expression::TernaryOp { cond, if_, else_ } => {
+            expr_mutates_ident(cond, target) || expr_mutates_ident(if_, target) || expr_mutates_ident(else_, target)
+        }
+        Expression::Base { term, follow } => {
+            if matches!(&term.elem, Term::Ident(name) if name.as_str() == target) {
+                if let Some(first) = follow.first() {
+                    if matches!(
+                        first.elem,
+                        Follow::Unary(
+                            UnaryOp::PreIncr
+                                | UnaryOp::PostIncr
+                                | UnaryOp::PreDecr
+                                | UnaryOp::PostDecr
+                                | UnaryOp::Reference
+                        )
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            term_mutates_ident(&term.elem, target)
+                || follow.iter().any(|f| match &f.elem {
+                    Follow::Index(_, idx) => expr_mutates_ident(idx, target),
+                    Follow::Call(_, _, args) => args.iter().any(|a| expr_mutates_ident(a, target)),
+                    _ => false,
+                })
+        }
+    }
+}
+
+fn term_mutates_ident(t: &Term, target: &str) -> bool {
+    match t {
+        Term::Expr(inner) => expr_mutates_ident(inner, target),
+        Term::Call(_, args) | Term::GlobalCall(_, args) | Term::SelfCall(args)
+        | Term::ParentCall(args) | Term::List(args) => args.iter().any(|a| expr_mutates_ident(a, target)),
+        Term::InterpString(_, parts) => parts.iter().any(|(e, _)| e.as_ref().is_some_and(|x| expr_mutates_ident(x, target))),
+        Term::NewImplicit { args } | Term::NewMiniExpr { args, .. } => {
+            args.as_ref().is_some_and(|a| a.iter().any(|x| expr_mutates_ident(x, target)))
+        }
+        Term::NewPrefab { prefab, args } => {
+            args.as_ref().is_some_and(|a| a.iter().any(|x| expr_mutates_ident(x, target)))
+                || prefab.vars.iter().any(|(_, e)| expr_mutates_ident(e, target))
+        }
+        Term::Locate { args, in_list } | Term::Input { args, in_list, .. } => {
+            args.iter().any(|x| expr_mutates_ident(x, target))
+                || in_list.as_ref().is_some_and(|e| expr_mutates_ident(e, target))
+        }
+        Term::Pick(choices) => choices.iter().any(|(w, e)| {
+            w.as_ref().is_some_and(|x| expr_mutates_ident(x, target)) || expr_mutates_ident(e, target)
+        }),
+        Term::DynamicCall(a, b) => {
+            a.iter().any(|x| expr_mutates_ident(x, target)) || b.iter().any(|x| expr_mutates_ident(x, target))
+        }
+        Term::ExternalCall { library, function, args } => {
+            library.as_deref().is_some_and(|x| expr_mutates_ident(x, target))
+                || expr_mutates_ident(function, target)
+                || args.iter().any(|x| expr_mutates_ident(x, target))
+        }
+        _ => false,
+    }
 }
 
 fn unary_incr_delta(u: UnaryOp) -> Option<i8> {
@@ -3570,6 +3855,21 @@ fn try_native_op(name: &str, argc: usize) -> Option<NativeOp> {
         ("sin", 1) => Some(NativeOp::Sin),
         ("cos", 1) => Some(NativeOp::Cos),
         ("sqrt", 1) => Some(NativeOp::Sqrt),
+        ("jointext", 1..=4) => Some(NativeOp::JoinText),
+        ("replacetext", 2..=5) => Some(NativeOp::ReplaceText),
+        ("replacetextEx", 2..=5) => Some(NativeOp::ReplaceTextEx),
+        ("splittext", 1..=5) => Some(NativeOp::SplitText),
+        ("get_dist", 2) => Some(NativeOp::GetDist),
+        ("get_dir", 2) => Some(NativeOp::GetDir),
+        ("sign", 1) => Some(NativeOp::Sign),
+        ("lerp", 3) => Some(NativeOp::Lerp),
+        ("trunc", 1) => Some(NativeOp::Trunc),
+        ("fract", 1) => Some(NativeOp::Fract),
+        ("tan", 1) => Some(NativeOp::Tan),
+        ("arctan", 1 | 2) => Some(NativeOp::ArcTan),
+        ("log", 1 | 2) => Some(NativeOp::Log),
+        ("isinf", 1) => Some(NativeOp::IsInf),
+        ("isnan", 1) => Some(NativeOp::IsNan),
         _ => None,
     }
 }
@@ -3734,9 +4034,11 @@ fn try_fold_const(expr: &Expression) -> Option<FoldVal> {
                         _ => None,
                     },
                     BinaryOp::Mod => match (lv, rv) {
-                        (FoldVal::Num(a), FoldVal::Num(b)) if a.is_finite() && b.is_finite() => {
+                        (FoldVal::Num(a), FoldVal::Num(b))
+                            if a.abs() < 2147483648.0 && b.abs() < 2147483648.0 =>
+                        {
                             let (ia, ib) = (a as i64, b as i64);
-                            if ib != 0 && !(ia == i64::MIN && ib == -1) {
+                            if ib != 0 {
                                 Some(FoldVal::Num((ia % ib) as f32))
                             } else {
                                 None
@@ -4266,6 +4568,8 @@ fn compile_proc(
         parent_entry: Default::default(),
         field_ics: IcTable::new(comp.field_ics),
         call_ics: IcTable::new(comp.call_ics),
+        unscoped_call_ics: IcTable::new(comp.unscoped_call_ics),
+        global_call_ics: IcTable::new(comp.global_call_ics),
         static_vars: comp.static_vars.into_boxed_slice(),
         static_members: comp.static_members.into_boxed_slice(),
         member_safes: comp.member_safes.into_boxed_slice(),
@@ -5701,5 +6005,591 @@ var/global/G_HOT = 42
             .resolve_path_value(colon_path)
             .expect_err("resolve_path_value must reject leading-colon override path");
         assert!(err.msg.contains("unknown type"), "{err:?}");
+    }
+
+    fn vm_for_mode(code: &str, use_vm: bool, verify_gc: bool) -> Vm {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("test.dme");
+        let sav = dir.path().join("test.sav").to_string_lossy().replace('\\', "/");
+        let rendered = code.replace("__TMP_SAV__", &sav);
+        std::fs::write(&dme, rendered).unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.vm_enabled = use_vm;
+        if verify_gc {
+            vm.gc_verify_override = Some((1, true));
+        }
+        vm.boot(&[]).unwrap();
+        vm
+    }
+
+    fn run_all_tiers<F: Fn(&mut Vm, &'static str)>(code: &str, verify_gc: bool, check: F) {
+        // 1. AST interpreter
+        {
+            let mut vm = vm_for_mode(code, false, verify_gc);
+            check(&mut vm, "ast");
+        }
+        // 2. Bytecode VM (with JIT disabled when built with --features jit)
+        {
+            #[cfg(feature = "jit")]
+            let mut vm = with_jit_override(false, 64, || vm_for_mode(code, true, verify_gc));
+            #[cfg(not(feature = "jit"))]
+            let mut vm = vm_for_mode(code, true, verify_gc);
+            check(&mut vm, "vm");
+        }
+        // 3. Cranelift JIT at threshold=1
+        #[cfg(feature = "jit")]
+        {
+            with_jit_override(true, 1, || {
+                let mut vm = vm_for_mode(code, true, verify_gc);
+                check(&mut vm, "jit");
+            });
+        }
+    }
+
+    #[test]
+    fn wave2_d01_pure_leaf_short_circuit_stack_parity() {
+        let src = r#"
+var/global/OUT = ""
+
+/proc/leaf_add_and(a, b)
+    return 10 + (a && b)
+
+/proc/leaf_eq_and(a, b)
+    return 10 == (a && b)
+
+/proc/leaf_add_or(a, b)
+    return 10 + (a || b)
+
+/proc/leaf_eq_or(a, b)
+    return 10 == (a || b)
+
+/proc/leaf_combo(a, b, c, d)
+    return (a && b) + (c || d)
+
+/world/New()
+    OUT = "[leaf_add_and(1, 5)]|[leaf_add_and(0, 5)]|[leaf_eq_and(1, 10)]|[leaf_eq_and(0, 10)]|[leaf_add_or(0, 7)]|[leaf_add_or(3, 7)]|[leaf_eq_or(0, 10)]|[leaf_eq_or(10, 2)]|[leaf_combo(1, 4, 0, 6)]|[leaf_combo(0, 4, 9, 6)]"
+"#;
+        run_all_tiers(src, false, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "15|10|1|0|17|13|1|1|10|9",
+                "tier={tier}"
+            );
+            if tier == "vm" {
+                let cp = compile_global(vm, "leaf_add_and");
+                assert!(cp.pure_leaf, "leaf_add_and should use pure_leaf fast path");
+            }
+        });
+    }
+
+    #[test]
+    fn wave2_d05_int_mod_overflow_and_special_floats() {
+        let src = r#"
+var/global/OUT = ""
+
+/proc/do_mod(a, b)
+    return a % b
+
+/proc/mod_zero_caught(a)
+    try
+        return do_mod(a, 0)
+    catch(var/exception/e)
+        return "err"
+
+/world/New()
+    var/inf = 1.#INF
+    var/ninf = -1.#INF
+    var/nan = 1.#IND
+    var/r1 = do_mod(-1e20, -1)
+    var/r2 = do_mod(ninf, -1)
+    var/r3 = do_mod(inf, ninf)
+    var/r4 = do_mod(1, nan)
+    var/r5 = do_mod(nan, nan)
+    var/r6 = do_mod(nan, 3)
+    var/r7 = do_mod(inf, 2)
+    var/r8 = do_mod(ninf, 2)
+    var/r9 = do_mod(3e9, 100)
+    var/r10 = mod_zero_caught(5)
+    OUT = "[r1]|[r2]|[r3]|[r4]|[r5]|[r6]|[r7]|[r8]|[r9]|[r10]"
+"#;
+        run_all_tiers(src, false, |vm, tier| {
+            // Exact BYOND 516.1689 results (verified via i32-clamped safe i64 mod, zero Rust panics):
+            // -2147483647 % -1 == 0, 2147483647 % -2147483647 == 0, 1 % -2147483648 == 1,
+            // -2147483648 % -2147483648 == 0, -2147483648 % 3 == -2, 2147483647 % 2 == 1,
+            // -2147483647 % 2 == -1, 2147483647 % 100 == 47
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "0|0|0|1|0|-2|1|-1|47|err",
+                "tier={tier}"
+            );
+        });
+    }
+
+    #[test]
+    fn wave2_b01_stack_overflow_aborts_fiber_cleanly() {
+        // Run with a 16 MiB OS stack (matching standby.rs) so unoptimized `dev-fast` builds
+        // reach `MAX_DEPTH = 400` in AST mode without tripping the default 2 MiB test thread stack.
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let src = r#"
+var/global/CAUGHT = 0
+var/global/AFTER_LOOP = 0
+var/global/RESUMED = 0
+
+/proc/rec_inf()
+    while(1)
+        rec_inf()
+
+/proc/rec_plain()
+    return rec_plain() + 1
+
+/world/New()
+    try
+        rec_plain()
+    catch(var/exception/e)
+        CAUGHT = 1
+    RESUMED = 1
+    spawn(0)
+        rec_inf()
+        AFTER_LOOP = 1
+"#;
+                for use_vm in [false, true] {
+                    let mut vm = vm_for_mode(src, use_vm, false);
+                    assert_eq!(get_global_str(&mut vm, "CAUGHT"), "1", "use_vm={use_vm}");
+                    assert_eq!(get_global_str(&mut vm, "RESUMED"), "1", "use_vm={use_vm}");
+                    // Stepping the scheduler must abort the overflowing `while(1) rec_inf()` fiber cleanly
+                    // without hanging or reaching `AFTER_LOOP = 1`.
+                    let start = std::time::Instant::now();
+                    vm.run_scheduler();
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(5),
+                        "stack overflow fiber must abort promptly (use_vm={use_vm})"
+                    );
+                    assert_eq!(get_global_str(&mut vm, "AFTER_LOOP"), "0", "use_vm={use_vm}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn wave2_d02_d03_d04_d09_d11_d15_and_perf11_unified_semantics() {
+        let src = r#"
+var/global/OUT = ""
+
+/proc/range_sum(s, e, st)
+    var/acc = 0
+    for(var/i = s to e step st)
+        acc += i
+    return acc
+
+/proc/range_err(s, e, st)
+    try
+        return range_sum(s, e, st)
+    catch(var/exception/ex)
+        return "err"
+
+/proc/cmp_nan(x, y)
+    var/a = (x < y) ? 1 : 0
+    var/b = (x <= y) ? 1 : 0
+    var/c = (x > y) ? 1 : 0
+    var/d = (x >= y) ? 1 : 0
+    return a * 8 + b * 4 + c * 2 + d
+
+/proc/sw_range(v)
+    switch(v)
+        if(-5 to 5)
+            return "hit"
+        else
+            return "miss"
+
+/proc/fmod_op(a, b)
+    return a %% b
+
+/proc/pow_op(a, b)
+    return a ** b
+
+/proc/sqrt_op(x)
+    return sqrt(x)
+
+/proc/shift_ops(a, n)
+    return (a << n) + (a >> n)
+
+/proc/math_builtins_check(x, y)
+    var/s1 = sign(x)
+    var/s2 = sign(y)
+    var/l = lerp(10, 20, 0.25)
+    var/t = trunc(-3.9)
+    var/f1 = fract(3.25)
+    var/f2 = fract(1.#INF)
+    var/f3 = fract(-1.#INF)
+    var/ii = isinf(1.#INF)
+    var/in1 = isnan(1.#IND)
+    return s1 + s2 + l + t + f1 + f2 + f3 + ii + in1
+
+/world/New()
+    var/nan = 1.#IND
+    // Warm up JIT procs first so error paths test JIT bailouts too.
+    for(var/w in 1 to 4)
+        range_sum(1, 3, 1)
+        cmp_nan(1, 2)
+        fmod_op(5, 2)
+        pow_op(2, 3)
+        sqrt_op(9)
+        shift_ops(16, 1)
+        math_builtins_check(5, -5)
+
+    // D-02: step == 0 -> 0 iters, non-Num -> error, NaN step -> cur >= end branch (terminates if cur < end)
+    var/r_step0 = range_sum(1, 5, 0)
+    var/r_null = range_err(null, 5, 1)
+    var/r_text = range_err(1, "5", 1)
+    var/r_nan = range_sum(1, 5, nan)
+
+    // D-03: NaN ordered comparisons always false (0)
+    var/c1 = cmp_nan(nan, 1)
+    var/c2 = cmp_nan(null, nan)
+    var/c3 = cmp_nan(nan, null)
+    var/c4 = cmp_nan(nan, nan)
+
+    // D-04: string range `in`
+    var/in_yes = ("b" in "a" to "c") ? 1 : 0
+    var/in_no = ("d" in "a" to "c") ? 1 : 0
+
+    // D-09: switch(null) must not match numeric range
+    var/sw_null = sw_range(null)
+    var/sw_zero = sw_range(0)
+
+    // D-11: %% 0, (-a)**frac, sqrt(-1) raise errors cleanly across AST/VM/JIT
+    var/e_fmod = "ok"
+    try
+        fmod_op(5, 0)
+    catch(var/exception/e)
+        e_fmod = "err"
+    var/e_fmod_neg0 = "ok"
+    try
+        fmod_op(5, -0.0)
+    catch(var/exception/e)
+        e_fmod_neg0 = "err"
+    var/e_pow = "ok"
+    try
+        pow_op(-2, 0.5)
+    catch(var/exception/e)
+        e_pow = "err"
+    var/ok_pow = pow_op(-2, 2)
+    var/e_sqrt = "ok"
+    try
+        sqrt_op(-1)
+    catch(var/exception/e)
+        e_sqrt = "err"
+
+    // D-15: shift counts >= 2^32 (f32 2^32 -> count 0, next_up 2^32+512=4294967808 -> saturates to 31, mod 32 for 33 -> 1)
+    var/sh1 = shift_ops(16, 4294967296)
+    var/sh2 = shift_ops(16, 33)
+    var/sh3 = shift_ops(16, 4294967808) + (1 << 4294967808)
+
+    // PERF-11: promoted builtins + JIT intrinsics
+    var/mb = math_builtins_check(nan, -7)
+    var/jt = jointext(list("a", "b", "c"), "-")
+    var/rt1 = replacetext("Hello hello", "hello", "X")
+    var/rt2 = replacetextEx("Hello hello", "hello", "X")
+    var/sp = jointext(splittext("x:y:z", ":"), ",")
+    var/lg = round(log(10, 100) + 0.001)
+    var/tn = round(tan(45) * 100 + 0.5)
+    var/at = round(arctan(1) + 0.5)
+
+    OUT = "[r_step0]|[r_null]|[r_text]|[r_nan]|[c1]|[c2]|[c3]|[c4]|[in_yes]|[in_no]|[sw_null]|[sw_zero]|[e_fmod]|[e_fmod_neg0]|[e_pow]|[ok_pow]|[e_sqrt]|[sh1]|[sh2]|[sh3]|[mb]|[jt]|[rt1]|[rt2]|[sp]|[lg]|[tn]|[at]"
+"#;
+        run_all_tiers(src, false, |vm, tier| {
+            // mb = sign(nan)=0 + sign(-7)=-1 + lerp=12.5 + trunc=-3 + fract(3.25)=0.25 + 0 + 0 + 1 + 1 = 10.75
+            // sh1 = (16 << 0) + (16 >> 0) = 32; sh2 = (16 << 1) + (16 >> 1) = 40; sh3 = (16 << 31)&0xFFFFFF + (16 >> 31) + (1 << 31)&0xFFFFFF = 0
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "0|err|err|0|0|0|0|0|1|0|miss|hit|err|err|err|4|err|32|40|0|10.75|a-b-c|X X|Hello X|x,y,z|2|100|45",
+                "tier={tier}"
+            );
+        });
+    }
+
+    #[test]
+    fn wave2_b03_b05_b11_b14_b02_and_handoffs() {
+        let src = r#"
+var/global/OUT = ""
+
+/datum/negable
+    var/v = 7
+    proc/operator-()
+        return -v
+
+/datum/named_proc
+    proc/foo()
+        return 1
+
+/datum/holder
+    var/x = 42
+    var/num_field = 10
+
+/obj/actor
+    bounds = "1,1 to 16,16"
+    alpha = 200
+    dir = NORTH
+    opacity = 0
+
+/proc/check_initial_arglist()
+    return initial(arglist(args))
+
+/proc/check_for_predecl()
+    var/i = 9
+    var/out = 0
+    for(var/i = i, i < 12, i++)
+        out += i
+    return out
+
+/world/New()
+    // B-03: 0-arg operator-() + strict text+non-text error + text+null
+    var/datum/negable/N = new
+    var/neg_val = -N
+    var/tnull = "hi" + null
+    var/tnum_err = "ok"
+    try
+        var/bad = "hi" + 1
+        tnum_err = "[bad]"
+    catch(var/exception/e)
+        tnum_err = "err"
+
+    // B-05: savefile indexing + compound assignment + unified invalid index write error
+    var/savefile/SF = new("__TMP_SAV__")
+    SF["k"] = 10
+    SF["k"] += 5
+    var/sf_v = SF["k"]
+    var/obj/actor/A = new
+    var/idx_err = "ok"
+    try
+        A.contents[1] = A
+    catch(var/exception/e)
+        idx_err = e.name
+
+    // B-11: ProcRef::name
+    var/pname = /datum/named_proc/proc/foo::name
+
+    // B-14 & B-02: initial(non_obj.var), initial(arglist(list(H.x))), initial(arglist(args)), for(var/i = i, ...)
+    var/non_obj = null
+    var/init_null = isnull(initial(non_obj.x)) ? 1 : 0
+    var/num_v = 5
+    var/init_num = isnull(initial(num_v.x)) ? 1 : 0
+    var/datum/holder/H = new
+    H.x = 99
+    var/init_al = "[initial(arglist(list(H.x)))],[check_initial_arglist(H.x)]"
+    var/predecl = check_for_predecl()
+
+    // Wave 1C handoffs: direct VM bounds/gender & locate(list_tag)
+    A.bounds = "2,3 to 18,19"
+    var/b_str = A.bounds
+    var/gender_err = "ok"
+    try
+        A.gender = "invalid_gender_xyz"
+    catch(var/exception/e)
+        gender_err = "err"
+    var/list/tagged = list(11, 22)
+    tagged.tag = "w2_tagged_list"
+    var/located_ok = (locate("w2_tagged_list") == tagged) ? 1 : 0
+
+    // Wave 1C+1B handoffs: D-07 dead proxies (savedir, vars, contents, overlays), D-08 alist dead key pruning, vector.size f64
+    var/list/p_vars = A.vars
+    var/list/p_contents = A.contents
+    var/list/p_overlays = A.overlays
+    var/list/p_dir = SF.dir
+    del(SF)
+    var/sf_dir_dead = isnull(p_dir) ? 1 : 0
+
+    // PERF-13: ALPHA, DIR, OPACITY fast paths & FieldCompound
+    A.alpha = 300
+    var/a_clamped = A.alpha
+    A.dir = 0
+    var/d_kept = A.dir
+    A.dir = EAST
+    var/d_east = A.dir
+    A.opacity = 1
+    A.opacity = 1
+    var/op_on = A.opacity
+    H.num_field += 5
+    H.num_field -= 3
+    H.num_field *= 2
+    var/fc_val = H.num_field
+
+    del(A)
+    var/proxies_dead = (isnull(p_vars) && isnull(p_contents) && isnull(p_overlays)) ? 1 : 0
+
+    // D-08: dead datum key pruning across assoc literal, bare literal, index, Add, +=, Copy
+    var/datum/holder/K1 = new
+    var/datum/holder/K2 = new
+    var/datum/holder/K3 = new
+    var/datum/holder/K4 = new
+    var/datum/holder/K5 = new
+    var/alist/AL = alist((K1) = "v1", K5)
+    AL[K2] = "v2"
+    AL.Add(K3)
+    AL += K4
+    var/alist/AL_COPY = AL.Copy()
+    del(K1)
+    del(K2)
+    del(K3)
+    del(K4)
+    del(K5)
+    var/al_len = AL.len
+    var/al_copy_len = AL_COPY.len
+
+    // vector(1,1).Normalize().size == 1
+    var/vector/V = vector(1, 1)
+    var/v_norm_size = V.Normalize().size
+
+    // PERF-09 & PERF-10: plain-list assoc & methods
+    var/list/PL = list("a" = 10, "b" = 20)
+    PL.Add("c")
+    PL["c"] = 30
+    var/pl_check = "[PL["a"]],[PL.Find("b")],[PL.Join("-")]"
+
+    OUT = "[neg_val]|[tnull]|[tnum_err]|[sf_v]|[idx_err]|[pname]|[init_null]|[init_num]|[init_al]|[predecl]|[b_str]|[gender_err]|[located_ok]|[sf_dir_dead]|[proxies_dead]|[a_clamped]|[d_kept]|[d_east]|[op_on]|[fc_val]|[al_len]|[al_copy_len]|[v_norm_size]|[pl_check]"
+"#;
+        run_all_tiers(src, true, |vm, tier| {
+            assert_eq!(
+                get_global_str(vm, "OUT"),
+                "-7|hi|err|15|cannot write to indexed value in this type of list|foo|1|1|42,/list|66|2,3 to 18,19|err|1|1|1|255|1|4|1|24|0|0|1|10,2,a-b-c",
+                "tier={tier}"
+            );
+        });
+    }
+
+    #[test]
+    fn wave2_finish_world_does_not_exit_process_on_builtin_or_parent_world_del() {
+        // 1. Default built-in /world/Del() (no user override)
+        let mut vm1 = vm_for_mode("/world/New()\n    return\n", true, false);
+        vm1.finish_world();
+
+        // 2. User-overridden /world/Del() calling ..()
+        let mut vm2 = vm_for_mode(
+            r#"
+var/global/DEL_RAN = 0
+/world/Del()
+    DEL_RAN = 1
+    ..()
+"#,
+            true,
+            false,
+        );
+        vm2.finish_world();
+        assert_eq!(get_global_str(&mut vm2, "DEL_RAN"), "1");
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn wave2_jit_rshift_frameless_globals_and_2way_pic() {
+        // Verify Value stays 16B and value_num_jit_layout discovers exact offsets.
+        assert_eq!(std::mem::size_of::<Value>(), 16);
+        assert_eq!(std::mem::size_of::<Option<Value>>(), 16);
+        assert!(
+            crate::value::value_num_jit_layout().is_some(),
+            "value_num_jit_layout() must succeed on 16-byte Value"
+        );
+
+        let src = r#"
+var/global/G_SCALE = 3
+var/global/G_MAYBE = null
+var/global/OUT = ""
+
+/datum/item
+    var/mass = 21
+    var/energy = 10
+
+/proc/jit_rshift_loop(n, shift_by = 1)
+    var/acc = 0
+    for(var/i = 1 to n)
+        acc += (i >> shift_by) + (n >> shift_by)
+    return acc
+
+/proc/jit_rshift_list(list/nums)
+    var/acc = 0
+    for(var/i = 1 to nums.len)
+        acc += nums[i] >> 2
+    return acc
+
+/proc/jit_rshift_sf(target)
+    var/x = 0
+    target >> x
+    return x
+
+/proc/jit_global_scan(list/items)
+    var/total = 0
+    for(var/datum/item/I in items)
+        total += (I.mass + I.energy) * G_SCALE
+    if(G_MAYBE)
+        total += G_MAYBE
+    return total
+
+/world/New()
+    // Build 2 distinct VarStore shapes:
+    // - shape A (i % 2 == 0): mass == 21 (default-elided -> own=[energy])
+    // - shape B (i % 2 == 1): mass == 25 (materialized -> own=[mass, energy])
+    var/list/items = list()
+    for(var/i = 1 to 20)
+        var/datum/item/I = new
+        if(i % 2 == 1)
+            I.mass = 25
+        else
+            I.mass = 21
+        I.energy = i
+        items += I
+
+    var/r_def = 0
+    var/r_exp = 0
+    var/r_lst = 0
+    var/r_scan = 0
+    var/list/nums = list(8, 16, 32, 64)
+    for(var/pass = 1 to 6)
+        r_def = jit_rshift_loop(10)
+        r_exp = jit_rshift_loop(10, 2)
+        r_lst = jit_rshift_list(nums)
+        r_scan = jit_global_scan(items)
+
+    // Mutate global from null -> num, then non-num (tests LoadGlobal bailout),
+    // and delete an item + overwrite field with null (tests 2-way PIC invalidation & bailout).
+    G_MAYBE = 100
+    var/r_scan2 = jit_global_scan(items)
+    var/datum/item/victim = items[1]
+    del(victim)
+    var/r_scan_del = jit_global_scan(items)
+    var/datum/item/second = items[2]
+    second.mass = null
+    var/r_scan_null = jit_global_scan(items)
+
+    // Savefile >> still executes exact savefile read (bails/skips JIT cleanly).
+    var/savefile/SF = new("__TMP_SAV__")
+    SF << 777
+    var/sf_out = jit_rshift_sf(SF)
+    del(SF)
+
+    OUT = "[r_def]|[r_exp]|[r_lst]|[r_scan]|[r_scan2]|[r_scan_del]|[r_scan_null]|[sf_out]"
+"#;
+        // Run with JIT OFF first as oracle, then JIT ON (threshold=1) + GC verify ON.
+        let expected = with_jit_override(false, 64, || {
+            let mut vm = vm_for_mode(src, true, true);
+            get_global_str(&mut vm, "OUT")
+        });
+        with_jit_override(true, 1, || {
+            let mut vm = vm_for_mode(src, true, true);
+            assert_eq!(get_global_str(&mut vm, "OUT"), expected);
+            for name in ["jit_rshift_loop", "jit_rshift_list", "jit_global_scan"] {
+                let cp = compile_global(&mut vm, name);
+                assert_eq!(
+                    cp.jit_state.get(),
+                    JIT_STATE_READY,
+                    "{name} must compile to Cranelift native code"
+                );
+            }
+            assert!(vm.vm_stats.jit_compiled >= 3, "jit_compiled={}", vm.vm_stats.jit_compiled);
+            assert!(vm.vm_stats.jit_calls >= 18, "jit_calls={}", vm.vm_stats.jit_calls);
+        });
     }
 }

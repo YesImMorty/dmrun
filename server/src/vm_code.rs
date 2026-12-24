@@ -46,6 +46,21 @@ pub enum NativeOp {
     Sin,
     Cos,
     Sqrt,
+    JoinText,
+    ReplaceText,
+    ReplaceTextEx,
+    SplitText,
+    GetDist,
+    GetDir,
+    Sign,
+    Lerp,
+    Trunc,
+    Fract,
+    Tan,
+    ArcTan,
+    Log,
+    IsInf,
+    IsNan,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +170,66 @@ impl CallIC {
     pub fn clear(&mut self) {
         self.entries = [CallICEntry::empty(); 4];
         self.next_slot = 0;
+    }
+}
+
+pub const UNSCOPED_IC_EMPTY: u32 = u32::MAX;
+pub const UNSCOPED_IC_NATIVE: u32 = u32::MAX - 1;
+
+#[derive(Clone, Copy, Debug)]
+pub struct UnscopedCallICEntry {
+    pub cached_ty: NodeIndex,
+    pub proc_id: u32,
+    pub is_global: bool,
+}
+
+impl UnscopedCallICEntry {
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            cached_ty: NodeIndex::end(),
+            proc_id: UNSCOPED_IC_EMPTY,
+            is_global: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UnscopedCallIC {
+    pub sym: Sym,
+    pub name: &'static str,
+    pub entries: [UnscopedCallICEntry; 2],
+    pub next_slot: u8,
+}
+
+impl UnscopedCallIC {
+    pub fn new(sym: Sym, name: &'static str) -> Self {
+        Self { sym, name, entries: [UnscopedCallICEntry::empty(); 2], next_slot: 0 }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries = [UnscopedCallICEntry::empty(); 2];
+        self.next_slot = 0;
+    }
+}
+
+pub const GLOBAL_IC_EMPTY: u32 = u32::MAX;
+pub const GLOBAL_IC_NATIVE: u32 = u32::MAX - 1;
+
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalCallIC {
+    pub sym: Sym,
+    pub name: &'static str,
+    pub proc_id: u32,
+}
+
+impl GlobalCallIC {
+    pub fn new(sym: Sym, name: &'static str) -> Self {
+        Self { sym, name, proc_id: GLOBAL_IC_EMPTY }
+    }
+
+    pub fn clear(&mut self) {
+        self.proc_id = GLOBAL_IC_EMPTY;
     }
 }
 
@@ -858,6 +933,8 @@ pub struct CProc {
     pub parent_entry: ParentEntryCell,
     pub field_ics: IcTable<FieldIC>,
     pub call_ics: IcTable<CallIC>,
+    pub unscoped_call_ics: IcTable<UnscopedCallIC>,
+    pub global_call_ics: IcTable<GlobalCallIC>,
     pub static_vars: Box<[StaticVarSpec]>,
     pub static_members: Box<[StaticMemberSpec]>,
     pub member_safes: Box<[MemberSafeSpec]>,
@@ -918,6 +995,20 @@ impl CProc {
                 }
             });
         }
+        for i in 0..self.unscoped_call_ics.len() {
+            self.unscoped_call_ics.update(i, |ic| {
+                if names.contains(ic.name) {
+                    ic.clear();
+                }
+            });
+        }
+        for i in 0..self.global_call_ics.len() {
+            self.global_call_ics.update(i, |ic| {
+                if names.contains(ic.name) {
+                    ic.clear();
+                }
+            });
+        }
     }
 
     pub fn default_blocks(&self) -> impl Iterator<Item = &CBlock> {
@@ -943,6 +1034,8 @@ impl CProc {
             + self.syms.len() * std::mem::size_of::<(Sym, &'static str)>()
             + self.field_ics.approx_bytes()
             + self.call_ics.approx_bytes()
+            + self.unscoped_call_ics.approx_bytes()
+            + self.global_call_ics.approx_bytes()
             + self.static_vars.len() * std::mem::size_of::<StaticVarSpec>()
             + self.static_members.len() * std::mem::size_of::<StaticMemberSpec>()
             + self.member_safes.len() * std::mem::size_of::<MemberSafeSpec>()

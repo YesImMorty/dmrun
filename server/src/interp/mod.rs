@@ -44,6 +44,11 @@ pub type RtResult<T> = Result<T, Box<RtError>>;
 pub struct RtError {
     /// Internal expression unwind, consumed by the owning frame before DM catch.
     pub(crate) deleted_src_return: bool,
+    /// Unrecoverable fiber abort (e.g. stack overflow): unwinds through non-catching
+    /// frames all the way to the fiber/task boundary without resuming callers.
+    pub(crate) abort_fiber: bool,
+    /// True once `runtime_error()` has already reported this error.
+    pub(crate) reported: bool,
     /// Prevents double-counting an error that already triggered rollback tracking.
     pub(crate) hot_reload_recorded: bool,
     pub msg: String,
@@ -60,7 +65,16 @@ pub fn err<T>(msg: impl Into<String>) -> RtResult<T> {
     Err(Box::new(RtError { msg: msg.into(), ..RtError::default() }))
 }
 
+pub(crate) fn err_stack_overflow<T>() -> RtResult<T> {
+    Err(Box::new(RtError {
+        abort_fiber: true,
+        msg: "Maximum recursion level reached".to_owned(),
+        ..RtError::default()
+    }))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 pub enum Kind {
     Datum,
     Atom,
@@ -340,10 +354,10 @@ pub(crate) const fn own_vals_cap(len: usize) -> usize {
 }
 
 pub(crate) struct OwnVars {
-    layout: Rc<VarLayout>,
+    pub(crate) layout: Rc<VarLayout>,
     // Thin pointer to `own_vals_cap(layout.keys.len())` slots of `Value`, of
     // which `0..layout.keys.len()` are initialized. Dangling when `len == 0`.
-    vals: *mut Value,
+    pub(crate) vals: *mut Value,
 }
 
 impl OwnVars {
@@ -387,6 +401,14 @@ impl OwnVars {
 
     pub(crate) fn layout(&self) -> &Rc<VarLayout> {
         &self.layout
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn layout_raw_word(&self) -> usize {
+        // SAFETY: `Rc<VarLayout>` is a single pointer-sized thin handle (`NonNull<RcBox<VarLayout>>`).
+        const _: () = assert!(std::mem::size_of::<Rc<VarLayout>>() == std::mem::size_of::<usize>());
+        unsafe { std::ptr::read((&self.layout as *const Rc<VarLayout>).cast::<usize>()) }
     }
 
     pub(crate) fn approx_heap_bytes(&self) -> usize {
@@ -530,6 +552,22 @@ impl VarStore {
         layout.lookup(k).map(|i| unsafe { &*self.own.vals.add(i) })
     }
 
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn lookup_own_slot(&self, k: Sym) -> Option<usize> {
+        if self.own_mask & VarLayout::bit(k) == 0 {
+            return None;
+        }
+        self.own.layout.lookup(k)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn defaults_raw_word(&self) -> usize {
+        const _: () = assert!(std::mem::size_of::<Rc<TypeDefaults>>() == std::mem::size_of::<usize>());
+        unsafe { std::ptr::read((&self.defaults as *const Rc<TypeDefaults>).cast::<usize>()) }
+    }
+
     #[inline]
     pub fn get_sym(&self, k: Sym) -> Option<&Value> {
         self.get_own_sym(k).or_else(|| self.defaults.get(k))
@@ -591,7 +629,6 @@ impl VarStore {
     /// Single-lookup in-place replacement when `k` is already stored in `self.own`.
     /// Returns `Ok(old)` on hit or `Err(v)` (without mutating `rev` or `own`) on miss.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn try_replace_own_sym(&mut self, k: Sym, v: Value, bump_global_light: bool) -> Result<Value, Value> {
         let bit = VarLayout::bit(k);
         if self.own_mask & bit == 0 {
@@ -609,6 +646,36 @@ impl VarStore {
         // SAFETY: `layout.lookup` only returns indices `< layout.keys.len()`,
         // which are all initialized in `self.own.vals`.
         Ok(std::mem::replace(unsafe { &mut *self.own.vals.add(i) }, v))
+    }
+
+    /// Single-lookup in-place numeric update for an existing `own` `Value::Num` slot.
+    /// Returns `Some(new_val)` on hit, leaving the store untouched (`None`) on miss or non-`Num`.
+    #[inline]
+    pub(crate) fn try_update_own_num(
+        &mut self,
+        k: Sym,
+        bump_global_light: bool,
+        op: impl FnOnce(f32) -> f32,
+    ) -> Option<f32> {
+        let bit = VarLayout::bit(k);
+        if self.own_mask & bit == 0 {
+            return None;
+        }
+        let i = self.own.layout.lookup(k)?;
+        // SAFETY: `layout.lookup` only returns indices `< layout.keys.len()`.
+        let slot = unsafe { &mut *self.own.vals.add(i) };
+        let Value::Num(n) = slot else {
+            return None;
+        };
+        let next = op(*n);
+        *n = next;
+        if self.rev & 1 == 0 || Self::is_visual_sym(k) {
+            self.bump_rev();
+        }
+        if bump_global_light && Self::is_light_sym(k) {
+            bump_light_rev();
+        }
+        Some(next)
     }
 
     #[inline]
@@ -1605,42 +1672,68 @@ pub struct ClientConn {
     pub native: Option<crate::world::native_view::NativeView>,
 }
 
+/// Infrequently accessed `Frame` fields, boxed lazily so compiled VM proc calls
+/// never initialize 3 `HashMap` random states or drop 3 `HashMap`s.
+#[derive(Clone)]
+pub struct FrameCold {
+    pub locals: HashMap<Sym, Value>,
+    pub local_types: HashMap<Sym, NodeIndex>,
+    /// Proc-level `var/static` names bound in this frame -> storage key.
+    pub statics: HashMap<Sym, usize>,
+    pub(crate) extra_declared: Vec<u64>,
+    /// Per-frame contents for an inherited immediate-spawn args identity.
+    pub(crate) args_backing: Option<ListRef>,
+    pub(crate) dead_catch: Option<(u64, u64)>,
+    /// Target of the most recent animation sequence in this frame.
+    pub last_animation: Value,
+    pub(crate) proc_version: Option<&'static dm::objtree::ProcValue>,
+    /// Global receiving a directly constructed object, published before New().
+    pub(crate) init_global: Option<Sym>,
+    /// Type whose `var/static` initializer is running (src is null there).
+    pub(crate) ctx_ty: Option<NodeIndex>,
+}
+
+impl FrameCold {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            locals: HashMap::default(),
+            local_types: HashMap::default(),
+            statics: HashMap::default(),
+            extra_declared: Vec::new(),
+            args_backing: None,
+            dead_catch: None,
+            last_animation: Value::Null,
+            proc_version: None,
+            init_global: None,
+            ctx_ty: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Frame {
     pub src: Value,
-    pub(crate) dead_catch: Option<(u64, u64)>,
     pub usr: Value,
+    pub dot: Value,
     pub args: Vec<Value>,
     /// Prefix of args mirrored by declared parameter locals. Extra positional
     /// arguments after this prefix are independent references.
     pub(crate) arg_params: usize,
-    /// The proc's `args` list. Created on first read; it is a live view of
-    /// `args` (and of the parameter locals), not a copy.
+    /// The proc's `args` list. Created on first read via `&Frame` interior
+    /// mutability; zero heap cost when `None`.
     pub(crate) args_list: std::cell::RefCell<Option<ListRef>>,
-    /// Per-frame contents for an inherited immediate-spawn args identity.
-    pub(crate) args_backing: Option<ListRef>,
     /// Cheap gate so ordinary parameter writes never borrow `args_list`.
     pub(crate) args_used: std::cell::Cell<bool>,
-    pub locals: HashMap<Sym, Value>,
-    pub local_types: HashMap<Sym, NodeIndex>,
     pub slot_locals: Vec<Value>,
     pub(crate) cproc: Option<Rc<crate::vm_code::CProc>>,
     pub(crate) declared_mask: u128,
-    pub(crate) extra_declared: Vec<u64>,
-    pub dot: Value,
-    /// Target of the most recent animation sequence in this frame.
-    pub last_animation: Value,
-    /// Proc-level `var/static` names bound in this frame -> storage key.
-    pub statics: HashMap<Sym, usize>,
-    pub(crate) proc_version: Option<&'static dm::objtree::ProcValue>,
     pub proc: Option<(NodeIndex, usize, &'static str)>,
     pub(crate) implied: Option<NodeIndex>,
-    /// Global receiving a directly constructed object, published before New().
-    init_global: Option<Sym>,
-    /// Type whose `var/static` initializer is running (src is null there).
-    ctx_ty: Option<NodeIndex>,
     /// Identifies this call for pointers to its locals (`&x`).
     pub id: u64,
+    /// Lazily allocated cold fields (AST locals, proc statics, dead_catch, animation, etc.).
+    pub(crate) cold: Option<Box<FrameCold>>,
 }
 
 /// A frame's address remains valid while its coroutine is alive. The task
@@ -1658,7 +1751,7 @@ thread_local! {
 }
 
 impl Frame {
-    fn next_id() -> u64 {
+    pub(crate) fn next_id() -> u64 {
         NEXT_FRAME.with(|n| {
             let id = n.get();
             n.set(id + 1);
@@ -1666,31 +1759,145 @@ impl Frame {
         })
     }
 
+    #[inline]
     pub fn new(src: Value, usr: Value) -> Frame {
         Frame {
             src,
-            dead_catch: None,
             usr,
+            dot: Value::Null,
             args: Vec::new(),
             arg_params: 0,
             args_list: std::cell::RefCell::new(None),
-            args_backing: None,
             args_used: std::cell::Cell::new(false),
-            locals: HashMap::default(),
-            local_types: HashMap::default(),
             slot_locals: Vec::new(),
             cproc: None,
             declared_mask: 0,
-            extra_declared: Vec::new(),
-            dot: Value::Null,
-            last_animation: Value::Null,
-            statics: HashMap::default(),
-            proc_version: None,
             proc: None,
             implied: None,
-            init_global: None,
-            ctx_ty: None,
             id: Self::next_id(),
+            cold: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn cold(&self) -> Option<&FrameCold> {
+        self.cold.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> &mut FrameCold {
+        self.cold.get_or_insert_with(|| Box::new(FrameCold::new()))
+    }
+
+    #[inline(always)]
+    pub(crate) fn dead_catch(&self) -> Option<(u64, u64)> {
+        self.cold.as_deref().and_then(|c| c.dead_catch)
+    }
+
+    #[inline]
+    pub(crate) fn set_dead_catch(&mut self, v: Option<(u64, u64)>) {
+        if v.is_some() || self.cold.is_some() {
+            self.cold_mut().dead_catch = v;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_locals(&self) -> bool {
+        self.cold.as_deref().is_some_and(|c| !c.locals.is_empty())
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_statics(&self) -> bool {
+        self.cold.as_deref().is_some_and(|c| !c.statics.is_empty())
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_local(&self, sym: Sym) -> Option<&Value> {
+        self.cold.as_deref().and_then(|c| c.locals.get(&sym))
+    }
+
+    #[inline]
+    pub(crate) fn insert_local(&mut self, sym: Sym, val: Value) -> Option<Value> {
+        self.cold_mut().locals.insert(sym, val)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_static(&self, sym: Sym) -> Option<usize> {
+        self.cold.as_deref().and_then(|c| c.statics.get(&sym).copied())
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_static(&self, sym: Sym) -> bool {
+        self.cold.as_deref().is_some_and(|c| c.statics.contains_key(&sym))
+    }
+
+    #[inline]
+    pub(crate) fn insert_static(&mut self, sym: Sym, key: usize) {
+        self.cold_mut().statics.insert(sym, key);
+    }
+
+    #[inline]
+    pub(crate) fn remove_static(&mut self, sym: Sym) {
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.statics.remove(&sym);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_local_type(&mut self, sym: Sym, ty: NodeIndex) {
+        self.cold_mut().local_types.insert(sym, ty);
+    }
+
+    #[inline]
+    pub(crate) fn remove_local_type(&mut self, sym: Sym) {
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.local_types.remove(&sym);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn args_backing(&self) -> Option<&ListRef> {
+        self.cold.as_deref().and_then(|c| c.args_backing.as_ref())
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_animation(&self) -> Option<&Value> {
+        self.cold.as_deref().map(|c| &c.last_animation)
+    }
+
+    #[inline(always)]
+    pub(crate) fn proc_version(&self) -> Option<&'static dm::objtree::ProcValue> {
+        self.cold.as_deref().and_then(|c| c.proc_version)
+    }
+
+    #[inline]
+    pub(crate) fn set_proc_version(&mut self, pv: Option<&'static dm::objtree::ProcValue>) {
+        if pv.is_some() || self.cold.is_some() {
+            self.cold_mut().proc_version = pv;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn ctx_ty(&self) -> Option<NodeIndex> {
+        self.cold.as_deref().and_then(|c| c.ctx_ty)
+    }
+
+    #[inline]
+    pub(crate) fn set_ctx_ty(&mut self, ty: Option<NodeIndex>) {
+        if ty.is_some() || self.cold.is_some() {
+            self.cold_mut().ctx_ty = ty;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_init_global(&mut self) -> Option<Sym> {
+        self.cold.as_deref_mut().and_then(|c| c.init_global.take())
+    }
+
+    #[inline]
+    pub(crate) fn set_init_global(&mut self, sym: Option<Sym>) {
+        if sym.is_some() || self.cold.is_some() {
+            self.cold_mut().init_global = sym;
         }
     }
 
@@ -1699,17 +1906,24 @@ impl Frame {
         let mut frame = self.clone();
         frame.id = Self::next_id();
         if immediate {
-            let source = self.args_backing.clone().or_else(|| self.args_list.borrow().clone());
-            frame.args_backing = source.map(|source| {
+            let source = self.args_backing().cloned().or_else(|| self.args_list.borrow().clone());
+            if let Some(source) = source {
                 let mut backing = DmList::default();
                 backing.items = source.borrow().items.clone();
                 backing.set_args_of(frame.id);
-                ListCell::new_rc(backing)
-            });
-            frame.args_used = std::cell::Cell::new(frame.args_backing.is_some());
+                frame.cold_mut().args_backing = Some(ListCell::new_rc(backing));
+                frame.args_used = std::cell::Cell::new(true);
+            } else {
+                if let Some(c) = frame.cold.as_deref_mut() {
+                    c.args_backing = None;
+                }
+                frame.args_used = std::cell::Cell::new(false);
+            }
         } else {
             frame.args_list = std::cell::RefCell::new(None);
-            frame.args_backing = None;
+            if let Some(c) = frame.cold.as_deref_mut() {
+                c.args_backing = None;
+            }
             frame.args_used = std::cell::Cell::new(false);
         }
         frame
@@ -1722,7 +1936,10 @@ impl Frame {
         } else {
             let bit_idx = idx - 128;
             let word = bit_idx >> 6;
-            self.extra_declared.get(word).is_some_and(|w| ((w >> (bit_idx & 63)) & 1) != 0)
+            self.cold
+                .as_deref()
+                .and_then(|c| c.extra_declared.get(word))
+                .is_some_and(|w| ((w >> (bit_idx & 63)) & 1) != 0)
         }
     }
 
@@ -1733,10 +1950,11 @@ impl Frame {
         } else {
             let bit_idx = idx - 128;
             let word = bit_idx >> 6;
-            if word >= self.extra_declared.len() {
-                self.extra_declared.resize(word + 1, 0);
+            let extra = &mut self.cold_mut().extra_declared;
+            if word >= extra.len() {
+                extra.resize(word + 1, 0);
             }
-            self.extra_declared[word] |= 1u64 << (bit_idx & 63);
+            extra[word] |= 1u64 << (bit_idx & 63);
         }
     }
 
@@ -1754,12 +1972,12 @@ impl Frame {
 
     #[inline]
     pub(crate) fn has_local(&self, sym: Sym) -> bool {
-        self.locals.contains_key(&sym) || self.slot_of(sym).is_some()
+        self.get_local(sym).is_some() || self.slot_of(sym).is_some()
     }
 
     #[inline]
     pub(crate) fn local_decl_type(&self, sym: Sym) -> Option<NodeIndex> {
-        if let Some(t) = self.local_types.get(&sym) {
+        if let Some(t) = self.cold.as_deref().and_then(|c| c.local_types.get(&sym)) {
             return Some(*t);
         }
         let cp = self.cproc.as_ref()?;
@@ -1909,10 +2127,13 @@ pub(crate) const OBJ_PAGE_MASK: usize = OBJ_PAGE_SIZE - 1;
 
 const _: () = assert!(std::mem::size_of::<Option<Box<Obj>>>() == std::mem::size_of::<usize>());
 
-struct ObjPage {
-    slots: [Option<Box<Obj>>; OBJ_PAGE_SIZE],
+pub(crate) struct ObjPage {
+    pub(crate) slots: [Option<Box<Obj>>; OBJ_PAGE_SIZE],
     live: u16,
 }
+
+const _: () = assert!(std::mem::offset_of!(ObjPage, slots) == 0);
+const _: () = assert!(std::mem::size_of::<Option<Box<ObjPage>>>() == std::mem::size_of::<usize>());
 
 impl ObjPage {
     fn new_boxed() -> Box<Self> {
@@ -1945,6 +2166,18 @@ impl ObjTable {
     #[inline]
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn pages_as_ptr(&self) -> *const *const ObjPage {
+        self.pages.as_ptr().cast::<*const ObjPage>()
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn pages_len(&self) -> usize {
+        self.pages.len()
     }
 
     #[inline]
@@ -2148,7 +2381,6 @@ pub struct Vm {
     #[allow(dead_code)]
     pub(crate) ty_sound: Option<NodeIndex>,
     /// True if any user type defines `operator""` (computed once at boot and updated on hot-reload).
-    #[allow(dead_code)]
     pub(crate) any_op_stringify: bool,
     /// Re-entrancy guard for recursive container `del()` of movable contents.
     pub(crate) del_in_progress: HashSet<ObjId>,
@@ -2261,6 +2493,7 @@ pub struct Vm {
     res_cache: HashMap<&'static str, ResourceName>,
     pub(crate) compiled_resources: Option<std::sync::Arc<resources::CompiledResources>>,
     pub(crate) standby_mode:bool,
+    pub(crate) finishing_world: bool,
     file_refs: std::cell::RefCell<RefInterner<ResourceName>>,
     pub(crate) resource_refs: std::cell::RefCell<RefInterner<ResourceName>>,
     pub(crate) proc_refs: std::cell::RefCell<RefInterner<Rc<ProcRef>>>,

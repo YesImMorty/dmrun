@@ -99,10 +99,25 @@ impl Vm {
             return Ok(Value::Null);
         }
         let frame_guard = LiveFrameGuard::register(self, frame);
+        self.depth += 1;
         let result = self.exec_block(frame, block);
+        self.depth -= 1;
         frame_guard.unregister();
-        result?;
-        Ok(Value::Null)
+        match result {
+            Ok(_) => Ok(Value::Null),
+            Err(mut e) if e.abort_fiber && self.try_depth == 0 => {
+                if !e.reported {
+                    e.reported = true;
+                    let (ty, pname) = frame
+                        .proc
+                        .map(|(t, _, n)| (t, n))
+                        .unwrap_or((self.tree.root().index(), ""));
+                    self.runtime_error(&e, ty, pname, &frame.src, &frame.usr);
+                }
+                Ok(Value::Null)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn throw_value(&mut self, v: Value) -> Box<RtError> {
@@ -188,7 +203,20 @@ impl Vm {
             Statement::ForLoop { init, test, inc, block } => {
                 let mut run_inc_first = false;
                 if let Some(init) = init {
-                    match self.exec_stmt(f, init)? {
+                    let init_flow = match &**init {
+                        Statement::Var(v) => {
+                            self.exec_var_inner(f, v, true)?;
+                            Flow::Normal
+                        }
+                        Statement::Vars(vs) => {
+                            for v in vs {
+                                self.exec_var_inner(f, v, true)?;
+                            }
+                            Flow::Normal
+                        }
+                        _ => self.exec_stmt(f, init)?,
+                    };
+                    match init_flow {
                         Flow::Normal => {}
                         Flow::Continue(None) => run_inc_first = true,
                         Flow::Continue(Some(ref l)) if labels.contains(&l.as_str()) => run_inc_first = true,
@@ -230,7 +258,7 @@ impl Vm {
             Statement::ForList(fl) => {
                 let name_sym = self.intern(fl.name.as_str());
                 if let Some(t) = fl.var_type.as_ref().and_then(|vt| self.tree_path_type(&vt.type_path)) {
-                    f.local_types.insert(name_sym, t);
+                    f.insert_local_type(name_sym, t);
                 }
                 // The world iterator enumerates weak IDs. Iterating a regular
                 // list, on the other hand, owns a snapshot of its values.
@@ -267,7 +295,9 @@ impl Vm {
                                 Box::new(items.into_iter().map(Value::Ref))
                             } else {
                                 let backing = self.resolve_args_list(&l);
-                                let items = backing.as_ref().unwrap_or(&l).borrow().iter_order();
+                                let lr = backing.as_ref().unwrap_or(&l);
+                                self.prune_alist_dead_refs(lr);
+                                let items = lr.borrow().iter_order();
                                 for value in &items { self.gc_push_root(value.clone()); }
                                 Box::new(items.into_iter())
                             }
@@ -318,7 +348,7 @@ impl Vm {
                             self.write(f, place, item)?;
                         } else {
                             self.gc_retain(&item);
-                            if let Some(old) = f.locals.insert(name_sym, item) {
+                            if let Some(old) = f.insert_local(name_sym, item) {
                                 self.gc_release(&old);
                             }
                         }
@@ -371,6 +401,7 @@ impl Vm {
                         } else {
                             let backing = self.resolve_args_list(&l);
                             let l = backing.as_ref().unwrap_or(&l);
+                            self.prune_alist_dead_refs(l);
                             let b = l.borrow();
                             b.iter_order().into_iter().map(|k| { let v = b.assoc.get(&k.key()).cloned().unwrap_or(Value::Null); (k, v) }).collect()
                         }
@@ -379,11 +410,11 @@ impl Vm {
                 };
                 if kv.var_type.is_some() && kv.key != LOOP_KEY {
                     if let Some(t) = filter {
-                        f.local_types.insert(key_sym, t);
+                        f.insert_local_type(key_sym, t);
                     }
                 }
                 if deferred_key {
-                    if let Some(old) = f.locals.insert(key_sym, Value::Null) {
+                    if let Some(old) = f.insert_local(key_sym, Value::Null) {
                         self.gc_release(&old);
                     }
                 }
@@ -406,11 +437,11 @@ impl Vm {
                         } else {
                             let key_dst = loop_key_sym.unwrap_or(key_sym);
                             self.gc_retain(&k);
-                            if let Some(old) = f.locals.insert(key_dst, k) {
+                            if let Some(old) = f.insert_local(key_dst, k) {
                                 self.gc_release(&old);
                             }
                             self.gc_retain(&v);
-                            if let Some(old) = f.locals.insert(val_sym, v) {
+                            if let Some(old) = f.insert_local(val_sym, v) {
                                 self.gc_release(&old);
                             }
                         }
@@ -440,18 +471,22 @@ impl Vm {
                 }
             }
             Statement::ForRange(r) => {
-                let start = self.eval(f, &r.start)?.as_num().unwrap_or(0.0);
-                let end = self.eval(f, &r.end)?.as_num().unwrap_or(0.0);
+                let Value::Num(start) = self.eval(f, &r.start)? else {
+                    return err("bad number");
+                };
+                let Value::Num(end) = self.eval(f, &r.end)? else {
+                    return err("bad number");
+                };
                 let step = match &r.step {
-                    Some(s) => self.eval(f, s)?.as_num().unwrap_or(1.0),
+                    Some(s) => match self.eval(f, s)? {
+                        Value::Num(n) => n,
+                        _ => return err("bad number"),
+                    },
                     None => 1.0,
                 };
-                if step == 0.0 {
-                    return err("for() step of 0");
-                }
                 let name = self.intern(r.name.as_str());
                 let place = if r.var_type.is_some() {
-                    if let Some(old) = f.locals.insert(name, Value::Null) {
+                    if let Some(old) = f.insert_local(name, Value::Null) {
                         self.gc_release(&old);
                     }
                     Place::Local(name)
@@ -461,7 +496,7 @@ impl Vm {
                 // The range has its own counter. Assign the target only for
                 // iterations actually entered; body writes do not change it.
                 let mut i = start;
-                while if step > 0.0 { i <= end } else { i >= end } {
+                while if step > 0.0 { i <= end } else if step == 0.0 { false } else { i >= end } {
                     self.write(f, &place, Value::Num(i))?;
                     let flow = self.exec_block(f, &r.block)?;
                     match Self::loop_step(flow, labels) {
@@ -512,8 +547,8 @@ impl Vm {
                             Case::Exact(e) => self.eval(f, e)?.dm_eq(&v),
                             Case::Range(a, b) => {
                                 let (a, b) = (self.eval(f, a)?, self.eval(f, b)?);
-                                match (v.as_num(), a.as_num(), b.as_num()) {
-                                    (Some(x), Some(a), Some(b)) => x >= a && x <= b,
+                                match (&v, a.as_num(), b.as_num()) {
+                                    (Value::Num(x), Some(a), Some(b)) => *x >= a && *x <= b,
                                     _ => false,
                                 }
                             }
@@ -542,12 +577,12 @@ impl Vm {
                                 let type_path = &p[start..p.len() - 1];
                                 if !type_path.is_empty() {
                                     if let Some(t) = self.tree_path_type(type_path) {
-                                        f.local_types.insert(name_sym, t);
+                                        f.insert_local_type(name_sym, t);
                                     }
                                 }
                                 let ex = self.make_exception(&e);
                                 self.gc_retain(&ex);
-                                if let Some(old) = f.locals.insert(name_sym, ex) {
+                                if let Some(old) = f.insert_local(name_sym, ex) {
                                     self.gc_release(&old);
                                 }
                             }
@@ -609,10 +644,14 @@ impl Vm {
     }
 
     pub(super) fn exec_var(&mut self, f: &mut Frame, v: &'static VarStatement) -> RtResult<()> {
+        self.exec_var_inner(f, v, false)
+    }
+
+    fn exec_var_inner(&mut self, f: &mut Frame, v: &'static VarStatement, predeclare: bool) -> RtResult<()> {
         let name_sym = self.intern(v.name.as_str());
         let declared = self.tree_path_type(&v.var_type.type_path);
         if let Some(t) = declared {
-            f.local_types.insert(name_sym, t);
+            f.insert_local_type(name_sym, t);
         }
         if v.var_type.flags.is_static() {
             let site = v as *const VarStatement as usize;
@@ -620,8 +659,14 @@ impl Vm {
             if !self.proc_statics.contains_key(&key) {
                 self.init_lazy_proc_static(f, key, v, declared)?;
             }
-            f.statics.insert(name_sym, key);
+            f.insert_static(name_sym, key);
             return Ok(());
+        }
+        if predeclare {
+            f.remove_static(name_sym);
+            if let Some(old) = f.insert_local(name_sym, Value::Null) {
+                self.gc_release(&old);
+            }
         }
         let val = match &v.value {
             Some(e) => {
@@ -632,9 +677,9 @@ impl Vm {
             }
             None => Value::Null,
         };
-        f.statics.remove(&name_sym);
+        f.remove_static(name_sym);
         self.gc_retain(&val);
-        if let Some(old) = f.locals.insert(name_sym, val) {
+        if let Some(old) = f.insert_local(name_sym, val) {
             self.gc_release(&old);
         }
         Ok(())

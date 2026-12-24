@@ -16,6 +16,34 @@ macro_rules! frame_call {
     }};
 }
 
+/// BYOND 516.1689 integer modulo (`%`): clamps out-of-range finite/infinite floats
+/// to `±i32::MAX`, maps `NaN` to `i32::MIN`, never panics on `MIN % -1`, and errors
+/// on zero divisor.
+#[inline]
+pub(crate) fn dm_int_mod(a: f32, b: f32) -> RtResult<f32> {
+    #[inline]
+    fn to_byond_mod_i64(x: f32) -> i64 {
+        if x.is_nan() {
+            i64::from(i32::MIN)
+        } else if x >= 2147483648.0 {
+            i64::from(i32::MAX)
+        } else if x < -2147483648.0 {
+            i64::from(-i32::MAX)
+        } else {
+            x as i64
+        }
+    }
+    let ia = to_byond_mod_i64(a);
+    let ib = to_byond_mod_i64(b);
+    if ib == 0 {
+        return err("Modulo by zero");
+    }
+    if ia == i64::MIN && ib == -1 {
+        return Ok(0.0);
+    }
+    Ok((ia % ib) as f32)
+}
+
 impl Vm {
     pub(crate) fn eval_in(&mut self, l: Value, r: Value) -> RtResult<Value> {
         // An image counts as in the contents of its loc (BYOND), though
@@ -57,15 +85,22 @@ impl Vm {
                 let Term::Expr(inner) = &term.elem else { unreachable!() };
                 self.initial(f, inner)
             }
+            None if matches!(&term.elem, Term::Call(name, args) if name == "arglist" && args.len() == 1) => {
+                let Term::Call(_, args) = &term.elem else { unreachable!() };
+                let inner = match args[0].as_term() {
+                    Some(Term::List(items)) if items.len() == 1 => &items[0],
+                    _ => &args[0],
+                };
+                self.initial(f, inner)
+            }
             Some(Follow::Field(_, name)) => {
                 let (base, _) = self.eval_base(f, &term.elem, &follow[..follow.len() - 1])?;
                 if matches!(base, Value::Path(_)) { return self.get_var(&base, name); }
                 if let Value::List(l) = &base { return self.initial_list_var(l, name); }
-                // BYOND: initial() through a null reference is null.
+                // BYOND: initial() through null or any non-object value is null.
                 match self.type_of_value(&base) {
                     Some(t) => self.initial_type_var(t, name),
-                    None if matches!(base, Value::Null) => Ok(Value::Null),
-                    None => err(format!("initial() of {}.{name}", base.type_name())),
+                    None => Ok(Value::Null),
                 }
             }
             Some(Follow::Index(_, idx_expr)) => {
@@ -89,7 +124,7 @@ impl Vm {
     /// `initial(name)` when the name means a var of src.
     pub(crate) fn initial_src_var(&mut self, f: &Frame, sym: Sym) -> RtResult<Option<Value>> {
         let Some(ty) = f.src.as_ref().and_then(|id| self.obj(id)).map(|o| o.ty) else { return Ok(None) };
-        if f.has_local(sym) || f.statics.contains_key(&sym) || self.global_before_subtype_field(f, sym) {
+        if f.has_local(sym) || f.has_static(sym) || self.global_before_subtype_field(f, sym) {
             return Ok(None);
         }
         self.initial_type_var_opt(ty, sym)
@@ -180,10 +215,15 @@ impl Vm {
                     let l = self.eval(f, lhs)?;
                     if let Expression::BinaryOp { op: BinaryOp::To, lhs: a, rhs: b } = &**rhs {
                         let (a, b) = (self.eval(f, a)?, self.eval(f, b)?);
-                        return Ok(Value::bool(match (l.as_num(), a.as_num(), b.as_num()) {
-                            (Some(x), Some(a), Some(b)) => x >= a && x <= b,
-                            _ => false,
-                        }));
+                        return Ok(match (&l, &a, &b) {
+                            (Value::Num(v), Value::Num(lo), Value::Num(hi)) => Value::bool(*v >= *lo && *v <= *hi),
+                            (Value::Null, Value::Num(lo), Value::Num(hi)) => Value::bool(0.0 >= *lo && 0.0 <= *hi),
+                            _ => {
+                                let ok = self.binop(BinaryOp::LessEq, a, l.clone())?.truthy()
+                                    && self.binop(BinaryOp::LessEq, l, b)?.truthy();
+                                Value::bool(ok)
+                            }
+                        });
                     }
                     let r = self.eval(f, rhs)?;
                     self.eval_in(l, r)
@@ -331,10 +371,19 @@ impl Vm {
                 (Value::List(a), _) => {
                     let mut c = a.borrow().copy();
                     c.add_all(&r);
-                    Value::List(ListCell::new_rc(c))
+                    let is_alist = c.alist;
+                    let lr = ListCell::new_rc(c);
+                    if is_alist {
+                        let keys: Vec<Value> = lr.borrow().items.iter().filter(|v| matches!(v, Value::Ref(_))).cloned().collect();
+                        for k in &keys {
+                            self.register_alist_ref_key(&lr, k);
+                        }
+                    }
+                    Value::List(lr)
                 }
                 (Value::Text(a), Value::Null) => Value::Text(a.clone()),
-                (Value::Text(a), b) => Value::Text(Text::concat(a, &self.to_text(b))),
+                (Value::Text(a), Value::Text(b)) => Value::Text(Text::concat(a, b)),
+                (Value::Text(_), b) => return err(format!("type mismatch: {} + {}", self.mismatch_operand(&l), self.mismatch_operand(b))),
                 _ => match nums(&l, &r) {
                     Some((a, b)) => Value::Num(a + b),
                     None => return err(format!("type mismatch: {} + {}", self.mismatch_operand(&l), self.mismatch_operand(&r))),
@@ -351,55 +400,112 @@ impl Vm {
                     None => return err(format!("type mismatch: {} - {}", self.mismatch_operand(&l), self.mismatch_operand(&r))),
                 },
             },
-            Mul | Div | Pow | Mod | FloatMod => {
+            Mul => match (&l, &r) {
+                (Value::Num(a), Value::Num(b)) => Value::Num(*a * *b),
+                (Value::Null | Value::Num(_), _) => Value::Num(0.0),
+                _ => return err(format!("Undefined operation: {} * {}", self.mismatch_operand(&l), self.mismatch_operand(&r))),
+            },
+            Div => match (&l, &r) {
+                (Value::Null, _) => Value::Num(0.0),
+                (Value::Num(a), Value::Num(b)) => {
+                    if *b == 0.0 {
+                        return err("Division by zero");
+                    }
+                    Value::Num(*a / *b)
+                }
+                (Value::Num(_), Value::Null) => return err("Division by zero"),
+                _ => return err(format!("Undefined operation: {} / {}", self.mismatch_operand(&l), self.mismatch_operand(&r))),
+            },
+            Pow => match (&l, &r) {
+                (Value::Num(a), Value::Num(b)) => {
+                    if *a < 0.0 && b.is_finite() && b.fract() != 0.0 {
+                        return err(if a.is_infinite() {
+                            format!("illegal: pow(-inf,{:.6})", b)
+                        } else {
+                            format!("illegal: pow({:.6},{:.6})", a, b)
+                        });
+                    }
+                    Value::Num(a.powf(*b))
+                }
+                (Value::Null, Value::Num(b)) => Value::Num(0.0_f32.powf(*b)),
+                (Value::Num(_) | Value::Null, _) => Value::Num(1.0),
+                _ => return err(format!("type mismatch: {} ** {}", self.mismatch_operand(&l), self.mismatch_operand(&r))),
+            },
+            Mod | FloatMod => {
                 let Some((a, b)) = nums(&l, &r) else {
                     return err(format!("type mismatch: {} {:?} {}", l.type_name(), op, r.type_name()));
                 };
-                Value::Num(match op {
-                    Mul => a * b,
-                    Div => {
-                        if b == 0.0 {
-                            return err("Division by zero");
-                        }
-                        a / b
-                    }
-                    Pow => a.powf(b),
-                    Mod => {
-                        let (a, b) = (a as i64, b as i64);
-                        if b == 0 {
-                            return err("Modulo by zero");
-                        }
-                        (a % b) as f32
-                    }
+                Value::Num(if op == Mod {
+                    dm_int_mod(a, b)?
+                } else {
                     // %%: the float remainder, with the dividend's sign (BYOND: -7.5 %% 2 = -1.5).
-                    _ => a % b,
+                    if b == 0.0 {
+                        return err("Division by zero");
+                    }
+                    a % b
                 })
             }
             Eq => Value::bool(l.dm_eq(&r)),
             NotEq => Value::bool(!l.dm_eq(&r)),
             Equiv => Value::bool(self.equiv(&l, &r)),
             NotEquiv => Value::bool(!self.equiv(&l, &r)),
-            Less | Greater | LessEq | GreaterEq | LessOrGreater => {
-                let ord = match (&l, &r) {
-                    (Value::Text(_), _) | (_, Value::Text(_)) => self.flat(&l).cmp(&self.flat(&r)),
-                    _ => match nums(&l, &r) {
-                        Some((a, b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
-                        None => return err(format!("cannot compare {} and {}", l.type_name(), r.type_name())),
-                    },
-                };
-                use std::cmp::Ordering as O;
-                match op {
-                    Less => Value::bool(ord == O::Less),
-                    Greater => Value::bool(ord == O::Greater),
-                    LessEq => Value::bool(ord != O::Greater),
-                    GreaterEq => Value::bool(ord != O::Less),
-                    _ => Value::Num(match ord {
-                        O::Less => -1.0,
-                        O::Equal => 0.0,
-                        O::Greater => 1.0,
-                    }),
+            Less | Greater | LessEq | GreaterEq | LessOrGreater => match (&l, &r) {
+                (Value::Text(a), Value::Text(b)) => {
+                    use std::cmp::Ordering as O;
+                    let ord = a.flat().cmp(&b.flat());
+                    match op {
+                        Less => Value::bool(ord == O::Less),
+                        Greater => Value::bool(ord == O::Greater),
+                        LessEq => Value::bool(ord != O::Greater),
+                        GreaterEq => Value::bool(ord != O::Less),
+                        _ => Value::Num(match ord {
+                            O::Less => -1.0,
+                            O::Equal => 0.0,
+                            O::Greater => 1.0,
+                        }),
+                    }
                 }
-            }
+                (Value::Null, Value::Text(b)) => {
+                    use std::cmp::Ordering as O;
+                    let ord = "".cmp(b.flat().as_ref());
+                    match op {
+                        Less => Value::bool(ord == O::Less),
+                        Greater => Value::bool(ord == O::Greater),
+                        LessEq => Value::bool(ord != O::Greater),
+                        GreaterEq => Value::bool(ord != O::Less),
+                        _ => Value::Num(match ord {
+                            O::Less => -1.0,
+                            O::Equal => 0.0,
+                            O::Greater => 1.0,
+                        }),
+                    }
+                }
+                (Value::Text(_), _) | (_, Value::Text(_)) => {
+                    return err(format!(
+                        "type mismatch: cannot compare {} to {}",
+                        self.mismatch_operand(&l),
+                        self.mismatch_operand(&r)
+                    ));
+                }
+                (Value::Num(_) | Value::Null, Value::Num(_) | Value::Null) => {
+                    let (a, b) = (l.as_num().unwrap(), r.as_num().unwrap());
+                    match op {
+                        Less => Value::bool(a < b),
+                        Greater => Value::bool(a > b),
+                        LessEq => Value::bool(a <= b),
+                        GreaterEq => Value::bool(a >= b),
+                        _ => Value::Num(if a < b { -1.0 } else if a > b { 1.0 } else { 0.0 }),
+                    }
+                }
+                (_, Value::Num(_) | Value::Null) => {
+                    return err(format!(
+                        "type mismatch: cannot compare {} to {}",
+                        self.mismatch_operand(&l),
+                        self.mismatch_operand(&r)
+                    ));
+                }
+                _ => l,
+            },
             BitAnd | BitOr | BitXor | RShift => {
                 let Some((a, b)) = nums(&l, &r) else {
                     if let (Value::List(a), BitAnd | BitOr | BitXor) = (&l, op) {
@@ -615,8 +721,10 @@ impl Vm {
         // The declared type of the target: what `new()` / `locate()` create on the right.
         let declared = |vm: &Vm, f: &Frame| match &place {
             Place::Local(n) | Place::LocalSlot(_, n) => f.local_decl_type(*n),
-            Place::ProcStatic(key) => f.statics.iter().find_map(|(name, k)| {
-                (k == key).then(|| f.local_decl_type(*name)).flatten()
+            Place::ProcStatic(key) => f.cold().and_then(|c| {
+                c.statics
+                    .iter()
+                    .find_map(|(name, k)| (k == key).then(|| f.local_decl_type(*name)).flatten())
             }),
             Place::Var(Value::Global, n) | Place::Global(n) => vm.declared_type_sym(vm.tree.root().index(), *n),
             Place::Static(owner, n) => vm.declared_type_sym(*owner, *n),
@@ -923,9 +1031,14 @@ impl Vm {
                         }
                     }
                     let mut lm = l.borrow_mut();
+                    let is_alist = lm.alist;
+                    let mut new_ref_keys = Vec::new();
                     for (item, assoc) in add {
-                        if lm.alist && lm.contains(&item) {
+                        if is_alist && lm.contains(&item) {
                             continue;
+                        }
+                        if is_alist && matches!(item, Value::Ref(_)) {
+                            new_ref_keys.push(item.clone());
                         }
                         if let Some(value) = assoc {
                             self.gc_retain_in_mode(l, mode, &value);
@@ -937,6 +1050,10 @@ impl Vm {
                         }
                         self.gc_retain_in_mode(l, mode, &item);
                         lm.items.push(item);
+                    }
+                    drop(lm);
+                    for k in &new_ref_keys {
+                        self.register_alist_ref_key(l, k);
                     }
                 }
                 _ => return err("unsupported list assignment operator"),
@@ -1051,7 +1168,7 @@ impl Vm {
             if follow.len() == 1
                 && matches!(&term.elem, Term::Ident(id) if id == "vars")
                 && !f.has_local(sym::VARS)
-                && !f.statics.contains_key(&sym::VARS)
+                && !f.has_static(sym::VARS)
                 && !self.global_before_subtype_field(f, sym::VARS)
             {
                 if let Value::Ref(_) = f.src {
@@ -1138,9 +1255,8 @@ impl Vm {
                 let i = self.eval(f, idx)?;
                 match base {
                     Value::List(l) => Ok(Place::ListIdx(l, i)),
-                    v if self.is_vector(&v) => err("cannot write to indexed value in this type of list"),
-                    v @ Value::Ref(_) if self.overload(&v, "operator[]") || self.overload(&v, "operator[]=") => Ok(Place::OverloadIdx(v, i)),
-                    other => err(format!("cannot index {}", other.type_name())),
+                    v @ Value::Ref(_) if self.savefile_id(&v).is_some() || self.overload(&v, "operator[]") || self.overload(&v, "operator[]=") => Ok(Place::OverloadIdx(v, i)),
+                    _ => err("cannot write to indexed value in this type of list"),
                 }
             }
             _ => err("invalid assignment target"),
@@ -1210,7 +1326,7 @@ impl Vm {
         let (mut val, mut place) = if matches!(term, Term::Ident(id) if id == "vars")
             && matches!(follows.first().map(|x| &x.elem), Some(Follow::Index(ListAccessKind::Normal, _)))
             && !f.has_local(sym::VARS)
-            && !f.statics.contains_key(&sym::VARS)
+            && !f.has_static(sym::VARS)
             && !self.global_before_subtype_field(f, sym::VARS)
             && matches!(f.src, Value::Ref(_))
         {
@@ -1327,8 +1443,9 @@ impl Vm {
                             place = None;
                         }
                         v if self.savefile_id(v).is_some() => {
-                            val = self.index_value(v, &i)?;
-                            place = None;
+                            let target = v.clone();
+                            val = self.index_value(&target, &i)?;
+                            place = Some(Place::OverloadIdx(target, i));
                         }
                         v @ Value::Ref(_) if self.overload(v, "operator[]") => {
                             let target = v.clone();
@@ -1438,9 +1555,9 @@ impl Vm {
             if let Some(result) = self.generator_neg(&val) { return result; }
         }
         Ok(match op {
-            UnaryOp::Neg => match val.as_num() {
-                Some(n) => Value::Num(-n),
-                None => return err(format!("cannot negate {}", val.type_name())),
+            UnaryOp::Neg => match val {
+                Value::Num(n) => Value::Num(-n),
+                _ => Value::Num(0.0),
             },
             UnaryOp::Not => Value::bool(!val.truthy()),
             UnaryOp::BitNot => Value::Num(bits::not(val.as_num().unwrap_or(0.0))),
@@ -1543,9 +1660,9 @@ impl Vm {
                 }
             }
             Term::Resource(r) => Value::cached_resource(r.as_str()),
-            Term::Ident(name) if matches!(f.src, Value::Null) && f.ctx_ty.is_some() && (name == "type" || name == "parent_type") => {
+            Term::Ident(name) if matches!(f.src, Value::Null) && f.ctx_ty().is_some() && (name == "type" || name == "parent_type") => {
                 // Compile-time defaults can mention the type being described.
-                let t = f.ctx_ty.unwrap();
+                let t = f.ctx_ty().unwrap();
                 if name == "type" {
                     Value::Path(t)
                 } else {
@@ -1558,18 +1675,18 @@ impl Vm {
                 // reads use the normal path so they are logged as before.
                 if trace_read_pattern().is_none() {
                     if let Some(sym) = self.sym_opt(name.as_str()) {
-                        if !f.statics.contains_key(&sym) {
+                        if !f.has_static(sym) {
                             if let Some(slot) = f.slot_of(sym) {
                                 let v = f.slot_locals[slot as usize].clone();
                                 return Ok((self.live(v), Some(Place::LocalSlot(slot, sym))));
                             }
-                            if let Some(v) = f.locals.get(&sym) {
+                            if let Some(v) = f.get_local(sym) {
                                 return Ok((self.live(v.clone()), Some(Place::Local(sym))));
                             }
                         }
                     }
                 }
-                if matches!(f.src, Value::Null) && f.ctx_ty.is_some() {
+                if matches!(f.src, Value::Null) && f.ctx_ty().is_some() {
                     if let Some(value) = self.context_const(f, name)? {
                         return Ok((value, None));
                     }
@@ -1655,13 +1772,15 @@ impl Vm {
                     };
                     // operator"" overload: the object chooses its own text.
                     // Non-text return values fall back to default object formatting.
-                    if let Value::Ref(id) = v {
-                        if let Some(ty) = self.obj(id).map(|o| o.ty) {
-                            if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
-                                let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
-                                if let Value::Text(txt) = t {
-                                    args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
-                                    continue;
+                    if self.any_op_stringify {
+                        if let Value::Ref(id) = v {
+                            if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                                if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
+                                    let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
+                                    if let Value::Text(txt) = t {
+                                        args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -1695,7 +1814,7 @@ impl Vm {
             }
             Term::NewImplicit { args } => {
                 let Some(ty) = f.implied else { return err("new() without a known type") };
-                let global = f.init_global.take();
+                let global = f.take_init_global();
                 let args = match args {
                     Some(a) => self.eval_args(f, a)?,
                     None => Vec::new(),
@@ -1704,7 +1823,7 @@ impl Vm {
             }
             Term::NewPrefab { prefab, args } => {
                 let ty = self.resolve_type_path(&prefab.path)?;
-                let global = f.init_global.take();
+                let global = f.take_init_global();
                 let args = match args {
                     Some(a) => self.eval_args(f, a)?,
                     None => Vec::new(),
@@ -1727,8 +1846,8 @@ impl Vm {
                 self.new_value(ty, CallArgs::Named(args), f.usr.clone(), global)?
             }
             Term::NewMiniExpr { expr, args } => {
-                let global = f.init_global.take();
-                let mut v = if matches!(f.src, Value::Null) && f.ctx_ty.is_some() {
+                let global = f.take_init_global();
+                let mut v = if matches!(f.src, Value::Null) && f.ctx_ty().is_some() {
                     match self.context_const(f, &expr.ident)? {
                         Some(v) => v,
                         None => self.ident_place_read(f, &expr.ident).and_then(|p| self.read(f, &p))?,
@@ -1948,13 +2067,15 @@ impl Vm {
                         }
                         TextSlot::Val(v) => v,
                     };
-                    if let Value::Ref(id) = v {
-                        if let Some(ty) = self.obj(id).map(|o| o.ty) {
-                            if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
-                                let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
-                                if let Value::Text(txt) = t {
-                                    args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
-                                    continue;
+                    if self.any_op_stringify {
+                        if let Value::Ref(id) = v {
+                            if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                                if let Some((pt, idx)) = self.find_proc(ty, "operator\"\"") {
+                                    let t = frame_call!(self, f, self.invoke(pt, idx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
+                                    if let Value::Text(txt) = t {
+                                        args.push(self.interpolated_arg(&tpl, &v, Some(txt)));
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -2005,6 +2126,9 @@ impl Vm {
                     }
                     let old = lm.assoc.insert(key.key(), v);
                     drop(lm);
+                    if matches!(key, Value::Ref(_)) {
+                        self.register_alist_ref_key(lr, &key);
+                    }
                     if let Some(old) = old {
                         self.gc_list_release_item(lr, &old);
                     }
@@ -2012,7 +2136,10 @@ impl Vm {
                     let v = self.eval(f, item)?;
                     if !lr.borrow().contains(&v) {
                         self.gc_list_retain_item(lr, &v);
-                        lr.borrow_mut().items.push(v);
+                        lr.borrow_mut().items.push(v.clone());
+                        if matches!(v, Value::Ref(_)) {
+                            self.register_alist_ref_key(lr, &v);
+                        }
                     }
                 }
             }

@@ -29,7 +29,7 @@ fn clear_slot_declared(f: &mut Frame, idx: usize) {
     } else {
         let bit_idx = idx - 128;
         let word = bit_idx >> 6;
-        if let Some(w) = f.extra_declared.get_mut(word) {
+        if let Some(w) = f.cold.as_deref_mut().and_then(|c| c.extra_declared.get_mut(word)) {
             *w &= !(1u64 << (bit_idx & 63));
         }
     }
@@ -43,7 +43,7 @@ fn rebind_slot_declared(f: &mut Frame, cp: &CProc, slot: usize) {
             clear_slot_declared(f, i);
         }
     }
-    f.local_types.remove(&sym);
+    f.remove_local_type(sym);
 }
 
 type NamedArgs = Vec<(Option<String>, Value)>;
@@ -225,9 +225,15 @@ fn native_op_name(op: NativeOp) -> &'static str {
         NativeOp::FindTextEx => "findtextEx",
         NativeOp::SpanText => "spantext",
         NativeOp::CopyText => "copytext",
+        NativeOp::JoinText => "jointext",
+        NativeOp::ReplaceText => "replacetext",
+        NativeOp::ReplaceTextEx => "replacetextEx",
+        NativeOp::SplitText => "splittext",
         NativeOp::Text2Num => "text2num",
         NativeOp::Num2Text => "num2text",
         NativeOp::IsType => "istype",
+        NativeOp::GetDist => "get_dist",
+        NativeOp::GetDir => "get_dir",
         NativeOp::Min => "min",
         NativeOp::Max => "max",
         NativeOp::Abs => "abs",
@@ -238,6 +244,15 @@ fn native_op_name(op: NativeOp) -> &'static str {
         NativeOp::Sin => "sin",
         NativeOp::Cos => "cos",
         NativeOp::Sqrt => "sqrt",
+        NativeOp::Sign => "sign",
+        NativeOp::Lerp => "lerp",
+        NativeOp::Trunc => "trunc",
+        NativeOp::Fract => "fract",
+        NativeOp::Tan => "tan",
+        NativeOp::ArcTan => "arctan",
+        NativeOp::Log => "log",
+        NativeOp::IsInf => "isinf",
+        NativeOp::IsNan => "isnan",
     }
 }
 
@@ -251,6 +266,7 @@ pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
             | sym::LOCS
             | sym::STEP_X
             | sym::STEP_Y
+            | sym::BOUNDS
             | sym::BOUND_X
             | sym::BOUND_Y
             | sym::BOUND_WIDTH
@@ -288,7 +304,7 @@ pub(crate) fn is_special_field_sym(sym: Sym) -> bool {
 #[inline]
 pub(crate) fn is_plain_writable_field_sym(sym: Sym) -> bool {
     !is_special_field_sym(sym)
-        && !matches!(sym, sym::DIR | sym::ICON | sym::ALPHA | sym::COLOR | sym::TAG | sym::OPACITY)
+        && !matches!(sym, sym::DIR | sym::ICON | sym::ALPHA | sym::COLOR | sym::TAG | sym::OPACITY | sym::GENDER)
 }
 
 impl Vm {
@@ -567,12 +583,22 @@ impl Vm {
                 Op::JumpIfFalseKeep(target) => {
                     let target = target as usize;
                     if target <= pc || sp == 0 { return None; }
-                    if !stack[sp - 1].truthy() { pc = target; }
+                    if !stack[sp - 1].truthy() {
+                        pc = target;
+                    } else {
+                        sp -= 1;
+                        stack[sp] = Value::Null;
+                    }
                 }
                 Op::JumpIfTrueKeep(target) => {
                     let target = target as usize;
                     if target <= pc || sp == 0 { return None; }
-                    if stack[sp - 1].truthy() { pc = target; }
+                    if stack[sp - 1].truthy() {
+                        pc = target;
+                    } else {
+                        sp -= 1;
+                        stack[sp] = Value::Null;
+                    }
                 }
                 Op::JumpIfNullKeep(target) => {
                     let target = target as usize;
@@ -589,6 +615,18 @@ impl Vm {
         }
         Some((dot, statements))
         })
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn try_exec_jit_frameless(
+        &mut self,
+        cp: &CProc,
+        src: &Value,
+        usr: &Value,
+        pos: &[Value],
+    ) -> Option<Value> {
+        vm_jit::try_exec_jit_frameless(self, cp, src, usr, pos)
     }
 
     pub(crate) fn exec_cproc(&mut self, f: &mut Frame, cp: &Rc<CProc>) -> RtResult<()> {
@@ -612,9 +650,27 @@ impl Vm {
         if self.frame_src_deleted(f) { return Ok(Value::Null); }
         let blk = &cp.spawns[spawn_idx as usize];
         let frame_guard = crate::interp::LiveFrameGuard::register(self, f);
+        self.depth += 1;
         let res = self.exec_cblock(f, cp, blk);
+        self.depth -= 1;
         frame_guard.unregister();
-        res?;
+        if let Err(mut e) = res {
+            if e.deleted_src_return {
+                return Ok(Value::Null);
+            }
+            if e.abort_fiber && self.try_depth == 0 {
+                if !e.reported {
+                    e.reported = true;
+                    let (ty, pname) = f
+                        .proc
+                        .map(|(t, _, n)| (t, n))
+                        .unwrap_or((self.tree.root().index(), ""));
+                    self.runtime_error(&e, ty, pname, &f.src, &f.usr);
+                }
+                return Ok(Value::Null);
+            }
+            return Err(e);
+        }
         Ok(Value::Null)
     }
 
@@ -779,7 +835,7 @@ impl Vm {
                                 // Fallible helpers include DM calls, overloaded
                                 // operators, allocation/Del and suspension points.
                                 // Plain bytecodes do not poll the deletion count.
-                                if deletions != self.deleted_count || f.dead_catch.is_some() {
+                                if deletions != self.deleted_count || f.dead_catch().is_some() {
                                     if self.returned_to_deleted_src(f, deletions) { break 'step Ok(true); }
                                     deletions = self.deleted_count;
                                 }
@@ -865,7 +921,7 @@ impl Vm {
                         }
                     }
                     Op::LoadSelfField(ic) => {
-                        let value = if f.dead_catch.is_some() {
+                        let value = if f.dead_catch().is_some() {
                             let base = self.read_frame_src(f);
                             vtry!(self.vm_get_field_ic(cp, ic, &base))
                         } else {
@@ -881,14 +937,14 @@ impl Vm {
                         stack.push(value);
                     }
                     Op::LoadSelfFieldNumIC(ic) => {
-                        if f.dead_catch.is_none() {
+                        if f.dead_catch().is_none() {
                             if let Some(num) = self.vm_read_num_field_ic(cp, ic, &f.src) {
                                 stack.push(Value::Num(num));
                                 break 'step Ok(false);
                             }
                         }
                         deopt_op!(Op::LoadSelfField(ic));
-                        let value = if f.dead_catch.is_some() {
+                        let value = if f.dead_catch().is_some() {
                             let base = self.read_frame_src(f);
                             vtry!(self.vm_get_field_ic(cp, ic, &base))
                         } else {
@@ -1092,7 +1148,57 @@ impl Vm {
                         let (ic_idx, aop) = unpack_slot_op(packed);
                         let base = stack.pop().unwrap();
                         let rhs = stack.pop().unwrap();
-                        let sym = cp.field_ics.read(ic_idx, |ic| ic.sym);
+                        let (sym, flags) = cp.field_ics.read(ic_idx, |ic| (ic.sym, ic.flags));
+                        if (flags & (FIELD_IC_PLAIN_WRITE | FIELD_IC_CONVERTS)) == FIELD_IC_PLAIN_WRITE
+                            && matches!(aop, AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign)
+                            && !crate::interp::trace_write_active()
+                            && !self.is_const_member_sym(sym)
+                        {
+                            if let (Value::Ref(id), Value::Num(b)) = (&base, &rhs) {
+                                let id = *id;
+                                let b = *b;
+                                let is_light = crate::interp::VarStore::is_light_sym(sym);
+                                let type_flags_slice = &self.type_flags;
+                                let obj_opt = {
+                                    let o = self.objs.get_mut(id.0 as usize);
+                                    #[cfg(test)]
+                                    let o = o.or_else(|| self.test_high_objs.get_mut(&id).map(|x| x.as_mut()));
+                                    o
+                                };
+                                let mut fast_out: Option<(f32, Kind)> = None;
+                                if let Some(obj) = obj_opt {
+                                    let kind = obj.kind;
+                                    let plain_obj = kind.is_atom()
+                                        || (kind == Kind::Datum
+                                            && (type_flags_slice.get(obj.ty.index()).copied().unwrap_or(0)
+                                                & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
+                                                == 0);
+                                    if plain_obj {
+                                        let next = obj.vars.try_update_own_num(sym, !is_light, |a| match aop {
+                                            AssignOp::AddAssign => a + b,
+                                            AssignOp::SubAssign => a - b,
+                                            _ => a * b,
+                                        });
+                                        if let Some(val) = next {
+                                            fast_out = Some((val, kind));
+                                        }
+                                    }
+                                }
+                                if let Some((val, kind)) = fast_out {
+                                    if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                                    if is_light && kind.is_atom() {
+                                        if let Some(pos) = self.coords(id) {
+                                            self.grid.bump_chunk_light_rev(pos);
+                                        }
+                                    }
+                                    if crate::interp::VarStore::is_visual_sym(sym) {
+                                        self.mark_replay_dirty(id);
+                                    }
+                                    stack.push(Value::Num(val));
+                                    break 'step Ok(false);
+                                }
+                            }
+                        }
                         let cur = vtry!(self.vm_get_field_ic(cp, ic_idx as u32, &base));
                         let place = Place::Var(base, sym);
                         let out = vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
@@ -1105,8 +1211,14 @@ impl Vm {
                         let rhs = stack.pop().unwrap();
                         let place = match base {
                             Value::List(l) => Place::ListIdx(l, idx),
-                            other if self.is_vector(&other) => vtry!(err("cannot write to indexed value in this type of list")),
-                            other => Place::OverloadIdx(other, idx),
+                            other @ Value::Ref(_)
+                                if self.savefile_id(&other).is_some()
+                                    || self.overload(&other, "operator[]")
+                                    || self.overload(&other, "operator[]=") =>
+                            {
+                                Place::OverloadIdx(other, idx)
+                            }
+                            _ => vtry!(err("cannot write to indexed value in this type of list")),
                         };
                         let cur = vtry!(self.read(f, &place));
                         let out = vtry!(self.apply_compound_place(f, &place, aop, cur, rhs));
@@ -1259,7 +1371,7 @@ impl Vm {
                         let extra = lease.get();
                         let key = stack.pop().unwrap();
                         if !f.has_local(sym::VARS)
-                            && !f.statics.contains_key(&sym::VARS)
+                            && !f.has_static(sym::VARS)
                             && matches!(f.src, Value::Ref(_))
                         {
                             let src = f.src.clone();
@@ -1279,9 +1391,14 @@ impl Vm {
                             if key.is_gc() { self.gc_push_expression_root(key.clone()); }
                             extra.places.push(match base {
                                 Value::List(list) => Place::ListIdx(list, key),
-                                base if self.is_vector(&base) => break 'step err("cannot write to indexed value in this type of list"),
-                                base @ Value::Ref(_) if self.overload(&base, "operator[]") || self.overload(&base, "operator[]=") => Place::OverloadIdx(base, key),
-                                base => break 'step err(format!("cannot index {}", base.type_name())),
+                                base @ Value::Ref(_)
+                                    if self.savefile_id(&base).is_some()
+                                        || self.overload(&base, "operator[]")
+                                        || self.overload(&base, "operator[]=") =>
+                                {
+                                    Place::OverloadIdx(base, key)
+                                }
+                                _ => break 'step err("cannot write to indexed value in this type of list"),
                             });
                         }
                     }
@@ -1324,9 +1441,14 @@ impl Vm {
                         if key.is_gc() { self.gc_push_expression_root(key.clone()); }
                         extra.places.push(match base {
                             Value::List(list) => Place::ListIdx(list, key),
-                            base if self.is_vector(&base) => break 'step err("cannot write to indexed value in this type of list"),
-                            base @ Value::Ref(_) if self.overload(&base, "operator[]") || self.overload(&base, "operator[]=") => Place::OverloadIdx(base, key),
-                            base => break 'step err(format!("cannot index {}", base.type_name())),
+                            base @ Value::Ref(_)
+                                if self.savefile_id(&base).is_some()
+                                    || self.overload(&base, "operator[]")
+                                    || self.overload(&base, "operator[]=") =>
+                            {
+                                Place::OverloadIdx(base, key)
+                            }
+                            _ => break 'step err("cannot write to indexed value in this type of list"),
                         });
                     }
                     Op::PlaceAnd(target) | Op::PlaceOr(target) => {
@@ -1355,7 +1477,11 @@ impl Vm {
                         let value = vtry!(self.index_value(&base, &key));
                         let place = match base {
                             Value::List(list) => Some(Place::ListIdx(list, key)),
-                            obj @ Value::Ref(_) if self.overload(&obj, "operator[]") => Some(Place::OverloadIdx(obj, key)),
+                            obj @ Value::Ref(_)
+                                if self.savefile_id(&obj).is_some() || self.overload(&obj, "operator[]") =>
+                            {
+                                Some(Place::OverloadIdx(obj, key))
+                            }
                             _ => None,
                         };
                         stack.push(vtry!(self.unary(f, increment_op(delta), value, place)));
@@ -1430,7 +1556,7 @@ impl Vm {
                     Op::LoadInstanceVar(si) => {
                         let (sym, name) = cp.syms[si as usize];
                         let direct = match f.src {
-                            Value::Ref(id) if f.locals.is_empty() && f.statics.is_empty() => self.obj(id).and_then(|o| {
+                            Value::Ref(id) if !f.has_locals() && !f.has_statics() => self.obj(id).and_then(|o| {
                                 (o.kind != Kind::World && !self.has_type_flag(o.ty, tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR))
                                     .then(|| o.vars.get_sym(sym)).flatten()
                             }),
@@ -1563,13 +1689,18 @@ impl Vm {
                     Op::GetIndex => {
                         let idx = stack.pop().unwrap();
                         let base = stack.pop().unwrap();
-                        let fast = if let (Value::List(l), Value::Num(n)) = (&base, &idx) {
-                            let b = l.borrow();
-                            let i = *n as usize;
-                            (b.is_plain() && *n >= 1.0 && i <= b.items.len())
-                                .then(|| b.items[i - 1].clone())
-                        } else {
-                            None
+                        let fast = match (&base, &idx) {
+                            (Value::List(l), Value::Num(n)) => {
+                                let b = l.borrow();
+                                let i = *n as usize;
+                                (b.is_plain() && *n >= 1.0 && i <= b.items.len())
+                                    .then(|| b.items[i - 1].clone())
+                            }
+                            (Value::List(l), Value::Text(_) | Value::Ref(_) | Value::Path(_)) => {
+                                let b = l.borrow();
+                                b.is_plain().then(|| b.get_plain_assoc(&idx).cloned().unwrap_or(Value::Null))
+                            }
+                            _ => None,
                         };
                         let v = match fast {
                             Some(v) => if v.is_gc() { self.live(v) } else { v },
@@ -1754,9 +1885,11 @@ impl Vm {
                         let r = stack.pop().unwrap();
                         let l = stack.pop().unwrap();
                         let out = match (&l, &r) {
-                            (Value::Num(a), Value::Num(b)) => {
+                            (Value::Num(a), Value::Num(b))
+                                if a.abs() < 2147483648.0 && b.abs() < 2147483648.0 =>
+                            {
                                 let (ia, ib) = (*a as i64, *b as i64);
-                                if ib != 0 && !(ia == i64::MIN && ib == -1) {
+                                if ib != 0 {
                                     try_quicken!(Op::ModNum);
                                     Value::Num((ia % ib) as f32)
                                 } else {
@@ -1770,14 +1903,16 @@ impl Vm {
                     Op::ModNum => {
                         let n = stack.len();
                         if let (Value::Num(a), Value::Num(b)) = (&stack[n - 2], &stack[n - 1]) {
-                            let (ia, ib) = (*a as i64, *b as i64);
-                            if ib != 0 && !(ia == i64::MIN && ib == -1) {
-                                let res = (ia % ib) as f32;
-                                unsafe {
-                                    std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
-                                    stack.set_len(n - 1);
+                            if a.abs() < 2147483648.0 && b.abs() < 2147483648.0 {
+                                let (ia, ib) = (*a as i64, *b as i64);
+                                if ib != 0 {
+                                    let res = (ia % ib) as f32;
+                                    unsafe {
+                                        std::ptr::write(stack.as_mut_ptr().add(n - 2), Value::Num(res));
+                                        stack.set_len(n - 1);
+                                    }
+                                    break 'step Ok(false);
                                 }
-                                break 'step Ok(false);
                             }
                         }
                         deopt_op!(Op::Mod);
@@ -2297,6 +2432,7 @@ impl Vm {
                                 } else {
                                     let backing = self.resolve_args_list(&l);
                                     let lr = backing.as_ref().unwrap_or(&l);
+                                    self.prune_alist_dead_refs(lr);
                                     let unfiltered = spec.filter_ty.is_none() && spec.input_type.is_none();
                                     let shared = if unfiltered {
                                         if lr.iterated_once() {
@@ -2506,6 +2642,7 @@ impl Vm {
                             } else {
                                 let backing = self.resolve_args_list(&l);
                                 let lr = backing.as_ref().unwrap_or(&l);
+                                self.prune_alist_dead_refs(lr);
                                 let borrowed = lr.borrow();
                                 for k in borrowed.iter_order() {
                                     if let Some(ty) = spec.decl_ty {
@@ -2579,9 +2716,9 @@ impl Vm {
 
                     Op::RangeInit => {
                         let extra = lease.get();
-                        let step = stack.pop().unwrap().as_num().unwrap_or(1.0);
-                        let end = stack.pop().unwrap().as_num().unwrap_or(0.0);
-                        let start = stack.pop().unwrap().as_num().unwrap_or(0.0);
+                        let Value::Num(step) = stack.pop().unwrap() else { break 'step err("bad number"); };
+                        let Value::Num(end) = stack.pop().unwrap() else { break 'step err("bad number"); };
+                        let Value::Num(start) = stack.pop().unwrap() else { break 'step err("bad number"); };
                         extra.ranges.push(RangeState { cur: start, end, step });
                     }
                     Op::RangeNext(exit_pc) | Op::RangeNextSlot(_, exit_pc) => {
@@ -2589,10 +2726,10 @@ impl Vm {
                         let r = extra.ranges.last_mut().unwrap();
                         let active = if r.step > 0.0 {
                             r.cur <= r.end
-                        } else if r.step < 0.0 {
-                            r.cur >= r.end
-                        } else {
+                        } else if r.step == 0.0 {
                             false
+                        } else {
+                            r.cur >= r.end
                         };
                         if active {
                             let val = r.cur;
@@ -2647,8 +2784,8 @@ impl Vm {
                         let hi = stack.pop().unwrap();
                         let lo = stack.pop().unwrap();
                         let input = extra.switch_vals.last().unwrap().1.clone();
-                        let in_range = match (input.as_num(), lo.as_num(), hi.as_num()) {
-                            (Some(x), Some(a), Some(b)) => x >= a && x <= b,
+                        let in_range = match (&input, lo.as_num(), hi.as_num()) {
+                            (Value::Num(x), Some(a), Some(b)) => *x >= a && *x <= b,
                             _ => false,
                         };
                         if in_range {
@@ -2735,18 +2872,16 @@ impl Vm {
                         stack.push(out);
                     }
                     Op::CallGlobalPos(packed) => {
-                        let (si, argc) = unpack_u24_u8(packed);
-                        let (sym, name) = cp.syms[si];
+                        let (ic_idx, argc) = unpack_u24_u8(packed);
                         let base = stack.len() - argc;
-                        let out = vtry!(self.call_global_pos(f, sym, name, &stack[base..]));
+                        let out = vtry!(self.vm_call_global_ic(f, cp, ic_idx, &stack[base..]));
                         stack.truncate(base);
                         stack.push(out);
                     }
                     Op::CallUnscopedPos(packed) => {
-                        let (si, argc) = unpack_u24_u8(packed);
-                        let (sym, name) = cp.syms[si];
+                        let (ic_idx, argc) = unpack_u24_u8(packed);
                         let base = stack.len() - argc;
-                        let out = vtry!(self.call_unscoped_pos(f, sym, name, &stack[base..]));
+                        let out = vtry!(self.vm_call_unscoped_ic(f, cp, ic_idx, &stack[base..]));
                         stack.truncate(base);
                         stack.push(out);
                     }
@@ -2878,7 +3013,20 @@ impl Vm {
                             }
                         }
                         drop(drained);
-                        stack.push(Value::List(ListCell::new_rc(list)));
+                        let lr = ListCell::new_rc(list);
+                        if spec.is_alist {
+                            let ref_keys: Vec<Value> = lr
+                                .borrow()
+                                .items
+                                .iter()
+                                .filter(|v| matches!(v, Value::Ref(_)))
+                                .cloned()
+                                .collect();
+                            for k in &ref_keys {
+                                self.register_alist_ref_key(&lr, k);
+                            }
+                        }
+                        stack.push(Value::List(lr));
                     }
                     Op::InterpIcon => {
                         let v = stack.last_mut().unwrap();
@@ -2899,13 +3047,15 @@ impl Vm {
                         let base = stack.len() - spec.count;
                         let mut args = Vec::with_capacity(spec.count);
                         for v in stack.drain(base..) {
-                            if let Value::Ref(id) = v {
-                                if let Some(ty) = self.obj(id).map(|o| o.ty) {
-                                    if let Some((pt, pidx)) = self.find_proc(ty, "operator\"\"") {
-                                        let t = vtry!(self.invoke(pt, pidx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
-                                        if let Value::Text(txt) = t {
-                                            args.push(self.interpolated_arg(&spec.template, &v, Some(txt)));
-                                            continue;
+                            if self.any_op_stringify {
+                                if let Value::Ref(id) = v {
+                                    if let Some(ty) = self.obj(id).map(|o| o.ty) {
+                                        if let Some((pt, pidx)) = self.find_proc(ty, "operator\"\"") {
+                                            let t = vtry!(self.invoke(pt, pidx, "operator\"\"", v.clone(), f.usr.clone(), Vec::new()));
+                                            if let Value::Text(txt) = t {
+                                                args.push(self.interpolated_arg(&spec.template, &v, Some(txt)));
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
@@ -3025,7 +3175,7 @@ impl Vm {
                             Value::List(ref l) => vtry!(self.initial_list_var(l, name)),
                             _ => match self.type_of_value(&base) {
                                 Some(t) => vtry!(self.initial_type_var(t, name)),
-                                None => break 'step err(format!("initial() of {}.{name}", base.type_name())),
+                                None => Value::Null,
                             },
                         };
                         stack.push(value);
@@ -3219,8 +3369,12 @@ impl Vm {
                 Ok(())
             }
             Value::List(l) => self.write(f, &Place::ListIdx(l, idx), val),
-            other if self.is_vector(&other) => err("cannot write to indexed value in this type of list"),
-            other => self.write(f, &Place::OverloadIdx(other, idx), val),
+            other @ Value::Ref(_)
+                if self.savefile_id(&other).is_some() || self.overload(&other, "operator[]=") =>
+            {
+                self.write(f, &Place::OverloadIdx(other, idx), val)
+            }
+            _ => err("cannot write to indexed value in this type of list"),
         }
     }
 
@@ -3403,77 +3557,260 @@ impl Vm {
                 _ => z,
             } as f32));
         }
+        if name == sym::ALPHA && obj.kind.is_atom() {
+            if !matches!(obj.vars.get_sym(sym::COLOR), Some(Value::List(_))) {
+                if let Some(v) = obj.vars.get_sym(sym::ALPHA) {
+                    return Ok(if v.is_gc() { self.live(v.clone()) } else { v.clone() });
+                }
+            }
+        }
         self.get_var_sym(base, name)
     }
 
     #[inline]
-    fn vm_set_field_ic(&mut self, cp: &CProc, ic_idx: u32, base: Value, val: Value) -> RtResult<()> {
+    fn vm_set_field_ic(&mut self, cp: &CProc, ic_idx: u32, base: Value, mut val: Value) -> RtResult<()> {
         let (name, flags) = cp.field_ics.read(ic_idx as usize, |ic| (ic.sym, ic.flags));
-        if (flags & FIELD_IC_PLAIN_WRITE) != 0 && !crate::interp::trace_write_active() {
+        if !crate::interp::trace_write_active() {
             if let Value::Ref(id) = base {
-                let obj = self.objs.get(id.0 as usize);
-                #[cfg(test)]
-                let obj = obj.or_else(|| self.test_high_objs.get(&id).map(|o| o.as_ref()));
-                if let Some(obj) = obj {
-                    let ty = obj.ty;
-                    let kind = obj.kind;
-                    if kind.is_atom()
-                        || (kind == Kind::Datum
-                            && (self.type_flags.get(ty.index()).copied().unwrap_or(0)
-                                & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
-                                == 0)
-                    {
-                        let exists = if obj.vars.get_own_sym(name).is_some() {
-                            if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
-                            true
-                        } else if (flags & FIELD_IC_LOW_SYM) != 0 {
-                            if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
-                            obj.vars.defaults.low_slots().get(name.0 as usize).copied().unwrap_or(u16::MAX) != u16::MAX
+                if (flags & FIELD_IC_PLAIN_WRITE) != 0 && !self.is_const_member_sym(name) {
+                    if (flags & FIELD_IC_CONVERTS) != 0 && !crate::interp::kept_as_written(name, &val) {
+                        if let Some(obj) = self.obj(id) {
+                            let (kind, ty) = (obj.kind, obj.ty);
+                            let type_flags = self.type_flags.get(ty.index()).copied().unwrap_or(0);
+                            val = self.stored_value(kind, type_flags, name, val);
+                        }
+                    }
+                    let is_light = crate::interp::VarStore::is_light_sym(name);
+                    let val_is_gc = val.is_gc();
+                    if val_is_gc {
+                        self.gc_retain(&val);
+                    }
+                    let type_flags_slice = &self.type_flags;
+                    let obj_opt = {
+                        let o = self.objs.get_mut(id.0 as usize);
+                        #[cfg(test)]
+                        let o = o.or_else(|| self.test_high_objs.get_mut(&id).map(|b| b.as_mut()));
+                        o
+                    };
+                    let mut wrote_kind: Option<(Kind, Option<Value>)> = None;
+                    let mut unstored_val: Option<Value> = None;
+                    if let Some(obj) = obj_opt {
+                        let kind = obj.kind;
+                        let plain_obj = kind.is_atom()
+                            || (kind == Kind::Datum
+                                && (type_flags_slice.get(obj.ty.index()).copied().unwrap_or(0)
+                                    & (tflags::PIXLOC | tflags::SAVEFILE | tflags::VECTOR | tflags::DM_FILTER))
+                                    == 0);
+                        if plain_obj {
+                            match obj.vars.try_replace_own_sym(name, val, !is_light) {
+                                Ok(old) => {
+                                    if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                                    wrote_kind = Some((kind, Some(old)));
+                                }
+                                Err(returned_val) => {
+                                    let exists = if (flags & FIELD_IC_LOW_SYM) != 0 {
+                                        if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                                        obj.vars.defaults.low_slots().get(name.0 as usize).copied().unwrap_or(u16::MAX) != u16::MAX
+                                    } else {
+                                        let syms_ptr = obj.vars.defaults.syms.as_ptr() as usize;
+                                        let slot = if let Some(s) = cp.field_ics.update(ic_idx as usize, |ic| ic.probe(syms_ptr)) {
+                                            if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
+                                            s
+                                        } else {
+                                            let s = obj.vars.defaults.slot(name).unwrap_or(u16::MAX);
+                                            cp.field_ics.update(ic_idx as usize, |ic| ic.insert(syms_ptr, s));
+                                            if vm_stats_enabled() { self.vm_stats.field_ic_misses += 1; }
+                                            s
+                                        };
+                                        slot != u16::MAX
+                                    };
+                                    if exists {
+                                        let old = obj.vars.insert_sym_inner(name, returned_val, !is_light);
+                                        wrote_kind = Some((kind, old));
+                                    } else {
+                                        unstored_val = Some(returned_val);
+                                    }
+                                }
+                            }
                         } else {
-                            let syms_ptr = obj.vars.defaults.syms.as_ptr() as usize;
-                            let slot = if let Some(s) = cp.field_ics.update(ic_idx as usize, |ic| ic.probe(syms_ptr)) {
-                                if vm_stats_enabled() { self.vm_stats.field_ic_hits += 1; }
-                                s
-                            } else {
-                                let s = obj.vars.defaults.slot(name).unwrap_or(u16::MAX);
-                                cp.field_ics.update(ic_idx as usize, |ic| ic.insert(syms_ptr, s));
-                                if vm_stats_enabled() { self.vm_stats.field_ic_misses += 1; }
-                                s
-                            };
-                            slot != u16::MAX
-                        };
-                        if exists {
-                            let val = if (flags & FIELD_IC_CONVERTS) != 0 && !crate::interp::kept_as_written(name, &val) {
-                                let type_flags = self.type_flags.get(ty.index()).copied().unwrap_or(0);
-                                self.stored_value(kind, type_flags, name, val)
-                            } else {
-                                val
-                            };
-                            if val.is_gc() {
-                                self.gc_retain(&val);
+                            unstored_val = Some(val);
+                        }
+                    } else {
+                        unstored_val = Some(val);
+                    }
+                    if let Some((kind, old)) = wrote_kind {
+                        if is_light && kind.is_atom() {
+                            if let Some(pos) = self.coords(id) {
+                                self.grid.bump_chunk_light_rev(pos);
                             }
-                            let is_light = crate::interp::VarStore::is_light_sym(name);
-                            let old = self.obj_mut(id).unwrap().vars.insert_sym_inner(name, val, !is_light);
-                            if is_light && kind.is_atom() {
-                                if let Some(pos) = self.coords(id) {
-                                    self.grid.bump_chunk_light_rev(pos);
+                        }
+                        if crate::interp::VarStore::is_visual_sym(name) {
+                            self.mark_replay_dirty(id);
+                        }
+                        if let Some(old) = old {
+                            if old.is_gc() {
+                                self.gc_release(&old);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    val = unstored_val.unwrap();
+                    if val_is_gc {
+                        self.gc_release(&val);
+                    }
+                } else if matches!(name, sym::DIR | sym::ALPHA | sym::OPACITY)
+                    && !self.is_const_member_sym(name)
+                    && !self.static_member_names.contains(&name)
+                {
+                    let obj_opt = {
+                        let o = self.objs.get_mut(id.0 as usize);
+                        #[cfg(test)]
+                        let o = o.or_else(|| self.test_high_objs.get_mut(&id).map(|b| b.as_mut()));
+                        o
+                    };
+                    if let Some(obj) = obj_opt {
+                        if obj.kind.is_atom() {
+                            match name {
+                                sym::DIR => {
+                                    let dir = val.as_num().unwrap_or_default() as u8;
+                                    if dir == 0
+                                        || matches!(obj.vars.get_sym(sym::DIR), Some(Value::Num(n)) if *n == f32::from(dir))
+                                    {
+                                        return Ok(());
+                                    }
+                                    obj.dir_mode.set_overridden(true);
+                                    let new_v = Value::Num(f32::from(dir));
+                                    let old = match obj.vars.try_replace_own_sym(sym::DIR, new_v, true) {
+                                        Ok(old) => Some(old),
+                                        Err(v) => obj.vars.insert_sym_inner(sym::DIR, v, true),
+                                    };
+                                    self.mark_replay_dirty(id);
+                                    if let Some(old) = old {
+                                        if old.is_gc() { self.gc_release(&old); }
+                                    }
+                                    return Ok(());
                                 }
-                            }
-                            if crate::interp::VarStore::is_visual_sym(name) {
-                                self.mark_replay_dirty(id);
-                            }
-                            if let Some(old) = old {
-                                if old.is_gc() {
-                                    self.gc_release(&old);
+                                sym::ALPHA => {
+                                    if !matches!(obj.vars.get_sym(sym::COLOR), Some(Value::List(_))) {
+                                        let alpha = (val.as_num().unwrap_or(0.0) as i32).clamp(0, 255) as f32;
+                                        let new_v = Value::Num(alpha);
+                                        let old = match obj.vars.try_replace_own_sym(sym::ALPHA, new_v, true) {
+                                            Ok(old) => Some(old),
+                                            Err(v) => obj.vars.insert_sym_inner(sym::ALPHA, v, true),
+                                        };
+                                        self.mark_replay_dirty(id);
+                                        if let Some(old) = old {
+                                            if old.is_gc() { self.gc_release(&old); }
+                                        }
+                                        return Ok(());
+                                    }
                                 }
+                                sym::OPACITY => {
+                                    let new_op = f32::from(val.truthy());
+                                    if matches!(obj.vars.get_sym(sym::OPACITY), Some(Value::Num(n)) if *n == new_op) {
+                                        return Ok(());
+                                    }
+                                    let new_v = Value::Num(new_op);
+                                    let old = match obj.vars.try_replace_own_sym(sym::OPACITY, new_v, true) {
+                                        Ok(old) => Some(old),
+                                        Err(v) => obj.vars.insert_sym_inner(sym::OPACITY, v, true),
+                                    };
+                                    self.invalidate_atom_opacity(id);
+                                    self.mark_replay_dirty(id);
+                                    if let Some(old) = old {
+                                        if old.is_gc() { self.gc_release(&old); }
+                                    }
+                                    return Ok(());
+                                }
+                                _ => {}
                             }
-                            return Ok(());
                         }
                     }
                 }
             }
         }
         self.set_var_sym(&base, name, val)
+    }
+
+    #[inline]
+    fn vm_call_global_ic(
+        &mut self,
+        f: &mut Frame,
+        cp: &CProc,
+        ic_idx: usize,
+        args: &[Value],
+    ) -> RtResult<Value> {
+        let (sym, name, cached) = cp.global_call_ics.read(ic_idx, |ic| (ic.sym, ic.name, ic.proc_id));
+        if cached < GLOBAL_IC_NATIVE {
+            if vm_stats_enabled() { self.vm_stats.call_ic_hits += 1; }
+            return self.invoke_proc_entry_pos(cached, Value::Null, f.usr.clone(), args);
+        }
+        if cached == GLOBAL_IC_NATIVE {
+            if vm_stats_enabled() { self.vm_stats.call_ic_hits += 1; }
+            return self.call_global_native_pos(f, name, args);
+        }
+        if vm_stats_enabled() { self.vm_stats.call_ic_misses += 1; }
+        if let Some(proc_id) = self.resolve_root_user_proc_id(sym) {
+            cp.global_call_ics.update(ic_idx, |ic| ic.proc_id = proc_id);
+            return self.invoke_proc_entry_pos(proc_id, Value::Null, f.usr.clone(), args);
+        }
+        cp.global_call_ics.update(ic_idx, |ic| ic.proc_id = GLOBAL_IC_NATIVE);
+        self.call_global_native_pos(f, name, args)
+    }
+
+    #[inline]
+    fn vm_call_unscoped_ic(
+        &mut self,
+        f: &mut Frame,
+        cp: &CProc,
+        ic_idx: usize,
+        args: &[Value],
+    ) -> RtResult<Value> {
+        let (ic_sym, ic_name) = cp.unscoped_call_ics.read(ic_idx, |ic| (ic.sym, ic.name));
+        let layout = match f.src {
+            Value::Ref(id) => match self.obj(id) {
+                Some(o) => self.method_layout(o.ty),
+                None => self.tree.root().index(),
+            },
+            _ => self.tree.root().index(),
+        };
+        let hit = cp.unscoped_call_ics.read(ic_idx, |ic| {
+            ic.entries.iter().find(|e| e.cached_ty == layout).copied()
+        });
+        let (proc_id, is_global) = if let Some(entry) = hit {
+            if vm_stats_enabled() { self.vm_stats.call_ic_hits += 1; }
+            (entry.proc_id, entry.is_global)
+        } else {
+            if vm_stats_enabled() { self.vm_stats.call_ic_misses += 1; }
+            let root = self.tree.root().index();
+            let resolved = if layout != root {
+                self.resolve_proc_dispatch(layout, ic_sym, ic_name).map(|pid| (pid, false))
+            } else {
+                None
+            };
+            let (pid, is_g) = match resolved {
+                Some(pair) => pair,
+                None => match self.resolve_root_user_proc_id(ic_sym) {
+                    Some(pid) => (pid, true),
+                    None => (UNSCOPED_IC_NATIVE, true),
+                },
+            };
+            cp.unscoped_call_ics.update(ic_idx, |ic| {
+                let slot = (ic.next_slot & 1) as usize;
+                ic.next_slot = ic.next_slot.wrapping_add(1);
+                ic.entries[slot] = UnscopedCallICEntry {
+                    cached_ty: layout,
+                    proc_id: pid,
+                    is_global: is_g,
+                };
+            });
+            (pid, is_g)
+        };
+        if proc_id == UNSCOPED_IC_NATIVE {
+            return self.call_global_native_pos(f, ic_name, args);
+        }
+        let call_src = if is_global { Value::Null } else { f.src.clone() };
+        self.invoke_proc_entry_pos(proc_id, call_src, f.usr.clone(), args)
     }
 
     #[inline]
@@ -3486,30 +3823,36 @@ impl Vm {
         usr: Value,
     ) -> RtResult<Value> {
         let (ic_sym, ic_name) = cp.call_ics.read(ic_idx as usize, |ic| (ic.sym, ic.name));
-        if let Value::Ref(id) = recv {
-            if let Some(o) = self.obj(id) {
-                let obj_ty = o.ty;
-                if o.kind == Kind::Appearance || self.has_type_flag(obj_ty, tflags::VECTOR | tflags::SAVEFILE) {
-                    return self.call_proc_pos(recv, ic_sym, ic_name, args, usr);
+        match recv {
+            Value::Ref(id) => {
+                if let Some(o) = self.obj(id) {
+                    let obj_ty = o.ty;
+                    if o.kind == Kind::Appearance || self.has_type_flag(obj_ty, tflags::VECTOR | tflags::SAVEFILE) {
+                        return self.call_proc_pos(recv, ic_sym, ic_name, args, usr);
+                    }
+                    let layout = self.method_layout(obj_ty);
+                    let hit = cp.call_ics.read(ic_idx as usize, |ic| ic.entries.iter().find(|e| e.cached_ty == layout).copied());
+                    let proc_id = if let Some(entry) = hit {
+                        if vm_stats_enabled() { self.vm_stats.call_ic_hits += 1; }
+                        entry.proc_id
+                    } else {
+                        if vm_stats_enabled() { self.vm_stats.call_ic_misses += 1; }
+                        let proc_id = self.resolve_proc_dispatch(layout, ic_sym, ic_name).unwrap_or(u32::MAX);
+                        cp.call_ics.update(ic_idx as usize, |ic| {
+                            let slot = (ic.next_slot & 3) as usize;
+                            ic.next_slot = ic.next_slot.wrapping_add(1);
+                            ic.entries[slot] = CallICEntry { cached_ty: layout, proc_id };
+                        });
+                        proc_id
+                    };
+                    if proc_id == u32::MAX { return self.native_method_pos_checked(&recv, ic_name, args, usr, false); }
+                    return self.invoke_proc_entry_pos(proc_id, recv, usr, args);
                 }
-                let layout = self.method_layout(obj_ty);
-                let hit = cp.call_ics.read(ic_idx as usize, |ic| ic.entries.iter().find(|e| e.cached_ty == layout).copied());
-                let proc_id = if let Some(entry) = hit {
-                    if vm_stats_enabled() { self.vm_stats.call_ic_hits += 1; }
-                    entry.proc_id
-                } else {
-                    if vm_stats_enabled() { self.vm_stats.call_ic_misses += 1; }
-                    let proc_id = self.resolve_proc_dispatch(layout, ic_sym, ic_name).unwrap_or(u32::MAX);
-                    cp.call_ics.update(ic_idx as usize, |ic| {
-                        let slot = (ic.next_slot & 3) as usize;
-                        ic.next_slot = ic.next_slot.wrapping_add(1);
-                        ic.entries[slot] = CallICEntry { cached_ty: layout, proc_id };
-                    });
-                    proc_id
-                };
-                if proc_id == u32::MAX { return self.native_method_pos_checked(&recv, ic_name, args, usr, false); }
-                return self.invoke_proc_entry_pos(proc_id, recv, usr, args);
             }
+            Value::List(ref l) if !l.is_atom_view() => {
+                return self.call_list_method_pos(l, ic_sym, args);
+            }
+            _ => {}
         }
         self.call_proc_pos(recv, ic_sym, ic_name, args, usr)
     }
@@ -3520,6 +3863,22 @@ impl Vm {
         match op {
             NativeOp::ValuesSum => Ok(Value::Num(v0.values_sum())),
             NativeOp::GetStep => Ok(self.native_get_step(a)),
+            NativeOp::GetDist => {
+                if a.first().is_some_and(|v| self.is_pixloc(v))
+                    || a.get(1).is_some_and(|v| self.is_pixloc(v))
+                {
+                    return self.native_global_pos(f, "get_dist", a);
+                }
+                Ok(self.native_get_dist(a))
+            }
+            NativeOp::GetDir => {
+                if a.first().is_some_and(|v| self.is_pixloc(v))
+                    || a.get(1).is_some_and(|v| self.is_pixloc(v))
+                {
+                    return self.native_global_pos(f, "get_dir", a);
+                }
+                Ok(self.native_get_dir(a))
+            }
             NativeOp::IsNull => Ok(Value::bool(matches!(v0, Value::Null))),
             NativeOp::IsText => Ok(Value::bool(matches!(v0, Value::Text(_)))),
             NativeOp::IsNum => Ok(Value::bool(matches!(v0, Value::Num(_)))),
@@ -3546,7 +3905,7 @@ impl Vm {
                 Ok(Value::bool(self.istype_against(v0, target)))
             }
             NativeOp::Length => match v0 {
-                Value::Text(t) => Ok(Value::Num(t.dm_byte_len() as f32)),
+                Value::Text(t) if self.compat.byte_string_indices => Ok(Value::Num(t.dm_byte_len() as f32)),
                 Value::List(l) => Ok(Value::Num(self.list_len(l) as f32)),
                 _ => self.native_global_pos(f, "length", a),
             },
@@ -3554,6 +3913,18 @@ impl Vm {
                 Value::Text(_) => Ok(self.global_text(f, native_op_name(op), a)?.unwrap()),
                 other => Ok(other.clone()),
             },
+            NativeOp::FindText => self.native_findtext(a, !self.compat.byte_string_indices, false),
+            NativeOp::FindTextEx => self.native_findtext(a, !self.compat.byte_string_indices, true),
+            NativeOp::CopyText => Ok(self.native_copytext(a, !self.compat.byte_string_indices)),
+            NativeOp::JoinText => self.native_jointext(a),
+            NativeOp::ReplaceText | NativeOp::ReplaceTextEx => {
+                if matches!(a.get(2), Some(Value::ProcRef(_))) {
+                    self.native_global_pos(f, native_op_name(op), a)
+                } else {
+                    self.native_replacetext(f, a, false, matches!(op, NativeOp::ReplaceTextEx))
+                }
+            }
+            NativeOp::SplitText => Ok(self.native_splittext(a, false)),
             NativeOp::Abs if !matches!(v0, Value::Ref(_)) => {
                 Ok(Value::Num(v0.as_num().unwrap_or(0.0).abs()))
             }
@@ -3567,7 +3938,7 @@ impl Vm {
                 Ok(Value::Num(v0.as_num().unwrap_or(0.0).floor()))
             }
             NativeOp::Sqrt if !matches!(v0, Value::Ref(_)) => {
-                Ok(Value::Num(v0.as_num().unwrap_or(0.0).sqrt()))
+                crate::natives::math::dm_sqrt(v0.as_num().unwrap_or(0.0)).map(Value::Num)
             }
             NativeOp::Sin if !matches!(v0, Value::Ref(_)) => {
                 Ok(Value::Num(crate::natives::math::deg_sin_cos(v0.as_num().unwrap_or(0.0)).0))
@@ -3575,6 +3946,27 @@ impl Vm {
             NativeOp::Cos if !matches!(v0, Value::Ref(_)) => {
                 Ok(Value::Num(crate::natives::math::deg_sin_cos(v0.as_num().unwrap_or(0.0)).1))
             }
+            NativeOp::Sign => self.native_sign(a),
+            NativeOp::Lerp => self.native_lerp(a),
+            NativeOp::Trunc => {
+                if !matches!(v0, Value::Ref(_)) {
+                    Ok(Value::Num(crate::natives::math::dm_trunc(v0.as_num().unwrap_or(0.0))))
+                } else {
+                    self.native_global_pos(f, "trunc", a)
+                }
+            }
+            NativeOp::Fract => {
+                if !matches!(v0, Value::Ref(_)) {
+                    Ok(Value::Num(crate::natives::math::dm_fract(v0.as_num().unwrap_or(0.0))))
+                } else {
+                    self.native_global_pos(f, "fract", a)
+                }
+            }
+            NativeOp::Tan => Ok(Value::Num(crate::natives::math::dm_tan(v0.as_num().unwrap_or(0.0)))),
+            NativeOp::ArcTan => Ok(self.native_arctan(a)),
+            NativeOp::Log => self.native_log(a),
+            NativeOp::IsInf => Ok(Value::bool(v0.as_num().unwrap_or(0.0).is_infinite())),
+            NativeOp::IsNan => Ok(Value::bool(v0.as_num().unwrap_or(0.0).is_nan())),
             NativeOp::Clamp => match a {
                 [Value::Num(value), Value::Num(first), Value::Num(second)] => {
                     Ok(Value::Num(crate::natives::math::clamp_number(*value, *first, *second)))

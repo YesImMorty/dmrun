@@ -550,12 +550,12 @@ impl Vm {
     /// run until another DM call returns or it resumes from a sleep.
     pub(crate) fn enter_frame_catch(&self, f: &mut Frame) {
         if self.frame_src_deleted(f) {
-            f.dead_catch = Some((NEXT_FRAME.get(), self.tick_count));
+            f.set_dead_catch(Some((NEXT_FRAME.get(), self.tick_count)));
         }
     }
 
     pub(crate) fn read_frame_src(&self, f: &Frame) -> Value {
-        if f.dead_catch.is_some() {
+        if f.dead_catch().is_some() {
             if let Value::Ref(id) = f.src {
                 return Value::DeletedSrc(id);
             }
@@ -565,7 +565,7 @@ impl Vm {
 
     #[inline]
     pub(crate) fn returned_to_deleted_src(&self, f: &Frame, before: usize) -> bool {
-        if let Some(stamp) = f.dead_catch {
+        if let Some(stamp) = f.dead_catch() {
             stamp != (NEXT_FRAME.get(), self.tick_count) && self.frame_src_deleted(f)
         } else {
             before != self.deleted_count && self.frame_src_deleted(f)
@@ -844,15 +844,9 @@ impl Vm {
     #[cold]
     fn live_list_slow(&self, v: Value) -> Value {
         if let Value::List(ref l) = v {
-            if l.try_borrow().is_ok_and(|b| {
-                b.contents_of().is_some_and(|id| self.obj(id).is_none())
-                    || b.vis_contents_of().is_some_and(|id| self.obj(id).is_none())
-                    || b.vis_locs_of().is_some_and(|id| self.obj(id).is_none())
-                    || b.vars_of().is_some_and(|id| self.obj(id).is_none())
-                    || b.appearances().is_some_and(|id| self.obj(id).is_none())
-                    || b.verbs_of().is_some_and(|id| self.obj(id).is_none())
-                    || b.savedir_of().is_some_and(|id| self.obj(id).is_none())
-            }) {
+            if l.try_borrow()
+                .is_ok_and(|b| b.view_owner().is_some_and(|id| self.obj(id).is_none()))
+            {
                 return Value::Null;
             }
         }
@@ -1336,7 +1330,7 @@ impl Vm {
                 }
                 let mut f = Frame::new(Value::Null, Value::Null);
                 f.implied = decl_ty;
-                f.ctx_ty = Some(ty);
+                f.set_ctx_ty(Some(ty));
                 let value = self.eval_var_value(&mut f, &var.value)?;
                 let literal = match &var.value.expression {
                     Some(expr) => match expr.as_term() {
@@ -2587,7 +2581,7 @@ impl Vm {
         self.grid.invalidate_opacity(pos, self.opacity_rev);
     }
 
-    pub(super) fn invalidate_atom_opacity(&mut self, id: ObjId) {
+    pub(crate) fn invalidate_atom_opacity(&mut self, id: ObjId) {
         self.opacity_rev = self.opacity_rev.wrapping_add(1).max(1);
         self.dirty_opacity_tile(id);
         if let Some(extra) = self.ext.bound_locs.get(&id) {
@@ -3238,7 +3232,7 @@ fn is_del_clearable(f: &Frame, vm: &Vm, e: &Expression) -> bool {
             Term::Ident(name) => match name.as_str() {
                 "src" | "world" | "global" => false,
                 "callee" | "caller" => {
-                    vm.sym_opt(name.as_str()).is_some_and(|s| f.has_local(s) || f.statics.contains_key(&s))
+                    vm.sym_opt(name.as_str()).is_some_and(|s| f.has_local(s) || f.has_static(s))
                 }
                 _ => true,
             },

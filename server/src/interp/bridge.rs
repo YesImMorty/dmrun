@@ -28,15 +28,20 @@ impl Vm {
         let root = self.tree.root().index();
         let _roots = crate::gc::TemporaryRoots::new(self);
         let mut init_f = Frame::new(Value::Null, Value::Null);
-        init_f.ctx_ty = f
-            .proc
-            .map(|(owner, _, _)| owner)
-            .filter(|&owner| owner != root)
-            .or(f.ctx_ty);
+        init_f.set_ctx_ty(
+            f.proc
+                .map(|(owner, _, _)| owner)
+                .filter(|&owner| owner != root)
+                .or_else(|| f.ctx_ty()),
+        );
         init_f.proc = f.proc;
         init_f.implied = declared;
-        init_f.statics = f.statics.clone();
-        let proc_value = f.proc_version.or_else(|| {
+        if let Some(cold) = f.cold() {
+            if !cold.statics.is_empty() {
+                init_f.cold_mut().statics = cold.statics.clone();
+            }
+        }
+        let proc_value = f.proc_version().or_else(|| {
             f.proc.and_then(|(ty, idx, pname)| self.active_proc_at(ty, idx, pname))
         });
         if let Some(pv) = proc_value {
@@ -59,12 +64,12 @@ impl Vm {
     ) -> RtResult<()> {
         let declared = self.tree_path_type(&v.var_type.type_path);
         if let Some(t) = declared {
-            f.local_types.insert(sym, t);
+            f.insert_local_type(sym, t);
         }
         if !self.proc_statics.contains_key(&key) {
             self.init_lazy_proc_static(f, key, v, declared)?;
         }
-        f.statics.insert(sym, key);
+        f.insert_static(sym, key);
         Ok(())
     }
 
@@ -122,23 +127,6 @@ impl Vm {
         }
     }
 
-    pub(crate) fn call_unscoped_pos(
-        &mut self,
-        f: &mut Frame,
-        sym: Sym,
-        name: &'static str,
-        args: &[Value],
-    ) -> RtResult<Value> {
-        if let Value::Ref(id) = f.src {
-            if let Some(o) = self.obj(id) {
-                if let Some(proc_id) = self.resolve_proc_dispatch(o.ty, sym, name) {
-                    return self.invoke_proc_entry_pos(proc_id, f.src.clone(), f.usr.clone(), args);
-                }
-            }
-        }
-        self.call_global_pos(f, sym, name, args)
-    }
-
     pub(crate) fn call_self_pos(&mut self, f: &mut Frame, args: &[Value]) -> RtResult<Value> {
         let Some((ty, idx, name)) = f.proc else {
             return err(".() outside a proc");
@@ -189,6 +177,11 @@ impl Vm {
         sym: Sym,
         name: &str,
     ) -> RtResult<Value> {
+        if let Value::ProcRef(pr) = base {
+            if sym == super::sym::NAME {
+                return Ok(Value::str(&pr.name));
+            }
+        }
         // A statically declared static is bound to its declaration even when
         // the variable currently holds another subtype or null.
         if let Some(owner) = declared.and_then(|t| self.static_owner_sym(t, sym)) {
@@ -252,6 +245,10 @@ impl Vm {
             if let Some(&id) = self.tags.get(tag.as_ref()) {
                 let live = self.obj(id).is_some_and(|o| matches!(o.vars.get_sym(super::sym::TAG), Some(Value::Text(x)) if x.as_str() == tag));
                 return if live && self.vm_locate_container_has(&container, &Value::Ref(id)) { Value::Ref(id) } else { Value::Null };
+            }
+            if let Some(list) = self.locate_tagged_list(tag.as_ref()) {
+                let val = Value::List(list);
+                return if self.vm_locate_container_has(&container, &val) { val } else { Value::Null };
             }
             return Value::Null;
         }
@@ -317,8 +314,10 @@ impl Vm {
     pub(crate) fn vm_place_type(&self, f: &Frame, place: &Place) -> Option<NodeIndex> {
         match place {
             Place::Local(n) | Place::LocalSlot(_, n) => f.local_decl_type(*n),
-            Place::ProcStatic(key) => f.statics.iter().find_map(|(n, k)| {
-                (k == key).then(|| f.local_decl_type(*n)).flatten()
+            Place::ProcStatic(key) => f.cold().and_then(|c| {
+                c.statics
+                    .iter()
+                    .find_map(|(n, k)| (k == key).then(|| f.local_decl_type(*n)).flatten())
             }),
             Place::Global(n) | Place::Var(Value::Global, n) => self.declared_type_sym(self.tree.root().index(), *n),
             Place::Static(owner, n) => self.declared_type_sym(*owner, *n),

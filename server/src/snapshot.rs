@@ -698,7 +698,7 @@ pub fn validate_quiescent(vm: &Vm) -> Result<()> {
         if s.frame.proc.is_none() {
             bail!("cannot snapshot VM with anonymous pending spawn() block");
         }
-        if s.frame.args_list.borrow().is_some() || s.frame.args_backing.is_some() {
+        if s.frame.args_list.borrow().is_some() || s.frame.args_backing().is_some() {
             bail!("cannot snapshot VM with pending spawn() holding live args-list identity");
         }
     }
@@ -1346,35 +1346,41 @@ impl<'a> Serializer<'a> {
             let src = self.encode_value(&s.frame.src);
             let usr = self.encode_value(&s.frame.usr);
             let dot = self.encode_value(&s.frame.dot);
-            let last_animation = self.encode_value(&s.frame.last_animation);
+            let last_animation = s
+                .frame
+                .last_animation()
+                .map_or(SnapValue::Null, |v| self.encode_value(v));
             let args: Vec<SnapValue> = s.frame.args.iter().map(|v| self.encode_value(v)).collect();
-            let locals: Vec<(u32, SnapValue)> = s
-                .frame
-                .locals
-                .iter()
-                .map(|(sym, v)| (self.intern_str(vm.sym_str(*sym)), self.encode_value(v)))
-                .collect();
-            let local_types: Vec<(u32, u32)> = s
-                .frame
-                .local_types
-                .iter()
-                .map(|(sym, ty)| (self.intern_str(vm.sym_str(*sym)), ty.index() as u32))
-                .collect();
+            let (locals, local_types, statics, extra_declared, dead_catch) = if let Some(cold) = s.frame.cold() {
+                let locals: Vec<(u32, SnapValue)> = cold
+                    .locals
+                    .iter()
+                    .map(|(sym, v)| (self.intern_str(vm.sym_str(*sym)), self.encode_value(v)))
+                    .collect();
+                let local_types: Vec<(u32, u32)> = cold
+                    .local_types
+                    .iter()
+                    .map(|(sym, ty)| (self.intern_str(vm.sym_str(*sym)), ty.index() as u32))
+                    .collect();
+                let mut statics = Vec::with_capacity(cold.statics.len());
+                for (sym, addr) in &cold.statics {
+                    let key = self
+                        .proc_static_addr_to_key
+                        .get(addr)
+                        .cloned()
+                        .context("pending spawn frame references unknown proc static site")?;
+                    statics.push((self.intern_str(vm.sym_str(*sym)), key));
+                }
+                (locals, local_types, statics, cold.extra_declared.clone(), cold.dead_catch)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
+            };
             let slot_locals: Vec<SnapValue> = s
                 .frame
                 .slot_locals
                 .iter()
                 .map(|v| self.encode_value(v))
                 .collect();
-            let mut statics = Vec::with_capacity(s.frame.statics.len());
-            for (sym, addr) in &s.frame.statics {
-                let key = self
-                    .proc_static_addr_to_key
-                    .get(addr)
-                    .cloned()
-                    .context("pending spawn frame references unknown proc static site")?;
-                statics.push((self.intern_str(vm.sym_str(*sym)), key));
-            }
             spawns.push(SnapSpawned {
                 due,
                 seq: s.seq,
@@ -1392,11 +1398,11 @@ impl<'a> Serializer<'a> {
                     slot_locals,
                     has_cproc: s.frame.cproc.is_some(),
                     declared_mask: s.frame.declared_mask,
-                    extra_declared: s.frame.extra_declared.clone(),
+                    extra_declared,
                     statics,
                     proc: (proc_ty.index() as u32, proc_def_idx as u32, proc_name_idx),
                     implied: s.frame.implied.map(|t| t.index() as u32),
-                    dead_catch: s.frame.dead_catch,
+                    dead_catch,
                 },
             });
         }
@@ -2172,7 +2178,10 @@ fn restore_heap_into_vm(
             let mut l = restorer.lists[idx].borrow_mut();
             if meta.alist { l.alist = true; }
             if meta.global_vars { l.global_vars = true; }
-            if let Some(id) = meta.appearances { l.set_appearances(ObjId(id)); }
+            if let Some(id) = meta.appearances {
+                l.set_appearances(ObjId(id));
+                restorer.lists[idx].mark_atom_view();
+            }
             if let Some(id) = meta.filters_of { l.set_filters_of(ObjId(id)); }
             if let Some(id) = meta.contents_of {
                 l.set_contents_of(ObjId(id));
@@ -2186,8 +2195,14 @@ fn restore_heap_into_vm(
                 l.set_vis_locs_of(ObjId(id));
                 restorer.lists[idx].mark_atom_view();
             }
-            if let Some(id) = meta.vars_of { l.set_vars_of(ObjId(id)); }
-            if let Some(id) = meta.savedir_of { l.set_savedir_of(ObjId(id)); }
+            if let Some(id) = meta.vars_of {
+                l.set_vars_of(ObjId(id));
+                restorer.lists[idx].mark_atom_view();
+            }
+            if let Some(id) = meta.savedir_of {
+                l.set_savedir_of(ObjId(id));
+                restorer.lists[idx].mark_atom_view();
+            }
             if let Some(frame) = meta.args_of { l.set_args_of(frame); }
         }
     }
@@ -2740,8 +2755,11 @@ fn restore_heap_into_vm(
             let usr = restorer.decode_value(vm, &heap.pointers, &snap_sp.frame.usr, &mut visiting)?;
             let mut frame = Frame::new(src, usr);
             frame.dot = restorer.decode_value(vm, &heap.pointers, &snap_sp.frame.dot, &mut visiting)?;
-            frame.last_animation =
+            let last_animation =
                 restorer.decode_value(vm, &heap.pointers, &snap_sp.frame.last_animation, &mut visiting)?;
+            if !matches!(last_animation, Value::Null) {
+                frame.cold_mut().last_animation = last_animation;
+            }
             frame.args = Vec::with_capacity(snap_sp.frame.args.len());
             for sv in &snap_sp.frame.args {
                 frame
@@ -2752,12 +2770,12 @@ fn restore_heap_into_vm(
             for (s_idx, sv) in &snap_sp.frame.locals {
                 let sym = restorer.sym(vm, *s_idx)?;
                 let val = restorer.decode_value(vm, &heap.pointers, sv, &mut visiting)?;
-                frame.locals.insert(sym, val);
+                frame.insert_local(sym, val);
             }
             for (s_idx, lty) in &snap_sp.frame.local_types {
                 let sym = restorer.sym(vm, *s_idx)?;
                 let node = restorer.node_idx(vm.tree, *lty)?;
-                frame.local_types.insert(sym, node);
+                frame.insert_local_type(sym, node);
             }
             frame.slot_locals = Vec::with_capacity(snap_sp.frame.slot_locals.len());
             for sv in &snap_sp.frame.slot_locals {
@@ -2769,7 +2787,9 @@ fn restore_heap_into_vm(
                 frame.cproc = compiled.as_ref().map(|(cp, _)| cp.clone());
             }
             frame.declared_mask = snap_sp.frame.declared_mask;
-            frame.extra_declared = snap_sp.frame.extra_declared.clone();
+            if !snap_sp.frame.extra_declared.is_empty() {
+                frame.cold_mut().extra_declared = snap_sp.frame.extra_declared.clone();
+            }
             for (s_idx, key) in &snap_sp.frame.statics {
                 let sym = restorer.sym(vm, *s_idx)?;
                 let k_pname = restorer.get_str(key.proc_name)?.to_owned();
@@ -2777,15 +2797,15 @@ fn restore_heap_into_vm(
                     .proc_static_key_to_addr
                     .get(&(key.ty, k_pname, key.def_idx, key.site_ord))
                     .context("pending spawn frame references missing proc static site")?;
-                frame.statics.insert(sym, addr);
+                frame.insert_static(sym, addr);
             }
             frame.proc = Some((ty, def_idx, pname_static));
-            frame.proc_version = Some(proc_version);
+            frame.set_proc_version(Some(proc_version));
             frame.implied = match snap_sp.frame.implied {
                 Some(t) => Some(restorer.node_idx(vm.tree, t)?),
                 None => None,
             };
-            frame.dead_catch = snap_sp.frame.dead_catch;
+            frame.set_dead_catch(snap_sp.frame.dead_catch);
 
             vm.spawns.push(Spawned {
                 due,

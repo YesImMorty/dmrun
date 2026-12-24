@@ -151,6 +151,9 @@ impl Vm {
             // Movables deleted by map shrink drain their contents and destroy themselves in ..().
             if let Value::Ref(id) = src {
                 if *id == self.world {
+                    if self.finishing_world {
+                        return Ok(Value::Null);
+                    }
                     if self.standby_mode {
                         crate::standby::abort_standby("world.Del()");
                     }

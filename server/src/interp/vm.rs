@@ -106,6 +106,7 @@ impl Vm {
             res_cache: HashMap::default(),
             compiled_resources: None,
             standby_mode:false,
+            finishing_world: false,
             file_refs: std::cell::RefCell::default(),
             resource_refs: std::cell::RefCell::default(),
             proc_refs: std::cell::RefCell::default(),

@@ -663,14 +663,21 @@ impl Census {
     fn frame(&mut self, vm: &Vm, frame: &Frame) {
         self.value(vm, &frame.src);
         self.value(vm, &frame.usr);
-        for value in frame.locals.values().chain(frame.slot_locals.iter()) {
+        if let Some(cold) = frame.cold() {
+            for value in cold.locals.values() {
+                self.value(vm, value);
+            }
+        }
+        for value in &frame.slot_locals {
             self.value(vm, value);
         }
         for value in frame.args.iter().skip(frame.arg_params) {
             self.value(vm, value);
         }
         self.value(vm, &frame.dot);
-        self.value(vm, &frame.last_animation);
+        if let Some(cold) = frame.cold() {
+            self.value(vm, &cold.last_animation);
+        }
     }
 
     fn stored_roots(&mut self, vm: &Vm, roots: &RootStack) {
@@ -1471,9 +1478,13 @@ impl Vm {
     /// Append `value` to `target`, retaining all newly stored items/assoc
     /// values before releasing any overwritten assoc entries.
     pub(crate) fn gc_list_add_all(&mut self, target: &ListRef, value: &Value) {
+        let is_alist = target.borrow().alist;
         if !matches!(value, Value::List(_)) {
             self.gc_list_retain_item(target, value);
             target.borrow_mut().add_all(value);
+            if is_alist && matches!(value, Value::Ref(_)) {
+                self.register_alist_ref_key(target, value);
+            }
             return;
         }
         let mode = self.gc_list_mode(target);
@@ -1494,6 +1505,9 @@ impl Vm {
         target.borrow_mut().add_all_gc(src, &mut retained, &mut replaced);
         for v in &retained {
             self.gc_retain_in_mode(target, mode, v);
+            if is_alist && matches!(v, Value::Ref(_)) {
+                self.register_alist_ref_key(target, v);
+            }
         }
         for old in &replaced {
             self.gc_release_in_mode(mode, old);
@@ -1503,10 +1517,13 @@ impl Vm {
     pub(crate) fn gc_retain_frame(&mut self, frame: &Frame) {
         self.gc_retain(&frame.src);
         self.gc_retain(&frame.usr);
-        if !frame.locals.is_empty() {
-            for value in frame.locals.values() {
-                self.gc_retain(value);
+        if let Some(cold) = frame.cold() {
+            if !cold.locals.is_empty() {
+                for value in cold.locals.values() {
+                    self.gc_retain(value);
+                }
             }
+            self.gc_retain(&cold.last_animation);
         }
         for value in &frame.slot_locals {
             self.gc_retain(value);
@@ -1517,16 +1534,18 @@ impl Vm {
             }
         }
         self.gc_retain(&frame.dot);
-        self.gc_retain(&frame.last_animation);
     }
 
     fn gc_release_frame_values(&mut self, frame: &Frame) {
         self.gc_release(&frame.src);
         self.gc_release(&frame.usr);
-        if !frame.locals.is_empty() {
-            for value in frame.locals.values() {
-                self.gc_release(value);
+        if let Some(cold) = frame.cold() {
+            if !cold.locals.is_empty() {
+                for value in cold.locals.values() {
+                    self.gc_release(value);
+                }
             }
+            self.gc_release(&cold.last_animation);
         }
         for value in &frame.slot_locals {
             self.gc_release(value);
@@ -1537,7 +1556,6 @@ impl Vm {
             }
         }
         self.gc_release(&frame.dot);
-        self.gc_release(&frame.last_animation);
     }
 
     #[inline]
@@ -1549,8 +1567,8 @@ impl Vm {
         let frame_ref: &Frame = unsafe { &*frame };
         if frame_ref.args_used.get() {
             let list = frame_ref
-                .args_backing
-                .clone()
+                .args_backing()
+                .cloned()
                 .or_else(|| frame_ref.args_list.try_borrow().ok().and_then(|g| g.clone()));
             if let Some(list) = list {
                 if let Ok(mut list) = list.try_borrow_mut() {

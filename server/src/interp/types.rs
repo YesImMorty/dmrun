@@ -284,7 +284,7 @@ impl Vm {
                 .proc
                 .map(|(owner, _, _)| owner)
                 .filter(|&owner| owner != root)
-                .or_else(|| f.ctx_ty.filter(|&ty| ty != root)),
+                .or_else(|| f.ctx_ty().filter(|&ty| ty != root)),
             Term::Ident(name) if name == "global" => Some(root),
             Term::Ident(name) => self.ident_decl_type(f, name),
             Term::GlobalIdent(name) => self.declared_type(root, name),
@@ -307,7 +307,7 @@ impl Vm {
     pub(crate) fn expr_decl_type(&self, f: &Frame, expr: &Expression) -> Option<NodeIndex> {
         let Expression::Base { term, follow } = expr else { return None };
         let mut ty = match &term.elem {
-            Term::Ident(name) if name == "src" => f.ctx_ty.or_else(|| f.src.as_ref().and_then(|id| self.obj(id)).map(|o| o.ty)),
+            Term::Ident(name) if name == "src" => f.ctx_ty().or_else(|| f.src.as_ref().and_then(|id| self.obj(id)).map(|o| o.ty)),
             Term::Ident(name) if name == "global" => Some(self.tree.root().index()),
             Term::Ident(name) => self.ident_decl_type(f, name),
             Term::GlobalIdent(name) => self.declared_type(self.tree.root().index(), name),

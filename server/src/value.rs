@@ -270,6 +270,102 @@ pub enum Value {
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() == 16);
+const _: () = assert!(std::mem::size_of::<Option<Value>>() == 16);
+
+/// Discover the compiled binary's exact `(tag_byte_offset, num_tag_value, f32_byte_offset)`
+/// for `Value::Num(f32)` without enlarging `Value` beyond 16 bytes.
+/// Verifies across every `Value` variant that `tag_byte_offset` is always initialized and
+/// uniquely equals `num_tag_value` iff the value is `Value::Num`.
+#[cfg(feature = "jit")]
+pub(crate) fn value_num_jit_layout() -> Option<(usize, u8, usize)> {
+    static CACHED: std::sync::OnceLock<Option<(usize, u8, usize)>> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        fn sample_bytes(v: Value, fill: u8) -> [u8; 16] {
+            let mut slot = std::mem::MaybeUninit::<Value>::uninit();
+            let ptr = slot.as_mut_ptr().cast::<u8>();
+            // SAFETY: `size_of::<Value>() == 16`; prefill raw bytes before writing `v`,
+            // read via volatile to detect which bytes `ptr::write` actually initialized,
+            // then drop `v` properly.
+            unsafe {
+                std::ptr::write_bytes(ptr, fill, 16);
+                std::ptr::write(slot.as_mut_ptr(), v);
+                let mut out = [0u8; 16];
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = std::ptr::read_volatile(ptr.add(i));
+                }
+                std::ptr::drop_in_place(slot.as_mut_ptr());
+                out
+            }
+        }
+        let probe_f32_off = {
+            let v = Value::Num(1.25_f32);
+            let Value::Num(ref n) = v else { return None };
+            (n as *const f32 as usize).checked_sub(&v as *const Value as usize)?
+        };
+        if probe_f32_off + 4 > 16 || probe_f32_off % 4 != 0 {
+            return None;
+        }
+        let make_nums = || {
+            [
+                Value::Num(0.0),
+                Value::Num(-1.0),
+                Value::Num(1.25),
+                Value::Num(f32::from_bits(0xFFFF_FFFF)),
+            ]
+        };
+        let make_others = || {
+            vec![
+                Value::Null,
+                Value::Text(Text::plain("a")),
+                Value::Ref(ObjId(0)),
+                Value::Ref(ObjId(u32::MAX)),
+                Value::DeletedSrc(ObjId(0)),
+                Value::List(ListCell::new_rc(DmList::default())),
+                Value::Path(NodeIndex::new(0)),
+                Value::Resource(ResourceFile::Cached("a".into())),
+                Value::Resource(ResourceFile::Filesystem("a".into())),
+                Value::Icon(ObjId(0)),
+                Value::WorldLog,
+                Value::Global,
+                Value::ProcRef(Rc::new(ProcRef { ty: None, name: "p".into(), global: true, idx: None })),
+                Value::External(Rc::new(("l".into(), "f".into()))),
+                Value::Pointer(Rc::new(crate::interp::PointerTarget {
+                    place: crate::interp::Place::Void,
+                    frame: 0,
+                })),
+                Value::LazyEmptyList,
+                Value::EmptyListInitializer(EmptyListInitializer::Literal),
+                Value::EmptyListInitializer(EmptyListInitializer::Constructor),
+            ]
+        };
+        let num_aa: Vec<[u8; 16]> = make_nums().into_iter().map(|v| sample_bytes(v, 0xAA)).collect();
+        let num_55: Vec<[u8; 16]> = make_nums().into_iter().map(|v| sample_bytes(v, 0x55)).collect();
+        let oth_aa: Vec<[u8; 16]> = make_others().into_iter().map(|v| sample_bytes(v, 0xAA)).collect();
+        let oth_55: Vec<[u8; 16]> = make_others().into_iter().map(|v| sample_bytes(v, 0x55)).collect();
+        for tag_off in 0..16 {
+            if tag_off >= probe_f32_off && tag_off < probe_f32_off + 4 {
+                continue;
+            }
+            // Must be initialized identically across 0xAA / 0x55 fills for all Num and non-Num samples.
+            let num_tag = num_aa[0][tag_off];
+            let nums_ok = num_aa.iter().zip(&num_55).all(|(a, b)| a[tag_off] == num_tag && b[tag_off] == num_tag);
+            if !nums_ok {
+                continue;
+            }
+            let others_ok = oth_aa.iter().zip(&oth_55).all(|(a, b)| a[tag_off] == b[tag_off] && a[tag_off] != num_tag);
+            if !others_ok {
+                continue;
+            }
+            // Verify f32 payload bytes round-trip cleanly at `probe_f32_off`.
+            let test_bits = f32::from_le_bytes(num_aa[2][probe_f32_off..probe_f32_off + 4].try_into().ok()?);
+            if test_bits.to_bits() != 1.25_f32.to_bits() {
+                continue;
+            }
+            return Some((tag_off, num_tag, probe_f32_off));
+        }
+        None
+    })
+}
 
 /// Plain keys reuse their text node (and its cached hash). A rich key keeps
 /// only its flattened string, so appearance and association indexes cannot
@@ -1444,6 +1540,7 @@ impl DmList {
                 | ListOwner::Vars
                 | ListOwner::Appearances
                 | ListOwner::Verbs
+                | ListOwner::Savedir
         ) {
             return Some(ObjId(p.owner_id));
         }
@@ -1456,6 +1553,7 @@ impl DmList {
             .or_else(|| self.vars_of())
             .or_else(|| self.appearances())
             .or_else(|| self.verbs_of())
+            .or_else(|| self.savedir_of())
     }
 
     #[inline(always)]

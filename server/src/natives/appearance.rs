@@ -985,11 +985,11 @@ impl Vm {
         let target = match target {
             Some(target) => {
                 self.gc_retain(&target);
-                let old = std::mem::replace(&mut f.last_animation, target.clone());
+                let old = std::mem::replace(&mut f.cold_mut().last_animation, target.clone());
                 self.gc_release(&old);
                 target
             }
-            None => f.last_animation.clone(),
+            None => f.last_animation().cloned().unwrap_or(Value::Null),
         };
         let Some(id) = target.as_ref() else { return Ok(Value::Null) };
         let is_filter = self.obj(id).is_some_and(|o| self.ty_dm_filter == Some(o.ty));

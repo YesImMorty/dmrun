@@ -943,7 +943,14 @@ impl Vm {
                             }
                         }
                     }
-                    Value::List(crate::value::ListCell::new_rc(c))
+                    let lr = crate::value::ListCell::new_rc(c);
+                    if is_alist {
+                        let ref_keys: Vec<Value> = lr.borrow().items.iter().filter(|v| matches!(v, Value::Ref(_))).cloned().collect();
+                        for k in &ref_keys {
+                            self.register_alist_ref_key(&lr, k);
+                        }
+                    }
+                    Value::List(lr)
                 } else {
                     let mode = self.gc_list_mode(l);
                     let tracked = mode != crate::gc::GcListMode::None;

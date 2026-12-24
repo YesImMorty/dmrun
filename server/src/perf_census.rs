@@ -160,21 +160,26 @@ impl Census {
 
     fn frame(&mut self, frame: &Frame) {
         for value in frame
-            .locals
-            .values()
-            .chain(&frame.slot_locals)
+            .slot_locals
+            .iter()
             .chain(&frame.args)
-            .chain([&frame.src, &frame.usr, &frame.dot, &frame.last_animation])
+            .chain([&frame.src, &frame.usr, &frame.dot])
         {
             self.value(value);
+        }
+        if let Some(cold) = frame.cold() {
+            for value in cold.locals.values() {
+                self.value(value);
+            }
+            self.value(&cold.last_animation);
+            if let Some(args) = &cold.args_backing {
+                self.value(&Value::List(args.clone()));
+            }
         }
         if let Ok(args) = frame.args_list.try_borrow() {
             if let Some(args) = args.as_ref() {
                 self.value(&Value::List(args.clone()));
             }
-        }
-        if let Some(args) = &frame.args_backing {
-            self.value(&Value::List(args.clone()));
         }
         if let Some(proc) = &frame.cproc {
             self.compiled(proc);

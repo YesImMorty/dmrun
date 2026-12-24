@@ -392,7 +392,7 @@ impl Vm {
                     vm.gc_push_root(value.clone());
                     args.push(value);
                 }
-                frame.locals.insert(vm.intern(&param.name), args[i].clone());
+                frame.insert_local(vm.intern(&param.name), args[i].clone());
             }
             if prompted {
                 for (param, value) in params.iter().zip(&args) {

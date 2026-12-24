@@ -118,7 +118,7 @@ impl Vm {
     pub(crate) fn register_live_frame(&mut self, frame: &mut Frame) {
         self.gc_retain_frame(frame);
         let task = self.yielders.last().map(|context| context.identity());
-        let args_backing = frame.args_backing.clone();
+        let args_backing = frame.args_backing().cloned();
         self.frame_stack.push(LiveFrame {
             id: frame.id,
             ptr: frame,
@@ -542,6 +542,9 @@ impl Vm {
     }
 
     pub(crate) fn install_proc(&mut self, ty: NodeIndex, idx: usize, name: &'static str, value: dm::objtree::ProcValue) -> bool {
+        if name == "operator\"\"" && value.code.is_some() {
+            self.any_op_stringify = true;
+        }
         let sym = self.intern(name);
         if let Some(original) = self.tree[ty].procs.get(name).and_then(|p| p.value.get(idx)) {
             let prev = self.active_proc(original);
@@ -618,6 +621,9 @@ impl Vm {
             }
         } else if chain.iter().any(|v| v.code.is_some() || !v.location.is_builtins()) {
             self.user_proc_names.insert(sym);
+            if pname == "operator\"\"" {
+                self.any_op_stringify = true;
+            }
         }
         self.hot_proc_chains.insert((ty, sym), (pname, chain));
         self.hot_proc_types.insert(ty);
@@ -809,9 +815,19 @@ impl Vm {
         pos: &[Value],
     ) -> RtResult<Value> {
         self.refresh_entry(proc_id);
-        let (ty, idx, pname, has_code, is_user_empty, is_mob_new, no_wait, has_override, compiled) = {
+        let (ty, idx, pname, has_code, is_user_empty, is_mob_new, no_wait, has_override, cp_ptr) = {
             let e = &self.proc_entries[proc_id as usize];
-            (e.ty, e.idx, e.pname, e.has_code, e.is_user_empty, e.is_mob_new, e.no_wait, e.has_override, e.compiled.clone())
+            (
+                e.ty,
+                e.idx,
+                e.pname,
+                e.has_code,
+                e.is_user_empty,
+                e.is_mob_new,
+                e.no_wait,
+                e.has_override,
+                e.compiled.as_deref().map_or(std::ptr::null(), |p| p as *const crate::vm_code::CProc),
+            )
         };
         if !has_code {
             if has_override || trace_active() {
@@ -829,28 +845,32 @@ impl Vm {
             return self.invoke_args(ty, idx, pname, src, usr, CallArgs::Pos(pos));
         }
         if no_wait && self.in_task() {
-            if let Some(cp) = compiled {
-                if self.vm_enabled {
-                    let owned = pos.to_vec();
-                    return Ok(match self.run_task(move |vm| {
-                        vm.export_dot_next = true;
-                        vm.invoke_compiled_pos(proc_id, ty, idx, pname, cp, src, usr, &owned)
-                    }) {
-                        Some(r) => r?,
-                        None => {
-                            let dot = self.suspend_dot.take().unwrap_or(Value::Null);
-                            self.gc_release(&dot);
-                            dot
-                        }
-                    });
-                }
+            if !cp_ptr.is_null() && self.vm_enabled {
+                let cp = self.proc_entries[proc_id as usize].compiled.clone().unwrap();
+                let owned = pos.to_vec();
+                return Ok(match self.run_task(move |vm| {
+                    vm.export_dot_next = true;
+                    vm.invoke_compiled_pos(proc_id, ty, idx, pname, cp, src, usr, &owned)
+                }) {
+                    Some(r) => r?,
+                    None => {
+                        let dot = self.suspend_dot.take().unwrap_or(Value::Null);
+                        self.gc_release(&dot);
+                        dot
+                    }
+                });
             }
             return self.invoke_args(ty, idx, pname, src, usr, CallArgs::Pos(pos));
         }
-        if let Some(cp) = compiled {
-            if self.vm_enabled {
-                return self.invoke_compiled_pos(proc_id, ty, idx, pname, cp, src, usr, pos);
+        if !cp_ptr.is_null() && self.vm_enabled {
+            // SAFETY: `self.proc_entries[proc_id].compiled` is immutable during the frameless
+            // fast paths (none of them re-enter DM code, allocate procs, or mutate `proc_entries`).
+            let cp_ref = unsafe { &*cp_ptr };
+            if let Some(res) = self.try_invoke_compiled_pos_frameless(pname, cp_ref, &src, &usr, pos)? {
+                return Ok(res);
             }
+            let cp = self.proc_entries[proc_id as usize].compiled.clone().unwrap();
+            return self.invoke_compiled_pos_framed(proc_id, ty, idx, pname, cp, src, usr, pos);
         }
         self.invoke_body_args(ty, idx, pname, src, usr, CallArgs::Pos(pos))
     }
@@ -1043,19 +1063,17 @@ impl Vm {
         self.invoke_body_args(ty, idx, pname, src, usr, CallArgs::Named(args))
     }
 
-    fn invoke_compiled_pos(
+    #[inline]
+    fn try_invoke_compiled_pos_frameless(
         &mut self,
-        proc_id: u32,
-        ty: NodeIndex,
-        idx: usize,
         pname: &'static str,
-        cp: Rc<crate::vm_code::CProc>,
-        src: Value,
-        usr: Value,
+        cp: &crate::vm_code::CProc,
+        src: &Value,
+        usr: &Value,
         pos: &[Value],
-    ) -> RtResult<Value> {
+    ) -> RtResult<Option<Value>> {
         if self.depth >= MAX_DEPTH {
-            return err("Maximum recursion level reached");
+            return err_stack_overflow();
         }
         if (cp.field_getter.is_some() || cp.numeric_leaf) && pos.is_empty() && !self.export_dot_next
             && !operator_defaults_dot_to_src(pname)
@@ -1068,27 +1086,25 @@ impl Vm {
                 let result = if let Some(name) = cp.field_getter {
                     obj.vars.get_sym(name).filter(|v| !matches!(v, Value::LazyEmptyList)).map(|v| (self.live(v.clone()), 1))
                 } else {
-                    self.numeric_leaf_result(&cp, obj)
+                    self.numeric_leaf_result(cp, obj)
                 };
                 if let Some((value, statements)) = result {
                     let _ = Frame::next_id();
                     self.budget += statements;
                     self.vm_stats.vm_calls += 1;
-                    // No calls, yields or collection between retain and release.
-                    // A zero-count reference still needs its candidate transition.
                     let rooted = |v: &Value| match v {
                         Value::Ref(id) | Value::Icon(id) => self.gc_counts.as_ref()
                             .is_some_and(|counts| counts.count(*id) != 0),
                         _ => !v.is_gc(),
                     };
-                    let (keep_src, keep_usr) = (!rooted(&src), !rooted(&usr));
-                    if keep_src { self.gc_retain(&src); }
-                    if keep_usr { self.gc_retain(&usr); }
+                    let (keep_src, keep_usr) = (!rooted(src), !rooted(usr));
+                    if keep_src { self.gc_retain(src); }
+                    if keep_usr { self.gc_retain(usr); }
                     self.gc_retain(&value);
-                    if keep_src { self.gc_release(&src); }
-                    if keep_usr { self.gc_release(&usr); }
+                    if keep_src { self.gc_release(src); }
+                    if keep_usr { self.gc_release(usr); }
                     self.gc_release(&value);
-                    return Ok(value);
+                    return Ok(Some(value));
                 }
             }
         }
@@ -1102,7 +1118,7 @@ impl Vm {
             && self.budget < 1_999_999_936
             && self.budget % 65_536 < 65_472
         {
-            if let Some((value, statements)) = self.pure_leaf_result(&cp, &src, &usr, pos) {
+            if let Some((value, statements)) = self.pure_leaf_result(cp, src, usr, pos) {
                 let _ = Frame::next_id();
                 self.budget += statements;
                 self.vm_stats.vm_calls += 1;
@@ -1110,9 +1126,51 @@ impl Vm {
                     self.gc_retain(&value);
                     self.gc_release(&value);
                 }
-                return Ok(value);
+                return Ok(Some(value));
             }
         }
+        #[cfg(feature = "jit")]
+        if !self.export_dot_next
+            && !operator_defaults_dot_to_src(pname)
+            && !self.profile.enabled
+            && !proc_stats_enabled()
+            && !self.has_gc_pending()
+        {
+            if let Some(value) = self.try_exec_jit_frameless(cp, src, usr, pos) {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
+
+    fn invoke_compiled_pos(
+        &mut self,
+        proc_id: u32,
+        ty: NodeIndex,
+        idx: usize,
+        pname: &'static str,
+        cp: Rc<crate::vm_code::CProc>,
+        src: Value,
+        usr: Value,
+        pos: &[Value],
+    ) -> RtResult<Value> {
+        if let Some(res) = self.try_invoke_compiled_pos_frameless(pname, &cp, &src, &usr, pos)? {
+            return Ok(res);
+        }
+        self.invoke_compiled_pos_framed(proc_id, ty, idx, pname, cp, src, usr, pos)
+    }
+
+    fn invoke_compiled_pos_framed(
+        &mut self,
+        proc_id: u32,
+        ty: NodeIndex,
+        idx: usize,
+        pname: &'static str,
+        cp: Rc<crate::vm_code::CProc>,
+        src: Value,
+        usr: Value,
+        pos: &[Value],
+    ) -> RtResult<Value> {
         let mut f = Frame::new(src, usr);
         f.proc = Some((ty, idx, pname));
         if operator_defaults_dot_to_src(pname) {
@@ -1209,7 +1267,7 @@ impl Vm {
             CallArgs::Pos(pos) => self.invoke_compiled_pos(proc_id, ty, idx, pname, cp, src, usr, pos),
             CallArgs::Named(named_args) => {
                 if self.depth >= MAX_DEPTH {
-                    return err("Maximum recursion level reached");
+                    return err_stack_overflow();
                 }
                 let mut f = Frame::new(src, usr);
                 f.proc = Some((ty, idx, pname));
@@ -1348,7 +1406,7 @@ impl Vm {
         let pv = self.active_proc_at(ty, idx, name).unwrap();
         let code = pv.code.as_ref().unwrap();
         if self.depth >= MAX_DEPTH {
-            return err("Maximum recursion level reached");
+            return err_stack_overflow();
         }
         let compiled = if self.vm_enabled {
             self.get_or_compile_proc(ty, idx, pname)
@@ -1357,7 +1415,7 @@ impl Vm {
         };
         let mut f = Frame::new(src, usr);
         f.proc = Some((ty, idx, pname));
-        f.proc_version = Some(pv);
+        f.set_proc_version(Some(pv));
         if operator_defaults_dot_to_src(pname) {
             f.dot = f.src.clone();
         }
@@ -1463,7 +1521,7 @@ impl Vm {
             // parameter is already in scope: `proc(x = x)` reads it (null).
             let v = match (&given, &p.default) {
                 (Value::Null, Some(d)) => {
-                    f.locals.insert(sym, Value::Null);
+                    f.insert_local(sym, Value::Null);
                     f.implied = declared;
                     let result = self.eval(&mut f, d);
                     f.implied = None;
@@ -1478,11 +1536,11 @@ impl Vm {
                 _ => given.clone(),
             };
             if let Some(t) = declared {
-                f.local_types.insert(sym, t);
+                f.insert_local_type(sym, t);
             }
             f.args[i] = v.clone();
             self.sync_arg_item(&f, i, &v);
-            f.locals.insert(sym, v.clone());
+            f.insert_local(sym, v.clone());
             self.gc_release(&given);
             self.gc_retain(&v);
             f.arg_params = i + 1;
@@ -1504,6 +1562,8 @@ impl Vm {
     }
 
     /// A runtime error ends only the failing proc, and the caller receives its `.`.
+    /// An `abort_fiber` error (stack overflow) unwinds all intermediate frames up to
+    /// the fiber/task boundary before reporting once so recursion loops never hang.
     fn end_failed_proc(&mut self, f: Frame, ty: NodeIndex, pname: &'static str, mut e: Box<RtError>) -> RtResult<Value> {
         if e.deleted_src_return {
             return Ok(f.dot);
@@ -1518,12 +1578,21 @@ impl Vm {
         if self.try_depth > 0 {
             return Err(e);
         }
-        let _roots = crate::gc::TemporaryRoots::new(self);
-        self.gc_push_expression_root(f.dot.clone());
-        self.gc_push_expression_root(f.src.clone());
-        self.gc_push_expression_root(f.usr.clone());
-        self.runtime_error(&e, ty, pname, &f.src, &f.usr);
-        drop(_roots);
+        if e.abort_fiber {
+            let base_depth = self.yielders.last().map_or(0, |ctx| ctx.base_depth());
+            if self.depth > base_depth {
+                return Err(e);
+            }
+        }
+        if !e.reported {
+            e.reported = true;
+            let _roots = crate::gc::TemporaryRoots::new(self);
+            self.gc_push_expression_root(f.dot.clone());
+            self.gc_push_expression_root(f.src.clone());
+            self.gc_push_expression_root(f.usr.clone());
+            self.runtime_error(&e, ty, pname, &f.src, &f.usr);
+            drop(_roots);
+        }
         Ok(f.dot)
     }
 
@@ -1531,17 +1600,21 @@ impl Vm {
         self.call_global_on(f, Value::Null, name, args)
     }
 
-    pub(crate) fn call_global_pos(&mut self, f: &mut Frame, sym: Sym, name: &str, args: &[Value]) -> RtResult<Value> {
-        if let Some(&(idx, pname, mut proc_id)) = self.root_user_procs.get(&sym) {
-            if proc_id == u32::MAX {
-                let root = self.tree.root().index();
-                proc_id = self.resolve_proc_entry(root, idx, sym, pname);
-                if let Some(entry) = self.root_user_procs.get_mut(&sym) {
-                    entry.2 = proc_id;
-                }
+    #[inline]
+    pub(crate) fn resolve_root_user_proc_id(&mut self, sym: Sym) -> Option<u32> {
+        let (idx, pname, mut proc_id) = *self.root_user_procs.get(&sym)?;
+        if proc_id == u32::MAX {
+            let root = self.tree.root().index();
+            proc_id = self.resolve_proc_entry(root, idx, sym, pname);
+            if let Some(entry) = self.root_user_procs.get_mut(&sym) {
+                entry.2 = proc_id;
             }
-            return self.invoke_proc_entry_pos(proc_id, Value::Null, f.usr.clone(), args);
         }
+        Some(proc_id)
+    }
+
+    #[inline]
+    pub(crate) fn call_global_native_pos(&mut self, f: &mut Frame, name: &str, args: &[Value]) -> RtResult<Value> {
         if let Some(value) = case_passthrough(name, args.first()) { return Ok(value); }
         if native_stats_enabled() {
             let t0 = std::time::Instant::now();

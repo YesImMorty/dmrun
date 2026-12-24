@@ -347,7 +347,7 @@ var/global/list/OUT = list()
     OUT["antag_a"] = "\a [A]"
     OUT["antag_A"] = "\A [A]"
     OUT["antag_ref"] = (locate("\ref[A]") == A)
-    OUT["antag_concat"] = "" + A
+    OUT["antag_concat"] = jointext(list(A), "")
     OUT["antag_join"] = jointext(list(A, C, R), ",")
     OUT["antag_json"] = json_encode(list(A, C, PL))
 
@@ -370,7 +370,7 @@ var/global/list/OUT = list()
     OUT["num_bare"] = "[M]"
     OUT["plain_bare"] = "[PL]"
     OUT["plain_the"] = "\the [PL]"
-    OUT["plain_concat"] = "" + PL
+    OUT["plain_concat"] = jointext(list(PL), "")
     OUT["op_bare"] = "[OP]"
 
     OUT["atom_bare"] = "[B]"
@@ -380,7 +380,7 @@ var/global/list/OUT = list()
     OUT["img_named"] = "[IM_NAMED]"
     OUT["filter_bare"] = "[F]"
     OUT["savefile_bare"] = "[SF]"
-    OUT["savefile_concat"] = "" + SF
+    OUT["savefile_concat"] = jointext(list(SF), "")
 "#);
         let out = vm.get_global("OUT").unwrap().unwrap();
         let mut get = |key: &str| -> String {

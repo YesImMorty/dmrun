@@ -163,6 +163,11 @@ impl YieldCtx {
         self.id
     }
 
+    #[inline]
+    pub(crate) fn base_depth(&self) -> usize {
+        self.base_depth
+    }
+
     pub fn set_dot(&mut self, p: *const Value) {
         self.dot = Some(p);
     }
@@ -171,9 +176,10 @@ impl YieldCtx {
 fn stack_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
+        let default_mb = if cfg!(debug_assertions) { 32 } else { 4 };
         let mb = crate::settings::env_var("DMRUN_FIBER_STACK_MB").ok()
             .and_then(|s| s.parse::<usize>().ok()).filter(|n| (1..=256).contains(n))
-            .unwrap_or(4);
+            .unwrap_or(default_mb);
         mb << 20
     })
 }
@@ -591,7 +597,11 @@ impl Vm {
 
     fn run_world_del(&mut self) {
         let Some(ty) = self.find_type("/world") else { return };
-        if self.find_proc(ty, "Del").is_none() { return; }
+        let Some((owner, idx)) = self.find_proc(ty, "Del") else { return };
+        if self.active_proc_at(owner, idx, "Del").is_none_or(|pv| pv.location.is_builtins()) {
+            return;
+        }
+        let prev_finishing = std::mem::replace(&mut self.finishing_world, true);
         let world = Value::Ref(self.world);
         let id = self.task_count + 1;
         self.top_level(move |vm| vm.call_proc(world, "Del", vec![], Value::Null));
@@ -614,6 +624,7 @@ impl Vm {
             self.tick_start = Instant::now();
             self.resume_sleeper(task, self.current_turn());
         }
+        self.finishing_world = prev_finishing;
         if let Err(e) = self.collect_garbage() {
             self.report(&e);
         }

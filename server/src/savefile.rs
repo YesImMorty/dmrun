@@ -2628,6 +2628,7 @@ impl Vm {
                 let l = Value::list(names);
                 if let Value::List(r) = &l {
                     r.borrow_mut().set_savedir_of(id);
+                    r.mark_atom_view();
                 }
                 l
             }
