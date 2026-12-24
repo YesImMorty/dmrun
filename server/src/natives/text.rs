@@ -425,13 +425,9 @@ impl Vm {
             }
             "replacetext" | "replacetextEx" | "replacetext_char" | "replacetextEx_char" if self.regex_id(&arg(&a, 1)).is_some() => {
                 let id = self.regex_id(&arg(&a, 1)).unwrap();
-                // replacetext() with a regex always replaces every match.
-                let was_global = self.ext.regexes.get(&id).map(|r| r.is_global()).unwrap_or(false);
-                self.ext.regexes.get_mut(&id).unwrap().set_global(true);
+                // Same as regex.Replace(): only a "g" regex replaces every match.
                 let start = match a.get(3) { Some(Value::Num(n)) => *n, _ => 1.0 };
-                let r = self.regex_replace(id, &arg(&a, 0), &arg(&a, 2), f.usr.clone(), start, num(&a, 4, 0.0), name.ends_with("_char"));
-                self.ext.regexes.get_mut(&id).unwrap().set_global(was_global);
-                r?
+                self.regex_replace(id, &arg(&a, 0), &arg(&a, 2), f.usr.clone(), start, num(&a, 4, 0.0), name.ends_with("_char"))?
             }
             "splittext" | "splittext_char" if self.regex_id(&arg(&a, 1)).is_some() => {
                 let id = self.regex_id(&arg(&a, 1)).unwrap();
@@ -954,6 +950,39 @@ mod tests {
         vm.boot(&[]).unwrap();
         let res = vm.call_proc(Value::Ref(vm.world), "test_split", vec![], Value::Null).unwrap();
         assert_eq!(vm.flat(&res).as_ref(), "甲|乙|丙#甲|乙|丙#甲,乙|丙");
+    }
+
+    #[test]
+    fn replacetext_with_regex_follows_the_global_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("replacetext_regex.dme");
+        std::fs::write(
+            &dme,
+            r#"
+/proc/upper_word(word)
+    return uppertext(word)
+
+/world/proc/test_replace()
+    var/once = regex("a")
+    var/every = regex("a", "g")
+    var/word = regex(@"[A-Za-z]+")
+    var/list/out = list()
+    out += replacetext("a-a-a", once, "b")
+    out += replacetext("a-a-a", every, "b")
+    out += replacetext("hello there", word, /proc/upper_word)
+    out += replacetext("hello there", regex(@"[A-Za-z]+", "g"), /proc/upper_word)
+    out += replacetext("a-a-a", once, "b", 2)
+    out += replacetextEx("a-a-a", every, "b", 2, 4)
+    out += replacetext_char("éaéa", once, "b")
+    return jointext(out, "|")
+"#,
+        )
+        .unwrap();
+        let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+        let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+        vm.boot(&[]).unwrap();
+        let res = vm.call_proc(Value::Ref(vm.world), "test_replace", vec![], Value::Null).unwrap();
+        assert_eq!(vm.flat(&res).as_ref(), "b-a-a|b-b-b|HELLO there|HELLO THERE|a-b-a|a-b-a|ébéa");
     }
 
     #[test]
