@@ -18,7 +18,7 @@ use crate::lexer::{Lexer, LocatedToken, Punctuation, StrLit, Token};
 use crate::{Context, DMError, FileId, Location, MathMode, PragmaState, Severity, SyntaxMode, WarningLevel};
 
 const MAX_RECURSION_DEPTH: usize = 32;
-use crate::builtins::{DM_BUILD, DM_VERSION};
+use crate::builtins::DM_VERSION;
 
 /// Files produced by an environment's include graph, in source order.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -201,57 +201,16 @@ impl DefineMap {
         removed
     }
 
-    fn constant(&mut self, name: &str, value: i32) {
-        self.insert(
-            name.to_owned(),
-            (Location::builtins(), Define::Constant { subst: vec![Token::Int(value)] }),
-        );
+    fn constant(&mut self, name: &str, value: Token) {
+        self.insert(name.to_owned(), (Location::builtins(), Define::Constant { subst: vec![value] }));
     }
 
     fn install_builtins(&mut self) {
-        // These are compiler-visible constants, not SPACEMAN_DMM feature probes.
-        const CONSTANTS: &[(&str, i32)] = &[
-            ("DM_VERSION", DM_VERSION), ("DM_BUILD", DM_BUILD),
-            ("FALSE", 0), ("TRUE", 1),
-            ("SEEINVIS", 2), ("SEEMOBS", 4), ("SEEOBJS", 8), ("SEETURFS", 16),
-            ("NO_STEPS", 0), ("FORWARD_STEPS", 1), ("SLIDE_STEPS", 2), ("SYNC_STEPS", 3),
-            ("LONG_GLIDE", 1), ("RESET_COLOR", 2), ("RESET_ALPHA", 4),
-            ("RESET_TRANSFORM", 8), ("NO_CLIENT_COLOR", 16), ("KEEP_TOGETHER", 32),
-            ("KEEP_APART", 64), ("PLANE_MASTER", 128), ("TILE_BOUND", 256),
-            ("PIXEL_SCALE", 512), ("PASS_MOUSE", 1024), ("TILE_MOVER", 2048),
-            ("CONTROL_FREAK_ALL", 1), ("CONTROL_FREAK_SKIN", 2), ("CONTROL_FREAK_MACROS", 4),
-            ("ICON_ADD", 0), ("ICON_SUBTRACT", 1), ("ICON_MULTIPLY", 2),
-            ("ICON_OVERLAY", 3), ("ICON_AND", 4), ("ICON_OR", 5), ("ICON_UNDERLAY", 6),
-            ("MATRIX_COPY", 0), ("MATRIX_MULTIPLY", 1), ("MATRIX_ADD", 2),
-            ("MATRIX_SUBTRACT", 3), ("MATRIX_INVERT", 4), ("MATRIX_ROTATE", 5),
-            ("MATRIX_SCALE", 6), ("MATRIX_TRANSLATE", 7), ("MATRIX_INTERPOLATE", 8),
-            ("MATRIX_MODIFY", 128),
-            ("LINEAR_EASING", 0), ("SINE_EASING", 1), ("CIRCULAR_EASING", 2),
-            ("CUBIC_EASING", 3), ("BOUNCE_EASING", 4), ("ELASTIC_EASING", 5),
-            ("BACK_EASING", 6), ("QUAD_EASING", 7), ("JUMP_EASING", 8),
-            ("EASE_IN", 64), ("EASE_OUT", 128),
-            ("ANIMATION_END_NOW", 1), ("ANIMATION_LINEAR_TRANSFORM", 2),
-            ("ANIMATION_PARALLEL", 4), ("ANIMATION_SLICE", 8),
-            ("ANIMATION_END_LOOP", 16), ("ANIMATION_RELATIVE", 256),
-            ("ANIMATION_CONTINUE", 512),
-            ("DATABASE_OPEN", 0), ("DATABASE_CLOSE", 1), ("DATABASE_ERROR_CODE", 2),
-            ("DATABASE_ERROR", 3), ("DATABASE_QUERY_CLEAR", 4), ("DATABASE_QUERY_ADD", 5),
-            ("DATABASE_QUERY_EXEC", 8), ("DATABASE_QUERY_NEXT", 9),
-            ("DATABASE_QUERY_ABORT", 10), ("DATABASE_QUERY_RESET", 11),
-            ("DATABASE_QUERY_ROWS_AFFECTED", 12), ("DATABASE_ROW_COLUMN_NAMES", 16),
-            ("DATABASE_ROW_COLUMN_VALUE", 17), ("DATABASE_ROW_LIST", 18),
-            ("VIS_INHERIT_ICON", 1), ("VIS_INHERIT_ICON_STATE", 2), ("VIS_INHERIT_DIR", 4),
-            ("VIS_INHERIT_LAYER", 8), ("VIS_INHERIT_PLANE", 16), ("VIS_INHERIT_ID", 32),
-            ("VIS_UNDERLAY", 64), ("VIS_HIDE", 128),
-            ("COLORSPACE_RGB", 0), ("COLORSPACE_HSV", 1), ("COLORSPACE_HSL", 2),
-            ("COLORSPACE_HCY", 3),
-            ("PROFILE_STOP", 1), ("PROFILE_CLEAR", 2), ("PROFILE_AVERAGE", 4),
-            ("PROFILE_START", 0), ("PROFILE_REFRESH", 0), ("PROFILE_RESTART", 2),
-            ("UNIFORM_RAND", 0), ("NORMAL_RAND", 1), ("LINEAR_RAND", 2), ("SQUARE_RAND", 3),
-            ("JSON_PRETTY_PRINT", 1), ("JSON_STRICT", 1), ("JSON_ALLOW_COMMENTS", 2),
-        ];
-        for &(name, value) in CONSTANTS {
-            self.constant(name, value);
+        for &(name, value) in crate::builtins::NUMBERS {
+            self.constant(name, Token::Int(value as i32));
+        }
+        for &(name, value) in crate::builtins::STRINGS {
+            self.constant(name, Token::String(StrLit::Cooked(value.into())));
         }
 
         use Punctuation::{Comma, LBrace, LParen, Not, RParen, RBrace, Slash};
@@ -552,6 +511,8 @@ impl<'ctx> Preprocessor<'ctx> {
     pub fn is_defined(&self, name: &str) -> bool {
         match name {
             "__MAIN__" => self.current_source_path().is_some_and(|path| path == self.env_file.as_path()),
+            // BYOND expands it but does not count it as defined.
+            "DM_VERSION" => self.defines.get(name).is_some_and(|(location, _)| !location.is_builtins()),
             _ => self.defines.contains_key(name),
         }
     }
@@ -1595,7 +1556,10 @@ impl<'ctx> Preprocessor<'ctx> {
                 break;
             }
             self.last_input_loc = token.location;
-            self.process(token.token, token.location, true, false);
+            // BYOND skips every semicolon in a condition.
+            if token.token != Token::Punct(Punctuation::Semicolon) {
+                self.process(token.token, token.location, true, false);
+            }
         }
         self.evaluating_condition = prev;
         self.output.make_contiguous();

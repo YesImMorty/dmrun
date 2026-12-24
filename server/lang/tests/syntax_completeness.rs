@@ -262,6 +262,30 @@ var/const/ops_ok = 0
 }
 
 #[test]
+fn conditions_know_the_built_in_constants() {
+    let (ctx, tree, _, _) = compile_files("condition_constants", &[("main.dme", r#"
+#if NORTH == 1 && FLOAT_LAYER == -1 && defined(MALE) && DM_VERSION >= 516;
+/var/constants = 1
+#endif
+#ifndef DM_VERSION
+/var/version = 1
+#endif
+#undef NORTH
+#ifndef NORTH
+/var/undefined = 1
+#endif
+#if 0xFF000000 > 0 && 0x1FFFFFFFF > 0xFFFFFFFF
+/var/const/hex = 0x123456789
+#endif
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    for name in ["constants", "version", "undefined"] {
+        assert!(tree.root().get_value(name).is_some(), "{name}");
+    }
+    assert_eq!(tree.root().get_value("hex").unwrap().constant, Some(Constant::Float(1_311_768_499_227_459_584.0)));
+}
+
+#[test]
 fn inactive_branches_skip_unterminated_quotes_and_invalid_tokens() {
     let (ctx, tree, _, _) = compile_files("inactive_quotes", &[("main.dme", r#"
 #if 0
