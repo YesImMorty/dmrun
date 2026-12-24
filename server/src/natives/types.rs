@@ -15,8 +15,9 @@ impl Vm {
             "islist" => Value::bool(matches!(arg(&a, 0), Value::List(_))),
             "isicon" => Value::bool(matches!(arg(&a, 0), Value::Resource(_) | Value::Icon(_)) || self.is_icon_obj(&arg(&a, 0)).is_some()),
             "ispath" => match (arg(&a, 0), arg(&a, 1)) {
+                (Value::Path(_), _) if a.len() == 1 => Value::bool(true),
                 (Value::Path(p), Value::Path(t)) => Value::bool(self.is_subtype(p, t)),
-                (Value::Path(_), Value::Null) => Value::bool(true),
+                (Value::Path(p), Value::Ref(r)) => Value::bool(self.reflected_type(r).is_some_and(|t| self.is_subtype(p, t))),
                 _ => Value::bool(false),
             },
             "istype" => match arg(&a, 1) {
@@ -28,16 +29,18 @@ impl Vm {
                 },
                 _ => Value::bool(false),
             },
-            "ismob" | "isobj" | "isturf" | "isarea" | "isloc" => {
-                let k = self.kind(&arg(&a, 0));
-                Value::bool(match name {
+            // Every argument has to match.
+            "ismob" | "isobj" | "isturf" | "isarea" | "isloc" | "ismovable" => Value::bool(!a.is_empty() && a.iter().all(|v| {
+                let k = self.kind(v);
+                match name {
                     "ismob" => k == Some(Kind::Mob),
                     "isobj" => matches!(k, Some(Kind::Obj | Kind::Movable)),
                     "isturf" => k == Some(Kind::Turf),
                     "isarea" => k == Some(Kind::Area),
-                    _ => arg(&a, 0).as_ref().is_some_and(|id| self.is_subtype_path(id, "/atom")),
-                })
-            }
+                    "ismovable" => k.is_some_and(|k| k.is_movable()),
+                    _ => v.as_ref().is_some_and(|id| self.is_subtype_path(id, "/atom")),
+                }
+            })),
             _ => return Ok(None),
         }))
     }
@@ -51,6 +54,11 @@ impl Vm {
                         Value::ProcRef(pr) if pr.is_group() => self.push_declared_procs(pr.ty, &pr.name, &mut out),
                         Value::Path(p) => {
                             out.extend(self.subtypes_of(*p).iter().map(|t| Value::Path(*t)));
+                        }
+                        Value::Ref(id) if *id != self.world => {
+                            if let Some(t) = self.reflected_type(*id) {
+                                out.extend(self.subtypes_of(t).iter().map(|t| Value::Path(*t)));
+                            }
                         }
                         Value::Text(_) => {
                             let raw = self.flat(v);
@@ -166,6 +174,44 @@ var/OUT = ""
         for vm_enabled in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let dme = dir.path().join("typesof_groups.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.boot(&[]).unwrap();
+            let sym = vm.intern("OUT");
+            let out = vm.get_global_sym(sym).unwrap().unwrap();
+            assert_eq!(&*vm.flat(&out), expected, "vm={vm_enabled}");
+        }
+    }
+
+    #[test]
+    fn type_checks_test_every_argument_and_accept_instances() {
+        let src = r#"
+var/OUT = ""
+/obj/a
+/obj/a/b
+/proc/append(obj/O, V)
+    try
+        O.contents += V
+        return O.contents.len
+    catch(var/exception/e)
+        return e.name
+/world/New()
+    var/obj/a/A = new
+    var/obj/a/b/B = new
+    var/mob/M = new
+    var/path = /obj/a
+    var/n
+    OUT = "[ismob(M, A)][ismob(M, M)][isobj(A, B)][isobj(A, n)][isloc(A, M)][ismovable(A, n)]"
+    OUT += " [ispath(path)][ispath(path, n)][ispath(path, A)][ispath(path, B)]"
+    OUT += " [jointext(typesof(A), ",")] [length(typesof(B, n, M))] [length(typesof(world))]"
+    OUT += " [append(A, 5)] [append(A, B)] [append(A, list(M, null))] [A.contents.len]"
+"#;
+        let expected = "011010 1010 /obj/a,/obj/a/b 2 0 cannot append to list 1 cannot append to list 2";
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("type_checks.dme");
             std::fs::write(&dme, src).unwrap();
             let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
             let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());

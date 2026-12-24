@@ -3503,7 +3503,10 @@ impl Vm {
                     Ok(Value::bool(matches!(v0, Value::Path(_))))
                 } else {
                     let parent = a.get(1).unwrap_or(&Value::Null);
-                    Ok(Value::bool(matches!((v0, parent), (Value::Path(p), Value::Path(t)) if self.is_subtype(*p, *t))))
+                    match (v0, parent) {
+                        (Value::Path(p), Value::Path(t)) => Ok(Value::bool(self.is_subtype(*p, *t))),
+                        _ => self.native_global_pos(f, "ispath", a),
+                    }
                 }
             }
             NativeOp::IsMob => Ok(Value::bool(self.kind(v0) == Some(Kind::Mob))),

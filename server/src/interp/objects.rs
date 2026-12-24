@@ -1567,15 +1567,28 @@ impl Vm {
         del_result
     }
 
+    /// Adds in order up to the first item that does not fit. An area runs Enter(), so the rest is rooted.
+    pub fn contents_add_all(&mut self, owner: ObjId, items: &[Value]) -> RtResult<()> {
+        let _roots = crate::gc::TemporaryRoots::new(self);
+        for v in items {
+            self.gc_push_root(v.clone());
+        }
+        items.iter().try_for_each(|v| self.contents_add(owner, v))
+    }
+
     /// `owner.contents += v`: v moves into owner (a turf into an area).
-    pub fn contents_add(&mut self, owner: ObjId, v: &Value) -> RtResult<()> {
-        let Some(id) = v.as_ref() else { return Ok(()) };
-        let (Some(ok), Some(ik)) = (self.obj(owner).map(|o| o.kind), self.obj(id).map(|o| o.kind)) else { return Ok(()) };
+    fn contents_add(&mut self, owner: ObjId, v: &Value) -> RtResult<()> {
+        let Some(ok) = self.obj(owner).map(|o| o.kind) else { return Ok(()) };
+        let Some((id, ik)) = v.as_ref().and_then(|id| Some((id, self.obj(id)?.kind))) else { return err("cannot append to list") };
         let fits = match ik {
             Kind::Turf => ok == Kind::Area,
             Kind::Obj | Kind::Mob | Kind::Movable => ok.is_atom(),
             _ => false,
         };
+        // An image is let through without being moved.
+        if !fits && !self.obj_has_type_flag(v, tflags::IMAGE) {
+            return err("cannot append to list");
+        }
         if fits && ((ok == Kind::Area && ik.is_movable()) || self.obj(id).and_then(|o| o.loc) != Some(owner)) {
             self.place_at(id, Some(owner))?;
         }
@@ -1931,10 +1944,7 @@ impl Vm {
                 _ => {}
             }
         }
-        for x in &items {
-            self.contents_add(owner, x)?;
-        }
-        Ok(())
+        self.contents_add_all(owner, &items)
     }
 
     /// `owner.contents -= v`: a movable inside owner leaves to null.

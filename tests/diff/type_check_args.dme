@@ -1,0 +1,38 @@
+// The is*() checks want every argument to match, typesof() and ispath() take instances.
+/world
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+/obj/a
+/obj/a/b
+/mob/m
+/datum/d
+/datum/d/e
+
+/proc/show(list/L)
+	return "[L.len]:[jointext(L, ",")]"
+
+/world/New()
+	var/obj/a/A = new
+	var/obj/a/b/B = new
+	var/mob/m/M = new
+	var/datum/d/D = new
+	var/turf/T = locate(1, 1, 1)
+	var/area/R = T.loc
+	var/path = /obj/a
+	var/n
+	world.log << "ismob [ismob(M)] [ismob(M, M)] [ismob(M, A)] [ismob(M, n)] [ismob(n)]"
+	world.log << "isobj [isobj(A)] [isobj(A, B)] [isobj(A, M)] [isobj(A, B, 5)]"
+	world.log << "isturf [isturf(T)] [isturf(T, T)] [isturf(T, R)] [isturf(T, n)]"
+	world.log << "isarea [isarea(R)] [isarea(R, R)] [isarea(R, T)]"
+	world.log << "isloc [isloc(A)] [isloc(A, M, T, R)] [isloc(A, n)] [isloc(A, D)]"
+	world.log << "ismovable [ismovable(A)] [ismovable(A, M)] [ismovable(A, T)]"
+	world.log << "ispath [ispath(path)] [ispath(path, n)] [ispath(path, /obj)] [ispath(path, A)] [ispath(path, B)] [ispath(path, "/obj")]"
+	world.log << "ispath [ispath(n)] [ispath(n, n)] [ispath(A)] [ispath(A, /obj)] [ispath(A, n)]"
+	world.log << "typesof [show(typesof(A))] [show(typesof(B))] [show(typesof(D))] [show(typesof(M))]"
+	world.log << "typesof [show(typesof(A, B, /obj/a/b))] [show(typesof(A, n, 5, "x", M))]"
+	world.log << "typesof [show(typesof(n))] [show(typesof(list(A)))] [show(typesof(world))] [show(typesof(matrix()))]"
+	del(A)
+	world.log << "deleted [show(typesof(A))] [isobj(A)] [isobj(B, A)]"
+	del world
