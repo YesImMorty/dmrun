@@ -172,5 +172,7 @@ This quirk caused a real silent global-corruption bug in Skyrat / Kahraman equip
   - *Source*: [`server/lang/src/parser/stmt.rs`](../server/lang/src/parser/stmt.rs) (`parse_if`) · *Diff test*: [`tests/diff/dangling_else.dme`](../tests/diff/dangling_else.dme).
 - **`for-in` over non-containers & loop variable exit state**: Iterating over `null`, numbers, text, or paths executes zero iterations without raising an error. Normal loop completion resets the loop variable(s) to `null`, whereas `break` or `goto` preserves the last bound value.
   - *Source*: [`server/src/interp/exec.rs`](../server/src/interp/exec.rs) · *Diff tests*: [`tests/diff/bit_null.dme`](../tests/diff/bit_null.dme), [`tests/diff/for_exit_null.dme`](../tests/diff/for_exit_null.dme).
+- **A lone name is a label**: A statement made of one identifier, or an identifier with an indented block, is a label even without its colon and even when a variable has that name. A `goto`, `break` or `continue` to a label that does not exist is a compile error.
+  - *Source*: [`server/lang/src/parser/stmt.rs`](../server/lang/src/parser/stmt.rs) (`at_label`) · *Diff test*: [`tests/diff/bare_labels.dme`](../tests/diff/bare_labels.dme).
 - **`goto` scoping**: `goto label` can only unwind to a label declared in the current or an enclosing block.
   - *Source*: [`server/src/interp/mod.rs`](../server/src/interp/mod.rs) · *Diff test*: [`tests/diff/goto.dme`](../tests/diff/goto.dme).

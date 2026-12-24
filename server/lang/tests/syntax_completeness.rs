@@ -586,6 +586,31 @@ var/const/second = SHIFT(4)
 }
 
 #[test]
+fn lone_names_are_labels_and_unknown_targets_are_errors() {
+    let (ctx, tree, _, _) = compile_files("bare_labels", &[("main.dme", r#"
+/proc/jump(x)
+    x
+    goto done
+    again
+        break again
+    done
+"#)]);
+    assert_eq!(error_count(&ctx), 0, "errors: {:?}", &*ctx.errors());
+    let jump = tree.root().get_proc("jump").unwrap();
+    let labels: Vec<_> = jump.code.as_ref().unwrap().iter().filter_map(|statement| match &statement.elem {
+        Statement::Label { name, block } => Some((name.as_str(), block.len())),
+        _ => None,
+    }).collect();
+    assert_eq!(labels, [("x", 0), ("again", 1), ("done", 0)]);
+
+    for target in ["goto", "break", "continue"] {
+        let source = format!("/proc/a()\n\t{target} typo\n/proc/b()\n\ttypo:\n");
+        let (ctx, _, _, _) = compile_files("unknown_label", &[("main.dme", &source)]);
+        assert_eq!(error_count(&ctx), 1, "{target}: {:?}", &*ctx.errors());
+    }
+}
+
+#[test]
 fn declaration_groups_preserve_depth_first_order_and_parent_cycles_terminate() {
     let (ctx, tree, _, _) = compile_files("groups_cycles", &[("main.dme", r#"
 /datum/Parent
