@@ -3782,6 +3782,53 @@ test('game entry integrates the shell, iframe bridge and wire protocol', async t
     assert.equal(game.hit({ clientX: 80, clientY: 16 })?.id, 7);
   });
 
+  await t.test('alpha=0 atoms with mouse_opacity=1 remain clickable on opaque icon pixels (FB-287)', st => {
+    const view = get('view');
+    const { width, height } = view;
+    const saved = Object.fromEntries(['view', 'mouseOps', 'masters', 'planeHitModes', 'priorPick', 'pickGroups'].map(k => [k, game[k]]));
+    st.mock.method(view, 'getBoundingClientRect', () => ({ left: 0, top: 0, bottom: 96, width: 96, height: 96 }));
+    Object.assign(view, { width: 96, height: 96 });
+    game.priorPick = null;
+    const mkImg = (fillFn) => {
+      const img = { naturalWidth: 32, naturalHeight: 32 };
+      const data = new Uint8Array(32 * 32 * 4);
+      for (let py = 0; py < 32; py++) for (let px = 0; px < 32; px++) {
+        if (fillFn(px, py)) data.set([255, 255, 255, 255], (py * 32 + px) * 4);
+      }
+      rawPixels.set(img, { data, width: 32, height: 32 });
+      return { img, meta: { w: 32, h: 32, cols: 1, states: { '': { o: 0, d: 1, f: 1 } } } };
+    };
+    const floorIc = 'fb287-floor.dmi', holoIc = 'fb287-holo.dmi', mobIc = 'fb287-mob.dmi';
+    icons.set(floorIc, mkImg(() => true));
+    icons.set(holoIc, mkImg((x, y) => x >= 4 && x < 28 && y >= 4 && y < 28));
+    icons.set(mobIc, mkImg((x, y) => x >= 12 && x < 20 && y >= 12 && y < 20));
+    try {
+      const atoms = [
+        [100, 10, 10, 0, 'floor', { i: floorIc, s: '', l: 2, p: -4 }],
+        [200, 10, 10, 1, 'holofirelock', {
+          i: holoIc, s: '', a: 0, l: 3, p: -4, m: 1,
+          o: [{ i: holoIc, s: '', a: 255, l: 4.1, p: -4, m: 0, f: 68, vi: 1 }],
+        }],
+        [300, 10, 10, 2, 'mob', { i: mobIc, s: '', l: 4, p: -4, m: 1 }],
+      ];
+      game.view = { t: 'view', mobId: 300, eyeId: 300, cx: 10, cy: 10, rx: 1, ry: 1, pipeline: false, atoms, screen: [] };
+      game.layout(game.view);
+      // Center hits mob (300), non-mob opaque pixel hits alpha=0 holofirelock (200), transparent border hits floor (100).
+      assert.equal(game.hit({ clientX: 48, clientY: 48 })?.id, 300);
+      assert.equal(game.hit({ clientX: 38, clientY: 58 })?.id, 200);
+      assert.equal(game.hit({ clientX: 33, clientY: 63 })?.id, 100);
+      // clearview_transparency (mouse_opacity = 0) makes holofirelock click-through.
+      const clearAtoms = [atoms[0], [200, 10, 10, 1, 'holofirelock', { ...atoms[1][5], m: 0 }], atoms[2]];
+      game.view = { ...game.view, atoms: clearAtoms };
+      game.layout(game.view);
+      assert.equal(game.hit({ clientX: 38, clientY: 58 })?.id, 100);
+    } finally {
+      icons.delete(floorIc); icons.delete(holoIc); icons.delete(mobIc);
+      Object.assign(view, { width, height });
+      Object.assign(game, saved);
+    }
+  });
+
   await t.test('wall fixtures pick only their displayed pixels, not light spill or a clipped inset (#214)', st => {
     const view = get('view');
     const { width, height } = view;

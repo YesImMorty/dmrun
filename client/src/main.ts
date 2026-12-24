@@ -3025,7 +3025,7 @@ class Game extends InGameShellController {
         const parents: DrawOp[] = [];
         for (let group = groups.get(groupId); group; group = groups.get(group.parentGroup!)) parents.push(group);
         for (const group of parents.reverse()) {
-          if (group.target?.startsWith('*') || (!group.alpha && op.mo === 1)) return null;
+          if (group.target?.startsWith('*')) return null;
           if (!group.transform) continue;
           const [left, bottom] = this.spriteBox(group, scene);
           const meta = icons.get(group.icon)?.meta;
@@ -3072,7 +3072,7 @@ class Game extends InGameShellController {
       };
       if (ix < 0 || iy < 0 || ix >= w || iy >= h) continue;
       if (op.mo === 2) return hit();
-      if (!ic || op.alpha === 0) continue;
+      if (!ic) continue;
       const st = ic.meta.states[op.state] ?? ic.meta.states[''];
       if (!st) continue;
       const cols = ic.meta.cols;

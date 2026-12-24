@@ -2306,7 +2306,7 @@ export abstract class InGameShellController {
         parents.push(g);
       }
       for (const g of parents.reverse()) {
-        if (g.target?.startsWith('*') || (!g.alpha && mo === 1)) return null;
+        if (g.target?.startsWith('*')) return null;
         if (!g.transform) continue;
         const off = g.hitId !== undefined ? offsets.get(g.hitId) : undefined;
         const left = (g.abs?.[0] ?? g.tx * tile) + g.px + (off?.[0] ?? 0);
@@ -2353,7 +2353,7 @@ export abstract class InGameShellController {
       const targetId = op.hitId ?? op.id;
       if (!targetId) continue;
       if (op.mo === 2) return { op, id: targetId, ix, iy, vx, vy, sl };
-      if (!ic || op.alpha === 0) continue;
+      if (!ic) continue;
       const st = ic.meta.states[op.state] ?? ic.meta.states[''];
       if (!st) continue;
       const sx = frame ? frame.sx + ix : (opFrameIndex(st, op, now, false, this.submapMoving(targetId, now, mapId)) % ic.meta.cols) * w + ix;

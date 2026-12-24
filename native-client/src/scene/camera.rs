@@ -1937,9 +1937,12 @@ fn collect_group_anchors(ops: &[DrawOp], out: &mut HashMap<u64, usize>) {
 
 /// Pixel-accurate hit-test over depth-sorted `DrawOp`s (walking front-to-back).
 ///
-/// Honors `mouse_opacity` (`0 = click-through`, `1 = pixel alpha > 0`, `2 = whole bounding box`),
-/// `KEEP_TOGETHER` group anchor transforms/alpha/colors, inverse 2D affine transforms,
+/// Honors `mouse_opacity` (`0 = click-through`, `1 = icon pixel alpha > 0`, `2 = whole bounding box`),
+/// `KEEP_TOGETHER` group anchor transforms/colors, inverse 2D affine transforms,
 /// DMI `movement = 1` states & finite `loop` counts, and per-sprite color matrices affecting alpha.
+/// Matches BYOND 516: an atom's own `alpha == 0` hides it visually without disabling
+/// `mouse_opacity` (used by `/obj/structure/holosign` and `/obj/structure/plasticflaps`), while
+/// hidden `PLANE_MASTER`s (`alpha == 0`) still suppress `mo == 1` via `PlaneHitMode::OpaqueBoxOnly`.
 pub fn hit_test<F>(
     ops: &[DrawOp],
     camera: &CameraFollow,
@@ -2016,7 +2019,7 @@ where
             }
         }
         let mouse_opacity = effective_mouse_opacity(op, plane_modes);
-        if op.group_anchor || mouse_opacity == 0 || op.alpha <= 0.0 {
+        if op.group_anchor || mouse_opacity == 0 {
             continue;
         }
         // Offscreen `*`-prefixed render targets are not drawn directly to the viewport.
@@ -2033,10 +2036,9 @@ where
             continue;
         }
 
-        // Unwind any enclosing `KEEP_TOGETHER` group anchor transforms/alpha (outermost -> innermost)
+        // Unwind any enclosing `KEEP_TOGETHER` group anchor transforms (outermost -> innermost)
         // using a stack array (zero heap allocs per op) and computing pivot position lazily.
         let (mut cur_x, mut cur_y) = (cx, cy);
-        let mut group_alpha = 1.0f32;
         let mut chain = [0usize; 16];
         let mut chain_len = 0usize;
         if !anchors.is_empty() {
@@ -2055,7 +2057,6 @@ where
                 let mut transform_ok = true;
                 for &anchor_idx in chain[..chain_len].iter().rev() {
                     let anchor = &ops[anchor_idx];
-                    group_alpha *= anchor.alpha;
                     if let Some(gtr) = anchor.transform {
                         let pivot_pos = camera.sprite_logical_pos_at(anchor, now_ms, time_ds);
                         let (aw, ah) = if !anchor.icon.is_empty() {
@@ -2077,7 +2078,7 @@ where
                         cur_y = iy + py;
                     }
                 }
-                if !transform_ok || group_alpha <= 0.0 {
+                if !transform_ok {
                     continue;
                 }
             }
@@ -4446,6 +4447,159 @@ mod tests {
             g.duration_ms <= 160.0,
             "clamped remote AI eye glide must finish crisply (~100-120ms), got {}ms",
             g.duration_ms
+        );
+    }
+
+    #[test]
+    fn zero_alpha_atom_with_vis_overlay_remains_clickable_by_icon_pixels() {
+        // Mirrors `/obj/structure/holosign` and `/obj/structure/plasticflaps` (FB-287):
+        // base atom sets `alpha = 0` with default `mouse_opacity = 1` (OBJ_LAYER = 3.0)
+        // and renders a `mouse_opacity = 0` vis_contents overlay on `ABOVE_MOB_LAYER` (4.1).
+        let mut view = empty_view(10, 10, 1, 1);
+        view.atoms.push(AtomRow {
+            id: 100,
+            x: 10,
+            y: 10,
+            rank: 0,
+            name: "floor".into(),
+            app: Arc::new(App {
+                i: Some("floor.dmi".into()),
+                s: Some("".into()),
+                l: Some(2.0),
+                p: Some(-4),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        view.atoms.push(AtomRow {
+            id: 200,
+            x: 10,
+            y: 10,
+            rank: 1,
+            name: "holofirelock".into(),
+            app: Arc::new(App {
+                i: Some("holo.dmi".into()),
+                s: Some("".into()),
+                a: Some(0.0),
+                l: Some(3.0),
+                p: Some(-4),
+                m: Some(1),
+                o: Some(vec![App {
+                    i: Some("holo.dmi".into()),
+                    s: Some("".into()),
+                    a: Some(255.0),
+                    l: Some(4.1),
+                    p: Some(-4),
+                    m: Some(0),
+                    f: Some(64 | 4), // KEEP_APART | RESET_ALPHA
+                    vi: Some(1),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+        view.atoms.push(AtomRow {
+            id: 300,
+            x: 10,
+            y: 10,
+            rank: 2,
+            name: "mob".into(),
+            app: Arc::new(App {
+                i: Some("mob.dmi".into()),
+                s: Some("".into()),
+                l: Some(4.0),
+                p: Some(-4),
+                m: Some(1),
+                ..Default::default()
+            }),
+            glide: None,
+            loc: None,
+            anchor_x: None,
+            anchor_y: None,
+            loc_mouse: None,
+            loc_plane: None,
+        });
+
+        let floor_sheet = Arc::new(DecodedSpriteSheet {
+            path: "floor.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: vec![255; 32 * 32 * 4],
+            meta: DmiMetadata { version: "4.0".into(), width: 32, height: 32, states: Default::default(), total_frames: 1 },
+        });
+        // Holosign icon has opaque pixels only in x in 4..28, y in 4..28 (transparent border).
+        let mut holo_rgba = vec![0u8; 32 * 32 * 4];
+        for py in 4..28 {
+            for px in 4..28 {
+                let i = (py * 32 + px) * 4;
+                holo_rgba[i..i + 4].copy_from_slice(&[0, 180, 255, 255]);
+            }
+        }
+        let holo_sheet = Arc::new(DecodedSpriteSheet {
+            path: "holo.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: holo_rgba,
+            meta: DmiMetadata { version: "4.0".into(), width: 32, height: 32, states: Default::default(), total_frames: 1 },
+        });
+        // Mob icon only covers center 12..20 x 12..20.
+        let mut mob_rgba = vec![0u8; 32 * 32 * 4];
+        for py in 12..20 {
+            for px in 12..20 {
+                let i = (py * 32 + px) * 4;
+                mob_rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let mob_sheet = Arc::new(DecodedSpriteSheet {
+            path: "mob.dmi".into(),
+            width: 32,
+            height: 32,
+            rgba: mob_rgba,
+            meta: DmiMetadata { version: "4.0".into(), width: 32, height: 32, states: Default::default(), total_frames: 1 },
+        });
+        let lookup = |p: &str| match p {
+            "floor.dmi" => Some(Arc::clone(&floor_sheet)),
+            "holo.dmi" => Some(Arc::clone(&holo_sheet)),
+            "mob.dmi" => Some(Arc::clone(&mob_sheet)),
+            _ => None,
+        };
+
+        let mut cam = CameraFollow::default();
+        cam.on_view(&view, 0.0);
+        let ops = build_hit_test_ops(&view);
+        // Tile (10,10) in rx=1, ry=1 view occupies logical [32..64, 32..64].
+        // 1. Center pixel hits mob (300) above alpha=0 holofirelock despite ABOVE_MOB_LAYER vis overlay.
+        assert_eq!(
+            hit_test(&ops, &cam, LogicalVec2::new(48.0, 48.0), 0.0, 0.0, lookup).map(|h| h.id),
+            Some(300)
+        );
+        // 2. Non-mob opaque holosign pixel hits alpha=0 holofirelock (200), NOT floor (100).
+        assert_eq!(
+            hit_test(&ops, &cam, LogicalVec2::new(38.0, 38.0), 0.0, 0.0, lookup).map(|h| h.id),
+            Some(200)
+        );
+        // 3. Transparent border pixel of holosign icon falls through to floor (100).
+        assert_eq!(
+            hit_test(&ops, &cam, LogicalVec2::new(33.0, 33.0), 0.0, 0.0, lookup).map(|h| h.id),
+            Some(100)
+        );
+        // 4. Setting mouse_opacity = 0 (clearview_transparency) lets clicks pass through to floor (100).
+        Arc::make_mut(&mut view.atoms[1].app).m = Some(0);
+        let ops_clear = build_hit_test_ops(&view);
+        assert_eq!(
+            hit_test(&ops_clear, &cam, LogicalVec2::new(38.0, 38.0), 0.0, 0.0, lookup).map(|h| h.id),
+            Some(100)
         );
     }
 }
