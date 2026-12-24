@@ -198,7 +198,7 @@ impl Vm {
             for item in &list.items {
                 if let Value::ProcRef(pr) = item {
                     if let Some(t) = pr.ty {
-                        if !pr.name.is_empty() {
+                        if !pr.is_group() {
                             let (owner, _) = self.resolve_verb_entry(t, &pr.name);
                             if seen.insert((pr.name.as_ref(), owner)) {
                                 out.push((pr.name.to_string(), owner));
@@ -221,7 +221,7 @@ impl Vm {
             for item in &l.borrow().items {
                 let Value::ProcRef(pr) = item else { continue };
                 let Some(t) = pr.ty else { continue };
-                if pr.name.is_empty() {
+                if pr.is_group() {
                     continue;
                 }
                 let (owner, settings) = self.resolve_verb_entry(t, &pr.name);
@@ -245,7 +245,7 @@ impl Vm {
             for item in &l.borrow().items {
                 let Value::ProcRef(pr) = item else { continue };
                 let Some(t) = pr.ty else { continue };
-                if pr.name.is_empty() {
+                if pr.is_group() {
                     continue;
                 }
                 let (owner, settings) = self.resolve_verb_entry(t, &pr.name);

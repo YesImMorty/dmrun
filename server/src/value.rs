@@ -226,6 +226,13 @@ pub struct ProcRef {
     pub global: bool,
 }
 
+impl ProcRef {
+    /// `/type/proc` or `/type/verb` as a whole, for typesof(). Both words are reserved, so no proc has them as its name.
+    pub fn is_group(&self) -> bool {
+        matches!(&*self.name, "proc" | "verb")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EmptyListInitializer {
     Literal,

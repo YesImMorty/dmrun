@@ -2566,8 +2566,11 @@ impl<'a> CompProc<'a> {
             }
             Term::Prefab(pf) => {
                 let resolved = if pf.path.last().is_some_and(|(_, n)| n == "proc" || n == "verb") && pf.path.len() > 1 {
-                    self.resolve_prefab_path(&pf.path[..pf.path.len() - 1])
-                        .map(|t| ConstVal::ProcRef(Value::proc_ref(Some(t), "", false)))
+                    let (group, owner) = pf.path.split_last().unwrap();
+                    self.resolve_prefab_path(owner)
+                        .map(|t| ConstVal::ProcRef(Value::proc_ref(Some(t), group.1.as_str(), false)))
+                } else if pf.path.len() == 1 && pf.path[0].1 == "proc" {
+                    Ok(ConstVal::ProcRef(Value::proc_ref(None, "proc", true)))
                 } else if let Some(i) = pf.path.iter().position(|(_, n)| n == "proc" || n == "verb") {
                     if i + 1 < pf.path.len() {
                         let pname = intern_static_str(pf.path[i + 1].1.as_str());

@@ -1,0 +1,106 @@
+// typesof(/type/proc) and typesof(/type/verb) list only what the type itself declares.
+/obj/verb/a()
+/obj/proc/b()
+/obj/proc/c()
+/obj/sub/verb/sa()
+/obj/sub/proc/sb()
+/obj/sub/a()
+/obj/sub/b()
+/obj/sub/Click()
+/obj/sub/deep/proc/db()
+/obj/New()
+	return
+/datum/d/proc/z2()
+/datum/d/proc/a2()
+/datum/d/verb/v2()
+/datum/d
+	proc
+		m1()
+		m2()
+	verb
+		w1()
+		w2()
+/datum/proc/onroot()
+/datum/verb/onrootv()
+/datum/empty
+/datum/onlyover/onroot()
+/proc/g1()
+/proc/g2()
+/verb/rv()
+/world/proc/wp()
+/client/verb/cv()
+/client/proc/cp()
+/mob/verb/mv()
+/mob/proc/mp()
+/turf/proc/tp()
+/area/proc/ap()
+/atom/proc/atp()
+/atom/movable/proc/amp()
+/atom/verb/atv()
+/proc/J(n, list/L)
+	world.log << "[n]: [L.len] [json_encode(L)]"
+/proc/id(x)
+	return x
+/datum/holder
+	var/list/pl = list(/datum/d/proc, /datum/d/verb)
+	var/pv = /datum/d/verb
+	var/root = /proc
+/world/New()
+	J("obj/proc", typesof(/obj/proc))
+	J("obj/verb", typesof(/obj/verb))
+	J("sub/proc", typesof(/obj/sub/proc))
+	J("sub/verb", typesof(/obj/sub/verb))
+	J("deep/proc", typesof(/obj/sub/deep/proc))
+	J("d/proc", typesof(/datum/d/proc))
+	J("d/verb", typesof(/datum/d/verb))
+	J("datum/proc", typesof(/datum/proc))
+	J("datum/verb", typesof(/datum/verb))
+	J("/proc", typesof(/proc))
+	J("/verb", typesof(/verb))
+	J("world/proc", typesof(/world/proc))
+	J("client/proc", typesof(/client/proc))
+	J("client/verb", typesof(/client/verb))
+	J("mob/proc", typesof(/mob/proc))
+	J("mob/verb", typesof(/mob/verb))
+	J("turf/proc", typesof(/turf/proc))
+	J("area/proc", typesof(/area/proc))
+	J("atom/proc", typesof(/atom/proc))
+	J("atom/verb", typesof(/atom/verb))
+	J("movable/proc", typesof(/atom/movable/proc))
+	J("two", typesof(/obj/proc, /obj/verb))
+	J("dup", typesof(/obj/proc, /obj/proc))
+	J("mixed", typesof(/obj/sub, /obj/verb))
+	J("one", typesof(/obj/proc/b))
+	J("onev", typesof(/obj/verb/a))
+	J("g1", typesof(/proc/g1))
+	for(var/t in list("/obj/proc", "/obj/verb", "/proc", "/verb", "/datum/d/proc", "/datum/d/verb", "/obj/sub/verb", "/obj/verb/a","/obj/proc/b", "/proc/g1", "obj/proc", "/nothing/proc", "/obj/a", "proc","/obj/sub/deep/verb","/datum/empty/proc","/list/proc"))
+		J("text [t]", typesof(id(t)))
+	J("var", typesof(id(/obj/verb)))
+	world.log << "path [/obj/verb] [/obj/proc] [/proc] [/verb]"
+	world.log << "eq [id(/obj/verb) == /obj/proc] [id(/obj/verb) == /obj/verb] [ispath(id(/obj/verb))] [ispath(id(/proc))] [ispath(id(/verb))]"
+	var/list/L = typesof(/obj/verb)
+	world.log << "in [(/obj/verb/a in L)] [(/obj/proc/b in typesof(/obj/proc))] [(/proc/g1 in typesof(/proc))]"
+	world.log << "sub [json_encode(typesof(/obj/proc) - /obj/proc/b)]"
+	var/datum/holder/H = new
+	J("holder", H.pl)
+	J("holder var", typesof(H.pv))
+	for(var/p in H.pl)
+		J("[p]", typesof(p))
+	J("holder root", typesof(H.root))
+	var/list/A = list()
+	A[/obj/verb] = 1
+	A[/datum/d/proc] = 2
+	A[/datum/d/verb] = 3
+	world.log << "keys [A.len] [A[/datum/d/proc]] [A[/datum/d/verb]]"
+	switch(id(/datum/d/verb))
+		if(/datum/d/proc)
+			world.log << "switch proc"
+		if(/datum/d/verb)
+			world.log << "switch verb"
+	var/obj/O = new
+	O.verbs += typesof(/datum/d/verb)
+	world.log << "verbs [O.verbs.len] [(/datum/d/verb/w1 in O.verbs)] [(/datum/d/proc/m1 in O.verbs)]"
+	O.verbs -= typesof(/datum/d/verb)
+	world.log << "verbs [O.verbs.len]"
+	world.log << "t2p [text2path("/obj/verb")] [text2path("/obj/proc")] [text2path("/proc")] [text2path("/verb")] [isnull(text2path("/obj/verb"))]"
+	del world
