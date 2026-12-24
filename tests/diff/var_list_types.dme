@@ -1,0 +1,42 @@
+// Each name after a comma starts over: it takes its own type and modifiers and inherits none.
+#define ONE(x) x = 1
+/datum/a/b
+	var/q = 3
+var/ga = 1, list/gb = list(2, 3), gc[4]
+/datum/holder
+	var/xa = 1, list/xb = list(2)
+	var/tmp/ta = 1, tb = 2, tmp/tc = 3
+	var/sa = 1, var/static/sb = 2, sc = 3
+/proc/counter()
+	var/static/a = 1, b = 2, static/c = 3
+	a++
+	b++
+	c++
+	return "[a] [b] [c]"
+/proc/obj()
+	return "called"
+/world/New()
+	var/x = 1, list/b = list(2)
+	world.log << "[x] [b.len]"
+	var/n, list/l[] = list(5, 6), s[2], datum/a/b/d = new, var/datum/a/b/e = new /datum/a/b
+	world.log << "[isnull(n)] [l.len] [s.len] [d.q] [e.q]"
+	var/o = 1, obj/p
+	world.log << "[o] [isnull(p)]"
+	var/list/t1 = list(1), t2 = "text", t3 as num, list/t4 = list(t1, t2)
+	world.log << "[t1.len] [t2] [isnull(t3)] [t4.len]"
+	var/k = 1, const/two = 2
+	switch(k + 1)
+		if(two)
+			world.log << "constant"
+	var/ONE(m1), ONE(list/m2), \
+		m3 = m1 + m2
+	world.log << "[m1] [m2] [m3]"
+	counter()
+	world.log << counter()
+	world.log << "[ga] [gb.len] [gc:len]"
+	var/datum/holder/h = new, datum/holder/i = new
+	h.sb = 20
+	h.sc = 30
+	world.log << "[h.xa] [h.xb[1]] [i.sb] [i.sc]"
+	world.log << "[issaved(h.ta)] [issaved(h.tb)] [issaved(h.tc)]"
+	del world
