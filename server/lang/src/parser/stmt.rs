@@ -324,6 +324,8 @@ impl Parser<'_> {
             } else {
                 Some(Box::new(Statement::Vars(vars.into_boxed_slice())))
             }
+        } else if self.at_punct(Punctuation::LBrace) {
+            self.parse_for_slot_block()
         } else if c_syntax {
             let expr = self.parse_comma_expression();
             Some(Box::new(Statement::Expr(self.body.store(&mut self.names, expr))))
@@ -345,6 +347,8 @@ impl Parser<'_> {
         }
         let inc = if self.at_punct(Punctuation::RParen) {
             None
+        } else if self.at_punct(Punctuation::LBrace) {
+            self.parse_for_slot_block()
         } else if c_syntax {
             let expr = self.parse_comma_expression();
             Some(Box::new(Statement::Expr(self.body.store(&mut self.names, expr))))
@@ -360,23 +364,36 @@ impl Parser<'_> {
         }
     }
 
+    /// `for (i = 0, i < 4, { i++; j += 3 })`: DreamMaker takes only plain expressions there.
+    fn parse_for_slot_block(&mut self) -> Option<Box<Statement>> {
+        self.advance();
+        let mut slot = None;
+        loop {
+            self.skip_separators();
+            if self.at_punct(Punctuation::RBrace) || matches!(self.token(), Token::Eof) { break; }
+            if matches!(self.token(), Token::Ident(name, _) if matches!(name.as_str(), "var" | "if" | "for" | "while" | "do" | "switch" | "spawn" | "return" | "break" | "continue" | "goto")) {
+                self.error("expected an expression in a for-loop block");
+                break;
+            }
+            let location = self.location();
+            let next = self.parse_expression_inner();
+            slot = Some(match slot {
+                Some(previous) => sequence_expression(previous, next, location),
+                None => next,
+            });
+            // Line breaks inside the parentheses do not become separators
+            if !self.at_punct(Punctuation::Semicolon) && self.location().line == location.line { break; }
+        }
+        self.expect_punct(Punctuation::RBrace, "`}` after for-loop block");
+        slot.map(|expr| Box::new(Statement::Expr(self.body.store(&mut self.names, expr))))
+    }
+
     fn parse_comma_expression(&mut self) -> Expression {
         let mut expr = self.parse_expression_inner();
         while self.consume_punct(Punctuation::Comma) {
             let location = self.location();
             let next = self.parse_expression_inner();
-            // Desugar `e1, e2` as `((e1) && 0) || (e2)`: evaluates `e1` then `e2`
-            // in order with zero allocation and returns `e2`.
-            let lhs_false = Expression::BinaryOp {
-                op: BinaryOp::And,
-                lhs: Box::new(expr),
-                rhs: Box::new(base_expression(location, Term::Int(0))),
-            };
-            expr = Expression::BinaryOp {
-                op: BinaryOp::Or,
-                lhs: Box::new(lhs_false),
-                rhs: Box::new(next),
-            };
+            expr = sequence_expression(expr, next, location);
         }
         expr
     }
@@ -660,4 +677,15 @@ fn rewrite_c_switch_breaks(stmts: &mut [Spanned<Statement>], switch_label: &str)
             _ => {}
         }
     }
+}
+
+/// Desugar `e1, e2` as `((e1) && 0) || (e2)`: evaluates `e1` then `e2`
+/// in order with zero allocation and returns `e2`.
+fn sequence_expression(first: Expression, second: Expression, location: Location) -> Expression {
+    let lhs_false = Expression::BinaryOp {
+        op: BinaryOp::And,
+        lhs: Box::new(first),
+        rhs: Box::new(base_expression(location, Term::Int(0))),
+    };
+    Expression::BinaryOp { op: BinaryOp::Or, lhs: Box::new(lhs_false), rhs: Box::new(second) }
 }
