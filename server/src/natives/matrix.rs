@@ -1,6 +1,7 @@
 use crate::interp::*;
 use crate::value::*;
 use super::util::num;
+use dm::ast::{AssignOp, BinaryOp};
 
 /// Affine 2D transform as BYOND stores it: x' = a*x + b*y + c, y' = d*x + e*y + f.
 pub type Mat = [f32; 6];
@@ -78,8 +79,20 @@ impl Vm {
     fn matrix_operand(&self, v: &Value) -> RtResult<Mat> {
         match v {
             Value::Null => Ok(IDENTITY),
-            v if self.is_matrix(v) => Ok(self.mat_of(v.as_ref().unwrap())),
-            _ => err("Invalid matrix"),
+            v => self.as_matrix(v).map_or_else(|| err("Invalid matrix"), Ok),
+        }
+    }
+
+    /// A matrix, or a plain list of six entries where anything but a number counts as 0.
+    fn as_matrix(&self, v: &Value) -> Option<Mat> {
+        match v {
+            Value::List(l) => {
+                let l = l.borrow();
+                (l.items.len() == 6 && !l.alist && l.args_of().is_none())
+                    .then(|| std::array::from_fn(|i| l.items[i].as_num().unwrap_or(0.0)))
+            }
+            v if self.is_matrix(v) => Some(self.mat_of(v.as_ref().unwrap())),
+            _ => None,
         }
     }
 
@@ -106,10 +119,9 @@ impl Vm {
         Ok(r)
     }
 
-    pub(crate) fn scale_matrix_by_vector(&self, id: ObjId, v: [f32; 3], op: dm::ast::BinaryOp) -> RtResult<Mat> {
-        let divide = op == dm::ast::BinaryOp::Div;
+    pub(crate) fn scale_matrix_by_vector(&self, mut m: Mat, v: [f32; 3], op: BinaryOp) -> RtResult<Mat> {
+        let divide = op == BinaryOp::Div;
         if divide && (v[0] == 0.0 || v[1] == 0.0) { return err("Division by zero"); }
-        let mut m = self.mat_of(id);
         for (row, k) in m.chunks_exact_mut(3).zip(v) {
             for elem in row {
                 *elem = if divide { *elem / k } else { *elem * k };
@@ -119,24 +131,85 @@ impl Vm {
     }
 
     /// `matrix * matrix`, `matrix * n`, `matrix + matrix`, ...
-    pub fn matrix_binop(&mut self, op: dm::ast::BinaryOp, l: &Value, r: &Value) -> Option<RtResult<Value>> {
-        use dm::ast::BinaryOp::*;
-        if !self.is_matrix(l) && !self.is_matrix(r) {
+    pub fn matrix_binop(&mut self, op: BinaryOp, l: &Value, r: &Value) -> Option<RtResult<Value>> {
+        let symbol = match op {
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            _ => "**",
+        };
+        if self.is_matrix(l) {
+            let m = self.mat_of(l.as_ref().unwrap());
+            return Some(self.matrix_op(op, symbol, m, l, r).and_then(|m| self.new_matrix(m)));
+        }
+        if !self.is_matrix(r) {
             return None;
         }
-        let lm = l.as_ref().filter(|_| self.is_matrix(l)).map(|id| self.mat_of(id));
-        let rm = r.as_ref().filter(|_| self.is_matrix(r)).map(|id| self.mat_of(id));
-        let res = match (op, lm, rm, l.as_num(), r.as_num()) {
-            (Mul, Some(a), Some(b), _, _) => mat_mul(a, b),
-            (Mul, Some(a), None, _, Some(k)) | (Mul, None, Some(a), Some(k), _) => a.map(|x| x * k),
-            (Div, Some(a), None, _, Some(k)) if k != 0.0 => a.map(|x| x / k),
-            (Add, Some(a), Some(b), _, _) => [0, 1, 2, 3, 4, 5].map(|i| a[i] + b[i]),
-            (Sub, Some(a), Some(b), _, _) => [0, 1, 2, 3, 4, 5].map(|i| a[i] - b[i]),
-            _ => return Some(err("bad matrix operation")),
-        };
-        Some(self.new_matrix(res))
+        Some(match (op, l) {
+            (BinaryOp::Add | BinaryOp::Sub, Value::List(_)) => return None,
+            (BinaryOp::Mul, Value::Null | Value::Num(_)) | (BinaryOp::Div, Value::Null) => Ok(Value::Num(0.0)),
+            (BinaryOp::Pow, Value::Null | Value::Num(_)) => Ok(Value::Num(1.0)),
+            (BinaryOp::Mul | BinaryOp::Div, _) => self.vector_op_error("Undefined operation", symbol, l, r),
+            (BinaryOp::Sub, Value::Null) => self.vector_op_error("type mismatch", symbol, &Value::Num(0.0), r),
+            _ => self.vector_op_error("type mismatch", symbol, l, r),
+        })
     }
 
+    /// `matrix *= x` and the like change the matrix itself, so every reference to it sees the result.
+    pub(crate) fn matrix_compound(&mut self, op: AssignOp, l: &Value, r: &Value) -> Option<RtResult<Value>> {
+        let (op, symbol) = match op {
+            AssignOp::MulAssign => (BinaryOp::Mul, "*="),
+            AssignOp::DivAssign => (BinaryOp::Div, "/="),
+            AssignOp::AddAssign => (BinaryOp::Add, "+="),
+            AssignOp::SubAssign => (BinaryOp::Sub, "-="),
+            _ => return None,
+        };
+        if !self.is_matrix(l) {
+            // Unlike the binary form, `null /= matrix` is an error.
+            return (op == BinaryOp::Div && matches!(l, Value::Null) && self.is_matrix(r))
+                .then(|| self.vector_op_error("Undefined operation", symbol, &Value::Num(0.0), r));
+        }
+        let id = l.as_ref().unwrap();
+        Some(self.matrix_op(op, symbol, self.mat_of(id), l, r).map(|m| {
+            self.set_mat(id, m);
+            l.clone()
+        }))
+    }
+
+    fn matrix_op(&self, op: BinaryOp, symbol: &str, m: Mat, l: &Value, r: &Value) -> RtResult<Mat> {
+        match (op, r) {
+            (BinaryOp::Mul, _) => self.matrix_times(m, r),
+            (BinaryOp::Div, Value::Null) => Ok(m),
+            (BinaryOp::Div, Value::Num(k)) if *k == 0.0 => err("Division by zero"),
+            (BinaryOp::Div, Value::Num(k)) => Ok(m.map(|x| x / k)),
+            (BinaryOp::Div, _) => match self.as_matrix(r).map(inverse) {
+                Some(Some(n)) => Ok(mat_mul(m, n)),
+                Some(None) => err("Invalid matrix"),
+                None => self.vector_op_error("Undefined operation", symbol, l, r),
+            },
+            (BinaryOp::Add | BinaryOp::Sub, _) => {
+                let sign = if op == BinaryOp::Add { 1.0 } else { -1.0 };
+                let n = self.matrix_operand(r)?;
+                Ok(std::array::from_fn(|i| m[i] + sign * n[i]))
+            }
+            (_, Value::Num(2.0)) => Ok(mat_mul(m, m)),
+            (_, Value::Num(-1.0)) => inverse(m).map_or_else(|| err("Invalid matrix"), Ok),
+            _ => self.vector_op_error("type mismatch", symbol, l, r),
+        }
+    }
+
+    /// Anything that is no number, vector or matrix multiplies as 0, null leaves the matrix as it is.
+    fn matrix_times(&self, m: Mat, factor: &Value) -> RtResult<Mat> {
+        match factor {
+            Value::Null => Ok(m),
+            Value::Num(k) => Ok(m.map(|x| x * k)),
+            Value::Ref(id) if self.is_vector(factor) => {
+                self.scale_matrix_by_vector(m, self.vector_parts(*id).0, BinaryOp::Mul)
+            }
+            _ => Ok(self.as_matrix(factor).map_or([0.0; 6], |n| mat_mul(m, n))),
+        }
+    }
 
     pub(crate) fn native_matrix_turn(&mut self, name: &str, a: &[Value]) -> RtResult<Option<Value>> {
         Ok(Some(match name {
@@ -181,11 +254,7 @@ impl Vm {
             0 if !args.is_empty() => self.matrix_operand(first)?,
             0 => return err("Invalid matrix"),
             1 if args.len() == 2 => {
-                let m = self.matrix_operand(first)?;
-                match args[1] {
-                    Value::Num(factor) => m.map(|x| x * factor),
-                    _ => mat_mul(m, self.matrix_operand(&args[1])?),
-                }
+                self.matrix_times(self.matrix_operand(first)?, &args[1])?
             }
             op @ (2 | 3) if args.len() >= 2 => {
                 let m = self.matrix_operand(first)?;
@@ -203,7 +272,7 @@ impl Vm {
             }
             5 if args.is_empty() => return err("Invalid matrix"),
             op @ (6 | 7) if args.len() <= 3 => {
-                let first_is_base = self.is_matrix(first) || matches!(first, Value::Null);
+                let first_is_base = self.matrix_operand(first).is_ok();
                 let has_base = modify || args.len() == 3
                     || (first_is_base && (args.len() == 2 || op == 7));
                 let base = if has_base { self.matrix_operand(first)? } else { IDENTITY };
@@ -240,29 +309,21 @@ impl Vm {
                 let n = |i: usize, d: f32| args.get(i).and_then(|v| v.as_num()).unwrap_or(d);
                 let other = args.first().unwrap_or(&Value::Null);
                 if m == "Interpolate" {
-                    if matches!(other, Value::Null) {
-                        return err("Cannot read null.a");
-                    }
                     return self.new_matrix(mat_interpolate(cur, self.matrix_operand(other)?, n(1, 0.0))).map(Some);
                 }
                 if m == "New" {
                     match args {
-                        [v, ..] if self.is_matrix(v) => {
-                            let mat = self.mat_of(v.as_ref().unwrap());
-                            self.set_mat(id, mat);
-                        }
-                        args if args.len() >= 2 => {
-                            for (i, &k) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
+                        [first, _, _, _, _, _] if !self.is_matrix(first) => {
+                            for (k, v) in ["a", "b", "c", "d", "e", "f"].iter().zip(args) {
                                 let sym = self.intern(k);
-                                let val = match args.get(i) {
-                                    Some(Value::Null) => Value::Null,
-                                    Some(v) => Value::Num(v.as_num().unwrap_or(0.0)),
-                                    None => Value::Num(IDENTITY[i]),
-                                };
+                                let val = if matches!(v, Value::Null) { Value::Null } else { Value::Num(v.as_num().unwrap_or(0.0)) };
                                 self.obj_mut(id).unwrap().vars.insert_sym(sym, val);
                             }
                         }
-                        _ => self.set_mat(id, IDENTITY),
+                        _ => {
+                            let mat = self.matrix_operand(other)?;
+                            self.set_mat(id, mat);
+                        }
                     }
                     return Ok(Some(Value::Null));
                 }
@@ -277,10 +338,7 @@ impl Vm {
                         let x = n(0, 0.0);
                         mat_mul(cur, mat_translate(x, axis_y(x)))
                     }
-                    "Multiply" => match args.first() {
-                        Some(v) if self.is_matrix(v) => mat_mul(cur, self.mat_of(v.as_ref().unwrap())),
-                        _ => cur.map(|x| x * n(0, 1.0)),
-                    },
+                    "Multiply" => self.matrix_times(cur, other)?,
                     "Add" | "Subtract" => {
                         let o = self.matrix_operand(other)?;
                         let sign = if m == "Add" { 1.0 } else { -1.0 };
@@ -398,6 +456,62 @@ mod tests {
                 "17: ,,,,,",
                 "18: 2,0,1,0,3,2",
                 "19: 1,0,0,0,1,0",
+            ],
+        );
+    }
+
+    #[test]
+    fn matrix_operators_take_lists_and_change_the_left_matrix_in_place() {
+        let src = r#"
+/proc/show(matrix/M)
+	return istype(M) ? "[M.a] [M.b] [M.c] [M.d] [M.e] [M.f]" : "[M]"
+
+/proc/try_case(code)
+	var/n
+	var/matrix/M = matrix(1, 2, 3, 4, 5, 6)
+	var/matrix/same = M
+	try
+		switch(code)
+			if(1) return show(matrix(list(2, 1, 3, 0, 4, 5)))
+			if(2) return show(M * list(2, 0, 0, 0, 2, 0))
+			if(3) return show(M * list(1, 2))
+			if(4) return show(M * n)
+			if(5) return show(M / matrix(2, 0, 0, 0, 2, 0))
+			if(6) return show(M / matrix(1, 2, 3, 2, 4, 6))
+			if(7) return show(M ** 2)
+			if(8) return show(2 * M)
+			if(9) M *= 2
+			if(10) M /= 2
+			if(11) M += n
+			if(12) M -= list(1, 1, 1, 1, 1, 1)
+			if(13) M += 5
+			if(14) return show(new /matrix(1, 2))
+		return "[M == same] [show(same)]"
+	catch(var/exception/e)
+		return e.name
+
+/world/New()
+	for(var/i in 1 to 14)
+		world.log << "[i]: [try_case(i)]"
+	del world
+"#;
+        assert_dm_log(
+            src,
+            &[
+                "1: 2 1 3 0 4 5",
+                "2: 2 4 6 8 10 12",
+                "3: 0 0 0 0 0 0",
+                "4: 1 2 3 4 5 6",
+                "5: 0.5 1 1.5 2 2.5 3",
+                "6: Invalid matrix",
+                "7: 9 12 18 24 33 48",
+                "8: 0",
+                "9: 1 2 4 6 8 10 12",
+                "10: 1 0.5 1 1.5 2 2.5 3",
+                "11: 1 2 2 3 4 6 6",
+                "12: 1 0 1 2 3 4 5",
+                "13: Invalid matrix",
+                "14: Invalid matrix",
             ],
         );
     }

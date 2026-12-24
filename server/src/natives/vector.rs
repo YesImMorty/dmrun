@@ -58,24 +58,16 @@ impl Vm {
     // Matrix compound operators and invalid scalar operands have their own
     // runtime behavior. Ordinary vector compounds use the shared binop and
     // copy its components into the existing vector (including its aliases).
-    pub(crate) fn vector_compound(&mut self, op: AssignOp, left: &Value, right: &Value) -> Option<RtResult<Value>> {
+    pub(crate) fn vector_compound(&self, op: AssignOp, left: &Value, right: &Value) -> Option<RtResult<Value>> {
         let rhs_vector = self.is_vector(right);
         let matrix_scale = rhs_vector && self.is_matrix(left);
         match op {
-            AssignOp::MulAssign if matrix_scale => {
-                let id = left.as_ref().unwrap();
-                let (v, _) = self.vector_parts(right.as_ref().unwrap());
-                Some(self.scale_matrix_by_vector(id, v, BinaryOp::Mul).map(|m| {
-                    self.set_mat(id, m);
-                    left.clone()
-                }))
-            }
             AssignOp::DivAssign if rhs_vector && (matrix_scale || left.as_num().is_some()) => {
                 let lhs = if matches!(left, Value::Null) { &Value::Num(0.0) } else { left };
                 Some(self.vector_op_error("Undefined operation", "/=", lhs, right))
             }
             AssignOp::AddAssign | AssignOp::SubAssign
-                if (self.is_vector(left) && right.as_num().is_some())
+                if (self.is_vector(left) && (right.as_num().is_some() || self.is_matrix(right)))
                     || (rhs_vector && left.as_num().is_some() && !(op == AssignOp::AddAssign && matches!(left, Value::Null))) =>
             {
                 let symbol = if op == AssignOp::AddAssign { "+=" } else { "-=" };
@@ -85,7 +77,7 @@ impl Vm {
         }
     }
 
-    fn vector_op_error(&self, reason: &str, op: &str, left: &Value, right: &Value) -> RtResult<Value> {
+    pub(super) fn vector_op_error<T>(&self, reason: &str, op: &str, left: &Value, right: &Value) -> RtResult<T> {
         err(format!("{reason}: {} {op} {}", self.vector_operand(left), self.vector_operand(right)))
     }
 
@@ -93,7 +85,7 @@ impl Vm {
         use dm::ast::BinaryOp::*;
         let a = left.as_ref().filter(|_| self.is_vector(left)).map(|id| self.vector_parts(id));
         let b = right.as_ref().filter(|_| self.is_vector(right)).map(|id| self.vector_parts(id));
-        if a.is_none() && b.is_none() { return None; }
+        if a.is_none() && b.is_none() || matches!(op, Add | Sub) && self.is_matrix(left) { return None; }
         if matches!(op, Mul | Div) {
             if let Some(([x, y, z], len)) = a.filter(|_| self.is_matrix(right)) {
                 let mut m = self.mat_of(right.as_ref().unwrap());
@@ -102,7 +94,7 @@ impl Vm {
                 return Some(self.new_vector(v, len));
             }
             if let Some((v, _)) = b.filter(|_| self.is_matrix(left)) {
-                let result = self.scale_matrix_by_vector(left.as_ref().unwrap(), v, op);
+                let result = self.scale_matrix_by_vector(self.mat_of(left.as_ref().unwrap()), v, op);
                 return Some(result.and_then(|m| self.new_matrix(m)));
             }
         }
