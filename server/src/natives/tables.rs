@@ -2,7 +2,7 @@
 pub const UI_MARK: &str = "\u{E0F0}";
 
 pub const GLOBAL_NATIVES: &[&str] = &[
-    "vector", "gradient", "length", "length_char", "lentext", "findtext", "findtextEx", "findtext_char", "findtextEx_char", "copytext",
+    "vector", "gradient", "length", "length_char", "lentext", "lentext_char", "findtext", "findtextEx", "findtext_char", "findtextEx_char", "copytext",
     "copytext_char", "uppertext", "lowertext", "replacetext", "replacetextEx", "replacetext_char", "replacetextEx_char", "num2text", "text2num", "istext",
     "isnum", "isnull", "islist", "ispath", "istype", "ismob", "isobj", "isturf", "isarea", "isloc", "isicon", "rand",
     "prob", "min", "max", "abs", "round", "floor", "ceil", "trunc", "sqrt", "clamp", "sin", "cos", "text", "html_encode",

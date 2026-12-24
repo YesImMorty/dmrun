@@ -12,7 +12,7 @@
 
 	text2file("hello", "tmp_length_t2f.bin")
 	var/f_t2f = file("tmp_length_t2f.bin")
-	world.log << "t2f: [length(f_t2f)] [length_char(f_t2f)] [lentext(f_t2f)]"
+	world.log << "t2f: [length(f_t2f)] [length_char(f_t2f)] [lentext(f_t2f)] [lentext_char(f_t2f)]"
 
 	var/f_write = file("tmp_length_data.bin")
 	f_write << "abc"

@@ -123,7 +123,7 @@ fn register_global_procs(tree: &mut ObjectTreeBuilder) {
         "get_steps_to", "gradient", "hascall", "hearers", "html_decode", "html_encode", "icon", "icon_states",
         "image", "initial", "input", "isarea", "isfile", "isicon", "isinf", "islist", "isloc", "ismob", "ismovable",
         "isnan", "isnull", "isnum", "isobj", "ispath", "ispointer", "issaved", "istext", "isturf", "istype",
-        "jointext", "json_decode", "json_encode", "length", "length_char", "lentext", "lerp", "link", "list",
+        "jointext", "json_decode", "json_encode", "length", "length_char", "lentext", "lentext_char", "lerp", "link", "list",
         "alist", "list2params", "load_ext", "load_resource", "locate", "log", "lowertext", "matrix", "max", "md5",
         "min", "missile", "nameof", "new", "newlist", "noise_hash", "nonspantext", "nonspantext_char", "num2text",
         "obounds", "ohearers", "orange", "output", "oview", "oviewers", "params2list", "pick", "pixloc", "prob",
