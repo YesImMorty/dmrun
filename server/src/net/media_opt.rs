@@ -145,12 +145,6 @@ fn tool_available(bin: &str, flag: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn ffmpeg_path() -> Option<&'static Path> {
-    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    PATH.get_or_init(|| tool_available("ffmpeg", "-version").then(|| PathBuf::from("ffmpeg")))
-        .as_deref()
-}
-
 fn oggdec_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| tool_available("oggdec", "--version"))
@@ -166,8 +160,26 @@ fn oggenc_available() -> bool {
     *OK.get_or_init(|| tool_available("oggenc", "--version"))
 }
 
+/// Some ffmpeg builds, such as Homebrew's, have no libvorbis
+fn ffmpeg_can_encode(target: AudioTarget) -> bool {
+    static ENCODERS: OnceLock<String> = OnceLock::new();
+    let encoders = ENCODERS.get_or_init(|| {
+        media_command("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .stderr(Stdio::null())
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default()
+    });
+    lists_encoder(encoders, target.ffmpeg_encoder())
+}
+
+fn lists_encoder(encoders: &str, name: &str) -> bool {
+    encoders.lines().any(|line| line.split_whitespace().nth(1) == Some(name))
+}
+
 fn can_transcode_audio(ext: &str, target: AudioTarget) -> bool {
-    if ffmpeg_path().is_some() {
+    if ffmpeg_can_encode(target) {
         return true;
     }
     let enc_ok = match target {
@@ -210,6 +222,13 @@ impl AudioTarget {
         match self {
             Self::Opus => "opus",
             Self::Vorbis => "vorbis",
+        }
+    }
+
+    fn ffmpeg_encoder(self) -> &'static str {
+        match self {
+            Self::Opus => "libopus",
+            Self::Vorbis => "libvorbis",
         }
     }
 }
@@ -289,7 +308,7 @@ fn negotiate_audio_headers<'a>(headers: impl IntoIterator<Item = &'a str>) -> Op
 }
 
 /// Optimize an already-opened `.ogg`/`.wav`/`.mp3` file into cached Opus or compact Vorbis.
-/// Returns `None` if `ffmpeg` is unavailable, original is already compact, or workers are busy.
+/// Returns `None` if no encoder is available, original is already compact, or workers are busy.
 pub(super) fn optimize_audio_file(
     rsc_root: &Path,
     file: &mut File,
@@ -417,16 +436,14 @@ pub(crate) fn transcode_audio_bytes(
         AudioTarget::Vorbis => 88,
     };
 
-    let ok = if let Some(bin) = ffmpeg_path() {
-        let mut cmd = media_command(bin);
+    let ok = if ffmpeg_can_encode(target) {
+        let mut cmd = media_command("ffmpeg");
         cmd.args(["-y", "-loglevel", "error", "-i"])
             .arg(in_file.path())
-            .arg("-vn");
+            .args(["-vn", "-c:a", target.ffmpeg_encoder()]);
         match target {
             AudioTarget::Opus => {
                 cmd.args([
-                    "-c:a",
-                    "libopus",
                     "-b:a",
                     &format!("{opus_kbps}k"),
                     "-vbr",
@@ -436,7 +453,7 @@ pub(crate) fn transcode_audio_bytes(
                 ]);
             }
             AudioTarget::Vorbis => {
-                cmd.args(["-c:a", "libvorbis", "-q:a", "2"]);
+                cmd.args(["-q:a", "2"]);
             }
         }
         cmd.args(["-f", "ogg"])
@@ -1039,6 +1056,15 @@ mod tests {
         assert_eq!(negotiate_audio_headers(["*/*"]), None);
         assert_eq!(negotiate_audio_headers(["audio/ogg, audio/*;q=0.8"]), None);
         assert_eq!(negotiate_audio_headers(["audio/ogg;codecs=opus;q=0"]), None);
+    }
+
+    #[test]
+    fn ffmpeg_encoder_list_is_matched_by_exact_name() {
+        let encoders = " A....D libopus              libopus Opus (codec opus)\n \
+             A..X.D vorbis               Vorbis\n";
+        assert!(lists_encoder(encoders, "libopus"));
+        assert!(!lists_encoder(encoders, "libvorbis"));
+        assert!(!lists_encoder("", "libopus"));
     }
 
     #[test]
