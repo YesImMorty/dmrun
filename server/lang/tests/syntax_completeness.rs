@@ -680,6 +680,26 @@ fn indexed_members_relative_procs_and_inheritance_survive_image_reload() {
 }
 
 #[test]
+fn a_dot_or_colon_before_a_block_is_skipped() {
+    let source = |mark: &str| format!("/mob\n\t{mark}\n\tvar/a\n/proc/f(x)\n\tif(x) {mark}\n\t\treturn 1\n\telse{mark}\n\t\treturn 2\n\tif(x) {mark} return 3\n");
+    for mark in [".", ":"] {
+        let (ctx, tree, _, _) = compile_files("block_mark", &[("main.dme", &source(mark))]);
+        assert_eq!(error_count(&ctx), 0, "{mark}: {:?}", &*ctx.errors());
+        let proc = tree.root().get_proc("f").unwrap();
+        let code = proc.code.as_ref().unwrap();
+        let [first, second] = code.as_ref() else { panic!("{mark}: {code:?}") };
+        for statement in [first, second] {
+            let Statement::If { arms, .. } = &statement.elem else { panic!("{mark}: {statement:?}") };
+            assert!(matches!(arms[0].1[0].elem, Statement::Return(Some(_))), "{mark}");
+        }
+    }
+    for mark in ["::", ". :", ","] {
+        let (ctx, _, _, _) = compile_files("bad_block_mark", &[("main.dme", &source(mark))]);
+        assert_ne!(error_count(&ctx), 0, "{mark}");
+    }
+}
+
+#[test]
 fn directive_in_argument_keeps_call_site_definition() {
     let (ctx, tree, _, _) = compile_files("macro_redefined", &[("main.dme", r#"
 #define SHIFT(x) ((x) + 1)

@@ -412,6 +412,10 @@ impl<'ctx> Parser<'ctx> {
 
         let mut path = self.parse_decl_path();
         if path.segments.is_empty() {
+            // A separator alone on its line declares nothing
+            if path.first.is_some() && matches!(self.token(), Token::Eof | Token::Punct(Punctuation::Semicolon | Punctuation::RBrace)) {
+                return;
+            }
             self.error("expected a type, var, or proc declaration");
             self.synchronize_declaration();
             return;
