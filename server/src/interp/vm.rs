@@ -115,6 +115,7 @@ impl Vm {
             var_inits: HashMap::default(),
             type_defaults: HashMap::default(),
             clients: HashMap::default(),
+            deleting_clients: Vec::new(),
             mouse_down: HashMap::default(),
             catalogs,
             rsc_root,

@@ -2502,6 +2502,8 @@ pub struct Vm {
     pub(crate) var_inits: HashMap<NodeIndex, Rc<Vec<VarInit>>>,
     pub(crate) type_defaults: HashMap<NodeIndex, Rc<TypeDefaults>>,
     pub clients: HashMap<ObjId, ClientConn>,
+    /// Clients whose Del() is running
+    pub(crate) deleting_clients: Vec<ObjId>,
     /// Source object, location, and control captured when each client presses a mouse button.
     pub(crate) mouse_down: HashMap<ObjId, (Value, Value, Value)>,
     pub catalogs: HashMap<String, Catalog>,
