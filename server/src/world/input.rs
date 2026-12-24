@@ -1,6 +1,7 @@
 use serde_json::json;
 use crate::interp::*;
 use crate::value::*;
+use super::context_menu::{accepts_null, has_prompt};
 
 impl Vm {
     fn resolve_native_ref(&self, client: ObjId, mob: ObjId, spec: &serde_json::Value) -> Option<(Option<ObjId>, Value, Option<String>)> {
@@ -573,6 +574,7 @@ impl Vm {
         }
         let Some(mob) = self.client_mob(client) else { return };
         let usr = Value::Ref(mob);
+        let mut ask = false;
         // (target, owner, proc, args): the call runs as its own task.
         let call: (Value, Option<dm::objtree::NodeIndex>, String, Vec<(Option<String>, Value)>) = match msg["t"].as_str() {
             Some("move") => {
@@ -753,13 +755,20 @@ impl Vm {
                         rest = rest[end..].trim_start();
                     }
                 }
-                let args: Vec<(Option<String>, Value)> = match params.len() {
+                let given = match params.len() {
+                    1 if !params[0].input_type.is_some_and(|t| t.contains(dm::ast::InputType::NUM)) => usize::from(!text_arg.trim().is_empty()),
+                    n => words.len().min(n),
+                };
+                let missing = &params[given..];
+                ask = missing.iter().any(|p| !accepts_null(p) && has_prompt(p));
+                let mut args: Vec<(Option<String>, Value)> = match params.len() {
                     // No declared parameters: the words still arrive in `args`
                     // (tg's structured verbs read them from there). Unquoted
                     // text is one argument.
                     0 if text_arg.trim().is_empty() => Vec::new(),
                     0 if !text_arg.trim_start().starts_with('"') => vec![(None, Value::str(text_arg.trim()))],
                     0 => words.iter().map(|w| (None, Value::str(w))).collect(),
+                    _ if given == 0 && (ask || missing.iter().all(accepts_null)) => Vec::new(),
                     // One text parameter takes the whole line.
                     1 if !params[0].input_type.is_some_and(|t| t.contains(dm::ast::InputType::NUM)) => {
                         vec![(None, Value::str(text_arg.trim().trim_matches('"')))]
@@ -773,6 +782,9 @@ impl Vm {
                         })
                         .collect(),
                 };
+                if missing.iter().all(accepts_null) {
+                    args.extend(missing.iter().map(|_| (None, Value::Null)));
+                }
                 (target, Some(owner), verb, args)
             }
             Some(kind @ ("native_click" | "native_dblclick" | "native_mouse_down" | "native_mouse_up")) => {
@@ -1224,8 +1236,16 @@ impl Vm {
             }
             _ => return,
         };
-        let (target, owner, proc_name, args) = call;
+        let (target, owner, proc_name, mut args) = call;
         self.top_level(move |vm| {
+            let _roots = ask.then(|| crate::gc::TemporaryRoots::new(vm));
+            if let (true, Some(holder), Some(owner)) = (ask, target.as_ref(), owner) {
+                let given = args.into_iter().map(|(_, v)| v).collect();
+                let Some(filled) = vm.ask_command_arguments(client, mob, holder, owner, &proc_name, given)? else {
+                    return Ok(Value::Null);
+                };
+                args = filled.into_iter().map(|v| (None, v)).collect();
+            }
             let target_ty = target.as_ref().and_then(|id| vm.obj(id)).map(|o| o.ty);
             if let Some((ty, idx)) = target_ty
                 .and_then(|t| owner.filter(|&o| !vm.is_subtype(t, o)))
@@ -2296,6 +2316,88 @@ world/maxz = 1
         reply(&mut vm, owner, 43, json!(""));
         assert!(matches!(vm.prompts[&42].answer, Some(Value::Null)));
         assert!(matches!(&vm.prompts[&43].answer, Some(Value::Text(text)) if text.flat().is_empty()));
+    }
+
+    #[test]
+    fn commands_ask_for_the_required_arguments_they_leave_out() {
+        let mut vm = test_vm(r#"
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+    mob = /mob/player
+/mob/player
+    var/result
+    proc/ran(list/L)
+        var/list/shown = list()
+        for(var/v in L)
+            shown += isnull(v) ? "null" : isnum(v) ? "n:[v]" : "[v]"
+        result = jointext(shown, ",")
+    verb/say(msg as text)
+        ran(args)
+    verb/pair(a as text, b as num)
+        ran(args)
+    verb/pick_one(x in list("one", "two"))
+        ran(args)
+    verb/point(mob/M in view())
+        ran(list(M == src))
+    verb/hint(t as null|text)
+        ran(args)
+    verb/preset(t = "dflt" as text)
+        ran(args)
+    verb/late(a as null|text, b as text)
+        ran(args)
+    verb/upload(f as file)
+        ran(args)
+"#);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let client = vm.connect(&Login { key: "Tester".into(), locale: "en".into(), token: String::new(), cid: String::new(), address: "127.0.0.1".into(), view_delta: false }, crate::net::WsOut::from_native_channel(tx));
+        let mob = vm.client_mob(client).unwrap();
+        let tile = vm.grid.get(&(1, 1, 1)).copied();
+        vm.relocate(mob, tile);
+        vm.send_views();
+        let result = |vm: &mut Vm| {
+            let value = vm.get_var(&Value::Ref(mob), "result").unwrap();
+            vm.set_var(&Value::Ref(mob), "result", Value::Null).unwrap();
+            (!matches!(value, Value::Null)).then(|| vm.flat(&value).to_string())
+        };
+        // Runs a command, answers the prompts it opens and returns the verb's arguments.
+        let run = |vm: &mut Vm, line: &str, answers: &[serde_json::Value]| -> Option<String> {
+            vm.handle_input(client, &json!({"t": "command", "text": line}).to_string());
+            for answer in answers {
+                let id = vm.prompt_seq;
+                assert!(vm.prompts.contains_key(&id), "{line} did not ask");
+                vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": answer}).to_string());
+                vm.tick();
+                vm.tick();
+            }
+            assert!(vm.prompts.is_empty(), "{line} still asks");
+            result(vm)
+        };
+        let mut check = |line: &str, answers: &[serde_json::Value], want: Option<&str>| {
+            assert_eq!(run(&mut vm, line, answers).as_deref(), want, "{line}");
+        };
+        check("say hello there", &[], Some("hello there"));
+        check("say \"\"", &[], Some(""));
+        check("say", &[json!("typed")], Some("typed"));
+        check("say", &[json!(null)], None);
+        check("pair", &[json!("a"), json!("2")], Some("a,n:2"));
+        check("pair \"a\"", &[json!("2")], Some("a,n:2"));
+        check("pair \"a\"", &[json!(null)], None);
+        check("pick_one", &[json!("two")], Some("two"));
+        check("point", &[json!("Tester")], Some("n:1"));
+        check("hint", &[], Some("null"));
+        check("preset", &[], Some("dflt"));
+        check("late", &[json!("b")], Some("null,b"));
+        check("upload", &[], Some(""));
+
+        vm.handle_input(client, r#"{"t":"command","text":"say"}"#);
+        vm.set_var(&Value::Ref(mob), "verbs", Value::list(vec![])).unwrap();
+        let id = vm.prompt_seq;
+        vm.handle_input(client, &json!({"t": "prompt_reply", "id": id, "value": "late"}).to_string());
+        vm.tick();
+        vm.tick();
+        assert_eq!(result(&mut vm), None);
     }
 
     #[test]

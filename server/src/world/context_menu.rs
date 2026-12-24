@@ -379,38 +379,10 @@ impl Vm {
             let mut args: Vec<_> = v.argument.into_iter().map(Value::Ref).collect();
             let prompted = params.len() > args.len();
             let _roots = crate::gc::TemporaryRoots::new(vm);
-            let mut frame = Frame::new(Value::Ref(v.holder), Value::Ref(mob));
-            for (i, param) in params.iter().enumerate() {
-                if i == args.len() {
-                    let value = vm.context_argument(&mut frame, param, client, mob, &v.display)?;
-                    if matches!(value, Value::Null)
-                        && param.default.is_none()
-                        && !param.input_type.is_some_and(|t| t.contains(InputType::NULL))
-                    {
-                        return Ok(Value::Null);
-                    }
-                    vm.gc_push_root(value.clone());
-                    args.push(value);
-                }
-                frame.insert_local(vm.intern(&param.name), args[i].clone());
-            }
             if prompted {
-                for (param, value) in params.iter().zip(&args) {
-                    if let Some(expr) = param
-                        .in_list
-                        .as_deref()
-                        .filter(|e| Scope::parse(e, SettingMode::In) == Scope::Unsupported)
-                    {
-                        let Value::List(list) = vm.eval(&mut frame, expr)? else { return Ok(Value::Null) };
-                        if !vm.list_items_vec(&list).iter().any(|entry| entry.dm_eq(value)) {
-                            return Ok(Value::Null);
-                        }
-                    } else if let Some(arg) = value.as_ref() {
-                        let mut current = Menu::new(vm, client, mob);
-                        if !current.visible(arg) || !current.argument_matches(param, arg) {
-                            return Ok(Value::Null);
-                        }
-                    }
+                let mut frame = Frame::new(Value::Ref(v.holder), Value::Ref(mob));
+                if !vm.ask_arguments(&mut frame, params, &mut args, client, mob, &v.display, true)? {
+                    return Ok(Value::Null);
                 }
                 let mut current = Menu::new(vm, client, mob);
                 if vm.client_mob(client) != Some(mob)
@@ -430,6 +402,79 @@ impl Vm {
         });
     }
 
+    /// The arguments for a verb whose command line left required ones out, after asking the player.
+    /// None when the player backed out or no longer has the verb.
+    pub(super) fn ask_command_arguments(
+        &mut self,
+        client: ObjId,
+        mob: ObjId,
+        holder: ObjId,
+        owner: NodeIndex,
+        name: &str,
+        given: Vec<Value>,
+    ) -> RtResult<Option<Vec<Value>>> {
+        let params = &self.active_proc(self.ty(owner).procs[name].value.last().unwrap()).parameters;
+        let title = self.verb_settings(owner, name).display.clone().unwrap_or_else(|| name.replace('_', " "));
+        let mut frame = Frame::new(Value::Ref(holder), Value::Ref(mob));
+        let mut args = given;
+        let filled = self.ask_arguments(&mut frame, params, &mut args, client, mob, &title, false)?;
+        let current = filled
+            && self.client_mob(client) == Some(mob)
+            && self.object_verbs(holder).iter().any(|(n, o)| n == name && *o == owner);
+        Ok(current.then_some(args))
+    }
+
+    /// Ask the player for the arguments `args` lacks, for optional ones only on request.
+    /// False when the player backed out or a pick is gone by the end.
+    fn ask_arguments(
+        &mut self,
+        frame: &mut Frame,
+        params: &'static [Parameter],
+        args: &mut Vec<Value>,
+        client: ObjId,
+        mob: ObjId,
+        title: &str,
+        optional: bool,
+    ) -> RtResult<bool> {
+        let given = args.len();
+        for (i, param) in params.iter().enumerate() {
+            if i == args.len() {
+                let value = if optional || !accepts_null(param) {
+                    self.context_argument(frame, param, client, mob, title)?
+                } else {
+                    Value::Null
+                };
+                if matches!(value, Value::Null) && !accepts_null(param) {
+                    return Ok(false);
+                }
+                self.gc_push_root(value.clone());
+                args.push(value);
+            }
+            frame.insert_local(self.intern(&param.name), args[i].clone());
+        }
+        for (param, value) in params.iter().zip(&*args).skip(given) {
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            if let Some(expr) = param
+                .in_list
+                .as_deref()
+                .filter(|e| Scope::parse(e, SettingMode::In) == Scope::Unsupported)
+            {
+                let Value::List(list) = self.eval(frame, expr)? else { return Ok(false) };
+                if !self.list_items_vec(&list).iter().any(|entry| entry.dm_eq(value)) {
+                    return Ok(false);
+                }
+            } else if let Some(arg) = value.as_ref() {
+                let mut current = Menu::new(self, client, mob);
+                if !current.visible(arg) || !current.argument_matches(param, arg) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn context_argument(
         &mut self,
         frame: &mut Frame,
@@ -441,12 +486,7 @@ impl Vm {
         let message = Value::str(&param.name);
         let title = Value::str(title);
         let source = param.in_list.as_deref().map(|e| Scope::parse(e, SettingMode::In));
-        let entity = param.input_type.is_some_and(|m| m.intersects(InputType::ATOM))
-            || param
-                .var_type
-                .type_path
-                .first()
-                .is_some_and(|p| matches!(p.as_str(), "atom" | "mob" | "obj" | "area" | "turf"));
+        let entity = is_entity(param);
         let options: Option<Vec<Value>> =
             if let Some(expr) = param.in_list.as_deref().filter(|_| source == Some(Scope::Unsupported)) {
                 let Value::List(list) = self.eval(frame, expr)? else { return Ok(Value::Null) };
@@ -476,7 +516,8 @@ impl Vm {
             .map(|e| self.eval(frame, e))
             .transpose()?
             .map(|v| self.flat(&v).to_string());
-        let cancelable = param.input_type.is_some_and(|t| t.contains(InputType::NULL));
+        // Backing out of a required argument drops the verb.
+        let cancelable = true;
         let Some(options) = options else {
             let kind = match param.input_type {
                 Some(t) if t.contains(InputType::NUM) => "num",
@@ -499,6 +540,26 @@ impl Vm {
         let label = self.flat(&picked);
         Ok(options.into_iter().zip(labels).find(|(_, s)| s == label.as_ref()).map_or(Value::Null, |(v, _)| v))
     }
+}
+
+/// May this argument be left out? A default value counts as `null` in the input type.
+pub(super) fn accepts_null(param: &Parameter) -> bool {
+    param.default.is_some() || param.input_type.is_some_and(|t| t.contains(InputType::NULL))
+}
+
+/// Can the player be asked for this argument? There is no dialog for files.
+pub(super) fn has_prompt(param: &Parameter) -> bool {
+    const TYPED: [InputType; 5] = [InputType::TEXT, InputType::NUM, InputType::MESSAGE, InputType::PASSWORD, InputType::COLOR];
+    param.in_list.is_some() || is_entity(param) || param.input_type.is_some_and(|t| TYPED.iter().any(|&k| t.contains(k)))
+}
+
+fn is_entity(param: &Parameter) -> bool {
+    param.input_type.is_some_and(|m| m.intersects(InputType::ATOM))
+        || param
+            .var_type
+            .type_path
+            .first()
+            .is_some_and(|p| matches!(p.as_str(), "atom" | "mob" | "obj" | "area" | "turf"))
 }
 
 #[cfg(test)]
