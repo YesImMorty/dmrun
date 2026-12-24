@@ -1,0 +1,118 @@
+/obj/thing
+	var/v = 1
+
+/datum/owner
+	var/savefile/S
+	var/list/L
+
+/proc/said(x)
+	world.log << x
+	return x
+
+/proc/store(savefile/S, key, value)
+	try
+		S[key] = value
+		return S[key]
+	catch(var/exception/e)
+		return "error [e.name]"
+
+/proc/get(savefile/S, key)
+	try
+		return S[key]
+	catch(var/exception/e)
+		return "error [e.name]"
+
+/proc/pull(savefile/S, key)
+	. = "old"
+	try
+		S[key] >> .
+	catch(var/exception/e)
+		return "error [e.name]"
+
+/world/New()
+	..()
+	// Values
+	var/savefile/S = new
+	S["a"] = 5
+	S["b/c"] = "x"
+	S["l"] = list(1, "k" = 2)
+	S["n"] = null
+	S["p"] = /obj/thing
+	var/r = S["r"] = 4
+	var/list/L = S["l"]
+	world.log << "[S["a"]] [S["b/c"]] [isnull(S["b"])] [L.len] [L["k"]] [isnull(S["n"])] [S["p"]] [r] [isnull(S["none"])]"
+	world.log << S.ExportText("/")
+
+	var/obj/thing/T = new
+	T.v = 5
+	S["o"] = T
+	var/obj/thing/U = S["o"]
+	world.log << "[U.type] [U.v] [U == T]"
+
+	// Every assignment operator
+	S = new
+	S["a"] = 5
+	S["a"] += 3
+	S["a"] *= 2
+	S["new"] += 3
+	S["t"] = "x"
+	S["t"] += "y"
+	world.log << "[S["a"]] [S["new"]] [S["t"]]"
+	world.log << "[S["a"]++] [++S["a"]] [S["a"]--] [S["a"]]"
+	S["a"] |= 64
+	S["q"] ||= 9
+	S["q"] &&= 8
+	S["q"] ||= 1
+	world.log << "[S["a"]] [S["q"]] [S["q"] += 2]"
+	S["m"] = matrix(1, 2, 3, 4, 5, 6)
+	S["m"] *= 2
+	var/matrix/M = S["m"]
+	world.log << "[M.a] [M.f]"
+	S[said("key")] = said("val")
+	S[said("key")] += said("more")
+	said(S["key"])
+
+	// A list is read as a copy
+	S["l"] = list(1)
+	world.log << json_encode(S["l"] += 2)
+	S["l"] |= 5
+	S["l"][1] = 7
+	world.log << json_encode(S["l"])
+
+	// The current directory
+	S = new
+	S["b/c"] = "x"
+	S.cd = "/b"
+	S["d"] = 7
+	S["/e"] = 8
+	S["../f"] = 9
+	world.log << "[S["c"]] [S["/b/c"]] [S.cd]"
+	S.cd = "/"
+	world.log << "[S["b/d"]] [S["e"]] [S["f"]] [S.dir.len]"
+
+	// Other keys
+	world.log << "[S[1]] [S[2]] [S[2.5]] [isnull(S[0])] [isnull(S[9])]"
+	world.log << "[store(S, 9, 1)], [store(S, null, 1)], [store(S, /obj, 1)]"
+	world.log << "[get(S, null)], [get(S, /obj)], [pull(S, 1)], [pull(S, null)], [pull(S, "e")]"
+	S[1] << 3
+	S[null] << 3
+	world.log << S.dir.len
+
+	// Every way to reach one
+	var/datum/owner/O = new
+	O.S = new
+	O.S["a"] = 1
+	O.S["a"]++
+	O.L = list("s" = O.S)
+	O.L["s"]["a"] += 1
+	O.vars["S"]["a"] += 1
+	var/untyped = O.S
+	untyped["a"] += 1
+	untyped?["a"] += 1
+	var/pointer = &O.S["a"]
+	*pointer += 1
+	world.log << "[O.S["a"]] [*pointer]"
+	var/savefile/none
+	none?["a"] = 5
+	world.log << "[islist(O.S)] [istype(O.S)] [istype(O.S, /savefile)] [initial(O.S["a"])] [issaved(O.S["a"])]"
+	del world
