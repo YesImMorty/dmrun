@@ -1,5 +1,6 @@
 // DreamSeeker sizes its object tables by the largest id it has seen and rescans them after
 // every movable frame, so objects and mobs go on the wire as small per-connection numbers.
+// A reused number gets a new serial, otherwise DreamSeeker takes the new object for the old one.
 use super::*;
 use std::collections::VecDeque;
 
@@ -16,6 +17,7 @@ pub(super) struct WireIds {
     by_obj: HashMap<ObjId, u32>,
     objs: Vec<Option<ObjId>>,
     used: Vec<bool>,
+    serials: Vec<u16>,
     free: VecDeque<u32>,
     cooldown: VecDeque<(u64, u32)>,
     view_seq: u64,
@@ -26,15 +28,19 @@ impl WireIds {
         let wire = match self.by_obj.get(&id) {
             Some(&wire) => wire,
             None => {
-                let wire = self
-                    .free
-                    .pop_front()
-                    .or_else(|| {
-                        (self.objs.len() > EMERGENCY_RECYCLE_LIMIT)
-                            .then(|| self.cooldown.pop_front().map(|(_, wire)| wire))
-                            .flatten()
-                    })
-                    .unwrap_or_else(|| self.grow());
+                let recycled = self.free.pop_front().or_else(|| {
+                    (self.objs.len() > EMERGENCY_RECYCLE_LIMIT)
+                        .then(|| self.cooldown.pop_front().map(|(_, wire)| wire))
+                        .flatten()
+                });
+                let wire = match recycled {
+                    Some(wire) => {
+                        let serial = &mut self.serials[wire as usize];
+                        *serial = if *serial >= 0xfffe { 1 } else { *serial + 1 };
+                        wire
+                    }
+                    None => self.grow(),
+                };
                 self.by_obj.insert(id, wire);
                 self.objs[wire as usize] = Some(id);
                 wire
@@ -50,6 +56,10 @@ impl WireIds {
 
     pub(super) fn obj(&self, wire: u32) -> Option<ObjId> {
         self.objs.get(wire as usize).copied().flatten()
+    }
+
+    pub(super) fn serial(&self, wire: u32) -> u16 {
+        self.serials.get(wire as usize).copied().unwrap_or(1)
     }
 
     /// An id untouched by a whole view update has already had its removal sent, so it
@@ -81,9 +91,11 @@ impl WireIds {
         while self.objs.is_empty() || self.objs.len() == 0xffff {
             self.objs.push(None);
             self.used.push(false);
+            self.serials.push(1);
         }
         self.objs.push(None);
         self.used.push(false);
+        self.serials.push(1);
         (self.objs.len() - 1) as u32
     }
 }
@@ -148,15 +160,17 @@ mod tests {
             ids.finish_view();
         }
 
-        // After COOLDOWN_VIEWS updates, gone_first is recycled first (FIFO), while gone_second
-        // needs one more update before becoming eligible.
+        // After COOLDOWN_VIEWS updates, gone_first is recycled first (FIFO) with a bumped serial,
+        // while gone_second needs one more update before becoming eligible.
         assert_eq!(ids.wire(ObjId(900_000)), gone_first);
         assert_eq!(ids.wire(ObjId(500_000)), kept);
+        assert_eq!((ids.serial(kept), ids.serial(gone_first)), (1, 2));
         assert_ne!(ids.wire(ObjId(900_001)), gone_second);
         ids.finish_view();
 
         // One view later, gone_second matures out of cooldown too.
         assert_eq!(ids.wire(ObjId(900_002)), gone_second);
+        assert_eq!(ids.serial(gone_second), 2);
     }
 
     #[test]

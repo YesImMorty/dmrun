@@ -52,7 +52,6 @@ pub(super) fn collect(
 }
 
 const T_SCREEN: u16 = 118;
-const SERIAL: u16 = 1; // Same generation used by this connection's movable updates.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Member {
@@ -66,7 +65,8 @@ pub(super) fn members(rows: &[DrawRow], wire: &mut wire_ids::WireIds) -> Vec<Mem
     let mut ordered: Vec<_> = rows.iter().filter_map(|row| {
         let order = row.hud.as_ref()?.order;
         let kind = if row.kind == Kind::Mob { 3 } else { 2 };
-        Some((order, Member { kind, id: wire.wire(row.id), serial: SERIAL, appearance: row.appearance }))
+        let id = wire.wire(row.id);
+        Some((order, Member { kind, id, serial: wire.serial(id), appearance: row.appearance }))
     }).collect();
     ordered.sort_unstable_by_key(|&(order, _)| order);
     ordered.into_iter().map(|(_, member)| member).collect()
@@ -133,6 +133,8 @@ pub(super) fn position(id: u32, serial: u16, appearance: u32, dir: u8) -> Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SERIAL: u16 = 1;
 
     fn membership(previous: &[Member], current: &[Member]) -> (u16, Vec<u8>) {
         let mut frames = Vec::new();

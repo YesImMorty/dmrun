@@ -245,7 +245,7 @@ pub(super) fn write_members(body: &mut Vec<u8>, members: &[Member]) {
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub(super) enum Owner {
     Turf([u16; 3]),
-    Entity(u8, u32),
+    Entity(u8, u32, u16),
 }
 
 pub(super) type Membership = BTreeMap<Owner, (u32, Vec<Member>)>;
@@ -264,7 +264,8 @@ impl Scene {
                         r.appearance,
                     ),
                     k if k.is_movable() => {
-                        (Owner::Entity(if k == Kind::Mob { 3 } else { 2 }, wire.wire(r.id)), 0)
+                        let id = wire.wire(r.id);
+                        (Owner::Entity(if k == Kind::Mob { 3 } else { 2 }, id, wire.serial(id)), 0)
                     }
                     _ => return None,
                 };
@@ -299,10 +300,10 @@ pub(super) fn update(old: &Membership, current: &Membership, frames: &mut Vec<(u
                 write_members(&mut body, members);
                 frames.push((216, body));
             }
-            Owner::Entity(kind, id) => {
+            Owner::Entity(kind, id, serial) => {
                 let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 1];
                 push_u32(&mut body, id);
-                push_u16(&mut body, 1);
+                push_u16(&mut body, serial);
                 write_members(&mut body, members);
                 body.extend([0, 0]);
                 frames.push((

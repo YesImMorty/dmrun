@@ -218,6 +218,39 @@ fn objects_and_mobs_keep_small_wire_ids_however_large_their_object_ids() {
 }
 
 #[test]
+fn a_reused_wire_id_comes_with_a_new_serial() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let near = *vm.grid.get(&(3, 1, 1)).unwrap();
+    let far = *vm.grid.get(&(25, 1, 1)).unwrap();
+    let first = create(&mut vm, "/obj/token");
+    vm.relocate(first, Some(near));
+    view(&mut vm, client, &rx);
+    let reused = wire(&vm, client, first);
+    vm.relocate(first, Some(far));
+    let removal = view(&mut vm, client, &rx);
+    let mut gone = vec![1, 1];
+    push_u32(&mut gone, reused);
+    push_u16(&mut gone, 1);
+    assert!(removal.iter().any(|(kind, b)| *kind == T_OBJ_POSITION && b.starts_with(&gone)));
+    // Advance past the ABA cooldown using a marker toggled between two visible tiles.
+    let marker = create(&mut vm, "/obj/token");
+    let alt = *vm.grid.get(&(4, 1, 1)).unwrap();
+    for step in 0..=wire_ids::COOLDOWN_VIEWS {
+        vm.relocate(marker, Some(if step % 2 == 0 { near } else { alt }));
+        view(&mut vm, client, &rx);
+    }
+    let second = create(&mut vm, "/obj/token");
+    vm.relocate(second, Some(near));
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(wire(&vm, client, second), reused);
+    let mut placed = vec![1, 0, 1];
+    push_u32(&mut placed, reused);
+    push_u16(&mut placed, 2);
+    assert!(frames.iter().any(|(kind, b)| *kind == T_OBJ_POSITION && b.starts_with(&placed)));
+}
+
+#[test]
 fn visual_graph_keeps_atom_identity_and_private_image_membership() {
     let (_root, mut vm) = room();
     let (client, rx) = connect(&mut vm, "owner");

@@ -295,8 +295,9 @@ pub(super) fn update(
         )
     {
         let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        push_u32(&mut body, wire.wire(id));
-        push_u16(&mut body, 1);
+        let id = wire.wire(id);
+        push_u32(&mut body, id);
+        push_u16(&mut body, wire.serial(id));
         body.extend(data);
         body.push(0);
         frames.push((kind, body));

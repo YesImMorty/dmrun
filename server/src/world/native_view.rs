@@ -1086,14 +1086,14 @@ fn encode_camera(camera: Camera, previous: Option<Camera>, world: [u16; 2], offs
 }
 
 // Position fields in the client grid are zero based.
-fn encode_position(id: u32, appearance: u32, pos: [u16; 3], dir: u8) -> Vec<u8> {
+fn encode_position(id: u32, serial: u16, appearance: u32, pos: [u16; 3], dir: u8) -> Vec<u8> {
     let [x, y, z] = pos.map(|n| n.saturating_sub(1));
     let mut b = vec![1];
     b.push(0); // no removals
     for field in 0..4 {
         b.push(1);
         push_u32(&mut b, id);
-        push_u16(&mut b, 1);
+        push_u16(&mut b, serial);
         match field {
             0 => for v in [x,y,z] { push_u16(&mut b, v); },
             1 => push_u32(&mut b, 0xffff), // on the map
@@ -1664,8 +1664,9 @@ impl Vm {
             current_movables.insert(id, state);
             let id_on_wire = wire.wire(id);
             if prev.and_then(|v| v.movables.get(&id)) == Some(&state) { continue; }
-            let body = if screen_only { hud::position(id_on_wire, 1, appearance, dir) }
-                else { encode_position(id_on_wire, appearance, position, dir) };
+            let serial = wire.serial(id_on_wire);
+            let body = if screen_only { hud::position(id_on_wire, serial, appearance, dir) }
+                else { encode_position(id_on_wire, serial, appearance, position, dir) };
             frames.push((kind, body));
             if kind == T_MOB_POSITION {
                 let mut binding = id_on_wire.to_le_bytes().to_vec();
@@ -1692,8 +1693,9 @@ impl Vm {
                 if !current_movables.contains_key(id) {
                     // Section one removes the id/serial pair from this client's view.
                     let mut removal = vec![1, 1];
-                    push_u32(&mut removal, wire.wire(*id));
-                    push_u16(&mut removal, 1);
+                    let id_on_wire = wire.wire(*id);
+                    push_u32(&mut removal, id_on_wire);
+                    push_u16(&mut removal, wire.serial(id_on_wire));
                     removal.extend([0; 10]);
                     frames.push((*kind, removal));
                 }
