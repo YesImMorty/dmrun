@@ -111,6 +111,13 @@ function saveStringList(key: string, items: Iterable<string>): void {
   }
 }
 
+export interface TypeTreeLook {
+  rowHeight: number;
+  thumb: (canvas: HTMLCanvasElement, entry: SpriteEntry | undefined) => void;
+  mark: (name: "open" | "closed" | "star" | "pin" | "favorites" | "recent") => Node;
+  placeholder: (count: number) => string;
+}
+
 export interface TypeTreeCallbacks {
   onSelect: (path: string) => void;
   onPinToHotbar: (path: string) => void;
@@ -139,6 +146,8 @@ export class TypeTreePanel {
   private activePath = "";
   private rows: FlatRow[] = [];
 
+  private rowHeight: number;
+  private below = new WeakMap<TreeNode, number>();
   private scrollRaf = 0;
   private thumbRaf = 0;
   private searchTimer = 0;
@@ -148,7 +157,9 @@ export class TypeTreePanel {
     private atlas: AtlasManager,
     private callbacks: TypeTreeCallbacks,
     signal: AbortSignal,
+    private look?: TypeTreeLook,
   ) {
+    this.rowHeight = look?.rowHeight ?? ROW_HEIGHT;
     this.searchInput = input("", "search");
     this.searchInput.className = "wb-tree-search";
     this.searchInput.placeholder = tr("treeSearchPlaceholder");
@@ -221,7 +232,9 @@ export class TypeTreePanel {
     ];
     this.pillsRow.replaceChildren(
       ...defs.map(([cat, label]) => {
-        const btn = el("button", "wb-pill", label);
+        const mark = this.look && (cat === "favorites" || cat === "recent") ? this.look.mark(cat) : label;
+        const btn = el("button", "wb-pill", mark);
+        if (mark !== label) btn.title = label;
         btn.type = "button";
         btn.dataset.cat = cat;
         btn.setAttribute("aria-pressed", String(this.category === cat));
@@ -243,7 +256,42 @@ export class TypeTreePanel {
     this.index = index;
     this.fallbackPaths = new Set(fallbackPaths);
     this.rebuildTree();
+    this.refreshLocale();
     this.recomputeVisible();
+    this.renderVisible();
+  }
+
+  refreshLocale(): void {
+    if (!this.look) return;
+    this.buildPills();
+    this.searchInput.placeholder = this.look.placeholder(this.index?.type_count ?? this.nodeMap.size);
+    this.searchInput.setAttribute("aria-label", this.searchInput.placeholder);
+  }
+
+  find(query: string, limit: number): { path: string; name?: string | null }[] {
+    const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const last = tokens.at(-1) ?? "";
+    return [...this.nodeMap.values()]
+      .filter((node) => tokens.every((token) => node.searchHaystack.includes(token)))
+      .map((node) => ({ node, rank: node.segment === last ? 0 : node.segment.startsWith(last) ? 1 : 2 }))
+      .sort((a, b) => a.rank - b.rank || a.node.path.length - b.node.path.length)
+      .slice(0, limit)
+      .map(({ node }) => ({ path: node.path, name: node.meta?.name }));
+  }
+
+  recentPaths(): string[] {
+    return this.recent.filter((path) => this.nodeMap.has(path));
+  }
+
+  isFavorite(path: string): boolean {
+    return this.favorites.has(path);
+  }
+
+  toggleFavorite(path: string): void {
+    if (this.favorites.has(path)) this.favorites.delete(path);
+    else this.favorites.add(path);
+    saveStringList(FAVORITES_KEY, this.favorites);
+    if (this.category === "favorites") this.recomputeVisible();
     this.renderVisible();
   }
 
@@ -289,7 +337,7 @@ export class TypeTreePanel {
       rowIdx = findRowIdx();
     }
     if (rowIdx >= 0) {
-      const targetTop = Math.max(0, rowIdx * ROW_HEIGHT - this.viewport.clientHeight / 2 + ROW_HEIGHT / 2);
+      const targetTop = Math.max(0, rowIdx * this.rowHeight - this.viewport.clientHeight / 2 + this.rowHeight / 2);
       this.viewport.scrollTop = targetTop;
     }
     this.renderVisible();
@@ -440,7 +488,7 @@ export class TypeTreePanel {
 
     this.rows = rows;
     this.countLabel.textContent = String(rows.length);
-    this.spacer.style.height = `${rows.length * ROW_HEIGHT}px`;
+    this.spacer.style.height = `${rows.length * this.rowHeight}px`;
   }
 
   private renderVisible(): void {
@@ -453,10 +501,10 @@ export class TypeTreePanel {
 
     const viewH = this.viewport.clientHeight || 420;
     const scrollTop = this.viewport.scrollTop;
-    const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-    const endIdx = Math.min(total, Math.ceil((scrollTop + viewH) / ROW_HEIGHT) + OVERSCAN);
+    const startIdx = Math.max(0, Math.floor(scrollTop / this.rowHeight) - OVERSCAN);
+    const endIdx = Math.min(total, Math.ceil((scrollTop + viewH) / this.rowHeight) + OVERSCAN);
 
-    this.content.style.transform = `translateY(${startIdx * ROW_HEIGHT}px)`;
+    this.content.style.transform = `translateY(${startIdx * this.rowHeight}px)`;
     const frag = document.createDocumentFragment();
 
     for (let i = startIdx; i < endIdx; i++) {
@@ -467,7 +515,7 @@ export class TypeTreePanel {
       item.dataset.path = node.path;
       item.dataset.kind = node.kind;
       if (node.path === this.activePath) item.classList.add("is-selected");
-      item.style.height = `${ROW_HEIGHT}px`;
+      item.style.height = `${this.rowHeight}px`;
       item.style.paddingInlineStart = `${row.flatMode ? 6 : row.depth * 13 + 4}px`;
       item.title = node.meta?.name
         ? `${node.meta.name}\n${node.path}${node.meta.desc ? "\n" + node.meta.desc : ""}`
@@ -481,7 +529,11 @@ export class TypeTreePanel {
       });
 
       if (!row.flatMode) {
-        const twisty = el("button", "wb-tree-twisty", row.hasChildren ? (row.expanded ? "▾" : "▸") : "");
+        const twisty = el(
+          "button",
+          "wb-tree-twisty",
+          !row.hasChildren ? "" : this.look ? this.look.mark(row.expanded ? "open" : "closed") : row.expanded ? "▾" : "▸",
+        );
         twisty.type = "button";
         twisty.tabIndex = -1;
         if (!row.hasChildren) twisty.style.visibility = "hidden";
@@ -499,7 +551,7 @@ export class TypeTreePanel {
       thumb.width = 24;
       thumb.height = 24;
       thumb.dataset.thumbPath = node.path;
-      drawThumbCanvas(thumb, this.atlas.getTypeThumbnail(node.path), node.path, node.meta);
+      this.drawThumb(thumb, node.path, node.meta);
 
       const labelWrap = el("div", "wb-tree-label");
       const primary = el("span", "wb-tree-name", row.flatMode ? node.segment : node.segment);
@@ -513,20 +565,16 @@ export class TypeTreePanel {
       }
 
       const isFav = this.favorites.has(node.path);
-      const favBtn = el("button", "wb-tree-act" + (isFav ? " is-fav" : ""), isFav ? "★" : "☆");
+      const favBtn = el("button", "wb-tree-act" + (isFav ? " is-fav" : ""), this.look?.mark("star") ?? (isFav ? "★" : "☆"));
       favBtn.type = "button";
       favBtn.tabIndex = -1;
       favBtn.title = tr("toggleFavorite");
       favBtn.onclick = (e) => {
         e.stopPropagation();
-        if (this.favorites.has(node.path)) this.favorites.delete(node.path);
-        else this.favorites.add(node.path);
-        saveStringList(FAVORITES_KEY, this.favorites);
-        if (this.category === "favorites") this.recomputeVisible();
-        this.renderVisible();
+        this.toggleFavorite(node.path);
       };
 
-      const pinBtn = el("button", "wb-tree-act", "+");
+      const pinBtn = el("button", "wb-tree-act", this.look?.mark("pin") ?? "+");
       pinBtn.type = "button";
       pinBtn.tabIndex = -1;
       pinBtn.title = tr("pinHotbar");
@@ -548,7 +596,11 @@ export class TypeTreePanel {
         }
       };
 
-      item.append(thumb, labelWrap, favBtn, pinBtn);
+      item.append(thumb, labelWrap);
+      if (this.look && !row.flatMode && row.hasChildren && !row.expanded) {
+        item.append(el("span", "dk-count", this.countBelow(node)));
+      }
+      item.append(favBtn, pinBtn);
       frag.append(item);
     }
 
@@ -560,7 +612,22 @@ export class TypeTreePanel {
     for (const c of canvases) {
       const p = c.dataset.thumbPath;
       if (!p) continue;
-      drawThumbCanvas(c, this.atlas.getTypeThumbnail(p), p, this.index?.types[p]);
+      this.drawThumb(c, p, this.index?.types[p]);
     }
+  }
+
+  private drawThumb(canvas: HTMLCanvasElement, path: string, meta?: TypeMeta): void {
+    const sprite = this.atlas.getTypeThumbnail(path);
+    if (this.look) this.look.thumb(canvas, sprite);
+    else drawThumbCanvas(canvas, sprite, path, meta);
+  }
+
+  private countBelow(node: TreeNode): number {
+    let total = this.below.get(node);
+    if (total === undefined) {
+      total = node.children.reduce((sum, child) => sum + 1 + this.countBelow(child), 0);
+      this.below.set(node, total);
+    }
+    return total;
   }
 }

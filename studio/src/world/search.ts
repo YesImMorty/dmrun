@@ -84,6 +84,7 @@ export interface GlobalSearchCallbacks {
   onJumpTo: (x: number, y: number, z: number) => void;
   onHighlightsChanged: () => void;
   onMutated: () => void;
+  onVisibility?: (open: boolean) => void;
 }
 
 export class GlobalSearchModal {
@@ -233,8 +234,34 @@ export class GlobalSearchModal {
     return !this.root.hidden;
   }
 
+  get hitCount(): number {
+    return this.hits.length;
+  }
+
+  find(path: string, mode: PathMatchMode): void {
+    this.pathInput.value = path;
+    this.modeSelect.value = mode;
+    this.modeSelect.dispatchEvent(new Event("change"));
+    this.varKeyInput.value = this.varValInput.value = "";
+    this.open();
+    this.runSearch();
+  }
+
+  step(delta: number): void {
+    if (!this.hits.length) return;
+    this.activeHitIdx = this.activeHitIdx < 0 && delta < 0
+      ? this.hits.length - 1
+      : (this.activeHitIdx + delta + this.hits.length) % this.hits.length;
+    this.page = Math.floor(this.activeHitIdx / PAGE_SIZE);
+    const hit = this.hits[this.activeHitIdx];
+    this.cb.onJumpTo(hit.x, hit.y, hit.z);
+    this.renderResults();
+    this.resultsEl.querySelector(".is-active")?.scrollIntoView({ block: "nearest" });
+  }
+
   open(prefillPath?: string): void {
     this.root.hidden = false;
+    this.cb.onVisibility?.(true);
     if (prefillPath && !this.pathInput.value) {
       this.pathInput.value = prefillPath;
     }
@@ -244,6 +271,7 @@ export class GlobalSearchModal {
 
   close(): void {
     this.root.hidden = true;
+    this.cb.onVisibility?.(false);
   }
 
   toggle(prefillPath?: string): void {
