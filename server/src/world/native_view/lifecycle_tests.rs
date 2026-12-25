@@ -380,6 +380,135 @@ fn shared_particle_datum_reaches_map_and_secondary_hud_owners() {
 }
 
 #[test]
+fn unchanged_atoms_keep_their_appearance_until_any_input_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let dme = root.path().join("room.dme");
+    std::fs::write(root.path().join("equipment.dmi"), include_bytes!("../../../../tests/native/equipment.dmi")).unwrap();
+    std::fs::write(&dme, r#"
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+/turf/icon = 'equipment.dmi'
+/world/New()
+    ..()
+    new /obj/step(locate(1,1,1))
+/obj
+    icon = 'equipment.dmi'
+/obj/step
+    var/obj/held
+    var/image/badge
+    var/list/kept
+    New()
+        ..()
+        held = new
+        badge = image('equipment.dmi', "body")
+        kept = overlays
+        overlays += badge
+    proc/change(n)
+        switch(n)
+            if(1) icon_state = "body"
+            if(2) kept += image('equipment.dmi', "other")
+            if(3) vis_contents += held
+            if(4) held.icon_state = "deep"
+            if(5) held.overlays += badge
+            if(6) color = list(0,1,0, 1,0,0, 0,0,1)
+            if(7) color[1] = 0.5
+            if(8) transform = matrix(2, 0, 0, 0, 2, 0)
+            if(9) filters += filter(type="blur", size=2)
+            if(10) filters[1].size = 4
+            if(11)
+                var/area/a = loc.loc
+                a.overlays += badge
+            if(12) invisibility = 101
+"#).unwrap();
+    let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+    let mut vm = Vm::new(ctx, tree, root.path().into(), Default::default());
+    vm.boot(&[]).unwrap();
+    let turf = *vm.grid.get(&(1, 1, 1)).unwrap();
+    let step = vm.obj(turf).unwrap().contents.iter().next().unwrap();
+    let held = vm.obj(step).unwrap().vars.get(&vm.syms, "held").and_then(Value::as_ref).unwrap();
+    let looks = |vm: &mut Vm| [step, held, turf].map(|id| visual::appearance(vm, id, &mut HashMap::default()));
+    let mut previous = looks(&mut vm);
+    for n in 1..=12 {
+        for (again, before) in looks(&mut vm).iter().zip(&previous) {
+            assert!(Rc::ptr_eq(again.as_ref().unwrap(), before.as_ref().unwrap()), "serialized again before change {n}");
+        }
+        vm.call_proc(Value::Ref(step), "change", vec![(None, Value::Num(n as f32))], Value::Null).unwrap();
+        let next = looks(&mut vm);
+        assert_ne!(next, previous, "change {n} was missed");
+        previous = next;
+    }
+}
+
+#[test]
+fn appearance_cache_handles_animations_deleted_objects_cap_and_last_native_disconnect() {
+    let (_root, mut vm) = room();
+
+    // 1. Direct cache miss when a zero-var delay animate() starts on a cached atom.
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(*vm.grid.get(&(2, 1, 1)).unwrap()));
+    let first = visual::appearance(&mut vm, token, &mut HashMap::default()).unwrap();
+    let second = visual::appearance(&mut vm, token, &mut HashMap::default()).unwrap();
+    assert!(Rc::ptr_eq(&first, &second));
+    assert!(vm.caches.native_appearances.contains(token));
+
+    vm.ext.animations.insert(token, vec![AnimTrack {
+        parallel: false,
+        start: vm.time,
+        loops: 1,
+        steps: vec![AnimStep { time: 5., easing: 1, vars: Vec::new() }],
+    }]);
+    let mut cache = std::mem::take(&mut vm.caches.native_appearances);
+    assert!(cache.get(&vm, token).is_none(), "active zero-var animation must bypass AppearanceCache");
+    vm.caches.native_appearances = cache;
+    let _ = visual::appearance(&mut vm, token, &mut HashMap::default());
+    assert!(!vm.caches.native_appearances.contains(token), "animated atom must not stay in timeless cache");
+    vm.ext.animations.remove(&token);
+
+    // 2. sweep() drops del()'ed objects immediately and enforces the hard entry cap.
+    vm.caches.native_appearances.clear();
+    let objs: Vec<ObjId> = (0..6).map(|i| {
+        vm.tick_count = 100 + i;
+        let id = create(&mut vm, "/obj/token");
+        vm.relocate(id, Some(*vm.grid.get(&(2, 1, 1)).unwrap()));
+        let _ = visual::appearance(&mut vm, id, &mut HashMap::default());
+        id
+    }).collect();
+    assert_eq!(vm.caches.native_appearances.len(), 6);
+    let doomed = objs[5];
+    vm.delete(doomed).unwrap();
+    let mut cache = std::mem::take(&mut vm.caches.native_appearances);
+    cache.sweep_for_test(&vm, 64, 0);
+    assert!(!cache.contains(doomed), "deleted object must be evicted by sweep()");
+    assert_eq!(cache.len(), 5);
+    // Hard cap of 4 evicts oldest entries down to target = 2 (keeping ticks 103, 104).
+    cache.sweep_for_test(&vm, 4, 0);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.contains(objs[3]) && cache.contains(objs[4]));
+    assert!(!cache.contains(objs[0]) && !cache.contains(objs[1]) && !cache.contains(objs[2]));
+    vm.caches.native_appearances = cache;
+
+    // 3. Disconnecting the last DreamSeeker client clears native_appearances (even if a web client remains).
+    let (c1, rx1) = connect(&mut vm, "native1");
+    let (c2, _rx2) = connect(&mut vm, "native2");
+    let (web_tx, _web_rx) = channel();
+    let web_login = Login {
+        key: "webuser".into(), locale: "en".into(), address: "127.0.0.1".into(),
+        token: String::new(), cid: String::new(), view_delta: false,
+    };
+    let c_web = vm.connect(&web_login, WsOut::from_channel(web_tx));
+    assert!(vm.clients[&c_web].native.is_none());
+
+    let _ = view(&mut vm, c1, &rx1);
+    assert!(vm.caches.native_appearances.len() > 0);
+    vm.detach_client(c1);
+    assert!(vm.caches.native_appearances.len() > 0, "cache stays warm while another native client is connected");
+    vm.detach_client(c2);
+    assert_eq!(vm.caches.native_appearances.len(), 0, "last native client disconnect must clear native_appearances");
+}
+
+#[test]
 fn turf_membership_matches_the_stock_516_1689_bridge_capture() {
     // Same hello-room attach/detach records read by bridge::view's
     // stock_visual_contents_attach_and_detach_from_turf test.

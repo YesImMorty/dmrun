@@ -2931,6 +2931,7 @@ pub(crate) struct Caches {
     pub(crate) early_observer_budget: crate::world::view::EarlyObserverBudget,
     pub(crate) input_observer_steps: crate::world::view::InputObserverSteps,
     pub(crate) early_input_views: crate::world::view::EarlyInputViews,
+    pub(crate) native_appearances: crate::world::view::AppearanceCache,
     pub(crate) view_time: Option<f32>,
     var_layouts: Rc<VarLayouts>,
     empty_inits: Rc<Vec<VarInit>>,
