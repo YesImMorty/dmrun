@@ -43,6 +43,14 @@ DMRun is structured as a modular Rust workspace paired with a TypeScript web fro
 - [Visual round replays](../server/src/replay_visual.rs) stream authoritative `DMRREC1` (`.dmrec`) archives asynchronously with crash-proof `.pending/*.dmrec.partial` durability, HTTP Range streaming, and automatic startup recovery.
 - The [lag-spike flight recorder](../server/src/flight_recorder.rs) maintains a rolling 30-second ring buffer and asynchronously exports structured incident bundles (`manifest.json`, `ticks.json`, `stacks.folded`, `heap-summary.json`) under `/admin/incidents`.
 
+### Engine–Game Interface Contract
+
+DMRun maintains a strict **3-layer boundary** between engine internals and DreamMaker game code (documented in full in [`docs/extensions.md`](extensions.md)):
+
+1. **Layer 1 — Silent Engine Optimizations**: Universal runtime, networking, visibility, BYOND-aligned `/client/New()` first-view timing, generic input-driven early view flush (`DMRUN_EARLY_INPUT_VIEW`), and Studio pre-flip compile gate + persistent LKG rollback—all with zero DM source changes.
+2. **Layer 2 — Minimal Stable Extension Primitives**: Strictly namespace-isolated (`dmrun_*` / `DMRUN_*`), capability-gated lifecycle callbacks (`dmrun_on_hot_reload`, `dmrun_on_warm_promote`), cached geometry/spatial acceleration natives, sub-tile step writers, and diagnostic movement tracing (`DMRUN_CAP_MOVEMENT_TRACE`).
+3. **Layer 3 — Optional Community Reference Modules**: Gameplay-level integrations (such as opt-in pixel movement in [`docs/pixel-movement.md`](pixel-movement.md)) layered cleanly above Layer 2 with `#ifdef DMRUN` graceful BYOND fallbacks.
+
 ### Windows and Linux runtime
 
 - The [tick wait](../crates/dmrun-core/src/shutdown.rs) checks for shutdown between bounded sleeps. Windows uses a high-resolution waitable timer when available. Console events on Windows and termination signals on Linux request graceful cleanup on the world thread.

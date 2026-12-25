@@ -1,8 +1,8 @@
 # Opt-In Pixel Movement & Collision Integration Guide / 可选像素移动与碰撞集成指南
 
-DMRun keeps **100% classic BYOND tile movement by default** for unmodified worlds. For communities that want smooth sub-tile movement, sprite-derived hitboxes, and pixel-accurate raycasting, DMRun exposes a small set of O(1) cached Rust engine primitives and an MIT-licensed starter library ([`examples/pixel-movement/`](../examples/pixel-movement/README.md)).
+DMRun keeps **100% classic BYOND tile movement by default** for unmodified worlds. For communities that want smooth sub-tile movement, sprite-derived hitboxes, and pixel-accurate raycasting, DMRun exposes a small set of O(1) cached Rust engine primitives (Layer 2 of DMRun's [Extension & Interface Contract](extensions.md)) and an MIT-licensed Layer 3 starter library ([`examples/pixel-movement/`](../examples/pixel-movement/README.md)).
 
-DMRun 对未改造的传统世界默认保持 **100% 经典 BYOND 走格子行为**。对于希望可选启用平滑像素移动、自动精灵碰撞盒与像素级射线检测的社区，DMRun 内置了一组 O(1) 缓存的 Rust 原生原语，并提供 MIT 协议的可运行示例与通用核心库（[`examples/pixel-movement/`](../examples/pixel-movement/README.md)）。
+DMRun 对未改造的传统世界默认保持 **100% 经典 BYOND 走格子行为**。对于希望可选启用平滑像素移动、自动精灵碰撞盒与像素级射线检测的社区，DMRun 内置了一组 O(1) 缓存的 Rust 原生原语（属于 DMRun [扩展与接口契约](extensions.md) 的第 2 层），并提供 MIT 协议的第 3 层可运行示例与通用核心库（[`examples/pixel-movement/`](../examples/pixel-movement/README.md)）。
 
 ---
 
@@ -33,7 +33,7 @@ All DMRun pixel-ops natives share one exact coordinate frame (defined in `server
 
 ## 3. Built-In Engine Native Primitives / 内置引擎原生原语
 
-Every primitive below is built into `dmrun` (no external DLL/SO required). Always gate calls with `#ifdef DMRUN` and probe `dmrun_pixel_movement_enabled("pixel_ops_version")` when targeting older engine builds.
+Every primitive below is built into `dmrun` (no external DLL/SO required) as part of Layer 2 of the [Extension & Interface Contract](extensions.md). Always gate calls with `#ifdef DMRUN` and probe `dmrun_pixel_movement_enabled("pixel_ops_version")` when targeting older engine builds.
 
 ### Feature Probes & Sub-Tile Step Bridge
 
