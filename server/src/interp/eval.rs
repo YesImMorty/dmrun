@@ -2188,6 +2188,7 @@ mod tests {
 
     #[test]
     fn macros_that_show_no_text_never_call_the_text_operator() {
+        assert!(!crate::text::Template::new(r"\icon", std::iter::once("")).shows_text(0));
         let src = r#"
 /datum/named/var/asked = 0
 /datum/named/proc/operator""()
@@ -2195,9 +2196,14 @@ mod tests {
     return "named"
 /world/New()
     var/datum/named/D = new
+    var/datum/named/D2 = new
     world.log << "[locate("\ref[D]") == D] [locate(text("\ref[]", D)) == D] [D.asked]"
     world.log << "\roman[D][D]\th"
     world.log << "[D.asked] [D] [D.asked]"
+    var/esc = "\\ref[D]"
+    world.log << "[esc] [D.asked]"
+    var/both = "\the \ref[D] [D2]"
+    world.log << "[both == "the named [ref(D2)]"] [D.asked] [D2.asked]"
 "#;
         for vm_enabled in [true, false] {
             let dir = tempfile::tempdir().unwrap();
@@ -2209,7 +2215,11 @@ mod tests {
             vm.log_sink = Some(Default::default());
             vm.boot(&[]).unwrap();
             let log = vm.log_sink.take().unwrap().into_inner();
-            assert_eq!(log, ["1 1 0", "0th", "0 named 0"], "vm={vm_enabled}");
+            assert_eq!(
+                log,
+                ["1 1 0", "0th", "0 named 0", r"\refnamed 2", "1 3 0"],
+                "vm={vm_enabled}",
+            );
         }
     }
 

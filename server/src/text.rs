@@ -345,9 +345,9 @@ impl Template {
         self.icon_args.binary_search(&index).is_ok()
     }
 
-    /// False under `\ref`, `\roman` and `\th`, those never ask an object for its `operator""`
+    /// False under `\ref`, `\roman`, `\th` and `\icon`, those never ask an object for its `operator""`
     pub fn shows_text(&self, index: usize) -> bool {
-        self.textless_args.binary_search(&index).is_err()
+        self.textless_args.binary_search(&index).is_err() && !self.is_icon_arg(index)
     }
 
     pub fn uses_gender(&self) -> bool {
