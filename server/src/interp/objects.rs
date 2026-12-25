@@ -480,6 +480,9 @@ impl Vm {
                     if pname == "operator\"\"" {
                         self.any_op_stringify = true;
                     }
+                    if pname.starts_with("operator") {
+                        self.any_op_overload = true;
+                    }
                 }
                 self.hot_proc_chains.insert((ty, sym), (pname, chain));
                 self.hot_proc_types.insert(ty);
@@ -1755,14 +1758,15 @@ impl Vm {
     }
 
     pub fn delete(&mut self, id: ObjId) -> RtResult<()> {
-        self.delete_with_usr(id, Value::Null)
+        self.delete_with_usr(id, Value::Null).map(|_| ())
     }
 
-    pub(crate) fn delete_with_usr(&mut self, id: ObjId, usr: Value) -> RtResult<()> {
+    /// Deletes `id`, returning `Ok(true)` if a sleeping `Del()` detached into a background task.
+    pub(crate) fn delete_with_usr(&mut self, id: ObjId, usr: Value) -> RtResult<bool> {
         if self.is_placed_turf(id) {
-            return self.delete_placed_turf(id, usr);
+            return self.delete_placed_turf(id, usr).map(|()| false);
         }
-        let Some(object) = self.obj(id) else { return Ok(()) };
+        let Some(object) = self.obj(id) else { return Ok(false) };
         let (ty, kind) = (object.ty, object.kind);
         let plain = !matches!(kind, Kind::Area | Kind::Client | Kind::Turf | Kind::World) && object.contents.is_empty();
         if plain
@@ -1771,14 +1775,14 @@ impl Vm {
             && !self.has_own_del_ty(ty)
         {
             self.destroy_without_del(id);
-            return Ok(());
+            return Ok(false);
         }
         if id == self.world {
             if self.standby_mode {
                 crate::standby::abort_standby("del(world)");
             }
             // del(world) shuts the server down
-            if self.defer_savefile_exit(false) { return Ok(()); }
+            if self.defer_savefile_exit(false) { return Ok(false); }
             self.flush_extension_audit();
             self.flush_savefiles_at_exit()?;
             self.finalize_recordings()?;
@@ -1791,15 +1795,16 @@ impl Vm {
         self.gc_push_id_root(id);
         let del_res = self.call_del(id, usr);
         drop(roots);
-        if collected || self.gc_unreferenced(id) {
+        let detached = matches!(del_res, Ok(true));
+        if collected {
             self.gc_keep_survivor(id);
         }
-        if kind == Kind::Client {
+        if kind == Kind::Client && !detached {
             // Also release a closed connection if the override never reached ..().
             // detach_client removes the connection before dispatching Logout
             self.detach_client(id);
         }
-        if matches!(kind, Kind::Client | Kind::Turf) {
+        if !detached && matches!(kind, Kind::Client | Kind::Turf) {
             self.destroy_without_del(id);
         }
         del_res
@@ -1882,38 +1887,88 @@ impl Vm {
         Ok(())
     }
 
-    /// Runs `Del()` or `New()` as its own task, a sleep in it does not hold up the caller
-    pub(crate) fn run_hook(&mut self, id: ObjId, sym: Sym, name: &'static str, arg: Option<Value>, usr: Value) -> RtResult<()> {
-        let Some(ty) = self.obj(id).map(|o| o.ty) else { return Ok(()) };
+    /// Runs `Del()` or `New()` as its own task, a sleep in it does not hold up the caller.
+    /// Returns `Ok(true)` if the hook suspended (detached), `Ok(false)` if it finished synchronously.
+    pub(crate) fn run_hook_detached(&mut self, id: ObjId, sym: Sym, name: &'static str, arg: Option<Value>, usr: Value) -> RtResult<bool> {
+        let Some(ty) = self.obj(id).map(|o| o.ty) else { return Ok(false) };
         self.outside_try(|vm| {
             let task_usr = usr.clone();
             let result = vm.run_task(move |vm| match arg {
                 Some(a) => vm.call_proc_pos(Value::Ref(id), sym, name, &[a], task_usr),
                 None => vm.call_proc_pos(Value::Ref(id), sym, name, &[], task_usr),
             });
-            if let Some(Err(e)) = result {
-                return vm.end_failed_hook(e, id, ty, name, &usr);
+            match result {
+                None => Ok(true),
+                Some(Ok(_)) => Ok(false),
+                Some(Err(e)) => vm.end_failed_hook(e, id, ty, name, &usr).map(|()| false),
             }
-            Ok(())
         })
     }
 
-    /// An error in Del() ends only Del(), also inside a `try`, while still invoking `world.Error()`
-    fn call_del(&mut self, id: ObjId, usr: Value) -> RtResult<()> {
-        let Some(object) = self.obj(id) else { return Ok(()) };
-        let (ty, is_client) = (object.ty, object.kind == Kind::Client);
-        self.outside_try(|vm| {
-            let result = if is_client {
-                vm.call_client_del(id)
-            } else {
-                vm.call_proc(Value::Ref(id), "Del", Vec::new(), usr.clone())
-            };
-            match result {
-                Ok(_) => Ok(()),
-                Err(e) if is_client && e.abort_fiber => Err(e),
-                Err(e) => vm.end_failed_hook(e, id, ty, "Del", &usr),
+    /// Runs `Del()` or `New()` as its own task, a sleep in it does not hold up the caller
+    pub(crate) fn run_hook(&mut self, id: ObjId, sym: Sym, name: &'static str, arg: Option<Value>, usr: Value) -> RtResult<()> {
+        self.run_hook_detached(id, sym, name, arg, usr).map(|_| ())
+    }
+
+    /// An error in Del() ends only Del(), also inside a `try`, while still invoking `world.Error()`.
+    /// Uses zero-coroutine inline fast paths for built-in `Del()` and statically non-sleeping `Del()` overrides.
+    /// Returns `Ok(true)` if a sleeping `Del()` detached into a background task.
+    fn call_del(&mut self, id: ObjId, usr: Value) -> RtResult<bool> {
+        let Some(object) = self.obj(id) else { return Ok(false) };
+        let (ty, kind) = (object.ty, object.kind);
+        if kind == Kind::Client {
+            if self.deleting_clients.contains(&id) {
+                return Ok(true);
             }
-        })
+            if self.del_may_sleep(ty) {
+                return self.outside_try(|vm| {
+                    let result = vm.run_task(move |vm| {
+                        let r = vm.call_client_del(id);
+                        vm.detach_client(id);
+                        vm.destroy_without_del(id);
+                        r
+                    });
+                    match result {
+                        None => Ok(true),
+                        Some(Ok(_)) => Ok(false),
+                        Some(Err(e)) if e.abort_fiber => Err(e),
+                        Some(Err(e)) => vm.end_failed_hook(e, id, ty, "Del", &usr).map(|()| false),
+                    }
+                });
+            }
+            return self.outside_try(|vm| {
+                match vm.call_client_del(id) {
+                    Ok(_) => Ok(false),
+                    Err(e) if e.abort_fiber => Err(e),
+                    Err(e) => vm.end_failed_hook(e, id, ty, "Del", &usr).map(|()| false),
+                }
+            });
+        }
+        if !self.has_own_del_ty(ty) {
+            return self.outside_try(|vm| {
+                let result = match kind {
+                    Kind::Area => {
+                        vm.destroy_area(id);
+                        Ok(())
+                    }
+                    Kind::World | Kind::Turf => Ok(()),
+                    _ => vm.destroy_with_contents(id),
+                };
+                match result {
+                    Ok(()) => Ok(false),
+                    Err(e) => vm.end_failed_hook(e, id, ty, "Del", &usr).map(|()| false),
+                }
+            });
+        }
+        if !self.del_may_sleep(ty) {
+            return self.outside_try(|vm| {
+                match vm.call_proc_pos(Value::Ref(id), sym::DEL_PROC, "Del", &[], usr.clone()) {
+                    Ok(_) => Ok(false),
+                    Err(e) => vm.end_failed_hook(e, id, ty, "Del", &usr).map(|()| false),
+                }
+            });
+        }
+        self.run_hook_detached(id, sym::DEL_PROC, "Del", None, usr)
     }
 
     fn end_failed_hook(&mut self, mut e: Box<RtError>, id: ObjId, ty: NodeIndex, name: &str, usr: &Value) -> RtResult<()> {
@@ -1941,7 +1996,7 @@ impl Vm {
         result
     }
 
-    /// Runs Del() for everything inside `owner`. When `isolated`, a sleeping Del() does not hold up the rest
+    /// Runs Del() for everything inside `owner`. When `isolated`, endless recursion in a Del() does not stop the rest
     pub(crate) fn delete_contents(&mut self, owner: ObjId, isolated: bool) -> RtResult<()> {
         if self.obj(owner).is_none_or(|o| o.contents.is_empty()) {
             return Ok(());
@@ -1985,13 +2040,11 @@ impl Vm {
             }
             let collected = self.gc_unreferenced(child);
             self.gc_push_id_root(child);
+            result = self.call_del(child, Value::Null).map(|_| ());
             if isolated {
-                let _ = self.run_hook(child, sym::DEL_PROC, "Del", None, Value::Null);
-            } else {
-                result = self.call_del(child, Value::Null);
-                if result.is_err() {
-                    break;
-                }
+                result = Ok(());
+            } else if result.is_err() {
+                break;
             }
             if self.obj(child).is_some() {
                 attempted.insert(child);
@@ -2000,7 +2053,7 @@ impl Vm {
         }
         drop(roots);
         for (id, collected) in survivors {
-            if collected || self.gc_unreferenced(id) {
+            if collected {
                 self.gc_keep_survivor(id);
             }
         }
@@ -2039,6 +2092,67 @@ impl Vm {
     fn has_own_del(&mut self, id: ObjId) -> bool {
         let Some(ty) = self.obj(id).map(|o| o.ty) else { return false };
         self.has_own_del_ty(ty)
+    }
+
+    /// True if `ty`'s `Del()` override chain may suspend the current fiber.
+    /// Cached per type and invalidated on proc hot-reload.
+    pub(crate) fn del_may_sleep(&mut self, ty: NodeIndex) -> bool {
+        if !self.overrides.is_empty() {
+            return true;
+        }
+        if let Some(&cached) = self.del_may_sleep_cache.get(&ty) {
+            return cached;
+        }
+        let may_sleep = self.compute_del_may_sleep(ty);
+        self.del_may_sleep_cache.insert(ty, may_sleep);
+        may_sleep
+    }
+
+    fn compute_del_may_sleep(&mut self, ty: NodeIndex) -> bool {
+        use crate::vm_code::{
+            MAY_SLEEP_DIRECT, MAY_SLEEP_LIST_METHOD, MAY_SLEEP_OPERATOR, MAY_SLEEP_PARENT, MAY_SLEEP_STRINGIFY,
+        };
+        let mut cur = self.find_proc_sym(ty, sym::DEL_PROC);
+        while let Some((cur_ty, cur_idx)) = cur {
+            let Some(pv) = self.active_proc_at(cur_ty, cur_idx, "Del") else {
+                return true;
+            };
+            if pv.code.is_none() {
+                // Built-in Del() or empty user Del() never suspends the caller.
+                return false;
+            }
+            let Some(cp) = self.get_or_compile_proc(cur_ty, cur_idx, "Del") else {
+                return true;
+            };
+            let flags = cp.may_sleep;
+            if (flags & MAY_SLEEP_DIRECT) != 0 {
+                return true;
+            }
+            if (flags & MAY_SLEEP_OPERATOR) != 0 && self.any_op_overload {
+                return true;
+            }
+            if (flags & MAY_SLEEP_STRINGIFY) != 0 && self.any_op_stringify {
+                return true;
+            }
+            if (flags & MAY_SLEEP_LIST_METHOD) != 0 {
+                let shadowed_pos = (0..cp.call_ics.len()).any(|i| {
+                    let sym = cp.call_ics.read(i, |ic| ic.sym);
+                    crate::vm_comp::is_pure_list_method_sym(sym) && self.user_proc_names.contains(&sym)
+                });
+                let shadowed_named = cp.named_calls.iter().any(|nc| {
+                    crate::vm_comp::is_pure_list_method_sym(nc.sym) && self.user_proc_names.contains(&nc.sym)
+                });
+                if shadowed_pos || shadowed_named {
+                    return true;
+                }
+            }
+            if (flags & MAY_SLEEP_PARENT) != 0 {
+                cur = self.parent_proc(cur_ty, cur_idx, "Del");
+            } else {
+                return false;
+            }
+        }
+        false
     }
 
     /// Record that `list` (an `/alist`) holds `key` when `key` is a datum ref so
@@ -3841,6 +3955,155 @@ mod tests {
                     "payload deleted",
                     "done",
                 ],
+                "compiled {compiled}"
+            );
+        }
+    }
+
+    #[test]
+    fn del_does_not_wait_for_a_sleeping_del() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("world.dme");
+        std::fs::write(&dme, r#"
+/var/count = 0
+/obj/sleeper/Del()
+    world.log << "sleeps"
+    sleep(1)
+    world.log << "wakes [isnull(loc)]"
+    ..()
+/obj/plain/Del()
+    world.log << "plain"
+    ..()
+/datum/link
+    var/datum/link/next
+    Del()
+        count++
+        ..()
+/proc/chain()
+    var/datum/link/head
+    for(var/i in 1 to 1000)
+        var/datum/link/link = new
+        link.next = head
+        head = link
+/world/New()
+    var/obj/box = new
+    var/list/L = list(box, new /obj/sleeper(box), new /obj/plain(box))
+    del(box)
+    world.log << "returned [isnull(L[1])] [isnull(L[2])] [isnull(L[3])]"
+    sleep(2)
+    world.log << "later [isnull(L[2])]"
+    chain()
+    while(count < 1000)
+        sleep(1)
+    world.log << "chain [count]"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            for _ in 0..1000 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+                if vm.log_sink.as_ref().unwrap().borrow().len() == 6 { break }
+            }
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(
+                output,
+                ["sleeps", "plain", "returned 1 0 1", "wakes 1", "later 1", "chain 1000"],
+                "compiled {compiled}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_sleeping_del_chain_runs_inline_without_spawning_fibers() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("chain.dme");
+        std::fs::write(&dme, r#"
+/var/count = 0
+/datum/chain_node
+    var/datum/chain_node/next
+    Del()
+        count++
+        if(next)
+            del(next)
+        ..()
+/world/New()
+    var/datum/chain_node/head
+    for(var/i in 1 to 250)
+        var/datum/chain_node/n = new
+        n.next = head
+        head = n
+    del(head)
+    world.log << "deleted [count]"
+"#).unwrap();
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let output = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(output, ["deleted 250"], "compiled {compiled}");
+            // Only the top-level world/New task should have been created (no per-Del fibers).
+            assert!(
+                vm.task_count < 10,
+                "expected zero-coroutine inline Del() fast path, got task_count={} (compiled={compiled})",
+                vm.task_count
+            );
+            let chain_ty = vm.find_type("/datum/chain_node").unwrap();
+            assert!(!vm.del_may_sleep(chain_ty), "chain_node/Del must be statically non-sleeping");
+        }
+    }
+
+    #[test]
+    fn explicit_del_of_sleeping_client_detaches_and_disconnects_on_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let dme = dir.path().join("client_del_sleep.dme");
+        std::fs::write(&dme, r#"
+/client/Del()
+    world.log << "client del start"
+    sleep(1)
+    world.log << "client del wake"
+    ..()
+/world/proc/kick(client/C)
+    del(C)
+    world.log << "kick returned [isnull(C)]"
+"#).unwrap();
+        let login = crate::net::Login {
+            key: "Sleeper".into(),
+            locale: "en".into(),
+            token: String::new(),
+            cid: String::new(),
+            address: "127.0.0.1".into(),
+            view_delta: false,
+        };
+        for compiled in [false, true] {
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.headless = true;
+            vm.vm_enabled = compiled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let client = vm.connect(&login, crate::net::WsOut::from_channel(tx));
+            vm.top_level(move |vm| {
+                vm.call_proc(Value::Ref(vm.world), "kick", vec![(None, Value::Ref(client))], Value::Null)
+            });
+            assert!(vm.obj(client).is_some(), "sleeping client/Del() has not completed yet (compiled={compiled})");
+            for _ in 0..3 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+            }
+            assert!(vm.obj(client).is_none(), "client must be destroyed after sleeping Del() completes (compiled={compiled})");
+            assert!(!vm.clients.contains_key(&client));
+            assert_eq!(
+                vm.log_sink.take().unwrap().into_inner(),
+                ["client del start", "kick returned 1", "client del wake"],
                 "compiled {compiled}"
             );
         }

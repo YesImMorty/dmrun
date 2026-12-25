@@ -2602,6 +2602,8 @@ pub struct Vm {
     pub(crate) ty_sound: Option<NodeIndex>,
     /// True if any user type defines `operator""` (computed once at boot and updated on hot-reload).
     pub(crate) any_op_stringify: bool,
+    /// True if any user type defines any `operator*` overload (computed once at boot and updated on hot-reload).
+    pub(crate) any_op_overload: bool,
     /// Objects whose built-in Del() is running, a second one does nothing.
     pub(crate) del_in_progress: HashSet<ObjId>,
     /// Reverse membership from datum `ObjId` keys to live `/alist`s for `del()` key pruning.
@@ -2795,6 +2797,8 @@ pub struct Vm {
     pub(crate) task_seq: u64,
     pub task_count: u64,
     no_wait_cache: HashMap<(NodeIndex, usize, &'static str), bool>,
+    /// Cached result of `del_may_sleep(ty)` per type (invalidated on proc hot-reload).
+    pub(crate) del_may_sleep_cache: HashMap<NodeIndex, bool>,
     pub budget: u64,
     /// Unimplemented natives warn and return null instead of erroring.
     pub lenient: bool,

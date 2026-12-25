@@ -42,6 +42,7 @@ impl Vm {
             ty_regex: None,
             ty_sound: None,
             any_op_stringify: false,
+            any_op_overload: false,
             del_in_progress: HashSet::default(),
             alist_ref_keys: HashMap::default(),
             objs: ObjTable::new(),
@@ -164,6 +165,7 @@ impl Vm {
             task_seq: 0,
             task_count: 0,
             no_wait_cache: HashMap::default(),
+            del_may_sleep_cache: HashMap::default(),
             budget: 0,
             lenient: false,
             compat: crate::compat::Compat::default(),
@@ -249,6 +251,9 @@ impl Vm {
                     vm.user_proc_names.insert(sym);
                     if k.as_str() == "operator\"\"" {
                         vm.any_op_stringify = true;
+                    }
+                    if k.as_str().starts_with("operator") {
+                        vm.any_op_overload = true;
                     }
                 }
             }
