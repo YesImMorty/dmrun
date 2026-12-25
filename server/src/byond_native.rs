@@ -144,20 +144,30 @@ pub(crate) const T_CLIENT_SETTINGS: u16 = 59;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClientCapabilities {
+    pub click: bool,
+    pub dbl_click: bool,
     pub command: bool,
-    pub extended_mouse: bool,
+    pub mouse_up: bool,
+    pub mouse_down: bool,
+    pub mouse_drop: bool,
+    pub mouse_drag: bool,
+    pub mouse_over: bool,
+    pub mouse_move: bool,
+    pub mouse_wheel: bool,
+    pub hide_popup_menus: bool,
 }
 
 /// DreamDaemon resends the complete settings record when client.perspective
-/// changes. A camera binding alone does not move DreamSeeker's sight origin.
+/// or client.show_popup_menus changes. A camera binding alone does not move
+/// DreamSeeker's sight origin.
 pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: ClientCapabilities) -> Vec<u8> {
-    let mut policy = vec![1, u8::from(caps.command || crate::auth::get().is_some()), 1, 1, 0, 1, 0, 0];
+    // The native auth commands (.weblogin) reach the server only as raw command lines.
+    let command = caps.command || crate::auth::get().is_some();
+    let mut policy = vec![u8::from(caps.click), u8::from(caps.dbl_click), 1, 1, 0, 1, 0, 0];
     policy.extend(resource_count.to_le_bytes());
-    if caps.extended_mouse {
-        policy.extend((0x83e0_e10cu32 | (u32::from(perspective & 1) << 27)).to_le_bytes());
-        policy.extend(3u32.to_le_bytes());
-    } else {
-        policy.extend((0x2104u32 | (u32::from(perspective & 1) << 27)).to_le_bytes());
+    policy.extend(caps.flags(command, perspective).to_le_bytes());
+    if caps.extended_mouse() != 0 {
+        policy.extend(caps.extended_mouse().to_le_bytes());
     }
     policy.extend(516u16.to_le_bytes());
     policy.extend(490u16.to_le_bytes());
@@ -167,6 +177,31 @@ pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: Client
     policy.extend(1689u32.to_le_bytes());
     policy.extend(516u32.to_le_bytes());
     policy
+}
+
+impl ClientCapabilities {
+    fn flags(self, command: bool, perspective: u8) -> u32 {
+        [
+            (self.click, 0x04),
+            (self.dbl_click, 0x08),
+            (command, 0x4000),
+            (self.mouse_up, 0x0020_0000),
+            (self.mouse_down, 0x0040_0000),
+            (self.mouse_drop, 0x0080_0000),
+            (self.mouse_drag, 0x0100_0000),
+            (self.mouse_over, 0x0200_0000),
+            (perspective & 1 != 0, 0x0800_0000),
+            (self.hide_popup_menus, 0x1000_0000),
+            (self.extended_mouse() != 0, 0x8000_0000),
+        ]
+        .into_iter()
+        .filter(|&(on, _)| on)
+        .fold(0x2100, |flags, (_, bit)| flags | bit)
+    }
+
+    fn extended_mouse(self) -> u32 {
+        u32::from(self.mouse_move) | u32::from(self.mouse_wheel) << 1
+    }
 }
 
 fn send_initial<W: Write>(writer: &mut W, key: u32, resources: &Resources, caps: ClientCapabilities) -> io::Result<()> {
@@ -1252,15 +1287,39 @@ var/entered = 0
         assert_eq!(client_settings(23, 1, ClientCapabilities::default()), eye);
         assert_eq!(client_settings(23, 2, ClientCapabilities::default()), body);
         assert_eq!(client_settings(23, 3, ClientCapabilities::default()), eye);
+    }
 
-        // B[77]: Capture B Command() + mouse handlers with EYE_PERSPECTIVE (perspective=1).
-        let cap_b = client_settings(3, 1, ClientCapabilities { command: true, extended_mouse: true });
-        let expected: Vec<u8> = "0101010100010000030000000ce1e08b030000000402ea01000000436f6d6d616e647300ff9906000004020000"
-            .as_bytes()
-            .chunks(2)
-            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
-            .collect();
-        assert_eq!(cap_b, expected);
+    #[test]
+    fn client_settings_match_dreamdaemon_516_1689_for_each_defined_hook() {
+        let none = ClientCapabilities::default();
+        let click = ClientCapabilities { click: true, ..none };
+        let dbl_click = ClientCapabilities { dbl_click: true, ..none };
+        let buttons = ClientCapabilities { mouse_up: true, mouse_down: true, mouse_drop: true, mouse_drag: true, ..none };
+        let all = ClientCapabilities {
+            click: true, dbl_click: true, command: true, mouse_over: true, mouse_move: true, mouse_wheel: true, ..buttons
+        };
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        };
+        let tail = "0402ea01000000436f6d6d616e647300ff9906000004020000";
+        for (perspective, caps, head) in [
+            (0, none, "00000101000100000100000000210000"),
+            (0, ClientCapabilities { click: true, dbl_click: true, ..none }, "0101010100010000010000000c210000"),
+            (0, ClientCapabilities { mouse_up: true, mouse_down: true, ..click }, "01000101000100000100000004216000"),
+            (0, dbl_click, "00010101000100000100000008210000"),
+            (0, ClientCapabilities { hide_popup_menus: true, ..none }, "00000101000100000100000000210010"),
+            (0, ClientCapabilities { command: true, ..none }, "00000101000100000100000000610000"),
+            (0, ClientCapabilities { click: true, dbl_click: true, ..buttons }, "0101010100010000010000000c21e001"),
+            (0, ClientCapabilities { click: true, ..buttons }, "0100010100010000010000000421e001"),
+            (0, ClientCapabilities { click: true, dbl_click: true, command: true, ..buttons }, "0101010100010000010000000c61e001"),
+            (0, ClientCapabilities { mouse_over: true, ..none }, "00000101000100000100000000210002"),
+            (0, ClientCapabilities { mouse_over: true, mouse_move: true, ..none }, "0000010100010000010000000021008201000000"),
+            (0, ClientCapabilities { mouse_wheel: true, ..none }, "0000010100010000010000000021008002000000"),
+            (0, all, "0101010100010000010000000c61e08303000000"),
+            (1, all, "0101010100010000010000000c61e08b03000000"),
+        ] {
+            assert_eq!(client_settings(1, perspective, caps), hex(&format!("{head}{tail}")), "{caps:?}");
+        }
     }
 
     #[test]
