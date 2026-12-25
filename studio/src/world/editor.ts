@@ -94,7 +94,7 @@ import { type MapSession, OpenMaps, type SelectionRect, sessionName } from "./se
 import { createDeskView, type DeskView, type EditorHandle } from "./desk-view";
 import { DeskInspector } from "./desk-inspector";
 import { drawDeskThumb } from "./desk-look";
-import { objectMenu, tileMenu, topIndex } from "./desk-menu";
+import { copiedNote, objectMenu, tileMenu, topIndex } from "./desk-menu";
 import { icon as deskGlyph } from "../desk/icons";
 import css from "./style.css";
 
@@ -3854,14 +3854,15 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
       liveMode.onTileSelected(selectedTile);
       updateUI();
       if (leftTab === "prefabs") renderPrefabsPane();
-      toast(
-        tr("clipboardReady")
-          .replace("{w}", String(clipboard.width))
-          .replace("{h}", String(clipboard.height)),
-      );
+      toast(copiedText(clipboard));
       scheduleRender(false);
     }
   };
+
+  function copiedText({ width, height }: { width: number; height: number }): string {
+    if (desk) return copiedNote(desk.keys, width, height);
+    return tr("clipboardReady").replace("{w}", String(width)).replace("{h}", String(height));
+  }
 
   canvas.addEventListener("pointerup", (e) => finishPointer(e, false), { signal });
   canvas.addEventListener("pointercancel", (e) => finishPointer(e, true), { signal });
@@ -3939,11 +3940,7 @@ function mount(root: HTMLElement, signal: AbortSignal, crop?: Crop): void {
             selection.x + selection.width - 1,
             selection.y + selection.height - 1,
           );
-          toast(
-            tr("clipboardReady")
-              .replace("{w}", String(clipboard.width))
-              .replace("{h}", String(clipboard.height)),
-          );
+          toast(copiedText(clipboard));
           updateUI();
         } else if (selectedTile) {
           clipboard = doc.copyRegion(selectedTile.x, selectedTile.y, selectedTile.x, selectedTile.y);

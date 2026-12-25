@@ -148,6 +148,7 @@ dk_replaceAll|全部换成笔刷|Replace all with brush|全部換成筆刷|全�
 dk_replaceAllAsk|将此楼层的 {from} 全部换成 {to}？数量：{n}|Replace all {from} on this level with {to}? Objects: {n}|將此樓層的 {from} 全部換成 {to}？數量：{n}|この階層の {from} をすべて {to} に置換しますか？個数: {n}|이 층의 {from}을(를) 모두 {to}(으)로 바꿀까요? 개수: {n}|Заменить все {from} на этом уровне на {to}? Объектов: {n}|¿Reemplazar todos los {from} de este nivel por {to}? Objetos: {n}
 dk_replace|替换|Replace|取代|置換|교체|Заменить|Reemplazar
 dk_replaced|已替换 {n} 个|{n} replaced|已取代 {n} 個|{n} 個を置換しました|{n}개 교체됨|Заменено: {n}|{n} reemplazados
+dk_copied|已复制 {w} x {h} 格。{paste} 粘贴，{rotate} 旋转，{mirrorH} 或 {mirrorV} 镜像|Copied {w} x {h} tiles. Paste with {paste}, rotate with {rotate}, mirror with {mirrorH} or {mirrorV}|已複製 {w} x {h} 格。{paste} 貼上，{rotate} 旋轉，{mirrorH} 或 {mirrorV} 鏡像|{w} x {h} タイルをコピーしました。{paste} で貼り付け、{rotate} で回転、{mirrorH} か {mirrorV} で反転|{w} x {h} 타일을 복사했습니다. {paste} 붙여넣기, {rotate} 회전, {mirrorH} 또는 {mirrorV} 반전|Скопировано {w} x {h} тайлов. Вставить: {paste}, повернуть: {rotate}, отразить: {mirrorH} или {mirrorV}|Copiado {w} x {h}. Pegar con {paste}, girar con {rotate}, reflejar con {mirrorH} o {mirrorV}
 dk_openIcon|打开图标|Open icon|開啟圖示|アイコンを開く|아이콘 열기|Открыть иконку|Abrir icono
 dk_saveTile|将整格存为蓝图|Save tile as prefab|將整格存為藍圖|タイルをプレハブとして保存|칸을 프리팹으로 저장|Сохранить клетку как префаб|Guardar casilla como prefab
 dk_save|保存|Save|儲存|保存|저장|Сохранить|Guardar

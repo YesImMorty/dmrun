@@ -1,5 +1,5 @@
 import { confirmModal, t, toast } from "../tools-host";
-import { keyLabel } from "../desk/keys";
+import { keyLabel, type KeyPreset } from "../desk/keys";
 import type { MenuItem } from "../desk/menu";
 import { deskThumb } from "./desk-look";
 import type { EditorHandle } from "./desk-view";
@@ -101,6 +101,10 @@ async function clean(ed: EditorHandle, x: number, y: number, picked: number[]): 
   if (removed) ed.act.mutated();
   toast(ed.tr(removed ? "sanitizedCount" : "sanitizeNone").replace("{n}", String(removed)));
 }
+
+export const copiedNote = (keys: KeyPreset, w: number, h: number): string => t("dk_copied", {
+  w, h, paste: keyLabel(keys, "paste"), rotate: keyLabel(keys, "rotate"), mirrorH: keyLabel(keys, "mirrorH"), mirrorV: keyLabel(keys, "mirrorV"),
+});
 
 async function replaceAll(ed: EditorHandle, path: string, brush: PrefabDto): Promise<void> {
   const { doc } = ed.state(), z = doc.z;
