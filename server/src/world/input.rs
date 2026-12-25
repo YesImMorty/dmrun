@@ -625,6 +625,11 @@ impl Vm {
                 else {
                     return;
                 };
+                if let Some(native) = self.clients.get_mut(&client).and_then(|c| c.native.as_mut()) {
+                    for (i, raw) in raw_args.iter().enumerate() {
+                        native.answers.spend(raw, native.list_index(id, i));
+                    }
+                }
                 let check_in_list = args.iter().zip(params).any(|((_, value), param)| must_be_listed(param, value));
                 if check_in_list {
                     let proc_name = verb.proc;
