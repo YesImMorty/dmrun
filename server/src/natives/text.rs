@@ -753,7 +753,7 @@ impl Vm {
         }));
         self.export_dot_next = false;
         match result {
-            Some(result) => result.unwrap_or(Value::Null),
+            Some(result) => self.callback_value(result).unwrap_or(Value::Null),
             None => {
                 let dot = self.suspend_dot.take().unwrap_or(Value::Null);
                 self.gc_release(&dot);

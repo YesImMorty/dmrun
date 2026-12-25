@@ -12,13 +12,13 @@
 //! through `park()` which takes `&mut Vm`, so callers re-read state after it.
 //! A production engine would keep interpreter state behind `UnsafeCell`.
 
-use corosensei::stack::DefaultStack;
+use corosensei::stack::{DefaultStack, Stack};
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::interp::{ErrorReach, Frame, RtResult, Vm};
+use crate::interp::{EndedCallers, ErrorReach, Frame, RtResult, Vm};
 use crate::value::Value;
 
 /// Scheduling information for one uninterrupted turn on a coroutine stack.
@@ -167,11 +167,6 @@ impl YieldCtx {
         self.id
     }
 
-    #[inline]
-    pub(crate) fn base_depth(&self) -> usize {
-        self.base_depth
-    }
-
     pub fn set_dot(&mut self, p: *const Value) {
         self.dot = Some(p);
     }
@@ -186,6 +181,37 @@ fn stack_size() -> usize {
             .unwrap_or(default_mb);
         mb << 20
     })
+}
+
+fn page_size() -> usize {
+    #[cfg(unix)]
+    {
+        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if p > 0 { p as usize } else { 4096 }
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
+}
+
+/// Native stack a DM call must leave for the natives it runs.
+/// Keeps at least `2 * page_size + 128 KiB` of headroom above the guard page
+/// (even on 64 KiB-page kernels with `DMRUN_FIBER_STACK_MB=1`), capped safely
+/// below the fiber stack size.
+pub(crate) fn stack_reserve() -> usize {
+    static RESERVE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        let size = stack_size();
+        let min_reserve = page_size().saturating_mul(2).saturating_add(128 * 1024);
+        (size / 8).max(min_reserve).min(size / 2)
+    })
+}
+
+#[inline(always)]
+pub(crate) fn stack_position() -> usize {
+    let marker = 0u8;
+    std::ptr::addr_of!(marker) as usize
 }
 
 pub(crate) enum Entry {
@@ -364,6 +390,11 @@ impl Vm {
         self.try_depth > 0 || self.waitfor_in_try()
     }
 
+    /// How many bodies of this turn wait for the current one, nested tasks included
+    pub(crate) fn calls_below(&self) -> usize {
+        self.depth.saturating_sub(self.yielders.first().map_or(0, |ctx| ctx.base_depth))
+    }
+
     pub fn in_task(&self) -> bool {
         !self.yielders.is_empty()
     }
@@ -405,8 +436,10 @@ impl Vm {
         let vm_ptr: *mut Vm = self;
         let stack = self.spare_stacks.pop()
             .unwrap_or_else(|| DefaultStack::new(stack_size()).expect("coroutine stack"));
+        let floor = stack.limit().get().saturating_add(stack_reserve());
         let co: Co = Coroutine::with_stack(stack, move |y: &Yielder<TaskTurn, TaskDelay>, turn| {
             let vm = unsafe { &mut *vm_ptr };
+            vm.stack_floor = floor;
             let base_depth = vm.depth;
             let base_try = vm.try_depth;
             vm.outer_try |= base_try > 0;
@@ -423,6 +456,7 @@ impl Vm {
 
     fn resume_task(&mut self, mut co: Co, task_id: u64, mut turn: TaskTurn) -> Option<RtResult<Value>> {
         // A bug in the runtime (Rust panic) kills this task, not the server.
+        let stack_floor = self.stack_floor;
         let (ylen, depth, try_depth, frames) = (self.yielders.len(), self.depth, self.try_depth, self.call_stack.len());
         let (error_reach, outer_try) = (self.error_reach, self.outer_try);
         let r = loop {
@@ -434,9 +468,13 @@ impl Vm {
                 .then(Instant::now);
             let parent_timing = (std::mem::take(&mut self.child_ns), std::mem::take(&mut self.profile.paused_ns));
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| co.resume(turn)));
+            self.stack_floor = stack_floor;
             (self.child_ns, self.profile.paused_ns) = parent_timing;
             self.error_reach = error_reach;
             self.outer_try = outer_try;
+            if ylen == 0 {
+                self.ended_callers = EndedCallers::default();
+            }
             if let Some(start) = child_start {
                 self.child_ns = self.child_ns.saturating_add(start.elapsed().as_nanos() as u64);
             }
@@ -682,7 +720,13 @@ impl Vm {
         }
         let timing = (self.child_ns, self.profile.paused_ns, (self.profile.enabled || crate::interp::proc_stats_enabled()).then(Instant::now));
         let trace = crate::profiler::park_procs(ctx.id);
+        let stack_floor = self.stack_floor;
+        let mut ended_callers = EndedCallers::default();
+        if self.ended_callers.below > ctx.base_depth + 1 {
+            std::mem::swap(&mut ended_callers, &mut self.ended_callers);
+        }
         let turn = park(self, ctx.y, delay);
+        self.stack_floor = stack_floor;
         drop(trace);
         self.child_ns = timing.0;
         self.profile.paused_ns = timing.1 + timing.2.map_or(0, |t| t.elapsed().as_nanos() as u64);
@@ -697,6 +741,9 @@ impl Vm {
         self.try_depth = my_try;
         self.error_reach = error_reach;
         self.outer_try = outer_try;
+        if ended_callers.below != 0 {
+            self.ended_callers = EndedCallers { below: base + (ended_callers.below - ctx.base_depth), ..ended_callers };
+        }
         self.call_stack.extend(my_frames);
         self.yielders.push(YieldCtx { id: ctx.id, y: ctx.y, turn, rebases: ctx.rebases, base_depth: base, base_try, waitfor: heartbeat && ctx.waitfor, dot: ctx.dot });
         self.budget = resumed_budget;

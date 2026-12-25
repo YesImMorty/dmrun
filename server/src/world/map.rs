@@ -1004,7 +1004,7 @@ impl Vm {
             // BYOND passes no arguments to /area/New() and passes src to /turf/New()
             // when creating tiles via runtime world.maxx/maxy/maxz growth.
             let arg = (kind == Kind::Turf).then_some(Value::Ref(t));
-            self.run_hook(t, sym::NEW, "New", arg, Value::Null);
+            let _ = self.run_hook(t, sym::NEW, "New", arg, Value::Null);
         }
     }
 
@@ -1078,8 +1078,8 @@ impl Vm {
         if self.obj(turf).is_none_or(|o| o.kind != Kind::Turf) {
             return;
         }
-        self.run_hook(turf, sym::DEL_PROC, "Del", None, Value::Null);
-        self.delete_contents(turf, true);
+        let _ = self.run_hook(turf, sym::DEL_PROC, "Del", None, Value::Null);
+        let _ = self.delete_contents(turf, true);
     }
 
     pub(crate) fn world_turf_type(&self) -> NodeIndex {

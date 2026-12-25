@@ -1,0 +1,390 @@
+// Too deep a recursion ends the failing proc and all its callers up to an operator, Del(), a text macro, a `try` or the end of the task
+/world/maxx = 1
+/world/maxy = 1
+/var/deep = 0
+/var/errors = 0
+/var/make_in_error = 0
+
+/datum/with_init
+	var/list/L = list(42)
+
+/datum/bad_new/New()
+	CRASH("init_boom")
+
+/datum/bad_init
+	var/datum/bad_new/x = new
+
+/world/Error(exception/e)
+	errors++
+	world.log << "error [e.name]"
+	if(make_in_error)
+		make_in_error = 0
+		var/datum/with_init/W = new
+		world.log << "error new [W.L[1]]"
+
+/proc/f(n)
+	deep = n
+	f(n + 1)
+	world.log << "f went on"
+
+/proc/down(n)
+	return n ? 1 + down(n - 1) : 0
+
+/proc/deep_crash(n)
+	if(n <= 0)
+		CRASH("deep")
+	deep_crash(n - 1)
+
+/proc/twice()
+	deep++
+	twice()
+	twice()
+
+/proc/outer()
+	middle()
+	world.log << "outer went on"
+
+/proc/middle()
+	f(1)
+	world.log << "middle went on"
+
+/proc/detached()
+	set waitfor = 0
+	f(1)
+	world.log << "detached went on"
+
+/datum/maker/New()
+	deep++
+	new /datum/maker
+
+/datum/own/var/datum/own/inner = new
+
+/proc/by_default(n, k = by_default(n + 1))
+	return k
+
+/proc/by_default_track(n = (++deep), k = by_default_track())
+	return k
+
+/proc/by_default2(a = by_default2(), b = by_default2())
+	return 1
+
+/proc/empty_proc()
+
+/proc/detached_twice()
+	set waitfor = 0
+	deep++
+	detached_twice()
+	detached_twice()
+
+/datum/del_f/Del()
+	f(1)
+	world.log << "Del went on"
+	..()
+
+/datum/ops/proc/operator+(x)
+	f(1)
+	world.log << "operator went on"
+
+/datum/ops/proc/operator[](x)
+	f(1)
+	world.log << "index went on"
+
+/datum/a/proc/p()
+	deep++
+	p()
+/datum/a/b/p()
+	..()
+/datum/a/b/c/p()
+	..()
+
+/proc/found(m)
+	f(1)
+	return "x"
+
+/proc/exact()
+	for(var/n in list(100, 394, 395))
+		world.log << "[n] [down(n)]"
+	try
+		world.log << down(396)
+		world.log << down(397)
+	catch
+		world.log << "397 is too deep"
+
+/proc/caught()
+	try
+		outer()
+		world.log << "not here"
+	catch(var/exception/e)
+		world.log << "caught [deep] [e.name]"
+	try
+		detached()
+		world.log << "not here"
+	catch
+		world.log << "caught detached"
+	deep = 0
+	try
+		twice()
+	catch
+		world.log << "caught twice [deep]"
+	deep = 0
+	try
+		by_default_track()
+	catch
+		world.log << "caught default track [deep]"
+
+/proc/start(name)
+	deep = 0
+	world.log << "run [name]"
+	call("/proc/[name]")()
+	world.log << "[name] went on"
+
+/proc/t_del()
+	var/datum/del_f/D = new
+	del(D)
+	world.log << "after del [isnull(D)]"
+
+/proc/t_ops()
+	var/datum/ops/D = new
+	var/r = D + 1
+	world.log << "after operator [isnull(r)]"
+
+/proc/t_index()
+	var/datum/ops/D = new
+	var/r = D[1]
+	world.log << "after index [isnull(r)]"
+
+/proc/t_text()
+	world.log << replacetext("aba", "a", /proc/found)
+
+/proc/t_new()
+	new /datum/maker
+
+/proc/t_own()
+	new /datum/own
+	world.log << "own went on"
+
+/proc/t_try()
+	try
+		var/datum/ops/D = new
+		var/r = D + 1
+		world.log << "operator in try [isnull(r)]"
+	catch
+		world.log << "not here"
+
+/datum/keeps_own/Del()
+	new /datum/own
+	world.log << "not here"
+
+/proc/deletes(kind)
+	var/datum/D = new kind
+	del(D)
+	world.log << "deletes went on [isnull(D)]"
+
+/proc/t_callers()
+	deletes(/datum/del_f)
+	world.log << "not here"
+
+/proc/t_callers_try()
+	try
+		deletes(/datum/del_f)
+		world.log << "not here"
+	catch
+		world.log << "not here"
+	world.log << "not here"
+
+/proc/t_own_in_del()
+	try
+		deletes(/datum/keeps_own)
+		world.log << "not here"
+	catch
+		world.log << "not here"
+
+/proc/negative()
+	spawn(-1)
+		f(1)
+		world.log << "not here"
+	world.log << "negative went on"
+
+/proc/t_negative()
+	negative()
+	world.log << "not here"
+
+/proc/t_negative_try()
+	try
+		negative()
+		world.log << "not here"
+	catch
+		world.log << "not here"
+
+/proc/t_negative_sleep()
+	spawn(-1)
+		f(1)
+	sleep(1)
+	world.log << "woke"
+
+/proc/adds()
+	var/datum/ops/D = new
+	var/r = D + 1
+	world.log << "adds went on [isnull(r)]"
+
+/proc/t_adds()
+	adds()
+	world.log << "not here"
+
+/proc/line(text)
+	world.log << text
+
+/proc/t_two()
+	spawn(-1)
+		f(1)
+	world.log << "between"
+	line("a call")
+	world.log << "not here"
+
+/proc/leaf()
+	return 1
+
+/proc/t_leaf()
+	spawn(-1)
+		f(1)
+	leaf()
+	world.log << "not here"
+
+/proc/t_make()
+	spawn(-1)
+		f(1)
+	new /obj
+	world.log << "not here"
+
+/proc/t_empty()
+	spawn(-1)
+		f(1)
+	empty_proc()
+	world.log << "not here"
+
+/proc/t_builtin()
+	var/list/L = list(1, 2)
+	spawn(-1)
+		f(1)
+	L.Add(3)
+	world.log << "not here"
+
+/proc/t_builtin_matrix()
+	var/matrix/M = matrix()
+	spawn(-1)
+		f(1)
+	M.Scale(2)
+	world.log << "not here"
+
+/proc/t_own_try()
+	try
+		new /datum/own
+		world.log << "not here"
+	catch
+		world.log << "caught own"
+
+/proc/t_bad_init_try()
+	try
+		var/datum/bad_init/B = new
+		world.log << "bad_init [isnull(B)] [isnull(B.x)]"
+	catch
+		world.log << "caught bad_init"
+
+/datum/quiet/proc/operator+(x)
+	return x
+/datum/quiet/Del()
+	..()
+
+/proc/t_hooks()
+	var/datum/quiet/D = new
+	spawn(-1)
+		f(1)
+	world.log << "operator [D + 1]"
+	spawn(-1)
+		world.log << "block"
+	del(D)
+	world.log << "hooks went on [isnull(D)]"
+
+/turf/again/Del()
+	deep++
+	new /turf/again(src)
+	world.log << "not here"
+
+/proc/t_turf()
+	var/turf/T = new /turf/again(locate(1, 1, 1))
+	del(T)
+	world.log << "turf [deep] [locate(/turf/again) ? "kept" : "replaced"]"
+
+/obj/again/Del()
+	deep++
+	del(new /obj/again)
+	..()
+
+/proc/t_del_in_del()
+	var/obj/again/O = new
+	del(O)
+	world.log << "del in del [deep] [isnull(O)]"
+
+/proc/t_parent()
+	var/datum/a/b/c/D = new
+	D.p()
+
+/world/New()
+	spawn(1)
+		start("outer")
+		world.log << "timer went on"
+	spawn(2)
+		start("twice")
+	spawn(3)
+		start("t_new")
+	spawn(4)
+		world.log << "new [deep]"
+		start("t_parent")
+	spawn(5)
+		world.log << "parent [deep]"
+		start("detached")
+	spawn(7)
+		t_del()
+	spawn(9)
+		t_ops()
+	spawn(10)
+		t_index()
+	spawn(11)
+		t_text()
+	spawn(12)
+		start("t_own")
+	spawn(13)
+		start("by_default")
+	spawn(14)
+		start("detached_twice")
+	spawn(15)
+		world.log << "detached twice [deep]"
+		t_try()
+	var/at = 16
+	for(var/name in list("t_callers", "t_callers_try", "t_own_in_del", "t_own_try", "t_bad_init_try", "t_negative", "t_negative_try", "t_negative_sleep", "t_adds", "t_two", "t_leaf", "t_make", "t_empty", "t_builtin", "t_builtin_matrix", "t_hooks", "t_turf", "t_del_in_del"))
+		spawn(at)
+			start(name)
+		at += 2
+	spawn(at)
+		world.log << "run top by_default2"
+		by_default2()
+		world.log << "top by_default2 went on"
+	at += 2
+	spawn(at)
+		world.log << "run top try own"
+		try
+			new /datum/own
+			world.log << "top try own went on"
+		catch
+			world.log << "top try own caught"
+	at += 2
+	spawn(at)
+		make_in_error = 1
+		deep_crash(395)
+	at += 2
+	spawn(at)
+		world.log << "errors [errors]"
+		del(world)
+	exact()
+	caught()
+	world.log << "end of New"

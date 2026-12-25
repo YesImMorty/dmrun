@@ -74,7 +74,9 @@ impl Vm {
                 };
                 if let Some(target) = ordered.get_mut(slot) { *target = value; }
             }
-            return Ok(self.world_profile(&ordered));
+            let out = self.world_profile(&ordered);
+            drop(roots);
+            return self.end_proc(out);
         }
         if name == "Export" && src.as_ref() == Some(self.world) {
             let params = ["Addr", "File", "Persist", "Clients", "Method"];
@@ -86,7 +88,9 @@ impl Vm {
                     *target = value;
                 }
             }
-            return self.world_export(&ordered);
+            let result = self.world_export(&ordered);
+            drop(roots);
+            return result.and_then(|v| self.end_proc(v));
         }
         if name == "New" {
             if let Some(id) = src.as_ref() {
@@ -101,7 +105,7 @@ impl Vm {
                 if image_only {
                     self.init_image_args(id, args)?;
                     drop(roots);
-                    return Ok(Value::Null);
+                    return self.end_proc(Value::Null);
                 }
             }
         }
@@ -110,14 +114,14 @@ impl Vm {
                 let pos = super::util::order_named_args(params, args);
                 let result = self.native_method_inner(src, name, &pos, usr, is_builtin);
                 drop(roots);
-                return result;
+                return result.and_then(|v| self.end_proc(v));
             }
             let _ = id;
         }
         let pos: Vec<Value> = args.into_iter().map(|(_, v)| v).collect();
         let result = self.native_method_inner(src, name, &pos, usr, is_builtin);
         drop(roots);
-        result
+        result.and_then(|v| self.end_proc(v))
     }
 
     pub fn native_method_pos(&mut self, src: &Value, name: &str, args: &[Value], usr: Value) -> RtResult<Value> {
@@ -141,7 +145,7 @@ impl Vm {
         }
         let result = self.native_method_inner(src, name, args, usr, is_builtin);
         drop(roots);
-        result
+        result.and_then(|v| self.end_proc(v))
     }
 
     fn native_method_inner(&mut self, src: &Value, name: &str, args: &[Value], usr: Value, is_builtin: bool) -> RtResult<Value> {
@@ -169,7 +173,7 @@ impl Vm {
                     Some(Kind::Client) => self.detach_client(*id),
                     Some(Kind::Area) => self.destroy_area(*id),
                     None | Some(Kind::World | Kind::Turf) => {}
-                    Some(_) => self.destroy_with_contents(*id),
+                    Some(_) => self.destroy_with_contents(*id)?,
                 }
             }
             return Ok(Value::Null);

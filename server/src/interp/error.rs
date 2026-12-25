@@ -54,8 +54,11 @@ impl Vm {
     }
 
     /// Uncaught runtime error: world/Error() if the code defines one, else
-    /// BYOND's own report format in world.log.
-    pub fn runtime_error(&mut self, e: &RtError, ty: NodeIndex, name: &str, src: &Value, usr: &Value) {
+    /// BYOND's own report format in world.log. True when world/Error() took it
+    pub fn runtime_error(&mut self, e: &RtError, ty: NodeIndex, name: &str, src: &Value, usr: &Value) -> bool {
+        if e.reported {
+            return e.handled;
+        }
         if let Some(slot) = &mut self.post_reload_hook_error {
             if slot.is_none() {
                 *slot = Some(e.msg.clone());
@@ -87,15 +90,19 @@ impl Vm {
             let world = Value::Ref(self.world);
             let saved = self.try_depth;
             self.try_depth = 0;
+            let ended_callers = std::mem::take(&mut self.ended_callers);
             let r = self.call_proc(world, "Error", vec![(None, ex), (None, src.clone())], usr.clone());
             self.try_depth = saved;
+            self.ended_callers = ended_callers;
             self.in_error_handler = false;
-            if r.is_ok() {
-                return;
+            match r {
+                Ok(_) => return true,
+                Err(own) if own.reported => return false,
+                Err(_) => {}
             }
         }
         if self.error_reach > ErrorReach::Log || self.standby_mode {
-            return;
+            return false;
         }
         if let Some(thrown) = &e.thrown {
             self.report(e);
@@ -105,7 +112,7 @@ impl Vm {
             } else if let Err(e) = self.report_exception(thrown) {
                 self.report(&e);
             }
-            return;
+            return false;
         }
         let origin = if e.origin.is_empty() { self.error_origin(ty, name, src, usr) } else { e.origin.clone() };
         let mut lines = vec![format!("runtime error: {}", e.msg)];
@@ -118,6 +125,7 @@ impl Vm {
         for l in lines {
             self.emit_world_log(&l);
         }
+        false
     }
 
     /// The built-in world/Error(): `desc` already holds the proc, usr, src and call stack lines.
@@ -157,6 +165,9 @@ impl Vm {
     }
 
     pub fn report(&self, e: &RtError) {
+        if e.reported {
+            return;
+        }
         let at = e
             .loc
             .map(|l| format!(" ({}:{})", self.ctx.file_path(l.file).display(), l.line))
@@ -398,6 +409,133 @@ mod tests {
                 ],
                 "vm={vm_enabled}: {log:?}"
             );
+        }
+    }
+
+    #[test]
+    fn endless_recursion_ends_the_whole_chain_in_vm_and_ast() {
+        let src = r#"
+/var/deep = 0
+/proc/f(n)
+    deep = n
+    f(n + 1)
+    world.log << "> f went on"
+/proc/twice()
+    deep++
+    twice()
+    twice()
+/proc/outer()
+    f(1)
+    world.log << "> outer went on"
+/proc/detached()
+    set waitfor = 0
+    outer()
+/datum/own/var/datum/own/inner = new
+/datum/endless/Del()
+    deep++
+    del(new /datum/endless)
+    ..()
+/proc/deletes()
+    var/datum/endless/E = new
+    del(E)
+    world.log << "> del [deep > 100] [isnull(E)]"
+/proc/spawns()
+    spawn(-1)
+        f(1)
+    world.log << "> spawns went on"
+/proc/twice_spawned()
+    spawn(-1)
+        twice_spawned()
+    spawn(-1)
+        twice_spawned()
+/proc/by_default2(a = by_default2(), b = by_default2())
+    return 1
+/world/New()
+    spawn(0)
+        deletes()
+        world.log << "> not here"
+    spawn(0)
+        try
+            spawns()
+            world.log << "> not here"
+        catch
+            world.log << "> not here"
+    spawn(0)
+        try
+            new /datum/own
+            world.log << "> not here"
+        catch
+            world.log << "> not here"
+    spawn(0)
+        by_default2()
+        world.log << "> not here"
+    spawn(0)
+        twice_spawned()
+    try
+        detached()
+    catch(var/exception/e)
+        world.log << "> [copytext(e.name, 1, 32)] [deep > 100]"
+    deep = 0
+    try
+        twice()
+    catch
+        world.log << "> twice [deep > 100]"
+    deep = 0
+    new /datum/own
+    world.log << "> not here"
+"#;
+        let expected = [
+            "> Maximum recursion level reached 1", "> twice 1", "> del 1 1", "> spawns went on",
+        ];
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("recursion.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            for _ in 0..3 {
+                vm.tick_start = std::time::Instant::now();
+                vm.tick();
+            }
+            assert_eq!((vm.stack_floor, vm.ended_callers.below), (0, 0));
+            let log = vm.log_sink.take().unwrap().into_inner();
+            let own: Vec<_> = log.iter().filter(|l| l.starts_with('>')).collect();
+            assert_eq!(own, expected, "vm={vm_enabled}");
+            // Each block of twice_spawned() reports once, a full double recursion would never end
+            let errors = log.iter().filter(|l| l.starts_with("runtime error: Maximum recursion")).count();
+            assert!((3..400).contains(&errors), "{errors}");
+        }
+    }
+
+    #[test]
+    fn new_with_init_works_inside_world_error_at_low_native_stack() {
+        let src = r#"
+/datum/with_init
+    var/list/L = list(42)
+/datum/own/var/datum/own/inner = new
+/world/Error(exception/e)
+    var/datum/with_init/W = new
+    world.log << "error_new [W.L[1]]"
+/proc/f(n)
+    f(n + 1)
+/world/New()
+    world.loop_checks = 0
+    f(1)
+"#;
+        for vm_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dme = dir.path().join("low_stack_new.dme");
+            std::fs::write(&dme, src).unwrap();
+            let (ctx, tree, _) = crate::load(&dme, false, None).unwrap();
+            let mut vm = Vm::new(ctx, tree, dir.path().into(), Default::default());
+            vm.vm_enabled = vm_enabled;
+            vm.log_sink = Some(Default::default());
+            vm.boot(&[]).unwrap();
+            let log = vm.log_sink.take().unwrap().into_inner();
+            assert_eq!(log, ["error_new 42"], "vm={vm_enabled}");
         }
     }
 }

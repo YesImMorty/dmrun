@@ -149,6 +149,8 @@ impl Vm {
             parked: HashMap::default(),
             in_error_handler: false,
             outer_try: false,
+            ended_callers: Default::default(),
+            stack_floor: 0,
             slow_mark: (std::time::Instant::now(), 0),
             yielders: Vec::new(),
             same_tick_spawns: std::collections::VecDeque::new(),

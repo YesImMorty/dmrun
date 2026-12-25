@@ -100,7 +100,7 @@ impl Vm {
         block_idx: u16,
         ast_block: &'static Block,
         delay: f32,
-    ) {
+    ) -> RtResult<()> {
         if delay < 0.0 {
             let mut frame = f.fork(true);
             let source_frame = f.id;
@@ -109,6 +109,7 @@ impl Vm {
                 vm.rebase_spawn_frame(source_frame, frame.id);
                 vm.exec_spawned_compiled(&mut frame, &cp_clone, block_idx)
             })) {
+                if e.abort_fiber { return self.end_callers(e); }
                 self.report(&e);
             }
         } else {
@@ -125,6 +126,7 @@ impl Vm {
                 rebases,
             });
         }
+        Ok(())
     }
 
     pub(crate) fn call_self_pos(&mut self, f: &mut Frame, args: &[Value]) -> RtResult<Value> {

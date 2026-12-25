@@ -654,7 +654,7 @@ impl Vm {
         self.depth -= 1;
         frame_guard.unregister();
         match res {
-            Ok(()) => Ok(Value::Null),
+            Ok(()) => self.end_proc(Value::Null),
             Err(e) => self.end_failed_spawn(f, e),
         }
     }
@@ -2887,7 +2887,7 @@ impl Vm {
                         if !(delay < 0.0) && !(delay > 0.0) && self.should_queue_same_tick() {
                             self.queue_same_tick_spawn_compiled(f, cp, sp.block_idx, sp.ast_block);
                         } else {
-                            self.vm_spawn_compiled(f, cp, sp.block_idx, sp.ast_block, delay);
+                            vtry!(self.vm_spawn_compiled(f, cp, sp.block_idx, sp.ast_block, delay));
                             if delay < 0.0 && self.frame_src_deleted(f) { break 'step Ok(true); }
                         }
                     }
@@ -3330,7 +3330,7 @@ impl Vm {
                             e.loc = Some(blk.locs[li as usize]);
                         }
                     }
-                    if let Some(handler) = lease.0.as_mut().and_then(|state| state.try_stack.pop()) {
+                    if let Some(handler) = lease.0.as_mut().filter(|_| !e.reported).and_then(|state| state.try_stack.pop()) {
                         let extra = lease.get();
                         self.enter_frame_catch(f);
                         let exc = self.make_exception(&e);
@@ -3941,7 +3941,7 @@ impl Vm {
                 }
             }
             Value::List(ref l) if !l.is_atom_view() => {
-                return self.call_list_method_pos(l, ic_sym, args);
+                return self.call_list_method_pos(l, ic_sym, args).and_then(|v| self.end_proc(v));
             }
             _ => {}
         }
